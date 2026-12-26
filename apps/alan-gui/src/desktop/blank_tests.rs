@@ -599,6 +599,15 @@ fn browse_active_from_project_scoped_draft_focuses_project_agent_and_preserves_s
         canon.agent = Some("/agent/3".into());
         canon.project_dir = None;
         canon.project_name = Some("Alan".into());
+        canon.snap.processes = [2u64, 3]
+            .map(|pid| crate::model::ProcessNode {
+                pid,
+                agent_path: format!("/agent/{pid}"),
+                parent_pid: Some(1),
+                status: "running".into(),
+                title: format!("Agent {pid}"),
+            })
+            .into();
         store.instances.set(vec![canon]);
         store.scoped_workstreams.with(|list| {
             list.push((
@@ -721,6 +730,86 @@ fn cmd_n_in_attached_remote_peer_scope_blocks_unsubmittable_draft_and_keeps_scop
         assert_eq!(
             store.active_target(),
             Some(Target::Blank(Environment::Home(None)))
+        );
+    });
+}
+
+#[test]
+fn find_live_scoped_agent_skips_lost_instances_and_exited_agents() {
+    use crate::agent_bridge::tests::mock_live_instance;
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        let proj_dir = std::path::PathBuf::from("/tmp/alpha");
+        store
+            .projects
+            .set(vec![crate::cli_bridge::ProjectRecordDto {
+                project_key: "proj-a".into(),
+                canonical_root_path: proj_dir.clone(),
+                grant_ref: None,
+                counts: Default::default(),
+                active_non_archived: 2,
+                unread_inbox_count: 0,
+                streams: Vec::new(),
+            }]);
+
+        let mut live_host = mock_live_instance("boot-live", "/agent/1", "/agent/1");
+        live_host.snap.processes = vec![
+            crate::model::ProcessNode {
+                pid: 2,
+                agent_path: "/agent/2".into(),
+                parent_pid: Some(1),
+                status: "running".into(),
+                title: "live".into(),
+            },
+            crate::model::ProcessNode {
+                pid: 3,
+                agent_path: "/agent/3".into(),
+                parent_pid: Some(1),
+                status: "exited".into(),
+                title: "exited".into(),
+            },
+        ];
+        let mut lost_host = mock_live_instance("boot-lost", "/agent/1", "/agent/1");
+        lost_host.link = Link::Lost("disconnected".into());
+        lost_host.snap.processes = vec![crate::model::ProcessNode {
+            pid: 4,
+            agent_path: "/agent/4".into(),
+            parent_pid: Some(1),
+            status: "running".into(),
+            title: "lost".into(),
+        }];
+        store.instances.set(vec![live_host, lost_host]);
+
+        // Older live workstream followed by an exited agent and a Link::Lost instance.
+        store.scoped_workstreams.with(|list| {
+            list.push((
+                "boot-live".into(),
+                "/agent/2".into(),
+                proj_dir.clone(),
+                "governed".into(),
+            ));
+            list.push((
+                "boot-live".into(),
+                "/agent/3".into(),
+                proj_dir.clone(),
+                "governed".into(),
+            ));
+            list.push((
+                "boot-lost".into(),
+                "/agent/4".into(),
+                proj_dir.clone(),
+                "governed".into(),
+            ));
+        });
+
+        assert_eq!(
+            crate::desktop::scope::find_live_scoped_agent_for_project(
+                store,
+                &HostScope::LocalNative,
+                "proj-a",
+            ),
+            Some(("boot-live".into(), "/agent/2".into())),
+            "recovery must skip Link::Lost boots and exited agents in favor of older live workstreams"
         );
     });
 }

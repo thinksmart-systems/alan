@@ -643,15 +643,33 @@ pub(crate) fn preferred_boot_for_scope_pure(
             ..
         } => Some(boot_id.clone()),
         NamespaceScope::Domain { host, domain } => {
-            if let Some(inst) = snap.instances.iter().find(|i| {
-                let (h, d) = classify_boot_domain_pure(snap, &i.boot_id, Some(&i.agent_path));
-                h.same_host(host) && d.same_domain(domain)
-            }) {
+            if let Some(inst) = snap
+                .instances
+                .iter()
+                .find(|i| {
+                    i.is_live && {
+                        let (h, d) =
+                            classify_boot_domain_pure(snap, &i.boot_id, Some(&i.agent_path));
+                        h.same_host(host) && d.same_domain(domain)
+                    }
+                })
+                .or_else(|| {
+                    snap.instances.iter().find(|i| {
+                        let (h, d) =
+                            classify_boot_domain_pure(snap, &i.boot_id, Some(&i.agent_path));
+                        h.same_host(host) && d.same_domain(domain)
+                    })
+                })
+            {
                 return Some(inst.boot_id.clone());
             }
             if let DomainKey::Project { key, .. } = domain
                 && let Some(scoped) = snap.scoped_agents.iter().find(|s| {
                     s.project_key.as_deref() == Some(key.as_str())
+                        && snap
+                            .instances
+                            .iter()
+                            .any(|i| i.boot_id == s.boot_id && i.is_live)
                         && classify_boot_host_pure(snap, &s.boot_id).same_host(host)
                 })
             {

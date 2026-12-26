@@ -925,10 +925,19 @@ fn host_filtered_project_workstream_lookup_never_crosses_hosts() {
                 unread_inbox_count: 0,
                 streams: vec![],
             }]);
+        let proc_node = |pid: u64| ProcessNode {
+            pid,
+            agent_path: format!("/agent/{pid}"),
+            parent_pid: Some(1),
+            status: "running".into(),
+            title: "alan".into(),
+        };
         let mut canon = live_root_instance("boot-canon", "Alan");
         canon.candidate.runtime_dir =
             crate::discovery::canonical_runtime_dir().expect("canonical runtime dir");
-        let vm = live_root_instance("boot-vm", "Local VM");
+        canon.snap.processes.push(proc_node(10));
+        let mut vm = live_root_instance("boot-vm", "Local VM");
+        vm.snap.processes.push(proc_node(20));
         store.instances.set(vec![canon, vm]);
         store.workstation.update(|w| {
             w.status = Some(WorkstationStatusReport {

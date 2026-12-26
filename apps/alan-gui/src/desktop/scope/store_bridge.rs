@@ -430,17 +430,15 @@ pub(crate) fn find_live_scoped_agent_for_project(
             .map(|p| p.canonical_root_path.clone())
     })?;
     let snap = untracked(|| snapshot_facts(store, Vec::new()));
-    let live_boots: Vec<String> = store
-        .instances
-        .with_untracked(|list| list.iter().map(|i| i.key().to_string()).collect());
     store.scoped_workstreams.with(|list| {
-        list.iter()
-            .rev()
-            .find(|(boot, _, ws_dir, _)| {
-                live_boots.iter().any(|b| b == boot)
-                    && same_dir(ws_dir, &dir)
-                    && super::projection::classify_boot_host_pure(&snap, boot).same_host(host)
-            })
-            .map(|(boot, agent, _, _)| (boot.clone(), agent.clone()))
+        list.iter().rev().find_map(|(boot, agent, ws_dir, _)| {
+            if !same_dir(ws_dir, &dir)
+                || !super::projection::classify_boot_host_pure(&snap, boot).same_host(host)
+            {
+                return None;
+            }
+            let live_path = untracked(|| store.live_agent(boot, agent))?;
+            Some((boot.clone(), live_path))
+        })
     })
 }
