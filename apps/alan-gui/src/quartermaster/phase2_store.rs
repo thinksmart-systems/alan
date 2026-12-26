@@ -23,6 +23,16 @@ impl Store {
     /// Open `Quartermaster` directly on the `Reviews` sub-view, optionally focusing one
     /// Agent-staged package or held upgrade by `staged_id` (used from Yield confirmation cards).
     pub fn open_quartermaster_review(&self, staged_id: Option<String>) {
+        self.open_quartermaster_review_for_boot(None, staged_id);
+    }
+
+    /// Open `Quartermaster` directly on `Reviews`, binding strictly to `boot_key` when provided
+    /// (so Yield confirmation cards always inspect the exact Host that emitted the Yield).
+    pub fn open_quartermaster_review_for_boot(
+        &self,
+        boot_key: Option<String>,
+        staged_id: Option<String>,
+    ) {
         self.desktop.menu.set(None);
         self.quartermaster.update(|qm| {
             qm.install_open = false;
@@ -33,14 +43,17 @@ impl Store {
         });
         self.quartermaster_open.set(true);
         self.open_tile(Target::Quartermaster, false);
-        self.refresh_quartermaster();
+        if let Some(key) = boot_key.filter(|k| self.is_live_boot_key(k)) {
+            self.refresh_quartermaster_for_boot(key);
+        } else {
+            self.refresh_quartermaster();
+        }
     }
 
-    /// Dispatch a Phase 2 remote-distribution operation over `/mnt/package` `aP`.
+    /// Dispatch a Phase 2 remote-distribution operation over `/mnt/package` `aP`
+    /// strictly against the Host currently displayed by the Quartermaster tile (`bound_boot`).
     fn send_quartermaster_phase2(&self, op: QuartermasterPhase2Op, offline_toast: &str) {
-        let Some(key) = self.live_system_boot_key() else {
-            self.toast.set(Some((offline_toast.to_string(), false)));
-            self.ensure_canonical_host_for_tile();
+        let Some(key) = self.require_quartermaster_bound_boot(offline_toast) else {
             return;
         };
         self.quartermaster.update(|qm| qm.mutating = true);
@@ -50,9 +63,12 @@ impl Store {
         }));
     }
 
-    /// Refresh `/mnt/package/{taps,lock,staged}` over `aP`.
+    /// Refresh `/mnt/package/{taps,lock,staged}` over `aP` on the tile's bound Host.
     pub fn refresh_quartermaster_remote(&self) {
-        let Some(key) = self.live_system_boot_key() else {
+        let Some(key) = self
+            .quartermaster_bound_boot_key()
+            .or_else(|| self.live_system_boot_key())
+        else {
             self.ensure_canonical_host_for_tile();
             return;
         };
@@ -247,7 +263,7 @@ impl Store {
         );
     }
 
-    /// Apply a Phase 2 worker update on the UI thread.
+    /// Apply a Phase 2 worker update on the UI thread (ignoring stale updates from a prior Host).
     pub(super) fn apply_quartermaster_phase2_update(&self, update: QuartermasterPhase2Update) {
         match update {
             QuartermasterPhase2Update::RemoteStateLoaded {
@@ -257,6 +273,9 @@ impl Store {
                 staged_reviews,
             } => {
                 self.quartermaster.update(|qm| {
+                    if qm.bound_boot.as_deref().is_some_and(|b| b != key.as_str()) {
+                        return;
+                    }
                     qm.bound_boot = Some(key);
                     if let Some(pending) = &qm.phase2.pending_tofu
                         && taps.iter().any(|t| {
@@ -281,6 +300,9 @@ impl Store {
             }
             QuartermasterPhase2Update::TapTofuRequired { key, tap_meta } => {
                 self.quartermaster.update(|qm| {
+                    if qm.bound_boot.as_deref().is_some_and(|b| b != key.as_str()) {
+                        return;
+                    }
                     qm.bound_boot = Some(key);
                     qm.mutating = false;
                     qm.phase2.pending_tofu = Some(tap_meta);
@@ -292,6 +314,12 @@ impl Store {
                 review,
                 message,
             } => {
+                let stale = self
+                    .quartermaster
+                    .with_untracked(|qm| qm.bound_boot.as_deref().is_some_and(|b| b != key));
+                if stale {
+                    return;
+                }
                 let staged_id = review.staged_id.clone();
                 self.quartermaster.update(|qm| {
                     qm.bound_boot = Some(key);
@@ -306,6 +334,12 @@ impl Store {
                 self.toast.set(Some((message, true)));
             }
             QuartermasterPhase2Update::VerifyResult { key, ok, message } => {
+                let stale = self
+                    .quartermaster
+                    .with_untracked(|qm| qm.bound_boot.as_deref().is_some_and(|b| b != key));
+                if stale {
+                    return;
+                }
                 self.quartermaster.update(|qm| {
                     qm.bound_boot = Some(key);
                     qm.mutating = false;

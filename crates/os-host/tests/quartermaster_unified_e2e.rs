@@ -696,3 +696,98 @@ credential_id = "demo-adc-cred"
     pkg_events.close().await.unwrap();
     manager.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn local_client_attachment_projects_memory_and_revision_history_read_only() {
+    use alan_ap::ErrorCode;
+    use alan_hostfs::{HostDirAccess, HostDirFs};
+    use alan_kernel::Access;
+    use alan_os_host::{AlanOsHost, HostBootConfig, HostEndpointPaths, LocalAttachment};
+    use tokio_util::sync::CancellationToken;
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let memory_dir = temp.path().join("memory-store");
+    // SHA-256("USER.md")[..12] = 9afc5db23792a47ec336bf5b (matches `revision_target_key`).
+    let rev_dir = memory_dir.join(".revisions/9afc5db23792a47ec336bf5b");
+    std::fs::create_dir_all(&rev_dir).unwrap();
+    std::fs::write(
+        memory_dir.join("USER.md"),
+        "# User Preferences\n\n- Prefers concise answers.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        rev_dir.join("history.json"),
+        serde_json::to_vec_pretty(&json!({
+            "next_seq": 2,
+            "entries": [
+                {
+                    "revision_id": "rev-0001",
+                    "created_at": "2026-12-27T01:00:00Z",
+                    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "bytes": 28,
+                    "kind": "pre_edit",
+                    "snapshot_file": "rev-0001.snap"
+                },
+                {
+                    "revision_id": "rev-0002",
+                    "created_at": "2026-12-27T02:00:00Z",
+                    "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "bytes": 46,
+                    "kind": "pre_dream",
+                    "snapshot_file": "rev-0002.snap"
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(rev_dir.join("rev-0001.snap"), "# User Preferences\n").unwrap();
+
+    let memory_fs = Arc::new(HostDirFs::new(&memory_dir, HostDirAccess::ReadWrite).unwrap());
+    let mut process = AgentProcessConfig::default();
+    process.agent_config.core_config.memory.enabled = false;
+    let cfg = HostBootConfig::ephemeral(
+        process,
+        LlmClient::new(CapturingLlmProvider::default()),
+        ToolRegistry::new(),
+    )
+    .with_namespace_mount("/memory", memory_fs, Access::ReadWrite);
+
+    let paths = HostEndpointPaths::from_runtime_dir(&temp.path().join("host-rt")).unwrap();
+    let host = AlanOsHost::boot(cfg, paths.clone()).await.unwrap();
+    let shutdown = CancellationToken::new();
+    let shutdown_req = shutdown.clone();
+    let server =
+        tokio::spawn(async move { host.serve_until(shutdown_req.cancelled_owned()).await });
+
+    // Attach over the real production Unix socket client path (`LocalRequest::AttachClient`
+    // -> `LocalEntryService::namespace_for_local_client()`).
+    let attachment = LocalAttachment::new(paths).connect().await.unwrap();
+    let shell = Shell::new(attachment.root);
+
+    let listing = shell.ls("/memory").await.unwrap();
+    assert!(
+        listing.iter().any(|name| name == "USER.md"),
+        "expected USER.md in /memory listing: {listing:?}"
+    );
+    let user_md = String::from_utf8(shell.cat("/memory/USER.md").await.unwrap()).unwrap();
+    assert!(user_md.contains("Prefers concise answers."), "{user_md}");
+
+    let history_bytes = shell
+        .cat("/memory/.revisions/9afc5db23792a47ec336bf5b/history.json")
+        .await
+        .unwrap();
+    let history: Value = serde_json::from_slice(&history_bytes).unwrap();
+    assert_eq!(history["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(history["entries"][0]["revision_id"], "rev-0001");
+
+    // Local client `/memory` projection is read-only so un-snapshotted writes fail closed.
+    let write_err = shell
+        .write("/memory/USER.md", b"overwrite without revision")
+        .await
+        .unwrap_err();
+    assert_eq!(write_err, ErrorCode::NoAccess);
+
+    shutdown.cancel();
+    server.await.unwrap().unwrap();
+}

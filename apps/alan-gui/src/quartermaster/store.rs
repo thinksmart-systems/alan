@@ -16,6 +16,46 @@ use super::types::{
 };
 
 impl Store {
+    /// Returns true if `boot_key` names a currently live attached Host in `self.instances`.
+    pub(crate) fn is_live_boot_key(&self, boot_key: &str) -> bool {
+        self.instances.with_untracked(|list| {
+            list.iter()
+                .any(|i| i.key() == boot_key && i.link == Link::Live)
+        })
+    }
+
+    /// Resolves the live Host boot key currently displayed by the `Quartermaster` tile.
+    ///
+    /// Fails closed (`None`) when `bound_boot` is unset or disconnected instead of silently
+    /// retargeting mutations to a different focused Host.
+    pub(crate) fn quartermaster_bound_boot_key(&self) -> Option<String> {
+        let bound = self
+            .quartermaster
+            .with_untracked(|qm| qm.bound_boot.clone())?;
+        self.is_live_boot_key(&bound).then_some(bound)
+    }
+
+    /// Resolves `bound_boot` for a Quartermaster mutation or surfaces a clear fail-closed toast.
+    pub(super) fn require_quartermaster_bound_boot(&self, offline_toast: &str) -> Option<String> {
+        if let Some(key) = self.quartermaster_bound_boot_key() {
+            return Some(key);
+        }
+        let had_bound = self
+            .quartermaster
+            .with_untracked(|qm| qm.bound_boot.is_some());
+        if had_bound {
+            self.toast.set(Some((
+                "The Host shown in Quartermaster is no longer connected — refresh to rebind."
+                    .into(),
+                false,
+            )));
+        } else {
+            self.toast.set(Some((offline_toast.to_string(), false)));
+            self.ensure_canonical_host_for_tile();
+        }
+        None
+    }
+
     /// Returns a live attached boot key suitable for `/mnt/package` or `/mnt/mem` `aP` operations.
     pub(crate) fn live_system_boot_key(&self) -> Option<String> {
         if let Some(inst) = self.focused()
@@ -108,7 +148,7 @@ impl Store {
         self.dismiss_target(&Target::Quartermaster);
     }
 
-    /// Refresh `/mnt/package/installed/*` over `aP`.
+    /// Refresh `/mnt/package/installed/*` over `aP`, rebinding to the active live Host.
     pub fn refresh_quartermaster(&self) {
         let Some(key) = self.live_system_boot_key() else {
             self.quartermaster.update(|qm| {
@@ -118,10 +158,32 @@ impl Store {
             self.ensure_canonical_host_for_tile();
             return;
         };
+        self.refresh_quartermaster_for_boot(key);
+    }
+
+    /// Refresh `/mnt/package/installed/*` strictly on `key` (preserving the displayed Host).
+    pub(crate) fn refresh_quartermaster_for_boot(&self, key: String) {
+        if !self.is_live_boot_key(&key) {
+            return;
+        }
         self.quartermaster.update(|qm| {
+            let switched = qm.bound_boot.as_deref() != Some(key.as_str());
             qm.bound_boot = Some(key.clone());
             qm.loading = true;
             qm.error = None;
+            if switched {
+                qm.packages.clear();
+                qm.selected_id = None;
+                qm.selected_manual = None;
+                qm.manual_content = None;
+                qm.manual_error = None;
+                qm.phase2.taps.clear();
+                qm.phase2.lock_doc = None;
+                qm.phase2.staged_reviews.clear();
+                qm.phase2.selected_review_id = None;
+                qm.phase2.pending_tofu = None;
+                qm.last_event_seq = 0;
+            }
         });
         self.send(Intent::Quartermaster(QuartermasterIntent {
             key,
@@ -154,7 +216,7 @@ impl Store {
 
     /// Read one manual file under `/mnt/package/installed/<pkg>/man/<manual_path>` over `aP`.
     pub fn read_quartermaster_manual(&self, package_id: String, manual_path: String) {
-        let Some(key) = self.live_system_boot_key() else {
+        let Some(key) = self.quartermaster_bound_boot_key() else {
             return;
         };
         self.quartermaster.update(|qm| {
@@ -185,11 +247,9 @@ impl Store {
         access: MountAccess,
         allow_network: bool,
     ) {
-        let Some(key) = self.live_system_boot_key() else {
-            self.toast.set(Some((
-                "Connect to an Alan Host before changing grants".into(),
-                false,
-            )));
+        let Some(key) =
+            self.require_quartermaster_bound_boot("Connect to an Alan Host before changing grants")
+        else {
             return;
         };
         let (host_grant_ids, allowed_mounts) = self
@@ -220,9 +280,17 @@ impl Store {
 
     /// Stage a local package or `SKILL.md` bundle via `/mnt/package/ctl` for pre-install Capability Bill preview.
     pub fn stage_quartermaster_dir(&self, dir: PathBuf, package_id: Option<String>) {
-        let Some(key) = self.live_system_boot_key() else {
+        let Some(key) = self.quartermaster_bound_boot_key() else {
+            let msg = if self
+                .quartermaster
+                .with_untracked(|qm| qm.bound_boot.is_some())
+            {
+                "The Host shown in Quartermaster is no longer connected — refresh to rebind."
+            } else {
+                "Connect to an Alan Host to preview local packages."
+            };
             self.quartermaster.update(|qm| {
-                qm.stage_error = Some("Connect to an Alan Host to preview local packages.".into());
+                qm.stage_error = Some(msg.into());
             });
             return;
         };
@@ -238,11 +306,9 @@ impl Store {
 
     /// Install a local package or `SKILL.md` bundle into Catalog via `/mnt/package/ctl`.
     pub fn install_quartermaster_dir(&self, dir: PathBuf, package_id: Option<String>) {
-        let Some(key) = self.live_system_boot_key() else {
-            self.toast.set(Some((
-                "Connect to an Alan Host before installing".into(),
-                false,
-            )));
+        let Some(key) =
+            self.require_quartermaster_bound_boot("Connect to an Alan Host before installing")
+        else {
             return;
         };
         self.quartermaster.update(|qm| {
@@ -272,7 +338,7 @@ impl Store {
                 return;
             }
         }
-        if let Some(key) = self.live_system_boot_key() {
+        if let Some(key) = self.quartermaster_bound_boot_key() {
             self.quartermaster.update(|qm| qm.mutating = true);
             self.send(Intent::Quartermaster(QuartermasterIntent {
                 key,
@@ -286,11 +352,9 @@ impl Store {
 
     /// Import an `mcp.json` snippet into Catalog via `/mnt/package/ctl` `import_mcp_json` (zero runtime authority).
     pub fn import_quartermaster_mcp_json(&self, raw_json: String, allow_network: bool) {
-        let Some(key) = self.live_system_boot_key() else {
-            self.toast.set(Some((
-                "Connect to an Alan Host before importing mcp.json".into(),
-                false,
-            )));
+        let Some(key) = self
+            .require_quartermaster_bound_boot("Connect to an Alan Host before importing mcp.json")
+        else {
             return;
         };
         self.quartermaster.update(|qm| {
@@ -308,11 +372,9 @@ impl Store {
 
     /// Uninstall an operator-installed package via `/mnt/package/installed/<pkg>/ctl`.
     pub fn uninstall_quartermaster_package(&self, package_id: String) {
-        let Some(key) = self.live_system_boot_key() else {
-            self.toast.set(Some((
-                "Connect to an Alan Host before uninstalling".into(),
-                false,
-            )));
+        let Some(key) =
+            self.require_quartermaster_bound_boot("Connect to an Alan Host before uninstalling")
+        else {
             return;
         };
         self.quartermaster.update(|qm| qm.mutating = true);
@@ -345,7 +407,11 @@ impl Store {
                         format!("Stored Host Store secret `{credential_id}`"),
                         true,
                     )));
-                    store.refresh_quartermaster();
+                    if let Some(bound) = store.quartermaster_bound_boot_key() {
+                        store.refresh_quartermaster_for_boot(bound);
+                    } else {
+                        store.refresh_quartermaster();
+                    }
                 }
                 Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
                 Err(err) => store.toast.set(Some((format!("{err}"), false))),
@@ -361,7 +427,10 @@ impl Store {
                 .set(Some(("Invalid service mount path".into(), false)));
             return;
         }
-        let Some(key) = self.live_system_boot_key() else {
+        let Some(key) = self
+            .quartermaster_bound_boot_key()
+            .or_else(|| self.live_system_boot_key())
+        else {
             self.toast.set(Some((
                 "Connect to a running Alan Host to browse mounts".into(),
                 false,
@@ -405,6 +474,9 @@ impl Store {
             QuartermasterUpdate::PackagesLoaded { key, packages } => {
                 let mut auto_read: Option<(String, String)> = None;
                 self.quartermaster.update(|qm| {
+                    if qm.bound_boot.as_deref().is_some_and(|b| b != key.as_str()) {
+                        return;
+                    }
                     qm.bound_boot = Some(key);
                     qm.loading = false;
                     qm.mutating = false;
@@ -435,6 +507,9 @@ impl Store {
             }
             QuartermasterUpdate::PackagesError { key, message } => {
                 self.quartermaster.update(|qm| {
+                    if qm.bound_boot.as_deref().is_some_and(|b| b != key.as_str()) {
+                        return;
+                    }
                     qm.bound_boot = Some(key);
                     qm.loading = false;
                     qm.mutating = false;
@@ -464,8 +539,11 @@ impl Store {
                     }
                 });
             }
-            QuartermasterUpdate::StagePreview { key: _, items } => {
+            QuartermasterUpdate::StagePreview { key, items } => {
                 self.quartermaster.update(|qm| {
+                    if qm.bound_boot.as_deref().is_some_and(|b| b != key.as_str()) {
+                        return;
+                    }
                     qm.mutating = false;
                     match items {
                         Ok(list) => {
@@ -480,12 +558,18 @@ impl Store {
                 });
             }
             QuartermasterUpdate::OpResult {
-                key: _,
+                key,
                 ok,
                 message,
                 installed_ids,
                 refresh,
             } => {
+                let stale = self
+                    .quartermaster
+                    .with_untracked(|qm| qm.bound_boot.as_deref().is_some_and(|b| b != key));
+                if stale {
+                    return;
+                }
                 self.quartermaster.update(|qm| {
                     qm.mutating = false;
                     if ok && !installed_ids.is_empty() {
@@ -504,7 +588,7 @@ impl Store {
                 });
                 self.toast.set(Some((message, ok)));
                 if refresh {
-                    self.refresh_quartermaster();
+                    self.refresh_quartermaster_for_boot(key);
                 }
             }
             QuartermasterUpdate::EventReceived { key, event } => {
@@ -515,12 +599,14 @@ impl Store {
                         && event.seq > qm.last_event_seq
                 });
                 self.quartermaster.update(|qm| {
-                    if event.seq > qm.last_event_seq {
+                    if (qm.bound_boot.is_none() || qm.bound_boot.as_deref() == Some(key.as_str()))
+                        && event.seq > qm.last_event_seq
+                    {
                         qm.last_event_seq = event.seq;
                     }
                 });
                 if should_refresh {
-                    self.refresh_quartermaster();
+                    self.refresh_quartermaster_for_boot(key);
                 }
             }
             QuartermasterUpdate::Phase2(phase2) => {

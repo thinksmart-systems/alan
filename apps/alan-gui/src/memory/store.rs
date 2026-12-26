@@ -36,27 +36,39 @@ impl Store {
         self.dismiss_target(&Target::Memory);
     }
 
-    /// Switch active Memory domain filter and refresh `/mnt/mem` over `aP`.
+    /// Resolves the live Host boot key displayed by the `Memory` tile (never silently retargeting
+    /// reads from a displayed list to a different focused Host).
+    pub(crate) fn memory_bound_boot_key(&self) -> Option<String> {
+        let bound = self.memory.with_untracked(|m| m.bound_boot.clone())?;
+        self.is_live_boot_key(&bound).then_some(bound)
+    }
+
+    /// Switch active Memory domain filter and refresh `/mnt/mem` over `aP` on the tile's bound Host.
     pub fn set_memory_domain(&self, domain: String) {
         self.memory.update(|m| {
             m.domain = domain;
         });
-        self.refresh_memory_ap();
+        if let Some(key) = self.memory_bound_boot_key() {
+            self.refresh_memory_ap_for_boot(key);
+        } else {
+            self.refresh_memory_ap();
+        }
     }
 
-    /// Update the Memory search query and refresh BM25/CJK results over `aP`.
+    /// Update the Memory search query and refresh BM25/CJK results over `aP` on the tile's bound Host.
     pub fn set_memory_query(&self, query: String) {
         self.memory.update(|m| {
             m.query = query;
         });
-        self.refresh_memory_ap();
+        if let Some(key) = self.memory_bound_boot_key() {
+            self.refresh_memory_ap_for_boot(key);
+        } else {
+            self.refresh_memory_ap();
+        }
     }
 
     /// Refresh `/mnt/mem` entries (and BM25/CJK search hits when a query is set) over `aP`.
     pub fn refresh_memory_ap(&self) {
-        let (domain, query) = self
-            .memory
-            .with_untracked(|m| (m.domain.clone(), m.query.clone()));
         let Some(key) = self.live_system_boot_key() else {
             self.memory.update(|m| {
                 m.loading = true;
@@ -65,10 +77,24 @@ impl Store {
             self.ensure_canonical_host_for_tile();
             return;
         };
+        self.refresh_memory_ap_for_boot(key);
+    }
+
+    fn refresh_memory_ap_for_boot(&self, key: String) {
+        let (domain, query) = self
+            .memory
+            .with_untracked(|m| (m.domain.clone(), m.query.clone()));
         self.memory.update(|m| {
+            let switched = m.bound_boot.as_deref() != Some(key.as_str());
             m.bound_boot = Some(key.clone());
             m.loading = true;
             m.error = None;
+            if switched {
+                m.entries.clear();
+                m.hits.clear();
+                m.selected = None;
+                m.doc_error = None;
+            }
         });
         self.send(Intent::Memory(MemoryIntent {
             key,
@@ -76,7 +102,7 @@ impl Store {
         }));
     }
 
-    /// Read a memory document directly from `/mnt/mem` over `aP`.
+    /// Read a memory document directly from `/mnt/mem` over `aP` on the tile's bound Host.
     pub fn inspect_memory_ap(&self, domain: String, relative_path: String) {
         let ap_path = self.memory.with_untracked(|m| {
             m.entries
@@ -90,8 +116,16 @@ impl Store {
                         .map(|h| h.ap_path.clone())
                 })
         });
-        let Some(key) = self.live_system_boot_key() else {
-            self.ensure_canonical_host_for_tile();
+        let Some(key) = self.memory_bound_boot_key() else {
+            let had_bound = self.memory.with_untracked(|m| m.bound_boot.is_some());
+            if had_bound {
+                self.toast.set(Some((
+                    "The Host shown in Memory is no longer connected — refresh to rebind.".into(),
+                    false,
+                )));
+            } else {
+                self.ensure_canonical_host_for_tile();
+            }
             return;
         };
         self.memory.update(|m| {
@@ -108,7 +142,7 @@ impl Store {
         }));
     }
 
-    /// Apply a worker `MemoryUpdate` on the UI thread.
+    /// Apply a worker `MemoryUpdate` on the UI thread (ignoring stale updates from a prior Host).
     pub(crate) fn apply_memory_update(&self, update: MemoryUpdate) {
         match update {
             MemoryUpdate::Loaded {
@@ -121,6 +155,9 @@ impl Store {
                 hits,
             } => {
                 self.memory.update(|m| {
+                    if m.bound_boot.as_deref().is_some_and(|b| b != key.as_str()) {
+                        return;
+                    }
                     // Ignore stale responses if the user changed query or domain in flight.
                     if m.domain != domain || m.query != query {
                         return;
@@ -136,6 +173,9 @@ impl Store {
             }
             MemoryUpdate::LoadFailed { key, message } => {
                 self.memory.update(|m| {
+                    if m.bound_boot.as_deref().is_some_and(|b| b != key.as_str()) {
+                        return;
+                    }
                     m.bound_boot = Some(key);
                     m.loading = false;
                     m.error = Some(message);
@@ -143,6 +183,9 @@ impl Store {
             }
             MemoryUpdate::DocumentLoaded { key, document } => {
                 self.memory.update(|m| {
+                    if m.bound_boot.as_deref().is_some_and(|b| b != key.as_str()) {
+                        return;
+                    }
                     m.bound_boot = Some(key);
                     m.doc_loading = false;
                     m.doc_error = None;
@@ -151,6 +194,9 @@ impl Store {
             }
             MemoryUpdate::DocumentFailed { key, message } => {
                 self.memory.update(|m| {
+                    if m.bound_boot.as_deref().is_some_and(|b| b != key.as_str()) {
+                        return;
+                    }
                     m.bound_boot = Some(key);
                     m.doc_loading = false;
                     m.doc_error = Some(message);

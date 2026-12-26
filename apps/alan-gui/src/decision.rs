@@ -391,12 +391,18 @@ pub(crate) fn answers(store: Store, attention: &Attention) -> View {
         let reject_choice = request.choices().into_iter().find(|o| is_reject(o));
         choices = choices.justify_end().flex_wrap().gap(px(6.));
         if let Some(meta) = &request.quartermaster {
+            let boot_key = attention.key.clone();
             let staged_id = meta.staged_id.clone();
             choices = choices.child(button_sized(
                 "Review in Quartermaster ↗",
                 Tone::Plain,
                 BtnSize::Xs,
-                move || store.open_quartermaster_review(Some(staged_id.clone())),
+                move || {
+                    store.open_quartermaster_review_for_boot(
+                        Some(boot_key.clone()),
+                        Some(staged_id.clone()),
+                    )
+                },
             ));
         }
         if let Some(meta) = &request.browser {

@@ -74,3 +74,8 @@ access = "write"
 path = "/mnt/package"
 source = "/mnt/package"
 access = "write"
+
+[[mounts]]
+path = "/memory"
+source = "/memory"
+access = "read"

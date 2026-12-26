@@ -13,8 +13,8 @@ use crate::desktop::Target;
 use crate::state::Store;
 
 use super::ap_client::{
-    bm25_cjk_search, list_memory_entries, read_memory_document, resolve_memory_root, search_memory,
-    tokenize_bm25_cjk,
+    bm25_cjk_search, list_memory_entries, read_memory_document, read_revision_count,
+    resolve_memory_root, revision_target_key, search_memory, tokenize_bm25_cjk,
 };
 use super::types::MemoryEntry;
 
@@ -217,4 +217,90 @@ fn memory_tile_lifecycle_and_channel_a_controls_work_headlessly() {
         assert!(!store.memory_open.get_untracked());
         assert!(!store.desktop.contains(&Target::Memory));
     });
+}
+
+#[tokio::test]
+async fn production_memory_root_loads_revision_history_and_surfaces_revert() {
+    // Verify SHA-256 revision_target_key matches `crates/alan/src/cli/memory/revisions.rs`.
+    assert_eq!(revision_target_key("USER.md"), "9afc5db23792a47ec336bf5b");
+
+    // Simulate production `local-entry.toml` mounting `/memory` directly (no `/mnt/mem`)
+    // with `.revisions/<key>/history.json` stored alongside the Memory Store tree.
+    let key_user = revision_target_key("USER.md");
+    let fs = Arc::new(MemFs::writable());
+    create_tree(
+        &fs,
+        &[
+            (0, 10, "memory", FileKind::Dir),
+            (10, 11, "USER.md", FileKind::File),
+            (10, 12, ".revisions", FileKind::Dir),
+            (12, 13, &key_user, FileKind::Dir),
+            (13, 14, "history.json", FileKind::File),
+        ],
+    )
+    .await;
+
+    let shell = Shell::new(InProcessTransport::new(fs));
+    shell
+        .write("/memory/USER.md", b"# User\n\nUpdated profile.\n")
+        .await
+        .expect("write USER.md");
+    let history_path = format!("/memory/.revisions/{key_user}/history.json");
+    shell
+        .write(
+            &history_path,
+            br#"{
+                "next_seq": 3,
+                "entries": [
+                    { "revision_id": "rev-0001", "created_at": "2026-12-26T01:00:00Z", "sha256": "aaa", "bytes": 18, "kind": "pre_edit", "snapshot_file": "rev-0001.snap" },
+                    { "revision_id": "rev-0002", "created_at": "2026-12-26T02:00:00Z", "sha256": "bbb", "bytes": 24, "kind": "pre_edit", "snapshot_file": "rev-0002.snap" }
+                ]
+            }"#,
+        )
+        .await
+        .expect("write history.json");
+
+    let root = resolve_memory_root(&shell).await.expect("resolve /memory");
+    assert_eq!(root, "/memory");
+
+    let (domains, entries) = list_memory_entries(&shell, &root)
+        .await
+        .expect("list /memory");
+    assert_eq!(domains, vec!["default"]);
+    assert_eq!(
+        entries.len(),
+        1,
+        ".revisions must be hidden from entry list"
+    );
+    assert_eq!(entries[0].relative_path, "USER.md");
+    assert_eq!(entries[0].ap_path, "/memory/USER.md");
+
+    let count = read_revision_count(&shell, "/memory", "USER.md").await;
+    assert_eq!(count, 2);
+
+    let doc = read_memory_document(&shell, &root, "default", "USER.md", Some("/memory/USER.md"))
+        .await
+        .expect("read USER.md");
+    assert_eq!(doc.revisions, 2);
+    assert!(doc.content.contains("Updated profile"));
+
+    // Mount Memory tile with the loaded document (`revisions == 2`) to confirm Revert renders cleanly.
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        crate::desktop::install(store);
+        (super::render(store), store)
+    });
+    harness.with_agent(move |_| {
+        store.apply_memory_update(super::types::MemoryUpdate::DocumentLoaded {
+            key: "boot-mem".into(),
+            document: doc,
+        });
+        assert_eq!(
+            store
+                .memory
+                .with_untracked(|m| m.selected.as_ref().map(|d| d.revisions)),
+            Some(2)
+        );
+    });
+    harness.flush_tasks();
 }

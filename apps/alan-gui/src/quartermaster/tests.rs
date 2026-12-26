@@ -803,3 +803,104 @@ async fn preinstalled_package_reports_actual_binding_mode_and_allows_binding_upd
     assert_eq!(written["mode"], "active");
     assert_eq!(written["allow_network"], true);
 }
+
+#[test]
+fn quartermaster_and_memory_mutations_stay_bound_to_displayed_host_and_fail_closed() {
+    use crate::state::Link;
+    use crate::worker::Intent;
+
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        crate::desktop::install(store);
+        (view(), store)
+    });
+
+    harness.with_agent(move |_| {
+        let mut rx = store.record_intents();
+        let host_a =
+            crate::agent_bridge::tests::mock_live_instance("boot-host-a", "/agent/1", "/agent/1");
+        let host_b =
+            crate::agent_bridge::tests::mock_live_instance("boot-host-b", "/agent/2", "/agent/2");
+        store.instances.set(vec![host_a, host_b]);
+        store.select_instance("boot-host-a");
+
+        // Open Quartermaster & Memory on Host A -> bound_boot = "boot-host-a".
+        store.open_quartermaster();
+        store.open_memory();
+        while rx.try_recv().is_ok() {}
+
+        // Switch focus to Host B (simulating returning to an already-open tile while Host B is focused).
+        store.select_instance("boot-host-b");
+        assert_eq!(store.focus.get_untracked().as_deref(), Some("boot-host-b"));
+
+        // Every Quartermaster & Memory action must still target Host A (`bound_boot`), NEVER Host B.
+        store.set_quartermaster_binding(
+            "github".into(),
+            BindingMode::Active,
+            MountAccess::ReadOnly,
+            false,
+        );
+        store.uninstall_quartermaster_package("github".into());
+        store.approve_quartermaster_upgrade("github".into(), Some("stg-1".into()), None);
+        store.add_quartermaster_tap("acme".into(), "https://acme.example/tap.git".into(), None);
+        store.inspect_memory_ap("default".into(), "release.md".into());
+
+        let mut seen = Vec::new();
+        while let Ok(intent) = rx.try_recv() {
+            match intent {
+                Intent::Quartermaster(qm) => seen.push(("qm", qm.key)),
+                Intent::Memory(mem) => seen.push(("mem", mem.key)),
+                _ => {}
+            }
+        }
+        assert_eq!(seen.len(), 5, "expected 5 bound intents, got {seen:?}");
+        assert!(
+            seen.iter().all(|(_, k)| k == "boot-host-a"),
+            "all tile mutations/reads must target bound Host A, never focused Host B: {seen:?}"
+        );
+
+        // Disconnect Host A while Host B stays Live -> mutations MUST fail closed with zero intents.
+        store.instances.update(|list| {
+            if let Some(a) = list.iter_mut().find(|i| i.key() == "boot-host-a") {
+                a.link = Link::Lost("disconnected".into());
+            }
+        });
+        store.set_quartermaster_binding(
+            "github".into(),
+            BindingMode::Catalog,
+            MountAccess::ReadOnly,
+            false,
+        );
+        store.approve_quartermaster_upgrade("github".into(), None, None);
+        store.inspect_memory_ap("default".into(), "release.md".into());
+        assert!(
+            rx.try_recv().is_err(),
+            "disconnected bound_boot must fail closed without falling back to Host B"
+        );
+        assert!(
+            store
+                .toast
+                .get_untracked()
+                .is_some_and(|(msg, ok)| !ok && msg.contains("no longer connected")),
+            "expected fail-closed disconnect toast"
+        );
+
+        // Explicit Refresh rebinds to live Host B; stale responses from Host A are ignored.
+        store.refresh_quartermaster();
+        assert_eq!(
+            store
+                .quartermaster
+                .with_untracked(|qm| qm.bound_boot.clone()),
+            Some("boot-host-b".into())
+        );
+        store.apply_quartermaster_update(super::types::QuartermasterUpdate::PackagesError {
+            key: "boot-host-a".into(),
+            message: "stale host A error".into(),
+        });
+        assert_eq!(
+            store.quartermaster.with_untracked(|qm| qm.error.clone()),
+            None,
+            "stale update from prior Host A must be ignored after rebinding to Host B"
+        );
+    });
+}

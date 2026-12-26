@@ -603,10 +603,14 @@ fn document_pane(store: Store) -> View {
                                                 ))
                                                 .font_weight(FontWeight::SEMIBOLD),
                                             )
-                                            .child(mono_small(format!(
-                                                "{} · {} bytes",
-                                                doc.ap_path, doc.bytes
-                                            ))),
+                                            .child(mono_small(if doc.revisions > 0 {
+                                                format!(
+                                                    "{} · {} bytes · {} rev",
+                                                    doc.ap_path, doc.bytes, doc.revisions
+                                                )
+                                            } else {
+                                                format!("{} · {} bytes", doc.ap_path, doc.bytes)
+                                            })),
                                     )
                                     .child(view().flex_1())
                                     .child(when(
