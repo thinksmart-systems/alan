@@ -16,8 +16,8 @@ struct TapeRecordV1<'a> {
     kind: &'static str,
     role: &'a str,
     content: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    input_source: Option<alan_agent_protocol::InputSource>,
+    #[serde(flatten)]
+    input_source: Option<alan_agent_protocol::InputOrigin>,
     #[serde(skip_serializing_if = "Option::is_none")]
     input_intent: Option<alan_agent_protocol::InputIntent>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -77,7 +77,7 @@ impl NamespaceTapeWriter {
         id: Option<&str>,
         related: &[String],
         intent: Option<alan_agent_protocol::InputIntent>,
-        source: Option<alan_agent_protocol::InputSource>,
+        source: Option<alan_agent_protocol::InputOrigin>,
     ) -> Result<()> {
         let bytes = tape_record_bytes("user", content, id, related, intent, source)?;
         self.append_bytes(&bytes).await
@@ -147,7 +147,7 @@ pub(super) fn tape_record_bytes(
     submission_id: Option<&str>,
     related_submission_ids: &[String],
     input_intent: Option<alan_agent_protocol::InputIntent>,
-    input_source: Option<alan_agent_protocol::InputSource>,
+    input_source: Option<alan_agent_protocol::InputOrigin>,
 ) -> Result<Vec<u8>> {
     let record = TapeRecordV1 {
         version: 1,

@@ -229,8 +229,8 @@ pub struct TurnContext {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Submission {
     /// Display provenance only. Never used to authorize an operation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input_source: Option<crate::InputSource>,
+    #[serde(flatten)]
+    pub input_source: Option<crate::InputOrigin>,
     /// Unique submission ID
     pub id: String,
     /// One-shot interpretation, independent of the operation scheduling mode.

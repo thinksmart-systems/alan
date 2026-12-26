@@ -12,7 +12,9 @@ mod tests;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+
+use alan_agent_protocol::InputClient;
 
 use alan_agent_engine::TrustPosture;
 use alan_os_host::{EmbedEventStream, HostEndpointPaths, LocalAttachment, ReifiedMountHandle};
@@ -57,6 +59,7 @@ pub struct McpServeArgs {
 pub(crate) struct McpInstance {
     pub(crate) runtime_dir: PathBuf,
     pub(crate) owned: bool,
+    supports_input_client: bool,
     pub(crate) default_target: String,
     pub(crate) boot_ceiling: Option<TrustPosture>,
     pub(crate) shell: Shell,
@@ -117,6 +120,8 @@ impl McpInstance {
 /// Registry of live owned or attached Alan instances for `alan mcp-serve`.
 #[derive(Default)]
 pub(crate) struct McpRegistry {
+    // One registry per stdio connection. Never keep raw client-supplied text.
+    client: OnceLock<Option<InputClient>>,
     instances: StdMutex<HashMap<String, Arc<McpInstance>>>,
     pub(crate) isolated: bool,
     pub(crate) default_runtime_dir: Option<PathBuf>,
@@ -130,6 +135,7 @@ impl McpRegistry {
 
     pub(crate) fn with_options(isolated: bool, default_runtime_dir: Option<PathBuf>) -> Self {
         Self {
+            client: OnceLock::new(),
             instances: StdMutex::new(HashMap::new()),
             isolated,
             default_runtime_dir,
@@ -256,6 +262,7 @@ impl McpRegistry {
         let inst = Arc::new(McpInstance {
             runtime_dir: runtime_dir.clone(),
             owned: false,
+            supports_input_client: attachment.status.supports_input_client(),
             default_target: target.clone(),
             boot_ceiling: None,
             shell,
@@ -333,6 +340,7 @@ impl McpRegistry {
             Arc::new(McpInstance {
                 runtime_dir,
                 owned: false,
+                supports_input_client: true,
                 default_target: target.clone(),
                 boot_ceiling,
                 shell,
@@ -592,7 +600,18 @@ async fn handle_jsonrpc_bytes(
     }
     let params = req.params.unwrap_or_else(|| json!({}));
     Some(match req.method.as_str() {
-        "initialize" => JsonRpcResponse::ok(id, initialize_result()),
+        "initialize" => {
+            registry.client.get_or_init(|| {
+                let name = params["clientInfo"]["name"].as_str()?;
+                match name.trim().to_ascii_lowercase().as_str() {
+                    "codex" | "codex-mcp-client" => Some(InputClient::Codex),
+                    "antigravity" | "antigravity-client" => Some(InputClient::Antigravity),
+                    "claude-code" => Some(InputClient::ClaudeCode),
+                    _ => None,
+                }
+            });
+            JsonRpcResponse::ok(id, initialize_result())
+        }
         "ping" => JsonRpcResponse::ok(id, json!({})),
         "tools/list" => JsonRpcResponse::ok(id, tool_definitions()),
         "tools/call" => handle_tools_call(registry, id, params, cancel_rx).await,

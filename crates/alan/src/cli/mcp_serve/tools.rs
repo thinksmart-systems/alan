@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use alan_agent_engine::TrustPosture;
-use alan_agent_protocol::{ContentPart, InputIntent, InputMode, ReasoningEffort};
+use alan_agent_protocol::{InputIntent, InputMode, InputSource, ReasoningEffort, UserInputRecord};
 use alan_ap::FileKind;
 use alan_os_host::{
     EmbedEvent, EmbedEventStream, HostCommandPlane, HostEndpointPaths, LocalAttachment,
@@ -252,6 +252,7 @@ async fn tool_start(registry: &McpRegistry, args: Value) -> Result<Value> {
     let inst = Arc::new(McpInstance {
         runtime_dir: runtime_dir.clone(),
         owned: true,
+        supports_input_client: true,
         default_target: "/agent/root".to_string(),
         boot_ceiling: Some(posture),
         shell: owned.shell,
@@ -341,11 +342,17 @@ async fn start_scoped_canonical_session(
             ),
             None => None,
         };
-        Ok::<_, anyhow::Error>((target, shell, collector, reified_mount))
+        Ok::<_, anyhow::Error>((
+            target,
+            shell,
+            collector,
+            reified_mount,
+            attachment.status.supports_input_client(),
+        ))
     }
     .await;
 
-    let (target, shell, collector, reified_mount) = match setup {
+    let (target, shell, collector, reified_mount, supports_input_client) = match setup {
         Ok(parts) => parts,
         Err(err) => {
             let _ = HostCommandPlane::new(paths.clone())
@@ -369,6 +376,7 @@ async fn start_scoped_canonical_session(
     let inst = Arc::new(McpInstance {
         runtime_dir: runtime_dir.clone(),
         owned: false,
+        supports_input_client,
         default_target: target.clone(),
         boot_ceiling: Some(posture),
         shell,
@@ -453,16 +461,15 @@ async fn tool_submit(registry: &McpRegistry, args: Value) -> Result<Value> {
         args.prompt
     };
     let client = RootAgentClient::new(inst.shell.clone(), target.clone());
-    let submission_id = client
-        .submit_input_with_effort(
-            intent,
-            mode,
-            prompt,
-            Vec::<ContentPart>::new(),
-            args.response_schema,
-            args.reasoning_effort,
-        )
-        .await?;
+    let mut record =
+        UserInputRecord::new(intent, mode, prompt).with_reasoning_effort(args.reasoning_effort);
+    record.response_schema = args.response_schema;
+    if inst.supports_input_client {
+        record.input_source = Some(InputSource::ExternalAgent);
+        record.input_client = registry.client.get().copied().flatten();
+    }
+    client.submit_record(&record).await?;
+    let submission_id = record.submission_id;
     collector.record_submission(submission_id.clone());
     if let Some(goal) = args.goal {
         collector

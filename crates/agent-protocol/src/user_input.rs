@@ -35,6 +35,29 @@ pub enum InputSource {
     ExternalAgent,
 }
 
+/// Recognized, self-reported client names. They carry no permission or trust.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum InputClient {
+    Codex,
+    Antigravity,
+    ClaudeCode,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Per-input attribution for live, queued and restored dialogue. Flattened
+/// into existing records so the source stays readable by older displays.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(tag = "input_source", rename_all = "snake_case")]
+pub enum InputOrigin {
+    Desktop,
+    ExternalAgent {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_client: Option<InputClient>,
+    },
+}
+
 /// Payload identity and intent for one committed AgentFS input frame.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +69,9 @@ pub struct UserInputRecord {
     /// Display provenance only. Never used to authorize an operation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_source: Option<crate::InputSource>,
+    /// Optional display hint reported during MCP initialization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_client: Option<InputClient>,
     /// Interpretation of the body, separate from when it is scheduled.
     pub intent: InputIntent,
     /// Existing runtime scheduling contract.
@@ -74,6 +100,7 @@ impl UserInputRecord {
         Self {
             version: 1,
             input_source: None,
+            input_client: None,
             submission_id: uuid::Uuid::new_v4().to_string(),
             intent,
             mode,
@@ -101,6 +128,16 @@ impl UserInputRecord {
     pub fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
         self.reasoning_effort = effort;
         self
+    }
+
+    /// Only external input can carry a client mark into the dialogue.
+    pub fn origin(&self) -> Option<InputOrigin> {
+        Some(match self.input_source? {
+            InputSource::Desktop => InputOrigin::Desktop,
+            InputSource::ExternalAgent => InputOrigin::ExternalAgent {
+                input_client: self.input_client,
+            },
+        })
     }
 
     /// Validate a record before encoding or admission.
