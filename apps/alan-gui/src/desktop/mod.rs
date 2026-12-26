@@ -4,10 +4,13 @@ pub(crate) mod agents_monitor;
 mod blank;
 pub(crate) use blank::empty_conversation;
 pub(crate) mod delegation;
+pub(crate) mod island;
+mod launch;
 mod layout;
 mod look;
 mod menu;
 mod namespace;
+pub(crate) mod scope;
 mod surface;
 mod update_popover;
 mod welcome;
@@ -41,6 +44,8 @@ pub(crate) struct Desktop {
     reveal: Signal<u64>,
     pub delegation: Signal<bool>,
     pub agents_monitor: Signal<bool>,
+    pub scope: Signal<scope::NamespaceScope>,
+    pub scope_open: Signal<bool>,
     pub resuming: Signal<Option<crate::work::Choice>>,
     pub failed_creations: Signal<Vec<alan_agent_protocol::NewAgentRequest>>,
     pages: Signal<HashMap<String, namespace::Page>>,
@@ -123,6 +128,8 @@ impl Desktop {
             reveal: signal(0),
             delegation: signal(false),
             agents_monitor: signal(false),
+            scope: signal(scope::NamespaceScope::All),
+            scope_open: signal(false),
             resuming: signal(None),
             failed_creations: signal(vec![]),
             pages: signal(HashMap::new()),
@@ -149,21 +156,6 @@ fn current(store: Store) -> Target {
 }
 
 impl Desktop {
-    fn launch_preview(&self, store: Store, id: Id) -> Option<String> {
-        if !surface::owns_canvas(store, id) {
-            return None;
-        }
-        store.with_focused(|i| {
-            if matches!(i.link, crate::state::Link::Lost(_))
-                || (i.snap_current()
-                    && (i.snap.child_issue.is_some() || !i.snap.messages.is_empty()))
-            {
-                return None;
-            }
-            self.board.with(|b| b.tile(id)?.launch_preview.clone())
-        })?
-    }
-
     // Keep terminal evidence available for a one-off child whose Tape is gone.
     fn results_for(&self, store: Store, id: Id) -> Vec<String> {
         match self.board.with(|b| b.tile(id).map(|t| t.target.clone())) {
@@ -254,13 +246,16 @@ pub(crate) fn install(store: Store) {
         ("mod+shift+w", Store::close_view),
     ] {
         on_key(binding, move |_| {
-            if !store.desktop_shortcuts_blocked()
-                && let Some(id) = store
-                    .desktop
-                    .board
-                    .with_untracked(|b| b.active.filter(|_| !b.overview))
-            {
-                action(&store, id);
+            if !store.desktop_shortcuts_blocked() {
+                let matcher = scope::ScopeMatcher::for_store_untracked(store);
+                if let Some(id) = store.desktop.board.with_untracked(|b| {
+                    b.active.filter(|_| !b.overview).filter(|id| {
+                        b.tile(*id)
+                            .is_some_and(|t| !t.hidden && matcher.matches(&t.target))
+                    })
+                }) {
+                    action(&store, id);
+                }
             }
         });
     }
@@ -478,11 +473,13 @@ impl Store {
         if i.link != crate::state::Link::Live || !i.snap_current() || i.snap.child_issue.is_some() {
             return None;
         }
+        let matcher = scope::ScopeMatcher::for_store_untracked(*self);
         self.desktop.board.with_untracked(|b| {
             let t = b.tile(b.active?)?;
             if b.overview
                 || t.hidden
-                || !matches!(&t.target,Target::Agent(k,p) if k==i.key() && p==&i.snap.agent)
+                || !matcher.matches(&t.target)
+                || !matches!(&t.target, Target::Agent(k, p) if k == i.key() && p == &i.snap.agent)
             {
                 return None;
             }
@@ -491,18 +488,23 @@ impl Store {
     }
 
     pub(crate) fn stage_obscured(&self) -> bool {
+        let matcher = scope::ScopeMatcher::for_store(*self);
         self.desktop.board.with(|b| {
-            b.overview
-                || matches!(
-                    b.active.and_then(|id| b.tile(id)).map(|t| &t.target),
-                    Some(
-                        Target::Namespace(_)
-                            | Target::Diff(_)
-                            | Target::Blank(_)
-                            | Target::Settings
-                            | Target::Welcome
-                    )
-                )
+            if b.overview {
+                return true;
+            }
+            match b.active.and_then(|id| b.tile(id)) {
+                Some(t) if t.hidden || !matcher.matches(&t.target) => true,
+                Some(t) => matches!(
+                    t.target,
+                    Target::Namespace(_)
+                        | Target::Diff(_)
+                        | Target::Blank(_)
+                        | Target::Settings
+                        | Target::Welcome
+                ),
+                None => false,
+            }
         })
     }
     // A Namespace uses an instance for reads without owning its Agent stage.
@@ -511,6 +513,7 @@ impl Store {
         if self.stage_obscured()
             && let target @ Target::Agent(..) = current(*self)
         {
+            self.ensure_target_in_scope(&target);
             self.desktop.board.update(|b| {
                 b.open(target, false);
             });
@@ -659,7 +662,54 @@ impl Store {
             }
         });
     }
+    pub(crate) fn ensure_target_in_scope(&self, target: &Target) {
+        let current_scope = self.desktop.scope.get_untracked();
+        if matches!(current_scope, scope::NamespaceScope::All) {
+            return;
+        }
+        if !untracked(|| scope::tile_matches_scope(*self, target, &current_scope)) {
+            self.desktop.scope.set(scope::NamespaceScope::All);
+        }
+    }
+    pub(super) fn scoped_width(&self, id: Id) -> f32 {
+        let m = scope::ScopeMatcher::for_store(*self);
+        self.desktop.board.with(|b| {
+            b.tile(id)
+                .map_or(0., |t| b.width_where(t, |tile| m.matches(&tile.target)))
+        })
+    }
+    pub(super) fn scoped_extent(&self, tracked: bool) -> f32 {
+        if tracked {
+            let m = scope::ScopeMatcher::for_store(*self);
+            self.desktop
+                .board
+                .with(|b| b.extent_where(|t| m.matches(&t.target)))
+        } else {
+            let m = scope::ScopeMatcher::for_store_untracked(*self);
+            self.desktop
+                .board
+                .with_untracked(|b| b.extent_where(|t| m.matches(&t.target)))
+        }
+    }
+    pub(super) fn scoped_has_multiple(&self) -> bool {
+        let m = scope::ScopeMatcher::for_store(*self);
+        self.desktop
+            .board
+            .with(|b| b.visible_where(|t| m.matches(&t.target)).nth(1).is_some())
+    }
+    pub(super) fn scoped_dock_rect(&self, id: Id, track: f32) -> (f32, f32) {
+        let m = scope::ScopeMatcher::for_store(*self);
+        self.desktop.board.with(|b| {
+            let ext = b.extent_where(|t| m.matches(&t.target));
+            let left = track * b.start_where(id, |t| m.matches(&t.target)) / ext;
+            let width = b.tile(id).map_or(0., |t| {
+                track * b.width_where(t, |tile| m.matches(&tile.target)) / ext
+            });
+            (left, width)
+        })
+    }
     pub(crate) fn open_tile(&self, target: Target, another: bool) {
+        self.ensure_target_in_scope(&target);
         self.desktop.board.update(|b| {
             b.open(target, another);
         });
@@ -668,6 +718,8 @@ impl Store {
     fn activate_selected(&self) {
         let d = self.desktop;
         d.menu.set(None);
+        d.scope_open.set(false);
+        d.agents_monitor.set(false);
         let target = d
             .board
             .with_untracked(|b| b.active.and_then(|id| b.tile(id)).map(|t| t.target.clone()));
@@ -709,6 +761,7 @@ impl Store {
             || self.confirm_action.with_untracked(Option::is_some)
             || self.open_prompt.with_untracked(Option::is_some)
             || self.desktop.delegation.get_untracked()
+            || self.desktop.scope_open.get_untracked()
             || self.desktop.agents_monitor.get_untracked()
             || self.workstream_form_open.get_untracked()
             || self.mount_picker_open.get_untracked()
@@ -716,18 +769,20 @@ impl Store {
             || self.yield_inspect_open.get_untracked()
     }
     fn active_target(&self) -> Option<Target> {
+        let m = scope::ScopeMatcher::for_store(*self);
         self.desktop.board.with(|b| {
             b.active
                 .and_then(|id| b.tile(id))
-                .filter(|t| !b.overview && !t.hidden)
+                .filter(|t| !b.overview && !t.hidden && m.matches(&t.target))
                 .map(|t| t.target.clone())
         })
     }
     fn toggle_width(&self, id: Id) {
+        let m = scope::ScopeMatcher::for_store_untracked(*self);
         if self
             .desktop
             .board
-            .with_untracked(|b| b.visible().nth(1).is_some())
+            .with_untracked(|b| b.visible_where(|t| m.matches(&t.target)).nth(1).is_some())
         {
             self.desktop.board.update(|b| b.zoom(id));
             self.activate(id);
@@ -763,6 +818,13 @@ impl Store {
         }
     }
     pub(crate) fn activate(&self, id: Id) {
+        if let Some(target) = self
+            .desktop
+            .board
+            .with_untracked(|b| b.tile(id).map(|t| t.target.clone()))
+        {
+            self.ensure_target_in_scope(&target);
+        }
         self.desktop.board.update(|b| b.select(id));
         self.activate_selected();
     }
@@ -795,14 +857,21 @@ impl Store {
             }
             self.prompt_history.with(|h| h.remove_scope(&draft_scope));
         }
-        self.desktop.board.update(|b| b.dismiss(id, close));
+        let m = scope::ScopeMatcher::for_store_untracked(*self);
+        self.desktop
+            .board
+            .update(|b| b.dismiss_where(id, close, |t| m.matches(&t.target)));
         if active {
             self.activate_selected();
         }
     }
     pub(crate) fn step(&self, dir: isize) {
+        let m = scope::ScopeMatcher::for_store_untracked(*self);
         let next = self.desktop.board.with_untracked(|b| {
-            let ids = b.visible().map(|t| t.id).collect::<Vec<_>>();
+            let ids = b
+                .visible_where(|t| m.matches(&t.target))
+                .map(|t| t.id)
+                .collect::<Vec<_>>();
             if ids.is_empty() {
                 return None;
             }
@@ -814,7 +883,7 @@ impl Store {
         }
     }
     // Receipts, Quick Open and Namespace pages can outlive the observed Process.
-    fn live_agent(&self, key: &str, path: &str) -> Option<String> {
+    pub(super) fn live_agent(&self, key: &str, path: &str) -> Option<String> {
         self.instances.with(|list| {
             let i = list
                 .iter()
@@ -900,4 +969,6 @@ pub(crate) use surface::hint;
 
 #[cfg(test)]
 #[path = "desktop_tests.rs"]
+mod desktop_tests;
+#[cfg(test)]
 mod tests;

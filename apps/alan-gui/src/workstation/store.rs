@@ -172,6 +172,8 @@ impl Store {
         };
         match crate::discovery::inspect_live(&endpoint_dir) {
             Ok(candidate) => {
+                let boot_id = candidate.status.boot_id.clone();
+                self.workstation.update(|w| w.remember_boot_id(boot_id));
                 self.attach(candidate);
                 self.toast.set(Some((
                     "Attached to Local VM Workstation over aP".into(),

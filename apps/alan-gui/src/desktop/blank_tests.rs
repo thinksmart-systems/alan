@@ -262,6 +262,69 @@ fn draft_project_toggle_and_mount_forwarding_preserve_staged_mounts() {
 }
 
 #[test]
+fn changing_scoped_draft_project_reconciles_scope_to_keep_draft_visible() {
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        let proj_a_scope = crate::desktop::scope::NamespaceScope::Domain {
+            host: crate::desktop::scope::HostScope::LocalNative,
+            domain: crate::desktop::scope::DomainKey::Project {
+                key: "proj-a".into(),
+                label: "repo-a".into(),
+            },
+        };
+        store.desktop.scope.set(proj_a_scope.clone());
+        store.new_view();
+        let id = store.desktop.board.get().active.expect("scoped draft tile");
+        store
+            .desktop
+            .blank_text
+            .update(|m| _ = m.insert(id, "Keep this draft visible".into()));
+        assert_eq!(store.desktop.scope.get_untracked(), proj_a_scope);
+
+        // Choosing a different project widens scope so the edited draft remains visible.
+        store.set_draft_project(id, "proj-b".into());
+        assert_eq!(
+            store.desktop.scope.get_untracked(),
+            crate::desktop::scope::NamespaceScope::All
+        );
+        let target = store.active_target().expect("active draft");
+        assert_eq!(
+            target,
+            Target::Blank(Environment::Project(
+                "proj-b".into(),
+                Some(crate::workstation::WorkstationPlacement::LocalHostNative),
+            ))
+        );
+        assert!(crate::desktop::scope::ScopeMatcher::for_store_untracked(store).matches(&target));
+        assert_eq!(
+            store.desktop.blank_text.get()[&id],
+            "Keep this draft visible"
+        );
+
+        // Switching a project-scoped draft to Temporary also reconciles scope cleanly.
+        let proj_b_scope = crate::desktop::scope::NamespaceScope::Domain {
+            host: crate::desktop::scope::HostScope::LocalNative,
+            domain: crate::desktop::scope::DomainKey::Project {
+                key: "proj-b".into(),
+                label: "repo-b".into(),
+            },
+        };
+        store.desktop.scope.set(proj_b_scope);
+        store.set_draft_home(id);
+        assert_eq!(
+            store.desktop.scope.get_untracked(),
+            crate::desktop::scope::NamespaceScope::All
+        );
+        assert_eq!(
+            store.active_target(),
+            Some(Target::Blank(Environment::Home(Some(
+                crate::workstation::WorkstationPlacement::LocalHostNative
+            ))))
+        );
+    });
+}
+
+#[test]
 fn draft_editor_shortcuts_require_input_focus_to_avoid_popover_collisions() {
     use crate::host_runner::Posture;
     let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
@@ -292,6 +355,167 @@ fn draft_editor_shortcuts_require_input_focus_to_avoid_popover_collisions() {
         );
         assert!(handle_draft_editor_shortcut(store, id, true, "ArrowDown"));
         assert_eq!(d.blank_text.get().get(&id).map(String::as_str), Some(""));
+    });
+}
+
+#[test]
+fn new_view_in_unbooted_local_vm_scope_fails_closed_without_host_native_fallback() {
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        store.workstation.update(|w| {
+            w.placement = crate::workstation::WorkstationPlacement::LocalVm;
+            w.status = Some(crate::workstation::WorkstationStatusReport {
+                backend_available: true,
+                state: crate::workstation::WorkstationLifecycleState::Stopped,
+                boot_id: None,
+                ..Default::default()
+            });
+        });
+        let vm_scope =
+            crate::desktop::scope::NamespaceScope::Host(crate::desktop::scope::HostScope::LocalVm);
+        store.desktop.scope.set(vm_scope.clone());
+
+        store.new_view();
+
+        assert_eq!(
+            store.desktop.scope.get_untracked(),
+            vm_scope,
+            "Cmd+N in an unbooted Local VM scope must not widen scope to All"
+        );
+        assert!(
+            store.desktop.board.with_untracked(|b| b.tiles.is_empty()),
+            "Cmd+N in an unbooted Local VM scope must not create a Host-Native Home draft"
+        );
+        assert!(store.toast.with_untracked(|t| {
+            t.as_ref()
+                .is_some_and(|(msg, ok)| !*ok && msg.contains("is not running"))
+        }));
+    });
+}
+
+#[test]
+fn unbound_draft_and_vm_temporary_preserve_local_vm_placement_fail_closed() {
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        // 1. Shift+Cmd+N in All scope inherits global LocalVm placement (fails closed when stopped).
+        store.workstation.update(|w| {
+            w.placement = crate::workstation::WorkstationPlacement::LocalVm;
+            w.status = Some(crate::workstation::WorkstationStatusReport {
+                backend_available: true,
+                state: crate::workstation::WorkstationLifecycleState::Stopped,
+                boot_id: None,
+                ..Default::default()
+            });
+        });
+        store
+            .desktop
+            .scope
+            .set(crate::desktop::scope::NamespaceScope::All);
+        store.new_unbound_view();
+        let unbound_id = store.desktop.board.get().active.expect("unbound draft");
+        assert_eq!(
+            store.active_target(),
+            Some(Target::Blank(Environment::Home(None)))
+        );
+        assert_eq!(store.draft_placement(&Environment::Home(None)), None);
+        store
+            .desktop
+            .blank_text
+            .update(|m| _ = m.insert(unbound_id, "Run in configured VM".into()));
+        assert_eq!(store.ask_from_view(unbound_id), Ok(()));
+        assert!(
+            store.waking_projects.with_untracked(|s| s.is_empty()),
+            "unbound draft under LocalVm global placement must fail closed when VM is stopped"
+        );
+        assert!(store.workstation.with_untracked(|w| {
+            w.last_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("is not running")
+        }));
+
+        // 2. Selecting "Temporary" inside a VM-pinned draft keeps LocalVm placement even when
+        // global workstation placement is LocalHostNative.
+        store.workstation.update(|w| {
+            w.placement = crate::workstation::WorkstationPlacement::LocalHostNative;
+            w.last_error = None;
+        });
+        store.open_tile(
+            Target::Blank(Environment::Project(
+                "proj-a".into(),
+                Some(crate::workstation::WorkstationPlacement::LocalVm),
+            )),
+            true,
+        );
+        let vm_draft_id = store.desktop.board.get().active.expect("vm project draft");
+        store.set_draft_home(vm_draft_id);
+        assert_eq!(
+            store.active_target(),
+            Some(Target::Blank(Environment::Home(Some(
+                crate::workstation::WorkstationPlacement::LocalVm
+            ))))
+        );
+        store
+            .desktop
+            .blank_text
+            .update(|m| _ = m.insert(vm_draft_id, "Temporary VM chat".into()));
+        assert_eq!(store.ask_from_view(vm_draft_id), Ok(()));
+        assert!(store.workstation.with_untracked(|w| {
+            w.last_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("is not running")
+        }));
+    });
+}
+
+#[test]
+fn returning_to_all_namespaces_restores_active_tile_after_closing_scoped_tile() {
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        store.open_tile(
+            Target::Blank(Environment::Project(
+                "proj-a".into(),
+                Some(crate::workstation::WorkstationPlacement::LocalHostNative),
+            )),
+            true,
+        );
+        let id_a = store.desktop.board.get().active.expect("tile a");
+        store.open_tile(
+            Target::Blank(Environment::Project(
+                "proj-b".into(),
+                Some(crate::workstation::WorkstationPlacement::LocalHostNative),
+            )),
+            true,
+        );
+        let id_b = store.desktop.board.get().active.expect("tile b");
+
+        // Scope to proj-a and close its only tile -> active becomes None while proj-b remains open.
+        let scope_a = crate::desktop::scope::NamespaceScope::Domain {
+            host: crate::desktop::scope::HostScope::LocalNative,
+            domain: crate::desktop::scope::DomainKey::Project {
+                key: "proj-a".into(),
+                label: "repo-a".into(),
+            },
+        };
+        crate::desktop::scope::select_scope(
+            store,
+            store.desktop.scope,
+            store.desktop.scope_open,
+            scope_a,
+        );
+        assert_eq!(store.desktop.board.get().active, Some(id_a));
+        store.dismiss(id_a, false);
+        assert_eq!(store.desktop.board.get().active, None);
+
+        // Returning to All Namespaces must restore proj-b as the active tile immediately.
+        crate::desktop::scope::select_scope(
+            store,
+            store.desktop.scope,
+            store.desktop.scope_open,
+            crate::desktop::scope::NamespaceScope::All,
+        );
+        assert_eq!(store.desktop.board.get().active, Some(id_b));
     });
 }
 
@@ -346,76 +570,392 @@ fn finish_blank_migrates_prompt_history_and_drops_draft_chip_scope() {
 }
 
 #[test]
-fn scoped_launch_keeps_one_tile_until_tape_takes_over() {
-    let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
-        let store = Store::new();
-        crate::desktop::install(store);
-        (view(), store)
-    });
-    let id = h.with_agent(move |_| {
-        store.new_unbound_view();
-        let d = store.desktop;
-        let id = d.board.get().active.unwrap();
-        d.blank_text.update(|m| {
-            m.insert(id, "read project rules".into());
-        });
-        d.board
-            .update(|b| b.tiles.iter_mut().find(|t| t.id == id).unwrap().starting = true);
-        id
-    });
-    h.with_agent(move |_| {
-        let mock = crate::agent_bridge::tests::mock_live_instance("boot", "/agent/9", "/agent/1");
-        let (_, focus) = store
-            .finish_blank(id, Some("boot"), Some("/agent/9"))
-            .unwrap();
-        assert!(focus);
-        store.attach_instance(mock.candidate, false);
-        store.focus_agent("boot", "/agent/9".into());
-    });
-    h.with_agent(move |_| {
-        let d = store.desktop;
-        assert_eq!(d.board.get().visible().count(), 1);
-        assert_eq!(d.board.get().active, Some(id));
-        assert_eq!(
-            d.launch_preview(store, id).as_deref(),
-            Some("read project rules")
-        );
-        store.retire_launch_preview("other", "/agent/9");
-        assert!(d.launch_preview(store, id).is_some());
-        let mut write =
-            crate::submissions::InputWrite::from_result("/agent/9", "job".into(), Ok(())).unwrap();
-        write.preview = "read project rules".into();
-        store.apply_batch(vec![crate::worker::Update::InputWritten {
-            key: "boot".into(),
-            write,
-        }]);
-        assert_eq!(
-            d.launch_preview(store, id).as_deref(),
-            Some("read project rules")
-        );
-        store
-            .instances
-            .update(|list| list[0].snap.agent = "/agent/9".into());
-        store.apply_batch(vec![crate::worker::Update::InputEnded {
-            key: "boot".into(),
-            agent: "/agent/9".into(),
-            id: "job".into(),
-            status: alan_agent_protocol::UiInputStatus::Completed,
-            missed_steer: None,
-        }]);
-        assert_eq!(d.launch_preview(store,id).as_deref(),Some("read project rules"));
-        let epoch = store.instances.get()[0].focus_epoch;
-        store.apply_batch(vec![crate::worker::Update::Snapshot {
-            key: "boot".into(), epoch,
-            snap: Box::new(crate::client::Snapshot {
-                agent: "/agent/9".into(),
-                messages: crate::model::parse_tape(br#"{"kind":"message","role":"user","submission_id":"job","content":"read project rules"}"#,1),
-                ..Default::default()
+fn browse_active_from_project_scoped_draft_focuses_project_agent_and_preserves_scope() {
+    use crate::agent_bridge::tests::mock_live_instance;
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        let proj_a = crate::cli_bridge::ProjectRecordDto {
+            project_key: "proj-a".into(),
+            canonical_root_path: std::path::PathBuf::from("/tmp/alpha"),
+            grant_ref: None,
+            counts: Default::default(),
+            active_non_archived: 0,
+            unread_inbox_count: 0,
+            streams: Vec::new(),
+        };
+        let proj_b = crate::cli_bridge::ProjectRecordDto {
+            project_key: "proj-b".into(),
+            canonical_root_path: std::path::PathBuf::from("/tmp/beta"),
+            grant_ref: None,
+            counts: Default::default(),
+            active_non_archived: 0,
+            unread_inbox_count: 0,
+            streams: Vec::new(),
+        };
+        store.projects.set(vec![proj_a, proj_b]);
+
+        // Canonical host currently focused on Project B (`/agent/3`), while Project A has `/agent/2`.
+        let mut canon = mock_live_instance("canonical", "/agent/1", "/agent/3");
+        canon.agent = Some("/agent/3".into());
+        canon.project_dir = None;
+        canon.project_name = Some("Alan".into());
+        canon.snap.processes = [2u64, 3]
+            .map(|pid| crate::model::ProcessNode {
+                pid,
+                agent_path: format!("/agent/{pid}"),
+                parent_pid: Some(1),
+                status: "running".into(),
+                title: format!("Agent {pid}"),
             })
+            .into();
+        store.instances.set(vec![canon]);
+        store.scoped_workstreams.with(|list| {
+            list.push((
+                "canonical".into(),
+                "/agent/2".into(),
+                std::path::PathBuf::from("/tmp/alpha"),
+                "governed".into(),
+            ));
+            list.push((
+                "canonical".into(),
+                "/agent/3".into(),
+                std::path::PathBuf::from("/tmp/beta"),
+                "governed".into(),
+            ));
+        });
+
+        let scope_a = crate::desktop::scope::NamespaceScope::Domain {
+            host: crate::desktop::scope::HostScope::LocalNative,
+            domain: crate::desktop::scope::DomainKey::Project {
+                key: "proj-a".into(),
+                label: "alpha".into(),
+            },
+        };
+        store.desktop.scope.set(scope_a.clone());
+        store.new_view();
+        assert_eq!(
+            store.active_target(),
+            Some(Target::Blank(Environment::Project(
+                "proj-a".into(),
+                Some(crate::workstation::WorkstationPlacement::LocalHostNative),
+            )))
+        );
+
+        let mut rx = store.record_intents();
+        store.browse_active("/");
+
+        // Scope must stay on Project A, canonical instance must switch to `/agent/2`,
+        // and FocusAgent must precede the Namespace browse intent.
+        assert_eq!(store.desktop.scope.get_untracked(), scope_a);
+        assert_eq!(
+            store.active_target(),
+            Some(Target::Namespace("canonical".into()))
+        );
+        assert_eq!(
+            store.instances.with_untracked(|list| list[0].agent_path()),
+            "/agent/2"
+        );
+        let intents: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let focus_pos = intents.iter().position(|i| {
+            matches!(
+                i,
+                crate::worker::Intent::FocusAgent { key, agent, .. }
+                    if key == "canonical" && agent == "/agent/2"
+            )
+        });
+        let ns_pos = intents.iter().position(|i| {
+            matches!(
+                i,
+                crate::worker::Intent::Namespace { key, path, .. }
+                    if key == "canonical" && path == "/"
+            )
+        });
+        assert!(
+            matches!((focus_pos, ns_pos), (Some(f), Some(n)) if f < n),
+            "expected FocusAgent(/agent/2) before Namespace(/), got {intents:?}"
+        );
+    });
+}
+
+#[test]
+fn cmd_n_in_attached_remote_peer_scope_blocks_unsubmittable_draft_and_keeps_scope() {
+    use crate::agent_bridge::tests::mock_live_instance;
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        let mut remote_inst = mock_live_instance("boot-mini", "/agent/1", "/agent/1");
+        remote_inst.managed = false;
+        remote_inst.project_dir = None;
+        remote_inst.project_name = Some("Mac Mini (remote)".into());
+        store.instances.set(vec![remote_inst]);
+        store.remote.update(|r| {
+            r.apply_attach_ready(
+                "peer-mini",
+                "Mac Mini",
+                "boot-mini".into(),
+                "lease-1".into(),
+                1,
+                "/tmp/mini.sock".into(),
+            );
+        });
+        store.open_tile(Target::Agent("boot-mini".into(), "/agent/1".into()), false);
+
+        // 1. Inside an attached remote peer scope, Cmd+N fails closed instead of creating
+        // an unsubmittable `Boot(boot-mini)` draft.
+        let remote_scope = crate::desktop::scope::NamespaceScope::Host(
+            crate::desktop::scope::HostScope::RemotePeer {
+                peer_id: "peer-mini".into(),
+                label: "Mac Mini".into(),
+            },
+        );
+        store.desktop.scope.set(remote_scope.clone());
+        let tiles_before = store.desktop.board.with_untracked(|b| b.tiles.len());
+        store.new_view();
+        assert_eq!(store.desktop.scope.get_untracked(), remote_scope);
+        assert_eq!(
+            store.desktop.board.with_untracked(|b| b.tiles.len()),
+            tiles_before
+        );
+        assert!(store.toast.with_untracked(|t| {
+            t.as_ref()
+                .is_some_and(|(msg, ok)| !*ok && msg.contains("not supported on Mac Mini"))
+        }));
+
+        // 2. In All Namespaces while focused on the remote peer, Cmd+N opens a submittable
+        // local Home draft instead of an unsubmittable `Boot(boot-mini)` draft.
+        store
+            .desktop
+            .scope
+            .set(crate::desktop::scope::NamespaceScope::All);
+        store.new_view();
+        assert_eq!(
+            store.active_target(),
+            Some(Target::Blank(Environment::Home(None)))
+        );
+    });
+}
+
+#[test]
+fn find_live_scoped_agent_skips_lost_instances_and_exited_agents() {
+    use crate::agent_bridge::tests::mock_live_instance;
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        let proj_dir = std::path::PathBuf::from("/tmp/alpha");
+        store
+            .projects
+            .set(vec![crate::cli_bridge::ProjectRecordDto {
+                project_key: "proj-a".into(),
+                canonical_root_path: proj_dir.clone(),
+                grant_ref: None,
+                counts: Default::default(),
+                active_non_archived: 2,
+                unread_inbox_count: 0,
+                streams: Vec::new(),
+            }]);
+
+        let mut live_host = mock_live_instance("boot-live", "/agent/1", "/agent/1");
+        live_host.snap.processes = vec![
+            crate::model::ProcessNode {
+                pid: 2,
+                agent_path: "/agent/2".into(),
+                parent_pid: Some(1),
+                status: "running".into(),
+                title: "live".into(),
+            },
+            crate::model::ProcessNode {
+                pid: 3,
+                agent_path: "/agent/3".into(),
+                parent_pid: Some(1),
+                status: "exited".into(),
+                title: "exited".into(),
+            },
+        ];
+        let mut lost_host = mock_live_instance("boot-lost", "/agent/1", "/agent/1");
+        lost_host.link = Link::Lost("disconnected".into());
+        lost_host.snap.processes = vec![crate::model::ProcessNode {
+            pid: 4,
+            agent_path: "/agent/4".into(),
+            parent_pid: Some(1),
+            status: "running".into(),
+            title: "lost".into(),
+        }];
+        store.instances.set(vec![live_host, lost_host]);
+
+        // Older live workstream followed by an exited agent and a Link::Lost instance.
+        store.scoped_workstreams.with(|list| {
+            list.push((
+                "boot-live".into(),
+                "/agent/2".into(),
+                proj_dir.clone(),
+                "governed".into(),
+            ));
+            list.push((
+                "boot-live".into(),
+                "/agent/3".into(),
+                proj_dir.clone(),
+                "governed".into(),
+            ));
+            list.push((
+                "boot-lost".into(),
+                "/agent/4".into(),
+                proj_dir.clone(),
+                "governed".into(),
+            ));
+        });
+
+        assert_eq!(
+            crate::desktop::scope::find_live_scoped_agent_for_project(
+                store,
+                &HostScope::LocalNative,
+                "proj-a",
+            ),
+            Some(("boot-live".into(), "/agent/2".into())),
+            "recovery must skip Link::Lost boots and exited agents in favor of older live workstreams"
+        );
+    });
+}
+
+#[test]
+fn stopped_and_rebooted_local_vm_tiles_retain_vm_host_ownership() {
+    use crate::agent_bridge::tests::mock_live_instance;
+    use crate::workstation::{
+        WorkstationLifecycleState, WorkstationOperation, WorkstationStatusReport,
+    };
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        let mut vm_inst = mock_live_instance("boot-vm-1", "/agent/1", "/agent/1");
+        vm_inst.link = Link::Lost("vm stopped".into());
+        store.instances.set(vec![vm_inst]);
+
+        // Initial running status registers `boot-vm-1`.
+        store.workstation.update(|w| {
+            let req = w.begin_operation(WorkstationOperation::Boot);
+            assert!(w.apply_status_response(
+                req,
+                WorkstationOperation::Boot,
+                Ok(WorkstationStatusReport {
+                    backend_available: true,
+                    state: WorkstationLifecycleState::Running,
+                    boot_id: Some("boot-vm-1".into()),
+                    ..Default::default()
+                }),
+            ));
+        });
+
+        let tile = Target::Agent("boot-vm-1".into(), "/agent/1".into());
+        let vm_scope = NamespaceScope::Host(HostScope::LocalVm);
+        let native_scope = NamespaceScope::Host(HostScope::LocalNative);
+
+        // Stop clears `status.boot_id` -> retained VM tile must stay under LocalVm, NOT LocalNative.
+        store.workstation.update(|w| {
+            let req = w.begin_operation(WorkstationOperation::Stop);
+            assert!(w.apply_status_response(
+                req,
+                WorkstationOperation::Stop,
+                Ok(WorkstationStatusReport {
+                    backend_available: true,
+                    state: WorkstationLifecycleState::Stopped,
+                    boot_id: None,
+                    ..Default::default()
+                }),
+            ));
+        });
+        assert!(crate::desktop::scope::tile_matches_scope(
+            store, &tile, &vm_scope
+        ));
+        assert!(!crate::desktop::scope::tile_matches_scope(
+            store,
+            &tile,
+            &native_scope
+        ));
+        assert_eq!(
+            crate::desktop::scope::host_badge_for_target(store, &tile).as_deref(),
+            Some("Local VM")
+        );
+        assert_eq!(
+            store.draft_placement(&Environment::Boot("boot-vm-1".into())),
+            Some(WorkstationPlacement::LocalVm)
+        );
+
+        // Rebooting with a fresh `boot-vm-2` keeps BOTH `boot-vm-1` and `boot-vm-2` under LocalVm.
+        store.workstation.update(|w| {
+            let req = w.begin_operation(WorkstationOperation::Boot);
+            assert!(w.apply_status_response(
+                req,
+                WorkstationOperation::Boot,
+                Ok(WorkstationStatusReport {
+                    backend_available: true,
+                    state: WorkstationLifecycleState::Running,
+                    boot_id: Some("boot-vm-2".into()),
+                    ..Default::default()
+                }),
+            ));
+        });
+        let tile2 = Target::Agent("boot-vm-2".into(), "/agent/1".into());
+        assert!(crate::desktop::scope::tile_matches_scope(
+            store, &tile, &vm_scope
+        ));
+        assert!(crate::desktop::scope::tile_matches_scope(
+            store, &tile2, &vm_scope
+        ));
+        assert!(!crate::desktop::scope::tile_matches_scope(
+            store,
+            &tile,
+            &native_scope
+        ));
+    });
+}
+
+#[test]
+fn attaching_new_host_for_scoped_project_preserves_project_scope() {
+    use crate::agent_bridge::tests::mock_live_instance;
+    use crate::cli_bridge::{ProjectCountsDto, ProjectRecordDto};
+    use crate::desktop::scope::DomainKey;
+    use std::path::PathBuf;
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        let project_dir = PathBuf::from("/tmp/alan-scope-attach-proj");
+        store.projects.set(vec![ProjectRecordDto {
+            project_key: "proj-attach".into(),
+            canonical_root_path: project_dir.clone(),
+            grant_ref: None,
+            counts: ProjectCountsDto::default(),
+            active_non_archived: 0,
+            unread_inbox_count: 0,
+            streams: vec![],
         }]);
-        assert!(d.board.get().tile(id).unwrap().launch_preview.is_none());
-        assert!(d.launch_preview(store, id).is_none());
-        store.open_agent("boot".into(), "/agent/9".into(), true);
-        assert_eq!(d.board.get().visible().count(), 2);
+        let project_scope = NamespaceScope::Domain {
+            host: HostScope::LocalNative,
+            domain: DomainKey::Project {
+                key: "proj-attach".into(),
+                label: "alan-scope-attach-proj".into(),
+            },
+        };
+        store.desktop.scope.set(project_scope.clone());
+
+        // Simulate `spawn_project_host_with_placement` attaching the first canonical host
+        // without prematurely calling `select_instance` on `/agent/root`, then registering
+        // the scoped workstream and focusing `/agent/2`.
+        let candidate = mock_live_instance("boot-fresh", "/agent/root", "/agent/root").candidate;
+        store.attach_candidate(candidate, false);
+        assert_eq!(store.desktop.scope.get_untracked(), project_scope);
+
+        store.scoped_workstreams.with(|list| {
+            list.push((
+                "boot-fresh".into(),
+                "/agent/2".into(),
+                project_dir.clone(),
+                "smart".into(),
+            ));
+        });
+        store.focus_agent("boot-fresh", "/agent/2".into());
+        assert_eq!(store.desktop.scope.get_untracked(), project_scope);
+        assert_eq!(
+            store.selected_project.get_untracked().as_deref(),
+            Some("proj-attach")
+        );
+
+        // Explicitly focusing `/agent/root` (Personal) widens out of the project filter to All.
+        store.focus_agent("boot-fresh", "/agent/root".into());
+        assert_eq!(store.desktop.scope.get_untracked(), NamespaceScope::All);
     });
 }

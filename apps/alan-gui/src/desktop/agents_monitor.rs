@@ -5,13 +5,11 @@
 //! zero second queue.
 
 use crate::{
-    components::*,
     model::{ActionReceipt, Activity, Message, PendingRequest},
     state::{Instance, Link, Store, preview},
     worker::{Control, Intent},
 };
 use alan_agent_protocol::UiQueueSnapshot;
-use nsh_core::prelude::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum MonitorFilter {
@@ -23,8 +21,6 @@ pub(crate) enum MonitorFilter {
 }
 
 impl MonitorFilter {
-    const ALL: [Self; 4] = [Self::All, Self::NeedsYou, Self::External, Self::Running];
-
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::All => "All",
@@ -79,8 +75,6 @@ pub(crate) enum AgentState {
     Unknown,
 }
 
-type ColorFn = fn() -> Hsla;
-
 impl AgentState {
     pub(crate) fn priority_rank(self) -> u8 {
         match self {
@@ -105,16 +99,6 @@ impl AgentState {
             Self::Paused => "Paused",
             Self::Idle => "Idle",
             Self::Unknown => "Unknown",
-        }
-    }
-
-    fn colors(self) -> (ColorFn, ColorFn) {
-        match self {
-            Self::NeedsYou | Self::WaitingPermission => (ink::wait, ink::warn_wash),
-            Self::Running | Self::ExternalActive => (ink::run, ink::run_wash),
-            Self::Held | Self::Paused => (ink::accent, ink::accent_wash),
-            Self::Idle => (ink::muted, ink::well),
-            Self::Unknown => (ink::faint, ink::well),
         }
     }
 }
@@ -460,253 +444,6 @@ pub(crate) fn apply_delegation(store: Store, key: &str, agent: &str, verb: &'sta
     }
 }
 
-fn review_entry(store: Store, key: &str, agent: &str, request_id: Option<&str>) {
-    let found = store.attention().into_iter().find(|att| {
-        att.key == key && att.agent == agent && request_id.is_none_or(|id| att.request.id == id)
-    });
-    store.desktop.agents_monitor.set(false);
-    if let Some(att) = found {
-        store.jump_to_yield(&att);
-    } else {
-        store.reveal_process(key, agent);
-    }
-}
-
-fn pill(label: impl IntoReactive<SharedString>, fg: ColorFn, bg: ColorFn) -> View {
-    view()
-        .px(px(7.))
-        .py(px(2.))
-        .rounded(px(R_MD))
-        .bg(bg)
-        .flex_shrink_0()
-        .child(styled(label, ts::CAPTION, 15., fg).font_weight(FontWeight::SEMIBOLD))
-}
-
-fn render_card(store: Store, entry: AgentEntry) -> View {
-    let (state_fg, state_bg) = entry.state.colors();
-    let (src_fg, src_bg): (ColorFn, ColorFn) = match entry.source {
-        AgentSource::External => (ink::accent, ink::accent_wash),
-        AgentSource::Terminal => (ink::muted, ink::well),
-        AgentSource::Managed => (ink::text, ink::well),
-    };
-
-    let open_key = entry.instance_key.clone();
-    let open_path = entry.agent_path.clone();
-    let mut actions_row = row().gap(px(6.)).flex_shrink_0();
-    if entry.pending_requests > 0 {
-        let (rk, rp, rr) = (
-            entry.instance_key.clone(),
-            entry.agent_path.clone(),
-            entry.first_request_id.clone(),
-        );
-        actions_row = actions_row.child(button_sized(
-            "Review",
-            Tone::Primary,
-            BtnSize::Xs,
-            move || review_entry(store, &rk, &rp, rr.as_deref()),
-        ));
-    }
-    if let Some((verb, rev)) = entry.delegation
-        && let Some((btn_label, tone)) = match verb {
-            "grant" => Some(("Allow", Tone::Primary)),
-            "takeover" => Some(("Take Over", Tone::Plain)),
-            "handback" => Some(("Hand Back", Tone::Plain)),
-            _ => None,
-        }
-    {
-        let (dk, dp) = (entry.instance_key.clone(), entry.agent_path.clone());
-        actions_row = actions_row.child(button_sized(btn_label, tone, BtnSize::Xs, move || {
-            apply_delegation(store, &dk, &dp, verb, rev);
-        }));
-    }
-    actions_row = actions_row.child(button_sized("Open", Tone::Plain, BtnSize::Xs, move || {
-        store.desktop.agents_monitor.set(false);
-        store.reveal_process(&open_key, &open_path);
-    }));
-
-    let mut meta_parts = Vec::new();
-    if entry.pending_requests > 0 {
-        meta_parts.push(if entry.pending_requests == 1 {
-            "1 pending request".to_string()
-        } else {
-            format!("{} pending requests", entry.pending_requests)
-        });
-    }
-    if entry.queue_paused || entry.paused_queue_count > 0 {
-        if entry.paused_queue_count > 0 {
-            meta_parts.push(format!("{} queued (paused)", entry.paused_queue_count));
-        } else {
-            meta_parts.push("queue paused".to_string());
-        }
-    }
-    let meta_text = meta_parts.join(" · ");
-
-    let mut header = row()
-        .gap(px(6.))
-        .min_w(px(0.))
-        .child(
-            body(entry.instance_label.clone())
-                .font_weight(FontWeight::SEMIBOLD)
-                .truncate(),
-        )
-        .child(mono_small(entry.path_badge.clone()).text_color(ink::accent))
-        .child(pill(entry.source.label(), src_fg, src_bg))
-        .child(pill(entry.state.label(), state_fg, state_bg));
-
-    if !entry.title.is_empty() && !entry.title.eq_ignore_ascii_case("root") {
-        header = header.child(caption(preview(&entry.title, 28)).truncate());
-    }
-
-    let mut body_col = column()
-        .gap(px(4.))
-        .flex_1()
-        .min_w(px(0.))
-        .child(header)
-        .child(small(entry.preview).truncate());
-
-    if !meta_text.is_empty() {
-        body_col = body_col.child(
-            caption(meta_text)
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if entry.pending_requests > 0 {
-                    ink::wait()
-                } else {
-                    ink::muted()
-                }),
-        );
-    }
-
-    card().p(px(12.)).bg(ink::window).child(
-        row()
-            .gap(px(12.))
-            .items_center()
-            .child(body_col)
-            .child(actions_row),
-    )
-}
-
-pub(crate) fn render(store: Store) -> View {
-    let active_filter = signal(MonitorFilter::All);
-    let close = move || store.desktop.agents_monitor.set(false);
-
-    let all_entries = computed(move || store.instances.with(|list| project_agents(list)));
-    let summary = computed(move || MonitorSummary::from_entries(&all_entries.get()));
-    let visible = computed(move || filter_agents(&all_entries.get(), active_filter.get()));
-
-    let mut filter_bar = row().gap(px(6.)).px(px(14.)).py(px(10.));
-    for tab in MonitorFilter::ALL {
-        let is_active = move || active_filter.get() == tab;
-        filter_bar = filter_bar.child(segment(
-            move || format!("{}  {}", tab.label(), summary.get().count_for(tab)),
-            is_active,
-            move || active_filter.set(tab),
-        ));
-    }
-    filter_bar = filter_bar.child(view().flex_1()).child(button_sized(
-        "Scan",
-        Tone::Quiet,
-        BtnSize::Xs,
-        move || {
-            store.scan();
-        },
-    ));
-
-    let empty_all = move || {
-        column()
-            .items_center()
-            .justify_center()
-            .p(px(28.))
-            .gap(px(10.))
-            .child(title("No live Agents running"))
-            .child(small(
-                "Local root, child, and externally delegated Alan Agents will appear here automatically.",
-            ))
-            .child(
-                row()
-                    .pt(px(6.))
-                    .gap(px(8.))
-                    .child(button("Open Project", Tone::Primary, move || {
-                        close();
-                        store.pick_project();
-                    }))
-                    .child(button("Scan Hosts", Tone::Plain, move || {
-                        store.scan();
-                    }))
-                    .child(button("Open Settings", Tone::Quiet, move || {
-                        close();
-                        store.open_settings();
-                    })),
-            )
-    };
-
-    let empty_filtered = move || {
-        column()
-            .items_center()
-            .justify_center()
-            .p(px(24.))
-            .gap(px(8.))
-            .child(small(move || {
-                format!("No Agents in \"{}\"", active_filter.get().label())
-            }))
-            .child(button_sized(
-                "Show All",
-                Tone::Plain,
-                BtnSize::Xs,
-                move || active_filter.set(MonitorFilter::All),
-            ))
-    };
-
-    let list_body = scroll().max_h(px(460.)).child(
-        column()
-            .p(px(14.))
-            .gap(px(8.))
-            .child(when(move || all_entries.with(Vec::is_empty), empty_all))
-            .child(when(
-                move || !all_entries.with(Vec::is_empty) && visible.with(Vec::is_empty),
-                empty_filtered,
-            ))
-            .child(each(
-                move || visible.get(),
-                |entry: &AgentEntry| entry.row_key(),
-                move |entry, _| render_card(store, entry.get()),
-            )),
-    );
-
-    let panel = column()
-        .w(px(680.))
-        .gap(px(0.))
-        .border_1()
-        .border_color(ink::accent)
-        .shadow(floating())
-        .bg(ink::card)
-        .child(
-            row()
-                .h(px(38.))
-                .px(px(14.))
-                .bg(super::surface::tag_color(true))
-                .child(mono("Agents Monitor").font_weight(FontWeight::BOLD))
-                .child(caption(move || {
-                    let s = summary.get();
-                    if s.total == 0 {
-                        "0 live".into()
-                    } else {
-                        format!(
-                            "{} live · {} needs you · {} running",
-                            s.total, s.needs_you, s.running
-                        )
-                    }
-                }))
-                .child(view().flex_1())
-                .child(button_sized("Esc", Tone::Quiet, BtnSize::Xs, close)),
-        )
-        .child(divider_h())
-        .child(filter_bar)
-        .child(divider_h())
-        .child(list_body);
-
-    crate::centered_layer(crate::backdrop_view().on_press(close), panel)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -716,6 +453,7 @@ mod tests {
         desktop::delegation::parse_control,
         model::{PendingRequest, ProcessNode},
     };
+    use nsh_core::prelude::view;
 
     fn make_instance(boot: &str, label: &str, managed: bool) -> Instance {
         let mut i = mock_live_instance(boot, "/agent/1", "/agent/1");
