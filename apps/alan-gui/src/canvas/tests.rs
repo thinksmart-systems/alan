@@ -433,24 +433,44 @@ fn composer_slash_popover_escape_dismisses_without_interrupting_and_optimistic_m
 
 #[test]
 fn identical_inputs_keep_their_own_authors_even_after_control_changes() {
-    use alan_agent_protocol::InputSource::{Desktop, ExternalAgent};
+    use alan_agent_protocol::{
+        InputClient,
+        InputOrigin::{Desktop, ExternalAgent},
+    };
     let messages = crate::model::parse_tape(br#"{"kind":"message","role":"user","input_source":"external_agent","content":"same"}
-{"kind":"message","role":"user","input_source":"desktop","content":"same"}
+{"kind":"message","role":"user","input_source":"desktop","input_client":"codex","content":"same"}
 {"kind":"message","role":"user","input_source":"external_agent","input_intent":"command","content":"same"}
+{"kind":"message","role":"user","input_source":"external_agent","input_client":"codex","content":"same"}
+{"kind":"message","role":"user","input_source":"external_agent","input_client":"antigravity","content":"same"}
+{"kind":"message","role":"user","input_source":"external_agent","input_client":"claude_code","content":"same"}
+{"kind":"message","role":"user","input_source":"external_agent","input_client":"unlisted","content":"same"}
 {"kind":"message","role":"user","content":"same"}
 {"kind":"message","role":"user","input_source":"later","content":"same"}"#, 10);
     assert_eq!(
         messages.iter().map(|m| m.source).collect::<Vec<_>>(),
         [
-            Some(ExternalAgent),
+            Some(ExternalAgent { input_client: None }),
             Some(Desktop),
-            Some(ExternalAgent),
+            Some(ExternalAgent { input_client: None }),
+            Some(ExternalAgent {
+                input_client: Some(InputClient::Codex)
+            }),
+            Some(ExternalAgent {
+                input_client: Some(InputClient::Antigravity)
+            }),
+            Some(ExternalAgent {
+                input_client: Some(InputClient::ClaudeCode)
+            }),
+            Some(ExternalAgent {
+                input_client: Some(InputClient::Unknown)
+            }),
             None,
             None
         ]
     );
     assert_eq!(messages[2].role, Role::Command);
     assert_ne!(content_hash(&messages[0]), content_hash(&messages[1]));
+    assert_ne!(content_hash(&messages[3]), content_hash(&messages[4]));
 }
 
 #[test]

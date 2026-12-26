@@ -87,7 +87,6 @@ impl RootAgentClient {
             .with_parts(parts)
             .with_reasoning_effort(reasoning_effort);
         if let Some(schema) = response_schema {
-            validate_response_schema(&schema).context("invalid per-turn response_schema")?;
             record = record.with_response_schema(schema);
         }
         let submission_id = record.submission_id.clone();
@@ -97,6 +96,9 @@ impl RootAgentClient {
 
     /// Submit an encoded [`UserInputRecord`] to `io/input`.
     pub async fn submit_record(&self, record: &UserInputRecord) -> Result<()> {
+        if let Some(schema) = &record.response_schema {
+            validate_response_schema(schema).context("invalid per-turn response_schema")?;
+        }
         let path = format!("{}/io/input", self.agent_path);
         self.shell
             .write(&path, &record.encode_payload()?)

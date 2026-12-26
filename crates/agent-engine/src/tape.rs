@@ -88,8 +88,8 @@ pub enum Message {
         /// Historical route only. Restoring a message never dispatches its contents.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         input_intent: Option<alan_agent_protocol::InputIntent>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        input_source: Option<alan_agent_protocol::InputSource>,
+        #[serde(flatten)]
+        input_source: Option<alan_agent_protocol::InputOrigin>,
     },
 
     /// Assistant output (content + optional tool call requests).

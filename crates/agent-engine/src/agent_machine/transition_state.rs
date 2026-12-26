@@ -86,7 +86,7 @@ pub(crate) enum DeferredRuntimeAction {
 pub(super) struct MachineTransitionState {
     /// Identifier of the submission currently accepted by this Machine.
     current_submission_id: Option<String>,
-    pub(super) input_source: Option<alan_agent_protocol::InputSource>,
+    pub(super) input_source: Option<alan_agent_protocol::InputOrigin>,
     related_submission_ids: Vec<String>,
     /// Cancellation performed by the transition, independent of later control signals.
     submission_cancelled: bool,
@@ -189,7 +189,7 @@ impl AgentMachine {
         self.transition_state.submission_cancelled
     }
 
-    pub(crate) fn input_source(&self) -> Option<alan_agent_protocol::InputSource> {
+    pub(crate) fn input_source(&self) -> Option<alan_agent_protocol::InputOrigin> {
         self.transition_state.input_source
     }
 
@@ -201,7 +201,7 @@ impl AgentMachine {
     pub(crate) fn accept_steering_submission(
         &mut self,
         submission_id: String,
-        source: Option<alan_agent_protocol::InputSource>,
+        source: Option<alan_agent_protocol::InputOrigin>,
     ) {
         self.transition_state.input_source = source;
         if let Some(previous) = self

@@ -55,6 +55,24 @@ fn host_status_rejects_zero_pid() {
 }
 
 #[test]
+fn client_attribution_is_optional_for_older_processless_hosts() {
+    let mut status: HostStatus = serde_json::from_value(serde_json::json!({
+        "version": STATUS_VERSION,
+        "local_attachment_protocol_version": 4,
+        "boot_id": Uuid::new_v4(),
+        "pid": 1,
+        "readiness": "ready",
+        "socket": "/test/namespace.ap.sock"
+    }))
+    .unwrap();
+    assert!(status.supports_processless_attachment());
+    assert!(status.supports_project_mount());
+    assert!(!status.supports_input_client());
+    status.local_attachment_protocol_version = LOCAL_ATTACHMENT_PROTOCOL_VERSION;
+    assert!(status.supports_input_client());
+}
+
+#[test]
 fn legacy_host_status_requires_an_explicit_restart_for_processless_attach() {
     let paths = HostEndpointPaths::from_runtime_dir(&std::env::temp_dir()).unwrap();
     let status: HostStatus = serde_json::from_value(serde_json::json!({

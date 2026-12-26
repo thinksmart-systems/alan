@@ -103,6 +103,7 @@ impl NamespaceAgentFiles {
     pub async fn read_next_input_submission(&self, mode: InputMode) -> Result<Submission> {
         let message = self.read_next_input_payload().await?;
         if let Some(record) = UserInputRecord::decode_payload(message.as_bytes())? {
+            let input_source = record.origin();
             if let Some(schema) = record.response_schema {
                 self.submission_response_schemas
                     .lock()
@@ -122,7 +123,7 @@ impl NamespaceAgentFiles {
                 .then(|| ContentPart::text(record.body));
             let parts = text_part.into_iter().chain(record.parts).collect();
             return Ok(Submission {
-                input_source: record.input_source,
+                input_source,
                 id: record.submission_id,
                 intent: record.intent,
                 op: Op::Input {
