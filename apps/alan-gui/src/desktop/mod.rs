@@ -160,17 +160,7 @@ impl Desktop {
             {
                 return None;
             }
-            let draft = self.board.with(|b| b.tile(id)?.launch_preview.clone());
-            // A write acknowledgement can arrive before the first snapshot.
-            // Keep its text visible until the transcript can show that write.
-            if draft.is_some() || i.snap_current() {
-                return draft;
-            }
-            let agent = i.agent_path();
-            i.writes
-                .iter()
-                .find(|w| w.agent == agent && w.creation.is_none() && !w.preview.is_empty())
-                .map(|w| w.preview.clone())
+            self.board.with(|b| b.tile(id)?.launch_preview.clone())
         })?
     }
 

@@ -694,14 +694,23 @@ impl Store {
                 let prev_wm = self.live_watermarks.with(|m| m.get(&key).copied());
                 let mut cleared = None;
                 let browser_snap = snap.browser.clone();
+                // Write and completion acknowledgements can both outrun Tape.
+                // The transcript can take over only when its content arrives.
+                let mut ready_agent = None;
                 self.edit(&key, |i| {
                     if let Some(wm) = prev_wm {
                         i.output_watermark = i.output_watermark.max(wm);
                     }
                     if i.apply_snapshot(*snap, epoch) {
                         cleared = Some(i.output_watermark);
+                        if !i.snap.messages.is_empty() || i.snap.child_issue.is_some() {
+                            ready_agent = Some(i.snap.agent.clone());
+                        }
                     }
                 });
+                if let Some(agent) = ready_agent {
+                    self.retire_launch_preview(&key, &agent);
+                }
                 if let Some(wm) = cleared {
                     self.clear_live_for(&key, Some(wm));
                 }
@@ -761,6 +770,9 @@ impl Store {
                 if !attached {
                     return;
                 }
+                if status != alan_agent_protocol::UiInputStatus::Completed {
+                    self.retire_launch_preview(&key, &agent);
+                }
                 if let Some(body) = missed_steer {
                     self.park_missed_steer(key, agent, body);
                     return;
@@ -792,7 +804,9 @@ impl Store {
                 });
             }
             Update::InputWritten { key, write } => {
-                self.retire_launch_preview(&key, &write.agent);
+                if write.uncertain {
+                    self.retire_launch_preview(&key, &write.agent);
+                }
                 let uncertain = write.uncertain;
                 let id = write.id.clone();
                 self.edit(&key, |i| {

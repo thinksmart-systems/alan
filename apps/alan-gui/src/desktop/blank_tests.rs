@@ -346,7 +346,7 @@ fn finish_blank_migrates_prompt_history_and_drops_draft_chip_scope() {
 }
 
 #[test]
-fn scoped_launch_keeps_one_tile_and_preview_until_worker_receipt() {
+fn scoped_launch_keeps_one_tile_until_tape_takes_over() {
     let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
         let store = Store::new();
         crate::desktop::install(store);
@@ -396,6 +396,24 @@ fn scoped_launch_keeps_one_tile_and_preview_until_worker_receipt() {
         store
             .instances
             .update(|list| list[0].snap.agent = "/agent/9".into());
+        store.apply_batch(vec![crate::worker::Update::InputEnded {
+            key: "boot".into(),
+            agent: "/agent/9".into(),
+            id: "job".into(),
+            status: alan_agent_protocol::UiInputStatus::Completed,
+            missed_steer: None,
+        }]);
+        assert_eq!(d.launch_preview(store,id).as_deref(),Some("read project rules"));
+        let epoch = store.instances.get()[0].focus_epoch;
+        store.apply_batch(vec![crate::worker::Update::Snapshot {
+            key: "boot".into(), epoch,
+            snap: Box::new(crate::client::Snapshot {
+                agent: "/agent/9".into(),
+                messages: crate::model::parse_tape(br#"{"kind":"message","role":"user","submission_id":"job","content":"read project rules"}"#,1),
+                ..Default::default()
+            })
+        }]);
+        assert!(d.board.get().tile(id).unwrap().launch_preview.is_none());
         assert!(d.launch_preview(store, id).is_none());
         store.open_agent("boot".into(), "/agent/9".into(), true);
         assert_eq!(d.board.get().visible().count(), 2);
