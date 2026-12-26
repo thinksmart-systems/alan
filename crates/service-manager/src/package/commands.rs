@@ -17,6 +17,58 @@ use super::{
     snapshots_from_mcp_json_with_pins, validate_package_id,
 };
 
+/// RAII guard that atomically reserves a `request_id` in `in_flight_requests` before command
+/// dispatch and transitions it into `results` in a single `state` lock acquisition on completion.
+///
+/// If execution unwinds unexpectedly (panic) before `complete`, `Drop` removes the in-flight
+/// reservation so the table cannot leak or wedge.
+struct RequestReservation<'a> {
+    service: &'a PackageService,
+    request_id: String,
+    finished: bool,
+}
+
+impl<'a> RequestReservation<'a> {
+    fn acquire(service: &'a PackageService, request_id: String) -> Result<Self> {
+        let mut state = service.state.lock().unwrap_or_else(|e| e.into_inner());
+        ensure!(
+            !state.results.contains_key(&request_id)
+                && !state.in_flight_requests.contains(&request_id),
+            "duplicate package request id"
+        );
+        state.in_flight_requests.insert(request_id.clone());
+        Ok(Self {
+            service,
+            request_id,
+            finished: false,
+        })
+    }
+
+    fn complete(mut self, result: PackageCommandResult) {
+        let mut state = self.service.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight_requests.remove(&self.request_id);
+        state.status = format!("{}:{}", result.action, result.message);
+        if !state.results.contains_key(&self.request_id) {
+            state.result_order.push(self.request_id.clone());
+        }
+        state.results.insert(self.request_id.clone(), result);
+        while state.result_order.len() > MAX_RESULTS {
+            let oldest = state.result_order.remove(0);
+            state.results.remove(&oldest);
+        }
+        self.finished = true;
+    }
+}
+
+impl Drop for RequestReservation<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let mut state = self.service.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.in_flight_requests.remove(&self.request_id);
+        }
+    }
+}
+
 impl PackageService {
     /// Executes a validated global Quartermaster command.
     ///
@@ -26,7 +78,7 @@ impl PackageService {
     pub fn execute(&self, command: PackageCommand) -> Result<PackageCommandResult> {
         validate_command(&command)?;
         let request_id = command.request_id().to_string();
-        self.ensure_fresh_request_id(&request_id)?;
+        let reservation = RequestReservation::acquire(self, request_id.clone())?;
         let action = command.action().to_string();
 
         let attempted = match command {
@@ -195,7 +247,7 @@ impl PackageService {
                 bounded_error_message(&error),
             )
         });
-        self.record_result(result.clone());
+        reservation.complete(result.clone());
         Ok(result)
     }
 
@@ -209,7 +261,6 @@ impl PackageService {
         command: PackageItemCommand,
     ) -> Result<PackageCommandResult> {
         validate_package_id(package_id)?;
-        let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
         let (explicit_req_id, action) = match &command {
             PackageItemCommand::Enable { request_id, .. } => (request_id.clone(), "enable"),
             PackageItemCommand::Disable { request_id, .. } => (request_id.clone(), "disable"),
@@ -231,13 +282,15 @@ impl PackageService {
                 (request_id.clone(), "reject_upgrade")
             }
         };
-        if let Some(req_id) = explicit_req_id.as_deref() {
+        let reservation = if let Some(req_id) = explicit_req_id.as_deref() {
             validate_request_id(req_id)?;
-            self.ensure_fresh_request_id(req_id)?;
-        }
+            Some(RequestReservation::acquire(self, req_id.to_string())?)
+        } else {
+            None
+        };
         let request_id = explicit_req_id
-            .clone()
             .unwrap_or_else(|| format!("pkg-{action}-{}", uuid::Uuid::new_v4().simple()));
+        let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
 
         let outcome = self.refresh().and_then(|_tx| match command {
             PackageItemCommand::Enable {
@@ -345,8 +398,8 @@ impl PackageService {
 
         match outcome {
             Ok(result) => {
-                if explicit_req_id.is_some() {
-                    self.record_result(result.clone());
+                if let Some(reservation) = reservation {
+                    reservation.complete(result.clone());
                 } else {
                     self.state.lock().unwrap_or_else(|e| e.into_inner()).status =
                         format!("{}:{}", result.action, result.message);
@@ -354,8 +407,8 @@ impl PackageService {
                 Ok(result)
             }
             Err(error) => {
-                if explicit_req_id.is_some() {
-                    self.record_result(PackageCommandResult::base(
+                if let Some(reservation) = reservation {
+                    reservation.complete(PackageCommandResult::base(
                         request_id,
                         false,
                         action,
@@ -397,26 +450,7 @@ impl PackageService {
         Ok(found.review.staged_id.clone())
     }
 
-    fn ensure_fresh_request_id(&self, request_id: &str) -> Result<()> {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        ensure!(
-            !state.results.contains_key(request_id),
-            "duplicate package request id"
-        );
-        Ok(())
-    }
-
-    fn record_result(&self, result: PackageCommandResult) {
-        let request_id = result.request_id.clone();
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.status = format!("{}:{}", result.action, result.message);
-        state.result_order.push(request_id.clone());
-        state.results.insert(request_id, result);
-        while state.result_order.len() > MAX_RESULTS {
-            let oldest = state.result_order.remove(0);
-            state.results.remove(&oldest);
-        }
-    }
+    // Request IDs are atomically reserved before dispatch via `RequestReservation`.
 
     fn stage_preview(
         &self,

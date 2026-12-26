@@ -1,7 +1,7 @@
 //! Package Service (Quartermaster): unified composable package ownership, lifecycle,
 //! three-state Root bindings, and hierarchical `/mnt/package` `aP` FileServer (ADR-0074).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 #[cfg(test)]
 use std::path::Path;
@@ -94,6 +94,7 @@ struct State {
     root_bindings: BTreeMap<String, RootPackageBinding>,
     taps: BTreeMap<String, remote::StoredTapRecord>,
     staged: BTreeMap<String, remote::StoredStagedEntry>,
+    in_flight_requests: BTreeSet<String>,
     results: BTreeMap<String, PackageCommandResult>,
     result_order: Vec<String>,
     status: String,
@@ -291,6 +292,7 @@ impl PackageService {
                 root_bindings: BTreeMap::new(),
                 taps,
                 staged: BTreeMap::new(),
+                in_flight_requests: BTreeSet::new(),
                 results: BTreeMap::new(),
                 result_order: Vec::new(),
                 status: "ready".to_string(),
@@ -324,6 +326,7 @@ impl PackageService {
                 root_bindings: initial_bindings,
                 taps,
                 staged,
+                in_flight_requests: BTreeSet::new(),
                 results: BTreeMap::new(),
                 result_order: Vec::new(),
                 status: "ready".to_string(),
