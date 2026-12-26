@@ -4,32 +4,46 @@ use super::{
     invoke::{Owner, Port, Slot},
 };
 use crate::{
-    LocalEntryService, McpPackageExport, PackageExportKind, PackageReferenceLease, PackageService,
-    ProcessLaunchContext, RootPackageBinding, temporary_store::TemporaryStore,
+    FileserverMountAccess, LocalEntryService, McpPackageExport, PackageReferenceLease,
+    PackageService, ProcessLaunchContext, RootBindingMode, RootPackageBinding,
+    temporary_store::TemporaryStore,
 };
-use alan_agent_engine::tools::{Sandbox, SandboxSpec};
+use alan_agent_engine::tools::{Sandbox, SandboxSpec, ToolSecretResolver};
 use alan_ap::InProcessTransport;
 use alan_kernel::{Access, Namespace, Resolved};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
 
 #[derive(Clone)]
 pub(crate) struct Bridge {
-    binding: RootPackageBinding,
+    binding: Option<RootPackageBinding>,
+    package_id: String,
     service: Arc<PackageService>,
     lease: Arc<PackageReferenceLease>,
     export: McpPackageExport,
+    allow_network: bool,
+    secret_resolver: Option<Arc<dyn ToolSecretResolver>>,
     endpoint: Option<InProcessTransport>,
     slot: Option<Slot>,
 }
 
 impl Bridge {
     fn current(&self) -> bool {
-        let id = &self.binding.package_id;
-        self.service.resolve(id).is_ok_and(|record| {
+        let id = &self.package_id;
+        let rev_ok = self.service.resolve(id).is_ok_and(|record| {
             record.revision == self.lease.record().revision
-                && record.mcp_exports.contains(&self.export)
-        }) && self.service.root_binding(id).ok().flatten().as_ref() == Some(&self.binding)
+                && record
+                    .facets
+                    .mcp_services()
+                    .any(|svc| svc.as_mcp_export().as_ref() == Some(&self.export))
+        });
+        if !rev_ok {
+            return false;
+        }
+        match &self.binding {
+            Some(binding) => self.service.root_binding(id).ok().flatten().as_ref() == Some(binding),
+            None => true,
+        }
     }
 
     pub(crate) fn owns(&self, mount: &Resolved) -> bool {
@@ -56,7 +70,13 @@ impl Bridge {
 
     fn fresh(&self) -> Result<InProcessTransport> {
         let scratch = TemporaryStore::new("mcp-discovery")?;
-        let config = super::server_config(&self.lease, &self.export, scratch.path())?;
+        let config = super::server_config(
+            &self.lease,
+            &self.export,
+            scratch.path(),
+            self.allow_network,
+            self.secret_resolver.as_deref(),
+        )?;
         let sandbox = Sandbox::from_spec(SandboxSpec::seed(scratch.path().to_owned()));
         let mut pinned = self.clone();
         pinned.discovery_only();
@@ -65,12 +85,17 @@ impl Bridge {
             let _keep = &scratch;
             pinned.current() && slot.as_ref().is_none_or(Slot::bound)
         });
+        let grant_ts = self
+            .binding
+            .as_ref()
+            .map(|b| b.updated_at.to_rfc3339())
+            .unwrap_or_else(|| self.lease.record().updated_at.to_rfc3339());
         let port = self.slot.clone().map(|owner| {
             Arc::new(Port {
                 owner,
-                package: self.binding.package_id.clone(),
+                package: self.package_id.clone(),
                 revision: self.lease.record().revision.clone(),
-                grant: self.binding.updated_at.to_rfc3339(),
+                grant: grant_ts,
                 connection: format!("{}:{}", self.lease.record().revision, self.export.server_id),
                 server: config.server_id.clone(),
                 capability: config.capability,
@@ -91,6 +116,8 @@ impl Bridge {
     }
 }
 
+/// Mounts all `protocol = "mcp"` services in `binding.package_id` exclusively through `mcp2fs`
+/// at `/mnt/mcp/<id>/` (`ReadOnly` for discovery, `ReadWrite` for policy/HITE-governed `call`).
 pub(crate) fn stage(
     service: &Arc<PackageService>,
     binding: &RootPackageBinding,
@@ -100,23 +127,36 @@ pub(crate) fn stage(
 ) -> Result<()> {
     let lease = service.acquire(&binding.package_id)?;
     ensure!(
-        binding.fileserver.is_none() && lease.record().export_kind == PackageExportKind::Mcp,
-        "invalid mcp2fs binding"
+        binding.mode == RootBindingMode::Active && lease.record().facets.has_mcp_services(),
+        "invalid mcp2fs binding for `{}`",
+        binding.package_id
     );
+    let allow_calls = binding.access == FileserverMountAccess::ReadWrite;
+    let durable_binding = service
+        .root_binding(&binding.package_id)
+        .ok()
+        .flatten()
+        .filter(|stored| stored == binding);
     let mut pending = Vec::new();
-    for export in &lease.record().mcp_exports {
+    for svc in lease.record().facets.mcp_services() {
+        let export = svc
+            .as_mcp_export()
+            .with_context(|| format!("invalid mcp service `{}`", svc.id))?;
         let path = format!("/mnt/mcp/{}", export.server_id);
         ensure!(
             system.union_at(&path).is_empty() && !context.mcp_mounts.contains_key(&path),
-            "duplicate MCP server mount"
+            "duplicate MCP server mount `{path}`"
         );
         let bridge = Bridge {
-            binding: binding.clone(),
+            binding: durable_binding.clone(),
+            package_id: binding.package_id.clone(),
             service: service.clone(),
             lease: lease.clone(),
-            export: export.clone(),
+            export,
+            allow_network: svc.allow_network && binding.allow_network,
+            secret_resolver: context.tool_secret_resolver.clone(),
             endpoint: None,
-            slot: (binding.mode == crate::RootBindingMode::Mcp2fsCalls).then(Slot::default),
+            slot: allow_calls.then(Slot::default),
         };
         ensure!(bridge.current(), "MCP authorization changed");
         let client = bridge.fresh()?;
@@ -124,6 +164,41 @@ pub(crate) fn stage(
     }
     for (path, bridge, client) in pending {
         login.mount_service(&path, client, bridge.access());
+        context.mcp_mounts.insert(path, bridge);
+    }
+    Ok(())
+}
+
+/// Mounts all `protocol = "mcp"` services in `lease` read-only at `/mnt/mcp/<id>/` on a single
+/// Process launch context (zero startup prompt tool registration).
+pub(crate) fn mount_readonly_on_context(
+    service: &Arc<PackageService>,
+    lease: &Arc<PackageReferenceLease>,
+    context: &mut ProcessLaunchContext,
+    allow_network: bool,
+) -> Result<()> {
+    let package_id = &lease.record().id;
+    for svc in lease.record().facets.mcp_services() {
+        let export = svc
+            .as_mcp_export()
+            .with_context(|| format!("invalid mcp service `{}`", svc.id))?;
+        let path = format!("/mnt/mcp/{}", export.server_id);
+        ensure!(
+            context.namespace.union_at(&path).is_empty() && !context.mcp_mounts.contains_key(&path),
+            "duplicate MCP server mount `{path}`"
+        );
+        let mut bridge = Bridge {
+            binding: None,
+            package_id: package_id.clone(),
+            service: service.clone(),
+            lease: lease.clone(),
+            export,
+            allow_network: svc.allow_network && allow_network,
+            secret_resolver: context.tool_secret_resolver.clone(),
+            endpoint: None,
+            slot: None,
+        };
+        bridge.mount(&mut context.namespace, &path)?;
         context.mcp_mounts.insert(path, bridge);
     }
     Ok(())

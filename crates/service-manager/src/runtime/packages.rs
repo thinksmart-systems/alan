@@ -6,11 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use alan_agent_engine::TrustPosture;
-use alan_agent_engine::runtime::mcp::McpServerSession;
 use alan_agent_engine::runtime::tool_packages::{
     PackagedTool, ToolExecutionHints, ToolPackageManifest,
 };
-use alan_agent_engine::tools::{ReifiedMountAccess, Sandbox, SandboxHostMount, SandboxSpec, Tool};
+use alan_agent_engine::tools::{ReifiedMountAccess, SandboxHostMount, Tool};
 use alan_agent_engine::{
     ProcessPackageKind, ProcessPackageReference, ProcessPackageSkillReference,
 };
@@ -25,9 +24,8 @@ use crate::runtime::packages_fileserver::{
     apply_explicit_fileserver_grant_dirs, configure_desktop_fileserver_discovery,
 };
 use crate::{
-    McpPackageExport, PackageExportKind, PackageKind, PackageReferenceLease, PackageService,
-    PackageSnapshot, PackageSnapshotEntry, RootBindingMode, RootFileserverActivation,
-    RootPackageBinding, ToolPackageExport,
+    PackageKind, PackageReferenceLease, PackageService, PackageSnapshot, PackageSnapshotEntry,
+    RootBindingMode, RootFileserverActivation, RootPackageBinding, ToolPackageExport,
 };
 
 const GITHUB_FILESERVER_PACKAGE_ID: &str = "github-fileserver";
@@ -116,6 +114,9 @@ pub(crate) fn namespace_with_package_references(
             Access::ReadOnly,
         );
     }
+    for (path, handle) in &launch_context.package_manual_mounts {
+        base.mount(path, handle.clone(), Access::ReadOnly);
+    }
     for (name, manifest_bytes) in &launch_context.packaged_tool_manifests {
         base.mount(
             &format!("/bin/{name}"),
@@ -152,21 +153,17 @@ fn namespace_paths_overlap(left: &str, right: &str) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PackageProjectionMode {
-    SkillsOnly,
-    Full,
+    ManualsOnly,
+    Full { allow_network: bool },
 }
 
 struct AcquiredPackageProjection {
     lease: Arc<PackageReferenceLease>,
-    namespace_root: String,
-    handle: InProcessTransport,
-    kind: ProcessPackageKind,
-    skills: Vec<ProcessPackageSkillReference>,
-    mcp_exports: Vec<McpPackageExport>,
+    has_mcp_services: bool,
 }
 
-/// Synchronously projects read-only Skills (including Companion Skills) onto `launch_context`
-/// without projecting packaged Tools or starting MCP/Fileserver runtimes.
+/// Synchronously projects read-only manuals (`/man/<pkg>` and `/lib/pkg/<pkg>`) onto
+/// `launch_context` without projecting `/bin` commands or starting services.
 pub(crate) fn project_package_skills_only(
     package_service: &Arc<PackageService>,
     launch_context: &mut ProcessLaunchContext,
@@ -177,87 +174,58 @@ pub(crate) fn project_package_skills_only(
         package_service,
         &mut staged,
         package_id,
-        PackageProjectionMode::SkillsOnly,
+        PackageProjectionMode::ManualsOnly,
     )?;
     staged.retain_authority(acquired.lease);
     *launch_context = staged;
     Ok(())
 }
 
-/// Synchronously projects `skill`, `tool`, `provider`, and Companion Skills for boot/spawn contexts.
+/// Synchronously projects manuals (`/man/<pkg>`, `/lib/pkg/<pkg>`) and commands (`/bin/<cmd>`).
 pub(crate) fn project_package_reference(
     package_service: &Arc<PackageService>,
     launch_context: &mut ProcessLaunchContext,
     package_id: &str,
 ) -> Result<()> {
-    let mut staged = launch_context.clone();
-    let acquired = project_package_sync_inner(
-        package_service,
-        &mut staged,
-        package_id,
-        PackageProjectionMode::Full,
-    )?;
-    if !acquired.mcp_exports.is_empty() {
-        bail!(
-            "MCP package `{package_id}` requires async projection (`project_package_reference_async`)"
-        );
-    }
-    staged.retain_authority(acquired.lease);
-    *launch_context = staged;
-    Ok(())
+    project_package_reference_with_network(package_service, launch_context, package_id, true)
 }
 
-/// Explicitly resolves `package_id` from `package_service` and projects its exports (Skills and
-/// Companion Skills into `/lib/pkg/<id>`, packaged Tools into `/bin/<name>` + `/lib/exec/<name>/manifest`,
-/// and MCP tools into `/bin/mcp_<server>_<tool>` + `/lib/exec/.../manifest`) onto `launch_context`.
-pub(crate) async fn project_package_reference_async(
+pub(crate) fn project_package_reference_with_network(
     package_service: &Arc<PackageService>,
     launch_context: &mut ProcessLaunchContext,
     package_id: &str,
+    allow_network: bool,
 ) -> Result<()> {
     let mut staged = launch_context.clone();
     let acquired = project_package_sync_inner(
         package_service,
         &mut staged,
         package_id,
-        PackageProjectionMode::Full,
+        PackageProjectionMode::Full { allow_network },
     )?;
-    for mcp_export in &acquired.mcp_exports {
-        let scratch = crate::temporary_store::TemporaryStore::new("mcp-discovery")?;
-        let scratch_dir = scratch.path().to_path_buf();
-        let server_config = crate::mcpfs::server_config(&acquired.lease, mcp_export, &scratch_dir)?;
-        let discovery_sandbox = Sandbox::from_spec(SandboxSpec::seed(scratch_dir));
-        let session = Arc::new(McpServerSession::new(server_config));
-        let discovered = session
-            .discover_tools(&discovery_sandbox, "launch-scope")
-            .await
-            .with_context(|| {
-                format!(
-                    "discover MCP tools for `{}` in package `{package_id}`",
-                    mcp_export.server_id
-                )
-            })?;
-        for projected in discovered {
-            let manifest = projected.manifest()?;
-            mount_projected_tool(&mut staged, projected, &manifest)?;
-        }
-        staged.retain_authority(Arc::new(scratch));
-        staged.retain_authority(session);
-    }
-
-    if !acquired.mcp_exports.is_empty() {
-        staged.add_package_reference(ProcessPackageReference::new(
-            package_id,
-            &acquired.lease.record().revision,
-            acquired.kind,
-            &acquired.namespace_root,
-            acquired.skills,
-            acquired.handle,
-        )?);
+    if acquired.has_mcp_services {
+        crate::mcpfs::binding::mount_readonly_on_context(
+            package_service,
+            &acquired.lease,
+            &mut staged,
+            allow_network,
+        )?;
     }
     staged.retain_authority(acquired.lease);
     *launch_context = staged;
     Ok(())
+}
+
+/// Explicitly resolves `package_id` from `package_service` and projects its facets
+/// (manuals at `/man/<pkg>` + `/lib/pkg/<pkg>`, commands at `/bin/<name>`, and any
+/// `protocol = "mcp"` services strictly via read-only `mcp2fs` at `/mnt/mcp/<id>`
+/// with zero startup prompt tool injection).
+pub(crate) async fn project_package_reference_async(
+    package_service: &Arc<PackageService>,
+    launch_context: &mut ProcessLaunchContext,
+    package_id: &str,
+) -> Result<()> {
+    project_package_reference(package_service, launch_context, package_id)
 }
 
 fn collect_skill_references(
@@ -265,7 +233,8 @@ fn collect_skill_references(
     lease: &PackageReferenceLease,
 ) -> Result<Vec<ProcessPackageSkillReference>> {
     record
-        .exports
+        .facets
+        .manuals
         .iter()
         .map(|export| {
             ProcessPackageSkillReference::new(
@@ -287,7 +256,7 @@ fn collect_package_script_projections(
     };
     let record = lease.record();
     let mut candidates = Vec::new();
-    for export in &record.exports {
+    for export in &record.facets.manuals {
         let trimmed = export.root.trim_matches('/');
         if !trimmed.is_empty() {
             candidates.push(format!("{trimmed}/scripts"));
@@ -410,6 +379,14 @@ fn project_package_sync_inner(
     launch_context
         .namespace
         .mount(&namespace_root, handle.clone(), Access::ReadOnly);
+    if record.facets.has_manuals() {
+        let man_handle = InProcessTransport::new(lease.manuals_file_server()?);
+        let man_path = format!("/man/{package_id}");
+        launch_context
+            .namespace
+            .mount(&man_path, man_handle.clone(), Access::ReadOnly);
+        launch_context.add_package_manual_mount(man_path, man_handle);
+    }
     let kind = match record.kind {
         crate::PackageKind::Preinstalled => ProcessPackageKind::Preinstalled,
         crate::PackageKind::Installed => ProcessPackageKind::Installed,
@@ -420,46 +397,23 @@ fn project_package_sync_inner(
         &namespace_root,
     )?);
 
-    let mcp_exports = match (mode, record.export_kind) {
-        (PackageProjectionMode::SkillsOnly, _) => Vec::new(),
-        (PackageProjectionMode::Full, PackageExportKind::Skill) => Vec::new(),
-        (PackageProjectionMode::Full, PackageExportKind::Tool) => {
-            for tool_export in &record.tool_exports {
-                project_packaged_tool(launch_context, &lease, tool_export)?;
-            }
-            Vec::new()
+    if let PackageProjectionMode::Full { allow_network } = mode {
+        for tool_export in &record.facets.commands {
+            project_packaged_tool(launch_context, &lease, tool_export, allow_network)?;
         }
-        (PackageProjectionMode::Full, PackageExportKind::Mcp) => {
-            return Ok(AcquiredPackageProjection {
-                lease,
-                namespace_root,
-                handle,
-                kind,
-                skills,
-                mcp_exports: record.mcp_exports,
-            });
-        }
-        (
-            PackageProjectionMode::Full,
-            PackageExportKind::Provider | PackageExportKind::Fileserver,
-        ) => Vec::new(),
-    };
+    }
 
     launch_context.add_package_reference(ProcessPackageReference::new(
         package_id,
         &record.revision,
         kind,
         &namespace_root,
-        skills.clone(),
-        handle.clone(),
+        skills,
+        handle,
     )?);
     Ok(AcquiredPackageProjection {
+        has_mcp_services: record.facets.has_mcp_services(),
         lease,
-        namespace_root,
-        handle,
-        kind,
-        skills,
-        mcp_exports,
     })
 }
 
@@ -467,8 +421,15 @@ fn project_packaged_tool(
     launch_context: &mut ProcessLaunchContext,
     lease: &PackageReferenceLease,
     tool_export: &ToolPackageExport,
+    binding_allow_network: bool,
 ) -> Result<()> {
     let executable = lease.content_file_path(&tool_export.entrypoint)?;
+    let effective_network = tool_export.allow_network && binding_allow_network;
+    let effective_network_domains = if effective_network {
+        tool_export.network_domains.clone()
+    } else {
+        Vec::new()
+    };
     let manifest = ToolPackageManifest {
         version: ToolPackageManifest::schema_version(),
         name: tool_export.name.clone(),
@@ -481,12 +442,12 @@ fn project_packaged_tool(
             arguments: tool_export.arguments.clone(),
             result: "stdout_json".to_string(),
         },
-        network_domains: tool_export.network_domains.clone(),
+        network_domains: effective_network_domains,
         required_secrets: tool_export.required_secrets.clone(),
         required_adc: tool_export.required_adc.clone(),
     };
     let tool = Arc::new(
-        PackagedTool::new(manifest.clone(), executable, tool_export.allow_network)?
+        PackagedTool::new(manifest.clone(), executable, effective_network)?
             .with_optional_secret_resolver(launch_context.tool_secret_resolver.clone()),
     );
     mount_projected_tool(launch_context, tool, &manifest)
@@ -661,14 +622,16 @@ pub fn prepare_fileserver_launch_grant(
     let allow_host_gh_token =
         package_id == "github-fileserver" && service_id == "github" && allow_network;
 
-    Ok(FileserverLaunchGrant::new(package_id)
+    let mut grant = FileserverLaunchGrant::new(package_id)
         .with_mount_access(access.into_kernel_access())
         .with_allow_network(allow_network)
         .with_allow_local_unix_sockets(allow_local_unix_sockets)
         .with_allow_host_gh_token(allow_host_gh_token)
         .with_trust_posture(trust_posture)
         .with_host_mounts(host_mounts)
-        .with_runtime_env(runtime_env))
+        .with_runtime_env(runtime_env);
+    grant.expected_service_id = Some(service_id.to_string());
+    Ok(grant)
 }
 
 #[allow(
@@ -756,50 +719,51 @@ async fn apply_single_root_binding(
 ) -> Result<()> {
     let record = package_service.resolve(&binding.package_id)?;
     match binding.mode {
-        RootBindingMode::Mcp2fs | RootBindingMode::Mcp2fsCalls => crate::mcpfs::binding::stage(
-            package_service,
-            binding,
-            &system_namespace.snapshot(),
-            local_entry,
-            launch_context,
-        ),
-        RootBindingMode::SkillsOnly => {
-            if !record.exports.is_empty() {
+        RootBindingMode::Catalog => Ok(()),
+        RootBindingMode::Manuals => {
+            if record.facets.has_manuals() {
                 project_package_skills_only(package_service, launch_context, &binding.package_id)?;
             }
             Ok(())
         }
-        RootBindingMode::Active => match record.export_kind {
-            PackageExportKind::Fileserver => {
-                let fs_export = record.fileserver_export.as_ref().with_context(|| {
-                    format!(
-                        "fileserver package `{}` lacks a fileserver export",
-                        binding.package_id
-                    )
-                })?;
-                let activation = binding.fileserver.clone().unwrap_or_default();
-                ensure!(
-                    !activation.allow_network || fs_export.allow_network,
-                    "fileserver package `{}` does not allow network access",
-                    binding.package_id
-                );
-                let grant = prepare_fileserver_launch_grant(
-                    &binding.package_id,
-                    &fs_export.service_id,
-                    &activation,
-                    trust_posture,
-                    None,
-                    None,
-                )?;
-                let status = fileserver_manager.start(grant).await?;
-                if let Err(err) = async {
-                    if !record.exports.is_empty() {
-                        project_package_skills_only(
-                            package_service,
-                            launch_context,
-                            &binding.package_id,
-                        )?;
-                    }
+        RootBindingMode::Active => {
+            let mut started_services = Vec::new();
+            let activation_res: Result<()> = async {
+                // 1. Project manuals (`/man/<pkg>`, `/lib/pkg/<pkg>`) and `/bin/<cmd>` commands.
+                if record.facets.has_commands() {
+                    let mut staged = launch_context.clone();
+                    let acquired = project_package_sync_inner(
+                        package_service,
+                        &mut staged,
+                        &binding.package_id,
+                        PackageProjectionMode::Full {
+                            allow_network: binding.allow_network,
+                        },
+                    )?;
+                    staged.retain_authority(acquired.lease);
+                    *launch_context = staged;
+                } else if record.facets.has_manuals() {
+                    project_package_skills_only(
+                        package_service,
+                        launch_context,
+                        &binding.package_id,
+                    )?;
+                }
+
+                // 2. Start & mount native `protocol = "ap"` FileServer services at `/mnt/<id>`.
+                for ap_service in record.facets.ap_services() {
+                    let mut activation = binding.activation_options();
+                    activation.allow_network = binding.allow_network && ap_service.allow_network;
+                    let grant = prepare_fileserver_launch_grant(
+                        &binding.package_id,
+                        &ap_service.id,
+                        &activation,
+                        trust_posture,
+                        None,
+                        None,
+                    )?;
+                    let status = fileserver_manager.start(grant).await?;
+                    started_services.push(status.service_id.clone());
                     fileserver_manager
                         .mount_into_namespace(
                             &status.service_id,
@@ -823,34 +787,31 @@ async fn apply_single_root_binding(
                         )
                         .await?;
                     local_entry.mount_service(&status.mount_path, transport, effective);
-                    Ok::<_, anyhow::Error>(())
                 }
-                .await
-                {
-                    let _ = fileserver_manager.stop(&status.service_id).await;
-                    return Err(err);
-                }
-                Ok(())
-            }
-            PackageExportKind::Tool | PackageExportKind::Mcp => {
-                project_package_reference_async(
-                    package_service,
-                    launch_context,
-                    &binding.package_id,
-                )
-                .await
-            }
-            PackageExportKind::Skill | PackageExportKind::Provider => {
-                if !record.exports.is_empty() {
-                    project_package_skills_only(
+
+                // 3. Stage `protocol = "mcp"` services exclusively through `mcp2fs` at `/mnt/mcp/<id>`.
+                if record.facets.has_mcp_services() {
+                    crate::mcpfs::binding::stage(
                         package_service,
+                        binding,
+                        &system_namespace.snapshot(),
+                        local_entry,
                         launch_context,
-                        &binding.package_id,
                     )?;
                 }
+
                 Ok(())
             }
-        },
+            .await;
+
+            if let Err(err) = activation_res {
+                for sid in started_services {
+                    let _ = fileserver_manager.stop(&sid).await;
+                }
+                return Err(err);
+            }
+            Ok(())
+        }
     }
 }
 

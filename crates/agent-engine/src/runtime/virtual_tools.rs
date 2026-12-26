@@ -7,6 +7,7 @@ use super::interaction_tools::{
     update_plan_tool_definition,
 };
 use super::mount_request_tool::request_mount_tool_definition;
+use super::package_control_tool::{search_packages_tool_definition, stage_package_tool_definition};
 use super::service_activation_tool::request_service_tool_definition;
 use super::subagent_tool::spawn_subagent_tool_definition;
 
@@ -14,6 +15,7 @@ pub(super) fn virtual_tool_definitions(
     include_delegated_skill: bool,
     include_subagent_spawn: bool,
     include_service_activation: bool,
+    include_package_control: bool,
 ) -> Vec<ToolDefinition> {
     let mut defs = vec![
         request_confirmation_tool_definition(),
@@ -31,6 +33,10 @@ pub(super) fn virtual_tool_definitions(
     if include_service_activation {
         defs.push(request_service_tool_definition());
     }
+    if include_package_control {
+        defs.push(search_packages_tool_definition());
+        defs.push(stage_package_tool_definition());
+    }
     defs
 }
 
@@ -40,7 +46,7 @@ mod definition_tests {
 
     #[test]
     fn definitions_exclude_optional_delegation_tools_by_default() {
-        let defs = virtual_tool_definitions(false, false, false);
+        let defs = virtual_tool_definitions(false, false, false, false);
         assert_eq!(defs.len(), 4);
         assert!(
             defs.iter()
@@ -73,11 +79,21 @@ mod definition_tests {
                 .iter()
                 .any(|definition| definition.name == "request_service")
         );
+        assert!(
+            !defs
+                .iter()
+                .any(|definition| definition.name == "search_packages")
+        );
+        assert!(
+            !defs
+                .iter()
+                .any(|definition| definition.name == "stage_package")
+        );
     }
 
     #[test]
     fn definitions_include_delegation_tools_when_supported() {
-        let defs = virtual_tool_definitions(true, false, false);
+        let defs = virtual_tool_definitions(true, false, false, false);
         assert!(
             defs.iter()
                 .any(|definition| definition.name == "invoke_delegated_skill")
@@ -96,8 +112,18 @@ mod definition_tests {
                 .iter()
                 .any(|definition| definition.name == "request_service")
         );
+        assert!(
+            !defs
+                .iter()
+                .any(|definition| definition.name == "search_packages")
+        );
+        assert!(
+            !defs
+                .iter()
+                .any(|definition| definition.name == "stage_package")
+        );
 
-        let root_defs = virtual_tool_definitions(true, true, true);
+        let root_defs = virtual_tool_definitions(true, true, true, true);
         assert!(
             root_defs
                 .iter()
@@ -107,6 +133,16 @@ mod definition_tests {
             root_defs
                 .iter()
                 .any(|definition| definition.name == "request_service")
+        );
+        assert!(
+            root_defs
+                .iter()
+                .any(|definition| definition.name == "search_packages")
+        );
+        assert!(
+            root_defs
+                .iter()
+                .any(|definition| definition.name == "stage_package")
         );
     }
 }

@@ -41,12 +41,18 @@ pub struct ServiceManagerConfig {
     pub tools: ToolRegistry,
     /// Whether to project Alan's built-in skills onto Agent Processes.
     pub include_builtin_skills: bool,
-    /// Durable Root package bindings loaded from System Store (`SkillsOnly` or `Active`).
+    /// Durable Root package bindings loaded from System Store (`Catalog`, `Manuals`, or `Active`).
     pub root_package_bindings: Vec<crate::RootPackageBinding>,
     /// Explicit per-invocation Root bindings (`--package` / `--fileserver`, fail-closed).
     pub explicit_root_package_bindings: Vec<crate::RootPackageBinding>,
     /// Optional Host-owned secret resolver hook for confined packaged Tool execution.
     pub tool_secret_resolver: Option<Arc<dyn alan_agent_engine::tools::ToolSecretResolver>>,
+    /// Optional read-only Host secret-readiness probe for `/mnt/package/installed/<pkg>/status`.
+    pub credential_probe: Option<Arc<dyn crate::CredentialProbe>>,
+    /// Optional isolated network-only Host [`crate::RemoteFetcher`] for signed Tap distribution.
+    pub remote_fetcher: Option<Arc<dyn crate::RemoteFetcher>>,
+    /// Optional hermetic override for the bundled `alan-official` Tap `(url, root_json)`.
+    pub official_tap_override: Option<(String, Vec<u8>)>,
     /// Optional Host-owned CoW/worktree isolation port for M8 Tier-3 workstreams.
     pub workspace_isolation_port: Option<Arc<dyn alan_agent_engine::WorkspaceIsolationPort>>,
     /// Optional explicit Boot Manifest override (defaults to [`BootManifest::system`]).
@@ -139,6 +145,9 @@ impl ServiceManagerConfig {
             root_package_bindings: Vec::new(),
             explicit_root_package_bindings: Vec::new(),
             tool_secret_resolver: None,
+            credential_probe: None,
+            remote_fetcher: None,
+            official_tap_override: None,
             workspace_isolation_port: None,
             boot_manifest: None,
             remote_access_enabled: false,
@@ -152,6 +161,28 @@ impl ServiceManagerConfig {
         resolver: Arc<dyn alan_agent_engine::tools::ToolSecretResolver>,
     ) -> Self {
         self.tool_secret_resolver = Some(resolver);
+        self
+    }
+
+    /// Attach a read-only Host [`crate::CredentialProbe`] for `/mnt/package` secret readiness.
+    pub fn with_credential_probe(mut self, probe: Arc<dyn crate::CredentialProbe>) -> Self {
+        self.credential_probe = Some(probe);
+        self
+    }
+
+    /// Attach an isolated network-only Host [`crate::RemoteFetcher`] for signed remote Taps.
+    pub fn with_remote_fetcher(mut self, fetcher: Arc<dyn crate::RemoteFetcher>) -> Self {
+        self.remote_fetcher = Some(fetcher);
+        self
+    }
+
+    /// Override the bundled `alan-official` Tap `(url, root_json)` (for hermetic E2E tests).
+    pub fn with_official_tap_override(
+        mut self,
+        url: impl Into<String>,
+        root_json: Vec<u8>,
+    ) -> Self {
+        self.official_tap_override = Some((url.into(), root_json));
         self
     }
 

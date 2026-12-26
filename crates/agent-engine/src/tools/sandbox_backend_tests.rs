@@ -151,6 +151,73 @@ fn landlock_confines_network_on_linux() {
     assert!(super::confines_network());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[allow(
+    unsafe_code,
+    reason = "Landlock loopback-proxy test installs pre_exec hook in forked child"
+)]
+fn landlock_loopback_proxy_port_allows_proxy_and_blocks_other_ports() {
+    if !super::landlock_available() || !super::landlock_supports_network() {
+        return; // kernel without Landlock network support; nothing to enforce
+    }
+    use std::net::TcpListener;
+    use std::os::unix::process::CommandExt;
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    let other_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let other_port = other_listener.local_addr().unwrap().port();
+
+    let host_mount = tempfile::tempdir().unwrap();
+    let root = host_mount.path().to_path_buf();
+    let plan = super::plan_landlock_fs(
+        std::slice::from_ref(&root),
+        std::slice::from_ref(&root),
+        &[],
+        &[],
+    )
+    .unwrap();
+
+    let connect_proxy = format!(
+        "s1 = socket.create_connection(('127.0.0.1', {proxy_port}), timeout=3); s1.close(); print('PROXY_OK')"
+    );
+    let connect_other = format!(
+        "    s2 = socket.create_connection(('127.0.0.1', {other_port}), timeout=3); s2.close(); print('OTHER_OK')"
+    );
+    let script = [
+        "import socket",
+        connect_proxy.as_str(),
+        "try:",
+        connect_other.as_str(),
+        "except OSError:",
+        "    print('OTHER_BLOCKED')",
+    ]
+    .join("\n");
+    let mut cmd = std::process::Command::new("python3");
+    cmd.arg("-c").arg(script);
+    // SAFETY: pre_exec runs in the forked child; the closure owns the precomputed
+    // Landlock plan and applies only the bounded Landlock ruleset before exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            super::apply_landlock_plan(
+                &plan,
+                super::LandlockNetworkPolicy::LoopbackProxyPort(proxy_port),
+            )
+        });
+    }
+    let output = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("PROXY_OK")
+            && stdout.contains("OTHER_BLOCKED")
+            && !stdout.contains("OTHER_OK"),
+        "Landlock loopback proxy policy must allow proxy port {proxy_port} and block other port {other_port}, got: {stdout} / stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    drop((proxy_listener, other_listener));
+}
+
 #[test]
 fn detect_backend_returns_a_known_kind() {
     // Detection must always yield a usable backend (possibly the fallback).

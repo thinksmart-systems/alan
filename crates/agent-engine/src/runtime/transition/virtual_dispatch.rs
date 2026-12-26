@@ -10,6 +10,20 @@ use crate::agent_machine::NormalizedToolCall;
 use crate::runtime::turn_support::check_turn_cancelled;
 use crate::runtime::virtual_tool::VirtualToolOutcome;
 
+fn package_control_runtime(
+    state: &mut RuntimeLoopState,
+) -> Option<crate::runtime::package_control_tool::PackageControlRuntime<'_>> {
+    let authority = state.environment.package_control().cloned()?;
+    let agent_files = state.agent_files();
+    Some(
+        crate::runtime::package_control_tool::PackageControlRuntime::new(
+            &mut state.machine,
+            agent_files,
+            authority,
+        ),
+    )
+}
+
 pub(in crate::runtime) async fn dispatch_virtual_tool_call<E, F>(
     state: &mut RuntimeLoopState,
     tool_call: &NormalizedToolCall,
@@ -64,6 +78,30 @@ where
                 return Ok(VirtualToolOutcome::NotVirtual);
             };
             crate::runtime::service_activation_tool::handle_request_service(
+                runtime,
+                tool_call,
+                tool_arguments,
+                emit,
+            )
+            .await
+        }
+        "search_packages" => {
+            let Some(runtime) = package_control_runtime(state) else {
+                return Ok(VirtualToolOutcome::NotVirtual);
+            };
+            crate::runtime::package_control_tool::handle_search_packages(
+                runtime,
+                tool_call,
+                tool_arguments,
+                emit,
+            )
+            .await
+        }
+        "stage_package" => {
+            let Some(runtime) = package_control_runtime(state) else {
+                return Ok(VirtualToolOutcome::NotVirtual);
+            };
+            crate::runtime::package_control_tool::handle_stage_package(
                 runtime,
                 tool_call,
                 tool_arguments,

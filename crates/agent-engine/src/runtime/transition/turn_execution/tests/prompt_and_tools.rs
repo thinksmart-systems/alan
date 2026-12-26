@@ -222,7 +222,7 @@ async fn test_turn_tool_definitions_include_runtime_delegated_schema_when_suppor
     );
 
     let tool_execution = state.tool_execution();
-    let tools = turn_tool_definitions(true, true, false, &tool_execution)
+    let tools = turn_tool_definitions(true, true, false, false, &tool_execution)
         .await
         .unwrap();
     assert!(
@@ -232,7 +232,7 @@ async fn test_turn_tool_definitions_include_runtime_delegated_schema_when_suppor
     );
     assert!(tools.iter().any(|tool| tool.name == "spawn_subagent"));
 
-    let child_tools = turn_tool_definitions(true, false, false, &tool_execution)
+    let child_tools = turn_tool_definitions(true, false, false, false, &tool_execution)
         .await
         .unwrap();
     assert!(!child_tools.iter().any(|tool| tool.name == "spawn_subagent"));
@@ -243,7 +243,7 @@ async fn unmounted_tool_is_not_model_callable() {
     let state = create_test_state_with_provider(ContentMockProvider::new("ok"));
 
     let tool_execution = state.tool_execution();
-    let tools = turn_tool_definitions(false, false, false, &tool_execution)
+    let tools = turn_tool_definitions(false, false, false, false, &tool_execution)
         .await
         .unwrap();
     assert!(!tools.iter().any(|tool| tool.name == "network_probe"));

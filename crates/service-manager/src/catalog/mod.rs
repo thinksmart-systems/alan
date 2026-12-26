@@ -23,7 +23,8 @@ use crate::host_mount::is_unambiguous_layer1_relative_components;
 use crate::runtime::embed_mounts::RESERVED_MNT_ROOTS;
 use crate::{
     CatalogWorkstationRepoHint, FileserverManager, HostMountService, LocalEntryService,
-    PackageExportKind, PackageKind, PackageService, PackageState, WORKSTATION_MOUNT_PATH,
+    PackageKind, PackageRiskFlag, PackageService, PackageState, RootBindingMode,
+    WORKSTATION_MOUNT_PATH,
 };
 
 /// Canonical `alan9` namespace mount path for the read-only discovery catalog.
@@ -86,7 +87,8 @@ pub struct CatalogBootUnitEntry {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogInstalledPackageEntry {
     pub id: String,
-    pub kind: PackageExportKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub facets: Vec<String>,
     pub ownership: PackageKind,
     pub state: PackageState,
     pub revision: String,
@@ -94,6 +96,34 @@ pub struct CatalogInstalledPackageEntry {
     pub service_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mount_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub risk_flags: Vec<PackageRiskFlag>,
+}
+
+/// Concise capability index entry projected into `/mnt/catalog/packages.json` (and `summary.json`)
+/// for packages bound in `manuals` or `active` state (plus preinstalled packages) with zero
+/// startup prompt schema bloat.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogPackageCapabilityEntry {
+    pub package_id: String,
+    pub binding: RootBindingMode,
+    /// Concise 1-line synopsis (never full manual body or MCP tool JSON schemas).
+    pub synopsis: String,
+    /// Projected read-only manual entrypoints (`/man/<pkg>/<manual_id>/<entry_file>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manuals: Vec<String>,
+    /// Projected CLI command entrypoints when `binding == Active` (`/bin/<cmd>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<String>,
+    /// Projected service mount entrypoints when `binding == Active` (`/mnt/<id>` or `/mnt/mcp/<id>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<String>,
+    /// Registered LLM driver presets (`/mnt/llm/drivers/<protocol>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub llm_drivers: Vec<String>,
+    /// Non-dismissible risk markers detected during materialization.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub risk_flags: Vec<PackageRiskFlag>,
 }
 
 /// Logical summary of one active Agent Process / Workstream in this boot.
@@ -121,7 +151,16 @@ pub struct CatalogSummary {
     pub fileservers: Vec<CatalogFileserverEntry>,
     pub boot_units: Vec<CatalogBootUnitEntry>,
     pub installed_packages: Vec<CatalogInstalledPackageEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packages: Vec<CatalogPackageCapabilityEntry>,
     pub workstreams: Vec<CatalogWorkstreamEntry>,
+}
+
+/// Document serialized at `/mnt/catalog/packages.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogPackagesDocument {
+    pub schema_version: u32,
+    pub packages: Vec<CatalogPackageCapabilityEntry>,
 }
 
 /// Document serialized at `/mnt/catalog/repos.json`.
@@ -245,6 +284,7 @@ impl CatalogService {
         let (workstation_read_root, repositories) = self.repositories().await;
         let fileservers = self.fileservers().await;
         let (boot_units, installed_packages) = self.services().await;
+        let packages = self.packages().await;
         let workstreams = self.workstreams().await;
         CatalogSummary {
             schema_version: SCHEMA_VERSION,
@@ -253,6 +293,7 @@ impl CatalogService {
             fileservers,
             boot_units,
             installed_packages,
+            packages,
             workstreams,
         }
     }
@@ -338,22 +379,28 @@ impl CatalogService {
             let Some(suffix) = mount_path.strip_prefix("/mnt/") else {
                 continue;
             };
-            // Skip nested sub-binds such as `/mnt/llm/default`; keep top-level FileServer roots.
-            if suffix.is_empty() || suffix.contains('/') {
+            let is_mcp_mount = suffix
+                .strip_prefix("mcp/")
+                .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'));
+            // Skip nested sub-binds such as `/mnt/llm/default`; keep top-level FileServer roots
+            // and `/mnt/mcp/<id>` mcp2fs mounts.
+            if suffix.is_empty() || (suffix.contains('/') && !is_mcp_mount) {
                 continue;
             }
             if by_mount.contains_key(&mount_path) {
                 continue;
             }
-            let kind = if RESERVED_MNT_ROOTS.contains(&suffix) {
-                "system"
+            let (id, kind) = if let Some(mcp_id) = suffix.strip_prefix("mcp/") {
+                (mcp_id.to_string(), "mcp2fs")
+            } else if RESERVED_MNT_ROOTS.contains(&suffix) {
+                (suffix.to_string(), "system")
             } else {
-                "mounted"
+                (suffix.to_string(), "mounted")
             };
             by_mount.insert(
                 mount_path.clone(),
                 CatalogFileserverEntry {
-                    id: suffix.to_string(),
+                    id,
                     kind: kind.to_string(),
                     mount_path,
                     srv_path: None,
@@ -395,24 +442,102 @@ impl CatalogService {
             .packages
             .into_values()
             .map(|record| {
-                let service_id = record
-                    .fileserver_export
-                    .as_ref()
-                    .map(|export| export.service_id.clone());
-                let mount_path = service_id.as_ref().map(|sid| format!("/mnt/{sid}"));
+                let first_svc = record.facets.services.first();
+                let service_id = first_svc.map(|svc| svc.id.clone());
+                let mount_path = first_svc.map(|svc| svc.mount_path());
                 CatalogInstalledPackageEntry {
                     id: record.id,
-                    kind: record.export_kind,
+                    facets: record.facets.facet_tags(),
                     ownership: record.kind,
                     state: record.state,
                     revision: record.revision,
                     service_id,
                     mount_path,
+                    risk_flags: record.risk_flags,
                 }
             })
             .collect();
 
         (boot_units, installed_packages)
+    }
+
+    /// Collect concise capability index entries for enabled (`Manuals`/`Active`) and preinstalled
+    /// packages projected into `/mnt/catalog/packages.json` (1-line synopsis + `/man`, `/bin`, `/mnt`).
+    pub async fn packages(&self) -> Vec<CatalogPackageCapabilityEntry> {
+        let packages = Arc::clone(&self.package_service);
+        let (catalog, bindings) = tokio::task::spawn_blocking(move || {
+            let catalog = packages.catalog().unwrap_or_default();
+            let bindings = packages
+                .list_root_bindings()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|b| (b.package_id.clone(), b))
+                .collect::<BTreeMap<_, _>>();
+            (catalog, bindings)
+        })
+        .await
+        .unwrap_or_default();
+
+        let mut out = Vec::new();
+        for record in catalog.packages.values() {
+            if record.state != PackageState::Installed {
+                continue;
+            }
+            let effective_mode = match bindings.get(&record.id) {
+                Some(binding) => binding.mode,
+                None if record.kind == PackageKind::Preinstalled
+                    && record.facets.has_manuals()
+                    && !record.facets.has_runtime_capabilities() =>
+                {
+                    RootBindingMode::Manuals
+                }
+                None => RootBindingMode::Catalog,
+            };
+            if effective_mode == RootBindingMode::Catalog {
+                continue;
+            }
+            let manuals = record
+                .facets
+                .manuals
+                .iter()
+                .map(|m| format!("/man/{}/{}/{}", record.id, m.skill_id, m.entry_file))
+                .collect();
+            let (commands, services, llm_drivers) = if effective_mode == RootBindingMode::Active {
+                (
+                    record
+                        .facets
+                        .commands
+                        .iter()
+                        .map(|c| format!("/bin/{}", c.name))
+                        .collect(),
+                    record
+                        .facets
+                        .services
+                        .iter()
+                        .map(|s| s.mount_path())
+                        .collect(),
+                    record
+                        .facets
+                        .llm_drivers
+                        .iter()
+                        .map(|d| format!("/mnt/llm/drivers/{}", d.protocol))
+                        .collect(),
+                )
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            };
+            out.push(CatalogPackageCapabilityEntry {
+                package_id: record.id.clone(),
+                binding: effective_mode,
+                synopsis: record.synopsis(),
+                manuals,
+                commands,
+                services,
+                llm_drivers,
+                risk_flags: record.risk_flags.clone(),
+            });
+        }
+        out
     }
 
     /// Collect logical summaries of active Agent Processes and Workstreams (zero raw Host paths).

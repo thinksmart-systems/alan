@@ -17,8 +17,8 @@ use alan_service_manager::githubfs::{
     TriggerAllowlist, new_routefs_transport,
 };
 use alan_service_manager::{
-    FileserverLaunchGrant, FileserverManager, PackageExportKind, PackageService,
-    ProcessLaunchContext, ServiceManager, ServiceManagerConfig,
+    FileserverLaunchGrant, FileserverManager, PackageService, ProcessLaunchContext, ServiceManager,
+    ServiceManagerConfig,
 };
 use alan_shell::Shell;
 
@@ -298,7 +298,10 @@ async fn q_install_github_fileserver_start_mount_issue_write_and_routefs_dispatc
                 action: QAction::Install {
                     name: None,
                     catalog_only: false,
-                    path: repo_packages.join(pkg_id),
+                    allow_network: false,
+                    expected_tree_sha256: None,
+                    json: false,
+                    source: repo_packages.join(pkg_id).to_string_lossy().into_owned(),
                 },
             },
         )
@@ -318,10 +321,8 @@ async fn q_install_github_fileserver_start_mount_issue_write_and_routefs_dispatc
     )
     .await
     .unwrap();
-    assert!(
-        inspect_out.contains("export_kind: fileserver"),
-        "{inspect_out}"
-    );
+    assert!(inspect_out.contains("facets: "), "{inspect_out}");
+    assert!(inspect_out.contains("fileserver"), "{inspect_out}");
     assert!(inspect_out.contains("service_id: github"), "{inspect_out}");
     assert!(
         inspect_out.contains("srv_handle: /srv/github"),
@@ -333,7 +334,7 @@ async fn q_install_github_fileserver_start_mount_issue_write_and_routefs_dispatc
     );
 
     let record = packages.resolve("github-fileserver").unwrap();
-    assert_eq!(record.export_kind, PackageExportKind::Fileserver);
+    assert!(record.facets.has_ap_services());
 
     // 2. Zero install-time authority: booting ServiceManager does NOT auto-start or publish /srv/github.
     let mut sm_cfg = ServiceManagerConfig::ephemeral(

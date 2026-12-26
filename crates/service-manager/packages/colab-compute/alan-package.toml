@@ -1,9 +1,11 @@
-schema_version = 1
-kind = "tool"
+schema_version = 2
 version = "0.1.0"
 description = "Thin governed Quartermaster tool wrapper for google-colab-cli (`colab --auth=adc`) with Host Store ADC projection and domain-allowlisted egress."
 
-[tool]
+[manuals]
+paths = ["skills/colab-compute"]
+
+[[commands]]
 name = "colab_compute"
 description = "Run google-colab-cli (`colab`) subcommands (usage, run, runtimes, files) forced to --auth=adc with argv forwarding."
 entrypoint = "bin/colab-compute"
@@ -19,6 +21,6 @@ network_domains = [
 ]
 arguments = "argv"
 
-[tool.required_adc]
+[commands.required_adc]
 env = "GOOGLE_APPLICATION_CREDENTIALS"
 credential_id = "colab-adc"

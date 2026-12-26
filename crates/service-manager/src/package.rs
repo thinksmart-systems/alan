@@ -1,61 +1,90 @@
-//! Package Service (Quartermaster): installed package ownership and lifecycle across
-//! `skill`, `mcp`, `tool`, `provider`, and `fileserver` packages.
+//! Package Service (Quartermaster): unified composable package ownership, lifecycle,
+//! three-state Root bindings, and hierarchical `/mnt/package` `aP` FileServer (ADR-0074).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use alan_ap::{ErrorCode, FileServer};
+use alan_ap::FileServer;
 use alan_hostfs::{HostDirAccess, HostDirFs};
 use anyhow::{Context, Result, bail, ensure};
-
-use crate::flat_fs::{FlatFileService, FlatServiceFs};
 
 mod backend;
 mod bootstrap;
 pub(crate) use bootstrap::PackageBootstrap;
+mod commands;
+mod diff;
+mod events;
 mod fs_safety;
 mod grant_dir_guard;
+mod hygiene;
 mod inspection;
+mod lockfile;
+mod package_fs;
 pub use inspection::validate_package_store_for_migration;
 mod manifest;
+mod manifest_validators;
 mod materializer;
 mod materializer_exports;
+mod mcp_json;
+mod remote;
+mod remote_ops;
+mod risk;
 mod root_bindings;
+mod staging_ops;
 mod store;
 mod sync;
+pub mod tuf;
 mod types;
+mod views;
+mod wire_docs;
 
+pub use diff::{CapabilityDiff, compute_capability_diff, requested_access_for_facets};
+pub use events::{PackageEvent, PackageEventKind};
 pub use grant_dir_guard::{validate_fileserver_grant_dir, validate_fileserver_grant_dir_for_env};
-pub use root_bindings::{
-    FileserverGrantDir, FileserverMountAccess, RootBindingMode, RootFileserverActivation,
-    RootPackageBinding,
+pub use hygiene::{ManualFileDiff, diff_manual_trees, validate_manual_text_hygiene};
+pub use mcp_json::{canonical_mcp_id, snapshots_from_mcp_json, snapshots_from_mcp_json_with_pins};
+pub use package_fs::PackageFs;
+pub use remote::{
+    DEFAULT_REMOTE_ARTIFACT_MAX_BYTES, DEFAULT_REMOTE_MAX_FILES, DEFAULT_REMOTE_METADATA_MAX_BYTES,
+    DEFAULT_REMOTE_TIMEOUT_SECS, ParsedPackageRef, RemoteFetchLimits, RemoteFetcher,
+    StagedPackageReview, StagedRequester, StagedReviewKind, TapIndexDoc, TapMetaDoc, TapSearchHit,
+    TapStatusDoc, TapTargetSummary, compute_package_tree_sha256, parse_package_ref,
+    validate_tap_alias,
 };
+pub use risk::RunnerPinningNote;
+pub use root_bindings::{
+    FileserverGrantDir, FileserverMountAccess, RootActivationOptions, RootBindingMode,
+    RootFileserverActivation, RootPackageBinding,
+};
+pub use tuf::{OFFICIAL_TAP_ALIAS, OFFICIAL_TAP_DEFAULT_URL, TapAttestationRef, TapTargetEntry};
 pub use types::{
-    FileserverPackageExport, FileserverTransportSpec, McpPackageExport, McpTransportSpec,
-    PackageCatalog, PackageCommand, PackageCommandResult, PackageExport, PackageExportKind,
-    PackageKind, PackageRecord, PackageSnapshot, PackageSnapshotEntry, PackageState,
-    PackageSyncEntry, ProviderAuthMode, ProviderPackageExport, ToolPackageExport,
-    validate_package_id,
+    CredentialProbe, FileserverPackageExport, FileserverTransportSpec, McpPackageExport,
+    McpTransportSpec, PackageCatalog, PackageExport, PackageFacets, PackageKind, PackageRecord,
+    PackageRiskFlag, PackageSnapshot, PackageSnapshotEntry, PackageState, ProviderAuthMode,
+    ProviderPackageExport, ServicePackageExport, ServiceProtocol, ServiceTransportSpec,
+    ToolPackageExport, validate_package_id,
+};
+pub use wire_docs::{
+    PackageCapabilityBill, PackageCommand, PackageCommandResult, PackageItemCommand,
+    PackageLockDoc, PackageLockEntry, PackageManifestDoc, PackageProvenance, PackageStatusDoc,
+    PackageSyncEntry, RequiredSecretBill, RequiredSecretKind, SecretReadiness,
 };
 
 use backend::{PackageLeaseContent, PackageStoreBackend};
+use events::PackageEventStream;
 #[cfg(test)]
 use materializer::PackageMaterializer;
 use materializer::{fingerprint, validate_snapshot};
 use store::PackageStore;
 use sync::record_from_materialization;
-pub(crate) use types::{LEGACY_SKILL_MATERIALIZER_VERSION, MATERIALIZER_VERSION};
+pub(crate) use types::{
+    LEGACY_PACKAGE_MATERIALIZER_VERSION, LEGACY_SKILL_MATERIALIZER_VERSION, MATERIALIZER_VERSION,
+};
 
-const FILES: &[(&str, bool)] = &[
-    ("catalog", false),
-    ("status", false),
-    ("ctl", true),
-    ("result", false),
-];
 const MAX_COMMAND_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PACKAGES: usize = 4_096;
 const MAX_RESULTS: usize = 128;
@@ -63,6 +92,9 @@ const MAX_RESULTS: usize = 128;
 struct State {
     catalog: PackageCatalog,
     root_bindings: BTreeMap<String, RootPackageBinding>,
+    taps: BTreeMap<String, remote::StoredTapRecord>,
+    staged: BTreeMap<String, remote::StoredStagedEntry>,
+    in_flight_requests: BTreeSet<String>,
     results: BTreeMap<String, PackageCommandResult>,
     result_order: Vec<String>,
     status: String,
@@ -76,6 +108,9 @@ pub struct PackageService {
     _temporary_store: Option<crate::temporary_store::TemporaryStore>,
     state: Mutex<State>,
     operation: Mutex<()>,
+    credential_probe: Mutex<Option<Arc<dyn CredentialProbe>>>,
+    remote_fetcher: Mutex<Option<Arc<dyn RemoteFetcher>>>,
+    events: PackageEventStream,
 }
 
 /// An immutable Package Service revision reference retained by a Process context.
@@ -248,12 +283,16 @@ impl PackageService {
 
     /// Creates a purely in-memory Package Service with no disk backing.
     pub fn in_memory() -> Arc<Self> {
+        let taps = remote::default_tap_map().unwrap_or_default();
         Arc::new(Self {
             store: PackageStoreBackend::InMemory(Mutex::new(BTreeMap::new())),
             _temporary_store: None,
             state: Mutex::new(State {
                 catalog: PackageCatalog::default(),
                 root_bindings: BTreeMap::new(),
+                taps,
+                staged: BTreeMap::new(),
+                in_flight_requests: BTreeSet::new(),
                 results: BTreeMap::new(),
                 result_order: Vec::new(),
                 status: "ready".to_string(),
@@ -261,6 +300,9 @@ impl PackageService {
                 next_lease_id: 1,
             }),
             operation: Mutex::new(()),
+            credential_probe: Mutex::new(None),
+            remote_fetcher: Mutex::new(None),
+            events: PackageEventStream::new(),
         })
     }
 
@@ -274,12 +316,17 @@ impl PackageService {
             .map(|binding| (binding.package_id.clone(), binding))
             .collect();
         let (store, catalog) = PackageStore::open(store_root, bootstrap)?;
+        let taps = remote::load_taps_store(store.root())?;
+        let staged = remote::load_staged_store(store.root())?;
         Ok(Arc::new(Self {
             store: PackageStoreBackend::Disk(store),
             _temporary_store: temporary_store,
             state: Mutex::new(State {
                 catalog,
                 root_bindings: initial_bindings,
+                taps,
+                staged,
+                in_flight_requests: BTreeSet::new(),
                 results: BTreeMap::new(),
                 result_order: Vec::new(),
                 status: "ready".to_string(),
@@ -287,12 +334,45 @@ impl PackageService {
                 next_lease_id: 1,
             }),
             operation: Mutex::new(()),
+            credential_probe: Mutex::new(None),
+            remote_fetcher: Mutex::new(None),
+            events: PackageEventStream::new(),
         }))
     }
 
-    /// Returns a read-write/control FileServer serving `/mnt/package`.
+    /// Attaches a read-only Host [`CredentialProbe`] for opaque boolean secret readiness.
+    pub fn set_credential_probe(&self, probe: Arc<dyn CredentialProbe>) {
+        *self
+            .credential_probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(probe);
+    }
+
+    /// Builder helper attaching a read-only Host [`CredentialProbe`] and returning `self`.
+    pub fn with_credential_probe(self: Arc<Self>, probe: Arc<dyn CredentialProbe>) -> Arc<Self> {
+        self.set_credential_probe(probe);
+        self
+    }
+
+    /// Emits a `service_status_changed` NDJSON event on `/mnt/package/events`.
+    pub fn emit_service_status_changed(
+        &self,
+        package_id: &str,
+        revision: Option<String>,
+        detail: impl Into<String>,
+    ) {
+        self.events.emit(
+            PackageEventKind::ServiceStatusChanged,
+            package_id,
+            revision,
+            None,
+            Some(detail.into()),
+        );
+    }
+
+    /// Returns the hierarchical read-write/control [`PackageFs`] serving `/mnt/package`.
     pub fn file_server(self: &Arc<Self>) -> Arc<dyn FileServer> {
-        Arc::new(FlatServiceFs::new(self.clone()))
+        Arc::new(PackageFs::new(self.clone()))
     }
 
     /// Reads the current shared catalog under its cross-process transaction lock.
@@ -302,31 +382,35 @@ impl PackageService {
         Ok(self.cached_catalog())
     }
 
-    /// Lists all active installed extension provider packages.
+    /// Lists all active installed packages exporting at least one `llm_drivers` entry.
     pub fn list_provider_packages(&self) -> Result<Vec<(PackageRecord, ProviderPackageExport)>> {
         let catalog = self.catalog()?;
-        Ok(catalog
+        let mut out = Vec::new();
+        for record in catalog
             .packages
             .into_values()
-            .filter(|record| {
-                record.state == PackageState::Installed
-                    && record.export_kind == PackageExportKind::Provider
-            })
-            .filter_map(|record| {
-                let provider = record.provider_export.clone()?;
-                Some((record, provider))
-            })
-            .collect())
+            .filter(|record| record.state == PackageState::Installed)
+        {
+            for driver in &record.facets.llm_drivers {
+                out.push((record.clone(), driver.clone()));
+            }
+        }
+        Ok(out)
     }
 
-    /// Resolves an installed extension `provider` package by `"pkg:<package-id>"` or `<provider-id>`.
+    /// Resolves an installed `llm_drivers` preset by `"pkg:<package-id>"`,
+    /// `"pkg:<package-id>/<provider-id>"`, `<provider-id>`, or protocol.
     pub fn resolve_provider_package(
         &self,
         selector: &str,
     ) -> Result<(PackageRecord, ProviderPackageExport)> {
         let trimmed = selector.trim();
         let catalog = self.catalog()?;
-        if let Some(package_id) = trimmed.strip_prefix("pkg:") {
+        if let Some(reference) = trimmed.strip_prefix("pkg:") {
+            let (package_id, selected_driver) = match reference.split_once('/') {
+                Some((package_id, provider_id)) => (package_id, Some(provider_id)),
+                None => (reference, None),
+            };
             validate_package_id(package_id)?;
             let record = catalog
                 .packages
@@ -334,39 +418,69 @@ impl PackageService {
                 .filter(|record| record.state == PackageState::Installed)
                 .cloned()
                 .with_context(|| format!("provider package `{package_id}` is not installed"))?;
-            let provider = record
-                .provider_export
-                .clone()
-                .with_context(|| format!("package `{package_id}` is not a provider package"))?;
-            return Ok((record, provider));
+            ensure!(
+                !record.facets.llm_drivers.is_empty(),
+                "package `{package_id}` does not declare any `llm_drivers` facet"
+            );
+            if let Some(provider_id) = selected_driver {
+                let driver = record
+                    .facets
+                    .llm_drivers
+                    .iter()
+                    .find(|driver| driver.provider_id == provider_id)
+                    .cloned()
+                    .with_context(|| {
+                        format!("package `{package_id}` does not export llm_driver `{provider_id}`")
+                    })?;
+                return Ok((record, driver));
+            }
+            ensure!(
+                record.facets.llm_drivers.len() == 1,
+                "package `{package_id}` exports multiple `llm_drivers`; select one with `pkg:{package_id}/<provider-id>`"
+            );
+            let driver = record.facets.llm_drivers[0].clone();
+            return Ok((record, driver));
         }
 
-        let mut matches = catalog
+        let normalized_proto =
+            alan_llm::routing::ProtocolDriver::from_name(trimmed).map(|d| d.as_str().to_string());
+        let mut matches = Vec::new();
+        for record in catalog
             .packages
             .into_values()
             .filter(|record| record.state == PackageState::Installed)
-            .filter_map(|record| {
-                let provider = record.provider_export.clone()?;
-                if provider.provider_id == trimmed || provider.protocol == trimmed {
-                    Some((record, provider))
-                } else {
-                    None
+        {
+            for driver in &record.facets.llm_drivers {
+                let matches_id = driver.provider_id == trimmed;
+                let matches_proto = driver.protocol == trimmed
+                    || normalized_proto
+                        .as_deref()
+                        .is_some_and(|p| p == driver.protocol);
+                if matches_id || matches_proto {
+                    matches.push((record.clone(), driver.clone()));
                 }
-            })
-            .collect::<Vec<_>>();
+            }
+        }
         ensure!(
             matches.len() <= 1,
-            "multiple installed provider packages match `{trimmed}`; select one with `pkg:<package-id>`"
+            "multiple installed llm_driver packages match `{trimmed}`; select one with `pkg:<package-id>`"
         );
         matches
             .pop()
-            .with_context(|| format!("no installed provider package matches `{trimmed}`"))
+            .with_context(|| format!("no installed llm_driver package matches `{trimmed}`"))
     }
 
     fn refresh(&self) -> Result<Option<store::PackageStoreLock>> {
         let transaction = self.store.transaction()?;
         if let Some(catalog) = self.store.load()? {
             self.state.lock().unwrap_or_else(|e| e.into_inner()).catalog = catalog;
+        }
+        if let Some(root) = self.store.disk_root() {
+            let taps = remote::load_taps_store(root)?;
+            let staged = remote::load_staged_store(root)?;
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.taps = taps;
+            state.staged = staged;
         }
         Ok(transaction)
     }
@@ -479,73 +593,6 @@ impl PackageService {
         }))
     }
 
-    /// Executes a validated Quartermaster command synchronously inside the operation lock.
-    pub fn execute(&self, command: PackageCommand) -> Result<PackageCommandResult> {
-        let _operation = self.operation.lock().unwrap_or_else(|e| e.into_inner());
-        validate_command(&command)?;
-        let request_id = command.request_id().to_string();
-        {
-            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            ensure!(
-                !state.results.contains_key(&request_id),
-                "duplicate package request id"
-            );
-        }
-
-        let action = command.action().to_string();
-        let attempted = self.refresh().and_then(|_transaction| match command {
-            PackageCommand::Install {
-                request_id,
-                package_id,
-                snapshot,
-            } => self.install(request_id, package_id, snapshot),
-            PackageCommand::List { request_id } => Ok(PackageCommandResult {
-                request_id,
-                success: true,
-                action: "list".to_string(),
-                message: "package catalog".to_string(),
-                package: None,
-                catalog: Some(self.cached_catalog()),
-            }),
-            PackageCommand::Upgrade {
-                request_id,
-                package_id,
-                snapshot,
-            } => self.upgrade(request_id, package_id, snapshot),
-            PackageCommand::Uninstall {
-                request_id,
-                package_id,
-            } => self.remove_package(request_id, package_id, PackageKind::Installed),
-            PackageCommand::Sync {
-                request_id,
-                packages,
-                prune,
-            } => self.sync(request_id, packages, prune),
-        });
-        let result = attempted.unwrap_or_else(|error| PackageCommandResult {
-            request_id: request_id.clone(),
-            success: false,
-            action,
-            message: bounded_error_message(&error),
-            package: None,
-            catalog: None,
-        });
-        self.record_result(result.clone());
-        Ok(result)
-    }
-
-    fn record_result(&self, result: PackageCommandResult) {
-        let request_id = result.request_id.clone();
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.status = format!("{}:{}", result.action, result.message);
-        state.result_order.push(request_id.clone());
-        state.results.insert(request_id, result);
-        while state.result_order.len() > MAX_RESULTS {
-            let oldest = state.result_order.remove(0);
-            state.results.remove(&oldest);
-        }
-    }
-
     fn install(
         &self,
         request_id: String,
@@ -566,14 +613,10 @@ impl PackageService {
                 && existing.kind == PackageKind::Installed
                 && existing.state == PackageState::Installed
             {
-                return Ok(PackageCommandResult {
-                    request_id,
-                    success: true,
-                    action: "install".to_string(),
-                    message: "already installed".to_string(),
-                    package: Some(existing),
-                    catalog: None,
-                });
+                let mut res =
+                    PackageCommandResult::base(request_id, true, "install", "already installed");
+                res.package = Some(existing);
+                return Ok(res);
             }
             bail!("package id `{package_id}` is already occupied; choose another explicit --name");
         }
@@ -585,7 +628,7 @@ impl PackageService {
         let now = chrono::Utc::now();
         let record = record_from_materialization(
             package_id.clone(),
-            revision,
+            revision.clone(),
             PackageKind::Installed,
             0,
             now,
@@ -594,14 +637,16 @@ impl PackageService {
         );
         self.publish_record(record.clone())?;
         self.gc_package_revisions_after_commit(&package_id, "install package");
-        Ok(PackageCommandResult {
-            request_id,
-            success: true,
-            action: "install".to_string(),
-            message: "installed".to_string(),
-            package: Some(record),
-            catalog: None,
-        })
+        self.events.emit(
+            PackageEventKind::Installed,
+            &package_id,
+            Some(revision),
+            Some(RootBindingMode::Catalog),
+            Some("installed".to_string()),
+        );
+        let mut res = PackageCommandResult::base(request_id, true, "install", "installed");
+        res.package = Some(record);
+        Ok(res)
     }
 
     fn upgrade(
@@ -629,35 +674,78 @@ impl PackageService {
         );
         let revision = fingerprint(&snapshot)?;
         if revision == existing.revision {
-            return Ok(PackageCommandResult {
-                request_id,
-                success: true,
-                action: "upgrade".to_string(),
-                message: "already current".to_string(),
-                package: Some(existing),
-                catalog: None,
-            });
+            let mut res =
+                PackageCommandResult::base(request_id, true, "upgrade", "already current");
+            res.package = Some(existing);
+            return Ok(res);
         }
-        let materialization = self.store.materialize(&package_id, &revision, &snapshot)?;
-        let record = record_from_materialization(
+
+        // Preview in memory first to compute CapabilityDiff + readable `/man` diffs before commit.
+        let (preview_files, preview_mat) = materializer::materialize_in_memory(&snapshot)?;
+        let now = chrono::Utc::now();
+        let preview_record = record_from_materialization(
             package_id.clone(),
-            revision,
+            revision.clone(),
             PackageKind::Installed,
             existing.reference_count,
             existing.created_at,
-            chrono::Utc::now(),
+            now,
+            preview_mat,
+        );
+        let old_bill = existing.facets.capability_bill(&existing.risk_flags);
+        let new_bill = preview_record
+            .facets
+            .capability_bill(&preview_record.risk_flags);
+        let diff = compute_capability_diff(&old_bill, &new_bill);
+        let old_manuals = self.read_package_manual_texts_locked(&existing)?;
+        let new_manuals =
+            staging_ops::extract_manual_texts_from_content(&preview_record.facets, &preview_files);
+        let manual_diffs = diff_manual_trees(&old_manuals, &new_manuals);
+        let pinning_notes = risk::analyze_runner_pinning(&preview_record.facets, &preview_files);
+
+        let is_bound = self
+            .load_bindings_under_lock()?
+            .get(&package_id)
+            .map(|b| b.mode)
+            .is_some_and(|mode| mode != RootBindingMode::Catalog);
+        if diff.expands_authority && is_bound {
+            return self.hold_expanding_upgrade_locked(
+                request_id,
+                preview_record,
+                snapshot,
+                diff,
+                manual_diffs,
+                pinning_notes,
+                StagedRequester::Operator,
+            );
+        }
+
+        let materialization = self.store.materialize(&package_id, &revision, &snapshot)?;
+        let record = record_from_materialization(
+            package_id.clone(),
+            revision.clone(),
+            PackageKind::Installed,
+            existing.reference_count,
+            existing.created_at,
+            now,
             materialization,
         );
         self.publish_record(record.clone())?;
+        self.clear_pending_upgrades_for_locked(&package_id)?;
         self.gc_package_revisions_after_commit(&package_id, "upgrade package");
-        Ok(PackageCommandResult {
-            request_id,
-            success: true,
-            action: "upgrade".to_string(),
-            message: "upgraded".to_string(),
-            package: Some(record),
-            catalog: None,
-        })
+        self.events.emit(
+            PackageEventKind::Upgraded,
+            &package_id,
+            Some(revision),
+            None,
+            Some("upgraded".to_string()),
+        );
+        let mut res = PackageCommandResult::base(request_id, true, "upgrade", "upgraded");
+        res.package = Some(record);
+        res.capability_diff = Some(diff);
+        res.manual_diffs = manual_diffs;
+        res.pinning_notes = pinning_notes;
+        Ok(res)
     }
 
     /// Retires an obsolete product-owned package without touching operator packages.
@@ -697,6 +785,7 @@ impl PackageService {
             existing.kind == expected_kind,
             "package kind does not permit this removal"
         );
+        let revision = existing.revision.clone();
         let retained = existing.reference_count > 0;
         let retained_record = if retained {
             let mut record = existing;
@@ -717,7 +806,10 @@ impl PackageService {
             self.store
                 .rollback_staged_package_revisions(staged_revisions.as_ref(), error)?;
         }
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).catalog = next;
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).catalog = next.clone();
+        if let Some(root) = self.store.disk_root() {
+            let _ = lockfile::persist_lockfile(root, &next);
+        }
         self.store
             .discard_staged_package_revisions(staged_revisions);
         if !retained {
@@ -725,19 +817,27 @@ impl PackageService {
         }
         if expected_kind == PackageKind::Installed {
             self.unbind_after_uninstall_locked(&package_id)?;
+            let _ = self.clear_pending_upgrades_for_locked(&package_id);
         }
-        Ok(PackageCommandResult {
-            request_id,
-            success: true,
-            action: "uninstall".to_string(),
-            message: if retained {
-                "retiring".to_string()
+        self.events.emit(
+            if retained {
+                PackageEventKind::Retiring
             } else {
-                "uninstalled".to_string()
+                PackageEventKind::Uninstalled
             },
-            package: retained_record,
-            catalog: None,
-        })
+            &package_id,
+            Some(revision),
+            Some(RootBindingMode::Catalog),
+            Some(if retained { "retiring" } else { "uninstalled" }.to_string()),
+        );
+        let mut res = PackageCommandResult::base(
+            request_id,
+            true,
+            "uninstall",
+            if retained { "retiring" } else { "uninstalled" },
+        );
+        res.package = retained_record;
+        Ok(res)
     }
 
     fn release(&self, token: u64, lease: &mut Option<store::PackageLease>) -> Result<()> {
@@ -754,6 +854,7 @@ impl PackageService {
         let mut next = state.catalog.clone();
         next.generation = next.generation.saturating_add(1);
         let remove_package = record.state == PackageState::Retiring && record.reference_count == 0;
+        let revision = record.revision.clone();
         if remove_package {
             next.packages.remove(&package_id);
         } else {
@@ -777,6 +878,13 @@ impl PackageService {
             self.store
                 .discard_staged_package_revisions(staged_revisions);
             self.store.remove_in_memory_revisions(&package_id);
+            self.events.emit(
+                PackageEventKind::Uninstalled,
+                &package_id,
+                Some(revision),
+                Some(RootBindingMode::Catalog),
+                Some("retired".to_string()),
+            );
         } else {
             self.store.gc_unreferenced_revisions(&catalog)?;
         }
@@ -810,97 +918,12 @@ impl PackageService {
         next.generation = next.generation.saturating_add(1);
         next.packages.insert(record.id.clone(), record);
         self.store.persist_catalog(&next)?;
+        if let Some(root) = self.store.disk_root() {
+            lockfile::persist_lockfile(root, &next)?;
+        }
         self.state.lock().unwrap_or_else(|e| e.into_inner()).catalog = next;
         Ok(())
     }
-}
-
-#[async_trait::async_trait]
-impl FlatFileService for PackageService {
-    fn files(&self) -> &'static [(&'static str, bool)] {
-        FILES
-    }
-
-    async fn read(&self, name: &str) -> Result<Vec<u8>, ErrorCode> {
-        if name == "catalog" {
-            let catalog = self.catalog().map_err(|_| ErrorCode::Io)?;
-            return serde_json::to_vec(&catalog).map_err(|_| ErrorCode::Io);
-        }
-        let state = self.state.lock().map_err(|_| ErrorCode::Io)?;
-        match name {
-            "status" => Ok(format!("{}\n", state.status).into_bytes()),
-            "ctl" => Ok(b"write one Package Service command\n".to_vec()),
-            "result" => serde_json::to_vec(&state.results).map_err(|_| ErrorCode::Io),
-            _ => Err(ErrorCode::NotFound),
-        }
-    }
-
-    async fn commit(&self, name: &str, bytes: &[u8]) -> Result<(), ErrorCode> {
-        if name != "ctl" {
-            return Err(ErrorCode::NoAccess);
-        }
-        let command: PackageCommand =
-            serde_json::from_slice(bytes).map_err(|_| ErrorCode::BadRequest)?;
-        self.execute(command).map_err(|_| ErrorCode::BadRequest)?;
-        Ok(())
-    }
-
-    fn max_write_bytes(&self) -> usize {
-        MAX_COMMAND_BYTES
-    }
-}
-
-fn validate_request_id(value: &str) -> Result<()> {
-    ensure!(
-        !value.is_empty()
-            && value.len() <= 128
-            && value.chars().all(
-                |character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
-            ),
-        "invalid package request id"
-    );
-    Ok(())
-}
-
-fn validate_command(command: &PackageCommand) -> Result<()> {
-    validate_request_id(command.request_id())?;
-    match command {
-        PackageCommand::Install {
-            package_id,
-            snapshot,
-            ..
-        }
-        | PackageCommand::Upgrade {
-            package_id,
-            snapshot,
-            ..
-        } => {
-            validate_package_id(package_id)?;
-            validate_snapshot(snapshot)
-        }
-        PackageCommand::Uninstall { package_id, .. } => validate_package_id(package_id),
-        PackageCommand::List { .. } => Ok(()),
-        PackageCommand::Sync { packages, .. } => {
-            for entry in packages {
-                validate_package_id(&entry.package_id)?;
-                validate_snapshot(&entry.snapshot)?;
-            }
-            Ok(())
-        }
-    }
-}
-
-fn bounded_error_message(error: &anyhow::Error) -> String {
-    const LIMIT: usize = 1_024;
-    let message = format!("{error:#}");
-    if message.len() <= LIMIT {
-        return message;
-    }
-    let mut end = LIMIT;
-    while !message.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &message[..end])
 }
 
 #[cfg(test)]

@@ -32,6 +32,8 @@ mod memory_surfaces;
 pub mod metrics;
 pub mod model_binding;
 mod mount_request_tool;
+pub mod package_control;
+mod package_control_tool;
 mod project_startup;
 pub mod project_workstreams;
 mod prompt_cache;

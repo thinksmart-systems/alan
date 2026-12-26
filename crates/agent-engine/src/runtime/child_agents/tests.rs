@@ -973,3 +973,19 @@ fn cwd_scope_error_reports_none_when_no_mounts_are_delegated() {
     assert!(error.contains("delegated mounts: none"), "{error}");
     assert!(error.contains("host_mounts"), "{error}");
 }
+
+#[test]
+fn child_namespace_preserves_package_manual_mounts_read_only() {
+    let mut mounts = parent_mounts();
+    mounts.push(ProcessNamespaceMount {
+        path: "/man/demo-pack".to_string(),
+        access: ProcessNamespaceAccess::ReadWrite,
+    });
+    let plan =
+        build_child_namespace_plan(&spec(), &mounts, None, &descriptors(), &[], "default").unwrap();
+    assert!(
+        plan.process_mounts.iter().any(|m| {
+            m.path == "/man/demo-pack" && m.access == ProcessNamespaceAccess::ReadOnly
+        })
+    );
+}

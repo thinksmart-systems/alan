@@ -232,17 +232,23 @@ impl Sandbox {
                     &exempt_roots,
                 )
                 .map_err(|err| anyhow!("failed to build Landlock secret-guard plan: {err}"))?;
-                let allow_network = !matches!(
-                    network_mode,
-                    ConfinedNetworkMode::Deny | ConfinedNetworkMode::LocalUnixOnly
-                );
+                use super::super::sandbox_backend::LandlockNetworkPolicy;
+                let network_policy = match network_mode {
+                    ConfinedNetworkMode::Deny | ConfinedNetworkMode::LocalUnixOnly => {
+                        LandlockNetworkPolicy::DenyAll
+                    }
+                    ConfinedNetworkMode::LoopbackProxyPort(proxy_port) => {
+                        LandlockNetworkPolicy::LoopbackProxyPort(proxy_port)
+                    }
+                    ConfinedNetworkMode::AllowAll => LandlockNetworkPolicy::AllowAll,
+                };
                 let mut command = std::process::Command::new(program);
                 command.args(args);
                 // SAFETY: pre_exec runs in the forked child before exec; it only
                 // applies the precomputed Landlock ruleset (no shared-state mutation).
                 unsafe {
                     command.pre_exec(move || {
-                        super::super::sandbox_backend::apply_landlock_plan(&plan, allow_network)
+                        super::super::sandbox_backend::apply_landlock_plan(&plan, network_policy)
                     });
                 }
                 tokio::process::Command::from(command)

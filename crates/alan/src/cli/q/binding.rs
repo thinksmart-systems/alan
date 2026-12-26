@@ -1,16 +1,18 @@
-//! Quartermaster projection modes and JSON rendering for `alan q list` / `inspect`.
+//! Unified Quartermaster binding formatting, text/JSON rendering, and inspection views.
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use alan_service_manager::{
-    FileserverGrantDir, PackageExportKind, PackageKind, PackageRecord, PackageService,
-    PackageState, validate_fileserver_grant_dir,
+    FileserverGrantDir, FileserverMountAccess, PackageKind, PackageManifestDoc, PackageProvenance,
+    PackageRecord, PackageService, PackageState, PackageStatusDoc, RequiredSecretKind,
+    RootBindingMode, RootPackageBinding, ServiceProtocol, ServiceTransportSpec,
+    validate_fileserver_grant_dir,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
-use super::{FileserverMountAccess, RootBindingMode, RootPackageBinding};
 use crate::cli::encode_cli_json;
 
 pub(super) fn parse_grant_dir_arg(raw: &str) -> Result<FileserverGrantDir> {
@@ -52,9 +54,10 @@ fn expand_leading_tilde(raw: &str) -> Result<PathBuf> {
     Ok(PathBuf::from(raw))
 }
 
-pub(super) fn comma_skill_ids(record: &PackageRecord) -> String {
+pub(super) fn comma_manual_ids(record: &PackageRecord) -> String {
     record
-        .exports
+        .facets
+        .manuals
         .iter()
         .map(|export| export.skill_id.as_str())
         .collect::<Vec<_>>()
@@ -67,18 +70,12 @@ pub(super) fn emit_inactive_runtime_hint(
     record: &PackageRecord,
 ) {
     use std::fmt::Write;
-    if record.export_kind == PackageExportKind::Skill {
+    if !record.facets.has_runtime_capabilities() {
         return;
     }
-    let hint = if record
-        .fileserver_export
-        .as_ref()
-        .is_some_and(|fs| fs.allow_network)
-    {
+    let hint = if record.facets.has_services() && record.facets.allows_network() {
         format!("alan q enable {package_id} --access read-write --allow-network")
-    } else if record.export_kind == PackageExportKind::Tool
-        && record.tool_exports.iter().any(|tool| tool.allow_network)
-    {
+    } else if record.facets.allows_network() {
         format!("alan q enable {package_id} --allow-network")
     } else {
         format!("alan q enable {package_id}")
@@ -89,79 +86,36 @@ pub(super) fn emit_inactive_runtime_hint(
 pub(super) fn format_root_binding_label(binding: Option<&RootPackageBinding>) -> String {
     match binding {
         None => "catalog".to_string(),
-        Some(b) if b.mode == RootBindingMode::Mcp2fsCalls => "mcp2fs(calls)".into(),
-        Some(b) if b.mode == RootBindingMode::Mcp2fs => "mcp2fs".into(),
-        Some(b) if b.mode == RootBindingMode::SkillsOnly => "skills".to_string(),
-        Some(b) => match b.fileserver.as_ref() {
-            Some(fs) => {
-                let access = match fs.access {
+        Some(b) => match b.mode {
+            RootBindingMode::Catalog => "catalog".to_string(),
+            RootBindingMode::Manuals => "manuals".to_string(),
+            RootBindingMode::Active => {
+                let access = match b.access {
                     FileserverMountAccess::ReadOnly => "ro",
                     FileserverMountAccess::ReadWrite => "rw",
                 };
-                if fs.allow_network {
+                if b.allow_network {
                     format!("active({access},net)")
                 } else {
                     format!("active({access})")
                 }
             }
-            None => "active".to_string(),
         },
     }
 }
 
-fn package_ownership_str(kind: PackageKind) -> &'static str {
-    match kind {
-        PackageKind::Preinstalled => "preinstalled",
-        PackageKind::Installed => "installed",
+pub(super) fn effective_root_binding_label(
+    record: &PackageRecord,
+    binding: Option<&RootPackageBinding>,
+) -> String {
+    if let Some(binding) = binding {
+        return format_root_binding_label(Some(binding));
     }
-}
-
-fn package_state_str(state: PackageState) -> &'static str {
-    match state {
-        PackageState::Installed => "installed",
-        PackageState::Retiring => "retiring",
+    if record.kind == PackageKind::Preinstalled && !record.facets.has_runtime_capabilities() {
+        "preinstalled".to_string()
+    } else {
+        "catalog".to_string()
     }
-}
-
-fn package_summary(record: &PackageRecord) -> String {
-    if let Some(desc) = record
-        .description
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return desc.to_string();
-    }
-    let mut parts = Vec::new();
-    if !record.exports.is_empty() {
-        let key = if record.export_kind == PackageExportKind::Skill {
-            "skills"
-        } else {
-            "companion_skills"
-        };
-        let ids: Vec<&str> = record.exports.iter().map(|e| e.skill_id.as_str()).collect();
-        parts.push(format!("{key}={}", ids.join(",")));
-    }
-    if !record.mcp_exports.is_empty() {
-        let ids: Vec<&str> = record
-            .mcp_exports
-            .iter()
-            .map(|m| m.server_id.as_str())
-            .collect();
-        parts.push(format!("mcps={}", ids.join(",")));
-    }
-    if !record.tool_exports.is_empty() {
-        let ids: Vec<&str> = record
-            .tool_exports
-            .iter()
-            .map(|t| t.name.as_str())
-            .collect();
-        parts.push(format!("tools={}", ids.join(",")));
-    }
-    if let Some(fs) = &record.fileserver_export {
-        parts.push(format!("fileserver={}", fs.service_id));
-    }
-    parts.join(" ")
 }
 
 pub(super) fn render_packages_json(service: &Arc<PackageService>) -> Result<String> {
@@ -175,29 +129,54 @@ pub(super) fn render_packages_json(service: &Arc<PackageService>) -> Result<Stri
         .packages
         .values()
         .map(|record| {
-            let root_binding = match record.kind {
-                PackageKind::Preinstalled => "preinstalled".to_string(),
-                PackageKind::Installed => format_root_binding_label(bindings.get(&record.id)),
-            };
-            let mut skills: Vec<String> =
-                record.exports.iter().map(|e| e.skill_id.clone()).collect();
-            if skills.is_empty() && record.export_kind == PackageExportKind::Skill {
-                skills.push(record.id.clone());
-            }
+            let binding = bindings.get(&record.id);
+            let root_binding = effective_root_binding_label(record, binding);
+            let manuals: Vec<&str> = record
+                .facets
+                .manuals
+                .iter()
+                .map(|m| m.skill_id.as_str())
+                .collect();
+            let commands: Vec<&str> = record
+                .facets
+                .commands
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect();
+            let services: Vec<Value> = record
+                .facets
+                .services
+                .iter()
+                .map(|s| {
+                    json!({
+                        "id": s.id,
+                        "protocol": s.protocol.as_str(),
+                        "mount_path": s.mount_path(),
+                    })
+                })
+                .collect();
+            let llm_drivers: Vec<&str> = record
+                .facets
+                .llm_drivers
+                .iter()
+                .map(|d| d.provider_id.as_str())
+                .collect();
+            let risk_flags: Vec<&str> = record.risk_flags.iter().map(|f| f.as_str()).collect();
             json!({
                 "id": record.id,
                 "revision": record.revision,
-                "ownership": package_ownership_str(record.kind),
-                "state": package_state_str(record.state),
-                "export_kind": record.export_kind.as_str(),
+                "ownership": record.kind.as_str(),
+                "state": record.state.as_str(),
+                "facets": record.facets.facet_tags(),
                 "reference_count": record.reference_count,
-                "skills": skills,
-                "mcps": record.mcp_exports.iter().map(|m| m.server_id.as_str()).collect::<Vec<_>>(),
-                "tools": record.tool_exports.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
-                "provider": record.provider_export.as_ref().map(|p| p.provider_id.as_str()),
-                "fileserver": record.fileserver_export.as_ref().map(|f| f.service_id.as_str()),
-                "summary": package_summary(record),
+                "manuals": manuals,
+                "commands": commands,
+                "services": services,
+                "llm_drivers": llm_drivers,
+                "risk_flags": risk_flags,
+                "summary": record.synopsis(),
                 "root_binding": root_binding,
+                "binding": binding,
             })
         })
         .collect();
@@ -207,120 +186,179 @@ pub(super) fn render_packages_json(service: &Arc<PackageService>) -> Result<Stri
 pub(super) fn render_package_inspection_json(
     record: &PackageRecord,
     binding: Option<&RootPackageBinding>,
+    manifest: &PackageManifestDoc,
+    provenance: &PackageProvenance,
+    status: &PackageStatusDoc,
 ) -> Result<String> {
-    let root_binding = match record.kind {
-        PackageKind::Preinstalled => "preinstalled".to_string(),
-        PackageKind::Installed => format_root_binding_label(binding),
-    };
+    let root_binding = effective_root_binding_label(record, binding);
     let payload = json!({
         "package": record,
+        "manifest": manifest,
+        "provenance": provenance,
+        "status": status,
         "root_binding": root_binding,
         "binding": binding,
     });
     Ok(format!("{}\n", encode_cli_json(&payload)?))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::super::{QAction, QArgs};
-    use super::*;
-    use alan_service_manager::PackageService;
-    use clap::Parser;
+pub(super) fn render_package_inspection(
+    record: &PackageRecord,
+    binding: Option<&RootPackageBinding>,
+    status: &PackageStatusDoc,
+) -> String {
+    use std::fmt::Write;
 
-    #[derive(Parser)]
-    struct Cli {
-        #[command(flatten)]
-        q: QArgs,
-    }
+    let mut out = String::new();
+    let kind = match record.kind {
+        PackageKind::Preinstalled => "preinstalled",
+        PackageKind::Installed => "installed",
+    };
+    let state = match record.state {
+        PackageState::Installed => "installed",
+        PackageState::Retiring => "retiring",
+    };
+    let facets = record.facets.facet_tags();
+    let facets_label = if facets.is_empty() {
+        "none".to_string()
+    } else {
+        facets.join(", ")
+    };
 
-    #[tokio::test]
-    async fn file_projection_is_opt_in_and_specific_to_mcp() {
-        let args = ["q", "enable", "example", "--mcp2fs"];
-        for option in [
-            "--skills-only",
-            "--allow-network",
-            "--access=ro",
-            "--grant-dir=/tmp",
-            "--allow-local-unix-sockets",
-        ] {
-            assert!(Cli::try_parse_from(args.into_iter().chain([option])).is_err());
+    let _ = writeln!(out, "package: {}", record.id);
+    let _ = writeln!(out, "revision: {}", record.revision);
+    let _ = writeln!(out, "ownership: {kind}");
+    let _ = writeln!(out, "state: {state}");
+    let _ = writeln!(out, "facets: {facets_label}");
+    let root_binding = match binding {
+        Some(b) => b.mode.as_str(),
+        None if record.kind == PackageKind::Preinstalled
+            && !record.facets.has_runtime_capabilities() =>
+        {
+            "preinstalled"
         }
-        assert!(Cli::try_parse_from(["q", "enable", "example", "--allow-calls"]).is_err());
-        assert!(matches!(
-            Cli::try_parse_from(args.into_iter().chain(["--allow-calls"]))
-                .unwrap()
-                .q
-                .action,
-            QAction::Enable {
-                mcp2fs: true,
-                allow_calls: true,
-                ..
-            }
-        ));
-        let action = Cli::try_parse_from(args).unwrap().q.action;
-        assert!(matches!(action, QAction::Enable { mcp2fs: true, .. }));
-        let packages = PackageService::ephemeral().unwrap();
-        let src = tempfile::tempdir().unwrap();
-        std::fs::write(
-            src.path().join("alan-package.toml"),
-            r#"kind = "mcp"
-description = "Test file projection"
-[[mcps]]
-id = "demo"
-[mcps.transport]
-type = "streamable_http"
-url = "http://127.0.0.1:1/mcp"
-"#,
-        )
-        .unwrap();
-        super::super::run_with_service(
-            &packages,
-            QArgs {
-                action: QAction::Install {
-                    name: Some("example".into()),
-                    catalog_only: true,
-                    path: src.path().into(),
-                },
-            },
-        )
-        .await
-        .unwrap();
-        assert!(packages.root_binding("example").unwrap().is_none());
-        super::super::run_with_service(&packages, QArgs { action })
-            .await
-            .unwrap();
-        let binding = packages.root_binding("example").unwrap().unwrap();
-        assert_eq!(binding.mode, RootBindingMode::Mcp2fs);
-        assert_eq!(format_root_binding_label(Some(&binding)), "mcp2fs");
-
-        let list_json = super::super::run_with_service(
-            &packages,
-            QArgs {
-                action: QAction::List { json: true },
-            },
-        )
-        .await
-        .unwrap();
-        let parsed: Vec<Value> = serde_json::from_str(&list_json).unwrap();
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0]["id"], "example");
-        assert_eq!(parsed[0]["export_kind"], "mcp");
-        assert_eq!(parsed[0]["root_binding"], "mcp2fs");
-        assert_eq!(parsed[0]["mcps"], json!(["demo"]));
-
-        let inspect_json = super::super::run_with_service(
-            &packages,
-            QArgs {
-                action: QAction::Inspect {
-                    package_id: "example".into(),
-                    json: true,
-                },
-            },
-        )
-        .await
-        .unwrap();
-        let inspected: Value = serde_json::from_str(&inspect_json).unwrap();
-        assert_eq!(inspected["package"]["id"], "example");
-        assert_eq!(inspected["root_binding"], "mcp2fs");
+        None => "catalog",
+    };
+    let _ = writeln!(out, "root_binding: {root_binding}");
+    if let Some(b) = binding.filter(|b| b.mode == RootBindingMode::Active) {
+        let _ = writeln!(out, "root_access: {}", b.access.as_str());
+        let _ = writeln!(out, "root_allow_network: {}", b.allow_network);
+        if b.allow_local_unix_sockets {
+            let _ = writeln!(
+                out,
+                "root_allow_local_unix_sockets: {}",
+                b.allow_local_unix_sockets
+            );
+        }
+        if !b.grant_dirs.is_empty() {
+            let formatted = b
+                .grant_dirs
+                .iter()
+                .map(|g| format!("{}:{}", g.path.display(), g.access.as_short_str()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(out, "root_grant_dirs: {formatted}");
+        }
     }
+    let _ = writeln!(out, "refs: {}", record.reference_count);
+    if let Some(version) = record.manifest_version.as_deref() {
+        let _ = writeln!(out, "version: {version}");
+    }
+    if let Some(tap) = record.tap.as_deref() {
+        let _ = writeln!(out, "tap: {tap}");
+    }
+    if let Some(package_ref) = record.package_ref.as_deref() {
+        let _ = writeln!(out, "package_ref: {package_ref}");
+    }
+    let _ = writeln!(out, "tree_sha256: {}", record.materialized_fingerprint);
+    if status.upgrade_held {
+        let held_id = status.pending_upgrade_id.as_deref().unwrap_or("unknown");
+        let _ = writeln!(out, "upgrade_held: true (pending_upgrade_id={held_id})");
+    }
+    if let Some(description) = record.description.as_deref() {
+        let _ = writeln!(out, "description: {description}");
+    }
+    if !record.risk_flags.is_empty() {
+        let risks = record
+            .risk_flags
+            .iter()
+            .map(|flag| flag.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(out, "risk_flags: {risks}");
+    }
+
+    if !record.facets.manuals.is_empty() {
+        let _ = writeln!(out, "manuals: {}", comma_manual_ids(record));
+    }
+    if !record.facets.commands.is_empty() {
+        let commands = record
+            .facets
+            .commands
+            .iter()
+            .map(|cmd| cmd.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(out, "commands: {commands}");
+    }
+    for svc in &record.facets.services {
+        let _ = writeln!(out, "service_id: {}", svc.id);
+        let _ = writeln!(out, "protocol: {}", svc.protocol.as_str());
+        if svc.protocol == ServiceProtocol::Ap {
+            let _ = writeln!(out, "srv_handle: /srv/{}", svc.id);
+        }
+        let _ = writeln!(out, "mount_path: {}", svc.mount_path());
+        if let Some(entrypoint) = svc.entrypoint.as_deref() {
+            let _ = writeln!(out, "entrypoint: {entrypoint}");
+        }
+        match &svc.transport {
+            ServiceTransportSpec::Stdio { command, args, .. } => {
+                let _ = writeln!(out, "transport: stdio (command={command}, args={args:?})");
+            }
+            ServiceTransportSpec::UnixSocket { socket_name } => {
+                let _ = writeln!(out, "transport: unix_socket (socket={socket_name})");
+            }
+            ServiceTransportSpec::StreamableHttp { url, .. } => {
+                let _ = writeln!(out, "transport: streamable_http (url={url})");
+            }
+        }
+        let _ = writeln!(out, "allow_network: {}", svc.allow_network);
+        if !svc.network_domains.is_empty() {
+            let _ = writeln!(out, "network_domains: {}", svc.network_domains.join(", "));
+        }
+        let _ = writeln!(out, "timeout_secs: {}", svc.timeout_secs);
+        if svc.protocol == ServiceProtocol::Ap {
+            let _ = writeln!(out, "max_message_bytes: {}", svc.max_message_bytes);
+        }
+    }
+    if !record.facets.llm_drivers.is_empty() {
+        let drivers = record
+            .facets
+            .llm_drivers
+            .iter()
+            .map(|drv| format!("{} ({})", drv.provider_id, drv.protocol))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(out, "llm_drivers: {drivers}");
+    }
+    if !status.secrets.is_empty() {
+        let secrets = status
+            .secrets
+            .iter()
+            .map(|item| {
+                let kind = match item.kind {
+                    RequiredSecretKind::Secret => "secret",
+                    RequiredSecretKind::Adc => "adc",
+                };
+                format!(
+                    "{} (env={}, kind={kind}, present={})",
+                    item.credential_id, item.env, item.present
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(out, "secrets: {secrets}");
+    }
+
+    out
 }

@@ -1,5 +1,5 @@
 use super::*;
-use alan_ap::{Fid, InProcessTransport, OpenMode};
+use alan_ap::{ErrorCode, Fid, InProcessTransport, OpenMode};
 use alan_shell::Shell;
 
 #[tokio::test]

@@ -11,16 +11,17 @@ const MAX_PROXY_HEADER_BYTES: usize = 64 * 1024;
 
 /// Ephemeral Host-owned HTTP/CONNECT proxy pinned to `127.0.0.1:<port>`.
 ///
-/// Confined Tool subprocesses run with Seatbelt network outbound restricted exclusively
+/// Confined subprocesses run with OS sandbox outbound network restricted exclusively
 /// to this loopback port and `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` pointed here,
 /// allowing outbound connections only to exact manifest `network_domains`.
-pub(super) struct NetworkDomainProxy {
+pub struct NetworkDomainProxy {
     port: u16,
     accept_task: JoinHandle<()>,
 }
 
 impl NetworkDomainProxy {
-    pub(super) async fn start(allowed_domains: Vec<String>) -> Result<Self> {
+    /// Starts a loopback HTTP/CONNECT proxy permitting outbound connections only to `allowed_domains`.
+    pub async fn start(allowed_domains: Vec<String>) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .context("bind loopback network domain proxy")?;
@@ -43,9 +44,27 @@ impl NetworkDomainProxy {
         Ok(Self { port, accept_task })
     }
 
-    pub(super) const fn port(&self) -> u16 {
+    /// Returns the local `127.0.0.1` TCP port bound by this proxy.
+    pub const fn port(&self) -> u16 {
         self.port
     }
+}
+
+/// Configures standard HTTP/HTTPS/ALL proxy environment variables targeting `127.0.0.1:<proxy_port>`
+/// and clears `NO_PROXY`/`no_proxy` so subprocesses cannot bypass the domain allowlist proxy.
+pub fn apply_loopback_proxy_env(command: &mut tokio::process::Command, proxy_port: u16) {
+    let proxy_url = format!("http://127.0.0.1:{proxy_port}");
+    for var in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        command.env(var, &proxy_url);
+    }
+    command.env("NO_PROXY", "").env("no_proxy", "");
 }
 
 impl Drop for NetworkDomainProxy {
