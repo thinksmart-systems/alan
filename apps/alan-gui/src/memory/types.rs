@@ -59,6 +59,8 @@ pub struct MemoryState {
     pub selected: Option<MemoryDocument>,
     pub loading: bool,
     pub doc_loading: bool,
+    pub list_request_seq: u64,
+    pub doc_request_seq: u64,
     pub error: Option<String>,
     pub doc_error: Option<String>,
 }
@@ -80,6 +82,8 @@ impl Default for MemoryState {
             selected: None,
             loading: false,
             doc_loading: false,
+            list_request_seq: 0,
+            doc_request_seq: 0,
             error: None,
             doc_error: None,
         }
@@ -149,11 +153,13 @@ pub struct MemoryIntent {
 #[derive(Clone, Debug)]
 pub enum MemoryOp {
     Refresh {
+        request_seq: u64,
         domain: String,
         mount_domain: String,
         query: String,
     },
     ReadDocument {
+        request_seq: u64,
         domain: String,
         relative_path: String,
         ap_path: Option<String>,
@@ -165,6 +171,7 @@ pub enum MemoryOp {
 pub enum MemoryUpdate {
     Loaded {
         key: String,
+        request_seq: u64,
         mount_root: String,
         domain: String,
         query: String,
@@ -174,14 +181,17 @@ pub enum MemoryUpdate {
     },
     LoadFailed {
         key: String,
+        request_seq: u64,
         message: String,
     },
     DocumentLoaded {
         key: String,
+        request_seq: u64,
         document: MemoryDocument,
     },
     DocumentFailed {
         key: String,
+        request_seq: u64,
         message: String,
     },
 }

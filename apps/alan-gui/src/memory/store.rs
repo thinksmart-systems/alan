@@ -22,7 +22,9 @@ impl Store {
             m.domain = domain;
             m.query.clear();
             m.hits.clear();
+            m.doc_request_seq = m.doc_request_seq.wrapping_add(1);
             m.selected = None;
+            m.doc_loading = false;
             m.doc_error = None;
         });
         self.memory_open.set(true);
@@ -30,10 +32,24 @@ impl Store {
         self.refresh_memory_ap();
     }
 
-    /// Close the `Memory` Desktop Tile.
+    /// Close the `Memory` Desktop Tile and invalidate any in-flight document read.
     pub fn close_memory(&self) {
+        self.memory.update(|m| {
+            m.doc_request_seq = m.doc_request_seq.wrapping_add(1);
+            m.doc_loading = false;
+        });
         self.memory_open.set(false);
         self.dismiss_target(&Target::Memory);
+    }
+
+    /// Close the currently inspected Memory document and invalidate any in-flight document read.
+    pub fn close_memory_document(&self) {
+        self.memory.update(|m| {
+            m.doc_request_seq = m.doc_request_seq.wrapping_add(1);
+            m.selected = None;
+            m.doc_loading = false;
+            m.doc_error = None;
+        });
     }
 
     /// Derives the mounted Memory domain for `boot_key` (`project:<project_key>` when the Host
@@ -50,6 +66,22 @@ impl Store {
     pub(crate) fn memory_bound_boot_key(&self) -> Option<String> {
         let bound = self.memory.with_untracked(|m| m.bound_boot.clone())?;
         self.is_live_boot_key(&bound).then_some(bound)
+    }
+
+    /// Reactive check: `true` when `Memory` is currently bound to a paired remote Host.
+    pub(crate) fn memory_bound_is_remote(&self) -> bool {
+        let Some(boot_key) = self.memory.with(|m| m.bound_boot.clone()) else {
+            return false;
+        };
+        let proxy_owner = self.instances.with(|list| {
+            list.iter()
+                .find(|i| i.key() == boot_key)
+                .is_some_and(|i| i.candidate.status.owner_kind == "remote_proxy")
+        });
+        proxy_owner
+            || self
+                .remote
+                .with(|r| r.attachment_for_boot(&boot_key).is_some())
     }
 
     /// Switch active Memory domain filter and refresh `/mnt/mem` over `aP` on the tile's bound Host.
@@ -89,26 +121,32 @@ impl Store {
         self.refresh_memory_ap_for_boot(key);
     }
 
-    fn refresh_memory_ap_for_boot(&self, key: String) {
+    pub(crate) fn refresh_memory_ap_for_boot(&self, key: String) {
         let (domain, query) = self
             .memory
             .with_untracked(|m| (m.domain.clone(), m.query.clone()));
         let mount_domain = self.memory_mount_domain_for_boot(&key);
+        let mut request_seq = 0;
         self.memory.update(|m| {
             let switched = m.bound_boot.as_deref() != Some(key.as_str());
             m.bound_boot = Some(key.clone());
+            m.list_request_seq = m.list_request_seq.wrapping_add(1);
+            request_seq = m.list_request_seq;
             m.loading = true;
             m.error = None;
             if switched {
                 m.entries.clear();
                 m.hits.clear();
+                m.doc_request_seq = m.doc_request_seq.wrapping_add(1);
                 m.selected = None;
+                m.doc_loading = false;
                 m.doc_error = None;
             }
         });
         self.send(Intent::Memory(MemoryIntent {
             key,
             op: MemoryOp::Refresh {
+                request_seq,
                 domain,
                 mount_domain,
                 query,
@@ -142,13 +180,17 @@ impl Store {
             }
             return;
         };
+        let mut request_seq = 0;
         self.memory.update(|m| {
+            m.doc_request_seq = m.doc_request_seq.wrapping_add(1);
+            request_seq = m.doc_request_seq;
             m.doc_loading = true;
             m.doc_error = None;
         });
         self.send(Intent::Memory(MemoryIntent {
             key,
             op: MemoryOp::ReadDocument {
+                request_seq,
                 domain,
                 relative_path,
                 ap_path,
@@ -156,11 +198,12 @@ impl Store {
         }));
     }
 
-    /// Apply a worker `MemoryUpdate` on the UI thread (ignoring stale updates from a prior Host).
+    /// Apply a worker `MemoryUpdate` on the UI thread (ignoring stale cross-Host or superseded replies).
     pub(crate) fn apply_memory_update(&self, update: MemoryUpdate) {
         match update {
             MemoryUpdate::Loaded {
                 key,
+                request_seq,
                 mount_root,
                 domain,
                 query,
@@ -169,7 +212,9 @@ impl Store {
                 hits,
             } => {
                 self.memory.update(|m| {
-                    if m.bound_boot.as_deref() != Some(key.as_str()) {
+                    if m.bound_boot.as_deref() != Some(key.as_str())
+                        || m.list_request_seq != request_seq
+                    {
                         return;
                     }
                     // Ignore stale responses if the user changed query or domain in flight.
@@ -184,18 +229,30 @@ impl Store {
                     m.hits = hits;
                 });
             }
-            MemoryUpdate::LoadFailed { key, message } => {
+            MemoryUpdate::LoadFailed {
+                key,
+                request_seq,
+                message,
+            } => {
                 self.memory.update(|m| {
-                    if m.bound_boot.as_deref() != Some(key.as_str()) {
+                    if m.bound_boot.as_deref() != Some(key.as_str())
+                        || m.list_request_seq != request_seq
+                    {
                         return;
                     }
                     m.loading = false;
                     m.error = Some(message);
                 });
             }
-            MemoryUpdate::DocumentLoaded { key, document } => {
+            MemoryUpdate::DocumentLoaded {
+                key,
+                request_seq,
+                document,
+            } => {
                 self.memory.update(|m| {
-                    if m.bound_boot.as_deref() != Some(key.as_str()) {
+                    if m.bound_boot.as_deref() != Some(key.as_str())
+                        || m.doc_request_seq != request_seq
+                    {
                         return;
                     }
                     m.doc_loading = false;
@@ -203,9 +260,15 @@ impl Store {
                     m.selected = Some(document);
                 });
             }
-            MemoryUpdate::DocumentFailed { key, message } => {
+            MemoryUpdate::DocumentFailed {
+                key,
+                request_seq,
+                message,
+            } => {
                 self.memory.update(|m| {
-                    if m.bound_boot.as_deref() != Some(key.as_str()) {
+                    if m.bound_boot.as_deref() != Some(key.as_str())
+                        || m.doc_request_seq != request_seq
+                    {
                         return;
                     }
                     m.doc_loading = false;

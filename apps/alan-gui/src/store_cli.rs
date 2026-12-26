@@ -512,6 +512,22 @@ impl Store {
     }
 
     pub fn revert_memory(&self, domain: String, target: String) {
+        let Some(boot_key) = self.memory_bound_boot_key() else {
+            self.toast.set(Some((
+                "The Host shown in Memory is no longer connected — refresh to rebind.".into(),
+                false,
+            )));
+            return;
+        };
+        if self.is_remote_boot_key(&boot_key) {
+            self.toast.set(Some((
+                format!(
+                    "Remote Host memory cannot be reverted from this machine — run `alan memory revert {target}` directly on the remote Host."
+                ),
+                false,
+            )));
+            return;
+        }
         let store = *self;
         store.cli_busy.set(true);
         Owner::detached().run(move || {
@@ -529,7 +545,7 @@ impl Store {
                             ),
                             true,
                         )));
-                        store.refresh_memory_ap();
+                        store.refresh_memory_ap_for_boot(boot_key);
                         store.inspect_memory_ap(domain, target);
                     }
                     Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),

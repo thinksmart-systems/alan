@@ -305,6 +305,7 @@ async fn production_memory_root_loads_revision_history_and_surfaces_revert() {
             .update(|m| m.bound_boot = Some("boot-mem".into()));
         store.apply_memory_update(super::types::MemoryUpdate::DocumentLoaded {
             key: "boot-mem".into(),
+            request_seq: 0,
             document: doc,
         });
         assert_eq!(
@@ -415,5 +416,389 @@ async fn project_scoped_memory_mount_preserves_project_domain_for_filter_and_rev
             },
             other => panic!("expected Memory intent, got {other:?}"),
         }
+    });
+}
+
+#[test]
+fn remote_host_memory_revert_is_rejected_fail_closed_without_running_local_cli() {
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        crate::desktop::install(store);
+        (super::render(store), store)
+    });
+
+    harness.with_agent(move |_| {
+        let mut remote = crate::agent_bridge::tests::mock_live_instance(
+            "boot-remote-mem",
+            "/agent/1",
+            "/agent/1",
+        );
+        remote.candidate.status.owner_kind = "remote_proxy".into();
+        store.instances.set(vec![remote]);
+        store.select_instance("boot-remote-mem");
+        store.refresh_memory_ap();
+
+        assert!(store.is_remote_boot_key("boot-remote-mem"));
+        assert!(store.memory_bound_is_remote());
+
+        let doc_seq = store.memory.with_untracked(|m| m.doc_request_seq);
+        store.apply_memory_update(super::types::MemoryUpdate::DocumentLoaded {
+            key: "boot-remote-mem".into(),
+            request_seq: doc_seq,
+            document: super::types::MemoryDocument {
+                domain: "default".into(),
+                relative_path: "USER.md".into(),
+                ap_path: "/memory/USER.md".into(),
+                content: "Remote profile".into(),
+                bytes: 14,
+                revisions: 2,
+                wiki_links: Vec::new(),
+            },
+        });
+
+        store.revert_memory("default".into(), "USER.md".into());
+        assert!(
+            !store.cli_busy.get_untracked(),
+            "remote memory revert must fail closed without spawning local CLI"
+        );
+        assert!(
+            store
+                .toast
+                .get_untracked()
+                .is_some_and(|(msg, ok)| !ok && msg.contains("Remote Host memory")),
+            "expected fail-closed remote-Host memory revert toast"
+        );
+    });
+    harness.flush_tasks();
+}
+
+#[test]
+fn out_of_order_memory_document_and_list_responses_never_clobber_selection_or_reopen_closed_doc() {
+    use super::types::{MemoryDocument, MemoryEntry, MemoryUpdate};
+
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+
+    harness.with_agent(move |_| {
+        let host =
+            crate::agent_bridge::tests::mock_live_instance("boot-seq-mem", "/agent/1", "/agent/1");
+        store.instances.set(vec![host]);
+        store.select_instance("boot-seq-mem");
+
+        // 1. Out-of-order `Loaded` / `LoadFailed` on the same Host: older seq=1 after seq=2 is dropped.
+        store.refresh_memory_ap();
+        let list_seq_1 = store.memory.with_untracked(|m| m.list_request_seq);
+        store.refresh_memory_ap();
+        let list_seq_2 = store.memory.with_untracked(|m| m.list_request_seq);
+        assert!(list_seq_2 > list_seq_1);
+
+        let mk_entry = |rel: &str| MemoryEntry {
+            domain: "default".into(),
+            relative_path: rel.into(),
+            ap_path: format!("/memory/{rel}"),
+            bytes: 10,
+            modified_at: None,
+            revisions: 0,
+        };
+        store.apply_memory_update(MemoryUpdate::Loaded {
+            key: "boot-seq-mem".into(),
+            request_seq: list_seq_2,
+            mount_root: "/memory".into(),
+            domain: "all".into(),
+            query: String::new(),
+            domains: vec!["default".into()],
+            entries: vec![mk_entry("fresh.md")],
+            hits: Vec::new(),
+        });
+        store.apply_memory_update(MemoryUpdate::Loaded {
+            key: "boot-seq-mem".into(),
+            request_seq: list_seq_1,
+            mount_root: "/memory".into(),
+            domain: "all".into(),
+            query: String::new(),
+            domains: vec!["default".into()],
+            entries: vec![mk_entry("stale.md")],
+            hits: Vec::new(),
+        });
+        store.apply_memory_update(MemoryUpdate::LoadFailed {
+            key: "boot-seq-mem".into(),
+            request_seq: list_seq_1,
+            message: "stale list error".into(),
+        });
+        store.memory.with_untracked(|m| {
+            assert_eq!(m.entries.len(), 1);
+            assert_eq!(m.entries[0].relative_path, "fresh.md");
+            assert_eq!(m.error, None);
+        });
+
+        // 2. Out-of-order `DocumentLoaded` / `DocumentFailed`: select A then B; late A must not overwrite B.
+        store.inspect_memory_ap("default".into(), "A.md".into());
+        let doc_seq_a = store.memory.with_untracked(|m| m.doc_request_seq);
+        store.inspect_memory_ap("default".into(), "B.md".into());
+        let doc_seq_b = store.memory.with_untracked(|m| m.doc_request_seq);
+        assert!(doc_seq_b > doc_seq_a);
+
+        let mk_doc = |rel: &str, body: &str| MemoryDocument {
+            domain: "default".into(),
+            relative_path: rel.into(),
+            ap_path: format!("/memory/{rel}"),
+            content: body.into(),
+            bytes: body.len() as u64,
+            revisions: 0,
+            wiki_links: Vec::new(),
+        };
+        store.apply_memory_update(MemoryUpdate::DocumentLoaded {
+            key: "boot-seq-mem".into(),
+            request_seq: doc_seq_b,
+            document: mk_doc("B.md", "Doc B content"),
+        });
+        store.apply_memory_update(MemoryUpdate::DocumentLoaded {
+            key: "boot-seq-mem".into(),
+            request_seq: doc_seq_a,
+            document: mk_doc("A.md", "Late Doc A content"),
+        });
+        store.apply_memory_update(MemoryUpdate::DocumentFailed {
+            key: "boot-seq-mem".into(),
+            request_seq: doc_seq_a,
+            message: "late Doc A read error".into(),
+        });
+        store.memory.with_untracked(|m| {
+            assert_eq!(
+                m.selected.as_ref().map(|d| d.relative_path.as_str()),
+                Some("B.md")
+            );
+            assert_eq!(m.doc_error, None);
+        });
+
+        // 3. Selecting C then closing the document: late C response must NOT reopen the closed doc.
+        store.inspect_memory_ap("default".into(), "C.md".into());
+        let doc_seq_c = store.memory.with_untracked(|m| m.doc_request_seq);
+        store.close_memory_document();
+        store.apply_memory_update(MemoryUpdate::DocumentLoaded {
+            key: "boot-seq-mem".into(),
+            request_seq: doc_seq_c,
+            document: mk_doc("C.md", "Late Doc C after close"),
+        });
+        store.apply_memory_update(MemoryUpdate::DocumentFailed {
+            key: "boot-seq-mem".into(),
+            request_seq: doc_seq_c,
+            message: "late C failure after close".into(),
+        });
+        store.memory.with_untracked(|m| {
+            assert_eq!(m.selected, None, "closed document must stay closed");
+            assert!(!m.doc_loading);
+            assert_eq!(m.doc_error, None);
+        });
+    });
+}
+
+#[test]
+fn delayed_cross_host_manual_and_async_updates_are_discarded_after_host_switch() {
+    use super::types::{MemoryDocument, MemoryUpdate};
+    use crate::quartermaster::phase2_types::{
+        QuartermasterPhase2Update, StagedPackageReviewDto, TapMetaDoc,
+    };
+    use crate::quartermaster::types::{
+        BindingMode, InstalledPackageView, MountAccess, PackageBindingDoc, PackageEventDoc,
+        PackageManifestDoc, QuartermasterUpdate,
+    };
+
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        crate::desktop::install(store);
+        (view(), store)
+    });
+
+    harness.with_agent(move |_| {
+        let host_a =
+            crate::agent_bridge::tests::mock_live_instance("boot-a", "/agent/1", "/agent/1");
+        let host_b =
+            crate::agent_bridge::tests::mock_live_instance("boot-b", "/agent/2", "/agent/2");
+        store.instances.set(vec![host_a, host_b]);
+        store.select_instance("boot-a");
+
+        let mk_pkg = || InstalledPackageView {
+            id: "github".into(),
+            manifest: PackageManifestDoc {
+                id: "github".into(),
+                revision: "rev-1".into(),
+                ..Default::default()
+            },
+            binding: PackageBindingDoc {
+                package_id: "github".into(),
+                mode: BindingMode::Active,
+                access: MountAccess::ReadOnly,
+                ..Default::default()
+            },
+            manual_paths: vec!["SKILL.md".into()],
+            ..Default::default()
+        };
+
+        // Bind Quartermaster to Host A and load `github` with manual `SKILL.md`.
+        store.refresh_quartermaster_for_boot("boot-a".into());
+        let seq_a = store.quartermaster.with_untracked(|qm| qm.list_request_seq);
+        store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
+            key: "boot-a".into(),
+            request_seq: seq_a,
+            packages: vec![mk_pkg()],
+        });
+
+        // Switch Quartermaster to Host B, which ALSO has `github` + `SKILL.md`.
+        store.refresh_quartermaster_for_boot("boot-b".into());
+        let seq_b = store.quartermaster.with_untracked(|qm| qm.list_request_seq);
+        store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
+            key: "boot-b".into(),
+            request_seq: seq_b,
+            packages: vec![mk_pkg()],
+        });
+        let man_seq_b = store
+            .quartermaster
+            .with_untracked(|qm| qm.manual_request_seq);
+        store.apply_quartermaster_update(QuartermasterUpdate::ManualLoaded {
+            key: "boot-b".into(),
+            request_seq: man_seq_b,
+            package_id: "github".into(),
+            manual_path: "SKILL.md".into(),
+            content: Ok("# Host B github manual".into()),
+        });
+
+        // Delayed cross-Host `ManualLoaded` from Host A for the SAME package + manual path
+        // must be discarded rather than overwriting Host B's inspector.
+        store.apply_quartermaster_update(QuartermasterUpdate::ManualLoaded {
+            key: "boot-a".into(),
+            request_seq: man_seq_b,
+            package_id: "github".into(),
+            manual_path: "SKILL.md".into(),
+            content: Ok("# STALE Host A manual".into()),
+        });
+        store.apply_quartermaster_update(QuartermasterUpdate::ManualLoaded {
+            key: "boot-a".into(),
+            request_seq: man_seq_b,
+            package_id: "github".into(),
+            manual_path: "SKILL.md".into(),
+            content: Err("stale Host A manual read error".into()),
+        });
+        assert_eq!(
+            store
+                .quartermaster
+                .with_untracked(|qm| qm.manual_content.clone()),
+            Some("# Host B github manual".into())
+        );
+        assert_eq!(
+            store
+                .quartermaster
+                .with_untracked(|qm| qm.manual_error.clone()),
+            None
+        );
+
+        // Delayed cross-Host Quartermaster + Phase 2 replies from Host A must all be dropped.
+        store.toast.set(None);
+        store.apply_quartermaster_update(QuartermasterUpdate::PackagesError {
+            key: "boot-a".into(),
+            request_seq: seq_b,
+            message: "stale error".into(),
+        });
+        store.apply_quartermaster_update(QuartermasterUpdate::StagePreview {
+            key: "boot-a".into(),
+            items: Err("stale stage error".into()),
+        });
+        store.apply_quartermaster_update(QuartermasterUpdate::OpResult {
+            key: "boot-a".into(),
+            ok: false,
+            message: "stale op toast".into(),
+            installed_ids: Vec::new(),
+            refresh: false,
+        });
+        store.apply_quartermaster_update(QuartermasterUpdate::EventReceived {
+            key: "boot-a".into(),
+            event: PackageEventDoc {
+                seq: 42,
+                ..Default::default()
+            },
+        });
+        store.apply_quartermaster_update(QuartermasterUpdate::Phase2(
+            QuartermasterPhase2Update::TapTofuRequired {
+                key: "boot-a".into(),
+                tap_meta: TapMetaDoc {
+                    alias: "stale-tap".into(),
+                    pending_tofu: true,
+                    ..Default::default()
+                },
+            },
+        ));
+        store.apply_quartermaster_update(QuartermasterUpdate::Phase2(
+            QuartermasterPhase2Update::StagedReviewReady {
+                key: "boot-a".into(),
+                review: Box::new(StagedPackageReviewDto {
+                    staged_id: "stg-stale".into(),
+                    package_id: "github".into(),
+                    ..Default::default()
+                }),
+                message: "stale review".into(),
+            },
+        ));
+        store.apply_quartermaster_update(QuartermasterUpdate::Phase2(
+            QuartermasterPhase2Update::VerifyResult {
+                key: "boot-a".into(),
+                ok: false,
+                message: "stale verify".into(),
+            },
+        ));
+        store.quartermaster.with_untracked(|qm| {
+            assert_eq!(qm.bound_boot.as_deref(), Some("boot-b"));
+            assert_eq!(qm.error, None);
+            assert_eq!(qm.stage_error, None);
+            assert_eq!(qm.last_event_seq, 0);
+            assert!(qm.phase2.pending_tofu.is_none());
+            assert!(qm.phase2.staged_reviews.is_empty());
+            assert!(qm.phase2.verify_summary.is_none());
+        });
+        assert!(store.toast.get_untracked().is_none());
+
+        // Same strict bound_boot isolation for MemoryUpdate across Hosts A and B.
+        store.select_instance("boot-b");
+        store.refresh_memory_ap();
+        let mem_doc_seq = store.memory.with_untracked(|m| m.doc_request_seq);
+        let mem_list_seq = store.memory.with_untracked(|m| m.list_request_seq);
+        store.apply_memory_update(MemoryUpdate::DocumentLoaded {
+            key: "boot-b".into(),
+            request_seq: mem_doc_seq,
+            document: MemoryDocument {
+                domain: "default".into(),
+                relative_path: "USER.md".into(),
+                ap_path: "/memory/USER.md".into(),
+                content: "Host B doc".into(),
+                ..Default::default()
+            },
+        });
+        store.apply_memory_update(MemoryUpdate::DocumentLoaded {
+            key: "boot-a".into(),
+            request_seq: mem_doc_seq,
+            document: MemoryDocument {
+                domain: "default".into(),
+                relative_path: "USER.md".into(),
+                ap_path: "/memory/USER.md".into(),
+                content: "STALE Host A doc".into(),
+                ..Default::default()
+            },
+        });
+        store.apply_memory_update(MemoryUpdate::DocumentFailed {
+            key: "boot-a".into(),
+            request_seq: mem_doc_seq,
+            message: "stale doc fail".into(),
+        });
+        store.apply_memory_update(MemoryUpdate::LoadFailed {
+            key: "boot-a".into(),
+            request_seq: mem_list_seq,
+            message: "stale load fail".into(),
+        });
+        store.memory.with_untracked(|m| {
+            assert_eq!(m.bound_boot.as_deref(), Some("boot-b"));
+            assert_eq!(
+                m.selected.as_ref().map(|d| d.content.as_str()),
+                Some("Host B doc")
+            );
+            assert_eq!(m.doc_error, None);
+            assert_eq!(m.error, None);
+        });
     });
 }

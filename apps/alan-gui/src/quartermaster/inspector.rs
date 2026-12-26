@@ -444,10 +444,25 @@ fn secrets_section(store: Store, pkg: &InstalledPackageView) -> View {
         return view();
     }
     let secret_parts = use_part::<InputParts>(ids::QUARTERMASTER_SECRET_INPUT);
-    let mut col = column().gap(px(8.0)).child(section_bar(
-        "Host Store Secrets",
-        Some("Host Store stdin only · never written to /mnt/package".into()),
-    ));
+    let is_remote = move || store.quartermaster_bound_is_remote();
+    let mut col = column()
+        .gap(px(8.0))
+        .child(section_bar(
+            "Host Store Secrets",
+            Some("Host Store stdin only · never written to /mnt/package".into()),
+        ))
+        .child(when(is_remote, || {
+            view()
+                .w_full()
+                .p(px(10.0))
+                .rounded(px(R_SM))
+                .border_1()
+                .border_color(ink::line_strong)
+                .bg(ink::well)
+                .child(small(
+                    "Paired remote Host — configure or rotate Host Store secrets directly on the remote Host (`alan q set-secret <credential_id>`).",
+                ))
+        }));
 
     for sec in secrets {
         let cred_id = sec.credential_id.clone();
@@ -481,11 +496,13 @@ fn secrets_section(store: Store, pkg: &InstalledPackageView) -> View {
         };
 
         let is_editing = move || {
-            store
-                .quartermaster
-                .with(|qm| qm.secret_target_id.as_deref() == Some(cred_check.as_str()))
+            !store.quartermaster_bound_is_remote()
+                && store
+                    .quartermaster
+                    .with(|qm| qm.secret_target_id.as_deref() == Some(cred_check.as_str()))
         };
         let parts_clone = secret_parts.clone();
+        let present = sec.present;
         col = col.child(
             column()
                 .p(px(10.0))
@@ -506,20 +523,28 @@ fn secrets_section(store: Store, pkg: &InstalledPackageView) -> View {
                                 .child(caption(detail)),
                         )
                         .child(badge)
-                        .child(button_sized(
-                            if sec.present { "Rotate" } else { "Configure" },
-                            Tone::Plain,
-                            BtnSize::Xs,
+                        .child(when(
+                            move || !store.quartermaster_bound_is_remote(),
                             move || {
-                                store.quartermaster.update(|qm| {
-                                    if qm.secret_target_id.as_deref() == Some(cred_edit.as_str()) {
-                                        qm.secret_target_id = None;
-                                        qm.secret_draft.clear();
-                                    } else {
-                                        qm.secret_target_id = Some(cred_edit.clone());
-                                        qm.secret_draft.clear();
-                                    }
-                                });
+                                let cred_edit = cred_edit.clone();
+                                button_sized(
+                                    if present { "Rotate" } else { "Configure" },
+                                    Tone::Plain,
+                                    BtnSize::Xs,
+                                    move || {
+                                        store.quartermaster.update(|qm| {
+                                            if qm.secret_target_id.as_deref()
+                                                == Some(cred_edit.as_str())
+                                            {
+                                                qm.secret_target_id = None;
+                                                qm.secret_draft.clear();
+                                            } else {
+                                                qm.secret_target_id = Some(cred_edit.clone());
+                                                qm.secret_draft.clear();
+                                            }
+                                        });
+                                    },
+                                )
                             },
                         )),
                 )

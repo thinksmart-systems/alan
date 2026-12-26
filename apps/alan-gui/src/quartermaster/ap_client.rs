@@ -411,12 +411,18 @@ pub(crate) async fn events_tail(
 pub(crate) fn reject_intent(intent: QuartermasterIntent, message: String) -> QuartermasterUpdate {
     let QuartermasterIntent { key, op } = intent;
     match op {
-        QuartermasterOp::Refresh => QuartermasterUpdate::PackagesError { key, message },
+        QuartermasterOp::Refresh { request_seq } => QuartermasterUpdate::PackagesError {
+            key,
+            request_seq,
+            message,
+        },
         QuartermasterOp::ReadManual {
+            request_seq,
             package_id,
             manual_path,
         } => QuartermasterUpdate::ManualLoaded {
             key,
+            request_seq,
             package_id,
             manual_path,
             content: Err(message),
@@ -466,12 +472,13 @@ pub(crate) async fn handle_intent(
     }
 
     match op {
-        QuartermasterOp::Refresh => {
+        QuartermasterOp::Refresh { request_seq } => {
             match read_installed_packages(&session.shell).await {
                 Ok(packages) => {
                     let _ =
                         updates.send(Update::Quartermaster(QuartermasterUpdate::PackagesLoaded {
                             key: key.clone(),
+                            request_seq,
                             packages,
                         }));
                 }
@@ -479,6 +486,7 @@ pub(crate) async fn handle_intent(
                     let _ =
                         updates.send(Update::Quartermaster(QuartermasterUpdate::PackagesError {
                             key: key.clone(),
+                            request_seq,
                             message: format!("{err:#}"),
                         }));
                 }
@@ -486,6 +494,7 @@ pub(crate) async fn handle_intent(
             super::remote_client::emit_remote_state(&session.shell, key, updates).await;
         }
         QuartermasterOp::ReadManual {
+            request_seq,
             package_id,
             manual_path,
         } => {
@@ -494,6 +503,7 @@ pub(crate) async fn handle_intent(
                 .map_err(|e| format!("{e:#}"));
             let _ = updates.send(Update::Quartermaster(QuartermasterUpdate::ManualLoaded {
                 key,
+                request_seq,
                 package_id,
                 manual_path,
                 content,

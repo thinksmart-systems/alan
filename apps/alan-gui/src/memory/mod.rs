@@ -617,7 +617,7 @@ fn document_pane(store: Store) -> View {
                                     )
                                     .child(view().flex_1())
                                     .child(when(
-                                        move || has_revisions,
+                                        move || has_revisions && !store.memory_bound_is_remote(),
                                         move || {
                                             let d = revert_domain.clone();
                                             let p = revert_path.clone();
@@ -629,12 +629,16 @@ fn document_pane(store: Store) -> View {
                                             )
                                         },
                                     ))
+                                    .child(when(
+                                        move || has_revisions && store.memory_bound_is_remote(),
+                                        || caption("Revert on remote Host"),
+                                    ))
                                     .child(button_sized(
                                         "Close",
                                         Tone::Quiet,
                                         BtnSize::Xs,
                                         move || {
-                                            store.memory.update(|m| m.selected = None);
+                                            store.close_memory_document();
                                         },
                                     )),
                             )

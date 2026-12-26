@@ -818,6 +818,8 @@ pub struct QuartermasterState {
     pub selected_manual: Option<String>,
     pub manual_content: Option<String>,
     pub manual_loading: bool,
+    pub list_request_seq: u64,
+    pub manual_request_seq: u64,
     pub manual_error: Option<String>,
     pub install_open: bool,
     pub install_tab: InstallSourceTab,
@@ -894,8 +896,11 @@ pub struct QuartermasterIntent {
 
 #[derive(Debug)]
 pub enum QuartermasterOp {
-    Refresh,
+    Refresh {
+        request_seq: u64,
+    },
     ReadManual {
+        request_seq: u64,
         package_id: String,
         manual_path: String,
     },
@@ -934,14 +939,17 @@ pub enum QuartermasterOp {
 pub enum QuartermasterUpdate {
     PackagesLoaded {
         key: String,
+        request_seq: u64,
         packages: Vec<InstalledPackageView>,
     },
     PackagesError {
         key: String,
+        request_seq: u64,
         message: String,
     },
     ManualLoaded {
         key: String,
+        request_seq: u64,
         package_id: String,
         manual_path: String,
         content: Result<String, String>,

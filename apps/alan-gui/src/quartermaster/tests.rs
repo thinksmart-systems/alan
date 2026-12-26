@@ -895,6 +895,7 @@ fn quartermaster_and_memory_mutations_stay_bound_to_displayed_host_and_fail_clos
         );
         store.apply_quartermaster_update(super::types::QuartermasterUpdate::PackagesError {
             key: "boot-host-a".into(),
+            request_seq: 1,
             message: "stale host A error".into(),
         });
         assert_eq!(

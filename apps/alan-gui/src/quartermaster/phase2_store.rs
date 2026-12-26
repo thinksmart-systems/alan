@@ -16,6 +16,8 @@ impl Store {
             qm.phase2.section = section;
             if section != QuartermasterSection::Installed {
                 qm.install_open = false;
+                qm.manual_request_seq = qm.manual_request_seq.wrapping_add(1);
+                qm.manual_loading = false;
             }
         });
     }
@@ -559,6 +561,218 @@ mod review_selection_tests {
                     .with_untracked(|qm| qm.phase2.selected_review_id.clone()),
                 Some("stg-b2".into()),
                 "RemoteStateLoaded must preserve requested 2nd review after cross-Host rebind"
+            );
+        });
+    }
+
+    #[test]
+    fn remote_host_secret_save_is_rejected_fail_closed_without_running_local_cli() {
+        use crate::quartermaster::types::{
+            BindingMode, InstalledPackageView, MountAccess, PackageBindingDoc, PackageManifestDoc,
+            QuartermasterUpdate, SecretReadinessDto,
+        };
+
+        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            crate::desktop::install(store);
+            (super::super::inspector::render_inspector(store), store)
+        });
+
+        harness.with_agent(move |_| {
+            let mut remote = crate::agent_bridge::tests::mock_live_instance(
+                "boot-remote-qm",
+                "/agent/1",
+                "/agent/1",
+            );
+            remote.candidate.status.owner_kind = "remote_proxy".into();
+            store.instances.set(vec![remote]);
+            store.select_instance("boot-remote-qm");
+            store.refresh_quartermaster();
+
+            assert!(store.is_remote_boot_key("boot-remote-qm"));
+            assert!(store.quartermaster_bound_is_remote());
+
+            let list_seq = store.quartermaster.with_untracked(|qm| qm.list_request_seq);
+            let mut pkg = InstalledPackageView {
+                id: "github".into(),
+                manifest: PackageManifestDoc {
+                    id: "github".into(),
+                    ..Default::default()
+                },
+                binding: PackageBindingDoc {
+                    package_id: "github".into(),
+                    mode: BindingMode::Active,
+                    access: MountAccess::ReadOnly,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            pkg.status.secrets = vec![SecretReadinessDto {
+                credential_id: "github-token".into(),
+                env: "GITHUB_TOKEN".into(),
+                kind: "token".into(),
+                present: false,
+            }];
+            store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
+                key: "boot-remote-qm".into(),
+                request_seq: list_seq,
+                packages: vec![pkg],
+            });
+            store.quartermaster.update(|qm| {
+                qm.secret_target_id = Some("github-token".into());
+                qm.secret_draft = "ghp_should_be_wiped_immediately".into();
+            });
+
+            store.save_quartermaster_secret(
+                "github-token".into(),
+                "ghp_should_never_write_local".into(),
+            );
+            store.quartermaster.with_untracked(|qm| {
+                assert!(
+                    !qm.mutating,
+                    "remote secret reject must not spawn local CLI"
+                );
+                assert!(qm.secret_draft.is_empty(), "secret draft must be wiped");
+                assert_eq!(qm.secret_target_id, None);
+            });
+            assert!(
+                store
+                    .toast
+                    .get_untracked()
+                    .is_some_and(|(msg, ok)| !ok && msg.contains("Remote Host secrets")),
+                "expected fail-closed remote-Host secret rejection toast"
+            );
+        });
+        harness.flush_tasks();
+    }
+
+    #[test]
+    fn out_of_order_quartermaster_manual_and_packages_updates_are_discarded() {
+        use crate::quartermaster::types::{
+            BindingMode, InstalledPackageView, MountAccess, PackageBindingDoc, PackageManifestDoc,
+            QuartermasterUpdate,
+        };
+
+        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            crate::desktop::install(store);
+            (view(), store)
+        });
+
+        harness.with_agent(move |_| {
+            let host = crate::agent_bridge::tests::mock_live_instance(
+                "boot-seq-qm",
+                "/agent/1",
+                "/agent/1",
+            );
+            store.instances.set(vec![host]);
+            store.select_instance("boot-seq-qm");
+
+            // 1. Out-of-order `PackagesLoaded` on the same Host: older seq=1 arriving after seq=2 is dropped.
+            store.refresh_quartermaster();
+            let list_seq_1 = store.quartermaster.with_untracked(|qm| qm.list_request_seq);
+            store.refresh_quartermaster();
+            let list_seq_2 = store.quartermaster.with_untracked(|qm| qm.list_request_seq);
+            assert!(list_seq_2 > list_seq_1);
+
+            let mk_pkg = |id: &str, rev: &str| InstalledPackageView {
+                id: id.into(),
+                manifest: PackageManifestDoc {
+                    id: id.into(),
+                    revision: rev.into(),
+                    ..Default::default()
+                },
+                binding: PackageBindingDoc {
+                    package_id: id.into(),
+                    mode: BindingMode::Active,
+                    access: MountAccess::ReadOnly,
+                    ..Default::default()
+                },
+                manual_paths: vec!["A.md".into(), "B.md".into()],
+                ..Default::default()
+            };
+            store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
+                key: "boot-seq-qm".into(),
+                request_seq: list_seq_2,
+                packages: vec![mk_pkg("github", "rev-new")],
+            });
+            store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
+                key: "boot-seq-qm".into(),
+                request_seq: list_seq_1,
+                packages: vec![mk_pkg("github", "rev-stale")],
+            });
+            store.apply_quartermaster_update(QuartermasterUpdate::PackagesError {
+                key: "boot-seq-qm".into(),
+                request_seq: list_seq_1,
+                message: "stale list failure".into(),
+            });
+            store.quartermaster.with_untracked(|qm| {
+                assert_eq!(qm.packages.len(), 1);
+                assert_eq!(qm.packages[0].manifest.revision, "rev-new");
+                assert_eq!(qm.error, None);
+            });
+
+            // 2. Out-of-order `ManualLoaded`: request A -> request B -> request A again -> delayed seq_a1 discarded.
+            store.read_quartermaster_manual("github".into(), "A.md".into());
+            let man_seq_a1 = store
+                .quartermaster
+                .with_untracked(|qm| qm.manual_request_seq);
+            store.read_quartermaster_manual("github".into(), "B.md".into());
+            let man_seq_b = store
+                .quartermaster
+                .with_untracked(|qm| qm.manual_request_seq);
+            store.read_quartermaster_manual("github".into(), "A.md".into());
+            let man_seq_a2 = store
+                .quartermaster
+                .with_untracked(|qm| qm.manual_request_seq);
+
+            store.apply_quartermaster_update(QuartermasterUpdate::ManualLoaded {
+                key: "boot-seq-qm".into(),
+                request_seq: man_seq_a2,
+                package_id: "github".into(),
+                manual_path: "A.md".into(),
+                content: Ok("# Fresh A".into()),
+            });
+            // Delayed first A.md read (same package + same manual path, older seq!) must be dropped.
+            store.apply_quartermaster_update(QuartermasterUpdate::ManualLoaded {
+                key: "boot-seq-qm".into(),
+                request_seq: man_seq_a1,
+                package_id: "github".into(),
+                manual_path: "A.md".into(),
+                content: Ok("# Stale A".into()),
+            });
+            store.apply_quartermaster_update(QuartermasterUpdate::ManualLoaded {
+                key: "boot-seq-qm".into(),
+                request_seq: man_seq_b,
+                package_id: "github".into(),
+                manual_path: "B.md".into(),
+                content: Ok("# Stale B".into()),
+            });
+            assert_eq!(
+                store
+                    .quartermaster
+                    .with_untracked(|qm| qm.manual_content.clone()),
+                Some("# Fresh A".into())
+            );
+
+            // 3. Closing Quartermaster invalidates in-flight manual load.
+            store.read_quartermaster_manual("github".into(), "B.md".into());
+            let man_seq_before_close = store
+                .quartermaster
+                .with_untracked(|qm| qm.manual_request_seq);
+            store.close_quartermaster();
+            store.apply_quartermaster_update(QuartermasterUpdate::ManualLoaded {
+                key: "boot-seq-qm".into(),
+                request_seq: man_seq_before_close,
+                package_id: "github".into(),
+                manual_path: "B.md".into(),
+                content: Ok("# Late B after close".into()),
+            });
+            assert_eq!(
+                store
+                    .quartermaster
+                    .with_untracked(|qm| qm.manual_content.clone()),
+                Some("# Fresh A".into())
             );
         });
     }

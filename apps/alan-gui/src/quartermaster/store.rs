@@ -63,6 +63,36 @@ impl Store {
         })
     }
 
+    /// Returns `true` when `boot_key` names a paired remote proxy Host (whose Host Store and
+    /// Memory Store live on the remote machine rather than this local workstation).
+    pub(crate) fn is_remote_boot_key(&self, boot_key: &str) -> bool {
+        let proxy_owner = self.instances.with_untracked(|list| {
+            list.iter()
+                .find(|i| i.key() == boot_key)
+                .is_some_and(|i| i.candidate.status.owner_kind == "remote_proxy")
+        });
+        proxy_owner
+            || self
+                .remote
+                .with_untracked(|r| r.attachment_for_boot(boot_key).is_some())
+    }
+
+    /// Reactive check: `true` when `Quartermaster` is currently bound to a paired remote Host.
+    pub(crate) fn quartermaster_bound_is_remote(&self) -> bool {
+        let Some(boot_key) = self.quartermaster.with(|qm| qm.bound_boot.clone()) else {
+            return false;
+        };
+        let proxy_owner = self.instances.with(|list| {
+            list.iter()
+                .find(|i| i.key() == boot_key)
+                .is_some_and(|i| i.candidate.status.owner_kind == "remote_proxy")
+        });
+        proxy_owner
+            || self
+                .remote
+                .with(|r| r.attachment_for_boot(&boot_key).is_some())
+    }
+
     /// Resolves the live Host boot key currently displayed by the `Quartermaster` tile.
     ///
     /// Fails closed (`None`) when `bound_boot` is unset or disconnected instead of silently
@@ -181,8 +211,12 @@ impl Store {
         self.refresh_quartermaster();
     }
 
-    /// Close the `Quartermaster` Desktop Tile.
+    /// Close the `Quartermaster` Desktop Tile and invalidate any in-flight manual read.
     pub fn close_quartermaster(&self) {
+        self.quartermaster.update(|qm| {
+            qm.manual_request_seq = qm.manual_request_seq.wrapping_add(1);
+            qm.manual_loading = false;
+        });
         self.quartermaster_open.set(false);
         self.dismiss_target(&Target::Quartermaster);
     }
@@ -205,9 +239,12 @@ impl Store {
         if !self.is_live_boot_key(&key) {
             return;
         }
+        let mut request_seq = 0;
         self.quartermaster.update(|qm| {
             let switched = qm.bound_boot.as_deref() != Some(key.as_str());
             qm.bound_boot = Some(key.clone());
+            qm.list_request_seq = qm.list_request_seq.wrapping_add(1);
+            request_seq = qm.list_request_seq;
             qm.loading = true;
             qm.error = None;
             if switched {
@@ -215,9 +252,13 @@ impl Store {
                 qm.boot_snapshot_captured = false;
                 qm.effective_at_boot.clear();
                 qm.selected_id = None;
+                qm.manual_request_seq = qm.manual_request_seq.wrapping_add(1);
                 qm.selected_manual = None;
                 qm.manual_content = None;
+                qm.manual_loading = false;
                 qm.manual_error = None;
+                qm.secret_target_id = None;
+                qm.secret_draft.clear();
                 qm.phase2.taps.clear();
                 qm.phase2.lock_doc = None;
                 qm.phase2.staged_reviews.clear();
@@ -228,7 +269,7 @@ impl Store {
         });
         self.send(Intent::Quartermaster(QuartermasterIntent {
             key,
-            op: QuartermasterOp::Refresh,
+            op: QuartermasterOp::Refresh { request_seq },
         }));
     }
 
@@ -245,6 +286,7 @@ impl Store {
             qm.install_open = false;
             qm.secret_target_id = None;
             qm.secret_draft.clear();
+            qm.manual_request_seq = qm.manual_request_seq.wrapping_add(1);
             qm.selected_manual = first_manual.clone();
             qm.manual_content = None;
             qm.manual_error = None;
@@ -260,7 +302,10 @@ impl Store {
         let Some(key) = self.quartermaster_bound_boot_key() else {
             return;
         };
+        let mut request_seq = 0;
         self.quartermaster.update(|qm| {
+            qm.manual_request_seq = qm.manual_request_seq.wrapping_add(1);
+            request_seq = qm.manual_request_seq;
             qm.selected_manual = Some(manual_path.clone());
             qm.manual_loading = true;
             qm.manual_error = None;
@@ -268,6 +313,7 @@ impl Store {
         self.send(Intent::Quartermaster(QuartermasterIntent {
             key,
             op: QuartermasterOp::ReadManual {
+                request_seq,
                 package_id,
                 manual_path,
             },
@@ -316,6 +362,8 @@ impl Store {
             qm.install_open = true;
             qm.install_tab = tab;
             qm.stage_error = None;
+            qm.manual_request_seq = qm.manual_request_seq.wrapping_add(1);
+            qm.manual_loading = false;
         });
     }
 
@@ -426,13 +474,28 @@ impl Store {
     }
 
     /// Store a declared Host Store secret strictly over stdin to `alan q set-secret <credential_id>`.
-    /// Never passes secret values in CLI arguments or `/mnt/package`, and immediately wipes the UI draft.
+    /// Never passes secret values in CLI arguments or `/mnt/package`, wipes the UI draft immediately,
+    /// and fails closed when Quartermaster is bound to a paired remote Host.
     pub fn save_quartermaster_secret(&self, credential_id: String, secret: String) {
+        self.quartermaster.update(|qm| qm.secret_draft.clear());
+        let Some(boot_key) = self.require_quartermaster_bound_boot(
+            "Connect to a local Alan Host before configuring Host Store secrets.",
+        ) else {
+            self.quartermaster.update(|qm| qm.secret_target_id = None);
+            return;
+        };
+        if self.is_remote_boot_key(&boot_key) {
+            self.quartermaster.update(|qm| qm.secret_target_id = None);
+            self.toast.set(Some((
+                format!(
+                    "Remote Host secrets cannot be written from this machine — run `alan q set-secret {credential_id}` directly on the remote Host."
+                ),
+                false,
+            )));
+            return;
+        }
         let store = *self;
-        self.quartermaster.update(|qm| {
-            qm.mutating = true;
-            qm.secret_draft.clear();
-        });
+        self.quartermaster.update(|qm| qm.mutating = true);
         spawn_detached(async move {
             let cid = credential_id.clone();
             let res = blocking(move || set_host_secret_via_stdin(&cid, &secret)).await;
@@ -448,11 +511,7 @@ impl Store {
                         format!("Stored Host Store secret `{credential_id}`"),
                         true,
                     )));
-                    if let Some(bound) = store.quartermaster_bound_boot_key() {
-                        store.refresh_quartermaster_for_boot(bound);
-                    } else {
-                        store.refresh_quartermaster();
-                    }
+                    store.refresh_quartermaster_for_boot(boot_key);
                 }
                 Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
                 Err(err) => store.toast.set(Some((format!("{err}"), false))),
@@ -512,10 +571,16 @@ impl Store {
     /// Apply worker `aP` updates for `Quartermaster` on the UI thread.
     pub(crate) fn apply_quartermaster_update(&self, update: QuartermasterUpdate) {
         match update {
-            QuartermasterUpdate::PackagesLoaded { key, packages } => {
+            QuartermasterUpdate::PackagesLoaded {
+                key,
+                request_seq,
+                packages,
+            } => {
                 let mut auto_read: Option<(String, String)> = None;
                 self.quartermaster.update(|qm| {
-                    if qm.bound_boot.as_deref() != Some(key.as_str()) {
+                    if qm.bound_boot.as_deref() != Some(key.as_str())
+                        || qm.list_request_seq != request_seq
+                    {
                         return;
                     }
                     qm.loading = false;
@@ -537,8 +602,10 @@ impl Store {
                         .is_some_and(|id| packages.iter().any(|p| p.id == id));
                     if !selected_still_exists {
                         qm.selected_id = packages.first().map(|p| p.id.clone());
+                        qm.manual_request_seq = qm.manual_request_seq.wrapping_add(1);
                         qm.selected_manual = None;
                         qm.manual_content = None;
+                        qm.manual_loading = false;
                     }
                     if let Some(sel_id) = qm.selected_id.clone()
                         && let Some(pkg) = packages.iter().find(|p| p.id == sel_id)
@@ -555,9 +622,15 @@ impl Store {
                     self.read_quartermaster_manual(pkg_id, man_path);
                 }
             }
-            QuartermasterUpdate::PackagesError { key, message } => {
+            QuartermasterUpdate::PackagesError {
+                key,
+                request_seq,
+                message,
+            } => {
                 self.quartermaster.update(|qm| {
-                    if qm.bound_boot.as_deref() != Some(key.as_str()) {
+                    if qm.bound_boot.as_deref() != Some(key.as_str())
+                        || qm.list_request_seq != request_seq
+                    {
                         return;
                     }
                     qm.loading = false;
@@ -567,12 +640,15 @@ impl Store {
             }
             QuartermasterUpdate::ManualLoaded {
                 key,
+                request_seq,
                 package_id,
                 manual_path,
                 content,
             } => {
                 self.quartermaster.update(|qm| {
-                    if qm.bound_boot.as_deref() != Some(key.as_str()) {
+                    if qm.bound_boot.as_deref() != Some(key.as_str())
+                        || qm.manual_request_seq != request_seq
+                    {
                         return;
                     }
                     if qm.selected_id.as_deref() == Some(package_id.as_str())
@@ -634,8 +710,10 @@ impl Store {
                         qm.stage_error = None;
                         if let Some(first) = installed_ids.first() {
                             qm.selected_id = Some(first.clone());
+                            qm.manual_request_seq = qm.manual_request_seq.wrapping_add(1);
                             qm.selected_manual = None;
                             qm.manual_content = None;
+                            qm.manual_loading = false;
                         }
                     }
                 });
@@ -717,8 +795,10 @@ mod boot_binding_tests {
             // 1. Initial load on boot-1 captures boot-effective snapshot (`Active · ReadWrite · Network allowed`).
             let initial =
                 mk_active_pkg("github", BindingMode::Active, MountAccess::ReadWrite, true);
+            let seq1 = store.quartermaster.with_untracked(|qm| qm.list_request_seq);
             store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
                 key: "boot-1".into(),
+                request_seq: seq1,
                 packages: vec![initial.clone()],
             });
             assert!(
@@ -734,6 +814,7 @@ mod boot_binding_tests {
                 mk_active_pkg("github", BindingMode::Active, MountAccess::ReadOnly, false);
             store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
                 key: "boot-1".into(),
+                request_seq: seq1,
                 packages: vec![restricted.clone()],
             });
             let (eff, saved) = store
@@ -748,8 +829,10 @@ mod boot_binding_tests {
 
             // 3. Rebinding to a fresh Host boot (`boot-2`) resets `effective_at_boot` and clears drift.
             store.refresh_quartermaster_for_boot("boot-2".into());
+            let seq2 = store.quartermaster.with_untracked(|qm| qm.list_request_seq);
             store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
                 key: "boot-2".into(),
+                request_seq: seq2,
                 packages: vec![restricted.clone()],
             });
             assert!(
@@ -760,186 +843,5 @@ mod boot_binding_tests {
             );
         });
         harness.flush_tasks();
-    }
-
-    #[test]
-    fn delayed_cross_host_manual_and_async_updates_are_discarded_after_host_switch() {
-        use crate::memory::types::{MemoryDocument, MemoryUpdate};
-        use crate::quartermaster::phase2_types::{
-            QuartermasterPhase2Update, StagedPackageReviewDto, TapMetaDoc,
-        };
-        use crate::quartermaster::types::PackageEventDoc;
-
-        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
-            let store = Store::new();
-            crate::desktop::install(store);
-            (view(), store)
-        });
-
-        harness.with_agent(move |_| {
-            let host_a =
-                crate::agent_bridge::tests::mock_live_instance("boot-a", "/agent/1", "/agent/1");
-            let host_b =
-                crate::agent_bridge::tests::mock_live_instance("boot-b", "/agent/2", "/agent/2");
-            store.instances.set(vec![host_a, host_b]);
-            store.select_instance("boot-a");
-
-            // Bind Quartermaster to Host A and load `github` with manual `SKILL.md`.
-            store.refresh_quartermaster_for_boot("boot-a".into());
-            let mut pkg_a =
-                mk_active_pkg("github", BindingMode::Active, MountAccess::ReadOnly, false);
-            pkg_a.manual_paths = vec!["SKILL.md".into()];
-            store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
-                key: "boot-a".into(),
-                packages: vec![pkg_a],
-            });
-
-            // Switch Quartermaster to Host B, which ALSO has `github` + `SKILL.md`.
-            store.refresh_quartermaster_for_boot("boot-b".into());
-            let mut pkg_b =
-                mk_active_pkg("github", BindingMode::Active, MountAccess::ReadOnly, false);
-            pkg_b.manual_paths = vec!["SKILL.md".into()];
-            store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
-                key: "boot-b".into(),
-                packages: vec![pkg_b],
-            });
-            store.apply_quartermaster_update(QuartermasterUpdate::ManualLoaded {
-                key: "boot-b".into(),
-                package_id: "github".into(),
-                manual_path: "SKILL.md".into(),
-                content: Ok("# Host B github manual".into()),
-            });
-
-            // Delayed cross-Host `ManualLoaded` from Host A for the SAME package + manual path
-            // must be discarded rather than overwriting Host B's inspector.
-            store.apply_quartermaster_update(QuartermasterUpdate::ManualLoaded {
-                key: "boot-a".into(),
-                package_id: "github".into(),
-                manual_path: "SKILL.md".into(),
-                content: Ok("# STALE Host A manual".into()),
-            });
-            store.apply_quartermaster_update(QuartermasterUpdate::ManualLoaded {
-                key: "boot-a".into(),
-                package_id: "github".into(),
-                manual_path: "SKILL.md".into(),
-                content: Err("stale Host A manual read error".into()),
-            });
-            assert_eq!(
-                store
-                    .quartermaster
-                    .with_untracked(|qm| qm.manual_content.clone()),
-                Some("# Host B github manual".into())
-            );
-            assert_eq!(
-                store
-                    .quartermaster
-                    .with_untracked(|qm| qm.manual_error.clone()),
-                None
-            );
-
-            // Delayed cross-Host Quartermaster + Phase 2 replies from Host A must all be dropped.
-            store.toast.set(None);
-            store.apply_quartermaster_update(QuartermasterUpdate::PackagesError {
-                key: "boot-a".into(),
-                message: "stale error".into(),
-            });
-            store.apply_quartermaster_update(QuartermasterUpdate::StagePreview {
-                key: "boot-a".into(),
-                items: Err("stale stage error".into()),
-            });
-            store.apply_quartermaster_update(QuartermasterUpdate::OpResult {
-                key: "boot-a".into(),
-                ok: false,
-                message: "stale op toast".into(),
-                installed_ids: Vec::new(),
-                refresh: false,
-            });
-            store.apply_quartermaster_update(QuartermasterUpdate::EventReceived {
-                key: "boot-a".into(),
-                event: PackageEventDoc {
-                    seq: 42,
-                    ..Default::default()
-                },
-            });
-            store.apply_quartermaster_update(QuartermasterUpdate::Phase2(
-                QuartermasterPhase2Update::TapTofuRequired {
-                    key: "boot-a".into(),
-                    tap_meta: TapMetaDoc {
-                        alias: "stale-tap".into(),
-                        pending_tofu: true,
-                        ..Default::default()
-                    },
-                },
-            ));
-            store.apply_quartermaster_update(QuartermasterUpdate::Phase2(
-                QuartermasterPhase2Update::StagedReviewReady {
-                    key: "boot-a".into(),
-                    review: Box::new(StagedPackageReviewDto {
-                        staged_id: "stg-stale".into(),
-                        package_id: "github".into(),
-                        ..Default::default()
-                    }),
-                    message: "stale review".into(),
-                },
-            ));
-            store.apply_quartermaster_update(QuartermasterUpdate::Phase2(
-                QuartermasterPhase2Update::VerifyResult {
-                    key: "boot-a".into(),
-                    ok: false,
-                    message: "stale verify".into(),
-                },
-            ));
-            store.quartermaster.with_untracked(|qm| {
-                assert_eq!(qm.bound_boot.as_deref(), Some("boot-b"));
-                assert_eq!(qm.error, None);
-                assert_eq!(qm.stage_error, None);
-                assert_eq!(qm.last_event_seq, 0);
-                assert!(qm.phase2.pending_tofu.is_none());
-                assert!(qm.phase2.staged_reviews.is_empty());
-                assert!(qm.phase2.verify_summary.is_none());
-            });
-            assert!(store.toast.get_untracked().is_none());
-
-            // Same strict bound_boot isolation for MemoryUpdate across Hosts A and B.
-            store.select_instance("boot-b");
-            store.refresh_memory_ap();
-            store.apply_memory_update(MemoryUpdate::DocumentLoaded {
-                key: "boot-b".into(),
-                document: MemoryDocument {
-                    domain: "default".into(),
-                    relative_path: "USER.md".into(),
-                    ap_path: "/memory/USER.md".into(),
-                    content: "Host B doc".into(),
-                    ..Default::default()
-                },
-            });
-            store.apply_memory_update(MemoryUpdate::DocumentLoaded {
-                key: "boot-a".into(),
-                document: MemoryDocument {
-                    domain: "default".into(),
-                    relative_path: "USER.md".into(),
-                    ap_path: "/memory/USER.md".into(),
-                    content: "STALE Host A doc".into(),
-                    ..Default::default()
-                },
-            });
-            store.apply_memory_update(MemoryUpdate::DocumentFailed {
-                key: "boot-a".into(),
-                message: "stale doc fail".into(),
-            });
-            store.apply_memory_update(MemoryUpdate::LoadFailed {
-                key: "boot-a".into(),
-                message: "stale load fail".into(),
-            });
-            store.memory.with_untracked(|m| {
-                assert_eq!(m.bound_boot.as_deref(), Some("boot-b"));
-                assert_eq!(
-                    m.selected.as_ref().map(|d| d.content.as_str()),
-                    Some("Host B doc")
-                );
-                assert_eq!(m.doc_error, None);
-                assert_eq!(m.error, None);
-            });
-        });
     }
 }

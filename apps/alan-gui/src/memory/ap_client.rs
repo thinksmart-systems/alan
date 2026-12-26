@@ -427,12 +427,14 @@ pub async fn read_memory_document(
 /// Convert a withheld [`MemoryIntent`] into a matching failure update so UI loading flags unblock.
 pub(crate) fn reject_intent(cmd: MemoryIntent, message: String) -> MemoryUpdate {
     match cmd.op {
-        MemoryOp::Refresh { .. } => MemoryUpdate::LoadFailed {
+        MemoryOp::Refresh { request_seq, .. } => MemoryUpdate::LoadFailed {
             key: cmd.key,
+            request_seq,
             message,
         },
-        MemoryOp::ReadDocument { .. } => MemoryUpdate::DocumentFailed {
+        MemoryOp::ReadDocument { request_seq, .. } => MemoryUpdate::DocumentFailed {
             key: cmd.key,
+            request_seq,
             message,
         },
     }
@@ -454,6 +456,7 @@ pub async fn handle_intent(
     let key = cmd.key;
     match cmd.op {
         MemoryOp::Refresh {
+            request_seq,
             domain,
             mount_domain,
             query,
@@ -461,6 +464,7 @@ pub async fn handle_intent(
             let Some(root) = resolve_memory_root(&session.shell).await else {
                 let _ = updates.send(Update::Memory(MemoryUpdate::LoadFailed {
                     key,
+                    request_seq,
                     message: "No /mnt/mem or /memory mount found in this Host namespace.".into(),
                 }));
                 return;
@@ -478,6 +482,7 @@ pub async fn handle_intent(
                     .await;
                     let _ = updates.send(Update::Memory(MemoryUpdate::Loaded {
                         key,
+                        request_seq,
                         mount_root: root,
                         domain,
                         query,
@@ -489,12 +494,14 @@ pub async fn handle_intent(
                 Err(err) => {
                     let _ = updates.send(Update::Memory(MemoryUpdate::LoadFailed {
                         key,
+                        request_seq,
                         message: format!("{err:#}"),
                     }));
                 }
             }
         }
         MemoryOp::ReadDocument {
+            request_seq,
             domain,
             relative_path,
             ap_path,
@@ -514,12 +521,14 @@ pub async fn handle_intent(
                 Ok(document) => {
                     let _ = updates.send(Update::Memory(MemoryUpdate::DocumentLoaded {
                         key,
+                        request_seq,
                         document,
                     }));
                 }
                 Err(err) => {
                     let _ = updates.send(Update::Memory(MemoryUpdate::DocumentFailed {
                         key,
+                        request_seq,
                         message: format!("{err:#}"),
                     }));
                 }

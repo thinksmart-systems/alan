@@ -555,7 +555,7 @@ fn memory_section(store: Store) -> View {
                             }))
                             .child(view().flex_1())
                             .child(button_sized("✕", Tone::Quiet, BtnSize::Xs, move || {
-                                store.memory.update(|m| m.selected = None)
+                                store.close_memory_document();
                             })),
                     )
                     .child(mono(move || {
