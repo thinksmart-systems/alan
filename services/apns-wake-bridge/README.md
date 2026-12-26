@@ -29,3 +29,29 @@ wrangler secret put WAKE_BRIDGE_HMAC_SECRET
 wrangler secret put WAKE_BRIDGE_REGISTER_SECRET
 wrangler deploy
 ```
+
+### Production checks
+
+The checked-in Worker uses the custom domain `wake.alan.thinksmart.systems`.
+`GET /healthz` checks reachability. `GET /readyz` returns 503 until the provider
+and registration settings are present. A 200 response only confirms the
+settings exist. Verify delivery separately on an opted-in iPhone.
+
+The workstation must opt in with `wake_notifications_enabled` in its Host
+Store remote configuration. Supply the same registration credential as
+`WAKE_BRIDGE_REGISTER_SECRET` through `ALAN_WAKE_REGISTER_SECRET_FILE`
+(an absolute, owner-only service credential) or `ALAN_WAKE_REGISTER_SECRET`.
+Keep the bridge HMAC and Apple signing key exclusively on the Worker.
+
+An attached, paired `owner_mobile` device registers its APNs token on a separate
+`wake-register` stream on the authenticated connection. The workstation
+requests a device-bound capability from the built-in bridge and updates
+the existing pairing. This also handles upgrades and changed device tokens.
+Custom bridges require their own provisioning. No registration credential
+is needed in the app, QR code or OTA package.
+
+An Ad Hoc install requires a production profile for `systems.thinksmart.alan.ios`
+and a production APNs key for the same topic. To verify a notification, keep
+the app in the background, create a test request requiring attention, then
+open the generic notification. Check the corresponding request on the device
+and verify the original session resumes without replaying any decisions.

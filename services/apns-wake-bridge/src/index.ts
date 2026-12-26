@@ -331,6 +331,16 @@ export function createWorker(deps: WorkerDeps = {}) {
         return jsonResponse({ ok: true, stateless: true }, 200);
       }
 
+      // Checks configuration only. Delivery still needs a real, opted-in device.
+      if (request.method === "GET" && url.pathname === "/readyz") {
+        const configured = Boolean(
+          env.APNS_TEAM_ID && env.APNS_KEY_ID && env.APNS_PRIVATE_KEY_P8 && env.APNS_BUNDLE_ID &&
+          env.WAKE_BRIDGE_HMAC_SECRET?.length >= 32 &&
+          (env.WAKE_BRIDGE_REGISTER_SECRET?.length ?? 0) >= 32
+        );
+        return jsonResponse({ configured }, configured ? 200 : 503);
+      }
+
       if (request.method === "POST" && url.pathname === "/v1/register") {
         if (
           !env.WAKE_BRIDGE_HMAC_SECRET ||

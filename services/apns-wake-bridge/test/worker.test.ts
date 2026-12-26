@@ -62,6 +62,28 @@ describe("alan-apns-wake-bridge stateless Cloudflare Worker", () => {
     assert.deepEqual(await res.json(), { ok: true, stateless: true });
   });
 
+  it("keeps liveness separate from push configuration readiness", async () => {
+    const worker = createWorker();
+    const env: WakeBridgeEnv = {
+      APNS_TEAM_ID: "TEAM123456",
+      APNS_KEY_ID: "KEY1234567",
+      APNS_PRIVATE_KEY_P8: (await generateTestKeyPair()).privateKeyPem,
+      APNS_BUNDLE_ID: "systems.thinksmart.alan.ios",
+      WAKE_BRIDGE_HMAC_SECRET: BRIDGE_HMAC_SECRET,
+      WAKE_BRIDGE_REGISTER_SECRET: "test_registration_secret_0123456789abcdef",
+    };
+    const check = (env: WakeBridgeEnv) =>
+      worker.fetch(new Request("https://wake.example.com/readyz"), env);
+    for (const name of Object.keys(env)) {
+      const res = await check({ ...env, [name]: "" });
+      assert.equal(res.status, 503);
+      assert.deepEqual(await res.json(), { configured: false });
+    }
+    const ready = await check(env);
+    assert.equal(ready.status, 200);
+    assert.deepEqual(await ready.json(), { configured: true });
+  });
+
   it("signs a valid ES256 APNs JWT and forwards strictly content-free push payload", async () => {
     const { publicKey, privateKeyPem } = await generateTestKeyPair();
     const captured: Array<{ url: string; init: RequestInit }> = [];
