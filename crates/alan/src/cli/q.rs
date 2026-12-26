@@ -29,9 +29,9 @@ use binding::{
 };
 pub use remote::TapAction;
 use remote::{
-    is_explicit_local_source, is_raw_remote_url, run_approve, run_install_remote, run_reject,
-    run_search, run_stage, run_sync_locked, run_tap, run_upgrade_local, run_upgrade_remote,
-    run_verify,
+    is_explicit_local_source, is_raw_remote_url, render_staged_review, run_approve,
+    run_install_remote, run_reject, run_search, run_stage, run_sync_locked, run_tap,
+    run_upgrade_local, run_upgrade_remote, run_verify,
 };
 
 /// Top-level arguments for `alan q`.
@@ -378,7 +378,7 @@ pub async fn run_with_service(service: &Arc<PackageService>, args: QArgs) -> Res
             );
             let path = PathBuf::from(&source);
             if path.is_file() {
-                return run_install_mcp_json_file(service, name, catalog_only, &path).await;
+                return run_install_mcp_json_file(service, name, catalog_only, json, &path).await;
             }
             let canonical = canonical_package_source_dir(&path)?;
             let package_id = resolve_effective_package_id(name, &canonical)?;
@@ -652,6 +652,7 @@ async fn run_install_mcp_json_file(
     service: &Arc<PackageService>,
     name: Option<String>,
     _catalog_only: bool,
+    json: bool,
     path: &Path,
 ) -> Result<String> {
     use std::fmt::Write;
@@ -691,8 +692,11 @@ async fn run_install_mcp_json_file(
     let result = results
         .get(&request_id)
         .context("Package Service returned no matching import_mcp_json result")?;
-    if !result.success {
+    if !result.success && result.action != "upgrade_held" {
         bail!("import_mcp_json failed: {}", result.message);
+    }
+    if json {
+        return Ok(format!("{}\n", crate::cli::encode_cli_json(result)?));
     }
 
     let mut out = String::new();
@@ -705,11 +709,24 @@ async fn run_install_mcp_json_file(
                 record.id
             );
         }
-        let _ = writeln!(
-            out,
-            "root_binding: catalog (run `alan q enable {}` for read-only `/mnt/mcp/...` discovery or `--access rw` for policy-gated calls)",
-            record.id
-        );
+        if let Some(existing) = service.root_binding(&record.id)? {
+            let label = format_root_binding_label(Some(&existing));
+            let _ = writeln!(out, "root_binding: preserved ({label})");
+        } else {
+            let _ = writeln!(
+                out,
+                "root_binding: catalog (run `alan q enable {}` for read-only `/mnt/mcp/...` discovery or `--access rw` for policy-gated calls)",
+                record.id
+            );
+        }
+    }
+    let held_reviews: Vec<_> = if !result.staged_reviews.is_empty() {
+        result.staged_reviews.iter().collect()
+    } else {
+        result.staged_review.iter().collect()
+    };
+    for review in held_reviews {
+        out.push_str(&render_staged_review(review, true));
     }
     Ok(out)
 }

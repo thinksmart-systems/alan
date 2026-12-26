@@ -597,6 +597,10 @@ pub struct PackageCommandResult {
     /// Staged review item created by `stage_remote` or a held upgrade (Phase 2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staged_review: Option<StagedPackageReview>,
+    /// All staged review items created by multi-package commands (e.g. `import_mcp_json` holding
+    /// multiple expanding upgrades).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub staged_reviews: Vec<StagedPackageReview>,
     /// Deterministic capability diff computed on upgrade (Phase 2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capability_diff: Option<CapabilityDiff>,
@@ -633,6 +637,7 @@ impl PackageCommandResult {
             catalog: None,
             binding: None,
             staged_review: None,
+            staged_reviews: Vec::new(),
             capability_diff: None,
             manual_diffs: Vec::new(),
             pinning_notes: Vec::new(),

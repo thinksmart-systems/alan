@@ -5,16 +5,19 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
 
+use super::diff::compute_capability_diff;
+use super::hygiene::diff_manual_trees;
 use super::lockfile::{load_lockfile, persist_lockfile, verify_lockfile_matches_catalog};
 use super::materializer::{fingerprint, materialize_in_memory, validate_snapshot};
-use super::remote::{StagedReviewKind, parse_package_ref, validate_tap_alias};
+use super::remote::{StagedRequester, StagedReviewKind, parse_package_ref, validate_tap_alias};
 use super::risk::analyze_runner_pinning;
+use super::staging_ops::extract_manual_texts_from_content;
 use super::sync::record_from_materialization;
 use super::tuf::validate_remote_url;
 use super::{
     MAX_RESULTS, PackageCommand, PackageCommandResult, PackageItemCommand, PackageKind,
-    PackageService, PackageSnapshot, PackageSyncEntry, RootActivationOptions, RootBindingMode,
-    snapshots_from_mcp_json_with_pins, validate_package_id,
+    PackageService, PackageSnapshot, PackageState, PackageSyncEntry, RootActivationOptions,
+    RootBindingMode, snapshots_from_mcp_json_with_pins, validate_package_id,
 };
 
 impl PackageService {
@@ -499,49 +502,158 @@ impl PackageService {
     ) -> Result<PackageCommandResult> {
         let pairs =
             snapshots_from_mcp_json_with_pins(raw_json, allow_network, package_id, pin_versions)?;
+        let current = self.cached_catalog();
+        let bindings = self.load_bindings_under_lock().unwrap_or_default();
+        let now = chrono::Utc::now();
+
         let mut pinning_notes = Vec::new();
-        let mut entries = Vec::with_capacity(pairs.len());
+        let mut sync_entries = Vec::with_capacity(pairs.len());
+        let mut pending_holds = Vec::new();
+
+        // Classify and validate all entries before mutating catalog or staged reviews.
         for (pkg_id, snapshot) in pairs {
-            if let Ok((files, mat)) = materialize_in_memory(&snapshot) {
-                pinning_notes.extend(analyze_runner_pinning(&mat.facets, &files));
+            let revision = fingerprint(&snapshot)?;
+            let (preview_files, preview_mat) = materialize_in_memory(&snapshot)?;
+            let pkg_pinning = analyze_runner_pinning(&preview_mat.facets, &preview_files);
+            pinning_notes.extend(pkg_pinning.clone());
+
+            if let Some(existing) = current.packages.get(&pkg_id) {
+                ensure!(
+                    existing.kind == PackageKind::Installed,
+                    "preinstalled package `{pkg_id}` cannot be replaced by mcp.json import"
+                );
+                ensure!(
+                    existing.state == PackageState::Installed,
+                    "retiring package `{pkg_id}` cannot be upgraded"
+                );
+                if existing.revision != revision {
+                    let is_bound = bindings
+                        .get(&pkg_id)
+                        .is_some_and(|binding| binding.mode != RootBindingMode::Catalog);
+                    let mut preview_record = record_from_materialization(
+                        pkg_id.clone(),
+                        revision,
+                        PackageKind::Installed,
+                        existing.reference_count,
+                        existing.created_at,
+                        now,
+                        preview_mat,
+                    );
+                    preview_record.source_kind = "mcp_json".to_string();
+                    let old_bill = existing.facets.capability_bill(&existing.risk_flags);
+                    let new_bill = preview_record
+                        .facets
+                        .capability_bill(&preview_record.risk_flags);
+                    let diff = compute_capability_diff(&old_bill, &new_bill);
+                    if diff.expands_authority && is_bound {
+                        let old_manuals = self.read_package_manual_texts_locked(existing)?;
+                        let new_manuals = extract_manual_texts_from_content(
+                            &preview_record.facets,
+                            &preview_files,
+                        );
+                        let manual_diffs = diff_manual_trees(&old_manuals, &new_manuals);
+                        pending_holds.push((
+                            preview_record,
+                            snapshot,
+                            diff,
+                            manual_diffs,
+                            pkg_pinning,
+                        ));
+                        continue;
+                    }
+                }
             }
-            entries.push(PackageSyncEntry {
+            sync_entries.push(PackageSyncEntry {
                 package_id: pkg_id,
                 snapshot,
             });
         }
-        let mut synced = self.sync(request_id, entries, false)?;
-        let ids: Vec<String> = synced.packages.iter().map(|p| p.id.clone()).collect();
-        if !ids.is_empty() {
-            let mut next = self.cached_catalog();
-            let mut changed = false;
-            for id in &ids {
-                if let Some(rec) = next.packages.get_mut(id)
-                    && rec.source_kind != "mcp_json"
-                {
-                    rec.source_kind = "mcp_json".to_string();
-                    changed = true;
-                }
+
+        let mut held_reviews = Vec::with_capacity(pending_holds.len());
+        let mut last_hold_diff = None;
+        let mut last_hold_manual_diffs = Vec::new();
+        for (candidate_record, snapshot, diff, manual_diffs, pkg_pinning) in pending_holds {
+            let held = self.hold_expanding_upgrade_locked(
+                request_id.clone(),
+                candidate_record,
+                snapshot,
+                diff,
+                manual_diffs,
+                pkg_pinning,
+                StagedRequester::Operator,
+            )?;
+            if let Some(review) = held.staged_review {
+                held_reviews.push(review);
             }
-            if changed {
-                self.store.persist_catalog(&next)?;
-                if let Some(root) = self.store.disk_root() {
-                    persist_lockfile(root, &next)?;
-                }
-                self.state.lock().unwrap_or_else(|e| e.into_inner()).catalog = next.clone();
-                for rec in &mut synced.packages {
-                    rec.source_kind = "mcp_json".to_string();
-                }
-                if let Some(ref mut single) = synced.package {
-                    single.source_kind = "mcp_json".to_string();
-                }
-                synced.catalog = Some(next);
-            }
+            last_hold_diff = held.capability_diff;
+            last_hold_manual_diffs = held.manual_diffs;
         }
-        synced.action = "import_mcp_json".to_string();
-        synced.message = format!("imported {} mcp package(s)", synced.packages.len());
-        synced.pinning_notes = pinning_notes;
-        Ok(synced)
+
+        let mut result = if sync_entries.is_empty() {
+            let mut held_res = PackageCommandResult::base(
+                request_id,
+                true,
+                "upgrade_held",
+                format!(
+                    "held {} expanding mcp upgrade(s) pending permission diff review",
+                    held_reviews.len()
+                ),
+            );
+            held_res.catalog = Some(self.cached_catalog());
+            held_res
+        } else {
+            let mut synced = self.sync(request_id, sync_entries, false)?;
+            let ids: Vec<String> = synced.packages.iter().map(|p| p.id.clone()).collect();
+            if !ids.is_empty() {
+                let mut next = self.cached_catalog();
+                let mut changed = false;
+                for id in &ids {
+                    if let Some(rec) = next.packages.get_mut(id)
+                        && rec.source_kind != "mcp_json"
+                    {
+                        rec.source_kind = "mcp_json".to_string();
+                        changed = true;
+                    }
+                    self.clear_pending_upgrades_for_locked(id)?;
+                }
+                if changed {
+                    self.store.persist_catalog(&next)?;
+                    if let Some(root) = self.store.disk_root() {
+                        persist_lockfile(root, &next)?;
+                    }
+                    self.state.lock().unwrap_or_else(|e| e.into_inner()).catalog = next.clone();
+                    for rec in &mut synced.packages {
+                        rec.source_kind = "mcp_json".to_string();
+                    }
+                    if let Some(ref mut single) = synced.package {
+                        single.source_kind = "mcp_json".to_string();
+                    }
+                    synced.catalog = Some(next);
+                }
+            }
+            synced.action = "import_mcp_json".to_string();
+            synced.message = if held_reviews.is_empty() {
+                format!("imported {} mcp package(s)", synced.packages.len())
+            } else {
+                format!(
+                    "imported {} mcp package(s); held {} expanding upgrade(s) pending review",
+                    synced.packages.len(),
+                    held_reviews.len()
+                )
+            };
+            synced
+        };
+
+        if !held_reviews.is_empty() {
+            if held_reviews.len() == 1 && result.packages.is_empty() {
+                result.capability_diff = last_hold_diff;
+                result.manual_diffs = last_hold_manual_diffs;
+            }
+            result.staged_review = held_reviews.first().cloned();
+            result.staged_reviews = held_reviews;
+        }
+        result.pinning_notes = pinning_notes;
+        Ok(result)
     }
 
     fn verify_catalog(&self, request_id: String) -> Result<PackageCommandResult> {

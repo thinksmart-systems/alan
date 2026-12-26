@@ -535,14 +535,14 @@ impl PackageService {
             .packages
             .get(&entry.review.package_id)
             .cloned();
-        let (reference_count, created_at, is_upgrade) = match entry.review.kind {
+        let (reference_count, created_at, is_upgrade, prev_source_kind) = match entry.review.kind {
             StagedReviewKind::Install => {
                 ensure!(
                     existing.is_none(),
                     "package `{}` is already installed",
                     entry.review.package_id
                 );
-                (0, Utc::now(), false)
+                (0, Utc::now(), false, None)
             }
             StagedReviewKind::Upgrade => {
                 let prev = existing.with_context(|| {
@@ -556,7 +556,12 @@ impl PackageService {
                     "package `{}` cannot be upgraded",
                     prev.id
                 );
-                (prev.reference_count, prev.created_at, true)
+                (
+                    prev.reference_count,
+                    prev.created_at,
+                    true,
+                    Some(prev.source_kind),
+                )
             }
         };
 
@@ -579,6 +584,10 @@ impl PackageService {
         );
         if entry.review.tap.is_some() {
             record.source_kind = "tap".to_string();
+        } else if prev_source_kind.as_deref() == Some("mcp_json")
+            || entry.snapshot.source_name == "mcp.json"
+        {
+            record.source_kind = "mcp_json".to_string();
         }
         record.tap = entry.review.tap.clone();
         record.package_ref = entry.review.package_ref.clone();

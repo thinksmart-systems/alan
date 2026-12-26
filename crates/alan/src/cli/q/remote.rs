@@ -693,7 +693,7 @@ fn render_upgrade_outcome(res: &PackageCommandResult) -> String {
     out
 }
 
-fn render_staged_review(review: &StagedPackageReview, held_upgrade: bool) -> String {
+pub(super) fn render_staged_review(review: &StagedPackageReview, held_upgrade: bool) -> String {
     let mut out = String::new();
     let header = if held_upgrade {
         "UPGRADE HELD (capability expansion requires explicit approval)"

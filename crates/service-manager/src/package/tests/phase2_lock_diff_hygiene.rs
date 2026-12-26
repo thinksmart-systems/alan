@@ -856,3 +856,109 @@ fn manifestless_remote_skill_install_stage_and_sync_locked_survive_resolve_acqui
     assert!(mirror_reopened.resolve("skills-bare-direct").is_ok());
     assert!(mirror_reopened.resolve("skills-bare-staged").is_ok());
 }
+
+#[test]
+fn reimporting_mcp_json_holds_expanding_upgrade_for_bound_package_and_commits_non_expanding() {
+    let service = PackageService::ephemeral().unwrap();
+
+    // 1. Initial `ImportMcpJson` installs in zero-authority `Catalog` mode.
+    let v1_json = r#"{
+        "mcpServers": {
+            "notes": { "command": "node", "args": ["server.js", "--v1"] }
+        }
+    }"#;
+    let first = service
+        .execute(PackageCommand::ImportMcpJson {
+            request_id: "mcp-v1".to_string(),
+            raw_json: v1_json.to_string(),
+            allow_network: false,
+            package_id: Some("my-mcp".to_string()),
+            pin_versions: BTreeMap::new(),
+        })
+        .unwrap();
+    assert!(first.success, "{}", first.message);
+    assert_eq!(first.packages.len(), 1);
+    let rev_v1 = first.packages[0].revision.clone();
+    assert_eq!(first.packages[0].source_kind, "mcp_json");
+
+    // 2. Bind the package `Active` (`ReadOnly`), then re-import a non-expanding tweak -> commits immediately.
+    service
+        .bind_for_root("my-mcp", RootBindingMode::Active, None)
+        .unwrap();
+    let v2_same_caps = r#"{
+        "mcpServers": {
+            "notes": { "command": "node", "args": ["server.js", "--v2"] }
+        }
+    }"#;
+    let non_expanding = service
+        .execute(PackageCommand::ImportMcpJson {
+            request_id: "mcp-v2-same".to_string(),
+            raw_json: v2_same_caps.to_string(),
+            allow_network: false,
+            package_id: Some("my-mcp".to_string()),
+            pin_versions: BTreeMap::new(),
+        })
+        .unwrap();
+    assert!(non_expanding.success, "{}", non_expanding.message);
+    assert_eq!(non_expanding.action, "import_mcp_json");
+    assert!(non_expanding.staged_reviews.is_empty());
+    let rev_v2 = service.resolve("my-mcp").unwrap().revision;
+    assert_ne!(rev_v2, rev_v1);
+
+    // 3. Re-import widening capabilities (adding a 2nd MCP service AND enabling network) -> HELD!
+    let v3_expanding = r#"{
+        "mcpServers": {
+            "notes": { "command": "node", "args": ["server.js", "--v3"] },
+            "extra": { "command": "node", "args": ["extra.js"] }
+        }
+    }"#;
+    let held = service
+        .execute(PackageCommand::ImportMcpJson {
+            request_id: "mcp-v3-expand".to_string(),
+            raw_json: v3_expanding.to_string(),
+            allow_network: true,
+            package_id: Some("my-mcp".to_string()),
+            pin_versions: BTreeMap::new(),
+        })
+        .unwrap();
+    assert!(held.success, "{}", held.message);
+    assert_eq!(held.action, "upgrade_held");
+    assert!(held.packages.is_empty());
+    assert_eq!(held.staged_reviews.len(), 1);
+    let review = held.staged_review.expect("staged_review populated");
+    assert_eq!(review.package_id, "my-mcp");
+    let diff = review.capability_diff.as_ref().expect("capability_diff");
+    assert!(diff.expands_authority);
+    assert!(diff.network_enabled);
+    assert!(diff.added_mounts.iter().any(|m| m.contains("extra")));
+
+    // Installed revision and Active binding remain untouched until explicit approval.
+    assert_eq!(service.resolve("my-mcp").unwrap().revision, rev_v2);
+    assert!(service.pending_upgrade_for("my-mcp").is_some());
+    assert_eq!(
+        service.root_binding("my-mcp").unwrap().unwrap().mode,
+        RootBindingMode::Active
+    );
+
+    // 4. Explicit approval commits the expanded MCP revision and preserves `source_kind == "mcp_json"`.
+    let approved = service
+        .execute_item_command(
+            "my-mcp",
+            PackageItemCommand::ApproveUpgrade {
+                request_id: Some("mcp-v3-approve".to_string()),
+                staged_id: Some(review.staged_id),
+                expected_tree_sha256: Some(review.tree_sha256),
+            },
+        )
+        .unwrap();
+    assert!(approved.success, "{}", approved.message);
+    let final_rec = service.resolve("my-mcp").unwrap();
+    assert_ne!(final_rec.revision, rev_v2);
+    assert_eq!(final_rec.source_kind, "mcp_json");
+    assert_eq!(final_rec.facets.services.len(), 2);
+    assert!(service.pending_upgrade_for("my-mcp").is_none());
+    assert_eq!(
+        service.root_binding("my-mcp").unwrap().unwrap().mode,
+        RootBindingMode::Active
+    );
+}

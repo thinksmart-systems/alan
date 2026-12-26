@@ -654,3 +654,98 @@ type = "stdio"
         }
     }
 }
+
+#[tokio::test]
+async fn cli_q_reimporting_bound_mcp_json_holds_capability_expansion_for_approval() {
+    let service = PackageService::ephemeral().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let mcp_path = temp.path().join("mcp.json");
+
+    // 1. Install offline stdio MCP server and activate it.
+    std::fs::write(
+        &mcp_path,
+        r#"{
+  "mcpServers": {
+    "demo-mcp": {
+      "command": "/bin/sh",
+      "args": ["-c", "exit 0"]
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    let installed = install_q(&service, None, false, &mcp_path).await.unwrap();
+    assert!(installed.contains("installed demo-mcp"), "{installed}");
+    enable_q(&service, "demo-mcp", None, false).await.unwrap();
+    let rev_before = service.resolve("demo-mcp").unwrap().revision;
+
+    // 2. Re-importing an updated mcp.json that widens network capabilities must HOLD for approval.
+    std::fs::write(
+        &mcp_path,
+        r#"{
+  "mcpServers": {
+    "demo-mcp": {
+      "url": "https://mcp.example.test/sse"
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    let reimport = install_q(&service, None, false, &mcp_path).await.unwrap();
+    assert!(
+        reimport.contains("UPGRADE HELD"),
+        "expected UPGRADE HELD in re-import output:\n{reimport}"
+    );
+    assert!(
+        reimport.contains("alan q approve"),
+        "expected approve hint in re-import output:\n{reimport}"
+    );
+
+    // Installed revision and Active binding remain untouched while held.
+    let current = service.resolve("demo-mcp").unwrap();
+    assert_eq!(current.revision, rev_before);
+    assert_eq!(
+        service.root_binding("demo-mcp").unwrap().unwrap().mode,
+        RootBindingMode::Active
+    );
+
+    // `inspect` reports `upgrade_held: true` with the staged review id.
+    let status = service.package_status_doc("demo-mcp").unwrap();
+    assert!(status.upgrade_held);
+    let staged_id = status.pending_upgrade_id.expect("pending staged review id");
+    let inspected = run_q(
+        &service,
+        QAction::Inspect {
+            package_id: "demo-mcp".to_string(),
+            json: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        inspected.contains(&format!(
+            "upgrade_held: true (pending_upgrade_id={staged_id})"
+        )),
+        "{inspected}"
+    );
+
+    // 3. Explicit approval commits the expanded revision cleanly while preserving `mcp_json` source_kind & Active binding.
+    let approved = run_q(
+        &service,
+        QAction::Approve {
+            staged_id,
+            expected_tree_sha256: None,
+            json: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(approved.contains("demo-mcp"), "{approved}");
+    let updated = service.resolve("demo-mcp").unwrap();
+    assert_ne!(updated.revision, rev_before);
+    assert_eq!(updated.source_kind, "mcp_json");
+    assert_eq!(
+        service.root_binding("demo-mcp").unwrap().unwrap().mode,
+        RootBindingMode::Active
+    );
+}
