@@ -143,7 +143,7 @@ impl PackageService {
                         pruned_events.push((
                             PackageEventKind::Uninstalled,
                             removed_id.clone(),
-                            existing.revision.clone(),
+                            existing.revision,
                         ));
                         next.packages.remove(&removed_id);
                         if let Some(staged) = self.store.stage_package_revisions(&removed_id)? {
