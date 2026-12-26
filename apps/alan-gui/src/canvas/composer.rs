@@ -181,7 +181,7 @@ pub(super) fn run_local_slash_command(store: Store, raw_cmd: &str) -> bool {
 
 pub(super) fn accept_slash_item(store: Store, cmd: &str, group: &str) {
     if !run_local_slash_command(store, cmd) {
-        store.draft.set(if group == "Skill" {
+        store.draft.set(if matches!(group, "Manual" | "Skill") {
             format!("${} ", cmd.trim_start_matches('/'))
         } else {
             format!("{cmd} ")
@@ -858,6 +858,28 @@ mod composer_foundation_tests {
         let (mut harness, store) =
             nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
         harness.with_agent(move |_| {
+            store.quartermaster.update(|qm| {
+                qm.packages
+                    .push(crate::quartermaster::InstalledPackageView {
+                        id: "github".into(),
+                        manual_paths: vec!["github/SKILL.md".into(), "deploy.md".into()],
+                        ..Default::default()
+                    });
+            });
+            let gh_hits = slash_popover_items(store, "/git");
+            assert_eq!(gh_hits.len(), 1);
+            assert_eq!(gh_hits[0].0, "/github");
+            assert_eq!(gh_hits[0].2, "Manual");
+            accept_slash_item(store, &gh_hits[0].0, &gh_hits[0].2);
+            assert_eq!(store.draft.get_untracked(), "$github ");
+
+            let deploy_hits = slash_popover_items(store, "/dep");
+            assert_eq!(deploy_hits.len(), 1);
+            assert_eq!(deploy_hits[0].0, "/deploy");
+            assert_eq!(deploy_hits[0].2, "Manual");
+            accept_slash_item(store, &deploy_hits[0].0, &deploy_hits[0].2);
+            assert_eq!(store.draft.get_untracked(), "$deploy ");
+
             store.draft.set("/my-skill".into());
             accept_slash_item(store, "/my-skill", "Skill");
             assert_eq!(store.draft.get_untracked(), "$my-skill ");
