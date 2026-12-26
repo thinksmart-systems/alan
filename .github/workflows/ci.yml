@@ -87,26 +87,22 @@ jobs:
         with:
           components: clippy, rustfmt
 
-      - if: needs.changes.outputs.rust == 'true'
-        name: Install repository quality tools
+      - name: Install repository quality tools
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes ripgrep
-          npm install --global @fission-ai/openspec@2.2.0
+          if [[ "${{ needs.changes.outputs.rust }}" == "true" ]]; then
+            if ! command -v rg >/dev/null 2>&1; then
+              sudo apt-get update
+              sudo apt-get install --yes ripgrep
+            fi
+            npm install --global @fission-ai/openspec@2.2.0 @ast-grep/cli@0.38.6
+          else
+            npm install --global @ast-grep/cli@0.38.6
+          fi
 
-      - name: Install ast-grep CLI
-        run: npm install --global @ast-grep/cli@0.38.6
-
-      - name: Install just
+      - name: Install fast static quality binaries
         uses: taiki-e/install-action@v2
         with:
-          tool: just
-
-      - if: needs.changes.outputs.rust == 'true'
-        name: Install cargo-machete
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-machete
+          tool: ${{ needs.changes.outputs.rust == 'true' && 'just, cargo-machete' || 'just' }}
 
       - name: Run structural Rust AST checks
         run: just ast-check
@@ -173,6 +169,10 @@ jobs:
 
       - if: needs.changes.outputs.rust == 'true'
         name: Run macOS Rust quality checks
+        env:
+          # fmt and rustdoc are platform-independent and already enforced in Repository checks (Linux).
+          ALAN_RUST_QUALITY_SKIP_FMT: "1"
+          ALAN_RUST_QUALITY_SKIP_DOC: "1"
         run: ./scripts/check-rust-quality.sh
 
       - if: needs.changes.outputs.rust != 'true'
@@ -397,8 +397,10 @@ jobs:
         uses: dtolnay/rust-toolchain@1.97.0
 
       - if: needs.changes.outputs.rust == 'true'
-        name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
+        name: Install cargo-nextest and fast linker
+        uses: taiki-e/install-action@v2
+        with:
+          tool: ${{ runner.os == 'Linux' && 'nextest, mold' || 'nextest' }}
 
       - if: needs.changes.outputs.rust == 'true'
         name: Cache Cargo dependencies
@@ -408,25 +410,29 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - if: needs.changes.outputs.rust == 'true'
-        name: Build
-        run: cargo build --locked --workspace --all-targets
-
-      - if: needs.changes.outputs.rust == 'true'
         name: Run tests
+        env:
+          RUSTFLAGS: ${{ runner.os == 'Linux' && '-C link-arg=-fuse-ld=mold' || '' }}
         run: cargo nextest run --locked --workspace --all-targets --no-fail-fast
 
       - if: needs.changes.outputs.rust == 'true'
         name: Run mount-table lock discipline tests
         env:
-          RUSTFLAGS: --cfg tokio_unstable
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/tokio-unstable
+          RUSTFLAGS: ${{ runner.os == 'Linux' && '--cfg tokio_unstable -C link-arg=-fuse-ld=mold' || '--cfg tokio_unstable' }}
         run: cargo test --locked -p alan-kernel --lib mountfs::lock_discipline_tests -- --nocapture
 
       - if: needs.changes.outputs.rust == 'true' && runner.os == 'Linux'
         name: Install migration process probe tools
-        run: sudo apt-get update && sudo apt-get install --yes lsof
+        run: |
+          if ! command -v lsof >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install --yes lsof
+          fi
 
       - if: needs.changes.outputs.rust == 'true'
         name: Verify explicit migration with real process consumers
+        env:
+          RUSTFLAGS: ${{ runner.os == 'Linux' && '-C link-arg=-fuse-ld=mold' || '' }}
         run: cargo test --locked -p alan --test installation_migration_process_test -- --ignored --test-threads=1
 
       - if: needs.changes.outputs.rust != 'true'
@@ -547,7 +553,7 @@ jobs:
         run: cargo build --locked --release -p alan --bin alan --target ${{ matrix.target }}
 
       - name: Check release CLI distribution
-        if: runner.os == 'Linux'
+        if: github.event_name == 'push' && runner.os == 'Linux'
         env:
           ALAN_SKIP_BUILD: "1"
           ALAN_CLI_SOURCE: ${{ github.workspace }}/target/${{ matrix.target }}/release/alan
