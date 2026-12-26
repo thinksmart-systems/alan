@@ -77,6 +77,14 @@ pub(crate) fn parse_pool(data: &[u8]) -> Result<PoolCommand, ErrorCode> {
     Err(ErrorCode::BadRequest)
 }
 
+/// Work submitted by the administrative LLM tree to the Connection Service.
+#[derive(Debug)]
+pub enum RuntimeCommand {
+    Reload,
+    RefreshAllQuotas,
+    RefreshQuota(String),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,12 +133,4 @@ mod tests {
     fn invalid_utf8_is_bad_request() {
         assert_eq!(parse_root(&[0xff, 0xfe]), Err(ErrorCode::BadRequest));
     }
-}
-
-/// Work submitted by the administrative LLM tree to the Connection Service.
-#[derive(Debug)]
-pub enum RuntimeCommand {
-    Reload,
-    RefreshAllQuotas,
-    RefreshQuota(String),
 }

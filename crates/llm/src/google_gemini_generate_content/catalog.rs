@@ -199,10 +199,7 @@ fn supported_actions_allow_generate_content(actions: &Value) -> bool {
         Value::Object(map) => {
             let explicit_generate = map.get("generateContent").and_then(Value::as_bool);
             let explicit_stream = map.get("streamGenerateContent").and_then(Value::as_bool);
-            if explicit_generate == Some(false) && explicit_stream != Some(true) {
-                return false;
-            }
-            true
+            explicit_generate != Some(false) || explicit_stream == Some(true)
         }
         _ => true,
     }

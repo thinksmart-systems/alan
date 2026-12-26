@@ -38,7 +38,7 @@ impl Fid {
         // Stay clear of small literal handles in standalone protocol clients.
         static NEXT: AtomicU64 = AtomicU64::new(1 << 48);
         Self(
-            NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                 .unwrap_or_else(|_| panic!("exhausted in-process aP fids")),
         )
     }

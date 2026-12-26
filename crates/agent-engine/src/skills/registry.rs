@@ -221,8 +221,8 @@ impl SkillsRegistry {
                         Ok(mut metadata) => {
                             metadata.package_id = Some(package.id.clone());
                             metadata.source = portable_skill.source.clone();
-                            metadata.package_root = package_root.clone();
-                            metadata.resource_root = resource_root.clone();
+                            metadata.package_root = package_root;
+                            metadata.resource_root = resource_root;
                             if let Some(compatible_metadata) = compatibility_metadata.as_ref() {
                                 metadata.compatible_metadata = compatible_metadata.clone();
                             }
@@ -265,8 +265,8 @@ impl SkillsRegistry {
                         Some(package.id.clone()),
                     ) {
                         Ok(mut metadata) => {
-                            metadata.package_root = package_root.clone();
-                            metadata.resource_root = resource_root.clone();
+                            metadata.package_root = package_root;
+                            metadata.resource_root = resource_root;
                             if let Some(compatible_metadata) = compatibility_metadata.as_ref() {
                                 metadata.compatible_metadata = compatible_metadata.clone();
                             }

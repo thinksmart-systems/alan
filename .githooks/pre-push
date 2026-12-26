@@ -4,4 +4,10 @@ set -euo pipefail
 ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
 
+# A linked worktree exports GIT_DIR to hooks. Quality tests create their
+# own repositories and must never commit against the caller's index.
+while IFS= read -r name; do
+    unset "$name"
+done < <(git rev-parse --local-env-vars)
+
 "$ROOT/scripts/check-quality.sh"
