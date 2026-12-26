@@ -593,6 +593,71 @@ mod tests {
     }
 
     #[test]
+    fn reviewing_a_vm_child_preserves_local_scope_focus_and_unsent_text() {
+        use crate::desktop::{
+            Target,
+            scope::{HostScope, NamespaceScope},
+        };
+        use crate::worker::Intent;
+        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = crate::state::Store::new();
+            crate::desktop::install(store);
+            let _ = crate::agent_bridge::install_agent_bridge(store);
+            (crate::desktop::island::island_overlay(store), store)
+        });
+        harness.with_agent(move |_| {
+            let mut rx = store.record_intents();
+            store.instances.set(vec![
+                root_with_waiting_children("mac"),
+                root_with_waiting_children("vm"),
+            ]);
+            store.workstation.update(|w| {
+                w.status = Some(crate::workstation::WorkstationStatusReport {
+                    boot_id: Some("vm".into()),
+                    ..Default::default()
+                })
+            });
+            store.open_tile(Target::Agent("mac".into(), "/agent/8".into()), false);
+            let scope = NamespaceScope::Host(HostScope::LocalNative);
+            store.desktop.scope.set(scope.clone());
+            store.draft.set("unfinished".into());
+            let tile = store.desktop.active_id();
+            store.step_inline_attention(1);
+            let bg = store.background_attention();
+            let request = bg.first().expect("VM question");
+            assert_eq!(request.key, "vm");
+            store.review_yield(request);
+            assert!(store.yield_inspect_open.get());
+            assert!(store.respond(request, "concise"));
+            assert_eq!(store.desktop.active_id(), tile);
+            assert_eq!(store.desktop.scope.get_untracked(), scope);
+            assert_eq!(store.draft.get_untracked(), "unfinished");
+            let replies = std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(|event| match event {
+                    Intent::Respond {
+                        key,
+                        agent,
+                        request_id,
+                        ..
+                    } => Some((key, agent, request_id)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                replies,
+                vec![(
+                    "vm".to_string(),
+                    request.agent.clone(),
+                    request.request.id.clone()
+                )]
+            );
+            store.instances.update(|v| v.retain(|i| i.key() == "mac"));
+            store.respond(request, "concise");
+            assert!(rx.try_recv().is_err());
+        });
+    }
+
+    #[test]
     fn answering_same_boot_child_from_root_preserves_root_focus() {
         use crate::worker::Intent;
 

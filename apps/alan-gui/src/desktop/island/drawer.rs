@@ -1,13 +1,8 @@
-//! Minimalist anchored Island Drawer (Mode B) and overlay coordinator switching
-//! between Mode A (Compact Floating Yield Strip) and Mode B (Expanded Needs You
-//! + Live Agents Drawer) with smooth spring enter and ease-out exit motion.
+//! Anchored notification, agent list, and single-request review.
 
 use super::{
-    host_label_for_instance,
-    yield_strip::{
-        YieldTriageVariant, bind_panel_motion, render_compact_yield_strip, render_yield_triage,
-    },
-    yield_strip_visible,
+    host_label_for_instance, notification,
+    yield_strip::{bind_panel_motion, render_compact_yield_strip, render_yield_triage},
 };
 use crate::{
     components::*,
@@ -18,7 +13,7 @@ use crate::{
         },
         hint,
     },
-    state::{Attention, Store, preview},
+    state::{Store, preview},
     tactile,
 };
 use nsh_core::prelude::*;
@@ -59,9 +54,9 @@ fn filter_tab_label(filter: MonitorFilter, count: usize) -> String {
 fn status_dot_color(state: AgentState) -> ColorFn {
     match state {
         AgentState::NeedsYou | AgentState::WaitingPermission => ink::wait,
-        AgentState::Running | AgentState::ExternalActive => ink::run,
+        AgentState::Running => ink::run,
         AgentState::Held | AgentState::Paused => ink::accent,
-        AgentState::Idle | AgentState::Unknown => ink::muted,
+        AgentState::ExternalActive | AgentState::Idle | AgentState::Unknown => ink::muted,
     }
 }
 
@@ -94,11 +89,8 @@ fn review_entry(store: Store, key: &str, agent: &str, request_id: Option<&str>) 
     let found = store.attention().into_iter().find(|att| {
         att.key == key && att.agent == agent && request_id.is_none_or(|id| att.request.id == id)
     });
-    store.desktop.agents_monitor.set(false);
     if let Some(att) = found {
-        store.jump_to_yield(&att);
-    } else {
-        store.reveal_process(key, agent);
+        store.review_yield(&att);
     }
 }
 
@@ -260,7 +252,10 @@ fn render_agent_row(
 
 fn render_expanded_drawer(store: Store, progress: AnimatedValue, interactive: Memo<bool>) -> View {
     let active_filter = store.desktop.monitor_filter;
-    let close = move || store.desktop.agents_monitor.set(false);
+    let close = move || {
+        store.yield_inspect_open.set(false);
+        store.desktop.agents_monitor.set(false);
+    };
 
     let all_entries = computed(move || store.instances.with(|list| project_agents(list)));
     let summary = computed(move || MonitorSummary::from_entries(&all_entries.get()));
@@ -312,17 +307,7 @@ fn render_expanded_drawer(store: Store, progress: AnimatedValue, interactive: Me
                 )),
         );
 
-    let pinned_needs_you = when(
-        move || !store.attention().is_empty(),
-        move || {
-            column()
-                .gap(px(0.))
-                .bg(ink::warn_wash)
-                .child(render_yield_triage(store, YieldTriageVariant::DrawerPinned))
-                .child(divider_h())
-        },
-    );
-
+    let inspecting = move || store.yield_inspect_open.get() && store.current_yield().is_some();
     let empty_all = move || {
         column()
             .items_center()
@@ -402,10 +387,10 @@ fn render_expanded_drawer(store: Store, progress: AnimatedValue, interactive: Me
     let panel = column()
         .w(move || px(drawer_width(store.window_width.get())))
         .gap(px(0.))
-        .rounded(px(11.))
+        .rounded(px(14.))
         .overflow_hidden()
         .border_1()
-        .border_color(ink::line_strong)
+        .border_color(ink::line)
         .shadow(floating())
         .bg(ink::card)
         .pointer_events(move || {
@@ -415,11 +400,17 @@ fn render_expanded_drawer(store: Store, progress: AnimatedValue, interactive: Me
                 PointerEvents::None
             }
         })
-        .child(header)
-        .child(divider_h())
-        .child(pinned_needs_you)
-        .child(list_body);
-
+        .child(when(
+            move || !inspecting(),
+            move || {
+                column()
+                    .gap(px(0.))
+                    .child(header.clone())
+                    .child(divider_h())
+                    .child(list_body.clone())
+            },
+        ))
+        .child(when(inspecting, move || render_yield_triage(store)));
     // Transparent click-outside dismissal layer (no heavy grey desktop flash).
     let dismiss_layer = view()
         .absolute()
@@ -488,15 +479,29 @@ fn drive_exit(
 pub(crate) fn island_overlay(store: Store) -> View {
     let d = store.desktop;
     let dismissed = signal(Vec::<String>::new());
-    let pending = computed(move || {
-        store
-            .background_attention()
-            .iter()
-            .map(Attention::identity)
-            .collect::<Vec<_>>()
+    let pending = computed(move || store.background_attention());
+    effect(move || {
+        pending.with(|items| {
+            let pending_id = |id: &String| items.iter().any(|a| a.identity() == *id);
+            if !dismissed.with_untracked(|ids| ids.iter().all(pending_id)) {
+                dismissed.update(|ids| ids.retain(pending_id));
+            }
+        });
     });
-
     let want_drawer = computed(move || d.agents_monitor.get());
+    // A disappearing request must not expose the next request under the pointer.
+    effect(move || {
+        if !store.yield_inspect_open.get() {
+            return;
+        }
+        let selected = store.yield_selection.get();
+        if !want_drawer.get()
+            || selected.is_some_and(|id| !store.attention().iter().any(|a| a.identity() == id))
+        {
+            store.yield_inspect_open.set(false);
+            store.answer_draft.set(String::new());
+        }
+    });
     let mounted_drawer = signal(want_drawer.get_untracked());
     let drawer_progress = animated_value(if want_drawer.get_untracked() {
         1.0
@@ -522,18 +527,10 @@ pub(crate) fn island_overlay(store: Store) -> View {
         }
     });
 
-    let want_strip = computed(move || {
-        pending.with(|ids| {
-            dismissed.with(|hidden| {
-                yield_strip_visible(
-                    ids,
-                    hidden,
-                    store.yield_inspect_open.get(),
-                    d.agents_monitor.get(),
-                )
-            })
-        })
+    let current = computed(move || {
+        pending.with(|items| dismissed.with(|hidden| notification(items, hidden).cloned()))
     });
+    let want_strip = computed(move || current.with(Option::is_some) && !want_drawer.get());
     let mounted_strip = signal(want_strip.get_untracked());
     let strip_progress = animated_value(if want_strip.get_untracked() { 1.0 } else { 0.0 });
     let strip_gen = stored(0u64);
@@ -563,7 +560,7 @@ pub(crate) fn island_overlay(store: Store) -> View {
 
     let mode_a = when(
         move || mounted_strip.get(),
-        move || render_compact_yield_strip(store, dismissed, pending, strip_progress, want_strip),
+        move || render_compact_yield_strip(store, dismissed, current, strip_progress, want_strip),
     );
     let mode_b = when(
         move || mounted_drawer.get(),
@@ -638,7 +635,7 @@ mod tests {
             AgentState::ExternalActive,
             "No recent activity",
         );
-        assert_eq!(format_agent_activity_line(&ext), "External active");
+        assert_eq!(format_agent_activity_line(&ext), "External control");
 
         assert_eq!(filter_tab_label(MonitorFilter::All, 0), "All");
         assert_eq!(filter_tab_label(MonitorFilter::NeedsYou, 2), "Needs you 2");

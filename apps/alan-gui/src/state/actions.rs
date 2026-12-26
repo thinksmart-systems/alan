@@ -204,17 +204,18 @@ impl Store {
         }
     }
 
-    pub fn respond(&self, attention: &Attention, answer: &str) {
-        let same_boot_focused = self
-            .focused()
-            .is_some_and(|i| i.key() == attention.key && i.link == Link::Live);
-        if !same_boot_focused
-            && self.instances.with_untracked(|list| {
-                list.iter()
-                    .any(|i| i.key() == attention.key && i.agent_path() != attention.agent)
-            })
-        {
-            self.jump_to_yield(attention);
+    fn request_is_pending(&self, attention: &Attention) -> bool {
+        self.attention().iter().any(|a| {
+            a.key == attention.key && a.agent == attention.agent && a.request == attention.request
+        })
+    }
+
+    /// Returns false when the reviewed request is no longer pending.
+    pub fn respond(&self, attention: &Attention, answer: &str) -> bool {
+        // Only explicit navigation may change focus or widen the Namespace filter.
+        // A popover can outlive the request it was showing.
+        if !self.request_is_pending(attention) {
+            return false;
         }
         self.send(Intent::Respond {
             key: attention.key.clone(),
@@ -222,7 +223,21 @@ impl Store {
             request_id: attention.request.id.clone(),
             bytes: attention.request.response_bytes(answer),
         });
-        self.answer_draft.set(String::new());
+        if self.yield_selection.get_untracked().as_ref() == Some(&attention.identity()) {
+            if self.yield_inspect_open.get_untracked()
+                && self.desktop.monitor_filter.get_untracked() == MonitorFilter::NeedsYou
+                && self.attention().len() == 1
+                && self.instances.with_untracked(|list| {
+                    crate::desktop::agents_monitor::summarize(list).needs_you == 1
+                })
+            {
+                self.desktop.agents_monitor.set(false);
+            }
+            self.answer_draft.set(String::new());
+            self.yield_inspect_open.set(false);
+            self.yield_selection.set(None);
+        }
+        true
     }
 
     pub(crate) fn focused_control(&self, operation: impl FnOnce(&Snapshot) -> Control) {
@@ -577,20 +592,39 @@ impl Store {
         if len == 0 {
             return None;
         }
-        let current = self
-            .yield_selection
-            .with(|selected| {
-                selected
-                    .as_ref()
-                    .and_then(|id| list.iter().position(|a| a.identity() == *id))
-            })
-            .unwrap_or(0);
+        let selected = self.yield_selection.with(|selected| {
+            selected
+                .as_ref()
+                .and_then(|id| list.iter().position(|a| a.identity() == *id))
+        });
+        // A reactive read may run before the drawer closes on cancellation.
+        // Never retarget an open detail to the new head of the queue.
+        let current = if self.yield_inspect_open.get() {
+            selected?
+        } else {
+            selected.unwrap_or(0)
+        };
         let idx = (current as isize + offset).rem_euclid(len as isize) as usize;
         list.into_iter().nth(idx).map(|att| (idx, len, att))
     }
 
     pub fn current_yield(&self) -> Option<(usize, usize, Attention)> {
         self.yield_at_offset(0)
+    }
+
+    /// Enter review from the preview, a monitor row or the inspect command.
+    /// A stale preview must never open the next request in its place.
+    pub(crate) fn review_yield(&self, attention: &Attention) {
+        if !self.request_is_pending(attention) {
+            return;
+        }
+        batch(|| {
+            self.select_yield(attention);
+            if !self.desktop.agents_monitor.get_untracked() {
+                self.show_monitor(MonitorFilter::NeedsYou);
+            }
+            self.yield_inspect_open.set(true);
+        });
     }
 
     pub(crate) fn select_yield(&self, attention: &Attention) {

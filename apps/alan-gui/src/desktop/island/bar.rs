@@ -272,6 +272,10 @@ pub(crate) fn bar_island(store: Store) -> View {
             agents_monitor::MonitorFilter::All
         }
     };
+    let status_hint = move || {
+        hint(move || island_accessible_label(summary.get()))
+            .opacity(move || if d.agents_monitor.get() { 0_f32 } else { 1_f32 })
+    };
     let selected = move |filter| {
         if d.agents_monitor.get() && d.monitor_filter.get() == filter {
             d.frame_hover()
@@ -296,7 +300,7 @@ pub(crate) fn bar_island(store: Store) -> View {
         .accessible(move || visual.get().needs_you_count() > 0)
         .role(AccessibilityRole::Button)
         .label(move || format!("Needs you · {}", visual.get().needs_you_count()))
-        .tooltip(hint(move || island_accessible_label(summary.get())))
+        .tooltip(status_hint())
         .on_press(move || store.toggle_monitor_filter(pending))
         .bind_opacity(&left_anim)
         .bind_transform(TransformKind::Scale, &left_scale)
@@ -361,7 +365,7 @@ pub(crate) fn bar_island(store: Store) -> View {
                 visual.get().right_wing_count()
             )
         })
-        .tooltip(hint(move || island_accessible_label(summary.get())))
+        .tooltip(status_hint())
         .on_press(move || store.toggle_monitor_filter(activity()))
         .bind_opacity(&right_anim)
         .bind_transform(TransformKind::Scale, &right_scale)

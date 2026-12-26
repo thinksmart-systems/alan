@@ -38,10 +38,8 @@ impl MonitorFilter {
                 AgentState::NeedsYou | AgentState::WaitingPermission
             ),
             Self::External => entry.source == AgentSource::External,
-            Self::Running => matches!(
-                entry.state,
-                AgentState::Running | AgentState::ExternalActive
-            ),
+            // An external client may retain control between turns.
+            Self::Running => entry.state == AgentState::Running,
         }
     }
 }
@@ -94,7 +92,7 @@ impl AgentState {
             Self::NeedsYou => "Needs You",
             Self::WaitingPermission => "Waiting for permission",
             Self::Running => "Running",
-            Self::ExternalActive => "External active",
+            Self::ExternalActive => "External control",
             Self::Held => "Held",
             Self::Paused => "Paused",
             Self::Idle => "Idle",
@@ -384,9 +382,6 @@ fn classify_state(
     {
         return AgentState::Running;
     }
-    if matches!(delegation, Some(("takeover", _))) {
-        return AgentState::ExternalActive;
-    }
     if matches!(delegation, Some(("handback", _))) {
         return AgentState::Held;
     }
@@ -394,6 +389,9 @@ fn classify_state(
         || queue.is_some_and(|q| q.paused || q.deferred || !q.pending_submission_ids.is_empty())
     {
         return AgentState::Paused;
+    }
+    if matches!(delegation, Some(("takeover", _))) {
+        return AgentState::ExternalActive;
     }
     if activity == Activity::Idle && requests_complete {
         return AgentState::Idle;
@@ -580,13 +578,30 @@ mod tests {
         assert_eq!(filter_agents(&entries, MonitorFilter::All).len(), 4);
         assert_eq!(filter_agents(&entries, MonitorFilter::NeedsYou).len(), 2);
         assert_eq!(filter_agents(&entries, MonitorFilter::External).len(), 2);
-        assert_eq!(filter_agents(&entries, MonitorFilter::Running).len(), 2);
+        assert_eq!(filter_agents(&entries, MonitorFilter::Running).len(), 1);
 
         let summary = MonitorSummary::from_entries(&entries);
         assert_eq!(summary.count_for(MonitorFilter::All), 4);
         assert_eq!(summary.count_for(MonitorFilter::NeedsYou), 2);
         assert_eq!(summary.count_for(MonitorFilter::External), 2);
-        assert_eq!(summary.count_for(MonitorFilter::Running), 2);
+        assert_eq!(summary.count_for(MonitorFilter::Running), 1);
+    }
+
+    #[test]
+    fn external_control_survives_a_completed_turn_without_inflating_running() {
+        let mut client = make_instance("external", "codex", false);
+        client.snap.delegation = parse_control(b"active 5");
+        for (activity, running, paused) in [
+            (Activity::Running, 1, 0),
+            (Activity::Paused, 0, 1),
+            (Activity::Idle, 0, 0),
+        ] {
+            client.snap.activity = activity;
+            let counts = summarize(std::slice::from_ref(&client));
+            assert_eq!(counts.external, 1);
+            assert_eq!(counts.running, running);
+            assert_eq!(counts.held_or_paused, paused);
+        }
     }
 
     #[test]

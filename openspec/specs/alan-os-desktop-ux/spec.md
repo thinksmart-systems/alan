@@ -223,14 +223,20 @@ The Composer SHALL present one primary action and keep interruption accessible. 
 - **THEN** the Alan system menu opens and any open Island Drawer closes
 - **WHEN** the user clicks the pending count, the activity bars, or the pause glyph
 - **THEN** the floating drawer opens beneath Alan with Needs you, Running, or All selected respectively, closing the Alan menu and respecting Reduce Motion
+- **AND** External includes idle externally controlled Agents. Running counts only active work, so a completed external turn drops out even when its client retains control
 - **AND** clicking another status changes filters in place, while clicking the selected status closes the drawer. Neither changes the Namespace or active conversation
 - **AND** clicking the transparent click-outside dismissal layer (without dimming the desktop behind a dark modal scrim) or pressing `Esc` dismisses the Island Drawer via LIFO overlay ordering without interrupting running Agents
 
 #### Scenario: Unified Island Drawer triages Yields in place and lists Agents in flat rows
 - **WHEN** a background Agent on another Host or hidden Namespace emits a blocking Yield while the Island Drawer is collapsed
-- **THEN** a compact floating Yield strip anchors directly beneath the centered Dynamic Island (never over the top-left of the first tile) offering inline `Approve`, `Deny`, `Inspect`, `Jump`, `[1/N]` cycling, and `Dismiss`
-- **AND** approving, denying, or answering the Yield resolves it in place without switching the user's active Namespace scope
-- **AND** opening the expanded Island Drawer (`<= 440 pt` max width, neutral hairline border) pins pending Needs You triage above a single slim header row (compact filter pills plus `Scan`) and hairline-divided flat Agent rows showing host tags only for non-local Hosts; clicking a row reveals the target Agent directly (widening or switching scope if needed) while the trailing edge shows only a single contextual action when actionable
+- **THEN** a compact floating notification beneath Alan previews one undismissed background request, identifies its origin, and offers Review and Dismiss
+- **AND** six seconds without hover or keyboard focus folds that batch of previews into the pending count without submitting a response or hiding newly arrived requests
+- **AND** changing the local Shelf selection cannot change the background preview
+- **AND** Review replaces the list with the selected request, Back restores the list, and Jump explicitly navigates to its Agent
+- **AND** if the selected request expires or is withdrawn, the drawer returns to the list. A stale action cannot answer another request or deliver a steering note
+- **AND** approving, denying, or answering a request preserves the active tile, Namespace and Composer draft, with the same typing guard for approval as the local decision panel
+- **AND** answering the last item in Needs you closes the drawer. Other requests remain available in the list without automatically opening another approval
+- **AND** the drawer stays within 440 pt and shows a filter row with Scan and flat Agent rows with at most one trailing contextual action per row
 
 ### Requirement: System Bar right zone SHALL retain only persistent safety boundaries and system utilities
 The right zone of the 40 pt System Bar SHALL omit the `Local VM` pill and global `Ask Alan` selection action, retaining only persistent safety-boundary indicators (`Companion /mnt/term` with Takeover and `Primary Browser Bridge`), the `Update` indicator ring, `Settings`, and `Clock` (hidden on narrow widths).
