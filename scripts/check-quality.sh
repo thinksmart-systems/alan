@@ -50,6 +50,8 @@ checks = [
     ("test_build_artifacts", ["python3", f"{root}/scripts/test_build_artifacts.py"]),
     ("test_service_scratch", ["python3", f"{root}/scripts/test_service_scratch.py"]),
     ("test_verify_changed", ["python3", f"{root}/scripts/test_verify_changed.py"]),
+    ("test_release_manifest", ["python3", f"{root}/scripts/test_release_manifest.py"]),
+    ("test-promote-release", ["python3", f"{root}/scripts/test-promote-release.py"]),
     (
         "test_repeated_development_fixtures",
         ["python3", "-m", "unittest", "discover", "-s", f"{root}/scripts/harness", "-p", "test_repeated_development_fixtures.py"],

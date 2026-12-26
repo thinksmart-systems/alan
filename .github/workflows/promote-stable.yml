@@ -1,0 +1,317 @@
+name: Promote Beta to Stable
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Target Stable SemVer X.Y.Z without 'v' (defaults to Cargo.toml workspace.package.version on promoted commit)"
+        type: string
+        required: false
+        default: ""
+      source_beta_version:
+        description: "Source beta version from beta/latest.json (defaults to current beta latest.json version)"
+        type: string
+        required: false
+        default: ""
+      dry_run:
+        description: "Verify and repack Stable bundle without creating tag or publishing GitHub Release"
+        type: boolean
+        required: true
+        default: true
+
+permissions:
+  contents: write
+
+# Share one release pipeline concurrency group with Release Beta and Release so
+# beta updates, promotions, and fallback rebuilds serialize cleanly.
+concurrency:
+  group: release-pipeline
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  promote:
+    name: Promote Beta to Stable (ubuntu-latest, zero rebuild)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Refresh main branch and tags
+        run: git fetch --tags --force origin main
+
+      - name: Download verified beta release artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_SOURCE_BETA_VERSION: ${{ inputs.source_beta_version }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/alan-promote"
+          beta_dir="$work/beta-assets"
+          mkdir -p "$beta_dir"
+
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/beta" > "$work/beta-release.json"
+          gh release download beta --dir "$beta_dir" \
+            --pattern latest.json \
+            --pattern checksums.txt \
+            --pattern 'signing-proof-aarch64-apple-darwin.txt' \
+            --pattern 'signing-proof-x86_64-apple-darwin.txt' \
+            --pattern 'signing-proof-host-aarch64-apple-darwin.txt' \
+            --pattern 'signing-proof-host-x86_64-apple-darwin.txt' \
+            --pattern 'signing-proof-app-aarch64-apple-darwin.txt' \
+            --pattern 'notary-aarch64-apple-darwin.json' \
+            --pattern 'notary-x86_64-apple-darwin.json' \
+            --pattern 'notary-host-aarch64-apple-darwin.json' \
+            --pattern 'notary-host-x86_64-apple-darwin.json' \
+            --pattern 'notary-app-aarch64-apple-darwin.json'
+
+          beta_ver="$(jq -er '.version' "$beta_dir/latest.json")"
+          if [[ ! "$beta_ver" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-[0-9A-Za-z.-]+$ ]]; then
+            echo "error: invalid prerelease version in beta latest.json: '$beta_ver'" >&2
+            exit 1
+          fi
+          if [ -n "${INPUT_SOURCE_BETA_VERSION:-}" ] && [ "$INPUT_SOURCE_BETA_VERSION" != "$beta_ver" ]; then
+            echo "error: source_beta_version '$INPUT_SOURCE_BETA_VERSION' != current beta latest.json '$beta_ver'" >&2
+            exit 1
+          fi
+
+          patterns=()
+          for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            patterns+=(
+              --pattern "alan-${beta_ver}-${target}.tar.gz"
+              --pattern "alan-${beta_ver}-${target}.tar.gz.sha256"
+              --pattern "alan-host-${beta_ver}-${target}.tar.gz"
+              --pattern "alan-host-${beta_ver}-${target}.tar.gz.sha256"
+            )
+          done
+          patterns+=(
+            --pattern "Alan-${beta_ver}-aarch64-apple-darwin.zip"
+            --pattern "Alan-${beta_ver}-aarch64-apple-darwin.zip.sha256"
+          )
+          gh release download beta --dir "$beta_dir" "${patterns[@]}"
+
+      - name: Verify provenance and repack Stable release bundle
+        id: promote
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_SOURCE_BETA_VERSION: ${{ inputs.source_beta_version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/alan-promote"
+          extra_args=()
+          if [ -n "${INPUT_VERSION:-}" ]; then
+            extra_args+=(--version "$INPUT_VERSION")
+          fi
+          if [ -n "${INPUT_SOURCE_BETA_VERSION:-}" ]; then
+            extra_args+=(--source-beta-version "$INPUT_SOURCE_BETA_VERSION")
+          fi
+
+          python3 scripts/promote-release.py \
+            --beta-dir "$work/beta-assets" \
+            --beta-release-json "$work/beta-release.json" \
+            --require-release-digest \
+            --output-dir release-assets \
+            --repo-root . \
+            --main-ref origin/main \
+            --check-remote-tags \
+            --repo "$REPO" \
+            --summary-out "$work/promotion-summary.json" \
+            "${extra_args[@]}"
+
+          version="$(jq -er '.version' "$work/promotion-summary.json")"
+          tag="$(jq -er '.tag' "$work/promotion-summary.json")"
+          target_sha="$(jq -er '.target_sha' "$work/promotion-summary.json")"
+          commit="$(jq -er '.commit' "$work/promotion-summary.json")"
+          promoted_from="$(jq -er '.promoted_from' "$work/promotion-summary.json")"
+
+          (
+            cd release-assets
+            sha256sum -c checksums.txt
+            for sidecar in *.sha256; do
+              sha256sum -c "$sidecar"
+            done
+          )
+          cat release-assets/latest.json
+          cat release-assets/checksums.txt
+
+          {
+            printf 'version=%s\n' "$version"
+            printf 'tag=%s\n' "$tag"
+            printf 'target_sha=%s\n' "$target_sha"
+            printf 'commit=%s\n' "$commit"
+            printf 'promoted_from=%s\n' "$promoted_from"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload promoted Stable bundle artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: alan-stable-${{ steps.promote.outputs.version }}-promoted-bundle
+          path: release-assets/
+          if-no-files-found: error
+
+      - name: Tag and publish Stable GitHub Release
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.promote.outputs.version }}
+          TAG: ${{ steps.promote.outputs.tag }}
+          TARGET_SHA: ${{ steps.promote.outputs.target_sha }}
+          PROMOTED_FROM: ${{ steps.promote.outputs.promoted_from }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          if [ -n "$(git ls-remote --tags origin "refs/tags/${TAG}")" ]; then
+            echo "error: remote tag '${TAG}' already exists; refusing to overwrite" >&2
+            exit 1
+          fi
+
+          if pub_probe="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/${TAG}" 2>&1)"; then
+            echo "error: published GitHub Release '${TAG}' already exists; refusing to overwrite" >&2
+            exit 1
+          elif ! grep -Fq '(HTTP 404)' <<< "$pub_probe"; then
+            echo "error: failed to inspect published release '${TAG}': $pub_probe" >&2
+            exit 1
+          fi
+
+          existing_draft="false"
+          if release_probe="$(gh release view "$TAG" --json databaseId,isDraft 2>&1)"; then
+            is_draft="$(jq -er '.isDraft' <<< "$release_probe")"
+            if [ "$is_draft" != "true" ]; then
+              echo "error: non-draft GitHub Release '${TAG}' already exists; refusing to overwrite" >&2
+              exit 1
+            fi
+            existing_draft="true"
+          elif ! grep -Fq "release not found" <<< "$release_probe"; then
+            echo "error: failed to inspect draft release '${TAG}': $release_probe" >&2
+            exit 1
+          fi
+
+          payload_assets=(
+            release-assets/alan-"${VERSION}"-*.tar.gz
+            release-assets/alan-"${VERSION}"-*.tar.gz.sha256
+            release-assets/alan-host-"${VERSION}"-*.tar.gz
+            release-assets/alan-host-"${VERSION}"-*.tar.gz.sha256
+            release-assets/Alan-"${VERSION}"-*.zip
+            release-assets/Alan-"${VERSION}"-*.zip.sha256
+            release-assets/signing-proof-*.txt
+            release-assets/notary-*.json
+          )
+          if [ "${#payload_assets[@]}" -ne 28 ] || [ ! -s release-assets/latest.json ] || [ ! -s release-assets/checksums.txt ]; then
+            echo "error: unexpected promoted payload count (${#payload_assets[@]}, expected 28)" >&2
+            exit 1
+          fi
+
+          # Stage all payload assets into a draft release BEFORE pushing the git
+          # tag so any transient upload failure leaves zero dangling remote tags.
+          if [ "$existing_draft" = "true" ]; then
+            gh release upload "$TAG" "${payload_assets[@]}" --clobber
+          else
+            gh release create "$TAG" "${payload_assets[@]}" \
+              --draft \
+              --title "$TAG" \
+              --target "$TARGET_SHA" \
+              --generate-notes
+          fi
+
+          release_id="$(gh release view "$TAG" --json databaseId --jq .databaseId)"
+          verify_remote_digests() {
+            python3 - "$release_id" "$1" "${payload_assets[@]}" <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+
+          release_id, expect_published, *paths = sys.argv[1:]
+          response = subprocess.check_output(
+              ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/releases/{release_id}"],
+              text=True,
+          )
+          doc = json.loads(response)
+          assets = {asset["name"]: asset for asset in doc.get("assets", [])}
+          expected_payload_names = {Path(p).name for p in paths}
+          if expect_published == "true":
+              if doc.get("draft") is not False or doc.get("prerelease") is not False:
+                  raise SystemExit(
+                      f"Release state mismatch: draft={doc.get('draft')!r}, prerelease={doc.get('prerelease')!r}"
+                  )
+              if doc.get("tag_name") != os.environ["TAG"]:
+                  raise SystemExit(f"Release tag mismatch: {doc.get('tag_name')!r}")
+              expected_all = expected_payload_names | {"checksums.txt", "latest.json"}
+              if set(assets.keys()) != expected_all:
+                  extra = sorted(set(assets.keys()) - expected_all)
+                  missing = sorted(expected_all - set(assets.keys()))
+                  raise SystemExit(
+                      f"Published asset set mismatch: missing={missing!r} extra={extra!r}"
+                  )
+          archives = [Path(p) for p in paths if p.endswith((".tar.gz", ".zip"))]
+          if len(archives) != 9:
+              raise SystemExit(f"Expected 9 release archives to verify, got {len(archives)}")
+          for archive in archives:
+              with archive.open("rb") as fh:
+                  expected = f"sha256:{hashlib.file_digest(fh, 'sha256').hexdigest()}"
+              remote = assets.get(archive.name, {})
+              if remote.get("state") != "uploaded" or remote.get("digest") != expected:
+                  raise SystemExit(
+                      f"Published archive digest mismatch for {archive.name}: "
+                      f"state={remote.get('state')!r} digest={remote.get('digest')!r} expected={expected!r}"
+                  )
+          PY
+          }
+
+          verify_remote_digests false
+
+          gh release upload "$TAG" release-assets/checksums.txt --clobber
+          gh release upload "$TAG" release-assets/latest.json --clobber
+
+          if [ -n "$(git ls-remote --tags origin "refs/tags/${TAG}")" ]; then
+            echo "error: remote tag '${TAG}' appeared before publish; refusing to overwrite" >&2
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" "$TARGET_SHA" -m "Alan ${TAG} (promoted from ${PROMOTED_FROM})"
+          git push origin "refs/tags/${TAG}"
+
+          gh release edit "$TAG" --draft=false --prerelease=false --latest --target "$TARGET_SHA"
+
+          verify_remote_digests true
+          readback="$(mktemp -d)"
+          trap 'rm -rf "$readback"' EXIT
+          gh release download "$TAG" --dir "$readback" --pattern latest.json --pattern checksums.txt
+          cmp release-assets/latest.json "$readback/latest.json"
+          cmp release-assets/checksums.txt "$readback/checksums.txt"
+
+      - name: Write job summary
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          VERSION: ${{ steps.promote.outputs.version }}
+          TAG: ${{ steps.promote.outputs.tag }}
+          PROMOTED_FROM: ${{ steps.promote.outputs.promoted_from }}
+          TARGET_SHA: ${{ steps.promote.outputs.target_sha }}
+          SUMMARY_JSON: ${{ runner.temp }}/alan-promote/promotion-summary.json
+        run: |
+          python3 - "$SUMMARY_JSON" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os, pathlib, sys
+
+          summary = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          mode = "dry-run (not published)" if os.environ["DRY_RUN"] == "true" else "published"
+          print("### Alan Zero-Rebuild Stable Promotion\n")
+          print(f"- **Mode**: `{mode}`")
+          print(f"- **Stable Release**: `{summary['tag']}` (`{summary['version']}`)")
+          print(f"- **Promoted From Beta**: `{summary['promoted_from']}`")
+          print(f"- **Commit**: `{summary['target_sha']}`\n")
+          print("| Variant | Target | Archive | Untouched Binary / App SHA-256 |")
+          print("| --- | --- | --- | --- |")
+          for target, info in summary["targets"].items():
+              print(f"| `alan` | `{target}` | `{info['archive']}` | `{info['binary_sha256']}` |")
+          for target, info in summary["host_bundles"].items():
+              print(f"| `alan-host` | `{target}` | `{info['archive']}` | `{info['binary_sha256']}` |")
+          for target, info in summary["apps"].items():
+              print(f"| `Alan.app` | `{target}` | `{info['archive']}` | `{info['archive_sha256']}` |")
+          PY

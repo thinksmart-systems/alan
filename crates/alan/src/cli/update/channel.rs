@@ -133,30 +133,52 @@ fn remove_regular_file_if_present(path: &Path) {
     }
 }
 
-/// Return the effective release channel and whether it came from `channel.json` or the binary.
+/// Return the effective release channel and whether it came from `channel.json` or the binary/receipt.
 pub fn effective_channel(store: Option<&SystemStorePaths>) -> (ReleaseChannel, ChannelSource) {
     if let Some(store) = store
         && let Some(configured) = read_configured_channel(store)
     {
         return (configured, ChannelSource::Configured);
     }
-    (current_binary_channel(), ChannelSource::BinaryDefault)
+    let installed_channel = store
+        .and_then(|s| {
+            super::receipt::read_matching_receipt_in(
+                s,
+                env!("ALAN_VERSION"),
+                super::current_build_commit(),
+            )
+        })
+        .map(|(_, ch)| ch)
+        .unwrap_or_else(current_binary_channel);
+    (installed_channel, ChannelSource::BinaryDefault)
 }
 
-/// Persist `channel` in `store` and return whether it already matches [`current_binary_channel()`].
+/// Persist `channel` in `store` and return whether it already matches the installed binary's channel.
 pub fn set_configured_channel(store: &SystemStorePaths, channel: ReleaseChannel) -> Result<bool> {
     write_configured_channel(store, channel)?;
-    Ok(channel == current_binary_channel())
+    let installed_channel = super::receipt::read_matching_receipt_in(
+        store,
+        env!("ALAN_VERSION"),
+        super::current_build_commit(),
+    )
+    .map(|(_, ch)| ch)
+    .unwrap_or_else(current_binary_channel);
+    Ok(channel == installed_channel)
 }
 
 pub(super) fn run_channel_command(channel: Option<ReleaseChannel>, json: bool) -> Result<()> {
     let store = SystemStorePaths::detect()?;
-    let report = run_channel_command_with_store(
+    let matching_receipt = super::receipt::read_matching_receipt_in(
         &store,
-        channel,
-        current_binary_channel(),
         env!("ALAN_VERSION"),
-    )?;
+        super::current_build_commit(),
+    );
+    let (installed_channel, installed_version) = match &matching_receipt {
+        Some((receipt, receipt_channel)) => (*receipt_channel, receipt.version.as_str()),
+        None => (current_binary_channel(), env!("ALAN_VERSION")),
+    };
+    let report =
+        run_channel_command_with_store(&store, channel, installed_channel, installed_version)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {

@@ -375,11 +375,13 @@ download_file() {
     _dl_tool="$1"
     _dl_url="$2"
     _dl_out="$3"
+    rm -f "$_dl_out"
     if [ "$_dl_tool" = "curl" ]; then
-        curl -fsSL --retry 2 --connect-timeout 15 -o "$_dl_out" "$_dl_url"
+        curl -fsSL --retry 2 --connect-timeout 15 -o "$_dl_out" "$_dl_url" || return 1
     else
-        wget -q -O "$_dl_out" "$_dl_url"
+        wget -q -O "$_dl_out" "$_dl_url" || return 1
     fi
+    [ -s "$_dl_out" ]
 }
 
 sha256_file() {
@@ -411,7 +413,7 @@ normalize_version() {
 }
 
 # Use one system parser on every host, including fresh macOS installations.
-# Prints 14 lines: schema_version, product, version, tag, target_url, target_sha256, signed, notarized, channel, app_url, app_sha256, app_asset, app_signed, app_notarized.
+# Prints 16 lines: schema_version, product, version, tag, target_url, target_sha256, signed, notarized, channel, app_url, app_sha256, app_asset, app_signed, app_notarized, commit, target_sha.
 parse_manifest_fields() {
     _pm_file="$1"
     _pm_target="$2"
@@ -573,6 +575,8 @@ parse_manifest_fields() {
         print kv[app_pfx ".asset"]
         print (literal[app_pfx ".signed"] && kv[app_pfx ".signed"] == "true" ? "true" : "false")
         print (literal[app_pfx ".notarized"] && kv[app_pfx ".notarized"] == "true" ? "true" : "false")
+        print kv["commit"]
+        print kv["target_sha"]
     }
     ' "$_pm_file"
 }
@@ -596,6 +600,8 @@ load_manifest_vars() {
     APP_ASSET="$(printf '%s\n' "$_lm_out" | sed -n '12p')"
     APP_SIGNED="$(printf '%s\n' "$_lm_out" | sed -n '13p')"
     APP_NOTARIZED="$(printf '%s\n' "$_lm_out" | sed -n '14p')"
+    MANIFEST_COMMIT="$(printf '%s\n' "$_lm_out" | sed -n '15p')"
+    MANIFEST_TARGET_SHA="$(printf '%s\n' "$_lm_out" | sed -n '16p')"
 
     if [ -n "$MANIFEST_SCHEMA" ] && [ "$MANIFEST_SCHEMA" != "1" ]; then
         fail "unsupported release manifest schema_version '$MANIFEST_SCHEMA'"
@@ -688,6 +694,10 @@ resolve_release_artifact() {
     is_sha256_hex "$ARCHIVE_SHA256" \
         || fail "could not resolve verified SHA-256 checksum for $_asset from $_tagged_base"
     RESOLVED_VERSION="$_req_ver"
+    MANIFEST_TAG="$_req_tag"
+    MANIFEST_CHANNEL="$CHANNEL"
+    MANIFEST_COMMIT=""
+    MANIFEST_TARGET_SHA=""
     TARGET_SIGNED="false"
     TARGET_NOTARIZED="false"
     APP_URL=""
@@ -1183,6 +1193,131 @@ maybe_update_shell_path() {
     return 0
 }
 
+json_escape_string() {
+    awk -v s="$1" 'BEGIN {
+        gsub(/\\/, "\\\\", s)
+        gsub(/"/, "\\\"", s)
+        gsub(/\t/, "\\t", s)
+        gsub(/\r/, "\\r", s)
+        gsub(/\n/, "\\n", s)
+        printf "%s", s
+    }'
+}
+
+is_git_commit_hex() {
+    case "$1" in
+        *[!0-9a-fA-F]*) return 1 ;;
+    esac
+    [ "${#1}" -ge 7 ] && [ "${#1}" -le 40 ]
+}
+
+resolve_updater_dir() {
+    _rud_os="$(uname -s 2>/dev/null || printf '')"
+    if [ "$_rud_os" = "Darwin" ]; then
+        [ -n "${HOME:-}" ] || return 1
+        printf '%s' "${HOME%/}/Library/Application Support/Alan/System Store/services/updater"
+        return 0
+    fi
+    case "${XDG_DATA_HOME:-}" in
+        /*)
+            printf '%s' "${XDG_DATA_HOME%/}/Alan/System Store/services/updater"
+            return 0
+            ;;
+    esac
+    [ -n "${HOME:-}" ] || return 1
+    printf '%s' "${HOME%/}/.local/share/Alan/System Store/services/updater"
+}
+
+write_install_receipt() {
+    _wr_dir="$(resolve_updater_dir)" || return 0
+    _wr_receipt="$_wr_dir/install-receipt.json"
+    if [ -L "$_wr_receipt" ] || [ -d "$_wr_receipt" ]; then
+        return 0
+    fi
+    mkdir -p "$_wr_dir" 2>/dev/null || return 0
+
+    _wr_channel="$CHANNEL"
+    case "${MANIFEST_CHANNEL:-}" in
+        stable|beta) _wr_channel="$MANIFEST_CHANNEL" ;;
+    esac
+
+    _wr_tag="${MANIFEST_TAG:-}"
+    if [ -z "$_wr_tag" ]; then
+        if [ "$_wr_channel" = "beta" ]; then
+            _wr_tag="beta"
+        else
+            _wr_tag="v$RESOLVED_VERSION"
+        fi
+    fi
+
+    _wr_commit="${MANIFEST_COMMIT:-${MANIFEST_TARGET_SHA:-}}"
+    if [ -n "$_wr_commit" ] && ! is_git_commit_hex "$_wr_commit"; then
+        _wr_commit=""
+    fi
+
+    _wr_archive_sha="$ARCHIVE_SHA256"
+    _wr_bin_sha="$NEW_DIGEST"
+    if [ -n "$INSTALLED_APP_PATH" ]; then
+        _wr_archive_sha="$APP_SHA256"
+        if [ -f "$INSTALLED_APP_PATH/Contents/Resources/bin/alan" ]; then
+            _wr_bin_sha="$(sha256_file "$INSTALLED_APP_PATH/Contents/Resources/bin/alan")"
+        fi
+    fi
+
+    _wr_now=""
+    if command -v date >/dev/null 2>&1; then
+        _wr_now="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || printf '')"
+    fi
+
+    _wr_tmp="$_wr_dir/.install-receipt.json.tmp.$$"
+    {
+        printf '{\n'
+        printf '  "schema_version": 1,\n'
+        printf '  "version": "%s",\n' "$(json_escape_string "$RESOLVED_VERSION")"
+        printf '  "channel": "%s",\n' "$(json_escape_string "$_wr_channel")"
+        printf '  "tag": "%s"' "$(json_escape_string "$_wr_tag")"
+        if [ -n "$_wr_commit" ]; then
+            printf ',\n  "commit": "%s"' "$(json_escape_string "$_wr_commit")"
+        fi
+        if [ -n "$_wr_archive_sha" ]; then
+            printf ',\n  "archive_sha256": "%s"' "$(json_escape_string "$_wr_archive_sha")"
+        fi
+        if [ -n "$_wr_bin_sha" ]; then
+            printf ',\n  "binary_sha256": "%s"' "$(json_escape_string "$_wr_bin_sha")"
+        fi
+        if [ -n "$INSTALLED_APP_PATH" ]; then
+            printf ',\n  "app_bundle_path": "%s"' "$(json_escape_string "$INSTALLED_APP_PATH")"
+        fi
+        printf ',\n  "cli_path": "%s"' "$(json_escape_string "$INSTALL_DIR/alan")"
+        if [ -n "$_wr_now" ]; then
+            printf ',\n  "installed_at_rfc3339": "%s"' "$(json_escape_string "$_wr_now")"
+        fi
+        printf '\n}\n'
+    } >"$_wr_tmp" 2>/dev/null || { rm -f "$_wr_tmp" 2>/dev/null || true; return 0; }
+    mv -f "$_wr_tmp" "$_wr_receipt" 2>/dev/null || { rm -f "$_wr_tmp" 2>/dev/null || true; return 0; }
+
+    if [ -n "$INSTALLED_APP_PATH" ]; then
+        _wr_app_receipt="$_wr_dir/app-install-receipt.json"
+        if [ ! -L "$_wr_app_receipt" ] && [ ! -d "$_wr_app_receipt" ]; then
+            _wr_app_tmp="$_wr_dir/.app-install-receipt.json.tmp.$$"
+            cp "$_wr_receipt" "$_wr_app_tmp" 2>/dev/null \
+                && mv -f "$_wr_app_tmp" "$_wr_app_receipt" 2>/dev/null \
+                || rm -f "$_wr_app_tmp" 2>/dev/null || true
+        fi
+    fi
+
+    if [ -f "$_wr_dir/last-check.json" ] && [ ! -L "$_wr_dir/last-check.json" ]; then
+        rm -f "$_wr_dir/last-check.json" 2>/dev/null || true
+    fi
+    if [ -z "$REQUESTED_VERSION" ] && [ "$MANIFEST_URL_EXPLICIT" = "0" ] \
+        && [ -f "$_wr_dir/channel.json" ] && [ ! -L "$_wr_dir/channel.json" ]; then
+        _wr_chan_tmp="$_wr_dir/.channel.json.tmp.$$"
+        printf '{\n  "channel": "%s"\n}\n' "$(json_escape_string "$_wr_channel")" >"$_wr_chan_tmp" 2>/dev/null \
+            && mv -f "$_wr_chan_tmp" "$_wr_dir/channel.json" 2>/dev/null \
+            || rm -f "$_wr_chan_tmp" 2>/dev/null || true
+    fi
+}
+
 main() {
     [ "${ALAN_INSTALL_CHANNEL+x}" != "x" ] \
         || fail "ALAN_INSTALL_CHANNEL is retired; unset it and install alan"
@@ -1307,6 +1442,8 @@ main() {
         mv "$STAGE_DIR/new-manifest" "$INSTALL_DIR/.alan-cli-manifest" \
             || { rollback; fail "unable to publish ownership receipt"; }
     fi
+
+    write_install_receipt
 
     MODIFIED_RC_FILE=""
     _path_ok=1

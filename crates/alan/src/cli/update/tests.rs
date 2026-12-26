@@ -460,6 +460,7 @@ fn passive_check_skip_conditions_and_24h_cache_evaluation_work() {
         channel: "stable".to_string(),
         latest_version: "0.1.1".to_string(),
         tag: "v0.1.1".to_string(),
+        commit: None,
         release_url: Some(
             "https://github.com/thinksmart-systems/alan/releases/tag/v0.1.1".to_string(),
         ),
@@ -489,6 +490,7 @@ fn passive_check_skip_conditions_and_24h_cache_evaluation_work() {
         channel: "stable".to_string(),
         latest_version: "0.1.2".to_string(),
         tag: "v0.1.2".to_string(),
+        commit: None,
         release_url: None,
     };
     std::fs::write(&cache_path, serde_json::to_vec(&stale).unwrap()).unwrap();
@@ -506,6 +508,7 @@ fn passive_check_skip_conditions_and_24h_cache_evaluation_work() {
         channel: "beta".to_string(),
         latest_version: "0.1.6-beta.20261123.42".to_string(),
         tag: "beta".to_string(),
+        commit: None,
         release_url: Some(
             "https://github.com/thinksmart-systems/alan/releases/tag/beta".to_string(),
         ),
@@ -573,6 +576,8 @@ fn beta_semver_ordering_and_manifest_validation_work() {
         version: "0.1.6-beta.20261123.42".to_string(),
         tag: "beta".to_string(),
         commit: Some("6c1dfd7".to_string()),
+        target_sha: None,
+        promoted_from: None,
         published_at: None,
         release_url: None,
         notes_url: None,
@@ -656,6 +661,7 @@ fn persisted_channel_precedence_storage_and_cache_invalidation_work() {
         channel: "stable".to_string(),
         latest_version: "0.1.6".to_string(),
         tag: "v0.1.6".to_string(),
+        commit: None,
         release_url: None,
     };
     std::fs::write(&cache_path, serde_json::to_vec(&stale_cache).unwrap()).unwrap();
@@ -705,6 +711,7 @@ fn persisted_channel_precedence_storage_and_cache_invalidation_work() {
         channel: "beta".to_string(),
         latest_version: "0.1.7-beta.20261123.5".to_string(),
         tag: "beta".to_string(),
+        commit: None,
         release_url: None,
     };
     std::fs::write(&cache_path, serde_json::to_vec(&beta_cache).unwrap()).unwrap();
