@@ -308,7 +308,19 @@ pub(super) fn resolve_app_update_plan(
                     }
                 }
                 Some(installed_ver) if target_ver == installed_ver => {
-                    (force || app_is_channel_switch, true)
+                    let receiptless_commit_mismatch = app_receipt_ver.is_none()
+                        && version_ctx.manifest_channel == Some(super::ReleaseChannel::Stable)
+                        && target_ver.pre.is_empty()
+                        && app_commit.is_some_and(super::receipt::is_git_commit_hex)
+                        && manifest_commit.is_some_and(super::receipt::is_git_commit_hex)
+                        && !app_commit
+                            .zip(manifest_commit)
+                            .is_some_and(|(ac, mc)| super::receipt::commits_match(ac, mc));
+                    if receiptless_commit_mismatch {
+                        (true, false)
+                    } else {
+                        (force || app_is_channel_switch, true)
+                    }
                 }
                 Some(_) | None => (true, false),
             }

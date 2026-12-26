@@ -822,3 +822,109 @@ fn channel_neutral_app_updates_independently_of_standalone_cli() {
         "err was: {no_receipt_downgrade}"
     );
 }
+
+#[test]
+fn receiptless_equal_base_version_app_updates_on_differing_stable_commit() {
+    let temp = tempfile::tempdir().unwrap();
+    let app_dir = temp.path().join("Apps");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    create_bundle_with_meta(
+        &app_dir,
+        ALAN_BUNDLE_ID,
+        "0.1.15",
+        Some("400"),
+        Some("1111111"),
+    );
+
+    let stable_artifact = super::super::TargetArtifact {
+        asset: "Alan-0.1.15-aarch64-apple-darwin.zip".to_string(),
+        url: "https://example.invalid/Alan-0.1.15.zip".to_string(),
+        sha256: "e".repeat(64),
+        size: 123,
+        signed: false,
+        notarized: false,
+        app: None,
+    };
+
+    // Manually dragged beta Alan.app (0.1.15, AlanBuildCommit=1111111, no receipt) vs promoted
+    // Stable 0.1.15 at commit 2222222 must upgrade without requiring `--force`.
+    let diff_commit = resolve_app_update_plan(
+        Some(&stable_artifact),
+        "0.1.15",
+        "aarch64-apple-darwin",
+        false,
+        false,
+        false,
+        Some(&app_dir),
+        None,
+        None,
+        Some(temp.path()),
+        false,
+        false,
+        AppVersionContext {
+            manifest_channel: Some(super::super::ReleaseChannel::Stable),
+            manifest_commit: Some("2222222"),
+            selected_channel: Some(super::super::ReleaseChannel::Stable),
+            ..AppVersionContext::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(diff_commit.needs_install);
+    assert!(!diff_commit.matches_candidate);
+
+    // Exact same commit (full 40-hex prefix match) remains up-to-date with zero download.
+    let same_commit = resolve_app_update_plan(
+        Some(&stable_artifact),
+        "0.1.15",
+        "aarch64-apple-darwin",
+        false,
+        false,
+        false,
+        Some(&app_dir),
+        None,
+        None,
+        Some(temp.path()),
+        false,
+        false,
+        AppVersionContext {
+            manifest_channel: Some(super::super::ReleaseChannel::Stable),
+            manifest_commit: Some("1111111abcdef0123456789abcdef0123456789a"),
+            selected_channel: Some(super::super::ReleaseChannel::Stable),
+            ..AppVersionContext::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(!same_commit.needs_install);
+    assert!(same_commit.matches_candidate);
+
+    // Without AlanBuildCommit in Info.plist, equal base Stable stays up-to-date (SemVer-only).
+    let no_commit_dir = temp.path().join("AppsNoCommit");
+    std::fs::create_dir_all(&no_commit_dir).unwrap();
+    create_bundle(&no_commit_dir, ALAN_BUNDLE_ID, "0.1.15");
+    let no_commit = resolve_app_update_plan(
+        Some(&stable_artifact),
+        "0.1.15",
+        "aarch64-apple-darwin",
+        false,
+        false,
+        false,
+        Some(&no_commit_dir),
+        None,
+        None,
+        Some(temp.path()),
+        false,
+        false,
+        AppVersionContext {
+            manifest_channel: Some(super::super::ReleaseChannel::Stable),
+            manifest_commit: Some("2222222"),
+            selected_channel: Some(super::super::ReleaseChannel::Stable),
+            ..AppVersionContext::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(!no_commit.needs_install);
+    assert!(no_commit.matches_candidate);
+}

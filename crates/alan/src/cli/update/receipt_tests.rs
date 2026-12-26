@@ -310,3 +310,60 @@ fn app_install_receipt_survives_standalone_cli_updates_and_validates_bundle() {
         read_matching_app_receipt_in(&store, &canonical_app, "0.1.15", Some("1111111")).is_none()
     );
 }
+
+#[test]
+fn receiptless_equal_base_version_stable_checks_commit_identity() {
+    // 1. Manually extracted channel-neutral beta binary (0.1.15, commit 1111111, no receipt)
+    // against promoted Stable 0.1.15 at a newer commit (2222222) must be treated as an update.
+    let diff_commit = evaluate_update_decision(
+        "0.1.15",
+        "1111111",
+        ReleaseChannel::Stable,
+        Some(ReleaseChannel::Stable),
+        None,
+        "0.1.15",
+        ReleaseChannel::Stable,
+        Some("2222222"),
+        false,
+        Some(ReleaseChannel::Stable),
+    )
+    .unwrap();
+    assert!(diff_commit.is_newer);
+    assert!(!diff_commit.is_same);
+    assert!(!diff_commit.same_commit_build);
+
+    // 2. Exact same commit (short vs full 40-hex prefix) stays up-to-date (no update loop).
+    let same_commit = evaluate_update_decision(
+        "0.1.15",
+        "2222222",
+        ReleaseChannel::Stable,
+        Some(ReleaseChannel::Stable),
+        None,
+        "0.1.15",
+        ReleaseChannel::Stable,
+        Some("2222222abcdef0123456789abcdef0123456789a"),
+        false,
+        Some(ReleaseChannel::Stable),
+    )
+    .unwrap();
+    assert!(same_commit.is_same);
+    assert!(!same_commit.is_newer);
+    assert!(same_commit.same_commit_build);
+
+    // 3. Unknown/empty commit preserves SemVer-only up-to-date behavior.
+    let no_commit = evaluate_update_decision(
+        "0.1.15",
+        "",
+        ReleaseChannel::Stable,
+        Some(ReleaseChannel::Stable),
+        None,
+        "0.1.15",
+        ReleaseChannel::Stable,
+        Some("2222222"),
+        false,
+        None,
+    )
+    .unwrap();
+    assert!(no_commit.is_same);
+    assert!(!no_commit.is_newer);
+}

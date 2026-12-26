@@ -726,4 +726,95 @@ async fn standalone_force_preserves_newer_app_and_no_app_then_app_updates_beta_b
     .unwrap();
     assert_eq!(app_receipt["version"], beta_ver);
     assert_eq!(app_receipt["commit"], "2222222");
+
+    // 3. Manually dragged channel-neutral beta Alan.app on the same base version (no receipts,
+    // AlanBuildCommit=1111111) vs promoted Stable on the same base version at commit 2222222
+    // must still upgrade Alan.app without requiring `--force`.
+    std::fs::remove_file(updater_dir.join("install-receipt.json")).unwrap();
+    std::fs::remove_file(updater_dir.join("app-install-receipt.json")).unwrap();
+    std::fs::write(
+        newer_app_dir.join("Contents/Info.plist"),
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n  <key>CFBundleIdentifier</key>\n  <string>systems.thinksmart.alan</string>\n  <key>CFBundleShortVersionString</key>\n  <string>{current_ver}</string>\n  <key>CFBundleVersion</key>\n  <string>400</string>\n  <key>AlanBuildCommit</key>\n  <string>1111111</string>\n</dict></plist>\n"
+        ),
+    )
+    .unwrap();
+
+    let promoted_stable_app_asset = format!("Alan-{current_ver}-{target}.zip");
+    let promoted_stable_manifest = serde_json::to_vec(&serde_json::json!({
+        "schema_version": 1,
+        "product": "alan",
+        "channel": "stable",
+        "version": current_ver,
+        "tag": format!("v{current_ver}"),
+        "commit": "2222222",
+        "targets": {
+            target: {
+                "asset": cli_asset,
+                "url": payload_server.url(&format!("/{cli_asset}")),
+                "sha256": sha256_hex(&cli_tar),
+                "size": cli_tar.len(),
+                "signed": false,
+                "notarized": false,
+            }
+        },
+        "apps": {
+            target: {
+                "asset": promoted_stable_app_asset,
+                "url": payload_server.url(&format!("/{beta_app_asset}")),
+                "sha256": sha256_hex(&beta_app_zip),
+                "size": beta_app_zip.len(),
+                "signed": false,
+                "notarized": false,
+            }
+        }
+    }))
+    .unwrap();
+    let promoted_server = MockHttpServer::start(HashMap::from([(
+        "/stable-promoted.json".to_string(),
+        MockResponse {
+            status: 200,
+            content_type: "application/json",
+            body: promoted_stable_manifest,
+        },
+    )]))
+    .await;
+
+    let install_dir_str = install_dir.to_str().unwrap().to_string();
+    let app_dir_str = app_dir.to_str().unwrap().to_string();
+    let promoted_url = promoted_server.url("/stable-promoted.json");
+    let home_3 = home.clone();
+    let out_promoted = tokio::task::spawn_blocking(move || {
+        run_alan_update(
+            &home_3,
+            &[
+                "--channel",
+                "stable",
+                "--json",
+                "--install-dir",
+                &install_dir_str,
+                "--app-dir",
+                &app_dir_str,
+                "--manifest-url",
+                &promoted_url,
+            ],
+        )
+    })
+    .await
+    .unwrap();
+    assert!(
+        out_promoted.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out_promoted.stderr)
+    );
+    let promoted_report: serde_json::Value = serde_json::from_slice(&out_promoted.stdout).unwrap();
+    assert_eq!(promoted_report["updated"], true);
+    assert_eq!(promoted_report["app_updated"], true);
+    let promoted_app_receipt: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(updater_dir.join("app-install-receipt.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(promoted_app_receipt["version"], current_ver);
+    assert_eq!(promoted_app_receipt["channel"], "stable");
+    assert_eq!(promoted_app_receipt["commit"], "2222222");
 }

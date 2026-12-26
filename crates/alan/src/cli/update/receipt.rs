@@ -65,14 +65,17 @@ pub(crate) fn app_install_receipt_path(store: &SystemStorePaths) -> Result<PathB
     Ok(store.service("updater")?.join(APP_RECEIPT_FILE_NAME))
 }
 
+/// Return `true` when `raw` is a valid 7..=40 ASCII hex Git commit SHA.
+pub(crate) fn is_git_commit_hex(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    (7..=40).contains(&trimmed.len()) && trimmed.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
 /// Return `true` when `a` and `b` are valid hex Git SHAs (7..=40 chars) that match exactly or by prefix.
 pub(crate) fn commits_match(a: &str, b: &str) -> bool {
     let a = a.trim();
     let b = b.trim();
-    if !(7..=40).contains(&a.len()) || !(7..=40).contains(&b.len()) {
-        return false;
-    }
-    if !a.bytes().all(|c| c.is_ascii_hexdigit()) || !b.bytes().all(|c| c.is_ascii_hexdigit()) {
+    if !is_git_commit_hex(a) || !is_git_commit_hex(b) {
         return false;
     }
     let a_lower = a.to_ascii_lowercase();
@@ -383,6 +386,30 @@ pub(crate) fn evaluate_update_decision(
         return Ok(UpdateDecision {
             effective_current_version: effective_version.to_string(),
             effective_current_channel: ReleaseChannel::Beta,
+            is_newer: true,
+            is_same: false,
+            is_older: false,
+            is_channel_switch: false,
+            same_commit_build: false,
+        });
+    }
+
+    // Channel-neutral binary without an install receipt (e.g. manually extracted beta archive)
+    // evaluated against a Stable release on the exact same base SemVer: when both carry valid
+    // commit metadata and the commits differ, treat the Stable build as an update instead of
+    // declaring the older build current.
+    if matching_receipt.is_none()
+        && current_bin_sv.pre.is_empty()
+        && candidate_channel == ReleaseChannel::Stable
+        && candidate_sv.pre.is_empty()
+        && same_base_semver
+        && is_git_commit_hex(norm_current_commit)
+        && norm_candidate_commit.is_some_and(is_git_commit_hex)
+        && !same_commit
+    {
+        return Ok(UpdateDecision {
+            effective_current_version: effective_version.to_string(),
+            effective_current_channel: effective_channel,
             is_newer: true,
             is_same: false,
             is_older: false,
