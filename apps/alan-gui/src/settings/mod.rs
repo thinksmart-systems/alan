@@ -1,16 +1,13 @@
-//! Full-page Settings (`⌘,`): General first (appearance, defaults for new
-//! projects, command line), then connections and extensions.
+//! Full-page Settings (`⌘,`): System (General, Workstation, Remote, Companion,
+//! External Clients) and Intelligence (Models, Accounts, Pools).
 
 pub(crate) mod companion;
 mod custom_endpoint;
 mod general;
 mod integrations;
 mod look;
-mod mcp;
-pub(crate) mod memory;
 mod remote;
 pub(crate) mod routing;
-mod skills;
 pub(crate) mod workstation;
 
 use nsh_core::prelude::*;
@@ -24,15 +21,13 @@ use nsh_ui_sdk::{
 use serde_json::{Value, json};
 
 use crate::agent_bridge::{base_state, ids};
-use crate::cli_bridge::{BindingState, PackageEntry};
 use crate::components::*;
 use crate::state::{SettingsTab, Store};
 use crate::tactile;
 
 /// Registers Settings semantic parts: always-live `SETTINGS_THEME`, `SETTINGS_OPEN`
 /// (`use_dialog_parts` with `offPage` stubs), and `use_revealed_scope_unit` children
-/// (`SETTINGS_TAB`, `SETTINGS_LAUNCH_MODE`, `SETTINGS_POSTURE`,
-/// `SETTINGS_MCP_JSON`, `SETTINGS_MCP_ALLOW_NET`, `SETTINGS_MCP`, `SETTINGS_MEMORY_QUERY`).
+/// (`SETTINGS_TAB`, `SETTINGS_LAUNCH_MODE`, `SETTINGS_POSTURE`, remote, companion, workstation).
 pub(crate) fn register_settings_controls(store: Store) {
     let _ = use_select_parts(
         SelectPartsConfig::from_choice(
@@ -71,24 +66,6 @@ pub(crate) fn register_settings_controls(store: Store) {
             .confirm("Change approvals for new chats?")
             .items(crate::host_runner::Posture::agent_items())
             .actions(["setValue"]),
-        OffPageDescriptor::new("input")
-            .id(ids::SETTINGS_MCP_JSON)
-            .label("Quick Add mcp.json")
-            .secret(true)
-            .actions(["setValue", "clear"]),
-        OffPageDescriptor::new("switch")
-            .id(ids::SETTINGS_MCP_ALLOW_NET)
-            .label("Allow Stdio Network")
-            .actions(["setChecked"]),
-        OffPageDescriptor::new("button")
-            .id(ids::SETTINGS_MCP)
-            .label("Quartermaster MCP")
-            .confirm("Modify Quartermaster MCP package configuration?")
-            .actions(["install", "enable", "disable", "uninstall"]),
-        OffPageDescriptor::new("search-field")
-            .id(ids::SETTINGS_MEMORY_QUERY)
-            .label("Memory Search Query")
-            .actions(["setQuery", "setValue", "clear"]),
         OffPageDescriptor::new("switch")
             .id(ids::SETTINGS_REMOTE_REACHABILITY)
             .label("Remote Reachability")
@@ -176,116 +153,6 @@ pub(crate) fn register_settings_controls(store: Store) {
                 .section("Settings")
                 .reveal_by(ids::SETTINGS_OPEN, true)
                 .confirm("Change approvals for new chats?"),
-            );
-
-            let _ = use_input_parts(
-                InputPartsConfig::new(
-                    ids::SETTINGS_MCP_JSON,
-                    "Quick Add mcp.json",
-                    move || untracked(|| store.mcp_json_draft.try_get()).unwrap_or_default(),
-                    move |next| {
-                        store.mcp_json_draft.set(next.to_string());
-                        Ok(())
-                    },
-                )
-                .secret(true)
-                .section("Settings")
-                .reveal_by(ids::SETTINGS_OPEN, true)
-                .on_clear(move || {
-                    store.mcp_json_draft.set(String::new());
-                    Ok(())
-                }),
-            );
-
-            let _ = use_switch_parts(
-                SwitchPartsConfig::new(
-                    ids::SETTINGS_MCP_ALLOW_NET,
-                    "Allow Stdio Network",
-                    move || untracked(|| store.mcp_allow_net.try_get()).unwrap_or(false),
-                    move |allow| {
-                        store.mcp_allow_net.set(allow);
-                        Ok(())
-                    },
-                )
-                .section("Settings")
-                .reveal_by(ids::SETTINGS_OPEN, true),
-            );
-
-            let _ = with_agent_scope(
-                AgentScope::section("Settings").reveal_by(ids::SETTINGS_OPEN, true),
-                || {
-                    register_control(
-                        ComponentDescriptor::new("button")
-                            .id(ids::SETTINGS_MCP)
-                            .label("Quartermaster MCP")
-                            .confirm("Modify Quartermaster MCP package configuration?")
-                            .state_fn(move || {
-                                let mut map = base_state(ids::SETTINGS_MCP);
-                                map.insert(
-                                    "package_count".into(),
-                                    json!(untracked(|| store.packages.with(Vec::len))),
-                                );
-                                map
-                            })
-                            .action_with_context("install", move |ctx, args| {
-                                let Some(raw) = args.first().and_then(Value::as_str) else {
-                                    return ActionOutcome::Error("expected mcp.json string".into());
-                                };
-                                let allow_net =
-                                    args.get(1).and_then(Value::as_bool).unwrap_or(false);
-                                if let Err(err) =
-                                    crate::cli_bridge::convert_mcp_json_packages(raw, allow_net)
-                                {
-                                    return ActionOutcome::Error(format!("{err:#}"));
-                                }
-                                store.install_mcp_json(raw.to_string(), allow_net);
-                                ctx.emit_commit();
-                                ActionOutcome::Ok
-                            })
-                            .action_with_context("enable", move |ctx, args| {
-                                let Some(pkg_id) = args.first().and_then(Value::as_str) else {
-                                    return ActionOutcome::Error("expected package id".into());
-                                };
-                                store.toggle_package(pkg_id, true);
-                                ctx.emit_commit();
-                                ActionOutcome::Ok
-                            })
-                            .action_with_context("disable", move |ctx, args| {
-                                let Some(pkg_id) = args.first().and_then(Value::as_str) else {
-                                    return ActionOutcome::Error("expected package id".into());
-                                };
-                                store.toggle_package(pkg_id, false);
-                                ctx.emit_commit();
-                                ActionOutcome::Ok
-                            })
-                            .action_with_context("uninstall", move |ctx, args| {
-                                let Some(pkg_id) = args.first().and_then(Value::as_str) else {
-                                    return ActionOutcome::Error("expected package id".into());
-                                };
-                                store.uninstall_package(pkg_id);
-                                ctx.emit_commit();
-                                ActionOutcome::Ok
-                            }),
-                    )
-                },
-            );
-
-            let _ = use_input_parts(
-                InputPartsConfig::search(
-                    ids::SETTINGS_MEMORY_QUERY,
-                    "Memory Search Query",
-                    move || untracked(|| store.memory_query.try_get()).unwrap_or_default(),
-                    move |q| {
-                        store.memory_query.set(q.to_string());
-                        Ok(())
-                    },
-                )
-                .section("Settings")
-                .reveal_by(ids::SETTINGS_OPEN, true)
-                .on_clear(move || {
-                    store.memory_query.set(String::new());
-                    Ok(())
-                }),
             );
 
             let _ = use_switch_parts(
@@ -536,7 +403,7 @@ pub fn render_rail(store: Store) -> View {
     };
     let mut nav_groups = column()
         .gap(px(1.0))
-        .child(group("Preferences", true))
+        .child(group("System", true))
         .child(nav_item(
             store,
             tab_parts.as_ref(),
@@ -565,6 +432,13 @@ pub fn render_rail(store: Store) -> View {
             "Companion",
             SettingsTab::Companion,
         ))
+        .child(nav_item(
+            store,
+            tab_parts.as_ref(),
+            "external_clients",
+            "External Clients",
+            SettingsTab::ExternalClients,
+        ))
         .child(group("Intelligence", false))
         .child(nav_item(
             store,
@@ -586,35 +460,6 @@ pub fn render_rail(store: Store) -> View {
             "pools",
             "Pools",
             SettingsTab::Pools,
-        ))
-        .child(group("Extensions", false))
-        .child(nav_item(
-            store,
-            tab_parts.as_ref(),
-            "mcp",
-            "MCP Servers",
-            SettingsTab::Mcp,
-        ))
-        .child(nav_item(
-            store,
-            tab_parts.as_ref(),
-            "skills",
-            "Skills & Packages",
-            SettingsTab::Skills,
-        ))
-        .child(nav_item(
-            store,
-            tab_parts.as_ref(),
-            "memory",
-            "Memory",
-            SettingsTab::Memory,
-        ))
-        .child(nav_item(
-            store,
-            tab_parts.as_ref(),
-            "integrations",
-            "Integrations",
-            SettingsTab::Integrations,
         ));
     if let Some(tabs) = &tab_parts {
         nav_groups = tabs.bind_list_with_presence(nav_groups);
@@ -653,10 +498,6 @@ pub fn render_page(store: Store) -> View {
         .min_w(px(0.0))
         .min_h(px(0.0))
         .child(when(
-            move || store.settings_tab.get() == SettingsTab::Mcp,
-            move || mcp::render(store),
-        ))
-        .child(when(
             move || {
                 matches!(
                     store.settings_tab.get(),
@@ -666,15 +507,7 @@ pub fn render_page(store: Store) -> View {
             move || routing::render(store),
         ))
         .child(when(
-            move || store.settings_tab.get() == SettingsTab::Skills,
-            move || skills::render(store),
-        ))
-        .child(when(
-            move || store.settings_tab.get() == SettingsTab::Memory,
-            move || memory::render(store),
-        ))
-        .child(when(
-            move || store.settings_tab.get() == SettingsTab::Integrations,
+            move || store.settings_tab.get() == SettingsTab::ExternalClients,
             move || integrations::render(store),
         ))
         .child(when(
@@ -711,13 +544,10 @@ fn nav_item(
         SettingsTab::Workstation => include_str!("../../assets/iconmcp/terminal.path"),
         SettingsTab::Remote => include_str!("../../assets/iconmcp/globe.path"),
         SettingsTab::Companion => include_str!("../../assets/iconmcp/monitor.path"),
+        SettingsTab::ExternalClients => include_str!("../../assets/iconmcp/app-integration.path"),
         SettingsTab::Routing => include_str!("../../assets/iconmcp/model-cube.path"),
         SettingsTab::Accounts => include_str!("../../assets/iconmcp/user.path"),
         SettingsTab::Pools => include_str!("../../assets/iconmcp/layers.path"),
-        SettingsTab::Mcp => include_str!("../../assets/iconmcp/mcp-server.path"),
-        SettingsTab::Skills => include_str!("../../assets/iconmcp/box.path"),
-        SettingsTab::Memory => include_str!("../../assets/iconmcp/memory-drawers.path"),
-        SettingsTab::Integrations => include_str!("../../assets/iconmcp/app-integration.path"),
     };
     let item = row()
         .h(px(30.0))
@@ -858,81 +688,4 @@ pub(super) fn status_pill(label: impl IntoReactive<SharedString>, ok: bool) -> V
     } else {
         tag_toned(label, ink::muted, ink::select)
     }
-}
-
-/// Unified Quartermaster binding status pill + Enable/Disable/Uninstall controls.
-pub(super) fn package_binding_controls(store: Store, pkg: &PackageEntry) -> View {
-    let binding = pkg.binding_state();
-    let mut r = row().gap(px(6.0));
-    match binding {
-        BindingState::Preinstalled => {
-            return r.child(pill_tag("preinstalled", false));
-        }
-        BindingState::Active => {
-            r = r.child(status_pill("active", true));
-        }
-        BindingState::SkillsOnly => {
-            r = r.child(status_pill("skills only", true));
-        }
-        BindingState::Catalog => {
-            r = r.child(status_pill("disabled", false));
-        }
-    }
-    if binding == BindingState::Catalog
-        || (binding == BindingState::SkillsOnly && pkg.export_kind != "skill")
-    {
-        let enable_id = pkg.id.clone();
-        r = r.child(button_sized(
-            "Enable",
-            Tone::Plain,
-            BtnSize::Xs,
-            move || {
-                store.toggle_package(&enable_id, true);
-            },
-        ));
-    }
-    if matches!(binding, BindingState::Active | BindingState::SkillsOnly) {
-        let disable_id = pkg.id.clone();
-        r = r.child(button_sized(
-            "Disable",
-            Tone::Plain,
-            BtnSize::Xs,
-            move || store.toggle_package(&disable_id, false),
-        ));
-    }
-    let remove_id = pkg.id.clone();
-    let remove_name = pkg.id.clone();
-    let uninstall_btn = button_sized_view(
-        move || {
-            if store.cli_busy.get() {
-                "Uninstall…"
-            } else {
-                "Uninstall"
-            }
-        },
-        Tone::Danger,
-        BtnSize::Sm,
-    )
-    .opacity(move || {
-        if store.cli_busy.get() {
-            0.7_f32
-        } else if store.quitting.get() {
-            0.45_f32
-        } else {
-            1.0_f32
-        }
-    })
-    .on_press(move || {
-        if store.quitting.get_untracked() || store.cli_busy.get_untracked() {
-            return;
-        }
-        let id_confirm = remove_id.clone();
-        store.request_confirm(
-            format!("Uninstall {remove_name}?"),
-            format!("This removes `{remove_name}` from Quartermaster and unbinds it from Alan."),
-            "Uninstall",
-            move || store.uninstall_package(&id_confirm),
-        );
-    });
-    r.child(view().pl(px(12.0)).child(uninstall_btn))
 }

@@ -1,6 +1,6 @@
 //! Async CLI helpers on [`Store`] for projects, workstreams, inbox digests,
-//! and Settings & Extensions hubs. Kept separate from `state.rs` so each
-//! module stays concise and focused.
+//! routing, and Morning Brief maintenance. Package CRUD and Memory exploration
+//! run over `aP` in `src/quartermaster/` and `src/memory/`.
 
 use std::path::{Path, PathBuf};
 
@@ -10,11 +10,10 @@ use serde::Deserialize;
 
 use crate::cli_bridge::{
     ProjectInboxDto, ProjectRecordDto, ack_project_inbox_sync, archive_workstream_sync,
-    create_workstream_sync, disable_package_sync, enable_package_sync, install_mcp_json_sync,
-    list_host_grants_sync, list_memory_sync, list_packages_sync, list_project_inbox_sync,
-    list_projects_sync, load_routing_sync, run_alan_sync, show_memory_sync, uninstall_package_sync,
+    create_workstream_sync, list_host_grants_sync, list_project_inbox_sync, list_projects_sync,
+    load_routing_sync, run_alan_sync,
 };
-use crate::state::{SettingsTab, Store, same_dir};
+use crate::state::{Store, same_dir};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct DreamBriefConflictDto {
@@ -405,107 +404,6 @@ impl Store {
         });
     }
 
-    pub fn refresh_packages(&self) {
-        let store = *self;
-        store.cli_busy.set(true);
-        Owner::detached().run(move || {
-            drop(spawn(async move {
-                let res = blocking(list_packages_sync).await;
-                store.cli_busy.set(false);
-                match res {
-                    Ok(Ok(pkgs)) => store.packages.set(pkgs),
-                    Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
-                    Err(err) => store.toast.set(Some((format!("{err}"), false))),
-                }
-            }));
-        });
-    }
-
-    pub(crate) fn clear_mcp_draft_if_unchanged(&self, submitted: &str) {
-        if self.mcp_json_draft.with_untracked(|cur| cur == submitted) {
-            self.mcp_json_draft.set(String::new());
-        }
-    }
-
-    pub fn install_mcp_json(&self, raw: String, allow_stdio_network: bool) {
-        let store = *self;
-        let submitted = raw.clone();
-        store.cli_busy.set(true);
-        Owner::detached().run(move || {
-            drop(spawn(async move {
-                let res =
-                    blocking(move || install_mcp_json_sync(&raw, allow_stdio_network, true)).await;
-                store.cli_busy.set(false);
-                match res {
-                    Ok(Ok(ids)) => {
-                        store.clear_mcp_draft_if_unchanged(&submitted);
-                        store
-                            .toast
-                            .set(Some((format!("Installed MCP: {}", ids.join(", ")), true)));
-                        store.refresh_packages();
-                    }
-                    Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
-                    Err(err) => store.toast.set(Some((format!("{err}"), false))),
-                }
-            }));
-        });
-    }
-
-    pub fn toggle_package(&self, id: &str, enable: bool) {
-        let store = *self;
-        let pkg_id = id.to_string();
-        store.cli_busy.set(true);
-        Owner::detached().run(move || {
-            drop(spawn(async move {
-                let res = blocking(move || {
-                    if enable {
-                        enable_package_sync(&pkg_id)
-                    } else {
-                        disable_package_sync(&pkg_id)
-                    }
-                })
-                .await;
-                store.cli_busy.set(false);
-                match res {
-                    Ok(Ok(_)) => {
-                        store.toast.set(Some((
-                            if enable {
-                                "Package enabled"
-                            } else {
-                                "Package disabled"
-                            }
-                            .into(),
-                            true,
-                        )));
-                        store.refresh_packages();
-                    }
-                    Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
-                    Err(err) => store.toast.set(Some((format!("{err}"), false))),
-                }
-            }));
-        });
-    }
-
-    pub fn uninstall_package(&self, id: &str) {
-        let store = *self;
-        let pkg_id = id.to_string();
-        store.cli_busy.set(true);
-        Owner::detached().run(move || {
-            drop(spawn(async move {
-                let res = blocking(move || uninstall_package_sync(&pkg_id)).await;
-                store.cli_busy.set(false);
-                match res {
-                    Ok(Ok(_)) => {
-                        store.toast.set(Some(("Package uninstalled".into(), true)));
-                        store.refresh_packages();
-                    }
-                    Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
-                    Err(err) => store.toast.set(Some((format!("{err}"), false))),
-                }
-            }));
-        });
-    }
-
     pub fn refresh_routing(&self) {
         let store = *self;
         store.cli_busy.set(true);
@@ -515,57 +413,6 @@ impl Store {
                 store.cli_busy.set(false);
                 match res {
                     Ok(Ok(overview)) => store.routing.set(Some(overview)),
-                    Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
-                    Err(err) => store.toast.set(Some((format!("{err}"), false))),
-                }
-            }));
-        });
-    }
-
-    pub fn refresh_memory(&self, domain: String, query: String) {
-        let store = *self;
-        store.cli_busy.set(true);
-        Owner::detached().run(move || {
-            drop(spawn(async move {
-                let res = blocking(move || list_memory_sync(Some(&domain), Some(&query))).await;
-                store.cli_busy.set(false);
-                match res {
-                    Ok(Ok(report)) => store.memory_list.set(report),
-                    Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
-                    Err(err) => store.toast.set(Some((format!("{err}"), false))),
-                }
-            }));
-        });
-    }
-
-    pub fn inspect_memory(&self, domain: String, target: String) {
-        let store = *self;
-        store.cli_busy.set(true);
-        Owner::detached().run(move || {
-            drop(spawn(async move {
-                let res = blocking(move || {
-                    let report = show_memory_sync(Some(&domain), &target)?;
-                    let revisions = list_memory_sync(Some(&report.domain), None)
-                        .ok()
-                        .and_then(|list| {
-                            list.entries
-                                .into_iter()
-                                .find(|e| {
-                                    e.domain == report.domain
-                                        && e.relative_path == report.relative_path
-                                })
-                                .map(|e| e.revisions)
-                        })
-                        .unwrap_or(0);
-                    Ok::<_, anyhow::Error>((report, revisions))
-                })
-                .await;
-                store.cli_busy.set(false);
-                match res {
-                    Ok(Ok((report, revisions))) => {
-                        store.memory_show_revisions.set(revisions);
-                        store.memory_show.set(Some(report));
-                    }
                     Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
                     Err(err) => store.toast.set(Some((format!("{err}"), false))),
                 }
@@ -682,11 +529,8 @@ impl Store {
                             ),
                             true,
                         )));
-                        store.refresh_memory(
-                            store.memory_domain.get_untracked(),
-                            store.memory_query.get_untracked(),
-                        );
-                        store.inspect_memory(domain, target);
+                        store.refresh_memory_ap();
+                        store.inspect_memory_ap(domain, target);
                     }
                     Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
                     Err(err) => store.toast.set(Some((format!("{err}"), false))),
@@ -738,10 +582,7 @@ impl Store {
                             format!("Applied reflection to {}", report.target_path),
                             true,
                         )));
-                        store.refresh_memory(
-                            store.memory_domain.get_untracked(),
-                            store.memory_query.get_untracked(),
-                        );
+                        store.refresh_memory_ap();
                     }
                     Ok(Err(err)) => store.toast.set(Some((format!("{err:#}"), false))),
                     Err(err) => store.toast.set(Some((format!("{err}"), false))),
@@ -771,16 +612,6 @@ impl Store {
                 }
             }));
         });
-    }
-
-    pub fn open_memory_settings_for(&self, domain: String) {
-        self.memory_domain.set(domain.clone());
-        self.memory_query.set(String::new());
-        self.memory_show.set(None);
-        self.memory_show_revisions.set(0);
-        self.settings_tab.set(SettingsTab::Memory);
-        self.open_tile(crate::desktop::Target::Settings, false);
-        self.refresh_memory(domain, String::new());
     }
 }
 

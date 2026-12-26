@@ -9,8 +9,8 @@ use nsh_core::prelude::*;
 use nsh_ui_sdk::AgentChoice;
 
 use crate::cli_bridge::{
-    MemoryListReport, MemoryShowReport, PackageEntry, ProjectRecordDto, RoutingOverview,
-    SavedGrantDto, canonical_grant_id_for_path, save_host_grant_sync,
+    ProjectRecordDto, RoutingOverview, SavedGrantDto, canonical_grant_id_for_path,
+    save_host_grant_sync,
 };
 use crate::client::Snapshot;
 use crate::discovery::{Candidate, attach_command, discover, search_roots};
@@ -371,15 +371,16 @@ pub struct Store {
     pub workstream_write_mode: Signal<&'static str>,
     /// Live `alan ns reify` Finder mount paths keyed by instance boot_id.
     pub mounted_paths: Signal<HashMap<Key, PathBuf>>,
-    /// Dedicated Settings & Extensions Hub (`⌘,`).
+    /// Dedicated Settings Hub (`⌘,`).
     pub settings_open: Signal<bool>,
     pub settings_tab: Signal<SettingsTab>,
-    pub packages: Signal<Vec<PackageEntry>>,
+    /// First-class Quartermaster Desktop Tile (`/mnt/package`).
+    pub quartermaster_open: Signal<bool>,
+    pub quartermaster: Signal<crate::quartermaster::QuartermasterState>,
+    /// First-class Memory Desktop Tile (`/mnt/mem`).
+    pub memory_open: Signal<bool>,
+    pub memory: Signal<crate::memory::MemoryState>,
     pub routing: Signal<Option<RoutingOverview>>,
-    pub memory_list: Signal<MemoryListReport>,
-    pub memory_show: Signal<Option<MemoryShowReport>>,
-    /// Revision count for the currently inspected memory file (independent of search mode).
-    pub memory_show_revisions: Signal<usize>,
     /// Lazily fetched once-per-day Morning Brief payloads keyed by Memory Domain label,
     /// paired with the local calendar date (`YYYY-MM-DD`) on which they were fetched.
     pub memory_briefs: Signal<HashMap<String, (String, crate::store_cli::MemoryBriefReport)>>,
@@ -396,11 +397,7 @@ pub struct Store {
     pub(crate) restoring_inflight: Signal<usize>,
     pub(crate) restore_notices: Signal<HashMap<Key, crate::session_restore::RestoreNotice>>,
     pub(crate) quit_snapshot_slots: Stored<crate::session_restore::QuitSnapshotTracker>,
-    pub mcp_json_draft: Signal<String>,
-    pub mcp_allow_net: Signal<bool>,
     pub custom_endpoint_form_open: Signal<bool>,
-    pub memory_domain: Signal<String>,
-    pub memory_query: Signal<String>,
     pub remote: Signal<crate::remote::RemoteState>,
     pub companion: Signal<crate::companion::CompanionState>,
     pub workstation: Signal<crate::workstation::WorkstationState>,
@@ -481,11 +478,11 @@ impl Store {
             mounted_paths: signal(HashMap::new()),
             settings_open: signal(false),
             settings_tab: signal(SettingsTab::General),
-            packages: signal(Vec::new()),
+            quartermaster_open: signal(false),
+            quartermaster: signal(crate::quartermaster::QuartermasterState::default()),
+            memory_open: signal(false),
+            memory: signal(crate::memory::MemoryState::default()),
             routing: signal(None),
-            memory_list: signal(MemoryListReport::default()),
-            memory_show: signal(None),
-            memory_show_revisions: signal(0),
             memory_briefs: signal(HashMap::new()),
             memory_briefs_presented: stored(HashMap::new()),
             cli_busy: signal(false),
@@ -499,11 +496,7 @@ impl Store {
             restoring_inflight: signal(0),
             restore_notices: signal(HashMap::new()),
             quit_snapshot_slots: stored(crate::session_restore::QuitSnapshotTracker::default()),
-            mcp_json_draft: signal(String::new()),
-            mcp_allow_net: signal(false),
             custom_endpoint_form_open: signal(false),
-            memory_domain: signal("all".to_string()),
-            memory_query: signal(String::new()),
             remote: signal(crate::remote::RemoteState::default()),
             companion: signal(crate::companion::CompanionState::default()),
             workstation: signal(crate::workstation::WorkstationState::default()),

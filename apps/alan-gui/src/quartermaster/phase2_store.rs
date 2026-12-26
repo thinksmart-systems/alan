@@ -1,0 +1,318 @@
+//! Store orchestration for Phase 2 Quartermaster remote Taps, TOFU verification,
+//! `q.lock`, staged Capability Bills, and held upgrade Permission/Manual Diff approvals.
+
+use crate::desktop::Target;
+use crate::state::Store;
+use crate::worker::Intent;
+
+use super::phase2_types::{QuartermasterPhase2Op, QuartermasterPhase2Update, QuartermasterSection};
+use super::types::{QuartermasterIntent, QuartermasterOp};
+
+impl Store {
+    /// Switch the active sub-view (`Installed` | `Discover` | `Taps & Lock` | `Reviews`)
+    /// inside the singleton `Quartermaster` Desktop Tile.
+    pub fn set_quartermaster_section(&self, section: QuartermasterSection) {
+        self.quartermaster.update(|qm| {
+            qm.phase2.section = section;
+            if section != QuartermasterSection::Installed {
+                qm.install_open = false;
+            }
+        });
+    }
+
+    /// Open `Quartermaster` directly on the `Reviews` sub-view, optionally focusing one
+    /// Agent-staged package or held upgrade by `staged_id` (used from Yield confirmation cards).
+    pub fn open_quartermaster_review(&self, staged_id: Option<String>) {
+        self.desktop.menu.set(None);
+        self.quartermaster.update(|qm| {
+            qm.install_open = false;
+            qm.phase2.section = QuartermasterSection::Reviews;
+            if let Some(id) = staged_id {
+                qm.phase2.selected_review_id = Some(id);
+            }
+        });
+        self.quartermaster_open.set(true);
+        self.open_tile(Target::Quartermaster, false);
+        self.refresh_quartermaster();
+    }
+
+    /// Dispatch a Phase 2 remote-distribution operation over `/mnt/package` `aP`.
+    fn send_quartermaster_phase2(&self, op: QuartermasterPhase2Op, offline_toast: &str) {
+        let Some(key) = self.live_system_boot_key() else {
+            self.toast.set(Some((offline_toast.to_string(), false)));
+            self.ensure_canonical_host_for_tile();
+            return;
+        };
+        self.quartermaster.update(|qm| qm.mutating = true);
+        self.send(Intent::Quartermaster(QuartermasterIntent {
+            key,
+            op: QuartermasterOp::Phase2(op),
+        }));
+    }
+
+    /// Refresh `/mnt/package/{taps,lock,staged}` over `aP`.
+    pub fn refresh_quartermaster_remote(&self) {
+        let Some(key) = self.live_system_boot_key() else {
+            self.ensure_canonical_host_for_tile();
+            return;
+        };
+        self.send(Intent::Quartermaster(QuartermasterIntent {
+            key,
+            op: QuartermasterOp::Phase2(QuartermasterPhase2Op::RefreshRemoteState),
+        }));
+    }
+
+    /// Register a signed Git-backed Tap. Without `confirm_fingerprint`, Package Service
+    /// stages the Tap in `pending_tofu` state and returns its root-key fingerprint for review.
+    pub fn add_quartermaster_tap(
+        &self,
+        alias: String,
+        url: String,
+        confirm_fingerprint: Option<String>,
+    ) {
+        let alias = alias.trim().to_string();
+        let url = url.trim().to_string();
+        if alias.is_empty() || url.is_empty() {
+            self.toast.set(Some((
+                "Provide both a tap alias and Git HTTPS URL.".into(),
+                false,
+            )));
+            return;
+        }
+        self.send_quartermaster_phase2(
+            QuartermasterPhase2Op::TapAdd {
+                alias,
+                url,
+                confirm_fingerprint,
+            },
+            "Connect to an Alan Host before adding a Tap.",
+        );
+    }
+
+    /// Explicitly approve a third-party Tap's TOFU root-key fingerprint before trusting its index.
+    pub fn approve_quartermaster_tap_tofu(&self, alias: String, expected_fingerprint: String) {
+        let alias = alias.trim().to_string();
+        let fp = expected_fingerprint.trim().to_string();
+        if alias.is_empty() || fp.is_empty() {
+            self.toast.set(Some((
+                "Tap alias and root fingerprint are required.".into(),
+                false,
+            )));
+            return;
+        }
+        self.quartermaster.update(|qm| {
+            if qm
+                .phase2
+                .pending_tofu
+                .as_ref()
+                .is_some_and(|m| m.alias == alias)
+            {
+                qm.phase2.pending_tofu = None;
+            }
+        });
+        self.send_quartermaster_phase2(
+            QuartermasterPhase2Op::ApproveTapTofu {
+                alias,
+                expected_fingerprint: fp,
+            },
+            "Connect to an Alan Host before approving Tap trust.",
+        );
+    }
+
+    /// Sync TUF metadata for one Tap (or all trusted Taps when `alias` is `None`).
+    pub fn sync_quartermaster_tap(&self, alias: Option<String>) {
+        self.send_quartermaster_phase2(
+            QuartermasterPhase2Op::TapSync { alias },
+            "Connect to an Alan Host before syncing Taps.",
+        );
+    }
+
+    /// Remove a third-party Tap by alias.
+    pub fn remove_quartermaster_tap(&self, alias: String) {
+        self.quartermaster.update(|qm| {
+            if qm
+                .phase2
+                .pending_tofu
+                .as_ref()
+                .is_some_and(|m| m.alias == alias)
+            {
+                qm.phase2.pending_tofu = None;
+            }
+        });
+        self.send_quartermaster_phase2(
+            QuartermasterPhase2Op::TapRemove { alias },
+            "Connect to an Alan Host before removing a Tap.",
+        );
+    }
+
+    /// Fetch and verify a signed remote package into `/mnt/package/staged/<id>/review.json`
+    /// without committing or activating it, surfacing its Capability Bill for review.
+    pub fn stage_quartermaster_remote(&self, package_ref: String, requested_by: &str) {
+        self.send_quartermaster_phase2(
+            QuartermasterPhase2Op::StageRemote {
+                package_ref,
+                requested_by: requested_by.to_string(),
+            },
+            "Connect to an Alan Host before staging remote packages.",
+        );
+    }
+
+    /// Directly commit a verified signed remote package into `Catalog` mode (zero authority).
+    pub fn install_quartermaster_remote(
+        &self,
+        package_ref: String,
+        expected_tree_sha256: Option<String>,
+    ) {
+        self.send_quartermaster_phase2(
+            QuartermasterPhase2Op::InstallRemote {
+                package_ref,
+                expected_tree_sha256,
+            },
+            "Connect to an Alan Host before installing remote packages.",
+        );
+    }
+
+    /// Check/apply an upgrade for a remote package; capability expansions hold cleanly for review.
+    pub fn upgrade_quartermaster_package(&self, package_ref: String) {
+        self.send_quartermaster_phase2(
+            QuartermasterPhase2Op::UpgradeRemote { package_ref },
+            "Connect to an Alan Host before checking for package upgrades.",
+        );
+    }
+
+    /// Approve and commit a staged remote package review (pinned to `expected_tree_sha256`).
+    pub fn approve_quartermaster_staged(
+        &self,
+        staged_id: String,
+        expected_tree_sha256: Option<String>,
+    ) {
+        self.send_quartermaster_phase2(
+            QuartermasterPhase2Op::ApproveStaged {
+                staged_id,
+                expected_tree_sha256,
+            },
+            "Connect to an Alan Host before approving staged packages.",
+        );
+    }
+
+    /// Reject and discard a staged remote package review.
+    pub fn reject_quartermaster_staged(&self, staged_id: String) {
+        self.send_quartermaster_phase2(
+            QuartermasterPhase2Op::RejectStaged { staged_id },
+            "Connect to an Alan Host before rejecting staged packages.",
+        );
+    }
+
+    /// Approve a held capability-expanding upgrade via `/mnt/package/installed/<pkg>/ctl`.
+    pub fn approve_quartermaster_upgrade(
+        &self,
+        package_id: String,
+        staged_id: Option<String>,
+        expected_tree_sha256: Option<String>,
+    ) {
+        self.send_quartermaster_phase2(
+            QuartermasterPhase2Op::ApproveUpgrade {
+                package_id,
+                staged_id,
+                expected_tree_sha256,
+            },
+            "Connect to an Alan Host before approving package upgrades.",
+        );
+    }
+
+    /// Reject a held capability-expanding upgrade via `/mnt/package/installed/<pkg>/ctl`.
+    pub fn reject_quartermaster_upgrade(&self, package_id: String, staged_id: Option<String>) {
+        self.send_quartermaster_phase2(
+            QuartermasterPhase2Op::RejectUpgrade {
+                package_id,
+                staged_id,
+            },
+            "Connect to an Alan Host before rejecting package upgrades.",
+        );
+    }
+
+    /// Verify all installed packages against `/mnt/package/lock` (`q.lock`) digests.
+    pub fn verify_quartermaster_lock(&self) {
+        self.send_quartermaster_phase2(
+            QuartermasterPhase2Op::VerifyLocked,
+            "Connect to an Alan Host before verifying q.lock.",
+        );
+    }
+
+    /// Synchronize installed packages deterministically from `q.lock` (`sync_locked`).
+    pub fn sync_quartermaster_locked(&self) {
+        self.send_quartermaster_phase2(
+            QuartermasterPhase2Op::SyncLocked,
+            "Connect to an Alan Host before syncing from q.lock.",
+        );
+    }
+
+    /// Apply a Phase 2 worker update on the UI thread.
+    pub(super) fn apply_quartermaster_phase2_update(&self, update: QuartermasterPhase2Update) {
+        match update {
+            QuartermasterPhase2Update::RemoteStateLoaded {
+                key,
+                taps,
+                lock_doc,
+                staged_reviews,
+            } => {
+                self.quartermaster.update(|qm| {
+                    qm.bound_boot = Some(key);
+                    if let Some(pending) = &qm.phase2.pending_tofu
+                        && taps.iter().any(|t| {
+                            t.alias == pending.alias && t.meta.trusted && !t.meta.pending_tofu
+                        })
+                    {
+                        qm.phase2.pending_tofu = None;
+                    }
+                    let keep_sel = qm
+                        .phase2
+                        .selected_review_id
+                        .as_deref()
+                        .is_some_and(|id| staged_reviews.iter().any(|r| r.staged_id == id));
+                    if !keep_sel {
+                        qm.phase2.selected_review_id =
+                            staged_reviews.first().map(|r| r.staged_id.clone());
+                    }
+                    qm.phase2.taps = taps;
+                    qm.phase2.lock_doc = lock_doc;
+                    qm.phase2.staged_reviews = staged_reviews;
+                });
+            }
+            QuartermasterPhase2Update::TapTofuRequired { key, tap_meta } => {
+                self.quartermaster.update(|qm| {
+                    qm.bound_boot = Some(key);
+                    qm.mutating = false;
+                    qm.phase2.pending_tofu = Some(tap_meta);
+                    qm.phase2.section = QuartermasterSection::Taps;
+                });
+            }
+            QuartermasterPhase2Update::StagedReviewReady {
+                key,
+                review,
+                message,
+            } => {
+                let staged_id = review.staged_id.clone();
+                self.quartermaster.update(|qm| {
+                    qm.bound_boot = Some(key);
+                    qm.mutating = false;
+                    qm.phase2
+                        .staged_reviews
+                        .retain(|existing| existing.staged_id != staged_id);
+                    qm.phase2.staged_reviews.insert(0, *review);
+                    qm.phase2.selected_review_id = Some(staged_id);
+                    qm.phase2.section = QuartermasterSection::Reviews;
+                });
+                self.toast.set(Some((message, true)));
+            }
+            QuartermasterPhase2Update::VerifyResult { key, ok, message } => {
+                self.quartermaster.update(|qm| {
+                    qm.bound_boot = Some(key);
+                    qm.mutating = false;
+                    qm.phase2.verify_summary = Some((ok, message.clone()));
+                });
+                self.toast.set(Some((message, ok)));
+            }
+        }
+    }
+}

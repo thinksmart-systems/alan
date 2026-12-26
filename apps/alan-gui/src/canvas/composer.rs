@@ -37,13 +37,19 @@ pub(super) const SLASH_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "shift+mod+C",
     ),
     (
-        "/memory",
-        "Inspect persistent memory",
-        "Extensions",
-        "mod+,",
+        "/quartermaster",
+        "Open Quartermaster packages (/mnt/package)",
+        "Apps",
+        "/mnt/package",
     ),
-    ("/resume", "Browse session history", "Extensions", "hist"),
-    ("/settings", "Open Settings tile", "Extensions", "mod+,"),
+    (
+        "/memory",
+        "Inspect persistent memory (/mnt/mem)",
+        "Apps",
+        "/mnt/mem",
+    ),
+    ("/resume", "Browse session history", "Apps", "hist"),
+    ("/settings", "Open Settings tile", "Apps", "mod+,"),
 ];
 
 pub(super) fn slash_popover_items(
@@ -96,13 +102,26 @@ pub(super) fn slash_popover_items(
         .filter(|(cmd, _, _, _)| cmd.starts_with(&lower))
         .map(|&(c, d, g, h)| (c.into(), d.into(), g.into(), chrome.format_hint(h)))
         .collect();
-    store.packages.with(|pkgs| {
-        for pkg in pkgs.iter().filter(|p| p.export_kind == "skill") {
-            for skill_id in &pkg.skills {
-                let cmd = format!("/{skill_id}");
-                if cmd.to_ascii_lowercase().starts_with(&lower) {
-                    let desc = format!("{} ({})", pkg.id, pkg.state);
-                    out.push((cmd, desc, "Skill".into(), format!("${skill_id}")));
+    store.quartermaster.with(|qm| {
+        for pkg in &qm.packages {
+            for manual in &pkg.manual_paths {
+                let slug = manual
+                    .trim_end_matches(".md")
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(manual);
+                if slug.eq_ignore_ascii_case("skill") || slug.is_empty() {
+                    let cmd = format!("/{}", pkg.id);
+                    if cmd.to_ascii_lowercase().starts_with(&lower) {
+                        let desc = format!("{} ({})", pkg.id, pkg.effective_binding_mode().label());
+                        out.push((cmd, desc, "Manual".into(), format!("${}", pkg.id)));
+                    }
+                } else {
+                    let cmd = format!("/{slug}");
+                    if cmd.to_ascii_lowercase().starts_with(&lower) {
+                        let desc = format!("{} ({})", pkg.id, pkg.effective_binding_mode().label());
+                        out.push((cmd, desc, "Manual".into(), format!("${slug}")));
+                    }
                 }
             }
         }
@@ -142,7 +161,8 @@ pub(super) fn run_local_slash_command(store: Store, raw_cmd: &str) -> bool {
         "/project" => store.draft.set("/project ".into()),
         "/posture" => store.draft.set("/posture ".into()),
         "/model" => store.open_settings_tab(SettingsTab::Routing),
-        "/memory" => store.open_settings_tab(SettingsTab::Memory),
+        "/quartermaster" | "/q" => store.open_quartermaster(),
+        "/memory" => store.open_memory(),
         "/resume" => store.browse_active(crate::desktop::HISTORY),
         "/settings" => store.open_settings(),
         "/new" => store.new_view(),
@@ -461,10 +481,12 @@ pub(super) fn composer(store: Store) -> View {
     effect(move || {
         let cur = store.draft.get();
         if cur.trim_start().starts_with('/')
-            && store.packages.with_untracked(Vec::is_empty)
+            && store
+                .quartermaster
+                .with_untracked(|qm| qm.packages.is_empty())
             && !packages_requested.replace(true)
         {
-            store.refresh_packages();
+            store.refresh_quartermaster();
         }
         if slash_selected.get_untracked() != 0 {
             spawn(async move {

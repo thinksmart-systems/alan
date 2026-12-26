@@ -451,15 +451,13 @@ impl Store {
         self.settings_tab.set(tab);
         self.open_tile(crate::desktop::Target::Settings, false);
         match tab {
-            SettingsTab::Mcp | SettingsTab::Skills => self.refresh_packages(),
             SettingsTab::Routing | SettingsTab::Accounts | SettingsTab::Pools => {
                 self.refresh_routing()
             }
-            SettingsTab::Memory => self.refresh_memory("all".into(), String::new()),
             SettingsTab::Remote => self.refresh_remote(),
             SettingsTab::Companion => self.refresh_companion_environment(),
             SettingsTab::Workstation => self.refresh_workstation_status(),
-            SettingsTab::General | SettingsTab::Integrations => {}
+            SettingsTab::General | SettingsTab::ExternalClients => {}
         }
     }
 
@@ -730,6 +728,15 @@ impl Store {
                 self.edit(&key, |i| accepted = i.apply_live(agent.clone(), epoch));
                 if accepted {
                     self.release_start_prompts(&key, Some(&agent));
+                    if self.quartermaster_open.get_untracked()
+                        || self.quartermaster.with_untracked(|qm| qm.loading)
+                    {
+                        self.refresh_quartermaster();
+                    }
+                    if self.memory_open.get_untracked() || self.memory.with_untracked(|m| m.loading)
+                    {
+                        self.refresh_memory_ap();
+                    }
                 }
             }
             Update::Peers {
@@ -795,6 +802,12 @@ impl Store {
             }
             Update::Browser(update) => {
                 self.apply_browser_update(update);
+            }
+            Update::Quartermaster(update) => {
+                self.apply_quartermaster_update(update);
+            }
+            Update::Memory(update) => {
+                self.apply_memory_update(update);
             }
             Update::CreationFailed { request, message } => {
                 self.desktop.failed_creations.update(|list| {
