@@ -297,11 +297,6 @@ impl HostWakeDispatcher {
             };
             outcome.attempted += 1;
 
-            if self.is_debounced(&peer.peer_id, signal.kind, &signal.request_id, now) {
-                outcome.debounced += 1;
-                continue;
-            }
-
             // Always use the host-configured wake bridge URL; never obey peer-supplied URL overrides.
             let bridge_url = self.config.default_bridge_url.as_str();
             if let Err(error) = validate_wake_bridge_url(bridge_url) {
@@ -311,6 +306,13 @@ impl HostWakeDispatcher {
                     "skipping wake dispatch due to invalid wake_bridge_url"
                 );
                 outcome.failed += 1;
+                continue;
+            }
+
+            // Reserve the cooldown before doing I/O. An outage or ambiguous
+            // response must not cause a new delivery attempt on every poll.
+            if self.debounce_attempt(&peer.peer_id, signal.kind, &signal.request_id, now) {
+                outcome.debounced += 1;
                 continue;
             }
 
@@ -327,7 +329,6 @@ impl HostWakeDispatcher {
                 .await
             {
                 Ok(()) => {
-                    self.record_sent(&peer.peer_id, signal.kind, &signal.request_id, now);
                     outcome.sent += 1;
                     outcome.delivered_peers.push(peer.peer_id);
                 }
@@ -347,14 +348,14 @@ impl HostWakeDispatcher {
         Ok(outcome)
     }
 
-    fn is_debounced(
+    fn debounce_attempt(
         &self,
         mobile_peer_id: &str,
         kind: WakeTriggerKind,
         request_id: &str,
         now: Instant,
     ) -> bool {
-        let guard = self
+        let mut guard = self
             .debounce
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -369,30 +370,14 @@ impl HostWakeDispatcher {
         {
             return true;
         }
-        false
-    }
-
-    fn record_sent(
-        &self,
-        mobile_peer_id: &str,
-        kind: WakeTriggerKind,
-        request_id: &str,
-        now: Instant,
-    ) {
-        let mut guard = self
-            .debounce
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // Prune expired request entries so the map stays bounded over long host lifetimes.
         let window = self.config.debounce_window;
         guard
             .by_request
             .retain(|_, ts| now.saturating_duration_since(*ts) < window);
-        guard.by_request.insert(
-            (mobile_peer_id.to_string(), kind, request_id.to_string()),
-            now,
-        );
+        guard.by_request.insert(key, now);
         guard.by_peer.insert(mobile_peer_id.to_string(), now);
+        false
     }
 }
 

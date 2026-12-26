@@ -305,6 +305,22 @@ async fn wake_dispatch_uses_host_config_only_and_enforces_content_free_and_debou
         .expect("graceful degradation on bridge outage");
     assert_eq!(out_fail.sent, 0);
     assert_eq!(out_fail.failed, 1);
+
+    // The observer ticks every two seconds. An outage must not send another
+    // request every tick or mark a failed notification as delivered forever.
+    bridge.set_fail(false);
+    let retry = dispatcher
+        .dispatch_at(&another, t0 + Duration::from_secs(42))
+        .await
+        .expect("suppressed retry");
+    assert_eq!(retry.debounced, 1);
+    assert!(retry.delivered_peers.is_empty());
+    let recovered = dispatcher
+        .dispatch_at(&another, t0 + Duration::from_secs(70))
+        .await
+        .expect("retry after recovery");
+    assert_eq!(recovered.sent, 1);
+    assert_eq!(recovered.delivered_peers.len(), 1);
 }
 
 #[tokio::test]
