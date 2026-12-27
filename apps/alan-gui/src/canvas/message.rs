@@ -230,11 +230,7 @@ pub(super) fn turn_status_line(store: Store) -> View {
                 .py(px(3.))
                 .gap(px(8.))
                 .items_center()
-                .child(each(
-                    move || vec![mood()],
-                    |m: &MascotMood| *m,
-                    |m, _| status_silhouette(m.get(), 24.),
-                ))
+                .child(status_silhouette(mood, 24.))
                 .child(
                     small(text_label)
                         .min_w(px(0.))

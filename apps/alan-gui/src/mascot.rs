@@ -2,14 +2,13 @@
 //!
 //! Derives two-gear silhouette moods directly from [`AgentPhase`] + [`Instance`]
 //! concurrency (`RunGear1` bipedal run vs. `TurboGallop` quadruped real-rabbit
-//! sprint) and drives a single thread-local shared clock that pauses whenever no
+//! sprint) and drives a single display-synchronized clock that pauses whenever no
 //! animated mascot is mounted or macOS Reduce Motion is enabled.
 
 #[path = "mascot_core.rs"]
 mod core;
 
-use std::cell::{Cell, RefCell};
-use std::time::Duration;
+mod atlas;
 
 use nsh_core::element::cleanup;
 use nsh_core::prelude::*;
@@ -24,11 +23,11 @@ pub use self::core::{
     frame_for_tick, hero_image, silhouette_image,
 };
 
-thread_local! {
-    static ANIMATED_MOUNT_COUNT: Cell<usize> = const { Cell::new(0) };
-    static LAST_TICK: Cell<u64> = const { Cell::new(0) };
-    static TICK_SIGNAL: RefCell<Option<Signal<u64>>> = const { RefCell::new(None) };
-    static ACTIVE_SIGNAL: RefCell<Option<Signal<usize>>> = const { RefCell::new(None) };
+const HOP_US: u64 = 10 * TICK_MS * 1000;
+#[derive(Clone, Copy)]
+struct Clock {
+    us: Signal<u64>,
+    mounted: Signal<Vec<Memo<bool>>>,
 }
 
 /// Derives the S2 mascot mood from an already-computed [`AgentPhase`] and
@@ -84,128 +83,171 @@ pub fn silhouette_tint(mood: MascotMood) -> Hsla {
     }
 }
 
-/// Installs the single shared app-level mascot clock inside `App()`.
-///
-/// Tracks the boolean `active > 0 && !reduce_motion()` edge via a `computed`
-/// memo so mounting/unmounting additional animated mascots (`1 -> 2 -> 1`)
-/// never restarts or cancels the running interval, while NSH's effect owner
-/// automatically cancels it on `true -> false` or window unmount.
+/// One display clock per desktop window. The owner cancels the task when the
+/// last animation leaves, or when the system switches to Reduce Motion.
 pub fn install_clock() {
-    let tick = signal(LAST_TICK.with(Cell::get));
-    let active = signal(ANIMATED_MOUNT_COUNT.with(Cell::get));
-    TICK_SIGNAL.with(|slot| *slot.borrow_mut() = Some(tick));
-    ACTIVE_SIGNAL.with(|slot| *slot.borrow_mut() = Some(active));
-    let should_run = computed(move || active.get() > 0 && !reduce_motion());
-
+    let clock = Clock {
+        us: signal(0),
+        mounted: signal(Vec::new()),
+    };
+    provide_context(clock);
+    let running = computed(move || {
+        !reduce_motion() && clock.mounted.with(|items| items.iter().any(Memo::get))
+    });
     effect(move || {
-        if should_run.get() {
-            drop(set_interval(Duration::from_millis(TICK_MS), move || {
-                let next = LAST_TICK.with(|c| {
-                    let v = c.get().wrapping_add(1);
-                    c.set(v);
-                    v
-                });
-                let _ = tick.try_set(next);
+        if running.get() {
+            let base = clock.us.get_untracked();
+            let start = nsh_core::time::now();
+            drop(spawn(async move {
+                loop {
+                    let elapsed = next_frame().await.saturating_duration_since(start);
+                    clock
+                        .us
+                        .set(base.saturating_add(elapsed.as_micros() as u64));
+                }
             }));
         }
     });
-    cleanup(|| {
-        TICK_SIGNAL.with(|slot| *slot.borrow_mut() = None);
-        ACTIVE_SIGNAL.with(|slot| *slot.borrow_mut() = None);
-    });
 }
 
-fn current_tick() -> u64 {
-    TICK_SIGNAL
-        .with(|slot| slot.borrow().and_then(|sig| sig.try_get()))
-        .unwrap_or_else(|| LAST_TICK.with(Cell::get))
-}
-
-fn register_animator() {
-    let count = ANIMATED_MOUNT_COUNT.with(|c| {
-        let next = c.get().saturating_add(1);
-        c.set(next);
-        next
-    });
-    ACTIVE_SIGNAL.with(|slot| {
-        if let Some(sig) = *slot.borrow() {
-            let _ = sig.try_set(count);
+fn register(animated: Memo<bool>) -> Option<Clock> {
+    let clock = use_context::<Clock>()?;
+    clock.mounted.update(|items| items.push(animated));
+    cleanup(move || {
+        if let Some(mut items) = untracked(|| clock.mounted.try_get()) {
+            items.retain(|m| *m != animated);
+            clock.mounted.try_set(items);
         }
     });
-    cleanup(|| {
-        let next = ANIMATED_MOUNT_COUNT.with(|c| {
-            let next = c.get().saturating_sub(1);
-            c.set(next);
-            next
-        });
-        ACTIVE_SIGNAL.with(|slot| {
-            if let Some(sig) = *slot.borrow() {
-                let _ = sig.try_set(next);
-            }
-        });
-    });
+    Some(clock)
 }
 
-/// Interactive True-Pixel hero mascot for Welcome, New Chat, and Empty surfaces.
-///
-/// Automatically breathes, blinks, glances over its shoulder, and settles into
-/// Lo-Fi Chill after sustained idle. Clicking triggers a playful `DoneJump`
-/// boop and resets the idle rhythm (suppressed when Reduce Motion is enabled).
+/// Hold each original pose until its deadline. Elapsed time skips missed
+/// refreshes without accumulating drift or synthesizing in-between pixels.
+fn playback(mood: MascotMood, us: u64, reduced: bool) -> Frame {
+    if reduced {
+        return mood.static_frame();
+    }
+    let ms = us / 1_000;
+    let chill = |elapsed: u64| {
+        if elapsed % 1050 < 650 {
+            Frame::Chill1
+        } else {
+            Frame::Chill2
+        }
+    };
+    match mood {
+        // Six even steps in 675 ms, including the half-millisecond boundaries.
+        MascotMood::RunGear1 => Frame::RUN_LOOP[((us % 675_000) / 112_500) as usize],
+        MascotMood::TurboGallop => {
+            // Hold extension and flight longer than recovery (450 ms total).
+            let phase = ms % 450;
+            let index = [55, 130, 235, 330, 400].partition_point(|end| *end <= phase);
+            Frame::GALLOP_LOOP[index]
+        }
+        MascotMood::Idle => match ms {
+            2700..2791 | 6300..6391 | 10350..10441 => Frame::IdleBlink,
+            7800..8700 => Frame::BackTurn,
+            13500.. => chill(ms - 13500),
+            _ => Frame::Idle1,
+        },
+        MascotMood::Chill => chill(ms),
+        _ => frame_for_tick(mood, ms / TICK_MS, false),
+    }
+}
+
+/// A press lifts the whole jump sprite. Keep the original pixel grid at rest.
 pub fn hero(surface: HeroSurface) -> View {
-    register_animator();
-    let epoch = signal(LAST_TICK.with(Cell::get));
-    let boop_until = signal(0u64);
+    let clock = register(computed(|| true));
+    let now = move || clock.map_or(0, |c| c.us.get());
+    let epoch = signal(untracked(now));
+    let motion = computed(move || {
+        if reduce_motion() {
+            return (Frame::Idle1, 0.);
+        }
+        let t = now();
+        let start = epoch.get();
+        if t < start {
+            let u = (start - t) as f32 / HOP_US as f32;
+            return (Frame::DoneJump, -0.09 * 4. * u * (1. - u));
+        }
+        (playback(MascotMood::Idle, t - start, false), 0.)
+    });
+    let pose = computed(move || {
+        let frame = motion.get().0;
+        atlas::HERO.iter().position(|f| *f == frame).unwrap_or(1)
+    });
     view()
         .cursor_pointer()
         .on_press(move || {
-            if reduce_motion() {
-                return;
+            if !reduce_motion() && clock.is_some() {
+                epoch.set(now().saturating_add(HOP_US));
             }
-            let now = LAST_TICK.with(Cell::get);
-            boop_until.set(now.saturating_add(10));
-            epoch.set(now.saturating_add(10));
         })
         .child(
-            image(move || {
-                let reduced = reduce_motion();
-                let now = current_tick();
-                let frame = if !reduced && now < boop_until.get() {
-                    Frame::DoneJump
-                } else {
-                    let elapsed = now.saturating_sub(epoch.get());
-                    frame_for_tick(MascotMood::Idle, elapsed, reduced)
-                };
-                hero_image(frame, surface)
-            })
-            .w_full()
-            .h_full(),
+            view()
+                .w_full()
+                .h_full()
+                .overflow_hidden()
+                .translate_y(move || relative(motion.get().1))
+                .child(
+                    image(atlas::hero(surface))
+                        .image_rendering(nsh_core::ImageRendering::Pixelated)
+                        .absolute()
+                        .top(px(0.))
+                        .left(px(0.))
+                        .w_full()
+                        .h(relative(atlas::HERO.len() as f32))
+                        .translate_y(move || {
+                            relative(-(pose.get() as f32) / atlas::HERO.len() as f32)
+                        }),
+                ),
         )
 }
 
-/// Compact monochrome pixel silhouette micro-animation for inline status lines.
-///
-/// Static moods (`Thinking`, `Typing`, `NeedsYou`, `Done`) render directly
-/// without subscribing to the 13.3 Hz animation clock.
+/// Compact monochrome pixel silhouette for inline status lines.
 pub fn silhouette(mood: MascotMood, size: f32, tint: impl Fn() -> Hsla + 'static) -> View {
-    let img = if mood.is_animated() {
-        register_animator();
-        image(move || {
-            let frame = frame_for_tick(mood, current_tick(), reduce_motion());
-            silhouette_image(frame)
-        })
-    } else {
-        image(silhouette_image(mood.static_frame()))
-    };
+    mask(move || mood, size, tint)
+}
+
+/// Keep one image mounted when agent activity or concurrency changes.
+pub fn status_silhouette(mood: impl Fn() -> MascotMood + Copy + 'static, size: f32) -> View {
+    mask(mood, size, move || silhouette_tint(mood()))
+}
+
+fn mask(
+    mood: impl Fn() -> MascotMood + 'static,
+    size: f32,
+    tint: impl Fn() -> Hsla + 'static,
+) -> View {
+    let mood = computed(mood);
+    let animated = computed(move || mood.get().is_animated());
+    let clock = register(animated);
+    let index = computed(move || {
+        let us = if animated.get() {
+            clock.map_or(0, |c| c.us.get())
+        } else {
+            0
+        };
+        playback(mood.get(), us, reduce_motion()) as usize
+    });
     view()
         .flex_shrink_0()
         .w(px(size))
         .h(px(size))
-        .child(img.w_full().h_full().tint_color(tint))
-}
-
-/// Monochrome silhouette tinted with the semantic color of `mood`.
-pub fn status_silhouette(mood: MascotMood, size: f32) -> View {
-    silhouette(mood, size, move || silhouette_tint(mood))
+        .overflow_hidden()
+        .child(
+            image(atlas::status())
+                .image_rendering(nsh_core::ImageRendering::Pixelated)
+                .absolute()
+                .top(px(0.))
+                .left(px(0.))
+                .w(px(size * atlas::COLS as f32))
+                .h(px(size * atlas::ROWS as f32))
+                .translate_x(move || px(-size * (index.get() % atlas::COLS) as f32))
+                .translate_y(move || px(-size * (index.get() / atlas::COLS) as f32))
+                .tint_color(tint),
+        )
 }
 
 #[cfg(test)]
@@ -298,9 +340,65 @@ mod tests {
     }
 
     #[test]
+    fn both_gaits_hold_only_drawn_poses_and_keep_their_periods_at_60_and_120_hz() {
+        for (mood, frames, durations) in [
+            (MascotMood::RunGear1, Frame::RUN_LOOP, [112_500; 6]),
+            (
+                MascotMood::TurboGallop,
+                Frame::GALLOP_LOOP,
+                [55_000, 75_000, 105_000, 95_000, 70_000, 50_000],
+            ),
+        ] {
+            let mut start = 0;
+            for (frame, duration) in frames.into_iter().zip(durations) {
+                assert_eq!(playback(mood, start, false), frame);
+                start += duration;
+                assert_eq!(playback(mood, start - 1, false), frame);
+            }
+            assert_eq!(playback(mood, start, false), frames[0]);
+            for hz in [60, 120] {
+                let mut visible: Vec<_> = (0..)
+                    .map(|n: u64| n * 1_000_000 / hz)
+                    .take_while(|&us| us < start)
+                    .map(|us| playback(mood, us, false))
+                    .collect();
+                visible.dedup();
+                assert_eq!(visible, frames);
+            }
+            assert_eq!(playback(mood, u64::MAX, true), mood.static_frame());
+            assert_eq!(
+                playback(mood, u64::MAX, false),
+                playback(mood, u64::MAX % start, false)
+            );
+        }
+    }
+
+    #[test]
+    fn idle_blinks_glances_back_then_nods_and_stays_still_with_reduced_motion() {
+        use Frame::*;
+        for (ms, pose) in [
+            (2699, Idle1),
+            (2700, IdleBlink),
+            (2790, IdleBlink),
+            (2791, Idle1),
+            (6300, IdleBlink),
+            (7800, BackTurn),
+            (8700, Idle1),
+            (10350, IdleBlink),
+            (13499, Idle1),
+            (13500, Chill1),
+            (14150, Chill2),
+            (14550, Chill1),
+        ] {
+            assert_eq!(playback(MascotMood::Idle, ms * 1000, false), pose);
+            assert!(atlas::HERO.contains(&pose));
+            assert_eq!(playback(MascotMood::Idle, ms * 1000, true), Idle1);
+        }
+    }
+
+    #[test]
     fn hero_and_status_silhouette_track_mount_cleanup_and_1_to_2_to_1_transitions() {
-        let before = ANIMATED_MOUNT_COUNT.with(Cell::get);
-        let (mut harness, (show_first, show_second)) =
+        let (mut harness, (show_first, show_second, active)) =
             nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
                 install_clock();
                 let show_first = signal(true);
@@ -312,28 +410,77 @@ mod tests {
                     ))
                     .child(when(
                         move || show_second.get(),
-                        || status_silhouette(MascotMood::TurboGallop, 24.0),
+                        || status_silhouette(|| MascotMood::TurboGallop, 24.0),
                     ))
-                    .child(status_silhouette(MascotMood::Thinking, 24.0));
-                (root, (show_first, show_second))
+                    .child(status_silhouette(|| MascotMood::Thinking, 24.0));
+                (
+                    root,
+                    (show_first, show_second, {
+                        let clock = use_context::<Clock>().unwrap();
+                        computed(move || {
+                            clock
+                                .mounted
+                                .with(|items| items.iter().filter(|m| m.get()).count())
+                        })
+                    }),
+                )
             });
         harness.with_agent(move |_| {
             // Hero (Idle) is animated; Thinking is static (0 animators).
-            assert_eq!(ANIMATED_MOUNT_COUNT.with(Cell::get), before + 1);
+            assert_eq!(active.get(), 1);
             // Transition 1 -> 2 -> 1 -> 0 must cleanly invoke every cleanup hook.
             show_second.set(true);
         });
         harness.with_agent(move |_| {
-            assert_eq!(ANIMATED_MOUNT_COUNT.with(Cell::get), before + 2);
+            assert_eq!(active.get(), 2);
             show_second.set(false);
         });
         harness.with_agent(move |_| {
-            assert_eq!(ANIMATED_MOUNT_COUNT.with(Cell::get), before + 1);
+            assert_eq!(active.get(), 1);
             show_first.set(false);
         });
         harness.with_agent(move |_| {
-            assert_eq!(ANIMATED_MOUNT_COUNT.with(Cell::get), before);
+            assert_eq!(active.get(), 0);
         });
         drop(harness);
+    }
+
+    #[test]
+    fn status_follows_display_time_and_stops_for_static_or_reduced_motion() {
+        let manual = nsh_core::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let _scope = manual.enter();
+        let (mut h, (mood, clock)) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            install_clock();
+            let mood = signal(MascotMood::Thinking);
+            (
+                status_silhouette(move || mood.get(), 24.),
+                (mood, use_context::<Clock>().unwrap()),
+            )
+        });
+        h.flush_tasks();
+        assert!(!h.core().wants_frame());
+        h.with_agent(move |_| mood.set(MascotMood::RunGear1));
+        h.flush_tasks();
+        let start = manual.now();
+        for micros in [8333, 16666, 337500] {
+            assert!(h.core().wants_frame());
+            let at = start + std::time::Duration::from_micros(micros);
+            manual.advance_to(at);
+            h.core_mut().run_frame(at);
+            h.flush_tasks();
+            h.with_agent(move |_| assert_eq!(clock.us.get(), micros));
+        }
+        for reduce_motion in [true, false] {
+            h.core_mut()
+                .set_environment(nsh_core::element::Environment {
+                    reduce_motion,
+                    ..Default::default()
+                });
+            h.flush_tasks();
+            assert_eq!(h.core().wants_frame(), !reduce_motion);
+        }
+        h.with_agent(move |_| mood.set(MascotMood::Done));
+        h.flush_tasks();
+        assert!(!h.core().wants_frame());
     }
 }

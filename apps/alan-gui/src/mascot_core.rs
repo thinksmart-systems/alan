@@ -161,12 +161,13 @@ pub enum HeroSurface {
     KleinBlue,
 }
 
-struct SpriteSheet {
+pub(super) struct SpriteSheet {
     palette: [[u8; 3]; 8],
-    frames: Vec<Vec<u8>>,
+    pub(super) frames: Vec<Vec<u8>>,
 }
 
-static SHEET: LazyLock<Option<SpriteSheet>> = LazyLock::new(|| decode_sheet(SPRITE_BYTES));
+pub(super) static SHEET: LazyLock<Option<SpriteSheet>> =
+    LazyLock::new(|| decode_sheet(SPRITE_BYTES));
 static PAPER_CACHE: LazyLock<[OnceLock<ImageSrc>; FRAME_COUNT]> =
     LazyLock::new(|| std::array::from_fn(|_| OnceLock::new()));
 static KLEIN_CACHE: LazyLock<[OnceLock<ImageSrc>; FRAME_COUNT]> =
@@ -252,10 +253,9 @@ fn decode_sheet(bytes: &[u8]) -> Option<SpriteSheet> {
 
 fn build_nearest_rgba(pixels: &[u8], scale: usize, color_of: impl Fn(u8) -> [u8; 4]) -> ImageSrc {
     let out_w = SPRITE_WIDTH * scale;
-    let out_h = SPRITE_HEIGHT * scale;
+    let out_h = pixels.len() / SPRITE_WIDTH * scale;
     let mut rgba = vec![0u8; out_w * out_h * 4];
-    for y in 0..SPRITE_HEIGHT {
-        let row_src = &pixels[y * SPRITE_WIDTH..(y + 1) * SPRITE_WIDTH];
+    for (y, row_src) in pixels.as_chunks::<SPRITE_WIDTH>().0.iter().enumerate() {
         for sy in 0..scale {
             let dst_y = y * scale + sy;
             let row_offset = dst_y * out_w * 4;
@@ -291,17 +291,21 @@ pub fn hero_image(frame: Frame, surface: HeroSurface) -> ImageSrc {
                 return empty_image();
             };
             let pixels = &sheet.frames[frame as usize];
-            build_nearest_rgba(pixels, HERO_SCALE, |idx| match (surface, idx) {
-                (HeroSurface::KleinBlue, 7) => [0x6a, 0xa0, 0xff, 0xff],
-                (HeroSurface::KleinBlue, 8) => [0xd8, 0xe8, 0xff, 0xff],
-                (_, 1..=8) => {
-                    let [r, g, b] = sheet.palette[usize::from(idx - 1)];
-                    [r, g, b, 0xff]
-                }
-                _ => [0, 0, 0, 0],
-            })
+            hero_pixels(sheet, pixels, surface)
         })
         .clone()
+}
+
+pub(super) fn hero_pixels(sheet: &SpriteSheet, pixels: &[u8], surface: HeroSurface) -> ImageSrc {
+    build_nearest_rgba(pixels, HERO_SCALE, |idx| match (surface, idx) {
+        (HeroSurface::KleinBlue, 7) => [0x6a, 0xa0, 0xff, 0xff],
+        (HeroSurface::KleinBlue, 8) => [0xd8, 0xe8, 0xff, 0xff],
+        (_, 1..=8) => {
+            let [r, g, b] = sheet.palette[usize::from(idx - 1)];
+            [r, g, b, 0xff]
+        }
+        _ => [0, 0, 0, 0],
+    })
 }
 
 /// Returns a lazily cached white-alpha silhouette mask [`ImageSrc`] for GPU `.tint_color(...)`.
