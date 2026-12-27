@@ -63,16 +63,16 @@ allow posture changes only for sessions that have not started.
 - **AND** when a session is running the posture is shown read-only with an explanation
 
 ### Requirement: Agent control surface matches the presentation
-`Alan.app` SHALL expose desktop controls matching the Namespace Switcher, centered `Alan` Dynamic Island, unified anchored Island Drawer, and contextual `Files` preview actions, report status at `alan.topbar.status`, accept `system`, `light` and `dark` for `alan.settings.theme`, and preserve `alan.yield.*` bindings, confirmation gates, and Channel B restrictions.
+`Alan.app` SHALL expose desktop controls matching the Namespace Switcher, centered `Alan` Dynamic Island, unified anchored Island Drawer, contextual `Files` preview actions, and confirmation-gated `alan.quartermaster.*` and `alan.memory.*` Channel A controls, report status at `alan.topbar.status`, accept `system`, `light` and `dark` for `alan.settings.theme`, and preserve `alan.yield.*` bindings, confirmation gates, and Channel B restrictions.
 
 #### Scenario: Retired controls are absent and guarded controls still require confirmation
 - **WHEN** an `nsh-agent/0.3` caller snapshots Channel A
-- **THEN** the sidebar and Activity disclosures, `alan.rack.layout`, `alan.rack.bay_pinned`, `alan.settings.style`, `alan.settings.sound`, `alan.viewport.rack_layout`, `alan.viewport.bay_pinned`, `alan.stage.home`, `alan.home.activity_table`, `alan.viewport.bay_open` and `alan.inspector.fs_path` are absent
+- **THEN** the sidebar and Activity disclosures, `alan.rack.layout`, `alan.rack.bay_pinned`, `alan.settings.style`, `alan.settings.sound`, `alan.viewport.rack_layout`, `alan.viewport.bay_pinned`, `alan.stage.home`, `alan.home.activity_table`, `alan.viewport.bay_open`, `alan.inspector.fs_path`, `alan.settings.mcp`, `alan.settings.skills`, and `alan.settings.memory` are absent
 - **AND** `alan.yield.*` controls remain bound through the unified anchored Island Drawer without requiring the retired top-left notification card
-- **AND** `alan.yield.*`, `alan.stage.rollback`, `alan.composer.submit`, `alan.mount.*`, `alan.settings.posture` and `alan.settings.mcp` still require a two-phase `confirmToken`
+- **AND** `alan.yield.*`, `alan.stage.rollback`, `alan.composer.submit`, `alan.mount.*`, `alan.settings.posture`, and mutating `alan.quartermaster.*` controls require a two-phase `confirmToken`
 
 ### Requirement: Work discovery is independent of layout
-Quick Open SHALL find authorized working targets regardless of tile visibility or the active Namespace Switcher filter. The Dock SHALL map only the windows visible in the active Namespace scope, while the centered global Dynamic Island SHALL keep activity counts, decision access, and shutdown accounting independent of both tile visibility and Namespace scope filtering.
+Quick Open SHALL find authorized working targets—including `Quartermaster` (`/mnt/package`) and `Memory` (`/mnt/mem`)—regardless of tile visibility or the active Namespace Switcher filter. The Dock SHALL map only the windows visible in the active Namespace scope, while the centered global Dynamic Island SHALL keep activity counts, decision access, and shutdown accounting independent of both tile visibility and Namespace scope filtering.
 
 #### Scenario: Multiple background tasks start
 - **WHEN** Root launches children while the user is editing
@@ -81,7 +81,7 @@ Quick Open SHALL find authorized working targets regardless of tile visibility o
 
 #### Scenario: Navigate with no sidebar or Activity page
 - **WHEN** the user searches from a blank desktop, a filtered Namespace scope, or an open Agent
-- **THEN** Quick Open offers projects, attached sessions, explicit attachment, Agent focus, work creation, new chat with or without a project and Settings without a second project selector
+- **THEN** Quick Open offers projects, attached sessions, explicit attachment, Agent focus, work creation, new chat with or without a project, `Quartermaster`, `Memory`, `Files`, `Agents Monitor`, and `Settings` without a second project selector
 - **AND** selecting a target hidden by the active Namespace filter widens or switches scope to reveal it
 - **AND** the centered Dynamic Island keeps global activity counts, decision access and shutdown accounting independent of tile visibility and Namespace filtering
 
@@ -136,3 +136,55 @@ Intelligence SHALL separate account setup, pool management and role bindings. Th
 - **WHEN** a user creates or edits a pool
 - **THEN** expose ordered candidates, strategy, explicit cross-model permission and an illustrative fallback preview without inference
 - **AND** verify changes through Connection Service and prevent deletion of a bound pool
+
+### Requirement: Quartermaster and Memory run as first-class Desktop Tiles while Settings omits Extensions
+`Alan.app` SHALL expose `Quartermaster` (`/mnt/package`) and `Memory`
+(`/mnt/mem`) as first-class Desktop Tiles peer to `Files` and `Agents
+Monitor`, SHALL remove `Settings → EXTENSIONS`, and SHALL place renamed
+`External Clients` under `Settings → System`. `Quartermaster` SHALL provide
+unified facet filtering, manual inspection, adjacent `Files` mount jumps,
+explicit grant and Host secret controls, and unified package import.
+
+#### Scenario: User inspects a package manual and jumps to its live mount in Files
+- **WHEN** the user opens `Quartermaster` from Quick Open or the app menu,
+  selects an active fileserver or `mcp2fs` package, views its `/man` manual,
+  and clicks its `/mnt/<id>` mount link
+- **THEN** `Quartermaster` renders the manual directly from
+  `/mnt/package/installed/<pkg>/man/...`
+- **AND** clicking `/mnt/<id>` opens or focuses an adjacent `Files` tile
+  browsing that live mounted tree
+
+#### Scenario: User configures grants and Host Store secrets from Quartermaster
+- **WHEN** the user transitions a package from `Manuals` to `Active` with
+  `ReadWrite` access and enters a declared `required_secrets` value in
+  `Quartermaster`
+- **THEN** the binding commits through `/mnt/package/installed/<pkg>/ctl`
+- **AND** the secret passes only to the Host credential adapter via stdin
+  without appearing in CLI arguments, `/mnt/package`, or agent Tape
+
+#### Scenario: Settings contains no Extensions group and Memory opens as its own tile
+- **WHEN** the user opens `Settings`
+- **THEN** no `EXTENSIONS` heading, `MCP Servers`, `Skills & Packages`, or
+  `Memory` tab is present
+- **AND** `External Clients` appears under `System`, while opening `Memory`
+  from Quick Open or the app menu opens the standalone `/mnt/mem` Desktop Tile
+
+### Requirement: Quartermaster desktop tile surfaces Tap discovery, Capability Bills, and Upgrade Permission Diffs
+The `Quartermaster` Desktop Tile (`/mnt/package`) SHALL project signed Tap
+catalogs (`/mnt/package/taps/<tap>/*`) and lock provenance (`/mnt/package/lock`),
+require TOFU fingerprint confirmation for third-party Taps, show Capability
+Bills and `unpinned_runner` badges before install, show Permission and `/man`
+diffs before expanding upgrades, and integrate Yield confirmations for
+Agent-staged packages.
+
+#### Scenario: User approves an upgrade Permission Diff in Quartermaster
+- **WHEN** a signed package upgrade adds a new outbound domain and updates a
+  `/man` manual
+- **THEN** `Quartermaster` marks the package as awaiting review, highlights the
+  newly requested domain alongside the readable `/man` diff, and activates the
+  new revision only after explicit user confirmation
+
+#### Scenario: Adding a third-party Tap displays TOFU fingerprint verification
+- **WHEN** a user adds a community Git-backed Tap in `Quartermaster`
+- **THEN** the UI displays the Tap's root-key fingerprint and `<tap>/<pkg>`
+  namespace scope for explicit human confirmation before trusting its index

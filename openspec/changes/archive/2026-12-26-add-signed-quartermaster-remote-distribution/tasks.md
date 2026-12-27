@@ -19,6 +19,6 @@
 - [x] 4.3 Add automated security and behavior tests covering forged signatures, rollback/freeze attempts, typosquatting rejection, isolated Fetcher confinement, `q.lock` tamper detection, Permission-Diff fail-closed gating, Trojan Source bidi rejection, and Agent-staged human confirmation.
 
 ## 5. Verification, PR Review & Archive Readiness
-- [ ] 5.1 Run `just openspec-check`, `just guard-host-source-boundaries`, `just deny`, `just quality`, `just test`, and `apps/alan-gui` verification (`Operated runtime:` recorded explicitly).
-- [ ] 5.2 Open PR, pass CI and `@codex review`.
-- [ ] 5.3 After merge, sync delta specs into `openspec/specs/package-management-contract/spec.md` and `openspec/specs/alan-gui-pro-workbench/spec.md`, and archive under `openspec/changes/archive/YYYY-MM-DD-add-signed-quartermaster-remote-distribution/`.
+- [x] 5.1 Run `just openspec-check`, `just guard-host-source-boundaries`, `just deny`, `just quality`, `just test`, and `apps/alan-gui` verification (`Operated runtime:` recorded explicitly).
+- [x] 5.2 Open PR, pass CI and `@codex review`.
+- [x] 5.3 After merge, sync delta specs into `openspec/specs/package-management-contract/spec.md` and `openspec/specs/alan-gui-pro-workbench/spec.md`, and archive under `openspec/changes/archive/2026-12-26-add-signed-quartermaster-remote-distribution/`.

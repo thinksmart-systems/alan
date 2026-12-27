@@ -52,33 +52,46 @@ backing path SHALL be part of package identity or an Agent-visible record.
 
 ### Requirement: Package Service exposes one file-native control surface
 
-Package Service SHALL publish a mountable handle at `/srv/package`. After
-mounting that handle at `/mnt/package`, callers SHALL access `catalog`,
-`status`, `ctl`, and bounded request-keyed `result` data through that
-mounted tree. Mutating commands SHALL commit on clunk and malformed or
-unauthorized commands SHALL make the clunk fail without a partial catalog change.
+Package Service SHALL publish `/srv/package` (mounted at `/mnt/package`)
+exposing `ctl`, NDJSON stream `events`, read-only `lock`, `taps/`, and
+`installed/<pkg>/{manifest.json,provenance.json,binding.json,status,ctl}` plus
+read-only `man/...`. Mutating commands SHALL commit on clunk, malformed or
+unauthorized commands SHALL fail clunk atomically, and `status` SHALL expose
+secret readiness only as opaque `{credential_id, present}` booleans.
 
 #### Scenario: Valid command commits
 
-- **WHEN** a caller writes one valid request document to `/mnt/package/ctl` and
-  clunks the fid
-- **THEN** Package Service commits exactly one transaction
-- **AND** the matching result can be read by request id
+- **WHEN** a caller writes one valid request document to `/mnt/package/ctl` or
+  `/mnt/package/installed/<pkg>/ctl` and clunks the fid
+- **THEN** Package Service commits exactly one atomic catalog or binding change
+- **AND** subscribers reading `/mnt/package/events` receive the corresponding
+  NDJSON event while the matching result remains queryable
+
+#### Scenario: Client inspects an installed package and reads its manual over aP
+
+- **WHEN** a caller mounted at `/mnt/package` reads
+  `/mnt/package/installed/github-fileserver/manifest.json`, `binding.json`,
+  `status`, and a file under `man/`
+- **THEN** each file returns authoritative JSON or UTF-8 manual content over
+  `aP`
+- **AND** `status` includes secret readiness booleans without exposing raw
+  tokens or Host Store paths
 
 #### Scenario: Invalid command is written
 
 - **WHEN** a caller writes an unknown, malformed, oversized, or duplicate
   request document
 - **THEN** clunk fails
-- **AND** catalog and revision state remain unchanged
+- **AND** catalog, revision, and binding state remain unchanged
 
 ### Requirement: Install sources are explicit namespace snapshots
 
-`q install` and `q upgrade` SHALL accept source content only from an absolute
-readable path in the invoking Process namespace. The `q` Process SHALL import
-normalized relative paths and bytes through aP. Package Service MUST NOT scan
-workspace, AgentRoot, `.agents`, Alan home, or any other Host directory and
-MUST NOT persist a raw Host path, URL credential, or VCS control directory.
+`q install` and `q upgrade` SHALL accept either an explicit absolute readable
+local path in the caller's namespace or a verified signed-Tap reference fetched
+strictly by an isolated network-only Fetcher with zero Host reads, zero
+credentials, bounded staging, and zero `postinstall` execution. Ambient Host
+directories, unsigned raw URLs, raw Host paths, credentials, and VCS metadata
+SHALL remain rejected.
 
 #### Scenario: Host content is installed
 
@@ -96,10 +109,19 @@ MUST NOT persist a raw Host path, URL credential, or VCS control directory.
 
 #### Scenario: Remote URL is supplied
 
-- **WHEN** `q install` receives an HTTP, SSH, or Git URL instead of a namespace
-  path
-- **THEN** v0 rejects the source as unsupported
+- **WHEN** `q install` receives an unsigned raw HTTP, SSH, or Git URL outside
+  registered signed Taps
+- **THEN** Package Service rejects the unverified URL fail-closed
 - **AND** `q` does not fetch through ambient Host network or credentials
+
+#### Scenario: Signed remote Tap package installs through isolated Fetcher with zero postinstall
+
+- **WHEN** a user approves installing `<tap>/<pkg>` from a verified signed Tap
+- **THEN** the confined network-only Fetcher downloads bounded bytes into
+  staging without reading Host files or credentials and without running any
+  package script
+- **AND** Package Service verifies TUF signatures and `tree_sha256` before
+  atomic publication and `q.lock` update
 
 ### Requirement: Source snapshots are bounded and confined
 
@@ -399,20 +421,56 @@ Independent Package Services SHALL serialize shared product-store operations and
 - **THEN** startup recovery removes the abandoned reference and finalizes eligible
   retirement while preserving references still held by other live processes
 
-### Requirement: Quartermaster is one extension hub with five package kinds
-The Package Service SHALL install, catalog, upgrade and remove packages of exactly
-five kinds, `skill`, `mcp`, `tool`, `provider` and `fileserver`, through one
-atomic lifecycle with explicit sources and deterministic identities. A manifest
-SHALL declare exactly one kind.
+### Requirement: Quartermaster manages one composable Package model
 
-#### Scenario: A mixed set of packages is installed
-- **WHEN** a user installs one package of each of the five kinds (`skill`, `mcp`, `tool`, `provider`, `fileserver`)
-- **THEN** each has a deterministic identity and independent lifecycle
-- **AND** a failed install of one leaves the others unchanged
+Package Service SHALL manage one immutable, content-addressed `Package` model
+whose `schema_version = 2` manifest composes `manuals`, `commands`, `services`
+(`ap` or `mcp`), and `llm_drivers` under one atomic lifecycle. Package Service
+SHALL normalize `schema_version = 1` manifests, bare `SKILL.md` / `commands/*.md`
+trees, and `mcp.json` imports at the edge, while keeping external Alan Apps and
+peer mounts outside Package Service.
 
-#### Scenario: A manifest declares an unknown kind
-- **WHEN** a manifest names a kind outside the five
-- **THEN** installation fails closed and the gap remains visible
+#### Scenario: Single package exports manuals, commands, and a fileserver together
+
+- **WHEN** an operator installs a v2 package declaring `manuals`, a `commands`
+  CLI entry, and an `ap` `services` entry in one `alan-package.toml`
+- **THEN** Package Service catalogs one immutable revision containing all three
+  facets under a single package ID
+- **AND** uninstalling or upgrading that package transitions all three facets
+  atomically
+
+#### Scenario: Legacy v1 manifest and bare SKILL.md normalize into unified packages
+
+- **WHEN** an operator installs a `schema_version = 1` package or a bare
+  directory containing only `SKILL.md`
+- **THEN** Package Service materializes it into the unified `Package` model
+  without mutating the source directory
+- **AND** a bare `SKILL.md` package exposes a `manuals` facet with zero runtime
+  commands or services
+
+#### Scenario: External app mount stays outside Package Service
+
+- **WHEN** an independent Alan App such as Slowpage exports `/mnt/slowpage`
+  over its own `aP` Unix socket
+- **THEN** `/mnt/slowpage` is managed through the Namespace mount layer rather
+  than registered as a Package Service catalog entry
+
+### Requirement: Unified capability index projects enabled package manuals and services into /mnt/catalog
+
+When packages are bound in `manuals` or `active` state, alan9 SHALL project
+their 1-line synopses and namespace entrypoints (`/man/<pkg>`, `/bin/<cmd>`,
+`/mnt/<id>`) into `/mnt/catalog` without injecting full manual bodies or MCP
+tool schemas into startup system prompts. Agents SHALL read full manuals and
+schemas on demand through their Process namespace.
+
+#### Scenario: Enabled packages appear concisely in /mnt/catalog without prompt bloat
+
+- **WHEN** multiple packages providing manuals, CLI commands, and services are
+  enabled on Root
+- **THEN** `/mnt/catalog` lists each package's 1-line summary and namespace
+  entrypoints
+- **AND** startup prompt construction does not inline full manual text or MCP
+  JSON schemas
 
 ### Requirement: Fileserver packages run as confined external aP services
 A `fileserver` package SHALL declare an aP-speaking service executable, wire
@@ -455,23 +513,63 @@ governance and existing grants.
 - **AND** no fileserver process is started, `/srv/<id>` is not published, and network/mount grants remain disabled until explicit `alan q enable`
 
 ### Requirement: MCP packages run as governed Processes
-An `mcp` package SHALL start its server as an ordinary Process inside the caller's
-execution boundary, and its tool calls SHALL pass through the same action policy as
-native Tools.
+
+Any package service declaring `protocol = "mcp"` SHALL run its server as a
+confined Process projected exclusively through `mcp2fs` at `/mnt/mcp/<id>/`,
+with direct prompt-injected MCP tool registration retired. Its calls SHALL pass
+through Alan's unified action policy, and floating runners (`npx`, `uvx`,
+`bunx`, `pip`) SHALL carry an explicit `unpinned_runner` risk flag in package
+status.
 
 #### Scenario: An MCP server proposes an out-of-grant write
-- **WHEN** an MCP tool call would write outside the granted mounts
+
+- **WHEN** an MCP tool call submitted via `/mnt/mcp/<id>/call` would write
+  outside the granted mounts
 - **THEN** it is denied or escalated exactly as a native Tool call would be
 
+#### Scenario: Imported MCP server mounts exclusively via mcp2fs
+
+- **WHEN** an operator imports an `mcp.json` server and activates the package
+  with `access = read_only`
+- **THEN** the server mounts at `/mnt/mcp/<id>/` with zero startup prompt tool
+  injection
+- **AND** reading `tools/<name>/schema.json` succeeds while writing `call` fails
+  closed until `access = read_write` is explicitly granted
+
+#### Scenario: Floating npx or uvx MCP command is flagged as unpinned
+
+- **WHEN** an operator imports an `mcp.json` entry whose command invokes
+  `npx -y` or `uvx`
+- **THEN** Package Service records the `unpinned_runner` risk flag on the
+  materialized revision and surfaces it in `/mnt/package/installed/<pkg>/status`
+
 ### Requirement: Provider packages register protocol adapters only
-A `provider` package SHALL register a protocol adapter that a Connection profile may
-name. Credentials SHALL remain with Host adapters and Connection Service SHALL remain
-the profile metadata owner.
+
+A package `llm_drivers` facet SHALL register wire-protocol presets backed by
+all five built-in `ProtocolDriver`s (`openai_responses`, `openai_chat`,
+`anthropic_messages`, `gemini_generate_content`, `decisions_native`), while
+custom backends MAY ship as `ap` `services` FileServers. Credentials SHALL
+remain with Host adapters and Connection Service SHALL own profile metadata.
 
 #### Scenario: A provider package is used by a profile
+
 - **WHEN** a profile selects an installed provider protocol
 - **THEN** the credential reference resolves through the Host adapter
 - **AND** the package holds no secret
+
+#### Scenario: Driver facet targeting decisions_native validates cleanly
+
+- **WHEN** a package declares an `llm_drivers` entry with
+  `protocol = "decisions_native"` or `protocol = "gemini_generate_content"`
+- **THEN** manifest validation accepts the driver and registers its preset for
+  Connection Service without embedding any secret
+
+#### Scenario: Package declares an unknown wire protocol
+
+- **WHEN** an `llm_drivers` entry names a wire protocol outside the five
+  built-in `ProtocolDriver`s
+- **THEN** installation fails closed with a diagnostic directing custom backends
+  to use an `ap` `services` FileServer
 
 ### Requirement: Quartermaster imports multi-skill community bundles cleanly
 Quartermaster `q install` SHALL materialize explicit namespace snapshots of third-party multi-skill bundles by accepting `commands/*.md` alongside `skills/`, preserving shared read-only asset folders (`playbooks/`, `references/`), ignoring unknown frontmatter keys safely, and never scanning ambient Host directories or accepting remote URLs.
@@ -497,28 +595,127 @@ Tool package manifests SHALL allow thin `argv` forwarding (`arguments = "argv"`)
 - **WHEN** a tool manifest sets `allow_network = true` with an empty `network_domains` list or embeds raw credential strings instead of a `credential_id` reference
 - **THEN** manifest validation fails closed before materialization
 
-### Requirement: Non-skill Quartermaster packages MAY export Companion Skills
-Any `tool`, `mcp`, `provider`, or `fileserver` package SHALL preserve its single functional `kind` while optionally bundling read-only Companion Skills strictly beneath its `skills/` directory (`skills/<skill-dir>/SKILL.md` or command-style `skills/<name>.md`), installed and retired atomically with the package revision. Unrelated root markdown files such as `README.md` MUST NOT be ingested as Companion Skills.
-
-#### Scenario: Fileserver package bundles setup and workflow Companion Skills
-- **WHEN** a `fileserver` package contains `skills/github-setup/SKILL.md` and top-level `README.md`
-- **THEN** Package Service records `github-setup` in the package revision's skill exports alongside its `fileserver` descriptor
-- **AND** `README.md` is not exported as a skill
-
-#### Scenario: Invalid Companion Skill fails package installation atomically
-- **WHEN** a `fileserver` or `tool` package contains malformed frontmatter or duplicate skill IDs inside `skills/`
-- **THEN** `q install` fails closed before updating catalog or Root bindings
-
 ### Requirement: System Store Root Package Bindings separate knowledge attachment from runtime activation
-Package Service SHALL maintain versioned System Store Root bindings separating `SkillsOnly` knowledge attachment from `Active` runtime capability activation (`alan q enable` / `alan q disable`, plus per-invocation `--package` / `--fileserver` overrides), rejecting Skill ID collisions fail-closed and cleaning up bindings on uninstall. Explicit `--ephemeral` invocations passing `--package` or `--fileserver` SHALL replace global Root bindings with only those explicitly named invocation packages.
+
+Package Service SHALL maintain versioned Root bindings across exactly three
+states—`catalog`, `manuals`, and `active`—migrating legacy `skills_only`,
+`mcp2fs`, and `mcp2fs_calls` records deterministically. Manual ID collisions
+SHALL fail closed, uninstall SHALL clean up bindings, and `--ephemeral` runs
+passing `--package` or `--fileserver` SHALL isolate bindings to those named
+packages only.
 
 #### Scenario: Explicit enable activates a fileserver with least-privilege defaults
-- **WHEN** an operator runs `alan q enable github-fileserver` without escalation flags
-- **THEN** the Root binding transitions to `Active` with `ReadOnly` access and `allow_network = false` unless explicitly granted
-- **AND** `alan q disable github-fileserver --keep-skills` revokes runtime activation while keeping read-only Companion Skills readable
+
+- **WHEN** an operator runs `alan q enable github-fileserver` without
+  escalation flags
+- **THEN** the Root binding transitions from `manuals` (or `catalog`) to
+  `active` with `ReadOnly` access and `allow_network = false` unless explicitly
+  granted
+- **AND** `alan q disable github-fileserver --keep-manuals` (or `--keep-skills`)
+  revokes runtime activation while keeping read-only `/man` manuals attached
 
 #### Scenario: Ephemeral workflow invocation isolates package bindings
-- **WHEN** an automated run invokes `alan -p ... --ephemeral --fileserver github-fileserver:rw:net`
-- **THEN** only the explicitly requested package and fileserver grant are bound into that invocation
+
+- **WHEN** an automated run invokes
+  `alan -p ... --ephemeral --fileserver github-fileserver:rw:net`
+- **THEN** only the explicitly requested package and fileserver grant are bound
+  into that invocation
 - **AND** unrelated interactive Root bindings are excluded from the isolated run
+
+#### Scenario: Legacy root-bindings.json migrates deterministically
+
+- **WHEN** Package Service opens a store containing legacy `skills_only`,
+  `mcp2fs`, and `mcp2fs_calls` entries
+- **THEN** `skills_only` maps to `manuals`, `mcp2fs` maps to `active`
+  (`read_only`), and `mcp2fs_calls` maps to `active` (`read_write`) without
+  broadening authority
+
+### Requirement: Signed Git-backed Taps enforce TUF role separation, TOFU, and namespace anti-typosquatting
+
+Package Service SHALL verify Git-backed Taps using Ed25519 TUF-style role
+separation (`root`, `timestamp`, `snapshot`, `targets`) with expiry, rollback,
+and freeze protection plus optional build-attestation checks. Unqualified names
+SHALL resolve only in `alan-official`; third-party Taps SHALL require explicit
+human TOFU fingerprint approval and mandatory `<tap>/<pkg>` qualification.
+
+#### Scenario: Forged, expired, or rolled-back Tap metadata fails closed
+
+- **WHEN** a remote Tap serves tampered `targets.json`, expired `timestamp.json`,
+  or a lower metadata version than previously verified
+- **THEN** Package Service rejects the sync or install before staging commit
+- **AND** existing installed packages and lock state remain unchanged
+
+#### Scenario: Third-party Tap cannot shadow an official package ID
+
+- **WHEN** a third-party Tap publishes a package attempting to claim an
+  unqualified ID or shadow an `alan-official` package without `<tap>/`
+  qualification
+- **THEN** Package Service rejects the unqualified resolution fail-closed
+- **AND** installing from the third-party Tap requires explicit `<tap>/<pkg>`
+  naming after TOFU fingerprint approval
+
+### Requirement: Content-addressed q.lock pins exact package revisions and provenance
+
+Package Service SHALL persist a canonical content-addressed lock record
+surfaced read-only at `/mnt/package/lock` capturing `{tap, id, version,
+source_url, commit, tree_sha256, signer_key_id, attestation}` for every
+installed package. `q verify` and `q sync --locked` SHALL recompute normalized
+tree digests and fail closed on any mismatch.
+
+#### Scenario: Tampered remote artifact fails tree_sha256 verification against q.lock
+
+- **WHEN** a remote mirror serves different content bytes for a previously
+  locked package version during `q sync --locked`
+- **THEN** digest verification against `q.lock`'s `tree_sha256` fails closed
+- **AND** the tampered payload is discarded without modifying the catalog
+
+### Requirement: Install Capability Bill and Upgrade Permission-Diff Gate block silent privilege escalation
+
+Quartermaster SHALL present a deterministic **Capability Bill** (facets,
+`network_domains`, `required_secrets`, mount access, and risk flags) before
+install. On upgrade, Package Service SHALL diff old and new bills; any
+capability expansion SHALL fail closed by holding runtime activation until a
+human reviews the diff and explicitly re-approves.
+
+#### Scenario: Capability-expanding upgrade pauses for explicit human re-approval
+
+- **WHEN** an active read-only `manuals` or `services` package publishes an
+  upgrade that adds a new outbound domain, a `commands` binary, or `read_write`
+  access
+- **THEN** Package Service holds runtime activation and surfaces the exact
+  Permission Diff for human review
+- **AND** the widened capability does not execute until the operator explicitly
+  re-approves it
+
+#### Scenario: Patch upgrade with identical or narrower capabilities upgrades cleanly
+
+- **WHEN** a verified signed upgrade keeps the exact same or narrower
+  Capability Bill
+- **THEN** the upgrade commits atomically without requiring re-escalation
+- **AND** `q.lock` updates to the new signed `tree_sha256`
+
+### Requirement: Manual upgrades and Agent-initiated package actions enforce prompt-injection defenses
+
+Manuals under `/man` SHALL remain non-authoritative knowledge. Materialization
+SHALL reject disallowed control characters and Unicode bidirectional override
+sequences in `/man` files and expose diffs on upgrade. Agents MAY `search`,
+`inspect`, and `stage` remote packages, while committing untrusted packages or
+widening grants SHALL require explicit human confirmation.
+
+#### Scenario: Manual containing Unicode bidi override characters is rejected
+
+- **WHEN** a package revision includes a `/man` markdown file containing
+  Unicode bidirectional override characters
+- **THEN** materialization fails closed with a text-hygiene diagnostic
+- **AND** no revision is published into the catalog
+
+#### Scenario: Agent stages a user-requested package but cannot silently install or enable it
+
+- **WHEN** a user asks Alan to install a remote package from a Tap and the
+  Agent runs `q stage <tap>/<pkg>`
+- **THEN** Package Service fetches through the isolated Fetcher, verifies
+  signatures, computes the Capability Bill, and raises a human confirmation
+  request
+- **AND** the package is neither committed nor activated until the human
+  explicitly approves
 

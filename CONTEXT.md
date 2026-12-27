@@ -43,12 +43,13 @@ implicitly. Its mountable control surface is published at `/srv/package`.
 **Quartermaster / `q`** — The product name and `/bin/q` command for package
 management. `q` is an ordinary Process over the Package Service file surface;
 it is not a Host command plane or a second package authority.
-Current canonical contract spans five package kinds; accepted direction
-(ADR-0074, tracked in OpenSpec Phases 1A–2) unifies Quartermaster onto one
-composable `Package` model (`manuals`, `commands`, `services` with mandatory
-`mcp2fs`, and `llm_drivers`), an expanded `/mnt/package` `aP` tree, a
-first-class `Quartermaster` Desktop Tile, and signed TUF/Git-backed remote
-distribution. Installing a package grants no authority, credential, or mount.
+Quartermaster implements [ADR-0074](docs/adr/0074-unified-quartermaster-package-model-app-and-signed-distribution.md):
+one composable `Package` model (`manuals`, `commands`, `services` with mandatory
+`mcp2fs`, and `llm_drivers`), an expanded `/mnt/package` `aP` tree, first-class
+`Quartermaster` (`/mnt/package`) and `Memory` (`/mnt/mem`) Desktop Tiles, and
+signed TUF/Git-backed remote distribution with `q.lock` pinning and
+Permission-Diff gating. Installing a package grants no authority, credential,
+or mount.
 
 **First-party provider** — A built-in provider preset:
 OpenAI Responses/Codex, ChatGPT, Google Cloud Vertex AI, OpenRouter, and the
