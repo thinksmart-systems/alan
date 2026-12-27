@@ -1,50 +1,52 @@
 name-template: "v$RESOLVED_VERSION"
 tag-template: "v$RESOLVED_VERSION"
-change-template: "- $TITLE (#$NUMBER) @$AUTHOR"
-
-version-resolver:
-  major:
-    labels:
-      - semver:major
-  minor:
-    labels:
-      - semver:minor
-  patch:
-    labels:
-      - semver:patch
-  default: patch
+change-template: "- $CHANGE_TITLE ($CHANGE_REFERENCE) @$CHANGE_AUTHOR"
 
 categories:
-  - title: "Runtime"
-    labels:
-      - area/runtime
-  - title: "Protocol"
-    labels:
-      - area/protocol
-  - title: "LLM"
-    labels:
-      - area/llm
-  - title: "Tools"
-    labels:
-      - area/tools
-  - title: "CLI and Host"
-    labels:
-      - area/cli-host
-  - title: "TUI"
-    labels:
-      - area/tui
-  - title: "Documentation"
-    labels:
-      - area/docs
-  - title: "CI and Automation"
-    labels:
-      - area/ci
-  - title: "Dependencies"
-    labels:
-      - dependencies
+  - type: pre-exclude
+    when:
+      label: skip-changelog
 
-exclude-labels:
-  - skip-changelog
+  - type: version-resolver
+    semver-increment: major
+    when:
+      label: semver:major
+  - type: version-resolver
+    semver-increment: minor
+    when:
+      label: semver:minor
+  - type: version-resolver
+    semver-increment: patch
+    when:
+      label: semver:patch
+
+  - title: "Runtime"
+    when:
+      label: area/runtime
+  - title: "Protocol"
+    when:
+      label: area/protocol
+  - title: "LLM"
+    when:
+      label: area/llm
+  - title: "Tools"
+    when:
+      label: area/tools
+  - title: "CLI and Host"
+    when:
+      label: area/cli-host
+  - title: "TUI"
+    when:
+      label: area/tui
+  - title: "Documentation"
+    when:
+      label: area/docs
+  - title: "CI and Automation"
+    when:
+      label: area/ci
+  - title: "Dependencies"
+    when:
+      label: dependencies
 
 template: |
   ## Changes
