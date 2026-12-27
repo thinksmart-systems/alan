@@ -9,96 +9,12 @@ use crate::host_runner::ManagedHost;
 use crate::state::{Link, Store, spawn_detached};
 use crate::worker::Intent;
 
-use super::ap_client::{FileserverGrantDirDto, preview_mcp_json_local, set_host_secret_via_stdin};
+use super::ap_client::{preview_mcp_json_local, set_host_secret_via_stdin};
+use super::inspector::record_effective_at_boot;
 use super::types::{
-    BindingMode, FacetFilter, InstallSourceTab, InstalledPackageView, MountAccess,
-    QuartermasterIntent, QuartermasterOp, QuartermasterUpdate,
+    BindingMode, FacetFilter, InstallSourceTab, MountAccess, QuartermasterIntent, QuartermasterOp,
+    QuartermasterUpdate,
 };
-
-/// Snapshot of a package's root binding observed when first attached to the current Host boot.
-/// Root package bindings are applied at Host boot (`apply_root_package_bindings`), so edits
-/// update saved configuration pending a Host restart rather than hot-reloading live services.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EffectiveBindingSnapshot {
-    pub mode: BindingMode,
-    pub access: MountAccess,
-    pub allow_network: bool,
-    pub grant_dirs: Vec<FileserverGrantDirDto>,
-    pub allow_local_unix_sockets: bool,
-    pub revision: String,
-}
-
-impl EffectiveBindingSnapshot {
-    pub fn from_pkg(pkg: &InstalledPackageView) -> Self {
-        Self {
-            mode: pkg.binding.mode,
-            access: pkg.binding.access,
-            allow_network: pkg.binding.allow_network,
-            grant_dirs: pkg.binding.grant_dirs.clone(),
-            allow_local_unix_sockets: pkg.binding.allow_local_unix_sockets,
-            revision: pkg.manifest.revision.clone(),
-        }
-    }
-
-    pub fn summary(&self) -> String {
-        let net = if self.allow_network {
-            "Network allowed"
-        } else {
-            "Confined"
-        };
-        let acc = match self.access {
-            MountAccess::ReadOnly => "ReadOnly",
-            MountAccess::ReadWrite => "ReadWrite",
-        };
-        match self.mode {
-            BindingMode::Active => {
-                let mut parts = vec![format!("Active · {acc} · {net}")];
-                if !self.grant_dirs.is_empty() {
-                    parts.push(format!("{} dir grant(s)", self.grant_dirs.len()));
-                }
-                if self.allow_local_unix_sockets {
-                    parts.push("Unix sockets".into());
-                }
-                parts.join(" · ")
-            }
-            BindingMode::Manuals => "Manuals (RO /man)".into(),
-            BindingMode::Catalog => "Catalog (disabled)".into(),
-        }
-    }
-}
-
-fn record_effective_at_boot(
-    by_boot: &mut std::collections::BTreeMap<
-        String,
-        std::collections::BTreeMap<String, Option<EffectiveBindingSnapshot>>,
-    >,
-    key: &str,
-    packages: &[InstalledPackageView],
-) {
-    match by_boot.get_mut(key) {
-        None => {
-            let initial = packages
-                .iter()
-                .map(|pkg| {
-                    let snap = pkg
-                        .binding_known()
-                        .then(|| EffectiveBindingSnapshot::from_pkg(pkg));
-                    (pkg.id.clone(), snap)
-                })
-                .collect();
-            by_boot.insert(key.to_string(), initial);
-        }
-        Some(boot_map) => {
-            for pkg in packages {
-                if pkg.binding_known()
-                    && let Some(slot @ None) = boot_map.get_mut(&pkg.id)
-                {
-                    *slot = Some(EffectiveBindingSnapshot::from_pkg(pkg));
-                }
-            }
-        }
-    }
-}
 
 /// Classification of whether a bound Host shares this workstation's canonical local System/Host Store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -352,9 +268,16 @@ impl Store {
     }
 
     /// Fetch installed packages for `key` into the per-Host cache without rebinding or mutating
-    /// Quartermaster's currently displayed Host (used by Composer slash suggestions).
+    /// Quartermaster's currently displayed Host (deduplicated while in flight).
     pub(crate) fn fetch_quartermaster_packages_for_boot_cache(&self, key: String) {
         if !self.is_live_boot_key(&key) {
+            return;
+        }
+        let mut started = false;
+        self.quartermaster.update(|qm| {
+            started = qm.host_packages_in_flight.insert(key.clone());
+        });
+        if !started {
             return;
         }
         self.send(Intent::Quartermaster(QuartermasterIntent {
@@ -368,6 +291,7 @@ impl Store {
     pub(crate) fn clear_quartermaster_host_cache(&self, key: &str) {
         self.quartermaster.update(|qm| {
             qm.packages_by_boot.remove(key);
+            qm.host_packages_in_flight.remove(key);
             qm.effective_at_boot_by_boot.remove(key);
             if qm.bound_boot.as_deref() == Some(key) {
                 qm.mutating = false;
@@ -822,6 +746,7 @@ impl Store {
                         qm.manual_loading = true;
                         auto_read = Some((sel_id, first_man));
                     }
+                    qm.host_packages_in_flight.remove(&key);
                     qm.packages_by_boot.insert(key, packages.clone());
                     qm.packages = packages;
                 });
@@ -830,12 +755,22 @@ impl Store {
                 }
             }
             QuartermasterUpdate::HostPackagesLoaded { key, packages } => {
-                if !self.is_live_boot_key(&key) {
-                    return;
-                }
+                let live = self.is_live_boot_key(&key);
                 self.quartermaster.update(|qm| {
-                    record_effective_at_boot(&mut qm.effective_at_boot_by_boot, &key, &packages);
-                    qm.packages_by_boot.insert(key, packages);
+                    qm.host_packages_in_flight.remove(&key);
+                    if live {
+                        record_effective_at_boot(
+                            &mut qm.effective_at_boot_by_boot,
+                            &key,
+                            &packages,
+                        );
+                        qm.packages_by_boot.insert(key, packages);
+                    }
+                });
+            }
+            QuartermasterUpdate::HostPackagesFailed { key } => {
+                self.quartermaster.update(|qm| {
+                    qm.host_packages_in_flight.remove(&key);
                 });
             }
             QuartermasterUpdate::PackagesError {

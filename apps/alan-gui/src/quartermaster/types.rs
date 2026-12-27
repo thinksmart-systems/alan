@@ -798,7 +798,7 @@ impl StagePreviewItem {
     }
 }
 
-pub use super::store::EffectiveBindingSnapshot;
+pub use super::inspector::EffectiveBindingSnapshot;
 
 /// UI state owned by the `Quartermaster` (`/mnt/package`) Desktop Tile.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -806,6 +806,7 @@ pub struct QuartermasterState {
     pub bound_boot: Option<String>,
     pub packages: Vec<InstalledPackageView>,
     pub packages_by_boot: std::collections::BTreeMap<String, Vec<InstalledPackageView>>,
+    pub host_packages_in_flight: std::collections::BTreeSet<String>,
     /// Per-Host first-observed binding snapshots (`boot_key -> package_id -> Option<snapshot>`),
     /// where `None` marks a boot-time package whose `binding.json` has not yet been read cleanly.
     /// Retained across Quartermaster Host switches and purged only on disconnect/detach.
@@ -959,6 +960,9 @@ pub enum QuartermasterUpdate {
     HostPackagesLoaded {
         key: String,
         packages: Vec<InstalledPackageView>,
+    },
+    HostPackagesFailed {
+        key: String,
     },
     PackagesError {
         key: String,

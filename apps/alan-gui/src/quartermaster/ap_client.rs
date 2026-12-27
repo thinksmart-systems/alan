@@ -503,13 +503,10 @@ pub(crate) async fn events_tail(
 }
 
 /// Convert a withheld [`QuartermasterIntent`] into a matching failure update so UI flags unblock.
-pub(crate) fn reject_intent(
-    intent: QuartermasterIntent,
-    message: String,
-) -> Option<QuartermasterUpdate> {
+pub(crate) fn reject_intent(intent: QuartermasterIntent, message: String) -> QuartermasterUpdate {
     let QuartermasterIntent { key, op } = intent;
-    let update = match op {
-        QuartermasterOp::FetchHostPackages => return None,
+    match op {
+        QuartermasterOp::FetchHostPackages => QuartermasterUpdate::HostPackagesFailed { key },
         QuartermasterOp::Refresh { request_seq } => QuartermasterUpdate::PackagesError {
             key,
             request_seq,
@@ -548,8 +545,7 @@ pub(crate) fn reject_intent(
             installed_ids: Vec::new(),
             refresh: false,
         },
-    };
-    Some(update)
+    }
 }
 
 /// Handle one [`QuartermasterIntent`] inside the attached `aP` worker loop.
@@ -561,7 +557,11 @@ pub(crate) async fn handle_intent(
 ) {
     let QuartermasterIntent { key, op } = intent;
     if key != session.boot_id {
-        if !matches!(op, QuartermasterOp::FetchHostPackages) {
+        if matches!(op, QuartermasterOp::FetchHostPackages) {
+            let _ = updates.send(Update::Quartermaster(
+                QuartermasterUpdate::HostPackagesFailed { key },
+            ));
+        } else {
             let _ = updates.send(Update::Quartermaster(QuartermasterUpdate::OpResult {
                 key,
                 ok: false,
@@ -574,13 +574,23 @@ pub(crate) async fn handle_intent(
     }
 
     match op {
-        QuartermasterOp::FetchHostPackages => {
-            if let Ok(packages) = read_installed_packages(&session.shell).await {
+        QuartermasterOp::FetchHostPackages => match read_installed_packages(&session.shell).await {
+            Ok(packages) => {
                 let _ = updates.send(Update::Quartermaster(
                     QuartermasterUpdate::HostPackagesLoaded { key, packages },
                 ));
             }
-        }
+            Err(err) => {
+                tracing::debug!(
+                    boot = %key,
+                    error = %err,
+                    "background Host package-cache fetch failed"
+                );
+                let _ = updates.send(Update::Quartermaster(
+                    QuartermasterUpdate::HostPackagesFailed { key },
+                ));
+            }
+        },
         QuartermasterOp::Refresh { request_seq } => {
             match read_installed_packages(&session.shell).await {
                 Ok(packages) => {
@@ -931,5 +941,44 @@ mod bounded_read_tests {
             .await
             .expect_err("oversized file must fail closed via read_range_bounded");
         assert!(err.to_string().contains("BadRequest"));
+    }
+
+    #[tokio::test]
+    async fn fetch_host_packages_emits_host_packages_failed_on_error_and_reject() {
+        let rejected = reject_intent(
+            QuartermasterIntent {
+                key: "boot-reject".into(),
+                op: QuartermasterOp::FetchHostPackages,
+            },
+            "disconnected".into(),
+        );
+        assert!(matches!(
+            rejected,
+            QuartermasterUpdate::HostPackagesFailed { key } if key == "boot-reject"
+        ));
+
+        let shell = Shell::new(InProcessTransport::new(Arc::new(MemFs::writable())));
+        let session = Session {
+            shell,
+            boot_id: "boot-err".into(),
+            runtime_dir: std::path::PathBuf::new(),
+        };
+        let dirty = Notify::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        handle_intent(
+            &session,
+            QuartermasterIntent {
+                key: "boot-err".into(),
+                op: QuartermasterOp::FetchHostPackages,
+            },
+            &dirty,
+            &tx,
+        )
+        .await;
+        assert!(matches!(
+            rx.try_recv().expect("HostPackagesFailed update"),
+            Update::Quartermaster(QuartermasterUpdate::HostPackagesFailed { key })
+                if key == "boot-err"
+        ));
     }
 }

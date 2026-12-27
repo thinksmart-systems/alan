@@ -459,7 +459,7 @@ fn bind_popover_nav_keys(
     });
 }
 
-pub(super) fn composer(store: Store) -> View {
+pub(crate) fn composer(store: Store) -> View {
     let draft_parts = use_part::<InputParts>(ids::COMPOSER_DRAFT);
     let input_ref = draft_parts
         .as_ref()
@@ -518,22 +518,26 @@ pub(super) fn composer(store: Store) -> View {
     effect(move || {
         let cur = store.draft.get();
         let target_boot = composer_target_boot_key(store);
-        if cur.trim_start().starts_with('/')
-            && let Some(boot_key) = target_boot
-            && store.is_live_boot_key(&boot_key)
-        {
-            let has_cache = store.quartermaster.with_untracked(|qm| {
-                qm.packages_by_boot.contains_key(&boot_key)
-                    || (qm.bound_boot.as_deref() == Some(boot_key.as_str())
-                        && !qm.packages.is_empty())
-            });
-            if !has_cache
-                && requested_package_boots
-                    .borrow_mut()
-                    .insert(boot_key.clone())
+        if cur.trim_start().starts_with('/') {
+            if let Some(boot_key) = target_boot
+                && store.is_live_boot_key(&boot_key)
             {
-                store.fetch_quartermaster_packages_for_boot_cache(boot_key);
+                let needs_fetch = store.quartermaster.with_untracked(|qm| {
+                    !qm.packages_by_boot.contains_key(&boot_key)
+                        && !qm.host_packages_in_flight.contains(&boot_key)
+                        && !(qm.bound_boot.as_deref() == Some(boot_key.as_str())
+                            && !qm.packages.is_empty())
+                });
+                if needs_fetch
+                    && requested_package_boots
+                        .borrow_mut()
+                        .insert(boot_key.clone())
+                {
+                    store.fetch_quartermaster_packages_for_boot_cache(boot_key);
+                }
             }
+        } else {
+            requested_package_boots.borrow_mut().clear();
         }
         if slash_selected.get_untracked() != 0 {
             spawn(async move {

@@ -884,4 +884,106 @@ mod composer_cache_tests {
         });
         harness.flush_tasks();
     }
+
+    #[test]
+    fn composer_package_cache_fetch_deduplicates_in_flight_and_retries_after_failure() {
+        let (mut harness, (store, mut rx)) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            let rx = store.record_intents();
+            crate::desktop::install(store);
+            (crate::canvas::composer::composer(store), (store, rx))
+        });
+
+        harness.with_agent(move |_| {
+            let host = crate::agent_bridge::tests::mock_live_instance(
+                "boot-retry",
+                "/agent/1",
+                "/agent/1",
+            );
+            store.instances.set(vec![host]);
+            store.select_instance("boot-retry");
+        });
+        harness.flush_tasks();
+        while rx.try_recv().is_ok() {}
+
+        // 1. Opening a slash query dispatches FetchHostPackages and marks the Host in-flight.
+        harness.with_agent(move |_| store.draft.set("/".into()));
+        harness.flush_tasks();
+        assert!(matches!(
+            rx.try_recv().expect("initial FetchHostPackages"),
+            Intent::Quartermaster(qm)
+                if qm.key == "boot-retry" && matches!(qm.op, QuartermasterOp::FetchHostPackages)
+        ));
+        harness.with_agent(move |_| {
+            assert!(
+                store
+                    .quartermaster
+                    .with_untracked(|qm| qm.host_packages_in_flight.contains("boot-retry"))
+            );
+            // 2. Typing within the same slash session or calling directly while in-flight deduplicates.
+            store.draft.set("/al".into());
+            store.fetch_quartermaster_packages_for_boot_cache("boot-retry".into());
+        });
+        harness.flush_tasks();
+        assert!(rx.try_recv().is_err(), "in-flight fetch must deduplicate");
+
+        // 3. Transient failure clears in-flight silently (zero toast/error) and does NOT tight-loop
+        //    within the same open slash session.
+        harness.with_agent(move |_| {
+            store.apply_quartermaster_update(QuartermasterUpdate::HostPackagesFailed {
+                key: "boot-retry".into(),
+            });
+            assert!(
+                !store
+                    .quartermaster
+                    .with_untracked(|qm| qm.host_packages_in_flight.contains("boot-retry"))
+            );
+            assert!(store.toast.get_untracked().is_none());
+            assert!(store.quartermaster.with_untracked(|qm| qm.error.is_none()));
+            store.draft.set("/alp".into());
+        });
+        harness.flush_tasks();
+        assert!(
+            rx.try_recv().is_err(),
+            "same open slash session must not tight-loop retries after failure"
+        );
+
+        // 4. Closing the slash popover and opening a new `/` query retries cleanly.
+        harness.with_agent(move |_| store.draft.set(String::new()));
+        harness.flush_tasks();
+        harness.with_agent(move |_| store.draft.set("/".into()));
+        harness.flush_tasks();
+        assert!(matches!(
+            rx.try_recv().expect("retry FetchHostPackages on next slash"),
+            Intent::Quartermaster(qm)
+                if qm.key == "boot-retry" && matches!(qm.op, QuartermasterOp::FetchHostPackages)
+        ));
+
+        // 5. Closing & reopening `/` while the retry is STILL in-flight deduplicates via in-flight set.
+        harness.with_agent(move |_| store.draft.set(String::new()));
+        harness.flush_tasks();
+        harness.with_agent(move |_| store.draft.set("/".into()));
+        harness.flush_tasks();
+        assert!(
+            rx.try_recv().is_err(),
+            "reopening `/` while fetch is still in-flight must not emit a duplicate"
+        );
+
+        // 6. Successful HostPackagesLoaded populates cache, clears in-flight, and feeds autocomplete.
+        harness.with_agent(move |_| {
+            store.apply_quartermaster_update(QuartermasterUpdate::HostPackagesLoaded {
+                key: "boot-retry".into(),
+                packages: vec![mk_pkg("alpha-pkg", "alpha/SKILL.md")],
+            });
+            assert!(
+                !store
+                    .quartermaster
+                    .with_untracked(|qm| qm.host_packages_in_flight.contains("boot-retry"))
+            );
+            let hits = crate::canvas::composer::slash_popover_items(store, "/alp");
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].0, "/alpha");
+        });
+        harness.flush_tasks();
+    }
 }

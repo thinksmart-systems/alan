@@ -8,8 +8,94 @@ use crate::agent_bridge::ids;
 use crate::components::*;
 use crate::state::Store;
 
+use super::ap_client::FileserverGrantDirDto;
 use super::list::binding_pill;
 use super::types::{BindingMode, InstalledPackageView, MountAccess};
+
+/// Snapshot of a package's root binding observed when first attached to the current Host boot.
+/// Root package bindings are applied at Host boot (`apply_root_package_bindings`), so edits
+/// update saved configuration pending a Host restart rather than hot-reloading live services.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectiveBindingSnapshot {
+    pub mode: BindingMode,
+    pub access: MountAccess,
+    pub allow_network: bool,
+    pub grant_dirs: Vec<FileserverGrantDirDto>,
+    pub allow_local_unix_sockets: bool,
+    pub revision: String,
+}
+
+impl EffectiveBindingSnapshot {
+    pub fn from_pkg(pkg: &InstalledPackageView) -> Self {
+        Self {
+            mode: pkg.binding.mode,
+            access: pkg.binding.access,
+            allow_network: pkg.binding.allow_network,
+            grant_dirs: pkg.binding.grant_dirs.clone(),
+            allow_local_unix_sockets: pkg.binding.allow_local_unix_sockets,
+            revision: pkg.manifest.revision.clone(),
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        let net = if self.allow_network {
+            "Network allowed"
+        } else {
+            "Confined"
+        };
+        let acc = match self.access {
+            MountAccess::ReadOnly => "ReadOnly",
+            MountAccess::ReadWrite => "ReadWrite",
+        };
+        match self.mode {
+            BindingMode::Active => {
+                let mut parts = vec![format!("Active · {acc} · {net}")];
+                if !self.grant_dirs.is_empty() {
+                    parts.push(format!("{} dir grant(s)", self.grant_dirs.len()));
+                }
+                if self.allow_local_unix_sockets {
+                    parts.push("Unix sockets".into());
+                }
+                parts.join(" · ")
+            }
+            BindingMode::Manuals => "Manuals (RO /man)".into(),
+            BindingMode::Catalog => "Catalog (disabled)".into(),
+        }
+    }
+}
+
+pub(super) fn record_effective_at_boot(
+    by_boot: &mut std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, Option<EffectiveBindingSnapshot>>,
+    >,
+    key: &str,
+    packages: &[InstalledPackageView],
+) {
+    match by_boot.get_mut(key) {
+        None => {
+            let initial = packages
+                .iter()
+                .map(|pkg| {
+                    let snap = pkg
+                        .binding_known()
+                        .then(|| EffectiveBindingSnapshot::from_pkg(pkg));
+                    (pkg.id.clone(), snap)
+                })
+                .collect();
+            by_boot.insert(key.to_string(), initial);
+        }
+        Some(boot_map) => {
+            for pkg in packages {
+                if pkg.binding_known()
+                    && let Some(slot @ None) = boot_map.get_mut(&pkg.id)
+                {
+                    *slot = Some(EffectiveBindingSnapshot::from_pkg(pkg));
+                }
+            }
+        }
+    }
+}
 
 pub(super) fn render_inspector(store: Store) -> View {
     let selected = computed(move || {
