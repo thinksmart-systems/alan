@@ -310,6 +310,16 @@ pub fn spawn_controller_bridge(
                                         progress.status_banner = Some("Sending…".into());
                                         on_state(progress);
                                     }
+                                    use crate::controller::history::{HistoryAction, HistoryPanel};
+                                    if let UiAction::History(HistoryAction::Open | HistoryAction::Confirm(_)) = &other {
+                                        let mut progress = controller.ui_state();
+                                        progress.history = if matches!(other, UiAction::History(HistoryAction::Open)) {
+                                            HistoryPanel::Loading
+                                        } else {
+                                            HistoryPanel::Switching
+                                        };
+                                        on_state(progress);
+                                    }
                                     let next_state = tokio::select! {
                                         biased;
                                         _ = disconnect_rx.changed() => continue,

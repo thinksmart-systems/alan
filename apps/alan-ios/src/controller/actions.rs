@@ -152,6 +152,7 @@ impl AlanIosController {
     pub fn ui_state(&self) -> crate::views::MobileUiState {
         crate::views::MobileUiState {
             route: self.route.clone(),
+            history: self.history.clone(),
             host_label: self
                 .paired_host
                 .as_ref()
@@ -184,6 +185,10 @@ impl AlanIosController {
             return self.ui_state();
         }
         let result: Result<()> = match action {
+            UiAction::History(action) => {
+                self.history_action(action).await;
+                Ok(())
+            }
             UiAction::NavigateHome => {
                 self.route = MobileRoute::Home;
                 self.recover_retired_guidance();
