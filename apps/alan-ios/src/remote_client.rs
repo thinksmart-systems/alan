@@ -2,7 +2,7 @@
 //!
 //! Speaks `alan/pair/1` (with M3 `owner_mobile`, `apns_token`, `wake_secret`,
 //! and `wake_bridge_url` fields) and `alan/ap/1` (`bootstrap` -> `/new/clone`
-//! -> `handoff` and `/leases/<lease_id>/pid` -> `attach <lease_id>`).
+//! -> `handoff` and `/leases/<lease_id>/{status,pid}` -> `attach <lease_id>`).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -10,7 +10,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 
-use alan_ap::{ImportedFileServer, InProcessTransport};
+use alan_ap::{ErrorCode, ImportedFileServer, InProcessTransport};
 use alan_shell::Shell;
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
@@ -357,7 +357,7 @@ pub trait RemoteNamespaceConnector: Send + Sync {
     ) -> Result<Option<String>>;
 
     /// Connect to a paired host over `alan/ap/1`, either bootstrapping a fresh lease
-    /// or reattaching an existing `lease_id` via `/leases/<id>/pid`.
+    /// or reattaching an existing `lease_id` via `/leases/<id>/{status,pid}`.
     async fn attach(
         &self,
         device_key_seed: [u8; 32],
@@ -613,6 +613,10 @@ impl RemoteNamespaceConnector for IrohApConnector {
 
             let imported = Arc::new(ImportedFileServer::new(attach_reader, attach_send));
             let shell = Shell::new(InProcessTransport::new(imported));
+            // The notification prompt and the host's registration call may
+            // outlive the handshake. Never delay opening the live namespace.
+            #[cfg(target_os = "ios")]
+            tokio::spawn(register_wake_on_attach(conn.clone()));
             let conn_close = conn.clone();
             let ep_close = endpoint.clone();
             let hook: Box<dyn FnOnce() + Send> = Box::new(move || {
@@ -651,6 +655,38 @@ impl RemoteNamespaceConnector for IrohApConnector {
             }
         }
     }
+}
+
+#[cfg(target_os = "ios")]
+async fn register_wake_on_attach(conn: Connection) {
+    let register = async {
+        let Some(token) = crate::platform_ios::await_apns_registration().await else {
+            return;
+        };
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
+            let (mut send, mut recv) = conn.open_bi().await?;
+            send.write_all(&wake_registration_header(&token)?).await?;
+            send.finish()?;
+            let reply = recv.read_to_end(MAX_STREAM_HEADER_BYTES).await?;
+            ensure!(reply == b"ok\n", "host did not enable wake notifications");
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+        if !matches!(result, Ok(Ok(()))) {
+            tracing::warn!("wake registration unavailable; ordinary attachment is unaffected");
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = conn.closed() => {},
+        _ = register => {},
+    }
+}
+
+#[cfg(any(target_os = "ios", test))]
+pub(crate) fn wake_registration_header(token: &str) -> Result<Vec<u8>> {
+    let token = validate_apns_token(token)?;
+    Ok(format!("wake-register {token}\n").into_bytes())
 }
 
 async fn perform_remote_bootstrap(conn: &Connection) -> Result<HandoffReceiptPayload> {
@@ -706,10 +742,33 @@ async fn verify_reattachable_lease(conn: &Connection, lease_id: &str) -> Result<
     );
     let imported = Arc::new(ImportedFileServer::new(reader, send));
     let shell = Shell::new(InProcessTransport::new(imported));
-    let raw_pid = shell
-        .cat(&format!("/leases/{lease_id}/pid"))
-        .await
-        .map_err(|code| anyhow::anyhow!("lease `{lease_id}` not reattachable: {code:?}"))?;
+    // A retained terminal lease still has a readable pid. Read both files on
+    // this bootstrap stream without adding another round trip on the relay.
+    let status_path = format!("/leases/{lease_id}/status");
+    let pid_path = format!("/leases/{lease_id}/pid");
+    let (status, pid) = tokio::join!(shell.cat(&status_path), shell.cat(&pid_path));
+    checked_lease_pid(status, pid)
+}
+
+fn checked_lease_pid(
+    status: Result<Vec<u8>, ErrorCode>,
+    pid: Result<Vec<u8>, ErrorCode>,
+) -> Result<u64> {
+    if matches!(pid, Err(ErrorCode::NoAccess)) {
+        anyhow::bail!("remote lease access denied: NoAccess");
+    }
+    match status {
+        Ok(bytes) => match bytes.trim_ascii() {
+            b"active" | b"detached" => {}
+            b"expired" => anyhow::bail!("remote lease expired"),
+            b"revoked" => anyhow::bail!("remote lease revoked"),
+            _ => anyhow::bail!("invalid remote lease status"),
+        },
+        // A peer without a status file still needs the pid and Host attach checks.
+        Err(ErrorCode::NotFound) => {}
+        Err(code) => anyhow::bail!("remote lease status unavailable: {code:?}"),
+    }
+    let raw_pid = pid.map_err(|code| anyhow::anyhow!("remote lease not reattachable: {code:?}"))?;
     String::from_utf8(raw_pid)?
         .trim()
         .parse::<u64>()
@@ -866,3 +925,7 @@ fn percent_decode(raw: &str) -> Result<String> {
     }
     String::from_utf8(out).context("invalid UTF-8 in pairing token hint")
 }
+
+#[cfg(test)]
+#[path = "remote_client_lease_tests.rs"]
+mod lease_tests;

@@ -87,6 +87,7 @@ dependencies = [
  "hex",
  "iroh",
  "nsh-core",
+ "nsh-platform-apple",
  "nsh-platform-ios",
  "nsh-platform-macos",
  "nsh-ui-sdk",

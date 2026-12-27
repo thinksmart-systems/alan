@@ -291,6 +291,11 @@ impl AlanIosController {
     pub async fn pair_with_raw_token(&mut self, raw_token: &str) -> Result<PairedHost> {
         let token = PairingToken::parse(raw_token)?;
         let device_key = self.platform.load_or_create_device_key()?;
+        // Native registration runs on the authenticated attachment. This also
+        // supports upgrades and keeps notification prompts off the pairing path.
+        #[cfg(target_os = "ios")]
+        let apns_token: Option<String> = None;
+        #[cfg(not(target_os = "ios"))]
         let apns_token = self.platform.register_apns_token()?;
         let (effective_apns, wake_secret) = match apns_token.as_deref() {
             Some(apns) => {
@@ -845,15 +850,24 @@ pub fn humanize_pairing_error(err: &anyhow::Error) -> String {
     }
 }
 
+fn access_denied(err: &anyhow::Error) -> bool {
+    let message = format!("{err:#}").to_ascii_lowercase();
+    [
+        "noaccess",
+        "revoked",
+        "no_access",
+        "unpaired peer",
+        "unauthorized",
+    ]
+    .iter()
+    .any(|text| message.contains(text))
+}
+
 fn is_stale_lease_error(err: &anyhow::Error) -> bool {
     let msg = err.to_string().to_ascii_lowercase();
-    msg.contains("not reattachable")
-        || msg.contains("notfound")
-        || msg.contains("not found")
-        || msg.contains("noaccess")
-        || msg.contains("expired")
-        || msg.contains("revoked")
-        || msg.contains("lease attachment rejected")
+    !access_denied(err)
+        && msg.contains("lease")
+        && (msg.contains("notfound") || msg.contains("not found") || msg.contains("expired"))
 }
 
 /// Match a Yield card against either a qualified `<agent_id>:<request_id>` wake handle

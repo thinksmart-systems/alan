@@ -5,9 +5,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 CARGO_TOML="$APP_DIR/Cargo.toml"
 
-MODE="" IPA_PATH="" APP_PATH="" OUT_DIR="/tmp/alan-ios-ota" TS_FQDN=""
+MODE="" IPA_PATH="" APP_PATH="" OUT_DIR="/tmp/alan-ios-ota" TS_FQDN="" BASE_PATH=""
 TITLE="Alan" VERSION="" BUNDLE_ID="systems.thinksmart.alan.ios"
-TEAM_ID="" PROFILE_PATH="" SIGN_IDENTITY=""
+TEAM_ID="" PROFILE_PATH="" SIGN_IDENTITY="" APS_ENVIRONMENT=""
 GENERATE_ONLY=0 NO_SERVE=0 STAGE_DIR=""
 
 cleanup() { if [[ -n "$STAGE_DIR" && -d "$STAGE_DIR" ]]; then rm -rf "$STAGE_DIR"; fi; }
@@ -22,11 +22,13 @@ Usage: ota-tailscale.sh (--ipa <path> | --app <path> | --build) [options]
   --ipa <path> | --app <path> | --build   Input mode (existing .ipa, .app, or cargo build)
   --out-dir <dir>       Output dir (default: /tmp/alan-ios-ota)
   --ts-fqdn <fqdn>      Tailscale FQDN (auto-detected via tailscale status --json)
+  --base-path /name     Generate URLs for a private subdirectory (--generate-only)
   --title <title>       Display title (default: Alan)
   --version <ver>       Version (default: from apps/alan-ios/Cargo.toml)
   --bundle-id <id>      CFBundleIdentifier (default: systems.thinksmart.alan.ios)
   --team-id <id>        Apple Team ID (auto-detected from profile when omitted)
   --profile <path>      .mobileprovision (auto-discovered locally when omitted)
+  --aps-environment <env>  Require a development or production APNs profile (--build only)
   --sign-identity <id>  Codesigning identity (auto-discovered when omitted)
   --generate-only       Generate manifest.plist, index.html, and .ipa without serving
   --no-serve            Generate files and print tailscale serve command without starting it
@@ -61,9 +63,9 @@ validate_fqdn() {
 }
 
 discover_profile() {
-    python3 - "$1" "$2" "$3" <<'PY'
+    python3 - "$1" "$2" "$3" "$APS_ENVIRONMENT" <<'PY'
 import datetime, glob, hashlib, os, plistlib, re, subprocess, sys
-bid, req_team, req_id = sys.argv[1:4]
+bid, req_team, req_id, aps = sys.argv[1:5]
 now, hits = datetime.datetime.now(datetime.timezone.utc), []
 id_out = subprocess.check_output(["security", "find-identity", "-v", "-p", "codesigning"], stderr=subprocess.DEVNULL, text=True)
 local_ids = set()
@@ -86,7 +88,10 @@ for d in ("~/Library/Developer/Xcode/UserData/Provisioning Profiles", "~/Library
             continue
         if not ({hashlib.sha1(c).hexdigest().upper() for c in (data.get("DeveloperCertificates") or [])} & local_ids):
             continue
-        app_id = data.get("Entitlements", {}).get("application-identifier", "")
+        ent = data.get("Entitlements") or {}
+        if aps and ent.get("aps-environment") != aps:
+            continue
+        app_id = ent.get("application-identifier", "")
         if "." not in app_id:
             continue
         team, pat = app_id.split(".", 1)
@@ -105,9 +110,9 @@ PY
 }
 
 prepare_profile_signing() {
-    python3 - "$1" "$2" "$3" "$4" "$5" <<'PY'
+    python3 - "$1" "$2" "$3" "$4" "$5" "$APS_ENVIRONMENT" <<'PY'
 import datetime, hashlib, plistlib, re, subprocess, sys
-prof, bid, req_team, req_id, ent_out = sys.argv[1:6]
+prof, bid, req_team, req_id, ent_out, aps = sys.argv[1:7]
 data = plistlib.loads(subprocess.check_output(["security", "cms", "-D", "-i", prof], stderr=subprocess.DEVNULL))
 if "iOS" not in (data.get("Platform") or ["iOS"]):
     sys.exit("provisioning profile does not target iOS")
@@ -118,6 +123,8 @@ now = datetime.datetime.now(datetime.timezone.utc)
 if exp and (exp if exp.tzinfo else exp.replace(tzinfo=datetime.timezone.utc)) <= now:
     sys.exit("provisioning profile is expired")
 ent = dict(data.get("Entitlements") or {})
+if aps and ent.get("aps-environment") != aps:
+    sys.exit(f"provisioning profile must grant aps-environment={aps}")
 app_id = ent.get("application-identifier", "")
 if "." not in app_id:
     sys.exit("provisioning profile missing Entitlements.application-identifier")
@@ -207,7 +214,7 @@ build_and_package_ipa() {
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>$(xml_escape "$VERSION")</string>
 <key>CFBundleVersion</key><string>$(xml_escape "$VERSION")</string>
-<key>AlanOtaManifestURL</key><string>$(xml_escape "https://${TS_FQDN}/manifest.plist")</string>
+<key>AlanOtaManifestURL</key><string>$(xml_escape "https://${TS_FQDN}${BASE_PATH}/manifest.plist")</string>
 ${icon_plist}
 <key>LSRequiresIPhoneOS</key><true/><key>MinimumOSVersion</key><string>16.0</string>
 <key>NSCameraUsageDescription</key><string>Scan pairing QR codes to connect Alan to your Mac or Linux host.</string>
@@ -229,10 +236,21 @@ while (( $# > 0 )); do
         --out-dir) req_val "$1" "$#"; OUT_DIR="$2"; shift 2 ;;
         --ts-fqdn) req_val "$1" "$#"; TS_FQDN="$2"; shift 2 ;;
         --title) req_val "$1" "$#"; TITLE="$2"; shift 2 ;;
+        --base-path)
+            req_val "$1" "$#"
+            [[ "$2" =~ ^/[A-Za-z0-9_-]+$ ]] || die "invalid --base-path: expected /name"
+            BASE_PATH="$2"; shift 2 ;;
         --version) req_val "$1" "$#"; VERSION="$2"; shift 2 ;;
         --bundle-id) req_val "$1" "$#"; BUNDLE_ID="$2"; shift 2 ;;
         --team-id) req_val "$1" "$#"; TEAM_ID="$2"; shift 2 ;;
         --profile) req_val "$1" "$#"; PROFILE_PATH="$2"; shift 2 ;;
+        --aps-environment)
+            req_val "$1" "$#"
+            case "$2" in
+                development|production) APS_ENVIRONMENT="$2" ;;
+                *) die "invalid --aps-environment: expected development or production" ;;
+            esac
+            shift 2 ;;
         --sign-identity) req_val "$1" "$#"; SIGN_IDENTITY="$2"; shift 2 ;;
         --generate-only) GENERATE_ONLY=1; NO_SERVE=1; shift ;;
         --no-serve) NO_SERVE=1; shift ;;
@@ -242,6 +260,8 @@ while (( $# > 0 )); do
 done
 
 [[ -n "$MODE" ]] || die "choose one mode: --ipa <path>, --app <path>, or --build"
+[[ -z "$APS_ENVIRONMENT" || "$MODE" == build ]] || die "--aps-environment requires --build"
+[[ -z "$BASE_PATH" || "$GENERATE_ONLY" == 1 ]] || die "--base-path requires --generate-only"
 [[ -n "$VERSION" ]] || VERSION="$(read_cargo_version)"
 [[ -n "$VERSION" ]] || die "failed to read version from $CARGO_TOML; pass --version"
 [[ -n "$TS_FQDN" ]] || TS_FQDN="$(detect_ts_fqdn)"
@@ -261,9 +281,9 @@ case "$MODE" in
     build) build_and_package_ipa "$DEST_IPA" ;;
 esac
 
-IPA_URL="https://${TS_FQDN}/alan-ios.ipa"
-MANIFEST_URL="https://${TS_FQDN}/manifest.plist"
-PAGE_URL="https://${TS_FQDN}/"
+IPA_URL="https://${TS_FQDN}${BASE_PATH}/alan-ios.ipa"
+MANIFEST_URL="https://${TS_FQDN}${BASE_PATH}/manifest.plist"
+PAGE_URL="https://${TS_FQDN}${BASE_PATH}/"
 ITMS_URL="itms-services://?action=download-manifest&url=${MANIFEST_URL}"
 ESC_IPA_URL="$(xml_escape "$IPA_URL")" ESC_BUNDLE_ID="$(xml_escape "$BUNDLE_ID")"
 ESC_VERSION="$(xml_escape "$VERSION")" ESC_TITLE="$(xml_escape "$TITLE")"
