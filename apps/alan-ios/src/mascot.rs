@@ -76,6 +76,9 @@ pub fn detail_status(
     {
         return Some((MascotMood::NeedsYou, "Waiting for your decision"));
     }
+    if ws.no_model {
+        return None;
+    }
     if ws.activity == WorkstreamActivity::Running {
         let mood = mood_for_workstream(ws, total_running);
         let label = if mood == MascotMood::TurboGallop {
@@ -303,6 +306,7 @@ mod tests {
             agent_path: "/agent/42".to_string(),
             title: "alan · mascot".to_string(),
             is_personal: false,
+            no_model: false,
             activity,
             delegation: None,
             pending_yield_count: pending_yields,

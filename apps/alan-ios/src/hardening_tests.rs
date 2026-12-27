@@ -41,7 +41,10 @@ async fn build_agent_memfs(include_child: bool) -> Arc<MemFs> {
         (20, 21, "100", FileKind::Dir),
         (21, 22, "machine", FileKind::Dir),
         (22, 23, "status", FileKind::File),
+        (22, 24, "ui", FileKind::Dir),
+        (24, 29, "events", FileKind::File),
         (21, 25, "io", FileKind::Dir),
+        (25, 27, "input", FileKind::File),
         (25, 26, "output", FileKind::File),
         (21, 28, "requests", FileKind::Dir),
     ];
@@ -380,6 +383,7 @@ fn tape_memory_cap_evicts_oldest_entries_and_trims_on_utf8_boundary() {
     // Mixed entries with tight cap: oldest entries evicted first, newest preserved.
     let mut mixed = vec![
         TapeEntry::User {
+            status: crate::ap_model::MessageStatus::Complete,
             text: "first prompt".to_string(),
         },
         TapeEntry::Steps {
@@ -882,3 +886,6 @@ async fn reattach_is_bounded_and_network_recovery_respects_denial_background_and
     controller.handle_action(UiAction::NetworkChanged).await;
     assert_eq!(connector.attempts.load(Ordering::SeqCst), 5);
 }
+
+#[path = "message_receipt_tests.rs"]
+mod message_receipts;

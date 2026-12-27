@@ -6,11 +6,14 @@
 //! client-allowed owner contracts (`requests/<id>/response`, `io/input`,
 //! `machine/ctl`).
 
+mod receipts;
+pub use receipts::MessageStatus;
+
 use std::collections::HashMap;
 use std::time::Duration;
 
 use alan_agent_protocol::{
-    InputIntent, InputMode, InputSource, UserInputRecord, parse_input_prefix,
+    InputIntent, InputMode, InputSource, UiModelSnapshot, UserInputRecord, parse_input_prefix,
 };
 use alan_shell::Shell;
 use anyhow::{Result, anyhow, ensure};
@@ -317,6 +320,24 @@ fn parse_single_question(payload: &Value) -> Option<YieldQuestion> {
     })
 }
 
+// Optional bindings deserialize to None even when a field is missing. Only
+// explicit nulls from the expected Process confirm that it has no model.
+fn confirms_no_model(pid: u64, raw: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    if value.get("selected_next") != Some(&Value::Null) || value.get("active") != Some(&Value::Null)
+    {
+        return false;
+    }
+    serde_json::from_value::<UiModelSnapshot>(value).is_ok_and(|models| {
+        models.known
+            && models.is_valid()
+            && models.process_path == format!("/proc/{pid}")
+            && models.admitted.is_empty()
+    })
+}
+
 /// One live Workstream projected over `aP`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkstreamSummary {
@@ -325,6 +346,8 @@ pub struct WorkstreamSummary {
     pub title: String,
     pub is_personal: bool,
     pub activity: WorkstreamActivity,
+    /// True only for a confirmed absence of a model on this Process.
+    pub no_model: bool,
     pub delegation: Option<DelegationControl>,
     pub pending_yield_count: usize,
     /// Incremental stream output appended since the previous caller-held offset.
@@ -345,7 +368,7 @@ pub struct CaptureTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TapeEntry {
     /// Right-aligned user bubble (Quick Dispatch or Detail reply).
-    User { text: String },
+    User { text: String, status: MessageStatus },
     /// Single collapsible quiet mono tool/command step summary line.
     Steps {
         id: String,
@@ -375,7 +398,8 @@ pub fn append_output_delta_to_tape(tape: &mut Vec<TapeEntry>, delta: &str) {
 /// Compute the retained UTF-8 byte footprint of a single [`TapeEntry`].
 pub fn tape_entry_bytes(entry: &TapeEntry) -> usize {
     match entry {
-        TapeEntry::User { text } | TapeEntry::Assistant { text } => text.len(),
+        TapeEntry::User { text, status } => text.len() + status.retained_bytes(),
+        TapeEntry::Assistant { text } => text.len(),
         TapeEntry::Steps { id, label, items } => {
             id.len() + label.len() + items.iter().map(String::len).sum::<usize>()
         }
@@ -402,7 +426,13 @@ pub fn enforce_tape_memory_cap(tape: &mut Vec<TapeEntry>, max_bytes: usize) {
         && let Some(only) = tape.first_mut()
     {
         match only {
-            TapeEntry::Assistant { text } | TapeEntry::User { text } => {
+            TapeEntry::User { text, status } => {
+                if status.retained_bytes() > max_bytes {
+                    *status = MessageStatus::Unknown;
+                }
+                trim_front_to_max_bytes(text, max_bytes.saturating_sub(status.retained_bytes()));
+            }
+            TapeEntry::Assistant { text } => {
                 trim_front_to_max_bytes(text, max_bytes);
             }
             TapeEntry::Steps { id, label, items } => {
@@ -547,11 +577,16 @@ impl MobileApClient {
             // Parallelize independent files, keeping fan-out bounded even on
             // hosts with a large number of workstreams and pending requests.
             let prev_offset = offsets.get(&agent_path).copied().unwrap_or(0);
-            let (status, delegation, agent_yields, (new_output_delta, next_offset)) = tokio::try_join!(
+            let (status, delegation, agent_yields, (new_output_delta, next_offset), no_model) = tokio::try_join!(
                 self.read_field(&agent_path, "machine/status"),
                 self.read_field(&agent_path, "machine/delegation"),
                 self.read_pending_yields(&agent_path),
                 self.read_stream_delta(&agent_path, prev_offset),
+                // Model diagnostics are optional, even if the read times out.
+                async {
+                    let models = self.read_field(&agent_path, "machine/ui/models").await;
+                    Ok(models.is_ok_and(|raw| confirms_no_model(pid, &raw)))
+                },
             )?;
             let activity = WorkstreamActivity::parse(status.as_bytes());
             let delegation = DelegationControl::parse(delegation.as_bytes());
@@ -564,6 +599,7 @@ impl MobileApClient {
                 title: title.clone(),
                 is_personal,
                 activity,
+                no_model,
                 delegation,
                 pending_yield_count,
                 new_output_delta,
