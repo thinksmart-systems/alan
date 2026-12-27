@@ -422,6 +422,10 @@ pub struct PackageBindingDoc {
     #[serde(default)]
     pub allowed_mounts: Vec<String>,
     #[serde(default)]
+    pub grant_dirs: Vec<FileserverGrantDirDto>,
+    #[serde(default)]
+    pub allow_local_unix_sockets: bool,
+    #[serde(default)]
     pub updated_at: String,
 }
 
@@ -485,21 +489,8 @@ pub struct PackageEventDoc {
     pub tap: Option<String>,
 }
 
-/// Bounded file snapshot entry written to `/mnt/package/ctl` for `stage` / `install` / `upgrade`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PackageSnapshotEntry {
-    pub path: String,
-    pub bytes: Vec<u8>,
-    #[serde(default)]
-    pub executable: bool,
-}
-
-/// Immutable source snapshot submitted over `/mnt/package/ctl`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PackageSnapshot {
-    pub source_name: String,
-    pub entries: Vec<PackageSnapshotEntry>,
-}
+pub use super::ap_client::{FileserverGrantDirDto, PreservedBindingGrants};
+pub use super::staging::{PackageSnapshot, PackageSnapshotEntry};
 
 /// Wire DTO for one entry in `/mnt/package/result`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -556,6 +547,9 @@ pub struct InstalledPackageView {
     pub manifest: PackageManifestDoc,
     pub provenance: PackageProvenanceDoc,
     pub binding: PackageBindingDoc,
+    /// Non-`None` when `/mnt/package/installed/<pkg>/binding.json` failed to read or decode
+    /// (distinct from `ErrorCode::NotFound`); binding edits MUST fail closed while unknown.
+    pub binding_error: Option<String>,
     pub status: PackageStatusDoc,
     /// Relative paths available under `/mnt/package/installed/<pkg>/man/`.
     pub manual_paths: Vec<String>,
@@ -564,6 +558,10 @@ pub struct InstalledPackageView {
 }
 
 impl InstalledPackageView {
+    pub fn binding_known(&self) -> bool {
+        self.binding_error.is_none()
+    }
+
     pub fn is_preinstalled(&self) -> bool {
         self.manifest.ownership == "preinstalled" || self.status.ownership == "preinstalled"
     }
@@ -808,11 +806,12 @@ pub struct QuartermasterState {
     pub bound_boot: Option<String>,
     pub packages: Vec<InstalledPackageView>,
     pub packages_by_boot: std::collections::BTreeMap<String, Vec<InstalledPackageView>>,
-    /// Per-Host first-observed binding snapshots (`boot_key -> package_id -> snapshot`),
-    /// retained across Quartermaster Host switches and purged only on disconnect/detach.
+    /// Per-Host first-observed binding snapshots (`boot_key -> package_id -> Option<snapshot>`),
+    /// where `None` marks a boot-time package whose `binding.json` has not yet been read cleanly.
+    /// Retained across Quartermaster Host switches and purged only on disconnect/detach.
     pub effective_at_boot_by_boot: std::collections::BTreeMap<
         String,
-        std::collections::BTreeMap<String, EffectiveBindingSnapshot>,
+        std::collections::BTreeMap<String, Option<EffectiveBindingSnapshot>>,
     >,
     pub loading: bool,
     pub mutating: bool,
@@ -856,34 +855,40 @@ impl QuartermasterState {
         self.packages.iter().find(|p| p.id == id)
     }
 
-    /// Returns the existing `(host_grant_ids, allowed_mounts)` for `package_id` so `set_binding`
-    /// never wipes previously configured host grants or mount allowlists.
-    pub fn preserved_binding_grants(&self, package_id: &str) -> (Vec<String>, Vec<String>) {
+    /// Returns the existing non-UI binding grants (`host_grant_ids`, `allowed_mounts`,
+    /// `grant_dirs`, `allow_local_unix_sockets`) for `package_id` so `set_binding` never
+    /// wipes previously configured host or confined-fileserver grants.
+    pub fn preserved_binding_grants(&self, package_id: &str) -> PreservedBindingGrants {
         self.packages
             .iter()
             .find(|p| p.id == package_id)
-            .map(|p| {
-                (
-                    p.binding.host_grant_ids.clone(),
-                    p.binding.allowed_mounts.clone(),
-                )
+            .map(|p| PreservedBindingGrants {
+                host_grant_ids: p.binding.host_grant_ids.clone(),
+                allowed_mounts: p.binding.allowed_mounts.clone(),
+                grant_dirs: p.binding.grant_dirs.clone(),
+                allow_local_unix_sockets: p.binding.allow_local_unix_sockets,
             })
             .unwrap_or_default()
     }
 
     /// Returns `Some((first_observed, saved))` when `pkg`'s saved binding or revision differs
     /// from the first-observed snapshot for the currently bound Host boot and requires a Host
-    /// restart to take effect. Returns `None` when no baseline has been observed for `bound_boot`.
+    /// restart to take effect. Returns `None` when `pkg`'s binding is unreadable or no baseline
+    /// has been observed for `bound_boot`.
     pub fn pending_restart_diff(
         &self,
         pkg: &InstalledPackageView,
     ) -> Option<(Option<EffectiveBindingSnapshot>, EffectiveBindingSnapshot)> {
+        if !pkg.binding_known() {
+            return None;
+        }
         let boot = self.bound_boot.as_deref()?;
         let boot_map = self.effective_at_boot_by_boot.get(boot)?;
         let saved = EffectiveBindingSnapshot::from_pkg(pkg);
         match boot_map.get(&pkg.id) {
-            Some(eff) if eff == &saved => None,
-            Some(eff) => Some((Some(eff.clone()), saved)),
+            Some(Some(eff)) if eff == &saved => None,
+            Some(Some(eff)) => Some((Some(eff.clone()), saved)),
+            Some(None) => None,
             None if saved.mode != BindingMode::Catalog => Some((None, saved)),
             None => None,
         }
@@ -919,8 +924,7 @@ pub enum QuartermasterOp {
         mode: BindingMode,
         access: MountAccess,
         allow_network: bool,
-        host_grant_ids: Vec<String>,
-        allowed_mounts: Vec<String>,
+        grants: PreservedBindingGrants,
     },
     StageDir {
         dir: PathBuf,

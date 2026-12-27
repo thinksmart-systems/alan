@@ -9,7 +9,9 @@ use super::diff::CapabilityDiff;
 use super::hygiene::ManualFileDiff;
 use super::remote::{StagedPackageReview, StagedRequester, TapMetaDoc, TapSearchHit};
 use super::risk::RunnerPinningNote;
-use super::root_bindings::{FileserverMountAccess, RootBindingMode, RootPackageBinding};
+use super::root_bindings::{
+    FileserverGrantDir, FileserverMountAccess, RootBindingMode, RootPackageBinding,
+};
 use super::types::{
     CredentialProbe, PackageCatalog, PackageFacets, PackageKind, PackageRecord, PackageRiskFlag,
     PackageSnapshot, PackageState, default_provenance_source_kind,
@@ -355,6 +357,12 @@ pub enum PackageCommand {
         /// Explicit per-Workstream allowed mount paths.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         allowed_mounts: Vec<String>,
+        /// Explicit host directory grants for confined `ap` fileservers (`None` preserves existing `Active` grants).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant_dirs: Option<Vec<FileserverGrantDir>>,
+        /// Explicit local AF_UNIX socket grant for confined `ap` fileservers (`None` preserves existing `Active` flag).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_local_unix_sockets: Option<bool>,
     },
     /// Register a third-party signed Git-backed Tap (requires TOFU fingerprint confirmation).
     TapAdd {
@@ -508,6 +516,12 @@ pub enum PackageItemCommand {
         /// Explicit per-Workstream allowed mount paths.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         allowed_mounts: Vec<String>,
+        /// Explicit host directory grants for confined `ap` fileservers (`None` preserves existing `Active` grants).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant_dirs: Option<Vec<FileserverGrantDir>>,
+        /// Explicit local AF_UNIX socket grant for confined `ap` fileservers (`None` preserves existing `Active` flag).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_local_unix_sockets: Option<bool>,
     },
     /// Disable runtime activation (either dropping to `catalog` or keeping `manuals`).
     Disable {
@@ -537,6 +551,12 @@ pub enum PackageItemCommand {
         /// Explicit per-Workstream allowed mount paths.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         allowed_mounts: Vec<String>,
+        /// Explicit host directory grants for confined `ap` fileservers (`None` preserves existing `Active` grants).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant_dirs: Option<Vec<FileserverGrantDir>>,
+        /// Explicit local AF_UNIX socket grant for confined `ap` fileservers (`None` preserves existing `Active` flag).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_local_unix_sockets: Option<bool>,
     },
     /// Upgrade this installed package to a new snapshot.
     Upgrade {

@@ -9,7 +9,7 @@ use crate::host_runner::ManagedHost;
 use crate::state::{Link, Store, spawn_detached};
 use crate::worker::Intent;
 
-use super::ap_client::{preview_mcp_json_local, set_host_secret_via_stdin};
+use super::ap_client::{FileserverGrantDirDto, preview_mcp_json_local, set_host_secret_via_stdin};
 use super::types::{
     BindingMode, FacetFilter, InstallSourceTab, InstalledPackageView, MountAccess,
     QuartermasterIntent, QuartermasterOp, QuartermasterUpdate,
@@ -23,6 +23,8 @@ pub struct EffectiveBindingSnapshot {
     pub mode: BindingMode,
     pub access: MountAccess,
     pub allow_network: bool,
+    pub grant_dirs: Vec<FileserverGrantDirDto>,
+    pub allow_local_unix_sockets: bool,
     pub revision: String,
 }
 
@@ -32,6 +34,8 @@ impl EffectiveBindingSnapshot {
             mode: pkg.binding.mode,
             access: pkg.binding.access,
             allow_network: pkg.binding.allow_network,
+            grant_dirs: pkg.binding.grant_dirs.clone(),
+            allow_local_unix_sockets: pkg.binding.allow_local_unix_sockets,
             revision: pkg.manifest.revision.clone(),
         }
     }
@@ -47,9 +51,51 @@ impl EffectiveBindingSnapshot {
             MountAccess::ReadWrite => "ReadWrite",
         };
         match self.mode {
-            BindingMode::Active => format!("Active · {acc} · {net}"),
+            BindingMode::Active => {
+                let mut parts = vec![format!("Active · {acc} · {net}")];
+                if !self.grant_dirs.is_empty() {
+                    parts.push(format!("{} dir grant(s)", self.grant_dirs.len()));
+                }
+                if self.allow_local_unix_sockets {
+                    parts.push("Unix sockets".into());
+                }
+                parts.join(" · ")
+            }
             BindingMode::Manuals => "Manuals (RO /man)".into(),
             BindingMode::Catalog => "Catalog (disabled)".into(),
+        }
+    }
+}
+
+fn record_effective_at_boot(
+    by_boot: &mut std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, Option<EffectiveBindingSnapshot>>,
+    >,
+    key: &str,
+    packages: &[InstalledPackageView],
+) {
+    match by_boot.get_mut(key) {
+        None => {
+            let initial = packages
+                .iter()
+                .map(|pkg| {
+                    let snap = pkg
+                        .binding_known()
+                        .then(|| EffectiveBindingSnapshot::from_pkg(pkg));
+                    (pkg.id.clone(), snap)
+                })
+                .collect();
+            by_boot.insert(key.to_string(), initial);
+        }
+        Some(boot_map) => {
+            for pkg in packages {
+                if pkg.binding_known()
+                    && let Some(slot @ None) = boot_map.get_mut(&pkg.id)
+                {
+                    *slot = Some(EffectiveBindingSnapshot::from_pkg(pkg));
+                }
+            }
         }
     }
 }
@@ -85,46 +131,34 @@ impl Store {
         boot_key: &str,
         track: bool,
     ) -> LocalStoreAccess {
-        let inst = if track {
-            self.instances
-                .with(|list| list.iter().find(|i| i.key() == boot_key).cloned())
-        } else {
-            self.instances
-                .with_untracked(|list| list.iter().find(|i| i.key() == boot_key).cloned())
-        };
+        fn read_sig<T: 'static, R>(sig: Signal<T>, track: bool, f: impl FnOnce(&T) -> R) -> R {
+            if track {
+                sig.with(f)
+            } else {
+                sig.with_untracked(f)
+            }
+        }
+        let inst = read_sig(self.instances, track, |list| {
+            list.iter().find(|i| i.key() == boot_key).cloned()
+        });
         let Some(inst) = inst.filter(|i| i.link == Link::Live) else {
             return LocalStoreAccess::Unavailable;
         };
         let is_remote = inst.candidate.status.owner_kind == "remote_proxy"
-            || if track {
-                self.remote
-                    .with(|r| r.attachment_for_boot(boot_key).is_some())
-            } else {
-                self.remote
-                    .with_untracked(|r| r.attachment_for_boot(boot_key).is_some())
-            };
+            || read_sig(self.remote, track, |r| {
+                r.attachment_for_boot(boot_key).is_some()
+            });
         if is_remote {
             return LocalStoreAccess::RemoteProxy;
         }
-        let is_vm = if track {
-            self.workstation.with(|w| {
-                w.status.as_ref().is_some_and(|s| {
-                    s.boot_id.as_deref() == Some(boot_key)
-                        || s.endpoint_dir.as_ref().is_some_and(|ep| {
-                            crate::state::same_dir(ep, &inst.candidate.runtime_dir)
-                        })
-                })
+        let is_vm = read_sig(self.workstation, track, |w| {
+            w.status.as_ref().is_some_and(|s| {
+                s.boot_id.as_deref() == Some(boot_key)
+                    || s.endpoint_dir
+                        .as_ref()
+                        .is_some_and(|ep| crate::state::same_dir(ep, &inst.candidate.runtime_dir))
             })
-        } else {
-            self.workstation.with_untracked(|w| {
-                w.status.as_ref().is_some_and(|s| {
-                    s.boot_id.as_deref() == Some(boot_key)
-                        || s.endpoint_dir.as_ref().is_some_and(|ep| {
-                            crate::state::same_dir(ep, &inst.candidate.runtime_dir)
-                        })
-                })
-            })
-        };
+        });
         let canonical_owner_kind = matches!(
             inst.candidate
                 .status
@@ -434,7 +468,8 @@ impl Store {
     }
 
     /// Commit a package binding mutation (`Catalog` | `Manuals` | `Active`, `ro` | `rw`, `allow_network`)
-    /// directly via `/mnt/package/installed/<pkg>/ctl`, preserving existing host grants & allowed mounts.
+    /// directly via `/mnt/package/installed/<pkg>/ctl`, preserving existing host & fileserver grants
+    /// and failing closed whenever the package's `binding.json` could not be read cleanly.
     pub fn set_quartermaster_binding(
         &self,
         package_id: String,
@@ -447,9 +482,23 @@ impl Store {
         else {
             return;
         };
-        let (host_grant_ids, allowed_mounts) = self
-            .quartermaster
-            .with_untracked(|qm| qm.preserved_binding_grants(&package_id));
+        let (binding_err, grants) = self.quartermaster.with_untracked(|qm| {
+            let err = qm
+                .packages
+                .iter()
+                .find(|p| p.id == package_id)
+                .and_then(|p| p.binding_error.clone());
+            (err, qm.preserved_binding_grants(&package_id))
+        });
+        if let Some(err) = binding_err {
+            self.toast.set(Some((
+                format!(
+                    "Binding status for `{package_id}` is unreadable ({err}) — refresh before editing."
+                ),
+                false,
+            )));
+            return;
+        }
         self.quartermaster.update(|qm| qm.mutating = true);
         self.send(Intent::Quartermaster(QuartermasterIntent {
             key,
@@ -458,8 +507,7 @@ impl Store {
                 mode,
                 access,
                 allow_network,
-                host_grant_ids,
-                allowed_mounts,
+                grants,
             },
         }));
     }
@@ -720,19 +768,7 @@ impl Store {
                     qm.loading = false;
                     qm.mutating = false;
                     qm.error = None;
-                    qm.effective_at_boot_by_boot
-                        .entry(key.clone())
-                        .or_insert_with(|| {
-                            packages
-                                .iter()
-                                .map(|pkg| {
-                                    (
-                                        pkg.id.clone(),
-                                        super::types::EffectiveBindingSnapshot::from_pkg(pkg),
-                                    )
-                                })
-                                .collect()
-                        });
+                    record_effective_at_boot(&mut qm.effective_at_boot_by_boot, &key, &packages);
                     let prev_selected_revision = qm
                         .selected_id
                         .as_deref()
@@ -798,19 +834,7 @@ impl Store {
                     return;
                 }
                 self.quartermaster.update(|qm| {
-                    qm.effective_at_boot_by_boot
-                        .entry(key.clone())
-                        .or_insert_with(|| {
-                            packages
-                                .iter()
-                                .map(|pkg| {
-                                    (
-                                        pkg.id.clone(),
-                                        super::types::EffectiveBindingSnapshot::from_pkg(pkg),
-                                    )
-                                })
-                                .collect()
-                        });
+                    record_effective_at_boot(&mut qm.effective_at_boot_by_boot, &key, &packages);
                     qm.packages_by_boot.insert(key, packages);
                 });
             }

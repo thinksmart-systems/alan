@@ -144,6 +144,8 @@ async fn make_package_shell() -> Shell {
             "allow_network": true,
             "host_grant_ids": ["grant-repo-1"],
             "allowed_mounts": ["/mnt/host/repo"],
+            "grant_dirs": [{"path": "/tmp/work", "access": "read_write"}],
+            "allow_local_unix_sockets": true,
             "updated_at": "2026-12-25T08:00:00Z"
         }"#,
     )
@@ -315,9 +317,8 @@ async fn pure_ap_client_projects_packages_manuals_and_writes_binding_ctl() {
     let ctl_written = shell
         .cat("/mnt/package/installed/github/ctl")
         .await
-        .expect("read back ctl");
-    let ctl_json: serde_json::Value =
-        serde_json::from_slice(&ctl_written).expect("ctl is valid JSON");
+        .expect("ctl");
+    let ctl_json: serde_json::Value = serde_json::from_slice(&ctl_written).expect("ctl json");
     assert_eq!(ctl_json["op"], "set_binding");
     assert_eq!(ctl_json["mode"], "active");
     assert_eq!(ctl_json["access"], "read_write");
@@ -325,14 +326,21 @@ async fn pure_ap_client_projects_packages_manuals_and_writes_binding_ctl() {
     assert_eq!(ctl_json["allowed_mounts"], json!(["/mnt/host/repo"]));
     assert_eq!(ctl_json["request_id"], "req-bind-1");
 
-    // Verify `QuartermasterState::preserved_binding_grants` + `handle_intent(SetBinding)` round-trip.
     let state = QuartermasterState {
         packages: packages.clone(),
         ..Default::default()
     };
-    let (preserved_grants, preserved_mounts) = state.preserved_binding_grants("github");
-    assert_eq!(preserved_grants, vec!["grant-repo-1".to_string()]);
-    assert_eq!(preserved_mounts, vec!["/mnt/host/repo".to_string()]);
+    let preserved = state.preserved_binding_grants("github");
+    assert_eq!(preserved.host_grant_ids, vec!["grant-repo-1".to_string()]);
+    assert_eq!(preserved.allowed_mounts, vec!["/mnt/host/repo".to_string()]);
+    assert_eq!(
+        preserved.grant_dirs,
+        vec![super::types::FileserverGrantDirDto {
+            path: "/tmp/work".into(),
+            access: MountAccess::ReadWrite
+        }]
+    );
+    assert!(preserved.allow_local_unix_sockets);
     let session = crate::client::Session {
         shell: shell.clone(),
         boot_id: "boot-set-binding".into(),
@@ -349,17 +357,15 @@ async fn pure_ap_client_projects_packages_manuals_and_writes_binding_ctl() {
                 mode: BindingMode::Active,
                 access: MountAccess::ReadWrite,
                 allow_network: true,
-                host_grant_ids: preserved_grants,
-                allowed_mounts: preserved_mounts,
+                grants: preserved,
             },
         },
         &dirty,
         &tx,
     )
     .await;
-    let update = rx.try_recv().expect("OpResult update");
     assert!(matches!(
-        update,
+        rx.try_recv().expect("OpResult update"),
         crate::worker::Update::Quartermaster(super::types::QuartermasterUpdate::OpResult {
             ok: true,
             ..
@@ -369,11 +375,16 @@ async fn pure_ap_client_projects_packages_manuals_and_writes_binding_ctl() {
         &shell
             .cat("/mnt/package/installed/github/ctl")
             .await
-            .expect("read roundtrip ctl"),
+            .expect("roundtrip ctl"),
     )
     .expect("roundtrip ctl json");
     assert_eq!(roundtrip_ctl["host_grant_ids"], json!(["grant-repo-1"]));
     assert_eq!(roundtrip_ctl["allowed_mounts"], json!(["/mnt/host/repo"]));
+    assert_eq!(
+        roundtrip_ctl["grant_dirs"],
+        json!([{"path": "/tmp/work", "access": "read_write"}])
+    );
+    assert_eq!(roundtrip_ctl["allow_local_unix_sockets"], json!(true));
 
     // Operational failures recorded in `/mnt/package/result[request_id]` surface their exact diagnostic.
     write_file_bytes(
@@ -776,8 +787,7 @@ async fn preinstalled_package_reports_actual_binding_mode_and_allows_binding_upd
                 mode: BindingMode::Active,
                 access: MountAccess::ReadOnly,
                 allow_network: true,
-                host_grant_ids: Vec::new(),
-                allowed_mounts: Vec::new(),
+                grants: Default::default(),
             },
         },
         &dirty,

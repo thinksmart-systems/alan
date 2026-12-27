@@ -124,6 +124,7 @@ pub(super) fn render_list(store: Store) -> View {
                         pkg.effective_binding_mode(),
                         pkg.binding.access,
                         pkg.binding.allow_network,
+                        pkg.binding_error.clone(),
                         pkg.has_unpinned_runner(),
                         pkg.missing_secret_count(),
                         pkg.status.upgrade_held,
@@ -207,10 +208,14 @@ pub(super) fn render_list(store: Store) -> View {
 }
 
 pub(super) fn binding_pill(pkg: &InstalledPackageView) -> View {
-    let mode_tag = match pkg.effective_binding_mode() {
-        BindingMode::Active => tag_toned("Active", ink::run, ink::run_wash),
-        BindingMode::Manuals => tag_toned("Manuals", ink::accent, ink::accent_wash),
-        BindingMode::Catalog => tag_toned("Catalog", ink::muted, ink::select),
+    let mode_tag = if !pkg.binding_known() {
+        tag_toned("Unknown", ink::wait, ink::warn_wash)
+    } else {
+        match pkg.effective_binding_mode() {
+            BindingMode::Active => tag_toned("Active", ink::run, ink::run_wash),
+            BindingMode::Manuals => tag_toned("Manuals", ink::accent, ink::accent_wash),
+            BindingMode::Catalog => tag_toned("Catalog", ink::muted, ink::select),
+        }
     };
     if pkg.is_preinstalled() {
         row()
@@ -743,6 +748,139 @@ mod composer_cache_tests {
                     .with_untracked(|qm| qm.pending_restart_diff(&restricted).is_none()),
                 "fresh Host boot applies saved grants and clears pending restart banner"
             );
+        });
+        harness.flush_tasks();
+    }
+
+    #[test]
+    fn unreadable_binding_stays_unknown_blocks_edits_and_preserves_fileserver_grants() {
+        use crate::quartermaster::types::FileserverGrantDirDto;
+
+        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            crate::desktop::install(store);
+            (super::super::inspector::render_inspector(store), store)
+        });
+
+        harness.with_agent(move |_| {
+            let mut rx = store.record_intents();
+            let host =
+                crate::agent_bridge::tests::mock_live_instance("boot-unk", "/agent/1", "/agent/1");
+            store.instances.set(vec![host]);
+            store.select_instance("boot-unk");
+            store.open_quartermaster();
+            while rx.try_recv().is_ok() {}
+
+            // 1. Load a package whose `binding.json` failed to read (transient I/O / corrupt JSON).
+            let mut unreadable = mk_pkg("fileserver-a", "SKILL.md");
+            unreadable.binding = PackageBindingDoc {
+                package_id: "fileserver-a".into(),
+                ..Default::default()
+            };
+            unreadable.binding_error =
+                Some("read /mnt/package/installed/fileserver-a/binding.json: Io".into());
+            assert!(!unreadable.binding_known());
+
+            let seq1 = store.quartermaster.with_untracked(|qm| qm.list_request_seq);
+            store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
+                key: "boot-unk".into(),
+                request_seq: seq1,
+                packages: vec![unreadable.clone()],
+            });
+            while rx.try_recv().is_ok() {}
+
+            // Must NOT fabricate a Catalog boot baseline and must NOT report a pending restart diff.
+            store.quartermaster.with_untracked(|qm| {
+                assert_eq!(
+                    qm.effective_at_boot_by_boot
+                        .get("boot-unk")
+                        .and_then(|m| m.get("fileserver-a")),
+                    Some(&None),
+                    "unreadable binding must not fabricate a Catalog effective-at-boot snapshot"
+                );
+                assert!(qm.pending_restart_diff(&unreadable).is_none());
+            });
+
+            // Mutating binding while unreadable MUST fail closed with zero intents and a clear toast.
+            store.set_quartermaster_binding(
+                "fileserver-a".into(),
+                BindingMode::Active,
+                MountAccess::ReadOnly,
+                false,
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "unreadable binding must fail closed without emitting SetBinding"
+            );
+            assert!(!store.quartermaster.with_untracked(|qm| qm.mutating));
+            assert!(
+                store
+                    .toast
+                    .get_untracked()
+                    .is_some_and(|(msg, ok)| !ok && msg.contains("unreadable")),
+                "expected fail-closed unreadable-binding toast"
+            );
+
+            // 2. Refresh succeeds with real `Active` + fileserver grants -> establishes first valid
+            //    baseline (no spurious pending-restart diff) and enables edits preserving all grants.
+            let mut valid = mk_pkg("fileserver-a", "SKILL.md");
+            valid.binding = PackageBindingDoc {
+                package_id: "fileserver-a".into(),
+                mode: BindingMode::Active,
+                access: MountAccess::ReadWrite,
+                allow_network: true,
+                host_grant_ids: vec!["grant-1".into()],
+                allowed_mounts: vec!["/mnt/host/work".into()],
+                grant_dirs: vec![FileserverGrantDirDto {
+                    path: "/srv/data".into(),
+                    access: MountAccess::ReadOnly,
+                }],
+                allow_local_unix_sockets: true,
+                updated_at: "2026-12-27T00:00:00Z".into(),
+            };
+            store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
+                key: "boot-unk".into(),
+                request_seq: seq1,
+                packages: vec![valid.clone()],
+            });
+            store.quartermaster.with_untracked(|qm| {
+                assert!(
+                    qm.pending_restart_diff(&valid).is_none(),
+                    "first valid read after unreadable binding must establish baseline cleanly"
+                );
+            });
+
+            store.set_quartermaster_binding(
+                "fileserver-a".into(),
+                BindingMode::Active,
+                MountAccess::ReadOnly,
+                false,
+            );
+            match rx.try_recv().expect("SetBinding intent after valid read") {
+                Intent::Quartermaster(qm) => match qm.op {
+                    QuartermasterOp::SetBinding {
+                        access,
+                        allow_network,
+                        grants,
+                        ..
+                    } => {
+                        assert_eq!(access, MountAccess::ReadOnly);
+                        assert!(!allow_network);
+                        assert_eq!(grants.host_grant_ids, vec!["grant-1".to_string()]);
+                        assert_eq!(grants.allowed_mounts, vec!["/mnt/host/work".to_string()]);
+                        assert_eq!(
+                            grants.grant_dirs,
+                            vec![FileserverGrantDirDto {
+                                path: "/srv/data".into(),
+                                access: MountAccess::ReadOnly,
+                            }]
+                        );
+                        assert!(grants.allow_local_unix_sockets);
+                    }
+                    other => panic!("expected SetBinding, got {other:?}"),
+                },
+                other => panic!("expected Quartermaster intent, got {other:?}"),
+            }
         });
         harness.flush_tasks();
     }

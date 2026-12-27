@@ -12,9 +12,9 @@ use super::risk::analyze_runner_pinning;
 use super::sync::record_from_materialization;
 use super::tuf::validate_remote_url;
 use super::{
-    MAX_RESULTS, PackageCommand, PackageCommandResult, PackageItemCommand, PackageKind,
-    PackageService, PackageSnapshot, PackageSyncEntry, RootActivationOptions, RootBindingMode,
-    snapshots_from_mcp_json_with_pins, validate_package_id,
+    FileserverGrantDir, FileserverMountAccess, MAX_RESULTS, PackageCommand, PackageCommandResult,
+    PackageItemCommand, PackageKind, PackageService, PackageSnapshot, PackageSyncEntry,
+    RootActivationOptions, RootBindingMode, snapshots_from_mcp_json_with_pins, validate_package_id,
 };
 
 /// RAII guard that atomically reserves a `request_id` in `in_flight_requests` before command
@@ -193,15 +193,19 @@ impl PackageService {
                         allow_network,
                         host_grant_ids,
                         allowed_mounts,
+                        grant_dirs,
+                        allow_local_unix_sockets,
                     } => {
-                        let activation =
-                            (mode == RootBindingMode::Active).then_some(RootActivationOptions {
-                                access,
-                                allow_network,
-                                host_grant_ids,
-                                allowed_mounts,
-                                ..Default::default()
-                            });
+                        let activation = self.resolve_binding_activation_locked(
+                            &package_id,
+                            mode,
+                            access,
+                            allow_network,
+                            host_grant_ids,
+                            allowed_mounts,
+                            grant_dirs,
+                            allow_local_unix_sockets,
+                        )?;
                         let binding = self.bind_for_root_locked(&package_id, mode, activation)?;
                         let mut res = PackageCommandResult::base(
                             request_id,
@@ -299,20 +303,24 @@ impl PackageService {
                 allow_network,
                 host_grant_ids,
                 allowed_mounts,
+                grant_dirs,
+                allow_local_unix_sockets,
                 ..
             } => {
                 ensure!(
                     mode != RootBindingMode::Catalog,
                     "enable requires mode `manuals` or `active`"
                 );
-                let activation =
-                    (mode == RootBindingMode::Active).then_some(RootActivationOptions {
-                        access,
-                        allow_network,
-                        host_grant_ids,
-                        allowed_mounts,
-                        ..Default::default()
-                    });
+                let activation = self.resolve_binding_activation_locked(
+                    package_id,
+                    mode,
+                    access,
+                    allow_network,
+                    host_grant_ids,
+                    allowed_mounts,
+                    grant_dirs,
+                    allow_local_unix_sockets,
+                )?;
                 let binding = self.bind_for_root_locked(package_id, mode, activation)?;
                 let mut res = PackageCommandResult::base(
                     request_id.clone(),
@@ -347,16 +355,20 @@ impl PackageService {
                 allow_network,
                 host_grant_ids,
                 allowed_mounts,
+                grant_dirs,
+                allow_local_unix_sockets,
                 ..
             } => {
-                let activation =
-                    (mode == RootBindingMode::Active).then_some(RootActivationOptions {
-                        access,
-                        allow_network,
-                        host_grant_ids,
-                        allowed_mounts,
-                        ..Default::default()
-                    });
+                let activation = self.resolve_binding_activation_locked(
+                    package_id,
+                    mode,
+                    access,
+                    allow_network,
+                    host_grant_ids,
+                    allowed_mounts,
+                    grant_dirs,
+                    allow_local_unix_sockets,
+                )?;
                 let binding = self.bind_for_root_locked(package_id, mode, activation)?;
                 let mut res = PackageCommandResult::base(
                     request_id.clone(),
@@ -418,6 +430,50 @@ impl PackageService {
                 Err(error)
             }
         }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "cohesive Active binding option preservation helper"
+    )]
+    fn resolve_binding_activation_locked(
+        &self,
+        package_id: &str,
+        mode: RootBindingMode,
+        access: FileserverMountAccess,
+        allow_network: bool,
+        host_grant_ids: Vec<String>,
+        allowed_mounts: Vec<String>,
+        grant_dirs: Option<Vec<FileserverGrantDir>>,
+        allow_local_unix_sockets: Option<bool>,
+    ) -> Result<Option<RootActivationOptions>> {
+        if mode != RootBindingMode::Active {
+            return Ok(None);
+        }
+        let existing_active = if grant_dirs.is_none() || allow_local_unix_sockets.is_none() {
+            self.load_bindings_under_lock()?
+                .remove(package_id)
+                .filter(|binding| binding.mode == RootBindingMode::Active)
+        } else {
+            None
+        };
+        let preserved_grant_dirs = grant_dirs.unwrap_or_else(|| {
+            existing_active
+                .as_ref()
+                .map(|binding| binding.grant_dirs.clone())
+                .unwrap_or_default()
+        });
+        let preserved_unix_sockets = allow_local_unix_sockets.unwrap_or_else(|| {
+            existing_active.is_some_and(|binding| binding.allow_local_unix_sockets)
+        });
+        Ok(Some(RootActivationOptions {
+            access,
+            allow_network,
+            host_grant_ids,
+            allowed_mounts,
+            grant_dirs: preserved_grant_dirs,
+            allow_local_unix_sockets: preserved_unix_sockets,
+        }))
     }
 
     fn resolve_held_upgrade_id_locked(

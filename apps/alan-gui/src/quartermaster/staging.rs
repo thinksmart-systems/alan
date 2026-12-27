@@ -4,13 +4,27 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::ap_client::{canonical_package_id, is_unpinned_runner};
-use super::types::{
-    CapabilityBillDto, PackageSnapshot, PackageSnapshotEntry, SecretRequirementDto,
-    StagePreviewItem,
-};
+use super::types::{CapabilityBillDto, SecretRequirementDto, StagePreviewItem};
+
+/// Bounded file snapshot entry written to `/mnt/package/ctl` for `stage` / `install` / `upgrade`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageSnapshotEntry {
+    pub path: String,
+    pub bytes: Vec<u8>,
+    #[serde(default)]
+    pub executable: bool,
+}
+
+/// Immutable source snapshot submitted over `/mnt/package/ctl`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageSnapshot {
+    pub source_name: String,
+    pub entries: Vec<PackageSnapshotEntry>,
+}
 
 const MAX_SNAPSHOT_FILES: usize = 512;
 const MAX_SNAPSHOT_TOTAL_BYTES: usize = 8 * 1024 * 1024;

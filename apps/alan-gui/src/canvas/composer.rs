@@ -128,8 +128,12 @@ pub(crate) fn slash_popover_items(
                         if cmd.to_ascii_lowercase().starts_with(&lower)
                             && !out.iter().any(|(existing, _, _, _)| existing == &cmd)
                         {
-                            let desc =
-                                format!("{} ({})", pkg.id, pkg.effective_binding_mode().label());
+                            let mode_label = if pkg.binding_known() {
+                                pkg.effective_binding_mode().label()
+                            } else {
+                                "Unknown"
+                            };
+                            let desc = format!("{} ({mode_label})", pkg.id);
                             out.push((cmd, desc, "Manual".into(), format!("${slug}")));
                         }
                     }

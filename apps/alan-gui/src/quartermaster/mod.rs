@@ -327,9 +327,23 @@ pub(crate) fn register_controls(store: Store) {
                                         map.insert("selected_id".into(), json!(qm.selected_id));
                                         map.insert(
                                             "selected_mode".into(),
+                                            json!(qm.selected_package().and_then(|p| {
+                                                p.binding_known()
+                                                    .then_some(p.binding.mode.as_wire())
+                                            })),
+                                        );
+                                        map.insert(
+                                            "selected_binding_known".into(),
                                             json!(
                                                 qm.selected_package()
-                                                    .map(|p| p.binding.mode.as_wire())
+                                                    .map(InstalledPackageView::binding_known)
+                                            ),
+                                        );
+                                        map.insert(
+                                            "selected_binding_error".into(),
+                                            json!(
+                                                qm.selected_package()
+                                                    .and_then(|p| { p.binding_error.as_deref() })
                                             ),
                                         );
                                     });
@@ -348,6 +362,16 @@ pub(crate) fn register_controls(store: Store) {
                                         "unknown binding mode `{mode_raw}`"
                                     ));
                                 };
+                                if store.quartermaster.with_untracked(|qm| {
+                                    qm.packages
+                                        .iter()
+                                        .find(|p| p.id == pkg_id)
+                                        .is_some_and(|p| !p.binding_known())
+                                }) {
+                                    return ActionOutcome::Error(
+                                        "Binding status unreadable — refresh before editing".into(),
+                                    );
+                                }
                                 let access = args
                                     .get(2)
                                     .and_then(Value::as_str)
@@ -368,6 +392,16 @@ pub(crate) fn register_controls(store: Store) {
                                 let Some(pkg_id) = args.first().and_then(Value::as_str) else {
                                     return ActionOutcome::Error("expected package_id".into());
                                 };
+                                if store.quartermaster.with_untracked(|qm| {
+                                    qm.packages
+                                        .iter()
+                                        .find(|p| p.id == pkg_id)
+                                        .is_some_and(|p| !p.binding_known())
+                                }) {
+                                    return ActionOutcome::Error(
+                                        "Binding status unreadable — refresh before editing".into(),
+                                    );
+                                }
                                 store.set_quartermaster_binding(
                                     pkg_id.to_string(),
                                     BindingMode::Active,
@@ -381,6 +415,16 @@ pub(crate) fn register_controls(store: Store) {
                                 let Some(pkg_id) = args.first().and_then(Value::as_str) else {
                                     return ActionOutcome::Error("expected package_id".into());
                                 };
+                                if store.quartermaster.with_untracked(|qm| {
+                                    qm.packages
+                                        .iter()
+                                        .find(|p| p.id == pkg_id)
+                                        .is_some_and(|p| !p.binding_known())
+                                }) {
+                                    return ActionOutcome::Error(
+                                        "Binding status unreadable — refresh before editing".into(),
+                                    );
+                                }
                                 store.set_quartermaster_binding(
                                     pkg_id.to_string(),
                                     BindingMode::Catalog,
@@ -776,4 +820,168 @@ pub fn render(store: Store) -> View {
         (root, _) = d.bind_content(root);
     }
     root
+}
+
+#[cfg(test)]
+mod inspector_serialization_tests {
+    use super::*;
+    use crate::worker::Intent;
+
+    fn mk_pkg(
+        id: &str,
+        mode: BindingMode,
+        access: MountAccess,
+        allow_network: bool,
+    ) -> InstalledPackageView {
+        InstalledPackageView {
+            id: id.into(),
+            manifest: PackageManifestDoc {
+                id: id.into(),
+                revision: "rev-1".into(),
+                ..Default::default()
+            },
+            binding: PackageBindingDoc {
+                package_id: id.into(),
+                mode,
+                access,
+                allow_network,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn binding_edits_serialize_while_mutating_and_until_refresh_settles() {
+        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            crate::desktop::install(store);
+            (inspector::render_inspector(store), store)
+        });
+
+        harness.with_agent(move |_| {
+            let mut rx = store.record_intents();
+            let host =
+                crate::agent_bridge::tests::mock_live_instance("boot-ser", "/agent/1", "/agent/1");
+            store.instances.set(vec![host]);
+            store.select_instance("boot-ser");
+            store.open_quartermaster();
+            let seq1 = store.quartermaster.with_untracked(|qm| qm.list_request_seq);
+            store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
+                key: "boot-ser".into(),
+                request_seq: seq1,
+                packages: vec![mk_pkg(
+                    "github",
+                    BindingMode::Active,
+                    MountAccess::ReadWrite,
+                    true,
+                )],
+            });
+            while rx.try_recv().is_ok() {}
+
+            store.set_quartermaster_binding(
+                "github".into(),
+                BindingMode::Active,
+                MountAccess::ReadOnly,
+                true,
+            );
+            assert!(store.quartermaster.with_untracked(|qm| qm.mutating));
+            match rx.try_recv().expect("first SetBinding intent") {
+                Intent::Quartermaster(qm) => match qm.op {
+                    QuartermasterOp::SetBinding {
+                        access,
+                        allow_network,
+                        ..
+                    } => {
+                        assert_eq!(access, MountAccess::ReadOnly);
+                        assert!(allow_network);
+                    }
+                    other => panic!("expected SetBinding, got {other:?}"),
+                },
+                other => panic!("expected Quartermaster intent, got {other:?}"),
+            }
+
+            store.set_quartermaster_binding(
+                "github".into(),
+                BindingMode::Active,
+                MountAccess::ReadWrite,
+                false,
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "overlapping SetBinding before OpResult must be ignored"
+            );
+
+            store.apply_quartermaster_update(QuartermasterUpdate::OpResult {
+                key: "boot-ser".into(),
+                ok: true,
+                message: "Saved `github` configuration".into(),
+                installed_ids: Vec::new(),
+                refresh: true,
+            });
+            assert!(
+                store.quartermaster.with_untracked(|qm| qm.mutating),
+                "mutating must remain true until follow-up PackagesLoaded settles"
+            );
+            assert!(matches!(
+                rx.try_recv().expect("follow-up Refresh intent"),
+                Intent::Quartermaster(qm) if matches!(qm.op, QuartermasterOp::Refresh { .. })
+            ));
+
+            store.set_quartermaster_binding(
+                "github".into(),
+                BindingMode::Active,
+                MountAccess::ReadWrite,
+                false,
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "overlapping SetBinding between OpResult and PackagesLoaded must be ignored"
+            );
+
+            let seq2 = store.quartermaster.with_untracked(|qm| qm.list_request_seq);
+            store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
+                key: "boot-ser".into(),
+                request_seq: seq2,
+                packages: vec![mk_pkg(
+                    "github",
+                    BindingMode::Active,
+                    MountAccess::ReadOnly,
+                    true,
+                )],
+            });
+            assert!(!store.quartermaster.with_untracked(|qm| qm.mutating));
+
+            store.set_quartermaster_binding(
+                "github".into(),
+                BindingMode::Active,
+                MountAccess::ReadOnly,
+                false,
+            );
+            match rx.try_recv().expect("second serialized SetBinding intent") {
+                Intent::Quartermaster(qm) => match qm.op {
+                    QuartermasterOp::SetBinding {
+                        access,
+                        allow_network,
+                        ..
+                    } => {
+                        assert_eq!(access, MountAccess::ReadOnly);
+                        assert!(!allow_network);
+                    }
+                    other => panic!("expected SetBinding, got {other:?}"),
+                },
+                other => panic!("expected Quartermaster intent, got {other:?}"),
+            }
+
+            store.apply_quartermaster_update(QuartermasterUpdate::OpResult {
+                key: "boot-ser".into(),
+                ok: false,
+                message: "rejected".into(),
+                installed_ids: Vec::new(),
+                refresh: false,
+            });
+            assert!(!store.quartermaster.with_untracked(|qm| qm.mutating));
+        });
+        harness.flush_tasks();
+    }
 }

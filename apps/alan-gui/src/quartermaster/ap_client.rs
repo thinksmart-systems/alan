@@ -8,9 +8,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
-use alan_ap::FileKind;
+use alan_ap::{ErrorCode, FileKind};
 use alan_shell::Shell;
 use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 
@@ -20,10 +21,27 @@ use crate::worker::Update;
 use super::staging::resolve_dir_package_id;
 pub use super::staging::{parse_staged_preview_value, preview_mcp_json_local, snapshot_local_dir};
 use super::types::{
-    InstalledPackageView, PACKAGE_MOUNT_PATH, PackageBindingDoc, PackageCommandResultDto,
-    PackageEventDoc, PackageManifestDoc, PackageProvenanceDoc, PackageStatusDoc,
-    QuartermasterIntent, QuartermasterOp, QuartermasterUpdate, StagePreviewItem,
+    InstalledPackageView, MountAccess, PACKAGE_MOUNT_PATH, PackageBindingDoc,
+    PackageCommandResultDto, PackageEventDoc, PackageManifestDoc, PackageProvenanceDoc,
+    PackageStatusDoc, QuartermasterIntent, QuartermasterOp, QuartermasterUpdate, StagePreviewItem,
 };
+
+/// Explicit host directory grant scoped to one confined `fileserver` (`binding.json` / `SetBinding`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FileserverGrantDirDto {
+    pub path: String,
+    #[serde(default)]
+    pub access: MountAccess,
+}
+
+/// Existing non-UI binding grants preserved across Quartermaster `set_binding` edits.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PreservedBindingGrants {
+    pub host_grant_ids: Vec<String>,
+    pub allowed_mounts: Vec<String>,
+    pub grant_dirs: Vec<FileserverGrantDirDto>,
+    pub allow_local_unix_sockets: bool,
+}
 
 const READ_TIMEOUT: Duration = Duration::from_secs(4);
 /// Remote Tap/artifact control operations may perform HTTPS fetches up to
@@ -115,6 +133,43 @@ pub(super) async fn read_bounded(shell: &Shell, path: &str, max_bytes: usize) ->
     Ok(bytes)
 }
 
+/// Read an optional file over `aP`, distinguishing genuine [`ErrorCode::NotFound`] (`Ok(None)`)
+/// from timeouts, I/O failures, permission errors, and size-limit violations (`Err(_)`).
+pub(super) async fn read_optional_bounded(
+    shell: &Shell,
+    path: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>> {
+    match shell
+        .read_range_bounded(path, 0, None, max_bytes as u64, READ_TIMEOUT)
+        .await
+    {
+        Ok(bytes) => {
+            ensure!(
+                bytes.len() <= max_bytes,
+                "{path} exceeded {max_bytes}-byte client limit"
+            );
+            Ok(Some(bytes))
+        }
+        Err(ErrorCode::NotFound) => Ok(None),
+        Err(code) => bail!("read {path}: {code:?}"),
+    }
+}
+
+/// Read and decode an optional JSON file over `aP`, preserving I/O and decode errors instead of
+/// silently collapsing them to `None`.
+pub(super) async fn read_optional_json<T: DeserializeOwned>(
+    shell: &Shell,
+    path: &str,
+    max_bytes: usize,
+) -> Result<Option<T>> {
+    let Some(bytes) = read_optional_bounded(shell, path, max_bytes).await? else {
+        return Ok(None);
+    };
+    let doc = serde_json::from_slice(&bytes).with_context(|| format!("decode {path}"))?;
+    Ok(Some(doc))
+}
+
 /// Read all installed packages directly from `/mnt/package/installed/<pkg>/*` over `aP`.
 pub async fn read_installed_packages(shell: &Shell) -> Result<Vec<InstalledPackageView>> {
     let installed_dir = format!("{PACKAGE_MOUNT_PATH}/installed");
@@ -146,34 +201,73 @@ pub async fn read_installed_packages(shell: &Shell) -> Result<Vec<InstalledPacka
                 continue;
             }
         };
-        let provenance: PackageProvenanceDoc =
-            read_bounded(shell, &format!("{base}/provenance.json"), MAX_JSON_BYTES)
-                .await
-                .ok()
-                .and_then(|b| serde_json::from_slice(&b).ok())
-                .unwrap_or_default();
-        let binding: PackageBindingDoc =
-            read_bounded(shell, &format!("{base}/binding.json"), MAX_JSON_BYTES)
-                .await
-                .ok()
-                .and_then(|b| serde_json::from_slice(&b).ok())
-                .unwrap_or_else(|| PackageBindingDoc {
+        let provenance: PackageProvenanceDoc = match read_optional_json(
+            shell,
+            &format!("{base}/provenance.json"),
+            MAX_JSON_BYTES,
+        )
+        .await
+        {
+            Ok(Some(doc)) => doc,
+            Ok(None) => PackageProvenanceDoc::default(),
+            Err(err) => {
+                tracing::warn!(package = %pkg_id, error = %err, "unreadable package provenance.json");
+                PackageProvenanceDoc::default()
+            }
+        };
+        let (binding, binding_error) = match read_optional_json::<PackageBindingDoc>(
+            shell,
+            &format!("{base}/binding.json"),
+            MAX_JSON_BYTES,
+        )
+        .await
+        {
+            Ok(Some(doc)) => (doc, None),
+            Ok(None) => (
+                PackageBindingDoc {
                     package_id: pkg_id.clone(),
                     ..Default::default()
-                });
+                },
+                None,
+            ),
+            Err(err) => {
+                tracing::warn!(
+                    package = %pkg_id,
+                    error = %err,
+                    "unreadable package binding.json; marking binding status unknown"
+                );
+                (
+                    PackageBindingDoc {
+                        package_id: pkg_id.clone(),
+                        ..Default::default()
+                    },
+                    Some(format!("{err:#}")),
+                )
+            }
+        };
         let status: PackageStatusDoc =
-            read_bounded(shell, &format!("{base}/status"), MAX_JSON_BYTES)
-                .await
-                .ok()
-                .and_then(|b| serde_json::from_slice(&b).ok())
-                .unwrap_or_else(|| PackageStatusDoc {
+            match read_optional_json(shell, &format!("{base}/status"), MAX_JSON_BYTES).await {
+                Ok(Some(doc)) => doc,
+                Ok(None) => PackageStatusDoc {
                     package_id: pkg_id.clone(),
                     ownership: manifest.ownership.clone(),
                     state: "installed".into(),
                     revision: manifest.revision.clone(),
                     binding_mode: binding.mode,
                     ..Default::default()
-                });
+                },
+                Err(err) => {
+                    tracing::warn!(package = %pkg_id, error = %err, "unreadable package status");
+                    PackageStatusDoc {
+                        package_id: pkg_id.clone(),
+                        ownership: manifest.ownership.clone(),
+                        state: "installed".into(),
+                        revision: manifest.revision.clone(),
+                        binding_mode: binding.mode,
+                        ..Default::default()
+                    }
+                }
+            };
 
         let mut manual_paths: Vec<String> = manifest
             .capability_bill
@@ -199,6 +293,7 @@ pub async fn read_installed_packages(shell: &Shell) -> Result<Vec<InstalledPacka
             manifest,
             provenance,
             binding,
+            binding_error,
             status,
             manual_paths,
             pending_upgrade,
@@ -528,19 +623,24 @@ pub(crate) async fn handle_intent(
             mode,
             access,
             allow_network,
-            host_grant_ids,
-            allowed_mounts,
+            grants,
         } => {
             let req_id = fresh_uuid_v4();
-            let cmd = json!({
+            let mut cmd = json!({
                 "op": "set_binding",
                 "request_id": req_id,
                 "mode": mode.as_wire(),
                 "access": access.as_wire(),
                 "allow_network": allow_network,
-                "host_grant_ids": host_grant_ids,
-                "allowed_mounts": allowed_mounts,
+                "host_grant_ids": grants.host_grant_ids,
+                "allowed_mounts": grants.allowed_mounts,
             });
+            if !grants.grant_dirs.is_empty() {
+                cmd["grant_dirs"] = json!(grants.grant_dirs);
+            }
+            if grants.allow_local_unix_sockets {
+                cmd["allow_local_unix_sockets"] = Value::Bool(true);
+            }
             match write_item_ctl(&session.shell, &package_id, &req_id, &cmd).await {
                 Ok(_) => {
                     dirty.notify_one();
