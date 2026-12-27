@@ -60,7 +60,7 @@ pub(crate) use shell_controls::{
 use agent_bridge::ids;
 use components::*;
 use host_runner::{LaunchMode, Posture};
-use nsh_core::desktop::{MenuRole, TitleBarOptions, TitleBarStyle, WindowAttributes};
+use nsh_core::desktop::{MenuRole, TitleBarOptions, TitleBarStyle, WindowAttributes, WindowMode};
 use nsh_core::element::desktop::{MenuItem, on_quit_request, set_application_menu, window};
 use nsh_core::prelude::*;
 use nsh_ui_sdk::nsh_ui_agent::AgentPresencePhase;
@@ -314,6 +314,7 @@ pub fn App() -> impl IntoElement {
         .title("Alan")
         .attributes(window_attributes())
         .default_size(size(px(1280.0), px(820.0)))
+        .default_mode(WindowMode::Maximized)
         .restore_bounds(true)
         .content(move || {
             let desktop = nsh_core::element::desktop::current_window();
