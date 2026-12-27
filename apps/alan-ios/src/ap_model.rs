@@ -2,7 +2,7 @@
 //!
 //! Reads go strictly through `alan_shell::Shell` over the attached `aP`
 //! namespace (`/agent/<pid>`, `requests/*`, `machine/ui/activity`, `machine/delegation`,
-//! `io/output`, `/mnt/work/catalog`). Writes are strictly bounded to the
+//! `io/output`, `machine/identity`). Writes are strictly bounded to the
 //! client-allowed owner contracts (`requests/<id>/response`, `io/input`,
 //! `machine/ctl`).
 
@@ -339,13 +339,60 @@ fn confirms_no_model(pid: u64, raw: &str) -> bool {
     })
 }
 
-/// One live Workstream projected over `aP`.
+/// A process can execute named work or an ad hoc delegation. Display names
+/// never identify the destination of an input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TitleSource {
+    Root,
+    StreamName,
+    Role,
+    ProcessId,
+}
+
+impl TitleSource {
+    pub(crate) fn unnamed(pid: u64) -> (Self, String) {
+        (Self::ProcessId, format!("Agent #{pid}"))
+    }
+
+    fn identity(pid: u64, bytes: &[u8]) -> (Self, String) {
+        #[derive(serde::Deserialize)]
+        struct Identity {
+            version: u32,
+            stream_name: Option<String>,
+            role: Option<String>,
+        }
+
+        fn label(s: &str) -> Option<&str> {
+            let s = s.trim();
+            (!s.is_empty() && s.chars().count() <= 128 && !s.chars().any(char::is_control))
+                .then_some(s)
+        }
+
+        let Ok(Identity {
+            version: 1,
+            stream_name,
+            role,
+        }) = serde_json::from_slice(bytes)
+        else {
+            return Self::unnamed(pid);
+        };
+        if let Some(name) = stream_name.as_deref().and_then(label) {
+            (Self::StreamName, name.to_owned())
+        } else if let Some(role) = role.as_deref().and_then(label) {
+            (Self::Role, role.to_owned())
+        } else {
+            Self::unnamed(pid)
+        }
+    }
+}
+
+/// Live AgentFS state. A named Workstream can outlive this process.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkstreamSummary {
     pub pid: u64,
     pub agent_path: String,
     pub title: String,
-    pub is_personal: bool,
+    pub title_source: TitleSource,
     pub activity: WorkstreamActivity,
     /// True only for a confirmed absence of a model on this Process.
     pub no_model: bool,
@@ -362,7 +409,6 @@ pub struct WorkstreamSummary {
 pub struct CaptureTarget {
     pub agent_path: String,
     pub label: String,
-    pub is_personal: bool,
 }
 
 /// One editorial Tape entry rendered on a Workstream's Detail view.
@@ -555,9 +601,8 @@ impl MobileApClient {
         &self,
         offsets: &mut HashMap<String, u64>,
     ) -> Result<MobileSnapshot> {
-        let (root_agent, catalog_titles, mut pids) = tokio::try_join!(
+        let (root_agent, mut pids) = tokio::try_join!(
             snapshot_read(self.resolve_root_agent()),
-            snapshot_read(self.read_work_catalog_titles()),
             self.discover_agent_pids(),
         )?;
         let root_agent = root_agent.ok();
@@ -577,19 +622,19 @@ impl MobileApClient {
 
         for pid in pids {
             let agent_path = format!("/agent/{pid}");
-            let is_personal = root_agent.as_deref() == Some(agent_path.as_str());
-            let title = catalog_titles.get(&pid).cloned().unwrap_or_else(|| {
-                if is_personal {
-                    "Personal".to_string()
-                } else {
-                    format!("Workstream #{pid}")
-                }
-            });
+            let is_root = root_agent.as_deref() == Some(agent_path.as_str());
 
             // Parallelize independent files, keeping fan-out bounded even on
             // hosts with a large number of workstreams and pending requests.
             let prev_offset = offsets.get(&agent_path).copied().unwrap_or(0);
-            let (activity, delegation, agent_yields, (new_output_delta, next_offset), no_model) = tokio::try_join!(
+            let (
+                activity,
+                delegation,
+                agent_yields,
+                (new_output_delta, next_offset),
+                no_model,
+                (title_source, title),
+            ) = tokio::try_join!(
                 self.read_activity(&agent_path),
                 self.read_field(&agent_path, "machine/delegation"),
                 self.read_pending_yields(&agent_path),
@@ -598,6 +643,19 @@ impl MobileApClient {
                 async {
                     let models = self.read_field(&agent_path, "machine/ui/models").await;
                     Ok(models.is_ok_and(|raw| confirms_no_model(pid, &raw)))
+                },
+                // Remote leases do not mount the local project ledger. Identity
+                // is optional on older hosts and cannot block other actions.
+                async {
+                    if is_root {
+                        return Ok((TitleSource::Root, "Alan".to_owned()));
+                    }
+                    let path = format!("{agent_path}/machine/identity");
+                    let identity = snapshot_read(self.shell.cat(&path)).await;
+                    Ok(match identity {
+                        Ok(Ok(bytes)) => TitleSource::identity(pid, &bytes),
+                        _ => TitleSource::unnamed(pid),
+                    })
                 },
             )?;
             let delegation = DelegationControl::parse(delegation.as_bytes());
@@ -608,7 +666,7 @@ impl MobileApClient {
                 pid,
                 agent_path: agent_path.clone(),
                 title: title.clone(),
-                is_personal,
+                title_source,
                 activity,
                 no_model,
                 delegation,
@@ -619,7 +677,6 @@ impl MobileApClient {
             capture_targets.push(CaptureTarget {
                 agent_path,
                 label: title,
-                is_personal,
             });
         }
 
@@ -780,36 +837,6 @@ impl MobileApClient {
             .await?
             .unwrap_or_default();
         Ok(String::from_utf8_lossy(&bytes).into_owned())
-    }
-
-    async fn read_work_catalog_titles(&self) -> HashMap<u64, String> {
-        let mut titles = HashMap::new();
-        let Ok(bytes) = self.shell.cat("/mnt/work/catalog").await else {
-            return titles;
-        };
-        let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
-            return titles;
-        };
-        if let Some(active) = val.get("active").and_then(Value::as_array) {
-            for child in active {
-                if child.get("running").and_then(Value::as_bool) != Some(true) {
-                    continue;
-                }
-                let Some(pid) = child.get("child_pid").and_then(Value::as_u64) else {
-                    continue;
-                };
-                let label = child
-                    .get("stream_name")
-                    .and_then(Value::as_str)
-                    .or_else(|| child.get("role").and_then(Value::as_str))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                if let Some(label) = label {
-                    titles.insert(pid, label.to_string());
-                }
-            }
-        }
-        titles
     }
 
     async fn read_pending_yields(&self, agent_path: &str) -> Result<Vec<YieldCard>> {

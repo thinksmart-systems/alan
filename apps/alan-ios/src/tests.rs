@@ -52,10 +52,8 @@ impl InMemoryRemoteFixture {
             (11, 12, "units", FileKind::Dir),
             (12, 13, "root-agent", FileKind::Dir),
             (13, 14, "pid", FileKind::File),
-            (10, 15, "work", FileKind::Dir),
-            (15, 16, "catalog", FileKind::File),
             (0, 20, "agent", FileKind::Dir),
-            // Personal root agent (/agent/100)
+            // Root agent (/agent/100)
             (20, 21, "100", FileKind::Dir),
             (21, 22, "machine", FileKind::Dir),
             (22, 23, "status", FileKind::File),
@@ -70,6 +68,7 @@ impl InMemoryRemoteFixture {
             (20, 30, "200", FileKind::Dir),
             (30, 31, "machine", FileKind::Dir),
             (31, 32, "status", FileKind::File),
+            (31, 50, "identity", FileKind::File),
             (31, 48, "ui", FileKind::Dir),
             (48, 49, "activity", FileKind::File),
             (31, 33, "ctl", FileKind::File),
@@ -108,22 +107,11 @@ impl InMemoryRemoteFixture {
             .write("/mnt/service-manager/units/root-agent/pid", b"100")
             .await
             .unwrap();
-        let catalog = serde_json::json!({
-            "version": 1,
-            "boot_id": "boot-1",
-            "root_pid": 100,
-            "project_key": "alan",
-            "active": [{
-                "root_pid": 100,
-                "child_pid": 200,
-                "child_run_id": "run-200",
-                "running": true,
-                "stream_name": "Alan iOS M3",
-                "role": "Builder"
-            }]
-        });
         shell
-            .write("/mnt/work/catalog", &serde_json::to_vec(&catalog).unwrap())
+            .write(
+                "/agent/200/machine/identity",
+                br#"{"version":1,"stream_name":"Alan iOS M3","role":"Builder"}"#,
+            )
             .await
             .unwrap();
         // AgentFS keeps the Process running even between turns.
@@ -504,7 +492,7 @@ async fn workstream_guidance_interrupt_and_takeover_write_owner_contracts() {
     assert_eq!(decoded.intent, InputIntent::Agent);
     assert_eq!(decoded.body, "Focus on unit tests first");
 
-    // Reply on idle Personal workstream (/agent/100) -> InputMode::FollowUp in io/input.
+    // Reply to the idle Root agent (/agent/100) -> InputMode::FollowUp in io/input.
     let followup_id = ctrl
         .send_workstream_guidance("/agent/100", "Start next task")
         .await

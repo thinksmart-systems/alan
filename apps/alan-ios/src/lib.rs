@@ -21,6 +21,8 @@ mod hardening_tests;
 #[cfg(test)]
 mod hig_tests;
 #[cfg(test)]
+mod home_identity_tests;
+#[cfg(test)]
 mod tests;
 
 use std::collections::BTreeSet;
@@ -30,7 +32,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use nsh_core::platform::NetworkKind;
 use nsh_core::prelude::*;
 
-use crate::ap_model::{WorkstreamActivity, WorkstreamSummary};
+use crate::ap_model::{TitleSource, WorkstreamActivity, WorkstreamSummary};
 use crate::controller::{AlanIosController, MobileRoute, UiAction};
 use crate::platform_ios::{AppLifecycleEvent, PlatformIos, default_paired_host_path};
 #[cfg(not(target_os = "ios"))]
@@ -172,15 +174,16 @@ fn fallback_workstream_summary(agent_path: &str) -> WorkstreamSummary {
         .strip_prefix("/agent/")
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
+    let (title_source, title) = if agent_path == "/agent/root" {
+        (TitleSource::Root, "Alan".to_owned())
+    } else {
+        TitleSource::unnamed(pid)
+    };
     WorkstreamSummary {
         pid,
         agent_path: agent_path.to_string(),
-        title: if agent_path == "/agent/root" {
-            "Personal".to_string()
-        } else {
-            agent_path.to_string()
-        },
-        is_personal: agent_path == "/agent/root",
+        title,
+        title_source,
         no_model: false,
         activity: WorkstreamActivity::Idle,
         delegation: None,

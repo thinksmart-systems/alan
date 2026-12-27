@@ -876,8 +876,8 @@ impl AlanIosController {
         Ok(transcript)
     }
 
-    /// Dispatch Quick Capture text (typed or dictated) to Personal or an authorized
-    /// project Workstream over `aP`, never broadening existing mounts or grants.
+    /// Dispatch Quick Capture text (typed or dictated) to Root or a selected live Agent
+    /// over `aP`, never broadening existing mounts or grants.
     pub async fn submit_quick_capture(
         &mut self,
         target_agent_path: &str,
@@ -890,9 +890,7 @@ impl AlanIosController {
             .find(|t| t.agent_path == target_agent_path)
             .cloned();
         let Some(target): Option<CaptureTarget> = target else {
-            bail!(
-                "capture target `{target_agent_path}` is not an authorized Personal or project Workstream"
-            );
+            bail!("capture target `{target_agent_path}` is not an authorized live Agent");
         };
         let client = self.ap_client()?;
         let edge = client.receipt_edge(&target.agent_path).await;

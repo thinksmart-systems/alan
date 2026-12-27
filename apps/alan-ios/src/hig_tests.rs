@@ -168,8 +168,8 @@ fn yields_prioritize_biometric_approvals_and_home_groups_needs_you_active_quiet(
     let ws_quiet = WorkstreamSummary {
         pid: 1,
         agent_path: "/agent/1".to_string(),
-        title: "Personal".to_string(),
-        is_personal: true,
+        title: "Alan".to_string(),
+        title_source: crate::ap_model::TitleSource::Root,
         no_model: false,
         activity: WorkstreamActivity::Idle,
         delegation: None,
@@ -181,7 +181,7 @@ fn yields_prioritize_biometric_approvals_and_home_groups_needs_you_active_quiet(
         pid: 2,
         agent_path: "/agent/2".to_string(),
         title: "cadio · fillet-g1".to_string(),
-        is_personal: false,
+        title_source: crate::ap_model::TitleSource::StreamName,
         no_model: false,
         activity: WorkstreamActivity::Running,
         delegation: None,
@@ -193,7 +193,7 @@ fn yields_prioritize_biometric_approvals_and_home_groups_needs_you_active_quiet(
         pid: 3,
         agent_path: "/agent/3".to_string(),
         title: "alan · fix/ios-ota".to_string(),
-        is_personal: false,
+        title_source: crate::ap_model::TitleSource::StreamName,
         no_model: false,
         activity: WorkstreamActivity::Paused,
         delegation: None,
@@ -208,7 +208,7 @@ fn yields_prioritize_biometric_approvals_and_home_groups_needs_you_active_quiet(
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].title, "cadio · fillet-g1");
     assert_eq!(quiet.len(), 1);
-    assert_eq!(quiet[0].title, "Personal");
+    assert_eq!(quiet[0].title, "Alan");
 }
 
 #[test]
@@ -324,7 +324,7 @@ fn two_layer_views_morphing_dock_and_sheets_construct_cleanly() {
         pid: 200,
         agent_path: "/agent/200".to_string(),
         title: "alan · fix/ios-ota".to_string(),
-        is_personal: false,
+        title_source: crate::ap_model::TitleSource::StreamName,
         no_model: false,
         activity: WorkstreamActivity::Paused,
         delegation: Some(DelegationControl {

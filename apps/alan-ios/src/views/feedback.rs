@@ -1,17 +1,46 @@
 //! Compact Home feedback from the last local submission and current transport.
 //! Never copy a message body or a raw transport error into the Home list.
 use super::{MobileUiState, TapeEntry, TransportState, WorkstreamActivity, WorkstreamSummary};
-use crate::ap_model::MessageStatus;
+use crate::ap_model::{MessageStatus, TitleSource};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HomeFeedback {
     pub(super) notice: Option<String>,
     pub(super) stale: bool,
+    pub(super) hide_root: bool,
     replies: BTreeMap<String, &'static str>,
 }
 
 impl MobileUiState {
+    // Keep the full snapshot for routing, even if the composer is the only
+    // way into an empty Root. Never hide a draft, a receipt or an approval.
+    fn hide_idle_root(&self) -> bool {
+        let Some(root) = self
+            .snapshot
+            .workstreams
+            .iter()
+            .find(|w| w.title_source == TitleSource::Root)
+        else {
+            return false;
+        };
+        let path = &root.agent_path;
+        matches!(self.transport_state, TransportState::Connected { .. })
+            && root.activity == WorkstreamActivity::Idle
+            && root.pending_yield_count == 0
+            && root.delegation.is_none()
+            && root.stream_offset == 0
+            && root.new_output_delta.is_empty()
+            && self.tape_by_agent.get(path).is_none_or(Vec::is_empty)
+            && self.guidance_drafts.get(path).is_none_or(String::is_empty)
+            && !self.yield_drafts.keys().any(|(agent, _)| agent == path)
+    }
+
+    pub(crate) fn home_has_no_rows(&self) -> bool {
+        self.snapshot.workstreams.is_empty()
+            || (self.snapshot.workstreams.len() == 1 && self.hide_idle_root())
+    }
+
     pub(crate) fn home_feedback(&self) -> HomeFeedback {
         let stale = !matches!(self.transport_state, TransportState::Connected { .. });
         let notice = self
@@ -46,6 +75,7 @@ impl MobileUiState {
         HomeFeedback {
             notice,
             stale,
+            hide_root: self.hide_idle_root(),
             replies,
         }
     }

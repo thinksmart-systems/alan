@@ -12,29 +12,77 @@ pub(super) async fn publish(shell: &Shell, pid: u64, activity: UiActivitySnapsho
 }
 
 const ROOT_PID: &str = "/mnt/service-manager/units/root-agent/pid";
+const CHILD_IDENTITY: &str = "/agent/200/machine/identity";
 
-async fn paired() -> (AlanIosController, Shell) {
+async fn paired() -> (AlanIosController, Arc<InMemoryRemoteFixture>) {
     let fixture = InMemoryRemoteFixture::new("activity-host").await;
-    let shell = fixture.shell();
     let mut controller = AlanIosController::new(
         Arc::new(HostStubPlatform::default()),
-        fixture,
+        fixture.clone(),
         "Phone",
         None,
     );
     controller.set_paired_host(paired_host_for("activity-host"));
-    (controller, shell)
+    (controller, fixture)
 }
 
 async fn attached() -> (AlanIosController, Shell) {
-    let (mut controller, shell) = paired().await;
+    let (mut controller, fixture) = paired().await;
     controller.connect_or_reattach().await.unwrap();
-    (controller, shell)
+    (controller, fixture.shell())
+}
+
+#[tokio::test]
+async fn remote_titles_follow_agent_identity_and_forget_unavailable_names() {
+    let (mut c, fixture) = paired().await;
+    let shell = fixture.shell();
+    let snapshot = c.connect_or_reattach().await.unwrap();
+    assert_eq!(snapshot.workstreams[0].title, "Alan");
+    assert_eq!(snapshot.workstreams[1].title, "Alan iOS M3");
+    for (identity, expected) in [
+        (r#"{"version":2,"role":"Builder"}"#, "Agent #200"),
+        ("invalid JSON", "Agent #200"),
+        (r#"{"version":1,"role":"Builder"}"#, "Builder"),
+    ] {
+        shell
+            .write(CHILD_IDENTITY, identity.as_bytes())
+            .await
+            .unwrap();
+        let snapshot = c.poll_refresh_once().await.unwrap();
+        assert_eq!(snapshot.workstreams[1].title, expected);
+    }
+    let fid = Fid::fresh();
+    let names: Vec<_> = CHILD_IDENTITY[1..].split('/').map(str::to_owned).collect();
+    fixture.fs.walk(Fid::ROOT, fid, &names).await.unwrap();
+    fixture.fs.remove(fid).await.unwrap();
+    let snapshot = c.poll_refresh_once().await.unwrap();
+    assert_eq!(snapshot.workstreams[1].title, "Agent #200");
+}
+
+#[tokio::test]
+async fn matching_root_and_child_titles_never_redirect_a_capture() {
+    let (mut c, shell) = attached().await;
+    shell
+        .write(CHILD_IDENTITY, br#"{"version":1,"stream_name":"Alan"}"#)
+        .await
+        .unwrap();
+    let snapshot = c.poll_refresh_once().await.unwrap();
+    assert_eq!(snapshot.workstreams[0].title, "Alan");
+    assert_eq!(snapshot.workstreams[1].title, "Alan");
+    c.handle_action(UiAction::SelectCaptureTarget("/agent/200".into()))
+        .await;
+    c.set_capture_draft("child only");
+    c.handle_action(UiAction::SubmitCapture).await;
+    assert!(shell.cat("/agent/100/io/input").await.unwrap().is_empty());
+    let bytes = shell.cat("/agent/200/io/input").await.unwrap();
+    let input = UserInputRecord::decode_payload(&bytes).unwrap().unwrap();
+    assert_eq!(input.body, "child only");
 }
 
 #[tokio::test]
 async fn quick_capture_waits_for_root_identity_instead_of_guessing_from_list_order() {
-    let (mut c, shell) = paired().await;
+    let (mut c, fixture) = paired().await;
+    let shell = fixture.shell();
     shell.write(ROOT_PID, b"---").await.unwrap();
     c.connect_or_reattach().await.unwrap();
     assert!(c.snapshot().root_agent.is_none());
