@@ -19,6 +19,8 @@ pub(crate) enum Target {
     Project(String),
     Welcome,
     Settings,
+    Quartermaster,
+    Memory,
     Home,
 }
 

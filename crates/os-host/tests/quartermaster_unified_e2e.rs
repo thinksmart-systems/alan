@@ -696,3 +696,303 @@ credential_id = "demo-adc-cred"
     pkg_events.close().await.unwrap();
     manager.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn local_client_attachment_projects_memory_and_revision_history_read_only() {
+    use alan_ap::ErrorCode;
+    use alan_hostfs::{HostDirAccess, HostDirFs};
+    use alan_kernel::Access;
+    use alan_os_host::{AlanOsHost, HostBootConfig, HostEndpointPaths, LocalAttachment};
+    use tokio_util::sync::CancellationToken;
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let memory_dir = temp.path().join("memory-store");
+    // SHA-256("USER.md")[..12] = 9afc5db23792a47ec336bf5b (matches `revision_target_key`).
+    let rev_dir = memory_dir.join(".revisions/9afc5db23792a47ec336bf5b");
+    std::fs::create_dir_all(&rev_dir).unwrap();
+    std::fs::write(
+        memory_dir.join("USER.md"),
+        "# User Preferences\n\n- Prefers concise answers.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        rev_dir.join("history.json"),
+        serde_json::to_vec_pretty(&json!({
+            "next_seq": 2,
+            "entries": [
+                {
+                    "revision_id": "rev-0001",
+                    "created_at": "2026-12-27T01:00:00Z",
+                    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "bytes": 28,
+                    "kind": "pre_edit",
+                    "snapshot_file": "rev-0001.snap"
+                },
+                {
+                    "revision_id": "rev-0002",
+                    "created_at": "2026-12-27T02:00:00Z",
+                    "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "bytes": 46,
+                    "kind": "pre_dream",
+                    "snapshot_file": "rev-0002.snap"
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(rev_dir.join("rev-0001.snap"), "# User Preferences\n").unwrap();
+
+    let memory_fs = Arc::new(HostDirFs::new(&memory_dir, HostDirAccess::ReadWrite).unwrap());
+    let mut process = AgentProcessConfig::default();
+    process.agent_config.core_config.memory.enabled = false;
+    let cfg = HostBootConfig::ephemeral(
+        process,
+        LlmClient::new(CapturingLlmProvider::default()),
+        ToolRegistry::new(),
+    )
+    .with_namespace_mount("/memory", memory_fs, Access::ReadWrite);
+
+    let paths = HostEndpointPaths::from_runtime_dir(&temp.path().join("host-rt")).unwrap();
+    let host = AlanOsHost::boot(cfg, paths.clone()).await.unwrap();
+    let shutdown = CancellationToken::new();
+    let shutdown_req = shutdown.clone();
+    let server =
+        tokio::spawn(async move { host.serve_until(shutdown_req.cancelled_owned()).await });
+
+    // Attach over the real production Unix socket client path (`LocalRequest::AttachClient`
+    // -> `LocalEntryService::namespace_for_local_client()`).
+    let attachment = LocalAttachment::new(paths).connect().await.unwrap();
+    let shell = Shell::new(attachment.root);
+
+    let listing = shell.ls("/memory").await.unwrap();
+    assert!(
+        listing.iter().any(|name| name == "USER.md"),
+        "expected USER.md in /memory listing: {listing:?}"
+    );
+    let user_md = String::from_utf8(shell.cat("/memory/USER.md").await.unwrap()).unwrap();
+    assert!(user_md.contains("Prefers concise answers."), "{user_md}");
+
+    let history_bytes = shell
+        .cat("/memory/.revisions/9afc5db23792a47ec336bf5b/history.json")
+        .await
+        .unwrap();
+    let history: Value = serde_json::from_slice(&history_bytes).unwrap();
+    assert_eq!(history["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(history["entries"][0]["revision_id"], "rev-0001");
+
+    // Local client `/memory` projection is read-only so un-snapshotted writes fail closed.
+    let write_err = shell
+        .write("/memory/USER.md", b"overwrite without revision")
+        .await
+        .unwrap_err();
+    assert_eq!(write_err, ErrorCode::NoAccess);
+
+    shutdown.cancel();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn local_client_attachment_projects_all_memory_domains_read_only_without_exposing_to_root_agent()
+ {
+    use alan_ap::ErrorCode;
+    use alan_hostfs::{HostDirAccess, HostDirFs};
+    use alan_kernel::Access;
+    use alan_os_host::{AlanOsHost, HostBootConfig, HostEndpointPaths, LocalAttachment};
+    use tokio_util::sync::CancellationToken;
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let stores_root = temp.path().join("memory-stores");
+    let default_dir = stores_root.join("default");
+    let personal_dir = stores_root.join("personal");
+    let continuity_dir = stores_root.join("continuity");
+    let project_dir = stores_root.join("project/demo-proj");
+    let personal_rev_dir = personal_dir.join(".revisions/9afc5db23792a47ec336bf5b");
+    for dir in [
+        &default_dir,
+        &personal_dir,
+        &continuity_dir,
+        &project_dir,
+        &personal_rev_dir,
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(default_dir.join("MEMORY.md"), "# Default Memory\n").unwrap();
+    std::fs::write(
+        personal_dir.join("USER.md"),
+        "# Personal Profile\n\n- Prefers direct answers.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        personal_rev_dir.join("history.json"),
+        serde_json::to_vec_pretty(&json!({
+            "next_seq": 2,
+            "entries": [{
+                "revision_id": "rev-0001",
+                "created_at": "2026-12-27T01:00:00Z",
+                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "bytes": 20,
+                "kind": "pre_edit",
+                "snapshot_file": "rev-0001.snap"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(continuity_dir.join("BRIEF.md"), "# Morning Brief\n").unwrap();
+    std::fs::write(project_dir.join("arch.md"), "# Demo Project Architecture\n").unwrap();
+
+    // Mount only `default` at `/memory` (simulating single-domain Root Agent confinement), while
+    // exposing all System Store memory domains read-only on Local Entry at `/mnt/mem`.
+    let default_fs = Arc::new(HostDirFs::new(&default_dir, HostDirAccess::ReadWrite).unwrap());
+    let mut process = AgentProcessConfig::default();
+    process.agent_config.core_config.memory.enabled = false;
+    let cfg = HostBootConfig::ephemeral(
+        process,
+        LlmClient::new(CapturingLlmProvider::default()),
+        ToolRegistry::new(),
+    )
+    .with_namespace_mount("/memory", default_fs, Access::ReadWrite)
+    .with_local_memory_stores(&stores_root)
+    .unwrap();
+
+    let paths = HostEndpointPaths::from_runtime_dir(&temp.path().join("host-rt")).unwrap();
+    let host = AlanOsHost::boot(cfg, paths.clone()).await.unwrap();
+
+    // Root Agent remains confined to its single `/memory` domain and never sees `/mnt/mem`.
+    let root_ns = host
+        .live_namespace_for_pid(host.root_pid())
+        .await
+        .expect("root agent live namespace must exist");
+    let root_shell = Shell::new(InProcessTransport::new(Arc::new(
+        alan_kernel::MountFs::from_live_namespace(root_ns),
+    )));
+    let root_mem = String::from_utf8(root_shell.cat("/memory/MEMORY.md").await.unwrap()).unwrap();
+    assert!(root_mem.contains("Default Memory"), "{root_mem}");
+    assert_eq!(
+        root_shell.ls("/mnt/mem").await.unwrap_err(),
+        ErrorCode::NotFound,
+        "Root Agent namespace must not expose cross-domain /mnt/mem"
+    );
+
+    let shutdown = CancellationToken::new();
+    let shutdown_req = shutdown.clone();
+    let server =
+        tokio::spawn(async move { host.serve_until(shutdown_req.cancelled_owned()).await });
+
+    // Local operator attachment reads every existing domain + `.revisions` read-only via `/mnt/mem`.
+    let attachment = LocalAttachment::new(paths).connect().await.unwrap();
+    let shell = Shell::new(attachment.root);
+
+    let mut domains = shell.ls("/mnt/mem").await.unwrap();
+    domains.sort();
+    assert_eq!(
+        domains,
+        vec![
+            "continuity".to_string(),
+            "default".to_string(),
+            "personal".to_string(),
+            "project:demo-proj".to_string(),
+        ]
+    );
+
+    let default_md =
+        String::from_utf8(shell.cat("/mnt/mem/default/MEMORY.md").await.unwrap()).unwrap();
+    assert!(default_md.contains("Default Memory"), "{default_md}");
+    let personal_md =
+        String::from_utf8(shell.cat("/mnt/mem/personal/USER.md").await.unwrap()).unwrap();
+    assert!(
+        personal_md.contains("Prefers direct answers."),
+        "{personal_md}"
+    );
+    let continuity_md =
+        String::from_utf8(shell.cat("/mnt/mem/continuity/BRIEF.md").await.unwrap()).unwrap();
+    assert!(continuity_md.contains("Morning Brief"), "{continuity_md}");
+    let project_md = String::from_utf8(
+        shell
+            .cat("/mnt/mem/project:demo-proj/arch.md")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        project_md.contains("Demo Project Architecture"),
+        "{project_md}"
+    );
+
+    let history_bytes = shell
+        .cat("/mnt/mem/personal/.revisions/9afc5db23792a47ec336bf5b/history.json")
+        .await
+        .unwrap();
+    let history: Value = serde_json::from_slice(&history_bytes).unwrap();
+    assert_eq!(history["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(history["entries"][0]["revision_id"], "rev-0001");
+
+    // Direct writes anywhere under `/mnt/mem` fail closed (`ErrorCode::NoAccess`).
+    let write_err = shell
+        .write("/mnt/mem/personal/USER.md", b"overwrite without revision")
+        .await
+        .unwrap_err();
+    assert_eq!(write_err, ErrorCode::NoAccess);
+
+    // Domains created AFTER Host startup become immediately readable without restarting the Host.
+    let late_project_dir = stores_root.join("project/late-proj");
+    let late_app_dir = stores_root.join("app/slowpage");
+    std::fs::create_dir_all(&late_project_dir).unwrap();
+    std::fs::create_dir_all(&late_app_dir).unwrap();
+    std::fs::write(late_project_dir.join("notes.md"), "# Late Project\n").unwrap();
+    std::fs::write(late_app_dir.join("prefs.md"), "# Slowpage Prefs\n").unwrap();
+
+    let mut updated_domains = shell.ls("/mnt/mem").await.unwrap();
+    updated_domains.sort();
+    assert_eq!(
+        updated_domains,
+        vec![
+            "app:slowpage".to_string(),
+            "continuity".to_string(),
+            "default".to_string(),
+            "personal".to_string(),
+            "project:demo-proj".to_string(),
+            "project:late-proj".to_string(),
+        ]
+    );
+    let late_project_md = String::from_utf8(
+        shell
+            .cat("/mnt/mem/project:late-proj/notes.md")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        late_project_md.contains("Late Project"),
+        "{late_project_md}"
+    );
+    let late_app_md =
+        String::from_utf8(shell.cat("/mnt/mem/app:slowpage/prefs.md").await.unwrap()).unwrap();
+    assert!(late_app_md.contains("Slowpage Prefs"), "{late_app_md}");
+    assert_eq!(
+        shell
+            .write("/mnt/mem/project:late-proj/notes.md", b"no write")
+            .await
+            .unwrap_err(),
+        ErrorCode::NoAccess
+    );
+    // Root Agent remains strictly confined and still cannot observe `/mnt/mem`.
+    assert_eq!(
+        root_shell.ls("/mnt/mem").await.unwrap_err(),
+        ErrorCode::NotFound
+    );
+    // Removing a post-boot domain unmounts it immediately on the next read.
+    std::fs::remove_dir_all(&late_project_dir).unwrap();
+    assert!(
+        !shell
+            .ls("/mnt/mem")
+            .await
+            .unwrap()
+            .iter()
+            .any(|name| name == "project:late-proj")
+    );
+
+    shutdown.cancel();
+    server.await.unwrap().unwrap();
+}

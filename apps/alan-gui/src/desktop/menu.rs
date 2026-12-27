@@ -101,6 +101,10 @@ pub(crate) fn menu(store: Store, name: &'static str) -> View {
             .child(item("Agents Monitor", String::new(), |s| {
                 s.open_agents_monitor()
             }))
+            .child(item("Quartermaster", "/mnt/package".into(), |s| {
+                s.open_quartermaster()
+            }))
+            .child(item("Memory", "/mnt/mem".into(), |s| s.open_memory()))
             .child(item("Files", chrome.shift_mod_key("B"), |s| {
                 s.browse_active("/")
             }))

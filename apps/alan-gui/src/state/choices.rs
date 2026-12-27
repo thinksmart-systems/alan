@@ -55,26 +55,20 @@ pub enum SettingsTab {
     Workstation,
     Remote,
     Companion,
+    ExternalClients,
     Routing,
     Accounts,
     Pools,
-    Mcp,
-    Skills,
-    Memory,
-    Integrations,
 }
 impl_agent_choice!(SettingsTab {
     General => "general", "General";
     Workstation => "workstation", "Workstation" | "vm";
     Remote => "remote", "Remote";
     Companion => "companion", "Companion";
+    ExternalClients => "external_clients", "External Clients" | "integrations" | "external-clients";
     Routing => "routing", "Models";
     Accounts => "accounts", "Accounts";
     Pools => "pools", "Pools";
-    Mcp => "mcp", "MCP Servers";
-    Skills => "skills", "Skills & Packages";
-    Memory => "memory", "Memory";
-    Integrations => "integrations", "Integrations";
 });
 
 /// Appearance preference. `System` follows macOS live.

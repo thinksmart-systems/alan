@@ -37,16 +37,32 @@ pub(super) const SLASH_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "shift+mod+C",
     ),
     (
-        "/memory",
-        "Inspect persistent memory",
-        "Extensions",
-        "mod+,",
+        "/quartermaster",
+        "Open Quartermaster packages (/mnt/package)",
+        "Apps",
+        "/mnt/package",
     ),
-    ("/resume", "Browse session history", "Extensions", "hist"),
-    ("/settings", "Open Settings tile", "Extensions", "mod+,"),
+    (
+        "/memory",
+        "Inspect persistent memory (/mnt/mem)",
+        "Apps",
+        "/mnt/mem",
+    ),
+    ("/resume", "Browse session history", "Apps", "hist"),
+    ("/settings", "Open Settings tile", "Apps", "mod+,"),
 ];
 
-pub(super) fn slash_popover_items(
+fn composer_target_boot_key(store: Store) -> Option<String> {
+    store.focus.get().or_else(|| {
+        store.instances.with(|list| {
+            list.iter()
+                .find(|i| i.link == crate::state::Link::Live)
+                .map(|i| i.key().to_string())
+        })
+    })
+}
+
+pub(crate) fn slash_popover_items(
     store: Store,
     draft: &str,
 ) -> Vec<(String, String, String, String)> {
@@ -96,19 +112,58 @@ pub(super) fn slash_popover_items(
         .filter(|(cmd, _, _, _)| cmd.starts_with(&lower))
         .map(|&(c, d, g, h)| (c.into(), d.into(), g.into(), chrome.format_hint(h)))
         .collect();
-    store.packages.with(|pkgs| {
-        for pkg in pkgs.iter().filter(|p| p.export_kind == "skill") {
-            for skill_id in &pkg.skills {
-                let cmd = format!("/{skill_id}");
-                if cmd.to_ascii_lowercase().starts_with(&lower) {
-                    let desc = format!("{} ({})", pkg.id, pkg.state);
-                    out.push((cmd, desc, "Skill".into(), format!("${skill_id}")));
+    if let Some(target_boot) = composer_target_boot_key(store) {
+        store.quartermaster.with(|qm| {
+            let pkgs = qm.packages_by_boot.get(&target_boot).or_else(|| {
+                (qm.bound_boot.as_deref() == Some(target_boot.as_str())).then_some(&qm.packages)
+            });
+            if let Some(pkgs) = pkgs {
+                for pkg in pkgs {
+                    for manual in &pkg.manual_paths {
+                        let slug = manual_skill_slug(&pkg.id, manual);
+                        if slug.is_empty() {
+                            continue;
+                        }
+                        let cmd = format!("/{slug}");
+                        if cmd.to_ascii_lowercase().starts_with(&lower)
+                            && !out.iter().any(|(existing, _, _, _)| existing == &cmd)
+                        {
+                            let mode_label = if pkg.binding_known() {
+                                pkg.effective_binding_mode().label()
+                            } else {
+                                "Unknown"
+                            };
+                            let desc = format!("{} ({mode_label})", pkg.id);
+                            out.push((cmd, desc, "Manual".into(), format!("${slug}")));
+                        }
+                    }
                 }
             }
-        }
-    });
+        });
+    }
     out.truncate(12);
     out
+}
+
+fn manual_skill_slug<'a>(pkg_id: &'a str, manual_path: &'a str) -> &'a str {
+    let clean = manual_path
+        .trim()
+        .trim_start_matches('/')
+        .trim_end_matches('/');
+    let file = clean.rsplit('/').next().unwrap_or(clean);
+    let stem = file
+        .strip_suffix(".md")
+        .or_else(|| file.strip_suffix(".MD"))
+        .unwrap_or(file);
+    if stem.eq_ignore_ascii_case("skill") || stem.is_empty() {
+        clean
+            .rsplit_once('/')
+            .map(|(dir, _)| dir.rsplit('/').next().unwrap_or(dir))
+            .filter(|s| !s.is_empty())
+            .unwrap_or(pkg_id)
+    } else {
+        stem
+    }
 }
 
 pub(super) fn run_local_slash_command(store: Store, raw_cmd: &str) -> bool {
@@ -142,7 +197,8 @@ pub(super) fn run_local_slash_command(store: Store, raw_cmd: &str) -> bool {
         "/project" => store.draft.set("/project ".into()),
         "/posture" => store.draft.set("/posture ".into()),
         "/model" => store.open_settings_tab(SettingsTab::Routing),
-        "/memory" => store.open_settings_tab(SettingsTab::Memory),
+        "/quartermaster" | "/q" => store.open_quartermaster(),
+        "/memory" => store.open_memory(),
         "/resume" => store.browse_active(crate::desktop::HISTORY),
         "/settings" => store.open_settings(),
         "/new" => store.new_view(),
@@ -161,7 +217,7 @@ pub(super) fn run_local_slash_command(store: Store, raw_cmd: &str) -> bool {
 
 pub(super) fn accept_slash_item(store: Store, cmd: &str, group: &str) {
     if !run_local_slash_command(store, cmd) {
-        store.draft.set(if group == "Skill" {
+        store.draft.set(if matches!(group, "Manual" | "Skill") {
             format!("${} ", cmd.trim_start_matches('/'))
         } else {
             format!("{cmd} ")
@@ -403,7 +459,7 @@ fn bind_popover_nav_keys(
     });
 }
 
-pub(super) fn composer(store: Store) -> View {
+pub(crate) fn composer(store: Store) -> View {
     let draft_parts = use_part::<InputParts>(ids::COMPOSER_DRAFT);
     let input_ref = draft_parts
         .as_ref()
@@ -457,14 +513,31 @@ pub(super) fn composer(store: Store) -> View {
     let slash_selected = signal(0usize);
     let selected = signal(0usize);
     let editing = signal(false);
-    let packages_requested = std::cell::Cell::new(false);
+    let requested_package_boots: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
     effect(move || {
         let cur = store.draft.get();
-        if cur.trim_start().starts_with('/')
-            && store.packages.with_untracked(Vec::is_empty)
-            && !packages_requested.replace(true)
-        {
-            store.refresh_packages();
+        let target_boot = composer_target_boot_key(store);
+        if cur.trim_start().starts_with('/') {
+            if let Some(boot_key) = target_boot
+                && store.is_live_boot_key(&boot_key)
+            {
+                let needs_fetch = store.quartermaster.with_untracked(|qm| {
+                    !qm.packages_by_boot.contains_key(&boot_key)
+                        && !qm.host_packages_in_flight.contains(&boot_key)
+                        && !(qm.bound_boot.as_deref() == Some(boot_key.as_str())
+                            && !qm.packages.is_empty())
+                });
+                if needs_fetch
+                    && requested_package_boots
+                        .borrow_mut()
+                        .insert(boot_key.clone())
+                {
+                    store.fetch_quartermaster_packages_for_boot_cache(boot_key);
+                }
+            }
+        } else {
+            requested_package_boots.borrow_mut().clear();
         }
         if slash_selected.get_untracked() != 0 {
             spawn(async move {
@@ -836,6 +909,46 @@ mod composer_foundation_tests {
         let (mut harness, store) =
             nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
         harness.with_agent(move |_| {
+            let host = crate::agent_bridge::tests::mock_live_instance(
+                "boot-composer",
+                "/agent/1",
+                "/agent/1",
+            );
+            store.instances.set(vec![host]);
+            store.select_instance("boot-composer");
+            store.quartermaster.update(|qm| {
+                qm.bound_boot = Some("boot-composer".into());
+                qm.packages
+                    .push(crate::quartermaster::InstalledPackageView {
+                        id: "omni-suite".into(),
+                        manual_paths: vec![
+                            "guide/SKILL.md".into(),
+                            "quick-ref/SKILL.md".into(),
+                            "deploy.md".into(),
+                        ],
+                        ..Default::default()
+                    });
+                qm.packages
+                    .push(crate::quartermaster::InstalledPackageView {
+                        id: "solo-pkg".into(),
+                        manual_paths: vec!["SKILL.md".into()],
+                        ..Default::default()
+                    });
+            });
+            for (query, expected_cmd, expected_draft) in [
+                ("/gui", "/guide", "$guide "),
+                ("/qui", "/quick-ref", "$quick-ref "),
+                ("/dep", "/deploy", "$deploy "),
+                ("/solo", "/solo-pkg", "$solo-pkg "),
+            ] {
+                let hits = slash_popover_items(store, query);
+                assert_eq!(hits.len(), 1, "query {query}: {hits:?}");
+                assert_eq!(hits[0].0, expected_cmd);
+                assert_eq!(hits[0].2, "Manual");
+                accept_slash_item(store, &hits[0].0, &hits[0].2);
+                assert_eq!(store.draft.get_untracked(), expected_draft);
+            }
+
             store.draft.set("/my-skill".into());
             accept_slash_item(store, "/my-skill", "Skill");
             assert_eq!(store.draft.get_untracked(), "$my-skill ");

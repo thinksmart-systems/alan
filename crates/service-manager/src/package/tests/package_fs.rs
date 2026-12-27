@@ -244,6 +244,8 @@ async fn package_fs_tree_credential_probe_item_ctl_and_staging_contract() {
                 allow_network: false,
                 host_grant_ids: Vec::new(),
                 allowed_mounts: Vec::new(),
+                grant_dirs: None,
+                allow_local_unix_sockets: None,
             })
             .unwrap(),
         )
@@ -270,6 +272,8 @@ async fn package_fs_tree_credential_probe_item_ctl_and_staging_contract() {
                     allow_network: false,
                     host_grant_ids: Vec::new(),
                     allowed_mounts: Vec::new(),
+                    grant_dirs: None,
+                    allow_local_unix_sockets: None,
                 })
                 .unwrap(),
             )
@@ -296,6 +300,8 @@ async fn package_fs_tree_credential_probe_item_ctl_and_staging_contract() {
                 allow_network: true,
                 host_grant_ids: vec!["grant-vault".to_string()],
                 allowed_mounts: Vec::new(),
+                grant_dirs: None,
+                allow_local_unix_sockets: None,
             })
             .unwrap(),
         )
@@ -381,6 +387,8 @@ async fn package_fs_events_stream_emits_ndjson_lifecycle_events() {
                 allow_network: false,
                 host_grant_ids: Vec::new(),
                 allowed_mounts: Vec::new(),
+                grant_dirs: None,
+                allow_local_unix_sockets: None,
             })
             .unwrap(),
         )
@@ -430,4 +438,168 @@ async fn package_fs_events_stream_emits_ndjson_lifecycle_events() {
     );
     assert!(events.windows(2).all(|pair| pair[0].seq < pair[1].seq));
     assert!(events.iter().all(|ev| ev.package_id == "ev-pkg"));
+}
+
+#[tokio::test]
+async fn set_binding_preserves_fileserver_grant_dirs_and_local_unix_sockets() {
+    let service = PackageService::ephemeral().unwrap();
+    let shell = Shell::new(InProcessTransport::new(service.file_server()));
+
+    let install = service
+        .execute(PackageCommand::Install {
+            request_id: "inst-ap-fs".to_string(),
+            package_id: "ap-fs".to_string(),
+            snapshot: PackageSnapshot {
+                source_name: "ap-fs".to_string(),
+                entries: vec![
+                    PackageSnapshotEntry {
+                        path: "alan-package.toml".to_string(),
+                        bytes: br#"schema_version = 2
+version = "1.0.0"
+
+[[services]]
+id = "apfs"
+protocol = "ap"
+allow_network = true
+
+[services.transport]
+type = "stdio"
+command = "bin/apfs"
+"#
+                        .to_vec(),
+                        executable: false,
+                    },
+                    PackageSnapshotEntry {
+                        path: "bin/apfs".to_string(),
+                        bytes: b"#!/bin/sh\nexit 0\n".to_vec(),
+                        executable: true,
+                    },
+                ],
+            },
+        })
+        .unwrap();
+    assert!(install.success, "{}", install.message);
+
+    let grant_dir_tmp = tempfile::tempdir().unwrap();
+    let canonical_grant_dir = std::fs::canonicalize(grant_dir_tmp.path()).unwrap();
+    let expected_grant = FileserverGrantDir {
+        path: canonical_grant_dir.clone(),
+        access: FileserverMountAccess::ReadWrite,
+    };
+
+    // 1. Activate with explicit `grant_dirs` and `allow_local_unix_sockets = true`.
+    service
+        .bind_for_root(
+            "ap-fs",
+            RootBindingMode::Active,
+            Some(RootActivationOptions {
+                access: FileserverMountAccess::ReadOnly,
+                allow_network: false,
+                host_grant_ids: vec!["grant-ap".to_string()],
+                allowed_mounts: vec!["/mnt/apfs".to_string()],
+                grant_dirs: vec![expected_grant.clone()],
+                allow_local_unix_sockets: true,
+            }),
+        )
+        .unwrap();
+
+    // `binding.json` projects both `grant_dirs` and `allow_local_unix_sockets`.
+    let projected: RootPackageBinding =
+        serde_json::from_slice(&shell.cat("/installed/ap-fs/binding.json").await.unwrap()).unwrap();
+    assert_eq!(projected.grant_dirs, vec![expected_grant.clone()]);
+    assert!(projected.allow_local_unix_sockets);
+
+    // 2. Partial `SetBinding` JSON omitting `grant_dirs` & `allow_local_unix_sockets` MUST preserve them.
+    let partial_cmd = serde_json::json!({
+        "op": "set_binding",
+        "request_id": "sb-omitted",
+        "mode": "active",
+        "access": "read_write",
+        "allow_network": true,
+        "host_grant_ids": ["grant-ap"],
+        "allowed_mounts": ["/mnt/apfs"]
+    });
+    shell
+        .write(
+            "/installed/ap-fs/ctl",
+            &serde_json::to_vec(&partial_cmd).unwrap(),
+        )
+        .await
+        .unwrap();
+    let after_omitted: RootPackageBinding =
+        serde_json::from_slice(&shell.cat("/installed/ap-fs/binding.json").await.unwrap()).unwrap();
+    assert_eq!(after_omitted.mode, RootBindingMode::Active);
+    assert_eq!(after_omitted.access, FileserverMountAccess::ReadWrite);
+    assert!(after_omitted.allow_network);
+    assert_eq!(after_omitted.grant_dirs, vec![expected_grant.clone()]);
+    assert!(after_omitted.allow_local_unix_sockets);
+
+    // 3. Explicit `SetBinding` JSON echoing `grant_dirs` & `allow_local_unix_sockets` preserves them too.
+    let echoed_cmd = serde_json::json!({
+        "op": "set_binding",
+        "request_id": "sb-echoed",
+        "mode": "active",
+        "access": "read_only",
+        "allow_network": false,
+        "host_grant_ids": ["grant-ap"],
+        "allowed_mounts": ["/mnt/apfs"],
+        "grant_dirs": [{ "path": canonical_grant_dir, "access": "read_write" }],
+        "allow_local_unix_sockets": true
+    });
+    shell
+        .write(
+            "/installed/ap-fs/ctl",
+            &serde_json::to_vec(&echoed_cmd).unwrap(),
+        )
+        .await
+        .unwrap();
+    let after_echoed: RootPackageBinding =
+        serde_json::from_slice(&shell.cat("/installed/ap-fs/binding.json").await.unwrap()).unwrap();
+    assert_eq!(after_echoed.access, FileserverMountAccess::ReadOnly);
+    assert!(!after_echoed.allow_network);
+    assert_eq!(after_echoed.grant_dirs, vec![expected_grant.clone()]);
+    assert!(after_echoed.allow_local_unix_sockets);
+
+    // 4. Global `PackageCommand::Bind` omitting `grant_dirs` & `allow_local_unix_sockets` preserves them.
+    let bind_res = service
+        .execute(PackageCommand::Bind {
+            request_id: "bind-preserve".to_string(),
+            package_id: "ap-fs".to_string(),
+            mode: RootBindingMode::Active,
+            access: FileserverMountAccess::ReadWrite,
+            allow_network: false,
+            host_grant_ids: vec!["grant-ap".to_string()],
+            allowed_mounts: vec!["/mnt/apfs".to_string()],
+            grant_dirs: None,
+            allow_local_unix_sockets: None,
+        })
+        .unwrap();
+    assert!(bind_res.success, "{}", bind_res.message);
+    let after_bind = service.root_binding("ap-fs").unwrap().unwrap();
+    assert_eq!(after_bind.grant_dirs, vec![expected_grant]);
+    assert!(after_bind.allow_local_unix_sockets);
+
+    // 5. Explicitly passing `grant_dirs: []` and `allow_local_unix_sockets: false` clears them.
+    let clear_cmd = serde_json::json!({
+        "op": "set_binding",
+        "request_id": "sb-clear",
+        "mode": "active",
+        "access": "read_only",
+        "allow_network": false,
+        "host_grant_ids": [],
+        "allowed_mounts": [],
+        "grant_dirs": [],
+        "allow_local_unix_sockets": false
+    });
+    shell
+        .write(
+            "/installed/ap-fs/ctl",
+            &serde_json::to_vec(&clear_cmd).unwrap(),
+        )
+        .await
+        .unwrap();
+    let after_clear: RootPackageBinding =
+        serde_json::from_slice(&shell.cat("/installed/ap-fs/binding.json").await.unwrap()).unwrap();
+    assert!(after_clear.grant_dirs.is_empty());
+    assert!(!after_clear.allow_local_unix_sockets);
 }

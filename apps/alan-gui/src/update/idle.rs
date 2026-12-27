@@ -223,22 +223,44 @@ pub fn idle_blockers(store: Store) -> Vec<String> {
         blockers.push(format!("{remote_attachments} remote attachment(s)"));
     }
 
+    let has_qm_drafts = store.quartermaster.with(|qm| {
+        !qm.mcp_json_draft.trim().is_empty()
+            || !qm.install_dir_draft.trim().is_empty()
+            || !qm.install_name_draft.trim().is_empty()
+            || !qm.secret_draft.trim().is_empty()
+            || !qm.search_query.trim().is_empty()
+            || !qm.stage_preview.is_empty()
+            || !qm.phase2.discover_query.trim().is_empty()
+            || !qm.phase2.tap_alias_draft.trim().is_empty()
+            || !qm.phase2.tap_url_draft.trim().is_empty()
+    });
+    let has_memory_drafts = store.memory.with(|m| !m.query.trim().is_empty());
     let has_unsent_drafts = !store.draft.with(|s| s.trim().is_empty())
         || !store.mount_chips.with(Vec::is_empty)
         || !store.answer_draft.with(|s| s.trim().is_empty())
         || store.desktop.has_unsent_drafts()
-        || !store.mcp_json_draft.with(|s| s.trim().is_empty())
+        || has_qm_drafts
+        || has_memory_drafts
         || !store.workstream_name.with(|s| s.trim().is_empty())
         || !store.workstream_scope.with(|s| s.trim().is_empty());
     if has_unsent_drafts {
         blockers.push("unsent draft(s)".into());
     }
 
+    let has_qm_open_form = store.quartermaster.with(|qm| {
+        qm.install_open
+            || qm.secret_target_id.is_some()
+            || qm.phase2.pending_tofu.is_some()
+            || (store.quartermaster_open.get()
+                && qm.phase2.section == crate::quartermaster::QuartermasterSection::Reviews
+                && !qm.phase2.staged_reviews.is_empty())
+    });
     let has_open_form = store.workstream_form_open.get()
         || store.open_prompt.with(Option::is_some)
         || store.confirm_action.with(Option::is_some)
         || store.desktop.delegation.get()
         || store.desktop.resuming.with(Option::is_some)
+        || has_qm_open_form
         || (store.settings_open.get()
             && matches!(
                 store.settings_tab.get(),
@@ -247,6 +269,10 @@ pub fn idle_blockers(store: Store) -> Vec<String> {
             && store.custom_endpoint_form_open.get());
     if has_open_form {
         blockers.push("open form or dialog".into());
+    }
+
+    if store.quartermaster.with(|qm| qm.mutating) {
+        blockers.push("Quartermaster operation in progress".into());
     }
 
     if store.cli_busy.get() {

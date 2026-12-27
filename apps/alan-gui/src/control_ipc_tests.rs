@@ -334,7 +334,36 @@ fn channel_b_filters_snapshot_query_observe_and_denies_privileged_mutations() {
             (ids::MOUNT_CHIP_REMOVE, "press", vec![json!("/tmp/mnt")]),
             (ids::STAGE_ROLLBACK, "press", vec![json!(1)]),
             (ids::COMPOSER_SUBMIT, "press", vec![json!("run rm -rf")]),
-            (ids::SETTINGS_MCP, "enable", vec![json!("evil-mcp")]),
+            (
+                ids::QUARTERMASTER_BINDING,
+                "enable",
+                vec![json!("evil-mcp")],
+            ),
+            (
+                ids::QUARTERMASTER_INSTALL,
+                "import_mcp_json",
+                vec![json!("{}")],
+            ),
+            (
+                ids::QUARTERMASTER_UNINSTALL,
+                "press",
+                vec![json!("evil-mcp")],
+            ),
+            (
+                ids::QUARTERMASTER_SECRET,
+                "set_secret",
+                vec![json!("GH_TOKEN"), json!("secret")],
+            ),
+            (
+                ids::QUARTERMASTER_TAP,
+                "approve_tap_tofu",
+                vec![json!("community"), json!("sha256:deadbeef")],
+            ),
+            (
+                ids::QUARTERMASTER_REVIEW,
+                "approve_staged",
+                vec![json!("staged-1")],
+            ),
             (
                 ids::SETTINGS_POSTURE,
                 "expect",

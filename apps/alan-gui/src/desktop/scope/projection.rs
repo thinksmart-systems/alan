@@ -318,7 +318,12 @@ fn placement_host(pin: Option<WorkstationPlacement>, global: WorkstationPlacemen
 
 fn classify_target_pure(snap: &ScopeSnapshot, target: &Target) -> Option<(HostScope, DomainKey)> {
     match target {
-        Target::Settings | Target::Welcome | Target::Home | Target::RestoringSlot(_) => None,
+        Target::Settings
+        | Target::Quartermaster
+        | Target::Memory
+        | Target::Welcome
+        | Target::Home
+        | Target::RestoringSlot(_) => None,
         Target::Agent(boot, agent) => Some(classify_boot_domain_pure(snap, boot, Some(agent))),
         Target::Namespace(boot) | Target::Diff(boot) => {
             Some(classify_boot_domain_pure(snap, boot, None))

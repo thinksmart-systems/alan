@@ -14,7 +14,11 @@ use tokio::sync::{Notify, mpsc};
 use crate::browser::ap_client;
 use crate::client::{Session, Snapshot, attach};
 use crate::discovery::Candidate;
-use crate::model::{MountChip, Utf8Carry, parse_submission_intent};
+use crate::model::{MountChip, parse_submission_intent};
+
+#[path = "worker/tails.rs"]
+mod tails;
+use tails::{hint_tail, output_tail};
 
 /// Debounce between an owner event and the re-read it triggers.
 const COALESCE: Duration = Duration::from_millis(120);
@@ -107,6 +111,8 @@ pub enum Intent {
         grant_id: String,
     },
     Browser(crate::browser::BrowserIntent),
+    Quartermaster(crate::quartermaster::QuartermasterIntent),
+    Memory(crate::memory::MemoryIntent),
 }
 
 #[derive(Debug)]
@@ -177,6 +183,8 @@ pub enum Update {
         message: String,
     },
     Browser(crate::browser::BrowserUpdate),
+    Quartermaster(crate::quartermaster::QuartermasterUpdate),
+    Memory(crate::memory::MemoryUpdate),
 }
 
 pub struct Bridge {
@@ -251,6 +259,8 @@ async fn run(mut intents: mpsc::UnboundedReceiver<Intent>, updates: mpsc::Unboun
                     | Intent::FocusAgent { key, .. }
                     | Intent::Control { key, .. } => key.clone(),
                     Intent::Browser(cmd) => cmd.key.clone(),
+                    Intent::Quartermaster(cmd) => cmd.key.clone(),
+                    Intent::Memory(cmd) => cmd.key.clone(),
                     _ => continue,
                 };
                 let rejected = match sessions.get(&key) {
@@ -299,6 +309,12 @@ fn reject_write(intent: Intent, updates: &mpsc::UnboundedSender<Update>) {
             ok: false,
         },
         Intent::Browser(cmd) => Update::Browser(ap_client::reject_intent(cmd, message)),
+        Intent::Quartermaster(cmd) => {
+            Update::Quartermaster(crate::quartermaster::ap_client::reject_intent(cmd, message))
+        }
+        Intent::Memory(cmd) => {
+            Update::Memory(crate::memory::ap_client::reject_intent(cmd, message))
+        }
         _ => return,
     };
     let _ = updates.send(update);
@@ -427,6 +443,12 @@ async fn follow(
         "/mnt/host-mount/events".to_string(),
         dirty.clone(),
     )));
+    tails.push(tokio::spawn(crate::quartermaster::ap_client::events_tail(
+        session.clone(),
+        key.to_string(),
+        dirty.clone(),
+        updates.clone(),
+    )));
     tails.push(tokio::spawn(output_tail(
         session.clone(),
         agent.to_string(),
@@ -517,7 +539,7 @@ async fn refresh_loop(
     epoch: &mut u64,
     next_agent: &mut Option<String>,
     observers: &mut tokio::task::JoinSet<()>,
-    dirty: &Notify,
+    dirty: &std::sync::Arc<Notify>,
     commands: &mut mpsc::UnboundedReceiver<Intent>,
     updates: &mpsc::UnboundedSender<Update>,
 ) -> Follow {
@@ -525,6 +547,7 @@ async fn refresh_loop(
     let mut cursor = None;
     let mut published = std::time::Instant::now();
     loop {
+        while observers.try_join_next().is_some() {}
         // Every wakeup (hint, heartbeat or own write) ends in one bounded re-read.
         tokio::time::sleep(COALESCE).await;
         if next_agent.is_none() {
@@ -592,6 +615,24 @@ async fn refresh_loop(
                         let _=updates.send(Update::Namespace{key:key.into(),seq,page});
                     }
                     Intent::Browser(cmd) => ap_client::handle_intent(session, cmd, dirty, updates).await,
+                    Intent::Quartermaster(cmd) => {
+                        let session = session.clone();
+                        let dirty = std::sync::Arc::clone(dirty);
+                        let updates = updates.clone();
+                        observers.spawn(async move {
+                            crate::quartermaster::ap_client::handle_intent(
+                                &session, cmd, &dirty, &updates,
+                            )
+                            .await;
+                        });
+                    }
+                    Intent::Memory(cmd) => {
+                        let session = session.clone();
+                        let updates = updates.clone();
+                        observers.spawn(async move {
+                            crate::memory::ap_client::handle_intent(&session, cmd, &updates).await;
+                        });
+                    }
                     Intent::RevokeHostGrant { key: req_key, grant_id } => {
                         let res = if req_key == session.boot_id { session.revoke_host_mount(&grant_id).await } else { Err(anyhow::anyhow!("Host changed before revocation")) };
                         let (ok, message) = match res {
@@ -932,61 +973,6 @@ async fn apply_control(
     };
     session.control(target, &command).await?;
     Ok(message.into())
-}
-
-/// Any bytes on an owner event stream mark the projection dirty.
-async fn hint_tail(session: Session, path: String, dirty: std::sync::Arc<Notify>) {
-    let Ok(length) = session.shell.stat(&path).await.map(|s| s.length) else {
-        return;
-    };
-    let Ok(mut tail) = session.shell.tail_from(&path, length).await else {
-        return;
-    };
-    while let Ok(bytes) = tail.read(4096).await {
-        if bytes.is_empty() {
-            break;
-        }
-        dirty.notify_one();
-    }
-}
-
-/// Live assistant text between Tape commits; starts at the current edge.
-async fn output_tail(
-    session: Session,
-    agent: String,
-    epoch: u64,
-    key: String,
-    updates: mpsc::UnboundedSender<Update>,
-) {
-    let path = format!("{agent}/io/output");
-    let Ok(length) = session.shell.stat(&path).await.map(|s| s.length) else {
-        return;
-    };
-    let Ok(mut tail) = session.shell.tail_from(&path, length).await else {
-        return;
-    };
-    let mut offset = length;
-    let mut carry = Utf8Carry::default();
-    while let Ok(bytes) = tail.read(4096).await {
-        if bytes.is_empty() {
-            break;
-        }
-        offset = offset.saturating_add(bytes.len() as u64);
-        let text = carry.push(&bytes);
-        if !text.is_empty()
-            && updates
-                .send(Update::Output {
-                    key: key.clone(),
-                    agent: agent.clone(),
-                    epoch,
-                    end_offset: offset,
-                    text,
-                })
-                .is_err()
-        {
-            break;
-        }
-    }
 }
 
 #[cfg(test)]

@@ -368,15 +368,15 @@ fn idle_blockers_fail_closed_across_all_owner_backed_conditions() {
         // 10. Unsaved settings/modal form drafts and open forms block idle.
         store.instances.set(vec![]);
         assert!(is_globally_idle(store));
-        store
-            .mcp_json_draft
-            .set(r#"{"mcpServers":{"demo":{}}}"#.into());
+        store.quartermaster.update(|qm| {
+            qm.mcp_json_draft = r#"{"mcpServers":{"demo":{}}}"#.into();
+        });
         assert!(
             idle_blockers(store)
                 .iter()
                 .any(|b| b.contains("unsent draft"))
         );
-        store.mcp_json_draft.set(String::new());
+        store.quartermaster.update(|qm| qm.mcp_json_draft.clear());
         store.workstream_form_open.set(true);
         assert!(idle_blockers(store).iter().any(|b| b.contains("open form")));
         store.workstream_form_open.set(false);
@@ -608,28 +608,21 @@ fn arms_debounce_timer_when_work_finishes_mid_install_before_apply_completes() {
 }
 
 #[test]
-fn clear_mcp_draft_only_when_unchanged_unblocks_idle() {
+fn quartermaster_mcp_draft_blocks_idle_until_cleared() {
     let (mut harness, store) = AgentCoreHarness::mount_with(|| (view(), Store::new()));
     harness.with_agent(move |_| {
         let submitted = r#"{"mcpServers":{"demo":{}}}"#;
-        store.mcp_json_draft.set(submitted.into());
+        store.quartermaster.update(|qm| {
+            qm.mcp_json_draft = submitted.into();
+        });
         assert!(!is_globally_idle(store));
 
-        // Concurrent edit before install finishes is preserved and keeps blocking idle.
-        store
-            .mcp_json_draft
-            .set(r#"{"mcpServers":{"demo":{},"other":{}}}"#.into());
-        store.clear_mcp_draft_if_unchanged(submitted);
-        assert_eq!(
-            store.mcp_json_draft.get_untracked(),
-            r#"{"mcpServers":{"demo":{},"other":{}}}"#
+        store.quartermaster.update(|qm| qm.mcp_json_draft.clear());
+        assert!(
+            store
+                .quartermaster
+                .with_untracked(|qm| qm.mcp_json_draft.is_empty())
         );
-        assert!(!is_globally_idle(store));
-
-        // Matching submitted text is cleared and unblocks idle.
-        let latest = store.mcp_json_draft.get_untracked();
-        store.clear_mcp_draft_if_unchanged(&latest);
-        assert!(store.mcp_json_draft.get_untracked().is_empty());
         assert!(is_globally_idle(store));
     });
 }
@@ -757,4 +750,163 @@ fn failed_install_with_notice_prioritizes_error_over_available_status() {
 
     st.last_error = None;
     assert_eq!(st.popover_phase(), UpdatePopoverPhase::Available);
+}
+
+#[test]
+fn quartermaster_and_memory_drafts_open_forms_and_mutations_block_idle() {
+    use crate::quartermaster::QuartermasterSection;
+    use crate::quartermaster::phase2_types::{StagedPackageReviewDto, TapMetaDoc};
+    use crate::quartermaster::types::StagePreviewItem;
+
+    let (mut harness, store) = AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        assert!(is_globally_idle(store));
+
+        // Every Quartermaster & Memory input draft blocks auto-restart until cleared.
+        type DraftCase = (&'static str, fn(&Store), fn(&Store));
+        let draft_cases: [DraftCase; 9] = [
+            (
+                "install_dir_draft",
+                |s| {
+                    s.quartermaster
+                        .update(|qm| qm.install_dir_draft = "/tmp/pkg".into())
+                },
+                |s| s.quartermaster.update(|qm| qm.install_dir_draft.clear()),
+            ),
+            (
+                "install_name_draft",
+                |s| {
+                    s.quartermaster
+                        .update(|qm| qm.install_name_draft = "my-pkg".into())
+                },
+                |s| s.quartermaster.update(|qm| qm.install_name_draft.clear()),
+            ),
+            (
+                "secret_draft",
+                |s| {
+                    s.quartermaster
+                        .update(|qm| qm.secret_draft = "sk-test".into())
+                },
+                |s| s.quartermaster.update(|qm| qm.secret_draft.clear()),
+            ),
+            (
+                "search_query",
+                |s| {
+                    s.quartermaster
+                        .update(|qm| qm.search_query = "github".into())
+                },
+                |s| s.quartermaster.update(|qm| qm.search_query.clear()),
+            ),
+            (
+                "stage_preview",
+                |s| {
+                    s.quartermaster.update(|qm| {
+                        qm.stage_preview.push(StagePreviewItem {
+                            package_id: "demo".into(),
+                            ..Default::default()
+                        });
+                    })
+                },
+                |s| s.quartermaster.update(|qm| qm.stage_preview.clear()),
+            ),
+            (
+                "discover_query",
+                |s| {
+                    s.quartermaster
+                        .update(|qm| qm.phase2.discover_query = "linear".into())
+                },
+                |s| {
+                    s.quartermaster
+                        .update(|qm| qm.phase2.discover_query.clear())
+                },
+            ),
+            (
+                "tap_alias_draft",
+                |s| {
+                    s.quartermaster
+                        .update(|qm| qm.phase2.tap_alias_draft = "team".into())
+                },
+                |s| {
+                    s.quartermaster
+                        .update(|qm| qm.phase2.tap_alias_draft.clear())
+                },
+            ),
+            (
+                "tap_url_draft",
+                |s| {
+                    s.quartermaster.update(|qm| {
+                        qm.phase2.tap_url_draft = "https://example.org/tap.git".into();
+                    })
+                },
+                |s| s.quartermaster.update(|qm| qm.phase2.tap_url_draft.clear()),
+            ),
+            (
+                "memory_query",
+                |s| s.memory.update(|m| m.query = "architecture".into()),
+                |s| s.memory.update(|m| m.query.clear()),
+            ),
+        ];
+        for (label, set_fn, clear_fn) in draft_cases {
+            set_fn(&store);
+            assert!(
+                idle_blockers(store)
+                    .iter()
+                    .any(|b| b.contains("unsent draft")),
+                "{label} must block idle restart as unsent draft"
+            );
+            clear_fn(&store);
+            assert!(
+                is_globally_idle(store),
+                "clearing {label} should restore idle"
+            );
+        }
+
+        // Open Quartermaster forms/prompts block idle restart.
+        store.quartermaster.update(|qm| qm.install_open = true);
+        assert!(idle_blockers(store).iter().any(|b| b.contains("open form")));
+        store.quartermaster.update(|qm| qm.install_open = false);
+
+        store
+            .quartermaster
+            .update(|qm| qm.secret_target_id = Some("github-token".into()));
+        assert!(idle_blockers(store).iter().any(|b| b.contains("open form")));
+        store.quartermaster.update(|qm| qm.secret_target_id = None);
+
+        store.quartermaster.update(|qm| {
+            qm.phase2.pending_tofu = Some(TapMetaDoc {
+                alias: "community".into(),
+                pending_tofu: true,
+                ..Default::default()
+            });
+        });
+        assert!(idle_blockers(store).iter().any(|b| b.contains("open form")));
+        store
+            .quartermaster
+            .update(|qm| qm.phase2.pending_tofu = None);
+
+        store.quartermaster_open.set(true);
+        store.quartermaster.update(|qm| {
+            qm.phase2.section = QuartermasterSection::Reviews;
+            qm.phase2.staged_reviews.push(StagedPackageReviewDto {
+                staged_id: "stg-1".into(),
+                package_id: "linear".into(),
+                ..Default::default()
+            });
+        });
+        assert!(idle_blockers(store).iter().any(|b| b.contains("open form")));
+        store.quartermaster_open.set(false);
+        store
+            .quartermaster
+            .update(|qm| qm.phase2.staged_reviews.clear());
+
+        // In-flight Quartermaster mutation blocks idle restart.
+        store.quartermaster.update(|qm| qm.mutating = true);
+        assert!(
+            idle_blockers(store)
+                .iter()
+                .any(|b| b.contains("Quartermaster operation"))
+        );
+        store.quartermaster.update(|qm| qm.mutating = false);
+        assert!(is_globally_idle(store));
+    });
 }

@@ -334,14 +334,14 @@ fn phase2_parts_parity_across_tabs_select_switch_input_and_status() {
             || {
                 use_part::<TabsParts>(ids::SETTINGS_TAB)
                     .expect("SETTINGS_TAB revealed")
-                    .select("memory")
+                    .select("external_clients")
                     .unwrap();
             },
-            json!("memory"),
-            AgentStep::new(ids::SETTINGS_TAB, "setValue").with_arg(json!("mcp")),
-            json!("mcp"),
+            json!("external_clients"),
+            AgentStep::new(ids::SETTINGS_TAB, "setValue").with_arg(json!("remote")),
+            json!("remote"),
         );
-        assert_eq!(store.settings_tab.get_untracked(), SettingsTab::Mcp);
+        assert_eq!(store.settings_tab.get_untracked(), SettingsTab::Remote);
 
         let snap = registry.snapshot(&AgentSnapshotOptions {
             include_off_page: Some(true),
@@ -419,17 +419,27 @@ fn phase2_parts_parity_across_tabs_select_switch_input_and_status() {
 #[test]
 fn phase2_off_page_auto_reveal_opens_closed_dialogs_and_disclosures() {
     with_core_bridge(|registry, store| {
-        // 1. Settings dialog -> SETTINGS_TAB / SETTINGS_MEMORY_QUERY / SETTINGS_MCP_JSON
-        assert!(!store.settings_open.get_untracked());
+        // 1. Memory tile -> MEMORY_QUERY auto-reveal
+        assert!(!store.memory_open.get_untracked());
+        assert_off_page_auto_reveal(registry, ids::MEMORY_QUERY, "setValue", &[json!("tailnet")]);
+        assert!(store.memory_open.get_untracked());
+        assert_eq!(store.memory.with_untracked(|m| m.query.clone()), "tailnet");
+        store.close_memory();
+
+        // 1b. Quartermaster tile -> QUARTERMASTER_FILTER auto-reveal
+        assert!(!store.quartermaster_open.get_untracked());
         assert_off_page_auto_reveal(
             registry,
-            ids::SETTINGS_MEMORY_QUERY,
-            "setQuery",
-            &[json!("tailnet")],
+            ids::QUARTERMASTER_FILTER,
+            "setValue",
+            &[json!("mcp_bridge")],
         );
-        assert!(store.settings_open.get_untracked());
-        assert_eq!(store.memory_query.get_untracked(), "tailnet");
-        store.settings_open.set(false);
+        assert!(store.quartermaster_open.get_untracked());
+        assert_eq!(
+            store.quartermaster.with_untracked(|qm| qm.filter),
+            crate::quartermaster::FacetFilter::McpBridge
+        );
+        store.close_quartermaster();
 
         // 2. Command Palette -> PALETTE_QUERY combobox
         assert!(!store.palette_open.get_untracked());
@@ -541,6 +551,7 @@ fn yield_confirm_token_rejects_stale_or_missing_request_identity() {
             has_questions: false,
             question: None,
             browser: None,
+            quartermaster: None,
         };
         let mut snap = crate::client::Snapshot {
             agent: "/agent/root".to_string(),

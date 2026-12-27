@@ -234,6 +234,8 @@ pub struct PendingRequest {
     pub question: Option<Question>,
     /// Optional `/mnt/browser` takeover or high-impact metadata.
     pub browser: Option<crate::browser::BrowserYieldMeta>,
+    /// Optional `/mnt/package` Agent-staged package or upgrade Yield metadata.
+    pub quartermaster: Option<crate::quartermaster::QuartermasterYieldMeta>,
 }
 
 /// A single structured question (`text`, `single_select` or `boolean`).
@@ -315,8 +317,11 @@ impl PendingRequest {
                 details
                     .and_then(|d| d.get("policy"))
                     .and_then(|p| p.get("reason")),
-            ),
-            capability: text(details.and_then(|d| d.get("capability"))),
+            )
+            .or_else(|| text(details.and_then(|d| d.get("reason"))))
+            .or_else(|| text(payload.get("reason"))),
+            capability: text(details.and_then(|d| d.get("capability")))
+                .or_else(|| text(payload.get("capability"))),
             options: payload
                 .get("options")
                 .and_then(Value::as_array)
@@ -332,6 +337,9 @@ impl PendingRequest {
                 .is_some_and(|q| !q.is_empty()),
             question: single_question(&payload),
             browser: crate::browser::parse_browser_yield_metadata(&raw_kind, prompt, &payload),
+            quartermaster: crate::quartermaster::QuartermasterYieldMeta::parse_from_request(
+                &payload,
+            ),
             raw_kind,
         }
     }

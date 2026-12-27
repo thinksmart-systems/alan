@@ -869,7 +869,7 @@ pub(crate) use chips::{
 mod message;
 pub(crate) use message::{message_row, usage_readout};
 
-mod composer;
+pub(crate) mod composer;
 mod handoff;
 mod send;
 mod shelf;

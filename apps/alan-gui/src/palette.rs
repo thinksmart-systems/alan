@@ -21,7 +21,7 @@ fn guarded_control_for_command(command: &Command) -> Option<&'static str> {
     use Command::*;
     match command {
         Stage(_) | Window(_) | Agent(..) | Decision(..) | ToggleDesktop | AgentsMonitor
-        | OpenSettings | NextYield => None,
+        | Quartermaster | Memory | OpenSettings | NextYield => None,
         ToggleMountFinder => Some(ids::INSPECTOR_FINDER_MOUNT),
         _ => Some("native Alan window"),
     }
@@ -136,6 +136,8 @@ pub enum Command {
 
     ToggleDesktop,
     AgentsMonitor,
+    Quartermaster,
+    Memory,
     OpenProject,
     UnboundView,
     OpenMountPicker,
@@ -189,6 +191,16 @@ pub fn items(store: Store) -> Vec<Item> {
             label: "Agents monitor".into(),
             hint: "Live overview".into(),
             command: Command::AgentsMonitor,
+        },
+        Item {
+            label: "Quartermaster".into(),
+            hint: "/mnt/package · packages · skills · mcp".into(),
+            command: Command::Quartermaster,
+        },
+        Item {
+            label: "Memory".into(),
+            hint: "/mnt/mem · notes · recall".into(),
+            command: Command::Memory,
         },
         Item {
             label: "New chat".into(),
@@ -506,6 +518,12 @@ pub fn filter(items: Vec<Item>, query: &str) -> Vec<Item> {
                 Command::Models => {
                     "login settings routing connections system1 system2 decision model deliberation"
                 }
+                Command::Quartermaster => {
+                    "quartermaster q packages skills manuals cli fileserver mcp bridge llm drivers install /mnt/package"
+                }
+                Command::Memory => {
+                    "memory mem notes recall search bm25 cjk continuity personal wiki /mnt/mem"
+                }
                 _ => "",
             };
             let hay = format!("{} {} {}", item.label, item.hint, key).to_lowercase();
@@ -564,6 +582,8 @@ pub(crate) fn run(store: Store, command: &Command) {
         }
         Command::ToggleDesktop => store.toggle_desktop(),
         Command::AgentsMonitor => store.open_agents_monitor(),
+        Command::Quartermaster => store.open_quartermaster(),
+        Command::Memory => store.open_memory(),
         Command::OpenProject => {
             store.settings_open.set(false);
             store.pick_project();

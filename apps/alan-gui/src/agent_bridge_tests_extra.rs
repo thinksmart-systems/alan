@@ -151,6 +151,7 @@ fn confirmed_guarded_controls_reject_missing_explicit_targets() {
             has_questions: false,
             question: None,
             browser: None,
+            quartermaster: None,
         });
         store.instances.set(vec![inst]);
         store.focus.set(Some("boot-g1".to_string()));
@@ -276,15 +277,15 @@ fn rollback_frame_rejects_stale_snapshot_during_agent_switch() {
 }
 
 #[test]
-fn mcp_json_input_redacts_credentials_across_snapshot_query_and_observe() {
+fn quartermaster_secret_and_mcp_json_inputs_redact_credentials_across_snapshot_query_and_observe() {
     with_core_bridge(|registry, store| {
         assert_off_page_auto_reveal(
             registry,
-            ids::SETTINGS_MEMORY_QUERY,
-            "setQuery",
-            &[json!("")],
+            ids::QUARTERMASTER_FILTER,
+            "setValue",
+            &[json!("all")],
         );
-        assert!(store.settings_open.get_untracked());
+        assert!(store.quartermaster_open.get_untracked());
 
         let events: Arc<Mutex<Vec<ObservedChange>>> = Arc::new(Mutex::new(Vec::new()));
         let events_sink = Arc::clone(&events);
@@ -307,53 +308,100 @@ fn mcp_json_input_redacts_credentials_across_snapshot_query_and_observe() {
     }
   }
 }"#;
-        let parts =
-            use_part::<InputParts>(ids::SETTINGS_MCP_JSON).expect("SETTINGS_MCP_JSON mounted");
+        let parts = use_part::<InputParts>(ids::QUARTERMASTER_MCP_JSON_INPUT)
+            .expect("QUARTERMASTER_MCP_JSON_INPUT mounted");
         parts.set_value(secret_mcp).unwrap();
-        assert_eq!(store.mcp_json_draft.get_untracked(), secret_mcp);
+        assert_eq!(
+            store
+                .quartermaster
+                .with_untracked(|qm| qm.mcp_json_draft.clone()),
+            secret_mcp
+        );
+
+        let secret_parts = use_part::<InputParts>(ids::QUARTERMASTER_SECRET_INPUT)
+            .expect("QUARTERMASTER_SECRET_INPUT mounted");
+        secret_parts.set_value("ghp_ultra_secret_pat_123").unwrap();
+        assert_eq!(
+            store
+                .quartermaster
+                .with_untracked(|qm| qm.secret_draft.clone()),
+            "ghp_ultra_secret_pat_123"
+        );
 
         let snap = registry.snapshot(&AgentSnapshotOptions {
             include_off_page: Some(true),
             limit: Some(0),
             ..Default::default()
         });
-        let comp = snap
-            .iter()
-            .find(|c| {
-                resolve_control_id(registry, &c.r#ref).as_deref() == Some(ids::SETTINGS_MCP_JSON)
-            })
-            .expect("SETTINGS_MCP_JSON component present");
-        assert_eq!(comp.state.get("value"), Some(&json!(REDACTED)));
+        for retired in [
+            "alan.settings.mcp",
+            "alan.settings.skills",
+            "alan.settings.memory",
+            "alan.settings.mcp_json",
+            "alan.settings.mcp_allow_net",
+            "alan.settings.memory_query",
+        ] {
+            assert!(
+                !snap
+                    .iter()
+                    .any(|c| resolve_control_id(registry, &c.r#ref).as_deref() == Some(retired)),
+                "retired settings control `{retired}` must not appear in snapshot"
+            );
+        }
+        for control_id in [
+            ids::QUARTERMASTER_MCP_JSON_INPUT,
+            ids::QUARTERMASTER_SECRET_INPUT,
+        ] {
+            let comp = snap
+                .iter()
+                .find(|c| resolve_control_id(registry, &c.r#ref).as_deref() == Some(control_id))
+                .unwrap_or_else(|| panic!("{control_id} component present"));
+            assert_eq!(comp.state.get("value"), Some(&json!(REDACTED)));
+        }
         let snap_serialized = serde_json::to_string(&snap).unwrap();
         assert!(!snap_serialized.contains("sk-live-secret-token"));
         assert!(!snap_serialized.contains("sk-env-secret"));
+        assert!(!snap_serialized.contains("ghp_ultra_secret_pat_123"));
 
         let queried = registry.query(&nsh_ui_sdk::nsh_ui_agent::AgentQueryOptions {
-            text: Some("Quick Add mcp.json".to_string()),
+            text: Some("Quartermaster mcp.json Input".to_string()),
             ..Default::default()
         });
         let q_comp = queried
             .components
             .iter()
             .find(|c| {
-                resolve_control_id(registry, &c.r#ref).as_deref() == Some(ids::SETTINGS_MCP_JSON)
+                resolve_control_id(registry, &c.r#ref).as_deref()
+                    == Some(ids::QUARTERMASTER_MCP_JSON_INPUT)
             })
-            .expect("SETTINGS_MCP_JSON query result present");
+            .expect("QUARTERMASTER_MCP_JSON_INPUT query result present");
         assert_eq!(q_comp.state.get("value"), Some(&json!(REDACTED)));
 
         parts.clear().unwrap();
-        assert_eq!(store.mcp_json_draft.get_untracked(), "");
+        secret_parts.clear().unwrap();
+        assert!(
+            store
+                .quartermaster
+                .with_untracked(|qm| qm.mcp_json_draft.is_empty())
+        );
+        assert!(
+            store
+                .quartermaster
+                .with_untracked(|qm| qm.secret_draft.is_empty())
+        );
 
         let recorded = events.lock().unwrap_or_else(|e| e.into_inner());
         let recorded_json = serde_json::to_string(&*recorded).unwrap();
         assert!(!recorded_json.contains("sk-live-secret-token"));
         assert!(!recorded_json.contains("sk-env-secret"));
+        assert!(!recorded_json.contains("ghp_ultra_secret_pat_123"));
         assert!(
             recorded.iter().any(|ev| {
-                resolve_control_id(registry, &ev.r#ref).as_deref() == Some(ids::SETTINGS_MCP_JSON)
+                resolve_control_id(registry, &ev.r#ref).as_deref()
+                    == Some(ids::QUARTERMASTER_MCP_JSON_INPUT)
                     && ev.value == json!(REDACTED)
             }),
-            "expected redacted change observation for SETTINGS_MCP_JSON: {:?}",
+            "expected redacted change observation for QUARTERMASTER_MCP_JSON_INPUT: {:?}",
             *recorded
         );
     });

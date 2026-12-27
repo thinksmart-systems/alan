@@ -14,6 +14,8 @@ use alan_service_manager::{
 };
 use anyhow::{Context, Result, bail};
 
+#[path = "boot/local_memory.rs"]
+mod local_memory;
 #[path = "boot/workstation.rs"]
 mod workstation;
 
@@ -387,6 +389,7 @@ impl HostBootConfig {
                 boot_manifest: None,
                 remote_access_enabled: false,
                 workstation_read_root: None,
+                local_memory_fs: None,
             },
             ephemeral_rollout: false,
             no_resume_update: false,
@@ -412,6 +415,14 @@ impl HostBootConfig {
             access,
         );
         self
+    }
+
+    /// Mount every existing (and future) Memory domain under `stores_root` read-only onto Local
+    /// Entry (`/mnt/mem/<domain.label()>`) without expanding Agent Process namespaces.
+    pub fn with_local_memory_stores(mut self, stores_root: &Path) -> Result<Self> {
+        self.service_manager.local_memory_fs =
+            Some(local_memory::build_multi_domain_memory_fs(stores_root)?);
+        Ok(self)
     }
 
     /// Install a Local VM Workstation's Tool override (root + factory) and Host Mount adapter.
@@ -795,7 +806,13 @@ fn bind_product_memory(store: &SystemStorePaths, manager: &mut ServiceManagerCon
         &mut manager.launch_context,
         &mut manager.process,
         &domain,
-    )
+    )?;
+    if manager.local_memory_fs.is_none() {
+        manager.local_memory_fs = Some(local_memory::build_multi_domain_memory_fs(
+            &store.memory_stores()?,
+        )?);
+    }
+    Ok(())
 }
 
 fn bind_memory(
