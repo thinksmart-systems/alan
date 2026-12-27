@@ -11,6 +11,8 @@ use crate::remote_client::LeaseSessionState;
 
 use super::{AlanIosController, MobileRoute, UiAction, YieldCommitOutcome};
 
+const NO_DESTINATION: &str = "Not sent. Destination unavailable. Draft kept.";
+
 impl AlanIosController {
     /// Transition into [`UpdateStatus::Checking`] and return the manifest URL to fetch,
     /// or `None` if an update check is already in flight or OTA updates are unconfigured.
@@ -113,6 +115,10 @@ impl AlanIosController {
 
     fn display_status(&self) -> Option<String> {
         use crate::remote_client::TransportState;
+
+        if self.root.needs_choice && self.route == MobileRoute::Home && self.is_connected() {
+            return Some("Not sent. Session changed. Choose where to send your draft.".into());
+        }
         if self
             .last_status
             .as_deref()
@@ -180,6 +186,7 @@ impl AlanIosController {
         let result: Result<()> = match action {
             UiAction::NavigateHome => {
                 self.route = MobileRoute::Home;
+                self.recover_retired_guidance();
                 Ok(())
             }
             UiAction::OpenWorkstream(agent_path) => {
@@ -328,6 +335,14 @@ impl AlanIosController {
             }
             UiAction::SelectCaptureTarget(agent_path) => {
                 self.set_selected_capture_agent(Some(agent_path));
+                if self.selected_capture_agent().is_some()
+                    && self
+                        .last_status
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("Not sent."))
+                {
+                    self.last_status = None;
+                }
                 Ok(())
             }
             UiAction::UpdateCaptureDraft(draft) => {
@@ -338,8 +353,7 @@ impl AlanIosController {
             UiAction::SubmitCapture if self.capture_draft.trim().is_empty() => Ok(()),
             UiAction::SubmitCapture => {
                 let Some(target) = self.selected_capture_agent().map(str::to_owned) else {
-                    self.last_status =
-                        Some("Not sent. Destination unavailable. Draft kept.".into());
+                    self.last_status = Some(NO_DESTINATION.into());
                     return self.ui_state();
                 };
                 let draft = self.capture_draft.clone();

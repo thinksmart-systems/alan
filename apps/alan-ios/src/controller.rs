@@ -21,7 +21,8 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use crate::ap_model::{
     CaptureTarget, MAX_TAPE_BYTES_PER_AGENT, MessageStatus, MobileApClient, MobileSnapshot,
-    TapeEntry, WorkstreamActivity, YieldCard, append_output_delta_to_tape, enforce_tape_memory_cap,
+    TapeEntry, TitleSource, WorkstreamActivity, YieldCard, append_output_delta_to_tape,
+    enforce_tape_memory_cap,
 };
 use crate::ota_update::{
     OtaManifest, UpdateStatus, configured_manifest_url, installed_app_version,
@@ -103,6 +104,27 @@ pub enum YieldCommitOutcome {
     BlockedByBiometric { request_id: String, reason: String },
 }
 
+impl MobileSnapshot {
+    /// Home can address the verified Root and named live work only. A role
+    /// or fallback display label alone never makes a process a destination.
+    pub(crate) fn capture_destination(&self, path: &str) -> Option<&CaptureTarget> {
+        let source = self
+            .workstreams
+            .iter()
+            .find(|ws| ws.agent_path == path)?
+            .title_source;
+        let expected = if self.root_agent.as_deref() == Some(path) {
+            TitleSource::Root
+        } else {
+            TitleSource::StreamName
+        };
+        if source != expected {
+            return None;
+        }
+        self.capture_targets.iter().find(|t| t.agent_path == path)
+    }
+}
+
 enum Retry {
     Stopped,
     At(Instant),
@@ -121,6 +143,7 @@ pub struct AlanIosController {
     attachment: Option<RemoteAttachment>,
     session: LeaseSessionState,
     host_boot_id: Option<String>,
+    root: continuity::RootContinuity,
     last_sync: Option<std::time::SystemTime>,
     in_background: bool,
     retry: Retry,
@@ -159,6 +182,7 @@ impl AlanIosController {
             attachment: None,
             session: LeaseSessionState::default(),
             host_boot_id: None,
+            root: Default::default(),
             last_sync: None,
             in_background: false,
             retry: Retry::Stopped,
@@ -246,24 +270,6 @@ impl AlanIosController {
 
     pub fn set_capture_draft(&mut self, draft: impl Into<String>) {
         self.capture_draft = draft.into();
-    }
-
-    pub fn selected_capture_agent(&self) -> Option<&str> {
-        // Only an explicit selection can address a project. A missing destination
-        // must never redirect a draft to a different live process.
-        let path = self
-            .capture_target_override
-            .as_deref()
-            .or(self.snapshot.root_agent.as_deref())?;
-        self.snapshot
-            .capture_targets
-            .iter()
-            .find(|target| target.agent_path == path)
-            .map(|target| target.agent_path.as_str())
-    }
-
-    pub fn set_selected_capture_agent(&mut self, agent_path: Option<String>) {
-        self.capture_target_override = agent_path;
     }
 
     pub fn is_connected(&self) -> bool {
@@ -553,6 +559,7 @@ impl AlanIosController {
     }
 
     fn apply_snapshot(&mut self, snap: MobileSnapshot) {
+        self.observe_root(snap.root_agent.as_deref());
         self.last_sync = Some(std::time::SystemTime::now());
         let live_agents: HashSet<&str> = snap
             .workstreams
@@ -564,8 +571,9 @@ impl AlanIosController {
         self.session
             .stream_offsets
             .retain(|agent_path, _| live_agents.contains(agent_path.as_str()));
-        self.guidance_drafts
-            .retain(|agent_path, _| live_agents.contains(agent_path.as_str()));
+        self.guidance_drafts.retain(|agent_path, _| {
+            live_agents.contains(agent_path.as_str()) || self.root.holds_draft(agent_path)
+        });
         self.yield_drafts
             .retain(|(agent_path, _), _| live_agents.contains(agent_path.as_str()));
         for ws in &snap.workstreams {
@@ -755,10 +763,12 @@ impl AlanIosController {
         let client = self.ap_client()?;
         // A turn can finish while the user is composing. Check the live
         // turn alongside the receipt cursor instead of trusting a cached row.
-        let (activity, edge) = tokio::join!(
+        let (activity, edge, root) = tokio::join!(
             client.read_activity(agent_path),
             client.receipt_edge(agent_path),
+            self.verify_root(&client, agent_path),
         );
+        root?;
         let mode = if activity.context("Not sent. Check your connection and try again.")?
             == WorkstreamActivity::Running
         {
@@ -876,24 +886,30 @@ impl AlanIosController {
         Ok(transcript)
     }
 
-    /// Dispatch Quick Capture text (typed or dictated) to Root or a selected live Agent
+    /// Dispatch Quick Capture text (typed or dictated) to Root or a named live Workstream
     /// over `aP`, never broadening existing mounts or grants.
     pub async fn submit_quick_capture(
         &mut self,
         target_agent_path: &str,
         text: &str,
     ) -> Result<String> {
-        let target = self
+        ensure!(
+            !self.root.needs_choice,
+            "choose a destination before sending"
+        );
+        let Some(target) = self
             .snapshot
-            .capture_targets
-            .iter()
-            .find(|t| t.agent_path == target_agent_path)
-            .cloned();
-        let Some(target): Option<CaptureTarget> = target else {
-            bail!("capture target `{target_agent_path}` is not an authorized live Agent");
+            .capture_destination(target_agent_path)
+            .cloned()
+        else {
+            bail!("capture target `{target_agent_path}` is not an authorized destination");
         };
         let client = self.ap_client()?;
-        let edge = client.receipt_edge(&target.agent_path).await;
+        let (edge, root) = tokio::join!(
+            client.receipt_edge(&target.agent_path),
+            self.verify_root(&client, &target.agent_path),
+        );
+        root?;
         let result = client.dispatch_quick_capture(&target, text).await;
         let sub_id = self.record_submission(&target.agent_path, text, edge, result)?;
         self.capture_draft.clear();

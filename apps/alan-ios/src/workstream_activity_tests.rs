@@ -80,6 +80,77 @@ async fn matching_root_and_child_titles_never_redirect_a_capture() {
 }
 
 #[tokio::test]
+async fn quick_capture_typed_and_dictated_input_follows_the_displayed_project() {
+    let fixture = InMemoryRemoteFixture::new("capture").await;
+    let shell = fixture.shell();
+    let platform = Arc::new(HostStubPlatform::default());
+    platform.set_voice_transcript(Some("dictated".into()));
+    let mut c = AlanIosController::new(platform, fixture, "Phone", None);
+    c.set_paired_host(paired_host_for("capture"));
+    c.connect_or_reattach().await.unwrap();
+    let typed = c
+        .handle_action(UiAction::UpdateCaptureDraft("typed".into()))
+        .await;
+    assert_eq!(typed.capture_label().as_str(), "Alan");
+    let voice = c.handle_action(UiAction::CaptureVoice).await;
+    assert_eq!(voice.capture_draft, "typed dictated");
+    let selected = c
+        .handle_action(UiAction::SelectCaptureTarget("/agent/200".into()))
+        .await;
+    assert_eq!(selected.capture_label().as_str(), "#200 · Alan iOS M3");
+    assert_eq!(selected.capture_draft, voice.capture_draft);
+    let sent = c.handle_action(UiAction::SubmitCapture).await;
+    assert!(sent.capture_draft.is_empty());
+    assert!(shell.cat("/agent/100/io/input").await.unwrap().is_empty());
+    let bytes = shell.cat("/agent/200/io/input").await.unwrap();
+    let input = UserInputRecord::decode_payload(&bytes).unwrap().unwrap();
+    assert_eq!(input.body, "typed dictated");
+}
+
+#[tokio::test]
+async fn quick_capture_invalid_identity_retains_draft_until_root_is_selected() {
+    let (mut c, shell) = attached().await;
+    c.handle_action(UiAction::SelectCaptureTarget("/agent/200".into()))
+        .await;
+    c.handle_action(UiAction::UpdateCaptureDraft("keep me".into()))
+        .await;
+    for identity in [r#"{"version":1,"role":"Builder"}"#, "invalid"] {
+        shell
+            .write(CHILD_IDENTITY, identity.as_bytes())
+            .await
+            .unwrap();
+        c.poll_refresh_once().await.unwrap();
+        let state = c.handle_action(UiAction::SubmitCapture).await;
+        assert_eq!(state.capture_label().as_str(), "Destination unavailable");
+        assert!(state.status_banner.unwrap().starts_with("Not sent"));
+        assert_eq!(state.capture_draft, "keep me");
+        assert!(
+            c.submit_quick_capture("/agent/200", "blocked")
+                .await
+                .is_err()
+        );
+        assert!(shell.cat("/agent/100/io/input").await.unwrap().is_empty());
+        assert!(shell.cat("/agent/200/io/input").await.unwrap().is_empty());
+    }
+    let root = c
+        .handle_action(UiAction::SelectCaptureTarget("/agent/100".into()))
+        .await;
+    assert_eq!(root.capture_label().as_str(), "Alan");
+    assert_eq!(root.capture_draft, "keep me");
+    assert!(root.status_banner.is_none());
+    c.handle_action(UiAction::SubmitCapture).await;
+    let bytes = shell.cat("/agent/100/io/input").await.unwrap();
+    assert_eq!(
+        UserInputRecord::decode_payload(&bytes)
+            .unwrap()
+            .unwrap()
+            .body,
+        "keep me"
+    );
+    assert!(shell.cat("/agent/200/io/input").await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn quick_capture_waits_for_root_identity_instead_of_guessing_from_list_order() {
     let (mut c, fixture) = paired().await;
     let shell = fixture.shell();
@@ -142,6 +213,149 @@ async fn quick_capture_never_redirects_an_unavailable_selection_on_refresh() {
     let bytes = shell.cat("/agent/200/io/input").await.unwrap();
     let input = UserInputRecord::decode_payload(&bytes).unwrap().unwrap();
     assert_eq!(input.body, "for a specific project");
+}
+
+async fn assert_no_input(shell: &Shell) {
+    for pid in [100, 200] {
+        assert!(
+            shell
+                .cat(&format!("/agent/{pid}/io/input"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test]
+async fn root_switch_preserves_home_draft_until_explicit_selection_and_resubmit() {
+    let (mut c, shell) = attached().await;
+    c.handle_action(UiAction::UpdateCaptureDraft("private draft".into()))
+        .await;
+    shell.write(ROOT_PID, b"---").await.unwrap();
+    c.poll_refresh_once().await.unwrap();
+    shell.write(ROOT_PID, b"200").await.unwrap();
+    c.poll_refresh_once().await.unwrap();
+    assert!(c.selected_capture_agent().is_none());
+    let blocked = c.handle_action(UiAction::SubmitCapture).await;
+    assert!(blocked.status_banner.unwrap().contains("Choose"));
+    assert_eq!(blocked.capture_draft, "private draft");
+    c.poll_refresh_once().await.unwrap();
+    let choice = c
+        .handle_action(UiAction::SelectCaptureTarget("/agent/200".into()))
+        .await;
+    assert_eq!(choice.selected_capture_agent.as_deref(), Some("/agent/200"));
+    assert_no_input(&shell).await;
+    c.handle_action(UiAction::SubmitCapture).await;
+    assert!(shell.cat("/agent/100/io/input").await.unwrap().is_empty());
+    let bytes = shell.cat("/agent/200/io/input").await.unwrap();
+    assert_eq!(
+        UserInputRecord::decode_payload(&bytes)
+            .unwrap()
+            .unwrap()
+            .body,
+        "private draft"
+    );
+}
+
+#[tokio::test]
+async fn root_switch_before_next_poll_blocks_stale_home_and_detail_writes() {
+    for detail in [false, true] {
+        let (mut c, shell) = attached().await;
+        let path = "/agent/100".to_owned();
+        let tap = if detail {
+            c.handle_action(UiAction::OpenWorkstream(path.clone()))
+                .await;
+            c.handle_action(UiAction::UpdateGuidanceDraft {
+                agent_path: path.clone(),
+                draft: "not yet sent".into(),
+            })
+            .await;
+            UiAction::SteerWorkstream { agent_path: path }
+        } else {
+            c.set_capture_draft("not yet sent");
+            UiAction::SubmitCapture
+        };
+        // Both pids remain writable. Only the authoritative Root changed.
+        shell.write(ROOT_PID, b"200").await.unwrap();
+        let blocked = c.handle_action(tap.clone()).await;
+        assert_eq!(blocked.route, MobileRoute::Home);
+        assert_eq!(blocked.capture_draft, "not yet sent");
+        assert!(blocked.selected_capture_agent.is_none());
+        assert!(blocked.status_banner.unwrap().contains("Choose"));
+        c.poll_refresh_once().await.unwrap();
+        c.handle_action(tap).await;
+        assert!(c.selected_capture_agent().is_none());
+        assert_no_input(&shell).await;
+    }
+}
+
+#[tokio::test]
+async fn root_switch_on_reattach_preserves_distinct_drafts_without_replaying_either() {
+    let (mut c, shell) = attached().await;
+    c.set_capture_draft("home");
+    let path = "/agent/100".to_owned();
+    c.handle_action(UiAction::OpenWorkstream(path.clone()))
+        .await;
+    c.handle_action(UiAction::UpdateGuidanceDraft {
+        agent_path: path.clone(),
+        draft: "reply".into(),
+    })
+    .await;
+    c.handle_lifecycle(AppLifecycleEvent::DidEnterBackground)
+        .await
+        .unwrap();
+    shell.write(ROOT_PID, b"200").await.unwrap();
+    c.handle_lifecycle(AppLifecycleEvent::DidBecomeActive)
+        .await
+        .unwrap();
+    let blocked = c
+        .handle_action(UiAction::SteerWorkstream {
+            agent_path: path.clone(),
+        })
+        .await;
+    assert_eq!(blocked.route, MobileRoute::Home);
+    assert_eq!(blocked.capture_draft, "home");
+    assert_eq!(blocked.guidance_drafts[&path], "reply");
+    assert!(blocked.selected_capture_agent.is_none());
+    assert_no_input(&shell).await;
+    c.handle_action(UiAction::SelectCaptureTarget("/agent/200".into()))
+        .await;
+    c.handle_action(UiAction::SubmitCapture).await;
+    let returned = c.handle_action(UiAction::NavigateHome).await;
+    assert_eq!(returned.capture_draft, "reply");
+    assert!(returned.selected_capture_agent.is_none());
+    c.handle_action(UiAction::SubmitCapture).await;
+    let bytes = shell.cat("/agent/200/io/input").await.unwrap();
+    assert_eq!(
+        UserInputRecord::decode_payload(&bytes)
+            .unwrap()
+            .unwrap()
+            .body,
+        "home"
+    );
+    assert!(shell.cat("/agent/100/io/input").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn root_switch_cannot_turn_an_explicit_project_capture_into_a_root_submission() {
+    let (mut c, shell) = attached().await;
+    c.handle_action(UiAction::SelectCaptureTarget("/agent/200".into()))
+        .await;
+    c.set_capture_draft("only for the project");
+    shell.write(ROOT_PID, b"200").await.unwrap();
+    let blocked = c.handle_action(UiAction::SubmitCapture).await;
+    assert_eq!(blocked.capture_draft, "only for the project");
+    assert!(blocked.selected_capture_agent.is_none());
+    // A second tap from the old picker must not confirm the new Root.
+    let stale = c
+        .handle_action(UiAction::SelectCaptureTarget("/agent/200".into()))
+        .await;
+    assert!(stale.selected_capture_agent.is_none());
+    c.handle_action(UiAction::SubmitCapture).await;
+    c.poll_refresh_once().await.unwrap();
+    c.handle_action(UiAction::SubmitCapture).await;
+    assert_no_input(&shell).await;
 }
 
 async fn send_reply(controller: &mut AlanIosController, shell: &Shell, pid: u64) -> InputMode {
@@ -242,4 +456,53 @@ fn process_status_or_invalid_turn_documents_never_enable_steering() {
             WorkstreamActivity::Unknown
         );
     }
+}
+
+#[tokio::test]
+async fn preserve_detail_draft_while_root_is_absent_during_handoff() {
+    let (mut c, fixture) = paired().await;
+    let shell = fixture.shell();
+    c.connect_or_reattach().await.unwrap();
+    let path = "/agent/100".to_owned();
+    c.handle_action(UiAction::OpenWorkstream(path.clone()))
+        .await;
+    c.handle_action(UiAction::UpdateGuidanceDraft {
+        agent_path: path.clone(),
+        draft: "do not lose this".into(),
+    })
+    .await;
+
+    // The supervisor unbinds the old process before publishing its replacement.
+    shell.write(ROOT_PID, b"---").await.unwrap();
+    for suffix in [
+        "/machine/ui/activity",
+        "/machine/ui",
+        "/machine/status",
+        "/machine/ctl",
+        "/machine",
+        "/io/input",
+        "/io/output",
+        "/io",
+        "/requests",
+        "",
+    ] {
+        let fid = Fid::fresh();
+        let names = format!("agent/100{suffix}")
+            .split('/')
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        fixture.fs.walk(Fid::ROOT, fid, &names).await.unwrap();
+        fixture.fs.remove(fid).await.unwrap();
+    }
+    c.poll_refresh_once().await.unwrap();
+    assert_eq!(
+        c.ui_state().guidance_drafts.get(&path).map(String::as_str),
+        Some("do not lose this")
+    );
+    shell.write(ROOT_PID, b"200").await.unwrap();
+    c.poll_refresh_once().await.unwrap();
+    let blocked = c.handle_action(UiAction::SubmitCapture).await;
+    assert_eq!(blocked.capture_draft, "do not lose this");
+    assert!(blocked.selected_capture_agent.is_none());
+    assert!(shell.cat("/agent/200/io/input").await.unwrap().is_empty());
 }

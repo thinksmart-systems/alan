@@ -797,7 +797,7 @@ impl MobileApClient {
         .await
     }
 
-    async fn resolve_root_agent(&self) -> Result<String> {
+    pub(crate) async fn resolve_root_agent(&self) -> Result<String> {
         let bytes = self
             .shell
             .cat(ROOT_PID_PATH)
