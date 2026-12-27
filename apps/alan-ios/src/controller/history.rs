@@ -9,6 +9,7 @@ use std::sync::Arc;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HistoryAction {
     Open,
+    Recent(Option<String>),
     Choose(String),
     Confirm(String),
     Cancel,
@@ -21,6 +22,7 @@ pub enum HistoryPanel {
     Closed,
     Loading,
     Browse(Arc<HistoryCatalog>),
+    Messages(Arc<super::recent::Conversation>),
     Confirm(Arc<HistoryCatalog>, String),
     Switching,
     Pending(Arc<HistoryCatalog>, String),
@@ -64,6 +66,13 @@ impl AlanIosController {
     pub(super) fn expire_history(&mut self, snapshot: &super::MobileSnapshot) {
         let changed = self.snapshot.root_agent != snapshot.root_agent;
         let stale = match &self.history {
+            HistoryPanel::Messages(view) => {
+                !snapshot
+                    .workstreams
+                    .iter()
+                    .any(|ws| ws.agent_path == view.path)
+                    || (snapshot.root_agent.as_ref() == Some(&view.path)) != view.root
+            }
             HistoryPanel::Browse(_) | HistoryPanel::Confirm(..) | HistoryPanel::Restored => changed,
             _ => false,
         };
@@ -94,6 +103,15 @@ impl AlanIosController {
                 };
                 // A delayed observation cannot replace a newer composer choice.
                 self.finish_history_switch(outcome).await
+            }
+            (Action::Recent(_), Panel::Pending(..)) => return,
+            (Action::Recent(target), _) => {
+                match self.recent_messages(&shell, target.as_deref()).await {
+                    Some(view) => Panel::Messages(Arc::new(view)),
+                    None => {
+                        Panel::problem("Messages unavailable. Check the workstation and try again.")
+                    }
+                }
             }
             (Action::Open, _) => match read_history(&shell).await {
                 Ok(catalog) => Panel::Browse(Arc::new(catalog)),

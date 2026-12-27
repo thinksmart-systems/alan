@@ -858,8 +858,21 @@ pub fn AlanIosApp() -> impl IntoElement {
                             .cloned()
                             .unwrap_or_else(|| fallback_workstream_summary(&agent_path))
                     });
-                    workstream_actions_sheet(&ws, insets, &sheet_cb, Arc::clone(&sheet_close))
-                        .into_element()
+                    let send = Arc::clone(&sheet_cb);
+                    let recent = Arc::new(move || {
+                        active_sheet.set(ActiveSheet::History);
+                        send(UiAction::History(
+                            controller::history::HistoryAction::Recent(Some(agent_path.clone())),
+                        ));
+                    });
+                    workstream_actions_sheet(
+                        &ws,
+                        recent,
+                        insets,
+                        &sheet_cb,
+                        Arc::clone(&sheet_close),
+                    )
+                    .into_element()
                 }
             }
         },

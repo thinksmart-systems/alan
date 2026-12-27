@@ -43,7 +43,13 @@ fn sessions(catalog: &HistoryCatalog, send: &ActionCallback) -> View {
         }
         HistoryCoverage::Complete => "Alan sessions in the current project on this workstation.",
     };
-    body = body.child(note(message));
+    body = body
+        .child(action(
+            "Current messages",
+            HistoryAction::Recent(None),
+            send,
+        ))
+        .child(note(message));
     for entry in &catalog.entries {
         let id = entry.rollout_id.clone();
         let able = catalog.can_resume(&id);
@@ -92,6 +98,26 @@ fn contents(panel: &HistoryPanel, send: &ActionCallback) -> View {
         HistoryPanel::Closed => body.child(action("Refresh history", HistoryAction::Open, send)),
         HistoryPanel::Loading => body.child(note("Reading history…")),
         HistoryPanel::Browse(catalog) => sessions(catalog, send),
+        HistoryPanel::Messages(view) => {
+            let mut list = body.child(text(view.title.clone()).text_size(px(18.0)).text_color(ThemePalette::TEXT_PRIMARY));
+            let heading = if view.clipped {
+                "Recent messages on this workstation. Some text is omitted."
+            } else if view.lines.is_empty() {
+                "No recent conversation messages on this workstation."
+            } else {
+                "Recent messages on this workstation"
+            };
+            list = list.child(note(heading));
+            for (role, message) in &view.lines {
+                list = list.child(vstack().w_full().gap(px(4.0)).child(note(*role))
+                    .child(text(message.clone()).text_size(px(16.)).text_color(ThemePalette::TEXT_PRIMARY)));
+            }
+            list = list.child(action("Refresh messages", HistoryAction::Recent(Some(view.path.clone())), send));
+            if view.root {
+                list = list.child(action("All sessions", HistoryAction::Open, send));
+            }
+            list
+        }
         HistoryPanel::Confirm(catalog, id) => {
             let Some(entry) = catalog.entries.iter().find(|e| &e.rollout_id == id) else {
                 return body.child(note("Session unavailable. Refresh history."));
@@ -106,9 +132,9 @@ fn contents(panel: &HistoryPanel, send: &ActionCallback) -> View {
         HistoryPanel::Pending(..) => body
             .child(note("Switch unconfirmed. Check the workstation before sending anything. Checking again won’t repeat the switch."))
             .child(action("Check again", HistoryAction::Open, send)),
-        HistoryPanel::RootChanged => body.child(note("Alan switched sessions. The workstation didn’t verify which session was restored. Check the current session before sending.")),
-        HistoryPanel::Restored => body.child(note("Session restored. Continue with Alan on this workstation.")),
-        HistoryPanel::Problem(message) => body.child(note(message.clone())).child(action("Refresh", HistoryAction::Open, send)),
+        HistoryPanel::RootChanged => body.child(note("Alan switched sessions. The workstation didn’t verify which session was restored. Check the current session before sending.")).child(action("Current messages", HistoryAction::Recent(None), send)),
+        HistoryPanel::Restored => body.child(note("Session restored. Continue with Alan on this workstation.")).child(action("Current messages", HistoryAction::Recent(None), send)),
+        HistoryPanel::Problem(message) => body.child(note(message.clone())).child(action("Current messages", HistoryAction::Recent(None), send)).child(action("Refresh history", HistoryAction::Open, send)),
     }
 }
 
@@ -143,7 +169,7 @@ pub(crate) fn history_sheet(
         .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT))
         .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT))
         .gap(px(14.0))
-        .child(sheet_header("Alan history", None, move || dismiss()))
+        .child(sheet_header("Workstation history", None, move || dismiss()))
         .child(each(
             move || {
                 vec![(
