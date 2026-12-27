@@ -22,5 +22,5 @@
 ## 4. Real-Device Verification, PR Review & Archive Readiness
 - [ ] 4.1 Verify on real iPhone hardware over cellular (5G/LTE) and Wi-Fi: QR pairing, live Cloudflare Worker + background APNs wake -> Yield approval with FaceID, Workstream guidance, voice Quick Capture, and immediate disconnect upon Mac-side revocation.
 - [x] 4.2 Run `just openspec-check`, `just deny`, `just quality`, and `apps/alan-ios` build/test checks; record `Operated runtime:`.
-- [ ] 4.3 Open PR, pass CI and `@codex review`.
+- [x] 4.3 Open PR, pass CI and `@codex review`.
 - [ ] 4.4 After real-device verification (4.1) and merge, sync `alan-anywhere-ios` spec into `openspec/specs/alan-anywhere-ios/spec.md` and archive this change under `openspec/changes/archive/YYYY-MM-DD-add-alan-anywhere-ios-nsh/`.
