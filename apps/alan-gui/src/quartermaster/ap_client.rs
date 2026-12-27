@@ -104,9 +104,9 @@ where
 }
 
 pub(super) async fn read_bounded(shell: &Shell, path: &str, max_bytes: usize) -> Result<Vec<u8>> {
-    let bytes = tokio::time::timeout(READ_TIMEOUT, shell.cat(path))
+    let bytes = shell
+        .read_range_bounded(path, 0, None, max_bytes as u64, READ_TIMEOUT)
         .await
-        .with_context(|| format!("timed out reading {path}"))?
         .map_err(|code| anyhow::anyhow!("read {path}: {code:?}"))?;
     ensure!(
         bytes.len() <= max_bytes,
@@ -785,5 +785,51 @@ pub(crate) async fn handle_intent(
         QuartermasterOp::Phase2(phase2_op) => {
             super::remote_client::handle_phase2_op(session, key, phase2_op, dirty, updates).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod bounded_read_tests {
+    use super::*;
+    use alan_ap::{Fid, FileKind, FileServer, InProcessTransport, reference::MemFs};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn read_bounded_uses_read_range_bounded_and_enforces_size_limit() {
+        let fs = Arc::new(MemFs::writable());
+        fs.create(Fid::ROOT, Fid::new(10), "mnt", FileKind::Dir)
+            .await
+            .expect("create mnt");
+        fs.create(Fid::new(10), Fid::new(11), "package", FileKind::Dir)
+            .await
+            .expect("create package");
+        fs.create(Fid::new(11), Fid::new(12), "small.txt", FileKind::File)
+            .await
+            .expect("create small");
+        fs.create(Fid::new(11), Fid::new(13), "large.txt", FileKind::File)
+            .await
+            .expect("create large");
+        for fid in [10, 11, 12, 13] {
+            fs.clunk(Fid::new(fid)).await.expect("clunk");
+        }
+        let shell = Shell::new(InProcessTransport::new(fs));
+        shell
+            .write("/mnt/package/small.txt", b"ok-payload")
+            .await
+            .expect("write small");
+        shell
+            .write("/mnt/package/large.txt", &vec![b'x'; 256])
+            .await
+            .expect("write large");
+
+        let ok_bytes = read_bounded(&shell, "/mnt/package/small.txt", 64)
+            .await
+            .expect("small read should succeed");
+        assert_eq!(ok_bytes, b"ok-payload");
+
+        let err = read_bounded(&shell, "/mnt/package/large.txt", 64)
+            .await
+            .expect_err("oversized file must fail closed via read_range_bounded");
+        assert!(err.to_string().contains("BadRequest"));
     }
 }

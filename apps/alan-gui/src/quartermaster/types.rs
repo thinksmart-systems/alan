@@ -808,8 +808,12 @@ pub struct QuartermasterState {
     pub bound_boot: Option<String>,
     pub packages: Vec<InstalledPackageView>,
     pub packages_by_boot: std::collections::BTreeMap<String, Vec<InstalledPackageView>>,
-    pub boot_snapshot_captured: bool,
-    pub effective_at_boot: std::collections::BTreeMap<String, EffectiveBindingSnapshot>,
+    /// Per-Host first-observed binding snapshots (`boot_key -> package_id -> snapshot`),
+    /// retained across Quartermaster Host switches and purged only on disconnect/detach.
+    pub effective_at_boot_by_boot: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, EffectiveBindingSnapshot>,
+    >,
     pub loading: bool,
     pub mutating: bool,
     pub error: Option<String>,
@@ -867,17 +871,17 @@ impl QuartermasterState {
             .unwrap_or_default()
     }
 
-    /// Returns `Some((effective_at_boot, saved))` when `pkg`'s saved binding or revision differs
-    /// from the Host's boot-time snapshot and requires a Host restart to take effect.
+    /// Returns `Some((first_observed, saved))` when `pkg`'s saved binding or revision differs
+    /// from the first-observed snapshot for the currently bound Host boot and requires a Host
+    /// restart to take effect. Returns `None` when no baseline has been observed for `bound_boot`.
     pub fn pending_restart_diff(
         &self,
         pkg: &InstalledPackageView,
     ) -> Option<(Option<EffectiveBindingSnapshot>, EffectiveBindingSnapshot)> {
-        if !self.boot_snapshot_captured {
-            return None;
-        }
+        let boot = self.bound_boot.as_deref()?;
+        let boot_map = self.effective_at_boot_by_boot.get(boot)?;
         let saved = EffectiveBindingSnapshot::from_pkg(pkg);
-        match self.effective_at_boot.get(&pkg.id) {
+        match boot_map.get(&pkg.id) {
             Some(eff) if eff == &saved => None,
             Some(eff) => Some((Some(eff.clone()), saved)),
             None if saved.mode != BindingMode::Catalog => Some((None, saved)),

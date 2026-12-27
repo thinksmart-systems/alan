@@ -221,7 +221,7 @@ fn grants_section(store: Store, pkg: &InstalledPackageView) -> View {
                         ),
                 )
                 .child(caption(format!(
-                    "Effective (current Host boot): {eff_text}"
+                    "First observed (this Host boot): {eff_text}"
                 )))
                 .child(caption(format!(
                     "Saved (next Host boot): {}",

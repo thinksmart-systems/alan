@@ -696,7 +696,52 @@ mod composer_cache_tests {
             assert!(
                 store
                     .quartermaster
-                    .with_untracked(|qm| qm.pending_restart_diff(&restricted).is_none())
+                    .with_untracked(|qm| qm.pending_restart_diff(&restricted).is_none()),
+                "boot-2 first observation has no drift"
+            );
+
+            // Switching Quartermaster BACK to still-running `boot-1` MUST preserve `boot-1`'s
+            // pending-restart warning (rather than recapturing edited grants as boot-effective).
+            store.refresh_quartermaster_for_boot("boot-1".into());
+            let seq3 = store.quartermaster.with_untracked(|qm| qm.list_request_seq);
+            store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
+                key: "boot-1".into(),
+                request_seq: seq3,
+                packages: vec![restricted.clone()],
+            });
+            let (eff_after_switch, saved_after_switch) = store
+                .quartermaster
+                .with_untracked(|qm| qm.pending_restart_diff(&restricted))
+                .expect("boot-1 pending restart diff must survive switching A -> B -> A");
+            assert_eq!(
+                eff_after_switch.as_ref().map(|e| e.summary()),
+                Some("Active · ReadWrite · Network allowed".into())
+            );
+            assert_eq!(saved_after_switch.summary(), "Active · ReadOnly · Confined");
+
+            // Disconnecting/detaching `boot-1` purges its snapshot; a fresh Host restart (`boot-3`)
+            // applies the saved grants with no pending-restart warning.
+            store.clear_quartermaster_host_cache("boot-1");
+            assert!(
+                store
+                    .quartermaster
+                    .with_untracked(|qm| !qm.effective_at_boot_by_boot.contains_key("boot-1"))
+            );
+            let boot3 =
+                crate::agent_bridge::tests::mock_live_instance("boot-3", "/agent/3", "/agent/3");
+            store.instances.update(|list| list.push(boot3));
+            store.refresh_quartermaster_for_boot("boot-3".into());
+            let seq4 = store.quartermaster.with_untracked(|qm| qm.list_request_seq);
+            store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
+                key: "boot-3".into(),
+                request_seq: seq4,
+                packages: vec![restricted.clone()],
+            });
+            assert!(
+                store
+                    .quartermaster
+                    .with_untracked(|qm| qm.pending_restart_diff(&restricted).is_none()),
+                "fresh Host boot applies saved grants and clears pending restart banner"
             );
         });
         harness.flush_tasks();

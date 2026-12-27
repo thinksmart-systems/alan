@@ -329,11 +329,12 @@ impl Store {
         }));
     }
 
-    /// Purge cached per-Host package entries when a Host disconnects or detaches,
-    /// and clear in-flight mutation/loading locks if it was the displayed Host.
+    /// Purge cached per-Host package entries and first-observed binding snapshots when a Host
+    /// disconnects or detaches, and clear in-flight mutation/loading locks if it was displayed.
     pub(crate) fn clear_quartermaster_host_cache(&self, key: &str) {
         self.quartermaster.update(|qm| {
             qm.packages_by_boot.remove(key);
+            qm.effective_at_boot_by_boot.remove(key);
             if qm.bound_boot.as_deref() == Some(key) {
                 qm.mutating = false;
                 qm.loading = false;
@@ -358,8 +359,6 @@ impl Store {
                 qm.mutating = false;
                 qm.pending_intake_submit = None;
                 qm.packages.clear();
-                qm.boot_snapshot_captured = false;
-                qm.effective_at_boot.clear();
                 qm.selected_id = None;
                 qm.manual_request_seq = qm.manual_request_seq.wrapping_add(1);
                 qm.selected_manual = None;
@@ -721,16 +720,19 @@ impl Store {
                     qm.loading = false;
                     qm.mutating = false;
                     qm.error = None;
-                    if !qm.boot_snapshot_captured {
-                        qm.effective_at_boot.clear();
-                        for pkg in &packages {
-                            qm.effective_at_boot.insert(
-                                pkg.id.clone(),
-                                super::types::EffectiveBindingSnapshot::from_pkg(pkg),
-                            );
-                        }
-                        qm.boot_snapshot_captured = true;
-                    }
+                    qm.effective_at_boot_by_boot
+                        .entry(key.clone())
+                        .or_insert_with(|| {
+                            packages
+                                .iter()
+                                .map(|pkg| {
+                                    (
+                                        pkg.id.clone(),
+                                        super::types::EffectiveBindingSnapshot::from_pkg(pkg),
+                                    )
+                                })
+                                .collect()
+                        });
                     let prev_selected_revision = qm
                         .selected_id
                         .as_deref()
@@ -796,6 +798,19 @@ impl Store {
                     return;
                 }
                 self.quartermaster.update(|qm| {
+                    qm.effective_at_boot_by_boot
+                        .entry(key.clone())
+                        .or_insert_with(|| {
+                            packages
+                                .iter()
+                                .map(|pkg| {
+                                    (
+                                        pkg.id.clone(),
+                                        super::types::EffectiveBindingSnapshot::from_pkg(pkg),
+                                    )
+                                })
+                                .collect()
+                        });
                     qm.packages_by_boot.insert(key, packages);
                 });
             }
