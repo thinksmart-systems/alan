@@ -191,6 +191,8 @@ impl AlanIosController {
                     old.suspend();
                 }
                 self.paired_host = None;
+                self.retry_at = None;
+                self.retry_attempts = 0;
                 self.session = LeaseSessionState::default();
                 self.snapshot = MobileSnapshot::default();
                 self.route = MobileRoute::Home;

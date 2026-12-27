@@ -11,6 +11,8 @@ mod actions;
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::Instant;
 
 use alan_agent_protocol::InputMode;
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -109,6 +111,9 @@ pub struct AlanIosController {
     paired_host: Option<PairedHost>,
     attachment: Option<RemoteAttachment>,
     session: LeaseSessionState,
+    in_background: bool,
+    retry_at: Option<Instant>,
+    retry_attempts: usize,
     snapshot: MobileSnapshot,
     route: MobileRoute,
     focused_yield_id: Option<String>,
@@ -142,6 +147,9 @@ impl AlanIosController {
             paired_host: None,
             attachment: None,
             session: LeaseSessionState::default(),
+            in_background: false,
+            retry_at: None,
+            retry_attempts: 0,
             snapshot: MobileSnapshot::default(),
             route: MobileRoute::Home,
             focused_yield_id: None,
@@ -276,8 +284,7 @@ impl AlanIosController {
         self.last_status = Some(friendly);
     }
 
-    /// Scan an `alan-pair-v1:...` QR code via `platform_ios`, attach APNs token + random
-    /// `wake_secret`, and pair as `owner_mobile` over `alan/pair/1`.
+    /// Scan a QR code via `platform_ios` and pair as `owner_mobile` over `alan/pair/1`.
     pub async fn pair_via_qr(&mut self) -> Result<PairedHost> {
         let platform = Arc::clone(&self.platform);
         let raw_qr = tokio::task::spawn_blocking(move || platform.scan_pairing_qr())
@@ -345,13 +352,34 @@ impl AlanIosController {
 
     /// Connect (or reattach an existing `lease_id`) to the paired Mac host over Iroh `aP`.
     pub async fn connect_or_reattach(&mut self) -> Result<&MobileSnapshot> {
+        self.session.transport_state = TransportState::Connecting;
+        self.retry_attempts = 0;
+        self.attach_and_refresh(false).await
+    }
+
+    async fn attach_and_refresh(&mut self, automatic: bool) -> Result<&MobileSnapshot> {
+        match self.try_attach().await {
+            Ok(()) => Ok(&self.snapshot),
+            Err(err) => {
+                if automatic {
+                    self.retry_attempts += 1;
+                }
+                self.mark_offline(&err);
+                Err(err)
+            }
+        }
+    }
+
+    // Automatic attempts are preemptible by user actions. Keep the attachment
+    // local until the first read completes, so cancellation leaves no half-open
+    // connection and the next poll can retry the same lease.
+    async fn try_attach(&mut self) -> Result<()> {
         let host = self
             .paired_host
             .clone()
             .context("no paired Mac host configured")?;
         let device_key = self.platform.load_or_create_device_key()?;
         let existing_lease = self.session.lease_id.clone();
-        self.session.transport_state = TransportState::Connecting;
 
         let attach_attempt = self
             .connector
@@ -374,88 +402,80 @@ impl AlanIosController {
             Err(err) => Err(err),
         };
 
-        match final_attempt {
-            Ok(attached) => {
-                let transport_path = attached.transport_path.clone();
-                self.session.peer_id = Some(attached.peer_id.clone());
-                self.session.lease_id = Some(attached.lease_id.clone());
-                self.session.entry_pid = Some(attached.entry_pid);
-                self.attachment = Some(attached);
-                if let Err(err) = self.refresh_once().await {
-                    if let Some(old) = self.attachment.take() {
-                        old.suspend();
-                    }
-                    let friendly = humanize_pairing_error(&err);
-                    self.session.transport_state = TransportState::Offline {
-                        reason: friendly.clone(),
-                    };
-                    self.last_status = Some(friendly);
-                    return Err(err);
-                }
-                self.session.transport_state = TransportState::Connected { transport_path };
-                self.last_status = None;
-                Ok(&self.snapshot)
-            }
-            Err(err) => {
-                let friendly = humanize_pairing_error(&err);
-                self.session.transport_state = TransportState::Offline {
-                    reason: friendly.clone(),
-                };
-                self.last_status = Some(friendly);
-                Err(err)
-            }
-        }
+        let attached = final_attempt?;
+        self.session.peer_id = Some(attached.peer_id.clone());
+        self.session.lease_id = Some(attached.lease_id.clone());
+        self.session.entry_pid = Some(attached.entry_pid);
+        self.refresh_from(MobileApClient::new(attached.shell.clone()))
+            .await?;
+        self.session.transport_state = TransportState::Connected {
+            transport_path: attached.transport_path.clone(),
+        };
+        self.attachment = Some(attached);
+        self.retry_at = None;
+        self.retry_attempts = 0;
+        self.last_status = None;
+        Ok(())
     }
 
-    /// Refresh the live `aP` snapshot using caller-held stream offsets (zero replay).
-    /// If the retained transport has dropped, clears the dead attachment and reconnects
-    /// once through [`Self::connect_or_reattach`].
+    fn mark_offline(&mut self, err: &anyhow::Error) {
+        self.attachment = None;
+        let reason = humanize_pairing_error(err);
+        self.session.transport_state = TransportState::Offline {
+            reason: reason.clone(),
+        };
+        self.last_status = Some(reason);
+        // Never replay UI actions. Allow five foreground attempts, then leave
+        // explicit Reconnect available without hammering an unreachable host.
+        self.retry_at = [3, 6, 12, 24, 48]
+            .get(self.retry_attempts)
+            .filter(|_| !access_denied(err))
+            .map(|&secs| Instant::now() + Duration::from_secs(secs));
+    }
+
+    pub(crate) fn foreground_poll_due(&self) -> bool {
+        !self.in_background
+            && self.paired_host.is_some()
+            && (self.is_connected()
+                || (matches!(self.session.transport_state, TransportState::Offline { .. })
+                    && self.retry_at.is_some_and(|at| Instant::now() >= at)))
+    }
+
+    /// Refresh the live snapshot, reconnecting once on an explicit user request.
     pub async fn refresh(&mut self) -> Result<&MobileSnapshot> {
         if let Err(err) = self.refresh_once().await {
-            tracing::info!(
-                error = %err,
-                "retained remote attachment lost transport during refresh; reconnecting"
-            );
-            self.attachment = None;
+            self.mark_offline(&err);
+            if access_denied(&err) {
+                return Err(err);
+            }
             return self.connect_or_reattach().await;
         }
         Ok(&self.snapshot)
     }
 
-    /// Poll the active `aP` attachment once with a bounded 6s timeout (used by the
-    /// background foreground poll so a dead QUIC stream never stalls UI actions).
+    /// Only snapshot reads use the poll deadline. A fresh Iroh handshake
+    /// has its own timeout and relay fallback.
     pub async fn poll_refresh_once(&mut self) -> Result<&MobileSnapshot> {
-        match tokio::time::timeout(std::time::Duration::from_secs(6), self.refresh_once()).await {
-            Ok(Ok(())) => Ok(&self.snapshot),
-            Ok(Err(err)) => {
-                if let Some(old) = self.attachment.take() {
-                    old.suspend();
-                }
-                let friendly = humanize_pairing_error(&err);
-                self.session.transport_state = TransportState::Offline {
-                    reason: friendly.clone(),
-                };
-                self.last_status = Some(friendly);
-                Err(err)
-            }
-            Err(_) => {
-                if let Some(old) = self.attachment.take() {
-                    old.suspend();
-                }
-                let reason = "Connection lost. Tap Reconnect in Settings.".to_string();
-                self.session.transport_state = TransportState::Offline {
-                    reason: reason.clone(),
-                };
-                self.last_status = Some(reason.clone());
-                Err(anyhow!(reason))
-            }
+        if !self.foreground_poll_due() {
+            return Ok(&self.snapshot);
         }
+        if !self.is_connected() {
+            return self.attach_and_refresh(true).await;
+        }
+        if let Err(err) = self.refresh_once().await {
+            self.mark_offline(&err);
+            return Err(err);
+        }
+        Ok(&self.snapshot)
     }
 
     async fn refresh_once(&mut self) -> Result<()> {
-        let client = self.ap_client()?;
+        self.refresh_from(self.ap_client()?).await
+    }
+
+    async fn refresh_from(&mut self, client: MobileApClient) -> Result<()> {
         let snap = tokio::time::timeout(
-            std::time::Duration::from_secs(6),
+            Duration::from_secs(6),
             client.refresh_snapshot(&mut self.session.stream_offsets),
         )
         .await
@@ -513,6 +533,7 @@ impl AlanIosController {
     pub async fn handle_lifecycle(&mut self, event: AppLifecycleEvent) -> Result<()> {
         match event {
             AppLifecycleEvent::WillResignActive | AppLifecycleEvent::DidEnterBackground => {
+                self.in_background = true;
                 if let Some(attached) = self.attachment.take() {
                     let lease_id = attached.lease_id.clone();
                     attached.suspend();
@@ -522,6 +543,7 @@ impl AlanIosController {
                 Ok(())
             }
             AppLifecycleEvent::WillEnterForeground | AppLifecycleEvent::DidBecomeActive => {
+                self.in_background = false;
                 if self.attachment.is_none() && self.paired_host.is_some() {
                     self.connect_or_reattach().await?;
                     self.last_status = Some("Reattached live lease".to_string());

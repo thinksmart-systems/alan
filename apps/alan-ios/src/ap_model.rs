@@ -545,7 +545,6 @@ impl MobileApClient {
             let prev_offset = offsets.get(&agent_path).copied().unwrap_or(0);
             let (new_output_delta, next_offset) =
                 self.read_stream_delta(&agent_path, prev_offset).await;
-            offsets.insert(agent_path.clone(), next_offset);
 
             workstreams.push(WorkstreamSummary {
                 pid,
@@ -565,6 +564,11 @@ impl MobileApClient {
             });
         }
 
+        // A cancelled or timed-out poll must not consume only the first
+        // workstream's output. Commit cursors after the last awaited read.
+        for ws in &workstreams {
+            offsets.insert(ws.agent_path.clone(), ws.stream_offset);
+        }
         Ok(MobileSnapshot {
             root_agent,
             yields,
