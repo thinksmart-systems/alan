@@ -7,6 +7,7 @@
 pub mod ap_model;
 pub mod chrome;
 pub mod controller;
+pub mod history;
 pub mod mascot;
 pub mod ota_update;
 pub mod platform_ios;

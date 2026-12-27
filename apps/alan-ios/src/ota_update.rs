@@ -90,9 +90,11 @@ fn read_ios_info_plist_string(keys: &[&str]) -> Option<String> {
             // SAFETY: Verified `val` is an `NSString`; `UTF8String` returns a NUL-terminated
             // UTF-8 C string valid for the enclosing autoreleasepool scope.
             let cstr_ptr: *const std::ffi::c_char = unsafe { msg_send![val, UTF8String] };
-            if !cstr_ptr.is_null()
-                && let Ok(raw) = unsafe { std::ffi::CStr::from_ptr(cstr_ptr) }.to_str()
-            {
+            if cstr_ptr.is_null() {
+                continue;
+            }
+            // SAFETY: Non-null UTF8String pointer, still in its autorelease pool.
+            if let Ok(raw) = unsafe { std::ffi::CStr::from_ptr(cstr_ptr) }.to_str() {
                 let trimmed = raw.trim();
                 if !trimmed.is_empty() {
                     return Some(trimmed.to_string());
