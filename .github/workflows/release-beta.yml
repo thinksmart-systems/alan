@@ -122,8 +122,13 @@ jobs:
           )
           PY
 
+  product:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/_product-gate.yml
+
   release:
-    needs: prepare
+    needs: [prepare, product]
     uses: ./.github/workflows/_release-build.yml
     secrets: inherit
     with:
