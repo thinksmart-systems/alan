@@ -14,7 +14,7 @@ impl AlanIosController {
         self.yield_drafts.clear();
         self.guidance_drafts.clear();
         self.capture_draft.clear();
-        self.selected_capture_agent = None;
+        self.capture_target_override = None;
         self.focused_yield_id = None;
         self.route = MobileRoute::Home;
     }

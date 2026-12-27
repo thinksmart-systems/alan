@@ -339,7 +339,7 @@ fn two_layer_views_morphing_dock_and_sheets_construct_cleanly() {
     let toggle_group: Arc<dyn Fn(String) + Send + Sync> = Arc::new(|_| {});
     let _home_list = home_list_view(
         std::slice::from_ref(&ws),
-        std::slice::from_ref(&card),
+        &state.home_feedback(),
         "officelab",
         false,
         &empty_collapsed,
@@ -351,7 +351,7 @@ fn two_layer_views_morphing_dock_and_sheets_construct_cleanly() {
     );
     let _home_list_filtered = home_list_view(
         std::slice::from_ref(&ws),
-        std::slice::from_ref(&card),
+        &state.home_feedback(),
         "officelab",
         true,
         &empty_collapsed,
@@ -363,7 +363,7 @@ fn two_layer_views_morphing_dock_and_sheets_construct_cleanly() {
     );
     let _empty_home = home_list_view(
         &[],
-        &[],
+        &state.home_feedback(),
         "",
         false,
         &empty_collapsed,
@@ -580,3 +580,6 @@ async fn ota_update_controller_detects_newer_version_and_opens_itms_services_url
     assert!(controller.finish_update_check(Ok(spoofed)).is_err());
     assert!(matches!(controller.update_status(), UpdateStatus::Error(_)));
 }
+
+#[path = "feedback_view_tests.rs"]
+mod feedback_view_tests;

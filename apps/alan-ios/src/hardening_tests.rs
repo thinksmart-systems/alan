@@ -530,6 +530,67 @@ impl PlatformIos for BlockingPlatform {
     }
 }
 
+#[tokio::test]
+async fn biometric_block_keeps_yield_draft_until_confirmed_submission() {
+    let fs = build_agent_memfs(true).await;
+    let shell = Shell::new(InProcessTransport::new(fs.clone() as Arc<dyn FileServer>));
+    let request = "/agent/200/requests/r1";
+    let response = format!("{request}/response");
+    shell
+        .write(&format!("{request}/kind"), b"request_input")
+        .await
+        .unwrap();
+    shell
+        .write(
+            &format!("{request}/options"),
+            br#"{"title":"Enter the release justification before continuing","human_only":true}"#,
+        )
+        .await
+        .unwrap();
+    let platform = Arc::new(HostStubPlatform::default());
+    let connector = Arc::new(TestConnector {
+        fs,
+        disconnects: Arc::new(AtomicUsize::new(0)),
+    });
+    let mut controller = AlanIosController::new(platform.clone(), connector, "Test iPhone", None);
+    controller.set_paired_host(sample_paired_host());
+    controller.connect_or_reattach().await.unwrap();
+    let card = &controller.snapshot().yields[0];
+    assert!(card.requires_biometric && card.accepts_free_text());
+    let key = (card.agent_path.clone(), card.id.clone());
+    let submit = UiAction::ResolveYield {
+        agent_path: key.0.clone(),
+        request_id: key.1.clone(),
+        answer: String::new(),
+    };
+    let draft = "Release reviewed";
+    controller
+        .handle_action(UiAction::UpdateYieldDraft {
+            agent_path: key.0.clone(),
+            request_id: key.1.clone(),
+            draft: draft.into(),
+        })
+        .await;
+    for decision in [
+        BiometricDecision::Cancelled,
+        BiometricDecision::Unavailable("not enrolled".into()),
+    ] {
+        platform.set_biometric_decision(decision);
+        let state = controller.handle_action(submit.clone()).await;
+        assert!(shell.cat(&response).await.unwrap().is_empty());
+        assert_eq!(
+            state.yield_drafts.get(&key).map(String::as_str),
+            Some(draft)
+        );
+    }
+    platform.set_biometric_decision(BiometricDecision::Confirmed {
+        attestation_id: "confirmed".into(),
+    });
+    let state = controller.handle_action(submit).await;
+    assert_eq!(shell.cat(&response).await.unwrap(), draft.as_bytes());
+    assert!(!state.yield_drafts.contains_key(&key));
+}
+
 #[test]
 fn blocking_qr_and_biometric_calls_run_off_current_thread_tokio_executor() {
     let rt = tokio::runtime::Builder::new_current_thread()

@@ -11,7 +11,9 @@ pub(super) async fn publish(shell: &Shell, pid: u64, activity: UiActivitySnapsho
         .unwrap();
 }
 
-async fn attached() -> (AlanIosController, Shell) {
+const ROOT_PID: &str = "/mnt/service-manager/units/root-agent/pid";
+
+async fn paired() -> (AlanIosController, Shell) {
     let fixture = InMemoryRemoteFixture::new("activity-host").await;
     let shell = fixture.shell();
     let mut controller = AlanIosController::new(
@@ -21,8 +23,77 @@ async fn attached() -> (AlanIosController, Shell) {
         None,
     );
     controller.set_paired_host(paired_host_for("activity-host"));
+    (controller, shell)
+}
+
+async fn attached() -> (AlanIosController, Shell) {
+    let (mut controller, shell) = paired().await;
     controller.connect_or_reattach().await.unwrap();
     (controller, shell)
+}
+
+#[tokio::test]
+async fn quick_capture_waits_for_root_identity_instead_of_guessing_from_list_order() {
+    let (mut c, shell) = paired().await;
+    shell.write(ROOT_PID, b"---").await.unwrap();
+    c.connect_or_reattach().await.unwrap();
+    assert!(c.snapshot().root_agent.is_none());
+    assert_eq!(c.snapshot().capture_targets.len(), 2);
+    c.set_capture_draft("intended for the default destination");
+    let state = c.handle_action(UiAction::SubmitCapture).await;
+    for pid in [100, 200] {
+        let bytes = shell.cat(&format!("/agent/{pid}/io/input")).await.unwrap();
+        assert!(bytes.is_empty(), "unexpected write to agent {pid}");
+    }
+    assert!(state.selected_capture_agent.is_none());
+    assert_eq!(state.capture_draft, "intended for the default destination");
+    assert_eq!(
+        state.status_banner.as_deref(),
+        Some("Not sent. Destination unavailable. Draft kept.")
+    );
+
+    shell.write(ROOT_PID, b"200").await.unwrap();
+    c.poll_refresh_once().await.unwrap();
+    assert_eq!(c.selected_capture_agent(), Some("/agent/200"));
+    assert!(shell.cat("/agent/200/io/input").await.unwrap().is_empty());
+    c.handle_action(UiAction::SubmitCapture).await;
+    let bytes = shell.cat("/agent/200/io/input").await.unwrap();
+    let input = UserInputRecord::decode_payload(&bytes).unwrap().unwrap();
+    assert_eq!(input.body, "intended for the default destination");
+    assert!(shell.cat("/agent/100/io/input").await.unwrap().is_empty());
+
+    // Both processes are still listed, but neither is confirmed as Root now.
+    shell.write(ROOT_PID, b"---").await.unwrap();
+    c.poll_refresh_once().await.unwrap();
+    c.set_capture_draft("another task");
+    let state = c.handle_action(UiAction::SubmitCapture).await;
+    assert!(state.selected_capture_agent.is_none());
+    assert_eq!(state.capture_draft, "another task");
+    assert_eq!(shell.cat("/agent/200/io/input").await.unwrap(), bytes);
+    assert!(shell.cat("/agent/100/io/input").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn quick_capture_never_redirects_an_unavailable_selection_on_refresh() {
+    let (mut c, shell) = attached().await;
+    c.handle_action(UiAction::SelectCaptureTarget("/agent/999".into()))
+        .await;
+    c.set_capture_draft("for a specific project");
+    c.poll_refresh_once().await.unwrap();
+    let state = c.handle_action(UiAction::SubmitCapture).await;
+    assert!(shell.cat("/agent/100/io/input").await.unwrap().is_empty());
+    assert_eq!(state.capture_draft, "for a specific project");
+    assert!(state.selected_capture_agent.is_none());
+    assert_eq!(
+        state.status_banner.as_deref(),
+        Some("Not sent. Destination unavailable. Draft kept.")
+    );
+    c.handle_action(UiAction::SelectCaptureTarget("/agent/200".into()))
+        .await;
+    c.handle_action(UiAction::SubmitCapture).await;
+    let bytes = shell.cat("/agent/200/io/input").await.unwrap();
+    let input = UserInputRecord::decode_payload(&bytes).unwrap().unwrap();
+    assert_eq!(input.body, "for a specific project");
 }
 
 async fn send_reply(controller: &mut AlanIosController, shell: &Shell, pid: u64) -> InputMode {
