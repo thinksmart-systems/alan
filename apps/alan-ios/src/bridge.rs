@@ -1,6 +1,7 @@
 //! Serialize UI actions and foreground reads on the controller runtime.
 
 use crate::controller::{AlanIosController, UiAction};
+use crate::platform_ios::AppLifecycleEvent;
 use crate::remote_client::TransportState;
 use crate::views::{ActionCallback, MobileUiState};
 use std::sync::Arc;
@@ -260,35 +261,31 @@ pub fn spawn_controller_bridge(
                                     .await;
                                     continue;
                                 }
+                                // Coalesce route changes with timer retries. Run all
+                                // reconnects on the preemptible poll, never interrupt
+                                // pairing, biometric decisions or owner writes.
+                                BridgeMsg::Action(UiAction::NetworkChanged) => {
+                                    if controller.network_changed() {
+                                        foreground_poll.reset_immediately();
+                                    }
+                                    continue;
+                                }
+                                BridgeMsg::Action(UiAction::Lifecycle(
+                                    AppLifecycleEvent::WillEnterForeground
+                                    | AppLifecycleEvent::DidBecomeActive,
+                                )) => {
+                                    if controller.resume_foreground() && controller.queue_reconnect() {
+                                        foreground_poll.reset_immediately();
+                                    }
+                                    continue;
+                                }
                                 BridgeMsg::Action(UiAction::Refresh)
                                     if !controller.is_connected()
                                         && controller.paired_host().is_some() =>
                                 {
-                                    if pending_disconnects
-                                        .load(std::sync::atomic::Ordering::SeqCst)
-                                        > 0
-                                    {
-                                        continue;
+                                    if controller.queue_reconnect() {
+                                        foreground_poll.reset_immediately();
                                     }
-                                    let label = controller
-                                        .paired_host()
-                                        .map(|h| h.host_label.clone())
-                                        .unwrap_or_default();
-                                    disconnect_rx.borrow_and_update();
-                                    if pending_disconnects
-                                        .load(std::sync::atomic::Ordering::SeqCst)
-                                        > 0
-                                    {
-                                        continue;
-                                    }
-                                    controller.begin_pairing(format!("Connecting to {label}…"));
-                                    on_state(controller.ui_state());
-                                    let next_state = tokio::select! {
-                                        biased;
-                                        _ = disconnect_rx.changed() => continue,
-                                        state = controller.handle_action(UiAction::Refresh) => state,
-                                    };
-                                    on_state(next_state);
                                     continue;
                                 }
                                 BridgeMsg::Action(other) => {
@@ -327,6 +324,10 @@ pub fn spawn_controller_bridge(
                                     > 0
                                 {
                                     continue;
+                                }
+                                if !controller.is_connected() {
+                                    controller.begin_pairing("Reconnecting…");
+                                    on_state(controller.ui_state());
                                 }
                                 let completed = tokio::select! {
                                     biased;

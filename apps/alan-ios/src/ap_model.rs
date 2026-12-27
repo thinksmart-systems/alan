@@ -19,7 +19,7 @@ use serde_json::Value;
 const ROOT_PID_PATH: &str = "/mnt/service-manager/units/root-agent/pid";
 const MAX_DIFF_PREVIEW_BYTES: usize = 8 * 1024;
 const MAX_STREAM_CHUNK_BYTES: u64 = 32 * 1024;
-const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(3);
+const SNAPSHOT_READ_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// Per-agent memory cap (256 KiB) for retained editorial tape entries.
 pub const MAX_TAPE_BYTES_PER_AGENT: usize = 256 * 1024;
@@ -489,6 +489,17 @@ pub struct MobileApClient {
     shell: Shell,
 }
 
+// A cellular connection can be healthy even when a whole snapshot takes
+// several seconds. Bound each Shell operation, including its final clunk.
+// Prefer the deadline if the bounded stream read's own timer fires with it.
+async fn snapshot_read<T>(read: impl Future<Output = T>) -> Result<T> {
+    tokio::select! {
+        biased;
+        () = tokio::time::sleep(SNAPSHOT_READ_TIMEOUT) => Err(anyhow!("remote host poll timed out")),
+        result = read => Ok(result),
+    }
+}
+
 impl MobileApClient {
     pub fn new(shell: Shell) -> Self {
         Self { shell }
@@ -502,10 +513,19 @@ impl MobileApClient {
         &self,
         offsets: &mut HashMap<String, u64>,
     ) -> Result<MobileSnapshot> {
-        let root_agent = self.resolve_root_agent().await.ok();
-        let catalog_titles = self.read_work_catalog_titles().await;
-
-        let mut pids = self.discover_agent_pids(&root_agent).await?;
+        let (root_agent, catalog_titles, mut pids) = tokio::try_join!(
+            snapshot_read(self.resolve_root_agent()),
+            snapshot_read(self.read_work_catalog_titles()),
+            self.discover_agent_pids(),
+        )?;
+        let root_agent = root_agent.ok();
+        if let Some(pid) = root_agent
+            .as_deref()
+            .and_then(|root| root.strip_prefix("/agent/"))
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            pids.push(pid);
+        }
         pids.sort_unstable();
         pids.dedup();
 
@@ -524,27 +544,19 @@ impl MobileApClient {
                 }
             });
 
-            let status_bytes = self
-                .shell
-                .cat(&format!("{agent_path}/machine/status"))
-                .await
-                .unwrap_or_default();
-            let activity = WorkstreamActivity::parse(&status_bytes);
-
-            let delegation = self
-                .shell
-                .cat(&format!("{agent_path}/machine/delegation"))
-                .await
-                .ok()
-                .and_then(|bytes| DelegationControl::parse(&bytes));
-
-            let agent_yields = self.read_pending_yields(&agent_path).await;
+            // Parallelize independent files, keeping fan-out bounded even on
+            // hosts with a large number of workstreams and pending requests.
+            let prev_offset = offsets.get(&agent_path).copied().unwrap_or(0);
+            let (status, delegation, agent_yields, (new_output_delta, next_offset)) = tokio::try_join!(
+                self.read_field(&agent_path, "machine/status"),
+                self.read_field(&agent_path, "machine/delegation"),
+                self.read_pending_yields(&agent_path),
+                self.read_stream_delta(&agent_path, prev_offset),
+            )?;
+            let activity = WorkstreamActivity::parse(status.as_bytes());
+            let delegation = DelegationControl::parse(delegation.as_bytes());
             let pending_yield_count = agent_yields.len();
             yields.extend(agent_yields);
-
-            let prev_offset = offsets.get(&agent_path).copied().unwrap_or(0);
-            let (new_output_delta, next_offset) =
-                self.read_stream_delta(&agent_path, prev_offset).await;
 
             workstreams.push(WorkstreamSummary {
                 pid,
@@ -685,27 +697,23 @@ impl MobileApClient {
         Ok(format!("/agent/{pid}"))
     }
 
-    async fn discover_agent_pids(&self, root_agent: &Option<String>) -> Result<Vec<u64>> {
-        let entries = self
-            .shell
-            .ls("/agent")
-            .await
+    async fn discover_agent_pids(&self) -> Result<Vec<u64>> {
+        let entries = snapshot_read(self.shell.ls("/agent"))
+            .await?
             .map_err(|code| anyhow!("remote /agent transport error: {code:?}"))?;
-        let mut pids = Vec::new();
-        for entry in entries {
-            if let Ok(pid) = entry.parse::<u64>() {
-                pids.push(pid);
-            }
-        }
-        if let Some(root) = root_agent
-            && let Some(pid) = root
-                .strip_prefix("/agent/")
-                .and_then(|s| s.parse::<u64>().ok())
-            && !pids.contains(&pid)
-        {
-            pids.push(pid);
-        }
-        Ok(pids)
+        Ok(entries
+            .into_iter()
+            .filter_map(|name| name.parse().ok())
+            .collect())
+    }
+
+    // Missing optional files have an empty projection. A stalled connection
+    // must still fail the poll instead of replacing the last good snapshot.
+    async fn read_field(&self, base: &str, field: &str) -> Result<String> {
+        let bytes = snapshot_read(self.shell.cat(&format!("{base}/{field}")))
+            .await?
+            .unwrap_or_default();
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     async fn read_work_catalog_titles(&self) -> HashMap<u64, String> {
@@ -738,10 +746,10 @@ impl MobileApClient {
         titles
     }
 
-    async fn read_pending_yields(&self, agent_path: &str) -> Vec<YieldCard> {
+    async fn read_pending_yields(&self, agent_path: &str) -> Result<Vec<YieldCard>> {
         let req_dir = format!("{agent_path}/requests");
-        let Ok(entries) = self.shell.ls(&req_dir).await else {
-            return Vec::new();
+        let Ok(entries) = snapshot_read(self.shell.ls(&req_dir)).await? else {
+            return Ok(Vec::new());
         };
         let mut ids: Vec<String> = entries
             .into_iter()
@@ -755,83 +763,56 @@ impl MobileApClient {
         for id in ids {
             let base = format!("{req_dir}/{id}");
             // Skip already-resolved requests matching AgentFS's terminal-status contract.
-            if let Ok(status_bytes) = self.shell.cat(&format!("{base}/status")).await {
-                let status = String::from_utf8_lossy(&status_bytes)
-                    .trim()
-                    .to_ascii_lowercase();
-                if matches!(
-                    status.as_str(),
-                    "answered"
-                        | "closed"
-                        | "resolved"
-                        | "completed"
-                        | "cancelled"
-                        | "canceled"
-                        | "rejected"
-                ) {
-                    continue;
-                }
+            let status = self.read_field(&base, "status").await?;
+            if matches!(
+                status.trim().to_ascii_lowercase().as_str(),
+                "answered"
+                    | "closed"
+                    | "resolved"
+                    | "completed"
+                    | "cancelled"
+                    | "canceled"
+                    | "rejected"
+            ) {
+                continue;
             }
-            let kind = self
-                .shell
-                .cat(&format!("{base}/kind"))
-                .await
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
-                .unwrap_or_default();
-            let prompt = self
-                .shell
-                .cat(&format!("{base}/prompt"))
-                .await
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
-                .unwrap_or_default();
-            let options = self
-                .shell
-                .cat(&format!("{base}/options"))
-                .await
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
-                .unwrap_or_default();
-            let diff = self
-                .shell
-                .cat(&format!("{base}/diff"))
-                .await
-                .ok()
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
-                .filter(|s| !s.trim().is_empty());
+            let (kind, prompt, options, diff) = tokio::try_join!(
+                self.read_field(&base, "kind"),
+                self.read_field(&base, "prompt"),
+                self.read_field(&base, "options"),
+                self.read_field(&base, "diff"),
+            )?;
+            let diff = (!diff.trim().is_empty()).then_some(diff);
 
             out.push(YieldCard::from_files(
                 agent_path, &id, &kind, &prompt, &options, diff,
             ));
         }
-        out
+        Ok(out)
     }
 
-    async fn read_stream_delta(&self, agent_path: &str, offset: u64) -> (String, u64) {
+    async fn read_stream_delta(&self, agent_path: &str, offset: u64) -> Result<(String, u64)> {
         let path = format!("{agent_path}/io/output");
-        let Ok(stat) = self.shell.stat(&path).await else {
-            return (String::new(), offset);
+        let Ok(stat) = snapshot_read(self.shell.stat(&path)).await? else {
+            return Ok((String::new(), offset));
         };
         if stat.length <= offset {
-            return (String::new(), offset);
+            return Ok((String::new(), offset));
         }
         let to_read = (stat.length - offset).min(MAX_STREAM_CHUNK_BYTES);
-        match self
-            .shell
-            .read_range_bounded(
-                &path,
-                offset,
-                Some(to_read),
-                MAX_STREAM_CHUNK_BYTES,
-                STREAM_READ_TIMEOUT,
-            )
-            .await
-        {
-            Ok(bytes) => {
-                let (text, consumed) = decode_utf8_stream_chunk(&bytes);
-                let next = offset.saturating_add(consumed as u64);
-                (text, next)
-            }
-            Err(_) => (String::new(), offset),
-        }
+        let Ok(bytes) = snapshot_read(self.shell.read_range_bounded(
+            &path,
+            offset,
+            Some(to_read),
+            MAX_STREAM_CHUNK_BYTES,
+            SNAPSHOT_READ_TIMEOUT,
+        ))
+        .await?
+        else {
+            return Ok((String::new(), offset));
+        };
+        let (text, consumed) = decode_utf8_stream_chunk(&bytes);
+        Ok((text, offset.saturating_add(consumed as u64)))
     }
 }
 
@@ -854,3 +835,7 @@ fn truncate_preview(text: &str, max_bytes: usize) -> String {
     }
     format!("{}\n… [truncated]", &text[..end])
 }
+
+#[cfg(test)]
+#[path = "ap_model_snapshot_tests.rs"]
+mod snapshot_tests;
