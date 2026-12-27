@@ -192,7 +192,7 @@ fn scope_filters_board_and_dock_geometry_non_destructively_and_preserves_drafts(
         store.open_settings_tab(crate::state::SettingsTab::General);
         let settings_id = store.desktop.active_id().expect("settings");
 
-        // In All scope: 5 visible tiles -> scrolls beyond viewport, half-width tiles.
+        // In All scope: 5 visible tiles -> scrolls beyond viewport.
         let vp = store.desktop.board.with_untracked(|b| b.viewport);
         let gap = store.desktop.board.with_untracked(|b| b.gap());
         assert!(store.scoped_has_multiple());
@@ -205,12 +205,13 @@ fn scope_filters_board_and_dock_geometry_non_destructively_and_preserves_drafts(
             .scope
             .set(scope::NamespaceScope::Host(scope::HostScope::LocalVm));
         assert!(store.scoped_has_multiple());
-        assert_eq!(store.scoped_extent(false), vp);
+        assert!(store.scoped_extent(false) > vp);
+        let original = store.scoped_width(id_vm);
 
-        // Close Settings -> only VM tile remains visible in LocalVm scope, expanding to full width.
+        // Closing Settings recenters the VM tile without reflowing it.
         store.dismiss(settings_id, true);
         assert!(!store.scoped_has_multiple());
-        assert_eq!(store.scoped_width(id_vm), vp - 2. * gap);
+        assert_eq!(store.scoped_width(id_vm), original);
         assert_eq!(store.scoped_extent(false), vp);
 
         // Dock viewport spans the single matching tile; step stays strictly inside LocalVm scope.

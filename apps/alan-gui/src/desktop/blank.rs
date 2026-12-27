@@ -103,7 +103,7 @@ impl Store {
                 m.insert(id, body);
             });
         });
-        self.activate_selected();
+        self.activate_selected(true);
     }
 
     /// Pick a project directory via the native macOS folder sheet, then bind
@@ -605,6 +605,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
             || store.palette_open.get_untracked()
             || store.settings_open.get_untracked()
             || d.menu.get_untracked().is_some()
+            || !store.composer_in_view(Some(id))
         {
             return;
         }
@@ -737,7 +738,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
         .gap(px(0.))
         .on_press(move || {
             if !d.board.with_untracked(|b| b.active == Some(id)) {
-                store.activate(id);
+                store.activate_at_pointer(id);
             }
         })
         .on_layout(move |bounds: &Bounds<Points>| {
@@ -868,7 +869,9 @@ pub(super) fn render(store: Store, id: Id) -> View {
                                                     .on_blur(move || editing.set(false))
                                                     .multiline(true)
                                                     .placeholder(PROMPT)
-                                                    .h(move || d.composer_height(&draft()))
+                                                    .h(move || {
+                                                        d.composer_height(&draft(), Some(id))
+                                                    })
                                                     .font_family(move || draft_font(&draft()))
                                                     .text_size(px(ts::READING))
                                                     .text_color(ink::text)
@@ -912,7 +915,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
                                 } else {
                                     composer_text().child(
                                         view()
-                                            .h(move || d.composer_height(&draft()))
+                                            .h(move || d.composer_height(&draft(), Some(id)))
                                             .overflow_hidden()
                                             .on_press(move || store.activate(id))
                                             .child(

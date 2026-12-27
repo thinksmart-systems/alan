@@ -31,6 +31,9 @@ use crate::{tactile, tape_view};
 const READING: f32 = 776.0;
 
 fn submit_composer_or_slash(store: Store, steer: bool) {
+    if !store.composer_in_view(None) {
+        return;
+    }
     let draft = store.draft.get_untracked();
     if !draft.trim().is_empty() {
         let domain = store.active_memory_domain();
@@ -266,7 +269,7 @@ pub(crate) fn register_canvas_controls(store: Store) {
     );
 }
 
-pub fn render(store: Store) -> View {
+pub fn render(store: Store, reading_position: Signal<Option<f32>>) -> View {
     let has_target = move || store.has_focused() || store.focused_project().is_some();
     let show_dock = move || has_target() && store.stage_tab.get() == StageTab::Conversation;
 
@@ -278,7 +281,7 @@ pub fn render(store: Store) -> View {
         .min_h(px(0.0))
         .child(when(
             move || has_target() && store.stage_tab.get() == StageTab::Conversation,
-            move || stage_conversation(store),
+            move || stage_conversation(store, reading_position),
         ))
         .child(when(
             move || has_target() && store.stage_tab.get() == StageTab::Tape,
@@ -321,7 +324,8 @@ fn calm_sibling_status(raw: &str) -> String {
 /// Read-only projection for a second Agent tile when another Agent tile owns
 /// the live composer; preserves messages and any unsent draft without a ghost toolbar.
 pub(crate) fn sibling_view(
-    store: Store,
+    height: impl Fn(&str) -> Points + Copy + 'static,
+    reading_position: Option<f32>,
     messages: impl Fn() -> Vec<Message> + Copy + 'static,
     status: impl Fn() -> String + Copy + 'static,
     draft: impl Fn() -> String + Copy + 'static,
@@ -329,7 +333,7 @@ pub(crate) fn sibling_view(
     activate: impl Fn() + Copy + 'static,
 ) -> View {
     let has_draft = move || !draft().trim().is_empty();
-    let draft_height = move || store.desktop.composer_height(&draft());
+    let draft_height = move || height(&draft());
     let draft_preview = when(has_draft, move || {
         reading(
             column().gap(px(0.)).pb(px(10.)).child(
@@ -345,13 +349,15 @@ pub(crate) fn sibling_view(
         )
     });
     let status_label = move || calm_sibling_status(&status());
+    // Clamping a shorter preview must not overwrite the live reading position.
+    let preview = chat_scroll(element_ref(), signal(reading_position));
     column()
         .flex_1()
         .min_h(px(0.))
         .gap(px(0.))
         .on_press(activate)
         .child(
-            scroll().flex_1().min_h(px(0.)).child(reading(
+            preview.flex_1().min_h(px(0.)).child(reading(
                 column()
                     .py(px(12.))
                     .gap(px(12.))
@@ -414,43 +420,44 @@ fn is_empty_live_session(i: &Instance, has_live: bool) -> bool {
         && i.snap.requests.is_empty()
 }
 
-fn stage_conversation(store: Store) -> View {
-    let end = element_ref();
-    let at_bottom = signal(true);
-    let scrolled_up = signal(false);
-    let last_seen = std::rc::Rc::new(std::cell::RefCell::new(
-        None::<(String, usize, usize, usize)>,
-    ));
-    effect(move || {
-        let live_len = store.focused_live_len();
-        let cur = store.with_focused(|i| {
-            (
-                format!("{}|{}", i.key(), i.agent_path()),
-                i.snap.messages.len(),
-                live_len,
-                i.snap.actions.len(),
-            )
-        });
-        let Some(cur) = cur else {
-            *last_seen.borrow_mut() = None;
-            return;
-        };
-        let mut prev = last_seen.borrow_mut();
-        let focus_changed = prev.as_ref().is_none_or(|p| p.0 != cur.0);
-        let content_grew = prev
-            .as_ref()
-            .is_some_and(|p| p.1 != cur.1 || p.2 != cur.2 || p.3 != cur.3);
-        *prev = Some(cur);
-        drop(prev);
-        if focus_changed {
-            at_bottom.set(true);
-            scrolled_up.set(false);
-            end.scroll_to_end(false);
-        } else if content_grew && at_bottom.get_untracked() {
-            end.scroll_to_end(false);
-        }
-    });
+/// A tile follows the tail (None) until the user scrolls back. NSH reports
+/// layout and motion together, including the first layout after a remount.
+fn chat_scroll(end: ElementRef, position: Signal<Option<f32>>) -> Scroll {
+    let previous = stored(None::<f32>);
+    let pending = stored(std::collections::VecDeque::<f32>::new());
+    watch_scroll(
+        move || end.node(),
+        move |ev| {
+            if ev.size.height.0 <= 0. {
+                return;
+            }
+            let bottom = (ev.content_size.height.0 - ev.size.height.0).max(0.);
+            let target = position.get_untracked().unwrap_or(bottom).min(bottom);
+            let y = ev.offset.y.0.max(0.);
+            let moved = previous.replace(Some(y)).is_some_and(|last| last != y);
+            // Native scroll reports can lag behind streaming layouts or coalesce
+            // several commands. Retire every command up through the reported one.
+            if moved
+                && !pending.with(|offsets| {
+                    let Some(i) = offsets.iter().position(|p| (*p - y).abs() <= 0.5) else {
+                        return false;
+                    };
+                    offsets.drain(..=i);
+                    true
+                })
+            {
+                position.set((y + 48. < bottom).then_some(y));
+            } else if (target - y).abs() > 0.5 && pending.with(|p| p.back() != Some(&target)) {
+                pending.with(|p| p.push_back(target));
+                end.scroll_to(point(px(0.), px(target)), false);
+            }
+        },
+    );
+    scroll().element_ref(&end)
+}
 
+fn stage_conversation(store: Store, position: Signal<Option<f32>>) -> View {
+    let end = element_ref();
     let has_focus = move || store.has_focused();
     let has_project = move || store.focused_project().is_some();
     let is_empty = computed(move || {
@@ -461,7 +468,7 @@ fn stage_conversation(store: Store) -> View {
     });
 
     let jump_to_latest = when(
-        move || scrolled_up.get() && has_focus() && !is_empty.get(),
+        move || position.get().is_some() && has_focus() && !is_empty.get(),
         move || {
             view()
                 .absolute()
@@ -473,8 +480,7 @@ fn stage_conversation(store: Store) -> View {
                     Tone::Plain,
                     BtnSize::Xs,
                     move || {
-                        at_bottom.set(true);
-                        scrolled_up.set(false);
+                        position.set(None);
                         end.scroll_to_end(true);
                     },
                 ))
@@ -488,17 +494,9 @@ fn stage_conversation(store: Store) -> View {
         .flex_1()
         .min_h(px(0.0))
         .child(
-            scroll()
-                .element_ref(&end)
+            chat_scroll(end, position)
                 .flex_1()
                 .min_h(px(0.0))
-                .on_scroll(move |ev: &nsh_core::element::ScrollEvent| {
-                    let scrollable = ev.content_size.height.0 > ev.size.height.0 + 48.0;
-                    let near_bottom =
-                        ev.offset.y.0 + ev.size.height.0 + 48.0 >= ev.content_size.height.0;
-                    at_bottom.set(near_bottom);
-                    scrolled_up.set(scrollable && !near_bottom);
-                })
                 .child(reading(
                     column()
                         .gap(px(16.0))

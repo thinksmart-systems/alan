@@ -69,7 +69,9 @@ pub(crate) fn apply(store: Store, command: &crate::palette::Command) {
     if matches!(command, crate::palette::Command::Guide(..))
         && guide_item(store).is_some_and(|item| &item.command == command)
     {
-        store.submit(true);
+        if store.composer_in_view(None) {
+            store.submit(true);
+        }
     } else if let crate::palette::Command::Delegation(key, agent, verb, revision) = command
         && control_item(store).is_some_and(|item| &item.command == command)
     {

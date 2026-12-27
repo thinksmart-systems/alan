@@ -64,7 +64,10 @@ pub(crate) fn menu(store: Store, name: &'static str) -> View {
             .child(item("Previous window", chrome.alt_key("["), |s| s.step(-1)))
             .child(item("Next window", chrome.alt_key("]"), |s| s.step(1)))
             .child(item("Fit windows", String::new(), |s| {
-                s.desktop.board.update(|b| b.retile())
+                let m = super::scope::ScopeMatcher::for_store_untracked(s);
+                s.desktop
+                    .board
+                    .update(|b| b.retile(|t| m.matches(&t.target)))
             }))
             .child(item("Hide window", String::new(), |s| {
                 if let Some(id) = s.desktop.board.with_untracked(|b| b.active) {

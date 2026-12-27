@@ -44,7 +44,8 @@ pub(super) struct Tile {
     pub launch_preview: Option<String>,
     width: Option<f32>,
     pub tag_widths: [f32; 2],
-    pub zoom: bool,
+    pub restore_left: Option<f32>,
+    pub reading: std::rc::Rc<std::cell::Cell<Option<f32>>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -70,8 +71,42 @@ impl Default for Board {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Resize {
+    id: Id,
+    pub origin: f32,
+    width: f32,
+    room: f32,
+    original: Option<f32>,
+    restore_left: Option<f32>,
+}
+
+impl Resize {
+    pub fn apply(self, b: &mut Board, dx: Option<f32>) {
+        let max = b.viewport - 2. * b.gap();
+        if let Some(t) = b.tiles.iter_mut().find(|t| t.id == self.id) {
+            if let Some(dx) = dx {
+                // A centered group grows on both sides until its margins run out.
+                let extra = if self.room >= 0. {
+                    dx.min(self.room / 2.)
+                } else {
+                    (dx - self.room).min(0.)
+                };
+                t.width = Some((self.width + dx + extra).max(374.).min(max));
+                t.restore_left = None;
+            } else {
+                t.width = self.original;
+                t.restore_left = self.restore_left;
+            }
+        }
+    }
+}
+
 impl Board {
     pub fn open(&mut self, target: Target, another: bool) -> Id {
+        self.open_from(self.active, target, another)
+    }
+    pub fn open_from(&mut self, source: Option<Id>, target: Target, another: bool) -> Id {
         let id = self
             .tiles
             .iter()
@@ -80,11 +115,19 @@ impl Board {
             .unwrap_or_else(|| {
                 self.serial += 1;
                 let id = self.serial;
-                let index = self
+                // Negotiate only with the opener. Once paired, neither tile
+                // should reflow when a neighbor closes or leaves the scope.
+                let from = self
                     .tiles
                     .iter()
-                    .position(|t| Some(t.id) == self.active)
-                    .map_or(self.tiles.len(), |p| p + 1);
+                    .position(|t| Some(t.id) == source && !t.hidden);
+                let index = from.map_or(self.tiles.len(), |p| p + 1);
+                let width = from.map(|p| {
+                    let spare = self.pair_budget() - self.width(&self.tiles[p]);
+                    let original = self.preferred(&self.tiles[p].target, None);
+                    self.tiles[p].width.get_or_insert(original);
+                    self.preferred(&target, Some(spare))
+                });
                 let model = self
                     .tiles
                     .iter()
@@ -100,9 +143,10 @@ impl Board {
                         hidden: false,
                         starting: false,
                         launch_preview: None,
-                        width: None,
+                        width,
                         tag_widths: [0.; 2],
-                        zoom: false,
+                        restore_left: None,
+                        reading: Default::default(),
                     },
                 );
                 id
@@ -156,57 +200,98 @@ impl Board {
             _ => 6.,
         }
     }
-    fn tile_width(&self, t: &Tile, single_visible: bool) -> f32 {
+    fn pair_budget(&self) -> f32 {
+        self.viewport - 3. * self.gap()
+    }
+    fn preferred(&self, target: &Target, spare: Option<f32>) -> f32 {
+        const FILE_MIN: f32 = 512.;
+        let (min, ideal) = match target {
+            Target::Namespace(_) => (FILE_MIN, 680.),
+            Target::Diff(_) => (720., 880.),
+            Target::Settings | Target::Quartermaster | Target::Memory => (800., 960.),
+            Target::Welcome => (760., 806.),
+            // Leave room for a reference on smaller laptops. A full
+            // reading column takes 776 points + two 14 pt insets and borders.
+            _ => {
+                return spare
+                    .unwrap_or(self.pair_budget() - FILE_MIN)
+                    .clamp(672., 806.);
+            }
+        };
+        spare.unwrap_or(ideal).clamp(min, ideal)
+    }
+    pub fn width(&self, t: &Tile) -> f32 {
         let max = (self.viewport - 2. * self.gap()).max(1.);
-        if t.zoom || single_visible {
+        if t.restore_left.is_some() {
             return max;
         }
         t.width
-            .unwrap_or((max - self.gap()) / 2.)
+            .unwrap_or_else(|| self.preferred(&t.target, None))
             .max(t.tag_widths.iter().sum::<f32>())
             .max(374.)
             .min(max)
     }
-    pub fn width_where(&self, t: &Tile, matches: impl Fn(&Tile) -> bool) -> f32 {
-        let single = self.visible_where(&matches).nth(1).is_none();
-        self.tile_width(t, single)
-    }
-    pub fn width(&self, t: &Tile) -> f32 {
-        self.width_where(t, |_| true)
-    }
-    pub fn resize_where(&mut self, id: Id, delta: f32, matches: impl Fn(&Tile) -> bool) {
-        if let Some(t) = self.tile(id) {
-            let w = (self.width_where(t, matches) + delta)
-                .max(374.)
-                .min(self.viewport - 2. * self.gap());
-            if let Some(t) = self.tiles.iter_mut().find(|t| t.id == id) {
-                t.width = Some(w);
-                t.zoom = false;
-            }
-        }
+    pub fn begin_resize(
+        &self,
+        id: Id,
+        origin: f32,
+        matches: impl Fn(&Tile) -> bool,
+    ) -> Option<Resize> {
+        let t = self.tile(id)?;
+        Some(Resize {
+            id,
+            origin,
+            width: self.width(t),
+            room: self.viewport - self.span(matches),
+            original: t.width,
+            restore_left: t.restore_left,
+        })
     }
     #[cfg(test)]
     pub fn resize(&mut self, id: Id, delta: f32) {
-        self.resize_where(id, delta, |_| true);
+        self.begin_resize(id, 0., |_| true)
+            .unwrap()
+            .apply(self, Some(delta));
     }
-    pub fn zoom(&mut self, id: Id) {
-        if let Some(t) = self.tiles.iter_mut().find(|t| t.id == id) {
-            t.zoom = !t.zoom;
+    /// Keep the tile's on-screen leading edge, even if earlier tiles move
+    /// while this one fills the viewport.
+    pub fn toggle_fill(&mut self, id: Id, x: f32, matches: impl Fn(&Tile) -> bool) -> f32 {
+        let Some(p) = self.tiles.iter().position(|t| t.id == id) else {
+            return x;
+        };
+        let offset = match self.tiles[p].restore_left.take() {
+            Some(left) => self.start_where(id, &matches) - left,
+            None => {
+                self.tiles[p].restore_left = Some(self.start_where(id, &matches) - x);
+                x
+            }
+        };
+        self.reveal_where(id, offset, matches)
+    }
+    pub fn retile(&mut self, matches: impl Fn(&Tile) -> bool) {
+        let pair = self.visible_where(&matches).nth(1).is_some();
+        let half = self.pair_budget() / 2.;
+        for t in self.tiles.iter_mut().filter(|t| !t.hidden && matches(t)) {
+            t.restore_left = None;
+            t.width = pair.then_some(half);
         }
     }
-    pub fn retile(&mut self) {
-        for t in &mut self.tiles {
-            t.zoom = false;
-            t.width = None;
-        }
-    }
-    pub fn start_where(&self, id: Id, matches: impl Fn(&Tile) -> bool) -> f32 {
-        let single = self.visible_where(&matches).nth(1).is_none();
+    fn span(&self, matches: impl Fn(&Tile) -> bool) -> f32 {
         self.gap()
             + self
-                .visible_where(&matches)
+                .visible_where(matches)
+                .map(|t| self.width(t) + self.gap())
+                .sum::<f32>()
+    }
+    pub fn inset(&self, matches: impl Fn(&Tile) -> bool) -> f32 {
+        self.gap() + (self.viewport - self.span(matches)).max(0.) * 0.5
+    }
+    pub fn start_where(&self, id: Id, matches: impl Fn(&Tile) -> bool) -> f32 {
+        self.inset(&matches)
+            + self
+                .visible_where(matches)
                 .take_while(|t| t.id != id)
-                .map(|t| self.tile_width(t, single) + self.gap())
+                .map(|t| self.width(t) + self.gap())
                 .sum::<f32>()
     }
     #[cfg(test)]
@@ -214,7 +299,7 @@ impl Board {
         self.start_where(id, |_| true)
     }
     pub fn extent_where(&self, matches: impl Fn(&Tile) -> bool) -> f32 {
-        self.start_where(0, matches).max(self.viewport)
+        self.span(matches).max(self.viewport)
     }
     #[cfg(test)]
     pub fn extent(&self) -> f32 {
@@ -247,7 +332,7 @@ impl Board {
             return 0.;
         };
         let left = self.start_where(id, &matches) - self.gap();
-        let right = left + self.width_where(t, &matches) + 2. * self.gap();
+        let right = left + self.width(t) + 2. * self.gap();
         x.max(right - self.viewport)
             .min(left)
             .clamp(0., self.extent_where(&matches) - self.viewport)
@@ -263,16 +348,14 @@ impl Board {
         if self.tiles[from].hidden || !matches(&self.tiles[from]) {
             return;
         }
-        let x = self.start_where(id, &matches)
-            + self.width_where(&self.tiles[from], &matches) * 0.5
-            + delta;
+        let x = self.start_where(id, &matches) + self.width(&self.tiles[from]) * 0.5 + delta;
         let to = self
             .tiles
             .iter()
             .enumerate()
             .filter(|(_, t)| !t.hidden && t.id != id && matches(t))
             .filter(|(j, t)| {
-                let mid = self.start_where(t.id, &matches) + self.width_where(t, &matches) * 0.5;
+                let mid = self.start_where(t.id, &matches) + self.width(t) * 0.5;
                 (*j > from && x > mid) || (*j < from && x < mid)
             })
             .map(|(i, _)| i)
@@ -300,7 +383,7 @@ mod tests {
         assert_eq!(b.dock_viewport(0., 600.), None);
         b.open(agent("one"), false);
         assert_eq!(b.dock_viewport(0., 600.), Some((0., 600.)));
-        b.open(Target::Settings, false);
+        b.open(Target::Namespace("one".into()), false);
         assert_eq!(b.dock_viewport(0., 600.), Some((0., 600.)));
         let last = b.open(agent("two"), false);
         let end = b.reveal(last, 0.);
@@ -313,46 +396,58 @@ mod tests {
         assert_eq!(b.dock_viewport(0., 600.), None);
     }
     #[test]
-    fn compact_windows_scroll_only_to_expose_the_focused_tile() {
-        let mut b = Board::default();
-        let a = b.open(agent("one"), false);
-        let c = b.open(agent("two"), false);
-        let d = b.open(agent("three"), false);
-        for width in [820., 931., 1440.] {
-            b.viewport = width;
-            let half = (width - 3. * b.gap()) / 2.;
-            assert_eq!(b.width(b.tile(a).unwrap()), half);
-            assert_eq!(b.reveal(c, 0.), 0.);
-            let end = b.reveal(d, 0.);
-            assert_eq!(end, half + b.gap());
-            assert_eq!(b.reveal(c, end), end);
-            b.zoom(c);
-            assert_eq!(b.width(b.tile(c).unwrap()), width - 2. * b.gap());
-            assert_eq!(b.width(b.tile(d).unwrap()), half);
-            b.zoom(c);
-            assert_eq!(b.width(b.tile(c).unwrap()), half);
+    fn content_widths_preserve_the_source_and_scroll_just_enough() {
+        for (window, chat, file, diff) in [
+            (820., 672., 512., 720.),
+            (1024., 672., 512., 720.),
+            (1280., 738., 512., 738.),
+            (1440., 806., 604., 806.),
+            (1512., 806., 676., 806.),
+            (1728., 806., 680., 880.),
+            (1920., 806., 680., 880.),
+        ] {
+            let mut b = Board {
+                viewport: window - 12.,
+                ..Default::default()
+            };
+            let a = b.open(agent("one"), false);
+            assert_eq!(b.start(a), (b.viewport - chat) / 2.);
+            let f = b.open(Target::Namespace("one".into()), false);
+            let offset = b.reveal(f, 0.);
+            assert_eq!(offset, (chat + file - b.pair_budget()).max(0.));
+            let d = b.open(Target::Diff("one".into()), false);
+            let end = b.reveal(d, offset);
+            assert_eq!(end, b.extent() - b.viewport);
+            assert_eq!(b.reveal(d, end), end);
+            if window == 1512. {
+                assert_eq!(end, 812.);
+                assert_eq!(b.reveal(f, end), end);
+                let zoomed = b.toggle_fill(f, 0., |_| true);
+                assert_eq!(zoomed, end);
+                assert_eq!(b.toggle_fill(f, zoomed, |_| true), 0.);
+            }
+            for (id, w) in [(a, chat), (f, file), (d, diff)] {
+                assert_eq!(b.width(b.tile(id).unwrap()), w);
+            }
+            assert_eq!(b.reveal(a, end), 0.);
         }
-        b.dismiss(d, true);
-        assert_eq!(b.extent(), b.viewport);
-        b.dismiss(c, true);
-        assert_eq!(b.width(b.tile(a).unwrap()), b.viewport - 2. * b.gap());
     }
+
     #[test]
-    fn tag_growth_reveals_the_active_edge_and_releases_space_afterwards() {
+    fn tag_growth_only_widens_its_own_tile_and_releases_space_afterwards() {
         let mut b = Board::default();
         let a = b.open(agent("one"), false);
-        let c = b.open(agent("two"), false);
-        let half = b.width(b.tile(a).unwrap());
+        let f = b.open(Target::Namespace("one".into()), false);
+        let chat = b.width(b.tile(a).unwrap());
         b.tiles[1].tag_widths = [600., 128.];
-        assert_eq!(b.width(b.tile(a).unwrap()), half);
-        assert_eq!(b.width(b.tile(c).unwrap()), 728.);
-        assert_eq!(b.reveal(c, 0.), 728. - half);
-        b.resize(c, -300.);
-        assert_eq!(b.width(b.tile(c).unwrap()), 728.);
-        b.retile();
-        b.tiles[1].tag_widths = [430., 128.];
-        assert_eq!(b.reveal(c, 728. - half), 0.);
-        assert_eq!(b.extent(), b.viewport);
+        assert_eq!(b.width(b.tile(a).unwrap()), chat);
+        assert_eq!(b.width(b.tile(f).unwrap()), 728.);
+        assert_eq!(b.reveal(f, 0.), 216.);
+        b.resize(f, -216.);
+        assert_eq!(b.width(b.tile(f).unwrap()), 728.);
+        b.tiles[1].tag_widths = [220., 128.];
+        assert_eq!(b.width(b.tile(f).unwrap()), 512.);
+        assert_eq!(b.reveal(f, 216.), 0.);
     }
 
     #[test]
@@ -390,26 +485,34 @@ mod tests {
         b.move_by(d, -1500.);
         assert_eq!(b.start(d), b.gap());
         assert_eq!(b.reveal(d, end), 0.);
-        b.zoom(a);
+        b.toggle_fill(a, 0., |_| true);
         assert_eq!(b.reveal(a, 0.), b.start(a) - b.gap());
-        b.retile();
-        assert_eq!(b.extent(), b.viewport + end);
+        b.retile(|_| true);
+        assert_eq!(b.width(b.tile(a).unwrap()), b.pair_budget() / 2.);
+        assert_eq!(b.reveal(a, 0.), 0.);
     }
 
     #[test]
-    fn adaptive_layout_fills_one_or_two_tiles_and_scrolls_on_three() {
-        let mut b = Board::default();
-        let a = b.open(agent("a"), false);
-        assert_eq!(b.width(b.tile(a).expect("a")), b.viewport - 2. * b.gap());
-        assert_eq!(b.extent(), b.viewport);
-
-        let c = b.open(agent("c"), false);
-        let two_w = (b.viewport - 3. * b.gap()) / 2.;
-        assert!((b.width(b.tile(a).expect("a")) - two_w).abs() < 0.01);
-        assert!((b.width(b.tile(c).expect("c")) - two_w).abs() < 0.01);
-        assert!((b.extent() - b.viewport).abs() < 0.01);
-
-        let _d = b.open(agent("d"), false);
-        assert!(b.extent() > b.viewport);
+    fn centered_tile_keeps_manual_size_through_fill_scope_open_and_resize() {
+        let mut b = Board {
+            viewport: 1500.,
+            ..Default::default()
+        };
+        let a = b.open(agent("one"), false);
+        b.resize(a, -48.);
+        assert_eq!(b.start(a), 395.);
+        b.toggle_fill(a, 0., |_| true);
+        assert_eq!(b.width(b.tile(a).unwrap()), 1488.);
+        b.toggle_fill(a, 0., |_| true);
+        let other = b.open(agent("two"), false);
+        let f = b.open_from(Some(a), Target::Namespace("one".into()), false);
+        assert_eq!(b.visible().map(|t| t.id).collect::<Vec<_>>(), [a, f, other]);
+        assert_eq!(b.start_where(a, |t| t.id == a), 395.);
+        b.dismiss(other, true);
+        b.dismiss(f, true);
+        b.viewport = 650.;
+        assert_eq!(b.width(b.tile(a).unwrap()), 642.);
+        b.viewport = 1500.;
+        assert_eq!(b.start(a), 395.);
     }
 }

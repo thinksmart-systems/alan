@@ -725,8 +725,21 @@ impl Store {
             }
             Update::Live { key, agent, epoch } => {
                 let mut accepted = false;
-                self.edit(&key, |i| accepted = i.apply_live(agent.clone(), epoch));
+                let mut first_root = false;
+                self.edit(&key, |i| {
+                    first_root = i.agent.is_none() && i.snap.root_agent.is_empty();
+                    accepted = i.apply_live(agent.clone(), epoch);
+                });
                 if accepted {
+                    // Attach follows Root before the first snapshot arrives. Bind
+                    // the placeholder in this batch, before focus opens a second tile.
+                    if first_root {
+                        use crate::desktop::Target;
+                        self.desktop.rebind(
+                            Target::Agent(key.clone(), "/agent/root".into()),
+                            &Target::Agent(key.clone(), agent.clone()),
+                        );
+                    }
                     self.release_start_prompts(&key, Some(&agent));
                     if self.quartermaster_open.get_untracked()
                         || self.quartermaster.with_untracked(|qm| qm.loading)

@@ -574,6 +574,9 @@ pub(crate) fn composer(store: Store) -> View {
         let Some((cmd, _, group, _)) = items.get(index.min(items.len().saturating_sub(1))) else {
             return false;
         };
+        if !store.composer_in_view(None) {
+            return true;
+        }
         accept_slash_item(store, cmd, group);
         input_ref.focus();
         true
@@ -695,6 +698,9 @@ pub(crate) fn composer(store: Store) -> View {
         else {
             return false;
         };
+        if !store.composer_in_view(None) {
+            return true;
+        }
         store
             .draft
             .update(|d| *d = replace_active_at_mention(d, &label));
@@ -807,7 +813,11 @@ pub(crate) fn composer(store: Store) -> View {
             .auto_focus(true)
             .multiline(true)
             .submit_behavior(SubmitBehavior::Submit)
-            .h(move || store.draft.with(|text| store.desktop.composer_height(text)))
+            .h(move || {
+                store
+                    .draft
+                    .with(|text| store.desktop.composer_height(text, None))
+            })
             .font_family(move || draft_font(&store.draft.get()))
             .text_size(px(ts::READING))
             .placeholder(move || {

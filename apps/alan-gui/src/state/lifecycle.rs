@@ -555,14 +555,6 @@ impl Store {
             .with(|map| map.get(&key).is_some_and(|s| !s.is_empty()))
     }
 
-    pub fn focused_live_len(&self) -> usize {
-        let Some(key) = self.focus.get() else {
-            return 0;
-        };
-        self.live_output
-            .with(|map| map.get(&key).map_or(0, String::len))
-    }
-
     pub(crate) fn clear_live_for(&self, key: &str, watermark: Option<u64>) {
         self.live_watermarks.with(|map| match watermark {
             Some(wm) => {

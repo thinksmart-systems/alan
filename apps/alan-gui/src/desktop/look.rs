@@ -43,11 +43,18 @@ impl Desktop {
         px(if self.look().compact { 22. } else { 28. } + 19. * extra)
     }
 
-    pub(crate) fn composer_height(self, draft: &str) -> Points {
+    pub(crate) fn composer_height(self, draft: &str, id: Option<super::Id>) -> Points {
         let avail = self.board.with(|b| {
-            let tile_w = b
-                .active
+            let tile_w = id
                 .and_then(|id| b.tile(id))
+                .or_else(|| {
+                    self.owner.with(|owner| {
+                        b.visible()
+                            .filter(|t| &t.target == owner)
+                            // Match owns_canvas: use the active copy, then the first visible one.
+                            .min_by_key(|t| Some(t.id) != b.active)
+                    })
+                })
                 .map(|t| b.width(t))
                 .unwrap_or(b.viewport);
             (tile_w.min(776.) - 52.).max(180.)
@@ -99,6 +106,27 @@ mod tests {
     use crate::state::ThemeMode;
 
     #[test]
+    fn draft_uses_the_first_visible_copy_after_switching_to_files() {
+        let (mut harness, d) =
+            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new().desktop));
+        harness.with_agent(move |_| {
+            let target = crate::desktop::Target::Agent("boot".into(), "/agent/8".into());
+            d.owner.set(target.clone());
+            let text = "看".repeat(45);
+            d.board.update(|b| {
+                b.viewport = 1500.;
+                b.open(target.clone(), false);
+                b.open(target, true);
+            });
+            let narrow = d.composer_height(&text, None);
+            d.board.update(|b| {
+                b.open(crate::desktop::Target::Namespace("boot".into()), false);
+            });
+            assert!(d.composer_height(&text, None).0 < narrow.0);
+        });
+    }
+
+    #[test]
     fn appearance_changes_reflow_the_board_without_replacing_tiles_or_drafts() {
         let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
             let store = Store::new();
@@ -131,9 +159,9 @@ mod tests {
                 [id, settings]
             );
             assert_eq!(b.start(settings), b.width(b.tile(id).expect("draft")) + 16.);
-            assert_eq!(b.extent(), b.viewport);
+            assert!(b.extent() > b.viewport);
             assert_eq!(d.blank_text.get()[&id], "line one\nline two");
-            assert!(d.composer_height("a\nb").0 > d.composer_height("a").0);
+            assert!(d.composer_height("a\nb", Some(id)).0 > d.composer_height("a", Some(id)).0);
         });
     }
 
