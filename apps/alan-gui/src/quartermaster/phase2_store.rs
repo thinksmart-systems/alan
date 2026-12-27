@@ -20,6 +20,9 @@ impl Store {
                 qm.manual_loading = false;
             }
         });
+        if section == QuartermasterSection::Installed {
+            self.resume_quartermaster_manual_if_needed();
+        }
     }
 
     /// Open `Quartermaster` directly on the `Reviews` sub-view, optionally focusing one
@@ -79,6 +82,8 @@ impl Store {
         self.quartermaster.update(|qm| {
             qm.install_open = false;
             qm.phase2.section = QuartermasterSection::Reviews;
+            qm.manual_request_seq = qm.manual_request_seq.wrapping_add(1);
+            qm.manual_loading = false;
             if let Some(id) = staged_id {
                 qm.phase2.selected_review_id = Some(id);
             }

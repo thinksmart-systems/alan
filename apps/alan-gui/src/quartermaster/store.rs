@@ -232,6 +232,7 @@ impl Store {
         self.quartermaster_open.set(true);
         self.open_tile(Target::Quartermaster, false);
         self.refresh_quartermaster();
+        self.resume_quartermaster_manual_if_needed();
     }
 
     /// Close the `Quartermaster` Desktop Tile and invalidate any in-flight manual read.
@@ -242,6 +243,31 @@ impl Store {
         });
         self.quartermaster_open.set(false);
         self.dismiss_target(&Target::Quartermaster);
+    }
+
+    /// Restart `ReadManual` when returning to the Installed Inspector with a selected manual
+    /// whose prior in-flight read was cancelled (leaving content, error, and loading all unset).
+    pub(crate) fn resume_quartermaster_manual_if_needed(&self) {
+        let pending = self.quartermaster.with_untracked(|qm| {
+            if qm.phase2.section != super::phase2_types::QuartermasterSection::Installed
+                || qm.install_open
+                || qm.manual_content.is_some()
+                || qm.manual_error.is_some()
+                || qm.manual_loading
+            {
+                return None;
+            }
+            let pkg_id = qm.selected_id.as_deref()?;
+            let manual_path = qm.selected_manual.as_deref()?;
+            let pkg = qm.packages.iter().find(|p| p.id == pkg_id)?;
+            pkg.manual_paths
+                .iter()
+                .any(|p| p == manual_path)
+                .then(|| (pkg_id.to_string(), manual_path.to_string()))
+        });
+        if let Some((pkg_id, manual_path)) = pending {
+            self.read_quartermaster_manual(pkg_id, manual_path);
+        }
     }
 
     /// Refresh `/mnt/package/installed/*` over `aP`, rebinding to the active live Host.
@@ -442,12 +468,19 @@ impl Store {
             if !qm.install_open || qm.install_tab != tab {
                 qm.intake_draft_seq = qm.intake_draft_seq.wrapping_add(1);
             }
+            qm.phase2.section = super::phase2_types::QuartermasterSection::Installed;
             qm.install_open = true;
             qm.install_tab = tab;
             qm.stage_error = None;
             qm.manual_request_seq = qm.manual_request_seq.wrapping_add(1);
             qm.manual_loading = false;
         });
+    }
+
+    /// Close the Install / Import sheet and resume any cancelled manual load in the Inspector.
+    pub fn close_quartermaster_install(&self) {
+        self.quartermaster.update(|qm| qm.install_open = false);
+        self.resume_quartermaster_manual_if_needed();
     }
 
     /// Stage a local package or `SKILL.md` bundle via `/mnt/package/ctl` for pre-install Capability Bill preview.
@@ -737,14 +770,26 @@ impl Store {
                         }
                     }
                     if auto_read.is_none()
+                        && !qm.install_open
+                        && qm.phase2.section == super::phase2_types::QuartermasterSection::Installed
                         && let Some(sel_id) = qm.selected_id.clone()
                         && let Some(pkg) = packages.iter().find(|p| p.id == sel_id)
-                        && qm.selected_manual.is_none()
-                        && let Some(first_man) = pkg.manual_paths.first().cloned()
                     {
-                        qm.selected_manual = Some(first_man.clone());
-                        qm.manual_loading = true;
-                        auto_read = Some((sel_id, first_man));
+                        if qm.selected_manual.is_none()
+                            && let Some(first_man) = pkg.manual_paths.first().cloned()
+                        {
+                            qm.selected_manual = Some(first_man.clone());
+                            qm.manual_loading = true;
+                            auto_read = Some((sel_id, first_man));
+                        } else if let Some(sel_man) = qm.selected_manual.clone()
+                            && qm.manual_content.is_none()
+                            && qm.manual_error.is_none()
+                            && !qm.manual_loading
+                            && pkg.manual_paths.iter().any(|p| p == &sel_man)
+                        {
+                            qm.manual_loading = true;
+                            auto_read = Some((sel_id, sel_man));
+                        }
                     }
                     qm.host_packages_in_flight.remove(&key);
                     qm.packages_by_boot.insert(key, packages.clone());
@@ -895,10 +940,12 @@ impl Store {
                 let (should_refresh_bound, should_refresh_cache) =
                     self.quartermaster.with_untracked(|qm| {
                         let is_bound = qm.bound_boot.as_deref() == Some(key.as_str());
-                        let refresh_bound = self.quartermaster_open.get_untracked()
-                            && is_bound
-                            && event.seq > qm.last_event_seq;
-                        let refresh_cache = !is_bound && qm.packages_by_boot.contains_key(&key);
+                        let is_new_event = !is_bound || event.seq > qm.last_event_seq;
+                        let refresh_bound =
+                            self.quartermaster_open.get_untracked() && is_bound && is_new_event;
+                        let refresh_cache = !refresh_bound
+                            && is_new_event
+                            && qm.packages_by_boot.contains_key(&key);
                         (refresh_bound, refresh_cache)
                     });
                 self.quartermaster.update(|qm| {

@@ -294,7 +294,7 @@ pub(super) fn render_install(store: Store) -> View {
                                 Tone::Quiet,
                                 BtnSize::Xs,
                                 move || {
-                                    store.quartermaster.update(|qm| qm.install_open = false);
+                                    store.close_quartermaster_install();
                                 },
                             )),
                     )
@@ -376,4 +376,215 @@ fn render_preview_card(item: &StagePreviewItem) -> View {
         );
     }
     card_col
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::super::phase2_types::QuartermasterSection;
+    use super::super::types::{
+        BindingMode, InstallSourceTab, InstalledPackageView, MountAccess, PackageBindingDoc,
+        PackageEventDoc, PackageManifestDoc, QuartermasterOp, QuartermasterUpdate,
+    };
+    use crate::state::Store;
+    use crate::worker::Intent;
+    use nsh_core::prelude::*;
+
+    fn mk_pkg(id: &str, manual: &str) -> InstalledPackageView {
+        InstalledPackageView {
+            id: id.into(),
+            manifest: PackageManifestDoc {
+                id: id.into(),
+                revision: "rev-1".into(),
+                ..Default::default()
+            },
+            binding: PackageBindingDoc {
+                package_id: id.into(),
+                mode: BindingMode::Active,
+                access: MountAccess::ReadOnly,
+                ..Default::default()
+            },
+            manual_paths: vec![manual.into()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn closed_quartermaster_refreshes_bound_boot_cache_on_event_received() {
+        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            crate::desktop::install(store);
+            (view(), store)
+        });
+
+        harness.with_agent(move |_| {
+            let mut rx = store.record_intents();
+            let host =
+                crate::agent_bridge::tests::mock_live_instance("boot-evt", "/agent/1", "/agent/1");
+            store.instances.set(vec![host]);
+            store.select_instance("boot-evt");
+            store.open_quartermaster();
+            let seq = store.quartermaster.with_untracked(|qm| qm.list_request_seq);
+            store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
+                key: "boot-evt".into(),
+                request_seq: seq,
+                packages: vec![mk_pkg("alpha-pkg", "alpha/SKILL.md")],
+            });
+            store.close_quartermaster();
+            while rx.try_recv().is_ok() {}
+            assert!(!store.quartermaster_open.get_untracked());
+
+            // Event from `bound_boot` while Quartermaster is CLOSED MUST refresh `packages_by_boot`
+            // via `FetchHostPackages` and advance `last_event_seq`.
+            store.apply_quartermaster_update(QuartermasterUpdate::EventReceived {
+                key: "boot-evt".into(),
+                event: PackageEventDoc {
+                    seq: 5,
+                    event: "installed".into(),
+                    package_id: "beta-pkg".into(),
+                    ..Default::default()
+                },
+            });
+            assert!(matches!(
+                rx.try_recv().expect("FetchHostPackages for closed bound_boot"),
+                Intent::Quartermaster(qm)
+                    if qm.key == "boot-evt" && matches!(qm.op, QuartermasterOp::FetchHostPackages)
+            ));
+            assert_eq!(
+                store.quartermaster.with_untracked(|qm| qm.last_event_seq),
+                5
+            );
+
+            // Stale/duplicate event seq is ignored.
+            store.apply_quartermaster_update(QuartermasterUpdate::HostPackagesLoaded {
+                key: "boot-evt".into(),
+                packages: vec![mk_pkg("beta-pkg", "beta/SKILL.md")],
+            });
+            store.apply_quartermaster_update(QuartermasterUpdate::EventReceived {
+                key: "boot-evt".into(),
+                event: PackageEventDoc {
+                    seq: 5,
+                    event: "installed".into(),
+                    package_id: "beta-pkg".into(),
+                    ..Default::default()
+                },
+            });
+            assert!(rx.try_recv().is_err());
+
+            let hits = crate::canvas::composer::slash_popover_items(store, "/bet");
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].0, "/beta");
+        });
+    }
+
+    #[test]
+    fn returning_to_installed_closing_install_or_reopening_tile_resumes_cancelled_manual_load() {
+        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            crate::desktop::install(store);
+            (view(), store)
+        });
+
+        harness.with_agent(move |_| {
+            let mut rx = store.record_intents();
+            let host =
+                crate::agent_bridge::tests::mock_live_instance("boot-man", "/agent/1", "/agent/1");
+            store.instances.set(vec![host]);
+            store.select_instance("boot-man");
+            store.open_quartermaster();
+            let list_seq = store.quartermaster.with_untracked(|qm| qm.list_request_seq);
+            store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
+                key: "boot-man".into(),
+                request_seq: list_seq,
+                packages: vec![mk_pkg("alpha-pkg", "alpha/SKILL.md")],
+            });
+            let seq1 = store
+                .quartermaster
+                .with_untracked(|qm| qm.manual_request_seq);
+            while rx.try_recv().is_ok() {}
+
+            // 1. Switching to Discover mid-load cancels `ReadManual`; returning to Installed restarts it.
+            store.set_quartermaster_section(QuartermasterSection::Discover);
+            store.quartermaster.with_untracked(|qm| {
+                assert!(!qm.manual_loading);
+                assert!(qm.manual_request_seq > seq1);
+                assert_eq!(qm.selected_manual.as_deref(), Some("alpha/SKILL.md"));
+            });
+            store.apply_quartermaster_update(QuartermasterUpdate::ManualLoaded {
+                key: "boot-man".into(),
+                request_seq: seq1,
+                package_id: "alpha-pkg".into(),
+                manual_path: "alpha/SKILL.md".into(),
+                content: Ok("# stale".into()),
+            });
+            assert!(
+                store
+                    .quartermaster
+                    .with_untracked(|qm| qm.manual_content.is_none())
+            );
+
+            store.set_quartermaster_section(QuartermasterSection::Installed);
+            let seq2 = store
+                .quartermaster
+                .with_untracked(|qm| qm.manual_request_seq);
+            assert!(seq2 > seq1);
+            assert!(matches!(
+                rx.try_recv().expect("restarted ReadManual after returning to Installed"),
+                Intent::Quartermaster(qm)
+                    if matches!(qm.op, QuartermasterOp::ReadManual { request_seq, .. } if request_seq == seq2)
+            ));
+
+            // 2. Opening & closing Install sheet mid-load restarts `ReadManual`.
+            store.open_quartermaster_install(InstallSourceTab::LocalDir);
+            assert!(!store.quartermaster.with_untracked(|qm| qm.manual_loading));
+            store.close_quartermaster_install();
+            let seq3 = store
+                .quartermaster
+                .with_untracked(|qm| qm.manual_request_seq);
+            assert!(seq3 > seq2);
+            assert!(matches!(
+                rx.try_recv().expect("restarted ReadManual after closing Install sheet"),
+                Intent::Quartermaster(qm)
+                    if matches!(qm.op, QuartermasterOp::ReadManual { request_seq, .. } if request_seq == seq3)
+            ));
+
+            // 3. Closing & reopening Quartermaster mid-load restarts `ReadManual` alongside Refresh.
+            store.close_quartermaster();
+            assert!(!store.quartermaster.with_untracked(|qm| qm.manual_loading));
+            store.open_quartermaster();
+            let seq4 = store
+                .quartermaster
+                .with_untracked(|qm| qm.manual_request_seq);
+            assert!(seq4 > seq3);
+            let mut saw_read_manual = false;
+            while let Ok(intent) = rx.try_recv() {
+                if let Intent::Quartermaster(qm) = intent
+                    && matches!(qm.op, QuartermasterOp::ReadManual { request_seq, .. } if request_seq == seq4)
+                {
+                    saw_read_manual = true;
+                }
+            }
+            assert!(
+                saw_read_manual,
+                "reopening Quartermaster must restart cancelled ReadManual"
+            );
+
+            // Once loaded, switching away and back does NOT re-fetch already-loaded manual content.
+            store.apply_quartermaster_update(QuartermasterUpdate::ManualLoaded {
+                key: "boot-man".into(),
+                request_seq: seq4,
+                package_id: "alpha-pkg".into(),
+                manual_path: "alpha/SKILL.md".into(),
+                content: Ok("# Loaded manual".into()),
+            });
+            store.set_quartermaster_section(QuartermasterSection::Discover);
+            store.set_quartermaster_section(QuartermasterSection::Installed);
+            assert!(rx.try_recv().is_err());
+            assert_eq!(
+                store
+                    .quartermaster
+                    .with_untracked(|qm| qm.manual_content.as_deref().map(str::to_string)),
+                Some("# Loaded manual".into())
+            );
+        });
+    }
 }

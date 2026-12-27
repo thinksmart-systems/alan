@@ -713,9 +713,8 @@ pub fn render(store: Store) -> View {
                     qm.phase2.section == QuartermasterSection::Installed && qm.install_open
                 });
                 if open {
-                    store.quartermaster.update(|qm| qm.install_open = false);
+                    store.close_quartermaster_install();
                 } else {
-                    store.set_quartermaster_section(QuartermasterSection::Installed);
                     store.open_quartermaster_install(InstallSourceTab::LocalDir);
                 }
             },
