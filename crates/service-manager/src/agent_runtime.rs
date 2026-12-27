@@ -750,12 +750,32 @@ impl AgentRuntimeService {
                     );
                 }
             }
+            use root_recovery::RootRolloutState;
+            let state = match (
+                startup.rollout_path,
+                startup.rollout_id.as_ref(),
+                t.process.recovery_rollout_path.as_ref(),
+                startup.resumed_from_rollout_id,
+            ) {
+                (Some(path), Some(id), Some(source), Some(source_id))
+                    if !t.ephemeral_rollout && startup.durability.durable =>
+                {
+                    RootRolloutState::Recovered {
+                        pid: pid.as_u64(),
+                        path,
+                        id: id.clone(),
+                        source_path: source.clone(),
+                        source_id,
+                    }
+                }
+                _ => rollout
+                    .map(RootRolloutState::Durable)
+                    .unwrap_or(RootRolloutState::NoDurableRollout),
+            };
             *self
                 .current_root_rollout
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) = rollout
-                .map(root_recovery::RootRolloutState::Durable)
-                .unwrap_or(root_recovery::RootRolloutState::NoDurableRollout);
+                .unwrap_or_else(|e| e.into_inner()) = state;
         }
         let runtime_handle = controller.handle.clone();
         agent

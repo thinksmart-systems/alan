@@ -66,6 +66,8 @@ pub(crate) struct AgentMachine {
     latest_compaction_attempt: Option<CompactionAttemptSnapshot>,
     /// Latest persisted memory-flush attempt snapshot.
     latest_memory_flush_attempt: Option<MemoryFlushAttemptSnapshot>,
+    /// Direct source from the header actually replayed during startup.
+    pub(crate) resumed_from_rollout_id: Option<String>,
     pub(crate) evaluation_observation: Option<serde_json::Value>,
     pub(crate) owner_work: Option<owner_work::Snapshot>,
     pub(crate) task_budget: Option<task_budget::TaskBudget>,
@@ -102,6 +104,7 @@ impl AgentMachine {
             compaction_failure_streak: 0,
             latest_compaction_attempt: None,
             latest_memory_flush_attempt: None,
+            resumed_from_rollout_id: None,
             evaluation_observation: None,
             owner_work: None,
             task_budget: None,

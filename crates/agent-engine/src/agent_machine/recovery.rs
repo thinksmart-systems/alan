@@ -316,9 +316,10 @@ impl AgentMachine {
         durability_required: bool,
     ) -> anyhow::Result<(Self, Option<anyhow::Error>)> {
         let mut items = RolloutRecorder::load_history(path).await?;
-        if !matches!(items.first(), Some(RolloutItem::AgentMachineMeta(_))) {
+        let Some(RolloutItem::AgentMachineMeta(meta)) = items.first() else {
             anyhow::bail!("rollout does not begin with current Agent Machine metadata");
-        }
+        };
+        let source_id = meta.rollout_id.clone();
 
         action_evidence::rebase(&mut items, process_path)?;
 
@@ -514,6 +515,7 @@ impl AgentMachine {
             )?);
         }
 
+        machine.resumed_from_rollout_id = Some(source_id);
         Ok((machine, durability_error))
     }
 }

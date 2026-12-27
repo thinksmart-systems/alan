@@ -95,6 +95,7 @@ pub(super) async fn initialize_agent_machine(
         request_controls,
         warnings,
     );
+    metadata.resumed_from_rollout_id = machine.resumed_from_rollout_id.clone();
     metadata.evaluation_observation = machine.evaluation_observation.clone();
     Ok(AgentMachineStartupOutcome { metadata, machine })
 }
