@@ -555,6 +555,8 @@ fn chat_reading_position_survives_remounts_and_only_follows_at_the_tail() {
             move || height.get() > 0.,
             move || {
                 chat_scroll(pane, position)
+                    .flex_1()
+                    .min_h(px(0.))
                     .child(view().h(move || px(height.get())).flex_shrink_0())
             },
         );
@@ -582,9 +584,15 @@ fn chat_reading_position_survives_remounts_and_only_follows_at_the_tail() {
             .set_scroll_offset(node, point(px(0.), px(y)), u32::MAX);
     };
     assert_eq!(resize(&mut harness, 1200), Some(600.));
-    // A native acknowledgement and a manual scroll can each coincide with output.
-    report(&mut harness, 600.);
+    // Two commands are in flight when streaming output and acknowledgements overlap.
     assert_eq!(resize(&mut harness, 1300), Some(700.));
+    report(&mut harness, 600.);
+    assert_eq!(resize(&mut harness, 1350), Some(750.));
+    report(&mut harness, 700.);
+    assert_eq!(resize(&mut harness, 1400), Some(800.));
+    // A combined acknowledgement skips the intermediate 750 pt offset.
+    report(&mut harness, 800.);
+    harness.commit();
     report(&mut harness, 160.);
     assert_eq!(resize(&mut harness, 1500), None);
     resize(&mut harness, 0);

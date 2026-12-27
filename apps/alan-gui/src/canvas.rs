@@ -349,15 +349,15 @@ pub(crate) fn sibling_view(
         )
     });
     let status_label = move || calm_sibling_status(&status());
+    // Clamping a shorter preview must not overwrite the live reading position.
+    let preview = chat_scroll(element_ref(), signal(reading_position));
     column()
         .flex_1()
         .min_h(px(0.))
         .gap(px(0.))
         .on_press(activate)
         .child(
-            // Peers may expose only the last few messages. Clamping this shorter
-            // preview must never overwrite the full transcript's reading position.
-            chat_scroll(element_ref(), signal(reading_position)).child(reading(
+            preview.flex_1().min_h(px(0.)).child(reading(
                 column()
                     .py(px(12.))
                     .gap(px(12.))
@@ -423,32 +423,37 @@ fn is_empty_live_session(i: &Instance, has_live: bool) -> bool {
 /// A tile follows the tail (None) until the user scrolls back. NSH reports
 /// layout and motion together, including the first layout after a remount.
 fn chat_scroll(end: ElementRef, position: Signal<Option<f32>>) -> Scroll {
-    let previous = stored(None::<ScrollEvent>);
+    let previous = stored(None::<f32>);
+    let pending = stored(std::collections::VecDeque::<f32>::new());
     watch_scroll(
         move || end.node(),
         move |ev| {
             if ev.size.height.0 <= 0. {
                 return;
             }
-            let bottom = |e: &ScrollEvent| (e.content_size.height.0 - e.size.height.0).max(0.);
-            let target = |e: &ScrollEvent| {
-                let max = bottom(e);
-                position.get_untracked().unwrap_or(max).min(max)
-            };
+            let bottom = (ev.content_size.height.0 - ev.size.height.0).max(0.);
+            let target = position.get_untracked().unwrap_or(bottom).min(bottom);
             let y = ev.offset.y.0.max(0.);
-            // An acknowledgement of our last scroll can arrive in the same
-            // frame as new output. Only a different move changes user intent.
-            if let Some(last) = previous.replace(Some(*ev))
-                && last.offset.y != ev.offset.y
-                && (target(&last) - y).abs() > 0.5
+            let moved = previous.replace(Some(y)).is_some_and(|last| last != y);
+            // Native scroll reports can lag behind streaming layouts or coalesce
+            // several commands. Retire every command up through the reported one.
+            if moved
+                && !pending.with(|offsets| {
+                    let Some(i) = offsets.iter().position(|p| (*p - y).abs() <= 0.5) else {
+                        return false;
+                    };
+                    offsets.drain(..=i);
+                    true
+                })
             {
-                position.set((y + 48. < bottom(ev)).then_some(y));
-            } else if (target(ev) - y).abs() > 0.5 {
-                end.scroll_to(point(px(0.), px(target(ev))), false);
+                position.set((y + 48. < bottom).then_some(y));
+            } else if (target - y).abs() > 0.5 && pending.with(|p| p.back() != Some(&target)) {
+                pending.with(|p| p.push_back(target));
+                end.scroll_to(point(px(0.), px(target)), false);
             }
         },
     );
-    scroll().element_ref(&end).flex_1().min_h(px(0.))
+    scroll().element_ref(&end)
 }
 
 fn stage_conversation(store: Store, position: Signal<Option<f32>>) -> View {
@@ -489,34 +494,37 @@ fn stage_conversation(store: Store, position: Signal<Option<f32>>) -> View {
         .flex_1()
         .min_h(px(0.0))
         .child(
-            chat_scroll(end, position).child(reading(
-                column()
-                    .gap(px(16.0))
-                    .py(px(12.0))
-                    .child(when(
-                        move || !has_focus() && has_project(),
-                        move || project_launchpad(store),
-                    ))
-                    .child(when(has_focus, move || {
-                        column()
-                            .gap(px(0.))
-                            .child(lost_banner(store))
-                            .child(notice_banner(store))
-                            .child(when(
-                                move || is_empty.get(),
-                                crate::desktop::empty_conversation,
-                            ))
-                            .child(when(
-                                move || !is_empty.get(),
-                                move || {
-                                    column()
-                                        .gap(px(0.))
-                                        .child(transcript(store))
-                                        .child(handoff_receipt(store))
-                                },
-                            ))
-                    })),
-            )),
+            chat_scroll(end, position)
+                .flex_1()
+                .min_h(px(0.0))
+                .child(reading(
+                    column()
+                        .gap(px(16.0))
+                        .py(px(12.0))
+                        .child(when(
+                            move || !has_focus() && has_project(),
+                            move || project_launchpad(store),
+                        ))
+                        .child(when(has_focus, move || {
+                            column()
+                                .gap(px(0.))
+                                .child(lost_banner(store))
+                                .child(notice_banner(store))
+                                .child(when(
+                                    move || is_empty.get(),
+                                    crate::desktop::empty_conversation,
+                                ))
+                                .child(when(
+                                    move || !is_empty.get(),
+                                    move || {
+                                        column()
+                                            .gap(px(0.))
+                                            .child(transcript(store))
+                                            .child(handoff_receipt(store))
+                                    },
+                                ))
+                        })),
+                )),
         )
         .child(jump_to_latest)
 }
