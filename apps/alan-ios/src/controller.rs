@@ -43,6 +43,7 @@ pub enum UiAction {
     PairViaQr,
     QrScanCompleted(std::result::Result<Option<String>, String>),
     DisconnectHost,
+    NetworkChanged,
     Refresh,
     UpdateYieldDraft {
         agent_path: String,
@@ -101,6 +102,12 @@ pub enum YieldCommitOutcome {
     BlockedByBiometric { request_id: String, reason: String },
 }
 
+enum Retry {
+    Stopped,
+    At(Instant),
+    AwaitNetwork,
+}
+
 /// Stateful UI-agnostic controller driving `apps/alan-ios`.
 pub struct AlanIosController {
     platform: Arc<dyn PlatformIos>,
@@ -112,7 +119,7 @@ pub struct AlanIosController {
     attachment: Option<RemoteAttachment>,
     session: LeaseSessionState,
     in_background: bool,
-    retry_at: Option<Instant>,
+    retry: Retry,
     retry_attempts: usize,
     snapshot: MobileSnapshot,
     route: MobileRoute,
@@ -148,7 +155,7 @@ impl AlanIosController {
             attachment: None,
             session: LeaseSessionState::default(),
             in_background: false,
-            retry_at: None,
+            retry: Retry::Stopped,
             retry_attempts: 0,
             snapshot: MobileSnapshot::default(),
             route: MobileRoute::Home,
@@ -381,10 +388,18 @@ impl AlanIosController {
         let device_key = self.platform.load_or_create_device_key()?;
         let existing_lease = self.session.lease_id.clone();
 
-        let attach_attempt = self
+        let attach = self
             .connector
-            .attach(device_key, &host, existing_lease.as_deref())
-            .await;
+            .attach(device_key, &host, existing_lease.as_deref());
+        // Bound the combined dial + lookup + attach of an existing lease.
+        // A new bootstrap writes a request and retains its own deadline.
+        let attach_attempt = if existing_lease.is_some() {
+            tokio::time::timeout(Duration::from_secs(12), attach)
+                .await
+                .map_err(|_| anyhow!("remote lease reattach timed out"))?
+        } else {
+            attach.await
+        };
 
         // If a previously saved lease expired or was evicted while backgrounded beyond
         // the lease TTL, clear the stale lease ID and bootstrap a fresh attachment once
@@ -412,7 +427,7 @@ impl AlanIosController {
             transport_path: attached.transport_path.clone(),
         };
         self.attachment = Some(attached);
-        self.retry_at = None;
+        self.retry = Retry::Stopped;
         self.retry_attempts = 0;
         self.last_status = None;
         Ok(())
@@ -427,18 +442,39 @@ impl AlanIosController {
         self.last_status = Some(reason);
         // Never replay UI actions. Allow five foreground attempts, then leave
         // explicit Reconnect available without hammering an unreachable host.
-        self.retry_at = [3, 6, 12, 24, 48]
-            .get(self.retry_attempts)
-            .filter(|_| !access_denied(err))
-            .map(|&secs| Instant::now() + Duration::from_secs(secs));
+        self.retry = if access_denied(err) {
+            Retry::Stopped
+        } else if let Some(&secs) = [3, 6, 12, 24, 48].get(self.retry_attempts) {
+            Retry::At(Instant::now() + Duration::from_secs(secs))
+        } else {
+            Retry::AwaitNetwork
+        };
+    }
+
+    // Queue work on the cancellable foreground poll. A changed route can
+    // revive exhausted retries, but cannot override a revoked pairing.
+    pub(crate) fn network_changed(&mut self) -> bool {
+        if !self.is_connected() && matches!(self.retry, Retry::Stopped) {
+            return false;
+        }
+        self.queue_reconnect()
+    }
+
+    pub(crate) fn queue_reconnect(&mut self) -> bool {
+        if self.in_background || self.paired_host.is_none() {
+            return false;
+        }
+        self.attachment = None;
+        self.retry_attempts = 0;
+        self.retry = Retry::At(Instant::now());
+        self.begin_pairing("Reconnecting…");
+        true
     }
 
     pub(crate) fn foreground_poll_due(&self) -> bool {
         !self.in_background
             && self.paired_host.is_some()
-            && (self.is_connected()
-                || (matches!(self.session.transport_state, TransportState::Offline { .. })
-                    && self.retry_at.is_some_and(|at| Instant::now() >= at)))
+            && (self.is_connected() || matches!(self.retry, Retry::At(at) if Instant::now() >= at))
     }
 
     /// Refresh the live snapshot, reconnecting once on an explicit user request.
@@ -453,8 +489,7 @@ impl AlanIosController {
         Ok(&self.snapshot)
     }
 
-    /// Only snapshot reads use the poll deadline. A fresh Iroh handshake
-    /// has its own timeout and relay fallback.
+    /// Retry only the transport and snapshot reads, never a previous UI write.
     pub async fn poll_refresh_once(&mut self) -> Result<&MobileSnapshot> {
         if !self.foreground_poll_due() {
             return Ok(&self.snapshot);
@@ -474,12 +509,9 @@ impl AlanIosController {
     }
 
     async fn refresh_from(&mut self, client: MobileApClient) -> Result<()> {
-        let snap = tokio::time::timeout(
-            Duration::from_secs(6),
-            client.refresh_snapshot(&mut self.session.stream_offsets),
-        )
-        .await
-        .map_err(|_| anyhow!("remote host poll timed out"))??;
+        let snap = client
+            .refresh_snapshot(&mut self.session.stream_offsets)
+            .await?;
         let live_agents: HashSet<&str> = snap
             .workstreams
             .iter()
@@ -525,6 +557,11 @@ impl AlanIosController {
         enforce_tape_memory_cap(tape, MAX_TAPE_BYTES_PER_AGENT);
     }
 
+    pub(crate) fn resume_foreground(&mut self) -> bool {
+        self.in_background = false;
+        self.attachment.is_none() && self.paired_host.is_some()
+    }
+
     /// Handle iOS foreground/background lifecycle transitions cleanly.
     ///
     /// - Background suspends Iroh transport without revoking the lease and preserves
@@ -543,8 +580,7 @@ impl AlanIosController {
                 Ok(())
             }
             AppLifecycleEvent::WillEnterForeground | AppLifecycleEvent::DidBecomeActive => {
-                self.in_background = false;
-                if self.attachment.is_none() && self.paired_host.is_some() {
+                if self.resume_foreground() {
                     self.connect_or_reattach().await?;
                     self.last_status = Some("Reattached live lease".to_string());
                 }

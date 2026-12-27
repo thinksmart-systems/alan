@@ -26,6 +26,8 @@ mod tests;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[cfg(any(target_os = "ios", test))]
+use nsh_core::platform::NetworkKind;
 use nsh_core::prelude::*;
 
 use crate::ap_model::{WorkstreamActivity, WorkstreamSummary};
@@ -187,6 +189,36 @@ fn fallback_workstream_summary(agent_path: &str) -> WorkstreamSummary {
     }
 }
 
+// NSH starts at Unknown before its first NWPathMonitor callback. Keep the
+// previous route through transient Unknown samples, including a known outage.
+#[cfg(any(target_os = "ios", test))]
+fn network_route_changed(previous: &std::cell::Cell<NetworkKind>, current: NetworkKind) -> bool {
+    if current == NetworkKind::Unknown {
+        return false;
+    }
+    let old = previous.replace(current);
+    old != NetworkKind::Unknown && current != NetworkKind::None && current != old
+}
+
+#[test]
+fn network_changes_only_signal_a_new_or_restored_route() {
+    use nsh_core::platform::NetworkKind::{Cellular, None, Unknown, Wifi};
+
+    let previous = std::cell::Cell::new(Unknown);
+    let changed = |kind| network_route_changed(&previous, kind);
+    assert!(!changed(Unknown));
+    assert!(!changed(Wifi));
+    assert!(!changed(Wifi));
+    assert!(!changed(Unknown));
+    assert!(changed(Cellular));
+    assert!(!changed(Cellular));
+    assert!(!changed(None));
+    assert!(!changed(None));
+    assert!(!changed(Unknown));
+    assert!(changed(Cellular));
+    assert!(changed(Wifi));
+}
+
 /// Root `nsh` component for the Two-Layer Apple HIG × Authentic Alan Liquid Glass shell,
 /// wired directly to [`AlanIosController`] with fine-grained reactive slices.
 #[component]
@@ -238,14 +270,21 @@ pub fn AlanIosApp() -> impl IntoElement {
         // NSH reports actual scene transitions. Control Center, camera and
         // biometric prompts can temporarily make an otherwise visible app inactive.
         let background = std::cell::Cell::new(false);
+        let route = std::cell::Cell::new(NetworkKind::Unknown);
+        let network_dispatch = Arc::clone(&dispatch);
         effect(move || {
             let hidden = lifecycle() == nsh_core::platform::Lifecycle::Background;
+            // Observe even in the background so foreground reattach consumes
+            // the latest route without a second, simultaneous reconnect.
+            let changed = network_route_changed(&route, network().kind);
             if background.replace(hidden) != hidden {
                 dispatch_lifecycle_event(if hidden {
                     AppLifecycleEvent::DidEnterBackground
                 } else {
                     AppLifecycleEvent::WillEnterForeground
                 });
+            } else if !hidden && changed {
+                network_dispatch(UiAction::NetworkChanged);
             }
         });
     }

@@ -191,7 +191,7 @@ impl AlanIosController {
                     old.suspend();
                 }
                 self.paired_host = None;
-                self.retry_at = None;
+                self.retry = super::Retry::Stopped;
                 self.retry_attempts = 0;
                 self.session = LeaseSessionState::default();
                 self.snapshot = MobileSnapshot::default();
@@ -204,6 +204,13 @@ impl AlanIosController {
                 }
                 self.last_status = Some("Disconnected from paired Mac".to_string());
                 Ok(())
+            }
+            UiAction::NetworkChanged => {
+                if self.network_changed() {
+                    self.poll_refresh_once().await.map(|_| ())
+                } else {
+                    Ok(())
+                }
             }
             UiAction::Refresh => {
                 if self.attachment.is_some() {

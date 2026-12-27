@@ -175,18 +175,6 @@ fn sample_paired_host() -> PairedHost {
     }
 }
 
-#[test]
-fn registration_stream_only_carries_a_validated_device_token() {
-    use crate::remote_client::wake_registration_header;
-    let token = "ab".repeat(32);
-    assert_eq!(
-        wake_registration_header(&token.to_uppercase()).unwrap(),
-        format!("wake-register {token}\n").as_bytes()
-    );
-    assert!(wake_registration_header("").is_err());
-    assert!(wake_registration_header(&format!("{token}\nextra")).is_err());
-}
-
 #[tokio::test]
 async fn remote_attachment_drop_invokes_disconnect_hook_once() {
     let fs = build_agent_memfs(false).await;
@@ -691,10 +679,206 @@ async fn foreground_poll_recovers_without_a_manual_refresh_after_transport_loss(
         rx.recv().await,
         Some(TransportState::Offline { .. })
     ));
-    let state = tokio::time::timeout(Duration::from_secs(7), rx.recv()).await;
+    let reconnecting = tokio::time::timeout(Duration::from_secs(7), rx.recv()).await;
+    assert!(matches!(reconnecting, Ok(Some(TransportState::Connecting))));
+    let state = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
     dispatch(UiAction::DisconnectHost);
     assert!(
         matches!(state, Ok(Some(TransportState::Connected { .. }))),
         "{state:?}"
     );
+}
+
+#[test]
+fn registration_stream_only_carries_a_validated_device_token() {
+    use crate::remote_client::wake_registration_header;
+    let token = "ab".repeat(32);
+    assert_eq!(
+        wake_registration_header(&token.to_uppercase()).unwrap(),
+        format!("wake-register {token}\n").as_bytes()
+    );
+    assert!(wake_registration_header("").is_err());
+    assert!(wake_registration_header(&format!("{token}\nextra")).is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn foreground_retries_are_bounded_and_stop_in_background_or_after_disconnect() {
+    use crate::platform_ios::AppLifecycleEvent::{DidEnterBackground, WillEnterForeground};
+    let fs = Arc::new(MemFs::writable());
+    let disconnects = Arc::new(AtomicUsize::new(0));
+    let mut controller = AlanIosController::new(
+        Arc::new(HostStubPlatform::default()),
+        Arc::new(TestConnector {
+            fs: fs.clone(),
+            disconnects: disconnects.clone(),
+        }),
+        "Phone",
+        None,
+    );
+    controller.set_paired_host(sample_paired_host());
+    assert!(controller.connect_or_reattach().await.is_err());
+    for delay in [3, 6, 12, 24, 48] {
+        tokio::time::advance(Duration::from_secs(delay - 1)).await;
+        assert!(!controller.foreground_poll_due());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(controller.foreground_poll_due());
+        assert!(controller.poll_refresh_once().await.is_err());
+    }
+    tokio::time::advance(Duration::from_secs(300)).await;
+    assert!(!controller.foreground_poll_due());
+    assert_eq!(disconnects.load(Ordering::SeqCst), 6);
+    assert!(controller.connect_or_reattach().await.is_err());
+    controller
+        .handle_lifecycle(DidEnterBackground)
+        .await
+        .unwrap();
+    tokio::time::advance(Duration::from_secs(300)).await;
+    assert!(!controller.foreground_poll_due());
+    fs.create(Fid::ROOT, Fid::new(99), "agent", FileKind::Dir)
+        .await
+        .unwrap();
+    controller
+        .handle_lifecycle(WillEnterForeground)
+        .await
+        .unwrap();
+    assert!(controller.is_connected());
+    controller.handle_action(UiAction::DisconnectHost).await;
+    controller
+        .handle_lifecycle(WillEnterForeground)
+        .await
+        .unwrap();
+    assert!(!controller.foreground_poll_due());
+    assert!(!controller.is_connected());
+}
+
+struct SwitchingConnector {
+    inner: TestConnector,
+    attempts: AtomicUsize,
+    stalled: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl RemoteNamespaceConnector for SwitchingConnector {
+    async fn pair(
+        &self,
+        _: [u8; 32],
+        _: &PairingToken,
+        _: MobilePairRequest,
+    ) -> Result<PairedHost> {
+        anyhow::bail!("unexpected new pairing")
+    }
+
+    async fn provision_wake_secret(&self, _: &str, _: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    async fn attach(
+        &self,
+        key: [u8; 32],
+        host: &PairedHost,
+        lease: Option<&str>,
+    ) -> Result<RemoteAttachment> {
+        let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(lease, (attempt > 0).then_some("lease-test"));
+        match attempt {
+            1 => {
+                self.stalled.notify_one();
+                std::future::pending().await
+            }
+            3 => anyhow::bail!("NoAccess"),
+            _ => self.inner.attach(key, host, lease).await,
+        }
+    }
+}
+
+async fn switching_fixture() -> (AlanIosController, Arc<SwitchingConnector>) {
+    let connector = Arc::new(SwitchingConnector {
+        inner: TestConnector {
+            fs: build_agent_memfs(false).await,
+            disconnects: Arc::new(AtomicUsize::new(0)),
+        },
+        attempts: AtomicUsize::new(0),
+        stalled: tokio::sync::Notify::new(),
+    });
+    let mut controller = AlanIosController::new(
+        Arc::new(HostStubPlatform::default()),
+        connector.clone(),
+        "Phone",
+        None,
+    );
+    controller.set_paired_host(sample_paired_host());
+    controller.connect_or_reattach().await.unwrap();
+    (controller, connector)
+}
+
+#[tokio::test]
+async fn new_network_preempts_a_stalled_reattach_without_replaying_output() {
+    use crate::remote_client::TransportState;
+    let (controller, connector) = switching_fixture().await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let dispatch = crate::spawn_controller_bridge(
+        controller,
+        Arc::new(move |s| {
+            let _ = tx.send(s);
+        }),
+    );
+    let first = rx.recv().await.unwrap();
+    dispatch(UiAction::NetworkChanged);
+    tokio::time::timeout(Duration::from_secs(2), connector.stalled.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        rx.recv().await.unwrap().transport_state,
+        TransportState::Connecting
+    );
+    dispatch(UiAction::NetworkChanged);
+    let recovered = tokio::time::timeout(Duration::from_secs(2), async {
+        assert_eq!(
+            rx.recv().await.unwrap().transport_state,
+            TransportState::Connecting
+        );
+        rx.recv().await.unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        recovered.transport_state,
+        TransportState::Connected { .. }
+    ));
+    assert_eq!(recovered.tape_by_agent, first.tape_by_agent);
+    assert!(
+        recovered.snapshot.workstreams[0]
+            .new_output_delta
+            .is_empty()
+    );
+    assert_eq!(connector.attempts.load(Ordering::SeqCst), 3);
+    dispatch(UiAction::DisconnectHost);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reattach_is_bounded_and_network_recovery_respects_denial_background_and_disconnect() {
+    use crate::platform_ios::AppLifecycleEvent::DidEnterBackground;
+    let (mut controller, connector) = switching_fixture().await;
+    let start = tokio::time::Instant::now();
+    controller.handle_action(UiAction::NetworkChanged).await;
+    assert_eq!(start.elapsed(), Duration::from_secs(12));
+    assert!(!controller.foreground_poll_due());
+    controller.handle_action(UiAction::NetworkChanged).await;
+    assert!(controller.is_connected());
+    assert_eq!(start.elapsed(), Duration::from_secs(12));
+    controller.handle_action(UiAction::NetworkChanged).await;
+    assert!(!controller.is_connected());
+    assert_eq!(controller.last_status(), Some("NoAccess"));
+    controller.handle_action(UiAction::NetworkChanged).await;
+    assert_eq!(connector.attempts.load(Ordering::SeqCst), 4);
+    controller.connect_or_reattach().await.unwrap();
+    controller
+        .handle_lifecycle(DidEnterBackground)
+        .await
+        .unwrap();
+    controller.handle_action(UiAction::NetworkChanged).await;
+    assert!(!controller.is_connected());
+    controller.handle_action(UiAction::DisconnectHost).await;
+    controller.handle_action(UiAction::NetworkChanged).await;
+    assert_eq!(connector.attempts.load(Ordering::SeqCst), 5);
 }
