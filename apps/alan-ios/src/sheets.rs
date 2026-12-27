@@ -830,6 +830,7 @@ pub fn diff_evidence_sheet(
 /// remains completely uncluttered.
 pub fn workstream_actions_sheet(
     ws: &WorkstreamSummary,
+    on_recent: Arc<dyn Fn() + Send + Sync>,
     insets: SafeAreaInsets,
     on_action: &ActionCallback,
     on_close: Arc<dyn Fn() + Send + Sync>,
@@ -837,7 +838,19 @@ pub fn workstream_actions_sheet(
     let close_cancel = Arc::clone(&on_close);
     let close_btn = Arc::clone(&on_close);
 
-    let mut action_rows = vstack().w_full();
+    let mut action_rows = vstack().w_full().child(
+        hstack()
+            .w_full()
+            .min_h(px(HIG_MIN_TAP_TARGET_PT))
+            .px(px(16.))
+            .cursor_pointer()
+            .on_press(move || on_recent())
+            .child(
+                text("Recent messages")
+                    .text_size(px(15.5))
+                    .text_color(ThemePalette::ACCENT_BLUE),
+            ),
+    );
     let mut has_delegation_row = false;
 
     if let Some(delegation) = ws.delegation

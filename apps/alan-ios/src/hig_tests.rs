@@ -430,7 +430,7 @@ fn two_layer_views_morphing_dock_and_sheets_construct_cleanly() {
     // Sheets: Settings & Hosts, Diff Evidence, and Workstream Actions.
     let _host_sheet = host_settings_sheet(&state, insets, &cb, Arc::clone(&noop));
     let _diff_sheet = diff_evidence_sheet(&card, insets, &cb, Arc::clone(&noop));
-    let _actions_sheet = workstream_actions_sheet(&ws, insets, &cb, noop);
+    let _actions_sheet = workstream_actions_sheet(&ws, noop.clone(), insets, &cb, noop);
 
     assert_eq!(ActiveSheet::default(), ActiveSheet::None);
     assert_ne!(

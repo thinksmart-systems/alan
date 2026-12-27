@@ -9,6 +9,7 @@
 mod actions;
 mod continuity;
 pub mod history;
+pub mod recent;
 mod submission;
 
 use std::collections::{BTreeMap, HashSet};

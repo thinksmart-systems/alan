@@ -232,3 +232,55 @@ async fn delayed_switch_is_checked_without_resending_and_disconnect_forgets_hist
         Panel::default()
     );
 }
+
+#[tokio::test]
+async fn recent_messages_follow_the_selected_process_without_changing_local_receipts() {
+    let (mut c, sh) = fixture().await;
+    let before = c.ui_state();
+    let path = "/agent/101/machine/tape";
+    let selected = Some("/agent/101".to_owned());
+    sh.write(
+        path,
+        br#"{"kind":"message","role":"user","content":"from desktop"}
+{"kind":"message","role":"assistant","content":"first reply"}"#,
+    )
+    .await
+    .unwrap();
+    let Panel::Messages(messages) = act(&mut c, Action::Recent(selected.clone())).await else {
+        panic!("workstation conversation missing");
+    };
+    assert_eq!(
+        messages.lines,
+        vec![
+            ("Input", "from desktop".into()),
+            ("Assistant", "first reply".into())
+        ]
+    );
+    assert!(!format!("{messages:?}").contains("desktop"));
+    sh.write(
+        path,
+        br#"{"kind":"message","role":"assistant","content":"later reply"}"#,
+    )
+    .await
+    .unwrap();
+    let Panel::Messages(messages) = act(&mut c, Action::Recent(selected.clone())).await else {
+        panic!("refresh failed");
+    };
+    assert_eq!(messages.lines, vec![("Assistant", "later reply".into())]);
+    assert_eq!(c.ui_state().tape_by_agent, before.tape_by_agent);
+    assert_eq!(
+        c.ui_state().selected_capture_agent,
+        before.selected_capture_agent
+    );
+    assert!(sh.cat(CONTROL).await.unwrap().is_empty());
+    sh.write(ROOT, b"101").await.unwrap();
+    assert!(matches!(
+        act(&mut c, Action::Recent(selected)).await,
+        Panel::Problem(_)
+    ));
+    c.refresh().await.unwrap();
+    assert!(matches!(act(&mut c,Action::Recent(None)).await,Panel::Messages(v) if v.root));
+    sh.write(ROOT, b"100").await.unwrap();
+    c.refresh().await.unwrap();
+    assert!(matches!(c.ui_state().history, Panel::Problem(_)));
+}

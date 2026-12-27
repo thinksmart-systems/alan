@@ -64,3 +64,30 @@ executions and preserve access to pending decisions, drafts and receipts.
 - **WHEN** the user dictates a task in Quick Capture, selects an authorized project Workstream, and submits
 - **THEN** `alan-ios` writes the structured input to the target Agent's `io/input` over `aP`
 - **AND** the task executes inside that Workstream's existing sandbox and Host Mount Grants without broadening authority
+
+### Requirement: Workstation continuity on mobile
+The mobile client SHALL let the user inspect recent conversation messages and
+browse the paired workstation's scoped Root history. A history selection SHALL
+require separate confirmation before replacing the shared Root. The client
+SHALL preserve the distinction between a queued request, a new live session
+and a recovery with verified provenance.
+
+#### Scenario: Another device switches the active Root
+- **WHEN** a typed or dictated draft points to the previous Root and its Process changes on the same Host boot
+- **THEN** the client keeps the draft and requires an explicit destination choice
+- **AND** it closes stale detail routes without writing the draft
+
+#### Scenario: Viewing work started elsewhere
+- **WHEN** a user asks to see recent messages on a live Process
+- **THEN** the client reads a bounded window of conversation messages from the workstation
+- **AND** reading them does not advance local output cursors or manufacture delivery receipts
+
+#### Scenario: Restore a saved session
+- **WHEN** a user confirms that switching will affect all clients of this workstation
+- **THEN** the client checks the live Root, project scope, idle state, pending work and selected session again
+- **AND** it refuses a switch if the checks fail or local input remains unfinished
+
+#### Scenario: Check a late or incomplete handoff
+- **WHEN** receipt of a switch is uncertain
+- **THEN** checking the outcome only reads the workstation
+- **AND** a new Root without a verified source is displayed as a session change with unknown provenance

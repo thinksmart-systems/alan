@@ -96,6 +96,27 @@ All Apple/UIKit/iOS FFI lives behind one narrow `platform_ios` module:
   biometric confirmation (FaceID/TouchID) to unlock the Keychain signing
   challenge before writing `requests/<id>/response` over `aP`.
 
+### 5. Session and Workstream continuity
+Home sends to the verified Root by default. Named live Workstreams require
+explicit selection. The picker shows the Process number to distinguish
+duplicate names. A change of Root on the same boot retires the old route and
+requires a new choice for affected drafts. A new Host boot or unpairing
+clears session state. A final client-side identity read narrows the race with
+other devices. It cannot make the subsequent write atomic with that read.
+
+History is fetched on demand. The mobile namespace exposes the scoped
+`/agent/history/catalog` and live Process tapes. Archived project ledgers
+remain outside this workflow. The handset keeps recent messages in a separate
+read-only view, bounded to the last 64 KiB and 12 conversation messages.
+Tool events, system records and local submission status stay separate.
+
+A history switch affects all devices attached to the workstation. The handset
+sends one explicit `resume` command after checking the boot, PID, catalog,
+local drafts and outstanding work. A queued switch can outlive the request.
+Recovery creates a new recorder. Verification requires a new live recorder,
+unchanged scope and a workstation-provided link to the selected source.
+Older hosts can show a changed session without providing that link.
+
 ## Risks / Trade-offs
 
 - **iOS `nsh` platform maturity**: Any gaps in `nsh` iOS text input, safe-area

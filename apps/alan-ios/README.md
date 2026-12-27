@@ -2,6 +2,22 @@
 
 Pure-Rust native `nsh` iOS HITE companion for Alan Anywhere (`aP` over Iroh QUIC).
 
+## Continue work from another device
+
+Use **To** on Home to choose Alan or a named live Workstream. The number
+distinguishes live Workstreams with the same name. If another device replaces
+the Root while you are writing, choose the destination again before sending.
+
+Open **Alan history** for saved sessions in the current project. Use
+**Current messages** to inspect recent conversation on the workstation.
+For a live Workstream, open its actions menu and choose **Recent messages**.
+The view shows up to 12 messages. Refresh to read new messages.
+
+**Switch session** changes Alan for everyone connected to that workstation.
+Finish drafts and pending decisions first. If the outcome is unclear, use
+**Check again**. That action only checks progress. Older hosts can report
+a session change without confirming which saved session was restored.
+
 ## 3-Step OTA Install via Tailscale Serve
 
 Tailscale Serve provides a trusted HTTPS certificate on your tailnet so iOS `itms-services://` can install a signed `.ipa` straight from your Mac.
