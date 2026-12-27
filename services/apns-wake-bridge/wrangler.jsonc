@@ -2,6 +2,9 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "alan-apns-wake-bridge",
   "main": "src/index.ts",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "wake.alan.thinksmart.systems", "custom_domain": true }],
   "compatibility_date": "2026-04-01",
   // Zero storage bindings: no KV, no D1, no R2, no Durable Objects.
   // Secrets configured via `wrangler secret put`:

@@ -196,6 +196,8 @@ struct PeersFile {
 #[derive(Clone, Debug)]
 pub struct RemoteHostStore {
     root: PathBuf,
+    // Coalesce concurrent reconnects without holding a filesystem lock over HTTP.
+    pub(super) wake_registration: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 impl RemoteHostStore {
@@ -206,7 +208,10 @@ impl RemoteHostStore {
             "remote Host Store root must be absolute: {}",
             root.display()
         );
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            wake_registration: Default::default(),
+        })
     }
 
     /// Open the `RemoteHostStore` beneath a `HostStorePaths` instance.
@@ -263,6 +268,7 @@ impl RemoteHostStore {
 
     /// Save remote relay/power configuration atomically.
     pub fn save_config(&self, config: &RemoteHostConfig) -> Result<()> {
+        let _lock = self.lock_store()?;
         let path = self.root.join(CONFIG_FILE);
         let json = serde_json::to_string_pretty(config).context("serialize remote config")?;
         self.write_private_file(&path, json.as_bytes())
@@ -321,6 +327,62 @@ impl RemoteHostStore {
         let _lock = self.lock_store()?;
         let mut file = self.read_peers_file()?;
         file.peers.insert(record.peer_id.clone(), record);
+        self.write_peers_file(&file)
+    }
+
+    fn checked_mobile_peer<'a>(
+        &self,
+        file: &'a mut PeersFile,
+        peer_id: &str,
+        paired_at: &str,
+    ) -> Result<&'a mut PairedPeerRecord> {
+        let config = self.load_config()?;
+        ensure!(
+            config.wake_notifications_enabled
+                && config
+                    .wake_bridge_url
+                    .as_deref()
+                    .is_none_or(|url| url == super::wake::DEFAULT_WAKE_BRIDGE_URL),
+            "host wake registration unavailable"
+        );
+        // Never use the label fallback in find_peer for an authenticated stream.
+        file.peers
+            .get_mut(peer_id)
+            .filter(|peer| {
+                peer.peer_id == peer_id && peer.is_owner_mobile() && peer.paired_at == paired_at
+            })
+            .context("mobile pairing unavailable")
+    }
+
+    pub(super) fn mobile_wake_snapshot(
+        &self,
+        peer_id: &str,
+        paired_at: &str,
+    ) -> Result<PairedPeerRecord> {
+        let _lock = self.lock_store()?;
+        Ok(self
+            .checked_mobile_peer(&mut self.read_peers_file()?, peer_id, paired_at)?
+            .clone())
+    }
+
+    // Re-read under the same lock as revoke and configuration changes. Never upsert
+    // a stale snapshot or overwrite a concurrent rotation or unrelated metadata.
+    pub(super) fn commit_mobile_wake(
+        &self,
+        before: PairedPeerRecord,
+        token: String,
+        secret: String,
+    ) -> Result<()> {
+        let _lock = self.lock_store()?;
+        let mut file = self.read_peers_file()?;
+        let peer = self.checked_mobile_peer(&mut file, &before.peer_id, &before.paired_at)?;
+        ensure!(
+            peer.apns_token == before.apns_token && peer.wake_secret == before.wake_secret,
+            "mobile wake credentials changed"
+        );
+        peer.apns_token = Some(token);
+        peer.wake_secret = Some(secret);
+        validate_peer_mobile_fields(peer)?;
         self.write_peers_file(&file)
     }
 
@@ -549,10 +611,12 @@ fn validate_peer_mobile_fields(record: &PairedPeerRecord) -> Result<()> {
 }
 
 pub(crate) fn now_unix_rfc3339() -> String {
-    let secs = SystemTime::now()
+    // A revoke and re-pair can happen within a single second.
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .unwrap_or_default();
+    let secs = now.as_secs();
+    let nanos = now.subsec_nanos();
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
     let hour = rem / 3_600;
@@ -568,7 +632,7 @@ pub(crate) fn now_unix_rfc3339() -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if month <= 2 { y + 1 } else { y };
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{nanos:09}Z")
 }
 
 pub(crate) fn normalize_dialable_socket(sock: SocketAddr) -> SocketAddr {
