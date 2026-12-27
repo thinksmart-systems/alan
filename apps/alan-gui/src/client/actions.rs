@@ -231,16 +231,15 @@ impl Session {
         agent: &str,
         completed: &mut Vec<crate::work::Completion>,
         messages: &mut [Message],
-    ) -> Vec<ActionReceipt> {
+    ) -> (Vec<ActionReceipt>, usize) {
         let mut outputs = Vec::new();
         let candidates = std::mem::take(completed);
         let mut ids = self
             .numbered(&format!("{agent}/actions"), 'a')
             .await
             .unwrap_or_default();
-        if ids.len() > MAX_ACTIONS {
-            ids.drain(..ids.len() - MAX_ACTIONS);
-        }
+        let total = ids.len();
+        ids.drain(..total.saturating_sub(MAX_ACTIONS));
         let mut out = Vec::with_capacity(ids.len());
         for (id, _) in ids {
             let base = format!("{agent}/actions/{id}");
@@ -303,7 +302,7 @@ impl Session {
                     Some((id.clone(), *code, format!("{stdout}{join}{stderr}")));
             }
         }
-        out
+        (out, total)
     }
 }
 

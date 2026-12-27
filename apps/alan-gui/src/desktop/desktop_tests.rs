@@ -161,3 +161,19 @@ fn chip_only_draft_confirms_close_and_purges_draft_scopes_on_discard() {
         assert!(!store.prompt_history.with(|h| h.has_scope(&draft_scope)));
     });
 }
+
+#[test]
+fn background_work_does_not_pause_an_idle_user_queue() {
+    use crate::model::Activity;
+    let mut i = crate::agent_bridge::tests::mock_live_instance("boot", "/agent/1", "/agent/1");
+    i.snap.observed = Some(std::time::Instant::now());
+    i.snap.requests_complete = true;
+    i.snap.activity = Activity::Idle;
+    i.snap.queue.known = true;
+    i.snap.queue.deferred = true;
+    let entries = agents_monitor::project_agents(std::slice::from_ref(&i));
+    assert_eq!(entries[0].state, agents_monitor::AgentState::Idle);
+    assert!(!entries[0].queue_paused);
+    i.snap.queue.paused = true;
+    assert!(agents_monitor::project_agents(&[i])[0].queue_paused);
+}

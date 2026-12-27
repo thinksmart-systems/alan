@@ -38,7 +38,10 @@ pub(crate) fn update_indicator_kind(st: &crate::update::UpdateState) -> UpdateIn
 /// SVG arc path for a 16x16 circular progress ring (radius 6 centered at 8,8)
 /// sweeping clockwise from 12 o'clock by `fraction` in `0.0..=1.0`.
 pub(crate) fn progress_ring_arc_svg(fraction: f32) -> String {
-    let clamped = fraction.clamp(0.06, 1.0);
+    let clamped = fraction.clamp(0., 1.0);
+    if clamped == 0. {
+        return String::new();
+    }
     if clamped >= 0.999 {
         return "M8 2 A6 6 0 1 0 8 14 A6 6 0 1 0 8 2".to_owned();
     }
@@ -62,30 +65,42 @@ pub(crate) fn progress_ring_svg(progress_percent: Option<u8>) -> String {
 fn progress_ring(progress_percent: Option<u8>, klein: bool) -> View {
     const TRACK_SVG: &str = "M8 2 A6 6 0 1 0 8 14 A6 6 0 1 0 8 2";
     let arc_svg = progress_ring_svg(progress_percent);
-    view().flex_shrink_0().child(
-        canvas(move || {
-            let track = if klein {
-                hexa(0xffffff44)
-            } else {
-                ink::line_strong()
-            };
-            let fill = if klein { hex(0xffffff) } else { ink::accent() };
-            Painter::new()
-                .stroke_color(track)
-                .line_width(1.6)
-                .stroke_svg(TRACK_SVG)
-                .stroke_color(fill)
-                .line_width(1.6)
-                .stroke_svg(&arc_svg)
-        })
-        .w(px(16.))
-        .h(px(16.)),
-    )
+    let angle = signal(0_f32);
+    if progress_percent.is_none() && !reduce_motion() {
+        drop(set_interval(
+            std::time::Duration::from_millis(80),
+            move || {
+                angle.update(|v| *v = (*v + 12.) % 360.);
+            },
+        ));
+    }
+    view()
+        .flex_shrink_0()
+        .rotate(move || deg(angle.get()))
+        .child(
+            canvas(move || {
+                let track = if klein {
+                    hexa(0xffffff44)
+                } else {
+                    ink::line_strong()
+                };
+                let fill = if klein { hex(0xffffff) } else { ink::accent() };
+                Painter::new()
+                    .stroke_color(track)
+                    .line_width(1.6)
+                    .stroke_svg(TRACK_SVG)
+                    .stroke_color(fill)
+                    .line_width(1.6)
+                    .stroke_svg(&arc_svg)
+            })
+            .w(px(16.))
+            .h(px(16.)),
+        )
 }
 
 pub(super) fn update_popover(store: Store) -> View {
     const POPOVER_W: f32 = 336.;
-    const TRACK_W: f32 = POPOVER_W - 28.;
+    const TRACK_W: f32 = POPOVER_W - 30.;
     card()
         .w(px(POPOVER_W))
         .p(px(14.))
@@ -121,7 +136,7 @@ pub(super) fn update_popover(store: Store) -> View {
                     include_str!("../../assets/iconmcp/arrow-down.path"),
                     ink::accent,
                     ink::accent_wash,
-                    "Downloading update",
+                    "Updating Alan",
                 ),
                 Phase::Checking => (
                     include_str!("../../assets/iconmcp/refresh.path"),
@@ -238,43 +253,28 @@ pub(super) fn update_popover(store: Store) -> View {
             }
 
             if st.applying || st.checking {
-                let stage = if st.checking {
-                    format!("Checking {} channel…", st.channel.as_str())
-                } else {
-                    st.progress_stage.clone().unwrap_or_else(|| {
-                        format!("Downloading and verifying {} update…", st.channel.as_str())
-                    })
-                };
-                let pct = st.progress_percent.map(|p| p.min(100));
-                let bar = if let Some(p) = pct {
-                    let w = (TRACK_W * (p as f32 / 100.0)).max(6.0);
-                    view()
+                let mut stage_row = row()
+                    .gap(px(8.))
+                    .child(small(st.subtitle()).flex_1().min_w(px(0.)));
+                if let Some(p) = st.progress_percent {
+                    stage_row = stage_row.child(mono_small(format!("{p}%")).text_color(ink::text));
+                    let bar = view()
                         .w_full()
                         .h(px(6.))
                         .rounded(px(3.))
                         .bg(ink::well)
                         .overflow_hidden()
-                        .child(view().h_full().w(px(w)).rounded(px(3.)).bg(ink::accent))
-                } else {
-                    let mut dashes = row().w_full().h(px(6.)).gap(px(6.));
-                    for _ in 0..4 {
-                        dashes = dashes.child(
+                        .child(
                             view()
-                                .flex_1()
                                 .h_full()
+                                .w(px(TRACK_W * f32::from(p) / 100.))
                                 .rounded(px(3.))
-                                .bg(ink::accent_wash),
+                                .bg(ink::accent),
                         );
-                    }
-                    dashes
-                };
-                let mut stage_row = row().gap(px(8.)).child(small(stage).flex_1().min_w(px(0.)));
-                if let Some(p) = pct {
-                    stage_row = stage_row.child(mono_small(format!("{p}%")).text_color(ink::text));
+                    content = content.child(column().gap(px(6.)).child(stage_row).child(bar));
                 } else {
-                    stage_row = stage_row.child(caption("Working…"));
+                    content = content.child(stage_row);
                 }
-                content = content.child(column().gap(px(6.)).child(stage_row).child(bar));
             } else if let Some(err) = st.last_error.clone() {
                 content = content.child(
                     view()
@@ -553,6 +553,7 @@ mod tests {
         assert_eq!(update_indicator_kind(&st), UpdateIndicatorKind::Failed);
 
         // Unknown progress uses explicit indeterminate ring, never fake static 35%.
+        assert!(progress_ring_svg(Some(0)).is_empty());
         assert_eq!(progress_ring_svg(None), INDETERMINATE_RING_SVG);
         assert_ne!(progress_ring_svg(None), progress_ring_arc_svg(0.35));
         // 25% sweeps clockwise from 12 o'clock (8,2) to 3 o'clock (14,8) with large_arc=0.

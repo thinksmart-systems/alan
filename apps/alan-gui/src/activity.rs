@@ -173,7 +173,11 @@ impl Instance {
         if !snap.requests.is_empty() || snap.activity == Activity::Paused || snap.queue.paused {
             return Some(AgentPhase::Waiting);
         }
-        let running_tools = snap.actions.iter().filter(|a| a.running()).count();
+        let running_tools = snap
+            .actions
+            .iter()
+            .filter(|a| a.running_in_current_turn())
+            .count();
         let active_turn = snap.activity == Activity::Running
             || has_live
             || !snap.queue.active_submission_ids.is_empty();
@@ -449,6 +453,9 @@ mod tests {
             r#"{"title":"Edit src/lib.rs"}"#,
         ));
         assert_eq!(i.agent_phase(false), Some(AgentPhase::Working));
+        i.snap.actions[0].in_current_turn = false;
+        assert_eq!(i.agent_phase(false), Some(AgentPhase::Thinking));
+        i.snap.actions[0].in_current_turn = true;
         i.snap.actions.push(ActionReceipt::from_files(
             "a2",
             "bash",

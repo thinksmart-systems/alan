@@ -62,6 +62,9 @@ pub fn tool_title(name: &str, args: &Value) -> Option<String> {
             .get("pattern")
             .and_then(Value::as_str)
             .map(|pattern| format!("Glob {pattern}")),
+        "list_dir" if args["check_only"] == true || args["readable"] == true => {
+            Some(format!("Check access to {}", path.unwrap_or(".")))
+        }
         "list_dir" => Some(match path {
             Some(p) => format!("List {p}"),
             None => "List".to_string(),

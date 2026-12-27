@@ -441,6 +441,10 @@ fn tag_current_turn_actions_scopes_to_latest_user_input() {
     assert!(!actions[0].in_current_turn);
     assert!(actions[1].in_current_turn);
     assert!(actions[2].in_current_turn);
+    assert_eq!(
+        actions.iter().map(|a| a.input_number).collect::<Vec<_>>(),
+        [Some(1), Some(2), Some(2)]
+    );
 
     // Turn with no actions in the latest turn excludes earlier turn's check.
     let u3 =

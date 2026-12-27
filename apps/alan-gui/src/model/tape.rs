@@ -34,6 +34,8 @@ pub struct ActionReceipt {
     pub title: String,
     pub command: Option<String>,
     pub diff_stats: Option<(usize, usize)>,
+    /// One-based index of the admitted input, absent for uncorrelated receipts.
+    pub input_number: Option<usize>,
     pub in_current_turn: bool,
 }
 
@@ -120,6 +122,7 @@ impl ActionReceipt {
             title,
             command,
             diff_stats,
+            input_number: None,
             in_current_turn: true,
         }
     }
@@ -130,6 +133,10 @@ impl ActionReceipt {
 
     pub fn succeeded(&self) -> bool {
         Self::is_success(&self.status)
+    }
+
+    pub fn running_in_current_turn(&self) -> bool {
+        self.in_current_turn && self.running()
     }
 
     pub fn running(&self) -> bool {
@@ -173,25 +180,14 @@ pub fn tag_current_turn_actions(
     tape_bytes: &[u8],
     events_bytes: &[u8],
 ) {
-    let mut total_inputs = 0usize;
-    let mut admitted = false;
-    for line in String::from_utf8_lossy(tape_bytes).lines() {
-        if let Some(live) = user_input_admitted(line) {
-            total_inputs += 1;
-            admitted = live;
-        }
-    }
-    if !admitted {
-        for action in actions {
-            action.in_current_turn = false;
-        }
-        return;
-    }
-
+    let inputs: Vec<_> = String::from_utf8_lossy(tape_bytes)
+        .lines()
+        .filter_map(user_input_admitted)
+        .collect();
+    let total_inputs = inputs.len();
     let events_text = String::from_utf8_lossy(events_bytes);
     let mut tape_cursor = 0usize;
     let mut seen_inputs = 0usize;
-    let mut saw_tape_event = false;
     let mut action_turn: HashMap<String, usize> = HashMap::new();
 
     for line in events_text.lines().map(str::trim).filter(|l| !l.is_empty()) {
@@ -199,7 +195,6 @@ pub fn tag_current_turn_actions(
             let Ok(len) = len_str.parse::<usize>() else {
                 continue;
             };
-            saw_tape_event = true;
             let end = tape_cursor.saturating_add(len);
             if end > tape_bytes.len() {
                 seen_inputs = total_inputs.saturating_add(1);
@@ -221,15 +216,12 @@ pub fn tag_current_turn_actions(
         }
     }
 
-    if !saw_tape_event {
-        for action in actions {
-            action.in_current_turn = false;
-        }
-        return;
-    }
-
     for action in actions {
-        action.in_current_turn = action_turn.get(&action.id).copied() == Some(total_inputs);
+        action.input_number = action_turn
+            .get(&action.id)
+            .copied()
+            .filter(|&n| n > 0 && inputs.get(n - 1) == Some(&true));
+        action.in_current_turn = action.input_number == Some(total_inputs);
     }
 }
 

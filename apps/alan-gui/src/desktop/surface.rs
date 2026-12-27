@@ -468,24 +468,14 @@ fn tile(store: Store, id: Id) -> View {
         if let Target::Agent(boot, _) = target(store, id) {
             content = content.child(crate::session_restore::render_restore_notice(store, boot));
         }
-        let switching = move || {
-            owns_canvas(store, id)
-                && store
-                    .focused()
-                    .is_some_and(|i| i.link == Link::Live && !i.snap_current())
-        };
+        let connecting = move || super::launch::connecting(store, id);
         let issue = move || {
             store
                 .focused()
                 .filter(|i| i.link == Link::Live && i.snap_current() && owns_canvas(store, id))
                 .and_then(|i| i.snap.child_issue)
         };
-        // A one-off Agent may have exited. Its canvas and event file can
-        // both be gone by the time the user returns to this tile.
-        let results = move || match target(store, id) {
-            Target::Agent(boot, agent) => store.child_results(&boot, &agent),
-            _ => Vec::new(),
-        };
+        let results = move || store.desktop.results_for(store, id);
         content = content
             .on_press(move || {
                 if !active(store, id) {
@@ -501,7 +491,7 @@ fn tile(store: Store, id: Id) -> View {
                 },
             ))
             .child(when(
-                move || owns_canvas(store, id) && !switching() && issue().is_none(),
+                move || owns_canvas(store, id) && !connecting() && issue().is_none(),
                 move || canvas::render(store),
             ))
             .child(when(
@@ -523,9 +513,7 @@ fn tile(store: Store, id: Id) -> View {
                         }))
                 },
             ))
-            .child(when(switching, move || {
-                column().p(px(20.)).child(small("Reading Agent…"))
-            }))
+            .child(when(connecting, move || super::launch::render(store, id)))
             .child(when(
                 move || !owns_canvas(store, id),
                 move || {
