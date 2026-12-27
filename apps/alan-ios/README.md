@@ -29,3 +29,17 @@ Tailscale Serve provides a trusted HTTPS certificate on your tailnet so iOS `itm
 apps/alan-ios/scripts/ota-tailscale.sh --ipa /path/to/alan-ios.ipa --ts-fqdn mac.example.ts.net --generate-only
 bash apps/alan-ios/scripts/test-ota-tailscale.sh
 ```
+
+### Push-capable builds
+
+Use `--build --aps-environment production` with an Ad Hoc provisioning profile
+that includes Push Notifications. The installer checks the selected
+environment before signing. To stage a private download on a shared tailnet
+node, use `--generate-only --ts-fqdn <node> --base-path /<name>` and serve
+only that directory at the same URL path. Remove only that handler when done.
+
+On attachment, iOS requests an APNs token and notification consent.
+A missing entitlement, a denied prompt or an older workstation leaves the
+ordinary session usable. Backgrounding suspends the transport, and returning
+to the foreground reattaches the lease. See the [bridge setup](../../services/apns-wake-bridge/README.md)
+to enable push on the workstation.

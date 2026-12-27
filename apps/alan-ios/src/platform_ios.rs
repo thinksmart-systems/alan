@@ -214,31 +214,10 @@ pub fn load_or_create_persisted_device_key(path: &std::path::Path) -> Result<[u8
     Ok(seed)
 }
 
-static REGISTERED_APNS_TOKEN: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-
-fn registered_apns_token_slot() -> &'static Mutex<Option<String>> {
-    REGISTERED_APNS_TOKEN.get_or_init(|| Mutex::new(None))
-}
-
-/// Record the raw APNs device token delivered by iOS `UIApplicationDelegate`
-/// `didRegisterForRemoteNotificationsWithDeviceToken` so the live platform adapter
-/// supplies it during `owner_mobile` pairing.
-pub fn record_registered_apns_token(raw_token_bytes: &[u8]) -> Result<String> {
-    let hex_token = validate_apns_token(&hex::encode(raw_token_bytes))?;
-    let mut guard = registered_apns_token_slot()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *guard = Some(hex_token.clone());
-    Ok(hex_token)
-}
-
-/// Read the latest APNs device token recorded by native iOS registration callbacks.
-pub fn current_registered_apns_token() -> Option<String> {
-    registered_apns_token_slot()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
-}
+mod push;
+#[cfg(target_os = "ios")]
+pub use push::{await_apns_registration, install_apns_observer, install_wake_notification_handler};
+pub use push::{current_registered_apns_token, record_registered_apns_token};
 
 static PENDING_VOICE_TRANSCRIPT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
@@ -343,7 +322,6 @@ pub struct IosPlatformAdapter {
     keychain_service: String,
     key_file_path: std::path::PathBuf,
     cached_device_key: Mutex<Option<[u8; 32]>>,
-    cached_apns_token: Mutex<Option<String>>,
     pending_deep_link: Mutex<Option<WakeDeepLink>>,
 }
 
@@ -360,20 +338,13 @@ impl IosPlatformAdapter {
             keychain_service: "systems.thinksmart.alan.ios.ed25519".to_string(),
             key_file_path,
             cached_device_key: Mutex::new(None),
-            cached_apns_token: Mutex::new(None),
             pending_deep_link: Mutex::new(None),
         }
     }
 
     /// Invoked by UIApplicationDelegate `didRegisterForRemoteNotificationsWithDeviceToken`.
     pub fn on_apns_token_registered(&self, raw_token_bytes: &[u8]) -> Result<()> {
-        let hex_token = record_registered_apns_token(raw_token_bytes)?;
-        let mut guard = self
-            .cached_apns_token
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = Some(hex_token);
-        Ok(())
+        record_registered_apns_token(raw_token_bytes).map(|_| ())
     }
 
     /// Invoked by UNUserNotificationCenterDelegate when the user taps a wake notification.
@@ -438,20 +409,7 @@ impl PlatformIos for IosPlatformAdapter {
     }
 
     fn register_apns_token(&self) -> Result<Option<String>> {
-        if let Some(token) = current_registered_apns_token() {
-            let mut guard = self
-                .cached_apns_token
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *guard = Some(token.clone());
-            return Ok(Some(token));
-        }
-        request_ios_remote_notification_registration();
-        let guard = self
-            .cached_apns_token
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Ok(guard.clone().or_else(current_registered_apns_token))
+        Ok(current_registered_apns_token())
     }
 
     fn capture_voice_transcript(&self) -> Result<Option<String>> {
@@ -583,40 +541,6 @@ fn open_ios_url(url: &str) -> Result<()> {
         }
         Ok(())
     })
-}
-
-#[cfg(target_os = "ios")]
-fn request_ios_remote_notification_registration() {
-    use block2::RcBlock;
-    use objc2::msg_send;
-    use objc2::rc::autoreleasepool;
-    use objc2::runtime::{AnyClass, AnyObject};
-
-    autoreleasepool(|_| {
-        let Some(op_queue_cls) = AnyClass::get(c"NSOperationQueue") else {
-            return;
-        };
-        let block = RcBlock::new(|| {
-            let Some(app_cls) = AnyClass::get(c"UIApplication") else {
-                return;
-            };
-            // SAFETY: Dispatched onto NSOperationQueue.mainQueue; `UIApplication.sharedApplication`
-            // and `registerForRemoteNotifications` are UIKit main-thread APIs.
-            unsafe {
-                let shared: *mut AnyObject = msg_send![app_cls, sharedApplication];
-                if !shared.is_null() {
-                    let _: () = msg_send![shared, registerForRemoteNotifications];
-                }
-            }
-        });
-        // SAFETY: `NSOperationQueue.mainQueue` and `addOperationWithBlock:` are thread-safe Foundation APIs.
-        unsafe {
-            let main_queue: *mut AnyObject = msg_send![op_queue_cls, mainQueue];
-            if !main_queue.is_null() {
-                let _: () = msg_send![main_queue, addOperationWithBlock: &*block];
-            }
-        }
-    });
 }
 
 #[cfg(target_os = "ios")]

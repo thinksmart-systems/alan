@@ -175,6 +175,18 @@ fn sample_paired_host() -> PairedHost {
     }
 }
 
+#[test]
+fn registration_stream_only_carries_a_validated_device_token() {
+    use crate::remote_client::wake_registration_header;
+    let token = "ab".repeat(32);
+    assert_eq!(
+        wake_registration_header(&token.to_uppercase()).unwrap(),
+        format!("wake-register {token}\n").as_bytes()
+    );
+    assert!(wake_registration_header("").is_err());
+    assert!(wake_registration_header(&format!("{token}\nextra")).is_err());
+}
+
 #[tokio::test]
 async fn remote_attachment_drop_invokes_disconnect_hook_once() {
     let fs = build_agent_memfs(false).await;

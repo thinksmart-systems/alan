@@ -577,6 +577,8 @@ pub fn AlanIosApp() -> impl IntoElement {
         }
     }));
     register_app_dispatcher(Arc::clone(&dispatch));
+    #[cfg(target_os = "ios")]
+    crate::platform_ios::install_wake_notification_handler();
     if has_paired_host {
         dispatch(UiAction::Refresh);
     }

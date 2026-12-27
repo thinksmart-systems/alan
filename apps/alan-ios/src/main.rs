@@ -46,6 +46,7 @@ fn main() -> std::process::ExitCode {
     init_tracing();
     alan_ios::ota_update::ensure_crypto_provider();
     tracing::info!(app_id = alan_ios::APP_ID, "launching alan-ios on iOS UIKit");
+    alan_ios::platform_ios::install_apns_observer();
     platform::run_app(
         platform::AppSource::Rust(
             platform::Root::of::<alan_ios::AlanIosApp>().app_id(alan_ios::APP_ID),
