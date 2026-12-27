@@ -68,20 +68,14 @@ impl Store {
         self.is_live_boot_key(&bound).then_some(bound)
     }
 
-    /// Reactive check: `true` when `Memory` is currently bound to a paired remote Host.
-    pub(crate) fn memory_bound_is_remote(&self) -> bool {
+    /// Reactive classification of `Memory`'s currently bound Host store access.
+    pub(crate) fn memory_local_store_access(
+        &self,
+    ) -> crate::quartermaster::store::LocalStoreAccess {
         let Some(boot_key) = self.memory.with(|m| m.bound_boot.clone()) else {
-            return false;
+            return crate::quartermaster::store::LocalStoreAccess::Unavailable;
         };
-        let proxy_owner = self.instances.with(|list| {
-            list.iter()
-                .find(|i| i.key() == boot_key)
-                .is_some_and(|i| i.candidate.status.owner_kind == "remote_proxy")
-        });
-        proxy_owner
-            || self
-                .remote
-                .with(|r| r.attachment_for_boot(&boot_key).is_some())
+        self.local_store_access_for_boot(&boot_key, true)
     }
 
     /// Switch active Memory domain filter and refresh `/mnt/mem` over `aP` on the tile's bound Host.

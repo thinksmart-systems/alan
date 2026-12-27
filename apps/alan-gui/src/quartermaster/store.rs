@@ -54,6 +54,19 @@ impl EffectiveBindingSnapshot {
     }
 }
 
+/// Classification of whether a bound Host shares this workstation's canonical local System/Host Store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LocalStoreAccess {
+    /// Bound Host runs locally at the user's canonical runtime directory (not remote, VM, or isolated).
+    CanonicalLocal,
+    /// Bound Host is a paired remote proxy Host on another machine.
+    RemoteProxy,
+    /// Bound Host is an isolated Local VM Workstation, `--isolated` Host, or non-canonical runtime dir.
+    IsolatedHost,
+    /// No live bound Host is currently attached.
+    Unavailable,
+}
+
 impl Store {
     /// Returns true if `boot_key` names a currently live attached Host in `self.instances`.
     pub(crate) fn is_live_boot_key(&self, boot_key: &str) -> bool {
@@ -63,34 +76,81 @@ impl Store {
         })
     }
 
-    /// Returns `true` when `boot_key` names a paired remote proxy Host (whose Host Store and
-    /// Memory Store live on the remote machine rather than this local workstation).
-    pub(crate) fn is_remote_boot_key(&self, boot_key: &str) -> bool {
-        let proxy_owner = self.instances.with_untracked(|list| {
-            list.iter()
-                .find(|i| i.key() == boot_key)
-                .is_some_and(|i| i.candidate.status.owner_kind == "remote_proxy")
-        });
-        proxy_owner
-            || self
-                .remote
-                .with_untracked(|r| r.attachment_for_boot(boot_key).is_some())
+    /// Positive fail-closed check classifying whether `boot_key` shares this workstation's
+    /// canonical local System/Host Store (permitting local `alan q set-secret` / `alan memory revert`).
+    /// Rejects paired remote proxies, Local VM Workstations, `--isolated`/unknown owner kinds,
+    /// and non-canonical runtime directories while allowing canonical local `cli`/`desktop_app`/`headless`.
+    pub(crate) fn local_store_access_for_boot(
+        &self,
+        boot_key: &str,
+        track: bool,
+    ) -> LocalStoreAccess {
+        let inst = if track {
+            self.instances
+                .with(|list| list.iter().find(|i| i.key() == boot_key).cloned())
+        } else {
+            self.instances
+                .with_untracked(|list| list.iter().find(|i| i.key() == boot_key).cloned())
+        };
+        let Some(inst) = inst.filter(|i| i.link == Link::Live) else {
+            return LocalStoreAccess::Unavailable;
+        };
+        let is_remote = inst.candidate.status.owner_kind == "remote_proxy"
+            || if track {
+                self.remote
+                    .with(|r| r.attachment_for_boot(boot_key).is_some())
+            } else {
+                self.remote
+                    .with_untracked(|r| r.attachment_for_boot(boot_key).is_some())
+            };
+        if is_remote {
+            return LocalStoreAccess::RemoteProxy;
+        }
+        let is_vm = if track {
+            self.workstation.with(|w| {
+                w.status.as_ref().is_some_and(|s| {
+                    s.boot_id.as_deref() == Some(boot_key)
+                        || s.endpoint_dir.as_ref().is_some_and(|ep| {
+                            crate::state::same_dir(ep, &inst.candidate.runtime_dir)
+                        })
+                })
+            })
+        } else {
+            self.workstation.with_untracked(|w| {
+                w.status.as_ref().is_some_and(|s| {
+                    s.boot_id.as_deref() == Some(boot_key)
+                        || s.endpoint_dir.as_ref().is_some_and(|ep| {
+                            crate::state::same_dir(ep, &inst.candidate.runtime_dir)
+                        })
+                })
+            })
+        };
+        let canonical_owner_kind = matches!(
+            inst.candidate
+                .status
+                .owner_kind
+                .to_ascii_lowercase()
+                .as_str(),
+            "cli" | "desktop_app" | "headless"
+        );
+        if is_vm || !inst.candidate.is_canonical() || !canonical_owner_kind {
+            return LocalStoreAccess::IsolatedHost;
+        }
+        LocalStoreAccess::CanonicalLocal
     }
 
-    /// Reactive check: `true` when `Quartermaster` is currently bound to a paired remote Host.
-    pub(crate) fn quartermaster_bound_is_remote(&self) -> bool {
+    /// Returns `true` ONLY when `boot_key` is a live canonical local Host sharing this machine's store.
+    #[cfg(test)]
+    pub(crate) fn boot_uses_canonical_local_store(&self, boot_key: &str) -> bool {
+        self.local_store_access_for_boot(boot_key, false) == LocalStoreAccess::CanonicalLocal
+    }
+
+    /// Reactive classification of `Quartermaster`'s currently bound Host store access.
+    pub(crate) fn quartermaster_local_store_access(&self) -> LocalStoreAccess {
         let Some(boot_key) = self.quartermaster.with(|qm| qm.bound_boot.clone()) else {
-            return false;
+            return LocalStoreAccess::Unavailable;
         };
-        let proxy_owner = self.instances.with(|list| {
-            list.iter()
-                .find(|i| i.key() == boot_key)
-                .is_some_and(|i| i.candidate.status.owner_kind == "remote_proxy")
-        });
-        proxy_owner
-            || self
-                .remote
-                .with(|r| r.attachment_for_boot(&boot_key).is_some())
+        self.local_store_access_for_boot(&boot_key, true)
     }
 
     /// Resolves the live Host boot key currently displayed by the `Quartermaster` tile.
@@ -296,6 +356,7 @@ impl Store {
             qm.error = None;
             if switched {
                 qm.mutating = false;
+                qm.pending_intake_submit = None;
                 qm.packages.clear();
                 qm.boot_snapshot_captured = false;
                 qm.effective_at_boot.clear();
@@ -407,6 +468,9 @@ impl Store {
     /// Open the Install / Import sheet in `Quartermaster`.
     pub fn open_quartermaster_install(&self, tab: InstallSourceTab) {
         self.quartermaster.update(|qm| {
+            if !qm.install_open || qm.install_tab != tab {
+                qm.intake_draft_seq = qm.intake_draft_seq.wrapping_add(1);
+            }
             qm.install_open = true;
             qm.install_tab = tab;
             qm.stage_error = None;
@@ -451,6 +515,12 @@ impl Store {
         self.quartermaster.update(|qm| {
             qm.mutating = true;
             qm.stage_error = None;
+            let submitted_tab = if qm.install_tab == InstallSourceTab::SkillBundle {
+                InstallSourceTab::SkillBundle
+            } else {
+                InstallSourceTab::LocalDir
+            };
+            qm.pending_intake_submit = Some((submitted_tab, qm.intake_draft_seq));
         });
         self.send(Intent::Quartermaster(QuartermasterIntent {
             key,
@@ -497,6 +567,7 @@ impl Store {
         self.quartermaster.update(|qm| {
             qm.mutating = true;
             qm.stage_error = None;
+            qm.pending_intake_submit = Some((InstallSourceTab::McpJson, qm.intake_draft_seq));
         });
         self.send(Intent::Quartermaster(QuartermasterIntent {
             key,
@@ -532,15 +603,32 @@ impl Store {
             self.quartermaster.update(|qm| qm.secret_target_id = None);
             return;
         };
-        if self.is_remote_boot_key(&boot_key) {
-            self.quartermaster.update(|qm| qm.secret_target_id = None);
-            self.toast.set(Some((
-                format!(
-                    "Remote Host secrets cannot be written from this machine — run `alan q set-secret {credential_id}` directly on the remote Host."
-                ),
-                false,
-            )));
-            return;
+        match self.local_store_access_for_boot(&boot_key, false) {
+            LocalStoreAccess::CanonicalLocal => {}
+            LocalStoreAccess::RemoteProxy => {
+                self.quartermaster.update(|qm| qm.secret_target_id = None);
+                self.toast.set(Some((
+                    format!(
+                        "Remote Host secrets cannot be written from this machine — run `alan q set-secret {credential_id}` directly on the remote Host."
+                    ),
+                    false,
+                )));
+                return;
+            }
+            LocalStoreAccess::IsolatedHost => {
+                self.quartermaster.update(|qm| qm.secret_target_id = None);
+                self.toast.set(Some((
+                    format!(
+                        "Isolated/VM Host secrets cannot be written via the local canonical Host Store — run `alan q set-secret {credential_id}` inside that Host's environment."
+                    ),
+                    false,
+                )));
+                return;
+            }
+            LocalStoreAccess::Unavailable => {
+                self.quartermaster.update(|qm| qm.secret_target_id = None);
+                return;
+            }
         }
         if self.quartermaster.with_untracked(|qm| qm.mutating) {
             return;
@@ -605,6 +693,7 @@ impl Store {
                     .with_untracked(|qm| qm.install_name_draft.clone());
                 store.quartermaster.update(|qm| {
                     qm.install_dir_draft = display;
+                    qm.intake_draft_seq = qm.intake_draft_seq.wrapping_add(1);
                 });
                 store.stage_quartermaster_dir(
                     dir,
@@ -642,6 +731,11 @@ impl Store {
                         }
                         qm.boot_snapshot_captured = true;
                     }
+                    let prev_selected_revision = qm
+                        .selected_id
+                        .as_deref()
+                        .and_then(|id| qm.packages.iter().find(|p| p.id == id))
+                        .map(|p| p.manifest.revision.clone());
                     let selected_still_exists = qm
                         .selected_id
                         .as_deref()
@@ -651,9 +745,37 @@ impl Store {
                         qm.manual_request_seq = qm.manual_request_seq.wrapping_add(1);
                         qm.selected_manual = None;
                         qm.manual_content = None;
+                        qm.manual_error = None;
                         qm.manual_loading = false;
+                    } else if let Some(sel_id) = qm.selected_id.as_deref()
+                        && let Some(new_pkg) = packages.iter().find(|p| p.id == sel_id)
+                    {
+                        let revision_changed = prev_selected_revision
+                            .as_deref()
+                            .is_some_and(|prev| prev != new_pkg.manifest.revision.as_str());
+                        let selected_manual_missing = qm
+                            .selected_manual
+                            .as_deref()
+                            .is_some_and(|m| !new_pkg.manual_paths.iter().any(|p| p == m));
+                        if revision_changed || selected_manual_missing {
+                            qm.manual_request_seq = qm.manual_request_seq.wrapping_add(1);
+                            qm.manual_content = None;
+                            qm.manual_error = None;
+                            let next_manual = qm
+                                .selected_manual
+                                .as_deref()
+                                .filter(|m| new_pkg.manual_paths.iter().any(|p| p == m))
+                                .map(str::to_string)
+                                .or_else(|| new_pkg.manual_paths.first().cloned());
+                            qm.selected_manual = next_manual.clone();
+                            qm.manual_loading = next_manual.is_some();
+                            if let Some(man) = next_manual {
+                                auto_read = Some((sel_id.to_string(), man));
+                            }
+                        }
                     }
-                    if let Some(sel_id) = qm.selected_id.clone()
+                    if auto_read.is_none()
+                        && let Some(sel_id) = qm.selected_id.clone()
                         && let Some(pkg) = packages.iter().find(|p| p.id == sel_id)
                         && qm.selected_manual.is_none()
                         && let Some(first_man) = pkg.manual_paths.first().cloned()
@@ -759,13 +881,28 @@ impl Store {
                     // Keep `mutating = true` through the follow-up refresh until `PackagesLoaded`
                     // or `PackagesError` settles so rapid clicks cannot reuse stale captured grants.
                     qm.mutating = will_refresh;
+                    let pending_intake = qm.pending_intake_submit.take();
                     if ok && !installed_ids.is_empty() {
-                        qm.install_open = false;
-                        qm.mcp_json_draft.clear();
-                        qm.install_dir_draft.clear();
-                        qm.install_name_draft.clear();
-                        qm.stage_preview.clear();
-                        qm.stage_error = None;
+                        let intake_unchanged =
+                            pending_intake.is_some_and(|(submitted_tab, submitted_seq)| {
+                                qm.install_tab == submitted_tab
+                                    && qm.intake_draft_seq == submitted_seq
+                            });
+                        if intake_unchanged {
+                            qm.install_open = false;
+                            match pending_intake.map(|(tab, _)| tab) {
+                                Some(InstallSourceTab::McpJson) => qm.mcp_json_draft.clear(),
+                                Some(
+                                    InstallSourceTab::LocalDir | InstallSourceTab::SkillBundle,
+                                ) => {
+                                    qm.install_dir_draft.clear();
+                                    qm.install_name_draft.clear();
+                                }
+                                None => {}
+                            }
+                            qm.stage_preview.clear();
+                            qm.stage_error = None;
+                        }
                         if let Some(first) = installed_ids.first() {
                             qm.selected_id = Some(first.clone());
                             qm.manual_request_seq = qm.manual_request_seq.wrapping_add(1);
@@ -807,105 +944,5 @@ impl Store {
                 self.apply_quartermaster_phase2_update(phase2);
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod boot_binding_tests {
-    use super::*;
-    use crate::quartermaster::types::{PackageBindingDoc, PackageManifestDoc};
-
-    fn mk_active_pkg(
-        id: &str,
-        mode: BindingMode,
-        access: MountAccess,
-        allow_network: bool,
-    ) -> InstalledPackageView {
-        InstalledPackageView {
-            id: id.into(),
-            manifest: PackageManifestDoc {
-                id: id.into(),
-                revision: "rev-1".into(),
-                ..Default::default()
-            },
-            binding: PackageBindingDoc {
-                package_id: id.into(),
-                mode,
-                access,
-                allow_network,
-                ..Default::default()
-            },
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn saved_binding_edits_preserve_boot_effective_grants_until_fresh_host_boot() {
-        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
-            let store = Store::new();
-            crate::desktop::install(store);
-            (super::super::inspector::render_inspector(store), store)
-        });
-
-        harness.with_agent(move |_| {
-            let boot1 =
-                crate::agent_bridge::tests::mock_live_instance("boot-1", "/agent/1", "/agent/1");
-            let boot2 =
-                crate::agent_bridge::tests::mock_live_instance("boot-2", "/agent/2", "/agent/2");
-            store.instances.set(vec![boot1, boot2]);
-            store.select_instance("boot-1");
-            store.refresh_quartermaster();
-
-            // 1. Initial load on boot-1 captures boot-effective snapshot (`Active · ReadWrite · Network allowed`).
-            let initial =
-                mk_active_pkg("github", BindingMode::Active, MountAccess::ReadWrite, true);
-            let seq1 = store.quartermaster.with_untracked(|qm| qm.list_request_seq);
-            store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
-                key: "boot-1".into(),
-                request_seq: seq1,
-                packages: vec![initial.clone()],
-            });
-            assert!(
-                store
-                    .quartermaster
-                    .with_untracked(|qm| qm.pending_restart_diff(&initial).is_none()),
-                "unchanged boot-time grants should not show pending restart"
-            );
-
-            // 2. Saving a narrower binding (`Active · ReadOnly · Confined`) on the same running Host
-            //    must keep boot-effective grants visible and flag Restart Host to apply.
-            let restricted =
-                mk_active_pkg("github", BindingMode::Active, MountAccess::ReadOnly, false);
-            store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
-                key: "boot-1".into(),
-                request_seq: seq1,
-                packages: vec![restricted.clone()],
-            });
-            let (eff, saved) = store
-                .quartermaster
-                .with_untracked(|qm| qm.pending_restart_diff(&restricted))
-                .expect("saved grant edit on running Host must report pending restart diff");
-            assert_eq!(
-                eff.as_ref().map(|e| e.summary()),
-                Some("Active · ReadWrite · Network allowed".into())
-            );
-            assert_eq!(saved.summary(), "Active · ReadOnly · Confined");
-
-            // 3. Rebinding to a fresh Host boot (`boot-2`) resets `effective_at_boot` and clears drift.
-            store.refresh_quartermaster_for_boot("boot-2".into());
-            let seq2 = store.quartermaster.with_untracked(|qm| qm.list_request_seq);
-            store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
-                key: "boot-2".into(),
-                request_seq: seq2,
-                packages: vec![restricted.clone()],
-            });
-            assert!(
-                store
-                    .quartermaster
-                    .with_untracked(|qm| qm.pending_restart_diff(&restricted).is_none()),
-                "fresh Host boot applies saved grants and clears pending restart banner"
-            );
-        });
-        harness.flush_tasks();
     }
 }

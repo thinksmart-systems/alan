@@ -471,25 +471,42 @@ fn secrets_section(store: Store, pkg: &InstalledPackageView) -> View {
         return view();
     }
     let secret_parts = use_part::<InputParts>(ids::QUARTERMASTER_SECRET_INPUT);
-    let is_remote = move || store.quartermaster_bound_is_remote();
+    let can_write_local = move || {
+        store.quartermaster_local_store_access() == super::store::LocalStoreAccess::CanonicalLocal
+    };
     let mut col = column()
         .gap(px(8.0))
         .child(section_bar(
             "Host Store Secrets",
             Some("Host Store stdin only · never written to /mnt/package".into()),
         ))
-        .child(when(is_remote, || {
-            view()
-                .w_full()
-                .p(px(10.0))
-                .rounded(px(R_SM))
-                .border_1()
-                .border_color(ink::line_strong)
-                .bg(ink::well)
-                .child(small(
-                    "Paired remote Host — configure or rotate Host Store secrets directly on the remote Host (`alan q set-secret <credential_id>`).",
-                ))
-        }));
+        .child(when(
+            move || {
+                matches!(
+                    store.quartermaster_local_store_access(),
+                    super::store::LocalStoreAccess::RemoteProxy
+                        | super::store::LocalStoreAccess::IsolatedHost
+                )
+            },
+            move || {
+                view()
+                    .w_full()
+                    .p(px(10.0))
+                    .rounded(px(R_SM))
+                    .border_1()
+                    .border_color(ink::line_strong)
+                    .bg(ink::well)
+                    .child(small(move || match store.quartermaster_local_store_access() {
+                        super::store::LocalStoreAccess::RemoteProxy => {
+                            "Paired remote Host — configure or rotate Host Store secrets directly on the remote Host (`alan q set-secret <credential_id>`)."
+                        }
+                        super::store::LocalStoreAccess::IsolatedHost => {
+                            "Isolated / Local VM Host — configure or rotate Host Store secrets inside that Host's environment (`alan q set-secret <credential_id>`)."
+                        }
+                        _ => "",
+                    }))
+            },
+        ));
 
     for sec in secrets {
         let cred_id = sec.credential_id.clone();
@@ -523,7 +540,7 @@ fn secrets_section(store: Store, pkg: &InstalledPackageView) -> View {
         };
 
         let is_editing = move || {
-            !store.quartermaster_bound_is_remote()
+            can_write_local()
                 && store
                     .quartermaster
                     .with(|qm| qm.secret_target_id.as_deref() == Some(cred_check.as_str()))
@@ -550,30 +567,27 @@ fn secrets_section(store: Store, pkg: &InstalledPackageView) -> View {
                                 .child(caption(detail)),
                         )
                         .child(badge)
-                        .child(when(
-                            move || !store.quartermaster_bound_is_remote(),
-                            move || {
-                                let cred_edit = cred_edit.clone();
-                                button_sized(
-                                    if present { "Rotate" } else { "Configure" },
-                                    Tone::Plain,
-                                    BtnSize::Xs,
-                                    move || {
-                                        store.quartermaster.update(|qm| {
-                                            if qm.secret_target_id.as_deref()
-                                                == Some(cred_edit.as_str())
-                                            {
-                                                qm.secret_target_id = None;
-                                                qm.secret_draft.clear();
-                                            } else {
-                                                qm.secret_target_id = Some(cred_edit.clone());
-                                                qm.secret_draft.clear();
-                                            }
-                                        });
-                                    },
-                                )
-                            },
-                        )),
+                        .child(when(can_write_local, move || {
+                            let cred_edit = cred_edit.clone();
+                            button_sized(
+                                if present { "Rotate" } else { "Configure" },
+                                Tone::Plain,
+                                BtnSize::Xs,
+                                move || {
+                                    store.quartermaster.update(|qm| {
+                                        if qm.secret_target_id.as_deref()
+                                            == Some(cred_edit.as_str())
+                                        {
+                                            qm.secret_target_id = None;
+                                            qm.secret_draft.clear();
+                                        } else {
+                                            qm.secret_target_id = Some(cred_edit.clone());
+                                            qm.secret_draft.clear();
+                                        }
+                                    });
+                                },
+                            )
+                        })),
                 )
                 .child(when(is_editing, move || {
                     let cid_save = cred_submit.clone();

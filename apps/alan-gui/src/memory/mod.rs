@@ -617,7 +617,11 @@ fn document_pane(store: Store) -> View {
                                     )
                                     .child(view().flex_1())
                                     .child(when(
-                                        move || has_revisions && !store.memory_bound_is_remote(),
+                                        move || {
+                                            has_revisions
+                                                && store.memory_local_store_access()
+                                                    == crate::quartermaster::store::LocalStoreAccess::CanonicalLocal
+                                        },
                                         move || {
                                             let d = revert_domain.clone();
                                             let p = revert_path.clone();
@@ -630,8 +634,25 @@ fn document_pane(store: Store) -> View {
                                         },
                                     ))
                                     .child(when(
-                                        move || has_revisions && store.memory_bound_is_remote(),
-                                        || caption("Revert on remote Host"),
+                                        move || {
+                                            has_revisions
+                                                && matches!(
+                                                    store.memory_local_store_access(),
+                                                    crate::quartermaster::store::LocalStoreAccess::RemoteProxy
+                                                        | crate::quartermaster::store::LocalStoreAccess::IsolatedHost
+                                                )
+                                        },
+                                        move || {
+                                            caption(move || match store.memory_local_store_access() {
+                                                crate::quartermaster::store::LocalStoreAccess::RemoteProxy => {
+                                                    "Revert on remote Host"
+                                                }
+                                                crate::quartermaster::store::LocalStoreAccess::IsolatedHost => {
+                                                    "Revert inside isolated/VM Host"
+                                                }
+                                                _ => "",
+                                            })
+                                        },
                                     ))
                                     .child(button_sized(
                                         "Close",

@@ -15,7 +15,7 @@ pub mod phase2_types;
 pub(crate) mod remote_client;
 mod review;
 mod staging;
-mod store;
+pub(crate) mod store;
 pub mod types;
 
 #[cfg(test)]
@@ -200,9 +200,10 @@ pub(crate) fn register_controls(store: Store) {
                             .unwrap_or_default()
                     },
                     move |next| {
-                        store
-                            .quartermaster
-                            .update(|qm| qm.mcp_json_draft = next.to_string());
+                        store.quartermaster.update(|qm| {
+                            qm.mcp_json_draft = next.to_string();
+                            qm.intake_draft_seq = qm.intake_draft_seq.wrapping_add(1);
+                        });
                         Ok(())
                     },
                 )
@@ -210,7 +211,10 @@ pub(crate) fn register_controls(store: Store) {
                 .section("Quartermaster")
                 .reveal_by(ids::QUARTERMASTER_OPEN, true)
                 .on_clear(move || {
-                    store.quartermaster.update(|qm| qm.mcp_json_draft.clear());
+                    store.quartermaster.update(|qm| {
+                        qm.mcp_json_draft.clear();
+                        qm.intake_draft_seq = qm.intake_draft_seq.wrapping_add(1);
+                    });
                     Ok(())
                 }),
             );

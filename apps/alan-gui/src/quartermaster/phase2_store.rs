@@ -634,8 +634,11 @@ mod review_selection_tests {
             store.select_instance("boot-remote-qm");
             store.refresh_quartermaster();
 
-            assert!(store.is_remote_boot_key("boot-remote-qm"));
-            assert!(store.quartermaster_bound_is_remote());
+            assert!(!store.boot_uses_canonical_local_store("boot-remote-qm"));
+            assert_eq!(
+                store.quartermaster_local_store_access(),
+                crate::quartermaster::store::LocalStoreAccess::RemoteProxy
+            );
 
             let list_seq = store.quartermaster.with_untracked(|qm| qm.list_request_seq);
             let mut pkg = InstalledPackageView {

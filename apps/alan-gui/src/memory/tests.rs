@@ -438,8 +438,11 @@ fn remote_host_memory_revert_is_rejected_fail_closed_without_running_local_cli()
         store.select_instance("boot-remote-mem");
         store.refresh_memory_ap();
 
-        assert!(store.is_remote_boot_key("boot-remote-mem"));
-        assert!(store.memory_bound_is_remote());
+        assert!(!store.boot_uses_canonical_local_store("boot-remote-mem"));
+        assert_eq!(
+            store.memory_local_store_access(),
+            crate::quartermaster::store::LocalStoreAccess::RemoteProxy
+        );
 
         let doc_seq = store.memory.with_untracked(|m| m.doc_request_seq);
         store.apply_memory_update(super::types::MemoryUpdate::DocumentLoaded {

@@ -828,6 +828,8 @@ pub struct QuartermasterState {
     pub install_name_draft: String,
     pub mcp_json_draft: String,
     pub mcp_allow_network: bool,
+    pub intake_draft_seq: u64,
+    pub pending_intake_submit: Option<(InstallSourceTab, u64)>,
     pub stage_preview: Vec<StagePreviewItem>,
     pub stage_error: Option<String>,
     pub secret_target_id: Option<String>,

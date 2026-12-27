@@ -322,4 +322,383 @@ mod composer_cache_tests {
             );
         });
     }
+
+    #[test]
+    fn local_vm_and_isolated_hosts_fail_closed_while_canonical_local_hosts_pass() {
+        use crate::quartermaster::store::LocalStoreAccess;
+
+        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            crate::desktop::install(store);
+            (view(), store)
+        });
+
+        harness.with_agent(move |_| {
+            // 1. Local VM Workstation: isolated `runtime_dir` + `headless` owner_kind (BOTH without
+            //    and with `workstation.status` populated) MUST classify as `IsolatedHost` and fail closed.
+            let mut vm = crate::agent_bridge::tests::mock_live_instance(
+                "boot-vm-isolated",
+                "/agent/1",
+                "/agent/1",
+            );
+            vm.candidate.runtime_dir = std::path::PathBuf::from("/tmp/alan-vm-501-dev");
+            vm.candidate.status.owner_kind = "headless".into();
+            store.instances.set(vec![vm.clone()]);
+            store.select_instance("boot-vm-isolated");
+            store.refresh_quartermaster();
+            store.refresh_memory_ap();
+
+            // Without `workstation.status` populated yet:
+            assert!(!store.boot_uses_canonical_local_store("boot-vm-isolated"));
+            assert_eq!(
+                store.quartermaster_local_store_access(),
+                LocalStoreAccess::IsolatedHost
+            );
+            assert_eq!(
+                store.memory_local_store_access(),
+                LocalStoreAccess::IsolatedHost
+            );
+
+            // With `workstation.status` populated:
+            store.workstation.update(|w| {
+                w.status = Some(crate::workstation::WorkstationStatusReport {
+                    boot_id: Some("boot-vm-isolated".into()),
+                    endpoint_dir: Some(vm.candidate.runtime_dir.clone()),
+                    ..Default::default()
+                });
+            });
+            assert!(!store.boot_uses_canonical_local_store("boot-vm-isolated"));
+            assert_eq!(
+                store.quartermaster_local_store_access(),
+                LocalStoreAccess::IsolatedHost
+            );
+            assert_eq!(
+                store.memory_local_store_access(),
+                LocalStoreAccess::IsolatedHost
+            );
+
+            // Quartermaster secret save MUST fail closed without running local CLI and wipe draft.
+            store.quartermaster.update(|qm| {
+                qm.secret_target_id = Some("github-token".into());
+                qm.secret_draft = "ghp_vm_secret".into();
+            });
+            store.save_quartermaster_secret("github-token".into(), "ghp_vm_secret".into());
+            store.quartermaster.with_untracked(|qm| {
+                assert!(!qm.mutating);
+                assert!(qm.secret_draft.is_empty());
+                assert_eq!(qm.secret_target_id, None);
+            });
+            assert!(
+                store
+                    .toast
+                    .get_untracked()
+                    .is_some_and(|(msg, ok)| !ok && msg.contains("Isolated/VM Host secrets")),
+                "expected Isolated/VM Host secret fail-closed toast"
+            );
+
+            // Memory revert MUST fail closed without running local CLI.
+            store.toast.set(None);
+            store.revert_memory("default".into(), "USER.md".into());
+            assert!(!store.cli_busy.get_untracked());
+            assert!(
+                store
+                    .toast
+                    .get_untracked()
+                    .is_some_and(|(msg, ok)| !ok && msg.contains("Isolated/VM Host memory")),
+                "expected Isolated/VM Host memory revert fail-closed toast"
+            );
+
+            // 2. Explicit `owner_kind = "isolated"` (and unknown owner_kind) fail closed even at canonical dir.
+            if let Some(canon_dir) = crate::discovery::canonical_runtime_dir() {
+                let mut isolated_canon = crate::agent_bridge::tests::mock_live_instance(
+                    "boot-isolated-owner",
+                    "/agent/2",
+                    "/agent/2",
+                );
+                isolated_canon.candidate.runtime_dir = canon_dir.clone();
+                isolated_canon.candidate.status.owner_kind = "isolated".into();
+
+                // 3. Canonical local `alan host serve` (`owner_kind = "headless"` at canonical dir, not VM)
+                //    and `desktop_app` ARE permitted (`CanonicalLocal`).
+                let mut host_serve = crate::agent_bridge::tests::mock_live_instance(
+                    "boot-canonical-headless",
+                    "/agent/3",
+                    "/agent/3",
+                );
+                host_serve.candidate.runtime_dir = canon_dir.clone();
+                host_serve.candidate.status.owner_kind = "headless".into();
+
+                let mut desktop = crate::agent_bridge::tests::mock_live_instance(
+                    "boot-canonical-desktop",
+                    "/agent/4",
+                    "/agent/4",
+                );
+                desktop.candidate.runtime_dir = canon_dir;
+                desktop.candidate.status.owner_kind = "desktop_app".into();
+
+                store
+                    .instances
+                    .update(|list| list.extend([isolated_canon, host_serve, desktop]));
+                assert!(!store.boot_uses_canonical_local_store("boot-isolated-owner"));
+                assert_eq!(
+                    store.local_store_access_for_boot("boot-isolated-owner", false),
+                    LocalStoreAccess::IsolatedHost
+                );
+                assert!(store.boot_uses_canonical_local_store("boot-canonical-headless"));
+                assert!(store.boot_uses_canonical_local_store("boot-canonical-desktop"));
+            }
+        });
+    }
+
+    #[test]
+    fn package_revision_change_invalidates_stale_manual_and_reloads_new_revision() {
+        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            crate::desktop::install(store);
+            (view(), store)
+        });
+
+        harness.with_agent(move |_| {
+            let mut rx = store.record_intents();
+            let host =
+                crate::agent_bridge::tests::mock_live_instance("boot-rev", "/agent/1", "/agent/1");
+            store.instances.set(vec![host]);
+            store.select_instance("boot-rev");
+            store.open_quartermaster();
+
+            let seq1 = store.quartermaster.with_untracked(|qm| qm.list_request_seq);
+            let pkg_v1 = mk_pkg("github", "SKILL.md");
+            store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
+                key: "boot-rev".into(),
+                request_seq: seq1,
+                packages: vec![pkg_v1],
+            });
+            let man_seq_v1 = store
+                .quartermaster
+                .with_untracked(|qm| qm.manual_request_seq);
+            store.apply_quartermaster_update(QuartermasterUpdate::ManualLoaded {
+                key: "boot-rev".into(),
+                request_seq: man_seq_v1,
+                package_id: "github".into(),
+                manual_path: "SKILL.md".into(),
+                content: Ok("# Old rev-1 manual".into()),
+            });
+            while rx.try_recv().is_ok() {}
+            assert_eq!(
+                store
+                    .quartermaster
+                    .with_untracked(|qm| qm.manual_content.clone()),
+                Some("# Old rev-1 manual".into())
+            );
+
+            // Upgrade changes `manifest.revision` from `rev-1` -> `rev-2` (even with empty `installed_ids`).
+            store.refresh_quartermaster_for_boot("boot-rev".into());
+            while rx.try_recv().is_ok() {}
+            let seq2 = store.quartermaster.with_untracked(|qm| qm.list_request_seq);
+            let mut pkg_v2 = mk_pkg("github", "SKILL.md");
+            pkg_v2.manifest.revision = "rev-2".into();
+            store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
+                key: "boot-rev".into(),
+                request_seq: seq2,
+                packages: vec![pkg_v2],
+            });
+
+            // Stale `rev-1` manual content MUST be cleared and a fresh `ReadManual` dispatched.
+            store.quartermaster.with_untracked(|qm| {
+                assert_eq!(qm.manual_content, None);
+                assert!(qm.manual_loading);
+                assert!(qm.manual_request_seq > man_seq_v1);
+            });
+            match rx.try_recv().expect("expected fresh ReadManual for rev-2") {
+                Intent::Quartermaster(qm) => match qm.op {
+                    QuartermasterOp::ReadManual {
+                        request_seq,
+                        package_id,
+                        manual_path,
+                    } => {
+                        assert!(request_seq > man_seq_v1);
+                        assert_eq!(package_id, "github");
+                        assert_eq!(manual_path, "SKILL.md");
+                    }
+                    other => panic!("expected ReadManual, got {other:?}"),
+                },
+                other => panic!("expected Quartermaster intent, got {other:?}"),
+            }
+
+            // A late `rev-1` ManualLoaded with the old seq is dropped cleanly.
+            store.apply_quartermaster_update(QuartermasterUpdate::ManualLoaded {
+                key: "boot-rev".into(),
+                request_seq: man_seq_v1,
+                package_id: "github".into(),
+                manual_path: "SKILL.md".into(),
+                content: Ok("# Stale rev-1 delayed reply".into()),
+            });
+            assert_eq!(
+                store
+                    .quartermaster
+                    .with_untracked(|qm| qm.manual_content.clone()),
+                None
+            );
+        });
+    }
+
+    #[test]
+    fn intake_draft_edited_or_tab_switched_while_install_pending_survives_op_result() {
+        use crate::quartermaster::types::InstallSourceTab;
+
+        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            crate::desktop::install(store);
+            (view(), store)
+        });
+
+        harness.with_agent(move |_| {
+            let host = crate::agent_bridge::tests::mock_live_instance(
+                "boot-intake",
+                "/agent/1",
+                "/agent/1",
+            );
+            store.instances.set(vec![host]);
+            store.select_instance("boot-intake");
+            store.open_quartermaster();
+            store.open_quartermaster_install(InstallSourceTab::McpJson);
+
+            // 1. Submit MCP JSON import, then edit draft BEFORE OpResult arrives -> draft + sheet survive!
+            store.quartermaster.update(|qm| {
+                qm.mcp_json_draft = r#"{"mcpServers":{"first":{}}}"#.into();
+                qm.intake_draft_seq = qm.intake_draft_seq.wrapping_add(1);
+            });
+            store.import_quartermaster_mcp_json(r#"{"mcpServers":{"first":{}}}"#.into(), false);
+            store.quartermaster.update(|qm| {
+                qm.mcp_json_draft = r#"{"mcpServers":{"second":{}}}"#.into();
+                qm.intake_draft_seq = qm.intake_draft_seq.wrapping_add(1);
+            });
+            store.apply_quartermaster_update(QuartermasterUpdate::OpResult {
+                key: "boot-intake".into(),
+                ok: true,
+                message: "Imported first".into(),
+                installed_ids: vec!["first".into()],
+                refresh: false,
+            });
+            store.quartermaster.with_untracked(|qm| {
+                assert!(
+                    qm.install_open,
+                    "edited intake sheet must stay open after prior import completes"
+                );
+                assert_eq!(qm.mcp_json_draft, r#"{"mcpServers":{"second":{}}}"#);
+            });
+
+            // 2. Submit MCP JSON import, then switch tab to LocalDir while pending -> tab + draft survive!
+            store.import_quartermaster_mcp_json(r#"{"mcpServers":{"second":{}}}"#.into(), false);
+            store.quartermaster.update(|qm| {
+                qm.install_tab = InstallSourceTab::LocalDir;
+                qm.install_dir_draft = "/tmp/next-pkg".into();
+                qm.intake_draft_seq = qm.intake_draft_seq.wrapping_add(1);
+            });
+            store.apply_quartermaster_update(QuartermasterUpdate::OpResult {
+                key: "boot-intake".into(),
+                ok: true,
+                message: "Imported second".into(),
+                installed_ids: vec!["second".into()],
+                refresh: false,
+            });
+            store.quartermaster.with_untracked(|qm| {
+                assert!(qm.install_open);
+                assert_eq!(qm.install_tab, InstallSourceTab::LocalDir);
+                assert_eq!(qm.install_dir_draft, "/tmp/next-pkg");
+            });
+
+            // 3. Unedited submission DOES clear its matching draft and closes the sheet cleanly.
+            store.install_quartermaster_dir(std::path::PathBuf::from("/tmp/next-pkg"), None);
+            store.apply_quartermaster_update(QuartermasterUpdate::OpResult {
+                key: "boot-intake".into(),
+                ok: true,
+                message: "Installed next-pkg".into(),
+                installed_ids: vec!["next-pkg".into()],
+                refresh: false,
+            });
+            store.quartermaster.with_untracked(|qm| {
+                assert!(!qm.install_open);
+                assert!(qm.install_dir_draft.is_empty());
+                assert_eq!(qm.mcp_json_draft, r#"{"mcpServers":{"second":{}}}"#);
+            });
+        });
+    }
+
+    #[test]
+    fn saved_binding_edits_preserve_boot_effective_grants_until_fresh_host_boot() {
+        let mk_active = |access: MountAccess, allow_network: bool| InstalledPackageView {
+            id: "github".into(),
+            manifest: PackageManifestDoc {
+                id: "github".into(),
+                revision: "rev-1".into(),
+                ..Default::default()
+            },
+            binding: PackageBindingDoc {
+                package_id: "github".into(),
+                mode: BindingMode::Active,
+                access,
+                allow_network,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            crate::desktop::install(store);
+            (super::super::inspector::render_inspector(store), store)
+        });
+        harness.with_agent(move |_| {
+            let boot1 =
+                crate::agent_bridge::tests::mock_live_instance("boot-1", "/agent/1", "/agent/1");
+            let boot2 =
+                crate::agent_bridge::tests::mock_live_instance("boot-2", "/agent/2", "/agent/2");
+            store.instances.set(vec![boot1, boot2]);
+            store.select_instance("boot-1");
+            store.refresh_quartermaster();
+
+            let initial = mk_active(MountAccess::ReadWrite, true);
+            let seq1 = store.quartermaster.with_untracked(|qm| qm.list_request_seq);
+            store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
+                key: "boot-1".into(),
+                request_seq: seq1,
+                packages: vec![initial.clone()],
+            });
+            assert!(
+                store
+                    .quartermaster
+                    .with_untracked(|qm| qm.pending_restart_diff(&initial).is_none())
+            );
+
+            let restricted = mk_active(MountAccess::ReadOnly, false);
+            store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
+                key: "boot-1".into(),
+                request_seq: seq1,
+                packages: vec![restricted.clone()],
+            });
+            let (eff, saved) = store
+                .quartermaster
+                .with_untracked(|qm| qm.pending_restart_diff(&restricted))
+                .expect("saved grant edit on running Host must report pending restart diff");
+            assert_eq!(
+                eff.as_ref().map(|e| e.summary()),
+                Some("Active · ReadWrite · Network allowed".into())
+            );
+            assert_eq!(saved.summary(), "Active · ReadOnly · Confined");
+
+            store.refresh_quartermaster_for_boot("boot-2".into());
+            let seq2 = store.quartermaster.with_untracked(|qm| qm.list_request_seq);
+            store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
+                key: "boot-2".into(),
+                request_seq: seq2,
+                packages: vec![restricted.clone()],
+            });
+            assert!(
+                store
+                    .quartermaster
+                    .with_untracked(|qm| qm.pending_restart_diff(&restricted).is_none())
+            );
+        });
+        harness.flush_tasks();
+    }
 }

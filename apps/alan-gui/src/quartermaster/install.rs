@@ -33,6 +33,7 @@ pub(super) fn render_install(store: Store) -> View {
             move || {
                 store.quartermaster.update(|qm| {
                     qm.install_tab = tab;
+                    qm.intake_draft_seq = qm.intake_draft_seq.wrapping_add(1);
                     qm.stage_preview.clear();
                     qm.stage_error = None;
                 });
@@ -75,9 +76,10 @@ pub(super) fn render_install(store: Store) -> View {
                                     store.quartermaster.with(|qm| qm.install_dir_draft.clone())
                                 })
                                 .on_change(move |v: &str| {
-                                    store
-                                        .quartermaster
-                                        .update(|qm| qm.install_dir_draft = v.to_string());
+                                    store.quartermaster.update(|qm| {
+                                        qm.install_dir_draft = v.to_string();
+                                        qm.intake_draft_seq = qm.intake_draft_seq.wrapping_add(1);
+                                    });
                                 }),
                         ),
                 )
@@ -109,9 +111,10 @@ pub(super) fn render_install(store: Store) -> View {
                                     store.quartermaster.with(|qm| qm.install_name_draft.clone())
                                 })
                                 .on_change(move |v: &str| {
-                                    store
-                                        .quartermaster
-                                        .update(|qm| qm.install_name_draft = v.to_string());
+                                    store.quartermaster.update(|qm| {
+                                        qm.install_name_draft = v.to_string();
+                                        qm.intake_draft_seq = qm.intake_draft_seq.wrapping_add(1);
+                                    });
                                 }),
                         ),
                 ),
@@ -167,9 +170,10 @@ pub(super) fn render_install(store: Store) -> View {
                         p.bind_text_input(inp)
                     } else {
                         inp.on_change(move |v: &str| {
-                            store
-                                .quartermaster
-                                .update(|qm| qm.mcp_json_draft = v.to_string());
+                            store.quartermaster.update(|qm| {
+                                qm.mcp_json_draft = v.to_string();
+                                qm.intake_draft_seq = qm.intake_draft_seq.wrapping_add(1);
+                            });
                         })
                     }
                 }),
@@ -185,14 +189,20 @@ pub(super) fn render_install(store: Store) -> View {
                             "Offline",
                             move || store.quartermaster.with(|qm| !qm.mcp_allow_network),
                             move || {
-                                store.quartermaster.update(|qm| qm.mcp_allow_network = false);
+                                store.quartermaster.update(|qm| {
+                                    qm.mcp_allow_network = false;
+                                    qm.intake_draft_seq = qm.intake_draft_seq.wrapping_add(1);
+                                });
                             },
                         ))
                         .child(segment(
                             "Declares network",
                             move || store.quartermaster.with(|qm| qm.mcp_allow_network),
                             move || {
-                                store.quartermaster.update(|qm| qm.mcp_allow_network = true);
+                                store.quartermaster.update(|qm| {
+                                    qm.mcp_allow_network = true;
+                                    qm.intake_draft_seq = qm.intake_draft_seq.wrapping_add(1);
+                                });
                             },
                         )),
                 )
@@ -205,6 +215,7 @@ pub(super) fn render_install(store: Store) -> View {
                     store.quartermaster.update(|qm| {
                         qm.mcp_json_draft = SAMPLE_MCP_JSON.to_string();
                         qm.mcp_allow_network = false;
+                        qm.intake_draft_seq = qm.intake_draft_seq.wrapping_add(1);
                     });
                     store.stage_quartermaster_mcp_json(SAMPLE_MCP_JSON.to_string(), false);
                 }))

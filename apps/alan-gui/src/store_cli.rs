@@ -519,14 +519,27 @@ impl Store {
             )));
             return;
         };
-        if self.is_remote_boot_key(&boot_key) {
-            self.toast.set(Some((
-                format!(
-                    "Remote Host memory cannot be reverted from this machine — run `alan memory revert {target}` directly on the remote Host."
-                ),
-                false,
-            )));
-            return;
+        match self.local_store_access_for_boot(&boot_key, false) {
+            crate::quartermaster::store::LocalStoreAccess::CanonicalLocal => {}
+            crate::quartermaster::store::LocalStoreAccess::RemoteProxy => {
+                self.toast.set(Some((
+                    format!(
+                        "Remote Host memory cannot be reverted from this machine — run `alan memory revert {target}` directly on the remote Host."
+                    ),
+                    false,
+                )));
+                return;
+            }
+            crate::quartermaster::store::LocalStoreAccess::IsolatedHost => {
+                self.toast.set(Some((
+                    format!(
+                        "Isolated/VM Host memory cannot be reverted via the local canonical store — run `alan memory revert {target}` inside that Host's environment."
+                    ),
+                    false,
+                )));
+                return;
+            }
+            crate::quartermaster::store::LocalStoreAccess::Unavailable => return,
         }
         let store = *self;
         store.cli_busy.set(true);

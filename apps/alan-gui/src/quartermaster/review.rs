@@ -533,24 +533,74 @@ pub(super) fn capability_diff_card(
     col
 }
 
+const INITIAL_DIFF_LINES: usize = 120;
+
+/// Returns `(visible_lines, total_lines)` for a manual unified diff; never silently drops lines
+/// when `expanded` is `true` or when the diff fits within `INITIAL_DIFF_LINES`.
+pub(super) fn visible_diff_lines(diff: &str, expanded: bool) -> (Vec<&str>, usize) {
+    let all: Vec<&str> = diff.lines().collect();
+    let total = all.len();
+    if expanded || total <= INITIAL_DIFF_LINES {
+        (all, total)
+    } else {
+        (all.into_iter().take(INITIAL_DIFF_LINES).collect(), total)
+    }
+}
+
 fn manual_diffs_card(manual_diffs: &[ManualFileDiffDto]) -> View {
     let mut col = column()
         .gap(px(8.0))
         .child(body("/man Manual Diffs").font_weight(FontWeight::SEMIBOLD));
     for m in manual_diffs {
-        let mut lines_col = column().gap(px(1.0));
-        for line in m.unified_diff.lines().take(120) {
-            let color = if line.starts_with('+') && !line.starts_with("+++") {
-                ink::run
-            } else if line.starts_with('-') && !line.starts_with("---") {
-                ink::danger
-            } else if line.starts_with("@@") {
-                ink::accent
-            } else {
-                ink::muted
-            };
-            lines_col = lines_col.child(mono_small(line.to_string()).text_color(color));
-        }
+        let expanded = signal(false);
+        let diff_text = m.unified_diff.clone();
+        let total_lines = m.unified_diff.lines().count();
+        let truncated_by_default = total_lines > INITIAL_DIFF_LINES;
+        let diff_body = dynamic(move || {
+            let is_exp = expanded.get();
+            let (lines, total) = visible_diff_lines(&diff_text, is_exp);
+            let mut lines_col = column().gap(px(1.0));
+            for line in lines {
+                let color = if line.starts_with('+') && !line.starts_with("+++") {
+                    ink::run
+                } else if line.starts_with('-') && !line.starts_with("---") {
+                    ink::danger
+                } else if line.starts_with("@@") {
+                    ink::accent
+                } else {
+                    ink::muted
+                };
+                lines_col = lines_col.child(mono_small(line.to_string()).text_color(color));
+            }
+            if truncated_by_default {
+                let notice = if is_exp {
+                    format!("Showing all {total} lines")
+                } else {
+                    format!("Showing {INITIAL_DIFF_LINES} of {total} lines")
+                };
+                let btn_label = if is_exp {
+                    "Collapse diff".to_string()
+                } else {
+                    format!("Show all {total} lines")
+                };
+                lines_col = lines_col.child(
+                    row()
+                        .pt(px(6.0))
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(caption(notice))
+                        .child(button_sized(
+                            btn_label,
+                            Tone::Plain,
+                            BtnSize::Xs,
+                            move || {
+                                expanded.set(!is_exp);
+                            },
+                        )),
+                );
+            }
+            lines_col
+        });
         col = col.child(
             column()
                 .p(px(8.0))
@@ -566,8 +616,43 @@ fn manual_diffs_card(manual_diffs: &[ManualFileDiffDto]) -> View {
                             m.status, m.added_lines, m.removed_lines
                         ))),
                 )
-                .child(lines_col),
+                .child(diff_body),
         );
     }
     col
+}
+
+#[cfg(test)]
+mod diff_viewer_tests {
+    use super::*;
+
+    #[test]
+    fn manual_diff_viewer_exposes_lines_beyond_120_when_expanded() {
+        let diff: String = (1..=160)
+            .map(|i| format!("+line-{i:03}-content"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let (collapsed, total) = visible_diff_lines(&diff, false);
+        assert_eq!(total, 160);
+        assert_eq!(collapsed.len(), INITIAL_DIFF_LINES);
+        assert!(!collapsed.contains(&"+line-150-content"));
+
+        let (expanded, total_exp) = visible_diff_lines(&diff, true);
+        assert_eq!(total_exp, 160);
+        assert_eq!(expanded.len(), 160);
+        assert_eq!(expanded[149], "+line-150-content");
+
+        // Ensure `manual_diffs_card` renders cleanly with >120-line diffs.
+        let dto = ManualFileDiffDto {
+            path: "skill/SKILL.md".into(),
+            status: "modified".into(),
+            unified_diff: diff,
+            added_lines: 160,
+            removed_lines: 0,
+        };
+        let (mut harness, ()) =
+            nsh_ui_sdk::AgentCoreHarness::mount_with(move || (manual_diffs_card(&[dto]), ()));
+        harness.flush_tasks();
+    }
 }
