@@ -651,3 +651,50 @@ async fn ota_unconfigured_fails_closed_and_mismatched_bundle_id_is_rejected() {
     let err = configured.apply_ota_manifest(&spoofed).unwrap_err();
     assert!(err.to_string().contains("bundle-identifier"), "{err}");
 }
+
+#[tokio::test]
+async fn foreground_poll_recovers_without_a_manual_refresh_after_transport_loss() {
+    let fs = Arc::new(MemFs::writable());
+    let agent = Fid::new(42);
+    fs.create(Fid::ROOT, agent, "agent", FileKind::Dir)
+        .await
+        .unwrap();
+    let disconnects = Arc::new(AtomicUsize::new(0));
+    let mut controller = AlanIosController::new(
+        Arc::new(HostStubPlatform::default()),
+        Arc::new(TestConnector {
+            fs: fs.clone(),
+            disconnects: disconnects.clone(),
+        }),
+        "Phone",
+        None,
+    );
+    controller.set_paired_host(sample_paired_host());
+    controller.connect_or_reattach().await.unwrap();
+    // The mandatory /agent read fails during an established session.
+    fs.remove(agent).await.unwrap();
+    assert!(controller.poll_refresh_once().await.is_err());
+    assert_eq!(disconnects.load(Ordering::SeqCst), 1);
+    assert_eq!(controller.session().lease_id.as_deref(), Some("lease-test"));
+    fs.create(Fid::ROOT, agent, "agent", FileKind::Dir)
+        .await
+        .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let dispatch = crate::spawn_controller_bridge(
+        controller,
+        Arc::new(move |s| {
+            let _ = tx.send(s.transport_state);
+        }),
+    );
+    use crate::remote_client::TransportState;
+    assert!(matches!(
+        rx.recv().await,
+        Some(TransportState::Offline { .. })
+    ));
+    let state = tokio::time::timeout(Duration::from_secs(7), rx.recv()).await;
+    dispatch(UiAction::DisconnectHost);
+    assert!(
+        matches!(state, Ok(Some(TransportState::Connected { .. }))),
+        "{state:?}"
+    );
+}
