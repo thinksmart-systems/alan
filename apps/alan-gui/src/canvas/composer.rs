@@ -52,7 +52,17 @@ pub(super) const SLASH_COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("/settings", "Open Settings tile", "Apps", "mod+,"),
 ];
 
-pub(super) fn slash_popover_items(
+fn composer_target_boot_key(store: Store) -> Option<String> {
+    store.focus.get().or_else(|| {
+        store.instances.with(|list| {
+            list.iter()
+                .find(|i| i.link == crate::state::Link::Live)
+                .map(|i| i.key().to_string())
+        })
+    })
+}
+
+pub(crate) fn slash_popover_items(
     store: Store,
     draft: &str,
 ) -> Vec<(String, String, String, String)> {
@@ -102,23 +112,31 @@ pub(super) fn slash_popover_items(
         .filter(|(cmd, _, _, _)| cmd.starts_with(&lower))
         .map(|&(c, d, g, h)| (c.into(), d.into(), g.into(), chrome.format_hint(h)))
         .collect();
-    store.quartermaster.with(|qm| {
-        for pkg in &qm.packages {
-            for manual in &pkg.manual_paths {
-                let slug = manual_skill_slug(&pkg.id, manual);
-                if slug.is_empty() {
-                    continue;
-                }
-                let cmd = format!("/{slug}");
-                if cmd.to_ascii_lowercase().starts_with(&lower)
-                    && !out.iter().any(|(existing, _, _, _)| existing == &cmd)
-                {
-                    let desc = format!("{} ({})", pkg.id, pkg.effective_binding_mode().label());
-                    out.push((cmd, desc, "Manual".into(), format!("${slug}")));
+    if let Some(target_boot) = composer_target_boot_key(store) {
+        store.quartermaster.with(|qm| {
+            let pkgs = qm.packages_by_boot.get(&target_boot).or_else(|| {
+                (qm.bound_boot.as_deref() == Some(target_boot.as_str())).then_some(&qm.packages)
+            });
+            if let Some(pkgs) = pkgs {
+                for pkg in pkgs {
+                    for manual in &pkg.manual_paths {
+                        let slug = manual_skill_slug(&pkg.id, manual);
+                        if slug.is_empty() {
+                            continue;
+                        }
+                        let cmd = format!("/{slug}");
+                        if cmd.to_ascii_lowercase().starts_with(&lower)
+                            && !out.iter().any(|(existing, _, _, _)| existing == &cmd)
+                        {
+                            let desc =
+                                format!("{} ({})", pkg.id, pkg.effective_binding_mode().label());
+                            out.push((cmd, desc, "Manual".into(), format!("${slug}")));
+                        }
+                    }
                 }
             }
-        }
-    });
+        });
+    }
     out.truncate(12);
     out
 }
@@ -491,16 +509,27 @@ pub(super) fn composer(store: Store) -> View {
     let slash_selected = signal(0usize);
     let selected = signal(0usize);
     let editing = signal(false);
-    let packages_requested = std::cell::Cell::new(false);
+    let requested_package_boots: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
     effect(move || {
         let cur = store.draft.get();
+        let target_boot = composer_target_boot_key(store);
         if cur.trim_start().starts_with('/')
-            && store
-                .quartermaster
-                .with_untracked(|qm| qm.packages.is_empty())
-            && !packages_requested.replace(true)
+            && let Some(boot_key) = target_boot
+            && store.is_live_boot_key(&boot_key)
         {
-            store.refresh_quartermaster();
+            let has_cache = store.quartermaster.with_untracked(|qm| {
+                qm.packages_by_boot.contains_key(&boot_key)
+                    || (qm.bound_boot.as_deref() == Some(boot_key.as_str())
+                        && !qm.packages.is_empty())
+            });
+            if !has_cache
+                && requested_package_boots
+                    .borrow_mut()
+                    .insert(boot_key.clone())
+            {
+                store.fetch_quartermaster_packages_for_boot_cache(boot_key);
+            }
         }
         if slash_selected.get_untracked() != 0 {
             spawn(async move {
@@ -872,7 +901,15 @@ mod composer_foundation_tests {
         let (mut harness, store) =
             nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
         harness.with_agent(move |_| {
+            let host = crate::agent_bridge::tests::mock_live_instance(
+                "boot-composer",
+                "/agent/1",
+                "/agent/1",
+            );
+            store.instances.set(vec![host]);
+            store.select_instance("boot-composer");
             store.quartermaster.update(|qm| {
+                qm.bound_boot = Some("boot-composer".into());
                 qm.packages
                     .push(crate::quartermaster::InstalledPackageView {
                         id: "omni-suite".into(),

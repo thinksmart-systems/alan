@@ -310,7 +310,10 @@ fn reject_write(intent: Intent, updates: &mpsc::UnboundedSender<Update>) {
         },
         Intent::Browser(cmd) => Update::Browser(ap_client::reject_intent(cmd, message)),
         Intent::Quartermaster(cmd) => {
-            Update::Quartermaster(crate::quartermaster::ap_client::reject_intent(cmd, message))
+            let Some(upd) = crate::quartermaster::ap_client::reject_intent(cmd, message) else {
+                return;
+            };
+            Update::Quartermaster(upd)
         }
         Intent::Memory(cmd) => {
             Update::Memory(crate::memory::ap_client::reject_intent(cmd, message))

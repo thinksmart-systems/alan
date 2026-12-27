@@ -244,6 +244,25 @@ impl Store {
         }
     }
 
+    /// Fetch installed packages for `key` into the per-Host cache without rebinding or mutating
+    /// Quartermaster's currently displayed Host (used by Composer slash suggestions).
+    pub(crate) fn fetch_quartermaster_packages_for_boot_cache(&self, key: String) {
+        if !self.is_live_boot_key(&key) {
+            return;
+        }
+        self.send(Intent::Quartermaster(QuartermasterIntent {
+            key,
+            op: QuartermasterOp::FetchHostPackages,
+        }));
+    }
+
+    /// Purge cached per-Host package entries when a Host disconnects or detaches.
+    pub(crate) fn clear_quartermaster_host_cache(&self, key: &str) {
+        self.quartermaster.update(|qm| {
+            qm.packages_by_boot.remove(key);
+        });
+    }
+
     /// Refresh `/mnt/package/installed/*` strictly on `key` (preserving the displayed Host).
     pub(crate) fn refresh_quartermaster_for_boot(&self, key: String) {
         if !self.is_live_boot_key(&key) {
@@ -621,11 +640,20 @@ impl Store {
                         qm.manual_loading = true;
                         auto_read = Some((sel_id, first_man));
                     }
+                    qm.packages_by_boot.insert(key, packages.clone());
                     qm.packages = packages;
                 });
                 if let Some((pkg_id, man_path)) = auto_read {
                     self.read_quartermaster_manual(pkg_id, man_path);
                 }
+            }
+            QuartermasterUpdate::HostPackagesLoaded { key, packages } => {
+                if !self.is_live_boot_key(&key) {
+                    return;
+                }
+                self.quartermaster.update(|qm| {
+                    qm.packages_by_boot.insert(key, packages);
+                });
             }
             QuartermasterUpdate::PackagesError {
                 key,
@@ -728,11 +756,15 @@ impl Store {
                 }
             }
             QuartermasterUpdate::EventReceived { key, event } => {
-                let should_refresh = self.quartermaster.with_untracked(|qm| {
-                    self.quartermaster_open.get_untracked()
-                        && qm.bound_boot.as_deref() == Some(key.as_str())
-                        && event.seq > qm.last_event_seq
-                });
+                let (should_refresh_bound, should_refresh_cache) =
+                    self.quartermaster.with_untracked(|qm| {
+                        let is_bound = qm.bound_boot.as_deref() == Some(key.as_str());
+                        let refresh_bound = self.quartermaster_open.get_untracked()
+                            && is_bound
+                            && event.seq > qm.last_event_seq;
+                        let refresh_cache = !is_bound && qm.packages_by_boot.contains_key(&key);
+                        (refresh_bound, refresh_cache)
+                    });
                 self.quartermaster.update(|qm| {
                     if qm.bound_boot.as_deref() == Some(key.as_str())
                         && event.seq > qm.last_event_seq
@@ -740,8 +772,10 @@ impl Store {
                         qm.last_event_seq = event.seq;
                     }
                 });
-                if should_refresh {
+                if should_refresh_bound {
                     self.refresh_quartermaster_for_boot(key);
+                } else if should_refresh_cache {
+                    self.fetch_quartermaster_packages_for_boot_cache(key);
                 }
             }
             QuartermasterUpdate::Phase2(phase2) => {
@@ -848,5 +882,100 @@ mod boot_binding_tests {
             );
         });
         harness.flush_tasks();
+    }
+
+    #[test]
+    fn composer_manual_suggestions_stay_scoped_to_target_host_without_rebinding_quartermaster() {
+        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            crate::desktop::install(store);
+            (view(), store)
+        });
+
+        harness.with_agent(move |_| {
+            let mut rx = store.record_intents();
+            let host_a =
+                crate::agent_bridge::tests::mock_live_instance("boot-a", "/agent/1", "/agent/1");
+            let host_b =
+                crate::agent_bridge::tests::mock_live_instance("boot-b", "/agent/2", "/agent/2");
+            store.instances.set(vec![host_a, host_b]);
+            store.select_instance("boot-a");
+
+            // Quartermaster binds to Host A and loads manual `alpha`.
+            store.open_quartermaster();
+            let seq_a = store.quartermaster.with_untracked(|qm| qm.list_request_seq);
+            let mut pkg_a = mk_active_pkg(
+                "alpha-pkg",
+                BindingMode::Active,
+                MountAccess::ReadOnly,
+                false,
+            );
+            pkg_a.manual_paths = vec!["alpha/SKILL.md".into()];
+            store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
+                key: "boot-a".into(),
+                request_seq: seq_a,
+                packages: vec![pkg_a],
+            });
+            while rx.try_recv().is_ok() {}
+
+            // On Host A, composer suggests `/alpha`.
+            let hits_a = crate::canvas::composer::slash_popover_items(store, "/alp");
+            assert_eq!(hits_a.len(), 1);
+            assert_eq!(hits_a[0].0, "/alpha");
+
+            // Focus switches to Host B while Quartermaster stays bound to Host A.
+            store.select_instance("boot-b");
+            // Before Host B's cache arrives, Host A's `/alpha` MUST NOT leak into Host B's composer.
+            assert!(
+                crate::canvas::composer::slash_popover_items(store, "/alp").is_empty(),
+                "Host A manuals must never appear in Host B's composer"
+            );
+
+            // Background cache fetch for Host B targets Host B without rebinding Quartermaster.
+            store.fetch_quartermaster_packages_for_boot_cache("boot-b".into());
+            match rx.try_recv().expect("expected Host B cache fetch intent") {
+                Intent::Quartermaster(qm) => {
+                    assert_eq!(qm.key, "boot-b");
+                    assert!(matches!(qm.op, QuartermasterOp::FetchHostPackages));
+                }
+                other => panic!("expected Quartermaster FetchHostPackages, got {other:?}"),
+            }
+            assert_eq!(
+                store
+                    .quartermaster
+                    .with_untracked(|qm| qm.bound_boot.clone()),
+                Some("boot-a".into()),
+                "Quartermaster tile must remain bound to Host A"
+            );
+
+            // Host B packages arrive in per-Host cache: Host B composer shows ONLY `/beta`, never `/alpha`.
+            let mut pkg_b = mk_active_pkg(
+                "beta-pkg",
+                BindingMode::Active,
+                MountAccess::ReadOnly,
+                false,
+            );
+            pkg_b.manual_paths = vec!["beta/SKILL.md".into()];
+            store.apply_quartermaster_update(QuartermasterUpdate::HostPackagesLoaded {
+                key: "boot-b".into(),
+                packages: vec![pkg_b],
+            });
+            assert!(crate::canvas::composer::slash_popover_items(store, "/alp").is_empty());
+            let hits_b = crate::canvas::composer::slash_popover_items(store, "/bet");
+            assert_eq!(hits_b.len(), 1);
+            assert_eq!(hits_b[0].0, "/beta");
+            assert_eq!(
+                store
+                    .quartermaster
+                    .with_untracked(|qm| qm.bound_boot.clone()),
+                Some("boot-a".into())
+            );
+            assert_eq!(
+                store
+                    .quartermaster
+                    .with_untracked(|qm| qm.packages.first().map(|p| p.id.clone())),
+                Some("alpha-pkg".into())
+            );
+        });
     }
 }

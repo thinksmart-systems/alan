@@ -790,6 +790,7 @@ impl Store {
             } => self.apply_output_chunk(key, &agent, epoch, end_offset, text),
             Update::Lost { key, reason } => {
                 self.clear_browser_on_disconnect(&key);
+                self.clear_quartermaster_host_cache(&key);
                 self.on_companion_target_lost(&key);
                 self.remote.update(|r| {
                     r.apply_boot_lost(&key, reason.clone());
@@ -799,6 +800,7 @@ impl Store {
             }
             Update::Detached(key) => {
                 self.clear_browser_on_disconnect(&key);
+                self.clear_quartermaster_host_cache(&key);
             }
             Update::Browser(update) => {
                 self.apply_browser_update(update);

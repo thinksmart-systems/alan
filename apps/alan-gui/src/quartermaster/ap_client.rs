@@ -408,9 +408,13 @@ pub(crate) async fn events_tail(
 }
 
 /// Convert a withheld [`QuartermasterIntent`] into a matching failure update so UI flags unblock.
-pub(crate) fn reject_intent(intent: QuartermasterIntent, message: String) -> QuartermasterUpdate {
+pub(crate) fn reject_intent(
+    intent: QuartermasterIntent,
+    message: String,
+) -> Option<QuartermasterUpdate> {
     let QuartermasterIntent { key, op } = intent;
-    match op {
+    let update = match op {
+        QuartermasterOp::FetchHostPackages => return None,
         QuartermasterOp::Refresh { request_seq } => QuartermasterUpdate::PackagesError {
             key,
             request_seq,
@@ -449,7 +453,8 @@ pub(crate) fn reject_intent(intent: QuartermasterIntent, message: String) -> Qua
             installed_ids: Vec::new(),
             refresh: false,
         },
-    }
+    };
+    Some(update)
 }
 
 /// Handle one [`QuartermasterIntent`] inside the attached `aP` worker loop.
@@ -461,17 +466,26 @@ pub(crate) async fn handle_intent(
 ) {
     let QuartermasterIntent { key, op } = intent;
     if key != session.boot_id {
-        let _ = updates.send(Update::Quartermaster(QuartermasterUpdate::OpResult {
-            key,
-            ok: false,
-            message: "Attached Alan Host changed before Quartermaster operation.".into(),
-            installed_ids: Vec::new(),
-            refresh: false,
-        }));
+        if !matches!(op, QuartermasterOp::FetchHostPackages) {
+            let _ = updates.send(Update::Quartermaster(QuartermasterUpdate::OpResult {
+                key,
+                ok: false,
+                message: "Attached Alan Host changed before Quartermaster operation.".into(),
+                installed_ids: Vec::new(),
+                refresh: false,
+            }));
+        }
         return;
     }
 
     match op {
+        QuartermasterOp::FetchHostPackages => {
+            if let Ok(packages) = read_installed_packages(&session.shell).await {
+                let _ = updates.send(Update::Quartermaster(
+                    QuartermasterUpdate::HostPackagesLoaded { key, packages },
+                ));
+            }
+        }
         QuartermasterOp::Refresh { request_seq } => {
             match read_installed_packages(&session.shell).await {
                 Ok(packages) => {

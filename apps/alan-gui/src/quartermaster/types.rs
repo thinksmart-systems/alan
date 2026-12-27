@@ -807,6 +807,7 @@ pub use super::store::EffectiveBindingSnapshot;
 pub struct QuartermasterState {
     pub bound_boot: Option<String>,
     pub packages: Vec<InstalledPackageView>,
+    pub packages_by_boot: std::collections::BTreeMap<String, Vec<InstalledPackageView>>,
     pub boot_snapshot_captured: bool,
     pub effective_at_boot: std::collections::BTreeMap<String, EffectiveBindingSnapshot>,
     pub loading: bool,
@@ -899,6 +900,9 @@ pub enum QuartermasterOp {
     Refresh {
         request_seq: u64,
     },
+    /// Background read of `/mnt/package/installed/*` for a Host-scoped cache (e.g. Composer
+    /// slash manual suggestions) without rebinding or mutating Quartermaster's displayed Host.
+    FetchHostPackages,
     ReadManual {
         request_seq: u64,
         package_id: String,
@@ -940,6 +944,10 @@ pub enum QuartermasterUpdate {
     PackagesLoaded {
         key: String,
         request_seq: u64,
+        packages: Vec<InstalledPackageView>,
+    },
+    HostPackagesLoaded {
+        key: String,
         packages: Vec<InstalledPackageView>,
     },
     PackagesError {
