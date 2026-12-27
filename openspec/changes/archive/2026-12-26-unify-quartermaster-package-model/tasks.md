@@ -15,6 +15,6 @@
 - [x] 3.3 Add behavior-driven tests covering v2 composable packages, v1/`SKILL.md`/`mcp.json` import normalization, 5-driver validation (including `decisions_native`), mandatory `mcp2fs` `ro`/`rw` enforcement, `unpinned_runner` flagging, three-state binding migration, and `/mnt/package` `aP` walk/read/stream/commit-on-clunk behavior.
 
 ## 4. Verification, PR Review & Archive Readiness
-- [ ] 4.1 Run `just openspec-check`, `just guard-host-source-boundaries`, `just lock-discipline`, `just deny`, `just quality`, and `just test`.
-- [ ] 4.2 Open PR with real `Operated runtime:` evidence, pass CI and `@codex review`.
-- [ ] 4.3 After merge, sync delta specs into `openspec/specs/package-management-contract/spec.md` and `openspec/specs/mcp2fs-and-metrics-fileserver/spec.md`, and archive under `openspec/changes/archive/YYYY-MM-DD-unify-quartermaster-package-model/`.
+- [x] 4.1 Run `just openspec-check`, `just guard-host-source-boundaries`, `just lock-discipline`, `just deny`, `just quality`, and `just test`.
+- [x] 4.2 Open PR with real `Operated runtime:` evidence, pass CI and `@codex review`.
+- [x] 4.3 After merge, sync delta specs into `openspec/specs/package-management-contract/spec.md` and `openspec/specs/mcp2fs-and-metrics-fileserver/spec.md`, and archive under `openspec/changes/archive/2026-12-26-unify-quartermaster-package-model/`.

@@ -4,26 +4,36 @@
 
 Defines the `mcp2fs` file-server bridge, read-only `/mnt/metrics` telemetry surface, per-workstream
 least-privilege mount allowlists, and Vertex AI catalog / optional `/mnt/media` alignment under
-Alan's existing `kind = "fileserver"` model.
+Alan's unified composable `Package` (`services`) model.
 
 ## Requirements
 
 ### Requirement: MCP servers project as on-demand `aP` file trees under `/mnt/mcp/<server>/`
-Alan SHALL provide an `mcp2fs` `FileServer` adapter that mounts Quartermaster-managed MCP servers
-under `/mnt/mcp/<server>/` exposing `README`, `status`, `tools/<name>/schema.json`, `call`, and
-`events` with zero startup prompt schema injection, and SHALL enforce existing policy and HITE
-approval gates on every `call` write.
+Alan SHALL mount every Quartermaster-managed MCP service exclusively through
+`mcp2fs` at `/mnt/mcp/<server>/` (`README`, `status`, `tools/<name>/schema.json`,
+`call`, `events`) with zero startup prompt schema injection, retiring direct
+prompt-injected MCP tool registration. `ReadOnly` mounts SHALL permit discovery
+only, and `ReadWrite` mounts SHALL enforce active policy and HITE approval
+gates on every `call` write.
 
 #### Scenario: Zero startup prompt bloat with mounted MCP servers
-- **WHEN** multiple MCP servers are installed and mounted in `mcp2fs` mode
-- **THEN** the Agent Process starts without injecting those MCP tool schemas into its system prompt
-- **AND** the agent discovers tools on demand by listing `/mnt/mcp/<server>/tools` and reading
-  `tools/<name>/schema.json`
+- **WHEN** one or more Quartermaster MCP services are activated
+- **THEN** the Agent Process starts without injecting MCP tool schemas into its
+  system prompt
+- **AND** the agent discovers tools on demand via `/mnt/catalog` and
+  `/mnt/mcp/<server>/tools/<name>/schema.json`
 
 #### Scenario: Policy gate applies to `/mnt/mcp/<server>/call`
-- **WHEN** an agent writes a tool invocation request to `/mnt/mcp/<server>/call`
-- **THEN** Alan evaluates the invocation through the active policy and HITE Yield gate before
-  forwarding it to the MCP process
+- **WHEN** `/mnt/mcp/<server>/` is mounted `ReadWrite` and an agent writes a
+  tool invocation request to `/mnt/mcp/<server>/call`
+- **THEN** Alan evaluates the invocation through the active policy and HITE
+  Yield gate before forwarding it to the MCP process
+
+#### Scenario: ReadOnly mount denies MCP call writes
+- **WHEN** `/mnt/mcp/<server>/` is mounted `ReadOnly` and a caller attempts to
+  write `/mnt/mcp/<server>/call`
+- **THEN** the namespace rejects the write fail-closed while keeping `README`,
+  `status`, and `tools/<name>/schema.json` readable
 
 ### Requirement: Live telemetry projects as a read-only FileServer at `/mnt/metrics`
 `AlanOsHost` SHALL mount a read-only `MetricsFileServer` at `/mnt/metrics` exposing

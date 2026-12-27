@@ -1,6 +1,6 @@
 # Unified Quartermaster Package Model, First-Class Desktop App, and Signed Remote Distribution
 
-Status: Accepted direction, 2026-12-25. Amends
+Status: Implemented, 2026-12-27 (merged via PRs [#1582](https://github.com/thinksmart-systems/alan/pull/1582), [#1584](https://github.com/thinksmart-systems/alan/pull/1584), and [#1600](https://github.com/thinksmart-systems/alan/pull/1600); OpenSpec changes synchronized and archived). Amends
 [ADR-0030](0030-quartermaster-package-management.md),
 [ADR-0061](0061-terminal-native-os-boundary-quartermaster-and-first-party-providers.md) Section 3,
 [ADR-0064](0064-file-tree-native-alan-gui-direction.md),
@@ -14,8 +14,8 @@ Status: Accepted direction, 2026-12-25. Amends
 [ADR-0065](0065-file-native-provider-accounts-quotas-and-routing.md),
 [ADR-0069](0069-app-fileserver-and-thin-ap-client.md), and
 [ADR-0073](0073-workstation-host-personal-root-and-reverse-terminal.md).
-Delivery is tracked in OpenSpec. Existing canonical contracts remain in force
-until their respective changes are implemented and synchronized.
+Canonical contracts are synchronized in `openspec/specs/` and all three delivery
+changes are archived with verification records under `openspec/changes/archive/`.
 
 ## Problem
 
@@ -263,9 +263,9 @@ changes and verification evidence (honoring the
 
 | Phase | OpenSpec owner | Observable Exit Condition |
 | --- | --- | --- |
-| **Phase 1A** | [`unify-quartermaster-package-model`](../../openspec/changes/unify-quartermaster-package-model/proposal.md) | Existing first-party packages, bare `SKILL.md` imports, and `mcp.json` imports install under one unified composable model with zero mutually exclusive `kind` branches and zero prompt-injected MCP tools; `/bin/q` and `aP` clients read/write the full `/mnt/package` tree cleanly; all five built-in `ProtocolDriver`s (including `decisions_native`) are aligned. |
-| **Phase 1B** | [`add-quartermaster-and-memory-desktop-apps`](../../openspec/changes/add-quartermaster-and-memory-desktop-apps/proposal.md) | Users install, inspect, read `/man` manuals, manage `Catalog|Manuals|Active` grants and Host secrets in the `Quartermaster` Desktop Tile over pure `aP`, jump from a package directly to its `/mnt/<id>` in `Namespace`, search memory in the `Memory` Desktop Tile, and `Settings` contains zero `EXTENSIONS` tabs (with `Integrations` renamed `External Clients` under `System`). |
-| **Phase 2** | [`add-signed-quartermaster-remote-distribution`](../../openspec/changes/add-signed-quartermaster-remote-distribution/proposal.md) | Remote install/upgrade from a signed Tap verifies offline-rooted signatures and pins `tree_sha256` in `q.lock` with zero install-time execution; forged, rolled-back, or typosquatted packages fail closed; capability-expanding upgrades pause for human Permission-Diff re-approval; Agent-initiated installs require human confirmation. |
+| **Phase 1A** | [`unify-quartermaster-package-model`](../../openspec/changes/archive/2026-12-26-unify-quartermaster-package-model/proposal.md) ([verification](../../openspec/changes/archive/2026-12-26-unify-quartermaster-package-model/verification.md)) | **Implemented (PR #1584).** Existing first-party packages, bare `SKILL.md` imports, and `mcp.json` imports install under one unified composable model with zero mutually exclusive `kind` branches and zero prompt-injected MCP tools; `/bin/q` and `aP` clients read/write the full `/mnt/package` tree cleanly; all five built-in `ProtocolDriver`s (including `decisions_native`) are aligned. |
+| **Phase 1B** | [`add-quartermaster-and-memory-desktop-apps`](../../openspec/changes/archive/2026-12-26-add-quartermaster-and-memory-desktop-apps/proposal.md) ([verification](../../openspec/changes/archive/2026-12-26-add-quartermaster-and-memory-desktop-apps/verification.md)) | **Implemented (PR #1600).** Users install, inspect, read `/man` manuals, manage `Catalog|Manuals|Active` grants and Host secrets in the `Quartermaster` Desktop Tile over pure `aP`, jump from a package directly to its `/mnt/<id>` in `Files`, search multi-domain memory over `/mnt/mem` in the `Memory` Desktop Tile, and `Settings` contains zero `EXTENSIONS` tabs (with `Integrations` renamed `External Clients` under `System`). |
+| **Phase 2** | [`add-signed-quartermaster-remote-distribution`](../../openspec/changes/archive/2026-12-26-add-signed-quartermaster-remote-distribution/proposal.md) ([verification](../../openspec/changes/archive/2026-12-26-add-signed-quartermaster-remote-distribution/verification.md)) | **Implemented (PR #1584 + PR #1600).** Remote install/upgrade from a signed Tap verifies offline-rooted signatures and pins `tree_sha256` in `q.lock` with zero install-time execution; forged, rolled-back, or typosquatted packages fail closed; capability-expanding upgrades pause for human Permission-Diff re-approval; Agent-initiated installs require human confirmation. |
 
 ## Explicit Non-Goals
 

@@ -17,6 +17,6 @@
 - [x] 4.2 Add headless `nsh` UI behavior tests covering unified facet filtering, `/man` inspection, adjacent `Namespace` jump, `Catalog|Manuals|Active` transitions, `unpinned_runner` badges, Host secret stdin plumbing (zero secret echo/argv), `Memory` tile search, and absence of `Settings → EXTENSIONS`.
 
 ## 5. Verification, PR Review & Archive Readiness
-- [ ] 5.1 Run `just openspec-check`, `just guard-host-source-boundaries`, `just quality`, `just test`, and `apps/alan-gui` headless/desktop verification (`Operated runtime:` recorded explicitly, with per-file line deltas confirming Settings/CLI bridge shrinkage).
-- [ ] 5.2 Open PR, pass CI and `@codex review`.
-- [ ] 5.3 After merge, sync delta specs into `openspec/specs/alan-gui-pro-workbench/spec.md` and `openspec/specs/file-tree-native-alan-gui/spec.md`, and archive under `openspec/changes/archive/YYYY-MM-DD-add-quartermaster-and-memory-desktop-apps/`.
+- [x] 5.1 Run `just openspec-check`, `just guard-host-source-boundaries`, `just quality`, `just test`, and `apps/alan-gui` headless/desktop verification (`Operated runtime:` recorded explicitly, with per-file line deltas confirming Settings/CLI bridge shrinkage).
+- [x] 5.2 Open PR, pass CI and `@codex review`.
+- [x] 5.3 After merge, sync delta specs into `openspec/specs/alan-gui-pro-workbench/spec.md` and `openspec/specs/file-tree-native-alan-gui/spec.md`, and archive under `openspec/changes/archive/2026-12-26-add-quartermaster-and-memory-desktop-apps/`.
