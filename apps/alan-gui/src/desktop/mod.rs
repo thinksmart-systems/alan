@@ -42,6 +42,7 @@ pub(crate) struct Desktop {
     drafts: Signal<HashMap<Target, Draft>>,
     parked: Signal<HashMap<Target, VecDeque<Draft>>>,
     owner: Signal<Target>,
+    scroll_x: Signal<f32>,
     reveal: Signal<u64>,
     pub delegation: Signal<bool>,
     pub agents_monitor: Signal<bool>,
@@ -111,11 +112,14 @@ impl Desktop {
                 .with_untracked(|b| b.tile(id).is_some_and(|t| t.tag_widths[side] != width))
         {
             self.board.update(|b| {
-                if let Some(t) = b.tiles.iter_mut().find(|t| t.id == id) {
-                    t.tag_widths[side] = width;
+                if let Some(p) = b.tiles.iter().position(|t| t.id == id) {
+                    let before = b.width(&b.tiles[p]);
+                    b.tiles[p].tag_widths[side] = width;
+                    if b.active == Some(id) && b.width(&b.tiles[p]) > before {
+                        self.reveal.update(|n| *n += 1);
+                    }
                 }
             });
-            self.reveal.update(|n| *n += 1);
         }
     }
 
@@ -127,6 +131,7 @@ impl Desktop {
             drafts: signal(HashMap::new()),
             parked: signal(HashMap::new()),
             owner: signal(Target::Home),
+            scroll_x: signal(0.),
             reveal: signal(0),
             delegation: signal(false),
             agents_monitor: signal(false),
@@ -325,9 +330,9 @@ pub(crate) fn install(store: Store) {
                     b.overview = false;
                 } else {
                     b.open(next, false);
+                    d.reveal.update(|n| *n += 1);
                 }
             });
-            d.reveal.update(|n| *n += 1);
         });
     });
     effect(move || {
@@ -681,11 +686,9 @@ impl Store {
         }
     }
     pub(super) fn scoped_width(&self, id: Id) -> f32 {
-        let m = scope::ScopeMatcher::for_store(*self);
-        self.desktop.board.with(|b| {
-            b.tile(id)
-                .map_or(0., |t| b.width_where(t, |tile| m.matches(&tile.target)))
-        })
+        self.desktop
+            .board
+            .with(|b| b.tile(id).map_or(0., |t| b.width(t)))
     }
     pub(super) fn scoped_extent(&self, tracked: bool) -> f32 {
         if tracked {
@@ -711,20 +714,24 @@ impl Store {
         self.desktop.board.with(|b| {
             let ext = b.extent_where(|t| m.matches(&t.target));
             let left = track * b.start_where(id, |t| m.matches(&t.target)) / ext;
-            let width = b.tile(id).map_or(0., |t| {
-                track * b.width_where(t, |tile| m.matches(&tile.target)) / ext
-            });
+            let width = b.tile(id).map_or(0., |t| track * b.width(t) / ext);
             (left, width)
         })
     }
     pub(crate) fn open_tile(&self, target: Target, another: bool) {
-        self.ensure_target_in_scope(&target);
-        self.desktop.board.update(|b| {
-            b.open(target, another);
-        });
-        self.activate_selected();
+        let source = self.desktop.board.with_untracked(|b| b.active);
+        self.open_tile_from(source, target, another);
     }
-    fn activate_selected(&self) {
+    fn open_tile_from(&self, source: Option<Id>, target: Target, another: bool) {
+        self.ensure_target_in_scope(&target);
+        let m = scope::ScopeMatcher::for_store_untracked(*self);
+        self.desktop.board.update(|b| {
+            let source = source.filter(|id| b.tile(*id).is_some_and(|t| m.matches(&t.target)));
+            b.open_from(source, target, another);
+        });
+        self.activate_selected(true);
+    }
+    fn activate_selected(&self, reveal: bool) {
         let d = self.desktop;
         d.menu.set(None);
         d.scope_open.set(false);
@@ -771,7 +778,9 @@ impl Store {
             }
             _ => self.clear_focus(),
         }
-        d.reveal.update(|n| *n += 1);
+        if reveal {
+            d.reveal.update(|n| *n += 1);
+        }
     }
     pub(crate) fn desktop_shortcuts_blocked(&self) -> bool {
         self.confirm_quit.get_untracked()
@@ -795,15 +804,13 @@ impl Store {
         })
     }
     fn toggle_width(&self, id: Id) {
+        let d = self.desktop;
         let m = scope::ScopeMatcher::for_store_untracked(*self);
-        if self
-            .desktop
-            .board
-            .with_untracked(|b| b.visible_where(|t| m.matches(&t.target)).nth(1).is_some())
-        {
-            self.desktop.board.update(|b| b.zoom(id));
-            self.activate(id);
-        }
+        d.board.update(|b| {
+            d.scroll_x
+                .set(b.toggle_fill(id, d.scroll_x.get_untracked(), |t| m.matches(&t.target)));
+        });
+        self.activate(id);
     }
     fn close_view(&self, id: Id) {
         if self
@@ -843,7 +850,7 @@ impl Store {
             self.ensure_target_in_scope(&target);
         }
         self.desktop.board.update(|b| b.select(id));
-        self.activate_selected();
+        self.activate_selected(true);
     }
     fn activate_tab(&self, id: Id, tab: StageTab) {
         if let Some((k, p)) = destination(*self, id) {
@@ -879,7 +886,7 @@ impl Store {
             .board
             .update(|b| b.dismiss_where(id, close, |t| m.matches(&t.target)));
         if active {
-            self.activate_selected();
+            self.activate_selected(true);
         }
     }
     pub(crate) fn step(&self, dir: isize) {

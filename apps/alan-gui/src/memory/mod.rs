@@ -215,6 +215,7 @@ pub fn render(store: Store) -> View {
             .child(divider_h())
             .child(
                 row()
+                    .items_stretch()
                     .flex_1()
                     .min_w(px(0.0))
                     .min_h(px(0.0))

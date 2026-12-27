@@ -223,7 +223,7 @@ impl Store {
             p.path = path.clone();
             p.content = PageContent::Loading;
         });
-        self.open_tile(Target::Namespace(key.clone()), false);
+        self.open_tile_from(from, Target::Namespace(key.clone()), false);
         self.send(Intent::Namespace { key, path, seq });
     }
     pub(crate) fn browse_location(&self, key: &str, path: &str, line: usize) {

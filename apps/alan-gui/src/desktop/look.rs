@@ -43,11 +43,17 @@ impl Desktop {
         px(if self.look().compact { 22. } else { 28. } + 19. * extra)
     }
 
-    pub(crate) fn composer_height(self, draft: &str) -> Points {
+    pub(crate) fn composer_height(self, draft: &str, id: Option<super::Id>) -> Points {
         let avail = self.board.with(|b| {
-            let tile_w = b
-                .active
+            let tile_w = id
                 .and_then(|id| b.tile(id))
+                .or_else(|| {
+                    self.owner.with(|owner| {
+                        b.visible()
+                            .filter(|t| &t.target == owner)
+                            .max_by_key(|t| Some(t.id) == b.active)
+                    })
+                })
                 .map(|t| b.width(t))
                 .unwrap_or(b.viewport);
             (tile_w.min(776.) - 52.).max(180.)
@@ -131,9 +137,9 @@ mod tests {
                 [id, settings]
             );
             assert_eq!(b.start(settings), b.width(b.tile(id).expect("draft")) + 16.);
-            assert_eq!(b.extent(), b.viewport);
+            assert!(b.extent() > b.viewport);
             assert_eq!(d.blank_text.get()[&id], "line one\nline two");
-            assert!(d.composer_height("a\nb").0 > d.composer_height("a").0);
+            assert!(d.composer_height("a\nb", Some(id)).0 > d.composer_height("a", Some(id)).0);
         });
     }
 

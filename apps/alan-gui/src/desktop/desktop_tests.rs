@@ -1,4 +1,117 @@
 use super::*;
+use nsh_core::{EventKind, EventPayload, MountItem};
+use nsh_ui_sdk::AgentCoreHarness;
+
+fn scroll_away_and_press_return(harness: &mut AgentCoreHarness, offset: f32) -> u32 {
+    let core = harness.core_mut();
+    core.set_tree_order_tracking(true);
+    let editor = core
+        .commit()
+        .unwrap()
+        .items
+        .into_iter()
+        .find_map(|item| match item {
+            MountItem::TreeOrder(ids) => ids
+                .into_iter()
+                .find(|id| core.listens(*id, EventKind::SubmitEditing)),
+            _ => None,
+        })
+        .expect("mounted composer");
+    let mut ancestors = Vec::new();
+    core.key_path(editor, &mut ancestors);
+    let belt = ancestors
+        .into_iter()
+        .find(|id| core.listens(*id, EventKind::Scroll))
+        .unwrap();
+    assert!(core.component_event(
+        belt,
+        EventKind::Scroll,
+        &EventPayload::Scroll(point(px(offset), px(0.)))
+    ));
+    assert!(core.component_event(editor, EventKind::SubmitEditing, &draft_event()));
+    editor
+}
+
+fn draft_event() -> EventPayload {
+    EventPayload::Text {
+        text: "review this".into(),
+        count: 1,
+    }
+}
+
+#[test]
+fn offscreen_submit_reveals_the_editor_before_dispatching_input() {
+    use crate::agent_bridge::tests::mock_live_instance;
+
+    let (mut harness, store) = AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        install(store);
+        crate::canvas::register_canvas_controls(store);
+        (render(store), store)
+    });
+    harness.with_agent(move |_| {
+        store
+            .instances
+            .set(vec![mock_live_instance("boot", "/agent/1", "/agent/1")]);
+        store.select_instance("boot");
+    });
+    let chat = harness.with_agent(move |_| {
+        let chat = store.desktop.active_id().unwrap();
+        store.draft.set("review this".into());
+        store.open_tile(Target::Diff("boot".into()), false);
+        store.toggle_width(store.desktop.active_id().unwrap());
+        chat
+    });
+    let end = harness.with_agent(move |_| store.desktop.board.with(|b| b.extent() - b.viewport));
+    let editor = scroll_away_and_press_return(&mut harness, end);
+    harness.with_agent(move |_| {
+        assert_eq!(store.desktop.active_id(), Some(chat));
+        assert_eq!(store.desktop.scroll_x.get(), 0.);
+        assert_eq!(store.draft.get(), "review this");
+        assert!(store.toast.get().unwrap().0.contains("not sent"));
+    });
+    assert!(
+        harness
+            .core_mut()
+            .component_event(editor, EventKind::SubmitEditing, &draft_event())
+    );
+    harness.with_agent(move |_| {
+        assert!(store.draft.get().is_empty());
+        assert!(store.toast.get().is_none());
+    });
+}
+
+#[test]
+fn offscreen_blank_draft_is_revealed_before_model_setup() {
+    let (mut harness, store) = AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        install(store);
+        (render(store), store)
+    });
+    let id = harness.with_agent(move |_| {
+        store.new_view();
+        store.toggle_width(store.desktop.active_id().unwrap());
+        store.new_view();
+        let id = store.desktop.active_id().unwrap();
+        store.desktop.blank_text.update(|drafts| {
+            drafts.insert(id, "review this".into());
+        });
+        id
+    });
+    let editor = scroll_away_and_press_return(&mut harness, 0.);
+    harness.with_agent(move |_| {
+        assert_eq!(store.desktop.active_id(), Some(id));
+        assert!(store.desktop.scroll_x.get() > 0.);
+        assert_eq!(store.desktop.blank_text.get()[&id], "review this");
+        assert!(store.instances.get().is_empty());
+    });
+    assert!(
+        harness
+            .core_mut()
+            .component_event(editor, EventKind::SubmitEditing, &draft_event())
+    );
+    harness.with_agent(move |_| assert_eq!(store.active_target(), Some(Target::Welcome)));
+}
 
 #[test]
 fn missed_steer_is_editable_only_in_its_original_chat() {
@@ -176,4 +289,36 @@ fn background_work_does_not_pause_an_idle_user_queue() {
     assert!(!entries[0].queue_paused);
     i.snap.queue.paused = true;
     assert!(agents_monitor::project_agents(&[i])[0].queue_paused);
+}
+
+#[test]
+fn attached_root_takes_over_the_placeholder_before_the_first_snapshot() {
+    let (mut harness, store) = AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        install(store);
+        (view(), store)
+    });
+    harness.with_agent(move |_| {
+        let candidate = crate::agent_bridge::tests::mock_live_instance("a", "", "").candidate;
+        store.attach(candidate);
+    });
+    let (first, width) = harness.with_agent(move |_| {
+        let first = store.desktop.active_id().unwrap();
+        store.draft.set("continue here".into());
+        store.desktop.board.update(|b| b.resize(first, -44.));
+        let width = store.scoped_width(first);
+        store.apply_batch(vec![crate::worker::Update::Live {
+            key: "a".into(),
+            agent: "/agent/8".into(),
+            epoch: 0,
+        }]);
+        (first, width)
+    });
+    harness.with_agent(move |_| {
+        assert_eq!(store.desktop.active_id(), Some(first));
+        assert_eq!(store.desktop.board.with(|b| b.visible().count()), 1);
+        assert_eq!(store.focus_view()["path"], "/agent/8");
+        assert_eq!(store.draft.get(), "continue here");
+        assert_eq!(store.scoped_width(first), width);
+    });
 }

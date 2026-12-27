@@ -538,3 +538,61 @@ fn action_receipt_extracts_diff_line_counts_from_protocol_presentation_and_patch
 
 #[path = "journeys.rs"]
 mod journeys;
+
+#[test]
+fn chat_reading_position_survives_remounts_and_only_follows_at_the_tail() {
+    use nsh_core::{Command, MountItem};
+    use nsh_ui_sdk::AgentCoreHarness;
+
+    let (mut harness, pane) = AgentCoreHarness::mount_with(|| {
+        let height = signal(0.);
+        on_host_event("height", move |data| {
+            height.set(data.as_u64().unwrap() as f32)
+        });
+        let position = signal(None);
+        let pane = element_ref();
+        let chat = when(
+            move || height.get() > 0.,
+            move || {
+                chat_scroll(pane, position)
+                    .child(view().h(move || px(height.get())).flex_shrink_0())
+            },
+        );
+        (column().h(px(600.)).child(chat), pane)
+    });
+    // Read the command NSH actually sends to the platform. A headless mount
+    // has no native scroll view to acknowledge it.
+    let resize = |h: &mut AgentCoreHarness, height: u32| {
+        h.core_mut().host_event("height", &height.into());
+        h.core_mut()
+            .commit()?
+            .items
+            .into_iter()
+            .find_map(|item| match item {
+                MountItem::Command {
+                    command: Command::ScrollTo { y, .. },
+                    ..
+                } => Some(y.0),
+                _ => None,
+            })
+    };
+    let report = move |h: &mut AgentCoreHarness, y| {
+        let node = h.with_agent(move |_| pane.node().unwrap());
+        h.core_mut()
+            .set_scroll_offset(node, point(px(0.), px(y)), u32::MAX);
+    };
+    assert_eq!(resize(&mut harness, 1200), Some(600.));
+    // A native acknowledgement and a manual scroll can each coincide with output.
+    report(&mut harness, 600.);
+    assert_eq!(resize(&mut harness, 1300), Some(700.));
+    report(&mut harness, 160.);
+    assert_eq!(resize(&mut harness, 1500), None);
+    resize(&mut harness, 0);
+    assert_eq!(resize(&mut harness, 1900), Some(160.));
+
+    report(&mut harness, 1290.);
+    harness.commit();
+    assert_eq!(resize(&mut harness, 2100), Some(1500.));
+    resize(&mut harness, 0);
+    assert_eq!(resize(&mut harness, 2200), Some(1600.));
+}

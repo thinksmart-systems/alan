@@ -62,11 +62,20 @@ Submitting a prompt from the Composer SHALL immediately render the user's messag
 - **AND** the running Agent remains discoverable via Quick Open and the unified Island Drawer
 
 #### Scenario: Focus a conversation on a scrolling desktop
-- **WHEN** the first, second and third windows open at default widths
-- **THEN** the first fills the workspace, two share it equally when both tags fit, and the third scrolls into view without squeezing the others
-- **AND** Fill and Fit preserve the window order and restore the previous width
+- **WHEN** a draft, chat or reference opens
+- **THEN** size it for its content, center the visible group while it fits, and keep the same placement in the Dock
+- **AND** a new reference opens beside its source, taking the remaining width up to its preferred size when comfortable, otherwise scrolling just enough to expose it without squeezing earlier views
+- **AND** use a reading width for drafts and conversations, a narrower default for Files and wider defaults for Diff and tools with their own navigation
+- **AND** a draft becoming a conversation, closing a neighbor or filtering the desktop preserves each existing window's chosen width subject to available space and title controls
+- **AND** Fill toggles even a single window between its chosen width and the usable width, and explicit Fit can reset visible windows to equal widths without changing order
 - **AND** background conversations retain their own text and draft previews without a second editable composer
 - **AND** the centered Dynamic Island prioritizes Agents needing a decision and shows concurrent global decision and running counts in one control, counting each Agent once across views
+
+#### Scenario: Look away from a draft
+- **WHEN** the user scrolls horizontally or drags the Dock viewport to inspect another window
+- **THEN** retain the input destination and do not snap the desktop to another Agent
+- **AND** if the draft is out of view, the first submit reveals its destination without sending
+- **AND** returning to an earlier passage in a chat preserves the reading position while a chat left at its end follows new output
 
 #### Scenario: A background Agent needs a decision
 - **WHEN** a background request appears

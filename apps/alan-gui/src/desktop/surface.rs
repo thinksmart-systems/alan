@@ -188,6 +188,57 @@ pub(super) fn owns_canvas(store: Store, id: Id) -> bool {
         })
 }
 
+impl Store {
+    // The user may be selecting text in a partially visible window.
+    // Only shortcuts, titles and Dock jumps request a reveal.
+    pub(super) fn activate_at_pointer(&self, id: Id) {
+        if self.desktop.board.with_untracked(|b| b.active != Some(id)) {
+            self.desktop.board.update(|b| b.select(id));
+            self.activate_selected(false);
+        }
+    }
+
+    /// Scrolling does not transfer keyboard focus. The first submission from an
+    /// offscreen editor only brings that editor back, including behind a Files tile.
+    pub(crate) fn composer_in_view(&self, blank: Option<Id>) -> bool {
+        const NOTICE: &str = "Draft not sent. Review and submit again.";
+        let d = self.desktop;
+        let editor = untracked(|| {
+            let scope = super::scope::ScopeMatcher::for_store(*self);
+            d.board.with(|b| {
+                if b.overview {
+                    return None;
+                }
+                let in_scope = |t: &super::layout::Tile| scope.matches(&t.target);
+                let tile = b.visible_where(in_scope).find(|t| match blank {
+                    Some(id) => {
+                        t.id == id && b.active == Some(id) && matches!(t.target, Target::Blank(_))
+                    }
+                    None => {
+                        matches!(t.target, Target::Agent(..) | Target::Project(_))
+                            && d.owner.with(|o| *o == t.target)
+                            && owns_canvas(*self, t.id)
+                    }
+                })?;
+                // Both editors are centered, even when the reading column is capped.
+                let center = b.start_where(tile.id, in_scope) + b.width(tile) / 2.;
+                let left = d.scroll_x.get();
+                Some((tile.id, center >= left && center < left + b.viewport))
+            })
+        });
+        let Some((id, visible)) = editor else {
+            return false;
+        };
+        if !visible {
+            self.activate(id);
+            self.toast.set(Some((NOTICE.into(), false)));
+        } else if matches!(self.toast.get_untracked(), Some((text, false)) if text == NOTICE) {
+            self.toast.set(None);
+        }
+        visible
+    }
+}
+
 fn tag_button(label: impl Into<SharedString>, click: impl Fn() + 'static) -> View {
     let label: SharedString = label.into();
     view()
@@ -368,29 +419,31 @@ fn tag(store: Store, id: Id) -> View {
     let chrome = crate::platform_chrome::PlatformChrome::current();
     let bar = group(1).gap(px(1.)).pl(px(7.)).pr(px(4.));
     let trailing = bar
-        .child(when(
-            move || store.scoped_has_multiple(),
-            move || {
-                tag_button(
-                    chrome.hint_with_shortcut("Toggle full width", &chrome.shift_mod_key("F")),
-                    move || store.toggle_width(id),
-                )
-                .child(each(
-                    move || vec![d.board.with(|b| b.tile(id).is_some_and(|t| t.zoom))],
-                    |z| *z,
-                    |z, _| {
-                        symbol(
-                            if z.get() {
-                                include_str!("../../assets/iconmcp/split-editor.path")
-                            } else {
-                                include_str!("../../assets/iconmcp/unfold-horizontal.path")
-                            },
-                            ink::muted,
-                        )
-                    },
-                ))
-            },
-        ))
+        .child(
+            tag_button(
+                chrome.hint_with_shortcut("Toggle full width", &chrome.shift_mod_key("F")),
+                move || store.toggle_width(id),
+            )
+            .child(each(
+                move || {
+                    vec![
+                        d.board
+                            .with(|b| b.tile(id).is_some_and(|t| t.restore_left.is_some())),
+                    ]
+                },
+                |z| *z,
+                |z, _| {
+                    symbol(
+                        if z.get() {
+                            include_str!("../../assets/iconmcp/split-editor.path")
+                        } else {
+                            include_str!("../../assets/iconmcp/unfold-horizontal.path")
+                        },
+                        ink::muted,
+                    )
+                },
+            )),
+        )
         .child(
             tag_button(
                 if is_agent_like {
@@ -436,7 +489,7 @@ fn tag_tab(
         .label(label)
         .on_press(on_press)
 }
-fn tile(store: Store, id: Id) -> View {
+fn tile(store: Store, id: Id, drag: Stored<Option<super::layout::Resize>>) -> View {
     let d = store.desktop;
     let mut content = column()
         .gap(px(0.))
@@ -463,6 +516,7 @@ fn tile(store: Store, id: Id) -> View {
     } else if target(store, id) == Target::Settings {
         content = content.child(
             row()
+                .items_stretch()
                 .gap(px(0.))
                 .flex_1()
                 .min_w(px(0.))
@@ -498,12 +552,14 @@ fn tile(store: Store, id: Id) -> View {
                 .and_then(|i| i.snap.child_issue)
         };
         let results = move || store.desktop.results_for(store, id);
+        let saved = d
+            .board
+            .with_untracked(|b| b.tile(id).map(|t| t.reading.clone()))
+            .unwrap_or_default();
+        let reading_position = signal(saved.get());
+        effect(move || saved.set(reading_position.get()));
         content = content
-            .on_press(move || {
-                if !active(store, id) {
-                    store.activate(id);
-                }
-            })
+            .on_press(move || store.activate_at_pointer(id))
             .child(when(
                 move || owns_canvas(store, id) && !results().is_empty(),
                 move || {
@@ -514,7 +570,7 @@ fn tile(store: Store, id: Id) -> View {
             ))
             .child(when(
                 move || owns_canvas(store, id) && !connecting() && issue().is_none(),
-                move || canvas::render(store),
+                move || canvas::render(store, reading_position),
             ))
             .child(when(
                 move || issue().is_some(),
@@ -541,7 +597,8 @@ fn tile(store: Store, id: Id) -> View {
                 move || {
                     let tile_target = move || target(store, id);
                     canvas::sibling_view(
-                        store,
+                        move |text| d.composer_height(text, Some(id)),
+                        reading_position.get_untracked(),
                         move || agent_messages(store, &tile_target()),
                         move || {
                             tile_target()
@@ -566,7 +623,7 @@ fn tile(store: Store, id: Id) -> View {
                             }
                             _ => String::new(),
                         },
-                        move || store.activate(id),
+                        move || store.activate_at_pointer(id),
                     )
                 },
             ));
@@ -598,14 +655,19 @@ fn tile(store: Store, id: Id) -> View {
                 .top(px(0.))
                 .w(px(5.))
                 .h_full()
+                .cursor(Cursor::ColResize)
                 .hover(|s| s.bg(ink::accent()))
+                .on_pan_start(move |ev: &PanEvent| {
+                    let m = super::scope::ScopeMatcher::for_store_untracked(store);
+                    drag.replace(d.board.with_untracked(|b| {
+                        b.begin_resize(id, ev.origin.x.0, |t| m.matches(&t.target))
+                    }));
+                })
                 .on_pan_end(move |ev: &PanEvent| {
-                    if !ev.cancelled {
-                        let m = super::scope::ScopeMatcher::for_store_untracked(store);
+                    if let Some(start) = drag.replace(None) {
                         d.board.update(|b| {
-                            b.resize_where(id, ev.translation.x.0, |t| m.matches(&t.target))
+                            start.apply(b, (!ev.cancelled).then_some(ev.translation.x.0))
                         });
-                        d.reveal.update(|n| *n += 1);
                     }
                 }),
         )
@@ -614,7 +676,8 @@ fn tile(store: Store, id: Id) -> View {
 pub(crate) fn render(store: Store) -> View {
     let d = store.desktop;
     let belt = element_ref();
-    let x = signal(0f32);
+    let resizing = stored(None::<super::layout::Resize>);
+    let x = d.scroll_x;
     let map = signal(1f32);
     let jump = move |value: f32| {
         let extent = store.scoped_extent(false);
@@ -666,6 +729,14 @@ pub(crate) fn render(store: Store) -> View {
         .min_h(px(0.))
         .bg(desk)
         .overflow_hidden()
+        .on_mouse_move(move |ev: &nsh_core::MouseEvent| {
+            if let Some(start) = resizing.get()
+                && ev.pressed_button.is_some()
+            {
+                d.board
+                    .update(|b| start.apply(b, Some(ev.page_position.x.0 - start.origin)));
+            }
+        })
         .on_layout(move |bounds: &Bounds<Points>| {
             let width = bounds.size.width.0;
             if width > 0. && d.board.with_untracked(|b| (width - b.viewport).abs() > 0.5) {
@@ -686,9 +757,17 @@ pub(crate) fn render(store: Store) -> View {
                         .flex()
                         .flex_row()
                         .h_full()
-                        .p(gap)
+                        .py(gap)
+                        .px(move || {
+                            let m = super::scope::ScopeMatcher::for_store(store);
+                            px(d.board.with(|b| b.inset(|t| m.matches(&t.target))))
+                        })
                         .gap(gap)
-                        .child(each(list, |key| *key, move |v, _| tile(store, v.get().0))),
+                        .child(each(
+                            list,
+                            |key| *key,
+                            move |v, _| tile(store, v.get().0, resizing),
+                        )),
                 )
         }))
         .child(when(
