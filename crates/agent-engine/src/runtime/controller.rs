@@ -28,6 +28,8 @@ pub struct RuntimeStartupMetadata {
     pub agent_path: String,
     /// Identity of the fresh rollout produced by this process, when durable.
     pub rollout_id: Option<String>,
+    /// Direct source of a successful replay, distinct from the new recording.
+    pub resumed_from_rollout_id: Option<String>,
     /// Host-owned rollout file used for durable execution evidence, when available.
     pub rollout_path: Option<PathBuf>,
     /// Effective durability state of the Agent Machine.
@@ -56,6 +58,7 @@ impl RuntimeStartupMetadata {
             process_path,
             agent_path,
             rollout_id,
+            resumed_from_rollout_id: None,
             rollout_path,
             durability,
             execution_backend: crate::tools::active_backend_name().to_string(),

@@ -10,12 +10,20 @@ use std::{
 
 const CURRENT: &str = "root-rollout";
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) enum RootRolloutState {
     #[default]
     NotStarted,
     NoDurableRollout,
     Durable(PathBuf),
+    /// Startup completed with a new durable recording for this Process.
+    Recovered {
+        pid: u64,
+        path: PathBuf,
+        id: String,
+        source_path: PathBuf,
+        source_id: String,
+    },
 }
 
 #[cfg(test)]
@@ -45,7 +53,7 @@ pub(super) fn select_with_rollout_id(
     };
     let pin_instance_state = matches!(current_rollout, RootRolloutState::NotStarted);
     let path = match current_rollout {
-        RootRolloutState::Durable(path) => path.clone(),
+        RootRolloutState::Durable(path) | RootRolloutState::Recovered { path, .. } => path.clone(),
         RootRolloutState::NoDurableRollout => return Ok(()),
         RootRolloutState::NotStarted => {
             if let Some(requested) = resume_rollout_id {

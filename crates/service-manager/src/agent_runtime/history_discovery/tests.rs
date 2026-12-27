@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent_runtime::root_recovery::RootRolloutState;
 use alan_agent_engine::{CheckpointRecord, EffectRecord, EventRecord};
 use tempfile::TempDir;
 
@@ -290,12 +291,13 @@ async fn history_service_fs_projects_catalog_and_rejects_cross_project_or_epheme
                 let stores = stores.clone();
                 let eph = ephemeral_flag.load(std::sync::atomic::Ordering::SeqCst);
                 Box::pin(async move {
-                    (
-                        Some(stores),
-                        HistoryProjectScope::from_cwd(Some("/mnt/repo-a")),
-                        Some("roll-a".to_string()),
-                        eph,
-                    )
+                    HistoryContext {
+                        current: RootRolloutState::Durable(stores.rollouts.join("a.jsonl")),
+                        stores: Some(stores),
+                        scope: HistoryProjectScope::from_cwd(Some("/mnt/repo-a")),
+                        ephemeral: eph,
+                        ..Default::default()
+                    }
                 })
             }
         }),
@@ -345,12 +347,12 @@ async fn history_summary_files_enforce_redaction_revision_and_delete() {
                     let stores = stores.clone();
                     let eph = ephemeral_flag.load(std::sync::atomic::Ordering::SeqCst);
                     Box::pin(async move {
-                        (
-                            Some(stores),
-                            HistoryProjectScope::from_cwd(Some("/mnt/repo-a")),
-                            None,
-                            eph,
-                        )
+                        HistoryContext {
+                            stores: Some(stores),
+                            scope: HistoryProjectScope::from_cwd(Some("/mnt/repo-a")),
+                            ephemeral: eph,
+                            ..Default::default()
+                        }
                     })
                 }
             }),
@@ -755,4 +757,102 @@ fn explicit_commands_settle_only_on_their_own_structured_result() {
         assert_eq!(status(name, command, Some(("other", true))), "partial");
         assert_eq!(status(name, None, Some(("one", true))), "partial");
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resume_receipt_requires_ready_replacement_and_authorized_source() {
+    use crate::{ProcessLaunchContext, ServiceManager, ServiceManagerConfig};
+    use alan_agent_engine::{AgentProcessConfig, LlmClient, ToolRegistry};
+    use alan_llm::MockLlmProvider;
+    use std::time::Duration;
+
+    let temp = TempDir::new().unwrap();
+    let stores = test_stores(temp.path());
+    let source = stores.rollouts.join("selected.jsonl");
+    let header = |cwd| meta_line("source", cwd, "2026-11-18T09:00:00Z");
+    fs::write(&source, header("/")).unwrap();
+    let manager = ServiceManager::boot(ServiceManagerConfig::ephemeral(
+        AgentProcessConfig {
+            store_bindings: Some(stores),
+            ..Default::default()
+        },
+        ProcessLaunchContext::root(),
+        LlmClient::new(MockLlmProvider::new()),
+        ToolRegistry::new(),
+    ))
+    .await
+    .unwrap();
+    let shell = alan_shell::Shell::new(alan_ap::InProcessTransport::new(
+        manager.local_entry().namespace_for_local_client(),
+    ));
+    let read = async || -> serde_json::Value {
+        serde_json::from_slice(&shell.cat("/agent/history/catalog").await.unwrap()).unwrap()
+    };
+    let before = read().await;
+    let old_pid = manager.root_pid();
+    const RECEIPT: &str = "resumed_from_rollout_id";
+    assert!(before.get(RECEIPT).is_none());
+    shell
+        .write("/agent/history/ctl", b"resume source")
+        .await
+        .unwrap();
+    let after = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let snapshot = read().await;
+            if snapshot.get(RECEIPT).is_some() && manager.root_pid() != old_pid {
+                break snapshot;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("ready Root did not publish a receipt");
+    assert_eq!(after[RECEIPT], "source");
+    assert_ne!(after["current_rollout_id"], "source");
+    assert_ne!(after["current_rollout_id"], before["current_rollout_id"]);
+    assert_ne!(manager.root_pid(), old_pid);
+    assert!(
+        after["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["live"] == true && e["rollout_id"] == after["current_rollout_id"])
+    );
+
+    // A shared query, reclassification or deletion must never disclose a hidden source.
+    shell
+        .write("/agent/history/ctl", b"filter missing")
+        .await
+        .unwrap();
+    assert!(read().await.get(RECEIPT).is_none());
+    shell.write("/agent/history/ctl", b"filter").await.unwrap();
+    assert_eq!(read().await[RECEIPT], "source");
+    fs::write(&source, header("/other")).unwrap();
+    assert!(read().await.get(RECEIPT).is_none());
+    fs::remove_file(&source).unwrap();
+    assert!(read().await.get(RECEIPT).is_none());
+
+    // Discovery accepts a legacy preview. Replay requires rich message records,
+    // so an acknowledged switch to this file fails during startup.
+    let meta = meta_line("legacy", "/", "2026-11-18T09:00:00Z");
+    let preview = user_line("legacy", "2026-11-18T09:01:00Z");
+    fs::write(source, format!("{meta}\n{preview}\n")).unwrap();
+    shell
+        .write("/agent/history/ctl", b"resume legacy")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let unit = manager.state().lock().await.unit("root-agent").unwrap();
+            assert!(read().await.get(RECEIPT).is_none());
+            if unit.error.is_some() && unit.attempts >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("replacement Root did not report failed startup");
+    manager.shutdown().await.unwrap();
 }

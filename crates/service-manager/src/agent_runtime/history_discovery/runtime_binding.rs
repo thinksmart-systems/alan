@@ -13,8 +13,67 @@ use alan_ap::ErrorCode;
 use anyhow::Result;
 use serde::Deserialize;
 
-use super::{HistoryDiscoveryService, HistoryProjectScope, current_rollout_id_from_state};
+use super::{
+    HistoryCoverage, HistoryDiscoveryService, HistoryProjectScope, RolloutHistoryCatalog, ownership,
+};
 use crate::agent_runtime::root_recovery::RootRolloutState;
+
+#[derive(Default, PartialEq, Eq)]
+pub(super) struct HistoryContext {
+    pub(super) stores: Option<AgentRuntimeStoreBindings>,
+    pub(super) scope: HistoryProjectScope,
+    pub(super) current: RootRolloutState,
+    pub(super) root_pid: Option<u64>,
+    pub(super) ephemeral: bool,
+}
+
+impl HistoryContext {
+    pub(super) fn current_id(&self) -> Option<String> {
+        match &self.current {
+            RootRolloutState::Durable(path) | RootRolloutState::Recovered { path, .. } => {
+                ownership::read_rollout_id_header(path)
+            }
+            RootRolloutState::NotStarted | RootRolloutState::NoDurableRollout => None,
+        }
+    }
+
+    pub(super) fn resume_source(
+        &self,
+        catalog: &RolloutHistoryCatalog,
+        stores: &AgentRuntimeStoreBindings,
+    ) -> Option<&str> {
+        let RootRolloutState::Recovered {
+            pid,
+            path,
+            id,
+            source_path,
+            source_id,
+        } = &self.current
+        else {
+            return None;
+        };
+        // Both files must still be visible in the same complete, authorized scan.
+        // A query, a duplicate ID, deletion or a changed binding can hide the link.
+        let matches = |key: &str, file: &Path, live: bool| {
+            catalog.entries.iter().any(|entry| {
+                entry.rollout_id == key
+                    && entry.live == Some(live)
+                    && entry
+                        .file_name
+                        .as_ref()
+                        .is_some_and(|name| stores.rollouts.join(name) == file)
+            })
+        };
+        (self.root_pid == Some(*pid)
+            && catalog.coverage == HistoryCoverage::Complete
+            && catalog.current_rollout_id.as_ref() == Some(id)
+            && source_id != id
+            && ownership::valid_id(source_id)
+            && matches(id, path, true)
+            && matches(source_id, source_path, false))
+        .then_some(source_id.as_str())
+    }
+}
 
 /// Action requested for the next Root Agent launch after `/agent/history/ctl`.
 #[derive(Debug, Clone)]
@@ -78,14 +137,7 @@ impl crate::agent_runtime::AgentRuntimeService {
             .with_label(Some(label))
     }
 
-    pub(in crate::agent_runtime) async fn current_history_context(
-        &self,
-    ) -> (
-        Option<AgentRuntimeStoreBindings>,
-        HistoryProjectScope,
-        Option<String>,
-        bool,
-    ) {
+    async fn current_history_context(&self) -> HistoryContext {
         let (stores, cwd, ephemeral, binding) = {
             let template = self
                 .last_root_template
@@ -104,19 +156,26 @@ impl crate::agent_runtime::AgentRuntimeService {
                 None => (None, PathBuf::from("/"), false, None),
             }
         };
-        let root_pid = *self
-            .active_root_pid
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let root_pid = self.active_root_pid();
         let scope = self.resolve_active_project_scope(root_pid, &cwd, binding.as_deref());
-        let current_id = {
-            let state = self
-                .current_root_rollout
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            current_rollout_id_from_state(&state)
-        };
-        (stores, scope, current_id, ephemeral)
+        let current = self
+            .current_root_rollout
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        HistoryContext {
+            stores,
+            scope,
+            current,
+            root_pid: root_pid.filter(|pid| {
+                matches!(
+                    self.procfs
+                        .try_observe_process_lifecycle(alan_kernel::Pid::new(*pid)),
+                    Some((alan_kernel::Status::Running, _))
+                )
+            }),
+            ephemeral,
+        }
     }
 
     pub(in crate::agent_runtime) async fn prepare_root_template_recovery(

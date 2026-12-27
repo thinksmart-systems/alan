@@ -1,6 +1,14 @@
 //! A writer-locked rollout stays readable but is not a restore source.
 use super::*;
 
+pub(super) fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id == id.trim()
+        && id.chars().count() <= 200
+        && !id.contains(['/', '\\'])
+        && !id.chars().any(char::is_control)
+}
+
 pub(super) fn live_writer(file: &fs::File) -> Option<bool> {
     #[cfg(unix)]
     match file.try_lock_shared() {

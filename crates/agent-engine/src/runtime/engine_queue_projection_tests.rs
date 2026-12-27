@@ -55,7 +55,12 @@ async fn explicit_recovery_publishes_paused_exact_queue_receipt_before_ready() {
         crate::provider_capabilities_for_config(&core),
     )
     .unwrap();
-    runtime.wait_until_ready().await.unwrap();
+    let startup = runtime.wait_until_ready().await.unwrap();
+    assert_eq!(
+        startup.resumed_from_rollout_id.as_deref(),
+        source.rollout_id()
+    );
+    assert_ne!(startup.rollout_id, startup.resumed_from_rollout_id);
     let observed = shell.cat("/agent/2/machine/ui/queue").await;
     runtime.shutdown().await.unwrap();
     let doc: serde_json::Value =

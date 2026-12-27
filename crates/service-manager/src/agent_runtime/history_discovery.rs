@@ -25,8 +25,8 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::root_recovery::RootRolloutState;
 use crate::flat_fs::FlatFileService;
+use runtime_binding::HistoryContext;
 pub(super) use runtime_binding::PendingRootRolloutSwitch;
 
 const MAX_DISCOVERY_FILES: usize = 64;
@@ -115,6 +115,9 @@ pub struct RolloutHistoryCatalog {
     #[serde(default)]
     pub coverage: HistoryCoverage,
     pub current_rollout_id: Option<String>,
+    /// Direct source of the current Root after a successful, scoped recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_from_rollout_id: Option<String>,
     pub active_project_cwd: Option<String>,
     pub active_project_fingerprint: Option<String>,
     pub excluded_cross_project_count: usize,
@@ -329,10 +332,7 @@ pub(crate) fn resolve_authorized_rollout_file(
 ) -> Result<(PathBuf, RolloutHistoryEntry)> {
     let requested = requested_id.trim();
     ensure!(
-        !requested.is_empty()
-            && requested.chars().count() <= 200
-            && !requested.contains(['/', '\\'])
-            && !requested.chars().any(char::is_control),
+        ownership::valid_id(requested),
         "invalid rollout id '{requested}'"
     );
 
@@ -781,20 +781,10 @@ pub(crate) type SwitchRootRolloutFn = Arc<
         + Sync,
 >;
 
-/// Snapshot provider returning `(Option<stores>, HistoryProjectScope, Option<current_rollout_id>, ephemeral)`.
-pub(crate) type HistoryContextProviderFn = Arc<
-    dyn Fn() -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<
-                        Output = (
-                            Option<AgentRuntimeStoreBindings>,
-                            HistoryProjectScope,
-                            Option<String>,
-                            bool,
-                        ),
-                    > + Send,
-            >,
-        > + Send
+/// Snapshot of the current Root and authorized project boundary.
+type HistoryContextProviderFn = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = HistoryContext> + Send>>
+        + Send
         + Sync,
 >;
 
@@ -802,7 +792,7 @@ pub(crate) type HistoryContextProviderFn = Arc<
 pub(crate) type MemoryStoreProviderFn = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
 
 /// `/agent/history` flat file service exposing `catalog`, `ctl`, `summary`, and `summary_ctl`.
-pub(crate) struct HistoryDiscoveryService {
+struct HistoryDiscoveryService {
     context_provider: HistoryContextProviderFn,
     switch_root: SwitchRootRolloutFn,
     memory_store_provider: Option<MemoryStoreProviderFn>,
@@ -810,10 +800,7 @@ pub(crate) struct HistoryDiscoveryService {
 }
 
 impl HistoryDiscoveryService {
-    pub(crate) fn new(
-        context_provider: HistoryContextProviderFn,
-        switch_root: SwitchRootRolloutFn,
-    ) -> Self {
+    fn new(context_provider: HistoryContextProviderFn, switch_root: SwitchRootRolloutFn) -> Self {
         Self {
             context_provider,
             switch_root,
@@ -822,7 +809,7 @@ impl HistoryDiscoveryService {
         }
     }
 
-    pub(crate) fn with_memory_store_provider(mut self, provider: MemoryStoreProviderFn) -> Self {
+    fn with_memory_store_provider(mut self, provider: MemoryStoreProviderFn) -> Self {
         self.memory_store_provider = Some(provider);
         self
     }
@@ -853,7 +840,9 @@ impl FlatFileService for HistoryDiscoveryService {
         if matches!(name, "ctl" | "summary_ctl") {
             return Ok(Vec::new());
         }
-        let (stores, scope, current_id, ephemeral) = (self.context_provider)().await;
+        let context = (self.context_provider)().await;
+        let scope = &context.scope;
+        let ephemeral = context.ephemeral;
         if name == "summary" {
             let memory_dir = self
                 .memory_store_provider
@@ -868,12 +857,14 @@ impl FlatFileService for HistoryDiscoveryService {
         if name != "catalog" {
             return Err(ErrorCode::NotFound);
         }
+        let current_id = context.current_id();
         if ephemeral {
             return serde_json::to_vec(&RolloutHistoryCatalog {
                 coverage: HistoryCoverage::Disabled,
                 current_rollout_id: current_id,
-                active_project_cwd: scope.project_cwd,
-                active_project_fingerprint: scope.project_fingerprint,
+                resumed_from_rollout_id: None,
+                active_project_cwd: scope.project_cwd.clone(),
+                active_project_fingerprint: scope.project_fingerprint.clone(),
                 excluded_cross_project_count: 0,
                 entries: Vec::new(),
                 diagnostics: vec![HistoryDiscoveryDiagnostic {
@@ -883,7 +874,7 @@ impl FlatFileService for HistoryDiscoveryService {
             })
             .map_err(|_| ErrorCode::Io);
         }
-        let Some(stores) = stores else {
+        let Some(stores) = context.stores.as_ref() else {
             return serde_json::to_vec(&RolloutHistoryCatalog {
                 coverage: HistoryCoverage::Unavailable,
                 ..Default::default()
@@ -895,19 +886,27 @@ impl FlatFileService for HistoryDiscoveryService {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let catalog = discover_rollout_history(
-            &stores,
-            &scope,
+        let mut catalog = discover_rollout_history(
+            stores,
+            scope,
             current_id.as_deref(),
             query.as_deref(),
             MAX_DISCOVERY_FILES,
         );
+        // A scan can outlive the Process or its project grant.
+        if let Some(source_id) = context.resume_source(&catalog, stores)
+            && context == (self.context_provider)().await
+        {
+            catalog.resumed_from_rollout_id = Some(source_id.to_owned());
+        }
         serde_json::to_vec(&catalog).map_err(|_| ErrorCode::Io)
     }
 
     async fn commit(&self, name: &str, bytes: &[u8]) -> std::result::Result<(), ErrorCode> {
         if name == "summary_ctl" {
-            let (_, scope, _, ephemeral) = (self.context_provider)().await;
+            let HistoryContext {
+                scope, ephemeral, ..
+            } = (self.context_provider)().await;
             let memory_dir = self
                 .memory_store_provider
                 .as_ref()
@@ -945,7 +944,12 @@ impl FlatFileService for HistoryDiscoveryService {
             return Err(ErrorCode::BadRequest);
         };
 
-        let (stores, scope, _, ephemeral) = (self.context_provider)().await;
+        let HistoryContext {
+            stores,
+            scope,
+            ephemeral,
+            ..
+        } = (self.context_provider)().await;
         match cmd {
             HistoryCtlJson::Filter { query } => {
                 *self.query_filter.lock().unwrap_or_else(|e| e.into_inner()) = query;
@@ -978,13 +982,6 @@ impl FlatFileService for HistoryDiscoveryService {
                     .map_err(|_| ErrorCode::Io)
             }
         }
-    }
-}
-
-pub(crate) fn current_rollout_id_from_state(state: &RootRolloutState) -> Option<String> {
-    match state {
-        RootRolloutState::Durable(path) => ownership::read_rollout_id_header(path),
-        RootRolloutState::NotStarted | RootRolloutState::NoDurableRollout => None,
     }
 }
 
