@@ -97,6 +97,7 @@ pub struct MobileUiState {
     pub capture_draft: String,
     pub selected_capture_agent: Option<String>,
     pub status_banner: Option<String>,
+    pub last_sync: Option<std::time::SystemTime>,
     pub update_status: UpdateStatus,
     pub installed_version: String,
 }
@@ -208,7 +209,7 @@ fn workstream_row_cue(ws: &WorkstreamSummary) -> &'static str {
 )]
 pub fn home_list_view(
     workstreams: &[WorkstreamSummary],
-    _yields: &[YieldCard],
+    feedback: &HomeFeedback,
     host_label: &str,
     needs_you_only: bool,
     collapsed_groups: &BTreeSet<String>,
@@ -226,11 +227,23 @@ pub fn home_list_view(
         .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT + 4.0))
         .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT + 4.0));
 
+    if let Some(notice) = &feedback.notice {
+        list = list.child(
+            text(notice.clone())
+                .text_size(px(13.0))
+                .text_color(ThemePalette::TEXT_SECONDARY),
+        );
+    }
     if workstreams.is_empty() {
         let (headline, subtitle) = if host_label.is_empty() {
             (
                 "Pair Your Machine",
                 "Connect a paired Mac or Linux host over Iroh to triage workstreams and approvals.",
+            )
+        } else if feedback.stale {
+            (
+                "Waiting for connection",
+                "Open the machine menu to check your connection.",
             )
         } else {
             (
@@ -379,12 +392,13 @@ pub fn home_list_view(
                     ws.pending_yield_count > 0 || ws.activity == WorkstreamActivity::Paused;
 
                 let row_mood = mascot::mood_for_workstream(ws, running_total);
-                let right_indicator = if ws.no_model && !is_needs_you {
-                    hstack().child(
-                        text("No model")
-                            .text_size(px(13.0))
-                            .text_color(ThemePalette::STATUS_AMBER),
-                    )
+                let right_indicator = if let Some(label) = feedback.row_notice(ws) {
+                    let color = match label {
+                        "Last request failed" => ThemePalette::STATUS_DANGER,
+                        "No model" | "Unconfirmed" => ThemePalette::STATUS_AMBER,
+                        _ => ThemePalette::TEXT_SECONDARY,
+                    };
+                    hstack().child(text(label).text_size(px(13.0)).text_color(color))
                 } else if is_running {
                     let cue_label = if row_mood == MascotMood::TurboGallop {
                         "Turbo"
@@ -568,6 +582,8 @@ pub fn home_quick_dispatch_dock(
         .child(row)
 }
 
+mod feedback;
+pub use feedback::HomeFeedback;
 mod tape;
 pub use tape::{workstream_detail_tape_view, workstream_detail_tape_view_with_status};
 

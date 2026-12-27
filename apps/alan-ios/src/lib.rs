@@ -317,7 +317,7 @@ pub fn AlanIosApp() -> impl IntoElement {
         ui_state.with(|s| {
             (
                 s.snapshot.workstreams.clone(),
-                s.snapshot.yields.clone(),
+                s.home_feedback(),
                 s.host_label.clone(),
             )
         })
@@ -414,7 +414,7 @@ pub fn AlanIosApp() -> impl IntoElement {
                             let (
                                 _,
                                 (
-                                    (workstreams, yields, host_label),
+                                    (workstreams, feedback, host_label),
                                     filter_only,
                                     collapsed,
                                     reported,
@@ -425,7 +425,7 @@ pub fn AlanIosApp() -> impl IntoElement {
                             let open_cb = Arc::clone(&list_open_ws_cb);
                             home_list_view(
                                 &workstreams,
-                                &yields,
+                                &feedback,
                                 &host_label,
                                 filter_only,
                                 &collapsed,

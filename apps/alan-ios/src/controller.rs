@@ -134,7 +134,7 @@ pub struct AlanIosController {
     yield_drafts: BTreeMap<(String, String), String>,
     guidance_drafts: BTreeMap<String, String>,
     capture_draft: String,
-    selected_capture_agent: Option<String>,
+    capture_target_override: Option<String>,
     last_status: Option<String>,
     installed_version: String,
     ota_manifest_url: Option<String>,
@@ -172,7 +172,7 @@ impl AlanIosController {
             yield_drafts: BTreeMap::new(),
             guidance_drafts: BTreeMap::new(),
             capture_draft: String::new(),
-            selected_capture_agent: None,
+            capture_target_override: None,
             last_status: None,
             installed_version: installed_app_version(),
             ota_manifest_url: configured_manifest_url(),
@@ -249,11 +249,21 @@ impl AlanIosController {
     }
 
     pub fn selected_capture_agent(&self) -> Option<&str> {
-        self.selected_capture_agent.as_deref()
+        // Only an explicit selection can address a project. A missing destination
+        // must never redirect a draft to a different live process.
+        let path = self
+            .capture_target_override
+            .as_deref()
+            .or(self.snapshot.root_agent.as_deref())?;
+        self.snapshot
+            .capture_targets
+            .iter()
+            .find(|target| target.agent_path == path)
+            .map(|target| target.agent_path.as_str())
     }
 
     pub fn set_selected_capture_agent(&mut self, agent_path: Option<String>) {
-        self.selected_capture_agent = agent_path;
+        self.capture_target_override = agent_path;
     }
 
     pub fn is_connected(&self) -> bool {
@@ -558,18 +568,6 @@ impl AlanIosController {
             .retain(|agent_path, _| live_agents.contains(agent_path.as_str()));
         self.yield_drafts
             .retain(|(agent_path, _), _| live_agents.contains(agent_path.as_str()));
-        if self
-            .selected_capture_agent
-            .as_deref()
-            .is_none_or(|path| !live_agents.contains(path))
-        {
-            self.selected_capture_agent = snap
-                .capture_targets
-                .iter()
-                .find(|target| target.is_personal)
-                .or_else(|| snap.capture_targets.first())
-                .map(|target| target.agent_path.clone());
-        }
         for ws in &snap.workstreams {
             if !ws.new_output_delta.is_empty() {
                 let entry = self.tape_by_agent.entry(ws.agent_path.clone()).or_default();

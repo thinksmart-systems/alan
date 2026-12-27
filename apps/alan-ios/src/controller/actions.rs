@@ -9,7 +9,7 @@ use crate::ota_update::{
 };
 use crate::remote_client::LeaseSessionState;
 
-use super::{AlanIosController, MobileRoute, UiAction};
+use super::{AlanIosController, MobileRoute, UiAction, YieldCommitOutcome};
 
 impl AlanIosController {
     /// Transition into [`UpdateStatus::Checking`] and return the manifest URL to fetch,
@@ -111,6 +111,36 @@ impl AlanIosController {
         Ok(install_url)
     }
 
+    fn display_status(&self) -> Option<String> {
+        use crate::remote_client::TransportState;
+        if self
+            .last_status
+            .as_deref()
+            .is_some_and(|s| s.starts_with("Not sent"))
+        {
+            return self.last_status.clone();
+        }
+        if let Some(when) = self.last_sync
+            && let Ok(age) = when.duration_since(std::time::UNIX_EPOCH)
+            && !self.is_connected()
+        {
+            let reason = match (&self.session.transport_state, &self.retry) {
+                (_, super::Retry::Denied) => "Access denied",
+                (TransportState::Connecting, _) => "Reconnecting…",
+                (_, super::Retry::At(_)) => "Offline · Retrying",
+                _ => "Offline",
+            };
+            let secs = age.as_secs() % 86400;
+            return Some(format!(
+                "{reason} · Last sync {:02}:{:02}:{:02} UTC",
+                secs / 3600,
+                secs / 60 % 60,
+                secs % 60
+            ));
+        }
+        self.last_status.clone()
+    }
+
     /// Project the controller's live state into the pure [`crate::views::MobileUiState`]
     /// rendered by the thin NSH root component.
     pub fn ui_state(&self) -> crate::views::MobileUiState {
@@ -129,15 +159,9 @@ impl AlanIosController {
             yield_drafts: self.yield_drafts.clone(),
             guidance_drafts: self.guidance_drafts.clone(),
             capture_draft: self.capture_draft.clone(),
-            selected_capture_agent: self.selected_capture_agent.clone().or_else(|| {
-                self.snapshot
-                    .capture_targets
-                    .iter()
-                    .find(|t| t.is_personal)
-                    .or_else(|| self.snapshot.capture_targets.first())
-                    .map(|t| t.agent_path.clone())
-            }),
-            status_banner: self.last_status.clone(),
+            selected_capture_agent: self.selected_capture_agent().map(str::to_owned),
+            status_banner: self.display_status(),
+            last_sync: self.last_sync,
             update_status: self.update_status.clone(),
             installed_version: self.installed_version.clone(),
         }
@@ -250,13 +274,12 @@ impl AlanIosController {
                 };
                 let res = self
                     .submit_yield_decision(&agent_path, &request_id, &effective_answer)
-                    .await
-                    .map(|_| ());
-                if res.is_ok() {
+                    .await;
+                if matches!(res, Ok(YieldCommitOutcome::Committed { .. })) {
                     self.yield_drafts.remove(&(agent_path, request_id));
                     let _ = self.refresh().await;
                 }
-                res
+                res.map(|_| ())
             }
             UiAction::UpdateGuidanceDraft { agent_path, draft } => {
                 self.guidance_drafts.insert(agent_path, draft);
@@ -314,18 +337,11 @@ impl AlanIosController {
             UiAction::CaptureVoice => self.dictate_quick_capture().map(|_| ()),
             UiAction::SubmitCapture if self.capture_draft.trim().is_empty() => Ok(()),
             UiAction::SubmitCapture => {
-                let target = self
-                    .selected_capture_agent
-                    .clone()
-                    .or_else(|| {
-                        self.snapshot
-                            .capture_targets
-                            .iter()
-                            .find(|t| t.is_personal)
-                            .or_else(|| self.snapshot.capture_targets.first())
-                            .map(|t| t.agent_path.clone())
-                    })
-                    .unwrap_or_else(|| "/agent/root".to_string());
+                let Some(target) = self.selected_capture_agent().map(str::to_owned) else {
+                    self.last_status =
+                        Some("Not sent. Destination unavailable. Draft kept.".into());
+                    return self.ui_state();
+                };
                 let draft = self.capture_draft.clone();
                 self.submit_quick_capture(&target, &draft).await.map(|_| ())
             }
