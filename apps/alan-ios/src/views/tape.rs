@@ -54,7 +54,11 @@ pub fn workstream_detail_tape_view_with_status(
         .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT + 4.0));
 
     if tape.is_empty() {
-        let placeholder = if let Some(card) = blocking_yield {
+        let placeholder = if let Some((_, label)) =
+            active_status.filter(|(mood, _)| *mood != MascotMood::NeedsYou)
+        {
+            label.to_string()
+        } else if let Some(card) = blocking_yield {
             card.detail.clone().unwrap_or_else(|| card.title.clone())
         } else if !ws.new_output_delta.trim().is_empty() {
             ws.new_output_delta.trim().to_string()
@@ -109,23 +113,20 @@ pub fn workstream_detail_tape_view_with_status(
                             ),
                     ),
                 );
-                if let Some(label) = status.label() {
-                    let color = match status {
-                        MessageStatus::NoModel | MessageStatus::Failed => {
-                            ThemePalette::STATUS_DANGER
-                        }
-                        _ => ThemePalette::TEXT_SECONDARY,
-                    };
-                    message = message.child(
-                        hstack().w_full().justify_end().child(
-                            text(label)
-                                .max_w(relative(0.84))
-                                .text_size(px(13.0))
-                                .line_height(LineHeight::Multiple(1.4))
-                                .text_color(color),
-                        ),
-                    );
-                }
+                let label = status.label();
+                let color = match status {
+                    MessageStatus::NoModel | MessageStatus::Failed => ThemePalette::STATUS_DANGER,
+                    _ => ThemePalette::TEXT_SECONDARY,
+                };
+                message = message.child(
+                    hstack().w_full().justify_end().child(
+                        text(label)
+                            .max_w(relative(0.84))
+                            .text_size(px(13.0))
+                            .line_height(LineHeight::Multiple(1.4))
+                            .text_color(color),
+                    ),
+                );
                 stream = stream.child(message);
             }
             TapeEntry::Steps { id, label, items } => {

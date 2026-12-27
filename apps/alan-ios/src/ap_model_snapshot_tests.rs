@@ -102,7 +102,7 @@ async fn stalled_directory_or_late_agent_times_out_without_consuming_output() {
     for client in [
         delayed_client(|path| Duration::from_secs(if path == "agent" { 60 } else { 0 })).await,
         delayed_client(|path| {
-            Duration::from_secs(if path == "agent/2/machine/status" {
+            Duration::from_secs(if path == "agent/2/machine/ui/activity" {
                 60
             } else {
                 0

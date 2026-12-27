@@ -669,7 +669,6 @@ pub fn AlanIosApp() -> impl IntoElement {
                             let insets =
                                 effective_safe_area_insets(reported, cfg!(target_os = "ios"));
                             let guidance_agent = ws.agent_path.clone();
-                            let read_guidance_agent = ws.agent_path.clone();
                             workstream_detail_bottom_dock(
                                 &ws,
                                 blocking.as_ref(),
@@ -683,14 +682,6 @@ pub fn AlanIosApp() -> impl IntoElement {
                                             .unwrap_or_default()
                                     })
                                 },
-                                Arc::new(move || {
-                                    ui_state.with_untracked(|s| {
-                                        s.guidance_drafts
-                                            .get(&read_guidance_agent)
-                                            .cloned()
-                                            .unwrap_or_default()
-                                    })
-                                }),
                                 insets,
                                 Some(dock_scroll),
                                 Arc::clone(&dock_open_diff),

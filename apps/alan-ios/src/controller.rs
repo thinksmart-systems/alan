@@ -7,6 +7,8 @@
 //! headlessly without UI coupling.
 
 mod actions;
+mod continuity;
+mod submission;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
@@ -61,7 +63,6 @@ pub enum UiAction {
     },
     SteerWorkstream {
         agent_path: String,
-        guidance: String,
     },
     InterruptWorkstream {
         agent_path: String,
@@ -106,6 +107,7 @@ enum Retry {
     Stopped,
     At(Instant),
     AwaitNetwork,
+    Denied,
 }
 
 /// Stateful UI-agnostic controller driving `apps/alan-ios`.
@@ -118,6 +120,8 @@ pub struct AlanIosController {
     paired_host: Option<PairedHost>,
     attachment: Option<RemoteAttachment>,
     session: LeaseSessionState,
+    host_boot_id: Option<String>,
+    last_sync: Option<std::time::SystemTime>,
     in_background: bool,
     retry: Retry,
     retry_attempts: usize,
@@ -154,6 +158,8 @@ impl AlanIosController {
             paired_host: None,
             attachment: None,
             session: LeaseSessionState::default(),
+            host_boot_id: None,
+            last_sync: None,
             in_background: false,
             retry: Retry::Stopped,
             retry_attempts: 0,
@@ -344,10 +350,9 @@ impl AlanIosController {
             transport_state: TransportState::Connecting,
             ..LeaseSessionState::default()
         };
-        self.snapshot = MobileSnapshot::default();
-        self.tape_by_agent.clear();
-        self.focused_yield_id = None;
-        self.route = MobileRoute::Home;
+        self.clear_workstream_state();
+        self.retry = Retry::Stopped;
+        self.retry_attempts = 0;
         self.paired_host = Some(paired.clone());
         self.pairing_token_draft.clear();
         if let Some(path) = &self.paired_host_path {
@@ -365,13 +370,26 @@ impl AlanIosController {
     }
 
     async fn attach_and_refresh(&mut self, automatic: bool) -> Result<&MobileSnapshot> {
-        match self.try_attach().await {
+        // Give one stalled path a quick retry on a known session. Count
+        // time already spent dialing toward the first retry delay. Later
+        // attempts retain the full allowance for a slow but working relay.
+        let first_resume = automatic
+            && self.retry_attempts == 0
+            && self.last_sync.is_some()
+            && self.session.lease_id.is_some();
+        let started = Instant::now();
+        match self.try_attach(first_resume).await {
             Ok(()) => Ok(&self.snapshot),
             Err(err) => {
                 if automatic {
                     self.retry_attempts += 1;
                 }
-                self.mark_offline(&err);
+                let backoff_from = if first_resume {
+                    started
+                } else {
+                    Instant::now()
+                };
+                self.mark_offline(&err, backoff_from);
                 Err(err)
             }
         }
@@ -380,7 +398,7 @@ impl AlanIosController {
     // Automatic attempts are preemptible by user actions. Keep the attachment
     // local until the first read completes, so cancellation leaves no half-open
     // connection and the next poll can retry the same lease.
-    async fn try_attach(&mut self) -> Result<()> {
+    async fn try_attach(&mut self, first_resume: bool) -> Result<()> {
         let host = self
             .paired_host
             .clone()
@@ -394,9 +412,12 @@ impl AlanIosController {
         // Bound the combined dial + lookup + attach of an existing lease.
         // A new bootstrap writes a request and retains its own deadline.
         let attach_attempt = if existing_lease.is_some() {
-            tokio::time::timeout(Duration::from_secs(12), attach)
-                .await
-                .map_err(|_| anyhow!("remote lease reattach timed out"))?
+            tokio::time::timeout(
+                Duration::from_secs(if first_resume { 6 } else { 12 }),
+                attach,
+            )
+            .await
+            .map_err(|_| anyhow!("remote lease reattach timed out"))?
         } else {
             attach.await
         };
@@ -421,8 +442,7 @@ impl AlanIosController {
         self.session.peer_id = Some(attached.peer_id.clone());
         self.session.lease_id = Some(attached.lease_id.clone());
         self.session.entry_pid = Some(attached.entry_pid);
-        self.refresh_from(MobileApClient::new(attached.shell.clone()))
-            .await?;
+        self.refresh_new_attachment(&attached).await?;
         self.session.transport_state = TransportState::Connected {
             transport_path: attached.transport_path.clone(),
         };
@@ -433,7 +453,7 @@ impl AlanIosController {
         Ok(())
     }
 
-    fn mark_offline(&mut self, err: &anyhow::Error) {
+    fn mark_offline(&mut self, err: &anyhow::Error, backoff_from: Instant) {
         self.attachment = None;
         let reason = humanize_pairing_error(err);
         self.session.transport_state = TransportState::Offline {
@@ -443,9 +463,9 @@ impl AlanIosController {
         // Never replay UI actions. Allow five foreground attempts, then leave
         // explicit Reconnect available without hammering an unreachable host.
         self.retry = if access_denied(err) {
-            Retry::Stopped
+            Retry::Denied
         } else if let Some(&secs) = [3, 6, 12, 24, 48].get(self.retry_attempts) {
-            Retry::At(Instant::now() + Duration::from_secs(secs))
+            Retry::At(backoff_from + Duration::from_secs(secs))
         } else {
             Retry::AwaitNetwork
         };
@@ -454,7 +474,7 @@ impl AlanIosController {
     // Queue work on the cancellable foreground poll. A changed route can
     // revive exhausted retries, but cannot override a revoked pairing.
     pub(crate) fn network_changed(&mut self) -> bool {
-        if !self.is_connected() && matches!(self.retry, Retry::Stopped) {
+        if !self.is_connected() && matches!(self.retry, Retry::Stopped | Retry::Denied) {
             return false;
         }
         self.queue_reconnect()
@@ -480,7 +500,7 @@ impl AlanIosController {
     /// Refresh the live snapshot, reconnecting once on an explicit user request.
     pub async fn refresh(&mut self) -> Result<&MobileSnapshot> {
         if let Err(err) = self.refresh_once().await {
-            self.mark_offline(&err);
+            self.mark_offline(&err, Instant::now());
             if access_denied(&err) {
                 return Err(err);
             }
@@ -498,7 +518,7 @@ impl AlanIosController {
             return self.attach_and_refresh(true).await;
         }
         if let Err(err) = self.refresh_once().await {
-            self.mark_offline(&err);
+            self.mark_offline(&err, Instant::now());
             return Err(err);
         }
         Ok(&self.snapshot)
@@ -518,6 +538,12 @@ impl AlanIosController {
         );
         let snap = snapshot?;
         self.session.stream_offsets = offsets;
+        self.apply_snapshot(snap);
+        Ok(())
+    }
+
+    fn apply_snapshot(&mut self, snap: MobileSnapshot) {
+        self.last_sync = Some(std::time::SystemTime::now());
         let live_agents: HashSet<&str> = snap
             .workstreams
             .iter()
@@ -551,7 +577,6 @@ impl AlanIosController {
             }
         }
         self.snapshot = snap;
-        Ok(())
     }
 
     fn push_tape_entry(&mut self, agent_path: &str, entry: TapeEntry) {
@@ -565,7 +590,9 @@ impl AlanIosController {
 
     pub(crate) fn resume_foreground(&mut self) -> bool {
         self.in_background = false;
-        self.attachment.is_none() && self.paired_host.is_some()
+        self.attachment.is_none()
+            && self.paired_host.is_some()
+            && !matches!(self.retry, Retry::Denied)
     }
 
     /// Handle iOS foreground/background lifecycle transitions cleanly.
@@ -586,8 +613,8 @@ impl AlanIosController {
                 Ok(())
             }
             AppLifecycleEvent::WillEnterForeground | AppLifecycleEvent::DidBecomeActive => {
-                if self.resume_foreground() {
-                    self.connect_or_reattach().await?;
+                if self.resume_foreground() && self.queue_reconnect() {
+                    self.poll_refresh_once().await?;
                     self.last_status = Some("Reattached live lease".to_string());
                 }
                 Ok(())
@@ -613,6 +640,10 @@ impl AlanIosController {
             paired.peer_id
         );
 
+        ensure!(
+            !matches!(self.retry, Retry::Denied),
+            "Access denied. Check pairing on the workstation."
+        );
         if self.attachment.is_none() {
             self.connect_or_reattach().await?;
         } else {
@@ -723,31 +754,24 @@ impl AlanIosController {
         agent_path: &str,
         guidance: &str,
     ) -> Result<String> {
-        let is_running = self
-            .snapshot
-            .workstreams
-            .iter()
-            .find(|w| w.agent_path == agent_path)
-            .is_some_and(|w| w.activity == WorkstreamActivity::Running);
-        let mode = if is_running {
+        let client = self.ap_client()?;
+        // A turn can finish while the user is composing. Check the live
+        // turn alongside the receipt cursor instead of trusting a cached row.
+        let (activity, edge) = tokio::join!(
+            client.read_activity(agent_path),
+            client.receipt_edge(agent_path),
+        );
+        let mode = if activity.context("Not sent. Check your connection and try again.")?
+            == WorkstreamActivity::Running
+        {
             InputMode::Steer
         } else {
             InputMode::FollowUp
         };
-        let client = self.ap_client()?;
-        let edge = client.receipt_edge(agent_path).await;
-        let sub_id = client
+        let result = client
             .send_workstream_input(agent_path, guidance, mode)
-            .await?;
-        self.push_tape_entry(
-            agent_path,
-            TapeEntry::User {
-                status: MessageStatus::submitted(&sub_id, edge),
-                text: guidance.trim().to_string(),
-            },
-        );
-        self.last_status = None;
-        Ok(sub_id)
+            .await;
+        self.record_submission(agent_path, guidance, edge, result)
     }
 
     /// Interrupt a running Workstream via `machine/ctl`.
@@ -874,21 +898,12 @@ impl AlanIosController {
         };
         let client = self.ap_client()?;
         let edge = client.receipt_edge(&target.agent_path).await;
-        let sub_id = client.dispatch_quick_capture(&target, text).await?;
-        self.push_tape_entry(
-            &target.agent_path,
-            TapeEntry::User {
-                status: MessageStatus::submitted(&sub_id, edge),
-                text: text.trim().to_string(),
-            },
-        );
+        let result = client.dispatch_quick_capture(&target, text).await;
+        let sub_id = self.record_submission(&target.agent_path, text, edge, result)?;
         self.capture_draft.clear();
         self.route = MobileRoute::WorkstreamDetail {
             agent_path: target.agent_path.clone(),
         };
-        self.last_status = edge
-            .is_none()
-            .then(|| "Dispatched · reply status unavailable".to_owned());
         Ok(sub_id)
     }
 

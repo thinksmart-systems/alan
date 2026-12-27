@@ -78,7 +78,7 @@ async fn receipt_survives_reconnect_and_is_not_assigned_to_a_neighboring_message
         statuses(&c),
         [MessageStatus::NoModel, MessageStatus::Complete]
     );
-    assert!(statuses(&c)[0].label().unwrap().contains("Set up a model"));
+    assert!(statuses(&c)[0].label().contains("Set up a model"));
     assert_eq!(
         input_before,
         shell.cat("/agent/100/io/input").await.unwrap()
@@ -99,7 +99,7 @@ async fn delayed_receipt_can_resolve_without_leaking_unrelated_errors() {
     assert!(
         statuses(&c)
             .iter()
-            .all(|status| status.label().unwrap().contains("unavailable"))
+            .all(|status| status.label().contains("unavailable"))
     );
     log.push_str(&receipt(&one, "cancelled", ""));
     log.push_str(&receipt(&two, "failed", "private"));

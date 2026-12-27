@@ -1,7 +1,7 @@
 //! Disposable UI-free `aP` projections and owner-contract writes for `alan-ios`.
 //!
 //! Reads go strictly through `alan_shell::Shell` over the attached `aP`
-//! namespace (`/agent/<pid>`, `requests/*`, `machine/status`, `machine/delegation`,
+//! namespace (`/agent/<pid>`, `requests/*`, `machine/ui/activity`, `machine/delegation`,
 //! `io/output`, `/mnt/work/catalog`). Writes are strictly bounded to the
 //! client-allowed owner contracts (`requests/<id>/response`, `io/input`,
 //! `machine/ctl`).
@@ -13,8 +13,10 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use alan_agent_protocol::{
-    InputIntent, InputMode, InputSource, UiModelSnapshot, UserInputRecord, parse_input_prefix,
+    InputIntent, InputMode, InputSource, UI_SURFACE_VERSION, UiActivitySnapshot, UiActivityState,
+    UiModelSnapshot, UserInputRecord, parse_input_prefix,
 };
+use alan_ap::ErrorCode;
 use alan_shell::Shell;
 use anyhow::{Result, anyhow, ensure};
 use serde_json::Value;
@@ -27,7 +29,8 @@ const SNAPSHOT_READ_TIMEOUT: Duration = Duration::from_secs(6);
 /// Per-agent memory cap (256 KiB) for retained editorial tape entries.
 pub const MAX_TAPE_BYTES_PER_AGENT: usize = 256 * 1024;
 
-/// High-level execution activity parsed from `{agent}/machine/status`.
+/// Turn activity from `machine/ui/activity`. The Process itself can keep
+/// reporting `running` in `machine/status` between turns.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum WorkstreamActivity {
     #[default]
@@ -38,20 +41,18 @@ pub enum WorkstreamActivity {
 }
 
 impl WorkstreamActivity {
+    /// Only a supported AgentFS activity snapshot can enable steering.
     pub fn parse(bytes: &[u8]) -> Self {
-        let json_state = serde_json::from_slice::<Value>(bytes).ok().and_then(|v| {
-            v.get("state")
-                .or_else(|| v.get("status"))
-                .and_then(Value::as_str)
-                .map(|s| s.trim().to_ascii_lowercase())
-        });
-        let raw_state = json_state
-            .unwrap_or_else(|| String::from_utf8_lossy(bytes).trim().to_ascii_lowercase());
-        match raw_state.as_str() {
-            "idle" | "ready" => Self::Idle,
-            "running" | "working" | "thinking" | "executing" => Self::Running,
-            "paused" | "waiting" | "yielding" | "blocked" => Self::Paused,
-            _ => Self::Unknown,
+        let Ok(activity) = serde_json::from_slice::<UiActivitySnapshot>(bytes) else {
+            return Self::Unknown;
+        };
+        if activity.version != UI_SURFACE_VERSION {
+            return Self::Unknown;
+        }
+        match activity.state {
+            UiActivityState::Idle => Self::Idle,
+            UiActivityState::Running => Self::Running,
+            UiActivityState::Paused => Self::Paused,
         }
     }
 
@@ -513,16 +514,27 @@ pub struct MobileSnapshot {
     pub capture_targets: Vec<CaptureTarget>,
 }
 
+/// The transport failed after an input might have reached the host. Keep
+/// its id for matching a late receipt. Never redrive the write.
+#[derive(Debug)]
+pub(crate) struct UnconfirmedInput(pub String);
+
+impl std::fmt::Display for UnconfirmedInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Delivery unconfirmed. Check the workstation before sending again.")
+    }
+}
+
 /// Pure `aP` client executing reads and client-bounded writes against an attached `Shell`.
 #[derive(Clone)]
 pub struct MobileApClient {
     shell: Shell,
 }
 
-// A cellular connection can be healthy even when a whole snapshot takes
-// several seconds. Bound each Shell operation, including its final clunk.
-// Prefer the deadline if the bounded stream read's own timer fires with it.
-async fn snapshot_read<T>(read: impl Future<Output = T>) -> Result<T> {
+/// A cellular connection can be healthy even when a whole snapshot takes
+/// several seconds. Bound each Shell operation, including its final clunk.
+/// Prefer the deadline if the bounded stream read's own timer fires with it.
+pub(crate) async fn snapshot_read<T>(read: impl Future<Output = T>) -> Result<T> {
     tokio::select! {
         biased;
         () = tokio::time::sleep(SNAPSHOT_READ_TIMEOUT) => Err(anyhow!("remote host poll timed out")),
@@ -577,8 +589,8 @@ impl MobileApClient {
             // Parallelize independent files, keeping fan-out bounded even on
             // hosts with a large number of workstreams and pending requests.
             let prev_offset = offsets.get(&agent_path).copied().unwrap_or(0);
-            let (status, delegation, agent_yields, (new_output_delta, next_offset), no_model) = tokio::try_join!(
-                self.read_field(&agent_path, "machine/status"),
+            let (activity, delegation, agent_yields, (new_output_delta, next_offset), no_model) = tokio::try_join!(
+                self.read_activity(&agent_path),
                 self.read_field(&agent_path, "machine/delegation"),
                 self.read_pending_yields(&agent_path),
                 self.read_stream_delta(&agent_path, prev_offset),
@@ -588,7 +600,6 @@ impl MobileApClient {
                     Ok(models.is_ok_and(|raw| confirms_no_model(pid, &raw)))
                 },
             )?;
-            let activity = WorkstreamActivity::parse(status.as_bytes());
             let delegation = DelegationControl::parse(delegation.as_bytes());
             let pending_yield_count = agent_yields.len();
             yields.extend(agent_yields);
@@ -658,15 +669,29 @@ impl MobileApClient {
     ) -> Result<String> {
         let trimmed = text.trim();
         ensure!(!trimmed.is_empty(), "guidance text cannot be empty");
-        let mut record = UserInputRecord::new(InputIntent::Agent, mode, trimmed);
+        self.write_input(
+            agent_path,
+            UserInputRecord::new(InputIntent::Agent, mode, trimmed),
+        )
+        .await
+    }
+
+    async fn write_input(&self, agent: &str, mut record: UserInputRecord) -> Result<String> {
         record.input_source = Some(InputSource::Desktop);
         let payload = record.encode_payload()?;
-        let path = format!("{agent_path}/io/input");
-        self.shell
-            .write(&path, &payload)
-            .await
-            .map_err(|code| anyhow!("write {path}: {code:?}"))?;
-        Ok(record.submission_id)
+        let path = format!("{agent}/io/input");
+        // Shell commits on clunk. Losing that reply is indistinguishable
+        // from losing the request. Bound the entire write, including clunk.
+        match tokio::time::timeout(Duration::from_secs(10), self.shell.write(&path, &payload)).await
+        {
+            Ok(Ok(())) => Ok(record.submission_id),
+            Err(_) | Ok(Err(ErrorCode::Io)) => {
+                Err(anyhow!(ErrorCode::Io).context(UnconfirmedInput(record.submission_id)))
+            }
+            Ok(Err(code)) => {
+                Err(anyhow!(code).context("Not sent. Check the task and your access."))
+            }
+        }
     }
 
     /// Interrupt an active Workstream via `{agent}/machine/ctl`.
@@ -708,15 +733,11 @@ impl MobileApClient {
         ensure!(!trimmed.is_empty(), "capture input cannot be empty");
         let (intent, body) = parse_input_prefix(trimmed);
         ensure!(!body.trim().is_empty(), "capture body cannot be empty");
-        let mut record = UserInputRecord::new(intent, InputMode::FollowUp, body.trim());
-        record.input_source = Some(InputSource::Desktop);
-        let payload = record.encode_payload()?;
-        let path = format!("{}/io/input", target.agent_path);
-        self.shell
-            .write(&path, &payload)
-            .await
-            .map_err(|code| anyhow!("write {path}: {code:?}"))?;
-        Ok(record.submission_id)
+        self.write_input(
+            &target.agent_path,
+            UserInputRecord::new(intent, InputMode::FollowUp, body.trim()),
+        )
+        .await
     }
 
     async fn resolve_root_agent(&self) -> Result<String> {
@@ -741,6 +762,15 @@ impl MobileApClient {
             .into_iter()
             .filter_map(|name| name.parse().ok())
             .collect())
+    }
+
+    /// Read current turn state for both polling and the detail composer's final mode check.
+    pub(crate) async fn read_activity(&self, agent: &str) -> Result<WorkstreamActivity> {
+        let path = format!("{agent}/machine/ui/activity");
+        let bytes = snapshot_read(self.shell.cat(&path))
+            .await?
+            .unwrap_or_default();
+        Ok(WorkstreamActivity::parse(&bytes))
     }
 
     // Missing optional files have an empty projection. A stalled connection

@@ -515,7 +515,7 @@ pub fn home_quick_dispatch_dock(
                 .bg(ThemePalette::ACTION_PRIMARY)
                 .cursor_pointer()
                 .on_press(move || {
-                    haptic(Haptic::Notification(HapticNotification::Success));
+                    haptic(Haptic::Impact(HapticImpact::Medium));
                     submit_cb(UiAction::SubmitCapture);
                 })
                 .child(icons::symbol_svg(
@@ -588,7 +588,6 @@ pub fn workstream_detail_bottom_dock(
     status_feedback: Option<&str>,
     yield_draft: String,
     guidance_value: impl IntoReactive<String>,
-    read_guidance: Arc<dyn Fn() -> String + Send + Sync>,
     insets: SafeAreaInsets,
     scroll_ref: Option<ElementRef>,
     on_open_diff: Arc<dyn Fn(String, String) + Send + Sync>,
@@ -820,14 +819,10 @@ pub fn workstream_detail_bottom_dock(
                     .bg(ThemePalette::ACTION_PRIMARY)
                     .cursor_pointer()
                     .on_press(move || {
-                        let guidance = read_guidance();
-                        if !guidance.trim().is_empty() {
-                            haptic(Haptic::Impact(HapticImpact::Medium));
-                            send_cb(UiAction::SteerWorkstream {
-                                agent_path: send_path.clone(),
-                                guidance,
-                            });
-                        }
+                        haptic(Haptic::Impact(HapticImpact::Medium));
+                        send_cb(UiAction::SteerWorkstream {
+                            agent_path: send_path.clone(),
+                        });
                     })
                     .child(icons::symbol_svg(
                         icons::ARROW_UP,
