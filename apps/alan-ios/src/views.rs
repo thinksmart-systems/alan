@@ -514,11 +514,11 @@ pub fn home_list_view(
     list
 }
 
-/// Level 1 Home floating bottom Liquid Glass bar:
-/// - Left/Main: Floating Liquid Glass Pill (`+ Ask Alan on <host>…` composer input capsule + send).
-/// - Right: Separate circular Liquid Glass button (`48×48pt`, Voice mic action).
+/// One destination for the typed draft and voice transcription. Keep the
+/// input mounted when selection or availability changes.
 pub fn home_quick_dispatch_dock(
-    host_label: &str,
+    destination: impl IntoReactive<SharedString>,
+    on_choose: impl Fn() + 'static,
     draft_value: impl IntoReactive<String>,
     insets: SafeAreaInsets,
     scroll_ref: Option<ElementRef>,
@@ -527,11 +527,39 @@ pub fn home_quick_dispatch_dock(
     let draft_cb = Arc::clone(on_action);
     let voice_cb = Arc::clone(on_action);
     let submit_cb = Arc::clone(on_action);
-    let placeholder = if host_label.is_empty() {
-        "New task…".to_string()
-    } else {
-        format!("Ask Alan on {host_label}…")
-    };
+    let target = hstack()
+        .w_full()
+        .min_h(px(HIG_MIN_TAP_TARGET_PT))
+        .px(px(14.0))
+        .gap(px(8.0))
+        .rounded(px(PILL_RADIUS_PT))
+        .bg(ThemePalette::glass_chrome_tint())
+        .backdrop_blur(px(26.0))
+        .glass_effect(GlassEffect::Regular.interactive())
+        .cursor_pointer()
+        .on_press(move || {
+            haptic(Haptic::Selection);
+            on_choose();
+        })
+        .child(
+            text("To")
+                .text_size(px(14.0))
+                .text_color(ThemePalette::TEXT_SECONDARY),
+        )
+        .child(
+            text(destination)
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(15.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ThemePalette::TEXT_PRIMARY)
+                .truncate(),
+        )
+        .child(icons::symbol_svg(
+            icons::CHEVRON_DOWN,
+            14.0,
+            ThemePalette::TEXT_SECONDARY,
+        ));
 
     let composer_pill = hstack()
         .flex_1()
@@ -552,7 +580,7 @@ pub fn home_quick_dispatch_dock(
         ))
         .child(
             input()
-                .placeholder(placeholder)
+                .placeholder("New task…")
                 .value(draft_value)
                 .on_change(move |next: &str| {
                     draft_cb(UiAction::UpdateCaptureDraft(next.to_owned()));
@@ -622,6 +650,8 @@ pub fn home_quick_dispatch_dock(
         .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT))
         .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT))
         .pointer_events(PointerEvents::BoxNone)
+        .gap(px(6.0))
+        .child(target)
         .child(row)
 }
 

@@ -23,6 +23,8 @@ use crate::theme::{
 };
 use crate::views::{ActionCallback, MobileUiState, SafeAreaInsets, pill_button};
 
+pub(crate) mod capture;
+
 /// Which native iOS sheet (if any) is currently presented.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ActiveSheet {
@@ -30,6 +32,8 @@ pub enum ActiveSheet {
     None,
     /// Paired machines, QR/token pairing, version, and OTA updates.
     HostSettings,
+    /// Live destinations for typed and dictated drafts on Home.
+    CaptureTarget,
     /// Full-height unified diff viewer for a pending Yield card (`(agent_path, request_id)`).
     DiffEvidence {
         agent_path: String,

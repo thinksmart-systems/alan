@@ -307,7 +307,7 @@ fn two_layer_views_morphing_dock_and_sheets_construct_cleanly() {
         Arc::clone(&noop),
     );
     let _home_dock =
-        home_quick_dispatch_dock("officelab", "Ask Alan".to_string(), insets, None, &cb);
+        home_quick_dispatch_dock("Alan", || {}, "Ask Alan".to_string(), insets, None, &cb);
 
     let card = YieldCard::from_files(
         "/agent/200",

@@ -37,8 +37,8 @@ pub const INNER_PREVIEW_RADIUS_PT: f32 = 12.0;
 /// Capsule / pill corner radius (pt).
 pub const PILL_RADIUS_PT: f32 = 999.0;
 
-/// Bottom scroll clearance so Home list scrolls cleanly behind the single floating Quick Dispatch capsule.
-pub const HOME_BOTTOM_CLEARANCE_PT: f32 = 104.0;
+/// Keep the last Home row clear of the destination picker and composer.
+pub const HOME_BOTTOM_CLEARANCE_PT: f32 = 148.0;
 
 /// Bottom scroll clearance so Detail Tape scrolls cleanly behind the single morphing Decision/Reply dock.
 pub const DETAIL_BOTTOM_CLEARANCE_PT: f32 = 168.0;

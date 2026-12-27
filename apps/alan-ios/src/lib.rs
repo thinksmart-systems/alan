@@ -482,12 +482,12 @@ pub fn AlanIosApp() -> impl IntoElement {
                             }
                         },
                         |host| host.clone(),
-                        move |host_sig, _| {
-                            let dock_host = host_sig.get();
+                        move |_, _| {
                             let dock_insets =
                                 effective_safe_area_insets(safe_area(), cfg!(target_os = "ios"));
                             home_quick_dispatch_dock(
-                                &dock_host,
+                                move || ui_state.with(MobileUiState::capture_label),
+                                move || active_sheet.set(ActiveSheet::CaptureTarget),
                                 move || ui_state.with(|s| s.capture_draft.clone()),
                                 dock_insets,
                                 Some(dock_scroll),
@@ -732,6 +732,13 @@ pub fn AlanIosApp() -> impl IntoElement {
             let insets = effective_safe_area_insets(safe_area(), cfg!(target_os = "ios"));
             match sheet {
                 ActiveSheet::None => view().hidden().into_element(),
+                ActiveSheet::CaptureTarget => sheets::capture::target_sheet(
+                    ui_state,
+                    insets,
+                    Arc::clone(&sheet_cb),
+                    Arc::clone(&sheet_close),
+                )
+                .into_element(),
                 ActiveSheet::HostSettings => {
                     let cb = Arc::clone(&sheet_cb);
                     let close = Arc::clone(&sheet_close);
