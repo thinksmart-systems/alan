@@ -181,6 +181,7 @@ fn fallback_workstream_summary(agent_path: &str) -> WorkstreamSummary {
             agent_path.to_string()
         },
         is_personal: agent_path == "/agent/root",
+        no_model: false,
         activity: WorkstreamActivity::Idle,
         delegation: None,
         pending_yield_count: 0,

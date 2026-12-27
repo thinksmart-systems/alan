@@ -170,6 +170,7 @@ fn yields_prioritize_biometric_approvals_and_home_groups_needs_you_active_quiet(
         agent_path: "/agent/1".to_string(),
         title: "Personal".to_string(),
         is_personal: true,
+        no_model: false,
         activity: WorkstreamActivity::Idle,
         delegation: None,
         pending_yield_count: 0,
@@ -181,6 +182,7 @@ fn yields_prioritize_biometric_approvals_and_home_groups_needs_you_active_quiet(
         agent_path: "/agent/2".to_string(),
         title: "cadio · fillet-g1".to_string(),
         is_personal: false,
+        no_model: false,
         activity: WorkstreamActivity::Running,
         delegation: None,
         pending_yield_count: 0,
@@ -192,6 +194,7 @@ fn yields_prioritize_biometric_approvals_and_home_groups_needs_you_active_quiet(
         agent_path: "/agent/3".to_string(),
         title: "alan · fix/ios-ota".to_string(),
         is_personal: false,
+        no_model: false,
         activity: WorkstreamActivity::Paused,
         delegation: None,
         pending_yield_count: 1,
@@ -322,6 +325,7 @@ fn two_layer_views_morphing_dock_and_sheets_construct_cleanly() {
         agent_path: "/agent/200".to_string(),
         title: "alan · fix/ios-ota".to_string(),
         is_personal: false,
+        no_model: false,
         activity: WorkstreamActivity::Paused,
         delegation: Some(DelegationControl {
             action: "takeover",
@@ -381,6 +385,7 @@ fn two_layer_views_morphing_dock_and_sheets_construct_cleanly() {
     );
     let tape = vec![
         TapeEntry::User {
+            status: crate::ap_model::MessageStatus::Complete,
             text: "Fix Check Update panic".to_string(),
         },
         TapeEntry::Steps {

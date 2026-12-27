@@ -302,12 +302,18 @@ pub fn spawn_controller_bridge(
                                     {
                                         continue;
                                     }
+                                    // Show the local send before waiting for remote
+                                    // receipts. Only the read can be preempted.
+                                    let sent = matches!(other, UiAction::SubmitCapture | UiAction::SteerWorkstream { .. });
                                     let next_state = tokio::select! {
                                         biased;
                                         _ = disconnect_rx.changed() => continue,
                                         state = controller.handle_action(other) => state,
                                     };
                                     on_state(next_state);
+                                    if sent {
+                                        foreground_poll.reset_immediately();
+                                    }
                                 }
                             }
                         }

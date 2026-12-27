@@ -18,8 +18,8 @@ use alan_agent_protocol::InputMode;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use crate::ap_model::{
-    CaptureTarget, MAX_TAPE_BYTES_PER_AGENT, MobileApClient, MobileSnapshot, TapeEntry,
-    WorkstreamActivity, YieldCard, append_output_delta_to_tape, enforce_tape_memory_cap,
+    CaptureTarget, MAX_TAPE_BYTES_PER_AGENT, MessageStatus, MobileApClient, MobileSnapshot,
+    TapeEntry, WorkstreamActivity, YieldCard, append_output_delta_to_tape, enforce_tape_memory_cap,
 };
 use crate::ota_update::{
     OtaManifest, UpdateStatus, configured_manifest_url, installed_app_version,
@@ -509,9 +509,15 @@ impl AlanIosController {
     }
 
     async fn refresh_from(&mut self, client: MobileApClient) -> Result<()> {
-        let snap = client
-            .refresh_snapshot(&mut self.session.stream_offsets)
-            .await?;
+        // A user action can cancel receipt I/O after the snapshot finishes.
+        // Publish the matching output cursors only once both reads return.
+        let mut offsets = self.session.stream_offsets.clone();
+        let (snapshot, ()) = tokio::join!(
+            client.refresh_snapshot(&mut offsets),
+            client.refresh_receipts(&mut self.tape_by_agent),
+        );
+        let snap = snapshot?;
+        self.session.stream_offsets = offsets;
         let live_agents: HashSet<&str> = snap
             .workstreams
             .iter()
@@ -729,16 +735,18 @@ impl AlanIosController {
             InputMode::FollowUp
         };
         let client = self.ap_client()?;
+        let edge = client.receipt_edge(agent_path).await;
         let sub_id = client
             .send_workstream_input(agent_path, guidance, mode)
             .await?;
         self.push_tape_entry(
             agent_path,
             TapeEntry::User {
+                status: MessageStatus::submitted(&sub_id, edge),
                 text: guidance.trim().to_string(),
             },
         );
-        self.last_status = Some(format!("Sent reply to {agent_path}"));
+        self.last_status = None;
         Ok(sub_id)
     }
 
@@ -865,10 +873,12 @@ impl AlanIosController {
             );
         };
         let client = self.ap_client()?;
+        let edge = client.receipt_edge(&target.agent_path).await;
         let sub_id = client.dispatch_quick_capture(&target, text).await?;
         self.push_tape_entry(
             &target.agent_path,
             TapeEntry::User {
+                status: MessageStatus::submitted(&sub_id, edge),
                 text: text.trim().to_string(),
             },
         );
@@ -876,7 +886,9 @@ impl AlanIosController {
         self.route = MobileRoute::WorkstreamDetail {
             agent_path: target.agent_path.clone(),
         };
-        self.last_status = Some(format!("Dispatched to {}", target.label));
+        self.last_status = edge
+            .is_none()
+            .then(|| "Dispatched · reply status unavailable".to_owned());
         Ok(sub_id)
     }
 

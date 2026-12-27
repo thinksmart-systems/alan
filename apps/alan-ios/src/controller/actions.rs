@@ -268,7 +268,6 @@ impl AlanIosController {
                     .map(|_| ());
                 if res.is_ok() {
                     self.guidance_drafts.remove(&agent_path);
-                    let _ = self.refresh().await;
                 }
                 res
             }
@@ -316,11 +315,7 @@ impl AlanIosController {
                     })
                     .unwrap_or_else(|| "/agent/root".to_string());
                 let draft = self.capture_draft.clone();
-                let res = self.submit_quick_capture(&target, &draft).await.map(|_| ());
-                if res.is_ok() {
-                    let _ = self.refresh().await;
-                }
-                res
+                self.submit_quick_capture(&target, &draft).await.map(|_| ())
             }
             UiAction::Lifecycle(event) => self.handle_lifecycle(event).await,
             UiAction::WakeNotification(raw_json) => {
