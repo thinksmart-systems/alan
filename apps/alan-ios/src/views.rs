@@ -86,6 +86,7 @@ pub type ActionCallback = Arc<dyn Fn(UiAction) + Send + Sync>;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MobileUiState {
     pub route: MobileRoute,
+    pub history: crate::controller::history::HistoryPanel,
     pub host_label: String,
     pub transport_state: TransportState,
     pub focused_yield_id: Option<String>,
@@ -218,6 +219,7 @@ pub fn home_list_view(
     on_open_workstream: Arc<dyn Fn(String) + Send + Sync>,
     on_open_settings: Arc<dyn Fn() + Send + Sync>,
     on_clear_filter: Arc<dyn Fn() + Send + Sync>,
+    on_history: Arc<dyn Fn() + Send + Sync>,
 ) -> View {
     let mut list = vstack()
         .w_full()
@@ -227,6 +229,19 @@ pub fn home_list_view(
         .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT + 4.0))
         .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT + 4.0));
 
+    if !host_label.is_empty() && !needs_you_only && !feedback.stale {
+        list = list.child(
+            hstack()
+                .min_h(px(HIG_MIN_TAP_TARGET_PT))
+                .cursor_pointer()
+                .on_press(move || on_history())
+                .child(
+                    text("Alan history")
+                        .text_color(ThemePalette::ACCENT_BLUE)
+                        .text_size(px(16.0)),
+                ),
+        );
+    }
     if let Some(notice) = &feedback.notice {
         list = list.child(
             text(notice.clone())

@@ -24,6 +24,7 @@ use crate::theme::{
 use crate::views::{ActionCallback, MobileUiState, SafeAreaInsets, pill_button};
 
 pub(crate) mod capture;
+pub(crate) mod history;
 
 /// Which native iOS sheet (if any) is currently presented.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -34,13 +35,16 @@ pub enum ActiveSheet {
     HostSettings,
     /// Live destinations for typed and dictated drafts on Home.
     CaptureTarget,
+    History,
     /// Full-height unified diff viewer for a pending Yield card (`(agent_path, request_id)`).
     DiffEvidence {
         agent_path: String,
         request_id: String,
     },
     /// Secondary Workstream actions (`Takeover` / `Hand Back`, `Interrupt Run`).
-    WorkstreamActions { agent_path: String },
+    WorkstreamActions {
+        agent_path: String,
+    },
 }
 
 fn hstack() -> View {

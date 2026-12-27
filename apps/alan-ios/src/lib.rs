@@ -426,6 +426,7 @@ pub fn AlanIosApp() -> impl IntoElement {
                             let insets =
                                 effective_safe_area_insets(reported, cfg!(target_os = "ios"));
                             let open_cb = Arc::clone(&list_open_ws_cb);
+                            let history = Arc::clone(&list_open_ws_cb);
                             home_list_view(
                                 &workstreams,
                                 &feedback,
@@ -437,6 +438,12 @@ pub fn AlanIosApp() -> impl IntoElement {
                                 Arc::new(move |path| open_cb(UiAction::OpenWorkstream(path))),
                                 Arc::clone(&list_open_settings),
                                 Arc::clone(&list_clear_filter),
+                                Arc::new(move || {
+                                    active_sheet.set(ActiveSheet::History);
+                                    history(UiAction::History(
+                                        controller::history::HistoryAction::Open,
+                                    ));
+                                }),
                             )
                         },
                     );
@@ -732,6 +739,13 @@ pub fn AlanIosApp() -> impl IntoElement {
             let insets = effective_safe_area_insets(safe_area(), cfg!(target_os = "ios"));
             match sheet {
                 ActiveSheet::None => view().hidden().into_element(),
+                ActiveSheet::History => sheets::history::history_sheet(
+                    ui_state,
+                    insets,
+                    Arc::clone(&sheet_cb),
+                    Arc::clone(&sheet_close),
+                )
+                .into_element(),
                 ActiveSheet::CaptureTarget => sheets::capture::target_sheet(
                     ui_state,
                     insets,

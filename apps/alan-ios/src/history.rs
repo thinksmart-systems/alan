@@ -72,9 +72,9 @@ impl fmt::Debug for HistoryCatalog {
 
 /// An acknowledgement only queues a Root switch. Never retry the write
 /// automatically, even when the first reply was lost.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResumeOutcome {
-    Confirmed,
+    Confirmed { boot_id: String, pid: u64 },
     RootChanged,
     Unconfirmed,
 }
@@ -246,7 +246,10 @@ async fn idle(shell: &Shell, root: u64) -> Result<()> {
 /// Check a previous request without writing. An unchanged PID, another boot,
 /// or a target selected before a replacement Root is ready proves nothing.
 pub async fn verify_resume(shell: &Shell, catalog: &HistoryCatalog, id: &str) -> Result<bool> {
-    Ok(observe_resume(shell, catalog, id).await? == ResumeOutcome::Confirmed)
+    Ok(matches!(
+        observe_resume(shell, catalog, id).await?,
+        ResumeOutcome::Confirmed { .. }
+    ))
 }
 
 pub(crate) async fn observe_resume(
@@ -290,7 +293,10 @@ pub(crate) async fn observe_resume(
             .zip(next.unique(id))
             .is_some_and(|(old, src)| src.file_name == old.file_name && src.live == Some(false));
     Ok(if linked {
-        ResumeOutcome::Confirmed
+        ResumeOutcome::Confirmed {
+            boot_id: root.0,
+            pid: root.1,
+        }
     } else {
         ResumeOutcome::RootChanged
     })
@@ -332,7 +338,7 @@ pub async fn resume_confirmed(
     let observe = async {
         loop {
             sleep(Duration::from_millis(400)).await;
-            if let Ok(outcome @ (ResumeOutcome::Confirmed | ResumeOutcome::RootChanged)) =
+            if let Ok(outcome @ (ResumeOutcome::Confirmed { .. } | ResumeOutcome::RootChanged)) =
                 observe_resume(shell, catalog, id).await
             {
                 return outcome;

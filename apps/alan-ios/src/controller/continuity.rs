@@ -139,6 +139,7 @@ impl AlanIosController {
 
     pub(super) fn clear_workstream_state(&mut self) {
         self.root = RootContinuity::default();
+        self.history = Default::default();
         self.host_boot_id = None;
         self.last_sync = None;
         self.session.stream_offsets.clear();

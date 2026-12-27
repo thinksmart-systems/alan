@@ -967,3 +967,6 @@ mod message_receipts;
 
 #[path = "continuity_tests.rs"]
 mod continuity;
+
+#[path = "history_action_tests.rs"]
+mod history_actions;

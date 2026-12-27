@@ -264,7 +264,13 @@ async fn observes_new_process_and_matching_live_rollout_after_explicit_confirm()
         assert!(!verify_resume(&shell, &catalog, "prev").await.unwrap());
         selected(&shell).await;
     });
-    assert_eq!(outcome.unwrap(), ResumeOutcome::Confirmed);
+    assert_eq!(
+        outcome.unwrap(),
+        ResumeOutcome::Confirmed {
+            boot_id: "boot-1".into(),
+            pid: 43
+        }
+    );
 }
 
 #[tokio::test]

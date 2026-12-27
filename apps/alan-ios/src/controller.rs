@@ -8,6 +8,7 @@
 
 mod actions;
 mod continuity;
+pub mod history;
 mod submission;
 
 use std::collections::{BTreeMap, HashSet};
@@ -40,6 +41,7 @@ use crate::remote_client::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiAction {
     NavigateHome,
+    History(history::HistoryAction),
     OpenWorkstream(String),
     UpdatePairingTokenDraft(String),
     PairWithToken(String),
@@ -150,6 +152,7 @@ pub struct AlanIosController {
     retry_attempts: usize,
     snapshot: MobileSnapshot,
     route: MobileRoute,
+    history: history::HistoryPanel,
     focused_yield_id: Option<String>,
     tape_by_agent: BTreeMap<String, Vec<TapeEntry>>,
     tape_seq: usize,
@@ -189,6 +192,7 @@ impl AlanIosController {
             retry_attempts: 0,
             snapshot: MobileSnapshot::default(),
             route: MobileRoute::Home,
+            history: Default::default(),
             focused_yield_id: None,
             tape_by_agent: BTreeMap::new(),
             tape_seq: 0,
@@ -559,6 +563,7 @@ impl AlanIosController {
     }
 
     fn apply_snapshot(&mut self, snap: MobileSnapshot) {
+        self.expire_history(&snap);
         self.observe_root(snap.root_agent.as_deref());
         self.last_sync = Some(std::time::SystemTime::now());
         let live_agents: HashSet<&str> = snap
@@ -609,6 +614,7 @@ impl AlanIosController {
     pub async fn handle_lifecycle(&mut self, event: AppLifecycleEvent) -> Result<()> {
         match event {
             AppLifecycleEvent::WillResignActive | AppLifecycleEvent::DidEnterBackground => {
+                self.dismiss_history();
                 self.in_background = true;
                 if let Some(attached) = self.attachment.take() {
                     let lease_id = attached.lease_id.clone();

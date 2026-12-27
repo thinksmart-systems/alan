@@ -348,6 +348,7 @@ fn two_layer_views_morphing_dock_and_sheets_construct_cleanly() {
         Arc::clone(&open_ws),
         Arc::clone(&noop),
         Arc::clone(&noop),
+        Arc::clone(&noop),
     );
     let _home_list_filtered = home_list_view(
         std::slice::from_ref(&ws),
@@ -360,6 +361,7 @@ fn two_layer_views_morphing_dock_and_sheets_construct_cleanly() {
         Arc::clone(&open_ws),
         Arc::clone(&noop),
         Arc::clone(&noop),
+        Arc::clone(&noop),
     );
     let _empty_home = home_list_view(
         &[],
@@ -370,6 +372,7 @@ fn two_layer_views_morphing_dock_and_sheets_construct_cleanly() {
         insets,
         toggle_group,
         open_ws,
+        Arc::clone(&noop),
         Arc::clone(&noop),
         Arc::clone(&noop),
     );

@@ -57,6 +57,7 @@ fn render(state: MobileUiState) -> (BTreeSet<String>, BTreeSet<String>) {
                 open.clone(),
                 Arc::new(|| {}),
                 Arc::new(|| {}),
+                Arc::new(|| {}),
             )
         };
         scroll()
@@ -95,6 +96,7 @@ fn quiet_root_has_no_row_but_missing_model_is_visible() {
     assert!(crate::mascot::should_animate_state(&state));
     assert!(crate::mascot::hero_screen_key(&state).is_some());
     let (labels, opened) = render(state);
+    assert!(labels.contains("Alan history"));
     assert!(!labels.contains("Alan") && !labels.contains("Personal") && !opened.contains(ROOT));
     let mut state = home();
     state.snapshot.workstreams[0].no_model = true;
