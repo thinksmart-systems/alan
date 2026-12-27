@@ -65,11 +65,10 @@ pub fn workstream_detail_tape_view_with_status(
         } else if ws.no_model {
             "This workstation has no model selected. Set up a model there to get replies."
                 .to_string()
-        } else if ws.is_personal {
-            "Connected over Iroh. Speak or type below whenever you want to start a task."
-                .to_string()
+        } else if ws.title_source == crate::ap_model::TitleSource::Root {
+            "Ask Alan to start a task on this workstation.".to_string()
         } else {
-            "Listening for live updates from this workstream…".to_string()
+            "Waiting for updates…".to_string()
         };
         let empty_mark = match active_status {
             Some((mood, _)) => mascot::silhouette_view(mood, 28.0),

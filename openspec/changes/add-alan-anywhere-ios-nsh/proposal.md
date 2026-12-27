@@ -22,8 +22,8 @@ suspension.
   1. **Yield Triage Cards** (evidence, diff preview, approve/reject/structured
      response),
   2. **Active Workstreams** (live status, brief guidance, interrupt/takeover),
-  3. **Quick Capture** (voice or text dispatch to Personal or a chosen project
-     Workstream).
+  3. **Quick Capture** (voice or text dispatch to the current workstation's
+     Root Agent or a chosen live project Workstream).
 - Isolate iOS platform capabilities into a thin `platform_ios` module: APNs
   registration and deep-linking, Keychain + FaceID/TouchID gating, camera QR
   pairing, voice/audio capture, and foreground/background lifecycle hooks.

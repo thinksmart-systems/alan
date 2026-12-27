@@ -11,8 +11,10 @@
 ## 3. Mobile HITE Views (Yield Triage, Workstreams, Quick Capture)
 - [x] 3.1 Implement **Yield Triage Cards** rendering evidence/diff previews over `aP` and gating human-only approvals / Host Mount grants behind FaceID/TouchID confirmation (`owner_mobile` role).
 - [x] 3.2 Implement **Active Workstreams** view showing live progress, brief Guidance submission, and Interrupt / Takeover controls.
-- [x] 3.3 Implement **Quick Capture** composer with voice dictation and Personal / project Workstream target selection.
+- [x] 3.3 Implement **Quick Capture** with voice dictation and dispatch to the verified Root or an explicitly selected live target in the controller.
 - [ ] 3.4 Extract shared UI-free `aP` projection models between `apps/alan-gui` and `apps/alan-ios` where both clients consume identical state.
+- [x] 3.5 Separate an empty Root, named work and ad hoc executions on Home. Test missing identity, duplicate names, draft retention and decision access.
+- [ ] 3.6 Expose the project target selector in the Home composer and verify the displayed destination for both typed and dictated drafts.
 
 ## 4. Real-Device Verification, PR Review & Archive Readiness
 - [ ] 4.1 Verify on real iPhone hardware over cellular (5G/LTE) and Wi-Fi: QR pairing, live Cloudflare Worker + background APNs wake -> Yield approval with FaceID, Workstream guidance, voice Quick Capture, and immediate disconnect upon Mac-side revocation.

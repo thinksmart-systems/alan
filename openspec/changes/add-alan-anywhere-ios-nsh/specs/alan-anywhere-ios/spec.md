@@ -22,7 +22,7 @@ SHALL remain barred from human-only Yields.
 #### Scenario: Approving a human-only Yield from iPhone requires biometric confirmation
 - **WHEN** the user taps Approve on a blocking Host Mount or approval Yield card in `alan-ios`
 - **THEN** `alan-ios` prompts for FaceID/TouchID confirmation before committing `requests/<id>/response` over `aP`
-- **AND** cancelling biometric confirmation leaves the Yield pending with no write sent to the host
+- **AND** cancelling biometric confirmation leaves the Yield pending, retains its draft and sends no write to the host
 
 ### Requirement: Zero-account stateless APNs wake bridge delivers content-free Yield alerts
 When a host with a paired `alan-ios` device encounters a blocking Yield or
@@ -41,7 +41,24 @@ or repository paths.
 `alan-ios` SHALL present three primary mobile workflows backed by `aP`: Yield
 triage cards with evidence previews, active Workstream status with Guidance and
 Interrupt/Takeover actions, and Quick Capture allowing voice or text task
-dispatch into Personal or a chosen authorized project Workstream.
+dispatch to the current workstation's Root Agent or a chosen authorized live
+project Workstream. Home SHALL distinguish named work from ad hoc Agent
+executions and preserve access to pending decisions, drafts and receipts.
+
+#### Scenario: The workstation is ready but no work has started
+- **WHEN** Root is idle and has no content, draft, delegation or pending decision
+- **THEN** Home offers direct input without listing Personal as a task
+- **AND** a confirmed missing model remains visible
+
+#### Scenario: Remote execution has no project ledger
+- **WHEN** the attached namespace offers live Agent identities without a project ledger
+- **THEN** Home uses the stream name for named work and otherwise shows the role or process identifier
+- **AND** a matching display name never redirects input or implies permission to resume old work
+
+#### Scenario: The destination disappears
+- **WHEN** the current snapshot cannot resolve the selected destination or the default Root
+- **THEN** submitting the draft retains it and reports that nothing was sent
+- **AND** a subsequent refresh does not resubmit the draft
 
 #### Scenario: User dispatches a voice task from iPhone into a project Workstream
 - **WHEN** the user dictates a task in Quick Capture, selects an authorized project Workstream, and submits

@@ -44,10 +44,20 @@ end-to-end) and adding a zero-account, content-free APNs wake bridge.
 - Three core mobile screens:
   1. **Inbox / Yields**: pending human-only approvals and structured questions
      with bounded diff/evidence previews and explicit Approve / Reject actions.
-  2. **Workstreams**: live active/idle Workstreams on the paired Mac with
-     real-time activity, quick Guidance input, and Interrupt / Takeover.
-  3. **Quick Capture**: bottom composer with voice dictation and target
-     Workstream / Personal selector.
+  2. **Workstreams**: live named work on the selected workstation, with
+     guidance, interrupt and takeover. Keep ad hoc executions under Agents
+     when there is no evidence linking them to named work. Surface pending
+     decisions from any of these sources in Needs You.
+  3. **Quick Capture**: the bottom composer addresses the workstation's
+     Root Agent by default. An explicit selection addresses a live target.
+
+Personal describes the environment without a selected project. Root can
+answer directly, delegate an ad hoc check, or coordinate named work. A
+Workstream can outlive the process executing it. The desktop and TUI can
+use a local project ledger where mounted. Remote leases omit `/mnt/work`.
+On iOS, read the current Root PID and display the live AgentFS identity
+(`stream_name`, then `role`) as on desktop. A label never selects a process
+or proves that a checkpoint can be resumed.
 
 ### 2. Thin Isolated `platform_ios` Module
 All Apple/UIKit/iOS FFI lives behind one narrow `platform_ios` module:

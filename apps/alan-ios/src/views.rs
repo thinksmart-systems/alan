@@ -1,7 +1,7 @@
 //! Thin `nsh` (`nsh-core`) Two-Layer Apple HIG × Authentic Alan Liquid Glass views.
 //!
 //! Architecture:
-//! - **Level 1 (Home)**: ONE unified Apple Inset Grouped List (`Needs You` → `Active` → `Quiet`)
+//! - **Level 1 (Home)**: ONE unified Apple Inset Grouped List (`Needs You` → `Active` → `Quiet` → `Agents`)
 //!   + ONE floating Liquid Glass Quick Dispatch capsule (`Ask Alan…` + mic + Klein Blue send).
 //! - **Level 2 (Workstream Detail)**: ONE pure continuous editorial Tape (right-aligned soft well
 //!   user bubbles, single collapsible quiet mono tool-steps line, crisp assistant prose directly
@@ -16,7 +16,7 @@ use nsh_core::prelude::*;
 use nsh_core::{GlassEffect, LineHeight};
 
 use crate::ap_model::{
-    MobileSnapshot, TapeEntry, WorkstreamActivity, WorkstreamSummary, YieldCard,
+    MobileSnapshot, TapeEntry, TitleSource, WorkstreamActivity, WorkstreamSummary, YieldCard,
 };
 pub use crate::chrome::{
     content_top_clearance, detail_top_chrome, detail_top_clearance, home_top_chrome,
@@ -234,7 +234,16 @@ pub fn home_list_view(
                 .text_color(ThemePalette::TEXT_SECONDARY),
         );
     }
-    if workstreams.is_empty() {
+    let (needs_you, mut active, mut quiet) = group_workstreams(workstreams);
+    let running_total = active.len();
+    let root_needs_model = feedback.hide_root
+        && quiet
+            .iter()
+            .any(|ws| ws.title_source == TitleSource::Root && ws.no_model);
+    if feedback.hide_root {
+        quiet.retain(|ws| ws.title_source != TitleSource::Root);
+    }
+    if !needs_you_only && needs_you.is_empty() && active.is_empty() && quiet.is_empty() {
         let (headline, subtitle) = if host_label.is_empty() {
             (
                 "Pair Your Machine",
@@ -245,10 +254,20 @@ pub fn home_list_view(
                 "Waiting for connection",
                 "Open the machine menu to check your connection.",
             )
+        } else if root_needs_model {
+            (
+                "No model selected",
+                "Select a model on this workstation to get replies from Alan.",
+            )
+        } else if workstreams.is_empty() {
+            (
+                "Waiting for Alan",
+                "Check the workstation connection in Settings.",
+            )
         } else {
             (
-                "All Quiet",
-                "Start a new task below or check your host connection in Settings.",
+                "Ready for a new task",
+                "Tell Alan what to do on this workstation.",
             )
         };
         let mut empty = vstack()
@@ -290,8 +309,13 @@ pub fn home_list_view(
         return list.child(empty);
     }
 
-    let (needs_you, active, quiet) = group_workstreams(workstreams);
-    let running_total = active.len();
+    if root_needs_model && !needs_you_only {
+        list = list.child(
+            text("No model selected for Alan on this workstation.")
+                .text_size(px(14.0))
+                .text_color(ThemePalette::TEXT_SECONDARY),
+        );
+    }
     if needs_you_only {
         let clear_cb = Arc::clone(&on_clear_filter);
         list = list.child(
@@ -330,10 +354,20 @@ pub fn home_list_view(
     let sections: Vec<(&str, &str, Vec<&WorkstreamSummary>)> = if needs_you_only {
         vec![("needs_you", "Needs You", needs_you)]
     } else {
+        // Keep actionable items above every group. Without a proven link to
+        // named work, show an execution separately instead of guessing a parent.
+        let execution = |ws: &mut &WorkstreamSummary| {
+            matches!(ws.title_source, TitleSource::Role | TitleSource::ProcessId)
+        };
+        let agents = active
+            .extract_if(.., execution)
+            .chain(quiet.extract_if(.., execution))
+            .collect();
         vec![
             ("needs_you", "Needs You", needs_you),
             ("active", "Active", active),
             ("quiet", "Quiet", quiet),
+            ("agents", "Agents", agents),
         ]
     };
 
@@ -430,6 +464,15 @@ pub fn home_list_view(
                     )
                 };
 
+                let title = if ws.title_source != TitleSource::Root
+                    && workstreams
+                        .iter()
+                        .any(|other| other.pid != ws.pid && other.title == ws.title)
+                {
+                    format!("#{} · {}", ws.pid, ws.title)
+                } else {
+                    ws.title.clone()
+                };
                 let row = hstack()
                     .w_full()
                     .min_h(px(46.0))
@@ -442,7 +485,7 @@ pub fn home_list_view(
                         open_cb(agent_path.clone());
                     })
                     .child(
-                        text(ws.title.clone())
+                        text(title)
                             .flex_1()
                             .text_size(px(16.0))
                             .letter_spacing(px(-0.2))
@@ -472,7 +515,7 @@ pub fn home_list_view(
 }
 
 /// Level 1 Home floating bottom Liquid Glass bar:
-/// - Left/Main: Floating Liquid Glass Pill (`+ New on <host>…` composer input capsule + send).
+/// - Left/Main: Floating Liquid Glass Pill (`+ Ask Alan on <host>…` composer input capsule + send).
 /// - Right: Separate circular Liquid Glass button (`48×48pt`, Voice mic action).
 pub fn home_quick_dispatch_dock(
     host_label: &str,
@@ -487,7 +530,7 @@ pub fn home_quick_dispatch_dock(
     let placeholder = if host_label.is_empty() {
         "New task…".to_string()
     } else {
-        format!("New on {host_label}…")
+        format!("Ask Alan on {host_label}…")
     };
 
     let composer_pill = hstack()

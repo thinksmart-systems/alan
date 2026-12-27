@@ -96,7 +96,7 @@ pub fn detail_status(
 pub fn should_animate_state(state: &MobileUiState) -> bool {
     match &state.route {
         MobileRoute::Home => {
-            state.snapshot.workstreams.is_empty()
+            state.home_has_no_rows()
                 || state.snapshot.workstreams.iter().any(|w| {
                     w.pending_yield_count == 0 && w.activity == WorkstreamActivity::Running
                 })
@@ -145,11 +145,7 @@ pub fn should_animate_state(state: &MobileUiState) -> bool {
 /// empty Home or empty Detail screen resets the hero idle rhythm back to `Idle1`.
 pub fn hero_screen_key(state: &MobileUiState) -> Option<String> {
     match &state.route {
-        MobileRoute::Home => state
-            .snapshot
-            .workstreams
-            .is_empty()
-            .then_some(String::new()),
+        MobileRoute::Home => state.home_has_no_rows().then_some(String::new()),
         MobileRoute::WorkstreamDetail { agent_path } => state
             .tape_by_agent
             .get(agent_path)
@@ -305,7 +301,7 @@ mod tests {
             pid: 42,
             agent_path: "/agent/42".to_string(),
             title: "alan · mascot".to_string(),
-            is_personal: false,
+            title_source: crate::ap_model::TitleSource::StreamName,
             no_model: false,
             activity,
             delegation: None,

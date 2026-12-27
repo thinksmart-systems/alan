@@ -29,8 +29,8 @@ fn render(
     let ws = WorkstreamSummary {
         pid: 8,
         agent_path: "/agent/8".into(),
-        title: "Personal".into(),
-        is_personal: true,
+        title: "Alan".into(),
+        title_source: crate::ap_model::TitleSource::Root,
         no_model,
         activity: WorkstreamActivity::Idle,
         delegation: None,
