@@ -221,3 +221,105 @@ pub(super) fn binding_pill(pkg: &InstalledPackageView) -> View {
         mode_tag
     }
 }
+
+#[cfg(test)]
+mod composer_cache_tests {
+    use super::*;
+    use crate::quartermaster::types::{
+        MountAccess, PackageBindingDoc, PackageManifestDoc, QuartermasterOp, QuartermasterUpdate,
+    };
+    use crate::worker::Intent;
+
+    fn mk_pkg(id: &str, manual: &str) -> InstalledPackageView {
+        InstalledPackageView {
+            id: id.into(),
+            manifest: PackageManifestDoc {
+                id: id.into(),
+                revision: "rev-1".into(),
+                ..Default::default()
+            },
+            binding: PackageBindingDoc {
+                package_id: id.into(),
+                mode: BindingMode::Active,
+                access: MountAccess::ReadOnly,
+                ..Default::default()
+            },
+            manual_paths: vec![manual.into()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn composer_manual_suggestions_stay_scoped_to_target_host_without_rebinding_quartermaster() {
+        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            crate::desktop::install(store);
+            (view(), store)
+        });
+
+        harness.with_agent(move |_| {
+            let mut rx = store.record_intents();
+            let host_a =
+                crate::agent_bridge::tests::mock_live_instance("boot-a", "/agent/1", "/agent/1");
+            let host_b =
+                crate::agent_bridge::tests::mock_live_instance("boot-b", "/agent/2", "/agent/2");
+            store.instances.set(vec![host_a, host_b]);
+            store.select_instance("boot-a");
+
+            store.open_quartermaster();
+            let seq_a = store.quartermaster.with_untracked(|qm| qm.list_request_seq);
+            store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
+                key: "boot-a".into(),
+                request_seq: seq_a,
+                packages: vec![mk_pkg("alpha-pkg", "alpha/SKILL.md")],
+            });
+            while rx.try_recv().is_ok() {}
+
+            let hits_a = crate::canvas::composer::slash_popover_items(store, "/alp");
+            assert_eq!(hits_a.len(), 1);
+            assert_eq!(hits_a[0].0, "/alpha");
+
+            store.select_instance("boot-b");
+            assert!(
+                crate::canvas::composer::slash_popover_items(store, "/alp").is_empty(),
+                "Host A manuals must never appear in Host B's composer"
+            );
+
+            store.fetch_quartermaster_packages_for_boot_cache("boot-b".into());
+            match rx.try_recv().expect("expected Host B cache fetch intent") {
+                Intent::Quartermaster(qm) => {
+                    assert_eq!(qm.key, "boot-b");
+                    assert!(matches!(qm.op, QuartermasterOp::FetchHostPackages));
+                }
+                other => panic!("expected Quartermaster FetchHostPackages, got {other:?}"),
+            }
+            assert_eq!(
+                store
+                    .quartermaster
+                    .with_untracked(|qm| qm.bound_boot.clone()),
+                Some("boot-a".into())
+            );
+
+            store.apply_quartermaster_update(QuartermasterUpdate::HostPackagesLoaded {
+                key: "boot-b".into(),
+                packages: vec![mk_pkg("beta-pkg", "beta/SKILL.md")],
+            });
+            assert!(crate::canvas::composer::slash_popover_items(store, "/alp").is_empty());
+            let hits_b = crate::canvas::composer::slash_popover_items(store, "/bet");
+            assert_eq!(hits_b.len(), 1);
+            assert_eq!(hits_b[0].0, "/beta");
+            assert_eq!(
+                store
+                    .quartermaster
+                    .with_untracked(|qm| qm.bound_boot.clone()),
+                Some("boot-a".into())
+            );
+            assert_eq!(
+                store
+                    .quartermaster
+                    .with_untracked(|qm| qm.packages.first().map(|p| p.id.clone())),
+                Some("alpha-pkg".into())
+            );
+        });
+    }
+}

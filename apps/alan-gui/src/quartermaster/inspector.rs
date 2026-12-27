@@ -234,6 +234,16 @@ fn grants_section(store: Store, pkg: &InstalledPackageView) -> View {
     let cur_mode = pkg.binding.mode;
     let cur_access = pkg.binding.access;
     let cur_net = pkg.binding.allow_network;
+    let grants_busy = move || store.quartermaster.with(|qm| qm.mutating || qm.loading);
+    let grants_busy_untracked = move || {
+        store
+            .quartermaster
+            .with_untracked(|qm| qm.mutating || qm.loading)
+    };
+
+    col = col.child(when(grants_busy, || {
+        caption("Saving configuration — waiting for Host confirmation…")
+    }));
 
     let mut mode_bar = segmented_bar();
     for mode in BindingMode::ALL {
@@ -242,10 +252,13 @@ fn grants_section(store: Store, pkg: &InstalledPackageView) -> View {
             mode.label(),
             move || cur_mode == mode,
             move || {
-                store.set_quartermaster_binding(pkg_id.clone(), mode, cur_access, cur_net);
+                if !grants_busy_untracked() {
+                    store.set_quartermaster_binding(pkg_id.clone(), mode, cur_access, cur_net);
+                }
             },
         ));
     }
+    mode_bar = mode_bar.opacity(move || if grants_busy() { 0.5_f32 } else { 1.0_f32 });
 
     col = col.child(
         row()
@@ -271,12 +284,12 @@ fn grants_section(store: Store, pkg: &InstalledPackageView) -> View {
     if pkg.has_services() {
         let pkg_ro = pkg.id.clone();
         let pkg_rw = pkg.id.clone();
-        let mut access_bar = segmented_bar()
+        let access_bar = segmented_bar()
             .child(segment(
                 "ReadOnly",
                 move || cur_access == MountAccess::ReadOnly,
                 move || {
-                    if runtime_active {
+                    if runtime_active && !grants_busy_untracked() {
                         store.set_quartermaster_binding(
                             pkg_ro.clone(),
                             cur_mode,
@@ -290,7 +303,7 @@ fn grants_section(store: Store, pkg: &InstalledPackageView) -> View {
                 "ReadWrite",
                 move || cur_access == MountAccess::ReadWrite,
                 move || {
-                    if runtime_active {
+                    if runtime_active && !grants_busy_untracked() {
                         store.set_quartermaster_binding(
                             pkg_rw.clone(),
                             cur_mode,
@@ -299,10 +312,14 @@ fn grants_section(store: Store, pkg: &InstalledPackageView) -> View {
                         );
                     }
                 },
-            ));
-        if !runtime_active {
-            access_bar = access_bar.opacity(0.5);
-        }
+            ))
+            .opacity(move || {
+                if !runtime_active || grants_busy() {
+                    0.5_f32
+                } else {
+                    1.0_f32
+                }
+            });
         col = col.child(
             row()
                 .flex_wrap()
@@ -357,12 +374,12 @@ fn grants_section(store: Store, pkg: &InstalledPackageView) -> View {
         let domains = pkg.declared_network_domains();
         let pkg_off = pkg.id.clone();
         let pkg_on = pkg.id.clone();
-        let mut net_bar = segmented_bar()
+        let net_bar = segmented_bar()
             .child(segment(
                 "Confined",
                 move || !cur_net,
                 move || {
-                    if runtime_active {
+                    if runtime_active && !grants_busy_untracked() {
                         store.set_quartermaster_binding(
                             pkg_off.clone(),
                             cur_mode,
@@ -376,14 +393,18 @@ fn grants_section(store: Store, pkg: &InstalledPackageView) -> View {
                 "Allow network",
                 move || cur_net,
                 move || {
-                    if runtime_active {
+                    if runtime_active && !grants_busy_untracked() {
                         store.set_quartermaster_binding(pkg_on.clone(), cur_mode, cur_access, true);
                     }
                 },
-            ));
-        if !runtime_active {
-            net_bar = net_bar.opacity(0.5);
-        }
+            ))
+            .opacity(move || {
+                if !runtime_active || grants_busy() {
+                    0.5_f32
+                } else {
+                    1.0_f32
+                }
+            });
         let domain_copy = if !runtime_active {
             if domains.is_empty() {
                 "Switch activation to Active first to grant outbound network.".to_string()
@@ -421,17 +442,23 @@ fn grants_section(store: Store, pkg: &InstalledPackageView) -> View {
             row()
                 .pt(px(4.0))
                 .child(view().flex_1())
-                .child(button_sized("Uninstall", Tone::Danger, BtnSize::Xs, move || {
-                    let id = remove_id.clone();
-                    store.request_confirm(
-                        format!("Uninstall {remove_title}?"),
-                        format!(
-                            "This unbinds `{remove_title}` and removes it from Package Service via /mnt/package."
-                        ),
-                        "Uninstall",
-                        move || store.uninstall_quartermaster_package(id.clone()),
-                    );
-                })),
+                .child(
+                    button_sized("Uninstall", Tone::Danger, BtnSize::Xs, move || {
+                        if grants_busy_untracked() {
+                            return;
+                        }
+                        let id = remove_id.clone();
+                        store.request_confirm(
+                            format!("Uninstall {remove_title}?"),
+                            format!(
+                                "This unbinds `{remove_title}` and removes it from Package Service via /mnt/package."
+                            ),
+                            "Uninstall",
+                            move || store.uninstall_quartermaster_package(id.clone()),
+                        );
+                    })
+                    .opacity(move || if grants_busy() { 0.5_f32 } else { 1.0_f32 }),
+                ),
         );
     }
 
@@ -769,5 +796,178 @@ fn short_hash(raw: &str) -> String {
         trimmed.to_string()
     } else {
         trimmed.chars().take(14).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quartermaster::types::{
+        PackageBindingDoc, PackageManifestDoc, QuartermasterOp, QuartermasterUpdate,
+    };
+    use crate::worker::Intent;
+
+    fn mk_pkg(
+        id: &str,
+        mode: BindingMode,
+        access: MountAccess,
+        allow_network: bool,
+    ) -> InstalledPackageView {
+        InstalledPackageView {
+            id: id.into(),
+            manifest: PackageManifestDoc {
+                id: id.into(),
+                revision: "rev-1".into(),
+                ..Default::default()
+            },
+            binding: PackageBindingDoc {
+                package_id: id.into(),
+                mode,
+                access,
+                allow_network,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn binding_edits_serialize_while_mutating_and_until_refresh_settles() {
+        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            crate::desktop::install(store);
+            (render_inspector(store), store)
+        });
+
+        harness.with_agent(move |_| {
+            let mut rx = store.record_intents();
+            let host =
+                crate::agent_bridge::tests::mock_live_instance("boot-ser", "/agent/1", "/agent/1");
+            store.instances.set(vec![host]);
+            store.select_instance("boot-ser");
+            store.open_quartermaster();
+            let seq1 = store.quartermaster.with_untracked(|qm| qm.list_request_seq);
+            store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
+                key: "boot-ser".into(),
+                request_seq: seq1,
+                packages: vec![mk_pkg(
+                    "github",
+                    BindingMode::Active,
+                    MountAccess::ReadWrite,
+                    true,
+                )],
+            });
+            while rx.try_recv().is_ok() {}
+
+            // 1. Click `ReadOnly` (from Active + ReadWrite + allow_network: true).
+            store.set_quartermaster_binding(
+                "github".into(),
+                BindingMode::Active,
+                MountAccess::ReadOnly,
+                true,
+            );
+            assert!(store.quartermaster.with_untracked(|qm| qm.mutating));
+            match rx.try_recv().expect("first SetBinding intent") {
+                Intent::Quartermaster(qm) => match qm.op {
+                    QuartermasterOp::SetBinding {
+                        access,
+                        allow_network,
+                        ..
+                    } => {
+                        assert_eq!(access, MountAccess::ReadOnly);
+                        assert!(allow_network);
+                    }
+                    other => panic!("expected SetBinding, got {other:?}"),
+                },
+                other => panic!("expected Quartermaster intent, got {other:?}"),
+            }
+
+            // 2. Overlapping click `Confined` with stale captured `ReadWrite` BEFORE OpResult is ignored.
+            store.set_quartermaster_binding(
+                "github".into(),
+                BindingMode::Active,
+                MountAccess::ReadWrite,
+                false,
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "overlapping SetBinding before OpResult must be ignored"
+            );
+
+            // 3. `OpResult { ok: true, refresh: true }` triggers Refresh and KEEPS `mutating == true`.
+            store.apply_quartermaster_update(QuartermasterUpdate::OpResult {
+                key: "boot-ser".into(),
+                ok: true,
+                message: "Saved `github` configuration".into(),
+                installed_ids: Vec::new(),
+                refresh: true,
+            });
+            assert!(
+                store.quartermaster.with_untracked(|qm| qm.mutating),
+                "mutating must remain true until follow-up PackagesLoaded settles"
+            );
+            assert!(matches!(
+                rx.try_recv().expect("follow-up Refresh intent"),
+                Intent::Quartermaster(qm) if matches!(qm.op, QuartermasterOp::Refresh { .. })
+            ));
+
+            // 4. Overlapping click `Confined` with stale `ReadWrite` BETWEEN OpResult & PackagesLoaded is STILL ignored.
+            store.set_quartermaster_binding(
+                "github".into(),
+                BindingMode::Active,
+                MountAccess::ReadWrite,
+                false,
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "overlapping SetBinding between OpResult and PackagesLoaded must be ignored"
+            );
+
+            // 5. Follow-up `PackagesLoaded` settles with updated `ReadOnly` -> clears `mutating` and allows next edit.
+            let seq2 = store.quartermaster.with_untracked(|qm| qm.list_request_seq);
+            store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
+                key: "boot-ser".into(),
+                request_seq: seq2,
+                packages: vec![mk_pkg(
+                    "github",
+                    BindingMode::Active,
+                    MountAccess::ReadOnly,
+                    true,
+                )],
+            });
+            assert!(!store.quartermaster.with_untracked(|qm| qm.mutating));
+
+            store.set_quartermaster_binding(
+                "github".into(),
+                BindingMode::Active,
+                MountAccess::ReadOnly,
+                false,
+            );
+            match rx.try_recv().expect("second serialized SetBinding intent") {
+                Intent::Quartermaster(qm) => match qm.op {
+                    QuartermasterOp::SetBinding {
+                        access,
+                        allow_network,
+                        ..
+                    } => {
+                        assert_eq!(access, MountAccess::ReadOnly);
+                        assert!(!allow_network);
+                    }
+                    other => panic!("expected SetBinding, got {other:?}"),
+                },
+                other => panic!("expected Quartermaster intent, got {other:?}"),
+            }
+
+            // Failed OpResult without refresh clears `mutating` cleanly.
+            store.apply_quartermaster_update(QuartermasterUpdate::OpResult {
+                key: "boot-ser".into(),
+                ok: false,
+                message: "rejected".into(),
+                installed_ids: Vec::new(),
+                refresh: false,
+            });
+            assert!(!store.quartermaster.with_untracked(|qm| qm.mutating));
+        });
+        harness.flush_tasks();
     }
 }

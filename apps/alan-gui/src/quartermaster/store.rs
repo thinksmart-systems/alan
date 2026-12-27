@@ -125,6 +125,19 @@ impl Store {
         None
     }
 
+    /// Resolves `bound_boot` and fails closed if another Quartermaster mutation (or its follow-up
+    /// refresh) is already in flight, preventing overlapping edits against stale captured grants.
+    pub(super) fn require_quartermaster_idle_mutation(
+        &self,
+        offline_toast: &str,
+    ) -> Option<String> {
+        let key = self.require_quartermaster_bound_boot(offline_toast)?;
+        if self.quartermaster.with_untracked(|qm| qm.mutating) {
+            return None;
+        }
+        Some(key)
+    }
+
     /// Returns a live attached boot key suitable for `/mnt/package` or `/mnt/mem` `aP` operations.
     pub(crate) fn live_system_boot_key(&self) -> Option<String> {
         if let Some(inst) = self.focused()
@@ -256,10 +269,15 @@ impl Store {
         }));
     }
 
-    /// Purge cached per-Host package entries when a Host disconnects or detaches.
+    /// Purge cached per-Host package entries when a Host disconnects or detaches,
+    /// and clear in-flight mutation/loading locks if it was the displayed Host.
     pub(crate) fn clear_quartermaster_host_cache(&self, key: &str) {
         self.quartermaster.update(|qm| {
             qm.packages_by_boot.remove(key);
+            if qm.bound_boot.as_deref() == Some(key) {
+                qm.mutating = false;
+                qm.loading = false;
+            }
         });
     }
 
@@ -277,6 +295,7 @@ impl Store {
             qm.loading = true;
             qm.error = None;
             if switched {
+                qm.mutating = false;
                 qm.packages.clear();
                 qm.boot_snapshot_captured = false;
                 qm.effective_at_boot.clear();
@@ -363,8 +382,8 @@ impl Store {
         access: MountAccess,
         allow_network: bool,
     ) {
-        let Some(key) =
-            self.require_quartermaster_bound_boot("Connect to an Alan Host before changing grants")
+        let Some(key) = self
+            .require_quartermaster_idle_mutation("Connect to an Alan Host before changing grants")
         else {
             return;
         };
@@ -425,7 +444,7 @@ impl Store {
     /// Install a local package or `SKILL.md` bundle into Catalog via `/mnt/package/ctl`.
     pub fn install_quartermaster_dir(&self, dir: PathBuf, package_id: Option<String>) {
         let Some(key) =
-            self.require_quartermaster_bound_boot("Connect to an Alan Host before installing")
+            self.require_quartermaster_idle_mutation("Connect to an Alan Host before installing")
         else {
             return;
         };
@@ -470,9 +489,9 @@ impl Store {
 
     /// Import an `mcp.json` snippet into Catalog via `/mnt/package/ctl` `import_mcp_json` (zero runtime authority).
     pub fn import_quartermaster_mcp_json(&self, raw_json: String, allow_network: bool) {
-        let Some(key) = self
-            .require_quartermaster_bound_boot("Connect to an Alan Host before importing mcp.json")
-        else {
+        let Some(key) = self.require_quartermaster_idle_mutation(
+            "Connect to an Alan Host before importing mcp.json",
+        ) else {
             return;
         };
         self.quartermaster.update(|qm| {
@@ -491,7 +510,7 @@ impl Store {
     /// Uninstall an operator-installed package via `/mnt/package/installed/<pkg>/ctl`.
     pub fn uninstall_quartermaster_package(&self, package_id: String) {
         let Some(key) =
-            self.require_quartermaster_bound_boot("Connect to an Alan Host before uninstalling")
+            self.require_quartermaster_idle_mutation("Connect to an Alan Host before uninstalling")
         else {
             return;
         };
@@ -521,6 +540,9 @@ impl Store {
                 ),
                 false,
             )));
+            return;
+        }
+        if self.quartermaster.with_untracked(|qm| qm.mutating) {
             return;
         }
         let store = *self;
@@ -732,8 +754,11 @@ impl Store {
                 if !matches_bound {
                     return;
                 }
+                let will_refresh = ok && refresh && self.is_live_boot_key(&key);
                 self.quartermaster.update(|qm| {
-                    qm.mutating = false;
+                    // Keep `mutating = true` through the follow-up refresh until `PackagesLoaded`
+                    // or `PackagesError` settles so rapid clicks cannot reuse stale captured grants.
+                    qm.mutating = will_refresh;
                     if ok && !installed_ids.is_empty() {
                         qm.install_open = false;
                         qm.mcp_json_draft.clear();
@@ -751,7 +776,7 @@ impl Store {
                     }
                 });
                 self.toast.set(Some((message, ok)));
-                if refresh {
+                if will_refresh {
                     self.refresh_quartermaster_for_boot(key);
                 }
             }
@@ -882,100 +907,5 @@ mod boot_binding_tests {
             );
         });
         harness.flush_tasks();
-    }
-
-    #[test]
-    fn composer_manual_suggestions_stay_scoped_to_target_host_without_rebinding_quartermaster() {
-        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
-            let store = Store::new();
-            crate::desktop::install(store);
-            (view(), store)
-        });
-
-        harness.with_agent(move |_| {
-            let mut rx = store.record_intents();
-            let host_a =
-                crate::agent_bridge::tests::mock_live_instance("boot-a", "/agent/1", "/agent/1");
-            let host_b =
-                crate::agent_bridge::tests::mock_live_instance("boot-b", "/agent/2", "/agent/2");
-            store.instances.set(vec![host_a, host_b]);
-            store.select_instance("boot-a");
-
-            // Quartermaster binds to Host A and loads manual `alpha`.
-            store.open_quartermaster();
-            let seq_a = store.quartermaster.with_untracked(|qm| qm.list_request_seq);
-            let mut pkg_a = mk_active_pkg(
-                "alpha-pkg",
-                BindingMode::Active,
-                MountAccess::ReadOnly,
-                false,
-            );
-            pkg_a.manual_paths = vec!["alpha/SKILL.md".into()];
-            store.apply_quartermaster_update(QuartermasterUpdate::PackagesLoaded {
-                key: "boot-a".into(),
-                request_seq: seq_a,
-                packages: vec![pkg_a],
-            });
-            while rx.try_recv().is_ok() {}
-
-            // On Host A, composer suggests `/alpha`.
-            let hits_a = crate::canvas::composer::slash_popover_items(store, "/alp");
-            assert_eq!(hits_a.len(), 1);
-            assert_eq!(hits_a[0].0, "/alpha");
-
-            // Focus switches to Host B while Quartermaster stays bound to Host A.
-            store.select_instance("boot-b");
-            // Before Host B's cache arrives, Host A's `/alpha` MUST NOT leak into Host B's composer.
-            assert!(
-                crate::canvas::composer::slash_popover_items(store, "/alp").is_empty(),
-                "Host A manuals must never appear in Host B's composer"
-            );
-
-            // Background cache fetch for Host B targets Host B without rebinding Quartermaster.
-            store.fetch_quartermaster_packages_for_boot_cache("boot-b".into());
-            match rx.try_recv().expect("expected Host B cache fetch intent") {
-                Intent::Quartermaster(qm) => {
-                    assert_eq!(qm.key, "boot-b");
-                    assert!(matches!(qm.op, QuartermasterOp::FetchHostPackages));
-                }
-                other => panic!("expected Quartermaster FetchHostPackages, got {other:?}"),
-            }
-            assert_eq!(
-                store
-                    .quartermaster
-                    .with_untracked(|qm| qm.bound_boot.clone()),
-                Some("boot-a".into()),
-                "Quartermaster tile must remain bound to Host A"
-            );
-
-            // Host B packages arrive in per-Host cache: Host B composer shows ONLY `/beta`, never `/alpha`.
-            let mut pkg_b = mk_active_pkg(
-                "beta-pkg",
-                BindingMode::Active,
-                MountAccess::ReadOnly,
-                false,
-            );
-            pkg_b.manual_paths = vec!["beta/SKILL.md".into()];
-            store.apply_quartermaster_update(QuartermasterUpdate::HostPackagesLoaded {
-                key: "boot-b".into(),
-                packages: vec![pkg_b],
-            });
-            assert!(crate::canvas::composer::slash_popover_items(store, "/alp").is_empty());
-            let hits_b = crate::canvas::composer::slash_popover_items(store, "/bet");
-            assert_eq!(hits_b.len(), 1);
-            assert_eq!(hits_b[0].0, "/beta");
-            assert_eq!(
-                store
-                    .quartermaster
-                    .with_untracked(|qm| qm.bound_boot.clone()),
-                Some("boot-a".into())
-            );
-            assert_eq!(
-                store
-                    .quartermaster
-                    .with_untracked(|qm| qm.packages.first().map(|p| p.id.clone())),
-                Some("alpha-pkg".into())
-            );
-        });
     }
 }

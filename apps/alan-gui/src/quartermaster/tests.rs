@@ -840,9 +840,13 @@ fn quartermaster_and_memory_mutations_stay_bound_to_displayed_host_and_fail_clos
             MountAccess::ReadOnly,
             false,
         );
+        store.quartermaster.update(|qm| qm.mutating = false);
         store.uninstall_quartermaster_package("github".into());
+        store.quartermaster.update(|qm| qm.mutating = false);
         store.approve_quartermaster_upgrade("github".into(), Some("stg-1".into()), None);
+        store.quartermaster.update(|qm| qm.mutating = false);
         store.add_quartermaster_tap("acme".into(), "https://acme.example/tap.git".into(), None);
+        store.quartermaster.update(|qm| qm.mutating = false);
         store.inspect_memory_ap("default".into(), "release.md".into());
 
         let mut seen = Vec::new();
@@ -972,6 +976,7 @@ fn agent_staged_review_resolves_pending_yield_while_operator_staged_uses_direct_
                 if qm.key == "boot-agent"
                     && matches!(qm.op, QuartermasterOp::Phase2(QuartermasterPhase2Op::ApproveStaged { .. }))
         ));
+        store.quartermaster.update(|qm| qm.mutating = false);
         store.reject_quartermaster_staged("stg-operator-1".into());
         assert!(matches!(
             rx.try_recv().expect("operator reject"),

@@ -88,7 +88,7 @@ impl Store {
     /// Dispatch a Phase 2 remote-distribution operation over `/mnt/package` `aP`
     /// strictly against the Host currently displayed by the Quartermaster tile (`bound_boot`).
     fn send_quartermaster_phase2(&self, op: QuartermasterPhase2Op, offline_toast: &str) {
-        let Some(key) = self.require_quartermaster_bound_boot(offline_toast) else {
+        let Some(key) = self.require_quartermaster_idle_mutation(offline_toast) else {
             return;
         };
         self.quartermaster.update(|qm| qm.mutating = true);
@@ -327,6 +327,9 @@ impl Store {
         ) {
             return;
         }
+        if self.quartermaster.with_untracked(|qm| qm.mutating) {
+            return;
+        }
         self.quartermaster.update(|qm| qm.mutating = true);
         self.send(Intent::Quartermaster(QuartermasterIntent {
             key,
@@ -347,6 +350,9 @@ impl Store {
             return;
         };
         if self.try_resolve_agent_staged_confirmation(&key, &staged_id, false, None) {
+            return;
+        }
+        if self.quartermaster.with_untracked(|qm| qm.mutating) {
             return;
         }
         self.quartermaster.update(|qm| qm.mutating = true);
@@ -379,6 +385,9 @@ impl Store {
         {
             return;
         }
+        if self.quartermaster.with_untracked(|qm| qm.mutating) {
+            return;
+        }
         self.quartermaster.update(|qm| qm.mutating = true);
         self.send(Intent::Quartermaster(QuartermasterIntent {
             key,
@@ -401,6 +410,9 @@ impl Store {
         if let Some(sid) = staged_id.as_deref()
             && self.try_resolve_agent_staged_confirmation(&key, sid, false, None)
         {
+            return;
+        }
+        if self.quartermaster.with_untracked(|qm| qm.mutating) {
             return;
         }
         self.quartermaster.update(|qm| qm.mutating = true);
