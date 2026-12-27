@@ -27,6 +27,9 @@ use crate::remote_client::{
     RemoteNamespaceConnector, TransportState,
 };
 
+#[path = "workstream_activity_tests.rs"]
+mod workstream_activity;
+
 struct InMemoryRemoteFixture {
     fs: Arc<MemFs>,
     peer_id: String,
@@ -56,6 +59,8 @@ impl InMemoryRemoteFixture {
             (20, 21, "100", FileKind::Dir),
             (21, 22, "machine", FileKind::Dir),
             (22, 23, "status", FileKind::File),
+            (22, 46, "ui", FileKind::Dir),
+            (46, 47, "activity", FileKind::File),
             (22, 24, "ctl", FileKind::File),
             (21, 25, "io", FileKind::Dir),
             (25, 26, "input", FileKind::File),
@@ -65,6 +70,8 @@ impl InMemoryRemoteFixture {
             (20, 30, "200", FileKind::Dir),
             (30, 31, "machine", FileKind::Dir),
             (31, 32, "status", FileKind::File),
+            (31, 48, "ui", FileKind::Dir),
+            (48, 49, "activity", FileKind::File),
             (31, 33, "ctl", FileKind::File),
             (31, 34, "delegation", FileKind::File),
             (30, 35, "io", FileKind::Dir),
@@ -119,14 +126,21 @@ impl InMemoryRemoteFixture {
             .write("/mnt/work/catalog", &serde_json::to_vec(&catalog).unwrap())
             .await
             .unwrap();
-        shell
-            .write("/agent/100/machine/status", br#"{"state":"idle"}"#)
-            .await
-            .unwrap();
-        shell
-            .write("/agent/200/machine/status", br#"{"state":"running"}"#)
-            .await
-            .unwrap();
+        // AgentFS keeps the Process running even between turns.
+        for pid in [100, 200] {
+            shell
+                .write(&format!("/agent/{pid}/machine/status"), b"running")
+                .await
+                .unwrap();
+        }
+        workstream_activity::publish(&shell, 100, alan_agent_protocol::UiActivitySnapshot::idle())
+            .await;
+        workstream_activity::publish(
+            &shell,
+            200,
+            alan_agent_protocol::UiActivitySnapshot::running(1),
+        )
+        .await;
         shell
             .write("/agent/200/machine/delegation", b"active 42")
             .await
@@ -761,24 +775,7 @@ fn yield_card_exposes_structured_question_options_and_free_text_flag() {
 }
 
 #[tokio::test]
-async fn ap_model_parses_plain_machine_status_and_filters_control_and_answered_requests() {
-    assert_eq!(
-        WorkstreamActivity::parse(b"idle\n"),
-        WorkstreamActivity::Idle
-    );
-    assert_eq!(
-        WorkstreamActivity::parse(b"running\n"),
-        WorkstreamActivity::Running
-    );
-    assert_eq!(
-        WorkstreamActivity::parse(b"paused\n"),
-        WorkstreamActivity::Paused
-    );
-    assert_eq!(
-        WorkstreamActivity::parse(b"waiting\n"),
-        WorkstreamActivity::Paused
-    );
-
+async fn missing_ui_activity_preserves_pending_requests_without_claiming_a_running_turn() {
     let fs = Arc::new(MemFs::writable());
     let tree: &[(u64, u64, &str, FileKind)] = &[
         (0, 10, "agent", FileKind::Dir),
@@ -825,7 +822,8 @@ async fn ap_model_parses_plain_machine_status_and_filters_control_and_answered_r
         .refresh_snapshot(&mut offsets)
         .await
         .expect("refresh snapshot");
-    assert_eq!(snap.workstreams[0].activity, WorkstreamActivity::Running);
+    assert_eq!(snap.workstreams[0].activity, WorkstreamActivity::Unknown);
+    assert_eq!(snap.workstreams[0].pending_yield_count, 1);
     let yield_ids: Vec<&str> = snap.yields.iter().map(|y| y.id.as_str()).collect();
     assert_eq!(
         yield_ids,

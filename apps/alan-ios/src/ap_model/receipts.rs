@@ -17,6 +17,7 @@ pub enum MessageStatus {
         offset: u64,
         started: Instant,
         delayed: bool,
+        unconfirmed: bool,
     },
     Complete,
     NoModel,
@@ -26,31 +27,37 @@ pub enum MessageStatus {
 }
 
 impl MessageStatus {
-    pub(crate) fn submitted(id: &str, edge: Option<u64>) -> Self {
-        match edge {
+    pub(crate) fn submitted(id: &str, edge: Option<u64>, unconfirmed: bool) -> Self {
+        // A lost write reply may follow a failed preflight stat. Its new,
+        // unique submission id can still be matched from the beginning.
+        match edge.or_else(|| unconfirmed.then_some(0)) {
             Some(offset) => Self::Waiting {
                 id: id.to_owned(),
                 offset,
                 started: Instant::now(),
                 delayed: false,
+                unconfirmed,
             },
             None => Self::Unknown,
         }
     }
 
-    pub(crate) fn label(&self) -> Option<&'static str> {
-        Some(match self {
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            Self::Waiting {
+                unconfirmed: true, ..
+            } => "Delivery unconfirmed. Check the workstation before sending again.",
             Self::Waiting { delayed: false, .. } => "Waiting for a reply…",
             Self::Waiting { delayed: true, .. } | Self::Unknown => {
                 "Reply status unavailable. Check the workstation before sending again."
             }
-            Self::Complete => return None,
+            Self::Complete => "Completed",
             Self::NoModel => {
                 "No model was available. Set up a model on the workstation, then send again."
             }
             Self::Cancelled => "Request cancelled.",
             Self::Failed => "Request failed. Check the workstation for details.",
-        })
+        }
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
@@ -118,16 +125,14 @@ impl MobileApClient {
             }
             let path = format!("{agent}/machine/ui/events");
             let size = (edge - start).min(MAX_EVENT_BYTES);
-            let Ok(bytes) = self
-                .shell
-                .read_range_bounded(
-                    &path,
-                    start,
-                    Some(size),
-                    MAX_EVENT_BYTES,
-                    SNAPSHOT_READ_TIMEOUT,
-                )
-                .await
+            let Ok(Ok(bytes)) = snapshot_read(self.shell.read_range_bounded(
+                &path,
+                start,
+                Some(size),
+                MAX_EVENT_BYTES,
+                SNAPSHOT_READ_TIMEOUT,
+            ))
+            .await
             else {
                 continue;
             };

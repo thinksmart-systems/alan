@@ -305,6 +305,11 @@ pub fn spawn_controller_bridge(
                                     // Show the local send before waiting for remote
                                     // receipts. Only the read can be preempted.
                                     let sent = matches!(other, UiAction::SubmitCapture | UiAction::SteerWorkstream { .. });
+                                    if sent && controller.is_connected() {
+                                        let mut progress = controller.ui_state();
+                                        progress.status_banner = Some("Sending…".into());
+                                        on_state(progress);
+                                    }
                                     let next_state = tokio::select! {
                                         biased;
                                         _ = disconnect_rx.changed() => continue,
@@ -335,6 +340,7 @@ pub fn spawn_controller_bridge(
                                     controller.begin_pairing("Reconnecting…");
                                     on_state(controller.ui_state());
                                 }
+                                let poll_started = tokio::time::Instant::now();
                                 let completed = tokio::select! {
                                     biased;
                                     _ = disconnect_rx.changed() => false,
@@ -343,6 +349,15 @@ pub fn spawn_controller_bridge(
                                 };
                                 if completed {
                                     on_state(controller.ui_state());
+                                    if !controller.is_connected() && controller.foreground_poll_due() {
+                                        foreground_poll.reset_immediately();
+                                    } else if poll_started.elapsed() < std::time::Duration::from_secs(2)
+                                        && controller.awaiting_recent_reply()
+                                    {
+                                        // Only the next tick changes. The regular three-second
+                                        // interval resumes as soon as the receipt arrives.
+                                        foreground_poll.reset_after(std::time::Duration::from_millis(750));
+                                    }
                                 }
                             }
                         }

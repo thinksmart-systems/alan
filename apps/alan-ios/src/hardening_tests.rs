@@ -864,16 +864,30 @@ async fn reattach_is_bounded_and_network_recovery_respects_denial_background_and
     use crate::platform_ios::AppLifecycleEvent::DidEnterBackground;
     let (mut controller, connector) = switching_fixture().await;
     let start = tokio::time::Instant::now();
+    let before = controller.ui_state().tape_by_agent;
     controller.handle_action(UiAction::NetworkChanged).await;
-    assert_eq!(start.elapsed(), Duration::from_secs(12));
-    assert!(!controller.foreground_poll_due());
-    controller.handle_action(UiAction::NetworkChanged).await;
+    assert_eq!(start.elapsed(), Duration::from_secs(6));
+    assert!(
+        controller.foreground_poll_due(),
+        "a stalled attempt already used the first retry interval"
+    );
+    controller.poll_refresh_once().await.unwrap();
     assert!(controller.is_connected());
-    assert_eq!(start.elapsed(), Duration::from_secs(12));
+    assert_eq!(before, controller.ui_state().tape_by_agent);
+    assert_eq!(start.elapsed(), Duration::from_secs(6));
     controller.handle_action(UiAction::NetworkChanged).await;
     assert!(!controller.is_connected());
     assert_eq!(controller.last_status(), Some("NoAccess"));
     controller.handle_action(UiAction::NetworkChanged).await;
+    controller
+        .handle_lifecycle(DidEnterBackground)
+        .await
+        .unwrap();
+    controller
+        .handle_lifecycle(crate::platform_ios::AppLifecycleEvent::WillEnterForeground)
+        .await
+        .unwrap();
+    assert!(!controller.is_connected());
     assert_eq!(connector.attempts.load(Ordering::SeqCst), 4);
     controller.connect_or_reattach().await.unwrap();
     controller
@@ -889,3 +903,6 @@ async fn reattach_is_bounded_and_network_recovery_respects_denial_background_and
 
 #[path = "message_receipt_tests.rs"]
 mod message_receipts;
+
+#[path = "continuity_tests.rs"]
+mod continuity;

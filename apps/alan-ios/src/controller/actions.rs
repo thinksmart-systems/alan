@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 
-use crate::ap_model::MobileSnapshot;
 use crate::ota_update::{
     OtaManifest, UpdateStatus, build_itms_services_url, fetch_manifest, is_newer_version,
 };
@@ -146,6 +145,14 @@ impl AlanIosController {
 
     /// Execute one UI action from the NSH view layer or native iOS callback and return the updated [`crate::views::MobileUiState`].
     pub async fn handle_action(&mut self, action: UiAction) -> crate::views::MobileUiState {
+        let sending = matches!(
+            action,
+            UiAction::SubmitCapture | UiAction::SteerWorkstream { .. }
+        );
+        if sending && !self.is_connected() {
+            self.last_status = Some("Not sent. Draft kept. Reconnect before sending.".into());
+            return self.ui_state();
+        }
         let result: Result<()> = match action {
             UiAction::NavigateHome => {
                 self.route = MobileRoute::Home;
@@ -194,10 +201,7 @@ impl AlanIosController {
                 self.retry = super::Retry::Stopped;
                 self.retry_attempts = 0;
                 self.session = LeaseSessionState::default();
-                self.snapshot = MobileSnapshot::default();
-                self.route = MobileRoute::Home;
-                self.focused_yield_id = None;
-                self.tape_by_agent.clear();
+                self.clear_workstream_state();
                 self.pairing_token_draft.clear();
                 if let Some(path) = &self.paired_host_path {
                     let _ = std::fs::remove_file(path);
@@ -258,10 +262,17 @@ impl AlanIosController {
                 self.guidance_drafts.insert(agent_path, draft);
                 Ok(())
             }
-            UiAction::SteerWorkstream {
-                agent_path,
-                guidance,
-            } => {
+            // Consume the draft owned by this queue, not a second copy from
+            // the rendered button. A second tap sees the already-cleared draft.
+            UiAction::SteerWorkstream { agent_path } => {
+                let Some(guidance) = self
+                    .guidance_drafts
+                    .get(&agent_path)
+                    .filter(|draft| !draft.trim().is_empty())
+                    .cloned()
+                else {
+                    return self.ui_state();
+                };
                 let res = self
                     .send_workstream_guidance(&agent_path, &guidance)
                     .await
@@ -301,6 +312,7 @@ impl AlanIosController {
                 Ok(())
             }
             UiAction::CaptureVoice => self.dictate_quick_capture().map(|_| ()),
+            UiAction::SubmitCapture if self.capture_draft.trim().is_empty() => Ok(()),
             UiAction::SubmitCapture => {
                 let target = self
                     .selected_capture_agent
@@ -332,7 +344,11 @@ impl AlanIosController {
             UiAction::InstallUpdate => self.install_available_update().map(|_| ()),
         };
         if let Err(err) = result {
-            self.last_status = Some(super::humanize_pairing_error(&err));
+            self.last_status = Some(if sending {
+                "Not sent. Check your connection and task. Draft kept.".into()
+            } else {
+                super::humanize_pairing_error(&err)
+            });
         }
         self.ui_state()
     }
