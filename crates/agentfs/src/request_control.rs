@@ -3,6 +3,39 @@ use super::{Node, State, is_terminal};
 use alan_ap::ErrorCode;
 
 impl State {
+    pub(super) async fn publish_request(
+        &mut self,
+        id: &str,
+        fields: [String; 3],
+    ) -> Result<(), ErrorCode> {
+        if fields
+            .iter()
+            .any(|field| field.len() > super::MAX_DOC_BYTES)
+            || self.requests.contains_key(id)
+        {
+            return Err(ErrorCode::BadRequest);
+        }
+        let [kind, prompt, options] = fields;
+        self.requests.insert(
+            id.to_owned(),
+            super::Request {
+                kind,
+                prompt,
+                options,
+                status: "pending".into(),
+                response: String::new(),
+            },
+        );
+        self.bump(&Node::RequestsDir);
+        self.request_events
+            .append(format!("created:{id}\n").as_bytes())
+            .await;
+        self.events
+            .append(format!("request:{id}\n").as_bytes())
+            .await;
+        Ok(())
+    }
+
     pub(super) async fn write_request_control(
         &mut self,
         id: &str,

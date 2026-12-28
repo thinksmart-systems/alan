@@ -237,6 +237,7 @@ enum Node {
     Events,
     RequestsDir,
     RequestsClone,
+    MachineRequest,
     RequestsEvents,
     Request(String),
     RequestField(String, &'static str),
@@ -462,34 +463,23 @@ impl FileServer for AgentFs {
         // to learn the allocated id, so it requires ReadWrite: a read-only
         // observer can't allocate, and a write-only open can't strand an entry
         // whose id it could never read.
-        if matches!(node, Node::RequestsClone | Node::ActionsClone)
-            && !matches!(mode, OpenMode::ReadWrite)
+        if matches!(
+            node,
+            Node::RequestsClone | Node::MachineRequest | Node::ActionsClone
+        ) && !matches!(mode, OpenMode::ReadWrite)
         {
             return Err(ErrorCode::NoAccess);
         }
         // Clone-via-open: allocate a fresh request/action and remember its id.
         let clone_id = match node {
-            Node::RequestsClone => {
+            Node::RequestsClone | Node::MachineRequest => {
                 let id = format!("r{}", state.next_request);
-                state.next_request += 1;
-                state.requests.insert(
-                    id.clone(),
-                    Request {
-                        status: "pending".into(),
-                        ..Default::default()
-                    },
-                );
-                // Announce the new request on its container stream + the aggregate.
-                state
-                    .request_events
-                    .append(format!("created:{id}\n").as_bytes())
-                    .await;
-                state
-                    .events
-                    .append(format!("request:{id}\n").as_bytes())
-                    .await;
-                // The requests/ directory listing gained an entry.
-                state.bump(&Node::RequestsDir);
+                state.next_request = state.next_request.checked_add(1).ok_or(ErrorCode::Io)?;
+                // The legacy field-by-field clone publishes on open. The engine
+                // reserves an ID but publishes its complete document on clunk.
+                if matches!(node, Node::RequestsClone) {
+                    state.publish_request(&id, Default::default()).await?;
+                }
                 Some(id)
             }
             Node::ActionsClone => {
@@ -678,6 +668,7 @@ impl FileServer for AgentFs {
             // at offset and commit the whole unit on clunk, so a turn never starts
             // on a truncated message (commit-on-clunk).
             Node::Input
+            | Node::MachineRequest
             | Node::UiModels
             | Node::UiQueue
             | Node::UiActivity
@@ -695,6 +686,9 @@ impl FileServer for AgentFs {
                 let end = start.checked_add(data.len()).ok_or(ErrorCode::BadRequest)?;
                 let max_bytes = if matches!(node, Node::ActionField(_, "output")) {
                     MAX_ACTION_OUTPUT_BYTES
+                } else if matches!(node, Node::MachineRequest) {
+                    // Three existing document fields, including JSON escaping.
+                    3 * 6 * MAX_DOC_BYTES + 16
                 } else {
                     MAX_DOC_BYTES
                 };
@@ -794,6 +788,10 @@ impl FileServer for AgentFs {
             let record = format!("input:{}\n", f.write_buf.len());
             state.io_events.append(record.as_bytes()).await;
             state.events.append(record.as_bytes()).await;
+        } else if matches!(f.node, Node::MachineRequest) && f.wrote {
+            let id = f.clone_id.ok_or(ErrorCode::BadRequest)?;
+            let fields = serde_json::from_slice(&f.write_buf).map_err(|_| ErrorCode::BadRequest)?;
+            state.publish_request(&id, fields).await?;
         } else if let Node::RequestField(id, field) = &f.node
             && f.wrote
         {

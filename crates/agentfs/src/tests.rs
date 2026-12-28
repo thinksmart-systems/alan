@@ -117,3 +117,58 @@ async fn bounded_continuity_read_includes_exactly_one_artifact_observation() {
     assert_eq!(observation["artifacts"], "changed_after_pass");
     assert_eq!(reads.load(Ordering::Relaxed), 1);
 }
+
+#[tokio::test]
+async fn engine_request_is_invisible_until_the_whole_document_commits() {
+    use alan_ap::InProcessTransport;
+    use alan_shell::Shell;
+    let fs = std::sync::Arc::new(AgentFs::new());
+    let client = Shell::new(InProcessTransport::new(fs.clone()));
+    let path = ["machine".into(), "request".into()];
+    for complete in [false, true] {
+        let fid = Fid::fresh();
+        fs.walk(Fid::ROOT, fid, &path).await.unwrap();
+        fs.open(fid, OpenMode::ReadWrite).await.unwrap();
+        let id = String::from_utf8(fs.read(fid, 0, 128).await.unwrap()).unwrap();
+        let root = format!("/requests/{id}");
+        let prefix = br#"["confirmation","Publish?","#;
+        fs.write(fid, 0, prefix).await.unwrap();
+        assert!(!client.ls("/requests").await.unwrap().contains(&id));
+        assert!(client.cat(&format!("{root}/status")).await.is_err());
+        assert!(
+            client
+                .write(&format!("{root}/response"), b"approve")
+                .await
+                .is_err()
+        );
+        if !complete {
+            assert_eq!(fs.clunk(fid).await, Err(ErrorCode::BadRequest));
+            assert!(!client.ls("/requests").await.unwrap().contains(&id));
+            continue;
+        }
+        fs.write(fid, prefix.len() as u64, br#""{}"]"#)
+            .await
+            .unwrap();
+        assert!(client.cat(&format!("{root}/status")).await.is_err());
+        fs.clunk(fid).await.unwrap();
+        for (field, value) in [
+            ("status", "pending"),
+            ("kind", "confirmation"),
+            ("prompt", "Publish?"),
+            ("options", "{}"),
+        ] {
+            assert_eq!(
+                client.cat(&format!("{root}/{field}")).await.unwrap(),
+                value.as_bytes()
+            );
+        }
+        client
+            .write(&format!("{root}/response"), b"reject")
+            .await
+            .unwrap();
+        assert_eq!(
+            client.cat(&format!("{root}/status")).await.unwrap(),
+            b"answered"
+        );
+    }
+}

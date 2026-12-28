@@ -69,6 +69,7 @@ impl State {
                 "evaluation" => Ok(Node::Evaluation),
                 "work" => Ok(Node::Work),
                 "ctl" => Ok(Node::MachineCtl),
+                "request" => Ok(Node::MachineRequest),
                 "ui" => Ok(Node::UiDir),
                 "checkpoints" => Ok(Node::CheckpointsDir),
                 _ => Err(ErrorCode::NotFound),
@@ -141,7 +142,7 @@ impl State {
             Node::ContextDir | Node::ChildrenDir => Vec::new(),
             Node::IoDir => b"input\noutput\nevents".to_vec(),
             Node::MachineDir => {
-                b"tape\nstatus\nidentity\ndelegation\nevaluation\nwork\nctl\nui\ncheckpoints"
+                b"tape\nstatus\nidentity\ndelegation\nevaluation\nwork\nctl\nui\ncheckpoints\nrequest"
                     .to_vec()
             }
             Node::UiDir => {
@@ -243,7 +244,7 @@ impl State {
             | Node::ActionsEvents => {
                 return Err(ErrorCode::Unsupported);
             }
-            Node::RequestsClone | Node::ActionsClone => return Err(ErrorCode::Unsupported),
+            Node::RequestsClone | Node::MachineRequest | Node::ActionsClone => return Err(ErrorCode::Unsupported),
         };
         Ok(bytes)
     }
@@ -407,6 +408,7 @@ pub(super) fn is_writable(node: &Node) -> bool {
         | Node::UiSystem1
         | Node::UiEvents
         | Node::RequestsClone
+        | Node::MachineRequest
         | Node::ActionsClone
         | Node::ActionField(..) => true,
         // Request status and machine status are read-only observations.
@@ -446,6 +448,7 @@ pub(super) fn node_identity(node: &Node) -> (FileKind, u64) {
         Node::ChildrenDir => (FileKind::Dir, "children".into()),
         Node::Request(id) => (FileKind::Dir, format!("requests/{id}")),
         Node::Action(id) => (FileKind::Dir, format!("actions/{id}")),
+        Node::MachineRequest => (FileKind::Clone, "machine/request".into()),
         Node::RequestsClone => (FileKind::Clone, "requests/clone".into()),
         Node::ActionsClone => (FileKind::Clone, "actions/clone".into()),
         Node::RequestsEvents => (FileKind::Stream, "requests/events".into()),

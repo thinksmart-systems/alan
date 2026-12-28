@@ -861,24 +861,18 @@ async fn write_request_record(
     agent_path: &str,
     record: NamespaceRequestRecord,
 ) -> Result<String> {
-    let clone_path = format!("{agent_path}/requests/clone");
-    let id = client
-        .clone_via_open(&clone_path)
+    // The owner publishes confirmation and structured-input requests in
+    // one commit. A reader must never answer between prompt and options.
+    let path = format!("{agent_path}/machine/request");
+    let fields = [
+        record.kind,
+        record.prompt,
+        record.options.unwrap_or_default(),
+    ];
+    client
+        .clone_with_document(&path, &serde_json::to_vec(&fields)?)
         .await
-        .with_context(|| format!("create request through {clone_path}"))?;
-    let request_path = format!("{agent_path}/requests/{id}");
-    client
-        .write_document(&format!("{request_path}/kind"), record.kind.as_bytes())
-        .await?;
-    client
-        .write_document(&format!("{request_path}/prompt"), record.prompt.as_bytes())
-        .await?;
-    if let Some(options) = record.options {
-        client
-            .write_document(&format!("{request_path}/options"), options.as_bytes())
-            .await?;
-    }
-    Ok(id)
+        .with_context(|| format!("publish request through {path}"))
 }
 
 async fn publish_action_record(
