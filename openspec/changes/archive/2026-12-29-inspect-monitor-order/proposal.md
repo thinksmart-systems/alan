@@ -2,7 +2,7 @@
 
 The Monitor orders work across boots. A person cannot see what decided
 the order or whether missing external receipts were considered. This is
-the first read-only experiment in [ADR-0077](../../../docs/adr/0077-self-hosting-personal-computing.md).
+the first read-only experiment in [ADR-0077](../../../../docs/adr/0077-self-hosting-personal-computing.md).
 
 ## What Changes
 
