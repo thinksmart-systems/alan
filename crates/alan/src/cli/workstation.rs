@@ -525,6 +525,9 @@ fn print_status(status: &WorkstationStatus, json: bool) -> Result<()> {
         status.backend.as_str(),
         status.backend_available
     );
+    if let Some(message) = &status.disk_notice {
+        println!("  disk_notice: {message}");
+    }
     println!("  backend_detail: {}", status.backend_detail);
     println!(
         "  disk: {} (sparse_image={}/{} bytes, personal_data={} bytes, personal_files={})",

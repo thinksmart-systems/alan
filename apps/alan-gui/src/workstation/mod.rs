@@ -210,6 +210,8 @@ pub struct WorkstationStatusReport {
     #[serde(default)]
     pub provisioned: bool,
     #[serde(default)]
+    pub disk_notice: Option<String>,
+    #[serde(default)]
     pub vm_id: String,
     #[serde(default)]
     pub boot_id: Option<String>,

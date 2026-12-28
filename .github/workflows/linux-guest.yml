@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/linux-guest.yml
+      - scripts/harness/workstation_cli.py
       - crates/guest-mount/**
       - crates/os-host/build.rs
       - crates/os-host/src/cow_workspaces/**
@@ -52,7 +53,8 @@ jobs:
           echo '25a5554137dcc11dd71246627264f67539154ee783aa8450acfa79139e802e64  fw.tgz' | sha256sum -c -
           tar xzf krun.tar.gz
           tar xzf fw.tgz
-          cargo build --manifest-path libkrun-1.19.8/Cargo.toml --locked -p libkrun
+          # Persistent Workstations attach their private image with krun_add_disk.
+          cargo build --manifest-path libkrun-1.19.8/Cargo.toml --locked -p libkrun --features blk
           sudo install libkrun-1.19.8/target/debug/libkrun.so /usr/local/lib/libkrun.so.1
           sudo install lib/x86_64-linux-gnu/libkrunfw.so.5.6.4 /usr/local/lib/libkrunfw.so.5
           sudo ldconfig
@@ -99,3 +101,7 @@ jobs:
             workstation_vm::execution_tests::linux_guest_framed_exec_handles_no_trailing_newline_multiline_stderr_timeout_and_cancel_recovery -- --nocapture
           TMPDIR="$RUNNER_TEMP/cow" cargo test --locked -p alan-os-host --lib \
             workstation_vm::tests::unavailable_platform_substrate_fails_closed_without_host_native_downgrade -- --nocapture
+          TMPDIR="$RUNNER_TEMP/cow" cargo test --locked -p alan-os-host --lib \
+            interrupted_replacements_recover_once -- --nocapture
+          cargo build --locked -p alan --bin alan
+          TMPDIR="$RUNNER_TEMP/cow" python3 -B scripts/harness/workstation_cli.py target/debug/alan --boot

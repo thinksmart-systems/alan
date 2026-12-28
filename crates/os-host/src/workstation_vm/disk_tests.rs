@@ -746,3 +746,27 @@ async fn workstation_mount_adapter_exempts_personal_root_under_system_store_whil
         "host-project-doc"
     );
 }
+
+#[test]
+fn missing_active_disk_is_not_a_new_workstation() {
+    use super::disk::{MIN_DISK_SIZE_BYTES, WorkstationDiskLayout};
+    let root = tempfile::tempdir().unwrap();
+    let disk = WorkstationDiskLayout::from_root(root.path().join("ws"));
+    let _guard = disk.try_acquire_lock().unwrap();
+    disk.ensure_provisioned(MIN_DISK_SIZE_BYTES).unwrap();
+    std::fs::write(disk.personal_dir.join("marker"), "original").unwrap();
+    let old = disk.staging_dir.join("old-interrupted");
+    std::fs::rename(&disk.disk_dir, &old).unwrap();
+    for _ in 0..2 {
+        assert!(disk.ensure_provisioned(MIN_DISK_SIZE_BYTES).is_err());
+        assert!(!disk.disk_dir.exists());
+        assert_eq!(
+            std::fs::read(old.join("data/personal/marker")).unwrap(),
+            b"original"
+        );
+    }
+    std::fs::rename(old, &disk.disk_dir).unwrap();
+    std::fs::remove_file(&disk.image_path).unwrap();
+    assert!(disk.ensure_provisioned(MIN_DISK_SIZE_BYTES).is_err());
+    assert!(!disk.image_path.exists());
+}

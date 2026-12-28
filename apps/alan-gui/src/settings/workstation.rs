@@ -72,6 +72,7 @@ pub(super) fn register_controls(store: Store) {
                             map.insert("backend".into(), json!(st.backend.wire()));
                             map.insert("backend_available".into(), json!(st.backend_available));
                             map.insert("backend_detail".into(), json!(st.backend_detail));
+                            map.insert("disk_notice".into(), json!(st.disk_notice));
                             map.insert("provisioned".into(), json!(st.provisioned));
                             map.insert("snapshot_count".into(), json!(st.snapshots.len()));
                             map.insert(
@@ -424,7 +425,7 @@ pub fn render(store: Store) -> View {
 
             let detail_line = status
                 .as_ref()
-                .map(|s| s.backend_detail.clone())
+                .map(|s| s.disk_notice.clone().unwrap_or_else(||s.backend_detail.clone()))
                 .filter(|d| !d.is_empty())
                 .unwrap_or_else(|| {
                     "Click Refresh to probe local Apple Container / KVM virtualization availability."
