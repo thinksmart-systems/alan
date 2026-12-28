@@ -245,11 +245,11 @@ pub fn open_tcc_settings(kind: TccPaneKind) {
 /// On platforms without password-field attestation (such as generic Linux/Wayland prior to
 /// `alan-comp`), returns [`SecureInputState::Unverifiable`] fail-closed rather than `Inactive`.
 pub fn secure_input_state() -> SecureInputState {
+    if cfg!(test) {
+        return SecureInputState::Inactive;
+    }
     #[cfg(target_os = "macos")]
     {
-        if cfg!(test) {
-            return SecureInputState::Inactive;
-        }
         SecureInputState::from_attested_active(macos::is_secure_input_active())
     }
     #[cfg(not(target_os = "macos"))]

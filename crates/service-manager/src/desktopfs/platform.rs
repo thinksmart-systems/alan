@@ -7,7 +7,7 @@ use std::sync::Arc;
 #[cfg(any(test, feature = "test-utils"))]
 use std::sync::Mutex;
 #[cfg(any(test, feature = "test-utils"))]
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 #[cfg(any(test, feature = "test-utils"))]
 use std::time::Duration;
 
@@ -207,7 +207,7 @@ struct MemoryPlatformState {
 #[derive(Clone)]
 pub struct MemoryDesktopPlatform {
     state: Arc<Mutex<MemoryPlatformState>>,
-    secure_input_active: Arc<AtomicBool>,
+    secure_input_state: Arc<AtomicU8>,
     cancel_calls: Arc<AtomicUsize>,
     in_flight_started: Arc<tokio::sync::Notify>,
     secure_input_probe_started: Arc<tokio::sync::Notify>,
@@ -238,7 +238,7 @@ impl MemoryDesktopPlatform {
         };
         Self {
             state: Arc::new(Mutex::new(initial)),
-            secure_input_active: Arc::new(AtomicBool::new(false)),
+            secure_input_state: Arc::new(AtomicU8::new(0)),
             cancel_calls: Arc::new(AtomicUsize::new(0)),
             in_flight_started: Arc::new(tokio::sync::Notify::new()),
             secure_input_probe_started: Arc::new(tokio::sync::Notify::new()),
@@ -296,9 +296,28 @@ impl MemoryDesktopPlatform {
             .unwrap_or_default()
     }
 
-    /// Toggle simulated OS secure-input state.
+    /// Toggle simulated OS secure-input state (`Active` vs `Inactive`).
     pub fn set_secure_input_active(&self, active: bool) {
-        self.secure_input_active.store(active, Ordering::SeqCst);
+        self.secure_input_state
+            .store(u8::from(active), Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_secure_input_state(&self, state: SecureInputState) {
+        let encoded = match state {
+            SecureInputState::Inactive => 0,
+            SecureInputState::Active => 1,
+            SecureInputState::Unverifiable => 2,
+        };
+        self.secure_input_state.store(encoded, Ordering::SeqCst);
+    }
+
+    fn load_secure_input_state(&self) -> SecureInputState {
+        match self.secure_input_state.load(Ordering::SeqCst) {
+            0 => SecureInputState::Inactive,
+            1 => SecureInputState::Active,
+            _ => SecureInputState::Unverifiable,
+        }
     }
 
     /// Set an artificial delay on `accessibility_act` to test mid-flight Takeover cancellation.
@@ -522,15 +541,11 @@ impl DesktopPlatform for MemoryDesktopPlatform {
             self.secure_input_probe_started.notify_waiters();
             tokio::time::sleep(delay).await;
         }
-        Ok(SecureInputState::from_attested_active(
-            self.secure_input_active.load(Ordering::SeqCst),
-        ))
+        Ok(self.load_secure_input_state())
     }
 
     fn fast_secure_input_state(&self) -> Option<SecureInputState> {
-        Some(SecureInputState::from_attested_active(
-            self.secure_input_active.load(Ordering::SeqCst),
-        ))
+        Some(self.load_secure_input_state())
     }
 
     async fn sync_overlay(&self, state: &OverlayState) -> Result<(), DesktopBackendError> {

@@ -41,28 +41,6 @@ impl DesktopFs {
         desktopfs_platform_calls_total()
     }
 
-    async fn record_err(&self, msg: impl Into<String>) {
-        self.state.lock().await.record_error(msg.into());
-    }
-
-    async fn record_denied(
-        &self,
-        req_id: String,
-        app_id: &str,
-        driver: DesktopAppDriver,
-        reason: String,
-    ) {
-        self.record_terminal_receipt(
-            req_id,
-            app_id,
-            driver,
-            DesktopActionOutcome::Denied,
-            None,
-            reason,
-        )
-        .await;
-    }
-
     async fn list_windows_tracked(&self) -> Result<Vec<DesktopWindowInfo>, DesktopBackendError> {
         track_platform_call("list_windows", self.platform.list_windows()).await
     }
@@ -267,8 +245,8 @@ impl DesktopFs {
                 .await;
             return Err(ErrorCode::NoAccess);
         }
-        if self.refresh_secure_input().await? {
-            self.record_err("screen capture suspended: OS secure input is active")
+        if let Some(reason) = self.refresh_secure_input_for_os_capture().await? {
+            self.record_err(format!("screen capture suspended: {reason}"))
                 .await;
             return Err(ErrorCode::NoAccess);
         }
@@ -358,14 +336,20 @@ impl DesktopFs {
         encode_pretty_json(&payload)
     }
 
-    pub(super) async fn read_app_snapshot(&self, app_id: &str) -> Result<Vec<u8>, ErrorCode> {
+    pub(super) async fn read_app_snapshot(
+        &self,
+        app_id: &str,
+    ) -> Result<(Vec<u8>, bool), ErrorCode> {
         if self.takeover.is_active() {
             self.record_err("snapshot rejected: Takeover halt is active")
                 .await;
             return Err(ErrorCode::NoAccess);
         }
-        if self.refresh_secure_input().await? {
-            self.record_err("snapshot suspended: OS secure input is active")
+        if let Some(reason) = self
+            .refresh_secure_input_for_driver(DesktopAppDriver::NshAgent)
+            .await?
+        {
+            self.record_err(format!("snapshot suspended: {reason}"))
                 .await;
             return Err(ErrorCode::NoAccess);
         }
@@ -382,6 +366,18 @@ impl DesktopFs {
         let (app, bridge) = self
             .resolve_allowlisted_app_with_windows(app_id, Some(&all_windows))
             .await?;
+        if bridge.is_none() {
+            let reason = self
+                .state
+                .lock()
+                .await
+                .secure_input_block_reason(DesktopAppDriver::Accessibility);
+            if let Some(reason) = reason {
+                self.record_err(format!("snapshot suspended: {reason}"))
+                    .await;
+                return Err(ErrorCode::NoAccess);
+            }
+        }
         let sensitive_snapshot =
             classify_sensitive_app(&app.id, app.bundle_id.as_deref(), &app.display_name)
                 .filter(|m| m.kind.gates_snapshot())
@@ -444,7 +440,7 @@ impl DesktopFs {
                 elements,
                 nsh_snapshot: Some(raw),
             };
-            return encode_pretty_json(&snapshot);
+            return Ok((encode_pretty_json(&snapshot)?, true));
         }
 
         let mut snapshot = match track_platform_call(
@@ -464,7 +460,7 @@ impl DesktopFs {
             snapshot.windows = windows;
         }
         snapshot.driver = DesktopAppDriver::Accessibility;
-        encode_pretty_json(&snapshot)
+        Ok((encode_pretty_json(&snapshot)?, false))
     }
 
     async fn record_yield_gate(
@@ -494,46 +490,6 @@ impl DesktopFs {
         }
         self.publish_pending_yields().await;
         ErrorCode::NoAccess
-    }
-
-    async fn record_terminal_receipt(
-        &self,
-        req_id: String,
-        app_id: &str,
-        driver: DesktopAppDriver,
-        outcome: DesktopActionOutcome,
-        result: Option<Value>,
-        message: String,
-    ) {
-        let receipt = DesktopActionReceipt {
-            request_id: req_id,
-            app_id: app_id.to_string(),
-            driver,
-            outcome,
-            yield_request: None,
-            result: result.map(|v| redact_nsh_confirm_tokens(&v)),
-            message: message.clone(),
-            completed_at: Utc::now().to_rfc3339(),
-        };
-        let mut state = self.state.lock().await;
-        state.set_receipt(app_id, receipt);
-        if outcome == DesktopActionOutcome::Completed {
-            state.clear_error();
-        } else {
-            state.record_error(message);
-        }
-    }
-
-    /// Register or clear the trusted click-through Companion presence overlay window identity
-    /// so coordinate-hit validation skips ONLY that trusted overlay without weakening occlusion
-    /// checks for `Alan.app`'s normal windows or any unrelated foreground window.
-    pub async fn set_trusted_overlay_window(
-        &self,
-        overlay: Option<super::types::TrustedOverlayWindow>,
-    ) {
-        let mut state = self.state.lock().await;
-        state.trusted_overlay = overlay;
-        state.bump(&super::tree::Node::WindowsDir);
     }
 
     async fn validate_coordinate_point(
@@ -642,14 +598,14 @@ impl DesktopFs {
         };
 
         // 2. Secure-input detection (auto-suspend overlay + fail closed; never overridable).
-        if self.refresh_secure_input().await? {
+        if let Some(reason) = self.refresh_secure_input_for_driver(driver).await? {
             self.record_terminal_receipt(
                 req_id,
                 &app.id,
                 driver,
                 DesktopActionOutcome::SuspendedSecureInput,
                 None,
-                "actuation suspended: OS secure input is active".to_string(),
+                format!("actuation suspended: {reason}"),
             )
             .await;
             return Err(ErrorCode::NoAccess);
@@ -726,10 +682,10 @@ impl DesktopFs {
                     DesktopActionOutcome::Denied,
                     "actuation rejected: desktopfs is mounted read-only".to_string(),
                 ))
-            } else if state.secure_input_active {
+            } else if let Some(reason) = state.secure_input_block_reason(driver) {
                 Err(ActionPrepErr::Terminal(
                     DesktopActionOutcome::SuspendedSecureInput,
-                    "actuation suspended: OS secure input is active".to_string(),
+                    format!("actuation suspended: {reason}"),
                 ))
             } else {
                 let required_prior = if sensitive_match.is_some() {

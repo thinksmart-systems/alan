@@ -33,6 +33,8 @@ use alan_ap::{
     export_file_server,
 };
 use async_trait::async_trait;
+use chrono::Utc;
+use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 use tokio::sync::{Mutex, watch};
 
@@ -63,7 +65,8 @@ pub use types::{
 };
 
 use tree::{
-    ApprovedYieldGrant, DesktopFid, FsState, Node, encode_pretty_json, join_lines, slice_bytes,
+    ApprovedYieldGrant, CachedReadStamp, DesktopFid, FsState, Node, encode_pretty_json, join_lines,
+    slice_bytes,
 };
 
 /// Canonical `/srv` handle name for `desktopfs`.
@@ -123,9 +126,23 @@ impl DesktopFs {
         self.yields_tx.subscribe()
     }
 
-    /// Refresh and report whether OS secure input (password field / Touch ID) is currently active.
+    /// Refresh and report whether OS secure input currently blocks OS-wide sensitive capture
+    /// (clipboard/selection export, screen capture, or Accessibility scraping).
+    ///
+    /// Returns `true` when OS secure input is positively [`SecureInputState::Active`] or when
+    /// it is [`SecureInputState::Unverifiable`] without an explicit per-session opt-in.
     pub async fn check_secure_input_active(&self) -> Result<bool, ErrorCode> {
-        self.refresh_secure_input().await
+        let state = self.refresh_secure_input_state().await?;
+        Ok(state.blocks_sensitive_capture(self.state.lock().await.allow_unverified_secure_input))
+    }
+
+    /// Register or clear the trusted click-through Companion presence overlay window identity
+    /// so coordinate-hit validation skips ONLY that trusted overlay without weakening occlusion
+    /// checks for `Alan.app`'s normal windows or any unrelated foreground window.
+    pub async fn set_trusted_overlay_window(&self, overlay: Option<TrustedOverlayWindow>) {
+        let mut state = self.state.lock().await;
+        state.trusted_overlay = overlay;
+        state.bump(&Node::WindowsDir);
     }
 
     /// Return current discovered desktop applications with allowlist and bundle/display metadata.
@@ -295,25 +312,36 @@ impl DesktopFs {
         &self,
         state: &mut FsState,
         node: &Node,
-        fid_takeover_gen: u64,
-        fid_obs_gen: u64,
-        fid_allow_gen: u64,
+        stamp: CachedReadStamp,
     ) -> Result<(), ErrorCode> {
         if node.is_live_capture() {
-            if let Some(fast_state) = self.platform.fast_secure_input_state()
-                && fast_state.blocks_sensitive_capture(state.allow_unverified_secure_input)
-            {
-                let _ = state.apply_secure_input_state(fast_state);
+            if let Some(fast_state) = self.platform.fast_secure_input_state() {
+                let fast_blocks = if stamp.is_nsh_semantic {
+                    fast_state == SecureInputState::Active
+                } else {
+                    fast_state.blocks_sensitive_capture(state.allow_unverified_secure_input)
+                };
+                if fast_blocks {
+                    let _ = state.apply_secure_input_state(fast_state);
+                }
             }
+            let secure_blocked = if stamp.is_nsh_semantic {
+                state.secure_input_active
+            } else {
+                state.blocks_os_capture()
+            };
+            let os_obs_revoked =
+                !stamp.is_nsh_semantic && state.os_capture_obs_gen != stamp.os_obs_gen;
             if self.takeover.is_active()
-                || self.takeover.generation() != fid_takeover_gen
-                || state.observation_gen != fid_obs_gen
-                || state.secure_input_active
+                || self.takeover.generation() != stamp.takeover_gen
+                || state.observation_gen != stamp.obs_gen
+                || os_obs_revoked
+                || secure_blocked
             {
                 return Err(ErrorCode::NoAccess);
             }
         }
-        if node.is_allowlist_scoped() && state.allowlist_gen != fid_allow_gen {
+        if node.is_allowlist_scoped() && state.allowlist_gen != stamp.allow_gen {
             return Err(ErrorCode::NoAccess);
         }
         if matches!(node, Node::Screen)
@@ -348,7 +376,7 @@ impl DesktopFs {
     pub(super) async fn commit_top_ctl(&self, bytes: &[u8]) -> Result<(), ErrorCode> {
         match parse_top_ctl(bytes)? {
             TopCtlCommand::Refresh => {
-                let _ = self.refresh_secure_input().await?;
+                let _ = self.refresh_secure_input_state().await?;
                 let _ = self.resolve_discovered_apps().await?;
                 let mut state = self.state.lock().await;
                 state.bump(&Node::AppsDir);
@@ -379,7 +407,7 @@ impl DesktopFs {
     pub(super) async fn commit_app_ctl(&self, app_id: &str, bytes: &[u8]) -> Result<(), ErrorCode> {
         match parse_app_ctl(bytes)? {
             AppCtlCommand::Refresh => {
-                let _ = self.refresh_secure_input().await?;
+                let _ = self.refresh_secure_input_state().await?;
                 let _ = self.resolve_allowlisted_app(app_id).await?;
                 let mut state = self.state.lock().await;
                 state.bump(&Node::AppMeta(app_id.to_string()));
@@ -411,6 +439,56 @@ impl DesktopFs {
         }
     }
 
+    pub(super) async fn record_err(&self, msg: impl Into<String>) {
+        self.state.lock().await.record_error(msg.into());
+    }
+
+    pub(super) async fn record_denied(
+        &self,
+        req_id: String,
+        app_id: &str,
+        driver: DesktopAppDriver,
+        reason: String,
+    ) {
+        self.record_terminal_receipt(
+            req_id,
+            app_id,
+            driver,
+            DesktopActionOutcome::Denied,
+            None,
+            reason,
+        )
+        .await;
+    }
+
+    pub(super) async fn record_terminal_receipt(
+        &self,
+        req_id: String,
+        app_id: &str,
+        driver: DesktopAppDriver,
+        outcome: DesktopActionOutcome,
+        result: Option<Value>,
+        message: String,
+    ) {
+        let receipt = DesktopActionReceipt {
+            request_id: req_id,
+            app_id: app_id.to_string(),
+            driver,
+            outcome,
+            yield_request: None,
+            result: result.map(|v| redact_nsh_confirm_tokens(&v)),
+            message: message.clone(),
+            completed_at: Utc::now().to_rfc3339(),
+        };
+        let mut state = self.state.lock().await;
+        state.set_receipt(app_id, receipt);
+        if outcome == DesktopActionOutcome::Completed {
+            state.clear_error();
+        } else {
+            state.record_error(message);
+        }
+    }
+
     pub(super) async fn publish_pending_yields(&self) {
         let pending = self
             .state
@@ -423,7 +501,7 @@ impl DesktopFs {
         self.yields_tx.send_replace(pending);
     }
 
-    pub(super) async fn refresh_secure_input(&self) -> Result<bool, ErrorCode> {
+    pub(super) async fn refresh_secure_input_state(&self) -> Result<SecureInputState, ErrorCode> {
         let probed = match self.platform.secure_input_state().await {
             Ok(state) => state,
             Err(err) => {
@@ -435,18 +513,33 @@ impl DesktopFs {
                 SecureInputState::Active
             }
         };
-        let (blocked, updated_overlay) = {
-            let mut state = self.state.lock().await;
-            let overlay = state.apply_secure_input_state(probed);
-            (state.secure_input_active, overlay)
-        };
+        let updated_overlay = self.state.lock().await.apply_secure_input_state(probed);
         if let Some(overlay) = updated_overlay {
             self.publish_overlay(overlay).await;
         }
-        if blocked {
+        if probed == SecureInputState::Active {
             self.takeover.cancel_in_flight();
         }
-        Ok(blocked)
+        Ok(probed)
+    }
+
+    pub(super) async fn refresh_secure_input_for_os_capture(
+        &self,
+    ) -> Result<Option<&'static str>, ErrorCode> {
+        let _ = self.refresh_secure_input_state().await?;
+        Ok(self
+            .state
+            .lock()
+            .await
+            .secure_input_block_reason(DesktopAppDriver::Accessibility))
+    }
+
+    pub(super) async fn refresh_secure_input_for_driver(
+        &self,
+        driver: DesktopAppDriver,
+    ) -> Result<Option<&'static str>, ErrorCode> {
+        let _ = self.refresh_secure_input_state().await?;
+        Ok(self.state.lock().await.secure_input_block_reason(driver))
     }
 
     async fn commit_write(&self, node: Node, bytes: Vec<u8>) -> Result<(), ErrorCode> {
@@ -514,13 +607,13 @@ impl DesktopFs {
         }
     }
 
-    async fn computed_bytes(&self, node: &Node) -> Result<Vec<u8>, ErrorCode> {
+    async fn computed_bytes(&self, node: &Node) -> Result<(Vec<u8>, bool), ErrorCode> {
         if let Some(static_bytes) = node.static_bytes() {
-            return Ok(static_bytes.to_vec());
+            return Ok((static_bytes.to_vec(), false));
         }
         match node {
             Node::Status => {
-                let _ = self.refresh_secure_input().await;
+                let _ = self.refresh_secure_input_state().await;
                 let _ = self.resolve_discovered_apps().await;
                 let takeover = self.takeover.state();
                 let snapshot = self
@@ -528,12 +621,13 @@ impl DesktopFs {
                     .lock()
                     .await
                     .status_snapshot(self.platform.platform_name(), takeover);
-                encode_pretty_json(&snapshot)
+                Ok((encode_pretty_json(&snapshot)?, false))
             }
             Node::WindowsDir => {
                 let windows = self.resolve_allowlisted_windows().await?;
-                Ok(join_lines(
-                    windows.into_iter().map(|w| w.window_id.to_string()),
+                Ok((
+                    join_lines(windows.into_iter().map(|w| w.window_id.to_string())),
+                    false,
                 ))
             }
             Node::WindowInfo(win_id) => {
@@ -542,26 +636,30 @@ impl DesktopFs {
                     .into_iter()
                     .find(|w| w.window_id == *win_id)
                     .ok_or(ErrorCode::NotFound)?;
-                encode_pretty_json(&win)
+                Ok((encode_pretty_json(&win)?, false))
             }
-            Node::Screen => self.read_screen_payload().await,
+            Node::Screen => Ok((self.read_screen_payload().await?, false)),
             Node::AppsDir => {
                 let (apps, _) = self.resolve_discovered_apps().await?;
-                Ok(join_lines(
-                    apps.into_iter()
-                        .filter(|app| app.allowlisted)
-                        .map(|app| app.id),
+                Ok((
+                    join_lines(
+                        apps.into_iter()
+                            .filter(|app| app.allowlisted)
+                            .map(|app| app.id),
+                    ),
+                    false,
                 ))
             }
             Node::AppMeta(app_id) => {
                 let (app, _) = self.resolve_allowlisted_app(app_id).await?;
-                encode_pretty_json(&app)
+                Ok((encode_pretty_json(&app)?, false))
             }
             Node::AppSnapshot(app_id) => self.read_app_snapshot(app_id).await,
             Node::AppAct(app_id) => {
                 let _ = self.resolve_allowlisted_app(app_id).await?;
                 let receipt = self.state.lock().await.last_receipt(app_id).cloned();
-                receipt.map_or_else(|| Ok(Vec::new()), |r| encode_pretty_json(&r))
+                let bytes = receipt.map_or_else(|| Ok(Vec::new()), |r| encode_pretty_json(&r))?;
+                Ok((bytes, false))
             }
             _ => Err(ErrorCode::Unsupported),
         }
@@ -623,14 +721,15 @@ impl FileServer for DesktopFs {
             state.node_of(fid)?
         };
         if fid == Fid::ROOT {
-            let bytes = self.computed_bytes(&node).await?;
+            let (bytes, _) = self.computed_bytes(&node).await?;
             return Ok(slice_bytes(&bytes, offset, count));
         }
 
         let start_takeover_gen = self.takeover.generation();
-        let (start_obs_gen, start_allow_gen) = {
+        let (start_obs_gen, start_os_obs_gen, start_allow_gen) = {
             let mut state = self.state.lock().await;
             let obs_gen = state.observation_gen;
+            let os_obs_gen = state.os_capture_obs_gen;
             let allow_gen = state.allowlist_gen;
             let f = state.fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
             if offset == 0 {
@@ -643,10 +742,8 @@ impl FileServer for DesktopFs {
                 if usize::try_from(offset).is_ok_and(|o| o >= cached.len()) {
                     return Ok(Vec::new());
                 }
-                let (t_gen, o_gen, a_gen) = (f.read_takeover_gen, f.read_obs_gen, f.read_allow_gen);
-                if let Err(code) =
-                    self.validate_cached_read_locked(&mut state, &node, t_gen, o_gen, a_gen)
-                {
+                let stamp = f.read_stamp;
+                if let Err(code) = self.validate_cached_read_locked(&mut state, &node, stamp) {
                     if let Some(f) = state.fids.get_mut(&fid) {
                         f.read_snapshot = None;
                         f.read_revoked = true;
@@ -660,18 +757,25 @@ impl FileServer for DesktopFs {
                     .ok_or(ErrorCode::NoAccess)?;
                 return Ok(slice_bytes(cached, offset, count));
             }
-            (obs_gen, allow_gen)
+            (obs_gen, os_obs_gen, allow_gen)
         };
-        let bytes = self.computed_bytes(&node).await?;
+        let (bytes, is_nsh_semantic) = self.computed_bytes(&node).await?;
         let mut state = self.state.lock().await;
         // Revalidate observation authority AFTER async capture completes so concurrent
         // `disallow_app`, `set_allowlist`, Takeover, or secure input during capture
         // never installs or returns captured bytes.
+        let secure_blocked = if is_nsh_semantic {
+            state.secure_input_active
+        } else {
+            state.blocks_os_capture()
+        };
+        let os_obs_revoked = !is_nsh_semantic && state.os_capture_obs_gen != start_os_obs_gen;
         let live_revoked = node.is_live_capture()
             && (self.takeover.is_active()
                 || self.takeover.generation() != start_takeover_gen
                 || state.observation_gen != start_obs_gen
-                || state.secure_input_active);
+                || os_obs_revoked
+                || secure_blocked);
         let allow_revoked = node.is_allowlist_scoped() && state.allowlist_gen != start_allow_gen;
         if live_revoked || allow_revoked {
             if let Some(f) = state.fids.get_mut(&fid) {
@@ -680,16 +784,18 @@ impl FileServer for DesktopFs {
             }
             return Err(ErrorCode::NoAccess);
         }
-        let installed_obs_gen = state.observation_gen;
-        let installed_allow_gen = state.allowlist_gen;
-        let installed_takeover_gen = self.takeover.generation();
+        let installed_stamp = CachedReadStamp {
+            takeover_gen: self.takeover.generation(),
+            obs_gen: state.observation_gen,
+            os_obs_gen: state.os_capture_obs_gen,
+            allow_gen: state.allowlist_gen,
+            is_nsh_semantic,
+        };
         if let Some(f) = state.fids.get_mut(&fid) {
             let slice = slice_bytes(&bytes, offset, count);
             f.read_snapshot = Some(bytes);
             f.read_revoked = false;
-            f.read_takeover_gen = installed_takeover_gen;
-            f.read_obs_gen = installed_obs_gen;
-            f.read_allow_gen = installed_allow_gen;
+            f.read_stamp = installed_stamp;
             return Ok(slice);
         }
         Err(ErrorCode::NotFound)
@@ -722,7 +828,7 @@ impl FileServer for DesktopFs {
             // Avoid triggering expensive on-demand captures/snapshots during metadata stat probes.
             0
         } else {
-            self.computed_bytes(&node).await?.len() as u64
+            self.computed_bytes(&node).await?.0.len() as u64
         };
         Ok(Stat {
             name: String::new(),

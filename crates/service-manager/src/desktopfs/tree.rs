@@ -15,9 +15,9 @@ use super::DesktopFs;
 use super::platform::DesktopPlatform;
 use super::policy::{AppAllowlist, normalize_app_key};
 use super::types::{
-    DesktopActionReceipt, DesktopFsConfig, DesktopPoint, DesktopStatusSnapshot, DesktopYieldKind,
-    DesktopYieldRequirement, MAX_ACT_BYTES, MAX_CTL_BYTES, OverlayState, SecureInputState,
-    TakeoverController, TakeoverState, TrustedOverlayWindow,
+    DesktopActionReceipt, DesktopAppDriver, DesktopFsConfig, DesktopPoint, DesktopStatusSnapshot,
+    DesktopYieldKind, DesktopYieldRequirement, MAX_ACT_BYTES, MAX_CTL_BYTES, OverlayState,
+    SecureInputState, TakeoverController, TakeoverState, TrustedOverlayWindow,
 };
 
 pub(super) const MAX_PENDING_YIELDS: usize = 64;
@@ -166,6 +166,16 @@ impl Node {
     }
 }
 
+/// Revocation generation stamp captured when a fid's read snapshot was computed.
+#[derive(Clone, Copy, Default)]
+pub(super) struct CachedReadStamp {
+    pub(super) takeover_gen: u64,
+    pub(super) obs_gen: u64,
+    pub(super) os_obs_gen: u64,
+    pub(super) allow_gen: u64,
+    pub(super) is_nsh_semantic: bool,
+}
+
 pub(super) struct DesktopFid {
     pub(super) node: Node,
     pub(super) mode: Option<OpenMode>,
@@ -174,9 +184,7 @@ pub(super) struct DesktopFid {
     pub(super) write_failed: bool,
     pub(super) read_snapshot: Option<Vec<u8>>,
     pub(super) read_revoked: bool,
-    pub(super) read_takeover_gen: u64,
-    pub(super) read_obs_gen: u64,
-    pub(super) read_allow_gen: u64,
+    pub(super) read_stamp: CachedReadStamp,
 }
 
 impl DesktopFid {
@@ -189,9 +197,7 @@ impl DesktopFid {
             write_failed: false,
             read_snapshot: None,
             read_revoked: false,
-            read_takeover_gen: 0,
-            read_obs_gen: 0,
-            read_allow_gen: 0,
+            read_stamp: CachedReadStamp::default(),
         }
     }
 
@@ -269,6 +275,7 @@ pub(super) struct FsState {
     pub(super) next_request_seq: u64,
     pub(super) snapshot_revision: u64,
     pub(super) observation_gen: u64,
+    pub(super) os_capture_obs_gen: u64,
     pub(super) allowlist_gen: u64,
     versions: VersionTable,
     pub(super) fids: HashMap<Fid, DesktopFid>,
@@ -313,6 +320,7 @@ impl FsState {
             next_request_seq: 0,
             snapshot_revision: 0,
             observation_gen: 0,
+            os_capture_obs_gen: 0,
             allowlist_gen: 0,
             versions: VersionTable::new(),
             fids: HashMap::new(),
@@ -597,6 +605,7 @@ impl FsState {
     /// remain readable so callers can inspect why an action was halted or suspended.
     pub(super) fn invalidate_observation_fids(&mut self, allowlist_changed: bool) {
         self.observation_gen = self.observation_gen.saturating_add(1);
+        self.os_capture_obs_gen = self.os_capture_obs_gen.saturating_add(1);
         if allowlist_changed {
             self.allowlist_gen = self.allowlist_gen.saturating_add(1);
         }
@@ -612,19 +621,51 @@ impl FsState {
         }
     }
 
+    /// Invalidate cached OS-level capture fids (`screen` and Accessibility snapshots) without
+    /// revoking in-app `nsh-agent/0.3` semantic snapshots that enforce `secret` non-interference.
+    pub(super) fn invalidate_os_capture_fids(&mut self) {
+        self.os_capture_obs_gen = self.os_capture_obs_gen.saturating_add(1);
+        for fid in self.fids.values_mut() {
+            let is_os_capture = matches!(fid.node, Node::Screen)
+                || (matches!(fid.node, Node::AppSnapshot(_)) && !fid.read_stamp.is_nsh_semantic);
+            if is_os_capture && fid.read_snapshot.take().is_some() {
+                fid.read_revoked = true;
+            }
+        }
+    }
+
+    pub(super) fn blocks_os_capture(&self) -> bool {
+        self.secure_input_state
+            .blocks_sensitive_capture(self.allow_unverified_secure_input)
+    }
+
+    pub(super) fn secure_input_block_reason(
+        &self,
+        driver: DesktopAppDriver,
+    ) -> Option<&'static str> {
+        if self.secure_input_active {
+            return Some("OS secure input is active");
+        }
+        if driver == DesktopAppDriver::Accessibility && self.blocks_os_capture() {
+            return Some("OS secure input posture is unverifiable");
+        }
+        None
+    }
+
     pub(super) fn apply_secure_input_state(
         &mut self,
         next_state: SecureInputState,
     ) -> Option<OverlayState> {
-        let secure_input_active =
-            next_state.blocks_sensitive_capture(self.allow_unverified_secure_input);
-        let changed = self.secure_input_state != next_state
-            || self.secure_input_active != secure_input_active
-            || self.overlay.suspended_for_secure_input != secure_input_active
-            || (secure_input_active && self.overlay.visible);
+        let active = next_state == SecureInputState::Active;
+        let blocks_os = next_state.blocks_sensitive_capture(self.allow_unverified_secure_input);
+        let prev_blocks_os = self.blocks_os_capture();
+        let state_changed =
+            self.secure_input_state != next_state || self.secure_input_active != active;
+        let overlay_changed =
+            self.overlay.suspended_for_secure_input != active || (active && self.overlay.visible);
         self.secure_input_state = next_state;
-        self.secure_input_active = secure_input_active;
-        if secure_input_active {
+        self.secure_input_active = active;
+        if active {
             self.invalidate_observation_fids(false);
             self.overlay.visible = false;
             self.overlay.click_through = true;
@@ -633,12 +674,17 @@ impl FsState {
             self.overlay.active_action = None;
             self.overlay.cursor_target = None;
         } else {
+            if blocks_os && !prev_blocks_os {
+                self.invalidate_os_capture_fids();
+            }
             self.overlay.suspended_for_secure_input = false;
             self.overlay.click_through = true;
         }
-        if changed {
-            self.overlay.generation = self.overlay.generation.saturating_add(1);
+        if state_changed || overlay_changed {
             self.bump(&Node::Status);
+        }
+        if overlay_changed {
+            self.overlay.generation = self.overlay.generation.saturating_add(1);
             Some(self.overlay.clone())
         } else {
             None
