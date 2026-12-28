@@ -17,7 +17,7 @@ receipts would conflate two different targets.
 
 Affects the local Host command plane, Agent Runtime Service, authorized
 AgentFS history and desktop. Preserves shared Root switching and the
-[canonical Host requirement](../../specs/file-tree-native-alan-gui/spec.md#L44-L55).
+[canonical Host requirement](../../../specs/file-tree-native-alan-gui/spec.md#L44-L55).
 On adoption this supersedes the per-slot Host launch and automatic execution
 recovery assumptions in `add-alan-gui-session-restore`. That change retains
 local layout, draft and preference ownership. Reconcile its pending delta and

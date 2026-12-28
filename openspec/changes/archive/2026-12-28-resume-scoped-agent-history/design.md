@@ -1,12 +1,12 @@
 ## Evidence
 
-- [Selection](../../../apps/alan-gui/src/desktop/namespace.rs#L736-L749) reaches
-  [an ignored argument](../../../apps/alan-gui/src/desktop/namespace.rs#L310-L330).
-  [Saved slots](../../../apps/alan-gui/src/session_restore.rs#L548-L564) already
+- [Selection](https://github.com/thinksmart-systems/alan/blob/6d99ed73dc5f027c31ab8a5b8faa2426b103c4c6/apps/alan-gui/src/desktop/namespace.rs#L736-L749) reaches
+  [an ignored argument](https://github.com/thinksmart-systems/alan/blob/6d99ed73dc5f027c31ab8a5b8faa2426b103c4c6/apps/alan-gui/src/desktop/namespace.rs#L310-L330).
+  [Saved slots](https://github.com/thinksmart-systems/alan/blob/6d99ed73dc5f027c31ab8a5b8faa2426b103c4c6/apps/alan-gui/src/session_restore.rs#L548-L564) already
   report that this Host cannot continue them.
-- [History scope](../../../crates/service-manager/src/agent_runtime/history_discovery/runtime_binding.rs#L140-L177)
-  comes from the primary Root. [Session launch](../../../crates/service-manager/src/agent_runtime/sessions.rs#L101-L132)
-  deliberately clears inherited recovery. [Project mounts](../../../crates/os-host/src/local/sessions.rs#L171-L257)
+- [History scope](https://github.com/thinksmart-systems/alan/blob/6d99ed73dc5f027c31ab8a5b8faa2426b103c4c6/crates/service-manager/src/agent_runtime/history_discovery/runtime_binding.rs#L140-L177)
+  comes from the primary Root. [Session launch](https://github.com/thinksmart-systems/alan/blob/6d99ed73dc5f027c31ab8a5b8faa2426b103c4c6/crates/service-manager/src/agent_runtime/sessions.rs#L101-L132)
+  deliberately clears inherited recovery. [Project mounts](https://github.com/thinksmart-systems/alan/blob/6d99ed73dc5f027c31ab8a5b8faa2426b103c4c6/crates/os-host/src/local/sessions.rs#L171-L257)
   are currently installed after opening. A UI-only argument change cannot
   establish the intended project or an independent recovery receipt.
 
@@ -25,7 +25,7 @@ bindings for old unscoped records from titles or directory strings.
 
 1. Use a distinct tagged local Host operation for explicit scoped resume.
    An older Host must reject it before launch. A new optional field on
-   [open_session](../../../crates/os-host/src/local/sessions.rs#L25-L49)
+   [open_session](https://github.com/thinksmart-systems/alan/blob/6d99ed73dc5f027c31ab8a5b8faa2426b103c4c6/crates/os-host/src/local/sessions.rs#L25-L49)
    alone risks being silently ignored. Leave ordinary opens and child creation
    unchanged. Bind intent to the observed boot, source and current project
    authority. No client-supplied rollout filenames.
@@ -41,7 +41,7 @@ bindings for old unscoped records from titles or directory strings.
    Release provisional mounts and Process on failed setup.
 4. Expose the direct source and new recording on the intended Process over
    authorized aP after readiness. Check boot, PID, scope, source and distinct
-   destination together. The [Root-only field](../../specs/agent-runtime-ui-file-surfaces/spec.md#L97-L105)
+   destination together. The [Root-only field](../../../specs/agent-runtime-ui-file-surfaces/spec.md#L97-L105)
    stays Root-only. For lost replies look up the original request in the same
    boot, never open a second Process automatically. If unprovable, show
    unconfirmed and refresh ownership. Invalidate live handles on reboot.

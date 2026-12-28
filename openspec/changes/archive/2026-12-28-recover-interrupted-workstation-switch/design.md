@@ -1,8 +1,8 @@
 ## Evidence and boundary
 
-In a disposable macOS arm64 copy of the [disk module](../../../crates/os-host/src/workstation_vm/disk.rs#L466-L486)
+In a disposable macOS arm64 copy of the [disk module](https://github.com/thinksmart-systems/alan/blob/6d99ed73dc5f027c31ab8a5b8faa2426b103c4c6/crates/os-host/src/workstation_vm/disk.rs#L466-L486)
 a child exited between the two renames. A new process acquired the lock and
-[provisioned](../../../crates/os-host/src/workstation_vm/disk.rs#L142-L177)
+[provisioned](https://github.com/thinksmart-systems/alan/blob/6d99ed73dc5f027c31ab8a5b8faa2426b103c4c6/crates/os-host/src/workstation_vm/disk.rs#L142-L177)
 an empty personal directory while both old and staged markers survived.
 An injected cleanup error after activation returned an error with the restored
 marker already active. This exercises the module only. Normal rollback restored
@@ -33,8 +33,8 @@ the expected bytes. The same swap serves reset.
 | New active, old retired or already cleaned | Finish activation metadata once. Never repeat the swap. |
 | Missing proof, contradictory versions or unrecognized layout | Block boot and mutations, retain candidates and report a repair diagnostic. |
 
-4. Before allowing boot, reconcile [Apple generation and capture state](../../../crates/os-host/src/workstation_vm/substrate_apple.rs#L50-L73)
-   and [Workstation metadata](../../../crates/os-host/src/workstation_vm/mod.rs#L607-L670).
+4. Before allowing boot, reconcile [Apple generation and capture state](https://github.com/thinksmart-systems/alan/blob/6d99ed73dc5f027c31ab8a5b8faa2426b103c4c6/crates/os-host/src/workstation_vm/substrate_apple.rs#L50-L73)
+   and [Workstation metadata](https://github.com/thinksmart-systems/alan/blob/6d99ed73dc5f027c31ab8a5b8faa2426b103c4c6/crates/os-host/src/workstation_vm/mod.rs#L607-L670).
    A failure here blocks boot with the applied state visible. Do not reuse
    a stale container. Retry reconciliation against the same operation.
 5. Retire only owned remnants after the result is known. A failed retirement
