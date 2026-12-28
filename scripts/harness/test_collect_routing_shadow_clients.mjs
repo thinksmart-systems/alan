@@ -13,8 +13,9 @@ test("redirected timeout retains terminal output", () =>
   scoped(async (defer) => {
     const root = temp(defer),
       bin = script(root, 'printf "failure detail"; exec sleep 12');
+    // Allow a loaded runner to schedule the shell before testing the timeout.
     await assert.rejects(
-      collect(bin, { input: "pwd" }, "redirected", root + "/case.json", "typed", 0.5),
+      collect(bin, { input: "pwd" }, "redirected", root + "/case.json", "typed", 3),
       /did not settle/,
     );
     assert.equal(read(root + "/case.terminal"), "failure detail");

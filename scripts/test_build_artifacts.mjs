@@ -304,6 +304,23 @@ for (const nested of [true, false]) {
   });
 }
 
+test('self-eval runs the current harness in a baseline with no build helper', () => {
+  commit();
+  const baseline = root + '/baseline';
+  git('clone', '-q', '--shared', owner, baseline);
+  const harness = path.join(path.dirname(script), 'harness/lib.sh');
+  const result = spawnSync(cli, [
+    script, '--owner', owner, 'run', '--workspace', baseline,
+    '--purpose', 'task', '--target-dir', out, '--evidence-dir', root + '/evidence', '--',
+    'bash', '-c', 'source "$1"; run_harness_command "$2" "pwd -P"', 'fixture', harness, baseline,
+  ], { cwd: owner, encoding: 'utf8' });
+  const log = fs.readFileSync(root + '/evidence/build.log', 'utf8');
+  assert.equal(result.status, 0, result.stderr + log);
+  assert.equal(log.trim(), baseline);
+  assert.equal(readReceipt(sidecar(out, 'json')).purpose, 'task');
+  assert.equal(fs.existsSync(baseline + '/scripts'), false);
+});
+
 test('nested commands keep outer quality lease', () => {
   record();
   const target = out + '/debug/quality';
