@@ -23,7 +23,7 @@ use serde_json::json;
 use super::policy::normalize_app_key;
 use super::types::{
     DesktopActionRequest, DesktopAppRecord, DesktopBackendError, DesktopCancelSignal,
-    DesktopScreenCapture, DesktopSnapshot, DesktopWindowInfo, OverlayState,
+    DesktopScreenCapture, DesktopSnapshot, DesktopWindowInfo, OverlayState, SecureInputState,
 };
 #[cfg(any(test, feature = "test-utils"))]
 use super::types::{DesktopAppDriver, DesktopUiElement};
@@ -66,12 +66,12 @@ pub trait DesktopPlatform: Send + Sync {
         cancel: DesktopCancelSignal,
     ) -> Result<Value, DesktopBackendError>;
 
-    /// Report whether OS secure input (password field / Touch ID / secure keyboard entry) is active.
-    async fn is_secure_input_active(&self) -> Result<bool, DesktopBackendError>;
+    /// Report authoritative OS secure-input posture (password field / Touch ID / secure keyboard entry).
+    async fn secure_input_state(&self) -> Result<SecureInputState, DesktopBackendError>;
 
     /// Optional lock-free in-process secure-input check used for cached nonzero-offset reads.
     /// Returns `None` when checking secure input requires spawning an external probe subprocess.
-    fn fast_secure_input_active(&self) -> Option<bool> {
+    fn fast_secure_input_state(&self) -> Option<SecureInputState> {
         None
     }
 
@@ -138,8 +138,12 @@ impl DesktopPlatform for UnavailableDesktopPlatform {
         ))
     }
 
-    async fn is_secure_input_active(&self) -> Result<bool, DesktopBackendError> {
-        Ok(false)
+    async fn secure_input_state(&self) -> Result<SecureInputState, DesktopBackendError> {
+        Ok(SecureInputState::Unverifiable)
+    }
+
+    fn fast_secure_input_state(&self) -> Option<SecureInputState> {
+        Some(SecureInputState::Unverifiable)
     }
 
     async fn sync_overlay(&self, state: &OverlayState) -> Result<(), DesktopBackendError> {
@@ -509,7 +513,7 @@ impl DesktopPlatform for MemoryDesktopPlatform {
         }))
     }
 
-    async fn is_secure_input_active(&self) -> Result<bool, DesktopBackendError> {
+    async fn secure_input_state(&self) -> Result<SecureInputState, DesktopBackendError> {
         let delay = self.state.lock().ok().and_then(|mut g| {
             g.secure_input_calls = g.secure_input_calls.saturating_add(1);
             g.secure_input_probe_delay
@@ -518,11 +522,15 @@ impl DesktopPlatform for MemoryDesktopPlatform {
             self.secure_input_probe_started.notify_waiters();
             tokio::time::sleep(delay).await;
         }
-        Ok(self.secure_input_active.load(Ordering::SeqCst))
+        Ok(SecureInputState::from_attested_active(
+            self.secure_input_active.load(Ordering::SeqCst),
+        ))
     }
 
-    fn fast_secure_input_active(&self) -> Option<bool> {
-        Some(self.secure_input_active.load(Ordering::SeqCst))
+    fn fast_secure_input_state(&self) -> Option<SecureInputState> {
+        Some(SecureInputState::from_attested_active(
+            self.secure_input_active.load(Ordering::SeqCst),
+        ))
     }
 
     async fn sync_overlay(&self, state: &OverlayState) -> Result<(), DesktopBackendError> {

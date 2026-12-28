@@ -58,8 +58,8 @@ pub use types::{
     DesktopCancelSignal, DesktopFsConfig, DesktopPoint, DesktopScreenCapture, DesktopScreenPayload,
     DesktopSnapshot, DesktopStatusSnapshot, DesktopUiElement, DesktopWindowInfo, DesktopYieldKind,
     DesktopYieldRequirement, MAX_ACT_BYTES, MAX_CTL_BYTES, MAX_SCREEN_CAPTURE_BYTES,
-    NSH_AGENT_PROTOCOL_PREFIX, NshActionStep, OverlayState, TakeoverController, TakeoverState,
-    TrustedOverlayWindow,
+    NSH_AGENT_PROTOCOL_PREFIX, NshActionStep, OverlayState, SecureInputState, TakeoverController,
+    TakeoverState, TrustedOverlayWindow,
 };
 
 use tree::{
@@ -300,8 +300,10 @@ impl DesktopFs {
         fid_allow_gen: u64,
     ) -> Result<(), ErrorCode> {
         if node.is_live_capture() {
-            if self.platform.fast_secure_input_active() == Some(true) {
-                let _ = state.apply_secure_input(true);
+            if let Some(fast_state) = self.platform.fast_secure_input_state()
+                && fast_state.blocks_sensitive_capture(state.allow_unverified_secure_input)
+            {
+                let _ = state.apply_secure_input_state(fast_state);
             }
             if self.takeover.is_active()
                 || self.takeover.generation() != fid_takeover_gen
@@ -422,28 +424,29 @@ impl DesktopFs {
     }
 
     pub(super) async fn refresh_secure_input(&self) -> Result<bool, ErrorCode> {
-        let active = match self.platform.is_secure_input_active().await {
-            Ok(active) => active,
+        let probed = match self.platform.secure_input_state().await {
+            Ok(state) => state,
             Err(err) => {
                 // Fail closed when secure-input probe fails unexpectedly.
                 self.state
                     .lock()
                     .await
                     .record_error(format!("secure-input probe failed (fail-closed): {err}"));
-                true
+                SecureInputState::Active
             }
         };
-        let updated_overlay = {
+        let (blocked, updated_overlay) = {
             let mut state = self.state.lock().await;
-            state.apply_secure_input(active)
+            let overlay = state.apply_secure_input_state(probed);
+            (state.secure_input_active, overlay)
         };
         if let Some(overlay) = updated_overlay {
             self.publish_overlay(overlay).await;
         }
-        if active {
+        if blocked {
             self.takeover.cancel_in_flight();
         }
-        Ok(active)
+        Ok(blocked)
     }
 
     async fn commit_write(&self, node: Node, bytes: Vec<u8>) -> Result<(), ErrorCode> {

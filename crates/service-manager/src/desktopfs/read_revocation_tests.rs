@@ -679,3 +679,36 @@ async fn desktopfs_rejects_write_exclusive_on_read_only_nodes() {
         desktop.clunk(fid).await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn unavailable_platform_reports_unverifiable_secure_input_and_fails_closed() {
+    use super::platform::UnavailableDesktopPlatform;
+    use super::types::{DesktopStatusSnapshot, SecureInputState};
+
+    let default_desktop = Arc::new(DesktopFs::new(
+        Arc::new(UnavailableDesktopPlatform),
+        Arc::new(MemoryNshAgentBridge::new()),
+        DesktopFsConfig::new(),
+    ));
+    assert!(default_desktop.check_secure_input_active().await.unwrap());
+    let fid = Fid::new(301);
+    default_desktop
+        .walk(Fid::ROOT, fid, &["status".to_string()])
+        .await
+        .unwrap();
+    default_desktop.open(fid, OpenMode::Read).await.unwrap();
+    let status: DesktopStatusSnapshot =
+        serde_json::from_slice(&default_desktop.read(fid, 0, 64 * 1024).await.unwrap()).unwrap();
+    default_desktop.clunk(fid).await.unwrap();
+    assert_eq!(status.secure_input_state, SecureInputState::Unverifiable);
+    assert!(status.secure_input_active);
+
+    let mut opt_in_cfg = DesktopFsConfig::new();
+    opt_in_cfg.allow_unverified_secure_input = true;
+    let opt_in_desktop = Arc::new(DesktopFs::new(
+        Arc::new(UnavailableDesktopPlatform),
+        Arc::new(MemoryNshAgentBridge::new()),
+        opt_in_cfg,
+    ));
+    assert!(!opt_in_desktop.check_secure_input_active().await.unwrap());
+}

@@ -25,7 +25,10 @@ use nsh_ui_sdk::{AgentChoice, AgentItem};
 use serde::{Deserialize, Serialize};
 
 pub use bridge::CompanionRuntimeHandles;
-pub use platform::{OverlayRenderSpec, SystemRevocationEvent, TccPaneKind};
+pub use platform::{
+    HidIdleSample, HidIdleSource, OverlayRenderSpec, SecureInputState, SystemRevocationEvent,
+    TccPaneKind,
+};
 use policy::is_known_nsh_app;
 pub(crate) use policy::takeover_shortcut_display;
 pub use policy::{
@@ -251,12 +254,33 @@ impl TccPermissionState {
     }
 }
 
-/// Pre-flight macOS Screen Recording & Accessibility TCC permission status.
+/// Underlying OS permission and attestation model backing Companion mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompanionPlatformKind {
+    MacOsTcc,
+    LinuxSysFs {
+        compositor_attested: bool,
+        native_overlay: bool,
+        virtual_seat: bool,
+    },
+    LinuxDirectWayland {
+        logind_lock_guard: bool,
+        data_control: bool,
+        layer_shell_overlay: bool,
+        portal_screencast: bool,
+    },
+    #[default]
+    Unsupported,
+}
+
+/// Pre-flight OS Screen Recording & Accessibility permission status.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CompanionTccStatus {
     pub screen_recording: TccPermissionState,
     pub accessibility: TccPermissionState,
     pub platform_supported: bool,
+    pub platform: CompanionPlatformKind,
 }
 
 impl CompanionTccStatus {
@@ -273,6 +297,7 @@ impl CompanionTccStatus {
                 TccPermissionState::Denied
             },
             platform_supported: true,
+            platform: CompanionPlatformKind::MacOsTcc,
         }
     }
 
@@ -281,6 +306,7 @@ impl CompanionTccStatus {
             screen_recording: TccPermissionState::Unavailable,
             accessibility: TccPermissionState::Unavailable,
             platform_supported: false,
+            platform: CompanionPlatformKind::Unsupported,
         }
     }
 
@@ -382,6 +408,12 @@ pub struct CompanionState {
     pub last_human_activity_unix_ms: Option<i64>,
     pub last_host_refresh_unix_ms: Option<i64>,
     pub last_observed_hid_idle_secs: Option<f64>,
+    pub last_hid_idle_source: Option<HidIdleSource>,
+    pub secure_input_state: SecureInputState,
+    /// Non-persistent per-session opt-in permitting clipboard/screen export when the
+    /// compositor cannot attest secure-input state (`SecureInputState::Unverifiable`).
+    /// Always starts `false` and resets unconditionally on revocation or restart.
+    pub allow_unverified_wayland_session: bool,
     pub tcc: CompanionTccStatus,
     pub apps: Vec<CompanionAppEntry>,
     pub custom_app_draft: String,
@@ -407,6 +439,9 @@ impl Default for CompanionState {
             last_human_activity_unix_ms: None,
             last_host_refresh_unix_ms: None,
             last_observed_hid_idle_secs: None,
+            last_hid_idle_source: None,
+            secure_input_state: SecureInputState::Unverifiable,
+            allow_unverified_wayland_session: false,
             tcc: CompanionTccStatus::unavailable(),
             apps: Vec::new(),
             custom_app_draft: String::new(),
@@ -855,6 +890,23 @@ impl CompanionState {
         }
     }
 
+    /// Evaluate whether `state` blocks sensitive capture under the current session opt-in.
+    pub fn secure_input_blocks_capture(&self, state: SecureInputState) -> bool {
+        state.blocks_sensitive_capture(self.allow_unverified_wayland_session)
+    }
+
+    /// Record the latest secure-input probe and report whether sensitive capture is blocked.
+    pub fn record_secure_input_probe(&mut self, state: SecureInputState) -> bool {
+        self.secure_input_state = state;
+        self.secure_input_blocks_capture(state)
+    }
+
+    /// Record the latest HID idle provenance and extract raw idle seconds for `tick()`.
+    pub fn record_hid_sample(&mut self, sample: Option<HidIdleSample>) -> Option<f64> {
+        self.last_hid_idle_source = sample.map(|s| s.source);
+        sample.map(|s| s.idle_secs)
+    }
+
     /// Apply immediate hard revocation, returning to Mode B (`Off`) and hiding the overlay.
     pub fn apply_revoked(
         &mut self,
@@ -871,6 +923,8 @@ impl CompanionState {
         self.lease_expires_at_unix_ms = None;
         self.remaining_idle_secs = 0;
         self.last_observed_hid_idle_secs = None;
+        self.last_hid_idle_source = None;
+        self.allow_unverified_wayland_session = false;
         self.overlay = CompanionOverlayState::default();
         self.last_revocation = Some(CompanionRevocationRecord {
             reason,

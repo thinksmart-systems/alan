@@ -24,7 +24,7 @@ use super::platform::DesktopPlatform;
 use super::types::{
     COMPANION_OVERLAY_WINDOW_TITLE, DesktopActionRequest, DesktopAppDriver, DesktopAppRecord,
     DesktopBackendError, DesktopBounds, DesktopCancelSignal, DesktopScreenCapture, DesktopSnapshot,
-    DesktopUiElement, DesktopWindowInfo, MAX_SCREEN_CAPTURE_BYTES, OverlayState,
+    DesktopUiElement, DesktopWindowInfo, MAX_SCREEN_CAPTURE_BYTES, OverlayState, SecureInputState,
     TrustedOverlayWindow,
 };
 
@@ -785,14 +785,14 @@ impl DesktopPlatform for MacOsDesktopPlatform {
         })
     }
 
-    async fn is_secure_input_active(&self) -> Result<bool, DesktopBackendError> {
+    async fn secure_input_state(&self) -> Result<SecureInputState, DesktopBackendError> {
         let raw = self
             .run_jxa(JXA_SECURE_INPUT, None, DesktopCancelSignal::never())
             .await?;
         let parsed: RawSecureInput = serde_json::from_str(raw.trim()).map_err(|err| {
             DesktopBackendError::new(ErrorCode::Io, format!("parse secure-input probe: {err}"))
         })?;
-        Ok(parsed.secure)
+        Ok(SecureInputState::from_attested_active(parsed.secure))
     }
 
     async fn sync_overlay(&self, state: &OverlayState) -> Result<(), DesktopBackendError> {

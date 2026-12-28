@@ -18,8 +18,8 @@ use super::bridge::{
     parse_bridge_tier,
 };
 use super::platform::{
-    hardware_hid_idle_secs, install_system_revocation_monitor, is_secure_input_active,
-    list_running_apps, open_tcc_settings, probe_tcc_status,
+    hid_idle_sample, install_system_revocation_monitor, list_running_apps, open_tcc_settings,
+    probe_tcc_status, secure_input_state,
 };
 use super::policy::{
     current_device_label, now_rfc3339, now_unix_ms, reconcile_allowlist_delta,
@@ -214,15 +214,16 @@ impl Store {
         let Some(tier_wire) = tier.bridge_wire_token() else {
             return;
         };
-        let secure_input = is_secure_input_active();
+        let mut secure_input = true;
+        self.companion.update(|c| {
+            secure_input = c.record_secure_input_probe(secure_input_state());
+            c.activating = true;
+            c.last_error = None;
+        });
         let initial_selection = self
             .companion_runtime
             .with(|rt| rt.poll_selection(secure_input, true))
             .map(|sel| BridgeSelectionPayload::from_selection(sel, now_rfc3339()));
-        self.companion.update(|c| {
-            c.activating = true;
-            c.last_error = None;
-        });
 
         let (generation, inbound_tx) = self.companion_runtime.with(|rt| {
             rt.active_generation = rt.active_generation.saturating_add(1);
@@ -810,10 +811,11 @@ impl Store {
                                 );
                             }
                         }
-                        let secure_input = is_secure_input_active();
+                        let mut secure_input = true;
                         let now_ms = now_unix_ms();
                         let transport_label = transport.kind_label();
                         self.companion.update(|c| {
+                            secure_input = c.record_secure_input_probe(secure_input_state());
                             c.apply_activated(
                                 session_id,
                                 parsed_tier,
@@ -882,11 +884,16 @@ impl Store {
     fn handle_bridge_overlay_event(&self, generation: u64, overlay: BridgeOverlayWire) {
         let (overlay_gen, wants_visible) = (overlay.generation, overlay.visible);
         let next_state: CompanionOverlayState = overlay.into();
-        let (tier, already_suspended) = self
-            .companion
-            .with_untracked(|c| (c.tier, c.overlay.suspended_for_secure_input));
+        let probed = secure_input_state();
+        let (tier, already_suspended, probe_blocked) = self.companion.with_untracked(|c| {
+            (
+                c.tier,
+                c.overlay.suspended_for_secure_input,
+                c.secure_input_blocks_capture(probed),
+            )
+        });
         let secure_input =
-            already_suspended || next_state.suspended_for_secure_input || is_secure_input_active();
+            already_suspended || next_state.suspended_for_secure_input || probe_blocked;
         if !wants_visible {
             self.companion
                 .update(|c| c.apply_bridge_overlay(next_state));
@@ -931,19 +938,16 @@ impl Store {
     }
 
     fn tick_companion(&self) {
-        let active = self.companion.with_untracked(|c| c.tier.is_active());
-        if !active {
+        if !self.companion.with_untracked(|c| c.tier.is_active()) {
             return;
         }
-        let secure_input = is_secure_input_active();
-        let hid_idle = hardware_hid_idle_secs();
         let now_ms = now_unix_ms();
-
-        let mut outcome = super::CompanionTickOutcome::default();
+        let (mut secure_input, mut outcome) = (true, super::CompanionTickOutcome::default());
         self.companion.update(|c| {
+            secure_input = c.record_secure_input_probe(secure_input_state());
+            let hid_idle = c.record_hid_sample(hid_idle_sample());
             outcome = c.tick(now_ms, hid_idle, secure_input);
         });
-
         if outcome.expired {
             self.revoke_companion(CompanionRevocationReason::IdleTimeout, None);
             return;
@@ -954,7 +958,6 @@ impl Store {
         if outcome.should_refresh_host {
             self.send_active_companion_command(&CompanionBridgeCommand::CompanionTouchActivity);
         }
-
         // Keep Tier 1 `/mnt/term/selection` synced when clipboard changes and secure input is off.
         if !secure_input
             && let Some(sel) = self

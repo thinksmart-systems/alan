@@ -8,6 +8,8 @@
 
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use super::CompanionTccStatus;
 
 #[cfg(target_os = "macos")]
@@ -37,12 +39,62 @@ pub enum SystemRevocationEvent {
 impl SystemRevocationEvent {
     pub fn detail(self) -> &'static str {
         match self {
-            Self::ScreenLocked => "macOS screen locked",
-            Self::SystemWillSleep => "macOS entering sleep",
-            Self::DisplayAsleep => "macOS display went to sleep",
-            Self::SessionResigned => "macOS user session resigned",
+            Self::ScreenLocked => "screen locked",
+            Self::SystemWillSleep => "system entering sleep",
+            Self::DisplayAsleep => "display went to sleep",
+            Self::SessionResigned => "user session resigned",
         }
     }
+}
+
+/// Authoritative OS secure-input posture (password fields, PIN prompts, hardware auth modals).
+///
+/// Replaces bare `bool` probes so generic Wayland compositors without password-field attestation
+/// never silently impersonate `Inactive`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecureInputState {
+    /// Platform or compositor positively attests no secure input is active.
+    Inactive,
+    /// Platform or compositor attests secure input is active (hard block).
+    Active,
+    /// Platform cannot observe other clients' password inputs (e.g. generic Wayland).
+    #[default]
+    Unverifiable,
+}
+
+impl SecureInputState {
+    pub const fn from_attested_active(active: bool) -> Self {
+        if active { Self::Active } else { Self::Inactive }
+    }
+
+    /// Fail-closed gate for clipboard/screen export and presence overlay suspension.
+    pub const fn blocks_sensitive_capture(self, allow_unverified_session_opt_in: bool) -> bool {
+        match self {
+            Self::Inactive => false,
+            Self::Active => true,
+            Self::Unverifiable => !allow_unverified_session_opt_in,
+        }
+    }
+}
+
+/// Provenance of an OS human-presence HID idle reading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HidIdleSource {
+    /// Authentic physical hardware HID (macOS `kCGEventSourceStateHIDSystemState` / `alan-comp`).
+    PhysicalHid,
+    /// Wayland `ext-idle-notify-v1` (may not distinguish physical vs synthetic events).
+    WaylandExtIdle,
+    /// `systemd-logind` `IdleSinceHint` fallback.
+    LogindHint,
+}
+
+/// Elapsed human-presence idle duration paired with its provenance.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HidIdleSample {
+    pub idle_secs: f64,
+    pub source: HidIdleSource,
 }
 
 /// Lightweight running-application summary returned by the platform adapter.
@@ -188,30 +240,36 @@ pub fn open_tcc_settings(kind: TccPaneKind) {
     }
 }
 
-/// Report whether OS secure keyboard input (password field / Touch ID / secure modal) is active.
-pub fn is_secure_input_active() -> bool {
+/// Report authoritative OS secure keyboard input posture.
+///
+/// On platforms without password-field attestation (such as generic Linux/Wayland prior to
+/// `alan-comp`), returns [`SecureInputState::Unverifiable`] fail-closed rather than `Inactive`.
+pub fn secure_input_state() -> SecureInputState {
     #[cfg(target_os = "macos")]
     {
         if cfg!(test) {
-            return false;
+            return SecureInputState::Inactive;
         }
-        macos::is_secure_input_active()
+        SecureInputState::from_attested_active(macos::is_secure_input_active())
     }
     #[cfg(not(target_os = "macos"))]
     {
-        false
+        SecureInputState::Unverifiable
     }
 }
 
-/// Return seconds since the last real hardware HID input event (keyboard/mouse), excluding
-/// synthetic agent events. Returns `None` when unsupported or during headless tests.
-pub fn hardware_hid_idle_secs() -> Option<f64> {
+/// Return elapsed seconds since the last real hardware HID input event paired with provenance.
+/// Returns `None` when unsupported or during headless tests.
+pub fn hid_idle_sample() -> Option<HidIdleSample> {
     #[cfg(target_os = "macos")]
     {
         if cfg!(test) {
             return None;
         }
-        macos::hardware_hid_idle_secs()
+        macos::hardware_hid_idle_secs().map(|idle_secs| HidIdleSample {
+            idle_secs,
+            source: HidIdleSource::PhysicalHid,
+        })
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -409,7 +467,11 @@ impl Drop for PresenceOverlayController {
 
 #[cfg(test)]
 mod tests {
-    use super::should_read_pasteboard;
+    use super::super::{CompanionRevocationReason, CompanionState};
+    use super::{
+        HidIdleSample, HidIdleSource, SecureInputState, SystemRevocationEvent,
+        should_read_pasteboard,
+    };
 
     #[test]
     fn pasteboard_change_count_skips_unchanged_ticks_and_reads_on_change_or_reset() {
@@ -421,5 +483,50 @@ mod tests {
         assert_eq!(last, Some(11));
         last = None;
         assert!(should_read_pasteboard(&mut last, 11));
+    }
+
+    #[test]
+    fn secure_input_state_fails_closed_and_unverified_opt_in_clears_on_revocation() {
+        assert!(!SecureInputState::Inactive.blocks_sensitive_capture(false));
+        assert!(SecureInputState::Active.blocks_sensitive_capture(false));
+        assert!(SecureInputState::Active.blocks_sensitive_capture(true));
+        assert!(SecureInputState::Unverifiable.blocks_sensitive_capture(false));
+        assert!(!SecureInputState::Unverifiable.blocks_sensitive_capture(true));
+
+        let mut state = CompanionState::default();
+        assert!(!state.allow_unverified_wayland_session);
+        assert!(state.secure_input_blocks_capture(SecureInputState::Unverifiable));
+
+        state.allow_unverified_wayland_session = true;
+        state.last_hid_idle_source = Some(HidIdleSource::WaylandExtIdle);
+        assert!(!state.secure_input_blocks_capture(SecureInputState::Unverifiable));
+        assert!(state.secure_input_blocks_capture(SecureInputState::Active));
+
+        state.apply_revoked(
+            CompanionRevocationReason::ScreenLocked,
+            Some(SystemRevocationEvent::ScreenLocked.detail().to_string()),
+            "2026-12-28T07:00:00Z".into(),
+        );
+        assert!(!state.allow_unverified_wayland_session);
+        assert_eq!(state.last_hid_idle_source, None);
+        assert!(state.secure_input_blocks_capture(SecureInputState::Unverifiable));
+    }
+
+    #[test]
+    fn revocation_details_are_platform_neutral_and_hid_sample_tracks_provenance() {
+        for event in [
+            SystemRevocationEvent::ScreenLocked,
+            SystemRevocationEvent::SystemWillSleep,
+            SystemRevocationEvent::DisplayAsleep,
+            SystemRevocationEvent::SessionResigned,
+        ] {
+            assert!(!event.detail().contains("macOS"));
+        }
+        let sample = HidIdleSample {
+            idle_secs: 3.5,
+            source: HidIdleSource::PhysicalHid,
+        };
+        assert_eq!(sample.source, HidIdleSource::PhysicalHid);
+        assert!((sample.idle_secs - 3.5).abs() < f64::EPSILON);
     }
 }

@@ -461,6 +461,38 @@ pub struct TakeoverState {
     pub cancelled_actions: u64,
 }
 
+/// Authoritative OS secure-input posture (password fields, PIN prompts, hardware auth modals).
+///
+/// Replaces bare `bool` probes so generic Wayland compositors or unsupported platforms
+/// without password-field attestation never silently impersonate `Inactive`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecureInputState {
+    /// Platform or compositor positively attests no secure input is active.
+    Inactive,
+    /// Platform or compositor attests secure input is active (hard block).
+    Active,
+    /// Platform cannot observe other clients' password inputs (e.g. generic Wayland / unsupported).
+    #[default]
+    Unverifiable,
+}
+
+impl SecureInputState {
+    /// Convert a positively attested boolean probe (e.g. macOS Carbon or `alan-comp`) into state.
+    pub const fn from_attested_active(active: bool) -> Self {
+        if active { Self::Active } else { Self::Inactive }
+    }
+
+    /// Fail-closed gate for sensitive capture and overlay suspension.
+    pub const fn blocks_sensitive_capture(self, allow_unverified_session_opt_in: bool) -> bool {
+        match self {
+            Self::Inactive => false,
+            Self::Active => true,
+            Self::Unverifiable => !allow_unverified_session_opt_in,
+        }
+    }
+}
+
 /// Read-only status document projected at `/mnt/desktop/status`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopStatusSnapshot {
@@ -471,6 +503,8 @@ pub struct DesktopStatusSnapshot {
     pub allow_full_screen_capture: bool,
     pub context_tainted: bool,
     pub secure_input_active: bool,
+    #[serde(default)]
+    pub secure_input_state: SecureInputState,
     pub takeover: TakeoverState,
     pub overlay: OverlayState,
     pub pending_yields: Vec<DesktopYieldRequirement>,
@@ -488,6 +522,7 @@ pub struct DesktopFsConfig {
     pub allow_full_screen_capture: bool,
     pub context_tainted: bool,
     pub overlay_enabled: bool,
+    pub allow_unverified_secure_input: bool,
 }
 
 impl Default for DesktopFsConfig {
@@ -498,6 +533,7 @@ impl Default for DesktopFsConfig {
             allow_full_screen_capture: false,
             context_tainted: false,
             overlay_enabled: true,
+            allow_unverified_secure_input: false,
         }
     }
 }

@@ -16,8 +16,8 @@ use super::platform::DesktopPlatform;
 use super::policy::{AppAllowlist, normalize_app_key};
 use super::types::{
     DesktopActionReceipt, DesktopFsConfig, DesktopPoint, DesktopStatusSnapshot, DesktopYieldKind,
-    DesktopYieldRequirement, MAX_ACT_BYTES, MAX_CTL_BYTES, OverlayState, TakeoverController,
-    TakeoverState, TrustedOverlayWindow,
+    DesktopYieldRequirement, MAX_ACT_BYTES, MAX_CTL_BYTES, OverlayState, SecureInputState,
+    TakeoverController, TakeoverState, TrustedOverlayWindow,
 };
 
 pub(super) const MAX_PENDING_YIELDS: usize = 64;
@@ -250,6 +250,8 @@ pub(super) struct FsState {
     pub(super) allowlist: AppAllowlist,
     pub(super) allow_full_screen_capture: bool,
     pub(super) context_tainted: bool,
+    pub(super) allow_unverified_secure_input: bool,
+    pub(super) secure_input_state: SecureInputState,
     pub(super) secure_input_active: bool,
     pub(super) overlay: OverlayState,
     pub(super) trusted_overlay: Option<TrustedOverlayWindow>,
@@ -283,6 +285,8 @@ impl FsState {
             allowlist,
             allow_full_screen_capture: config.allow_full_screen_capture,
             context_tainted: config.context_tainted,
+            allow_unverified_secure_input: config.allow_unverified_secure_input,
+            secure_input_state: SecureInputState::Inactive,
             secure_input_active: false,
             overlay: OverlayState {
                 enabled: config.overlay_enabled,
@@ -608,10 +612,17 @@ impl FsState {
         }
     }
 
-    pub(super) fn apply_secure_input(&mut self, secure_input_active: bool) -> Option<OverlayState> {
-        let changed = self.secure_input_active != secure_input_active
+    pub(super) fn apply_secure_input_state(
+        &mut self,
+        next_state: SecureInputState,
+    ) -> Option<OverlayState> {
+        let secure_input_active =
+            next_state.blocks_sensitive_capture(self.allow_unverified_secure_input);
+        let changed = self.secure_input_state != next_state
+            || self.secure_input_active != secure_input_active
             || self.overlay.suspended_for_secure_input != secure_input_active
             || (secure_input_active && self.overlay.visible);
+        self.secure_input_state = next_state;
         self.secure_input_active = secure_input_active;
         if secure_input_active {
             self.invalidate_observation_fids(false);
@@ -700,6 +711,7 @@ impl FsState {
             allow_full_screen_capture: self.allow_full_screen_capture,
             context_tainted: self.context_tainted,
             secure_input_active: self.secure_input_active,
+            secure_input_state: self.secure_input_state,
             takeover,
             overlay: self.overlay.clone(),
             pending_yields: self.pending_yields.values().cloned().collect(),
