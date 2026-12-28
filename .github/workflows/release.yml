@@ -29,10 +29,12 @@ permissions:
   contents: write
 
 # Serialize emergency full-rebuild Stable Releases without being cancelled by
-# or blocked behind rolling Beta builds.
+# or blocked behind rolling Beta builds, retaining `queue: max` so queued tags
+# are never discarded.
 concurrency:
   group: release-stable
   cancel-in-progress: false
+  queue: max
 
 jobs:
   prepare:
