@@ -113,6 +113,7 @@ fn mnt_tab(store: Store) -> View {
     let body_view = column()
         .gap(px(20.0))
         .p(px(16.0))
+        .child(continuity_section(store))
         .child(project_mounts_section(store))
         .child(memory_section(store))
         .child(inbox_section(store));
@@ -123,6 +124,9 @@ fn mnt_tab(store: Store) -> View {
             .child(crate::canvas::reading(body_view)),
     )
 }
+
+mod continuity;
+use continuity::continuity_section;
 
 fn project_mounts_section(store: Store) -> View {
     let current = move || {

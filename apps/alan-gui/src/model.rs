@@ -220,6 +220,7 @@ pub enum RequestKind {
 /// One pending `requests/<id>` owned by an Agent Process.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PendingRequest {
+    pub review: Option<String>,
     pub id: String,
     pub raw_kind: String,
     pub kind: RequestKind,
@@ -309,6 +310,7 @@ impl PendingRequest {
             RequestKind::Input => Some(prompt.trim().to_string()).filter(|p| !p.is_empty()),
         };
         Self {
+            review: None,
             id: id.to_string(),
             kind: request_kind,
             title: text(payload.get("title")).unwrap_or_else(|| prompt.trim().to_string()),
