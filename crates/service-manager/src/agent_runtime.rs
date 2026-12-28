@@ -24,6 +24,7 @@ use crate::{
     runtime::{namespace_with_package_references, service_activation::ServiceActivationDeps},
 };
 
+mod artifacts;
 mod child_template;
 mod child_wait;
 mod helpers;
@@ -36,6 +37,7 @@ mod project_work;
 mod resume_content;
 #[path = "agent_runtime/root_recovery.rs"]
 mod root_recovery;
+mod session_history;
 
 use child_template::child_template;
 use helpers::{commit_clone, project_boot_unit_namespace, read_clone_pid, validate_process_cwd};
@@ -479,6 +481,18 @@ impl AgentRuntimeService {
                     .project_workstation_read_root(pid, Arc::clone(export))?;
             }
         }
+        let project = if let Some(binding) = launch.template.project.take() {
+            ensure!(
+                !launch.is_primary_root
+                    && !launch.external_trigger
+                    && launch.parent_for_host_mounts.is_none()
+                    && launch.request.is_none(),
+                "invalid project session"
+            );
+            binding.prepare(pid, &self.host_mount, &mut launch.template)?
+        } else {
+            None
+        };
         if launch.request.is_none()
             && let Some(catalog) = self.catalog.get()
         {
@@ -714,6 +728,42 @@ impl AgentRuntimeService {
             .wait_until_ready()
             .await
             .context("Agent Machine failed to start")?;
+        let boot = self.boot_id;
+        let mounts = Arc::downgrade(&self.host_mount);
+        let recording = startup
+            .rollout_id
+            .clone()
+            .filter(|_| startup.durability.durable && !launch.template.ephemeral_rollout);
+        let replay = startup.resumed_from_rollout_id.is_some();
+        let backend = startup.execution_backend.clone();
+        let scope = project.as_ref().and_then(|p| p.fingerprint()).or_else(|| {
+            launch
+                .template
+                .process
+                .project_startup_context
+                .as_ref()
+                .map(|context| {
+                    history_discovery::fingerprint_project_boundary(&context.store.project_key)
+                })
+        });
+        if let Some(project) = project {
+            project.publish(&agent, &startup, self.boot_id)?;
+        }
+        if let Some(goal) = launch.template.goal.take() {
+            goal.bind(&agent, &self.host_mount, pid);
+        }
+        let recovered_unknown = startup.recovered_unknown_effects;
+        agent
+            .bind_continuity(move || {
+                let active = mounts.upgrade().and_then(|m| m.mount_observation(pid));
+                serde_json::json!({
+                    "boot_id": boot, "pid": pid.as_u64(), "recording": recording,
+                    "mounts": active.map(|a| a.0), "namespace_generation": active.map(|a| a.1),
+                    "recovered": replay, "recovered_unknown": recovered_unknown,
+                    "backend": backend, "scope": scope
+                })
+            })
+            .await;
         if launch.is_primary_root {
             let t = &launch.template;
             let rollout = startup

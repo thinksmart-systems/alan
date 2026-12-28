@@ -497,3 +497,194 @@ async fn host_command_plane_approves_single_use_layer2_secret_read_override() {
     shutdown.cancel();
     server.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn independent_history_recovers_only_the_selected_project_in_a_new_process() {
+    use alan_agent_engine::AgentRuntimeStoreBindings;
+    use alan_os_host::ResumeSessionRequest;
+    use serde_json::Value;
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let base = tmp.path();
+    let paths = HostEndpointPaths::from_endpoint_dir(&base.join("run")).unwrap();
+    let process = AgentProcessConfig {
+        store_bindings: Some(AgentRuntimeStoreBindings {
+            rollouts: base.join("rollouts"),
+            metadata: base.join("metadata"),
+            cache: base.join("cache"),
+            tmp: base.join("tmp"),
+            checkpoints: base.join("checkpoints"),
+        }),
+        ..AgentProcessConfig::default()
+    };
+    let config = HostBootConfig::ephemeral(
+        process,
+        LlmClient::new(MockLlmProvider::new()),
+        ToolRegistry::new(),
+    );
+    let host = AlanOsHost::boot(config, paths.clone()).await.unwrap();
+    let boot_id = host.status().boot_id;
+    let shutdown = CancellationToken::new();
+    let token = shutdown.clone();
+    let server = tokio::spawn(host.serve_until(token.cancelled_owned()));
+    let client = HostCommandPlane::new(paths.clone());
+    let shell = Shell::new(LocalAttachment::new(paths).connect().await.unwrap().root);
+    let open = |name: &str| {
+        let host_path = base.join(name).join("same-title");
+        std::fs::create_dir_all(&host_path).unwrap();
+        OpenSessionRequest {
+            ephemeral_rollout: Some(false),
+            host_mounts: vec![SessionMountSpec {
+                host_path,
+                access: HostMountAccess::ReadWrite,
+                saved_grant_id: None,
+                saved_grant_revision: None,
+            }],
+            ..Default::default()
+        }
+    };
+    let read = async |path: &str| -> Value {
+        serde_json::from_slice(&shell.cat(path).await.unwrap()).unwrap()
+    };
+    let root = read("/agent/history/catalog").await["current_rollout_id"].clone();
+    let a = client.open_session(open("a")).await.unwrap();
+    let b = client.open_session(open("b")).await.unwrap();
+    let receipt = read(&format!("{}/machine/ui/recovery", a.agent_path)).await;
+    let other = read(&format!("{}/machine/ui/recovery", b.agent_path)).await;
+    assert_ne!(
+        receipt["active_project_fingerprint"],
+        other["active_project_fingerprint"]
+    );
+    let mut selection = ResumeSessionRequest {
+        boot_id,
+        request_id: Uuid::new_v4(),
+        project_fingerprint: receipt["active_project_fingerprint"]
+            .as_str()
+            .unwrap()
+            .into(),
+        source_rollout_id: receipt["current_rollout_id"].as_str().unwrap().into(),
+        open: open("a"),
+    };
+    assert!(client.resume_session(selection.clone()).await.is_err());
+    client.close_session(a.pid).await.unwrap();
+    selection.request_id = Uuid::new_v4();
+    let mut wrong = selection.clone();
+    wrong.request_id = Uuid::new_v4();
+    wrong.open = open("b");
+    assert!(client.resume_session(wrong).await.is_err());
+    let mut stale = selection.clone();
+    stale.boot_id = Uuid::new_v4();
+    assert!(client.resume_session(stale).await.is_err());
+    let mut temporary = selection.clone();
+    temporary.open.ephemeral_rollout = Some(true);
+    assert!(client.resume_session(temporary).await.is_err());
+    let mut changed = selection.clone();
+    changed.request_id = Uuid::new_v4();
+    changed.open.host_mounts[0].access = HostMountAccess::ReadOnly;
+    assert!(client.resume_session(changed).await.is_err());
+    assert!(client.lookup_resume(selection.clone()).await.is_err());
+    let scoped = base
+        .join("rollouts/sessions")
+        .join(&selection.project_fingerprint);
+    assert!(std::fs::read_dir(scoped).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(&selection.source_rollout_id)
+    }));
+    let sibling = client.open_session(open("a")).await.unwrap();
+    let bytes = shell
+        .read_range_bounded(
+            &format!("{}/machine/ui/history", sibling.agent_path),
+            0,
+            None,
+            2 * 1024 * 1024,
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    let catalog: Value = serde_json::from_slice(&bytes).unwrap();
+    let entries = catalog["entries"].as_array().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["rollout_id"] == selection.source_rollout_id)
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e["rollout_id"] == other["current_rollout_id"])
+    );
+    let resumed = client.resume_session(selection.clone()).await.unwrap();
+    let recovered = client.lookup_resume(selection.clone()).await.unwrap();
+    assert_eq!(recovered.pid, resumed.pid);
+    let mut altered = selection.clone();
+    altered.source_rollout_id = other["current_rollout_id"].as_str().unwrap().to_owned();
+    assert!(client.lookup_resume(altered.clone()).await.is_err());
+    assert!(client.resume_session(altered).await.is_err());
+    let again = client.resume_session(selection).await.unwrap();
+    assert_eq!(again.pid, resumed.pid);
+    let evidence = read(&format!("{}/machine/ui/recovery", resumed.agent_path)).await;
+    assert_eq!(evidence["source_rollout_id"], receipt["current_rollout_id"]);
+    assert_ne!(
+        evidence["current_rollout_id"],
+        receipt["current_rollout_id"]
+    );
+    assert_eq!(evidence["pid"], resumed.pid);
+    assert_eq!(
+        read("/agent/history/catalog").await["current_rollout_id"],
+        root
+    );
+    assert_eq!(
+        read(&format!("{}/machine/ui/recovery", b.agent_path)).await,
+        other
+    );
+    let path = format!("{}/machine/ui/continuity", resumed.agent_path);
+    let observation = shell.cat(&path).await.unwrap();
+    let parsed = alan_agent_protocol::continuity::Observation::parse(
+        &observation,
+        &boot_id.to_string(),
+        &resumed.agent_path,
+    )
+    .unwrap();
+    let lines = parsed.summary(true, Some(&[]));
+    assert!(
+        lines[1].contains("0 actions completed") && lines[1].contains("recovered"),
+        "{lines:?}"
+    );
+    assert!(lines[2].contains("1 mount"), "{lines:?}");
+    assert!(
+        alan_agent_protocol::continuity::Observation::parse(
+            &observation,
+            &Uuid::new_v4().to_string(),
+            &resumed.agent_path
+        )
+        .is_none()
+    );
+    client
+        .revoke_host_mount(resumed.grants[0].grant.id.clone())
+        .await
+        .unwrap();
+    for file in ["history", "recovery"] {
+        assert!(
+            shell
+                .cat(&format!("{}/machine/ui/{file}", resumed.agent_path))
+                .await
+                .is_err()
+        );
+    }
+    let after = read(&path).await;
+    assert_eq!(after["runtime"]["mounts"], 0);
+    let revoked = alan_agent_protocol::continuity::Observation::parse(
+        &serde_json::to_vec(&after).unwrap(),
+        &boot_id.to_string(),
+        &resumed.agent_path,
+    )
+    .unwrap();
+    assert!(!parsed.same_source(&revoked));
+    for pid in [b.pid, sibling.pid, resumed.pid] {
+        client.close_session(pid).await.unwrap();
+    }
+    shutdown.cancel();
+    server.await.unwrap().unwrap();
+}

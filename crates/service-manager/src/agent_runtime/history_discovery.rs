@@ -2,6 +2,7 @@
 
 #[path = "history_discovery/ownership.rs"]
 mod ownership;
+pub(super) use ownership::lock_session_source;
 #[path = "history_discovery/runtime_binding.rs"]
 mod runtime_binding;
 
@@ -147,7 +148,7 @@ pub(crate) fn fingerprint_project_boundary(raw: &str) -> String {
     hex_prefix(&digest, 16)
 }
 
-fn hex_prefix(bytes: &[u8], hex_chars: usize) -> String {
+pub(super) fn hex_prefix(bytes: &[u8], hex_chars: usize) -> String {
     let mut out = String::with_capacity(hex_chars);
     for byte in bytes.iter().take(hex_chars / 2) {
         use std::fmt::Write;

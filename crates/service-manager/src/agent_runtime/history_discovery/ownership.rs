@@ -64,3 +64,17 @@ pub(super) fn read_rollout_id_header(path: &Path) -> Option<String> {
     }
     path.file_stem().map(|s| s.to_string_lossy().to_string())
 }
+
+/// Hold the recorder's read lock through startup, including Machine replay.
+pub(crate) fn lock_session_source(path: &Path, id: &str) -> Result<fs::File> {
+    let file = open_regular(path)?;
+    ensure!(
+        live_writer(&file) == Some(false),
+        "source already active or unavailable"
+    );
+    ensure!(
+        read_rollout_id_header(path).as_deref() == Some(id),
+        "source changed"
+    );
+    Ok(file)
+}

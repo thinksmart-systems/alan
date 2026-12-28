@@ -555,6 +555,7 @@ fn exact_path_replacement_retires_the_old_projection_identity() {
     );
     let old_binding = service.reconcile(7, binding("/mnt/project")).unwrap();
     let old_scope = service.presentation_scope(7).unwrap();
+    let before = service.mount_observation(Pid::new(7)).unwrap();
     assert!(!old_scope.contains(old_host.path().to_string_lossy().as_ref()));
     assert_eq!(service.presentation_scope(7).as_ref(), Some(&old_scope));
     assert!(service.presentation_scope(999).is_none());
@@ -571,6 +572,9 @@ fn exact_path_replacement_retires_the_old_projection_identity() {
     service.revoke("grant-old", "test").unwrap();
     let replaced_scope = service.presentation_scope(7).unwrap();
     assert_ne!(old_scope, replaced_scope);
+    let after = service.mount_observation(Pid::new(7)).unwrap();
+    assert_eq!(before.0, after.0);
+    assert_ne!(before.1, after.1);
     assert!(!replaced_scope.contains(latest_host.path().to_string_lossy().as_ref()));
 
     assert!(

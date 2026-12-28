@@ -30,6 +30,8 @@ pub struct RuntimeStartupMetadata {
     pub rollout_id: Option<String>,
     /// Direct source of a successful replay, distinct from the new recording.
     pub resumed_from_rollout_id: Option<String>,
+    /// Whether replay encountered an external effect with no recorded outcome.
+    pub recovered_unknown_effects: bool,
     /// Host-owned rollout file used for durable execution evidence, when available.
     pub rollout_path: Option<PathBuf>,
     /// Effective durability state of the Agent Machine.
@@ -59,6 +61,7 @@ impl RuntimeStartupMetadata {
             agent_path,
             rollout_id,
             resumed_from_rollout_id: None,
+            recovered_unknown_effects: false,
             rollout_path,
             durability,
             execution_backend: crate::tools::active_backend_name().to_string(),
