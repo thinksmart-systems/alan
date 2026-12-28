@@ -11,9 +11,9 @@
 ## 3. Automatic Launch Restore & Honest Status UX
 - [x] 3.1 Add `Reopen workspaces on next launch` checkbox and ephemeral non-restorable notice to `confirm_quit_modal` / `stop_summary()`.
 - [x] 3.2 Add `Target::RestoringSlot(String)` to `apps/alan-gui/src/desktop/layout.rs` and implement bounded-concurrency launch restoration in `Store::start()` (focused slot first, skipped when `--open` or `--attach` is passed).
-- [x] 3.3 Spawn `alan host serve --resume=<rollout_id>` per valid slot with recorded posture and grant IDs, rebind to the new live boot on `instance_ready`, hand off restored `draft` without auto-submitting, and display inline status notices when `was_running`, `had_pending_requests`, or `!shutdown_verified`.
-- [x] 3.4 Surface per-tile inline diagnostics (`Start Fresh` / `Dismiss`) when `project_dir` is missing or `--resume=<rollout_id>` fails, without silently starting fresh sessions or blocking other slots.
-- [x] 3.5 Add behavior-driven tests in `apps/alan-gui` verifying: auto-restore spawns `--resume=<rollout_id>` for saved durable slots, skips ephemeral/external slots, never auto-submits drafts or replays interrupted work, respects `reopen_on_launch = false` and `--open`/`--attach` overrides, and degrades gracefully on missing paths/rollouts.
+- [ ] 3.3 Offer explicit canonical Host continuation for verified scoped slots, rebind after verifying the new Process receipt, hand off restored `draft` without auto-submitting, and display inline status notices when `was_running`, `had_pending_requests`, or `!shutdown_verified`.
+- [ ] 3.4 Surface per-tile inline diagnostics (`Start Fresh` / `Dismiss`) when `project_dir` is missing or independent recovery fails, without silently starting fresh sessions or blocking other slots.
+- [ ] 3.5 Add behavior-driven tests in `apps/alan-gui` verifying: launch restores presentation, requires explicit scoped continuation for durable slots, skips ephemeral/external slots, never auto-submits drafts or replays interrupted work, respects `reopen_on_launch = false` and `--open`/`--attach` overrides, and degrades gracefully on missing paths/rollouts.
 
 ## 4. Verification, Review & Archive Readiness
 - [ ] 4.1 Run `just openspec-check`, `just quality`, and `apps/alan-gui` offline checks (`cargo check --offline --locked`, `cargo test --offline --locked`, `CARGO_NET_OFFLINE=true nsh check`).
