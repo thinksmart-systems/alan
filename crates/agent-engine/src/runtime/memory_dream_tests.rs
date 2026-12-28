@@ -19,10 +19,10 @@ fn write_jsonl(path: &Path, items: &[RolloutItem]) {
     }
 }
 
-fn sample_meta(rollout_id: &str, started_at: &str) -> RolloutItem {
+fn sample_meta(dir: &Path, rollout_id: &str, started_at: &str) -> RolloutItem {
     RolloutItem::AgentMachineMeta(AgentMachineMeta {
         rollout_id: rollout_id.to_string(),
-        memory_store_id: None,
+        memory_store_id: Some(crate::rollout::memory_store_id(dir)),
         process_path: "/agent/root".to_string(),
         started_at: started_at.to_string(),
         cwd: "/project".to_string(),
@@ -36,7 +36,7 @@ async fn export_finished_rollout_renders_ground_truth_and_scrubs_secrets() {
     let temp = TempDir::new().expect("tempdir");
     let rollout_path = temp.path().join("rollout-20261217-010000-r1.jsonl");
     let items = vec![
-        sample_meta("r1", "2026-12-17T01:00:00Z"),
+        sample_meta(temp.path(), "r1", "2026-12-17T01:00:00Z"),
         RolloutItem::TurnContext(TurnContextItem {
             model: "test-model".to_string(),
             reasoning_effort: None,
@@ -126,7 +126,7 @@ async fn export_finished_rollout_skips_writer_locked_live_rollout() {
     write_jsonl(
         &rollout_path,
         &[
-            sample_meta("live-1", "2026-12-17T01:00:00Z"),
+            sample_meta(temp.path(), "live-1", "2026-12-17T01:00:00Z"),
             RolloutItem::Message(MessageRecord {
                 role: RolloutMessageRole::User,
                 content: Some("still running".to_string()),
@@ -169,7 +169,7 @@ async fn discover_unconsolidated_rollouts_respects_watermark_and_since_cutoff() 
         write_jsonl(
             &temp.path().join(name),
             &[
-                sample_meta(id, ts),
+                sample_meta(temp.path(), id, ts),
                 RolloutItem::Message(MessageRecord {
                     role: RolloutMessageRole::User,
                     content: Some(format!("work for {id}")),
@@ -185,7 +185,7 @@ async fn discover_unconsolidated_rollouts_respects_watermark_and_since_cutoff() 
     state.processed_rollout_ids.push("r-done".to_string());
     let since = Utc.with_ymd_and_hms(2026, 12, 10, 0, 0, 0).unwrap();
 
-    let found = discover_unconsolidated_rollouts(temp.path(), &state, Some(since), 10)
+    let found = discover_unconsolidated_rollouts(temp.path(), temp.path(), &state, Some(since), 10)
         .await
         .expect("discover rollouts");
     assert_eq!(found.len(), 1);
@@ -298,7 +298,7 @@ async fn run_memory_dream_consolidates_rollout_drains_inbox_snapshots_and_update
     write_jsonl(
         &rollouts_dir.join("rollout-20261217-010000-r42.jsonl"),
         &[
-            sample_meta("r42", "2026-12-17T01:00:00Z"),
+            sample_meta(&memory_dir, "r42", &Utc::now().to_rfc3339()),
             RolloutItem::ToolCall(ToolCallRecord {
                 name: "bash".to_string(),
                 arguments: json!({"cmd": "make test"}),
@@ -444,7 +444,7 @@ async fn run_memory_dream_budget_halt_leaves_store_and_watermark_untouched() {
     write_jsonl(
         &rollouts_dir.join("rollout-20261217-010000-r99.jsonl"),
         &[
-            sample_meta("r99", "2026-12-17T01:00:00Z"),
+            sample_meta(&memory_dir, "r99", &Utc::now().to_rfc3339()),
             RolloutItem::Message(MessageRecord {
                 role: RolloutMessageRole::User,
                 content: Some("A long enough message to trigger budget cap".to_string()),
@@ -515,7 +515,7 @@ async fn run_memory_dream_preserves_unprocessed_backlog_across_passes() {
         write_jsonl(
             &rollouts_dir.join(file),
             &[
-                sample_meta(id, &recent_ts),
+                sample_meta(&memory_dir, id, &recent_ts),
                 RolloutItem::Message(MessageRecord {
                     role: RolloutMessageRole::User,
                     content: Some(format!("session {id}")),
@@ -596,7 +596,7 @@ async fn run_memory_dream_refuses_replacing_truncated_existing_file() {
     write_jsonl(
         &rollouts_dir.join("rollout-01.jsonl"),
         &[
-            sample_meta("r-trunc", &recent_ts),
+            sample_meta(&memory_dir, "r-trunc", &recent_ts),
             RolloutItem::Message(MessageRecord {
                 role: RolloutMessageRole::User,
                 content: Some("trigger dream".to_string()),
@@ -661,7 +661,7 @@ async fn run_memory_dream_transactional_preflight_blocks_partial_commit_on_symli
     write_jsonl(
         &rollouts_dir.join("rollout-01.jsonl"),
         &[
-            sample_meta("r-tx", &recent_ts),
+            sample_meta(&memory_dir, "r-tx", &recent_ts),
             RolloutItem::Message(MessageRecord {
                 role: RolloutMessageRole::User,
                 content: Some("trigger dream".to_string()),
@@ -765,7 +765,7 @@ async fn run_memory_dream_selects_bounded_prefix_instead_of_halting_on_aggregate
         write_jsonl(
             &rollouts_dir.join(file),
             &[
-                sample_meta(id, &recent_ts),
+                sample_meta(&memory_dir, id, &recent_ts),
                 RolloutItem::Message(MessageRecord {
                     role: RolloutMessageRole::User,
                     content: Some("x".repeat(300)),
@@ -816,7 +816,7 @@ async fn run_memory_dream_aborts_stale_commit_when_store_changes_concurrently() 
     write_jsonl(
         &rollouts_dir.join("rollout-01.jsonl"),
         &[
-            sample_meta("r-stale", &recent_ts),
+            sample_meta(&memory_dir, "r-stale", &recent_ts),
             RolloutItem::Message(MessageRecord {
                 role: RolloutMessageRole::User,
                 content: Some("trigger".to_string()),

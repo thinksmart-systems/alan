@@ -793,10 +793,12 @@ pub fn deterministic_decision_point_evaluator(
 /// by `proposals`, skipping live writer-locked files.
 pub async fn load_rollout_items_for_proposals(
     rollouts_dir: &Path,
+    memory_dir: &Path,
     proposals: &[DreamReflectionProposal],
 ) -> BTreeMap<String, Vec<RolloutItem>> {
     super::reflection_judge::load_rollout_items_for_proposals_with_known(
         rollouts_dir,
+        memory_dir,
         &[],
         proposals,
     )

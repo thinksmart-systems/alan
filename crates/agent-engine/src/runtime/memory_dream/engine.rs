@@ -62,7 +62,7 @@ pub(crate) fn build_opportunistic_memory_dream_job(
     let state = load_dream_state(&memory_dir).ok()?;
     let pending_inbox = collect_pending_inbox_items(&memory_dir).len();
     let unconsolidated =
-        count_candidate_rollout_files(&rollouts_dir, Some(current_rollout.as_path()), &state);
+        super::sources::count_candidates(&rollouts_dir, &memory_dir, current_rollout, &state);
     if !state.should_trigger_dream(unconsolidated, pending_inbox, Utc::now()) {
         return None;
     }
@@ -201,9 +201,14 @@ where
     // pass remain eligible until their IDs are recorded in `processed_rollout_ids`.
     let since = Some(Utc::now() - chrono::Duration::days(DREAM_DEFAULT_LOOKBACK_DAYS));
 
-    let discovered_rollouts =
-        discover_unconsolidated_rollouts(rollouts_dir, &state, since, budget.max_rollouts_per_pass)
-            .await?;
+    let discovered_rollouts = discover_unconsolidated_rollouts(
+        rollouts_dir,
+        memory_dir,
+        &state,
+        since,
+        budget.max_rollouts_per_pass,
+    )
+    .await?;
     let discovered_inbox = collect_pending_inbox_items(memory_dir);
 
     if discovered_rollouts.is_empty() && discovered_inbox.is_empty() {
@@ -319,6 +324,7 @@ where
     } else {
         let rollout_items = super::reflection_judge::load_rollout_items_for_proposals_with_known(
             rollouts_dir,
+            memory_dir,
             &rollouts,
             &raw_proposals,
         )
@@ -489,40 +495,6 @@ fn is_valid_topic_slug(slug: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         && !slug.starts_with('-')
         && !slug.ends_with('-')
-}
-
-fn count_candidate_rollout_files(
-    rollouts_dir: &Path,
-    current_rollout: Option<&Path>,
-    state: &DreamState,
-) -> usize {
-    let Ok(entries) = fs::read_dir(rollouts_dir) else {
-        return 0;
-    };
-    let mut count = 0usize;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if current_rollout.is_some_and(|active| active == path) {
-            continue;
-        }
-        if path.is_file() && path.extension().is_some_and(|e| e == "jsonl") {
-            if super::is_rollout_writer_locked(&path).unwrap_or(true) {
-                continue;
-            }
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default();
-            if !state
-                .processed_rollout_ids
-                .iter()
-                .any(|id| stem.ends_with(id))
-            {
-                count += 1;
-            }
-        }
-    }
-    count
 }
 
 fn build_analyze_rollout_prompt(

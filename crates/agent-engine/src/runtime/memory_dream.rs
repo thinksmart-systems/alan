@@ -30,6 +30,7 @@ pub mod reflection;
 mod reflection_cluster_tests;
 pub mod reflection_judge;
 mod reflection_scripts;
+mod sources;
 mod unified_diff;
 pub(super) use engine::run_deferred_dream_action;
 pub use engine::{MEMORY_INDEX_FILENAME, run_memory_dream_with_client, validate_organize_plan};
@@ -601,12 +602,14 @@ pub async fn export_finished_rollout(path: &Path) -> Result<Option<ExportedRollo
     Ok(render_rollout_items(path, &items))
 }
 
-/// Discover and export up to `max_rollouts` unconsolidated finished rollouts in `rollouts_dir`.
+/// Discover finished rollouts recorded for the selected Memory Store.
+/// Rollouts without an explicit binding remain available to manual history export.
 ///
 /// Skips live writer-locked rollouts, rollouts already listed in `state.processed_rollout_ids`,
 /// and rollouts older than `since` (when provided).
 pub async fn discover_unconsolidated_rollouts(
     rollouts_dir: &Path,
+    memory_dir: &Path,
     state: &DreamState,
     since: Option<DateTime<Utc>>,
     max_rollouts: usize,
@@ -646,12 +649,16 @@ pub async fn discover_unconsolidated_rollouts(
         b_mtime.cmp(a_mtime).then_with(|| b_path.cmp(a_path))
     });
 
+    let store_id = crate::rollout::memory_store_id(memory_dir);
     let mut exported = Vec::new();
     for (_, path) in candidate_paths {
         if exported.len() >= max_rollouts {
             break;
         }
-        let Some(rollout) = export_finished_rollout(&path).await? else {
+        let Some(items) = sources::load_for_store(&path, &store_id).await? else {
+            continue;
+        };
+        let Some(rollout) = render_rollout_items(&path, &items) else {
             continue;
         };
         if processed.contains(rollout.rollout_id.as_str()) {

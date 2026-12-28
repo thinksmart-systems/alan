@@ -5,8 +5,9 @@ use serde_json::json;
 
 use super::*;
 use crate::llm::LlmClient;
-use crate::rollout::{MessageRecord, RolloutMessageRole, RolloutRecorder};
+use crate::rollout::{MessageRecord, RolloutMessageRole};
 use crate::runtime::executable_arena::ArenaContrastRecord;
+use crate::runtime::memory_dream::dream_regression_tests::record_for_store;
 use crate::runtime::memory_dream::{
     DreamAnalysisPatch, DreamBudget, DreamOrganizePlan, export_finished_rollout,
     run_memory_dream_with_client,
@@ -934,9 +935,7 @@ async fn extracts_read_only_arena_contrast_signals_and_ignores_host_path_leaks()
     fs::create_dir_all(&memory_dir).unwrap();
     fs::create_dir_all(&rollouts_dir).unwrap();
     for id in ["arena-r1", "arena-r2"] {
-        let rec = RolloutRecorder::new_in_dir(id, "mock-model", &rollouts_dir)
-            .await
-            .unwrap();
+        let rec = record_for_store(id, &rollouts_dir, &memory_dir).await;
         rec.record_message(RolloutMessageRole::User, Some("Fix build"), None)
             .await
             .unwrap();
