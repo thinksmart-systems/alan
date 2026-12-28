@@ -22,12 +22,11 @@ on:
 permissions:
   contents: write
 
-# Share one release pipeline concurrency group with Release Beta and Release so
-# beta updates, promotions, and fallback rebuilds serialize cleanly.
+# Serialize promotion with _release-build.yml's publication job so rolling beta
+# --clobber uploads cannot race with this workflow's digest snapshot/download.
 concurrency:
-  group: release-pipeline
+  group: release-publish
   cancel-in-progress: false
-  queue: max
 
 jobs:
   promote:

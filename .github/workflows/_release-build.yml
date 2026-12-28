@@ -441,6 +441,11 @@ jobs:
     name: Manifest & Publish Release
     needs: [build]
     runs-on: ubuntu-latest
+    # Serialize release asset publication with promote-stable.yml so a rolling
+    # beta --clobber upload cannot race with a stable promotion's digest snapshot.
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7
         with:
