@@ -31,8 +31,8 @@ use crate::model::{
 
 mod actions;
 mod grants;
-pub(crate) use actions::fresh_uuid_v4;
 pub use actions::{OpenedSession, close_session_sync, open_session_sync};
+pub(crate) use actions::{ResumeSelection, fresh_uuid_v4, launch_session_sync};
 pub use grants::HostMountGrantItem;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -217,6 +217,12 @@ impl Session {
             continuity: sh.cat(&ui("continuity")).await.ok().and_then(|bytes| {
                 alan_agent_protocol::continuity::Observation::parse(&bytes, &self.boot_id, agent)
             }),
+            history: crate::session_snapshot::read_history_continuity(
+                self,
+                agent,
+                root_known && root_agent == agent,
+            )
+            .await,
             root_agent,
             agent: agent.to_string(),
             activity,
@@ -240,7 +246,7 @@ impl Session {
             command,
             notice,
             browser: crate::browser::ap_client::read_status(sh).await,
-            history: crate::session_snapshot::read_history_continuity(sh).await,
+
             grants,
             grant_items,
             processes,

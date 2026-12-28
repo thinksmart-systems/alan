@@ -18,6 +18,7 @@ pub(crate) const SNAPSHOT_VERSION: u32 = 1;
 /// Live continuity fields read over `aP` from `/agent/history/catalog` and `/mnt/host-mount/grants`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct HistoryContinuity {
+    pub session_scope: Option<String>,
     pub current_rollout_id: Option<String>,
     pub ephemeral: bool,
     pub grant_ids: Vec<String>,
@@ -39,6 +40,7 @@ pub(crate) fn parse_history_catalog(bytes: &[u8]) -> Option<HistoryContinuity> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     Some(HistoryContinuity {
+        session_scope: None,
         current_rollout_id,
         ephemeral: parsed.ephemeral,
         grant_ids: Vec::new(),
@@ -67,8 +69,44 @@ pub(crate) async fn read_active_grant_ids(shell: &Shell) -> Vec<String> {
     out
 }
 
-/// Read `/agent/history/catalog` and active `/mnt/host-mount/grants` IDs over `aP`.
-pub(crate) async fn read_history_continuity(shell: &Shell) -> Option<HistoryContinuity> {
+#[derive(Deserialize)]
+pub(crate) struct SessionReceipt {
+    boot_id: String,
+    pid: u64,
+    pub active_project_fingerprint: String,
+    pub current_rollout_id: String,
+    pub source_rollout_id: Option<String>,
+}
+
+impl SessionReceipt {
+    pub fn matches(&self, boot: &str, agent: &str) -> bool {
+        self.boot_id == boot
+            && agent == format!("/agent/{}", self.pid)
+            && self.active_project_fingerprint.starts_with("bound-")
+            && !self.current_rollout_id.is_empty()
+    }
+}
+
+pub(crate) async fn read_history_continuity(
+    session: &crate::client::Session,
+    agent: &str,
+    root: bool,
+) -> Option<HistoryContinuity> {
+    let shell = &session.shell;
+    if !root {
+        let bytes = shell
+            .cat(&format!("{agent}/machine/ui/recovery"))
+            .await
+            .ok()?;
+        let receipt: SessionReceipt = serde_json::from_slice(&bytes).ok()?;
+        return receipt
+            .matches(&session.boot_id, agent)
+            .then_some(HistoryContinuity {
+                session_scope: Some(receipt.active_project_fingerprint),
+                current_rollout_id: Some(receipt.current_rollout_id),
+                ..Default::default()
+            });
+    }
     let bytes = shell.cat(crate::desktop::HISTORY).await.ok()?;
     let mut continuity = parse_history_catalog(&bytes)?;
     continuity.grant_ids = read_active_grant_ids(shell).await;
@@ -91,6 +129,8 @@ pub struct RestoreSlotMeta {
     pub project_dir: PathBuf,
     #[serde(default)]
     pub rollout_id: Option<String>,
+    #[serde(default)]
+    pub session_scope: Option<String>,
     pub posture: String,
     #[serde(default)]
     pub grant_ids: Vec<String>,
@@ -345,6 +385,7 @@ mod tests {
         assert_eq!(
             parse_history_catalog(durable),
             Some(HistoryContinuity {
+                session_scope: None,
                 current_rollout_id: Some("rollout-abc-123".into()),
                 ephemeral: false,
                 grant_ids: Vec::new(),
@@ -354,6 +395,7 @@ mod tests {
         assert_eq!(
             parse_history_catalog(ephemeral),
             Some(HistoryContinuity {
+                session_scope: None,
                 current_rollout_id: None,
                 ephemeral: true,
                 grant_ids: Vec::new(),
@@ -375,6 +417,7 @@ mod tests {
                     meta: RestoreSlotMeta {
                         project_key: Some("proj-a".into()),
                         project_dir: PathBuf::from("/tmp/repo-a"),
+                        session_scope: None,
                         rollout_id: Some("rollout-a".into()),
                         posture: "governed".into(),
                         grant_ids: vec!["grant-1".into()],
@@ -390,6 +433,7 @@ mod tests {
                     meta: RestoreSlotMeta {
                         project_key: None,
                         project_dir: PathBuf::from("/tmp/repo-b"),
+                        session_scope: None,
                         rollout_id: Some("rollout-b".into()),
                         posture: "smart".into(),
                         grant_ids: vec![],

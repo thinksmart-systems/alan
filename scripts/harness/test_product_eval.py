@@ -1,10 +1,11 @@
 """Negative controls for the behavior grader and for exact test discovery."""
 import json
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
 from product_eval import Task, grade
-from product_gate import JOURNEYS, journeys
+from product_gate import JOURNEYS, build, journeys
 
 
 class GraderTests(unittest.TestCase):
@@ -19,6 +20,16 @@ class GraderTests(unittest.TestCase):
         terminal = dict(submission_id="s", turn_status="completed", actions=[action],
                         answer=f"{self.task.path} readable")
         return observations, terminal
+
+    @patch("product_gate.subprocess.run")
+    def test_shared_binary_cannot_be_scored_for_another_checkout(self, run):
+        run.return_value.stdout = json.dumps(dict(reason="compiler-artifact", executable="/shared/alan"))
+        isolated = Path("/fixture/cargo")
+        with self.assertRaisesRegex(RuntimeError, "outside isolated"):
+            build(isolated, Path("/fixture/alan"), Path("."), "build")
+        env = run.call_args.kwargs["env"]
+        for key in ("CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"):
+            self.assertEqual(env[key], str(isolated))
 
     def test_success_requires_supported_claims(self):
         self.assertEqual(grade(self.task, *self.trial(), "s")["actions"], 1)

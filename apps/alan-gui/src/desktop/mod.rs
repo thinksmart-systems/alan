@@ -12,6 +12,7 @@ mod menu;
 mod mini;
 mod monitor;
 mod namespace;
+mod restore;
 pub(crate) mod scope;
 mod surface;
 mod update_popover;
@@ -425,42 +426,6 @@ impl Store {
                 .and_then(|t| t.target.boot())
                 .map(str::to_string);
             (order, focused)
-        })
-    }
-
-    pub(crate) fn draft_and_stage_for_root(
-        &self,
-        boot: &str,
-        root_agent: &str,
-        active_stage: &str,
-    ) -> (String, String) {
-        let is_root =
-            |path: &str| path == "/agent/root" || (!root_agent.is_empty() && path == root_agent);
-        if let Target::Agent(owner_boot, owner_path) = self.desktop.owner.get_untracked()
-            && owner_boot == boot
-            && is_root(&owner_path)
-        {
-            return (self.draft.get_untracked(), active_stage.to_string());
-        }
-        if self.focus.get_untracked().as_deref() == Some(boot)
-            && self.instances.with_untracked(|list| {
-                list.iter()
-                    .find(|i| i.key() == boot)
-                    .is_some_and(|i| is_root(&i.agent_path()))
-            })
-        {
-            return (self.draft.get_untracked(), active_stage.to_string());
-        }
-        self.desktop.drafts.with_untracked(|map| {
-            for (target, draft) in map {
-                if let Target::Agent(t_boot, t_path) = target
-                    && t_boot == boot
-                    && is_root(t_path)
-                {
-                    return (draft.text.clone(), draft.stage.to_wire().to_string());
-                }
-            }
-            (String::new(), "conversation".to_string())
         })
     }
 

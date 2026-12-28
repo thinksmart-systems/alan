@@ -13,6 +13,7 @@ fn snapshot_captures_managed_durable_and_excludes_ephemeral_and_external() {
         durable.project_dir = Some(PathBuf::from("/tmp/repo-durable"));
         durable.posture = "smart".into();
         durable.snap.history = Some(crate::session_snapshot::HistoryContinuity {
+            session_scope: None,
             current_rollout_id: Some("rollout-001".into()),
             ephemeral: false,
             grant_ids: vec!["grant-a".into(), "grant-revoked".into()],
@@ -47,6 +48,7 @@ fn snapshot_captures_managed_durable_and_excludes_ephemeral_and_external() {
         external.managed = false;
         external.project_dir = Some(PathBuf::from("/tmp/repo-ext"));
         external.snap.history = Some(crate::session_snapshot::HistoryContinuity {
+            session_scope: None,
             current_rollout_id: Some("rollout-ext".into()),
             ephemeral: false,
             grant_ids: Vec::new(),
@@ -112,6 +114,7 @@ fn dismiss_restore_slot_clears_slot_and_notice_lifecycle() {
             meta: RestoreSlotMeta {
                 project_key: None,
                 project_dir: PathBuf::from("/nonexistent/alan-gui-restore-dir"),
+                session_scope: None,
                 rollout_id: Some("rollout-missing".into()),
                 posture: "governed".into(),
                 grant_ids: vec![],
@@ -172,6 +175,7 @@ fn restore_notice_reflects_unverified_interrupted_and_waiting_states() {
         meta: RestoreSlotMeta {
             project_key: None,
             project_dir: PathBuf::from("/tmp/repo"),
+            session_scope: None,
             rollout_id: Some("r1".into()),
             posture: "governed".into(),
             grant_ids: vec![],

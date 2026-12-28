@@ -1,4 +1,180 @@
 use super::*;
+
+fn press_history(h: &mut nsh_ui_sdk::AgentCoreHarness, label: &str, count: usize) {
+    use nsh_core::{EventKind, EventPayload, MountItem};
+    let core = h.core_mut();
+    let id = core
+        .commit()
+        .expect("history frame")
+        .items
+        .into_iter()
+        .find_map(|item| match item {
+            MountItem::Text { id, text, .. } if text.text == label => Some(id),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing history label {label}"));
+    let mut ancestors = Vec::new();
+    core.key_path(id, &mut ancestors);
+    let target = ancestors
+        .into_iter()
+        .find(|id| core.listens(*id, EventKind::Press))
+        .expect("pressable history control");
+    for _ in 0..count {
+        assert!(core.component_event(target, EventKind::Press, &EventPayload::None));
+    }
+}
+
+#[test]
+#[ignore = "requires the disposable product gate Host"]
+fn product_scoped_history() -> anyhow::Result<()> {
+    use crate::client::{attach, close_session_sync, open_session_sync};
+    let home = std::path::PathBuf::from(std::env::var("ALAN_LAUNCH_FIXTURE")?);
+    assert_eq!(std::env::var_os("HOME").as_deref(), Some(home.as_os_str()));
+    let runtime = home.join("Library/Application Support/Alan/run");
+    let candidate =
+        crate::discovery::inspect_live(&runtime).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let boot = std::env::var("ALAN_FIXTURE_BOOT")?;
+    assert_eq!(candidate.status.boot_id, boot);
+    let dir = home.join("same-project");
+    std::fs::create_dir_all(&dir)?;
+    let rt = tokio::runtime::Runtime::new()?;
+    let _guard = rt.enter();
+    let session = rt.block_on(attach(&candidate))?;
+    let root = rt.block_on(session.root_agent())?;
+    let open = || open_session_sync(&candidate, &dir, LaunchMode::Fresh, Posture::Governed, &[]);
+    let receipt = |agent: &str| -> anyhow::Result<crate::session_snapshot::SessionReceipt> {
+        let bytes = rt.block_on(session.shell.cat(&format!("{agent}/machine/ui/recovery")))?;
+        Ok(serde_json::from_slice(&bytes)?)
+    };
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let old = open()?;
+        rt.block_on(session.submit_draft(&old.agent_path, "launch-probe", false, &[], None))?;
+        let until = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let snap = rt.block_on(session.snapshot(&old.agent_path))?;
+            if snap.activity == crate::model::Activity::Idle
+                && snap
+                    .messages
+                    .iter()
+                    .any(|m| m.text.contains("reply-received"))
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < until, "missing recorded reply");
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        ids.push(receipt(&old.agent_path)?.current_rollout_id);
+        close_session_sync(&candidate, old.pid)?;
+    }
+    std::fs::write(home.join("resume-started"), "ready")?;
+    let started = std::time::Instant::now();
+    let current = open()?;
+    let page = rt.block_on(read_page(&session, HISTORY, &current.agent_path));
+    let PageContent::History(catalog) = &page else {
+        panic!("no history: {page:?}")
+    };
+    assert!(ids.iter().all(|id| catalog.resumable(id)), "{catalog:?}");
+    assert!(ids.iter().all(
+        |id| catalog.entries.iter().any(|entry| entry.rollout_id == *id
+            && entry.last_status != "empty"
+            && entry.goal_snippet.contains("launch-probe"))
+    ));
+    let mut inst =
+        crate::agent_bridge::tests::mock_live_instance(&boot, &current.agent_path, &root);
+    inst.candidate = candidate.clone();
+    inst.agent = Some(current.agent_path.clone());
+    inst.snap = rt.block_on(session.snapshot(&current.agent_path))?;
+    inst.snap.observed = Some(std::time::Instant::now());
+    crate::attach_on_launch(runtime);
+    let history_data = catalog.clone();
+    let history_boot = boot.clone();
+    let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(move || {
+        let store = Store::new();
+        let visible = signal(false);
+        on_host_event("show-history", move |_| visible.set(true));
+        let panel = when(
+            move || visible.get(),
+            move || history(store, history_boot.clone(), history_data.clone()),
+        );
+        (view().flex_1().child(panel), store)
+    });
+    let key = boot.clone();
+    let source = ids[0].clone();
+    let original = current.agent_path.clone();
+    h.with_agent(move |_| {
+        store.instances.set(vec![inst]);
+        store.focus.set(Some(key.clone()));
+        store
+            .scoped_workstreams
+            .with(|v| v.push((key.clone(), original, dir, "governed".into())));
+        store.desktop.pages.update(|pages| {
+            pages.insert(
+                key.clone(),
+                Page {
+                    path: HISTORY.into(),
+                    content: page,
+                    ..Default::default()
+                },
+            );
+        });
+        assert!(store.history_selection(&key, &source).is_some());
+    });
+    h.core_mut()
+        .host_event("show-history", &serde_json::Value::Null);
+    press_history(&mut h, &ids[0], 1);
+    press_history(&mut h, "Continue in new Agent →", 2);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        h.flush_tasks();
+        let paths = h.with_agent(move |_| {
+            store
+                .scoped_workstreams
+                .with(|list| list.iter().map(|row| row.1.clone()).collect::<Vec<_>>())
+        });
+        if paths.len() > 1 {
+            assert_eq!(paths.len(), 2);
+            let observed = receipt(&paths[1])?;
+            assert_eq!(observed.source_rollout_id.as_ref(), Some(&ids[0]));
+            assert!(!ids.contains(&observed.current_rollout_id));
+            assert_eq!(rt.block_on(session.root_agent())?, root);
+            let snapshot = rt.block_on(session.snapshot(&paths[1]))?;
+            let observation = snapshot.continuity.as_ref().expect("current work evidence");
+            assert!(snapshot.requests_complete && snapshot.requests.is_empty());
+            let lines = observation.summary(true, Some(&[]));
+            assert!(lines[1].contains("recovered"), "{lines:?}");
+            assert!(lines[4].contains("No pending"), "{lines:?}");
+            assert_eq!(
+                snapshot
+                    .messages
+                    .iter()
+                    .filter(|m| m.text.contains("launch-probe"))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                snapshot
+                    .messages
+                    .iter()
+                    .filter(|m| m.text.contains("reply-received"))
+                    .count(),
+                1
+            );
+            std::fs::write(
+                home.join("resume-confirmed"),
+                started.elapsed().as_millis().to_string(),
+            )?;
+            return Ok(());
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "resume failed: {:?}",
+            h.with_agent(move |_| store.toast.get_untracked())
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn namespace_maps_only_observed_agent_directories_within_the_same_boot() {
     let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
@@ -109,4 +285,28 @@ fn history_filters_and_refuses_other_projects_or_current_rollout() {
     c.current_rollout_id = None;
     c.active_project_fingerprint = Some("bound-b".into());
     assert!(!c.resumable("old"));
+}
+
+#[test]
+fn missing_project_receipt_preserves_draft_focus_and_does_not_launch() {
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        let instance =
+            crate::agent_bridge::tests::mock_live_instance("boot", "/agent/7", "/agent/1");
+        store.instances.set(vec![instance]);
+        store.focus.set(Some("boot".into()));
+        store.draft.set("unsent".into());
+        let before = store.focused().unwrap().agent_path().to_string();
+        store.independent(Some(("boot".into(), "unverified".into())));
+        assert_eq!(store.focused().unwrap().agent_path(), before);
+        assert_eq!(store.draft.get(), "unsent");
+        assert!(store.waking_projects.with_untracked(|set| set.is_empty()));
+        assert!(store.scoped_workstreams.with(|list| list.is_empty()));
+        assert!(
+            store
+                .toast
+                .get()
+                .is_some_and(|(msg, ok)| !ok && msg.contains("scope"))
+        );
+    });
 }
