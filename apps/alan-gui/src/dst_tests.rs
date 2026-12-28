@@ -32,7 +32,6 @@ use crate::browser::{
 use crate::client::Snapshot;
 use crate::companion::{
     CompanionRevocationReason, CompanionTccStatus, CompanionTier, CompanionTransport,
-    TccPermissionState,
 };
 use crate::discovery::{Candidate, HostStatus};
 use crate::model::{Activity, PendingRequest, ProcessNode};
@@ -366,11 +365,7 @@ fn run_single_gui_seed(seed: u64) {
             w.status = Some(sample_vm_status(true, false));
         });
         store.companion.update(|c| {
-            c.tcc = CompanionTccStatus {
-                platform_supported: true,
-                screen_recording: TccPermissionState::Granted,
-                accessibility: TccPermissionState::Granted,
-            };
+            c.tcc = CompanionTccStatus::macos(true, true);
         });
         rx
     });

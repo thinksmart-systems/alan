@@ -543,7 +543,7 @@ fn headless_settings_companion_ui_controls_screen_lock_takeover_and_detach_revoc
         });
         store.revoke_companion(
             CompanionRevocationReason::ScreenLocked,
-            Some("macOS screen locked".into()),
+            Some("screen locked".into()),
         );
         assert_eq!(
             snap_for(ids::SETTINGS_COMPANION_STATUS)
