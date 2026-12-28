@@ -60,4 +60,8 @@ Use the PR template and keep the change set reviewable.
 
 ## Good First Contributions
 
+Try the [local model exercise](docs/harness/open-models.md). A small example
+where an Agent's answer disagrees with the files it changed is useful even
+if you don't have a fix.
+
 Look for issues labeled `good first issue` or `help wanted`.
