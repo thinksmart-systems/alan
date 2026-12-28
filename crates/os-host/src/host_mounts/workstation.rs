@@ -41,6 +41,7 @@ const SKIPPED_DISCOVERY_DIRS: &[&str] = &[
     "build",
     "dist",
     "node_modules",
+    "snap",
     "target",
     "vendor",
     "venv",
@@ -531,6 +532,7 @@ mod tests {
         .unwrap();
         std::fs::create_dir_all(home.join("Library/fake-repo/.git")).unwrap();
         std::fs::create_dir_all(home.join(".ssh/fake-repo/.git")).unwrap();
+        std::fs::create_dir_all(home.join("snap/firefox/common/.git")).unwrap();
         std::fs::create_dir_all(home.join("Projects/web")).unwrap();
         std::fs::write(home.join("Projects/web/package.json"), "{}").unwrap();
         std::os::unix::fs::symlink(home.join("Projects/web"), home.join("Projects/web-symlink"))

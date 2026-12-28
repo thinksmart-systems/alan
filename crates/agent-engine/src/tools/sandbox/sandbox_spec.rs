@@ -35,6 +35,102 @@ pub struct SandboxHostMount {
     pub access: ReifiedMountAccess,
 }
 
+const HOME_SENSITIVE_SUBPATHS: &[&str] = &[
+    ".alan",
+    ".alan-dev",
+    ".ssh",
+    ".aws",
+    ".azure",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+    ".docker",
+    ".gnupg",
+    ".kube",
+    ".mozilla",
+    ".netrc",
+    ".npmrc",
+    ".password-store",
+    ".pki",
+    ".pypirc",
+    ".thunderbird",
+    ".var/app",
+    "Library",
+    "snap",
+];
+
+const XDG_CONFIG_SENSITIVE_SUBPATHS: &[&str] = &[
+    "1Password",
+    "Bitwarden",
+    "BraveSoftware",
+    "KeePassXC",
+    "Signal",
+    "Slack",
+    "Telegram Desktop",
+    "age",
+    "chromium",
+    "containers/auth.json",
+    "discord",
+    "gcloud",
+    "gh",
+    "google-chrome",
+    "google-chrome-beta",
+    "google-chrome-canary",
+    "google-chrome-for-testing",
+    "google-chrome-unstable",
+    "keepassxc",
+    "microsoft-edge",
+    "opera",
+    "pip",
+    "rclone",
+    "sops",
+    "stripe",
+    "vercel",
+    "vivaldi",
+    "wrangler",
+    "zen",
+];
+
+const XDG_DATA_SENSITIVE_SUBPATHS: &[&str] = &[
+    "Alan/Host Store",
+    "Alan/System Store",
+    "Alan/run",
+    "TelegramDesktop",
+    "evolution",
+    "geary",
+    "gnupg",
+    "keyrings",
+    "kwalletd",
+    "op",
+    "pki",
+];
+
+const XDG_CACHE_SENSITIVE_SUBPATHS: &[&str] = &[
+    "chromium",
+    "google-chrome",
+    "google-chrome-beta",
+    "google-chrome-unstable",
+];
+
+const XDG_RUNTIME_SENSITIVE_SUBPATHS: &[&str] = &["alan"];
+
+fn abs_env_dir(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+fn push_unique_denylist_path(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !paths.iter().any(|existing| candidate.starts_with(existing)) {
+        paths.push(candidate);
+    }
+}
+
+fn append_subpaths(paths: &mut Vec<PathBuf>, base: &Path, subpaths: &[&str]) {
+    for relative in subpaths {
+        push_unique_denylist_path(paths, base.join(relative));
+    }
+}
+
 impl SandboxSpec {
     /// Build a single writable mount spec for isolated tests and adapters.
     pub fn seed(root: PathBuf) -> Self {
@@ -94,20 +190,53 @@ impl SandboxSpec {
     }
 
     /// Build the default Layer 1 sensitive-read denylist from the current user's
-    /// home directory and platform data directory (Alan `Host Store` and
-    /// `System Store`). If neither can be detected, keep the list empty rather
-    /// than guessing.
+    /// home directory, platform data directory (Alan `Host Store`, `System Store`,
+    /// and `run`), and any absolute `XDG_*` base directory overrides. If none
+    /// can be detected, keep the list empty rather than guessing.
     pub fn default_sensitive_read_denylist() -> Vec<PathBuf> {
-        let mut paths = dirs::home_dir()
-            .map(|home| Self::sensitive_read_denylist_for_home(&home))
+        let home = dirs::home_dir();
+        let data_dir = dirs::data_dir();
+        let xdg_config = abs_env_dir("XDG_CONFIG_HOME");
+        let xdg_data = abs_env_dir("XDG_DATA_HOME");
+        let xdg_cache = abs_env_dir("XDG_CACHE_HOME");
+        let xdg_runtime = abs_env_dir("XDG_RUNTIME_DIR");
+        Self::sensitive_read_denylist_with_env(
+            home.as_deref(),
+            data_dir.as_deref(),
+            xdg_config.as_deref(),
+            xdg_data.as_deref(),
+            xdg_cache.as_deref(),
+            xdg_runtime.as_deref(),
+        )
+    }
+
+    pub(super) fn sensitive_read_denylist_with_env(
+        home_dir: Option<&Path>,
+        data_dir: Option<&Path>,
+        xdg_config_home: Option<&Path>,
+        xdg_data_home: Option<&Path>,
+        xdg_cache_home: Option<&Path>,
+        xdg_runtime_dir: Option<&Path>,
+    ) -> Vec<PathBuf> {
+        let mut paths = home_dir
+            .map(Self::sensitive_read_denylist_for_home)
             .unwrap_or_default();
-        if let Some(data_dir) = dirs::data_dir() {
-            for store in ["Host Store", "System Store"] {
-                let candidate = data_dir.join("Alan").join(store);
-                if !paths.iter().any(|existing| candidate.starts_with(existing)) {
-                    paths.push(candidate);
-                }
+        if let Some(data_dir) = data_dir {
+            for store in ["Host Store", "System Store", "run"] {
+                push_unique_denylist_path(&mut paths, data_dir.join("Alan").join(store));
             }
+        }
+        if let Some(config) = xdg_config_home.filter(|path| path.is_absolute()) {
+            append_subpaths(&mut paths, config, XDG_CONFIG_SENSITIVE_SUBPATHS);
+        }
+        if let Some(data) = xdg_data_home.filter(|path| path.is_absolute()) {
+            append_subpaths(&mut paths, data, XDG_DATA_SENSITIVE_SUBPATHS);
+        }
+        if let Some(cache) = xdg_cache_home.filter(|path| path.is_absolute()) {
+            append_subpaths(&mut paths, cache, XDG_CACHE_SENSITIVE_SUBPATHS);
+        }
+        if let Some(runtime) = xdg_runtime_dir.filter(|path| path.is_absolute()) {
+            append_subpaths(&mut paths, runtime, XDG_RUNTIME_SENSITIVE_SUBPATHS);
         }
         paths
     }
@@ -125,36 +254,38 @@ impl SandboxSpec {
 
     /// Derive Layer 1 structural exclusion paths from an explicit home directory.
     ///
-    /// Excludes the full `~/Library` subtree (covering Keychains, browser vaults,
-    /// Mail, Messages, Group Containers, and macOS Alan stores), CLI credential
-    /// trees (`.ssh`, `.aws`, `.azure`, `.gnupg`, `.kube`, `.config/gh`,
-    /// `.config/gcloud`, `.docker`, `.cargo/credentials`, `.cargo/credentials.toml`,
-    /// `.npmrc`, `.netrc`, `.pypirc`), legacy dot-store directories (`.alan`,
-    /// `.alan-dev`), and default XDG Alan `Host Store` / `System Store`.
+    /// Covers macOS `~/Library`, shared CLI/cloud credential trees (`.ssh`,
+    /// `.aws`, `.azure`, `.gnupg`, `.kube`, `.docker`, `.cargo/credentials`,
+    /// `.cargo/credentials.toml`, `.npmrc`, `.netrc`, `.pypirc`, `.config/gh`,
+    /// `.config/gcloud`), legacy dot-store directories (`.alan`, `.alan-dev`),
+    /// Linux desktop keyrings/password managers, browser profiles and caches,
+    /// mail/messaging stores, Flatpak/Snap user data (`.var/app`, `snap`),
+    /// container/CLI auth files, and default XDG Alan `Host Store`,
+    /// `System Store`, and `run`.
     pub fn sensitive_read_denylist_for_home(home_dir: &Path) -> Vec<PathBuf> {
-        [
-            ".alan",
-            ".alan-dev",
-            ".ssh",
-            ".aws",
-            ".azure",
-            ".cargo/credentials",
-            ".cargo/credentials.toml",
-            ".config/gcloud",
-            ".config/gh",
-            ".docker",
-            ".gnupg",
-            ".kube",
-            ".local/share/Alan/Host Store",
-            ".local/share/Alan/System Store",
-            ".netrc",
-            ".npmrc",
-            ".pypirc",
-            "Library",
-        ]
-        .into_iter()
-        .map(|relative| home_dir.join(relative))
-        .collect()
+        let mut paths = Vec::with_capacity(
+            HOME_SENSITIVE_SUBPATHS.len()
+                + XDG_CONFIG_SENSITIVE_SUBPATHS.len()
+                + XDG_DATA_SENSITIVE_SUBPATHS.len()
+                + XDG_CACHE_SENSITIVE_SUBPATHS.len(),
+        );
+        append_subpaths(&mut paths, home_dir, HOME_SENSITIVE_SUBPATHS);
+        append_subpaths(
+            &mut paths,
+            &home_dir.join(".config"),
+            XDG_CONFIG_SENSITIVE_SUBPATHS,
+        );
+        append_subpaths(
+            &mut paths,
+            &home_dir.join(".local/share"),
+            XDG_DATA_SENSITIVE_SUBPATHS,
+        );
+        append_subpaths(
+            &mut paths,
+            &home_dir.join(".cache"),
+            XDG_CACHE_SENSITIVE_SUBPATHS,
+        );
+        paths
     }
 
     /// Return `true` when `name` matches a Layer 2 secret filename pattern:
