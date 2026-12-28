@@ -465,7 +465,6 @@ mod tests {
         desktop::delegation::parse_control,
         model::{PendingRequest, ProcessNode},
     };
-    use nsh_core::prelude::view;
 
     fn make_instance(boot: &str, label: &str, managed: bool) -> Instance {
         let mut i = mock_live_instance(boot, "/agent/1", "/agent/1");
@@ -730,27 +729,5 @@ mod tests {
         inst.snap.processes[0].status = "exited".into();
         let entries = project_agents(&[inst]);
         assert!(entries.is_empty());
-    }
-
-    #[test]
-    fn escape_dismisses_agents_monitor_overlay() {
-        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
-            let store = Store::new();
-            let _ = crate::agent_bridge::install_agent_bridge(store);
-            (view(), store)
-        });
-        harness.with_agent(move |_| {
-            store.yield_inspect_open.set(true);
-            store.open_agents_monitor();
-            store.palette_open.set(true);
-            crate::handle_escape(store);
-            assert!(!store.palette_open.get_untracked());
-            assert!(store.desktop.agents_monitor.get_untracked());
-            crate::handle_escape(store);
-            assert!(!store.desktop.agents_monitor.get_untracked());
-            assert!(store.yield_inspect_open.get_untracked());
-            crate::handle_escape(store);
-            assert!(!store.yield_inspect_open.get_untracked());
-        });
     }
 }

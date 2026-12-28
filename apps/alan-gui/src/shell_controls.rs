@@ -47,8 +47,7 @@ pub(crate) fn handle_escape(store: Store) {
         store.desktop.scope_open.set(false);
         return;
     }
-    if store.desktop.agents_monitor.get_untracked() {
-        store.desktop.agents_monitor.set(false);
+    if store.exit_monitor() {
         return;
     }
     if store.stage_obscured() {

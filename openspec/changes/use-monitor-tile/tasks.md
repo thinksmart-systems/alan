@@ -1,0 +1,11 @@
+## 1. Desktop
+
+- [x] 1.1 Replace both floating surfaces with the existing board, Dock and request controls.
+- [x] 1.2 Exercise repeated entry, expiry and returning to a file with an unsent draft.
+- [ ] 1.3 Adapt list density and initial placement. Check narrow and wide windows in Alan Dev.
+- [ ] 1.4 Restore eligible views on opt-in and verify unavailable targets.
+
+## 2. Delivery
+
+- [ ] 2.1 Pass local and hosted verification and obtain review for each layer.
+- [ ] 2.2 After merge, sync the requirements and check archive readiness.

@@ -6,7 +6,7 @@ mod drawer;
 mod yield_strip;
 
 pub(crate) use bar::bar_island;
-pub(crate) use drawer::island_overlay;
+pub(crate) use drawer::monitor_content;
 
 use super::agents_monitor::MonitorSummary;
 use crate::{
@@ -391,7 +391,10 @@ mod tests {
                 })
                 .collect();
             store.instances.set(vec![inst]);
-            (island_overlay(store), store)
+            {
+                crate::desktop::install(store);
+                (crate::desktop::render(store), store)
+            }
         });
         h.with_agent(move |_| {
             assert_eq!(store.attention().len(), 2);
@@ -399,7 +402,7 @@ mod tests {
             store.review_yield(&request);
         });
         h.with_agent(move |_| {
-            assert!(store.desktop.agents_monitor.get());
+            assert!(store.desktop.monitor_open());
             assert!(store.yield_inspect_open.get());
             let selected = store.current_yield().unwrap().2;
             store
@@ -411,13 +414,13 @@ mod tests {
             store.review_yield(&selected);
         });
         h.with_agent(move |_| {
-            assert!(store.desktop.agents_monitor.get());
+            assert!(store.desktop.monitor_open());
             assert!(!store.yield_inspect_open.get());
             assert_eq!(store.attention().len(), 1);
             let last = store.attention().remove(0);
             store.review_yield(&last);
             assert!(store.respond(&last, "reject"));
-            assert!(!store.desktop.agents_monitor.get());
+            assert!(store.desktop.monitor_open());
         });
     }
 
@@ -429,7 +432,7 @@ mod tests {
             (
                 column()
                     .child(bar_island(store))
-                    .child(island_overlay(store)),
+                    .child(crate::desktop::render(store)),
                 store,
             )
         });
@@ -437,21 +440,21 @@ mod tests {
         let local = || NamespaceScope::Host(HostScope::LocalNative);
         harness.with_agent(move |_| {
             store.desktop.scope.set(local());
-            store.toggle_monitor_filter(NeedsYou);
+            store.show_monitor(NeedsYou);
         });
         harness.with_agent(move |_| {
-            assert!(store.desktop.agents_monitor.get());
+            assert!(store.desktop.monitor_open());
             assert_eq!(store.desktop.monitor_filter.get(), NeedsYou);
             store.yield_inspect_open.set(true);
-            store.toggle_monitor_filter(Running);
+            store.show_monitor(Running);
             assert!(!store.yield_inspect_open.get());
         });
         harness.with_agent(move |_| {
-            assert!(store.desktop.agents_monitor.get());
+            assert!(store.desktop.monitor_open());
             assert_eq!(store.desktop.monitor_filter.get(), Running);
             assert_eq!(store.desktop.scope.get(), local());
-            store.toggle_monitor_filter(Running);
-            assert!(!store.desktop.agents_monitor.get());
+            store.show_monitor(Running);
+            assert!(store.desktop.monitor_open());
         });
     }
 
@@ -462,7 +465,7 @@ mod tests {
             let _ = crate::agent_bridge::install_agent_bridge(store);
             let root = column()
                 .child(bar_island(store))
-                .child(island_overlay(store));
+                .child(crate::desktop::render(store));
             (root, store)
         });
         harness.with_agent(move |_| {
@@ -492,12 +495,11 @@ mod tests {
                 Some("Mac Studio")
             );
 
-            // Toggle expanded Island drawer open and closed cleanly.
-            assert!(!store.desktop.agents_monitor.get_untracked());
-            store.toggle_monitor_filter(crate::desktop::agents_monitor::MonitorFilter::All);
-            assert!(store.desktop.agents_monitor.get_untracked());
-            store.toggle_monitor_filter(crate::desktop::agents_monitor::MonitorFilter::All);
-            assert!(!store.desktop.agents_monitor.get_untracked());
+            assert!(!store.desktop.monitor_open());
+            store.open_agents_monitor();
+            assert!(store.desktop.monitor_open());
+            store.close_monitor();
+            assert!(!store.desktop.monitor_open());
         });
     }
 }

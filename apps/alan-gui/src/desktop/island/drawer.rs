@@ -1,9 +1,6 @@
 //! Agent list and single-request review.
 
-use super::{
-    host_label_for_instance,
-    yield_strip::{bind_panel_motion, render_yield_triage},
-};
+use super::{host_label_for_instance, yield_strip::render_yield_triage};
 use crate::{
     components::*,
     desktop::{
@@ -14,28 +11,16 @@ use crate::{
         hint,
     },
     state::{Store, preview},
-    tactile,
 };
 use nsh_core::prelude::*;
 
 type ColorFn = fn() -> Hsla;
-
-const DRAWER_MAX_W: f32 = 440.;
-const DRAWER_MIN_W: f32 = 300.;
-const DRAWER_MARGIN: f32 = 24.;
-const DRAWER_ENTER_MS: f32 = 180.;
-const DRAWER_EXIT_MS: f32 = 110.;
-const REDUCED_EXIT_MS: f32 = 110.;
 
 const CORE_FILTERS: [MonitorFilter; 3] = [
     MonitorFilter::All,
     MonitorFilter::NeedsYou,
     MonitorFilter::Running,
 ];
-
-fn drawer_width(window_width: f32) -> f32 {
-    (window_width - DRAWER_MARGIN).clamp(DRAWER_MIN_W, DRAWER_MAX_W)
-}
 
 fn filter_tab_label(filter: MonitorFilter, count: usize) -> String {
     let name = match filter {
@@ -223,8 +208,7 @@ fn render_agent_row(
         .label(row_a11y_label.clone())
         .tooltip(hint(row_a11y_label))
         .on_press(move || {
-            store.desktop.agents_monitor.set(false);
-            store.reveal_process(&open_key, &open_path);
+            store.visit_monitored_agent(&open_key, &open_path);
         })
         .child(status_dot(6., dot_color))
         .child(copy);
@@ -250,13 +234,8 @@ fn render_agent_row(
     }
 }
 
-fn render_expanded_drawer(store: Store, progress: AnimatedValue, interactive: Memo<bool>) -> View {
+pub(crate) fn monitor_content(store: Store, _id: u64) -> View {
     let active_filter = store.desktop.monitor_filter;
-    let close = move || {
-        store.yield_inspect_open.set(false);
-        store.desktop.agents_monitor.set(false);
-    };
-
     let all_entries = computed(move || store.instances.with(|list| project_agents(list)));
     let summary = computed(move || MonitorSummary::from_entries(&all_entries.get()));
 
@@ -328,7 +307,6 @@ fn render_expanded_drawer(store: Store, progress: AnimatedValue, interactive: Me
                         Tone::Primary,
                         BtnSize::Xs,
                         move || {
-                            close();
                             store.pick_project();
                         },
                     ))
@@ -360,7 +338,7 @@ fn render_expanded_drawer(store: Store, progress: AnimatedValue, interactive: Me
             ))
     };
 
-    let list_body = scroll().max_h(px(340.)).child(
+    let list_body = scroll().flex_1().min_h(px(0.)).child(
         column()
             .gap(px(0.))
             .child(when(move || all_entries.with(Vec::is_empty), empty_all))
@@ -384,147 +362,28 @@ fn render_expanded_drawer(store: Store, progress: AnimatedValue, interactive: Me
             )),
     );
 
-    let panel = column()
-        .w(move || px(drawer_width(store.window_width.get())))
+    column()
+        .flex_1()
+        .min_h(px(0.))
         .gap(px(0.))
-        .rounded(px(14.))
-        .overflow_hidden()
-        .border_1()
-        .border_color(ink::line)
-        .shadow(floating())
-        .bg(ink::card)
-        .pointer_events(move || {
-            if interactive.get() {
-                PointerEvents::Auto
-            } else {
-                PointerEvents::None
-            }
-        })
         .child(when(
             move || !inspecting(),
             move || {
                 column()
+                    .flex_1()
+                    .min_h(px(0.))
                     .gap(px(0.))
                     .child(header.clone())
                     .child(divider_h())
                     .child(list_body.clone())
             },
         ))
-        .child(when(inspecting, move || render_yield_triage(store)));
-    // Transparent click-outside dismissal layer (no heavy grey desktop flash).
-    let dismiss_layer = view()
-        .absolute()
-        .inset_0()
-        .pointer_events(move || {
-            if interactive.get() {
-                PointerEvents::Auto
-            } else {
-                PointerEvents::None
-            }
-        })
-        .on_press(close);
-
-    view()
-        .absolute()
-        .inset_0()
-        .flex()
-        .flex_col()
-        .items_center()
-        .pt(px(4.))
-        .pointer_events(PointerEvents::BoxNone)
-        .child(dismiss_layer)
-        .child(bind_panel_motion(panel, &progress))
-}
-
-fn drive_enter(progress: &AnimatedValue) {
-    if reduce_motion() {
-        drop(progress.timing(1.0, tactile::REDUCED_FADE_MS, Easing::EaseOut));
-    } else {
-        drop(progress.spring(1.0, tactile::spring(DRAWER_ENTER_MS)));
-    }
-}
-
-fn drive_exit(
-    progress: &AnimatedValue,
-    mounted: Signal<bool>,
-    gen_store: Stored<u64>,
-    want_open: Memo<bool>,
-) {
-    let mut target_gen = 0u64;
-    gen_store.with(|g| {
-        *g = g.wrapping_add(1);
-        target_gen = *g;
-    });
-    let exit_ms = if reduce_motion() {
-        REDUCED_EXIT_MS
-    } else {
-        DRAWER_EXIT_MS
-    };
-    drop(progress.timing(0.0, exit_ms, Easing::EaseOut));
-    drop(set_timeout(
-        std::time::Duration::from_millis(exit_ms as u64),
-        move || {
-            if gen_store.with(|g| *g == target_gen) && !want_open.try_get().unwrap_or(false) {
-                let _ = mounted.try_set(false);
-            }
-        },
-    ));
-}
-
-pub(crate) fn island_overlay(store: Store) -> View {
-    let d = store.desktop;
-    let want_drawer = computed(move || d.agents_monitor.get());
-    // A disappearing request must not expose the next request under the pointer.
-    effect(move || {
-        if !store.yield_inspect_open.get() {
-            return;
-        }
-        let selected = store.yield_selection.get();
-        if !want_drawer.get()
-            || selected.is_some_and(|id| !store.attention().iter().any(|a| a.identity() == id))
-        {
-            store.yield_inspect_open.set(false);
-            store.answer_draft.set(String::new());
-        }
-    });
-    let mounted_drawer = signal(want_drawer.get_untracked());
-    let drawer_progress = animated_value(if want_drawer.get_untracked() {
-        1.0
-    } else {
-        0.0
-    });
-    let drawer_gen = stored(0u64);
-    let drawer_prev = stored(want_drawer.get_untracked());
-
-    effect(move || {
-        let open = want_drawer.get();
-        let prev = drawer_prev.with(|p| *p);
-        if open == prev {
-            return;
-        }
-        drawer_prev.replace(open);
-        if open {
-            drawer_gen.with(|g| *g = g.wrapping_add(1));
-            mounted_drawer.set(true);
-            drive_enter(&drawer_progress);
-        } else {
-            drive_exit(&drawer_progress, mounted_drawer, drawer_gen, want_drawer);
-        }
-    });
-
-    view()
-        .absolute()
-        .inset_0()
-        .pointer_events(PointerEvents::BoxNone)
-        .child(when(
-            move || mounted_drawer.get(),
-            move || render_expanded_drawer(store, drawer_progress, want_drawer),
-        ))
+        .child(when(inspecting, move || render_yield_triage(store)))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{drawer_width, filter_tab_label, format_agent_activity_line};
+    use super::{filter_tab_label, format_agent_activity_line};
     use crate::desktop::agents_monitor::{AgentEntry, AgentSource, AgentState, MonitorFilter};
 
     fn sample_entry(source: AgentSource, state: AgentState, preview: &str) -> AgentEntry {
@@ -544,14 +403,6 @@ mod tests {
             queue_paused: false,
             preview: preview.into(),
         }
-    }
-
-    #[test]
-    fn drawer_width_clamps_cleanly_on_narrow_and_wide_windows() {
-        assert_eq!(drawer_width(1280.), 440.);
-        assert_eq!(drawer_width(464.), 440.);
-        assert_eq!(drawer_width(420.), 396.);
-        assert_eq!(drawer_width(280.), 300.);
     }
 
     #[test]
