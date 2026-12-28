@@ -614,7 +614,7 @@ async fn ota_bridge_leaves_checking_and_allows_retry_after_https_failure() {
             drop(stream);
             let result = statuses.recv().await;
             assert!(
-                matches!(&result, Some(UpdateStatus::Error(message)) if !message.is_empty()),
+                matches!(&result, Some(UpdateStatus::Error(message)) if !message.is_empty() && !message.contains("https://")),
                 "expected a visible update error, got {result:?}"
             );
         }

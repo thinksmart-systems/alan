@@ -116,6 +116,8 @@ pub struct OtaManifest {
 /// UI-facing state for the in-app OTA update check flow.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum UpdateStatus {
+    /// No in-app update source (for example, a TestFlight build).
+    Unconfigured,
     #[default]
     Idle,
     Checking,
@@ -224,7 +226,7 @@ pub async fn fetch_manifest(manifest_url: &str) -> Result<OtaManifest> {
         .get(trimmed)
         .send()
         .await
-        .with_context(|| format!("fetch OTA manifest from {trimmed}"))?;
+        .context("Server unreachable.")?;
     let status = response.status();
     if !status.is_success() {
         bail!("OTA manifest request failed with HTTP {}", status.as_u16());
