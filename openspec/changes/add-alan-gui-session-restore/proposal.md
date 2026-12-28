@@ -31,13 +31,13 @@ directory (`gui-session/` alongside `gui-prefs.json`):
    inspectable, discardable files under `gui-session/` (`state.json` +
    `slots/<id>/meta.json` + `slots/<id>/draft`) with a two-phase
    `clean_shutdown` flag and a macOS-style `Reopen workspaces on next launch`
-   preference (default enabled). Ephemeral and externally started terminal
+   preference (default disabled). Ephemeral and externally started terminal
    instances are excluded.
 3. On next launch, when `reopen_on_launch` is enabled and a valid `gui-session/`
    snapshot exists (and no `--open`/`--attach` CLI override is given),
-   `Alan.app` automatically restores the saved tiles, drafts, and managed
-   `alan host serve --resume=<rollout_id>` child processes into their latest
-   checkpoints in **idle/paused state**—never automatically continuing
+   `Alan.app` restores local tiles and drafts. A separate explicit Continue
+   requests a scoped checkpoint from the canonical Host, verifies the source
+   and leaves the Process idle or paused, never automatically continuing
    interrupted turns, replaying commands, auto-submitting drafts, or inheriting
    pending approvals. Interrupted or unverified slots surface an explicit inline
    notice, and missing directories or invalid rollouts fail visibly per-tile

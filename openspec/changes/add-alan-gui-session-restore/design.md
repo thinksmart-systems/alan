@@ -30,10 +30,8 @@ guaranteeing that nothing interrupted starts executing on its own.
 - Store client-local UI restore state as plain, inspectable, discardable files
   under `gui-session/` beside `gui-prefs.json` (plain UTF-8 `draft` files plus
   minimal JSON metadata).
-- Automatically reopen saved managed workspaces on launch (when
-  `reopen_on_launch` is enabled) by spawning
-  `alan host serve --resume=<rollout_id>` per saved slot and rebinding restored
-  tiles and drafts seamlessly.
+- Reopen saved presentation on launch. Continue a selected durable session
+  only on explicit user action via the canonical Host (ADR-0072).
 - Guarantee **checkpoint-only resumption**: resumed hosts load their latest
   durable checkpoint in idle/paused state and **never** automatically continue
   interrupted turns, replay commands, auto-submit restored drafts, or inherit
@@ -58,15 +56,11 @@ guaranteeing that nothing interrupted starts executing on its own.
 ## Decisions
 
 ### 1. Read `current_rollout_id` and `ephemeral` over `aP` from `/agent/history/catalog`
-Instead of adding a side-channel `rollout_id` field to `alan host serve`'s
-stdout `instance_ready` JSON, `Alan.app` reads `/agent/history/catalog` over
-`aP` (already mounted for `AgentActorView::Client` and already referenced in
-`apps/alan-gui/src/desktop/namespace.rs` as `HISTORY`).
-- Always reflects the live root rollout even if the user switched rollouts
-  mid-boot via `/agent/history/ctl`.
-- Authoritatively reports `ephemeral: bool` so ephemeral sessions are excluded
-  from restore.
-- Requires zero changes to `crates/alan` or `alan-os-host-lifecycle`.
+Read Root evidence from `/agent/history/catalog` and independent evidence from
+`/agent/<pid>/machine/ui/recovery`. Bind independent history to the observed
+boot, PID, recording and project fingerprint. Missing receipts keep the draft
+available without inferring a recording from Root. Follow
+`resume-scoped-agent-history` for admission and recovery.
 
 ### 2. Everything-is-file client-local restore layout (`gui-session/`)
 Store the discardable UI restore state as plain, human-inspectable files under
@@ -115,24 +109,17 @@ gui-session/
   `gui-session/state.json` exists and parses as `version == 1`:
   - Restore tile order, focus, `stage_tab`, and `draft` immediately into
     `Desktop` (`Target::RestoringSlot(slot_id)` while booting).
-  - Dispatch slot restoration with bounded concurrency (focused slot first,
-    e.g., max 2–3 concurrent spawns):
-    - Validate `project_dir` exists. If missing, mark the tile as failed inline
-      (`Project directory no longer exists`) with a `Dismiss` action and spawn
-      nothing.
-    - Spawn `alan host serve --cwd <project_dir> --resume=<rollout_id>` with
-      the recorded posture and grant IDs (grants are revalidated by
-      `alan host serve` under current authority; revoked grants are never
-      re-granted).
-    - On `instance_ready`, rebind the tile from `Target::RestoringSlot(slot_id)`
-      to the new live `Target::Agent(new_boot_id, root_agent)` and hand off the
-      preserved `draft` **without auto-submitting it**.
+  - Validate saved directories, focused slot first. Missing directories
+    retain their draft and show a diagnostic.
+  - On explicit Continue, send `resume_session` with the current boot and
+    saved scope and source. Recheck authority. Only after the new Process
+    receipt matches may the tile hand off its draft without submitting.
     - If `was_running`, `had_pending_requests`, or `!shutdown_verified`, attach
       a dismissible inline notice on that tile:
       - `Interrupted while running — restored to latest checkpoint. Nothing was replayed automatically.`
       - `Waiting for input when closed — review context before continuing.`
       - `Previous shutdown was not verified — check saved work before continuing.`
-    - If `--resume=<rollout_id>` fails (e.g., deleted or corrupt rollout), keep
+    - If independent recovery fails (e.g., deleted or corrupt rollout), keep
       the tile in an inline error state with `Start Fresh` and `Dismiss` rather
       than silently starting a fresh session.
   - Clear `gui-session/` once restoration has been dispatched so a crash or
@@ -149,7 +136,7 @@ gui-session/
   - Mitigation: Cache the latest observed `current_rollout_id` and `ephemeral`
     flag per live `Instance` from periodic/initial `aP` polling so `quit_now()`
     never blocks waiting on a stalled host. If no `rollout_id` was ever
-    observed for a managed slot, omit `--resume` (or omit the slot if
+    observed for a managed slot, disable continuation (or omit the slot if
     `ephemeral` is unknown/true) rather than guessing.
 - **Risk: Launch burst if many managed hosts were open**
   - Mitigation: Bounded concurrency (focused slot first, max 2–3 concurrent
