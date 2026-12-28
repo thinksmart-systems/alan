@@ -172,7 +172,10 @@ impl LocalEntryService {
             let memory = alan_agent_engine::MEMORY_STORE_MOUNT;
             for (path, _) in mounts {
                 let mount = std::path::Path::new(&path);
-                if mount.starts_with(memory) || mount.starts_with("/mnt/mem") {
+                if mount.starts_with(memory)
+                    || mount.starts_with("/mnt/mem")
+                    || mount.starts_with("/mnt/work")
+                {
                     ns.unmount(&path);
                 }
             }

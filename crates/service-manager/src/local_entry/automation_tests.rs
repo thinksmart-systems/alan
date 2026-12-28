@@ -18,7 +18,7 @@ async fn scoped_automation_reads_only_the_target_process_memory() {
         InProcessTransport::new(Arc::new(MemFs::empty())),
         Access::ReadOnly,
     );
-    for path in ["/memory", "/mnt/mem", "/mnt/mem/project:alpha"] {
+    for path in ["/memory", "/mnt/mem", "/mnt/mem/project:alpha", "/mnt/work"] {
         login.mount(
             path,
             InProcessTransport::new(Arc::new(MemFs::with_read_only_file("note", b"A"))),
@@ -66,6 +66,7 @@ async fn scoped_automation_reads_only_the_target_process_memory() {
         shell.write("/memory/note", b"change").await,
         Err(ErrorCode::NoAccess)
     );
+    assert!(shell.cat("/mnt/work/note").await.is_err());
     assert!(shell.cat("/mnt/mem/note").await.is_err());
     assert!(shell.cat("/mnt/mem/project:alpha/note").await.is_err());
 
@@ -89,5 +90,6 @@ async fn scoped_automation_reads_only_the_target_process_memory() {
         let shell = Shell::new(InProcessTransport::new(view));
         assert_eq!(shell.cat("/memory/note").await.unwrap(), b"A");
         assert_eq!(shell.cat("/mnt/mem/note").await.unwrap(), b"A");
+        assert_eq!(shell.cat("/mnt/work/note").await.unwrap(), b"A");
     }
 }
