@@ -58,6 +58,33 @@ delegation may continue while the app runs with no visible windows. Quit ends
 its managed work after confirmation and graceful shutdown. No detached worker
 survives on the user's behalf. Independent terminal owners retain their Hosts.
 
+### Who owns the work?
+
+Consider a repair interrupted when a model provider becomes unavailable.
+The user still needs to see the diff, find out which tests ran and decide
+what another model may read. Open weights let the user run inference on
+their own machine. Keeping control of the work also depends on where the
+tools, project records and permissions live.
+
+- **Model choice.** The [Connection Service](0065-file-native-provider-accounts-quotas-and-routing.md)
+  owns model selection. The Agent Runtime Service uses the confirmed
+  binding for new inputs. Hosted and local inference both fit behind this
+  boundary. A model's ability to request a Tool gives it no right to use it.
+- **Continuity.** The Project Ledger identifies the work. Files, rollouts
+  and checkpoints tell us what happened. Memory can explain an earlier
+  decision. Continuing with a different provider raises a separate question
+  about which of those materials the user wants to disclose.
+- **Control.** The user can judge a result against the affected files and
+  [their own checks](../../openspec/specs/project-artifact-goals/spec.md).
+  A replacement client still needs a valid attachment and
+  [delegation](0071-revocable-agent-delegation.md) to act on a Process.
+
+An external Agent client can bring its own model and run an
+[authorized command](0066-file-native-external-control-plane.md#product-readiness-direction)
+through alan9 to inspect a result without calling a second model inside
+Alan. The [open-model pilot](../../openspec/changes/qualify-personal-daily-development/roadmap.md#open-model-pilot)
+keeps that path separate from evaluating Alan as the primary Agent.
+
 ## Delivery map
 
 Phase numbers are stable identifiers. The order below governs implementation.

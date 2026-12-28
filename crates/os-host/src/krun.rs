@@ -118,7 +118,7 @@ pub(crate) fn run(library: &CStr, args: &[OsString]) -> Result<()> {
             false
         );
         (
-            c"/sbin/alan-busybox",
+            c"/sbin/alan/busybox",
             c"/sbin/alan-boot.sh",
             c"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         )

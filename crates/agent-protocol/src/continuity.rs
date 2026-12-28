@@ -1,0 +1,254 @@
+//! Read-only AgentFS observations for desktop and mobile. Facts refer to one
+//! Process at a single observation. No inference from an assistant message.
+use serde::Deserialize;
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+struct Runtime {
+    boot_id: String,
+    pid: u64,
+    backend: String,
+    recording: Option<String>,
+    scope: Option<String>,
+    recovered: bool,
+    #[serde(default)]
+    recovered_unknown: bool,
+    mounts: Option<usize>,
+    namespace_generation: Option<u32>,
+}
+
+/// Process-local evidence. The original aP files remain authoritative.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Observation {
+    version: u8,
+    runtime: Runtime,
+    stream: Option<String>,
+    activity: Option<String>,
+    completed: u64,
+    failed: u64,
+    unresolved: u64,
+    uncertain: Option<usize>,
+    pending: Vec<String>,
+    last_action: Option<u64>,
+    last_tool: Option<String>,
+    has_work: bool,
+    artifacts: Option<String>,
+    observed_at: u64,
+}
+
+impl Observation {
+    /// Require an exact boot and Process, including after a reconnect.
+    pub fn parse(bytes: &[u8], boot: &str, agent: &str) -> Option<Self> {
+        if bytes.len() > 16384 || boot.is_empty() {
+            return None;
+        }
+        let value: Self = serde_json::from_slice(bytes).ok()?;
+        (value.version == 1
+            && value.runtime.boot_id == boot
+            && agent == format!("/agent/{}", value.runtime.pid)
+            && value.observed_at > 0
+            && value.pending.len() <= 33)
+            .then_some(value)
+    }
+
+    /// Bind an evidence link to its original observation across a refresh.
+    /// A repeated title or a reused PID alone never preserves the link.
+    pub fn same_source(&self, other: &Self) -> bool {
+        self.runtime == other.runtime
+            && self.stream == other.stream
+            && self.last_action == other.last_action
+            && self.last_tool == other.last_tool
+            && self.has_work == other.has_work
+            && self.artifacts == other.artifacts
+    }
+
+    /// Last observed action number in this Process.
+    pub fn action_id(&self) -> Option<u64> {
+        self.last_action
+    }
+
+    /// Path for inspecting the latest action receipt in the same namespace.
+    pub fn evidence(&self) -> String {
+        let base = format!("/agent/{}", self.runtime.pid);
+        if let Some(id) = self.last_action {
+            format!("{base}/actions/a{id}/result")
+        } else if self.has_work {
+            format!("{base}/machine/work")
+        } else {
+            format!("{base}/machine/tape")
+        }
+    }
+
+    /// Reconcile independent request reads. A truncated or stale list cannot prove zero.
+    pub fn summary(&self, live: bool, requests: Option<&[&str]>) -> [String; 5] {
+        let r = &self.runtime;
+        let matched = live
+            && self.pending.len() <= 32
+            && requests.is_some_and(|ids| {
+                ids.len() == self.pending.len()
+                    && self.pending.iter().all(|id| ids.contains(&id.as_str()))
+            });
+        let activity = match self.activity.as_deref() {
+            Some("paused") => "Paused",
+            Some("running") => "Running",
+            Some("idle") => "Idle",
+            _ => "Activity unknown",
+        };
+        let age = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            .saturating_sub(self.observed_at);
+        let label = self.stream.as_deref().unwrap_or("Agent");
+        let scope = r.scope.as_deref().map_or_else(
+            || "scope unavailable".to_owned(),
+            |s| {
+                s.strip_prefix("bound-")
+                    .unwrap_or(s)
+                    .chars()
+                    .take(8)
+                    .collect::<String>()
+            },
+        );
+        let header = format!(
+            "{label} #{} · {} · {}s ago{}",
+            r.pid,
+            scope,
+            age,
+            if live { "" } else { " · last seen" }
+        );
+        let latest = self.last_action.map_or_else(String::new, |id| {
+            let name = self.last_tool.as_deref().unwrap_or("action");
+            format!(" · last {name} (a{id})")
+        });
+        let history = format!(
+            "{activity} · {} actions completed, {} failed or stopped{}{latest}",
+            self.completed,
+            self.failed,
+            if r.recovered { " · recovered" } else { "" }
+        );
+        let mounts = r.mounts.map_or_else(
+            || "mounts unknown".into(),
+            |n| {
+                if n == 1 {
+                    "1 mount".into()
+                } else {
+                    format!("{n} mounts")
+                }
+            },
+        );
+        let recording = r.recording.as_deref().map_or_else(
+            || "no durable recording confirmed".into(),
+            |id| format!("recording {}", id.chars().take(8).collect::<String>()),
+        );
+        let environment = format!("{} · {mounts} · {recording}", r.backend);
+        let verdict = if let Some(verdict) = self.artifacts.as_deref() {
+            match (live, verdict) {
+                (true, "matching_pass") => "Goal passed. Checked artifact bytes still match.",
+                (true, "matching_fail") => "Goal failed. Checked artifact bytes still match.",
+                (true, "changed_after_pass") => {
+                    "Previously passed. Artifacts changed. Recheck the goal."
+                }
+                (true, "changed_after_fail") => {
+                    "Previously failed. Artifacts changed. Recheck the goal."
+                }
+                _ => "Current goal or artifact evidence unavailable.",
+            }
+        } else if self.has_work {
+            "Work receipt available. Artifact validity needs a new check."
+        } else if self.uncertain.is_none() {
+            "Incomplete evidence. Current results unverified."
+        } else {
+            "Past actions only. Current artifacts unverified."
+        };
+        let results = if r.recovered_unknown {
+            format!(
+                "{verdict} Recovery found unconfirmed outcomes. Check external receipts before retrying."
+            )
+        } else if self.unresolved > 0 || self.uncertain.is_some_and(|n| n > 0) {
+            format!("{verdict} Unconfirmed outcomes. Inspect receipts before retrying.")
+        } else {
+            verdict.to_owned()
+        };
+        let decisions = if !live {
+            "Reconnect to check requests".into()
+        } else if !matched {
+            "Request list incomplete. Refresh before deciding.".into()
+        } else if self.pending.is_empty() {
+            "No pending requests on this Agent".into()
+        } else {
+            format!(
+                "{} pending · review {}",
+                self.pending.len(),
+                self.pending.join(", ")
+            )
+        };
+        [header, history, environment, results, decisions]
+    }
+}
+
+/// A request observed under the AgentFS settlement lock. The opaque token
+/// changes when the boot, process, request or reviewed fields change.
+#[derive(Deserialize)]
+pub struct Review {
+    pub token: String,
+    pub status: String,
+    pub kind: String,
+    pub prompt: String,
+    pub options: String,
+}
+
+/// Preserve legacy response bytes when the Host lacks the review file.
+pub fn reviewed_response(token: Option<&str>, answer: Vec<u8>) -> Vec<u8> {
+    let Some(token) = token else { return answer };
+    let mut frame = format!("\0review-v1 {token}\n").into_bytes();
+    frame.extend(answer);
+    frame
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn partial_observation_never_proves_zero_or_current_artifact_validity() {
+        let mut doc = json!({"version":1,"runtime":{"boot_id":"yesterday","pid":7,"mounts":1,"backend":"local","recovered":true},
+            "stream":"same name","activity":"paused","completed":2,"failed":0,"unresolved":0,"uncertain":1,
+            "last_action":12,"has_work":true,"observed_at":1,"pending":["r2"]});
+        let bytes = serde_json::to_vec(&doc).unwrap();
+        assert!(Observation::parse(&bytes, "today", "/agent/7").is_none());
+        assert!(Observation::parse(&bytes, "yesterday", "/agent/8").is_none());
+        let obs = Observation::parse(&bytes, "yesterday", "/agent/7").unwrap();
+        assert_eq!(obs.evidence(), "/agent/7/actions/a12/result");
+        assert!(obs.summary(true, Some(&["r2"]))[3].contains("Unconfirmed"));
+        assert!(obs.summary(true, Some(&[]))[4].contains("incomplete"));
+        assert!(obs.summary(false, Some(&["r2"]))[4].contains("Reconnect"));
+        doc["artifacts"] = json!("matching_pass");
+        let checked =
+            Observation::parse(&serde_json::to_vec(&doc).unwrap(), "yesterday", "/agent/7")
+                .unwrap();
+        assert!(checked.summary(true, None)[3].contains("still match"));
+        assert!(checked.summary(true, None)[3].contains("Unconfirmed"));
+        assert!(!checked.summary(false, None)[3].contains("still match"));
+        doc["artifacts"] = json!("changed_after_pass");
+        let changed =
+            Observation::parse(&serde_json::to_vec(&doc).unwrap(), "yesterday", "/agent/7")
+                .unwrap();
+        assert!(changed.summary(true, None)[3].contains("Recheck"));
+        doc["artifacts"] = json!(null);
+        doc["pending"] = json!([]);
+        doc["uncertain"] = json!(0);
+        let bytes = serde_json::to_vec(&doc).unwrap();
+        let obs = Observation::parse(&bytes, "yesterday", "/agent/7").unwrap();
+        assert!(obs.summary(true, None)[4].contains("incomplete"));
+        assert!(obs.summary(true, Some(&[]))[4].contains("No pending"));
+        assert!(obs.summary(true, Some(&[]))[3].contains("new check"));
+        assert!(obs.summary(true, None)[0].contains("scope unavailable"));
+        doc["runtime"]["recovered_unknown"] = json!(true);
+        let replay =
+            Observation::parse(&serde_json::to_vec(&doc).unwrap(), "yesterday", "/agent/7")
+                .unwrap();
+        assert!(replay.summary(true, None)[3].contains("Recovery found"));
+        assert!(!obs.same_source(&replay));
+    }
+}

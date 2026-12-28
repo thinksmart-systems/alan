@@ -407,7 +407,7 @@ impl LibkrunKvmSubstrate {
         // persistent `disk/data/rootfs/` tree without ever deleting user-installed files.
         for sub in [
             "bin",
-            "sbin",
+            "sbin/alan",
             "dev",
             "proc",
             "sys",
@@ -428,7 +428,8 @@ impl LibkrunKvmSubstrate {
         }
         let sbin = rootfs.join("sbin");
         write_executable_atomic(
-            &sbin.join("alan-busybox"),
+            // BusyBox dispatches on argv[0]. Keep its basename inside an Alan-owned directory.
+            &sbin.join("alan/busybox"),
             crate::cow_workspaces::embedded_guest_busybox(),
         )?;
         write_executable_atomic(
@@ -666,14 +667,14 @@ impl VmSubstrate for LibkrunKvmSubstrate {
 #[cfg(any(target_os = "linux", test))]
 pub(crate) const LIBKRUN_GUEST_BOOT_SH: &str = r#"set -e
 if [ ! -e /bin/sh ]; then
-    /sbin/alan-busybox --install -s /bin
+    /sbin/alan/busybox --install -s /bin
 fi
-/sbin/alan-busybox mount -t virtiofs personal /personal
-/sbin/alan-busybox mount -t virtiofs alan_cache /var/lib/alan-cache
-/sbin/alan-busybox mount -t virtiofs alan_browser /var/lib/alan-browser-profile
+/sbin/alan/busybox mount -t virtiofs personal /personal
+/sbin/alan/busybox mount -t virtiofs alan_cache /var/lib/alan-cache
+/sbin/alan/busybox mount -t virtiofs alan_browser /var/lib/alan-browser-profile
 if [ "$1" = "--offline" ]; then
-    /sbin/alan-busybox mkdir -p /mnt/personal
-    /sbin/alan-busybox mount -t virtiofs personal /mnt/personal
+    /sbin/alan/busybox mkdir -p /mnt/personal
+    /sbin/alan/busybox mount -t virtiofs personal /mnt/personal
 else
     (
         i=0
@@ -681,11 +682,11 @@ else
             if grep -q '^[^ ]* /mnt fuse' /proc/mounts 2>/dev/null \
                 && [ -d /mnt/personal ] \
                 && [ ! /mnt/personal -ef /personal ]; then
-                if /sbin/alan-busybox mount --bind /personal /mnt/personal 2>/dev/null; then
+                if /sbin/alan/busybox mount --bind /personal /mnt/personal 2>/dev/null; then
                     exit 0
                 fi
             fi
-            /sbin/alan-busybox sleep 0.1
+            /sbin/alan/busybox sleep 0.1
             i=$((i + 1))
         done
         exit 1

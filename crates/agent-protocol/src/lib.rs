@@ -9,6 +9,7 @@ mod action_presentation;
 mod adaptive;
 mod compaction;
 mod content;
+pub mod continuity;
 mod event;
 mod host_auth;
 mod memory;

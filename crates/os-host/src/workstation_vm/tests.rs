@@ -881,10 +881,10 @@ async fn detached_supervisor_helper() {
     vm.exec_in_vm("write from-vm.txt persisted-across-stop")
         .await
         .unwrap();
-    // Write to stderr after boot to verify file-backed log redirection never triggers SIGPIPE.
-    eprintln!("detached workstation ready pid={}", std::process::id());
     let mut term =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+    // Signal readiness only after the file and SIGTERM handler are both ready.
+    eprintln!("detached workstation ready pid={}", std::process::id());
     term.recv().await;
     eprintln!("detached workstation received SIGTERM, stopping cleanly");
     vm.stop().await.unwrap();
@@ -926,30 +926,31 @@ async fn detached_supervisor_boot_status_and_sigterm_stop_round_trip() {
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err))
+        .kill_on_drop(true)
         .spawn()
         .unwrap();
     let child_pid = child.id().unwrap();
 
-    // Poll until the separate supervisor process reports Running.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    // Parallel VM boots can be slow. Running alone races the helper's setup.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
+        let log = fs::read_to_string(&log_path).unwrap_or_default();
         if let Some(exit) = child.try_wait().unwrap() {
-            let log = fs::read_to_string(&log_path).unwrap_or_default();
             panic!("detached supervisor exited prematurely ({exit}): {log}");
         }
-        let st = manager.status("detached-box").unwrap();
-        if st.state == WorkstationLifecycleState::Running {
-            assert_eq!(st.host_pid, Some(child_pid));
-            assert!(st.boot_id.is_some());
+        if log.contains(&format!("detached workstation ready pid={child_pid}")) {
             break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "timed out waiting for detached workstation supervisor; log={}",
-            fs::read_to_string(&log_path).unwrap_or_default()
+            "supervisor timeout: {log}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    let st = manager.status("detached-box").unwrap();
+    assert_eq!(st.state, WorkstationLifecycleState::Running);
+    assert_eq!(st.host_pid, Some(child_pid));
+    assert!(st.boot_id.is_some());
 
     // Attach across processes via unified LocalAttachment and inspect `/mnt/personal` + Root Agent PID.
     let attached = manager.attach("detached-box").await.unwrap();

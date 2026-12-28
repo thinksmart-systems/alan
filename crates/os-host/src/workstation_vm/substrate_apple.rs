@@ -49,9 +49,15 @@ fn read_uuid_file(path: &Path) -> Option<Uuid> {
 
 /// Invalidate the recorded active Apple container generation and capture-freshness marker outside
 /// `disk/` so the next boot after rollback/reset recreates the container cleanly.
-pub(crate) fn invalidate_apple_container_generation(workstation_root: &Path) {
-    let _ = std::fs::remove_file(workstation_root.join(APPLE_ACTIVE_GEN_FILE));
-    let _ = std::fs::remove_file(workstation_root.join(APPLE_CAPTURE_FRESH_FILE));
+pub(crate) fn invalidate_apple_container_generation(workstation_root: &Path) -> Result<()> {
+    for name in [APPLE_ACTIVE_GEN_FILE, APPLE_CAPTURE_FRESH_FILE] {
+        match std::fs::remove_file(workstation_root.join(name)) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn invalidate_apple_rootfs_capture_freshness(workstation_root: &Path) {

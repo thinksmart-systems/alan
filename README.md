@@ -72,12 +72,24 @@ package reference.
 
 ## Where Alan is heading
 
-The goal is [proactive personal computing](docs/adr/0070-proactive-personal-computing.md).
-Once you delegate a recurring concern, Alan should notice relevant changes,
-check the evidence and bring you only the decisions that need your judgment.
-For example, a fix in one project could reveal the same mistake in another
-authorized project before you ask. This is a design goal. Today's workflows
-still require explicit setup.
+**You should be able to change models and keep your work.** Imagine starting
+a repair with a hosted model and finishing it with an open-weight model on
+your laptop. You choose what the next model can see. You can inspect the
+patch, run the tests and take over even if the original provider is gone.
+
+Alan's role in open AI is to give you [control over the work](docs/adr/0068-personal-computing-and-composable-intelligence.md#who-owns-the-work).
+Model builders supply the weights. Inference servers run them. Alan brings
+your tools, permissions and project history together in a personal computing
+environment you can inspect and program.
+
+That continuity matters for [proactive personal computing](docs/adr/0070-proactive-personal-computing.md).
+Once you delegate a recurring concern, Alan should notice when a fix in one
+project might apply to another authorized project and bring you the evidence
+for a decision.
+
+Today you can [connect a local model and check its work](docs/harness/open-models.md).
+Continuing across providers and investigating changes proactively are design
+goals. Each needs its own evidence.
 
 ## Execution model
 

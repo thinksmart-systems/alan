@@ -330,6 +330,7 @@ async fn client_view_rejects_engine_surfaces_and_allows_client_surfaces() {
             format!("{prefix}/machine/ui/skills"),
             format!("{prefix}/machine/ui/system1"),
             format!("{prefix}/requests/clone"),
+            format!("{prefix}/machine/request"),
             format!("{prefix}/requests/{}/kind", fx.root_request_id),
             format!("{prefix}/requests/{}/prompt", fx.root_request_id),
             format!("{prefix}/requests/{}/options", fx.root_request_id),

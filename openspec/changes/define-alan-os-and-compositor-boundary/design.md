@@ -1,0 +1,102 @@
+## Context
+
+[ADR-0076](../../../docs/adr/0076-alan-os-distribution-and-compositor-boundary.md)
+partitions AlanOS Linux Edition into four layers: immutable `fedora-bootc` OS
+(Layer 0), pluggable Wayland compositor (`niri` → Smithay `alan-comp`, Layer 1),
+`alan9` + `/mnt/sys/*` FileServers (Layer 2), and multi-process `alan-gui`
+shell + standalone Wayland apps (Layer 3).
+
+## Goals / Non-Goals
+
+**Goals**
+- Lock the ownership, trust, and failure boundaries for `/mnt/sys/*`,
+  `CredentialBackend`, Linux Layer 1 Secret Guard, and the compositor/shell
+  split, plus exact wire conventions and cross-platform Rust interfaces.
+- Allow one `fedora-bootc` base repository to emit both `alan-os-workstation`
+  (headless) and `alan-os-desktop` (`greetd` + compositor + `alan-gui`).
+- Preserve zero contract change in `alan-gui` and `desktopfs` when swapping
+  `niri` for `alan-comp`.
+
+**Non-Goals**
+- Do not embed a PTY, private GUI database, or LLM logic inside the compositor.
+- Do not alter macOS, iOS, or ordinary POSIX/VT terminal contracts.
+- Do not put API keys in shared `org.freedesktop.secrets` collections by
+  default, because same-UID processes can enumerate or request unlocked items.
+- Do not link C `gtk4-layer-shell` bindings inside `apps/alan-gui` (keep
+  overlay rendering GTK-agnostic for future `nsh-platform-gpui` migration).
+
+## Decisions
+
+1. **Single-owner layering (`/mnt/sys/*` vs `/mnt/desktop` & `/mnt/term`)**:
+   `/mnt/sys/*` exclusively owns OS and compositor primitives (window topology,
+   security attestation, hardware controls, raw seat clipboard). `/mnt/desktop`
+   (`desktopfs`) and `/mnt/term` (`companion_term`) remain Agent-facing governed
+   surfaces (allowlists, Yield gating, Takeover, `nsh-agent/0.3`) that consume
+   `/mnt/sys/*` on Linux/AlanOS through `DesktopPlatform`.
+2. **Per-domain mount granularity + two fault-domain processes**:
+   Each subsystem publishes an independent `/srv/sys-<domain>` handle mounted at
+   `/mnt/sys/<domain>` (unmounted domains do not exist in a Process namespace),
+   packaged into two natural fault domains:
+   - **Compositor domain** (`win`, `security`, `input`, `clipboard`, `display`
+     outputs/DPMS + `logind` backlight): exported by `alan-sys-compositor`
+     (`niri` IPC + Wayland) in Step 2 and natively by `alan-comp` in Steps 3–4.
+   - **System-host domain** (`audio`, `net`, `power`): exported by
+     `alan-sys-host` (PipeWire, NetworkManager, UPower, `logind`).
+3. **Hybrid `aP` wire convention (aligned with `desktopfs` / `browserfs`)**:
+   Every `/mnt/sys/<domain>` tree exposes `status` (read-only JSON with
+   monotonic `generation` and RFC 3339 `updated_at`), `events` (offset-readable
+   NDJSON stream carrying metadata only—never clipboard plaintext, secrets, or
+   pixels), and `ctl` (write-only commit-on-clunk command verb or JSON payload,
+   `16 KiB` cap, `:ro` rejected at `open` with `ErrorCode::NoAccess`). High-frequency
+   read-only leaves (`security/secure_input`, `security/lock_state`,
+   `input/idle_secs`, `clipboard/text`, `clipboard/primary`, `audio/volume`,
+   `audio/muted`, `power/battery`, `display/outputs/<name>/brightness`) aid
+   shell ergonomics. Violations map strictly to `alan_ap::ErrorCode`
+   (`NotFound`, `NoAccess`, `SecretRedacted`, `BadRequest`, `Unsupported`, `Io`).
+4. **Three-state `SecureInputState` & fail-closed Companion policy**:
+   - Replace bare `bool` secure-input probes across `desktopfs::DesktopPlatform`
+     and `apps/alan-gui::companion` with
+     `SecureInputState { Inactive, Active, Unverifiable }`.
+   - `UnavailableDesktopPlatform` and generic Wayland (`niri`) MUST report
+     `Unverifiable` (never `Inactive`).
+   - `blocks_sensitive_capture(allow_unverified_session_opt_in)` fails closed by
+     default. Generic Wayland users may explicitly enable a non-persistent,
+     per-session opt-in (cleared on lock, sleep, idle timeout, Takeover,
+     toggle-off, or restart, with a persistent warning badge) while retaining
+     mandatory `x-kde-passwordManagerHint` MIME filtering and sensitive window
+     classification. `alan-comp` attests exact `Active` / `Inactive` via
+     `zwp_text_input_v3` and enforces Privacy Shield during frame composition.
+   - Pair `hid_idle_sample()` with `HidIdleSource { PhysicalHid, WaylandExtIdle, LogindHint }`
+     and keep `SystemRevocationEvent::detail()` platform-neutral.
+5. **`LinuxCompanionDriver` (`SysFs`-first + pure-Rust `DirectWaylandDriver`)**:
+   `apps/alan-gui/src/companion/platform_linux/` isolates a `LinuxCompanionDriver`
+   trait with two implementations:
+   - `SysFsCompanionDriver` (preferred whenever `/mnt/sys/security/status` is
+     mounted): pure `aP` over `/mnt/sys/{win,security,input,clipboard}`; drives
+     `/mnt/sys/security/ctl` when `native_overlay_supported == true`
+     (`alan-comp`) or delegates overlay rendering to pure-Rust
+     `LayerShellOverlay` (`zwlr-layer-shell-v1` + `memfd` SHM empty input
+     region) when `false` (`niri`).
+   - `DirectWaylandDriver` (standalone Linux fallback): pure-Rust `zbus`
+     (`systemd-logind`) + `wayland-client` / `wayland-protocols` /
+     `wayland-protocols-wlr` (`ext-data-control-v1`, `ext-idle-notify-v1`,
+     `ext-foreign-toplevel-list-v1`, `zwlr-layer-shell-v1`), zero C bindings.
+6. **Envelope-encrypted `CredentialBackend` & defense-in-depth Linux Secret Guard**:
+   - At rest: `LUKS2 + TPM2` (`systemd-cryptenroll --tpm2-pcrs=7` with recovery
+     slot); runtime: `secrets.enc` envelope encryption unlocked per session
+     rather than shared `org.freedesktop.secrets`.
+   - Cross-distro Layer 1 Secret Guard (shipped in PR #1647) paired with
+     allowlisted `/mnt/workstation` defaults (`~/Projects`, `~/Documents`,
+     `~/Notes`) on AlanOS.
+
+## Risks / Trade-offs
+
+- **Compositor maintenance cost**: Smithay requires substantial multi-monitor,
+  HDR, fractional-scaling, XWayland, IME, and GPU driver work; shipping Step 2
+  on `niri` defers that risk until daily UX proves out.
+- **Unverified generic-Wayland opt-in visibility**: the per-session opt-in MUST
+  stay non-persistent and visually prominent so users never mistake generic
+  Wayland for compositor-attested Privacy Shield.
+- **Dual-backend parity drift**: shared contract tests against both
+  `SysFsCompanionDriver` and `DirectWaylandDriver` (plus `MemoryDesktopPlatform`)
+  are required to keep semantics aligned.

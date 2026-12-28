@@ -81,6 +81,7 @@ impl State {
                 "evaluation" => Ok(Node::Evaluation),
                 "work" => Ok(Node::Work),
                 "ctl" => Ok(Node::MachineCtl),
+                "request" => Ok(Node::MachineRequest),
                 "ui" => Ok(Node::UiDir),
                 "checkpoints" => Ok(Node::CheckpointsDir),
                 _ => Err(ErrorCode::NotFound),
@@ -93,6 +94,9 @@ impl State {
                 "plan" => Ok(Node::UiPlan),
                 "thinking" => Ok(Node::UiThinking),
                 "notice" => Ok(Node::UiNotice),
+                "continuity" if self.continuity.is_some() => Ok(Node::UiContinuity),
+                "history" if self.scoped_history => Ok(Node::UiHistory),
+                "recovery" if self.scoped_history => Ok(Node::UiRecovery),
                 "usage" => Ok(Node::UiUsage),
                 "budget" => Ok(Node::UiBudget),
                 "system1" => Ok(Node::UiSystem1),
@@ -115,6 +119,9 @@ impl State {
                 "options" => Ok(Node::RequestField(id.clone(), "options")),
                 "status" => Ok(Node::RequestField(id.clone(), "status")),
                 "ctl" => Ok(Node::RequestField(id.clone(), "ctl")),
+                "review" if self.continuity.is_some() => {
+                    Ok(Node::RequestField(id.clone(), "review"))
+                }
                 "response" => Ok(Node::RequestField(id.clone(), "response")),
                 _ => Err(ErrorCode::NotFound),
             },
@@ -147,12 +154,18 @@ impl State {
             Node::ContextDir | Node::ChildrenDir => Vec::new(),
             Node::IoDir => b"input\noutput\nevents".to_vec(),
             Node::MachineDir => {
-                b"tape\nstatus\nidentity\ndelegation\nevaluation\nwork\nctl\nui\ncheckpoints"
+                b"tape\nstatus\nidentity\ndelegation\nevaluation\nwork\nctl\nui\ncheckpoints\nrequest"
                     .to_vec()
             }
             Node::UiDir => {
-                b"activity\nplan\nthinking\nnotice\nusage\nbudget\nsystem1\nevents\nqueue\nmodels\nskills"
-                    .to_vec()
+                let mut names=b"activity\nplan\nthinking\nnotice\nusage\nbudget\nsystem1\nevents\nqueue\nmodels\nskills".to_vec();
+                if self.continuity.is_some() {
+                    names.extend_from_slice(b"\ncontinuity");
+                }
+                if self.scoped_history {
+                    names.extend_from_slice(b"\nhistory\nrecovery");
+                }
+                names
             }
             Node::CheckpointsDir => b"current".to_vec(),
             Node::CurrentCheckpoint => format!("{}\n", self.tape_root).into_bytes(),
@@ -189,6 +202,8 @@ impl State {
             Node::UiPlan => self.ui_plan.clone().into_bytes(),
             Node::UiThinking => self.ui_thinking.clone().into_bytes(),
             Node::UiNotice => self.ui_notice.clone().into_bytes(),
+            Node::UiContinuity => self.continuity_bytes(None)?,
+            Node::UiHistory | Node::UiRecovery => return Err(ErrorCode::NotFound),
             Node::UiUsage => self.ui_usage.clone().into_bytes(),
             Node::UiBudget => self.ui_budget.clone().into_bytes(),
             Node::UiSystem1 => self.ui_system1.clone().into_bytes(),
@@ -199,12 +214,16 @@ impl State {
             Node::RequestsDir => listing(&["clone", "events"], self.requests.keys()),
             Node::ActionsDir => listing(&["clone", "events", "help"], self.actions.keys()),
             Node::ActionsHelp => ACTIONS_HELP.as_bytes().to_vec(),
+            Node::Request(_) if self.continuity.is_some() => {
+                b"kind\nprompt\noptions\nstatus\nresponse\nctl\nreview".to_vec()
+            }
             Node::Request(_) => b"kind\nprompt\noptions\nstatus\nresponse\nctl".to_vec(),
             Node::Action(_) => b"name\nstatus\noutput\nresult\napproval\nprocess".to_vec(),
             Node::RequestField(id, field) => {
                 let r = self.requests.get(id).ok_or(ErrorCode::NotFound)?;
                 match *field {
                     "ctl" => return Ok(b"cancel\n".to_vec()),
+                    "review" => return self.review(id),
                     "kind" => &r.kind,
                     "prompt" => &r.prompt,
                     "options" => &r.options,
@@ -247,7 +266,7 @@ impl State {
             | Node::ActionsEvents => {
                 return Err(ErrorCode::Unsupported);
             }
-            Node::RequestsClone | Node::ActionsClone => return Err(ErrorCode::Unsupported),
+            Node::RequestsClone | Node::MachineRequest | Node::ActionsClone => return Err(ErrorCode::Unsupported),
         };
         Ok(bytes)
     }
@@ -411,10 +430,11 @@ pub(super) fn is_writable(node: &Node) -> bool {
         | Node::UiSystem1
         | Node::UiEvents
         | Node::RequestsClone
+        | Node::MachineRequest
         | Node::ActionsClone
         | Node::ActionField(..) => true,
         // Request status and machine status are read-only observations.
-        Node::RequestField(_, field) => *field != "status",
+        Node::RequestField(_, field) => !matches!(*field, "status" | "review"),
         _ => false,
     }
 }
@@ -450,6 +470,7 @@ pub(super) fn node_identity(node: &Node) -> (FileKind, u64) {
         Node::ChildrenDir => (FileKind::Dir, "children".into()),
         Node::Request(id) => (FileKind::Dir, format!("requests/{id}")),
         Node::Action(id) => (FileKind::Dir, format!("actions/{id}")),
+        Node::MachineRequest => (FileKind::Clone, "machine/request".into()),
         Node::RequestsClone => (FileKind::Clone, "requests/clone".into()),
         Node::ActionsClone => (FileKind::Clone, "actions/clone".into()),
         Node::RequestsEvents => (FileKind::Stream, "requests/events".into()),
@@ -473,6 +494,9 @@ pub(super) fn node_identity(node: &Node) -> (FileKind, u64) {
         Node::UiPlan => (FileKind::File, "machine/ui/plan".into()),
         Node::UiThinking => (FileKind::File, "machine/ui/thinking".into()),
         Node::UiNotice => (FileKind::File, "machine/ui/notice".into()),
+        Node::UiContinuity => (FileKind::File, "machine/ui/continuity".into()),
+        Node::UiHistory => (FileKind::File, "machine/ui/history".into()),
+        Node::UiRecovery => (FileKind::File, "machine/ui/recovery".into()),
         Node::UiUsage => (FileKind::File, "machine/ui/usage".into()),
         Node::UiBudget => (FileKind::File, "machine/ui/budget".into()),
         Node::UiSystem1 => (FileKind::File, "machine/ui/system1".into()),

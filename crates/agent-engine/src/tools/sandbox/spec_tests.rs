@@ -22,6 +22,21 @@ fn sensitive_read_denylist_for_home_includes_core_secret_stores() {
         ".kube",
         ".local/share/Alan/Host Store",
         ".local/share/Alan/System Store",
+        ".local/share/Alan/run",
+        ".local/share/keyrings",
+        ".local/share/kwalletd",
+        ".password-store",
+        ".pki",
+        ".mozilla",
+        ".config/google-chrome",
+        ".config/chromium",
+        ".config/BraveSoftware",
+        ".config/containers/auth.json",
+        ".cache/google-chrome",
+        ".thunderbird",
+        ".config/Signal",
+        ".var/app",
+        "snap",
         ".netrc",
         ".npmrc",
         ".pypirc",
@@ -48,8 +63,84 @@ fn sensitive_read_denylist_for_home_includes_core_secret_stores() {
         );
     }
 
+    // Ordinary developer configuration remains outside Layer 1 exclusions.
+    for allowed_dev_path in [
+        ".config/nvim/init.lua",
+        ".config/git/config",
+        ".config/containers/containers.conf",
+        ".cargo/config.toml",
+    ] {
+        assert!(
+            !path_matches_read_denylist(&home.join(allowed_dev_path), &denylist),
+            "{allowed_dev_path} must remain accessible"
+        );
+    }
+
     let unique = denylist.iter().collect::<BTreeSet<_>>();
     assert_eq!(unique.len(), denylist.len());
+}
+
+#[test]
+fn sensitive_read_denylist_with_env_covers_custom_absolute_xdg_roots_and_ignores_relative() {
+    let home = Path::new("/home/alice");
+    let custom_config = Path::new("/opt/xdg/config");
+    let custom_data = Path::new("/opt/xdg/data");
+    let custom_cache = Path::new("/opt/xdg/cache");
+    let custom_runtime = Path::new("/run/user/1000");
+
+    let denylist = SandboxSpec::sensitive_read_denylist_with_env(
+        Some(home),
+        Some(custom_data),
+        Some(custom_config),
+        Some(custom_data),
+        Some(custom_cache),
+        Some(custom_runtime),
+    );
+    for expected in [
+        custom_config.join("google-chrome"),
+        custom_config.join("gh"),
+        custom_config.join("containers/auth.json"),
+        custom_data.join("keyrings"),
+        custom_data.join("Alan/Host Store"),
+        custom_data.join("Alan/System Store"),
+        custom_data.join("Alan/run"),
+        custom_cache.join("chromium"),
+        custom_runtime.join("alan"),
+    ] {
+        assert!(
+            denylist.contains(&expected),
+            "custom XDG denylist missing {}",
+            expected.display()
+        );
+    }
+    let unique = denylist.iter().collect::<BTreeSet<_>>();
+    assert_eq!(unique.len(), denylist.len());
+
+    let relative_ignored = SandboxSpec::sensitive_read_denylist_with_env(
+        Some(home),
+        None,
+        Some(Path::new("rel/config")),
+        Some(Path::new("rel/data")),
+        Some(Path::new("rel/cache")),
+        Some(Path::new("rel/run")),
+    );
+    assert_eq!(
+        relative_ignored,
+        SandboxSpec::sensitive_read_denylist_for_home(home)
+    );
+
+    let dedup_default = SandboxSpec::sensitive_read_denylist_with_env(
+        Some(home),
+        Some(&home.join(".local/share")),
+        Some(&home.join(".config")),
+        Some(&home.join(".local/share")),
+        Some(&home.join(".cache")),
+        None,
+    );
+    assert_eq!(
+        dedup_default,
+        SandboxSpec::sensitive_read_denylist_for_home(home)
+    );
 }
 
 #[test]

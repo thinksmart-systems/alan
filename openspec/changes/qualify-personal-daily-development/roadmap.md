@@ -27,6 +27,31 @@ qualification.
 | File-Native Provider Routing | Merged on `main` (`#1207`; synced & archived at [2026-11-29-add-file-native-provider-routing](../archive/2026-11-29-add-file-native-provider-routing/)) — [ADR-0065](../../../docs/adr/0065-file-native-provider-accounts-quotas-and-routing.md) (amends ADR-0061 Section 4): complete `magpie` retirement, decoupled protocol drivers vs first-party presets (`openai`, `chatgpt`, `vertex_gemini`, `openrouter`, `typesafe`, `commandcode`, `opencode_go`, `opencode_zen`, `deepseek`), `AuthStore` v2 multi-account isolation, `/mnt/llm` accounts/pools/roles routing + quota/cooldown surfaces, and `smart_approval` namespace-bound `/mnt/llm/system1` consumption | 16/16 CI green on `#1207`, `Repository Quality Gate` & `OpenSpec Current Surfaces` passing, canonical `openspec/specs/` synced and archived |
 | Deferred | Automatic input routing (`qualify-agent-input-routing` parked in place) and general mixed-Machine work (`2026-11-20-add-cognitive-model-routing` archived without sync) | Frozen deferred research outside M1–M7; requires an explicit new planning decision and standard-terminal (POSIX/VT) acceptance plan |
 
+## Open-model pilot
+
+Can a user keep working when the model changes? Explore this during preflight
+with the [local model exercise](../../../docs/harness/open-models.md). These
+are optional observations against the existing [product regression scenarios](acceptance-matrix.md#product-regression-scenarios).
+They leave the [frozen sample](frozen-sample-plan.md), delivery order and
+release gates unchanged.
+
+1. **Independent Alan (A3a, A4).** Compare two local open-weight models on
+   fresh copies of the same task. Check the tool request, the permission
+   decision and the resulting files separately. A useful next example is a
+   small public Rust repair with a failing then passing test (D1).
+2. **Continuity.** In a separate run, change the model between inputs and
+   check an earlier constraint without restating it. Distinguish a switch
+   within one Connection, a manual handoff and recovery with another provider.
+   Record where progress stops, including unavailable model selection.
+3. **External client (A3b, B1, B3).** Separately check an authorized command
+   and its exit status without an Alan model. Exercise takeover and hand-back
+   on a delegated Process. Keep simulated clients distinct from each named
+   client's registration and disconnection checks (A2).
+
+Keep failures, interventions and any remote calls in the report. A result
+may motivate a focused OpenSpec change. It adds no tasks to the formal
+daily-use count and confers no new access.
+
 ## Rules adopted by ADR-0061
 
 - Standard-terminal-native: acceptance uses ordinary POSIX/VT terminals and a real
