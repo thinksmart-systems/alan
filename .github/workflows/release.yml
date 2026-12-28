@@ -28,10 +28,11 @@ on:
 permissions:
   contents: write
 
-# Share one release pipeline concurrency group with Release Beta so Stable and
-# Beta runs do not compete for macOS runner quota simultaneously.
+# Serialize emergency full-rebuild Stable Releases without being cancelled by
+# or blocked behind rolling Beta builds, retaining `queue: max` so queued tags
+# are never discarded.
 concurrency:
-  group: release-pipeline
+  group: release-stable
   cancel-in-progress: false
   queue: max
 

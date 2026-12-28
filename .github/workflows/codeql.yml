@@ -40,14 +40,25 @@ jobs:
           set -euo pipefail
           range="$BASE..$HEAD_SHA"
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then range="$BASE...$HEAD_SHA"; fi
-          # Missing base, diff errors and schedules always run the full scan.
-          if [[ -n "$BASE" ]] && git cat-file -e "$BASE^{commit}" 2>/dev/null && git diff --quiet --no-renames "$range" -- . \
-              ':(exclude)website/**' ':(exclude).github/workflows/website.yml' \
-              ':(exclude)docs/**' ':(exclude)openspec/**' ':(exclude,top,glob)*.md'; then
+          # CodeQL's Rust autobuild analyzes the root Cargo workspace (`crates/*`).
+          # Skip the ~25m scan when a PR/push does not touch root workspace Rust
+          # inputs, while keeping `Analyze (rust)` green for branch protection.
+          # Missing base, diff errors, and scheduled runs always run the full scan.
+          if [[ "$GITHUB_EVENT_NAME" != schedule ]] && [[ -n "$BASE" ]] && git cat-file -e "$BASE^{commit}" 2>/dev/null \
+              && git diff --quiet --no-renames "$range" -- \
+                Cargo.toml Cargo.lock rust-toolchain.toml .cargo crates .github/workflows/codeql.yml; then
             echo "analyze=false" >> "$GITHUB_OUTPUT"
           else
             echo "analyze=true" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Cache Cargo registry for CodeQL build
+        if: steps.scope.outputs.analyze == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: codeql-registry
+          cache-targets: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Initialize CodeQL
         if: steps.scope.outputs.analyze == 'true'
