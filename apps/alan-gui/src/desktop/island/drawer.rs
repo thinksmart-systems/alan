@@ -1,8 +1,8 @@
-//! Anchored notification, agent list, and single-request review.
+//! Agent list and single-request review.
 
 use super::{
-    host_label_for_instance, notification,
-    yield_strip::{bind_panel_motion, render_compact_yield_strip, render_yield_triage},
+    host_label_for_instance,
+    yield_strip::{bind_panel_motion, render_yield_triage},
 };
 use crate::{
     components::*,
@@ -471,23 +471,8 @@ fn drive_exit(
     ));
 }
 
-/// Anchored Island overlay rendered directly beneath the centered Dynamic Island.
-///
-/// Mutually exclusive between Mode A (Compact Floating Yield Strip when the
-/// expanded drawer is closed and an undismissed background Yield is pending)
-/// and Mode B (Expanded Minimalist Island Drawer when `agents_monitor` is open).
 pub(crate) fn island_overlay(store: Store) -> View {
     let d = store.desktop;
-    let dismissed = signal(Vec::<String>::new());
-    let pending = computed(move || store.background_attention());
-    effect(move || {
-        pending.with(|items| {
-            let pending_id = |id: &String| items.iter().any(|a| a.identity() == *id);
-            if !dismissed.with_untracked(|ids| ids.iter().all(pending_id)) {
-                dismissed.update(|ids| ids.retain(pending_id));
-            }
-        });
-    });
     let want_drawer = computed(move || d.agents_monitor.get());
     // A disappearing request must not expose the next request under the pointer.
     effect(move || {
@@ -527,52 +512,14 @@ pub(crate) fn island_overlay(store: Store) -> View {
         }
     });
 
-    let current = computed(move || {
-        pending.with(|items| dismissed.with(|hidden| notification(items, hidden).cloned()))
-    });
-    let want_strip = computed(move || current.with(Option::is_some) && !want_drawer.get());
-    let mounted_strip = signal(want_strip.get_untracked());
-    let strip_progress = animated_value(if want_strip.get_untracked() { 1.0 } else { 0.0 });
-    let strip_gen = stored(0u64);
-    let strip_prev = stored(want_strip.get_untracked());
-
-    effect(move || {
-        let open = want_strip.get();
-        let drawer_opening = want_drawer.get();
-        let prev = strip_prev.with(|p| *p);
-        if open == prev {
-            return;
-        }
-        strip_prev.replace(open);
-        if open {
-            strip_gen.with(|g| *g = g.wrapping_add(1));
-            mounted_strip.set(true);
-            drive_enter(&strip_progress);
-        } else if drawer_opening {
-            // Immediate handoff into Mode B so YIELD_* parts never mount twice.
-            strip_gen.with(|g| *g = g.wrapping_add(1));
-            strip_progress.set(0.0);
-            mounted_strip.set(false);
-        } else {
-            drive_exit(&strip_progress, mounted_strip, strip_gen, want_strip);
-        }
-    });
-
-    let mode_a = when(
-        move || mounted_strip.get(),
-        move || render_compact_yield_strip(store, dismissed, current, strip_progress, want_strip),
-    );
-    let mode_b = when(
-        move || mounted_drawer.get(),
-        move || render_expanded_drawer(store, drawer_progress, want_drawer),
-    );
-
     view()
         .absolute()
         .inset_0()
         .pointer_events(PointerEvents::BoxNone)
-        .child(mode_b)
-        .child(mode_a)
+        .child(when(
+            move || mounted_drawer.get(),
+            move || render_expanded_drawer(store, drawer_progress, want_drawer),
+        ))
 }
 
 #[cfg(test)]

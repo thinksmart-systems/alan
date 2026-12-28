@@ -269,6 +269,7 @@ impl Store {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn background_attention(&self) -> Vec<crate::state::Attention> {
         let inline_ids: std::collections::HashSet<String> = self
             .inline_attention()

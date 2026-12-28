@@ -79,8 +79,8 @@ Submitting a prompt from the Composer SHALL immediately render the user's messag
 
 #### Scenario: A background Agent needs a decision
 - **WHEN** a background request appears
-- **THEN** its compact Yield strip floats anchored directly beneath the centered Dynamic Island without resizing windows, overlapping the top-left of the first tile, or moving the Dock
-- **AND** dismissing the strip leaves the decision pending and the Dynamic Island pending count visible
+- **THEN** the Dynamic Island updates its pending count without covering content, opening a window, moving the Dock or changing focus
+- **AND** pending decisions remain available through the count until resolved
 
 #### Scenario: Controls change during handoff
 - **WHEN** the single-row tag needs more space than the default or dragged width
@@ -238,9 +238,7 @@ The Composer SHALL present one primary action and keep interruption accessible. 
 
 #### Scenario: Unified Island Drawer triages Yields in place and lists Agents in flat rows
 - **WHEN** a background Agent on another Host or hidden Namespace emits a blocking Yield while the Island Drawer is collapsed
-- **THEN** a compact floating notification beneath Alan previews one undismissed background request, identifies its origin, and offers Review and Dismiss
-- **AND** six seconds without hover or keyboard focus folds that batch of previews into the pending count without submitting a response or hiding newly arrived requests
-- **AND** changing the local Shelf selection cannot change the background preview
+- **THEN** the global count includes the Agent once, and selecting Needs you exposes the origin and request for review
 - **AND** Review replaces the list with the selected request, Back restores the list, and Jump explicitly navigates to its Agent
 - **AND** if the selected request expires or is withdrawn, the drawer returns to the list. A stale action cannot answer another request or deliver a steering note
 - **AND** approving, denying, or answering a request preserves the active tile, Namespace and Composer draft, with the same typing guard for approval as the local decision panel
