@@ -13,6 +13,7 @@ pub struct Choice {
     pub name: String,
     pub title: String,
     pub destination: Destination,
+    pub persistent: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,6 +57,11 @@ impl Catalog {
                     .filter(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
                     .unwrap_or(name);
                 let mut item = Choice {
+                    persistent: match record["persistence"].as_str() {
+                        Some("persistent") => Some(true),
+                        Some("one_off") => Some(false),
+                        _ => None,
+                    },
                     root: self.root.clone(),
                     name: name.into(),
                     title: title.into(),

@@ -72,3 +72,9 @@
 - **WHEN** the user selects a row
 - **THEN** compact groups expose human-readable task names and reserve a second line for actionable context
 - **AND** details replace the list in a narrow monitor and sit alongside it at 500 pt or more. A deliberate Go to Agent or Jump changes work
+
+#### Scenario: Distinguish delegation from a Workstream
+- **WHEN** the Root Agent delegates an ordinary task, a persistent Workstream and a one-off task while another Agent needs attention
+- **THEN** the pending item stays first and each live Agent contributes one row and one count
+- **AND** show an observed parent separately from a current Workstream association, with explicit navigation to that parent
+- **AND** missing or ambiguous ownership, inactive history, and independent processes sharing the same host do not establish a relationship or add live counts

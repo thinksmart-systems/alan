@@ -141,6 +141,7 @@ mod tests {
                 i.snap.project_root = Some(root.clone());
                 i.snap.observed = Some(std::time::Instant::now());
                 i.snap.work.push(Choice {
+                    persistent: Some(true),
                     root,
                     name: "docs".into(),
                     title: "Review".into(),

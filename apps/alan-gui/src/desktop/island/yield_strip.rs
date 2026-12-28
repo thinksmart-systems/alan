@@ -11,16 +11,19 @@ use nsh_ui_sdk::{ButtonParts, DisclosureParts, StatusParts, use_part};
 
 fn request_source(store: Store, att: &Attention) -> String {
     let name = store.instances.with(|list| {
-        list.iter()
-            .find(|i| i.key() == att.key)
-            .and_then(|i| i.snap.processes.iter().find(|p| p.agent_path == att.agent))
-            .map(|p| p.title.trim())
-            .filter(|s| {
-                !s.is_empty()
-                    && !matches!(*s, "Root" | "root" | "Agent" | "Subagent" | "Process")
-                    && *s != att.instance_label
+        crate::desktop::agents_monitor::project_agents(list)
+            .into_iter()
+            .find(|e| e.instance_key == att.key && e.agent_path == att.agent)
+            .map(|e| {
+                let relation = e.relationship();
+                let name = crate::state::preview(e.display_title(), 32);
+                if relation.is_empty() {
+                    name
+                } else {
+                    format!("{name} · {relation}")
+                }
             })
-            .map(|title| crate::state::preview(title, 32))
+            .filter(|s| s != &att.instance_label)
     });
     let location = match host_label_for_instance(store, &att.key) {
         Some(host) => format!("{host} · {}", att.instance_label),
