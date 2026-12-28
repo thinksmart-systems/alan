@@ -3,7 +3,9 @@
 ## Purpose
 Defines foreground invocation ownership of an alan9 instance, file-proven
 readiness, per-invocation boot identity, and production composition.
+
 ## Requirements
+
 ### Requirement: Each foreground invocation owns its alan9 instance
 Each host user/channel SHALL run at most one canonical `alan9` instance bound
 to a well-known local `aP` runtime directory (`namespace.ap.sock` + single-owner
@@ -171,3 +173,20 @@ Root SHALL draft scheduled `WorkflowManifest` definitions conversationally and i
 - **WHEN** a Stateful Cron Stream triggers while an interactive `alan` session holds the target stream's lease lock
 - **THEN** the scheduled run exits cleanly without mutating the checkpoint and records a contention notice in `inbox/`
 
+### Requirement: Independent recovery binds one authorized project inside the canonical Host
+
+The Host SHALL accept scoped continuation only for an explicit durable
+source and a currently authorized, matching project. The Host SHALL prevent
+duplicate admission of the same recovery request and SHALL keep the shared
+Root and siblings unchanged.
+
+#### Scenario: Selection races a grant or ownership change
+
+- **WHEN** the source becomes active or the project binding no longer matches before admission
+- **THEN** the Host declines continuation and releases provisional resources without admitting work
+
+#### Scenario: A recovery reply disappears
+
+- **WHEN** the client loses the response after a scoped Process was created
+- **THEN** reconciliation identifies the original operation or reports an unconfirmed result
+- **AND** reconnection does not open another Process or replay a turn

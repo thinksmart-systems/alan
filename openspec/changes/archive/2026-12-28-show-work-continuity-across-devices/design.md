@@ -14,9 +14,9 @@ a reliable link stays separate. Never turn an ad hoc Agent into a named stream.
 | Which results still hold? | Owner's goal revision, current grant revision, artifact evidence or test inputs, external receipt under the original operation | Retain the historical verdict. Missing, changed or uncheckable inputs cannot be green |
 | What needs me? | Fresh AgentFS requests, explicit grant requests, outstanding investigations | Count decisions separately from paused work, information and unresolved outcomes |
 
-Use [AgentFS snapshots and offsets](../../specs/agent-runtime-ui-file-surfaces/spec.md),
-[owner-defined goals](../../specs/project-artifact-goals/spec.md) and existing
-[attachment leases](../../specs/remote-access-service/spec.md#L68-L91).
+Use [AgentFS snapshots and offsets](../../../specs/agent-runtime-ui-file-surfaces/spec.md),
+[owner-defined goals](../../../specs/project-artifact-goals/spec.md) and existing
+[attachment leases](../../../specs/remote-access-service/spec.md#L68-L91).
 On reconnect hydrate current files, resume authorized streams at valid
 offsets and recheck the target identity. Discard mixed-boot reads. If a
 revision changes mid-read, retry a bounded read or mark the affected section
