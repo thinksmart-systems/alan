@@ -314,6 +314,9 @@ pub(crate) fn filter_agents(entries: &[AgentEntry], filter: MonitorFilter) -> Ve
 fn parent_agent(inst: &Instance, path: &str) -> Option<(String, String)> {
     let snap = &inst.snap;
     let child = snap.processes.iter().find(|n| n.agent_path == path)?;
+    if child.status != "running" {
+        return None;
+    }
     let mut seen = std::collections::HashSet::from([child.pid]);
     let mut next = child.parent_pid;
     let mut parent = None;
@@ -345,6 +348,21 @@ fn parent_agent(inst: &Instance, path: &str) -> Option<(String, String)> {
         next = node.parent_pid;
     }
     parent
+}
+
+/// The turn status describes this Agent's own work, not its siblings.
+pub(crate) fn running_children(inst: &Instance) -> usize {
+    if !inst.snap_current() || !crate::activity::fresh(inst.snap.peers_observed) {
+        return 0;
+    }
+    inst.snap
+        .peers
+        .iter()
+        .filter(|p| {
+            p.activity == Activity::Running
+                && parent_agent(inst, &p.path).is_some_and(|(parent, _)| parent == inst.snap.agent)
+        })
+        .count()
 }
 
 fn build_entry(inst: &Instance, agent_path: &str, proc_title: &str) -> AgentEntry {
@@ -671,6 +689,18 @@ mod tests {
                 .expect("live row")
         };
         assert_eq!(summarize(std::slice::from_ref(&i)).total, 4);
+        i.snap.peers = (2..=4)
+            .map(|pid| Peer {
+                path: format!("/agent/{pid}"),
+                activity: Activity::Running,
+                ..Default::default()
+            })
+            .collect();
+        assert_eq!(running_children(&i), 1);
+        let mut leaf = i.clone();
+        leaf.agent = Some("/agent/3".into());
+        leaf.snap.agent = "/agent/3".into();
+        assert_eq!(running_children(&leaf), 0);
         assert_eq!(lookup(&i, 1).relationship(), "Root");
         let child = lookup(&i, 2);
         assert_eq!(child.relationship(), "↳ Root · Workstream");

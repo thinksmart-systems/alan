@@ -53,6 +53,7 @@ impl QuitSnapshotTracker {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RestoreSlotStatus {
     Restoring,
+    Reconnected,
     Failed { message: String, dir_exists: bool },
 }
 
@@ -204,6 +205,8 @@ impl Store {
             slots.push(RestoreSlot {
                 id: slot_id.clone(),
                 meta: RestoreSlotMeta {
+                    draft_only: false,
+                    view: self.session_view(inst, &inst.snap.root_agent),
                     project_key,
                     project_dir,
                     session_scope: None,
@@ -256,6 +259,8 @@ impl Store {
             slots.push(RestoreSlot {
                 id: slot_id.clone(),
                 meta: RestoreSlotMeta {
+                    draft_only: false,
+                    view: self.session_view(inst, &agent_path),
                     project_key,
                     project_dir,
                     rollout_id,
@@ -285,16 +290,35 @@ impl Store {
         unresolved.sort_by(|a, b| a.id.cmp(&b.id));
         for mut pending in unresolved {
             let slot_id = format!("slot-{}", slots.len());
+            let Some(active) = self.refresh_recovery_view(&mut pending, &instances) else {
+                continue;
+            };
+            if active {
+                focused_slot = Some(slot_id.clone());
+            }
             pending.id = slot_id;
             slots.push(pending);
         }
 
+        for draft_text in self.copied_drafts() {
+            slots.push(RestoreSlot {
+                id: format!("slot-{}", slots.len()),
+                meta: RestoreSlotMeta {
+                    draft_only: true,
+                    shutdown_verified: true,
+                    ..Default::default()
+                },
+                draft_text,
+            });
+        }
+        slots.sort_by_key(|slot| slot.meta.view.as_ref().map_or(usize::MAX, |v| v.position));
         if focused_slot.is_none() {
             focused_slot = slots.first().map(|s| s.id.clone());
         }
 
         (
             SessionSnapshot {
+                layout: self.session_layout(),
                 saved_at_unix: SessionSnapshot::now_unix(),
                 clean_shutdown: false,
                 focused_slot,
@@ -313,7 +337,14 @@ impl Store {
             clear_snapshot();
             return;
         }
-        let (snapshot, boot_to_slot) = self.build_session_snapshot();
+        let (mut snapshot, boot_to_slot) = self.build_session_snapshot();
+        if (crate::LAUNCH_OPEN.get().is_some()
+            || crate::LAUNCH_ATTACH.get().is_some()
+            || crate::LAUNCH_SETTINGS.get().is_some())
+            && let Some(previous) = load_snapshot()
+        {
+            snapshot.keep_unopened_drafts(previous);
+        }
         self.quit_snapshot_slots.with(|t| {
             t.boot_to_slot = boot_to_slot;
             t.failed_slots.clear();
@@ -458,27 +489,36 @@ impl Store {
         if !self.reopen_on_launch.get_untracked() {
             return false;
         }
-        if crate::LAUNCH_OPEN.get().is_some()
-            || crate::LAUNCH_ATTACH.get().is_some()
-            || crate::LAUNCH_SETTINGS.get().is_some()
-        {
+        if crate::LAUNCH_SETTINGS.get().is_some() {
             return false;
         }
         let Some(snapshot) = load_snapshot() else {
             return false;
         };
+        if crate::LAUNCH_OPEN.get().is_some() || crate::LAUNCH_ATTACH.get().is_some() {
+            self.restore_monitor_layout(&snapshot.layout);
+            return false;
+        }
         clear_snapshot();
         self.begin_restore_snapshot(snapshot)
     }
 
     /// Queue a `SessionSnapshot` for automatic bounded-concurrency restoration.
-    pub(crate) fn begin_restore_snapshot(&self, snapshot: SessionSnapshot) -> bool {
+    pub(crate) fn begin_restore_snapshot(&self, mut snapshot: SessionSnapshot) -> bool {
+        self.restore_monitor_layout(&snapshot.layout);
         if snapshot.slots.is_empty() {
             return false;
         }
+        snapshot.slots.retain(|s| {
+            if s.meta.draft_only && !s.draft_text.is_empty() {
+                self.copy_recovery_draft(s.draft_text.clone());
+            }
+            !s.meta.draft_only
+        });
         let focused_id = snapshot
             .focused_slot
             .clone()
+            .filter(|id| snapshot.slots.iter().any(|s| s.id == *id))
             .or_else(|| snapshot.slots.first().map(|s| s.id.clone()));
 
         let mut ordered = Vec::with_capacity(snapshot.slots.len());
@@ -497,6 +537,8 @@ impl Store {
         if let Some(fid) = &focused_id {
             self.open_tile(Target::RestoringSlot(fid.clone()), false);
         }
+
+        self.restore_card_layout(&snapshot);
 
         // Prioritize focused slot first so the active workspace becomes ready fastest.
         if let Some(fid) = &focused_id
@@ -568,21 +610,17 @@ impl Store {
                 "Continue from the saved recording in a new Agent. Your draft will stay unsent."
                     .to_string()
             }
-            Some(rollout_id) => format!(
-                "Rollout `{rollout_id}` cannot be resumed inside the shared canonical host yet. Start Fresh to open a new Workstream in this project."
-            ),
-            None => {
-                "Saved rollout ID was unavailable before quit. Start Fresh to open a new session."
-                    .into()
-            }
+            _ if slot.draft_text.trim().is_empty() => "The original Agent is unavailable. Start fresh to continue in this project.".into(),
+            _ => "The original Agent is unavailable. Copy your unsent draft to a new chat to keep working.".into(),
         };
-        // Fail closed rather than opening a fresh session and pretending the rollout restored.
         self.mark_restore_failed(&slot_id, message, true);
     }
 
     fn mark_restore_failed(&self, slot_id: &str, message: String, dir_exists: bool) {
         self.restore_slots.update(|map| {
-            if let Some(entry) = map.get_mut(slot_id) {
+            if let Some(entry) = map.get_mut(slot_id)
+                && entry.status == RestoreSlotStatus::Restoring
+            {
                 entry.status = RestoreSlotStatus::Failed {
                     message,
                     dir_exists,
@@ -599,10 +637,11 @@ impl Store {
     }
 
     pub(crate) fn finish_continuation(&self, id: &str, boot: &str, agent: &str) {
-        let Some(slot) = self
-            .restore_slots
-            .with_untracked(|map| map.get(id).map(|entry| entry.slot.clone()))
-        else {
+        let Some(slot) = self.restore_slots.with_untracked(|map| {
+            map.get(id)
+                .filter(|entry| entry.status != RestoreSlotStatus::Reconnected)
+                .map(|entry| entry.slot.clone())
+        }) else {
             return;
         };
         if !slot.draft_text.is_empty() {
@@ -743,7 +782,7 @@ pub(crate) fn reopen_toggle_row(store: Store, compact: bool) -> View {
             .on_press(toggle)
             .child(check_box)
             .child(body(
-                "Reopen workspaces as Start Fresh recovery cards on next launch",
+                "Reopen workspace views or recovery cards on next launch",
             ))
     } else {
         button_sized(
@@ -787,7 +826,9 @@ pub(crate) fn render_restoring_tile(store: Store, slot_id: String) -> View {
                 let sid = sid_r.clone();
                 let label = store
                     .restore_slots
-                    .with_untracked(|m| m.get(&sid).map(|e| project_label(&e.slot.meta.project_dir)))
+                    .with_untracked(|m| {
+                        m.get(&sid).map(|e| project_label(&e.slot.meta.project_dir))
+                    })
                     .unwrap_or_else(|| "Workspace".into());
                 let path_text = store
                     .restore_slots
@@ -797,19 +838,20 @@ pub(crate) fn render_restoring_tile(store: Store, slot_id: String) -> View {
                     })
                     .unwrap_or_default();
                 card()
-                    .w(px(420.0))
+                    .w_full()
+                    .max_w(px(420.0))
                     .p(px(20.0))
                     .gap(px(12.0))
                     .child(title(format!("Restoring {label}…")))
                     .child(mono_small(path_text).truncate())
                     .child(small(
-                        "Reopening latest checkpoint in idle state. Nothing interrupted will run automatically.",
+                        "Checking the previous workspace. Nothing is sent automatically.",
                     ))
                     .child(
                         row()
                             .justify_end()
                             .child(button("Cancel", Tone::Quiet, move || {
-                                store.dismiss_restore_slot(&sid);
+                                store.request_dismiss_slot(&sid, false);
                             })),
                     )
             },
@@ -825,7 +867,7 @@ pub(crate) fn render_restoring_tile(store: Store, slot_id: String) -> View {
             },
             move || {
                 let sid = sid_f.clone();
-                let (label, path_text, message, dir_exists) = store
+                let (label, path_text, message, dir_exists, resumable, draft) = store
                     .restore_slots
                     .with_untracked(|m| {
                         m.get(&sid).map(|e| match &e.status {
@@ -837,34 +879,50 @@ pub(crate) fn render_restoring_tile(store: Store, slot_id: String) -> View {
                                 e.slot.meta.project_dir.display().to_string(),
                                 message.clone(),
                                 *dir_exists,
+                                *dir_exists
+                                    && e.slot.meta.session_scope.is_some()
+                                    && e.slot.meta.rollout_id.is_some(),
+                                e.slot.draft_text.clone(),
                             ),
-                            RestoreSlotStatus::Restoring => {
-                                (String::new(), String::new(), String::new(), false)
-                            }
+                            _ => Default::default(),
                         })
                     })
                     .unwrap_or_default();
-                let resumable = store.restore_slots.with_untracked(|map|map.get(&sid).is_some_and(|e|e.slot.meta.session_scope.is_some() && e.slot.meta.rollout_id.is_some()));
                 let sid_resume = sid.clone();
                 let sid_fresh = sid.clone();
                 let sid_dismiss = sid;
-                let mut actions = row().gap(px(8.0)).justify_end();
-                if dir_exists && resumable {
-                    actions = actions.child(button("Continue",Tone::Primary,move ||store.continue_saved(&sid_resume)));
+                let mut actions = row().flex_wrap().gap(px(8.0)).justify_end();
+                let mut tone = Tone::Primary;
+                if resumable {
+                    actions = actions.child(button("Continue", tone, move || {
+                        store.continue_saved(&sid_resume)
+                    }));
+                    tone = Tone::Plain;
+                }
+                if !draft.trim().is_empty() {
+                    actions = actions.child(button("Copy to draft", tone, move || {
+                        store.copy_recovery_draft(draft.clone())
+                    }));
+                    tone = Tone::Quiet;
                 }
                 if dir_exists {
-                    actions = actions.child(button("Start Fresh", Tone::Quiet, move || {
-                        store.start_fresh_from_restore_slot(&sid_fresh);
+                    actions = actions.child(button("Start Fresh", tone, move || {
+                        store.request_dismiss_slot(&sid_fresh, true);
                     }));
                 }
                 actions = actions.child(button("Dismiss", Tone::Quiet, move || {
-                    store.dismiss_restore_slot(&sid_dismiss);
+                    store.request_dismiss_slot(&sid_dismiss, false);
                 }));
                 card()
-                    .w(px(420.0))
+                    .w_full()
+                    .max_w(px(420.0))
                     .p(px(20.0))
                     .gap(px(12.0))
-                    .child(title(if resumable {format!("Resume {label}?")} else {format!("Could not restore {label}")}))
+                    .child(title(if resumable {
+                        format!("Resume {label}?")
+                    } else {
+                        format!("Could not restore {label}")
+                    }))
                     .child(mono_small(path_text).truncate())
                     .child(body(message))
                     .child(actions)

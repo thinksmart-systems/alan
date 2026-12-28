@@ -30,6 +30,14 @@ fn scope_changes_and_cancelled_setup_never_submit_the_first_task() {
         let restored = d.board.get().active.expect("recovered draft");
         assert_ne!(restored, id);
         assert_eq!(d.blank_text.get()[&restored], "retry");
+        store.copy_recovery_draft("copied".into());
+        let copy = d.active_id().unwrap();
+        d.blank_text.update(|m| {
+            m.insert(copy, "edited".into());
+        });
+        assert_eq!(store.copied_drafts(), ["edited"]);
+        store.dismiss(copy, true);
+        assert!(store.copied_drafts().is_empty());
         assert_eq!(d.blank_text.get()[&id], "!pwd");
     });
 }

@@ -171,6 +171,26 @@ fn agent_detail(store: Store, entry: AgentEntry) -> impl IntoElement {
         .child(title(entry.display_title().to_owned()))
         .child(small(location))
         .child(path(entry.agent_path.clone()));
+    // Keep the click targets in place as the live catalog or preview refreshes.
+    let visit = |label, id, path: String| {
+        let key = entry.instance_key.clone();
+        button_sized(label, Tone::Plain, BtnSize::Xs, move || {
+            store.visit_monitored_agent(&key, &path)
+        })
+        .test_id(id)
+    };
+    let mut nav = row().gap(px(6.)).flex_wrap().child(visit(
+        "Go to Agent ↗",
+        "alan.monitor.visit",
+        entry.agent_path.clone(),
+    ));
+    if let Some((path, _)) = &entry.parent {
+        nav = nav.child(visit("Go to parent ↗", "alan.monitor.parent", path.clone()));
+    }
+    body = body.child(nav);
+    if let Some((parent, name)) = &entry.parent {
+        body = body.child(small(format!("Subagent of {name} · {parent}")));
+    }
     if entry.path_badge == "root" {
         body = body.child(small("Root Agent"));
     }
@@ -192,35 +212,13 @@ fn agent_detail(store: Store, entry: AgentEntry) -> impl IntoElement {
             body = body.child(small(stream.clone()));
         }
     }
-    if let Some((parent, name)) = entry.parent.clone() {
-        let key = entry.instance_key.clone();
-        body = body
-            .child(small(format!("Subagent of {name} · {parent}")))
-            .child(
-                row().child(
-                    button_sized("Go to parent ↗", Tone::Plain, BtnSize::Xs, move || {
-                        store.visit_monitored_agent(&key, &parent);
-                    })
-                    .test_id("alan.monitor.parent"),
-                ),
-            );
-    }
     body = body
         .child(divider_h())
         .child(crate::components::body(format_agent_activity_line(&entry)));
     if let Some(action) = primary_action {
         body = body.child(row().child(action));
     }
-    scroll().flex_1().min_h(px(0.)).child(
-        body.child(
-            row().child(
-                button_sized("Go to Agent ↗", Tone::Plain, BtnSize::Xs, move || {
-                    store.visit_monitored_agent(&entry.instance_key, &entry.agent_path);
-                })
-                .test_id("alan.monitor.visit"),
-            ),
-        ),
-    )
+    scroll().flex_1().min_h(px(0.)).child(body)
 }
 
 fn render_agent_row(
@@ -265,7 +263,7 @@ fn render_agent_row(
         context
     };
     let mut line_one = row().gap(px(6.)).min_w(px(0.)).child(
-        small(name)
+        small(name.clone())
             .text_color(ink::text)
             .font_weight(FontWeight::MEDIUM)
             .flex_1()
@@ -315,7 +313,7 @@ fn render_agent_row(
         .role(AccessibilityRole::Button)
         .test_id(&format!("alan.monitor.row.{}.{}", key.0, key.1))
         .label(row_a11y_label)
-        .tooltip(hint(entry.title))
+        .tooltip(hint(name))
         .on_press(move || {
             store.desktop.monitor_order.set(None);
             if entry.state == AgentState::NeedsYou {
@@ -359,7 +357,17 @@ fn render_agent_row(
 pub(crate) fn monitor_content(store: Store, id: u64) -> View {
     let active_filter = store.desktop.monitor_filter;
     let detail = store.desktop.monitor_detail;
-    let all_entries = computed(move || store.instances.with(|list| project_agents(list)));
+    let all_entries = computed(move || {
+        let mut entries = store.instances.with(|list| project_agents(list));
+        for e in &mut entries {
+            if e.display_title() == e.path_badge
+                && let Some(label) = store.agent_project_label(&e.instance_key, &e.agent_path)
+            {
+                e.title = format!("{label} · {}", e.path_badge);
+            }
+        }
+        entries
+    });
     let summary = computed(move || all_entries.with(|list| MonitorSummary::from_entries(list)));
 
     let visible = computed(move || {

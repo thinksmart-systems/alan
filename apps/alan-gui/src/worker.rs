@@ -58,7 +58,7 @@ pub enum Intent {
     Namespace {
         key: Key,
         path: String,
-        seq: u64,
+        reply: tokio::sync::oneshot::Sender<crate::desktop::PageContent>,
     },
     ReferenceTargets {
         key: Key,
@@ -154,11 +154,6 @@ pub enum Update {
         key: Key,
         message: String,
         ok: bool,
-    },
-    Namespace {
-        key: Key,
-        seq: u64,
-        page: crate::desktop::PageContent,
     },
     InputEnded {
         key: Key,
@@ -610,9 +605,8 @@ async fn refresh_loop(
                             let _ = reply.send(agents);
                         });
                     }
-                    Intent::Namespace{path,seq,..}=>{
-                        let page=crate::desktop::read_page(session,&path,agent).await;
-                        let _=updates.send(Update::Namespace{key:key.into(),seq,page});
+                    Intent::Namespace { path, reply, .. } => {
+                        let _ = reply.send(crate::desktop::read_page(session, &path, agent).await);
                     }
                     Intent::Browser(cmd) => ap_client::handle_intent(session, cmd, dirty, updates).await,
                     Intent::Quartermaster(cmd) => {

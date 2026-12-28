@@ -142,7 +142,7 @@ pub(super) fn destinations_for_key(
 }
 
 impl Store {
-    fn reference_targets(
+    pub(in crate::desktop) fn reference_targets(
         &self,
         key: &str,
         path: String,

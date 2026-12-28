@@ -12,6 +12,7 @@ mod menu;
 mod mini;
 mod monitor;
 mod namespace;
+mod recovery_layout;
 #[cfg(test)]
 mod restore_tests;
 pub(crate) mod scope;
@@ -51,6 +52,7 @@ pub(crate) struct Desktop {
     monitor_order: Signal<Option<island::OrderInspection>>,
     pub monitor_detail: Signal<Option<(String, String)>>,
     monitor_return: Signal<Option<monitor::ReturnTo>>,
+    first_census: Stored<bool>,
     scroll_request: Stored<Option<f32>>,
     pub monitor_filter: Signal<agents_monitor::MonitorFilter>,
     pub scope: Signal<scope::NamespaceScope>,
@@ -143,6 +145,7 @@ impl Desktop {
             monitor_order: signal(None),
             monitor_detail: signal(None),
             monitor_return: signal(None),
+            first_census: stored(true),
             scroll_request: stored(None),
             monitor_filter: signal(agents_monitor::MonitorFilter::All),
             scope: signal(scope::NamespaceScope::All),
@@ -479,7 +482,11 @@ impl Store {
                 .collect()
         });
         for id in ids {
-            self.desktop.board.update(|b| b.dismiss(id, true));
+            if matches!(target, Target::RestoringSlot(_)) {
+                self.dismiss(id, true);
+            } else {
+                self.desktop.board.update(|b| b.dismiss(id, true));
+            }
         }
     }
 
@@ -804,6 +811,9 @@ impl Store {
         {
             self.finish_welcome();
             return;
+        }
+        if let Target::RestoringSlot(slot) = surface::target(*self, id) {
+            return self.request_dismiss_slot(&slot, false);
         }
         let has_blank_text = self
             .desktop
