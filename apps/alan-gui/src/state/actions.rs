@@ -761,6 +761,18 @@ impl Store {
                         i.output_watermark = i.output_watermark.max(wm);
                     }
                     if i.apply_snapshot(*snap, epoch) {
+                        if i.snap.agent != i.snap.root_agent {
+                            self.quit_snapshot_slots.with(|t| {
+                                let target = (key.clone(), i.snap.agent.clone());
+                                if let Some(receipt) = i.snap.history.as_ref().and_then(|h| {
+                                    h.session_scope.clone().zip(h.current_rollout_id.clone())
+                                }) {
+                                    t.scoped.insert(target, receipt);
+                                } else {
+                                    t.scoped.remove(&target);
+                                }
+                            });
+                        }
                         cleared = Some(i.output_watermark);
                         if !i.snap.messages.is_empty() || i.snap.child_issue.is_some() {
                             ready_agent = Some(i.snap.agent.clone());

@@ -130,9 +130,16 @@ pub(super) struct Page {
     content: PageContent,
 }
 
-pub(crate) async fn read_page(s: &Session, path: &str) -> PageContent {
-    async fn read(s: &Session, path: &str) -> anyhow::Result<PageContent> {
+pub(crate) async fn read_page(s: &Session, path: &str, agent: &str) -> PageContent {
+    async fn read(s: &Session, path: &str, agent: &str) -> anyhow::Result<PageContent> {
         if path == HISTORY {
+            let scoped;
+            let path = if agent == s.root_agent().await? {
+                HISTORY
+            } else {
+                scoped = format!("{agent}/machine/ui/history");
+                &scoped
+            };
             let bytes = s
                 .shell
                 .read_range_bounded(path, 0, None, 2 * 1024 * 1024, Duration::from_secs(4))
@@ -150,7 +157,7 @@ pub(crate) async fn read_page(s: &Session, path: &str) -> PageContent {
         }
         Ok(PageContent::File(s.read_preview(path).await?))
     }
-    read(s, path)
+    read(s, path, agent)
         .await
         .unwrap_or_else(|e| PageContent::Error(e.to_string()))
 }
@@ -293,54 +300,87 @@ impl Store {
     pub(crate) fn independent(&self, resume: Option<(String, String)>) {
         let store = *self;
         store.desktop.menu.set(None);
+        if let Some((key, id)) = resume {
+            if let Some((dir, selection)) = store.history_selection(&key, &id) {
+                store.launch_independent_in(dir, Some(selection));
+            } else {
+                store.toast.set(Some((
+                    "History scope changed. Refresh the catalog.".into(),
+                    false,
+                )));
+            }
+            return;
+        }
         let Some(dir) = store
             .focused()
             .and_then(|i| i.project_dir)
             .or_else(|| store.focused_project().map(|p| p.canonical_root_path))
         else {
-            if resume.is_none() {
-                self.pick_project_for(crate::state::ProjectAction::NewInstance);
-            } else {
-                self.toast
-                    .set(Some(("Open this project in Alan first".into(), false)));
-            }
+            self.pick_project_for(crate::state::ProjectAction::NewInstance);
             return;
         };
-        if let Some((key, id)) = &resume
-            && !store.can_resume(key, &dir, id)
-        {
-            store.toast.set(Some((
-                "History scope changed. Refresh the catalog.".into(),
-                false,
-            )));
-            return;
-        }
-        store.launch_independent_in(dir, resume.map(|(_, id)| id));
+        store.launch_independent_in(dir, None);
     }
 
-    pub(crate) fn launch_independent_in(&self, dir: std::path::PathBuf, _resume: Option<String>) {
-        self.spawn_project_host(
+    pub(crate) fn launch_independent_in(
+        &self,
+        dir: std::path::PathBuf,
+        resume: Option<crate::client::ResumeSelection>,
+    ) {
+        self.launch_project_session(
             dir,
             LaunchMode::Fresh,
             Posture::Governed,
             vec![],
             None,
             None,
+            None,
+            resume,
         );
     }
-    fn can_resume(&self, key: &str, dir: &Path, id: &str) -> bool {
-        let live = self.focused().is_some_and(|i| {
-            i.key() == key && i.link == Link::Live && i.project_dir.as_deref() == Some(dir)
-        });
-        live && self.desktop.pages.with(|pages| {
-            let Some(Page {
-                content: PageContent::History(catalog),
-                ..
-            }) = pages.get(key)
-            else {
-                return false;
+    fn history_selection(
+        &self,
+        key: &str,
+        id: &str,
+    ) -> Option<(std::path::PathBuf, crate::client::ResumeSelection)> {
+        let inst = self.focused().filter(|i| {
+            i.key() == key
+                && i.link == Link::Live
+                && i.snap_current()
+                && crate::activity::fresh(i.snap.observed)
+        })?;
+        let history = inst.snap.history.as_ref()?;
+        let scope = history.session_scope.as_ref()?;
+        let dir = self.scoped_workstreams.with(|list| {
+            list.iter()
+                .find(|(boot, path, _, _)| boot == key && path == &inst.snap.agent)
+                .map(|item| item.2.clone())
+        })?;
+        self.desktop.pages.with(|pages| {
+            let PageContent::History(catalog) = &pages.get(key)?.content else {
+                return None;
             };
-            catalog.resumable(id)
+            (catalog.active_project_fingerprint.as_ref() == Some(scope)
+                && catalog.current_rollout_id == history.current_rollout_id
+                && catalog.resumable(id))
+            .then(|| {
+                (
+                    dir,
+                    crate::client::ResumeSelection {
+                        boot: Some(key.into()),
+                        grants: self.quit_snapshot_slots.with(|t| {
+                            t.mounts
+                                .get(&(key.into(), inst.snap.agent.clone()))
+                                .cloned()
+                                .unwrap_or_default()
+                        }),
+                        request_id: String::new(),
+                        scope: scope.clone(),
+                        source: id.into(),
+                        slot: None,
+                    },
+                )
+            })
         })
     }
 }
@@ -682,9 +722,8 @@ fn history(store: Store, key: String, catalog: Catalog) -> View {
                         l.iter()
                             .find(|e| Some(&e.rollout_id) == selected.get().as_ref())
                             .map(|e| {
-                                let available = instance(store, &key)
-                                    .and_then(|i| i.project_dir)
-                                    .is_some_and(|dir| store.can_resume(&key, &dir, &e.rollout_id));
+                                let available =
+                                    store.history_selection(&key, &e.rollout_id).is_some();
                                 (e.clone(), available, owner(store, &key, &e.rollout_id))
                             })
                             .into_iter()
@@ -734,12 +773,12 @@ fn history(store: Store, key: String, catalog: Catalog) -> View {
                     ))
                 } else if available {
                     v.child(small(
-                        "The current Agent stays open. Additional mounts are not forwarded.",
+                        "The current Agent stays open. Saved mounts will be rechecked.",
                     ))
                     .child(
                         row()
                             .child(button(
-                                "Continue in new instance →",
+                                "Continue in new Agent →",
                                 Tone::Primary,
                                 move || {
                                     store.independent(Some((key.clone(), e.rollout_id.clone())))
@@ -749,7 +788,7 @@ fn history(store: Store, key: String, catalog: Catalog) -> View {
                     )
                 } else {
                     v.child(small(
-                        "Focus this window in the matching managed project to resume.",
+                        "Preview only. Open the matching durable project session to continue.",
                     ))
                 }
             },

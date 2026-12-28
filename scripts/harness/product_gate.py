@@ -1,5 +1,6 @@
 """Build from this checkout. Run against disposable Alan profiles without credentials."""
 import json
+import os
 from contextlib import ExitStack
 from pathlib import Path
 import shutil
@@ -25,14 +26,18 @@ JOURNEYS = (
 )
 
 
-def build(dest, cwd, *args):
-    # Cargo can be configured with a shared target directory. Select the exact
-    # artifact from this invocation and isolate it from subsequent relinks.
+def build(output, dest, cwd, *args):
+    # A concurrent checkout may relink an executable at the same Cargo path.
+    # Keep *both* outputs local to the disposable trial, including intermediates.
+    env = dict(os.environ, CARGO_TARGET_DIR=str(output), CARGO_BUILD_BUILD_DIR=str(output),
+               CARGO_INCREMENTAL="0")
     cmd = ["cargo", *args, "--locked", "--message-format=json-render-diagnostics"]
-    result = subprocess.run(cmd, cwd=cwd, check=True, stdout=subprocess.PIPE, text=True)
+    result = subprocess.run(cmd, cwd=cwd, env=env, check=True, stdout=subprocess.PIPE, text=True)
     executables = [m["executable"] for m in map(json.loads, result.stdout.splitlines())
                    if m.get("reason") == "compiler-artifact" and m.get("executable")]
     (artifact,) = executables
+    if not Path(artifact).resolve().is_relative_to(output.resolve()):
+        raise RuntimeError("product binary outside isolated build directory")
     shutil.copy2(artifact, dest)
     return dest
 
@@ -52,22 +57,38 @@ def journeys(tests):
 
 def launch(cli, tests, root):
     class FirstReply(Offline):
+        turns = 0
+        unexpected_turns = 0
+
         def simulate(self, data, phase, compact):
             content = '{"writes":[]}'
             if data.get("tools"):
+                self.turns += 1
+                if (lab.home / "resume-started").exists():
+                    self.unexpected_turns += 1
                 assert "launch-probe" in str(data["messages"])
                 content = "reply-received"
             return frame(data, phase, dict(role="assistant", content=content))
 
     with ExitStack() as stack:
         lab = Lab(stack, cli, root)
-        lab.boot(FirstReply(root, root, None, None))
+        provider = FirstReply(root, root, None, None)
+        lab.boot(provider, durable=True)
         subprocess.run([tests, "--ignored", "--exact",
                         "desktop::launch::tests::product_launch_through_first_reply"],
                        cwd=lab.home, timeout=80, check=True,
                        env=dict(lab.env, ALAN_LAUNCH_FIXTURE=str(lab.home), ALAN_FIXTURE_BOOT=lab.boot_id))
         assert (lab.home / "launch-confirmed").is_file(), "launch test did not complete"
-        return dict(first_reply=True, views=1)
+        subprocess.run([tests, "--ignored", "--exact",
+                        "desktop::namespace::tests::product_scoped_history"],
+                       cwd=lab.home, timeout=80, check=True,
+                       env=dict(lab.env, ALAN_LAUNCH_FIXTURE=str(lab.home), ALAN_FIXTURE_BOOT=lab.boot_id))
+        assert (lab.home / "resume-confirmed").is_file(), "missing scoped receipt"
+        provider.drain()
+        assert provider.turns == 3 and not provider.unexpected_turns, "unexpected model turn"
+        return dict(first_reply=True, views=1, scoped_resume=True,
+                    setup_turns=provider.turns, resume_turns=provider.unexpected_turns,
+                    foreground_to_summary_ms=int((lab.home / "resume-confirmed").read_text()))
 
 
 def main():
@@ -96,13 +117,15 @@ def main():
             cwd=Path(__file__).parent, check=True).returncode)
         binaries = {}
 
+        output = root / "cargo"
+
         def compile_product():
-            binaries["cli"] = build(root / "alan", ROOT, "build", "-p", "alan", "--bin", "alan")
-            binaries["app"] = build(root / "alan-gui", GUI, "build", "--bin", "alan-gui")
+            binaries["cli"] = build(output, root / "alan", ROOT, "build", "-p", "alan", "--bin", "alan")
+            binaries["app"] = build(output, root / "alan-gui", GUI, "build", "--bin", "alan-gui")
             # A sibling named alan takes precedence over ALAN_BIN. Keep the test
             # executable separate so only the transfer fixture can select its shim.
             (root / "harness").mkdir()
-            binaries["tests"] = build(root / "harness/gui-tests", GUI, "test", "--lib", "--no-run")
+            binaries["tests"] = build(output, root / "harness/gui-tests", GUI, "test", "--lib", "--no-run")
 
         run("locked-build", compile_product)
         cli, app, tests = binaries["cli"], binaries["app"], binaries["tests"]

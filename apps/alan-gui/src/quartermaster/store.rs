@@ -177,7 +177,7 @@ impl Store {
             return;
         }
         if let Ok(candidate) = crate::discovery::inspect_canonical() {
-            self.attach(candidate);
+            self.attach_candidate(candidate, false);
             return;
         }
         let store = *self;
@@ -209,7 +209,7 @@ impl Store {
             }
             match booted {
                 Ok(Ok((Some(host), _))) => store.attach_canonical_owned(host),
-                Ok(Ok((None, candidate))) => store.attach(candidate),
+                Ok(Ok((None, candidate))) => store.attach_candidate(candidate, false),
                 Ok(Err(err)) => {
                     store.toast.set(Some((
                         format!("Could not connect to Alan Host: {err:#}"),

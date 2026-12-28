@@ -96,6 +96,33 @@ impl Store {
         after_attach: Option<fn(Store, String)>,
         placement_override: Option<crate::workstation::WorkstationPlacement>,
     ) {
+        self.launch_project_session(
+            project_dir,
+            mode,
+            posture,
+            mounts,
+            draft,
+            after_attach,
+            placement_override,
+            None,
+        );
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal host-launch entrypoint carrying explicit optional draft placement override"
+    )]
+    pub(crate) fn launch_project_session(
+        &self,
+        project_dir: PathBuf,
+        mode: LaunchMode,
+        posture: Posture,
+        mounts: Vec<MountChip>,
+        draft: Option<(u64, bool)>,
+        after_attach: Option<fn(Store, String)>,
+        placement_override: Option<crate::workstation::WorkstationPlacement>,
+        mut resume: Option<crate::client::ResumeSelection>,
+    ) {
         if self.quitting.get_untracked() {
             return;
         }
@@ -141,6 +168,9 @@ impl Store {
         if !started_new {
             return;
         }
+        if let Some(r) = &mut resume {
+            self.quit_snapshot_slots.with(|t| t.prepare_resume(r));
+        }
         let draft_key = self.projects.with_untracked(|list| {
             list.iter()
                 .find(|p| p.canonical_root_path == project_dir)
@@ -155,6 +185,7 @@ impl Store {
         }
         spawn_detached(async move {
             let dir = project_dir.clone();
+            let continuation = resume.clone();
             let booted = blocking(
                 move || -> anyhow::Result<(
                     Option<ManagedHost>,
@@ -162,10 +193,13 @@ impl Store {
                     crate::client::OpenedSession,
                     Vec<MountChip>,
                 )> {
-                    if mode != LaunchMode::Ephemeral {
+                    if mode != LaunchMode::Ephemeral && continuation.is_none() {
                         let _ = crate::cli_bridge::bind_project_sync(&dir, None);
                     }
                     let mut resolved_chips = Vec::with_capacity(mounts.len());
+                    if let Some(selection) = &continuation {
+                        resolved_chips = selection.saved_mounts()?;
+                    }
                     for mut chip in mounts {
                         if chip.grant_id.is_none() || chip.namespace_path.is_none() {
                             let id = canonical_grant_id_for_path(&chip.path);
@@ -201,12 +235,13 @@ impl Store {
                             }
                         }
                     };
-                    let opened = match crate::client::open_session_sync(
+                    let opened = match crate::client::launch_session_sync(
                         &candidate,
                         &dir,
                         mode,
                         posture,
                         &resolved_chips,
+                        continuation.as_ref(),
                     ) {
                         Ok(opened) => opened,
                         Err(err) => {
@@ -265,9 +300,27 @@ impl Store {
             {
                 store.finish_blank(id, None, None);
             }
+            if let Some(r) = &resume
+                && (matches!(&booted, Ok(Ok(_)))
+                    || matches!(&booted, Ok(Err(err)) if err.is::<crate::client::ResumeRejected>()))
+            {
+                store.quit_snapshot_slots.with(|t| {
+                    t.pending_resume
+                        .remove(&(r.scope.clone(), r.source.clone()))
+                });
+            }
             match booted {
                 Ok(Ok((owned_host, candidate, opened, resolved_chips))) => {
                     let agent_path = opened.agent_path;
+                    store.quit_snapshot_slots.with(|t| {
+                        let ids = resolved_chips
+                            .iter()
+                            .filter(|c| !same_dir(&c.path, &project_dir))
+                            .filter_map(|c| c.grant_id.clone())
+                            .collect();
+                        t.mounts
+                            .insert((candidate.status.boot_id.clone(), agent_path.clone()), ids);
+                    });
                     let opened_pid = opened.pid;
                     let project_ns_path = opened
                         .grants
@@ -286,7 +339,9 @@ impl Store {
                             .workstation
                             .update(|w| w.remember_boot_id(boot_id.clone()));
                     }
-                    let (inputs, focus) = if let Some((id, _)) = draft {
+                    let (inputs, focus) = if resume.is_some() {
+                        (Vec::new(), true)
+                    } else if let Some((id, _)) = draft {
                         let Some((body, focus)) =
                             store.finish_blank(id, Some(&boot_id), Some(&agent_path))
                         else {
@@ -353,6 +408,9 @@ impl Store {
                     if focus {
                         store.focus_agent(&boot_id, agent_path.clone());
                     }
+                    if let Some(slot) = resume.and_then(|r| r.slot) {
+                        store.finish_continuation(&slot, &boot_id, &agent_path);
+                    }
                     if !inputs.is_empty() {
                         for (body, steer, extra) in inputs {
                             let chips = if !extra.is_empty() {
@@ -389,6 +447,13 @@ impl Store {
                         store.refresh_projects();
                     }
                 }
+                Ok(Err(err)) if resume.is_some() => store.toast.set(Some((
+                    format!("Could not confirm continuation: {err:#}"),
+                    false,
+                ))),
+                Err(err) if resume.is_some() => store
+                    .toast
+                    .set(Some((format!("Continuation unconfirmed: {err}"), false))),
                 Ok(Err(err)) => {
                     store.handle_open_failure(&project_dir, draft_key, format!("{err:#}"))
                 }

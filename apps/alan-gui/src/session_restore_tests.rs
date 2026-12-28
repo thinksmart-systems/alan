@@ -5,7 +5,11 @@ use std::path::PathBuf;
 
 #[test]
 fn snapshot_captures_managed_durable_and_excludes_ephemeral_and_external() {
-    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        crate::desktop::install(store);
+        (view(), store)
+    });
     harness.with_agent(move |_| {
         let mut durable = mock_live_instance("boot-durable", "/agent/1", "/agent/1");
         durable.managed = true;
@@ -13,6 +17,7 @@ fn snapshot_captures_managed_durable_and_excludes_ephemeral_and_external() {
         durable.project_dir = Some(PathBuf::from("/tmp/repo-durable"));
         durable.posture = "smart".into();
         durable.snap.history = Some(crate::session_snapshot::HistoryContinuity {
+            session_scope: None,
             current_rollout_id: Some("rollout-001".into()),
             ephemeral: false,
             grant_ids: vec!["grant-a".into(), "grant-revoked".into()],
@@ -47,6 +52,7 @@ fn snapshot_captures_managed_durable_and_excludes_ephemeral_and_external() {
         external.managed = false;
         external.project_dir = Some(PathBuf::from("/tmp/repo-ext"));
         external.snap.history = Some(crate::session_snapshot::HistoryContinuity {
+            session_scope: None,
             current_rollout_id: Some("rollout-ext".into()),
             ephemeral: false,
             grant_ids: Vec::new(),
@@ -54,6 +60,8 @@ fn snapshot_captures_managed_durable_and_excludes_ephemeral_and_external() {
 
         store.instances.set(vec![durable, ephemeral, external]);
         store.focus.set(Some("boot-durable".into()));
+    });
+    harness.with_agent(move |_| {
         store.draft.set("unsent draft text".into());
 
         assert!(store.has_ephemeral_managed_host());
@@ -84,9 +92,11 @@ fn snapshot_captures_managed_durable_and_excludes_ephemeral_and_external() {
         store.instances.update(|list| {
             list[0].agent = Some("/agent/99".into());
         });
+    });
+    harness.with_agent(move |_| {
         store.draft.set("child-only draft".into());
         let (child_focused_snap, _) = store.build_session_snapshot();
-        assert!(child_focused_snap.slots[0].draft_text.is_empty());
+        assert_eq!(child_focused_snap.slots[0].draft_text, "unsent draft text");
 
         // When `saved_grants` has not finished loading yet, known seeded grant IDs
         // for a restored boot are retained while unknown/auto-cwd IDs stay excluded.
@@ -112,6 +122,7 @@ fn dismiss_restore_slot_clears_slot_and_notice_lifecycle() {
             meta: RestoreSlotMeta {
                 project_key: None,
                 project_dir: PathBuf::from("/nonexistent/alan-gui-restore-dir"),
+                session_scope: None,
                 rollout_id: Some("rollout-missing".into()),
                 posture: "governed".into(),
                 grant_ids: vec![],
@@ -172,6 +183,7 @@ fn restore_notice_reflects_unverified_interrupted_and_waiting_states() {
         meta: RestoreSlotMeta {
             project_key: None,
             project_dir: PathBuf::from("/tmp/repo"),
+            session_scope: None,
             rollout_id: Some("r1".into()),
             posture: "governed".into(),
             grant_ids: vec![],

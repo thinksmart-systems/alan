@@ -132,7 +132,7 @@ class Lab:
             )
         return proc.stdout.strip()
 
-    def boot(self, obs):
+    def boot(self, obs, *, durable=False):
         port = self.stack.enter_context(serve(obs, route=getattr(obs, "route", None)))
         self.cli(
             "connection",
@@ -151,7 +151,7 @@ class Lab:
         self.cli("connection", "default", "set", "local")
         stream = self.stack.enter_context((self.root / "host.log").open("w"))
         host = subprocess.Popen(
-            [self.binary, "host", "serve", "--no-auto-mount", "--ephemeral"],
+            [self.binary, "host", "serve", "--no-auto-mount"] + ([] if durable else ["--ephemeral"]),
             env=self.env,
             cwd=self.home,
             stdin=subprocess.PIPE,

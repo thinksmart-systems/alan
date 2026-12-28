@@ -102,3 +102,85 @@ fn short_and_growing_sibling_tapes_keep_the_latest_complete_message() {
         assert_eq!(messages[0].text, "Review changes");
     }
 }
+
+#[test]
+fn lost_resume_reply_only_looks_up_the_original_request_and_legacy_hosts_fail_closed() {
+    use crate::host_runner::{LaunchMode, Posture};
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0.join("namespace.ap.sock"));
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+    let path = PathBuf::from("/tmp").join(format!("alan-history-{}", fresh_uuid_v4()));
+    std::fs::create_dir(&path).unwrap();
+    let fixture = Fixture(path);
+    let socket = UnixListener::bind(fixture.0.join("namespace.ap.sock")).unwrap();
+    let mut candidate =
+        crate::agent_bridge::tests::mock_live_instance("boot", "/agent/2", "/agent/1").candidate;
+    candidate.runtime_dir = fixture.0.clone();
+    let request = || ResumeSelection {
+        grants: vec![],
+        request_id: String::new(),
+        boot: Some("boot".into()),
+        scope: "bound-project".into(),
+        source: "older".into(),
+        slot: None,
+    };
+    let client = std::thread::spawn(move || {
+        let mut tracker = crate::session_restore::QuitSnapshotTracker::default();
+        for attempt in 0..2 {
+            let mut request = request();
+            tracker.prepare_resume(&mut request);
+            let err = launch_session_sync(
+                &candidate,
+                &candidate.runtime_dir,
+                LaunchMode::Fresh,
+                Posture::Governed,
+                &[],
+                Some(&request),
+            )
+            .unwrap_err();
+            assert_eq!(err.is::<ResumeRejected>(), attempt == 1);
+        }
+    });
+    socket.set_nonblocking(true).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(6);
+    let mut received = vec![];
+    while received.len() < 3 {
+        let (mut stream, _) = match socket.accept() {
+            Ok(connection) => connection,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(std::time::Instant::now() < until && !client.is_finished());
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        stream.set_read_timeout(Some(CONNECT_TIMEOUT)).unwrap();
+        let mut size = [0; 4];
+        stream.read_exact(&mut size).unwrap();
+        let mut data = vec![0; u32::from_be_bytes(size) as usize];
+        stream.read_exact(&mut data).unwrap();
+        received.push(serde_json::from_slice::<Value>(&data).unwrap());
+        if received.len() > 1 {
+            let error = br#"{"boot_id":"boot","error":"unsupported operation"}"#;
+            stream
+                .write_all(&(error.len() as u32).to_be_bytes())
+                .unwrap();
+            stream.write_all(error).unwrap();
+        }
+    }
+    client.join().unwrap();
+    assert!(socket.accept().is_err());
+    assert_eq!(received[0]["op"], "resume_session");
+    assert_eq!(received[0]["source_rollout_id"], "older");
+    received[0]["op"] = "lookup_resume".into();
+    assert_eq!(received[0], received[1]);
+    assert_eq!(received[2]["op"], "resume_session");
+    assert_eq!(received[2]["request_id"], received[1]["request_id"]);
+}

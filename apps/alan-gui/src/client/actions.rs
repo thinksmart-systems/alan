@@ -92,6 +92,44 @@ pub(crate) fn fresh_uuid_v4() -> String {
     )
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ResumeSelection {
+    pub grants: Vec<String>,
+    pub request_id: String,
+    pub boot: Option<String>,
+    pub scope: String,
+    pub source: String,
+    pub slot: Option<String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ResumeRejected(String);
+impl std::fmt::Display for ResumeRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl ResumeSelection {
+    pub(crate) fn saved_mounts(&self) -> Result<Vec<MountChip>> {
+        if self.grants.is_empty() {
+            return Ok(Vec::new());
+        }
+        let saved = crate::cli_bridge::list_host_grants_sync()?;
+        self.grants
+            .iter()
+            .map(|id| {
+                let g = saved
+                    .iter()
+                    .find(|g| g.id == *id)
+                    .context("Saved mount unavailable. Review project access.")?;
+                Ok(MountChip::new(g.canonical_path.clone(), g.is_read_write())
+                    .with_grant(id.clone(), g.namespace_path.clone()))
+            })
+            .collect()
+    }
+}
+
 /// Request a new isolated Agent Process inside an already-running canonical host.
 pub fn open_session_sync(
     candidate: &Candidate,
@@ -99,6 +137,17 @@ pub fn open_session_sync(
     mode: LaunchMode,
     posture: Posture,
     extra_mounts: &[MountChip],
+) -> Result<OpenedSession> {
+    launch_session_sync(candidate, project_dir, mode, posture, extra_mounts, None)
+}
+
+pub(crate) fn launch_session_sync(
+    candidate: &Candidate,
+    project_dir: &Path,
+    mode: LaunchMode,
+    posture: Posture,
+    extra_mounts: &[MountChip],
+    resume: Option<&ResumeSelection>,
 ) -> Result<OpenedSession> {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream as StdUnixStream;
@@ -122,34 +171,65 @@ pub fn open_session_sync(
     // Leave `cwd` unset so `open_session` starts at the valid Process namespace
     // root (`/`) before installing `host_mounts`; host filesystem paths are not
     // valid Process namespace working directories.
-    let req = serde_json::json!({
+    let mut req = serde_json::json!({
         "op": "open_session",
         "trust_posture": trust_posture_wire(posture),
         "ephemeral_rollout": mode == LaunchMode::Ephemeral,
         "host_mounts": host_mounts,
     });
-    let req_bytes = serde_json::to_vec(&req)?;
-    let sock_path = candidate.socket_path();
-    let mut stream = StdUnixStream::connect(&sock_path)
-        .with_context(|| format!("connect to canonical host socket {}", sock_path.display()))?;
-    stream.set_read_timeout(Some(CONNECT_TIMEOUT))?;
-    stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
-    stream.write_all(&(req_bytes.len() as u32).to_be_bytes())?;
-    stream.write_all(&req_bytes)?;
-    stream.flush()?;
+    if let Some(selection) = resume {
+        ensure!(
+            mode != LaunchMode::Ephemeral
+                && selection
+                    .boot
+                    .as_ref()
+                    .is_none_or(|id| id == &candidate.status.boot_id),
+            "Host or project changed. Refresh history."
+        );
+        req["op"] = "resume_session".into();
+        req["boot_id"] = candidate.status.boot_id.clone().into();
+        req["source_rollout_id"] = selection.source.clone().into();
+        req["project_fingerprint"] = selection.scope.clone().into();
+        req["request_id"] = selection.request_id.clone().into();
+    }
+    let send = |req: &Value| -> Result<OpenSessionWireResponse> {
+        let req_bytes = serde_json::to_vec(req)?;
+        let sock_path = candidate.socket_path();
+        let mut stream = StdUnixStream::connect(&sock_path)
+            .with_context(|| format!("connect to canonical host socket {}", sock_path.display()))?;
+        stream.set_read_timeout(Some(CONNECT_TIMEOUT))?;
+        stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
+        stream.write_all(&(req_bytes.len() as u32).to_be_bytes())?;
+        stream.write_all(&req_bytes)?;
+        stream.flush()?;
 
-    let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf)?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    ensure!(
-        len <= MAX_LOCAL_RESPONSE_BYTES,
-        "open_session response too large"
-    );
-    let mut buf = vec![0u8; len];
-    stream.read_exact(&mut buf)?;
-    let resp: OpenSessionWireResponse =
-        serde_json::from_slice(&buf).context("decode open_session response")?;
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf)?;
+        let len = u32::from_be_bytes(len_buf) as usize;
+        ensure!(
+            len <= MAX_LOCAL_RESPONSE_BYTES,
+            "open_session response too large"
+        );
+        let mut buf = vec![0u8; len];
+        stream.read_exact(&mut buf)?;
+        serde_json::from_slice(&buf).context("decode session response")
+    };
+    let resp = match send(&req) {
+        Err(_) if resume.is_some() => {
+            req["op"] = "lookup_resume".into();
+            send(&req).context(
+                "Continuation unconfirmed. Refresh the running Agents before trying again.",
+            )?
+        }
+        response => response?,
+    };
     if let Some(err) = resp.error {
+        if req["op"] == "resume_session"
+            && resp.session.is_none()
+            && resp.boot_id.as_ref() == Some(&candidate.status.boot_id)
+        {
+            return Err(anyhow::Error::msg(ResumeRejected(err)));
+        }
         bail!("{err}");
     }
     let resp_boot_id = resp.boot_id.context("open_session missing boot_id")?;
@@ -167,6 +247,44 @@ pub fn open_session_sync(
     } else {
         session.agent_path
     };
+    if let Some(selection) = resume {
+        ensure!(
+            agent_path == format!("/agent/{}", session.pid),
+            "Unconfirmed Agent identity"
+        );
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| -> Result<()> {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?
+                        .block_on(async {
+                            let attached = attach(candidate).await?;
+                            let bytes = tokio::time::timeout(
+                                CONNECT_TIMEOUT,
+                                attached
+                                    .shell
+                                    .cat(&format!("{agent_path}/machine/ui/recovery")),
+                            )
+                            .await??;
+                            let receipt: crate::session_snapshot::SessionReceipt =
+                                serde_json::from_slice(&bytes)?;
+                            ensure!(
+                                receipt.matches(&session.boot_id, &agent_path)
+                                    && receipt.active_project_fingerprint == selection.scope
+                                    && receipt.source_rollout_id.as_ref()
+                                        == Some(&selection.source)
+                                    && receipt.current_rollout_id != selection.source,
+                                "Mismatched continuation receipt"
+                            );
+                            Ok::<_, anyhow::Error>(())
+                        })
+                })
+                .join()
+                .map_err(|_| anyhow!("receipt reader stopped"))?
+        })
+        .context("Continuation unconfirmed. Refresh running Agents before trying again.")?;
+    }
     let grants = session
         .grants
         .into_iter()
