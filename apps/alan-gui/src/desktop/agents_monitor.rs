@@ -5,7 +5,7 @@
 //! zero second queue.
 
 use crate::{
-    model::{ActionReceipt, Activity, Message, PendingRequest},
+    model::{ActionReceipt, Activity, Message, PendingRequest, Role},
     state::{Instance, Link, Store, preview},
     worker::{Control, Intent},
 };
@@ -119,11 +119,18 @@ pub(crate) struct AgentEntry {
     pub preview: String,
 }
 
+fn unnamed(title: &str) -> bool {
+    matches!(
+        title.trim(),
+        "" | "Root" | "root" | "Agent" | "Process" | "Subagent"
+    )
+}
+
 impl AgentEntry {
     /// Use the workspace for an unnamed root. Unnamed children still need distinct labels.
     pub(crate) fn display_title(&self) -> &str {
         match self.title.trim() {
-            "" | "Root" | "root" | "Agent" | "Process" | "Subagent" => {
+            title if unnamed(title) => {
                 if self.path_badge == "root" {
                     &self.instance_label
                 } else {
@@ -139,6 +146,8 @@ impl AgentEntry {
             &self.preview,
             &self.first_request_id,
             &self.title,
+            &self.instance_label,
+            self.source.label(),
             self.queue_paused,
         ));
         format!(
@@ -363,7 +372,16 @@ fn build_entry(inst: &Instance, agent_path: &str, proc_title: &str) -> AgentEntr
         short_id: inst.candidate.short_id(),
         agent_path: agent_path.to_string(),
         path_badge,
-        title: proc_title.to_string(),
+        // Match the conversation tile when a process has no user-facing name.
+        title: if unnamed(proc_title)
+            && let Some(input) = messages
+                .iter()
+                .find(|m| matches!(m.role, Role::User | Role::Command))
+        {
+            preview(&input.text, 52)
+        } else {
+            proc_title.to_string()
+        },
         source,
         state,
         delegation,
@@ -438,7 +456,7 @@ fn build_preview(
     if let Some(msg) = messages.iter().rev().find(|m| !m.text.trim().is_empty()) {
         return preview(&msg.text, 84);
     }
-    if !proc_title.trim().is_empty() && !proc_title.eq_ignore_ascii_case("root") {
+    if !unnamed(proc_title) {
         return preview(proc_title, 84);
     }
     "No recent activity".into()
@@ -666,6 +684,13 @@ mod tests {
         let mut inst = make_instance("b-live", "alan", true);
         inst.snap.activity = Activity::Running;
         inst.snap.messages.push(Message {
+            role: Role::User,
+            text: "Investigate launch latency".into(),
+            source: None,
+            command_id: None,
+            output: None,
+        });
+        inst.snap.messages.push(Message {
             role: crate::model::Role::Assistant,
             text: "Step 1: reading files".into(),
             source: None,
@@ -673,6 +698,8 @@ mod tests {
             output: None,
         });
         let first = project_agents(std::slice::from_ref(&inst));
+        assert_eq!(first[0].display_title(), "Investigate launch latency");
+        assert_eq!(first[0].preview, "Step 1: reading files");
         let key_1 = first[0].row_key();
 
         inst.snap.messages.push(Message {

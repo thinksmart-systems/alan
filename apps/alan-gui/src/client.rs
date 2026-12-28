@@ -153,7 +153,7 @@ impl Session {
             .map(|s| s.length)
             .unwrap_or(0);
         let notice = parse_notice(&sh.cat(&ui("notice")).await.unwrap_or_default());
-        let (mut processes, census_complete) = self.processes(&root_agent).await;
+        let (mut processes, coverage) = self.processes(&root_agent).await;
         let root_pid = root_agent
             .strip_prefix("/agent/")
             .and_then(|s| s.parse::<u64>().ok());
@@ -213,7 +213,8 @@ impl Session {
             project_root,
             completed,
             work,
-            census_complete: root_known && census_complete,
+            census_listed: root_known && coverage.listed,
+            census_complete: root_known && coverage.complete,
             queue,
             delegation,
             external_progress,
@@ -269,18 +270,21 @@ impl Session {
             .strip_prefix("/agent/")
             .and_then(|s| s.parse::<u64>().ok())
             .context("Invalid child identity")?;
-        let (processes, census_complete) = self.processes(&root_agent).await;
+        let (processes, coverage) = self.processes(&root_agent).await;
         let status = self.shell.cat(&format!("/proc/{pid}/status")).await;
         let exited = match status {
             Ok(bytes) => String::from_utf8_lossy(&bytes).trim() == "exited",
-            Err(ErrorCode::NotFound) => census_complete && !processes.iter().any(|p| p.pid == pid),
+            Err(ErrorCode::NotFound) => {
+                coverage.complete && !processes.iter().any(|p| p.pid == pid)
+            }
             Err(_) => false,
         };
         Ok(Snapshot {
             agent: agent.into(),
             root_agent,
             processes,
-            census_complete,
+            census_listed: coverage.listed,
+            census_complete: coverage.complete,
             child_issue: Some(if exited {
                 ChildIssue::Exited
             } else {
@@ -294,7 +298,7 @@ impl Session {
     pub(crate) async fn peers(&self, agent: &str) -> Result<(Vec<Peer>, bool)> {
         let sh = &self.shell;
         let root = self.root_agent().await?;
-        let (processes, complete) = self.processes(&root).await;
+        let (processes, coverage) = self.processes(&root).await;
         let mut peers = Vec::new();
         for p in processes
             .iter()
@@ -338,10 +342,10 @@ impl Session {
                 messages,
             });
         }
-        Ok((peers, complete))
+        Ok((peers, coverage.complete))
     }
 
-    async fn processes(&self, root_agent: &str) -> (Vec<ProcessNode>, bool) {
+    async fn processes(&self, root_agent: &str) -> (Vec<ProcessNode>, ProcessCoverage) {
         let root_pid = root_agent
             .rsplit('/')
             .next()
@@ -399,7 +403,7 @@ impl Session {
                 title,
             });
         }
-        (nodes, complete)
+        (nodes, ProcessCoverage { listed, complete })
     }
 
     async fn routes(&self) -> Vec<RouteEdge> {
@@ -851,6 +855,11 @@ impl Session {
 const PROCESS_DETAIL_LIMIT: usize = 32;
 const PEER_TAPE_LIMIT: u64 = 128 * 1024;
 
+struct ProcessCoverage {
+    listed: bool,
+    complete: bool,
+}
+
 fn is_valid_agent_path(agent: &str) -> bool {
     agent == "/agent/root"
         || agent
@@ -893,6 +902,8 @@ pub struct Snapshot {
     pub work: Vec<crate::work::Choice>,
     pub child_issue: Option<ChildIssue>,
     pub peers: Vec<Peer>,
+    /// A successful Agent listing can exceed the per-process detail budget.
+    pub census_listed: bool,
     pub census_complete: bool,
     pub observed: Option<std::time::Instant>,
     pub peers_observed: Option<std::time::Instant>,

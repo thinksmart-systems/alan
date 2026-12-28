@@ -1,7 +1,7 @@
 //! The monitor is a global view. Looking at it must never retarget a draft.
 use super::{
     Desktop, Target,
-    agents_monitor::MonitorFilter,
+    agents_monitor::{MonitorFilter, summarize},
     layout::Id,
     scope::{NamespaceScope, ScopeMatcher},
     surface,
@@ -56,6 +56,55 @@ impl Desktop {
 
 pub(super) fn install(store: Store) {
     let d = store.desktop;
+    // Decide once, when the first live process list arrives. A new
+    // background job later in the session must never rearrange the desk.
+    let opening = stored(true);
+    effect(move || {
+        if !opening.get() {
+            return;
+        }
+        let candidate = d.board.with(|b| match b.tiles.as_slice() {
+            [] => None,
+            [t] if !t.hidden
+                && !b.overview
+                && matches!(
+                    t.target,
+                    Target::Blank(_) | Target::Agent(..) | Target::Project(_)
+                ) =>
+            {
+                Some(true)
+            }
+            _ => Some(false),
+        });
+        let Some(candidate) = candidate else {
+            return;
+        };
+        if !candidate
+            || !d.blank_text.with(|m| m.values().all(String::is_empty))
+            || !store.draft.get().is_empty()
+        {
+            opening.replace(false);
+            return;
+        }
+        let total = store.instances.with(|list| {
+            list.iter()
+                .any(|i| {
+                    i.link == crate::state::Link::Live
+                        && i.snap_current()
+                        && i.snap.observed.is_some()
+                        && i.snap.census_listed
+                })
+                .then(|| summarize(list).total)
+        });
+        let Some(total) = total else {
+            return;
+        };
+        opening.replace(false);
+        if total >= 2 {
+            d.place_monitor();
+            d.reveal.update(|n| *n += 1);
+        }
+    });
     effect(move || {
         if store.yield_inspect_open.get()
             && (!d.monitor_open()
@@ -228,8 +277,24 @@ impl Store {
     }
 }
 
-pub(super) fn controls(store: Store, id: Id) -> View {
+pub(super) fn controls(store: Store, id: Id, monitor: bool) -> View {
     let d = store.desktop;
+    if monitor {
+        return surface::tag_button("Toggle list and detail width", move || {
+            let wide = store.scoped_width(id) >= 500.;
+            d.board.update(|b| {
+                if let Some(t) = b.tiles.iter_mut().find(|t| t.id == id) {
+                    t.width = Some(if wide { 264. } else { 532. });
+                    t.restore_left = None;
+                }
+            });
+        })
+        .test_id("alan.monitor.expand")
+        .child(symbol(
+            include_str!("../../assets/iconmcp/split-editor.path"),
+            ink::muted,
+        ));
+    }
     row().child(when(
         move || d.monitor_visit() == Some(id),
         move || {
@@ -252,8 +317,17 @@ fn visit_from_files_returns_to_the_original_agent_and_its_draft() {
     });
     let root = Target::Agent("host".into(), "/agent/1".into());
     harness.with_agent(move |_| {
-        let mut inst = mock_live_instance("host", "/agent/1", "/agent/1");
-        inst.snap.processes = [1, 2]
+        let inst = mock_live_instance("host", "/agent/1", "/agent/1");
+        store.instances.set(vec![inst]);
+        store.open_tile(root, false);
+    });
+    let census = move |count, listed, complete| {
+        let i = store.focused().unwrap();
+        let mut snap = i.snap;
+        snap.observed = Some(std::time::Instant::now());
+        snap.census_listed = listed;
+        snap.census_complete = complete;
+        snap.processes = (1..=count)
             .map(|pid| ProcessNode {
                 pid,
                 agent_path: format!("/agent/{pid}"),
@@ -261,9 +335,22 @@ fn visit_from_files_returns_to_the_original_agent_and_its_draft() {
                 title: format!("Task {pid}"),
                 status: "running".into(),
             })
-            .to_vec();
-        store.instances.set(vec![inst]);
-        store.open_tile(root, false);
+            .collect();
+        store.apply_batch(vec![crate::worker::Update::Snapshot {
+            key: "host".into(),
+            epoch: i.focus_epoch,
+            snap: Box::new(snap),
+        }]);
+    };
+    harness.with_agent(move |_| census(1, false, false));
+    harness.with_agent(move |_| {
+        assert!(!store.desktop.monitor_open());
+        census(34, true, false);
+    });
+    harness.with_agent(move |_| {
+        assert!(store.desktop.monitor_open());
+        store.close_monitor();
+        census(2, true, true);
     });
     harness.with_agent(move |_| {
         store.open_tile(Target::Agent("host".into(), "/agent/2".into()), false);
@@ -280,6 +367,7 @@ fn visit_from_files_returns_to_the_original_agent_and_its_draft() {
         store.dismiss(store.desktop.active_id().unwrap(), true);
     });
     harness.with_agent(move |_| {
+        assert!(!store.desktop.monitor_open());
         store.open_agents_monitor();
         store.visit_monitored_agent("host", "/agent/1");
         assert!(store.exit_monitor());
