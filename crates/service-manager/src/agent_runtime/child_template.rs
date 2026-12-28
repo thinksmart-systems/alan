@@ -196,6 +196,8 @@ pub(super) fn child_template(
         None => parent.task_budget_binding.child()?,
     };
     Ok(RootAgentTemplate {
+        goal: super::artifacts::GoalBinding::from_parent(parent, request),
+        project: None,
         task_budget_binding,
         process,
         resume_persisted_rollout: false,

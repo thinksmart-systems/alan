@@ -440,7 +440,7 @@ pub(super) fn render(store: Store) -> impl IntoElement {
             Some(Panel::More) => more(),
             None => return,
         };
-        if !visible || store.desktop.agents_monitor.get() || store.desktop.scope_open.get() {
+        if !visible || store.yield_inspect_open.get() || store.desktop.scope_open.get() {
             open.set(None);
         }
     });

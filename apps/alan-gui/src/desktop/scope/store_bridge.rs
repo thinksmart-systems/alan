@@ -292,7 +292,8 @@ pub(crate) fn tile_matches_scope(store: Store, target: &Target, scope: &Namespac
     if matches!(scope, NamespaceScope::All)
         || matches!(
             target,
-            Target::Settings
+            Target::Monitor
+                | Target::Settings
                 | Target::Quartermaster
                 | Target::Memory
                 | Target::Welcome
@@ -319,7 +320,8 @@ pub(crate) fn host_badge_for_target(store: Store, target: &Target) -> Option<Str
         | Target::Blank(Environment::Boot(b)) => {
             crate::desktop::island::host_label_for_instance(store, b)
         }
-        Target::Settings
+        Target::Monitor
+        | Target::Settings
         | Target::Quartermaster
         | Target::Memory
         | Target::Welcome
@@ -385,6 +387,7 @@ fn focus_fallback_environment(store: Store) -> Environment {
         Target::Project(k) => Environment::Project(k, None),
         Target::Blank(e) => e,
         Target::Home
+        | Target::Monitor
         | Target::Settings
         | Target::Quartermaster
         | Target::Memory
@@ -452,4 +455,40 @@ pub(crate) fn find_live_scoped_agent_for_project(
             Some((boot.clone(), live_path))
         })
     })
+}
+
+impl Store {
+    pub(in crate::desktop) fn scoped_width(&self, id: u64) -> f32 {
+        self.desktop
+            .board
+            .with(|b| b.tile(id).map_or(0., |t| b.width(t)))
+    }
+    pub(in crate::desktop) fn scoped_extent(&self, tracked: bool) -> f32 {
+        if tracked {
+            let m = ScopeMatcher::for_store(*self);
+            self.desktop
+                .board
+                .with(|b| b.extent_where(|t| m.matches(&t.target)))
+        } else {
+            let m = ScopeMatcher::for_store_untracked(*self);
+            self.desktop
+                .board
+                .with_untracked(|b| b.extent_where(|t| m.matches(&t.target)))
+        }
+    }
+    pub(in crate::desktop) fn scoped_has_multiple(&self) -> bool {
+        let m = ScopeMatcher::for_store(*self);
+        self.desktop
+            .board
+            .with(|b| b.visible_where(|t| m.matches(&t.target)).nth(1).is_some())
+    }
+    pub(in crate::desktop) fn scoped_dock_rect(&self, id: u64, track: f32) -> (f32, f32) {
+        let m = ScopeMatcher::for_store(*self);
+        self.desktop.board.with(|b| {
+            let ext = b.extent_where(|t| m.matches(&t.target));
+            let left = track * b.start_where(id, |t| m.matches(&t.target)) / ext;
+            let width = b.tile(id).map_or(0., |t| track * b.width(t) / ext);
+            (left, width)
+        })
+    }
 }

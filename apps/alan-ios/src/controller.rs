@@ -57,6 +57,7 @@ pub enum UiAction {
         draft: String,
     },
     ResolveYield {
+        review: Option<String>,
         agent_path: String,
         request_id: String,
         answer: String,
@@ -737,7 +738,10 @@ impl AlanIosController {
             }
         }
 
-        let payload = card.encode_response(answer);
+        let payload = alan_agent_protocol::continuity::reviewed_response(
+            card.review.as_deref(),
+            card.encode_response(answer),
+        );
         let client = self.ap_client()?;
         client
             .respond_yield(&card.agent_path, &card.id, &payload)

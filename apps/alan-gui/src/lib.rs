@@ -422,7 +422,6 @@ fn workbench_root(store: Store) -> View {
                 .flex_1()
                 .min_h(px(0.0))
                 .child(desktop::render(store))
-                .child(desktop::island::island_overlay(store))
                 .child(desktop::scope::switcher_popover(
                     store,
                     store.desktop.scope,

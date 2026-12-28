@@ -2,6 +2,7 @@
 
 #[path = "history_discovery/ownership.rs"]
 mod ownership;
+pub(super) use ownership::{lock_session_source, record_session_scope};
 #[path = "history_discovery/runtime_binding.rs"]
 mod runtime_binding;
 
@@ -147,7 +148,7 @@ pub(crate) fn fingerprint_project_boundary(raw: &str) -> String {
     hex_prefix(&digest, 16)
 }
 
-fn hex_prefix(bytes: &[u8], hex_chars: usize) -> String {
+pub(super) fn hex_prefix(bytes: &[u8], hex_chars: usize) -> String {
     let mut out = String::with_capacity(hex_chars);
     for byte in bytes.iter().take(hex_chars / 2) {
         use std::fmt::Write;
@@ -424,7 +425,9 @@ fn parse_rollout_file(
     let mut updated_at: Option<String> = None;
     let mut project_cwd: Option<String> = index_entry.and_then(|idx| idx.project_cwd.clone());
     let mut project_label: Option<String> = index_entry.and_then(|idx| idx.project_label.clone());
-    let project_fingerprint = index_entry.and_then(|idx| idx.project_fingerprint.clone());
+    let project_fingerprint = index_entry
+        .and_then(|idx| idx.project_fingerprint.clone())
+        .or_else(|| ownership::session_scope(path));
     let mut turn_count = 0usize;
     let mut first_user_goal: Option<String> = None;
     let mut pending_checkpoints: HashSet<String> = HashSet::new();

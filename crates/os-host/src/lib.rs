@@ -56,7 +56,8 @@ pub use local::{
     HostOwnerKind, HostProcessReference, HostProjectMount, HostReadiness, HostStatus,
     LocalAttachment, MountPeerRequest, OpenSessionRequest, OpenedSession, PEER_MOUNT_PREFIX,
     PeerMountRecord, ProjectMountRejected, RemoteReachabilityInfo, RemoteReachabilityStatus,
-    SessionMountSpec, UnsupportedProcesslessAttachment, request_host_stop, run_host_process,
+    ResumeSessionRequest, SessionMountSpec, UnsupportedProcesslessAttachment, request_host_stop,
+    run_host_process,
 };
 pub use macos_nfs_reification::{
     NfsLoopbackServer, NfsServerConfig, NfsService, ReifiedMountGcReport, ReifiedMountHandle,

@@ -694,7 +694,6 @@ impl Store {
     pub(crate) fn open_palette(&self) {
         self.desktop.menu.set(None);
         self.desktop.scope_open.set(false);
-        self.desktop.agents_monitor.set(false);
         self.mount_picker_open.set(false);
         if self.choosing_boot.get_untracked().is_some() {
             self.choosing_boot.set(None);
@@ -714,7 +713,6 @@ impl Store {
     pub(crate) fn quick(&self, query: &str) {
         self.desktop.menu.set(None);
         self.desktop.scope_open.set(false);
-        self.desktop.agents_monitor.set(false);
         self.mount_picker_open.set(false);
         if self.choosing_boot.get_untracked().is_some() {
             self.choosing_boot.set(None);
@@ -727,7 +725,6 @@ impl Store {
     pub(crate) fn delegate(&self) {
         self.desktop.menu.set(None);
         self.desktop.scope_open.set(false);
-        self.desktop.agents_monitor.set(false);
         self.desktop.resuming.set(None);
         self.desktop.delegation.set(true);
     }
@@ -903,12 +900,22 @@ mod async_scan_tests {
         let (mut harness, store) =
             nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
         harness.with_agent(move |_| {
-            store.focus.set(Some("active".into()));
             store.attach_live_host(false, || Err(crate::discovery::Rejection::Missing));
             assert!(store.instances.with_untracked(Vec::is_empty));
+            store.attach(fake_candidate("active"));
+            store.open_tile(crate::desktop::Target::Namespace("active".into()), false);
+            store.draft.set("unsent".into());
+            let original = store.desktop.active_id().unwrap();
             let mut candidate = fake_candidate("late");
             candidate.runtime_dir = crate::discovery::canonical_runtime_dir().unwrap();
+            store.open_agents_monitor();
             store.attach_live_host(false, || Ok(candidate));
+            store.open_agents_monitor();
+            assert!(store.desktop.monitor_open());
+            store.close_monitor();
+            assert!(!store.desktop.monitor_open());
+            assert_eq!(store.desktop.active_id(), Some(original));
+            assert_eq!(store.draft.get_untracked(), "unsent");
             store.attach_live_host(false, || panic!("already attached"));
             assert_eq!(store.focus.get_untracked().as_deref(), Some("active"));
             assert_eq!(store.canonical_instance().unwrap().key(), "late");

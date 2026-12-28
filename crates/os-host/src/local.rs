@@ -39,7 +39,7 @@ pub use endpoint::{
 pub use peer_mounts::{MountPeerRequest, PEER_MOUNT_PREFIX, PeerMountRecord};
 pub use project_mount::{HostProjectMount, ProjectMountRejected};
 pub use remote::{RemoteReachabilityInfo, RemoteReachabilityStatus};
-pub use sessions::{OpenSessionRequest, OpenedSession, SessionMountSpec};
+pub use sessions::{OpenSessionRequest, OpenedSession, ResumeSessionRequest, SessionMountSpec};
 
 use connections::{
     read_local_request, read_local_response, write_local_request, write_local_response,
@@ -70,6 +70,8 @@ enum LocalRequest {
     },
     MountProject(project_mount::ProjectMountRequest),
     OpenSession(sessions::OpenSessionRequest),
+    ResumeSession(sessions::ResumeSessionRequest),
+    LookupResume(sessions::ResumeSessionRequest),
     CloseSession {
         pid: u64,
     },
@@ -311,6 +313,9 @@ impl AlanOsHost {
         let mut connections = JoinSet::new();
         let service_manager = Arc::new(self.service_manager);
         let base_process_config = Arc::new(self.base_process_config);
+        let resumes = Arc::new(tokio::sync::Mutex::new(
+            sessions::ResumeOperations::default(),
+        ));
         let project_operations = Arc::new(std::sync::Mutex::new(
             project_mount::ProjectOperations::default(),
         ));
@@ -343,6 +348,7 @@ impl AlanOsHost {
                     let connection = service_manager.connection();
                     let root_pid = service_manager.root_pid();
                     let boot_id = self.status.boot_id;
+                    let resumes = resumes.clone();
                     let project_operations = project_operations.clone();
                     let cow_runtime = self.cow_runtime.clone();
                     let remote_server = Arc::clone(&remote_server);
@@ -435,6 +441,14 @@ impl AlanOsHost {
                                         .branch_adapter()
                                         .set_default_source_grant(Some(grant.id.clone()));
                                 }
+                                write_local_response(&mut write, response).await
+                            }
+                            LocalRequest::LookupResume(request) => {
+                                let response = resumes.lock().await.lookup(boot_id, request);
+                                write_local_response(&mut write, response).await
+                            }
+                            LocalRequest::ResumeSession(request) => {
+                                let response = resumes.lock().await.handle(&service_manager, &base_process_config, boot_id, request).await;
                                 write_local_response(&mut write, response).await
                             }
                             LocalRequest::OpenSession(request) => {

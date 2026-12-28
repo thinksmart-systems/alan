@@ -613,7 +613,7 @@ mod tests {
             let store = crate::state::Store::new();
             crate::desktop::install(store);
             let _ = crate::agent_bridge::install_agent_bridge(store);
-            (crate::desktop::island::island_overlay(store), store)
+            (crate::desktop::render(store), store)
         });
         harness.with_agent(move |_| {
             let mut rx = store.record_intents();

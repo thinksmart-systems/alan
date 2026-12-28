@@ -10,6 +10,8 @@ use crate::ProcessLaunchContext;
 
 #[derive(Clone)]
 pub(crate) struct RootAgentTemplate {
+    pub(super) goal: Option<super::artifacts::GoalBinding>,
+    pub(super) project: Option<super::session_history::ProjectLaunch>,
     pub(super) process: AgentProcessConfig,
     pub(crate) resume_persisted_rollout: bool,
     pub(crate) resume_rollout_id: Option<String>,
@@ -38,6 +40,8 @@ impl RootAgentTemplate {
         input_shadow: Option<crate::InputShadowSelection>,
     ) -> Self {
         Self {
+            goal: None,
+            project: None,
             task_budget_binding: Default::default(),
             process,
             resume_persisted_rollout,

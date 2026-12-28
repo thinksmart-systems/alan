@@ -242,7 +242,6 @@ impl Store {
     pub(crate) fn browse_active(&self, path: &str) {
         self.desktop.menu.set(None);
         self.desktop.scope_open.set(false);
-        self.desktop.agents_monitor.set(false);
         let scope = self.desktop.scope.get_untracked();
         let focused = self.focus.get_untracked().filter(|key| {
             matches!(scope, super::scope::NamespaceScope::All)

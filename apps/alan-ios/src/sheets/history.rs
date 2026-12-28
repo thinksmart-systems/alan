@@ -100,6 +100,10 @@ fn contents(panel: &HistoryPanel, send: &ActionCallback) -> View {
         HistoryPanel::Browse(catalog) => sessions(catalog, send),
         HistoryPanel::Messages(view) => {
             let mut list = body.child(text(view.title.clone()).text_size(px(18.0)).text_color(ThemePalette::TEXT_PRIMARY));
+            if let Some((expected, proof)) = &view.evidence {
+                list = list.child(note(proof.clone())).child(action("Refresh evidence",
+                    HistoryAction::Evidence(view.path.clone(), expected.clone()), send));
+            }
             let heading = if view.clipped {
                 "Recent messages on this workstation. Some text is omitted."
             } else if view.lines.is_empty() {

@@ -47,6 +47,14 @@ impl Store {
         self.attach_live_host(true, crate::discovery::inspect_canonical);
     }
 
+    /// The first external client may start the Host after desktop launch.
+    /// Discover it without taking ownership or retargeting the active draft.
+    pub(crate) fn attach_monitor_host_if_live(&self) {
+        if self.bridge.with(|bridge| bridge.is_some()) {
+            self.attach_live_host(false, crate::discovery::inspect_canonical);
+        }
+    }
+
     pub(super) fn attach_live_host(
         &self,
         focus: bool,
@@ -915,7 +923,6 @@ impl Store {
     pub fn open_mount_picker(&self) {
         self.desktop.menu.set(None);
         self.desktop.scope_open.set(false);
-        self.desktop.agents_monitor.set(false);
         self.close_palette();
         self.mount_picker_query.set(String::new());
         self.mount_picker_open.set(true);

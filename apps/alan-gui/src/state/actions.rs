@@ -2,31 +2,8 @@ use super::*;
 use crate::desktop::agents_monitor::MonitorFilter;
 
 impl Store {
-    pub(crate) fn toggle_monitor_filter(&self, filter: MonitorFilter) {
-        if self.desktop.agents_monitor.get_untracked() {
-            if self.desktop.monitor_filter.get_untracked() == filter {
-                self.desktop.agents_monitor.set(false);
-                return;
-            }
-            self.yield_inspect_open.set(false);
-        }
-        self.show_monitor(filter);
-    }
-
     pub(crate) fn open_agents_monitor(&self) {
         self.show_monitor(MonitorFilter::All);
-    }
-
-    pub(crate) fn show_monitor(&self, filter: MonitorFilter) {
-        self.desktop.menu.set(None);
-        self.desktop.scope_open.set(false);
-        // The first external client may have started the Host after app launch.
-        // Keep the current tile and draft when discovering it on demand.
-        if self.bridge.with(|bridge| bridge.is_some()) {
-            self.attach_live_host(false, crate::discovery::inspect_canonical);
-        }
-        self.desktop.monitor_filter.set(filter);
-        self.desktop.agents_monitor.set(true);
     }
 
     pub fn start_selected_project(&self) {
@@ -229,15 +206,6 @@ impl Store {
             bytes: attention.request.response_bytes(answer),
         });
         if self.yield_selection.get_untracked().as_ref() == Some(&attention.identity()) {
-            if self.yield_inspect_open.get_untracked()
-                && self.desktop.monitor_filter.get_untracked() == MonitorFilter::NeedsYou
-                && self.attention().len() == 1
-                && self.instances.with_untracked(|list| {
-                    crate::desktop::agents_monitor::summarize(list).needs_you == 1
-                })
-            {
-                self.desktop.agents_monitor.set(false);
-            }
             self.answer_draft.set(String::new());
             self.yield_inspect_open.set(false);
             self.yield_selection.set(None);
@@ -623,9 +591,11 @@ impl Store {
         }
         batch(|| {
             self.select_yield(attention);
-            if !self.desktop.agents_monitor.get_untracked() {
-                self.show_monitor(MonitorFilter::NeedsYou);
-            }
+            self.show_monitor(if self.desktop.monitor_open() {
+                self.desktop.monitor_filter.get_untracked()
+            } else {
+                MonitorFilter::NeedsYou
+            });
             self.yield_inspect_open.set(true);
         });
     }
@@ -653,12 +623,12 @@ impl Store {
     pub fn jump_to_yield(&self, attention: &Attention) {
         batch(|| {
             self.select_yield(attention);
-            self.desktop.agents_monitor.set(false);
+            self.yield_inspect_open.set(false);
             self.desktop.scope_open.set(false);
             self.settings_open.set(false);
             self.mount_picker_open.set(false);
             self.close_palette();
-            self.open_agent(attention.key.clone(), attention.agent.clone(), false);
+            self.visit_monitored_agent(&attention.key, &attention.agent);
         });
     }
 

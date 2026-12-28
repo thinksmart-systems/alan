@@ -6,6 +6,7 @@
 //! client-allowed owner contracts (`requests/<id>/response`, `io/input`,
 //! `machine/ctl`).
 
+mod decisions;
 mod receipts;
 pub use receipts::MessageStatus;
 
@@ -112,6 +113,7 @@ pub struct YieldQuestion {
 /// One pending Yield triage card projected from `{agent}/requests/<id>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct YieldCard {
+    pub review: Option<String>,
     pub id: String,
     pub agent_path: String,
     pub raw_kind: String,
@@ -184,6 +186,7 @@ impl YieldCard {
             .collect();
 
         Self {
+            review: None,
             id: id.to_string(),
             agent_path: agent_path.to_string(),
             raw_kind,
@@ -399,6 +402,10 @@ pub struct WorkstreamSummary {
     pub no_model: bool,
     pub delegation: Option<DelegationControl>,
     pub pending_yield_count: usize,
+    pub continuity: Option<(
+        alan_agent_protocol::continuity::Observation,
+        Option<Vec<String>>,
+    )>,
     /// Incremental stream output appended since the previous caller-held offset.
     pub new_output_delta: String,
     /// Current caller-held `io/output` byte offset.
@@ -602,9 +609,10 @@ impl MobileApClient {
         &self,
         offsets: &mut HashMap<String, u64>,
     ) -> Result<MobileSnapshot> {
-        let (root_agent, mut pids) = tokio::try_join!(
+        let (root_agent, mut pids, boot) = tokio::try_join!(
             snapshot_read(self.resolve_root_agent()),
             self.discover_agent_pids(),
+            snapshot_read(self.shell.cat("/proc/host/boot_id")),
         )?;
         let root_agent = root_agent.ok();
         if let Some(pid) = root_agent
@@ -617,6 +625,10 @@ impl MobileApClient {
         pids.sort_unstable();
         pids.dedup();
 
+        let boot = boot
+            .ok()
+            .and_then(|v| String::from_utf8(v).ok())
+            .unwrap_or_default();
         let mut yields = Vec::new();
         let mut workstreams = Vec::new();
         let mut capture_targets = Vec::new();
@@ -631,7 +643,8 @@ impl MobileApClient {
             let (
                 activity_bytes,
                 delegation,
-                agent_yields,
+                (agent_yields, complete),
+                evidence,
                 (new_output_delta, next_offset),
                 no_model,
                 (title_source, title),
@@ -639,6 +652,7 @@ impl MobileApClient {
                 self.activity_bytes(&agent_path),
                 self.read_field(&agent_path, "machine/delegation"),
                 self.read_pending_yields(&agent_path),
+                self.read_field(&agent_path, "machine/ui/continuity"),
                 self.read_stream_delta(&agent_path, prev_offset),
                 // Model diagnostics are optional, even if the read times out.
                 async {
@@ -665,6 +679,17 @@ impl MobileApClient {
                 .filter(|d| d.action == "takeover")
                 .and_then(|d| UiActivitySnapshot::external_progress(&activity_bytes, d.revision));
             let pending_yield_count = agent_yields.len();
+            let continuity = alan_agent_protocol::continuity::Observation::parse(
+                evidence.as_bytes(),
+                boot.trim(),
+                &agent_path,
+            )
+            .map(|o| {
+                (
+                    o,
+                    complete.then(|| agent_yields.iter().map(|card| card.id.clone()).collect()),
+                )
+            });
             yields.extend(agent_yields);
 
             workstreams.push(WorkstreamSummary {
@@ -677,6 +702,7 @@ impl MobileApClient {
                 no_model,
                 delegation,
                 pending_yield_count,
+                continuity,
                 new_output_delta,
                 stream_offset: next_offset,
             });
@@ -711,10 +737,19 @@ impl MobileApClient {
             "invalid Yield request id `{request_id}`"
         );
         let path = format!("{agent_path}/requests/{request_id}/response");
-        self.shell
-            .write(&path, bytes)
-            .await
-            .map_err(|code| anyhow!("write {path}: {code:?}"))
+        match snapshot_read(self.shell.write(&path, bytes)).await {
+            Ok(Ok(())) => Ok(()),
+            _ => {
+                let status = self
+                    .read_field(&format!("{agent_path}/requests/{request_id}"), "status")
+                    .await
+                    .unwrap_or_default();
+                if matches!(status.trim(), "answered" | "closed" | "cancelled") {
+                    anyhow::bail!("Request already settled. Check the original decision.")
+                }
+                anyhow::bail!("Decision unconfirmed. Refresh before trying again.")
+            }
+        }
     }
 
     /// Send brief Guidance into a running Workstream via `InputMode::Steer`.
@@ -849,51 +884,6 @@ impl MobileApClient {
             .await?
             .unwrap_or_default();
         Ok(String::from_utf8_lossy(&bytes).into_owned())
-    }
-
-    async fn read_pending_yields(&self, agent_path: &str) -> Result<Vec<YieldCard>> {
-        let req_dir = format!("{agent_path}/requests");
-        let Ok(entries) = snapshot_read(self.shell.ls(&req_dir)).await? else {
-            return Ok(Vec::new());
-        };
-        let mut ids: Vec<String> = entries
-            .into_iter()
-            .filter(|name| {
-                !matches!(name.as_str(), "clone" | "events") && is_valid_request_id(name)
-            })
-            .collect();
-        ids.sort();
-
-        let mut out = Vec::new();
-        for id in ids {
-            let base = format!("{req_dir}/{id}");
-            // Skip already-resolved requests matching AgentFS's terminal-status contract.
-            let status = self.read_field(&base, "status").await?;
-            if matches!(
-                status.trim().to_ascii_lowercase().as_str(),
-                "answered"
-                    | "closed"
-                    | "resolved"
-                    | "completed"
-                    | "cancelled"
-                    | "canceled"
-                    | "rejected"
-            ) {
-                continue;
-            }
-            let (kind, prompt, options, diff) = tokio::try_join!(
-                self.read_field(&base, "kind"),
-                self.read_field(&base, "prompt"),
-                self.read_field(&base, "options"),
-                self.read_field(&base, "diff"),
-            )?;
-            let diff = (!diff.trim().is_empty()).then_some(diff);
-
-            out.push(YieldCard::from_files(
-                agent_path, &id, &kind, &prompt, &options, diff,
-            ));
-        }
-        Ok(out)
     }
 
     async fn read_stream_delta(&self, agent_path: &str, offset: u64) -> Result<(String, u64)> {

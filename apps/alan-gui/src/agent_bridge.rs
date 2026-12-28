@@ -162,7 +162,7 @@ pub fn install_agent_bridge(store: Store) -> AgentRegistry {
 
     // Register module-owned `use_*_parts` controls and `AgentLayerStack` overlays in deterministic
     // lowest-to-highest LIFO priority order:
-    // yield_inspect -> settings -> agents_monitor -> scope_open -> palette -> open_prompt -> mount_picker -> confirm_quit.
+    // yield_inspect -> settings -> scope_open -> palette -> open_prompt -> mount_picker -> confirm_quit.
     crate::workstream_form::register_controls(store);
     crate::canvas::register_canvas_controls(store);
     crate::tape_view::register_tape_controls(store);
@@ -174,13 +174,6 @@ pub fn install_agent_bridge(store: Store) -> AgentRegistry {
     crate::browser::viewport::register_controls(store);
     register_desktop_shell_disclosures(store);
     if let Some(layers) = nsh_ui_sdk::use_layer_stack() {
-        layers.register_layer(
-            "alan.desktop.agents_monitor",
-            store.desktop.agents_monitor,
-            move |_reason| {
-                store.desktop.agents_monitor.set(false);
-            },
-        );
         layers.register_layer(
             "alan.desktop.scope_open",
             store.desktop.scope_open,
@@ -308,13 +301,13 @@ fn register_desktop_shell_disclosures(store: Store) {
     let _ = use_disclosure_parts(
         DisclosurePartsConfig::new(
             ids::DESKTOP_ISLAND_DRAWER,
-            "Alan Dynamic Island Drawer",
-            move || untracked(|| store.desktop.agents_monitor.try_get()).unwrap_or(false),
+            "Agents Monitor",
+            move || untracked(|| store.desktop.monitor_open()),
             move |open| {
                 if open {
                     store.open_agents_monitor();
                 } else {
-                    store.desktop.agents_monitor.set(false);
+                    store.close_monitor();
                 }
                 Ok(())
             },
@@ -353,7 +346,6 @@ fn register_desktop_shell_disclosures(store: Store) {
             move |open| {
                 if open {
                     store.desktop.menu.set(None);
-                    store.desktop.agents_monitor.set(false);
                 }
                 store.desktop.scope_open.set(open);
                 Ok(())

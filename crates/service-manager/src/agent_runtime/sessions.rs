@@ -39,9 +39,24 @@ pub struct SessionLaunchOptions {
     pub ephemeral_rollout: Option<bool>,
     /// Mark this session as externally or event-triggered (refuses zero-prompt JIT Read-Only Leases).
     pub external_trigger: bool,
+    pub(super) project: Option<super::session_history::ProjectLaunch>,
 }
 
 impl SessionLaunchOptions {
+    /// Install Host-approved mounts before Machine startup. A selection is
+    /// the observed project fingerprint and the exact inactive rollout ID.
+    pub fn with_session_project(
+        mut self,
+        prepare: impl Fn(Pid) -> Result<(String, Vec<String>)> + Send + Sync + 'static,
+        selection: Option<(String, String)>,
+    ) -> Self {
+        self.project = Some(super::session_history::ProjectLaunch {
+            prepare: Arc::new(prepare),
+            selection,
+        });
+        self
+    }
+
     /// Override the full [`AgentProcessConfig`] for this session.
     pub fn with_process(mut self, process: AgentProcessConfig) -> Self {
         self.process = Some(process);
@@ -104,6 +119,11 @@ impl RootAgentTemplate {
         reset_root: bool,
     ) -> Result<Self> {
         let mut template = self.clone();
+        ensure!(
+            !reset_root || options.project.is_none(),
+            "independent project cannot reset Root"
+        );
+        template.project = options.project.clone();
         template.task_budget_binding = Default::default();
         template.resume_persisted_rollout = false;
         template.resume_rollout_id = None;

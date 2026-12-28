@@ -52,7 +52,10 @@ fn surface_status_color(tone: ScopeDotTone) -> Hsla {
 }
 
 fn is_utility_target(target: &Target) -> bool {
-    matches!(target, Target::Settings | Target::Welcome | Target::Home)
+    matches!(
+        target,
+        Target::Monitor | Target::Settings | Target::Welcome | Target::Home
+    )
 }
 
 pub(crate) fn select_scope(
@@ -178,7 +181,6 @@ pub(crate) fn switcher_capsule(
             let next = !open.get_untracked();
             if next {
                 d.menu.set(None);
-                d.agents_monitor.set(false);
             }
             open.set(next);
         })
