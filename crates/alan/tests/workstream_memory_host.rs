@@ -364,12 +364,21 @@ async fn independent_sessions_use_their_bound_project_on_one_live_host() -> Resu
 
     let mount_b = |ephemeral| OpenSessionRequest {
         ephemeral_rollout: Some(ephemeral),
-        host_mounts: vec![SessionMountSpec {
-            host_path: b.clone(),
-            access: HostMountAccess::ReadOnly,
-            saved_grant_id: None,
-            saved_grant_revision: None,
-        }],
+        // Desktop sends the primary project first, followed by additional mounts.
+        host_mounts: vec![
+            SessionMountSpec {
+                host_path: b.clone(),
+                access: HostMountAccess::ReadWrite,
+                saved_grant_id: None,
+                saved_grant_revision: None,
+            },
+            SessionMountSpec {
+                host_path: unbound.clone(),
+                access: HostMountAccess::ReadOnly,
+                saved_grant_id: None,
+                saved_grant_revision: None,
+            },
+        ],
         ..Default::default()
     };
     let fingerprint = async |agent: &str| -> Result<String> {
