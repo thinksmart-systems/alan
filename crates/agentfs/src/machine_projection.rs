@@ -142,3 +142,64 @@ impl AgentFs {
         Ok(())
     }
 }
+
+pub(super) type HistoryReader =
+    std::sync::Arc<dyn Fn(bool) -> Result<Vec<u8>, ErrorCode> + Send + Sync>;
+
+impl AgentFs {
+    /// Attach the owning Process's read-only history and startup receipt.
+    /// Catalog scans run outside the AgentFS state lock.
+    pub fn bind_session_history(
+        &self,
+        read: impl Fn(bool) -> Result<Vec<u8>, ErrorCode> + Send + Sync + 'static,
+    ) -> Result<(), ErrorCode> {
+        self.history
+            .set(std::sync::Arc::new(read))
+            .map_err(|_| ErrorCode::BadRequest)
+    }
+
+    // The bounded Shell reader stats an open fid before reading. Hold one
+    // finite projection across stat and all reads. Recheck authority on each read.
+    pub(super) async fn snapshot_projection(
+        &self,
+        fid: alan_ap::Fid,
+        node: &Node,
+    ) -> Result<u64, ErrorCode> {
+        if !matches!(node, Node::UiContinuity) {
+            let reader = self.history.get().ok_or(ErrorCode::NotFound)?;
+            reader(false)?;
+        }
+        if let Some(bytes) = self
+            .state
+            .lock()
+            .await
+            .fids
+            .get(&fid)
+            .and_then(|f| f.read_snapshot.as_ref())
+        {
+            return Ok(bytes.len() as u64);
+        }
+        let bytes = if matches!(node, Node::UiContinuity) {
+            let artifacts = match self.artifacts.get() {
+                Some(reader) => Some(reader().await),
+                None => None,
+            };
+            self.state.lock().await.continuity_bytes(artifacts)?
+        } else {
+            self.read_history(matches!(node, Node::UiHistory)).await?
+        };
+        let mut state = self.state.lock().await;
+        let target = state.fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
+        if std::mem::discriminant(&target.node) != std::mem::discriminant(node) {
+            return Err(ErrorCode::NotFound);
+        }
+        Ok(target.read_snapshot.get_or_insert(bytes).len() as u64)
+    }
+
+    async fn read_history(&self, catalog: bool) -> Result<Vec<u8>, ErrorCode> {
+        let reader = self.history.get().ok_or(ErrorCode::NotFound)?.clone();
+        tokio::task::spawn_blocking(move || reader(catalog))
+            .await
+            .map_err(|_| ErrorCode::Io)?
+    }
+}

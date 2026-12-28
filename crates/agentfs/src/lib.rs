@@ -35,6 +35,7 @@
 
 mod actor_view;
 mod conformance;
+mod continuity;
 mod machine_projection;
 mod request_control;
 mod root;
@@ -147,6 +148,8 @@ struct State {
     ui_models: String,
     ui_queue: String,
     ui_activity: String,
+    continuity: Option<continuity::RuntimeObservation>,
+    scoped_history: bool,
     ui_plan: String,
     ui_thinking: String,
     ui_notice: String,
@@ -223,6 +226,9 @@ enum Node {
     UiThinking,
     UiNotice,
     UiUsage,
+    UiHistory,
+    UiContinuity,
+    UiRecovery,
     UiBudget,
     UiSystem1,
     UiEvents,
@@ -252,6 +258,8 @@ type RetentionRecorder = Box<
 
 /// The agent file server.
 pub struct AgentFs {
+    artifacts: std::sync::OnceLock<continuity::ArtifactReader>,
+    history: std::sync::OnceLock<machine_projection::HistoryReader>,
     commit: Mutex<()>,
     state: Mutex<State>,
     retention_recorder: Mutex<Option<RetentionRecorder>>,
@@ -267,6 +275,8 @@ impl AgentFs {
     pub fn new() -> Self {
         let (knowledge, tape_root) = initial_tape_knowledge();
         Self {
+            artifacts: Default::default(),
+            history: Default::default(),
             commit: Mutex::new(()),
             retention_recorder: Mutex::new(None),
             state: Mutex::new(State {
@@ -291,6 +301,8 @@ impl AgentFs {
                 work: br#"{"version":1,"work":null}"#.to_vec(),
                 ui_models: "{\"version\":1,\"publication_version\":0,\"process_path\":\"\",\"known\":false,\"catalog\":null,\"selected_next\":null,\"active\":null,\"admitted\":[]}".into(),
                 ui_queue: "{\"version\":1,\"revision\":0,\"known\":false,\"pending_submission_ids\":[],\"active_submission_ids\":[],\"paused\":false,\"deferred\":false,\"uncertain_submission_ids\":[]}".into(),
+                continuity: None,
+                scoped_history: false,
                 ui_activity: surface_state::DEFAULT_UI_ACTIVITY.to_string(),
                 ui_plan: surface_state::DEFAULT_UI_PLAN.to_string(),
                 ui_thinking: surface_state::DEFAULT_UI_THINKING.to_string(),
@@ -570,11 +582,21 @@ impl FileServer for AgentFs {
         if let Some(stream) = stream {
             return Ok(stream.read(offset, count).await);
         }
+        if matches!(
+            node,
+            Node::UiHistory | Node::UiRecovery | Node::UiContinuity
+        ) {
+            self.snapshot_projection(fid, &node).await?;
+        }
         let mut state = self.state.lock().await;
         if fid == Fid::ROOT {
             return Ok(slice(&state.computed_bytes(&node)?, offset, count));
         }
-        let refresh = offset == 0
+        let refresh = (offset == 0
+            && !matches!(
+                node,
+                Node::UiHistory | Node::UiRecovery | Node::UiContinuity
+            ))
             || state
                 .fids
                 .get(&fid)
@@ -700,6 +722,18 @@ impl FileServer for AgentFs {
         let state = self.state.lock().await;
         let node = state.node_of(fid)?;
         let length = match &node {
+            Node::UiHistory | Node::UiRecovery | Node::UiContinuity => {
+                let qid = state.qid(&node);
+                drop(state);
+                let length = self.snapshot_projection(fid, &node).await?;
+                return Ok(Stat {
+                    name: String::new(),
+                    qid,
+                    length,
+                    executable: false,
+                    writable: false,
+                });
+            }
             Node::Output
             | Node::Input
             | Node::Events
@@ -763,38 +797,7 @@ impl FileServer for AgentFs {
         } else if let Node::RequestField(id, field) = &f.node
             && f.wrote
         {
-            let value = String::from_utf8(f.write_buf).map_err(|_| ErrorCode::BadRequest)?;
-            if let Some(r) = state.requests.get_mut(id) {
-                // Request status integrity (agent-file-layout-contract): a write to
-                // a request that is already terminal (answered/closed/cancelled) is
-                // rejected, so a decided yield is never overwritten.
-                if is_terminal(&r.status) {
-                    return Err(ErrorCode::NoAccess);
-                }
-                match *field {
-                    "kind" => r.kind = value,
-                    "prompt" => r.prompt = value,
-                    "options" => r.options = value,
-                    "response" => {
-                        // Answering is writing the response (committed on clunk):
-                        // delivering the answer settles the request.
-                        r.response = value;
-                        r.status = "answered".to_string();
-                    }
-                    _ => {}
-                }
-            }
-            // The field's content changed; answering also changes status.
-            state.bump(&Node::RequestField(id.clone(), field));
-            if *field == "response" {
-                state.bump(&Node::RequestField(id.clone(), "status"));
-            }
-            let record = format!("{id}:{field}\n");
-            state.request_events.append(record.as_bytes()).await;
-            state
-                .events
-                .append(format!("request:{id}\n").as_bytes())
-                .await;
+            state.commit_request(id, field, f.write_buf).await?;
         } else if let Node::ActionField(id, field) = &f.node
             && f.wrote
         {
@@ -973,22 +976,4 @@ fn slice(bytes: &[u8], offset: Offset, count: u32) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn tape_checkpoint_appends_one_delta_node_per_write() {
-        let fs = AgentFs::new();
-        let mut state = fs.state.lock().await;
-        let initial_nodes = state.knowledge.node_count();
-
-        state.append_tape_block(b"turn-1\n").unwrap();
-        let after_first = state.knowledge.node_count();
-        state.append_tape_block(b"turn-2\n").unwrap();
-        let after_second = state.knowledge.node_count();
-
-        assert_eq!(after_first, initial_nodes + 1);
-        assert_eq!(after_second, after_first + 1);
-        assert_eq!(state.materialized_tape().unwrap(), b"turn-1\nturn-2\n");
-    }
-}
+mod tests;
