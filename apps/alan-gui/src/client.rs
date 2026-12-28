@@ -32,7 +32,7 @@ use crate::model::{
 mod actions;
 mod grants;
 pub use actions::{OpenedSession, close_session_sync, open_session_sync};
-pub(crate) use actions::{ResumeSelection, fresh_uuid_v4, launch_session_sync};
+pub(crate) use actions::{ResumeRejected, ResumeSelection, fresh_uuid_v4, launch_session_sync};
 pub use grants::HostMountGrantItem;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);

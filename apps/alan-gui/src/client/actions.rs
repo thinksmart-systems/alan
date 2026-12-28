@@ -102,6 +102,14 @@ pub(crate) struct ResumeSelection {
     pub slot: Option<String>,
 }
 
+#[derive(Debug)]
+pub(crate) struct ResumeRejected(String);
+impl std::fmt::Display for ResumeRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 impl ResumeSelection {
     pub(crate) fn saved_mounts(&self) -> Result<Vec<MountChip>> {
         if self.grants.is_empty() {
@@ -216,6 +224,12 @@ pub(crate) fn launch_session_sync(
         response => response?,
     };
     if let Some(err) = resp.error {
+        if req["op"] == "resume_session"
+            && resp.session.is_none()
+            && resp.boot_id.as_ref() == Some(&candidate.status.boot_id)
+        {
+            return Err(anyhow::Error::msg(ResumeRejected(err)));
+        }
         bail!("{err}");
     }
     let resp_boot_id = resp.boot_id.context("open_session missing boot_id")?;

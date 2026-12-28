@@ -300,14 +300,19 @@ impl Store {
             {
                 store.finish_blank(id, None, None);
             }
+            if let Some(r) = &resume
+                && (matches!(&booted, Ok(Ok(_)))
+                    || matches!(&booted, Ok(Err(err)) if err.is::<crate::client::ResumeRejected>()))
+            {
+                store.quit_snapshot_slots.with(|t| {
+                    t.pending_resume
+                        .remove(&(r.scope.clone(), r.source.clone()))
+                });
+            }
             match booted {
                 Ok(Ok((owned_host, candidate, opened, resolved_chips))) => {
                     let agent_path = opened.agent_path;
                     store.quit_snapshot_slots.with(|t| {
-                        if let Some(r) = &resume {
-                            t.pending_resume
-                                .remove(&(r.scope.clone(), r.source.clone()));
-                        }
                         let ids = resolved_chips
                             .iter()
                             .filter(|c| !same_dir(&c.path, &project_dir))

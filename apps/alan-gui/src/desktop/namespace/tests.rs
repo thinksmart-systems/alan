@@ -161,22 +161,10 @@ fn product_scoped_history() -> anyhow::Result<()> {
             let lines = observation.summary(true, Some(&[]));
             assert!(lines[1].contains("recovered"), "{lines:?}");
             assert!(lines[4].contains("No pending"), "{lines:?}");
-            assert_eq!(
-                snapshot
-                    .messages
-                    .iter()
-                    .filter(|m| m.text.contains("launch-probe"))
-                    .count(),
-                1
-            );
-            assert_eq!(
-                snapshot
-                    .messages
-                    .iter()
-                    .filter(|m| m.text.contains("reply-received"))
-                    .count(),
-                1
-            );
+            for marker in ["launch-probe", "reply-received"] {
+                let matches = snapshot.messages.iter().filter(|m| m.text.contains(marker));
+                assert_eq!(matches.count(), 1);
+            }
             std::fs::write(
                 home.join("resume-confirmed"),
                 started.elapsed().as_millis().to_string(),

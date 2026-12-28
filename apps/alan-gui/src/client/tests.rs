@@ -133,20 +133,19 @@ fn lost_resume_reply_only_looks_up_the_original_request_and_legacy_hosts_fail_cl
     };
     let client = std::thread::spawn(move || {
         let mut tracker = crate::session_restore::QuitSnapshotTracker::default();
-        for _ in 0..2 {
+        for attempt in 0..2 {
             let mut request = request();
             tracker.prepare_resume(&mut request);
-            assert!(
-                launch_session_sync(
-                    &candidate,
-                    &candidate.runtime_dir,
-                    LaunchMode::Fresh,
-                    Posture::Governed,
-                    &[],
-                    Some(&request)
-                )
-                .is_err()
-            );
+            let err = launch_session_sync(
+                &candidate,
+                &candidate.runtime_dir,
+                LaunchMode::Fresh,
+                Posture::Governed,
+                &[],
+                Some(&request),
+            )
+            .unwrap_err();
+            assert_eq!(err.is::<ResumeRejected>(), attempt == 1);
         }
     });
     socket.set_nonblocking(true).unwrap();
@@ -169,7 +168,7 @@ fn lost_resume_reply_only_looks_up_the_original_request_and_legacy_hosts_fail_cl
         stream.read_exact(&mut data).unwrap();
         received.push(serde_json::from_slice::<Value>(&data).unwrap());
         if received.len() > 1 {
-            let error = br#"{"error":"unsupported operation"}"#;
+            let error = br#"{"boot_id":"boot","error":"unsupported operation"}"#;
             stream
                 .write_all(&(error.len() as u32).to_be_bytes())
                 .unwrap();
