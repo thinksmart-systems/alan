@@ -45,9 +45,9 @@ use crate::sheets::{
 };
 use crate::theme::ThemePalette;
 use crate::views::{
-    ActionCallback, MobileUiState, detail_top_chrome, effective_safe_area_insets, home_list_view,
-    home_quick_dispatch_dock, home_top_chrome, select_blocking_yield,
-    workstream_detail_bottom_dock, workstream_detail_tape_view_with_status,
+    ActionCallback, MobileUiState, detail_top_chrome, detail_with_evidence,
+    effective_safe_area_insets, home_list_view, home_quick_dispatch_dock, home_top_chrome,
+    select_blocking_yield, workstream_detail_bottom_dock,
 };
 
 /// iOS bundle identifier for the Alan Anywhere companion app.
@@ -187,6 +187,7 @@ fn fallback_workstream_summary(agent_path: &str) -> WorkstreamSummary {
         no_model: false,
         activity: WorkstreamActivity::Idle,
         delegation: None,
+        continuity: None,
         pending_yield_count: 0,
         new_output_delta: String::new(),
         stream_offset: 0,
@@ -524,6 +525,7 @@ pub fn AlanIosApp() -> impl IntoElement {
                     let detail_scroll_ref = element_ref();
                     let tape_agent = agent_path.clone();
                     let tape_toggle = Arc::clone(&route_toggle_steps);
+                    let evidence_dispatch = Arc::clone(&route_dispatch);
                     let tape_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
                     let tape_view = each(
                         move || {
@@ -575,7 +577,18 @@ pub fn AlanIosApp() -> impl IntoElement {
                                 &transport,
                                 running_total,
                             );
-                            workstream_detail_tape_view_with_status(
+                            let inspect = ws.continuity.as_ref().map(|(obs, _)| {
+                                let action = controller::history::HistoryAction::Evidence(
+                                    ws.agent_path.clone(),
+                                    Arc::new(obs.clone()),
+                                );
+                                let send = Arc::clone(&evidence_dispatch);
+                                Box::new(move || {
+                                    active_sheet.set(ActiveSheet::History);
+                                    send(UiAction::History(action.clone()));
+                                }) as Box<dyn Fn()>
+                            });
+                            detail_with_evidence(
                                 &ws,
                                 blocking,
                                 &tape,
@@ -583,6 +596,8 @@ pub fn AlanIosApp() -> impl IntoElement {
                                 active_status,
                                 insets,
                                 Arc::clone(&tape_toggle),
+                                matches!(transport, TransportState::Connected { .. }),
+                                inspect,
                             )
                         },
                     );

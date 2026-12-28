@@ -45,6 +45,34 @@ pub fn workstream_detail_tape_view_with_status(
     insets: SafeAreaInsets,
     on_toggle_steps: Arc<dyn Fn(String) + Send + Sync>,
 ) -> View {
+    detail_with_evidence(
+        ws,
+        blocking_yield,
+        tape,
+        expanded_steps,
+        active_status,
+        insets,
+        on_toggle_steps,
+        false,
+        None,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "detail Tape with an optional read-only evidence action"
+)]
+pub(crate) fn detail_with_evidence(
+    ws: &WorkstreamSummary,
+    blocking_yield: Option<&YieldCard>,
+    tape: &[TapeEntry],
+    expanded_steps: &BTreeSet<String>,
+    active_status: Option<(MascotMood, &'static str)>,
+    insets: SafeAreaInsets,
+    on_toggle_steps: Arc<dyn Fn(String) + Send + Sync>,
+    live: bool,
+    inspect: Option<Box<dyn Fn()>>,
+) -> View {
     let mut stream = vstack()
         .w_full()
         .gap(px(18.0))
@@ -53,6 +81,57 @@ pub fn workstream_detail_tape_view_with_status(
         .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT + 4.0))
         .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT + 4.0));
 
+    if let Some((observation, ids)) = &ws.continuity {
+        let requests = ids
+            .as_ref()
+            .map(|ids| ids.iter().map(String::as_str).collect::<Vec<_>>());
+        let lines = observation.summary(live, requests.as_deref());
+        let mut details = vstack().w_full().gap(px(6.0));
+        for (line, label) in
+            lines
+                .into_iter()
+                .zip(["", "Activity", "Environment", "Results", "Decisions"])
+        {
+            let copy = if label.is_empty() {
+                line
+            } else {
+                format!("{label} · {line}")
+            };
+            details = details.child(
+                text(copy)
+                    .text_size(px(14.))
+                    .line_height(LineHeight::Multiple(1.36))
+                    .text_color(ThemePalette::TEXT_SECONDARY),
+            );
+        }
+        if live && let Some(open) = inspect {
+            details = details.child(pill_button(
+                "Inspect evidence",
+                None,
+                ThemePalette::SURFACE_ELEVATED,
+                ThemePalette::ACTION_PRIMARY,
+                open,
+            ));
+        }
+        stream = stream.child(details);
+    } else {
+        stream = stream.child(
+            text("Work evidence unavailable")
+                .text_size(px(14.))
+                .text_color(ThemePalette::TEXT_SECONDARY),
+        );
+    }
+
+    // A recovered task may have receipts before this device has read a
+    // single message. Avoid inviting the operator to start a second task.
+    if tape.is_empty()
+        && ws.continuity.is_some()
+        && active_status.is_none()
+        && !ws.no_model
+        && blocking_yield.is_none()
+    {
+        return stream;
+    }
     if tape.is_empty() {
         let placeholder = if let Some((_, label)) =
             active_status.filter(|(mood, _)| *mood != MascotMood::NeedsYou)
@@ -70,6 +149,13 @@ pub fn workstream_detail_tape_view_with_status(
         } else {
             "Waiting for updates…".to_string()
         };
+        if ws.continuity.is_some() {
+            return stream.child(
+                text(placeholder)
+                    .text_size(px(14.))
+                    .text_color(ThemePalette::TEXT_SECONDARY),
+            );
+        }
         let empty_mark = match active_status {
             Some((mood, _)) => mascot::silhouette_view(mood, 28.0),
             None => mascot::hero_view(88.0),

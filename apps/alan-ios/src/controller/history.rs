@@ -10,6 +10,7 @@ use std::sync::Arc;
 pub enum HistoryAction {
     Open,
     Recent(Option<String>),
+    Evidence(String, Arc<alan_agent_protocol::continuity::Observation>),
     Choose(String),
     Confirm(String),
     Cancel,
@@ -67,11 +68,14 @@ impl AlanIosController {
         let changed = self.snapshot.root_agent != snapshot.root_agent;
         let stale = match &self.history {
             HistoryPanel::Messages(view) => {
-                !snapshot
-                    .workstreams
-                    .iter()
-                    .any(|ws| ws.agent_path == view.path)
-                    || (snapshot.root_agent.as_ref() == Some(&view.path)) != view.root
+                !snapshot.workstreams.iter().any(|ws| {
+                    ws.agent_path == view.path
+                        && view.evidence.as_ref().is_none_or(|(expected, _)| {
+                            ws.continuity
+                                .as_ref()
+                                .is_some_and(|(current, _)| current.same_source(expected))
+                        })
+                }) || (snapshot.root_agent.as_ref() == Some(&view.path)) != view.root
             }
             HistoryPanel::Browse(_) | HistoryPanel::Confirm(..) | HistoryPanel::Restored => changed,
             _ => false,
@@ -104,7 +108,15 @@ impl AlanIosController {
                 // A delayed observation cannot replace a newer composer choice.
                 self.finish_history_switch(outcome).await
             }
-            (Action::Recent(_), Panel::Pending(..)) => return,
+            (Action::Recent(_) | Action::Evidence(..), Panel::Pending(..)) => return,
+            (Action::Evidence(path, expected), _) => {
+                match self.inspect_evidence(&shell, &path, expected).await {
+                    Some(view) => Panel::Messages(Arc::new(view)),
+                    None => {
+                        Panel::problem("Evidence unavailable or changed. Refresh this workstream.")
+                    }
+                }
+            }
             (Action::Recent(target), _) => {
                 match self.recent_messages(&shell, target.as_deref()).await {
                     Some(view) => Panel::Messages(Arc::new(view)),

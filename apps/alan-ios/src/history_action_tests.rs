@@ -53,12 +53,17 @@ async fn fixture() -> (AlanIosController, Shell) {
         (82, 86, "io", Dir),
         (86, 87, "output", File),
         (82, 88, "requests", Dir),
+        (75, 89, "continuity", File),
+        (73, 90, "actions", Dir),
+        (90, 91, "a5", Dir),
+        (91, 92, "status", File),
+        (91, 93, "result", File),
     ] {
         fs.create(Fid::new(parent), Fid::new(id), name, kind)
             .await
             .unwrap();
     }
-    for id in 61..=88 {
+    for id in 61..=93 {
         fs.clunk(Fid::new(id)).await.unwrap();
     }
     let sh = Shell::new(InProcessTransport::new(fs.clone()));
@@ -283,4 +288,63 @@ async fn recent_messages_follow_the_selected_process_without_changing_local_rece
     sh.write(ROOT, b"100").await.unwrap();
     c.refresh().await.unwrap();
     assert!(matches!(c.ui_state().history, Panel::Problem(_)));
+}
+
+#[tokio::test]
+async fn evidence_is_read_only_and_invalidated_on_reused_pid_or_changed_authority() {
+    let (mut c, sh) = fixture().await;
+    let path = "/agent/101/machine/ui/continuity";
+    let mut doc = json!({"version":1,"runtime":{"boot_id":"boot","pid":101,"mounts":1,
+        "backend":"local","recovered":true,"scope":"bound-project","recording":"one"},
+        "stream":"Review","activity":"idle","completed":1,"failed":0,"unresolved":0,
+        "uncertain":1,"last_action":5,"last_tool":"read_file","has_work":true,
+        "observed_at":1,"pending":[],"artifacts":"changed_after_pass"});
+    sh.write(path, doc.to_string().as_bytes()).await.unwrap();
+    sh.write("/agent/101/actions/a5/status", b"completed")
+        .await
+        .unwrap();
+    sh.write("/agent/101/actions/a5/result", b"private tool details")
+        .await
+        .unwrap();
+    sh.write(
+        "/agent/101/machine/tape",
+        br#"{"kind":"message","role":"assistant","content":"I verified everything"}"#,
+    )
+    .await
+    .unwrap();
+    let ctl = sh.cat(CONTROL).await.unwrap();
+    let snap = c.refresh().await.unwrap();
+    let (obs, _) = snap
+        .workstreams
+        .iter()
+        .find(|ws| ws.pid == 101)
+        .unwrap()
+        .continuity
+        .clone()
+        .unwrap();
+    let inspect = Action::Evidence("/agent/101".into(), Arc::new(obs));
+    let Panel::Messages(view) = act(&mut c, inspect.clone()).await else {
+        panic!("missing receipt")
+    };
+    let proof = &view.evidence.as_ref().unwrap().1;
+    assert!(
+        proof.contains("Action completed")
+            && proof.contains("Artifacts changed")
+            && proof.contains("Unconfirmed")
+    );
+    assert!(!proof.contains("private tool details"));
+    assert_eq!(
+        view.lines,
+        vec![("Assistant", "I verified everything".to_owned())]
+    );
+    sh.write("/proc/host/boot_id", b"next").await.unwrap();
+    assert!(matches!(
+        act(&mut c, inspect.clone()).await,
+        Panel::Problem(_)
+    ));
+    sh.write("/proc/host/boot_id", b"boot").await.unwrap();
+    doc["runtime"]["mounts"] = json!(0);
+    sh.write(path, doc.to_string().as_bytes()).await.unwrap();
+    assert!(matches!(act(&mut c, inspect).await, Panel::Problem(_)));
+    assert_eq!(sh.cat(CONTROL).await.unwrap(), ctl);
 }

@@ -311,9 +311,9 @@ pub fn spawn_controller_bridge(
                                         on_state(progress);
                                     }
                                     use crate::controller::history::{HistoryAction, HistoryPanel};
-                                    if let UiAction::History(HistoryAction::Open | HistoryAction::Recent(_) | HistoryAction::Confirm(_)) = &other {
+                                    if let UiAction::History(HistoryAction::Open | HistoryAction::Recent(_) | HistoryAction::Evidence(..) | HistoryAction::Confirm(_)) = &other {
                                         let mut progress = controller.ui_state();
-                                        progress.history = if matches!(other, UiAction::History(HistoryAction::Open | HistoryAction::Recent(_))) {
+                                        progress.history = if matches!(other, UiAction::History(HistoryAction::Open | HistoryAction::Recent(_) | HistoryAction::Evidence(..))) {
                                             HistoryPanel::Loading
                                         } else {
                                             HistoryPanel::Switching

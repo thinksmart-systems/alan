@@ -276,10 +276,21 @@ impl AlanIosController {
                 Ok(())
             }
             UiAction::ResolveYield {
+                review,
                 agent_path,
                 request_id,
                 answer,
             } => {
+                if !self.is_connected()
+                    || !self.snapshot.yields.iter().any(|card| {
+                        card.agent_path == agent_path
+                            && card.id == request_id
+                            && card.review == review
+                    })
+                {
+                    self.last_status = Some("Request changed. Review the latest decision.".into());
+                    return self.ui_state();
+                }
                 let effective_answer = if answer.is_empty() {
                     self.yield_drafts
                         .get(&(agent_path.clone(), request_id.clone()))
@@ -293,6 +304,8 @@ impl AlanIosController {
                     .await;
                 if matches!(res, Ok(YieldCommitOutcome::Committed { .. })) {
                     self.yield_drafts.remove(&(agent_path, request_id));
+                }
+                if !matches!(res, Ok(YieldCommitOutcome::BlockedByBiometric { .. })) {
                     let _ = self.refresh().await;
                 }
                 res.map(|_| ())
