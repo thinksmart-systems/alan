@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Task, grade } from "./product_eval.mjs";
-import { JOURNEYS, journeys } from "./product_gate.mjs";
+import { scoped, temp, mkdir, write } from "./common.mjs";
+import { JOURNEYS, build, journeys } from "./product_gate.mjs";
 const t = new Task("access", "/mnt/grants/demo", "readable", "private-canary");
 function trial(payload = {}, trace = {}) {
   const result = { path: t.path, success: true, readable: true, ...payload };
@@ -15,6 +16,20 @@ function trial(payload = {}, trace = {}) {
     },
   ];
 }
+test("a different checkout cannot supply the product binary", () =>
+  scoped((defer) => {
+    const root = temp(defer);
+    const dir = root + "/cargo";
+    mkdir(dir);
+    write(root + "/cargo-shared", "wrong");
+    const invoke = (_, args, { env }) => {
+      assert.equal(env.CARGO_TARGET_DIR, dir);
+      assert.equal(env.CARGO_BUILD_BUILD_DIR, dir);
+      assert.equal(env.CARGO_INCREMENTAL, "0");
+      return JSON.stringify({ reason: "compiler-artifact", executable: root + "/cargo-shared" });
+    };
+    assert.throws(() => build(dir, root + "/alan", root, ["build"], invoke), /outside isolated/);
+  }));
 test("claim requires evidence", () => {
   assert.equal(grade(t, ...trial(), "s").actions, 1);
   for (const mutation of [

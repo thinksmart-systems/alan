@@ -12,6 +12,8 @@ mod menu;
 mod mini;
 mod monitor;
 mod namespace;
+#[cfg(test)]
+mod restore_tests;
 pub(crate) mod scope;
 mod surface;
 mod update_popover;
@@ -428,26 +430,18 @@ impl Store {
         })
     }
 
-    pub(crate) fn draft_and_stage_for_root(
+    pub(crate) fn draft_and_stage_for_agent(
         &self,
         boot: &str,
-        root_agent: &str,
+        agent: &str,
+        primary: bool,
         active_stage: &str,
     ) -> (String, String) {
-        let is_root =
-            |path: &str| path == "/agent/root" || (!root_agent.is_empty() && path == root_agent);
+        let matches_agent =
+            |path: &str| (primary && path == "/agent/root") || (!agent.is_empty() && path == agent);
         if let Target::Agent(owner_boot, owner_path) = self.desktop.owner.get_untracked()
             && owner_boot == boot
-            && is_root(&owner_path)
-        {
-            return (self.draft.get_untracked(), active_stage.to_string());
-        }
-        if self.focus.get_untracked().as_deref() == Some(boot)
-            && self.instances.with_untracked(|list| {
-                list.iter()
-                    .find(|i| i.key() == boot)
-                    .is_some_and(|i| is_root(&i.agent_path()))
-            })
+            && matches_agent(&owner_path)
         {
             return (self.draft.get_untracked(), active_stage.to_string());
         }
@@ -455,7 +449,7 @@ impl Store {
             for (target, draft) in map {
                 if let Target::Agent(t_boot, t_path) = target
                     && t_boot == boot
-                    && is_root(t_path)
+                    && matches_agent(t_path)
                 {
                     return (draft.text.clone(), draft.stage.to_wire().to_string());
                 }
@@ -559,7 +553,7 @@ impl Store {
             mounts,
             ..Default::default()
         };
-        if current(*self) == target {
+        if self.desktop.owner.get_untracked() == target {
             if self.draft.with_untracked(String::is_empty)
                 && self.mount_chips.with_untracked(Vec::is_empty)
             {

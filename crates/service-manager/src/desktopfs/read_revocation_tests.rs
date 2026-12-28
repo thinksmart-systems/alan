@@ -679,3 +679,137 @@ async fn desktopfs_rejects_write_exclusive_on_read_only_nodes() {
         desktop.clunk(fid).await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn unavailable_platform_reports_unverifiable_secure_input_and_fails_closed() {
+    use super::platform::UnavailableDesktopPlatform;
+    use super::types::{
+        DesktopActionOutcome, DesktopActionReceipt, DesktopBounds, DesktopSnapshot,
+        DesktopStatusSnapshot, DesktopWindowInfo, SecureInputState,
+    };
+
+    // 1. UnavailableDesktopPlatform truthfully reports `Unverifiable` while keeping
+    //    `secure_input_active == false` (reserved for positively attested active secure input)
+    //    and blocking OS-wide capture (`check_secure_input_active()` == true) unless opted in.
+    let nsh = Arc::new(MemoryNshAgentBridge::new());
+    nsh.register_app(
+        "alan-gui",
+        serde_json::json!({
+            "components": [{ "ref": "btn-ok", "role": "button", "label": "OK", "enabled": true }]
+        }),
+    );
+    let default_desktop = Arc::new(DesktopFs::new(
+        Arc::new(UnavailableDesktopPlatform),
+        nsh.clone(),
+        DesktopFsConfig::new().with_allowlisted_apps(["alan-gui"]),
+    ));
+    assert!(default_desktop.check_secure_input_active().await.unwrap());
+    let shell = alan_shell::Shell::new(alan_ap::InProcessTransport::new(default_desktop.clone()));
+    let status: DesktopStatusSnapshot =
+        serde_json::from_slice(&shell.cat("/status").await.unwrap()).unwrap();
+    assert_eq!(status.secure_input_state, SecureInputState::Unverifiable);
+    assert!(!status.secure_input_active);
+
+    // OS-wide screen capture fails closed under Unverifiable, while in-app `nsh-agent/0.3`
+    // semantic snapshots (which enforce secret non-interference in-app) remain readable.
+    assert_eq!(shell.cat("/screen").await.unwrap_err(), ErrorCode::NoAccess);
+    let nsh_snap: DesktopSnapshot =
+        serde_json::from_slice(&shell.cat("/apps/alan-gui/snapshot").await.unwrap()).unwrap();
+    assert_eq!(nsh_snap.driver, DesktopAppDriver::NshAgent);
+    assert_eq!(nsh_snap.elements.len(), 1);
+
+    // 2. Under `Unverifiable` on a platform with OS screen/Accessibility support:
+    //    screen capture and Accessibility snapshot/act fail closed by default,
+    //    `allow_unverified_secure_input = true` unblocks `Unverifiable`, and `Active`
+    //    still hard-blocks every surface including `nsh-agent/0.3`.
+    let mem = Arc::new(MemoryDesktopPlatform::new());
+    mem.set_secure_input_state(SecureInputState::Unverifiable);
+    mem.seed_app(DesktopAppRecord {
+        id: "com.example.Notes".to_string(),
+        bundle_id: Some("com.example.Notes".to_string()),
+        display_name: "Notes".to_string(),
+        pid: Some(901),
+        driver: DesktopAppDriver::Accessibility,
+        nsh_protocol: None,
+        allowlisted: false,
+        sensitive_surface: None,
+        active_window_count: 1,
+    });
+    mem.seed_window(DesktopWindowInfo {
+        window_id: 501,
+        app_id: "com.example.Notes".to_string(),
+        bundle_id: Some("com.example.Notes".to_string()),
+        app_name: "Notes".to_string(),
+        title: "Scratchpad".to_string(),
+        bounds: DesktopBounds {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        },
+        visible: true,
+        focused: true,
+        driver: DesktopAppDriver::Accessibility,
+    });
+
+    let gated = Arc::new(DesktopFs::new(
+        mem.clone(),
+        nsh.clone(),
+        DesktopFsConfig::new().with_allowlisted_apps(["com.example.Notes", "alan-gui"]),
+    ));
+    let gated_shell = alan_shell::Shell::new(alan_ap::InProcessTransport::new(gated.clone()));
+    assert_eq!(
+        gated_shell.cat("/screen").await.unwrap_err(),
+        ErrorCode::NoAccess
+    );
+    assert_eq!(
+        gated_shell
+            .cat("/apps/com.example.Notes/snapshot")
+            .await
+            .unwrap_err(),
+        ErrorCode::NoAccess
+    );
+    assert_eq!(
+        gated_shell
+            .write("/apps/com.example.Notes/act", br#"{"action":"focus"}"#)
+            .await
+            .unwrap_err(),
+        ErrorCode::NoAccess
+    );
+    let ax_receipt: DesktopActionReceipt = serde_json::from_slice(
+        &gated_shell
+            .cat("/apps/com.example.Notes/act")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        ax_receipt.outcome,
+        DesktopActionOutcome::SuspendedSecureInput
+    );
+
+    let mut opt_in_cfg =
+        DesktopFsConfig::new().with_allowlisted_apps(["com.example.Notes", "alan-gui"]);
+    opt_in_cfg.allow_unverified_secure_input = true;
+    let opt_in = Arc::new(DesktopFs::new(mem.clone(), nsh, opt_in_cfg));
+    assert!(!opt_in.check_secure_input_active().await.unwrap());
+    let opt_in_shell = alan_shell::Shell::new(alan_ap::InProcessTransport::new(opt_in.clone()));
+    assert!(opt_in_shell.cat("/screen").await.is_ok());
+    assert!(
+        opt_in_shell
+            .cat("/apps/com.example.Notes/snapshot")
+            .await
+            .is_ok()
+    );
+
+    // Positive `Active` secure input hard-blocks even with opt-in and even for `nsh-agent/0.3`.
+    mem.set_secure_input_state(SecureInputState::Active);
+    assert!(opt_in.check_secure_input_active().await.unwrap());
+    assert_eq!(
+        opt_in_shell
+            .cat("/apps/alan-gui/snapshot")
+            .await
+            .unwrap_err(),
+        ErrorCode::NoAccess
+    );
+}

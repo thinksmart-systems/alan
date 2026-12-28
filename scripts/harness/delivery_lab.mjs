@@ -94,7 +94,7 @@ export class Lab {
       );
     }
   }
-  async boot(obs) {
+  async boot(obs, { durable = false } = {}) {
     const port = await serve(this.defer, obs, obs.route?.bind(obs));
     configure(this.cli.bind(this), port, obs.secret);
     const launch = (cmd, args, label, gui) => {
@@ -107,7 +107,9 @@ export class Lab {
         fs.closeSync(log);
       }
     };
-    const host = launch(this.binary, ["host", "serve", "--no-auto-mount", "--ephemeral"], "host", false);
+    const args = ["host", "serve", "--no-auto-mount"];
+    if (!durable) args.push("--ephemeral");
+    const host = launch(this.binary, args, "host", false);
     this.boot_id = await until(() => {
       assert(host.exitCode === null && !host.signalCode, "Host exited");
       const status = json(this.runtime + "/host.json");

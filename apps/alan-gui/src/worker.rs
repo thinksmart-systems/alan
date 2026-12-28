@@ -611,7 +611,7 @@ async fn refresh_loop(
                         });
                     }
                     Intent::Namespace{path,seq,..}=>{
-                        let page=crate::desktop::read_page(session,&path).await;
+                        let page=crate::desktop::read_page(session,&path,agent).await;
                         let _=updates.send(Update::Namespace{key:key.into(),seq,page});
                     }
                     Intent::Browser(cmd) => ap_client::handle_intent(session, cmd, dirty, updates).await,

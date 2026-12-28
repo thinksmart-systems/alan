@@ -485,12 +485,12 @@ fn mount_chip_and_instance_badge_helpers_behave_cleanly() {
 
 #[test]
 fn only_the_launch_boot_and_original_root_can_consume_input() {
-    use nsh_ui_sdk::AgentCoreHarness;
-    let (mut harness, store) = AgentCoreHarness::mount_with(|| {
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
         let store = Store::new();
+        crate::desktop::install(store);
         (view(), store)
     });
-    harness.with_agent(move |_| {
+    let chip = harness.with_agent(move |_| {
         let mut rx = store.record_intents();
         let dir = PathBuf::from("/fixture/same");
         let make = |boot| {
@@ -502,16 +502,14 @@ fn only_the_launch_boot_and_original_root_can_consume_input() {
         store.instances.set(vec![make("wanted"), make("another")]);
         let chip = MountChip::new(dir.clone(), false);
         let bind = || {
-            store.awaiting_root.with(|map| {
-                map.insert(
-                    "wanted".into(),
-                    BoundPrompts {
-                        root: "/agent/7".into(),
-                        project: Some("source".into()),
-                        inputs: vec![("first".into(), false, vec![chip.clone()])],
-                    },
-                );
-            })
+            let prompts = BoundPrompts {
+                root: "/agent/7".into(),
+                project: Some("source".into()),
+                inputs: vec![("first".into(), false, vec![chip.clone()])],
+            };
+            store
+                .awaiting_root
+                .with(|map| map.insert("wanted".into(), prompts))
         };
         let live = |key: &str, agent: &str| {
             store.apply(Update::Live {
@@ -540,11 +538,14 @@ fn only_the_launch_boot_and_original_root_can_consume_input() {
         bind();
         store.selected_project.set(Some("source".into()));
         live("wanted", "/agent/10");
-        assert_eq!(store.draft.get_untracked(), "first");
-        assert_eq!(store.mount_chips.get_untracked(), vec![chip]);
         live("wanted", "/agent/7");
         assert!(rx.try_recv().is_err());
         assert!(store.awaiting_root.with(|map| map.is_empty()));
+        chip
+    });
+    harness.with_agent(move |_| {
+        assert_eq!(store.draft.get_untracked(), "first");
+        assert_eq!(store.mount_chips.get_untracked(), vec![chip]);
     });
 }
 

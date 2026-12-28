@@ -867,6 +867,7 @@ impl Store {
 }
 
 mod actions;
+mod canonical;
 mod helpers;
 mod lifecycle;
 use helpers::*;

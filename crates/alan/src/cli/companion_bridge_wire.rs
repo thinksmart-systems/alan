@@ -650,7 +650,7 @@ mod tests {
         };
         use alan_service_manager::desktopfs::{
             DesktopActionRequest, DesktopAppRecord, DesktopCancelSignal, DesktopScreenCapture,
-            DesktopSnapshot, DesktopWindowInfo, MemoryNshAgentBridge,
+            DesktopSnapshot, DesktopWindowInfo, MemoryNshAgentBridge, SecureInputState,
         };
         use async_trait::async_trait;
         use tokio::io::BufReader;
@@ -688,8 +688,8 @@ mod tests {
             ) -> Result<serde_json::Value, DesktopBackendError> {
                 Err(DesktopBackendError::new(ErrorCode::Unsupported, "test"))
             }
-            async fn is_secure_input_active(&self) -> Result<bool, DesktopBackendError> {
-                Ok(false)
+            async fn secure_input_state(&self) -> Result<SecureInputState, DesktopBackendError> {
+                Ok(SecureInputState::Inactive)
             }
             async fn sync_overlay(&self, _state: &OverlayState) -> Result<(), DesktopBackendError> {
                 Ok(())

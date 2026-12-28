@@ -30,11 +30,24 @@ const MAX_CONCURRENT_RESTORES: usize = 2;
 /// and accumulated shutdown failures across overlapping drain batches.
 #[derive(Default)]
 pub(crate) struct QuitSnapshotTracker {
+    pub mounts: HashMap<(Key, String), Vec<String>>,
+    pub pending_resume: HashMap<(String, String), String>,
+    pub scoped: HashMap<(Key, String), (String, String)>,
     pub boot_to_slot: HashMap<Key, String>,
     pub seeded_grants: HashMap<Key, Vec<String>>,
     pub failed_slots: HashSet<String>,
     pub any_error: bool,
     pub active: bool,
+}
+
+impl QuitSnapshotTracker {
+    pub fn prepare_resume(&mut self, r: &mut crate::client::ResumeSelection) {
+        r.request_id = self
+            .pending_resume
+            .entry((r.scope.clone(), r.source.clone()))
+            .or_insert_with(crate::client::fresh_uuid_v4)
+            .clone();
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -152,7 +165,7 @@ impl Store {
                 .map(|p| p.project_key.clone());
             let work = inst.work();
             let (draft_text, stage_tab) =
-                self.draft_and_stage_for_root(&boot, &inst.snap.root_agent, &active_stage);
+                self.draft_and_stage_for_agent(&boot, &inst.snap.root_agent, true, &active_stage);
             let posture = Posture::from_wire(&inst.posture)
                 .unwrap_or(Posture::Governed)
                 .to_wire()
@@ -193,10 +206,12 @@ impl Store {
                 meta: RestoreSlotMeta {
                     project_key,
                     project_dir,
+                    session_scope: None,
                     rollout_id: inst
                         .snap
                         .history
                         .as_ref()
+                        .filter(|h| h.session_scope.is_none())
                         .and_then(|h| h.current_rollout_id.clone()),
                     posture,
                     grant_ids,
@@ -229,32 +244,29 @@ impl Store {
                 .map(|p| p.project_key.clone());
             let work = inst.work();
             let (draft_text, stage_tab) =
-                self.draft_and_stage_for_root(&boot, &agent_path, &active_stage);
+                self.draft_and_stage_for_agent(&boot, &agent_path, false, &active_stage);
             let posture = Posture::from_wire(&ws_posture)
                 .unwrap_or(Posture::Governed)
                 .to_wire()
                 .to_string();
-            // `inst.snap.history.current_rollout_id` comes from the canonical
-            // Root's `/agent/history/catalog` (`current_root_rollout`), not
-            // from an independent scoped Agent Process. Leave it `None` unless
-            // this slot actually is the Root Agent so we never pair a scoped
-            // project's draft/directory with Root's rollout evidence.
-            let rollout_id = if agent_path == inst.snap.root_agent {
-                inst.snap
-                    .history
-                    .as_ref()
-                    .and_then(|h| h.current_rollout_id.clone())
-            } else {
-                None
-            };
+            let (session_scope, rollout_id) = self
+                .quit_snapshot_slots
+                .with(|t| t.scoped.get(&(boot.clone(), agent_path.clone())).cloned())
+                .unzip();
             slots.push(RestoreSlot {
                 id: slot_id.clone(),
                 meta: RestoreSlotMeta {
                     project_key,
                     project_dir,
                     rollout_id,
+                    session_scope,
                     posture,
-                    grant_ids: Vec::new(),
+                    grant_ids: self.quit_snapshot_slots.with(|t| {
+                        t.mounts
+                            .get(&(boot.clone(), agent_path.clone()))
+                            .cloned()
+                            .unwrap_or_default()
+                    }),
                     stage_tab,
                     was_running: work.running > 0,
                     had_pending_requests: work.waiting > 0,
@@ -552,6 +564,10 @@ impl Store {
             .map(str::trim)
             .filter(|id| !id.is_empty())
         {
+            Some(_) if slot.meta.session_scope.is_some() => {
+                "Continue from the saved recording in a new Agent. Your draft will stay unsent."
+                    .to_string()
+            }
             Some(rollout_id) => format!(
                 "Rollout `{rollout_id}` cannot be resumed inside the shared canonical host yet. Start Fresh to open a new Workstream in this project."
             ),
@@ -580,6 +596,51 @@ impl Store {
             map.remove(slot_id);
         });
         self.dismiss_target(&Target::RestoringSlot(slot_id.to_string()));
+    }
+
+    pub(crate) fn finish_continuation(&self, id: &str, boot: &str, agent: &str) {
+        let Some(slot) = self
+            .restore_slots
+            .with_untracked(|map| map.get(id).map(|entry| entry.slot.clone()))
+        else {
+            return;
+        };
+        if !slot.draft_text.is_empty() {
+            self.restore_draft(
+                Target::Agent(boot.to_string(), agent.to_string()),
+                slot.draft_text.clone(),
+                vec![],
+            );
+        }
+        if let Some(notice) = RestoreNotice::from_slot(&slot) {
+            self.restore_notices.update(|map| {
+                map.insert(boot.into(), notice);
+            });
+        }
+        self.dismiss_restore_slot(id);
+    }
+
+    fn continue_saved(&self, id: &str) {
+        let Some(entry) = self
+            .restore_slots
+            .with_untracked(|map| map.get(id).cloned())
+        else {
+            return;
+        };
+        let meta = entry.slot.meta;
+        if let (Some(scope), Some(source)) = (meta.session_scope, meta.rollout_id) {
+            self.launch_independent_in(
+                meta.project_dir,
+                Some(crate::client::ResumeSelection {
+                    boot: None,
+                    grants: meta.grant_ids,
+                    request_id: String::new(),
+                    scope,
+                    source,
+                    slot: Some(id.to_string()),
+                }),
+            );
+        }
     }
 
     pub(crate) fn start_fresh_from_restore_slot(&self, slot_id: &str) {
@@ -783,11 +844,16 @@ pub(crate) fn render_restoring_tile(store: Store, slot_id: String) -> View {
                         })
                     })
                     .unwrap_or_default();
+                let resumable = store.restore_slots.with_untracked(|map|map.get(&sid).is_some_and(|e|e.slot.meta.session_scope.is_some() && e.slot.meta.rollout_id.is_some()));
+                let sid_resume = sid.clone();
                 let sid_fresh = sid.clone();
                 let sid_dismiss = sid;
                 let mut actions = row().gap(px(8.0)).justify_end();
+                if dir_exists && resumable {
+                    actions = actions.child(button("Continue",Tone::Primary,move ||store.continue_saved(&sid_resume)));
+                }
                 if dir_exists {
-                    actions = actions.child(button("Start Fresh", Tone::Primary, move || {
+                    actions = actions.child(button("Start Fresh", Tone::Quiet, move || {
                         store.start_fresh_from_restore_slot(&sid_fresh);
                     }));
                 }
@@ -798,9 +864,9 @@ pub(crate) fn render_restoring_tile(store: Store, slot_id: String) -> View {
                     .w(px(420.0))
                     .p(px(20.0))
                     .gap(px(12.0))
-                    .child(title(format!("Could not restore {label}")))
+                    .child(title(if resumable {format!("Resume {label}?")} else {format!("Could not restore {label}")}))
                     .child(mono_small(path_text).truncate())
-                    .child(body(message).text_color(ink::danger))
+                    .child(body(message))
                     .child(actions)
             },
         ))

@@ -16,16 +16,20 @@ export const JOURNEYS = [
   "state::tests::late_child_completion_cannot_settle_or_notify_another_boot",
   "submissions::tests::deferred_runtime_actions_do_not_require_queue_intervention",
 ];
-function build(dest, cwd, ...args) {
-  const output = run("cargo", [...args, "--locked", "--message-format=json-render-diagnostics"], {
+export function build(dir, dest, cwd, args, invoke = run) {
+  // A different checkout can relink a shared binary between discovery and copy.
+  const output = invoke("cargo", [...args, "--locked", "--message-format=json-render-diagnostics"], {
     cwd,
+    env: { ...process.env, CARGO_TARGET_DIR: dir, CARGO_BUILD_BUILD_DIR: dir, CARGO_INCREMENTAL: "0" },
     stdio: ["ignore", "pipe", "inherit"],
   });
   const artifacts = lines(output)
     .map((s) => JSON.parse(s))
     .filter((m) => m.reason === "compiler-artifact" && m.executable);
   assert.equal(artifacts.length, 1);
-  fs.copyFileSync(artifacts[0].executable, dest);
+  const artifact = fs.realpathSync(artifacts[0].executable);
+  assert(artifact.startsWith(fs.realpathSync(dir) + path.sep), "product binary outside isolated build directory");
+  fs.copyFileSync(artifact, dest);
   return dest;
 }
 export function journeys(tests, invoke = run) {
@@ -36,26 +40,41 @@ export function journeys(tests, invoke = run) {
   return JOURNEYS;
 }
 function launch(cli, tests, root) {
-  class FirstReply extends Offline {
-    simulate(data, phase) {
-      if (data.tools?.length) assert(JSON.stringify(data.messages).includes("launch-probe"));
-      return frame(data, phase, reply(data.tools?.length ? "reply-received" : '{"writes":[]}'));
-    }
-  }
   return scoped(async (defer) => {
     const lab = new Lab(defer, cli, root);
-    await lab.boot(new FirstReply(root, root));
-    await exec(
-      tests,
-      ["--ignored", "--exact", "desktop::launch::tests::product_launch_through_first_reply"],
-      {
-        cwd: lab.home,
-        timeout: 80000,
-        env: { ...lab.env, ALAN_LAUNCH_FIXTURE: lab.home, ALAN_FIXTURE_BOOT: lab.boot_id },
-      },
-    );
+    class FirstReply extends Offline {
+      turns = 0;
+      unexpected = 0;
+      simulate(data, phase) {
+        if (data.tools?.length) {
+          this.turns++;
+          if (fs.existsSync(lab.home + "/resume-started")) this.unexpected++;
+          assert(JSON.stringify(data.messages).includes("launch-probe"));
+        }
+        return frame(data, phase, reply(data.tools?.length ? "reply-received" : '{"writes":[]}'));
+      }
+    }
+    const provider = new FirstReply(root, root);
+    await lab.boot(provider, { durable: true });
+    const check = (name) => exec(tests, ["--ignored", "--exact", name], {
+      cwd: lab.home,
+      timeout: 80000,
+      env: { ...lab.env, ALAN_LAUNCH_FIXTURE: lab.home, ALAN_FIXTURE_BOOT: lab.boot_id },
+    });
+    await check("desktop::launch::tests::product_launch_through_first_reply");
     assert(fs.statSync(lab.home + "/launch-confirmed").isFile());
-    return { first_reply: true, views: 1 };
+    await check("desktop::namespace::tests::product_scoped_history");
+    const receipt = lab.home + "/resume-confirmed";
+    assert(fs.statSync(receipt).isFile());
+    await provider.drain();
+    assert.equal(provider.turns, 3);
+    assert.equal(provider.unexpected, 0);
+    const elapsed = fs.readFileSync(receipt, "utf8").trim();
+    assert(/^\d+$/.test(elapsed));
+    return {
+      first_reply: true, views: 1, scoped_resume: true, setup_turns: provider.turns,
+      resume_turns: provider.unexpected, foreground_to_summary_ms: Number(elapsed),
+    };
   });
 }
 async function main() {
@@ -95,10 +114,11 @@ async function main() {
     });
     let cli, app, tests;
     await stage("locked-build", () => {
-      cli = build(root + "/alan", ROOT, "build", "-p", "alan", "--bin", "alan");
-      app = build(root + "/alan-gui", GUI, "build", "--bin", "alan-gui");
+      const dir = root + "/cargo";
+      cli = build(dir, root + "/alan", ROOT, ["build", "-p", "alan", "--bin", "alan"]);
+      app = build(dir, root + "/alan-gui", GUI, ["build", "--bin", "alan-gui"]);
       mkdir(root + "/harness");
-      tests = build(root + "/harness/gui-tests", GUI, "test", "--lib", "--no-run");
+      tests = build(dir, root + "/harness/gui-tests", GUI, ["test", "--lib", "--no-run"]);
     });
     await stage("view-transitions", () => journeys(tests));
     await stage("scoped-launch", () => launch(cli, tests, root));
