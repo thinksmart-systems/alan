@@ -11,6 +11,22 @@ use crate::tape::Message;
 
 pub mod project_summary;
 
+/// Serialize a single store-local read/modify/write operation across Hosts.
+/// Summary writers never acquire the proposal lock while holding the summary lock.
+pub(super) fn lock_store_file(dir: &Path, name: &str) -> Result<std::fs::File> {
+    std::fs::create_dir_all(dir)?;
+    let mut options = std::fs::File::options();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(dir.join(name))?;
+    file.lock()?;
+    Ok(file)
+}
+
 const MAX_INLINE_TEXT_CHARS: usize = 280;
 const MAX_RECENT_MESSAGE_ITEMS: usize = 6;
 const MAX_PLAN_ITEMS_PER_SECTION: usize = 6;

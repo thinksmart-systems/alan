@@ -224,8 +224,7 @@ fn spawn_with_prepared_runtime_environment(
                 &runtime_config.governance,
             )
         };
-    if core_config.memory.enabled
-        && let Some(memory_dir) = core_config.memory.store_dir.as_deref()
+    if let Some(memory_dir) = runtime_config.memory_store_backing.as_deref()
         && let Err(err) = crate::prompts::ensure_memory_store_layout_at(memory_dir)
     {
         warn!(

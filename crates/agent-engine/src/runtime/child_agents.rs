@@ -573,9 +573,6 @@ fn build_child_namespace_plan(
             .get(&alan_agent_protocol::MEMORY_STORE_DESCRIPTOR)
             .context("parent Process has no Memory Store descriptor")?;
         retain_resolving_mount_read_only(parent_mounts, &mut selected, memory)?;
-        if parent_mounts.iter().any(|mount| mount.path == "/mnt/mem") {
-            retain_exact_mount_read_only(parent_mounts, &mut selected, "/mnt/mem")?;
-        }
     }
     // Select exact service roots only. A broad parent, an overmount, or an
     // ordered union must never silently change which service is passed.

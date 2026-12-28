@@ -176,8 +176,6 @@ fn markdown_path(memory_dir: &Path, project_key: &str) -> PathBuf {
 }
 
 fn ensure_safe_topic_path(memory_dir: &Path, path: &Path) -> Result<()> {
-    crate::prompts::ensure_memory_store_layout_at(memory_dir)
-        .with_context(|| format!("failed to ensure memory layout at {}", memory_dir.display()))?;
     let canonical_root = fs::canonicalize(memory_dir)
         .with_context(|| format!("canonicalize memory root {}", memory_dir.display()))?;
     let topics_dir = memory_dir.join("topics");
@@ -221,6 +219,8 @@ fn read_summary_raw(
 }
 
 fn write_summary_files(memory_dir: &Path, summary: &ProjectContinuitySummary) -> Result<()> {
+    crate::prompts::ensure_memory_store_layout_at(memory_dir)
+        .with_context(|| format!("failed to ensure memory layout at {}", memory_dir.display()))?;
     let json_target = json_path(memory_dir, &summary.project_key);
     let md_target = markdown_path(memory_dir, &summary.project_key);
     ensure_safe_topic_path(memory_dir, &json_target)?;
@@ -307,6 +307,7 @@ pub fn edit_project_summary(
 ) -> Result<ProjectContinuitySummary> {
     let project_key = derive_project_key(project_cwd);
     let normalized_cwd = project_cwd.and_then(normalize_project_cwd);
+    let _lock = super::lock_store_file(memory_dir, ".project-summary.lock")?;
     let existing = read_summary_raw(memory_dir, &project_key)?;
 
     match (&existing, expected_revision) {
@@ -399,6 +400,7 @@ pub fn delete_project_summary(
     expected_revision: Option<u64>,
 ) -> Result<ProjectSummaryDeleteOutcome> {
     let project_key = derive_project_key(project_cwd);
+    let _lock = super::lock_store_file(memory_dir, ".project-summary.lock")?;
     let existing = read_summary_raw(memory_dir, &project_key)?;
     match (&existing, expected_revision) {
         (Some(current), Some(expected)) if current.revision != expected => {
@@ -501,6 +503,7 @@ pub(crate) fn refresh_project_summary_from_turn(
         std::slice::from_ref(&rollout_ref),
     );
 
+    let _lock = super::lock_store_file(memory_dir, ".project-summary.lock")?;
     let existing = read_summary_raw(memory_dir, &project_key)?;
     if let Some(current) = existing {
         // Tombstone gate: never silently resurrect after deletion from unchanged or previously seen sources.
@@ -592,6 +595,7 @@ pub fn rollback_project_summary(
     expected_revision: Option<u64>,
 ) -> Result<ProjectContinuitySummary> {
     let project_key = derive_project_key(project_cwd);
+    let _lock = super::lock_store_file(memory_dir, ".project-summary.lock")?;
     let mut current = read_summary_raw(memory_dir, &project_key)?
         .with_context(|| format!("no continuity summary exists for project `{project_key}`"))?;
     if let Some(expected) = expected_revision
@@ -658,6 +662,7 @@ pub(crate) fn record_memory_proposals_into_summary(
         .join("\n");
     let incoming_fingerprint = fingerprint_summary_inputs("", &proposal_lines, "", &rollouts);
 
+    let _lock = super::lock_store_file(memory_dir, ".project-summary.lock")?;
     let existing = read_summary_raw(memory_dir, &project_key)?;
     if let Some(current) = existing {
         if current.deleted
