@@ -36,3 +36,10 @@ reject stale authority, stale targets and duplicate resolution.
 
 - **WHEN** the previous PID is reused after a restart or the original lease expires
 - **THEN** the client invalidates old controls and resolves the authorized target again before offering action
+
+#### Scenario: A view opens while the owner is publishing a request
+
+- **WHEN** the owning engine reserves an ID via the read-write clone at `machine/request` and writes the JSON array of kind, prompt and options strings
+- **THEN** only closing a complete document publishes the pending entry and its creation event together, retaining the 1 MiB limit per field
+- **AND** a client cannot publish through the owner clone, observe a partial request or answer before publication
+- **AND** the legacy field-by-field `requests/clone` interface remains available to existing writers

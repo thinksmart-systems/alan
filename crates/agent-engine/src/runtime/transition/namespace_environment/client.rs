@@ -433,6 +433,7 @@ impl NamespaceClient {
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn clone_via_open(&self, path: &str) -> Result<String> {
         let mut id = None;
         self.clone_via_open_retained(path, &mut id).await?;
