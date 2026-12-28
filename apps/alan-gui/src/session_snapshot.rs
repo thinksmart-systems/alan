@@ -120,10 +120,41 @@ pub struct SessionStateFile {
     pub clean_shutdown: bool,
     pub focused_slot: Option<String>,
     pub slot_order: Vec<String>,
+    #[serde(default)]
+    pub layout: RestoreLayout,
+}
+
+/// Discardable presentation hints. Process identity must still match a current census.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreLayout {
+    pub monitor: Option<(u16, bool)>,
+    pub monitor_index: Option<usize>,
+    pub offset: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Neighbor {
+    File(u32),
+    Diff(u32),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotView {
+    pub focused: Option<Neighbor>,
+    pub boot: String,
+    pub agent: String,
+    pub position: usize,
+    pub width: u16,
+    pub diff: Option<u16>,
+    pub file: Option<(u16, String, String)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestoreSlotMeta {
+    #[serde(default)]
+    pub draft_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<SlotView>,
     #[serde(default)]
     pub project_key: Option<String>,
     pub project_dir: PathBuf,
@@ -161,9 +192,25 @@ pub struct SessionSnapshot {
     pub clean_shutdown: bool,
     pub focused_slot: Option<String>,
     pub slots: Vec<RestoreSlot>,
+    pub layout: RestoreLayout,
 }
 
 impl SessionSnapshot {
+    /// An explicit launch bypassed the previous cards. Preserve their drafts
+    /// without applying any old navigation or opening a project.
+    pub(crate) fn keep_unopened_drafts(&mut self, previous: Self) {
+        for mut slot in previous.slots {
+            if slot.draft_text.trim().is_empty() {
+                continue;
+            }
+            slot.id = format!("slot-{}", self.slots.len());
+            if let Some(view) = &mut slot.meta.view {
+                view.focused = None;
+            }
+            self.slots.push(slot);
+        }
+    }
+
     pub fn now_unix() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -195,13 +242,16 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".into());
     let tmp = parent.join(format!(".{name}.{}.tmp", std::process::id()));
-    fs::write(&tmp, bytes)?;
+    use std::io::Write;
+    let mut file = fs::File::create(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
     fs::rename(&tmp, path)
 }
 
 /// Atomically write `gui-session/` (`state.json`, `slots/<id>/meta.json`, `slots/<id>/draft`).
 pub fn save_snapshot_to_dir(dir: &Path, snapshot: &SessionSnapshot) -> std::io::Result<()> {
-    if snapshot.slots.is_empty() {
+    if snapshot.slots.is_empty() && snapshot.layout.monitor.is_none() {
         clear_snapshot_dir(dir);
         return Ok(());
     }
@@ -251,6 +301,7 @@ pub fn save_snapshot_to_dir(dir: &Path, snapshot: &SessionSnapshot) -> std::io::
         clean_shutdown: snapshot.clean_shutdown,
         focused_slot,
         slot_order,
+        layout: snapshot.layout.clone(),
     };
     let state_bytes = serde_json::to_vec_pretty(&state)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
@@ -307,7 +358,7 @@ pub fn load_snapshot_from_dir(dir: &Path) -> Option<SessionSnapshot> {
             draft_text,
         });
     }
-    if slots.is_empty() {
+    if slots.is_empty() && state.layout.monitor.is_none() {
         return None;
     }
     let focused_slot = state
@@ -316,6 +367,7 @@ pub fn load_snapshot_from_dir(dir: &Path) -> Option<SessionSnapshot> {
         .or_else(|| slots.first().map(|s| s.id.clone()));
     Some(SessionSnapshot {
         saved_at_unix: state.saved_at_unix,
+        layout: state.layout,
         clean_shutdown: state.clean_shutdown,
         focused_slot,
         slots,
@@ -411,10 +463,17 @@ mod tests {
             saved_at_unix: 1_797_472_200,
             clean_shutdown: false,
             focused_slot: Some("slot-1".into()),
+            layout: RestoreLayout {
+                monitor: Some((380, true)),
+                monitor_index: Some(1),
+                offset: 327,
+            },
             slots: vec![
                 RestoreSlot {
                     id: "slot-0".into(),
                     meta: RestoreSlotMeta {
+                        draft_only: false,
+                        view: None,
                         project_key: Some("proj-a".into()),
                         project_dir: PathBuf::from("/tmp/repo-a"),
                         session_scope: None,
@@ -431,6 +490,8 @@ mod tests {
                 RestoreSlot {
                     id: "slot-1".into(),
                     meta: RestoreSlotMeta {
+                        draft_only: false,
+                        view: None,
                         project_key: None,
                         project_dir: PathBuf::from("/tmp/repo-b"),
                         session_scope: None,

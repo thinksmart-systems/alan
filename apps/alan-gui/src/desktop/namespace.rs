@@ -124,10 +124,10 @@ pub enum PageContent {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct Page {
     pub path: String,
-    seq: u64,
-    source: Option<(u64, Target)>,
-    lines: Option<(usize, usize)>,
-    content: PageContent,
+    pub(super) seq: u64,
+    pub(super) source: Option<(u64, Target)>,
+    pub(super) lines: Option<(usize, usize)>,
+    pub(super) content: PageContent,
 }
 
 pub(crate) async fn read_page(s: &Session, path: &str, agent: &str) -> PageContent {
@@ -213,6 +213,10 @@ impl Store {
                 .set(Some(("Connect to a running instance first".into(), false)));
             return;
         }
+        self.load_page(from, key.clone(), path);
+        self.open_tile_from(from, Target::Namespace(key), false);
+    }
+    fn load_page(&self, from: Option<u64>, key: String, path: String) {
         let source = self.desktop.board.with_untracked(|b| {
             let t = b.tile(from?)?;
             Some((t.id, t.target.clone()))
@@ -230,8 +234,23 @@ impl Store {
             p.path = path.clone();
             p.content = PageContent::Loading;
         });
-        self.open_tile_from(from, Target::Namespace(key.clone()), false);
-        self.send(Intent::Namespace { key, path, seq });
+        let page = self.fetch_page(key.clone(), path);
+        let store = *self;
+        crate::state::spawn_detached(async move {
+            if let Ok(page) = page.await {
+                store.apply_page(key, seq, page);
+            }
+        });
+    }
+
+    pub(super) fn fetch_page(
+        &self,
+        key: String,
+        path: String,
+    ) -> tokio::sync::oneshot::Receiver<PageContent> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.send(Intent::Namespace { key, path, reply });
+        rx
     }
     pub(crate) fn browse_location(&self, key: &str, path: &str, line: usize) {
         if self.focus.get_untracked().as_deref() != Some(key)

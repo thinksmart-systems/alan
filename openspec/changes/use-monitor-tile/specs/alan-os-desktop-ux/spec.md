@@ -78,3 +78,18 @@
 - **THEN** the pending item stays first and each live Agent contributes one row and one count
 - **AND** show an observed parent separately from a current Workstream association, with explicit navigation to that parent
 - **AND** missing or ambiguous ownership, inactive history, and independent processes sharing the same host do not establish a relationship or add live counts
+
+## ADDED Requirements
+
+### Requirement: Opt-in desktop recovery SHALL preserve eligible work without changing authority
+The desktop SHALL remember the monitor's visibility, width and place and restore eligible workspace views when reopening is enabled. Saved layout hints SHALL NOT create a host, a grant or a project binding.
+
+#### Scenario: Reconnect to the same live Agent
+- **WHEN** a saved canonical host and Agent are observed running again in the same boot
+- **THEN** reconnect the saved view and unsent text, preserve the selected stage and restore the adjacent diff or an authorized file
+- **AND** only restore an eligible file when its grant and Agent access are revalidated, without stealing focus after navigation
+
+#### Scenario: Keep drafts when recovery is unavailable
+- **WHEN** the previous session cannot be verified or the user explicitly opens a different target
+- **THEN** do not send or silently retarget text to the new Agent
+- **AND** keep the draft for recovery, offering a copy into an unsent draft and confirmation before discarding it

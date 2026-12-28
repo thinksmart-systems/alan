@@ -83,11 +83,7 @@ pub(super) fn turn_status_line(store: Store) -> View {
                     .iter()
                     .filter(|a| a.running_in_current_turn())
                     .collect();
-                let running_peers = snap
-                    .peers
-                    .iter()
-                    .filter(|p| p.activity == Activity::Running)
-                    .count();
+                let running_children = crate::desktop::agents_monitor::running_children(i);
                 let detail = match phase {
                     AgentPhase::Working => {
                         if running_actions.len() > 1 {
@@ -99,11 +95,11 @@ pub(super) fn turn_status_line(store: Store) -> View {
                     AgentPhase::Thinking => {
                         if i.link != Link::Live || !i.snap_current() {
                             Some("Connecting…".into())
-                        } else if running_peers > 0 {
-                            Some(if running_peers == 1 {
+                        } else if running_children > 0 {
+                            Some(if running_children == 1 {
                                 "1 subagent active".into()
                             } else {
-                                format!("{running_peers} subagents active")
+                                format!("{running_children} subagents active")
                             })
                         } else if has_live {
                             Some("Responding…".into())

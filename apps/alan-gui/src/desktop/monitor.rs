@@ -13,6 +13,7 @@ use nsh_core::prelude::*;
 pub(super) struct ReturnTo {
     active: Option<Id>,
     left: f32,
+    viewport: f32,
     scope: NamespaceScope,
     opened: bool,
     owner: Target,
@@ -54,13 +55,13 @@ impl Desktop {
     }
 }
 
-pub(super) fn install(store: Store) {
-    let d = store.desktop;
-    // Decide once, when the first live process list arrives. A new
-    // background job later in the session must never rearrange the desk.
-    let opening = stored(true);
-    effect(move || {
-        if !opening.get() {
+impl Store {
+    /// Decide once on delivery of the first live census, outside the
+    /// reactive render pass. Later background work never rearranges the desk.
+    pub(crate) fn place_initial_monitor(&self) {
+        let store = *self;
+        let d = store.desktop;
+        if !d.first_census.get() {
             return;
         }
         let candidate = d.board.with(|b| match b.tiles.as_slice() {
@@ -83,7 +84,7 @@ pub(super) fn install(store: Store) {
             || !d.blank_text.with(|m| m.values().all(String::is_empty))
             || !store.draft.get().is_empty()
         {
-            opening.replace(false);
+            d.first_census.replace(false);
             return;
         }
         let total = store.instances.with(|list| {
@@ -99,12 +100,16 @@ pub(super) fn install(store: Store) {
         let Some(total) = total else {
             return;
         };
-        opening.replace(false);
+        d.first_census.replace(false);
         if total >= 2 {
             d.place_monitor();
             d.reveal.update(|n| *n += 1);
         }
-    });
+    }
+}
+
+pub(super) fn install(store: Store) {
+    let d = store.desktop;
     effect(move || {
         if store.yield_inspect_open.get()
             && (!d.monitor_open()
@@ -123,7 +128,7 @@ impl Store {
     fn return_point(&self) -> ReturnTo {
         let d = self.desktop;
         let scope = ScopeMatcher::for_store_untracked(*self);
-        let (active, left) = d.board.with_untracked(|b| {
+        let (active, left, viewport) = d.board.with_untracked(|b| {
             let id = b.active.filter(|&id| {
                 b.tile(id).is_some_and(|t| {
                     !t.hidden && t.target != Target::Monitor && scope.matches(&t.target)
@@ -133,11 +138,13 @@ impl Store {
                 id,
                 id.map_or(0., |i| b.start_where(i, |t| scope.matches(&t.target)))
                     - d.scroll_x.get_untracked(),
+                b.viewport,
             )
         });
         ReturnTo {
             active,
             left,
+            viewport,
             scope: d.scope.get_untracked(),
             opened: !d.monitor_open(),
             owner: super::current(*self),
@@ -199,11 +206,14 @@ impl Store {
         let d = self.desktop;
         let m = ScopeMatcher::for_store_untracked(*self);
         if let Some(id) = at.active {
-            d.scroll_to(
-                d.board
-                    .with_untracked(|b| b.start_where(id, |t| m.matches(&t.target)))
-                    - at.left,
-            );
+            d.scroll_to(d.board.with_untracked(|b| {
+                let x = b.start_where(id, |t| m.matches(&t.target)) - at.left;
+                if b.viewport == at.viewport {
+                    x
+                } else {
+                    b.reveal_where(id, x, |t| m.matches(&t.target))
+                }
+            }));
         }
     }
 
@@ -261,11 +271,21 @@ impl Store {
             if let Some(visited) = at.visit {
                 // Files and Diff select an instance, not the Agent that owned
                 // its draft. Restore that attachment before selecting the view.
+                let previous = match &at.owner {
+                    Target::Agent(key, path) if at.owner != super::current(*self) => {
+                        let Some(path) = self.live_agent(key, path) else {
+                            self.toast.set(Some((
+                                "Original Agent is no longer available".into(),
+                                false,
+                            )));
+                            return true;
+                        };
+                        Some((key, path))
+                    }
+                    _ => None,
+                };
                 batch(|| {
-                    if let Target::Agent(key, path) = &at.owner
-                        && at.owner != super::current(*self)
-                        && let Some(path) = self.live_agent(key, path)
-                    {
+                    if let Some((key, path)) = previous {
                         self.focus_agent(key, path);
                     }
                     d.scope.set(at.scope.clone());
@@ -408,5 +428,17 @@ fn visit_from_files_returns_to_the_original_agent_and_its_draft() {
             b.visible()
                 .any(|t| matches!(&t.target,Target::Agent(_,a) if a=="/agent/2"))
         }));
+        store.open_agents_monitor();
+        store.visit_monitored_agent("host", "/agent/2");
+    });
+    harness.with_agent(move |_| {
+        store
+            .instances
+            .update(|list| list[0].snap.processes[0].status = "exited".into());
+        assert!(store.exit_monitor());
+        let visited = Target::Agent("host".into(), "/agent/2".into());
+        assert_eq!(store.active_target(), Some(visited));
+        let (message, _) = store.toast.get().expect("missing return target");
+        assert!(message.contains("Original Agent"));
     });
 }

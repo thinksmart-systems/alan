@@ -217,7 +217,7 @@ pub fn render(store: Store) -> View {
         .child(hairline())
         .child(setting_row(
             "Reopen workspaces",
-            "Off by default while canonical-host rollout resume is unavailable. When enabled, saved workspaces reopen as Start Fresh recovery cards on launch.",
+            "Save workspace layout and unsent drafts on quit. Reconnect to the same live Agent or show a recovery card on launch.",
             crate::session_restore::reopen_toggle_row(store, false),
         ));
 

@@ -685,6 +685,7 @@ impl Store {
             }
             flush(&mut pending);
         });
+        self.place_initial_monitor();
     }
 
     pub(super) fn apply(&self, update: Update) {
@@ -785,6 +786,7 @@ impl Store {
                 if let Some(wm) = cleared {
                     self.clear_live_for(&key, Some(wm));
                 }
+                self.reconnect_session_views(&key);
                 if browser_snap.is_some()
                     && let Some(inst) = self
                         .instances
@@ -901,7 +903,6 @@ impl Store {
                 }
             }
             Update::Receipt { message, ok, .. } => self.toast.set(Some((message, ok))),
-            Update::Namespace { key, seq, page } => self.apply_page(key, seq, page),
             Update::SubmitFailed {
                 key,
                 agent,

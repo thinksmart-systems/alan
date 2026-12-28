@@ -120,6 +120,8 @@ fn dismiss_restore_slot_clears_slot_and_notice_lifecycle() {
         let slot = RestoreSlot {
             id: "slot-missing".into(),
             meta: RestoreSlotMeta {
+                draft_only: false,
+                view: None,
                 project_key: None,
                 project_dir: PathBuf::from("/nonexistent/alan-gui-restore-dir"),
                 session_scope: None,
@@ -165,8 +167,18 @@ fn dismiss_restore_slot_clears_slot_and_notice_lifecycle() {
         store.restoring_inflight.set(0);
         assert!(!store.shutdown_pending());
 
-        store.dismiss_restore_slot("slot-missing");
+        store.copy_recovery_draft(snap_before_dismiss.slots[0].draft_text.clone());
+        store.request_dismiss_slot("slot-missing", false);
+        assert!(store.confirm_action.get_untracked().is_some());
+        store.accept_confirm();
         assert!(store.restore_slots.with_untracked(|m| m.is_empty()));
+        let (copied, _) = store.build_session_snapshot();
+        assert_eq!(copied.slots.len(), 1);
+        assert_eq!(copied.slots[0].draft_text, "keep me safe");
+        let next = Store::new();
+        assert!(next.begin_restore_snapshot(copied));
+        assert_eq!(next.focus_view()["kind"], "blank");
+        assert_eq!(next.copied_drafts(), ["keep me safe"]);
 
         store.restore_notices.update(|m| {
             m.insert("boot-1".into(), RestoreNotice::InterruptedWhileRunning);
@@ -181,6 +193,8 @@ fn restore_notice_reflects_unverified_interrupted_and_waiting_states() {
     let mut slot = RestoreSlot {
         id: "slot-0".into(),
         meta: RestoreSlotMeta {
+            draft_only: false,
+            view: None,
             project_key: None,
             project_dir: PathBuf::from("/tmp/repo"),
             session_scope: None,
@@ -308,5 +322,106 @@ fn drain_remote_proxies_tracks_stopping_until_child_exits() {
     harness.with_agent(move |_| {
         assert_eq!(store.stopping.get_untracked(), 0);
         assert!(!store.shutdown_pending());
+    });
+}
+
+#[test]
+fn only_a_matching_live_agent_replaces_its_card_and_recovers_unsent_text() {
+    let (mut harness, (before, after)) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+        let before = Store::new();
+        let after = Store::new();
+        crate::desktop::install(before);
+        crate::desktop::install(after);
+        (view(), (before, after))
+    });
+    harness.with_agent(move |_| {
+        let mut live = mock_live_instance("same", "/agent/7", "/agent/1");
+        live.candidate.runtime_dir = crate::discovery::canonical_runtime_dir().expect("runtime");
+        live.project_dir = None;
+        live.managed = false;
+        live.snap.observed = Some(std::time::Instant::now());
+        live.snap.processes.push(crate::model::ProcessNode {
+            pid: 7,
+            agent_path: "/agent/7".into(),
+            parent_pid: Some(1),
+            status: "running".into(),
+            title: "Workspace".into(),
+        });
+        before.instances.set(vec![live]);
+        let dir = std::env::temp_dir();
+        let path = "/agent/7";
+        before
+            .scoped_workstreams
+            .with(|s| s.push(("same".into(), path.into(), dir, "governed".into())));
+        before.open_tile(Target::Agent("same".into(), path.into()), false);
+    });
+    harness.with_agent(move |_| {
+        let mut live = before.focused().unwrap();
+        let agent = Target::Agent("same".into(), "/agent/7".into());
+        before.draft.set("still unsent".into());
+        before.show_diff();
+        before.open_agents_monitor();
+        before.close_monitor();
+        let (mut snapshot, _) = before.build_session_snapshot();
+        assert_eq!(snapshot.layout.monitor, Some((264, true)));
+        assert_eq!(snapshot.slots[0].draft_text, "still unsent");
+        // Saved order: Agent, its Diff, Monitor, next workspace.
+        snapshot.layout.monitor_index = Some(2);
+        let mut other = snapshot.slots[0].clone();
+        other.id = "next".into();
+        let view = other.meta.view.as_mut().unwrap();
+        view.position = 3;
+        view.boot = "other".into();
+        snapshot.slots.push(other);
+        assert!(after.begin_restore_snapshot(snapshot));
+        assert!(!after.desktop.monitor_open());
+        let card = after.focus_view();
+        assert_eq!(card["kind"], "restoring");
+        let publish = |instance: &Instance| {
+            after.instances.set(vec![instance.clone()]);
+            after.apply_batch(vec![crate::worker::Update::Snapshot {
+                key: instance.key().into(),
+                epoch: instance.focus_epoch,
+                snap: Box::new(instance.snap.clone()),
+            }]);
+        };
+        live.candidate.status.boot_id = "restarted".into();
+        publish(&live);
+        assert_eq!(after.focus_view(), card);
+        live.candidate.status.boot_id = "same".into();
+        live.snap.processes[0].status = "exited".into();
+        publish(&live);
+        assert_eq!(after.focus_view(), card);
+        live.snap.processes[0].status = "running".into();
+        publish(&live);
+        assert_eq!(after.focus_view()["kind"], "diff");
+        assert!(after.desktop.contains(&agent));
+        assert_eq!(after.session_layout().monitor_index, Some(2));
+        after.dismiss_restore_slot("next");
+    });
+    harness.with_agent(move |_| {
+        assert_eq!(after.draft.get_untracked(), "still unsent");
+        after.draft.set("edited".into());
+        after.reconnect_session_views("same");
+        // A late Continue receipt must not deliver a draft already claimed by a live Agent.
+        after.finish_continuation("slot-0", "same", "/agent/8");
+        let (text, _) = after.draft_and_stage_for_agent("same", "/agent/8", false, "conversation");
+        assert!(text.is_empty());
+        let (saved, _) = after.build_session_snapshot();
+        assert_eq!(saved.slots[0].draft_text, "edited");
+        after.apply_batch(vec![crate::worker::Update::Lost {
+            key: "same".into(),
+            reason: "offline".into(),
+        }]);
+        let old = after.build_session_snapshot().0;
+        assert_eq!(old.slots[0].draft_text, "edited");
+        let mut next = old.clone();
+        next.slots[0].draft_text = "new session".into();
+        next.keep_unopened_drafts(old);
+        assert_eq!(next.slots.len(), 2);
+        assert_ne!(next.slots[0].id, next.slots[1].id);
+        assert_eq!(next.slots[1].draft_text, "edited");
+        after.instances.set(vec![]);
+        assert!(after.build_session_snapshot().0.slots.is_empty());
     });
 }

@@ -123,16 +123,17 @@ fn agent_messages(store: Store, target: &Target) -> Vec<crate::model::Message> {
 }
 pub(super) fn topic(store: Store, t: &Target) -> String {
     match t {
-        Target::Agent(..) => agent_messages(store, t)
+        Target::Agent(k, p) => agent_messages(store, t)
             .into_iter()
             .find(|m| matches!(m.role, Role::User | Role::Command))
             .map(|m| preview(&m.text, 52).replace('\n', " "))
+            .or_else(|| store.agent_project_label(k, p))
             .unwrap_or_else(|| "Alan Agent".into()),
         Target::Namespace(_) => "Files".into(),
         Target::Diff(_) => "Diff".into(),
         Target::Project(_) => "Project".into(),
         Target::Blank(_) => "Draft".into(),
-        Target::RestoringSlot(_) => "Restoring".into(),
+        Target::RestoringSlot(_) => "Session recovery".into(),
         Target::Monitor => "Agents Monitor".into(),
         Target::Welcome => "Welcome".into(),
         Target::Settings => "Settings".into(),
@@ -261,6 +262,7 @@ fn tag(store: Store, id: Id) -> View {
     let standalone = matches!(
         initial,
         Target::Monitor
+            | Target::RestoringSlot(_)
             | Target::Settings
             | Target::Quartermaster
             | Target::Memory
