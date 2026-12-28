@@ -35,11 +35,11 @@ on:
 permissions:
   contents: write
 
-# Supersede in-progress rolling beta builds when newer commits land on main so
-# rapid merges do not pile up and starve the org's macOS runner quota.
-concurrency:
-  group: release-beta-main
-  cancel-in-progress: true
+# Supersession is scoped to the product-gate and build jobs inside
+# `_product-gate.yml` and `_release-build.yml` (`cancel-in-progress: true` for
+# beta), while the final publication job serializes via `release-publish` with
+# `cancel-in-progress: false` and `queue: max` so an entered publish cannot be
+# interrupted mid-upload or race with `promote-stable.yml`.
 
 jobs:
   prepare:

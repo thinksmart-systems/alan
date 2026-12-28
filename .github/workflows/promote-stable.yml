@@ -23,10 +23,12 @@ permissions:
   contents: write
 
 # Serialize promotion with _release-build.yml's publication job so rolling beta
-# --clobber uploads cannot race with this workflow's digest snapshot/download.
+# --clobber uploads cannot race with this workflow's digest snapshot/download,
+# and retain `queue: max` so pending promotions are never discarded.
 concurrency:
   group: release-publish
   cancel-in-progress: false
+  queue: max
 
 jobs:
   promote:

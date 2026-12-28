@@ -46,6 +46,11 @@ jobs:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
+    # Supersede in-progress rolling beta builds per target so rapid main merges
+    # do not starve macOS runner quota, without cancelling an entered publish.
+    concurrency:
+      group: release-build-${{ inputs.channel }}-${{ matrix.target }}
+      cancel-in-progress: ${{ inputs.channel == 'beta' }}
     strategy:
       fail-fast: false
       matrix:
@@ -442,10 +447,12 @@ jobs:
     needs: [build]
     runs-on: ubuntu-latest
     # Serialize release asset publication with promote-stable.yml so a rolling
-    # beta --clobber upload cannot race with a stable promotion's digest snapshot.
+    # beta --clobber upload cannot race with a stable promotion's digest snapshot,
+    # and keep `queue: max` so pending stable releases or promotions are never dropped.
     concurrency:
       group: release-publish
       cancel-in-progress: false
+      queue: max
     steps:
       - uses: actions/checkout@v7
         with:

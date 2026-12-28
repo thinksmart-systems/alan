@@ -11,6 +11,10 @@ jobs:
     name: Desktop E2E and Agent behavior
     runs-on: macos-latest
     timeout-minutes: 55
+    # Supersede stale rolling beta product-gate runs without affecting CI runs.
+    concurrency:
+      group: ${{ github.workflow == 'Release Beta' && 'release-beta-product-gate' || format('product-gate-run-{0}', github.run_id) }}
+      cancel-in-progress: ${{ github.workflow == 'Release Beta' }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "14.0"
       CARGO_PROFILE_DEV_DEBUG: "0"
