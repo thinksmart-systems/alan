@@ -215,10 +215,9 @@ async fn argv_forwarding_passes_raw_args_and_stdin_without_shell_expansion() {
     std::fs::create_dir_all(&scratch).unwrap();
     let script = write_executable_script(
         temp.path(),
-        "argv_echo.py",
-        r#"#!/usr/bin/env python3
-import json, sys
-print(json.dumps({"argv": sys.argv[1:], "stdin": sys.stdin.read()}))
+        "argv_echo.cjs",
+        r#"#!/usr/bin/env node
+console.log(JSON.stringify({argv:process.argv.slice(2),stdin:require('node:fs').readFileSync(0,'utf8')}));
 "#,
     );
 
@@ -260,21 +259,14 @@ async fn packaged_tool_injects_secrets_and_ephemeral_0600_adc_and_cleans_up_with
     std::fs::create_dir_all(&scratch).unwrap();
     let script = write_executable_script(
         temp.path(),
-        "inspect_env.py",
-        r#"#!/usr/bin/env python3
-import json, os, stat, sys
-adc_path = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "")
-adc_mode = stat.S_IMODE(os.stat(adc_path).st_mode) if adc_path else None
-adc_body = open(adc_path, "r").read() if adc_path else ""
-if "--fail-with-leak" in sys.argv[1:]:
-    sys.stderr.write(f"failed using key={os.environ.get('GEMINI_API_KEY')} refresh=super-secret-refresh-token\n")
-    sys.exit(2)
-print(json.dumps({
-    "has_key": os.environ.get("GEMINI_API_KEY") == "test-gemini-key-value",
-    "adc_path": adc_path,
-    "adc_mode": oct(adc_mode) if adc_mode is not None else None,
-    "adc_parsed": json.loads(adc_body)["type"],
-}))
+        "inspect_env.cjs",
+        r#"#!/usr/bin/env node
+const fs=require('node:fs'),adc_path=process.env.GOOGLE_APPLICATION_CREDENTIALS;
+if(process.argv.includes('--fail-with-leak')){
+    console.error('failed using key='+process.env.GEMINI_API_KEY+' refresh=super-secret-refresh-token');process.exit(2);
+}
+console.log(JSON.stringify({has_key:process.env.GEMINI_API_KEY==='test-gemini-key-value',adc_path,
+    adc_mode:'0o'+(fs.statSync(adc_path).mode&0o7777).toString(8),adc_parsed:JSON.parse(fs.readFileSync(adc_path)).type}));
 "#,
     );
 
@@ -382,26 +374,21 @@ async fn confined_tool_network_proxy_allows_listed_domain_and_blocks_unlisted_eg
     std::fs::create_dir_all(&scratch).unwrap();
     let script = write_executable_script(
         temp.path(),
-        "net_probe.py",
-        r#"#!/usr/bin/env python3
-import json, sys, urllib.request, urllib.error, socket
-
-mode = sys.argv[1]
-url = sys.argv[2]
-if mode == "http":
-    try:
-        with urllib.request.urlopen(url, timeout=3) as resp:
-            print(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        print(json.dumps({"http_status": e.code, "policy": e.headers.get("X-Alan-Network-Policy")}))
-elif mode == "raw":
-    host, port = url.split(":")
-    s = socket.socket()
-    try:
-        s.connect((host, int(port)))
-        print(json.dumps({"raw_connected": True}))
-    except Exception as e:
-        print(json.dumps({"raw_connected": False, "error": str(e)}))
+        "net_probe.cjs",
+        r#"#!/usr/bin/env node
+const [mode,url]=process.argv.slice(2);
+if(mode==='http'){
+    const proxy=new URL(process.env.HTTP_PROXY);
+    require('node:http').get({host:proxy.hostname,port:proxy.port,path:url,headers:{Host:new URL(url).host},timeout:3000},res=>{
+        if(res.statusCode===200) res.pipe(process.stdout);
+        else {res.resume();console.log(JSON.stringify({http_status:res.statusCode,policy:res.headers['x-alan-network-policy']}));}
+    });
+}else{
+    const [host,port]=url.split(':');
+    const socket=require('node:net').connect({host,port:Number(port)});
+    socket.on('connect',()=>{console.log('{"raw_connected":true}');socket.destroy()});
+    socket.on('error',err=>console.log(JSON.stringify({raw_connected:false,error:err.message})));
+}
 "#,
     );
 
@@ -462,14 +449,10 @@ async fn confined_tool_blocks_ambient_keychain_reads() {
 
     let script = write_executable_script(
         temp.path(),
-        "keychain_probe.py",
-        r#"#!/usr/bin/env python3
-import json, sys
-try:
-    open(sys.argv[1], "rb").read()
-    print(json.dumps({"read_allowed": True}))
-except PermissionError as e:
-    print(json.dumps({"read_allowed": False, "errno": e.errno}))
+        "keychain_probe.cjs",
+        r#"#!/usr/bin/env node
+try {require('node:fs').readFileSync(process.argv[2]);console.log('{"read_allowed":true}');}
+catch(e){if(!['EPERM','EACCES'].includes(e.code))throw e;console.log(JSON.stringify({read_allowed:false,errno:-e.errno}))}
 "#,
     );
 

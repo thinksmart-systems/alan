@@ -404,24 +404,20 @@ async fn active_package_scripts_execute_read_only_in_seatbelt_without_workspace_
     std::fs::create_dir_all(&dormant_scripts).unwrap();
     std::fs::write(project.join("data.txt"), "reconciled-42\n").unwrap();
 
-    let exec_script = active_scripts.join("check_out.py");
+    let exec_script = active_scripts.join("check_out.sh");
     std::fs::write(
         &exec_script,
-        "#!/usr/bin/env python3\nimport pathlib, sys\nprint('OK:' + pathlib.Path(sys.argv[1]).read_text().strip())\nprint('FILE:' + __file__)\n",
+        "#!/bin/sh\necho \"OK:$(cat \"$1\")\"\necho \"FILE:$0\"\n",
     )
     .unwrap();
     std::fs::set_permissions(&exec_script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let helper_script = active_scripts.join("helper.py");
-    std::fs::write(&helper_script, "print('HELPER_OK')\n").unwrap();
+    let helper_script = active_scripts.join("helper.sh");
+    std::fs::write(&helper_script, "echo HELPER_OK\n").unwrap();
     std::fs::set_permissions(&helper_script, std::fs::Permissions::from_mode(0o644)).unwrap();
 
-    let dormant_script = dormant_scripts.join("dormant_tool.py");
-    std::fs::write(
-        &dormant_script,
-        "#!/usr/bin/env python3\nprint('DORMANT')\n",
-    )
-    .unwrap();
+    let dormant_script = dormant_scripts.join("dormant_tool.sh");
+    std::fs::write(&dormant_script, "#!/bin/sh\necho DORMANT\n").unwrap();
     std::fs::set_permissions(&dormant_script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let canonical_active_scripts = std::fs::canonicalize(&active_scripts).unwrap();
@@ -472,7 +468,7 @@ async fn active_package_scripts_execute_read_only_in_seatbelt_without_workspace_
     // 1. Executable package script runs directly from `/mnt/project` without copying into workspace.
     let run = BashTool::new()
         .execute(
-            serde_json::json!({ "command": "check_out.py data.txt" }),
+            serde_json::json!({ "command": "check_out.sh data.txt" }),
             &context,
         )
         .await
@@ -484,7 +480,7 @@ async fn active_package_scripts_execute_read_only_in_seatbelt_without_workspace_
     let stdout = run["stdout"].as_str().unwrap();
     assert!(stdout.contains("OK:reconciled-42"), "{stdout}");
     assert!(
-        stdout.contains("FILE:/lib/pkg/active-audit/skills/audit/scripts/check_out.py"),
+        stdout.contains("FILE:/lib/pkg/active-audit/skills/audit/scripts/check_out.sh"),
         "expected projected namespace path, got: {stdout}"
     );
     assert!(
@@ -492,7 +488,7 @@ async fn active_package_scripts_execute_read_only_in_seatbelt_without_workspace_
         "raw host backing path leaked into stdout: {stdout}"
     );
     assert!(
-        !project.join("check_out.py").exists(),
+        !project.join("check_out.sh").exists(),
         "script must execute without copying into workspace"
     );
 
@@ -500,7 +496,7 @@ async fn active_package_scripts_execute_read_only_in_seatbelt_without_workspace_
     let helper_run = BashTool::new()
         .execute(
             serde_json::json!({
-                "command": "python3 \"${ALAN_PACKAGE_SCRIPTS%%:*}/helper.py\""
+                "command": "sh \"${ALAN_PACKAGE_SCRIPTS%%:*}/helper.sh\""
             }),
             &context,
         )
@@ -516,7 +512,7 @@ async fn active_package_scripts_execute_read_only_in_seatbelt_without_workspace_
     let mutate = BashTool::new()
         .execute(
             serde_json::json!({
-                "command": "python3 -c 'import os; open(os.path.join(os.environ[\"ALAN_PACKAGE_SCRIPTS\"].split(\":\")[0], \"mutated.txt\"), \"w\").write(\"x\")'"
+                "command": "echo x > \"${ALAN_PACKAGE_SCRIPTS%%:*}/mutated.txt\""
             }),
             &context,
         )
@@ -534,7 +530,7 @@ async fn active_package_scripts_execute_read_only_in_seatbelt_without_workspace_
     // 4. Unactivated catalog package script is NOT on PATH.
     let dormant = BashTool::new()
         .execute(
-            serde_json::json!({ "command": "command -v dormant_tool.py" }),
+            serde_json::json!({ "command": "command -v dormant_tool.sh" }),
             &context,
         )
         .await
@@ -557,7 +553,7 @@ async fn package_scripts_reject_symlink_escapes_and_path_traversal() {
     std::fs::create_dir_all(&project).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
     std::fs::create_dir_all(&pkg_scripts).unwrap();
-    std::fs::write(outside.join("secret.py"), "print('SECRET')\n").unwrap();
+    std::fs::write(outside.join("secret.sh"), "echo SECRET\n").unwrap();
 
     let service = service();
     service.register_process(Pid::new(7), LiveNamespace::new(Namespace::new()));
@@ -571,8 +567,8 @@ async fn package_scripts_reject_symlink_escapes_and_path_traversal() {
     .await;
 
     // 1. Symlinked file inside `scripts/` escaping outside the package scripts root is rejected.
-    let escaping_file = pkg_scripts.join("escape.py");
-    std::os::unix::fs::symlink(outside.join("secret.py"), &escaping_file).unwrap();
+    let escaping_file = pkg_scripts.join("escape.sh");
+    std::os::unix::fs::symlink(outside.join("secret.sh"), &escaping_file).unwrap();
     service.set_process_package_scripts(
         Pid::new(7),
         vec![PackageScriptProjection::new(

@@ -4,7 +4,7 @@ set -euo pipefail
 usage() {
     cat <<'USAGE'
 Usage:
-  crates/agent-engine/skills/swebench/scripts/score_swebench_predictions.sh <predictions-jsonl> [--dataset-name <name>] [--max-workers <n>] [--run-id <id>] [--work-dir <dir>] [--manifest-file <path>] [--python-bin <path>]
+  crates/agent-engine/skills/swebench/scripts/score_swebench_predictions.sh <predictions-jsonl> [--dataset-name <name>] [--max-workers <n>] [--run-id <id>] [--work-dir <dir>] [--manifest-file <path>] [--swebench-bin <path>]
 
 Defaults:
   dataset-name  princeton-nlp/SWE-bench_Lite
@@ -14,11 +14,11 @@ Defaults:
   manifest-file <work-dir>/official_harness_run.json
 
 This is a thin wrapper around the official SWE-bench harness entrypoint:
-  python -m swebench.harness.run_evaluation
+  swebench eval
 
 Environment:
-  ALAN_SWEBENCH_HARNESS_PYTHON_BIN
-      Optional Python interpreter for the official harness.
+  ALAN_SWEBENCH_BIN
+      Optional executable for the official harness.
 USAGE
 }
 
@@ -28,7 +28,7 @@ max_workers="8"
 run_id="swebench_eval_$(date -u +%Y%m%dT%H%M%SZ)"
 work_dir=""
 manifest_file=""
-python_bin_override=""
+swebench_bin_override=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -52,8 +52,8 @@ while [[ $# -gt 0 ]]; do
             manifest_file="$2"
             shift 2
             ;;
-        --python-bin)
-            python_bin_override="$2"
+        --swebench-bin)
+            swebench_bin_override="$2"
             shift 2
             ;;
         -h|--help)
@@ -108,8 +108,8 @@ started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 start_epoch="$(date +%s)"
 
 preflight_args=(--json)
-if [[ -n "$python_bin_override" ]]; then
-    preflight_args+=(--python-bin "$python_bin_override")
+if [[ -n "$swebench_bin_override" ]]; then
+    preflight_args+=(--swebench-bin "$swebench_bin_override")
 fi
 
 preflight_status=0
@@ -122,9 +122,9 @@ if [[ -z "$preflight_json" ]]; then
     preflight_json='{"ready":false,"missing_requirements":["preflight_failed_without_json"]}'
 fi
 
-python_bin="$(printf '%s' "$preflight_json" | jq -r '.selected_python_bin // empty')"
-if [[ -z "$python_bin" ]]; then
-    python_bin="${python_bin_override:-${ALAN_SWEBENCH_HARNESS_PYTHON_BIN:-}}"
+swebench_bin="$(printf '%s' "$preflight_json" | jq -r '.selected_swebench_bin // empty')"
+if [[ -z "$swebench_bin" ]]; then
+    swebench_bin="${swebench_bin_override:-${ALAN_SWEBENCH_BIN:-}}"
 fi
 
 exit_code=0
@@ -140,11 +140,10 @@ if [[ "$exit_code" -eq 0 ]]; then
     set +e
     (
         cd "$work_dir"
-        "$python_bin" -m swebench.harness.run_evaluation \
-          --dataset_name "$dataset_name" \
-          --predictions_path "$predictions_path" \
-          --max_workers "$max_workers" \
-          --run_id "$run_id"
+        "$swebench_bin" eval "$dataset_name" \
+          --predictions "$predictions_path" \
+          --workers "$max_workers" \
+          --run-id "$run_id"
     ) >"$stdout_file" 2>"$stderr_file"
     exit_code=$?
     set -e

@@ -16,7 +16,7 @@ fn test_load_skill_resources() {
     let scripts_dir = skill_dir.join("scripts");
     std::fs::create_dir_all(&scripts_dir).unwrap();
     std::fs::write(scripts_dir.join("helper.sh"), "#!/bin/bash").unwrap();
-    std::fs::write(scripts_dir.join("tool.py"), "#!/usr/bin/env python3").unwrap();
+    std::fs::write(scripts_dir.join("tool.sh"), "#!/bin/sh").unwrap();
 
     // Create references directory with files
     let refs_dir = skill_dir.join("references");

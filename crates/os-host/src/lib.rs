@@ -9,6 +9,8 @@ pub mod cow_workspaces;
 pub mod embed;
 pub mod host_mounts;
 pub mod installation;
+#[cfg(any(target_os = "linux", all(unix, test)))]
+pub mod krun;
 mod legacy_connections;
 mod local;
 pub mod macos_nfs_reification;

@@ -730,17 +730,15 @@ async fn test_sandbox_exec_blocks_protected_path_built_from_quoted_segments() {
 async fn test_sandbox_exec_allows_quoted_relative_glob_path_patterns() {
     let temp = TempDir::new().unwrap();
     let sandbox = Sandbox::new(temp.path().to_path_buf());
-    let python_bin = temp.path().join("venv/bin/python");
-    tokio::fs::create_dir_all(python_bin.parent().unwrap())
+    let fixture_bin = temp.path().join("tools/bin/check");
+    tokio::fs::create_dir_all(fixture_bin.parent().unwrap())
         .await
         .unwrap();
-    tokio::fs::write(&python_bin, "#!/usr/bin/env python\n")
-        .await
-        .unwrap();
+    tokio::fs::write(&fixture_bin, "#!/bin/sh\n").await.unwrap();
 
     let result = sandbox
         .exec_with_timeout_and_capability(
-            r#"find . -maxdepth 3 -type f -path "*/bin/python""#,
+            r#"find . -maxdepth 3 -type f -path "*/bin/check""#,
             temp.path(),
             None,
             Some(alan_agent_protocol::ToolCapability::Read),
@@ -748,7 +746,7 @@ async fn test_sandbox_exec_allows_quoted_relative_glob_path_patterns() {
         .await
         .expect("quoted relative path pattern should stay host_mount-safe");
     assert_eq!(result.exit_code, 0);
-    assert!(result.stdout.contains("./venv/bin/python"));
+    assert!(result.stdout.contains("./tools/bin/check"));
 }
 
 #[tokio::test]

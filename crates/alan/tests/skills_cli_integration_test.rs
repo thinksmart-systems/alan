@@ -401,6 +401,19 @@ Body
     );
     std::fs::create_dir_all(package_root.join("scripts")).unwrap();
     std::fs::write(
+        package_root.join("scripts/eval.mjs"),
+        "import process from 'node:process'; process.stdout.write('module evaluated');",
+    )
+    .unwrap();
+    let module = isolated_alan(temp.path())
+        .args(["skills", "eval", package_root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(module.status.success(), "{module:?}");
+    assert!(String::from_utf8_lossy(&module.stdout).contains("module evaluated"));
+
+    // The existing shell hook keeps precedence if both files are present.
+    std::fs::write(
         package_root.join("scripts/eval.sh"),
         "#!/bin/sh\necho \"eval hook ok\"\n",
     )

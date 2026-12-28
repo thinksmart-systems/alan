@@ -19,214 +19,10 @@ use alan_service_manager::{
 use alan_shell::Shell;
 use tokio::net::TcpListener;
 
-const EXTERNAL_AP_FIXTURE: &str = r#"#!/usr/bin/env python3
-import json
-import os
-import socket
-import sys
-import threading
-
-LOCK = threading.Lock()
-EVENTS_COND = threading.Condition(LOCK)
-OUT_LOCK = threading.Lock()
-STATE = {
-    "items": [],
-    "commits": 0,
-    "has_runtime_cred": bool(os.environ.get("SCOPED_RUNTIME_TOKEN")),
-}
-EVENTS = bytearray()
-FIDS = {}
-
-def append_event(payload):
-    line = (json.dumps(payload) + "\n").encode("utf-8")
-    EVENTS.extend(line)
-    EVENTS_COND.notify_all()
-
-def stat_for(node, writable=True):
-    if node == "root":
-        return {"name": "", "qid": {"kind": "dir", "version": 0, "path": 1}, "length": 18, "executable": False, "writable": False}
-    if node == "ctl":
-        return {"name": "ctl", "qid": {"kind": "file", "version": 0, "path": 2}, "length": 0, "executable": False, "writable": writable}
-    if node == "status":
-        data = json.dumps(STATE).encode("utf-8")
-        return {"name": "status", "qid": {"kind": "file", "version": STATE["commits"], "path": 3}, "length": len(data), "executable": False, "writable": False}
-    if node == "events":
-        return {"name": "events", "qid": {"kind": "stream", "version": 0, "path": 4}, "length": len(EVENTS), "executable": False, "writable": False}
-    if node == "huge":
-        return {"name": "huge", "qid": {"kind": "file", "version": 0, "path": 5}, "length": 2048, "executable": False, "writable": False}
-    if node == "slow":
-        return {"name": "slow", "qid": {"kind": "file", "version": 0, "path": 6}, "length": 2, "executable": False, "writable": False}
-    return None
-
-def handle(req):
-    op = req["op"]
-    with LOCK:
-        if op == "walk":
-            fid, newfid, names = req["fid"], req["newfid"], req["names"]
-            if newfid == 0 or newfid in FIDS:
-                return False, "bad_request"
-            base = "root" if fid == 0 else FIDS.get(fid, {}).get("node")
-            if base is None:
-                return False, "not_found"
-            if not names:
-                FIDS[newfid] = {"node": base, "mode": None, "buf": bytearray()}
-                return True, {"op": "walk", "qid": stat_for(base)["qid"]}
-            if base == "root" and len(names) == 1 and names[0] in ("ctl", "status", "events", "huge", "slow"):
-                target = names[0]
-                FIDS[newfid] = {"node": target, "mode": None, "buf": bytearray()}
-                return True, {"op": "walk", "qid": stat_for(target)["qid"]}
-            return False, "not_found"
-        if op == "open":
-            fid, mode = req["fid"], req["mode"]
-            if fid == 0:
-                return True, {"op": "open", "qid": stat_for("root")["qid"]}
-            st = FIDS.get(fid)
-            if st is None:
-                return False, "not_found"
-            if st["node"] in ("status", "events", "huge", "slow") and mode != "read":
-                return False, "no_access"
-            st["mode"] = mode
-            return True, {"op": "open", "qid": stat_for(st["node"])["qid"]}
-        if op == "stat":
-            fid = req["fid"]
-            node = "root" if fid == 0 else FIDS.get(fid, {}).get("node")
-            if node is None:
-                return False, "not_found"
-            return True, {"op": "stat", "stat": stat_for(node)}
-        if op == "read":
-            fid, off, cnt = req["fid"], req["offset"], req["count"]
-            node = "root" if fid == 0 else FIDS.get(fid, {}).get("node")
-            if node is None:
-                return False, "not_found"
-            if node == "root":
-                raw = b"ctl\nstatus\nevents\nhuge\nslow"
-            elif node == "status":
-                raw = json.dumps(STATE).encode("utf-8")
-            elif node == "events":
-                if off >= len(EVENTS):
-                    EVENTS_COND.wait(timeout=5.0)
-                raw = bytes(EVENTS)
-            elif node == "huge":
-                raw = b"h" * 2048
-            elif node == "slow":
-                pass
-            elif node == "ctl":
-                raw = b"add <item> | probe_net <host> <port> | probe_write <path> | probe_read <path>\n"
-            else:
-                return False, "not_found"
-            if node != "slow":
-                return True, {"op": "read", "data": list(raw[off:off + cnt])}
-        if op == "write":
-            fid, off, data = req["fid"], req["offset"], req["data"]
-            st = FIDS.get(fid)
-            if st is None:
-                return False, "not_found"
-            if st["node"] != "ctl" or st["mode"] not in ("write", "read_write"):
-                return False, "no_access"
-            b = bytes(data)
-            end = off + len(b)
-            if end > len(st["buf"]):
-                st["buf"].extend(b"\x00" * (end - len(st["buf"])))
-            st["buf"][off:end] = b
-            return True, {"op": "write", "count": len(b)}
-        if op == "clunk":
-            fid = req["fid"]
-            if fid == 0:
-                return True, {"op": "clunk"}
-            st = FIDS.pop(fid, None)
-            if st is None:
-                return False, "not_found"
-            if st["node"] == "ctl" and st["mode"] in ("write", "read_write"):
-                text = st["buf"].decode("utf-8", errors="strict").strip()
-                parts = text.split(" ", 2)
-                verb = parts[0] if parts else ""
-                if verb == "add" and len(parts) >= 2 and parts[1].strip():
-                    item = text[4:].strip()
-                    STATE["items"].append(item)
-                    STATE["commits"] += 1
-                    append_event({"seq": STATE["commits"], "item": item})
-                    return True, {"op": "clunk"}
-                if verb == "probe_net" and len(parts) == 3:
-                    host, port = parts[1], int(parts[2])
-                    try:
-                        s = socket.create_connection((host, port), timeout=2)
-                        s.close()
-                        return True, {"op": "clunk"}
-                    except OSError:
-                        return False, "no_access"
-                if verb == "probe_write" and len(parts) >= 2:
-                    target = text[len("probe_write "):].strip()
-                    try:
-                        with open(target, "w", encoding="utf-8") as f:
-                            f.write("escaped")
-                        return True, {"op": "clunk"}
-                    except OSError:
-                        return False, "no_access"
-                if verb == "probe_read" and len(parts) >= 2:
-                    target = text[len("probe_read "):].strip()
-                    try:
-                        with open(target, "r", encoding="utf-8") as f:
-                            _ = f.read(32)
-                        return True, {"op": "clunk"}
-                    except OSError:
-                        return False, "no_access"
-                return False, "bad_request"
-            return True, {"op": "clunk"}
-        return False, "unsupported"
-
-import time
-
-def run_slow_sleep():
-    time.sleep(2.2)
-    return True, {"op": "read", "data": list(b"ok")}
-
-# handle("slow") runs outside LOCK
-def handle_or_slow(req):
-    if req.get("op") == "read":
-        with LOCK:
-            fid = req["fid"]
-            node = "root" if fid == 0 else FIDS.get(fid, {}).get("node")
-        if node == "slow":
-            return run_slow_sleep()
-    return handle(req)
-
-if os.environ.get("BOOT_SENTINEL"):
-    with open(os.environ["BOOT_SENTINEL"], "w", encoding="utf-8") as f:
-        f.write("started\n")
-
-def dispatch(frame, writer, out_lock):
-    ok, payload = handle_or_slow(frame["request"])
-    out = {"status": "ok", "tag": frame["tag"], "response": payload} if ok else {"status": "error", "tag": frame["tag"], "code": payload}
-    with out_lock:
-        writer.write((json.dumps(out) + "\n").encode("utf-8"))
-        writer.flush()
-
-def serve_stream(reader, writer):
-    out_lock = threading.Lock()
-    while True:
-        line = reader.readline()
-        if not line:
-            break
-        if not line.strip():
-            continue
-        frame = json.loads(line)
-        threading.Thread(target=dispatch, args=(frame, writer, out_lock), daemon=True).start()
-
-sock_path = os.environ.get("ALAN_FILESERVER_SOCKET")
-if sock_path:
-    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    srv.bind(sock_path)
-    srv.listen(8)
-    while True:
-        conn, _ = srv.accept()
-        threading.Thread(
-            target=lambda c: serve_stream(c.makefile("rb"), c.makefile("wb")),
-            args=(conn,),
-            daemon=True,
-        ).start()
-else:
-    serve_stream(sys.stdin.buffer, sys.stdout.buffer)
-"#;
+const EXTERNAL_AP_FIXTURE: &str = concat!(
+    include_str!("fixtures/stdio.cjs"),
+    include_str!("fixtures/external-ap.cjs")
+);
 
 fn write_fileserver_package_dir(dir: &std::path::Path, sentinel_path: Option<&std::path::Path>) {
     std::fs::create_dir_all(dir.join("bin")).unwrap();
@@ -245,7 +41,7 @@ description = "Integration test external aP fileserver"
 [fileserver]
 id = "extfs"
 description = "External aP test fixture"
-entrypoint = "bin/extfs.py"
+entrypoint = "bin/extfs.cjs"
 allow_network = true
 network_domains = ["127.0.0.1"]
 timeout_secs = 15
@@ -253,12 +49,12 @@ max_message_bytes = 131072
 
 [fileserver.transport]
 type = "stdio"
-command = "bin/extfs.py"
+command = "bin/extfs.cjs"
 {sentinel_block}"#
         ),
     )
     .unwrap();
-    std::fs::write(dir.join("bin/extfs.py"), EXTERNAL_AP_FIXTURE).unwrap();
+    std::fs::write(dir.join("bin/extfs.cjs"), EXTERNAL_AP_FIXTURE).unwrap();
 }
 
 #[tokio::test]
@@ -635,7 +431,7 @@ kind = \"fileserver\"
 
 [fileserver]
 id = \"sockfs\"
-entrypoint = \"bin/extfs.py\"
+entrypoint = \"bin/extfs.cjs\"
 timeout_secs = 1
 max_message_bytes = 1024
 
@@ -644,12 +440,12 @@ type = \"unix_socket\"
 socket_name = \"extfs.sock\"
 ";
     std::fs::write(pkg_dir.join("alan-package.toml"), manifest).unwrap();
-    std::fs::write(pkg_dir.join("bin/extfs.py"), EXTERNAL_AP_FIXTURE).unwrap();
+    std::fs::write(pkg_dir.join("bin/extfs.cjs"), EXTERNAL_AP_FIXTURE).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(
-            pkg_dir.join("bin/extfs.py"),
+            pkg_dir.join("bin/extfs.cjs"),
             std::fs::Permissions::from_mode(0o755),
         )
         .unwrap();

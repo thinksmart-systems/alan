@@ -115,25 +115,22 @@ fn landlock_confines_network_on_linux() {
         return; // kernel without Landlock network support; nothing to enforce
     }
     use std::os::unix::process::CommandExt;
-    let probe = "python3 -c 'import socket; socket.setdefaulttimeout(3); \
-         socket.create_connection((\"1.1.1.1\",80)); print(\"CONNECTED\")' \
-         2>/dev/null || echo BLOCKED";
-
-    // Control: unconfined, the probe must connect (otherwise the VM has no
-    // outbound network / no python3 and the test is meaningless — skip).
-    let control = std::process::Command::new("sh")
+    // A local listener makes the control deterministic even on offline builders.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let probe =
+        format!("if exec 3<>/dev/tcp/127.0.0.1/{port}; then echo CONNECTED; else echo BLOCKED; fi");
+    let control = std::process::Command::new("/bin/bash")
         .arg("-c")
-        .arg(probe)
+        .arg(&probe)
         .output()
         .unwrap();
-    if !String::from_utf8_lossy(&control.stdout).contains("CONNECTED") {
-        return;
-    }
+    assert!(String::from_utf8_lossy(&control.stdout).contains("CONNECTED"));
 
     // Confined: the same probe under Landlock net confinement must be blocked.
     let host_mount = tempfile::tempdir().unwrap();
     let host_mount_path = host_mount.path().to_path_buf();
-    let mut cmd = std::process::Command::new("sh");
+    let mut cmd = std::process::Command::new("/bin/bash");
     cmd.arg("-c").arg(probe);
     // SAFETY: pre_exec runs in the forked child; the closure owns the mount
     // path and performs only the bounded Landlock setup before exec.
@@ -179,22 +176,11 @@ fn landlock_loopback_proxy_port_allows_proxy_and_blocks_other_ports() {
     )
     .unwrap();
 
-    let connect_proxy = format!(
-        "s1 = socket.create_connection(('127.0.0.1', {proxy_port}), timeout=3); s1.close(); print('PROXY_OK')"
+    let script = format!(
+        "exec 3<>/dev/tcp/127.0.0.1/{proxy_port} || exit 1; echo PROXY_OK; \
+        if exec 4<>/dev/tcp/127.0.0.1/{other_port}; then echo OTHER_OK; else echo OTHER_BLOCKED; fi"
     );
-    let connect_other = format!(
-        "    s2 = socket.create_connection(('127.0.0.1', {other_port}), timeout=3); s2.close(); print('OTHER_OK')"
-    );
-    let script = [
-        "import socket",
-        connect_proxy.as_str(),
-        "try:",
-        connect_other.as_str(),
-        "except OSError:",
-        "    print('OTHER_BLOCKED')",
-    ]
-    .join("\n");
-    let mut cmd = std::process::Command::new("python3");
+    let mut cmd = std::process::Command::new("/bin/bash");
     cmd.arg("-c").arg(script);
     // SAFETY: pre_exec runs in the forked child; the closure owns the precomputed
     // Landlock plan and applies only the bounded Landlock ruleset before exec.

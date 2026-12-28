@@ -46,7 +46,7 @@ read_cargo_version() {
 detect_ts_fqdn() {
     command -v tailscale >/dev/null 2>&1 || die "tailscale not found on PATH; pass --ts-fqdn <fqdn>"
     local raw
-    raw="$(tailscale status --json | python3 -c 'import json,sys; print((json.load(sys.stdin).get("Self",{}).get("DNSName") or "").rstrip("."))')" \
+    raw="$(tailscale status --json | jq -r '.Self.DNSName // "" | rtrimstr(".")')" \
         || die "failed to query tailscale status --json; pass --ts-fqdn <fqdn>"
     [[ -n "$raw" ]] || die "could not detect Tailscale MagicDNS FQDN; pass --ts-fqdn <fqdn>"
     printf '%s' "$raw"
@@ -63,101 +63,11 @@ validate_fqdn() {
 }
 
 discover_profile() {
-    python3 - "$1" "$2" "$3" "$APS_ENVIRONMENT" <<'PY'
-import datetime, glob, hashlib, os, plistlib, re, subprocess, sys
-bid, req_team, req_id, aps = sys.argv[1:5]
-now, hits = datetime.datetime.now(datetime.timezone.utc), []
-id_out = subprocess.check_output(["security", "find-identity", "-v", "-p", "codesigning"], stderr=subprocess.DEVNULL, text=True)
-local_ids = set()
-for line in id_out.splitlines():
-    m = re.match(r'^\s*\d+\)\s+([0-9A-F]{40})\s+"([^"]+)"', line)
-    if m and (not req_id or req_id.upper() == m.group(1) or req_id == m.group(2)):
-        local_ids.add(m.group(1))
-if not local_ids:
-    sys.exit(1)
-for d in ("~/Library/Developer/Xcode/UserData/Provisioning Profiles", "~/Library/MobileDevice/Provisioning Profiles"):
-    for p in glob.glob(os.path.join(os.path.expanduser(d), "*.mobileprovision")):
-        try:
-            data = plistlib.loads(subprocess.check_output(["security", "cms", "-D", "-i", p], stderr=subprocess.DEVNULL))
-        except Exception:
-            continue
-        if "iOS" not in (data.get("Platform") or ["iOS"]) or not (data.get("ProvisionedDevices") or data.get("ProvisionsAllDevices")):
-            continue
-        exp = data.get("ExpirationDate")
-        if exp and (exp if exp.tzinfo else exp.replace(tzinfo=datetime.timezone.utc)) <= now:
-            continue
-        if not ({hashlib.sha1(c).hexdigest().upper() for c in (data.get("DeveloperCertificates") or [])} & local_ids):
-            continue
-        ent = data.get("Entitlements") or {}
-        if aps and ent.get("aps-environment") != aps:
-            continue
-        app_id = ent.get("application-identifier", "")
-        if "." not in app_id:
-            continue
-        team, pat = app_id.split(".", 1)
-        if req_team and req_team not in (set(data.get("TeamIdentifier") or []) | {team}):
-            continue
-        exact = 2 if pat == bid else (1 if pat == "*" or (pat.endswith(".*") and bid.startswith(pat[:-1])) else 0)
-        if not exact:
-            continue
-        c = data.get("CreationDate") or datetime.datetime.min
-        hits.append((exact, c if c.tzinfo else c.replace(tzinfo=datetime.timezone.utc), p, team))
-if not hits:
-    sys.exit(1)
-hits.sort(key=lambda x: (x[0], x[1]), reverse=True)
-print(f"{hits[0][2]}\t{hits[0][3]}")
-PY
+    swift "$SCRIPT_DIR/ota-profile.swift" discover "$1" "$2" "$3" "$APS_ENVIRONMENT"
 }
 
 prepare_profile_signing() {
-    python3 - "$1" "$2" "$3" "$4" "$5" "$APS_ENVIRONMENT" <<'PY'
-import datetime, hashlib, plistlib, re, subprocess, sys
-prof, bid, req_team, req_id, ent_out, aps = sys.argv[1:7]
-data = plistlib.loads(subprocess.check_output(["security", "cms", "-D", "-i", prof], stderr=subprocess.DEVNULL))
-if "iOS" not in (data.get("Platform") or ["iOS"]):
-    sys.exit("provisioning profile does not target iOS")
-if not (data.get("ProvisionedDevices") or data.get("ProvisionsAllDevices")):
-    sys.exit("provisioning profile is App Store / non-OTA (missing ProvisionedDevices or ProvisionsAllDevices)")
-exp = data.get("ExpirationDate")
-now = datetime.datetime.now(datetime.timezone.utc)
-if exp and (exp if exp.tzinfo else exp.replace(tzinfo=datetime.timezone.utc)) <= now:
-    sys.exit("provisioning profile is expired")
-ent = dict(data.get("Entitlements") or {})
-if aps and ent.get("aps-environment") != aps:
-    sys.exit(f"provisioning profile must grant aps-environment={aps}")
-app_id = ent.get("application-identifier", "")
-if "." not in app_id:
-    sys.exit("provisioning profile missing Entitlements.application-identifier")
-team, pat = app_id.split(".", 1)
-if req_team and req_team not in (set(data.get("TeamIdentifier") or []) | {team}):
-    sys.exit(f"provisioning profile team '{team}' does not match --team-id '{req_team}'")
-if not (pat == bid or pat == "*" or (pat.endswith(".*") and bid.startswith(pat[:-1]))):
-    sys.exit(f"bundle-id '{bid}' does not match profile application-identifier '{app_id}'")
-ent["application-identifier"] = f"{team}.{bid}"
-if isinstance(ent.get("keychain-access-groups"), list):
-    ent["keychain-access-groups"] = [
-        f"{team}.{bid}" if g == f"{team}.*" or (g.startswith(f"{team}.") and g.endswith(".*") and bid.startswith(g[len(team) + 1 : -1])) else g
-        for g in ent["keychain-access-groups"]
-    ]
-with open(ent_out, "wb") as f:
-    plistlib.dump(ent, f)
-allowed = {hashlib.sha1(c).hexdigest().upper() for c in (data.get("DeveloperCertificates") or [])}
-out = subprocess.check_output(["security", "find-identity", "-v", "-p", "codesigning"], stderr=subprocess.DEVNULL, text=True)
-cands = []
-for line in out.splitlines():
-    m = re.match(r'^\s*\d+\)\s+([0-9A-F]{40})\s+"([^"]+)"', line)
-    if not m or m.group(1) not in allowed:
-        continue
-    sha, name = m.group(1), m.group(2)
-    if req_id and req_id.upper() != sha and req_id != name:
-        continue
-    k = 2 if "Distribution" in name else (1 if "Development" in name else 0)
-    cands.append((k, sha))
-if not cands:
-    sys.exit("no local codesigning identity matches profile DeveloperCertificates" + (f" and --sign-identity '{req_id}'" if req_id else ""))
-cands.sort(reverse=True)
-print(cands[0][1])
-PY
+    swift "$SCRIPT_DIR/ota-profile.swift" prepare "$1" "$2" "$3" "$4" "$5" "$APS_ENVIRONMENT"
 }
 
 package_app_to_ipa() {
@@ -172,7 +82,7 @@ package_app_to_ipa() {
 build_and_package_ipa() {
     local dest_ipa="$1"
     [[ "$(uname -s)" == "Darwin" ]] || die "--build requires macOS with Xcode/codesign"
-    for cmd in cargo codesign python3 security zip; do
+    for cmd in cargo codesign swift jq security zip; do
         command -v "$cmd" >/dev/null 2>&1 || die "--build requires '$cmd' on PATH"
     done
     if [[ -z "$PROFILE_PATH" ]]; then
@@ -189,7 +99,7 @@ build_and_package_ipa() {
         || die "failed to validate profile or match signing identity"
 
     local bin_path
-    bin_path="$(IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-16.0}" cargo build --manifest-path "$CARGO_TOML" --release --target aarch64-apple-ios --message-format=json-render-diagnostics | python3 -c 'import json,sys; exes=[m["executable"] for line in sys.stdin if (m:=json.loads(line)).get("reason")=="compiler-artifact" and m.get("target",{}).get("name")=="alan-ios" and "bin" in m.get("target",{}).get("kind",[]) and m.get("executable")]; print(exes[-1] if exes else "")')"
+    bin_path="$(IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-16.0}" cargo build --manifest-path "$CARGO_TOML" --release --target aarch64-apple-ios --message-format=json-render-diagnostics | jq -r 'select(.reason=="compiler-artifact" and .target.name=="alan-ios" and (.target.kind|index("bin")) and .executable)|.executable' | tail -1)"
     [[ -n "$bin_path" && -f "$bin_path" ]] || die "built binary not found in cargo artifact output"
 
     mkdir -p "$app_bundle"

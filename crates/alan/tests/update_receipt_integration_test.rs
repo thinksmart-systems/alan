@@ -144,6 +144,8 @@ fn build_tar_gz(alan_bytes: &[u8]) -> Vec<u8> {
     std::fs::read(&archive).unwrap()
 }
 
+#[path = "support/app_zip.rs"]
+mod app_zip;
 fn build_app_zip(plist_version: &str) -> Vec<u8> {
     let temp = tempfile::tempdir().unwrap();
     let stage = temp.path().join("src");
@@ -160,30 +162,7 @@ fn build_app_zip(plist_version: &str) -> Vec<u8> {
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n  <key>CFBundleIdentifier</key>\n  <string>systems.thinksmart.alan</string>\n  <key>CFBundleShortVersionString</key>\n  <string>{plist_version}</string>\n</dict></plist>\n"
     );
     std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
-    let zip_path = temp.path().join("Alan.zip");
-    let out = Command::new("python3")
-        .arg("-c")
-        .arg(
-            r#"
-import os, sys, zipfile
-stage_dir, zip_out = sys.argv[1], sys.argv[2]
-with zipfile.ZipFile(zip_out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-    for root, _, files in os.walk(stage_dir):
-        for fn in files:
-            full = os.path.join(root, fn)
-            rel = os.path.relpath(full, stage_dir)
-            info = zipfile.ZipInfo(rel)
-            info.external_attr = (0o100755 << 16) if fn.lower() == "alan" else (0o100644 << 16)
-            with open(full, "rb") as f:
-                zf.writestr(info, f.read())
-"#,
-        )
-        .arg(&stage)
-        .arg(&zip_path)
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    std::fs::read(&zip_path).unwrap()
+    app_zip::archive(&stage, None)
 }
 
 fn run_alan_update(home: &Path, args: &[&str]) -> std::process::Output {

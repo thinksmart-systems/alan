@@ -158,3 +158,23 @@ async fn authored_symlink_is_not_followed() {
             .is_err()
     );
 }
+#[cfg(target_os = "linux")]
+#[allow(
+    unsafe_code,
+    reason = "Linux-only permission fixture on a test-owned file"
+)]
+pub(super) fn set_fixture_attr(path: &std::path::Path, key: &std::ffi::CStr, data: &[u8]) {
+    use std::os::unix::ffi::OsStrExt;
+    let file = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("fixture path");
+    // SAFETY: the paths and value buffer live through this synchronous call.
+    let rc = unsafe {
+        libc::setxattr(
+            file.as_ptr(),
+            key.as_ptr(),
+            data.as_ptr().cast(),
+            data.len(),
+            0,
+        )
+    };
+    assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+}

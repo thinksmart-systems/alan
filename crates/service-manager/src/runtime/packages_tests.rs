@@ -496,85 +496,20 @@ async fn live_confined_stdio_q_fileserver_reads_granted_dir_and_receives_standar
     std::fs::create_dir_all(&rw_dir).unwrap();
     std::fs::write(ro_dir.join("books.json"), r#"[{"id":"b1","title":"Demo"}]"#).unwrap();
 
-    let script = r#"#!/usr/bin/env python3
-import json
-import os
-import sys
-
-data_dir = os.environ.get("ALAN_FILESERVER_DATA_DIR", "")
-grants_raw = os.environ.get("ALAN_FILESERVER_GRANT_DIRS_JSON", "[]")
-grants = json.loads(grants_raw)
-with open(os.path.join(data_dir, "books.json"), "r", encoding="utf-8") as fh:
-    books = json.load(fh)
-
-rw_dir = grants[1]["path"]
-with open(os.path.join(rw_dir, "written.txt"), "w", encoding="utf-8") as fh:
-    fh.write("ok")
-
-ro_write_blocked = False
-try:
-    with open(os.path.join(data_dir, "forbidden.txt"), "w", encoding="utf-8") as fh:
-        fh.write("nope")
-except OSError:
-    ro_write_blocked = True
-
-PAYLOAD = json.dumps({
-    "data_dir": data_dir,
-    "grants": grants,
-    "books": books,
-    "ro_write_blocked": ro_write_blocked,
-}).encode("utf-8")
-
-fids = {0: "root"}
-
-def stat_for(node):
-    if node == "root":
-        return {"name": "", "qid": {"kind": "dir", "version": 0, "path": 1}, "length": 0, "executable": False, "writable": False}
-    if node == "info.json":
-        return {"name": "info.json", "qid": {"kind": "file", "version": 0, "path": 2}, "length": len(PAYLOAD), "executable": False, "writable": False}
-    return None
-
-for line in sys.stdin:
-    if not line.strip():
-        continue
-    frame = json.loads(line)
-    req = frame["request"]
-    op = req["op"]
-    if op == "stat":
-        node = fids.get(req["fid"])
-        st = stat_for(node)
-        resp = {"status": "ok", "tag": frame["tag"], "response": {"op": "stat", "stat": st}} if st else {"status": "error", "tag": frame["tag"], "code": "not_found"}
-    elif op == "walk":
-        base_node = fids.get(req["fid"])
-        names = req["names"]
-        if base_node is None:
-            resp = {"status": "error", "tag": frame["tag"], "code": "not_found"}
-        elif not names:
-            fids[req["newfid"]] = base_node
-            resp = {"status": "ok", "tag": frame["tag"], "response": {"op": "walk", "qid": stat_for(base_node)["qid"]}}
-        elif base_node == "root" and names == ["info.json"]:
-            fids[req["newfid"]] = "info.json"
-            resp = {"status": "ok", "tag": frame["tag"], "response": {"op": "walk", "qid": stat_for("info.json")["qid"]}}
-        else:
-            resp = {"status": "error", "tag": frame["tag"], "code": "not_found"}
-    elif op == "open":
-        node = fids.get(req["fid"])
-        st = stat_for(node)
-        resp = {"status": "ok", "tag": frame["tag"], "response": {"op": "open", "qid": st["qid"]}} if st else {"status": "error", "tag": frame["tag"], "code": "not_found"}
-    elif op == "read":
-        node = fids.get(req["fid"])
-        off, cnt = req["offset"], req["count"]
-        raw = b"info.json" if node == "root" else (PAYLOAD if node == "info.json" else None)
-        resp = {"status": "ok", "tag": frame["tag"], "response": {"op": "read", "data": list(raw[off:off+cnt])}} if raw is not None else {"status": "error", "tag": frame["tag"], "code": "not_found"}
-    elif op == "clunk":
-        if req["fid"] != 0:
-            fids.pop(req["fid"], None)
-        resp = {"status": "ok", "tag": frame["tag"], "response": {"op": "clunk"}}
-    else:
-        resp = {"status": "error", "tag": frame["tag"], "code": "unsupported"}
-    sys.stdout.write(json.dumps(resp) + "\n")
-    sys.stdout.flush()
-"#;
+    let script = concat!(
+        include_str!("../../tests/fixtures/stdio.cjs"),
+        r#"
+const path = require('node:path');
+const data_dir = process.env.ALAN_FILESERVER_DATA_DIR;
+const grants = JSON.parse(process.env.ALAN_FILESERVER_GRANT_DIRS_JSON);
+const books = JSON.parse(fs.readFileSync(path.join(data_dir, 'books.json'), 'utf8'));
+fs.writeFileSync(path.join(grants[1].path, 'written.txt'), 'ok');
+let ro_write_blocked = false;
+try { fs.writeFileSync(path.join(data_dir, 'forbidden.txt'), 'nope'); }
+catch { ro_write_blocked = true; }
+statusFile('info.json', { data_dir, grants, books, ro_write_blocked });
+"#
+    );
 
     let pkg_service = PackageService::open(pkg_store.clone()).unwrap();
     let snap = PackageSnapshot {
@@ -589,7 +524,7 @@ description = "Confined grant-dir fixture fileserver"
 
 [fileserver]
 id = "fixture_app"
-entrypoint = "bin/server.py"
+entrypoint = "bin/server.cjs"
 allow_network = false
 
 [fileserver.transport]
@@ -599,7 +534,7 @@ type = "stdio"
                 executable: false,
             },
             PackageSnapshotEntry {
-                path: "bin/server.py".to_string(),
+                path: "bin/server.cjs".to_string(),
                 bytes: script.as_bytes().to_vec(),
                 executable: true,
             },

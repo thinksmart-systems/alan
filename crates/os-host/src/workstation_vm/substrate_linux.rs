@@ -380,10 +380,6 @@ impl LibkrunKvmSubstrate {
             Path::new("/usr/bin/unshare").is_file(),
             "Local VM Workstation requires /usr/bin/unshare"
         );
-        ensure!(
-            Path::new("/usr/bin/python3").is_file(),
-            "Local VM Workstation requires /usr/bin/python3"
-        );
         let has_libkrun = [
             "/usr/lib/libkrun.so.1",
             "/usr/lib64/libkrun.so.1",
@@ -454,17 +450,16 @@ impl LibkrunKvmSubstrate {
     }
 
     #[cfg(any(target_os = "linux", test))]
-    pub(crate) fn build_unshare_launch_args(spec: &VmLaunchSpec) -> Vec<std::ffi::OsString> {
+    pub(crate) fn build_unshare_launch_args(
+        spec: &VmLaunchSpec,
+    ) -> Result<Vec<std::ffi::OsString>> {
         let mut args: Vec<std::ffi::OsString> =
             vec!["--user".into(), "--map-root-user".into(), "--mount".into()];
         if !spec.network_enabled {
             args.push("--net".into());
         }
+        args.extend(crate::krun::child_args("workstation")?);
         args.extend([
-            "/usr/bin/python3".into(),
-            "-IS".into(),
-            "-c".into(),
-            LIBKRUN_PERSISTENT_BOOTSTRAP_PY.into(),
             spec.rootfs_dir.as_os_str().to_os_string(),
             spec.personal_dir.as_os_str().to_os_string(),
             spec.cache_dir.as_os_str().to_os_string(),
@@ -477,7 +472,7 @@ impl LibkrunKvmSubstrate {
         if let Some(ap_sock) = &spec.projection_ap_socket {
             args.push(ap_sock.as_os_str().to_os_string());
         }
-        args
+        Ok(args)
     }
 
     #[cfg(target_os = "linux")]
@@ -490,7 +485,7 @@ impl LibkrunKvmSubstrate {
         Self::prepare_persistent_rootfs(&spec.rootfs_dir, spec.network_enabled)?;
 
         let mut launch = Command::new("/usr/bin/unshare");
-        launch.args(Self::build_unshare_launch_args(spec));
+        launch.args(Self::build_unshare_launch_args(spec)?);
         launch.current_dir("/").env_clear();
 
         FramedGuestChannel::spawn(launch).await
@@ -748,38 +743,4 @@ while IFS= read -r line; do
     cat "$err_snap"
     rm -f "$cmd_file" "$out_file" "$err_file" "$out_snap" "$err_snap"
 done
-"#;
-
-#[cfg(any(target_os = "linux", test))]
-pub(crate) const LIBKRUN_PERSISTENT_BOOTSTRAP_PY: &str = r#"
-import ctypes as c, os, sys
-KRUN_TSI_HIJACK_INET = 1 << 0
-lib = c.CDLL("libkrun.so.1")
-def checked(r):
-    if r < 0:
-        raise SystemExit(f"libkrun call failed: {r}")
-    return r
-checked(lib.krun_set_log_level(1))
-ctx = checked(lib.krun_create_ctx())
-checked(lib.krun_set_vm_config(ctx, int(sys.argv[6]), int(sys.argv[7])))
-checked(lib.krun_disable_implicit_vsock(ctx))
-checked(lib.krun_set_root(ctx, os.fsencode(sys.argv[1])))
-checked(lib.krun_add_virtiofs(ctx, b"personal", os.fsencode(sys.argv[2])))
-checked(lib.krun_add_virtiofs(ctx, b"alan_cache", os.fsencode(sys.argv[3])))
-checked(lib.krun_add_virtiofs(ctx, b"alan_browser", os.fsencode(sys.argv[4])))
-checked(lib.krun_add_disk(ctx, b"alandisk", os.fsencode(sys.argv[5]), False))
-network_enabled = sys.argv[8] == "1"
-ap_sock = sys.argv[9] if len(sys.argv) >= 10 else None
-mode = b"--offline"
-if network_enabled or ap_sock is not None:
-    tsi_features = KRUN_TSI_HIJACK_INET if network_enabled else 0
-    checked(lib.krun_add_vsock(ctx, tsi_features))
-if ap_sock is not None:
-    checked(lib.krun_add_vsock_port(ctx, 9100, os.fsencode(ap_sock)))
-    mode = b"--vsock"
-args = (c.c_char_p * 4)(b"sh", b"/sbin/alan-boot.sh", mode, None)
-env = (c.c_char_p * 2)(b"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", None)
-checked(lib.krun_set_exec(ctx, b"/sbin/alan-busybox", args, env))
-checked(lib.krun_start_enter(ctx))
-sys.exit(125)
 "#;
