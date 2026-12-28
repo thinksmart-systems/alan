@@ -213,25 +213,22 @@ pub fn dropdown_chevron(compact: bool) -> View {
     )
 }
 
-pub(crate) fn line_glyph(
-    path: &'static str,
-    color: fn() -> Hsla,
-    compact: bool,
-) -> impl IntoElement {
-    let (size, scale, weight) = if compact {
-        (ts::SMALL, 0.5, 2.)
-    } else {
-        (17., 0.7, 1.7)
-    };
-    canvas(move || {
-        Painter::new()
-            .scale(scale, scale)
-            .stroke_color(color())
-            .line_width(weight)
-            .stroke_svg(path)
-    })
-    .w(px(size))
-    .h(px(size))
+/// Monochrome 24×24 brand mark (Lobe Icons) scaled cleanly to `size` pt.
+pub(crate) fn brand_mark(path: &'static str, size: f32, tint: impl Fn() -> Hsla + 'static) -> View {
+    let scale = size / 24.;
+    view().flex_shrink_0().child(
+        canvas(move || {
+            Painter::new()
+                .scale(scale, scale)
+                .fill_color(tint())
+                .fill_path(
+                    &nsh_core::canvas::svg_path(path),
+                    nsh_core::canvas::FillRule::EvenOdd,
+                )
+        })
+        .w(px(size))
+        .h(px(size)),
+    )
 }
 
 pub fn column() -> View {
