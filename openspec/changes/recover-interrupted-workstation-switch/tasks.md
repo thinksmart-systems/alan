@@ -1,7 +1,7 @@
 ## 1. Containment and regression
 
-- [x] 1.1 Reproduce normal rollback, a child exit between renames and post-activation cleanup failure in disposable Workstation tests. Add reset with purge off and on.
-- [x] 1.2 Guard boot, snapshot, rollback and reset against unresolved or incomplete disk layouts. Keep first provisioning working. Expose an actionable read-only status for legacy remnants.
+- [ ] 1.1 Reproduce normal rollback, a child exit between renames and post-activation cleanup failure in disposable Workstation tests. Add reset with purge off and on.
+- [ ] 1.2 Guard boot, snapshot, rollback and reset against unresolved or incomplete disk layouts. Keep first provisioning working. Expose an actionable read-only status for legacy remnants.
 
 ## 2. Recovery
 
