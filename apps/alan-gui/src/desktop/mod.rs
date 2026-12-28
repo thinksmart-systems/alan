@@ -12,7 +12,8 @@ mod menu;
 mod mini;
 mod monitor;
 mod namespace;
-mod restore;
+#[cfg(test)]
+mod restore_tests;
 pub(crate) mod scope;
 mod surface;
 mod update_popover;
@@ -429,6 +430,34 @@ impl Store {
         })
     }
 
+    pub(crate) fn draft_and_stage_for_agent(
+        &self,
+        boot: &str,
+        agent: &str,
+        primary: bool,
+        active_stage: &str,
+    ) -> (String, String) {
+        let matches_agent =
+            |path: &str| (primary && path == "/agent/root") || (!agent.is_empty() && path == agent);
+        if let Target::Agent(owner_boot, owner_path) = self.desktop.owner.get_untracked()
+            && owner_boot == boot
+            && matches_agent(&owner_path)
+        {
+            return (self.draft.get_untracked(), active_stage.to_string());
+        }
+        self.desktop.drafts.with_untracked(|map| {
+            for (target, draft) in map {
+                if let Target::Agent(t_boot, t_path) = target
+                    && t_boot == boot
+                    && matches_agent(t_path)
+                {
+                    return (draft.text.clone(), draft.stage.to_wire().to_string());
+                }
+            }
+            (String::new(), "conversation".to_string())
+        })
+    }
+
     pub(crate) fn set_target_stage(&self, target: Target, stage: StageTab) {
         if current(*self) == target {
             self.stage_tab.set(stage);
@@ -524,7 +553,7 @@ impl Store {
             mounts,
             ..Default::default()
         };
-        if current(*self) == target {
+        if self.desktop.owner.get_untracked() == target {
             if self.draft.with_untracked(String::is_empty)
                 && self.mount_chips.with_untracked(Vec::is_empty)
             {

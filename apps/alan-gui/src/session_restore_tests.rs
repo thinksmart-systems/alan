@@ -5,7 +5,11 @@ use std::path::PathBuf;
 
 #[test]
 fn snapshot_captures_managed_durable_and_excludes_ephemeral_and_external() {
-    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        crate::desktop::install(store);
+        (view(), store)
+    });
     harness.with_agent(move |_| {
         let mut durable = mock_live_instance("boot-durable", "/agent/1", "/agent/1");
         durable.managed = true;
@@ -56,6 +60,8 @@ fn snapshot_captures_managed_durable_and_excludes_ephemeral_and_external() {
 
         store.instances.set(vec![durable, ephemeral, external]);
         store.focus.set(Some("boot-durable".into()));
+    });
+    harness.with_agent(move |_| {
         store.draft.set("unsent draft text".into());
 
         assert!(store.has_ephemeral_managed_host());
@@ -86,9 +92,11 @@ fn snapshot_captures_managed_durable_and_excludes_ephemeral_and_external() {
         store.instances.update(|list| {
             list[0].agent = Some("/agent/99".into());
         });
+    });
+    harness.with_agent(move |_| {
         store.draft.set("child-only draft".into());
         let (child_focused_snap, _) = store.build_session_snapshot();
-        assert!(child_focused_snap.slots[0].draft_text.is_empty());
+        assert_eq!(child_focused_snap.slots[0].draft_text, "unsent draft text");
 
         // When `saved_grants` has not finished loading yet, known seeded grant IDs
         // for a restored boot are retained while unknown/auto-cwd IDs stay excluded.
