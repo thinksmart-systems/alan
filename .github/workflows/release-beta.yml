@@ -8,7 +8,16 @@ on:
       - "docs/**"
       - "openspec/**"
       - "website/**"
+      - "apps/alan-ios/**"
+      - ".github/release-drafter.yml"
       - ".github/workflows/website.yml"
+      - ".github/workflows/release-drafter.yml"
+      - ".github/workflows/codeql.yml"
+      - ".github/workflows/pr-labeler.yml"
+      - ".github/workflows/security.yml"
+      - ".github/workflows/miri.yml"
+      - ".github/workflows/fuzz-weekly.yml"
+      - ".github/workflows/mutation-weekly.yml"
       - "**.md"
   workflow_dispatch:
     inputs:
@@ -26,12 +35,11 @@ on:
 permissions:
   contents: write
 
-# Share one release pipeline concurrency group with Stable Release so concurrent
-# pushes and tags queue cleanly instead of starving macOS runner quota.
+# Supersede in-progress rolling beta builds when newer commits land on main so
+# rapid merges do not pile up and starve the org's macOS runner quota.
 concurrency:
-  group: release-pipeline
-  cancel-in-progress: false
-  queue: max
+  group: release-beta-main
+  cancel-in-progress: true
 
 jobs:
   prepare:
