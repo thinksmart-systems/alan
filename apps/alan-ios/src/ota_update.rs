@@ -16,9 +16,8 @@ static CRYPTO_PROVIDER_INIT: Once = Once::new();
 
 /// Install `rustls`'s `ring` `CryptoProvider` as the process default once.
 ///
-/// Prevents a runtime panic when `reqwest` (`rustls 0.23`) builds a TLS client
-/// in binaries where both `ring` (via `iroh`) and `aws-lc-rs` (via `reqwest`)
-/// are present in `Cargo.lock`.
+/// The app and Iroh share ring. Reqwest uses `rustls-no-provider`, so install
+/// the process default before building any HTTPS client.
 pub fn ensure_crypto_provider() {
     CRYPTO_PROVIDER_INIT.call_once(|| {
         #[allow(
@@ -213,7 +212,11 @@ pub async fn fetch_manifest(manifest_url: &str) -> Result<OtaManifest> {
         trimmed.starts_with("https://"),
         "OTA manifest URL must start with https://"
     );
-    let client = reqwest::Client::builder()
+    let builder = reqwest::Client::builder();
+    // Keep loopback OTA tests local even on hosts with a system HTTPS proxy.
+    #[cfg(test)]
+    let builder = builder.no_proxy();
+    let client = builder
         .timeout(Duration::from_secs(15))
         .build()
         .context("build HTTPS client for OTA manifest check")?;
