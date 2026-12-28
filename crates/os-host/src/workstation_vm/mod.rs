@@ -236,6 +236,8 @@ pub struct WorkstationStatus {
     pub backend_detail: String,
     pub state: WorkstationLifecycleState,
     pub provisioned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_notice: Option<String>,
     pub vm_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_id: Option<Uuid>,
@@ -311,13 +313,17 @@ impl WorkstationVmManager {
         let layout = self.disk_layout(name)?;
         let probe = self.substrate.probe();
         let persisted = read_persisted_state(&layout.root)?;
-        let provisioned = layout.disk_dir.is_dir() && layout.image_path.is_file();
+        let provisioned = layout.disk_inspectable();
         let usage = if provisioned {
             layout.measure_usage()?
         } else {
             DiskUsage::default()
         };
-        let snapshots = layout.list_snapshots()?;
+        let snapshots = if provisioned {
+            layout.list_snapshots()?
+        } else {
+            Vec::new()
+        };
 
         let live_status = persisted
             .as_ref()
@@ -363,6 +369,7 @@ impl WorkstationVmManager {
             backend_detail: probe.detail,
             state,
             provisioned,
+            disk_notice: layout.disk_notice(),
             vm_id,
             boot_id,
             host_pid,
@@ -594,6 +601,7 @@ impl WorkstationVmManager {
         let _lock = layout.try_acquire_lock().context(
             "stop the running workstation (`alan workstation stop`) before taking an offline snapshot",
         )?;
+        layout.recover()?;
         substrate::ensure_offline_snapshot_rootfs_fresh(&layout.root, &layout.rootfs_dir)?;
         let record = layout.create_snapshot(snapshot_id, note)?;
         update_last_snapshot(&layout.root, Some(record.id.clone()))?;
@@ -612,8 +620,7 @@ impl WorkstationVmManager {
             "stop the running workstation (`alan workstation stop`) before rolling back",
         )?;
         layout.rollback_to_snapshot(snapshot_id)?;
-        substrate::invalidate_apple_container_generation(&layout.root);
-        update_last_snapshot(&layout.root, Some(snapshot_id.to_string()))?;
+
         self.status(name)
     }
 
@@ -629,6 +636,7 @@ impl WorkstationVmManager {
         let _lock = layout
             .try_acquire_lock()
             .context("stop the running workstation (`alan workstation stop`) before resetting")?;
+        layout.recover()?;
         let persisted = read_persisted_state(&layout.root)?;
         let vm_id = persisted
             .as_ref()
@@ -637,37 +645,11 @@ impl WorkstationVmManager {
             .or_else(|| persisted.as_ref().map(|st| st.disk_size_bytes))
             .unwrap_or(DEFAULT_DISK_SIZE_BYTES);
 
-        let _ = self.substrate.delete(&vm_id).await;
         layout.reset_disk(disk_size, purge_snapshots)?;
-        substrate::invalidate_apple_container_generation(&layout.root);
-
-        let updated = PersistedWorkstationState {
-            name: name.to_string(),
-            disk_size_bytes: disk_size,
-            cpus: persisted.as_ref().map_or(DEFAULT_VM_CPUS, |st| st.cpus),
-            memory_mib: persisted
-                .as_ref()
-                .map_or(DEFAULT_VM_MEMORY_MIB, |st| st.memory_mib),
-            network_enabled: persisted.as_ref().is_some_and(|st| st.network_enabled),
-            vm_id,
-            backend: self.substrate.probe().backend,
-            boot_id: None,
-            host_pid: None,
-            endpoint_dir: None,
-            host_projection_root: persisted
-                .as_ref()
-                .and_then(|st| st.host_projection_root.clone()),
-            host_projection_mount: persisted
-                .as_ref()
-                .and_then(|st| st.host_projection_mount.clone()),
-            last_snapshot: if purge_snapshots {
-                None
-            } else {
-                persisted.and_then(|st| st.last_snapshot)
-            },
-            updated_at_ms: disk::now_ms(),
-        };
-        write_persisted_state(&layout.root, &updated)?;
+        self.substrate
+            .delete(&vm_id)
+            .await
+            .context("reset applied, container cleanup pending")?;
         self.status(name)
     }
 }

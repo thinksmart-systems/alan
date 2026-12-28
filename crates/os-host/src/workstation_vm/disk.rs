@@ -10,6 +10,10 @@
 //! snapshot (`clonefile(2)` on APFS, `FICLONE` on Linux, or `SEEK_DATA`/`SEEK_HOLE` sparse copy)
 //! atomically captures and restores the entire `disk/` volume (both sparse block image and data tree).
 
+mod switch;
+#[cfg(test)]
+mod switch_tests;
+
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -146,6 +150,7 @@ impl WorkstationDiskLayout {
         ensure_private_dir(&self.snapshots_dir)?;
         ensure_private_dir(&self.staging_dir)?;
 
+        self.recover_for_boot()?;
         if !self.disk_dir.exists() {
             let staged = self.staging_dir.join(format!("init-{}", Uuid::new_v4()));
             if let Err(err) = initialize_fresh_disk_tree(&staged, disk_size_bytes) {
@@ -166,11 +171,6 @@ impl WorkstationDiskLayout {
                 &self.rootfs_dir,
             ] {
                 ensure_private_dir(dir)?;
-            }
-            if !self.image_path.exists() {
-                create_sparse_image(&self.image_path, disk_size_bytes)?;
-            } else {
-                ensure_not_symlink(&self.image_path)?;
             }
         }
         self.measure_usage()
@@ -204,6 +204,7 @@ impl WorkstationDiskLayout {
         snapshot_id: &str,
         note: Option<String>,
     ) -> Result<WorkstationSnapshotRecord> {
+        self.recover()?;
         ensure!(
             self.disk_dir.is_dir() && self.image_path.is_file(),
             "workstation private disk is not initialized; boot the workstation first"
@@ -259,6 +260,7 @@ impl WorkstationDiskLayout {
     ///
     /// Caller MUST hold an exclusive [`WorkstationLock`] ensuring no live VM has the disk open.
     pub fn rollback_to_snapshot(&self, snapshot_id: &str) -> Result<DiskUsage> {
+        self.recover()?;
         let snap_dir = self.snapshot_dir(snapshot_id);
         let snap_disk = snap_dir.join(DISK_DIR);
         ensure!(
@@ -274,13 +276,14 @@ impl WorkstationDiskLayout {
         ensure_not_symlink(&snap_disk)?;
         ensure_private_dir(&self.staging_dir)?;
 
-        let staged_restore = self.staging_dir.join(format!("restore-{}", Uuid::new_v4()));
+        let id = Uuid::new_v4();
+        let staged_restore = self.staging_dir.join(format!("next-{id}"));
         if let Err(err) = clone_disk_volume(&snap_disk, &staged_restore) {
             let _ = remove_dir_all_writable(&staged_restore);
             return Err(err);
         }
 
-        swap_disk_directory(&self.disk_dir, &staged_restore, &self.staging_dir)?;
+        self.activate(id, Some(snapshot_id.to_owned()), false)?;
         self.measure_usage()
     }
 
@@ -292,20 +295,15 @@ impl WorkstationDiskLayout {
         ensure_private_dir(&self.root)?;
         ensure_private_dir(&self.staging_dir)?;
 
-        let staged_fresh = self.staging_dir.join(format!("reset-{}", Uuid::new_v4()));
+        self.recover()?;
+        self.ensure_provisioned(disk_size_bytes)?;
+        let id = Uuid::new_v4();
+        let staged_fresh = self.staging_dir.join(format!("next-{id}"));
         if let Err(err) = initialize_fresh_disk_tree(&staged_fresh, disk_size_bytes) {
             let _ = remove_dir_all_writable(&staged_fresh);
             return Err(err);
         }
-        swap_disk_directory(&self.disk_dir, &staged_fresh, &self.staging_dir)?;
-
-        if purge_snapshots && self.snapshots_dir.exists() {
-            ensure_not_symlink(&self.snapshots_dir)?;
-            let snap_root = self.snapshots_dir.display();
-            remove_dir_all_writable(&self.snapshots_dir)
-                .with_context(|| format!("purge workstation snapshots {snap_root}"))?;
-            ensure_private_dir(&self.snapshots_dir)?;
-        }
+        self.activate(id, None, purge_snapshots)?;
         self.measure_usage()
     }
 
@@ -460,28 +458,6 @@ fn create_sparse_image(path: &Path, size_bytes: u64) -> Result<()> {
         .with_context(|| format!("size sparse virtual disk {}", path.display()))?;
     file.sync_all()
         .with_context(|| format!("sync sparse virtual disk {}", path.display()))?;
-    Ok(())
-}
-
-fn swap_disk_directory(active_disk: &Path, staged_new: &Path, staging_dir: &Path) -> Result<()> {
-    if active_disk.exists() {
-        ensure_not_symlink(active_disk)?;
-        let backup = staging_dir.join(format!("old-{}", Uuid::new_v4()));
-        fs::rename(active_disk, &backup)
-            .with_context(|| format!("stage previous disk {}", active_disk.display()))?;
-        if let Err(err) = fs::rename(staged_new, active_disk) {
-            let _ = fs::rename(&backup, active_disk);
-            let _ = remove_dir_all_writable(staged_new);
-            return Err(err)
-                .with_context(|| format!("activate restored disk at {}", active_disk.display()));
-        }
-        let backup_disp = backup.display();
-        remove_dir_all_writable(&backup)
-            .with_context(|| format!("remove retired workstation disk backup {backup_disp}"))?;
-    } else {
-        fs::rename(staged_new, active_disk)
-            .with_context(|| format!("activate disk at {}", active_disk.display()))?;
-    }
     Ok(())
 }
 
@@ -976,19 +952,22 @@ pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T, label: &st
         .and_then(|n| n.to_str())
         .unwrap_or("workstation");
     let tmp = path.with_file_name(format!(".{name}.tmp-{}", Uuid::new_v4()));
-    {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp)
-            .with_context(|| format!("write temp {label} {}", tmp.display()))?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)
+        .with_context(|| format!("write temp {label} {}", tmp.display()))?;
+    (|| -> Result<()> {
         file.write_all(&encoded)?;
         file.write_all(b"\n")?;
         file.sync_all()?;
-    }
-    fs::rename(&tmp, path).with_context(|| format!("commit {label} {}", path.display()))
+        fs::rename(&tmp, path).with_context(|| format!("commit {label} {}", path.display()))
+    })()
+    .inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
 }
 
 pub(crate) fn now_ms() -> u128 {

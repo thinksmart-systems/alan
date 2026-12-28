@@ -84,7 +84,7 @@ fn apple_container_start_plan_preserves_existing_container_and_restores_overlay_
     );
 
     // 4. Rollback invalidates `.alan-apple-gen` -> recreate container & restore snapshotted overlay.
-    invalidate_apple_container_generation(&ws_root);
+    invalidate_apple_container_generation(&ws_root).unwrap();
     assert_eq!(
         apple_container_start_plan(&ws_root, &rootfs, &fp, true),
         AppleStartPlan::RecreateAndRestoreOverlay {

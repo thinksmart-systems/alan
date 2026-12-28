@@ -61,6 +61,7 @@ fn sample_status(
         personal_file_count: 17,
         host_projection_enabled: true,
         host_projection_mount: Some("/mnt/workstation".into()),
+        disk_notice: None,
         last_snapshot: snapshots.last().map(|s| s.id.clone()),
         snapshots,
     }
