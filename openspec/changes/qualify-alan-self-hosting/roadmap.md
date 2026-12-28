@@ -3,7 +3,7 @@
 [ADR-0077](../../../docs/adr/0077-self-hosting-personal-computing.md)
 sets the destination. Success means I can improve the tool while using it,
 then use the improved tool to make the next change. This roadmap orders the
-proofs of that ability. All six are **unverified** at adoption on 2026-12-28.
+proofs of that ability. The first proof covers one behavior in the Monitor.
 
 ## Now · Trust the work
 
@@ -21,11 +21,13 @@ can do the development itself.
 
 ## Next · Make one behavior changeable
 
-The first proposed product change is **explain one Monitor ordering**.
-Limit the diff to the existing owner, selection and evidence path. Start
-read-only. Use the [two-row experiment](design.md#one-result-two-rows)
-to decide whether to proceed. Each milestone requires the preceding proof
-and its own approved delivery scope. Keep failed attempts.
+[Inspect is verified for Monitor ordering](../archive/2026-12-29-inspect-monitor-order/verification.md).
+The [two-row experiment](design.md#one-result-two-rows) exposes an evidence
+gap. Pending requests cannot establish the outcome of an external operation.
+**Modify** is next. Before trying a personal order based on unknown outcomes,
+obtain the operation identity, revision and coverage from its owner.
+Each milestone requires the preceding proof and its own approved delivery
+scope. Keep failed attempts.
 
 | Milestone | User outcome | Exit evidence |
 | --- | --- | --- |
