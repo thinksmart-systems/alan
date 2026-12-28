@@ -11,10 +11,27 @@ use std::os::unix::ffi::OsStrExt;
 
 type Ptr = *const c_char;
 
+static CHILD_EXECUTABLE: std::sync::OnceLock<OsString> = std::sync::OnceLock::new();
+
+/// Embedders without a `dispatch_child` entry point must provide the absolute
+/// path of their trusted alan-os-host binary once, before launching guests.
+/// Never look up a helper via PATH or the workspace.
+pub fn set_child_executable(path: &std::path::Path) -> Result<()> {
+    ensure!(path.is_absolute(), "expected absolute alan-os-host path");
+    ensure!(
+        CHILD_EXECUTABLE.get_or_init(|| path.as_os_str().to_owned()) == path.as_os_str(),
+        "libkrun child executable already configured"
+    );
+    Ok(())
+}
+
 /// Arguments following the namespace flags for both kinds of guest.
 pub(crate) fn child_args(kind: &str) -> Result<[OsString; 3]> {
     Ok([
-        std::env::current_exe()?.into_os_string(),
+        match CHILD_EXECUTABLE.get() {
+            Some(path) => path.clone(),
+            None => std::env::current_exe()?.into_os_string(),
+        },
         "--alan-krun-child".into(),
         kind.into(),
     ])
@@ -138,5 +155,21 @@ pub(crate) fn run(library: &CStr, args: &[OsString]) -> Result<()> {
         env.as_ptr()
     );
     call!(krun_start_enter(u32), ctx);
+    Ok(())
+}
+
+#[test]
+fn embedded_guest_launch_uses_the_explicit_host_binary_for_both_backends() -> Result<()> {
+    use std::path::Path;
+    assert!(set_child_executable(Path::new("alan-os-host")).is_err());
+    let host = Path::new("/trusted/bin/alan-os-host");
+    set_child_executable(host)?;
+    assert!(set_child_executable(Path::new("/other/alan-os-host")).is_err());
+    for kind in ["cow", "workstation"] {
+        let [exe, flag, mode] = child_args(kind)?;
+        assert_eq!(exe, host.as_os_str());
+        assert_eq!(flag, "--alan-krun-child");
+        assert_eq!(mode, kind);
+    }
     Ok(())
 }
