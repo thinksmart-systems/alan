@@ -40,6 +40,23 @@ struct Child {
     role: String,
 }
 
+// The catalog assigns agent-<uuid> when the user only supplied a role.
+// Keep explicit stream names, including names that merely start with agent-.
+fn work_label<'a>(stream: Option<&'a str>, role: Option<&'a str>) -> Option<&'a str> {
+    fn clean(s: Option<&str>) -> Option<&str> {
+        s.map(str::trim)
+            .filter(|v| !v.is_empty() && !v.chars().any(char::is_control))
+    }
+    let stream = clean(stream);
+    stream
+        .filter(|s| {
+            !s.strip_prefix("agent-")
+                .is_some_and(|id| id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()))
+        })
+        .or_else(|| clean(role))
+        .or(stream)
+}
+
 /// Parse read-only `/agent/<pid>/machine/identity` JSON into a safe display label,
 /// preferring `stream_name` over `role` and rejecting control characters.
 pub(crate) fn parse_agent_identity_label(bytes: &[u8]) -> Option<String> {
@@ -53,11 +70,7 @@ pub(crate) fn parse_agent_identity_label(bytes: &[u8]) -> Option<String> {
     if id.version != 1 {
         return None;
     }
-    fn clean(s: Option<&str>) -> Option<&str> {
-        s.map(str::trim)
-            .filter(|v| !v.is_empty() && !v.chars().any(char::is_control))
-    }
-    let label = clean(id.stream_name.as_deref()).or_else(|| clean(id.role.as_deref()))?;
+    let label = work_label(id.stream_name.as_deref(), id.role.as_deref())?;
     Some(crate::state::preview(label, 64))
 }
 
@@ -85,15 +98,7 @@ fn project(bytes: &[u8], boot: &str, root: &str, nodes: &mut [ProcessNode]) -> O
             && c.running == Some(true)
             && c.root_pid == target.root_pid
             && !c.child_run_id.is_empty()
-            && let Some(label) = c
-                .stream_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
-                .or_else(|| {
-                    let role = c.role.trim();
-                    (!role.is_empty() && !role.chars().any(char::is_control)).then_some(role)
-                })
+            && let Some(label) = work_label(c.stream_name.as_deref(), Some(&c.role))
         {
             node.title = crate::state::preview(label, 64);
         }
@@ -240,6 +245,8 @@ mod tests {
 
     #[test]
     fn agent_identity_label_prefers_stream_name_and_rejects_malformed_values() {
+        assert_eq!(parse_agent_identity_label(br#"{"version":1,"stream_name":"agent-0123456789abcdef0123456789abcdef","role":"Proofread"}"#).as_deref(),Some("Proofread"));
+
         assert_eq!(
             parse_agent_identity_label(
                 br#"{"version":1,"stream_name":"ws-checkout","role":"researcher"}"#

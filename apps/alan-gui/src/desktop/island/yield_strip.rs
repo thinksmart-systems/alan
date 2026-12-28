@@ -51,8 +51,8 @@ pub(super) fn render_yield_triage(store: Store) -> View {
             button_sized(label, Tone::Quiet, BtnSize::Xs, move || action(&store))
         }
     };
-    let prev = nav(ids::YIELD_PREV, "‹", Store::prev_yield);
-    let next = nav(ids::YIELD_NEXT, "›", Store::next_yield);
+    let prev = nav(ids::YIELD_PREV, "‹", Store::prev_yield).px(px(6.));
+    let next = nav(ids::YIELD_NEXT, "›", Store::next_yield).px(px(6.));
     let jump = nav(ids::YIELD_JUMP, "Jump ↗", |s| {
         if let Some((_, _, a)) = s.current_yield() {
             s.jump_to_yield(&a)
@@ -60,9 +60,9 @@ pub(super) fn render_yield_triage(store: Store) -> View {
     });
     let header = row()
         .h(px(35.))
-        .px(px(6.))
-        .gap(px(4.))
-        .child(back)
+        .px(px(4.))
+        .gap(px(2.))
+        .child(back.test_id("alan.monitor.back"))
         .child(view().flex_1())
         .child(when(
             move || store.attention().len() > 1,
@@ -82,7 +82,7 @@ pub(super) fn render_yield_triage(store: Store) -> View {
                     .child(next.clone())
             },
         ))
-        .child(jump);
+        .child(jump.test_id("alan.monitor.visit"));
     let header = if let Some(p) = use_part::<StatusParts>(ids::YIELD_CURRENT) {
         p.bind_status(header)
     } else {

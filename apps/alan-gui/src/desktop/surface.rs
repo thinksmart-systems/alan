@@ -425,7 +425,11 @@ fn tag(store: Store, id: Id) -> View {
     let chrome = crate::platform_chrome::PlatformChrome::current();
     let bar = group(1).gap(px(1.)).pl(px(7.)).pr(px(4.));
     let trailing = bar
-        .child(super::monitor::controls(store, id))
+        .child(super::monitor::controls(
+            store,
+            id,
+            initial == Target::Monitor,
+        ))
         .child(
             tag_button(
                 chrome.hint_with_shortcut("Toggle full width", &chrome.shift_mod_key("F")),

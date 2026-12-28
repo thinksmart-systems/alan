@@ -26,6 +26,14 @@ pub(crate) enum Target {
 }
 
 impl Target {
+    fn limit_width(&self, width: f32) -> f32 {
+        if *self == Self::Monitor {
+            width.clamp(244., 580.)
+        } else {
+            width.max(374.)
+        }
+    }
+
     pub fn boot(&self) -> Option<&str> {
         match self {
             Self::Agent(k, _) | Self::Namespace(k) | Self::Diff(k) => Some(k),
@@ -43,7 +51,7 @@ pub(super) struct Tile {
     pub hidden: bool,
     pub starting: bool,
     pub launch_preview: Option<String>,
-    width: Option<f32>,
+    pub(super) width: Option<f32>,
     pub tag_widths: [f32; 2],
     pub restore_left: Option<f32>,
     pub reading: std::rc::Rc<std::cell::Cell<Option<f32>>>,
@@ -93,7 +101,7 @@ impl Resize {
                 } else {
                     (dx - self.room).min(0.)
                 };
-                t.width = Some((self.width + dx + extra).max(374.).min(max));
+                t.width = Some(t.target.limit_width(self.width + dx + extra).min(max));
                 t.restore_left = None;
             } else {
                 t.width = self.original;
@@ -111,12 +119,12 @@ impl Board {
         let id = self
             .tiles
             .iter()
-            .find(|t| !another && t.target == target)
+            .find(|t| (!another || target == Target::Monitor) && t.target == target)
             .map(|t| t.id)
             .unwrap_or_else(|| {
                 self.serial += 1;
                 let id = self.serial;
-                // Negotiate only with the opener. Once paired, neither tile
+                // Negotiate at open time only. Once paired, neither tile
                 // should reflow when a neighbor closes or leaves the scope.
                 let from = self
                     .tiles
@@ -127,8 +135,21 @@ impl Board {
                 } else {
                     from.map_or(self.tiles.len(), |p| p + 1)
                 };
-                let width = from.map(|p| {
-                    let spare = self.pair_budget() - self.width(&self.tiles[p]);
+                let width = from.filter(|_| target != Target::Monitor).map(|p| {
+                    let mut spare = self.pair_budget() - self.width(&self.tiles[p]);
+                    // A third column is optional. Never take space away from a
+                    // readable pair just to fit a sliver of the monitor.
+                    if matches!(target, Target::Namespace(_))
+                        && self.visible().count() == 2
+                        && let Some(monitor) = self
+                            .visible()
+                            .find(|t| t.target == Target::Monitor && t.id != self.tiles[p].id)
+                    {
+                        let rest = spare - self.width(monitor) - self.gap();
+                        if rest >= 512. {
+                            spare = rest;
+                        }
+                    }
                     let original = self.preferred(&self.tiles[p].target, None);
                     self.tiles[p].width.get_or_insert(original);
                     self.preferred(&target, Some(spare))
@@ -211,7 +232,7 @@ impl Board {
     fn preferred(&self, target: &Target, spare: Option<f32>) -> f32 {
         const FILE_MIN: f32 = 512.;
         let (min, ideal) = match target {
-            Target::Monitor => return 440.,
+            Target::Monitor => return 264.,
             Target::Namespace(_) => (FILE_MIN, 680.),
             Target::Diff(_) => (720., 880.),
             Target::Settings | Target::Quartermaster | Target::Memory => (800., 960.),
@@ -231,10 +252,9 @@ impl Board {
         if t.restore_left.is_some() {
             return max;
         }
-        t.width
-            .unwrap_or_else(|| self.preferred(&t.target, None))
+        t.target
+            .limit_width(t.width.unwrap_or_else(|| self.preferred(&t.target, None)))
             .max(t.tag_widths.iter().sum::<f32>())
-            .max(374.)
             .min(max)
     }
     pub fn begin_resize(
@@ -279,7 +299,7 @@ impl Board {
         let half = self.pair_budget() / 2.;
         for t in self.tiles.iter_mut().filter(|t| !t.hidden && matches(t)) {
             t.restore_left = None;
-            t.width = pair.then_some(half);
+            t.width = (pair && t.target != Target::Monitor).then_some(half);
         }
     }
     fn span(&self, matches: impl Fn(&Tile) -> bool) -> f32 {
@@ -382,6 +402,34 @@ mod tests {
     use super::*;
     fn agent(key: &str) -> Target {
         Target::Agent(key.into(), "/agent/42".into())
+    }
+    #[test]
+    fn first_group_uses_the_monitor_only_when_a_readable_file_fits() {
+        for (viewport, chat, file) in [
+            (808., 672., 512.),
+            (1012., 672., 512.),
+            (1268., 738., 512.),
+            (1428., 806., 604.),
+            (1500., 806., 676.),
+            (1716., 806., 622.),
+        ] {
+            let mut b = Board {
+                viewport,
+                ..Default::default()
+            };
+            let root = b.open(agent("a"), false);
+            let monitor = b.open(Target::Monitor, false);
+            assert_eq!(b.open(Target::Monitor, true), monitor);
+            let f = b.open_from(Some(root), Target::Namespace("a".into()), false);
+            assert_eq!(b.tiles[0].id, monitor);
+            assert_eq!(b.width(b.tile(monitor).unwrap()), 264.);
+            assert_eq!(b.width(b.tile(root).unwrap()), chat);
+            assert_eq!(b.width(b.tile(f).unwrap()), file);
+            assert_eq!(b.reveal(root, 0.) > 0., viewport == 808.);
+            b.resize(monitor, 268.);
+            assert_eq!(b.width(b.tile(monitor).unwrap()), 532.);
+            assert_eq!(b.width(b.tile(f).unwrap()), file);
+        }
     }
     #[test]
     fn dock_outline_tracks_single_split_scrolled_and_fitted_windows() {

@@ -352,7 +352,7 @@ pub(crate) fn deny_with_steering(
 
 pub(crate) fn answers(store: Store, attention: &Attention) -> View {
     let request = &attention.request;
-    let mut choices = row().gap(px(12.0));
+    let mut choices = row().flex_wrap().gap(px(6.));
     if !request.answerable_here() {
         let target = attention.clone();
         let focused = move || {
@@ -389,7 +389,7 @@ pub(crate) fn answers(store: Store, attention: &Attention) -> View {
         let deny_note_open = signal(false);
         let deny_note = signal(String::new());
         let reject_choice = request.choices().into_iter().find(|o| is_reject(o));
-        choices = choices.justify_end().flex_wrap().gap(px(6.));
+        choices = choices.justify_end();
         if let Some(meta) = &request.quartermaster {
             let boot_key = attention.key.clone();
             let staged_id = meta.staged_id.clone();
@@ -556,10 +556,12 @@ pub(crate) fn answers(store: Store, attention: &Attention) -> View {
                 inp.on_change(move |v: &str| store.answer_draft.set(v.to_string()))
             }
         };
-        choices = choices
+        let reply = row()
+            .gap(px(6.))
             .child(
                 view()
                     .flex_1()
+                    .min_w(px(0.))
                     .h(px(28.0))
                     .px(px(10.0))
                     .justify_center()
@@ -575,6 +577,7 @@ pub(crate) fn answers(store: Store, attention: &Attention) -> View {
                     store.respond(&send, &answer);
                 }
             }));
+        return column().gap(px(6.)).child(choices).child(reply);
     }
 
     choices

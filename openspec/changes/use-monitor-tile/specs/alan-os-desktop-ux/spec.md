@@ -61,3 +61,14 @@
 - **AND** existing confirmation and typing guards apply. Expiry cannot retarget an action or deliver a steering note
 - **AND** answering the last item leaves the monitor available. No other approval opens automatically
 - **AND** Escape dismisses higher layers and request details before returning to work without interrupting an Agent
+
+#### Scenario: Start with concurrent work
+- **WHEN** there is no saved layout and the first live inventory has several Agents
+- **THEN** place a 264 pt monitor to the left of the untouched conversation or draft and keep the work fully visible on narrow screens
+- **AND** later activity only updates the monitor and global counts. It cannot reopen a dismissed Tile or move the viewport
+- **AND** opening Files may use the space remaining beside this pair if at least 512 pt fits. Existing windows retain their widths
+
+#### Scenario: Scan and inspect
+- **WHEN** the user selects a row
+- **THEN** compact groups expose human-readable task names and reserve a second line for actionable context
+- **AND** details replace the list in a narrow monitor and sit alongside it at 500 pt or more. A deliberate Go to Agent or Jump changes work

@@ -16,10 +16,11 @@ use nsh_core::prelude::*;
 
 type ColorFn = fn() -> Hsla;
 
-const CORE_FILTERS: [MonitorFilter; 3] = [
+const CORE_FILTERS: [MonitorFilter; 4] = [
     MonitorFilter::All,
     MonitorFilter::NeedsYou,
     MonitorFilter::Running,
+    MonitorFilter::External,
 ];
 
 fn filter_tab_label(filter: MonitorFilter, count: usize) -> String {
@@ -75,18 +76,16 @@ fn review_entry(store: Store, key: &str, agent: &str, request_id: Option<&str>) 
         att.key == key && att.agent == agent && request_id.is_none_or(|id| att.request.id == id)
     });
     if let Some(att) = found {
+        store.desktop.monitor_detail.set(None);
         store.review_yield(&att);
     }
 }
 
-fn filter_pill(
-    tab: MonitorFilter,
-    summary: Memo<MonitorSummary>,
-    active_filter: Signal<MonitorFilter>,
-) -> View {
+fn filter_pill(tab: MonitorFilter, summary: Memo<MonitorSummary>, store: Store) -> View {
+    let active_filter = store.desktop.monitor_filter;
     row()
         .h(px(26.))
-        .px(px(6.))
+        .px(px(4.))
         .rounded(px(R_SM))
         .cursor_pointer()
         .bg(move || {
@@ -109,50 +108,40 @@ fn filter_pill(
         .accessible(true)
         .role(AccessibilityRole::Button)
         .label(move || filter_tab_label(tab, summary.get().count_for(tab)))
-        .on_press(move || active_filter.set(tab))
+        .test_id(&format!("alan.monitor.filter.{tab:?}"))
+        .on_press(move || {
+            store.yield_inspect_open.set(false);
+            store.desktop.monitor_detail.set(None);
+            active_filter.set(tab);
+        })
         .child(
-            styled(
-                move || filter_tab_label(tab, summary.get().count_for(tab)),
-                ts::CAPTION,
-                15.,
-                move || {
-                    if active_filter.get() == tab {
-                        ink::text()
-                    } else {
-                        ink::muted()
-                    }
-                },
-            )
+            styled(tab.label(), ts::CAPTION, 15., move || {
+                if active_filter.get() == tab {
+                    ink::text()
+                } else {
+                    ink::muted()
+                }
+            })
             .font_weight(FontWeight::MEDIUM)
             .tabular_nums(),
         )
 }
 
-fn render_agent_row(
-    store: Store,
-    entry: AgentEntry,
-    host_label: Option<String>,
-    first: bool,
-) -> View {
-    let name = entry.display_title().to_owned();
-    let dot_color = status_dot_color(entry.state);
-    let activity_line = format_agent_activity_line(&entry);
-    let has_pending = entry.pending_requests > 0;
-
-    // Single primary contextual action when actionable; clicking the row opens the Agent.
-    let primary_action: Option<View> = if has_pending {
-        let rk = entry.instance_key.clone();
-        let rp = entry.agent_path.clone();
-        let rr = entry.first_request_id;
+fn agent_detail(store: Store, entry: AgentEntry) -> impl IntoElement {
+    let primary_action: Option<View> = if entry.state == AgentState::NeedsYou {
+        let key = entry.instance_key.clone();
+        let agent = entry.agent_path.clone();
+        let request = entry.first_request_id.clone();
         Some(button_sized(
             "Review",
-            Tone::Quiet,
+            Tone::Primary,
             BtnSize::Xs,
             move || {
-                review_entry(store, &rk, &rp, rr.as_deref());
+                review_entry(store, &key, &agent, request.as_deref());
             },
         ))
-    } else if let Some((verb, rev)) = entry.delegation
+    } else if entry.state != AgentState::Unknown
+        && let Some((verb, rev)) = entry.delegation
         && let Some((btn_label, tone)) = match verb {
             "grant" => Some(("Allow", Tone::Primary)),
             "takeover" => Some(("Take Over", Tone::Plain)),
@@ -168,10 +157,63 @@ fn render_agent_row(
     } else {
         None
     };
+    let host = host_label_for_instance(store, &entry.instance_key)
+        .unwrap_or_else(|| entry.source.label().into());
+    let mut body = column()
+        .p(px(12.))
+        .gap(px(8.))
+        .child(section(entry.state.label()).text_color(status_dot_color(entry.state)))
+        .child(title(entry.display_title().to_owned()))
+        .child(small(format!(
+            "{host} · {} · {}",
+            entry.instance_label, entry.short_id
+        )))
+        .child(path(entry.agent_path.clone()))
+        .child(divider_h())
+        .child(body(format_agent_activity_line(&entry)));
+    if let Some(action) = primary_action {
+        body = body.child(row().child(action));
+    }
+    scroll().flex_1().min_h(px(0.)).child(
+        body.child(
+            row().child(
+                button_sized("Go to Agent ↗", Tone::Plain, BtnSize::Xs, move || {
+                    store.visit_monitored_agent(&entry.instance_key, &entry.agent_path);
+                })
+                .test_id("alan.monitor.visit"),
+            ),
+        ),
+    )
+}
 
-    let open_key = entry.instance_key;
-    let open_path = entry.agent_path;
-    let row_a11y_label = format!("Open {} {}", entry.instance_label, entry.path_badge);
+fn render_agent_row(
+    store: Store,
+    entry: AgentEntry,
+    host_label: Option<String>,
+    group_count: usize,
+    multiple: bool,
+) -> View {
+    let name = entry.display_title().to_owned();
+    let dot_color = status_dot_color(entry.state);
+    let activity_line = format_agent_activity_line(&entry);
+    let key = (entry.instance_key, entry.agent_path);
+    let selection = key.clone();
+    let current = computed(move || {
+        store
+            .with_focused(|i| i.key() == selection.0 && i.agent_path() == selection.1)
+            .unwrap_or(false)
+    });
+    let selection = key.clone();
+    let selected = move || {
+        store
+            .desktop
+            .monitor_detail
+            .with(|detail| detail.as_ref() == Some(&selection))
+    };
+    let row_a11y_label = format!(
+        "Inspect {name} · {} · {} · {}",
+        entry.instance_label, entry.path_badge, activity_line
+    );
     let context = if name == entry.instance_label {
         entry.path_badge
     } else {
@@ -182,143 +224,148 @@ fn render_agent_row(
     } else {
         context
     };
-    let line_one = row()
-        .gap(px(6.))
-        .min_w(px(0.))
-        .child(
-            small(name)
-                .text_color(ink::text)
-                .font_weight(FontWeight::MEDIUM)
-                .min_w(px(0.))
-                .truncate(),
-        )
-        .child(caption(preview(&context, 22)).truncate());
-    let mut copy = column().gap(px(2.)).flex_1().min_w(px(0.)).child(line_one);
-    if activity_line != AgentState::Running.label() || entry.state != AgentState::Running {
-        copy = copy.child(caption(activity_line).truncate());
+    let mut line_one = row().gap(px(6.)).min_w(px(0.)).child(
+        small(name)
+            .text_color(ink::text)
+            .font_weight(FontWeight::MEDIUM)
+            .flex_1()
+            .min_w(px(0.))
+            .truncate(),
+    );
+    if multiple {
+        line_one = line_one.child(caption(context).max_w(px(76.)).truncate());
+    }
+    let brief = matches!(
+        entry.state,
+        AgentState::Idle | AgentState::ExternalActive | AgentState::Unknown
+    ) || activity_line == entry.state.label();
+    let mut copy = column().gap(px(0.)).flex_1().min_w(px(0.)).child(line_one);
+    if !brief {
+        copy = copy.child(caption(activity_line).text_color(ink::muted).truncate());
     }
     let clickable_body = row()
-        .flex_1()
-        .min_w(px(0.))
-        .gap(px(10.))
-        .items_center()
+        .w_full()
+        .px(px(8.))
+        .h(px(if brief { 28. } else { 40. }))
+        .gap(px(7.))
+        .rounded(px(R_SM))
+        .bg(move || {
+            if current.get() {
+                ink::accent_wash()
+            } else if selected() {
+                ink::select()
+            } else {
+                ink::clear()
+            }
+        })
+        .hover(|s| s.bg(ink::hover()))
+        .focus_visible(|s| s.ring(px(2.)).ring_color(ink::accent))
         .cursor_pointer()
         .accessible(true)
         .role(AccessibilityRole::Button)
+        .test_id(&format!("alan.monitor.row.{}.{}", key.0, key.1))
         .label(row_a11y_label.clone())
         .tooltip(hint(row_a11y_label))
         .on_press(move || {
-            store.visit_monitored_agent(&open_key, &open_path);
+            if entry.state == AgentState::NeedsYou {
+                review_entry(store, &key.0, &key.1, entry.first_request_id.as_deref());
+            } else {
+                store.yield_inspect_open.set(false);
+                store.desktop.monitor_detail.set(Some(key.clone()));
+            }
         })
         .child(status_dot(6., dot_color))
-        .child(copy);
-
-    let mut content = row()
-        .w_full()
-        .px(px(12.))
-        .min_h(px(36.))
-        .py(px(6.))
-        .gap(px(10.))
-        .items_center()
-        .hover(|s| s.bg(ink::hover()))
-        .child(clickable_body);
-
-    if let Some(action_btn) = primary_action {
-        content = content.child(action_btn);
-    }
-
-    if first {
-        content
+        .child(copy)
+        .child(symbol_sized(
+            include_str!("../../../assets/iconmcp/chevron-right.path"),
+            11.,
+            move || {
+                if current.get() {
+                    ink::accent()
+                } else {
+                    ink::faint()
+                }
+            },
+        ));
+    if group_count == 0 {
+        clickable_body
     } else {
-        column().gap(px(0.)).child(divider_h()).child(content)
+        column()
+            .gap(px(0.))
+            .child(row().h(px(26.)).px(px(8.)).child(
+                section(format!("{}  {group_count}", entry.state.label())).text_color(dot_color),
+            ))
+            .child(clickable_body)
     }
 }
 
-pub(crate) fn monitor_content(store: Store, _id: u64) -> View {
+pub(crate) fn monitor_content(store: Store, id: u64) -> View {
     let active_filter = store.desktop.monitor_filter;
+    let detail = store.desktop.monitor_detail;
     let all_entries = computed(move || store.instances.with(|list| project_agents(list)));
-    let summary = computed(move || MonitorSummary::from_entries(&all_entries.get()));
-
-    effect(move || {
-        if summary.get().external == 0 && active_filter.get_untracked() == MonitorFilter::External {
-            active_filter.set(MonitorFilter::All);
-        }
-    });
+    let summary = computed(move || all_entries.with(|list| MonitorSummary::from_entries(list)));
 
     let visible = computed(move || {
-        filter_agents(&all_entries.get(), active_filter.get())
-            .into_iter()
-            .enumerate()
-            .map(|(idx, entry)| {
+        let entries = all_entries.with(|list| filter_agents(list, active_filter.get()));
+        let multiple = entries
+            .first()
+            .is_some_and(|first| entries.iter().any(|e| e.instance_key != first.instance_key));
+        let mut rows = Vec::with_capacity(entries.len());
+        for group in entries.chunk_by(|a, b| a.state == b.state) {
+            for (idx, entry) in group.iter().enumerate() {
                 let host_label = host_label_for_instance(store, &entry.instance_key);
-                (entry, host_label, idx == 0)
-            })
-            .collect::<Vec<_>>()
+                rows.push((
+                    entry.clone(),
+                    host_label,
+                    if idx == 0 { group.len() } else { 0 },
+                    multiple,
+                ));
+            }
+        }
+        rows
     });
-
-    let mut header = row().h(px(38.)).px(px(6.)).gap(px(2.)).items_center();
+    let mut header = row().h(px(34.)).px(px(4.)).gap(px(2.)).items_center();
     for tab in CORE_FILTERS {
-        header = header.child(filter_pill(tab, summary, active_filter));
+        header = header.child(filter_pill(tab, summary, store));
     }
-    header = header
-        .child(when(
-            move || summary.get().external > 0,
-            move || filter_pill(MonitorFilter::External, summary, active_filter),
-        ))
-        .child(view().flex_1())
-        .child(
-            row()
-                .w(px(24.))
-                .h(px(24.))
-                .justify_center()
-                .rounded(px(R_SM))
-                .cursor_pointer()
-                .hover(|s| s.bg(ink::hover()))
-                .accessible(true)
-                .role(AccessibilityRole::Button)
-                .label("Scan hosts")
-                .tooltip(hint("Scan hosts"))
-                .on_press(move || store.scan())
-                .child(symbol_sized(
-                    include_str!("../../../assets/iconmcp/refresh.path"),
-                    13.,
-                    ink::muted,
-                )),
-        );
-
-    let inspecting = move || store.yield_inspect_open.get() && store.current_yield().is_some();
+    header = header.child(view().flex_1()).child(
+        row()
+            .w(px(24.))
+            .h(px(24.))
+            .justify_center()
+            .rounded(px(R_SM))
+            .cursor_pointer()
+            .hover(|s| s.bg(ink::hover()))
+            .accessible(true)
+            .role(AccessibilityRole::Button)
+            .label("Scan hosts")
+            .tooltip(hint("Scan hosts"))
+            .on_press(move || store.scan())
+            .child(symbol_sized(
+                include_str!("../../../assets/iconmcp/refresh.path"),
+                13.,
+                ink::muted,
+            )),
+    );
     let empty_all = move || {
         column()
             .items_center()
             .justify_center()
-            .p(px(22.))
+            .p(px(10.))
             .gap(px(8.))
             .child(body("No live Agents").font_weight(FontWeight::MEDIUM))
             .child(
                 caption("Local, VM, remote, and external Alan Agents appear here automatically.")
                     .text_color(ink::muted),
             )
-            .child(
-                row()
-                    .pt(px(4.))
-                    .gap(px(8.))
-                    .child(button_sized(
-                        "Open Project",
-                        Tone::Primary,
-                        BtnSize::Xs,
-                        move || {
-                            store.pick_project();
-                        },
-                    ))
-                    .child(button_sized(
-                        "Scan Hosts",
-                        Tone::Plain,
-                        BtnSize::Xs,
-                        move || {
-                            store.scan();
-                        },
-                    )),
-            )
+            .child(row().pt(px(4.)).gap(px(8.)).child(button_sized(
+                "Open Project",
+                Tone::Primary,
+                BtnSize::Xs,
+                move || {
+                    store.pick_project();
+                },
+            )))
     };
 
     let empty_filtered = move || {
@@ -338,47 +385,107 @@ pub(crate) fn monitor_content(store: Store, _id: u64) -> View {
             ))
     };
 
-    let list_body = scroll().flex_1().min_h(px(0.)).child(
+    let inspecting = move || store.yield_inspect_open.get() && store.current_yield().is_some();
+    let selected = computed(move || {
+        detail.with(|target| {
+            let (key, path) = target.as_ref()?;
+            all_entries.with(|list| {
+                list.iter()
+                    .find(|e| e.instance_key == *key && e.agent_path == *path)
+                    .cloned()
+            })
+        })
+    });
+    let show_detail = computed(move || inspecting() || selected.with(Option::is_some));
+    let split = computed(move || show_detail.get() && store.scoped_width(id) >= 500.);
+    let list_y = stored(0f32);
+    let list_body = move || {
+        let list = element_ref();
+        let initial = stored(list_y.get());
+        scroll()
+            .test_id("alan.monitor.list")
+            .element_ref(&list)
+            .on_scroll(move |e: &nsh_core::element::ScrollEvent| {
+                list_y.replace(e.offset.y.0);
+            })
+            .on_layout(move |_: &Bounds<Points>| {
+                let offset = initial.get();
+                if offset > 0. {
+                    initial.replace(0.);
+                    list.scroll_to(point(px(0.), px(offset)), false);
+                }
+            })
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .child(
+                column()
+                    .gap(px(0.))
+                    .p(px(4.))
+                    .child(when(move || all_entries.with(Vec::is_empty), empty_all))
+                    .child(when(
+                        move || !all_entries.with(Vec::is_empty) && visible.with(Vec::is_empty),
+                        empty_filtered,
+                    ))
+                    .child(each(
+                        move || visible.get(),
+                        |(entry, host_label, count, multiple)| {
+                            format!("{}:{host_label:?}:{count}:{multiple}", entry.row_key())
+                        },
+                        move |item, _| {
+                            let (entry, host_label, count, multiple) = item.get();
+                            render_agent_row(store, entry, host_label, count, multiple)
+                        },
+                    )),
+            )
+    };
+    let details = move || {
         column()
+            .test_id("alan.monitor.detail")
             .gap(px(0.))
-            .child(when(move || all_entries.with(Vec::is_empty), empty_all))
-            .child(when(
-                move || !all_entries.with(Vec::is_empty) && visible.with(Vec::is_empty),
-                empty_filtered,
-            ))
-            .child(each(
-                move || visible.get(),
-                |(entry, host_label, first)| {
-                    let lead = if *first { '0' } else { '1' };
-                    match host_label {
-                        Some(host) => format!("{lead}:{}:h:{host}", entry.row_key()),
-                        None => format!("{lead}:{}", entry.row_key()),
-                    }
-                },
-                move |item, _| {
-                    let (entry, host_label, first) = item.get();
-                    render_agent_row(store, entry, host_label, first)
-                },
-            )),
-    );
-
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .overflow_hidden()
+            .child(
+                when(inspecting, move || render_yield_triage(store)).otherwise(move || {
+                    column()
+                        .gap(px(0.))
+                        .flex_1()
+                        .min_h(px(0.))
+                        .child(
+                            row().h(px(35.)).px(px(6.)).child(
+                                button_sized("Back", Tone::Quiet, BtnSize::Xs, move || {
+                                    detail.set(None)
+                                })
+                                .test_id("alan.monitor.back"),
+                            ),
+                        )
+                        .child(divider_h())
+                        .child(each(
+                            move || selected.get().into_iter().collect::<Vec<_>>(),
+                            AgentEntry::row_key,
+                            move |item, _| agent_detail(store, item.get()),
+                        ))
+                }),
+            )
+    };
     column()
         .flex_1()
         .min_h(px(0.))
         .gap(px(0.))
-        .child(when(
-            move || !inspecting(),
-            move || {
-                column()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .gap(px(0.))
-                    .child(header.clone())
-                    .child(divider_h())
-                    .child(list_body.clone())
-            },
-        ))
-        .child(when(inspecting, move || render_yield_triage(store)))
+        .child(header)
+        .child(divider_h())
+        .child(
+            row()
+                .items_stretch()
+                .gap(px(0.))
+                .flex_1()
+                .min_h(px(0.))
+                .child(when(move || !show_detail.get() || split.get(), list_body))
+                .child(when(move || split.get(), divider_v))
+                .child(when(move || show_detail.get(), details)),
+        )
 }
 
 #[cfg(test)]

@@ -21,8 +21,9 @@ async fn an_oversized_listing_preserves_every_target_without_claiming_full_cover
         boot_id: "test".into(),
         runtime_dir: PathBuf::new(),
     };
-    let (nodes, complete) = session.processes("/agent/34").await;
-    assert!(!complete);
+    let (nodes, coverage) = session.processes("/agent/34").await;
+    assert!(coverage.listed);
+    assert!(!coverage.complete);
     assert_eq!(nodes.len(), 34);
     assert_eq!(nodes[0].agent_path, "/agent/34");
     assert_eq!(nodes[33].agent_path, "/agent/33");
