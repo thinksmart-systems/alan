@@ -123,7 +123,13 @@ impl SessionHistory {
             .rollout_path
             .as_deref()
             .context("missing project recording")?;
-        record_rollout_project_index(&self.stores, path, &self.scope)?;
+        record_session_scope(
+            path,
+            self.scope
+                .project_fingerprint
+                .as_deref()
+                .context("missing session fingerprint")?,
+        )?;
         let receipt = serde_json::to_vec(&serde_json::json!({
             "boot_id": boot, "pid": self.pid,
             "active_project_fingerprint": self.scope.project_fingerprint,

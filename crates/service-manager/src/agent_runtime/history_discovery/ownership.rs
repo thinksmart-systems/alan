@@ -78,3 +78,29 @@ pub(crate) fn lock_session_source(path: &Path, id: &str) -> Result<fs::File> {
     );
     Ok(file)
 }
+
+// Scoped recordings outlive eviction from the bounded shared Root index.
+// A directory name by itself is never evidence of project membership.
+pub(crate) fn record_session_scope(path: &Path, fingerprint: &str) -> Result<()> {
+    let dir = path.parent().context("missing session directory")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    std::io::Write::write_all(&mut tmp, fingerprint.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(path.with_extension("scope"))?;
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+pub(super) fn session_scope(path: &Path) -> Option<String> {
+    let dir = path.parent()?;
+    if dir.parent()?.file_name()? != "sessions" {
+        return None;
+    }
+    let mut value = String::new();
+    open_regular(&path.with_extension("scope"))
+        .ok()?
+        .take(128)
+        .read_to_string(&mut value)
+        .ok()?;
+    (value == dir.file_name()?.to_str()? && value.starts_with("bound-")).then_some(value)
+}

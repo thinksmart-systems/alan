@@ -592,6 +592,13 @@ async fn independent_history_recovers_only_the_selected_project_in_a_new_process
             .to_string_lossy()
             .contains(&selection.source_rollout_id)
     }));
+    // Simulate complete eviction of the shared index, including this recording.
+    std::fs::create_dir_all(base.join("metadata")).unwrap();
+    std::fs::write(
+        base.join("metadata/rollout-projects.json"),
+        br#"{"entries":{}}"#,
+    )
+    .unwrap();
     let sibling = client.open_session(open("a")).await.unwrap();
     let bytes = shell
         .read_range_bounded(
