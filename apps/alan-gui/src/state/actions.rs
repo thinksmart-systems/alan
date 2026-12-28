@@ -20,6 +20,11 @@ impl Store {
     pub(crate) fn show_monitor(&self, filter: MonitorFilter) {
         self.desktop.menu.set(None);
         self.desktop.scope_open.set(false);
+        // The first external client may have started the Host after app launch.
+        // Keep the current tile and draft when discovering it on demand.
+        if self.bridge.with(|bridge| bridge.is_some()) {
+            self.attach_live_host(false, crate::discovery::inspect_canonical);
+        }
         self.desktop.monitor_filter.set(filter);
         self.desktop.agents_monitor.set(true);
     }

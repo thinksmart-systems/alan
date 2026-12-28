@@ -899,6 +899,24 @@ mod async_scan_tests {
     }
 
     #[test]
+    fn late_host_attach_preserves_focus_and_reuses_the_same_connection() {
+        let (mut harness, store) =
+            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        harness.with_agent(move |_| {
+            store.focus.set(Some("active".into()));
+            store.attach_live_host(false, || Err(crate::discovery::Rejection::Missing));
+            assert!(store.instances.with_untracked(Vec::is_empty));
+            let mut candidate = fake_candidate("late");
+            candidate.runtime_dir = crate::discovery::canonical_runtime_dir().unwrap();
+            store.attach_live_host(false, || Ok(candidate));
+            store.attach_live_host(false, || panic!("already attached"));
+            assert_eq!(store.focus.get_untracked().as_deref(), Some("active"));
+            assert_eq!(store.canonical_instance().unwrap().key(), "late");
+            assert!(!store.owns_canonical_host());
+        });
+    }
+
+    #[test]
     fn async_scan_updates_candidates_and_discards_stale_generations() {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
         let _guard = rt.enter();

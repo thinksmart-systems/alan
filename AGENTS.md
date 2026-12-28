@@ -3,6 +3,12 @@
 > Early development; public APIs may change. `CLAUDE.md` is a symlink to this file.
 > Read [CONTEXT.md](CONTEXT.md) for canonical alan9 component names, domain glossary, and store boundaries. Discover all recipes via `just --list`.
 
+## Dogfooding Alan with Codex or Antigravity
+
+- For live Alan work follow [alan-external-control](.agents/skills/alan-external-control/SKILL.md). Use the installed CLI, default Host and one scoped MCP process per workstream. A git worktree isolates source only. Never silently create a separate data space. Reserve runtime overrides for tests requiring isolation and record why.
+- After every completed stage, block or handoff, write a sanitized milestone with `alan memory edit --domain project:alan-dogfood` and verify with `alan memory show` per the skill. Include workstream, evidence and next step. Never submit a paid turn to log status.
+- Publish each safe milestone on the scoped MCP target via `alan_control` with `verb=progress` when supported and delegated. Never use a model turn or fake conversation output for progress.
+
 ## Contributor baseline & mechanical gates (Layers 1–6)
 
 Run tools instead of relying on prose memory:

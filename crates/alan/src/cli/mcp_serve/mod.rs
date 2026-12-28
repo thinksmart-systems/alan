@@ -73,6 +73,48 @@ pub(crate) struct McpInstance {
 }
 
 impl McpInstance {
+    // A live status belongs to the automation connection, never to the model.
+    async fn report_progress(&self, target: &str, args: Option<&Value>) -> Result<Value> {
+        let text = args
+            .and_then(|args| args.get("text"))
+            .and_then(Value::as_str)
+            .context("progress requires args.text")?;
+        anyhow::ensure!(
+            !text.trim().is_empty()
+                && text.chars().count() <= 240
+                && !text.chars().any(char::is_control),
+            "progress requires one non-empty line of at most 240 characters"
+        );
+        anyhow::ensure!(
+            target == self.default_target,
+            "progress is limited to the bound target"
+        );
+        let ctl = format!("{target}/machine/ctl");
+        let text = text.trim();
+        self.shell
+            .write(&ctl, format!("progress-v1 {text}").as_bytes())
+            .await?;
+        let bytes = self
+            .shell
+            .cat(&format!("{target}/machine/ui/activity"))
+            .await?;
+        let delegation = self
+            .shell
+            .cat(&format!("{target}/machine/delegation"))
+            .await?;
+        let revision = std::str::from_utf8(&delegation)?
+            .trim()
+            .strip_prefix("active ")
+            .context("no active delegation")?
+            .parse()?;
+        anyhow::ensure!(
+            alan_agent_protocol::UiActivitySnapshot::external_progress(&bytes, revision).as_deref()
+                == Some(text),
+            "progress was not confirmed by the current Host"
+        );
+        Ok(json!({"ok":true,"target":target,"revision":revision}))
+    }
+
     pub(crate) fn attach_cmd(&self) -> String {
         let is_canonical = HostEndpointPaths::canonical()
             .is_ok_and(|canonical| canonical.root == self.runtime_dir);

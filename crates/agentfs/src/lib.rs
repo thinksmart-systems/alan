@@ -74,6 +74,7 @@ const MACHINE_CTL_HELP: &str = "\
 compact   compact the tape into a checkpoint
 rollback [turns]  remove recent turns from in-memory context
 rollback-if-current <checkpoint> <turns>  require the current Tape content address
+progress-v1 <text>   delegated live status, one line up to 240 characters
 grant / takeover / handback <revision>  use the current machine/delegation revision as owner
 interrupt stop the current turn; the agent process stays alive
 owner-work-v1 {\"id\":\"UUID\",\"request\":{...}} explicitly submit bounded read-only source-owner work through the ordinary queue
@@ -147,6 +148,7 @@ struct State {
     ui_models: String,
     ui_queue: String,
     ui_activity: String,
+    external_progress: Option<String>,
     ui_plan: String,
     ui_thinking: String,
     ui_notice: String,
@@ -291,6 +293,7 @@ impl AgentFs {
                 work: br#"{"version":1,"work":null}"#.to_vec(),
                 ui_models: "{\"version\":1,\"publication_version\":0,\"process_path\":\"\",\"known\":false,\"catalog\":null,\"selected_next\":null,\"active\":null,\"admitted\":[]}".into(),
                 ui_queue: "{\"version\":1,\"revision\":0,\"known\":false,\"pending_submission_ids\":[],\"active_submission_ids\":[],\"paused\":false,\"deferred\":false,\"uncertain_submission_ids\":[]}".into(),
+                external_progress: None,
                 ui_activity: surface_state::DEFAULT_UI_ACTIVITY.to_string(),
                 ui_plan: surface_state::DEFAULT_UI_PLAN.to_string(),
                 ui_thinking: surface_state::DEFAULT_UI_THINKING.to_string(),
@@ -864,7 +867,7 @@ impl FileServer for AgentFs {
                     (Node::UiQueue, "ui:queue\n")
                 }
                 Node::UiActivity => {
-                    state.ui_activity = value;
+                    state.ui_activity = surface_state::engine_activity(value);
                     (Node::UiActivity, "ui:activity\n")
                 }
                 Node::UiPlan => {

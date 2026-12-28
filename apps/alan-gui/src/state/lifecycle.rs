@@ -44,7 +44,16 @@ impl Store {
     /// Attach to an already-live canonical `alan9` instance as a non-owning client.
     /// Never spawns a host automatically; host creation requires an explicit user action.
     pub fn attach_canonical_if_live(&self) {
-        if self.quitting.get_untracked()
+        self.attach_live_host(true, crate::discovery::inspect_canonical);
+    }
+
+    pub(super) fn attach_live_host(
+        &self,
+        focus: bool,
+        inspect: impl FnOnce() -> Result<Candidate, crate::discovery::Rejection>,
+    ) {
+        if crate::LAUNCH_ATTACH.get().is_some()
+            || self.quitting.get_untracked()
             || self.canonical_instance().is_some()
             || self.workstation.with_untracked(|w| {
                 w.placement == crate::workstation::WorkstationPlacement::LocalVm
@@ -52,8 +61,8 @@ impl Store {
         {
             return;
         }
-        if let Ok(candidate) = crate::discovery::inspect_canonical() {
-            self.attach(candidate);
+        if let Ok(candidate) = inspect() {
+            self.attach_candidate(candidate, focus);
         }
     }
 

@@ -33,6 +33,7 @@ fn render(
         title_source: crate::ap_model::TitleSource::Root,
         no_model,
         activity: WorkstreamActivity::Idle,
+        external_progress: None,
         delegation: None,
         pending_yield_count: 0,
         stream_offset: 0,

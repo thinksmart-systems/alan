@@ -340,7 +340,22 @@ fn build_entry(inst: &Instance, agent_path: &str, proc_title: &str) -> AgentEntr
     let paused_queue_count = queue
         .filter(|q| q.paused)
         .map_or(0, |q| q.pending_submission_ids.len());
-    let latest_preview = build_preview(requests, delegation, actions, messages, proc_title);
+    let progress = if is_focused_snap {
+        inst.snap.external_progress.as_deref()
+    } else {
+        peer.and_then(|p| p.external_progress.as_deref())
+    };
+    let latest_preview = match progress {
+        Some(text)
+            if fresh
+                && requests_complete
+                && requests.is_empty()
+                && matches!(delegation, Some(("takeover", _))) =>
+        {
+            format!("External · {}", preview(text, 76))
+        }
+        _ => build_preview(requests, delegation, actions, messages, proc_title),
+    };
 
     AgentEntry {
         instance_key: inst.key().to_string(),
@@ -584,6 +599,11 @@ mod tests {
     fn external_control_survives_a_completed_turn_without_inflating_running() {
         let mut client = make_instance("external", "codex", false);
         client.snap.delegation = parse_control(b"active 5");
+        client.snap.external_progress = Some("Tests passed".into());
+        assert_eq!(
+            project_agents(std::slice::from_ref(&client))[0].preview,
+            "External · Tests passed"
+        );
         for (activity, running, paused) in [
             (Activity::Running, 1, 0),
             (Activity::Paused, 0, 1),

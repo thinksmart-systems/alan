@@ -16,6 +16,18 @@ pub(super) const DEFAULT_UI_USAGE: &str = r#"{"version":1}"#;
 pub(super) const DEFAULT_UI_BUDGET: &str = r#"{"version":1}"#;
 pub(super) const DEFAULT_UI_SYSTEM1: &str = r#"{"version":1,"calibration":"unavailable"}"#;
 
+/// Only the active external writer may populate this field. Preserve all
+/// other engine output, including opaque values from newer engines.
+pub(super) fn engine_activity(value: String) -> String {
+    if let Ok(mut activity) =
+        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&value)
+        && activity.remove("external_progress").is_some()
+    {
+        return serde_json::Value::Object(activity).to_string();
+    }
+    value
+}
+
 impl State {
     pub(super) fn node_of(&self, fid: Fid) -> Result<Node, ErrorCode> {
         if fid == Fid::ROOT {
@@ -163,7 +175,17 @@ impl State {
             Node::UiSkills => self.ui_skills.clone().into_bytes(),
             Node::UiModels => self.ui_models.clone().into_bytes(),
             Node::UiQueue => self.ui_queue.clone().into_bytes(),
-            Node::UiActivity => self.ui_activity.clone().into_bytes(),
+            Node::UiActivity => {
+                if let Some(text) = &self.external_progress
+                    && self.delegate.strong_count() > 0 && self.granted == Some(true)
+                    && let Ok(mut activity) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&self.ui_activity)
+                {
+                    activity.insert("external_progress".into(), serde_json::json!({"text":text,"revision":self.revision}));
+                    serde_json::to_vec(&activity).map_err(|_| ErrorCode::Io)?
+                } else {
+                    self.ui_activity.clone().into_bytes()
+                }
+            },
             Node::UiPlan => self.ui_plan.clone().into_bytes(),
             Node::UiThinking => self.ui_thinking.clone().into_bytes(),
             Node::UiNotice => self.ui_notice.clone().into_bytes(),

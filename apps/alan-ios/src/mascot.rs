@@ -304,6 +304,7 @@ mod tests {
             title_source: crate::ap_model::TitleSource::StreamName,
             no_model: false,
             activity,
+            external_progress: None,
             delegation: None,
             pending_yield_count: pending_yields,
             new_output_delta: String::new(),

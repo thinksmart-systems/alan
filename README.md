@@ -45,6 +45,14 @@ Terminal.app, tmux, SSH) and depends on no particular terminal host.
 See [ADR-0054](docs/adr/0054-retire-desktop-client-prefer-terminal-hosts.md) and
 [ADR-0061](docs/adr/0061-terminal-native-os-boundary-quartermaster-and-first-party-providers.md).
 
+### Work from Codex and Antigravity
+
+Choose **Settings → System → External Clients → Set up Codex & Antigravity** in Alan.app. For headless setup use `/Applications/Alan.app/Contents/MacOS/Alan --setup-agents` (append `--check` for a read-only preview). Reload both clients. Changed files are backed up under `~/.local/state/alan/agent-backups/`. Setup adds the [shared skill](.agents/skills/alan-external-control/SKILL.md) and registers `alan mcp-serve` with no workspace grants. Review conflicting custom entries manually.
+
+Run the default foreground Host on the workstation you want to see in Alan Anywhere. Each MCP client can open its own scoped Agent Process on the same Host. With active delegation, `alan_control` accepts a one-line `progress` update for the desktop monitor and a paired phone. The skill also records each milestone in the local `project:alan-dogfood` Memory Store. No model turn is needed.
+
+### Foreground ownership
+
 Each bare `alan` invocation with `ALAN_INSTANCE_RUNTIME_DIR` unset or set to a
 directory not in use by another invocation boots and owns a foreground alan9
 instance and its Root Agent Process. Terminal sessions using separate runtime

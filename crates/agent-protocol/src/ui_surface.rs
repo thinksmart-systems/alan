@@ -82,6 +82,29 @@ pub struct UiActivitySnapshot {
 }
 
 impl UiActivitySnapshot {
+    /// Match the progress writer to the current active delegation, including
+    /// when the activity and delegation reads straddle a human takeover.
+    pub fn external_progress(bytes: &[u8], active_revision: u64) -> Option<String> {
+        #[derive(Deserialize)]
+        struct Projection {
+            version: u16,
+            external_progress: Progress,
+        }
+        #[derive(Deserialize)]
+        struct Progress {
+            revision: u64,
+            text: String,
+        }
+        let projection: Projection = serde_json::from_slice(bytes).ok()?;
+        let Progress { revision, text } = projection.external_progress;
+        (projection.version == UI_SURFACE_VERSION
+            && active_revision == revision
+            && !text.trim().is_empty()
+            && text.chars().count() <= 240
+            && !text.chars().any(char::is_control))
+        .then_some(text)
+    }
+
     pub fn idle() -> Self {
         Self {
             version: UI_SURFACE_VERSION,

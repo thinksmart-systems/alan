@@ -16,7 +16,6 @@ fn skill_lifecycle_installs_companion_resources_and_detects_drift() {
     let skill_dir = dir.join(".agents/skills/alan-external-control");
     let skill_path = skill_dir.join("SKILL.md");
     let templates_path = skill_dir.join(SKILL_TEMPLATES_SUBPATH);
-    let rpc_client_path = skill_dir.join(SKILL_RPC_CLIENT_SUBPATH);
 
     assert_eq!(inspect_skill(&skill_path), SkillStatus::NotInstalled);
 
@@ -24,20 +23,16 @@ fn skill_lifecycle_installs_companion_resources_and_detects_drift() {
     assert_eq!(inspect_skill(&skill_path), SkillStatus::Installed);
 
     let installed_md = fs::read_to_string(&skill_path).expect("read installed skill");
-    assert_eq!(installed_md, installed_skill_md());
-    assert!(installed_md.contains(INSTALLED_RPC_CLIENT_LINK));
-    assert!(!installed_md.contains(REPO_RPC_CLIENT_LINK));
+    assert_eq!(installed_md, CANONICAL_SKILL_MD_RAW);
+    assert!(installed_md.contains("alan_start"));
+    assert!(!skill_dir.join("scripts").exists());
     assert_eq!(
         fs::read_to_string(&templates_path).expect("read orchestration templates"),
         CANONICAL_ORCHESTRATION_TEMPLATES_MD
     );
-    assert_eq!(
-        fs::read_to_string(&rpc_client_path).expect("read rpc client"),
-        CANONICAL_ALAN_RPC_CLIENT_PY
-    );
 
     // Missing companion resource marks the skill Outdated until re-synced.
-    fs::remove_file(&rpc_client_path).expect("remove rpc client");
+    fs::remove_file(&templates_path).expect("remove templates");
     assert_eq!(inspect_skill(&skill_path), SkillStatus::Outdated);
 
     install_skill(&skill_path).expect("restore missing companion resource");
@@ -721,4 +716,68 @@ fn cli_link_overwrite_warning_and_guarded_relink_protect_regular_files_and_non_a
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn shared_setup_backs_up_configs_preserves_peers_and_is_idempotent() -> Result<()> {
+    let home = unique_test_dir("shared");
+    let bin = Path::new(BUNDLED_APP_ALAN_BIN);
+    let cg = home.join(CODEX_CONFIG_REL_PATH);
+    let ag = home.join(ANTIGRAVITY_CONFIG_REL_PATHS[0]);
+    let original = b"# keep\n[mcp_servers.other]\ncommand='other'\n";
+    let peer = br#"{"mcpServers":{"other":{"command":"other"}}}"#;
+    atomic_write_file(&cg, original)?;
+    atomic_write_file(&ag, peer)?;
+    assert!(setup::setup_at(&home, bin, true)?.contains("Setup needed"));
+    assert_eq!(fs::read(&cg)?, original);
+    let result = setup::setup_at(&home, bin, false)?;
+    let backup = Path::new(result.split_once("Backups: ").expect("backup").1);
+    assert_eq!(fs::read(backup.join(CODEX_CONFIG_REL_PATH))?, original);
+    assert_eq!(
+        fs::read(backup.join(ANTIGRAVITY_CONFIG_REL_PATHS[0]))?,
+        peer
+    );
+    assert!(fs::read(&cg)?.starts_with(original));
+    assert_eq!(inspect_codex_config(&cg, bin), CodexMcpStatus::Configured);
+    let config: Value = serde_json::from_slice(&fs::read(&ag)?)?;
+    assert_eq!(config["mcpServers"]["other"]["command"], "other");
+    assert_eq!(
+        config["mcpServers"]["alan"],
+        json!({"command":bin,"args":["mcp-serve"]})
+    );
+    assert_eq!(
+        inspect_skill(&ag.with_file_name("skills/alan-external-control/SKILL.md")),
+        SkillStatus::Installed
+    );
+    assert!(setup::setup_at(&home, bin, false)?.contains("already configured"));
+    assert_eq!(fs::read_dir(backup.parent().expect("parent"))?.count(), 1);
+    fs::remove_dir_all(home)?;
+    Ok(())
+}
+
+#[test]
+fn shared_setup_rejects_ambiguous_configs_before_writing() -> Result<()> {
+    let home = unique_test_dir("conflict");
+    let bin = Path::new(BUNDLED_APP_ALAN_BIN);
+    let cg = home.join(CODEX_CONFIG_REL_PATH);
+    let ag = home.join(ANTIGRAVITY_CONFIG_REL_PATHS[0]);
+    for invalid in [
+        "{",
+        "null",
+        r#"{"mcpServers":{"alan":{"command":"custom"}}}"#,
+    ] {
+        atomic_write_file(&ag, invalid.as_bytes())?;
+        assert!(setup::setup_at(&home, bin, false).is_err());
+        assert!(!cg.exists());
+        assert_eq!(fs::read_to_string(&ag)?, invalid);
+    }
+    atomic_write_file(&ag, b"{}")?;
+    atomic_write_file(
+        &cg,
+        b"[mcp_servers.alan]\ncommand='alan'\nargs=['mcp-serve','--isolated']",
+    )?;
+    assert!(setup::setup_at(&home, bin, false).is_err());
+    assert!(!home.join(SKILL_REL_PATH).exists());
+    fs::remove_dir_all(home)?;
+    Ok(())
 }

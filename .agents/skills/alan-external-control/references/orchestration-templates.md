@@ -1,39 +1,21 @@
-# Alan Orchestration Templates (Subagent & `/swarm`)
+# Native Alan MCP calls
 
-Use these templates when pairing a lightweight Antigravity coordinator/worker with confined Alan execution via `AlanRpcClient` or `alan_alan-mcp`.
+Use the tool names below in one client session. Substitute returned IDs and paths.
 
-## Grant & Posture Quick Reference
+1. `alan_start {}`
+2. `alan_inspect {"instance_id":"ID","path":"TARGET/machine/ui/activity"}`
+3. For authorized model work only, after delegation, `alan_submit {"instance_id":"ID","prompt":"Describe the requested change and verification."}`
+4. `alan_wait {"instance_id":"ID","until":"settled","timeout_ms":30000}`. On timeout call wait again. Match submission IDs at turn boundaries. For goals verify artifact_check.accepted separately. For a yield use alan_respond_yield with the returned request_id and an authorized response. Escalate human decisions.
+5. Record the result before `alan_stop {"instance_id":"ID"}`. Never stop the workstation Host to clean up a client.
 
-| Task Profile | Worktree / Path | Grants | Posture | Effort Guidance |
-| --- | --- | --- | --- | --- |
-| Read-only codebase/architecture audit | Target repo | `<repo-ro>` (`--access read-only`) | `governed` or `confined-smart` | `medium` or `high` |
-| Feature design + scaffold (multi-repo ref) | Dedicated git worktree + reference repos | `<wt-rw>` (`--access read-write`), `<ref-ro>` (`--access read-only`) | `confined-smart` | `default`: `high`, `system1`: `low`, `system2`: `high` |
-| Focused unit fix or test authoring | Dedicated git worktree | `<wt-rw>` (`--access read-write`) | `confined-smart` or `confined-trusted` | `medium` or turn `low` |
-| Independent verification / PR pre-check | Target branch/worktree | `<wt-ro>` (`--access read-only`) | `confined-smart` | `high` |
+## Example milestone
 
-## Pattern A: Thin Antigravity Subagent + `AlanRpcClient`
+Use a new unique path for each entry. Compare the returned digests. If the CLI is outside PATH, use the absolute executable registered with MCP.
 
-Register a lightweight subagent (`Model="flash"`) that boots an Alan instance, drives multi-turn execution with `AlanRpcClient`, handles safe Yields (escalating uncertain ones back to the parent), and cleans up:
-
-```markdown
-You are a thin orchestrator wrapping a confined Alan (`alan9`) runtime for: <TASK>.
-
-1. Confirm grants exist (`alan host grant list`): `<wt-grant>` (rw) and `<ref-grants>` (ro).
-2. Write and run a small Python driver importing `AlanRpcClient` from
-   `scripts/external-control/alan_rpc_client.py` (in the Alan repo):
-   - Boot with `alan_bin="alan"`, `cwd="/mnt/grants/<wt-grant>"`, `grants=[...]`, `smart=True` (or `.attach(runtime_dir)` to attach to a live `Alan.app` session for GUI-visible progress).
-   - Submit the clear task spec; wait with `stop_on_yield=True`.
-   - For `kind == "structured_input"` task questions, inspect `request` details and answer with `respond_yield(...)`; for approval/confirmation/mount yields (human-only under ADR-0071), pause and escalate to the human in `Alan.app` GUI or via `alan attach`.
-   - Call `get_state()` / `get_tape()` for final evidence and close cleanly on completion.
-3. Return the changed files, exact verification command output, and any runtime frictions observed.
+```sh
+note="topics/$(uuidgen).md"
+alan memory edit --domain project:alan-dogfood "$note" --content 'Codex · local Mac · integration setup · verified both scoped targets on one boot · no model call · next verify handoff' --json
+alan memory show --domain project:alan-dogfood "$note" --json
 ```
 
-## Pattern B: `/swarm` Worker Wrapping Alan
-
-When coordinating multiple parallel workstreams on the shared Swarm board (`workspace: "share"` for concurrent editors, or pre-created worktree grants):
-
-- **Model choice**: Run the Antigravity wrapper shell on a lightweight model while Alan uses its configured `default` / `system1` / `system2` routing roles.
-- **Brief template**:
-  - **Owns**: Worktree grant `<wt-grant>` (`rw`), reference grants `<ref-grants>` (`ro`), deliverables `<files>`.
-  - **Runtime control**: Use `AlanRpcClient(alan_bin="/Users/morris/.local/bin/alan")` so this worker's Alan instance stays independent from any other worker's instance.
-  - **Handoff & cleanup**: Post changed paths + verification results on the board (`@coordinator`), wait for review or close `AlanRpcClient` cleanly before `swarm(action="kill")`.
+During handoff include the workstation, workstream and last verified checkpoint. A client-local instance ID does not transfer to a new MCP session. Reinspect before resuming. If the boot changed, do not replay a submission with an unknown outcome.

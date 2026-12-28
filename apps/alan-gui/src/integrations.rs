@@ -3,6 +3,8 @@
 //! dependencies.
 
 mod codex_toml;
+mod setup;
+pub use setup::setup_agents;
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -27,18 +29,11 @@ pub(crate) const CANONICAL_ORCHESTRATION_TEMPLATES_MD: &str = include_str!(
     "../../../.agents/skills/alan-external-control/references/orchestration-templates.md"
 );
 
-/// Companion Python RPC client referenced by `SKILL.md`.
-pub(crate) const CANONICAL_ALAN_RPC_CLIENT_PY: &str =
-    include_str!("../../../scripts/external-control/alan_rpc_client.py");
-
 /// Default bundled CLI path when Alan.app is installed in `/Applications`.
 pub(crate) const BUNDLED_APP_ALAN_BIN: &str = "/Applications/Alan.app/Contents/Resources/bin/alan";
 
 const SKILL_REL_PATH: &str = ".agents/skills/alan-external-control/SKILL.md";
 const SKILL_TEMPLATES_SUBPATH: &str = "references/orchestration-templates.md";
-const SKILL_RPC_CLIENT_SUBPATH: &str = "scripts/alan_rpc_client.py";
-const REPO_RPC_CLIENT_LINK: &str = "../../../scripts/external-control/alan_rpc_client.py";
-const INSTALLED_RPC_CLIENT_LINK: &str = "./scripts/alan_rpc_client.py";
 
 const CODEX_CONFIG_REL_PATH: &str = ".codex/config.toml";
 const CLI_LINK_REL_PATH: &str = ".local/bin/alan";
@@ -140,13 +135,6 @@ impl CliLinkStatus {
             | Self::BundleUnavailable { .. } => None,
         }
     }
-}
-
-/// Returns the installed `SKILL.md` content with its RPC client link rewritten
-/// to `./scripts/alan_rpc_client.py` so every relative link resolves inside
-/// `~/.agents/skills/alan-external-control/`.
-pub(crate) fn installed_skill_md() -> String {
-    CANONICAL_SKILL_MD_RAW.replace(REPO_RPC_CLIENT_LINK, INSTALLED_RPC_CLIENT_LINK)
 }
 
 /// Resolves the `alan` binary path for external MCP configs, preferring a bundled
@@ -260,8 +248,7 @@ pub(crate) fn atomic_write_file(target: &Path, content: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Checks whether `SKILL.md` and its companion resources (`references/orchestration-templates.md`,
-/// `scripts/alan_rpc_client.py`) are installed and match the bundled versions.
+/// Checks the bundled skill and its orchestration reference.
 pub(crate) fn inspect_skill(skill_md_path: &Path) -> SkillStatus {
     let Ok(existing_skill) = fs::read_to_string(skill_md_path) else {
         return SkillStatus::NotInstalled;
@@ -269,22 +256,17 @@ pub(crate) fn inspect_skill(skill_md_path: &Path) -> SkillStatus {
     let Some(skill_dir) = skill_md_path.parent() else {
         return SkillStatus::Outdated;
     };
-    let expected_skill = installed_skill_md();
     let templates_ok = fs::read_to_string(skill_dir.join(SKILL_TEMPLATES_SUBPATH))
         .is_ok_and(|s| s == CANONICAL_ORCHESTRATION_TEMPLATES_MD);
-    let rpc_client_ok = fs::read_to_string(skill_dir.join(SKILL_RPC_CLIENT_SUBPATH))
-        .is_ok_and(|s| s == CANONICAL_ALAN_RPC_CLIENT_PY);
 
-    if existing_skill == expected_skill && templates_ok && rpc_client_ok {
+    if existing_skill == CANONICAL_SKILL_MD_RAW && templates_ok {
         SkillStatus::Installed
     } else {
         SkillStatus::Outdated
     }
 }
 
-/// Atomically installs or updates `alan-external-control/SKILL.md` and its
-/// bundled companion resources (`references/orchestration-templates.md` and
-/// `scripts/alan_rpc_client.py`).
+/// Installs the native MCP skill and its companion reference.
 pub(crate) fn install_skill(skill_md_path: &Path) -> Result<()> {
     let skill_dir = skill_md_path.parent().ok_or_else(|| {
         anyhow!(
@@ -296,12 +278,7 @@ pub(crate) fn install_skill(skill_md_path: &Path) -> Result<()> {
         &skill_dir.join(SKILL_TEMPLATES_SUBPATH),
         CANONICAL_ORCHESTRATION_TEMPLATES_MD.as_bytes(),
     )?;
-    atomic_write_file(
-        &skill_dir.join(SKILL_RPC_CLIENT_SUBPATH),
-        CANONICAL_ALAN_RPC_CLIENT_PY.as_bytes(),
-    )?;
-    let skill_content = installed_skill_md();
-    atomic_write_file(skill_md_path, skill_content.as_bytes())
+    atomic_write_file(skill_md_path, CANONICAL_SKILL_MD_RAW.as_bytes())
 }
 
 /// Renders the canonical Antigravity `mcpServers.alan` JSON snippet.

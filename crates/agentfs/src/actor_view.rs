@@ -104,6 +104,7 @@ fn is_client_writable_history_path(names: &[String]) -> bool {
 
 #[derive(Clone)]
 struct ViewFid {
+    write_open: bool,
     revision: u64,
     pending: Option<Vec<u8>>,
     inner_fid: Fid,
@@ -136,6 +137,7 @@ impl AgentRootView {
         if fid == Fid::ROOT {
             return Ok(ViewFid {
                 revision: 0,
+                write_open: false,
                 pending: None,
                 inner_fid: Fid::ROOT,
                 target: ResolvedTarget::Root,
@@ -195,6 +197,7 @@ impl FileServer for AgentRootView {
             if let std::collections::hash_map::Entry::Vacant(entry) = fids.entry(newfid) {
                 entry.insert(ViewFid {
                     revision,
+                    write_open: false,
                     pending: None,
                     inner_fid: inner_newfid,
                     target,
@@ -216,7 +219,17 @@ impl FileServer for AgentRootView {
         if mode.is_write() && !self.writable(&entry).await {
             return Err(ErrorCode::NoAccess);
         }
-        self.root.open(entry.inner_fid, mode).await
+        let qid = self.root.open(entry.inner_fid, mode).await?;
+        if self.delegate.is_some() && fid != Fid::ROOT {
+            self.fids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&fid)
+                .filter(|f| f.inner_fid == entry.inner_fid)
+                .ok_or(ErrorCode::NotFound)?
+                .write_open = mode.is_write();
+        }
+        Ok(qid)
     }
 
     async fn read(&self, fid: Fid, offset: Offset, count: u32) -> Result<Vec<u8>, ErrorCode> {
@@ -242,7 +255,24 @@ impl FileServer for AgentRootView {
             }
             if let Some((_, agent, _)) = &self.delegate {
                 let _commit = agent.commit.lock().await;
-                if !self.writable(&entry).await || !delegation::allowed_command(cmd) {
+                if !entry.write_open || !self.writable(&entry).await {
+                    return Err(ErrorCode::NoAccess);
+                }
+                if let Some(note) = cmd.strip_prefix("progress-v1 ") {
+                    if offset != 0
+                        || note.trim().is_empty()
+                        || note.chars().count() > 240
+                        || note.chars().any(char::is_control)
+                    {
+                        return Err(ErrorCode::BadRequest);
+                    }
+                    let mut state = agent.state.lock().await;
+                    state.external_progress = Some(note.trim().to_owned());
+                    state.bump(&crate::Node::UiActivity);
+                    state.events.append(b"ui:activity\n").await;
+                    return Ok(data.len() as u32);
+                }
+                if !delegation::allowed_command(cmd) {
                     return Err(ErrorCode::NoAccess);
                 }
                 return self.root.write(entry.inner_fid, offset, data).await;
@@ -295,6 +325,7 @@ impl FileServer for AgentRootView {
             if fid == Fid::ROOT {
                 ViewFid {
                     revision: 0,
+                    write_open: false,
                     pending: None,
                     inner_fid: Fid::ROOT,
                     target: ResolvedTarget::Root,
@@ -328,6 +359,7 @@ impl FileServer for AgentRootView {
             if let std::collections::hash_map::Entry::Vacant(entry) = fids.entry(newfid) {
                 entry.insert(ViewFid {
                     revision: 0,
+                    write_open: false,
                     pending: None,
                     inner_fid: inner_newfid,
                     target,

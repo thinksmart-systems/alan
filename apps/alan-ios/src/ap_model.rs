@@ -394,6 +394,7 @@ pub struct WorkstreamSummary {
     pub title: String,
     pub title_source: TitleSource,
     pub activity: WorkstreamActivity,
+    pub external_progress: Option<String>,
     /// True only for a confirmed absence of a model on this Process.
     pub no_model: bool,
     pub delegation: Option<DelegationControl>,
@@ -628,14 +629,14 @@ impl MobileApClient {
             // hosts with a large number of workstreams and pending requests.
             let prev_offset = offsets.get(&agent_path).copied().unwrap_or(0);
             let (
-                activity,
+                activity_bytes,
                 delegation,
                 agent_yields,
                 (new_output_delta, next_offset),
                 no_model,
                 (title_source, title),
             ) = tokio::try_join!(
-                self.read_activity(&agent_path),
+                self.activity_bytes(&agent_path),
                 self.read_field(&agent_path, "machine/delegation"),
                 self.read_pending_yields(&agent_path),
                 self.read_stream_delta(&agent_path, prev_offset),
@@ -659,6 +660,10 @@ impl MobileApClient {
                 },
             )?;
             let delegation = DelegationControl::parse(delegation.as_bytes());
+            let activity = WorkstreamActivity::parse(&activity_bytes);
+            let external_progress = delegation
+                .filter(|d| d.action == "takeover")
+                .and_then(|d| UiActivitySnapshot::external_progress(&activity_bytes, d.revision));
             let pending_yield_count = agent_yields.len();
             yields.extend(agent_yields);
 
@@ -668,6 +673,7 @@ impl MobileApClient {
                 title: title.clone(),
                 title_source,
                 activity,
+                external_progress,
                 no_model,
                 delegation,
                 pending_yield_count,
@@ -823,11 +829,17 @@ impl MobileApClient {
 
     /// Read current turn state for both polling and the detail composer's final mode check.
     pub(crate) async fn read_activity(&self, agent: &str) -> Result<WorkstreamActivity> {
+        Ok(WorkstreamActivity::parse(
+            &self.activity_bytes(agent).await?,
+        ))
+    }
+
+    async fn activity_bytes(&self, agent: &str) -> Result<Vec<u8>> {
         let path = format!("{agent}/machine/ui/activity");
         let bytes = snapshot_read(self.shell.cat(&path))
             .await?
             .unwrap_or_default();
-        Ok(WorkstreamActivity::parse(&bytes))
+        Ok(bytes)
     }
 
     // Missing optional files have an empty projection. A stalled connection

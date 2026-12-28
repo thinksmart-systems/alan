@@ -863,6 +863,42 @@ async fn delegation_checks_connection_process_and_grant_at_commit() {
         dirty.push(fid);
     }
     let current = String::from_utf8(owner.cat(grant).await.unwrap()).unwrap();
+    let activity = "/root/machine/ui/activity";
+    engine.write(activity, br#"{"version":1,"state":"idle","external\u005fprogress":{"text":"invalid","revision":1}}"#).await.unwrap();
+    let original = owner.cat(activity).await.unwrap();
+    let snapshot: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    assert_eq!(snapshot, serde_json::json!({"version":1,"state":"idle"}));
+    let note = b"progress-v1 Built installer";
+    assert_eq!(observer.write(ctl, note).await, Err(ErrorCode::NoAccess));
+    for invalid in [
+        "progress-v1   ".to_owned(),
+        "progress-v1 x\ny".to_owned(),
+        format!("progress-v1 {}", "x".repeat(241)),
+    ] {
+        assert_eq!(
+            delegate.write(ctl, invalid.as_bytes()).await,
+            Err(ErrorCode::BadRequest)
+        );
+    }
+    let stale_ctl = next_fid();
+    writer
+        .walk(Fid::ROOT, stale_ctl, &split_path(ctl))
+        .await
+        .unwrap();
+    assert_eq!(
+        writer.write(stale_ctl, 0, note).await,
+        Err(ErrorCode::NoAccess)
+    );
+    writer.open(stale_ctl, OpenMode::Write).await.unwrap();
+    assert_eq!(
+        writer.write(stale_ctl, 1, note).await,
+        Err(ErrorCode::BadRequest)
+    );
+    delegate.write(ctl, note).await.unwrap();
+    let update: serde_json::Value =
+        serde_json::from_slice(&owner.cat(activity).await.unwrap()).unwrap();
+    assert_eq!(update["external_progress"]["text"], "Built installer");
+    assert_eq!(update["state"], "idle");
     let revoke = current.replace("active ", "takeover ");
     assert_eq!(
         delegate.write(ctl, revoke.as_bytes()).await,
@@ -876,6 +912,12 @@ async fn delegation_checks_connection_process_and_grant_at_commit() {
     let held = String::from_utf8(owner.cat(grant).await.unwrap()).unwrap();
     let handback = held.replace("held ", "handback ");
     owner.write(ctl, handback.as_bytes()).await.unwrap();
+    assert_eq!(owner.cat(activity).await.unwrap(), original);
+    assert_eq!(
+        writer.write(stale_ctl, 0, note).await,
+        Err(ErrorCode::NoAccess)
+    );
+    writer.clunk(stale_ctl).await.unwrap();
     assert_eq!(
         owner.write(ctl, revoke.as_bytes()).await,
         Err(ErrorCode::NoAccess)
@@ -897,7 +939,9 @@ async fn delegation_checks_connection_process_and_grant_at_commit() {
     assert!(frames.contains("\"input_source\":\"external_agent\""));
     assert!(!frames.contains("desktop"));
     assert_eq!(owner.cat(&response).await.unwrap(), b"fresh");
+    delegate.write(ctl, note).await.unwrap();
     drop(connection);
+    assert_eq!(owner.cat(activity).await.unwrap(), original);
     assert_eq!(owner.cat(grant).await.unwrap(), b"none");
     assert_eq!(
         delegate.write(input, b"gone").await,

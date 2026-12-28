@@ -488,6 +488,23 @@ pub fn home_list_view(
                 } else {
                     ws.title.clone()
                 };
+                let mut label = vstack().flex_1().gap(px(3.0)).child(
+                    text(title)
+                        .text_size(px(16.0))
+                        .letter_spacing(px(-0.2))
+                        .text_color(ThemePalette::TEXT_PRIMARY)
+                        .truncate(),
+                );
+                if !feedback.stale
+                    && let Some(progress) = &ws.external_progress
+                {
+                    label = label.child(
+                        text(format!("External · {progress}"))
+                            .text_size(px(13.0))
+                            .text_color(ThemePalette::TEXT_TERTIARY)
+                            .truncate(),
+                    );
+                }
                 let row = hstack()
                     .w_full()
                     .min_h(px(46.0))
@@ -499,14 +516,7 @@ pub fn home_list_view(
                         haptic(Haptic::Selection);
                         open_cb(agent_path.clone());
                     })
-                    .child(
-                        text(title)
-                            .flex_1()
-                            .text_size(px(16.0))
-                            .letter_spacing(px(-0.2))
-                            .text_color(ThemePalette::TEXT_PRIMARY)
-                            .truncate(),
-                    )
+                    .child(label)
                     .child(right_indicator);
 
                 section = section.child(row);

@@ -30,6 +30,8 @@ use crate::model::{
 };
 
 mod actions;
+mod activity;
+use activity::WorkState;
 mod grants;
 pub(crate) use actions::fresh_uuid_v4;
 pub use actions::{OpenedSession, close_session_sync, open_session_sync};
@@ -139,7 +141,12 @@ impl Session {
             Err(e) => bail!("read {agent}/machine/tape: {e:?}"),
         };
         let ui = |name: &str| format!("{agent}/machine/ui/{name}");
-        let (activity, queue) = self.work_state(agent).await;
+        let WorkState {
+            activity,
+            queue,
+            delegation,
+            external_progress,
+        } = self.work_state(agent).await;
         let output_offset = sh
             .stat(&format!("{agent}/io/output"))
             .await
@@ -208,11 +215,8 @@ impl Session {
             work,
             census_complete: root_known && census_complete,
             queue,
-            delegation: sh
-                .cat(&format!("{agent}/machine/delegation"))
-                .await
-                .ok()
-                .and_then(|bytes| crate::desktop::delegation::parse_control(&bytes)),
+            delegation,
+            external_progress,
             requests_complete,
             root_agent,
             agent: agent.to_string(),
@@ -277,20 +281,6 @@ impl Session {
         })
     }
 
-    async fn work_state(&self, path: &str) -> (Activity, UiQueueSnapshot) {
-        let ui = |name: &str| format!("{path}/machine/ui/{name}");
-        let activity = Activity::parse(&self.shell.cat(&ui("activity")).await.unwrap_or_default());
-        let queue = self
-            .shell
-            .cat(&ui("queue"))
-            .await
-            .ok()
-            .and_then(|b| serde_json::from_slice::<UiQueueSnapshot>(&b).ok())
-            .filter(UiQueueSnapshot::is_valid)
-            .unwrap_or_default();
-        (activity, queue)
-    }
-
     // Sibling reads run on the attachment heartbeat, never in the command loop.
     pub(crate) async fn peers(&self, agent: &str) -> Result<(Vec<Peer>, bool)> {
         let sh = &self.shell;
@@ -303,13 +293,14 @@ impl Session {
             .filter(|p| p.agent_path != agent)
         {
             let path = &p.agent_path;
-            let (activity, queue) = self.work_state(path).await;
+            let WorkState {
+                activity,
+                queue,
+                delegation,
+                external_progress,
+            } = self.work_state(path).await;
             let (requests, requests_complete) = self.pending_requests(path).await;
-            let delegation = sh
-                .cat(&format!("{path}/machine/delegation"))
-                .await
-                .ok()
-                .and_then(|bytes| crate::desktop::delegation::parse_control(&bytes));
+
             let tape = format!("{path}/machine/tape");
             let messages = match sh.stat(&tape).await {
                 Ok(stat) if stat.length > 0 => {
@@ -331,6 +322,7 @@ impl Session {
                 path: path.clone(),
                 queue,
                 delegation,
+                external_progress,
                 requests_complete,
                 activity,
                 requests,
@@ -826,6 +818,7 @@ fn peer_tape_range(size: u64) -> (u64, u64) {
 pub struct Peer {
     pub path: String,
     pub activity: Activity,
+    pub external_progress: Option<String>,
     pub queue: UiQueueSnapshot,
     pub delegation: Option<(&'static str, u64)>,
     pub requests_complete: bool,
@@ -854,6 +847,7 @@ pub struct Snapshot {
     pub root_agent: String,
     pub agent: String,
     pub activity: Activity,
+    pub external_progress: Option<String>,
     pub queue: UiQueueSnapshot,
     pub requests_complete: bool,
     pub output_offset: u64,

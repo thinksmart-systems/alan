@@ -764,6 +764,9 @@ async fn tool_control(registry: &McpRegistry, raw_args: Value) -> Result<Value> 
     let args: AlanControlArgs = serde_json::from_value(raw_args)?;
     let inst = registry.get(&args.instance_id)?;
     let target = inst.resolve_target(args.target.as_deref())?;
+    if args.verb == "progress" {
+        return inst.report_progress(&target, args.args.as_ref()).await;
+    }
     let ctl_id = Uuid::new_v4().to_string();
     let command = build_ctl_command(&args.verb, args.args.as_ref(), &ctl_id, inst.boot_ceiling)?;
     let collector = inst.ensure_collector(&target).await?;

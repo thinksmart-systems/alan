@@ -506,3 +506,25 @@ async fn preserve_detail_draft_while_root_is_absent_during_handoff() {
     assert!(blocked.selected_capture_agent.is_none());
     assert!(shell.cat("/agent/200/io/input").await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn external_progress_follows_the_active_delegation_only() {
+    let (mut client, shell) = attached().await;
+    shell.write("/agent/200/machine/ui/activity",br#"{"version":1,"state":"idle","external_progress":{"text":"Tests passed","revision":42}}"#).await.unwrap();
+    for (grant, expected) in [
+        ("active 42", Some("Tests passed")),
+        ("held 43", None),
+        ("active 44", None),
+        ("none", None),
+    ] {
+        shell
+            .write("/agent/200/machine/delegation", grant.as_bytes())
+            .await
+            .unwrap();
+        let snapshot = client.poll_refresh_once().await.unwrap();
+        assert_eq!(
+            snapshot.workstreams[1].external_progress.as_deref(),
+            expected
+        );
+    }
+}

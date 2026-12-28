@@ -28,6 +28,7 @@ mod frame_telemetry;
 pub mod host_runner;
 mod inspector;
 mod integrations;
+pub use integrations::setup_agents;
 pub mod mascot;
 pub mod memory;
 pub mod model;

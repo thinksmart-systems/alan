@@ -21,6 +21,8 @@ impl AgentRootFs {
                 state.delegate = identity.clone();
                 state.granted = initial.then_some(true);
                 state.revision = Fid::fresh().as_u64();
+                state.external_progress = None;
+                state.bump(&crate::Node::UiActivity);
                 state.bump(&crate::Node::Delegation);
             }
         }
@@ -80,6 +82,8 @@ impl AgentRootView {
         }
         state.granted = Some(verb != "takeover");
         state.revision = Fid::fresh().as_u64();
+        state.external_progress = None;
+        state.bump(&crate::Node::UiActivity);
         state.bump(&crate::Node::Delegation);
         if verb == "takeover" {
             state.events.append(b"ctl:queue-v1 pause\n").await;
