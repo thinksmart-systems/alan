@@ -87,6 +87,11 @@ keeps that path separate from evaluating Alan as the primary Agent.
 
 ## Delivery map
 
+[ADR-0077](0077-self-hosting-personal-computing.md) sets the longer-term
+North Star. Its [roadmap](../../openspec/changes/qualify-alan-self-hosting/roadmap.md)
+tracks how using Alan can lead to developing Alan. The readiness gates
+and deferred work below still govern sequencing.
+
 Phase numbers are stable identifiers. The order below governs implementation.
 Each step requires evidence from its owners and clients before the next step.
 Preserve the personal daily-use qualification gates.

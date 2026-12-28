@@ -1,0 +1,68 @@
+# Alan roadmap · From using Alan to developing Alan
+
+[ADR-0077](../../../docs/adr/0077-self-hosting-personal-computing.md)
+sets the destination. Success means I can improve the tool while using it,
+then use the improved tool to make the next change. This roadmap orders the
+proofs of that ability. All six are **unverified** at adoption on 2026-12-28.
+
+## Now · Trust the work
+
+Follow [ADR-0068's product readiness order](../../../docs/adr/0068-personal-computing-and-composable-intelligence.md#product-readiness-order)
+and the [daily-use tasks](../qualify-personal-daily-development/tasks.md).
+First run, direct commands and scoped handoff have delivery evidence.
+Verify external clients separately in Codex and Antigravity (A2). Calibrate
+real Rust and TypeScript work (D1/D2) and apply the frozen daily-use gates.
+Record where Alan still needs outside help, especially on its own repository.
+
+Keep asking what happened, which environment and artifacts remain usable,
+which evidence is stale and who must decide. Those answers supply inputs
+for inspection. External client support remains valuable even when Alan
+can do the development itself.
+
+## Next · Make one behavior changeable
+
+The first proposed product change is **explain one Monitor ordering**.
+Limit the diff to the existing owner, selection and evidence path. Start
+read-only. Use the [two-row experiment](design.md#one-result-two-rows)
+to decide whether to proceed. Each milestone requires the preceding proof
+and its own approved delivery scope. Keep failed attempts.
+
+| Milestone | User outcome | Exit evidence |
+| --- | --- | --- |
+| 1 · Inspect | “Why is this job ahead of that one?” | From a native selection, recover the actual sort keys, rule revision and evidence gaps. Refresh and reconnect cannot silently change the explanation. |
+| 2 · Modify | “Try my ordering here.” | Compare on captured rows, save an example, accept locally and undo after restart. No model, installation, hidden alert or lost draft. Missing facts remain visible. |
+| 3 · Compose | “Use this method again.” | A second real consumer uses the same typed result on different data. Show one update followed, one pin preserved and a fork diverging. If no second use exists, keep the implementation local. |
+
+## Later · Develop Alan inside Alan
+
+| Milestone | User outcome | Exit evidence |
+| --- | --- | --- |
+| 4 · Extend | “I need a condition the editor cannot express.” | Alan builds a bounded Rust extension, compares old and new on examples and rejects a faulty version. Verify compatibility, lease lifetime and revocation in the actual caller. |
+| 5 · Self-host | “Fix this limitation in Alan itself.” | Complete the [five supervised changes](../qualify-personal-daily-development/roadmap.md#supervised-self-development) including review corrections. Apply the [handover protocol](design.md#candidate-handover) twice. A produces and boots B, then B develops and boots C without outside rescue. Prove recovery offline. |
+| 6 · Evolve | “Now improve the tool that helped make that fix.” | Target a development limitation in the second transition or a later one. Use the resulting tool on a fresh case, compare effort and correctness and retain earlier examples. Apply the [full claim criteria](specs/alan-interaction-model/spec.md). |
+
+## How to decide what belongs next
+
+- Require input-bound decisions and block actions dependent on unresolved
+  external outcomes before enabling effectful reuse. Staged patch review
+  across devices can consume the same evidence. Parallelize reads only after
+  proving independence, absence of effects and a measured benefit.
+- Keep model portability and [proactive assistance](../../../docs/adr/0070-proactive-personal-computing.md)
+  grounded in work the user can inspect and correct. A recurring suggestion
+  is a useful candidate for a personal rule. A suggestion cannot install one.
+- Preserve ADR-0068's deferred phases and the explicit post-qualification
+  decision on [paused Phase 8](../add-nsh-live-apps-runtime/proposal.md).
+  Inspection requires neither Live Apps nor automatic routing, federation,
+  an OS distribution or a new language. Revisit scope at each exit.
+
+## Score separately
+
+| Claim | Evidence owner and minimum |
+| --- | --- |
+| Product reliability | [Daily-use matrix](../qualify-personal-daily-development/acceptance-matrix.md). At least 50 real tasks over at least 14 consecutive days, at least 90% without unplanned rescue and all safety and intervention gates. |
+| Supervised development | [Existing contract](../../specs/alan-interaction-model/spec.md#requirement-self-development-readiness-is-demonstrated-by-execution) for each qualifying run. Root fallback cannot qualify a failed child. |
+| Personal programmability | For milestones 1–4 retain the observed result, change, comparison, failure cases and restoration in actual clients. Record elapsed time, steps, restarts and model calls. |
+| Self-hosting | Two linked transitions with independent checks, no outside implementation or rescue, plus recovery evidence. Report the tested components and remaining external dependencies. |
+
+Keep pilots outside the formal sample. No row substitutes for another.
+A scoped pass cannot establish unattended development or release readiness.
