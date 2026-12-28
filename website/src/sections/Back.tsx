@@ -143,8 +143,16 @@ export function Install() {
             </AcmeWindow>
             <table class="platforms">
               <caption>
-                Release targets. <code>install.sh</code> verifies SHA-256 before it unpacks anything
-                and installs only the <code>alan</code> binary, into <code>~/.local/bin</code>.
+                Release targets. <code>install.sh</code> verifies SHA-256 before unpacking; on
+                Apple silicon it installs{' '}
+                <a
+                  href={`${REPO}/releases/download/v${site.version}/Alan-${site.version}-aarch64-apple-darwin.zip`}
+                  data-track="download_click"
+                >
+                  <code>Alan.app</code>
+                </a>{' '}
+                and links <code>alan</code> into <code>~/.local/bin</code> (pass{' '}
+                <code>--no-app</code> for CLI-only).
               </caption>
               <thead>
                 <tr>
