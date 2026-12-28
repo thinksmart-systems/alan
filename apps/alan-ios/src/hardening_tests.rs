@@ -559,6 +559,7 @@ async fn biometric_block_keeps_yield_draft_until_confirmed_submission() {
     assert!(card.requires_biometric && card.accepts_free_text());
     let key = (card.agent_path.clone(), card.id.clone());
     let submit = UiAction::ResolveYield {
+        review: card.review.clone(),
         agent_path: key.0.clone(),
         request_id: key.1.clone(),
         answer: String::new(),

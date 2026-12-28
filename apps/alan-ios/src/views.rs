@@ -178,7 +178,7 @@ pub fn group_workstreams(
     let mut active = Vec::new();
     let mut quiet = Vec::new();
     for ws in workstreams {
-        if ws.pending_yield_count > 0 || ws.activity == WorkstreamActivity::Paused {
+        if ws.pending_yield_count > 0 {
             needs_you.push(ws);
         } else if ws.activity == WorkstreamActivity::Running {
             active.push(ws);
@@ -190,10 +190,12 @@ pub fn group_workstreams(
 }
 
 fn workstream_row_cue(ws: &WorkstreamSummary) -> &'static str {
-    if ws.pending_yield_count > 0 || ws.activity == WorkstreamActivity::Paused {
+    if ws.pending_yield_count > 0 {
         "Needs you"
     } else if ws.activity == WorkstreamActivity::Running {
         "Live"
+    } else if ws.activity == WorkstreamActivity::Paused {
+        "Paused"
     } else {
         "Ready"
     }
@@ -437,8 +439,7 @@ pub fn home_list_view(
                 let agent_path = ws.agent_path.clone();
                 let is_running =
                     ws.pending_yield_count == 0 && ws.activity == WorkstreamActivity::Running;
-                let is_needs_you =
-                    ws.pending_yield_count > 0 || ws.activity == WorkstreamActivity::Paused;
+                let is_needs_you = ws.pending_yield_count > 0;
 
                 let row_mood = mascot::mood_for_workstream(ws, running_total);
                 let right_indicator = if let Some(label) = feedback.row_notice(ws) {
@@ -673,6 +674,7 @@ pub fn home_quick_dispatch_dock(
 mod feedback;
 pub use feedback::HomeFeedback;
 mod tape;
+pub(crate) use tape::detail_with_evidence;
 pub use tape::{workstream_detail_tape_view, workstream_detail_tape_view_with_status};
 
 /// Level 2 Workstream Detail single bottom element: **In-place Morphing Liquid Glass Dock**.
@@ -786,6 +788,7 @@ pub fn workstream_detail_bottom_dock(
                 let cb = Arc::clone(on_action);
                 let agent_path = card.agent_path.clone();
                 let request_id = card.id.clone();
+                let review = card.review.clone();
                 let answer = choice.clone();
                 let is_reject = YieldCard::is_reject_choice(&choice);
                 let label = if is_reject {
@@ -821,6 +824,7 @@ pub fn workstream_detail_bottom_dock(
                         HapticNotification::Success
                     }));
                     cb(UiAction::ResolveYield {
+                        review: review.clone(),
                         agent_path: agent_path.clone(),
                         request_id: request_id.clone(),
                         answer: answer.clone(),
@@ -842,6 +846,7 @@ pub fn workstream_detail_bottom_dock(
             let submit_cb = Arc::clone(on_action);
             let submit_agent = card.agent_path.clone();
             let submit_req_id = card.id.clone();
+            let submit_review = card.review.clone();
             card_box = card_box.child(
                 hstack()
                     .w_full()
@@ -873,6 +878,7 @@ pub fn workstream_detail_bottom_dock(
                         move || {
                             haptic(Haptic::Notification(HapticNotification::Success));
                             submit_cb(UiAction::ResolveYield {
+                                review: submit_review.clone(),
                                 agent_path: submit_agent.clone(),
                                 request_id: submit_req_id.clone(),
                                 answer: String::new(),

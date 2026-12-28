@@ -44,7 +44,7 @@ thread_local! {
 /// workstreams are running concurrently or when a workstream is streaming a
 /// high-throughput output burst.
 pub fn mood_for_workstream(ws: &WorkstreamSummary, total_running: usize) -> MascotMood {
-    if ws.pending_yield_count > 0 || ws.activity == WorkstreamActivity::Paused {
+    if ws.pending_yield_count > 0 {
         MascotMood::NeedsYou
     } else if ws.activity == WorkstreamActivity::Running {
         if total_running >= 2 || ws.new_output_delta.len() >= 256 {
@@ -70,11 +70,14 @@ pub fn detail_status(
             return Some((MascotMood::Error, "Host offline"));
         }
         TransportState::Connecting => return Some((MascotMood::RunGear1, "Connecting…")),
-        TransportState::Connected { .. } | TransportState::Suspended { .. } => {}
+        TransportState::Suspended { .. } => return Some((MascotMood::Error, "Disconnected")),
+        TransportState::Connected { .. } => {}
     }
-    if has_blocking_yield || ws.pending_yield_count > 0 || ws.activity == WorkstreamActivity::Paused
-    {
+    if has_blocking_yield || ws.pending_yield_count > 0 {
         return Some((MascotMood::NeedsYou, "Waiting for your decision"));
+    }
+    if ws.activity == WorkstreamActivity::Paused {
+        return Some((MascotMood::Idle, "Paused"));
     }
     if ws.no_model {
         return None;
@@ -305,6 +308,7 @@ mod tests {
             no_model: false,
             activity,
             delegation: None,
+            continuity: None,
             pending_yield_count: pending_yields,
             new_output_delta: String::new(),
             stream_offset: 0,

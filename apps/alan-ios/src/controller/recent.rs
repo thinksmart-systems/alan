@@ -2,6 +2,7 @@
 //! workstation Tape with local submission receipts or consume the output cursor.
 use super::AlanIosController;
 use crate::ap_model::MobileApClient;
+use alan_agent_protocol::continuity::Observation;
 use alan_shell::Shell;
 use serde::Deserialize;
 use std::{fmt, time::Duration};
@@ -17,6 +18,7 @@ pub struct Conversation {
     pub(crate) root: bool,
     pub lines: Vec<(&'static str, String)>,
     pub(crate) clipped: bool,
+    pub(crate) evidence: Option<(std::sync::Arc<Observation>, String)>,
 }
 
 impl fmt::Debug for Conversation {
@@ -93,6 +95,37 @@ async fn tail(shell: &Shell, path: &str) -> Option<(Vec<u8>, bool)> {
 }
 
 impl AlanIosController {
+    pub(super) async fn inspect_evidence(
+        &self,
+        shell: &Shell,
+        path: &str,
+        expected: std::sync::Arc<Observation>,
+    ) -> Option<Conversation> {
+        let (current, _) = self
+            .snapshot
+            .workstreams
+            .iter()
+            .find(|ws| ws.agent_path == path)?
+            .continuity
+            .as_ref()?;
+        if !current.same_source(&expected) {
+            return None;
+        }
+        timeout(TIMEOUT, async {
+            let proof = receipt(shell, path, &expected).await?;
+            let mut view = self.recent_messages(shell, Some(path)).await?;
+            // Do not attach the conversation to evidence read across a restart.
+            let after = observe(shell, path).await?;
+            if !expected.same_source(&after) {
+                return None;
+            }
+            view.evidence = Some((expected, proof));
+            Some(view)
+        })
+        .await
+        .ok()?
+    }
+
     pub(super) async fn recent_messages(
         &self,
         shell: &Shell,
@@ -125,8 +158,63 @@ impl AlanIosController {
             root,
             lines,
             clipped,
+            evidence: None,
         })
     }
+}
+
+async fn observe(shell: &Shell, path: &str) -> Option<Observation> {
+    let boot = shell.cat("/proc/host/boot_id").await.ok()?;
+    let bytes = shell
+        .read_range_bounded(
+            &format!("{path}/machine/ui/continuity"),
+            0,
+            None,
+            16384,
+            TIMEOUT,
+        )
+        .await
+        .ok()?;
+    Observation::parse(&bytes, std::str::from_utf8(&boot).ok()?.trim(), path)
+}
+
+// Show the status and provenance, never unrestricted tool output or arguments.
+async fn receipt(shell: &Shell, path: &str, expected: &Observation) -> Option<String> {
+    let current = observe(shell, path).await?;
+    if !expected.same_source(&current) {
+        return None;
+    }
+    let source = current.evidence();
+    let status = match current.action_id() {
+        Some(id) => {
+            let bytes = shell
+                .read_range_bounded(
+                    &format!("{path}/actions/a{id}/status"),
+                    0,
+                    None,
+                    128,
+                    TIMEOUT,
+                )
+                .await
+                .ok()?;
+            match std::str::from_utf8(&bytes).ok()?.trim() {
+                "completed" => "Action completed",
+                "failed" => "Action failed",
+                "cancelled" | "rejected" => "Action stopped",
+                _ => "Outcome unconfirmed",
+            }
+        }
+        None => "Recorded work",
+    };
+    let detail = match shell.stat(&source).await {
+        Ok(stat) if stat.length > 0 => format!("{} bytes", stat.length),
+        _ => "No receipt available".into(),
+    };
+    let lines = current.summary(true, None);
+    Some(format!(
+        "{}\n{status} · {detail}\n{source}\n{}",
+        lines[0], lines[3]
+    ))
 }
 
 #[cfg(test)]

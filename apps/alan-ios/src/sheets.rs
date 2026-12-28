@@ -774,6 +774,7 @@ pub fn diff_evidence_sheet(
             let close_after = Arc::clone(&on_close);
             let agent_path = card.agent_path.clone();
             let request_id = card.id.clone();
+            let review = card.review.clone();
             let answer = choice.clone();
             let is_reject = YieldCard::is_reject_choice(&choice);
             let label = if is_reject {
@@ -804,6 +805,7 @@ pub fn diff_evidence_sheet(
                         HapticNotification::Success
                     }));
                     cb(UiAction::ResolveYield {
+                        review: review.clone(),
                         agent_path: agent_path.clone(),
                         request_id: request_id.clone(),
                         answer: answer.clone(),

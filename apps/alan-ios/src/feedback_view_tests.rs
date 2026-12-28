@@ -14,7 +14,7 @@ use crate::mascot;
 use crate::remote_client::TransportState;
 use crate::views::{
     DETAIL_BOTTOM_CLEARANCE_PT, HIG_HORIZONTAL_MARGIN_PT, detail_top_clearance,
-    effective_safe_area_insets, workstream_detail_tape_view_with_status,
+    detail_with_evidence, effective_safe_area_insets,
 };
 
 const WIDTH: f32 = 320.0;
@@ -26,6 +26,16 @@ fn render(
     no_model: bool,
     tape: Vec<TapeEntry>,
 ) -> Vec<(String, Measurement)> {
+    render_with_observation(transport, no_model, tape, None)
+}
+
+fn render_with_observation(
+    transport: TransportState,
+    no_model: bool,
+    tape: Vec<TapeEntry>,
+    observation: Option<alan_agent_protocol::continuity::Observation>,
+) -> Vec<(String, Measurement)> {
+    let live = matches!(transport, TransportState::Connected { .. });
     let ws = WorkstreamSummary {
         pid: 8,
         agent_path: "/agent/8".into(),
@@ -34,6 +44,7 @@ fn render(
         no_model,
         activity: WorkstreamActivity::Idle,
         delegation: None,
+        continuity: observation.map(|obs| (obs, Some(vec![]))),
         pending_yield_count: 0,
         stream_offset: 0,
         new_output_delta: String::new(),
@@ -48,7 +59,7 @@ fn render(
         let content = when(
             move || visible.get(),
             move || {
-                workstream_detail_tape_view_with_status(
+                detail_with_evidence(
                     &ws,
                     None,
                     &tape,
@@ -56,6 +67,8 @@ fn render(
                     status,
                     insets,
                     Arc::new(|_| {}),
+                    live,
+                    Some(Box::new(|| {})),
                 )
             },
         );
@@ -162,4 +175,48 @@ fn offline_empty_detail_displays_offline_instead_of_connected() {
         !texts.iter().any(|(s, _)| s.contains("Connected")),
         "{texts:?}"
     );
+}
+
+#[test]
+fn narrow_detail_shows_four_answers_and_retires_live_evidence_offline() {
+    let doc = serde_json::json!({"version":1,"runtime":{"boot_id":"host","pid":8,"mounts":1,
+        "backend":"local","recovered":true,"scope":"bound-project","recording":"one"},
+        "stream":"Review","activity":"idle","completed":1,"failed":0,"unresolved":0,
+        "uncertain":0,"last_action":5,"last_tool":"read_file","has_work":true,
+        "observed_at":1,"pending":[],"artifacts":"matching_pass"});
+    let observation = alan_agent_protocol::continuity::Observation::parse(
+        &serde_json::to_vec(&doc).unwrap(),
+        "host",
+        "/agent/8",
+    )
+    .unwrap();
+    let copy = |transport| {
+        render_with_observation(transport, false, vec![], Some(observation.clone()))
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let online = copy(connected());
+    for expected in [
+        "Activity",
+        "Environment",
+        "Results",
+        "Decisions",
+        "Inspect evidence",
+        "still match",
+        "No pending",
+    ] {
+        assert!(online.contains(expected), "{online}");
+    }
+    for state in [TransportState::Disconnected, TransportState::Connecting] {
+        let offline = copy(state);
+        assert!(
+            offline.contains("last seen") && offline.contains("Reconnect"),
+            "{offline}"
+        );
+        for stale in ["Inspect evidence", "still match", "No pending"] {
+            assert!(!offline.contains(stale), "{offline}");
+        }
+    }
 }

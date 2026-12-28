@@ -86,8 +86,11 @@ impl HomeFeedback {
         if self.stale {
             return Some("Last known");
         }
-        if ws.pending_yield_count > 0 || ws.activity == WorkstreamActivity::Paused {
+        if ws.pending_yield_count > 0 {
             return None;
+        }
+        if ws.activity == WorkstreamActivity::Paused {
+            return Some("Paused");
         }
         if ws.no_model {
             return Some("No model");
