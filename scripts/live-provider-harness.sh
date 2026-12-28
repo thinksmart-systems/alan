@@ -33,5 +33,5 @@ fi
 
 echo "Running live provider harness for: ${configured[*]}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-python3 "$ROOT/scripts/build_artifacts.py" --owner "${ALAN_BUILD_OWNER:-$ROOT}" \
+node "$ROOT/scripts/build_artifacts.mjs" --owner "${ALAN_BUILD_OWNER:-$ROOT}" \
     run --workspace "$ROOT" -- cargo test -p alan-llm --test live_provider_harness -- --ignored --nocapture

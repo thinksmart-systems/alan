@@ -30,8 +30,13 @@ cargo fmt --all -- --check
 ```
 
 Use `alan-llm`'s mock feature for deterministic provider-independent tests.
-`just quality` and the pre-push hook also need Python 3.11 or later on `PATH`
-for the harness tests that use `tomllib`.
+Use Node.js 24 on `PATH` for the local scripts, harness and pre-push hook.
+The pre-commit, fast and full gates include `just guard-no-python`, which
+checks source files, embedded launch commands and CI scripts while retaining
+archived evidence and interpreter policy fixtures.
+Run the build and governance regressions with
+`node --test scripts/test_*.mjs`. The separate [Rust release tools](../scripts/release-tools/Cargo.toml)
+workspace has its own offline checks via `just promote-test`.
 
 `apps/alan-gui` has its own Cargo workspace. Root `cargo test --workspace`
 never covers it; on macOS run `cargo test --locked --manifest-path apps/alan-gui/Cargo.toml`

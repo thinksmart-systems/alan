@@ -19,29 +19,11 @@ if [[ "$base_ref" == "0000000000000000000000000000000000000000" ]]; then
 fi
 
 cd "$ROOT"
-python3 - "$ROOT" > "$inventory" <<'PY'
-import os, sys
-
-root = sys.argv[1]
-results = []
-for top in ("crates", "apps/alan-gui"):
-    base = os.path.join(root, top)
-    if not os.path.isdir(base):
-        continue
-    for dirpath, dirnames, filenames in os.walk(base):
-        dirnames[:] = [d for d in dirnames if d not in (".git", "target", "node_modules")]
-        for name in filenames:
-            if name.endswith(".rs"):
-                full = os.path.join(dirpath, name)
-                rel = os.path.relpath(full, root).replace(os.sep, "/")
-                with open(full, "rb") as fh:
-                    lines = fh.read().count(b"\n")
-                results.append((rel, lines))
-
-results.sort(key=lambda item: item[0].encode("utf-8"))
-for rel, lines in results:
-    sys.stdout.write(f"{rel} {lines}\n")
-PY
+for top in crates apps/alan-gui; do
+    if [[ -d "$top" ]]; then
+        find "$top" \( -name .git -o -name target -o -name node_modules \) -prune -o -type f -name "*.rs" -exec wc -l {} +
+    fi
+done | awk '$2 != "total" {print $2, $1}' | LC_ALL=C sort > "$inventory"
 
 awk -v max="$MAX_LINES" '
     NR == FNR {

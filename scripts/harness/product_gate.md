@@ -1,7 +1,7 @@
 # Desktop journeys and Agent behavior
 
 Run `just product-gate` on macOS from the Alan checkout. Use a login session
-with a desktop, Python 3.10+ and the repository Rust toolchain. Cargo needs
+with a desktop, Node.js 24+ and the repository Rust toolchain. Cargo needs
 the locked dependencies. A run builds the CLI, native desktop and NSH test
 executable, then copies the selected Cargo artifacts to a private directory
 under `~/.cache`. The runtime uses temporary homes, synthetic files and local
@@ -22,7 +22,7 @@ manual dry runs. No release secrets are passed to the suite.
 | view-transitions | Worker updates, Tape bytes and action events projected into the Chat and Tape view trees and Monitor state. Ten histories cover both arrival orders, retention boundaries, stale events and admission. Each history has five observation points. |
 | scoped-launch | A fresh Host and scripted first reply, submitted through the desktop composer handler. The NSH harness samples the rendered tree and tile identity through the first reply. A deterministic replay forces completion ahead of the first transcript. |
 | transfer | The actual popover initiates the CLI process. A shim only supplies a disposable destination and loopback manifest. The HTTP server waits for the displayed byte counts at two barriers, with and without total length. A wrong checksum must preserve the old binary and receipt. |
-| native-supervision | A separate native GUI process, inspected over its control socket, shares the fixture Host with two MCP sessions. Exercises takeover, handback, explicit resume and isolation. |
+| native-supervision | A separate native GUI process, inspected over its control socket, shares the fixture Host with two MCP sessions. Each delegate can publish progress only on its own target, without changing the queue. Takeover clears the preview and blocks new writes. The test also checks handback, explicit resume and project isolation. |
 | behavior | A local Chat Completions endpoint sees real requests. The grader compares tool results and the final answer with independent fixture facts and submission-scoped actions. |
 
 The report at `target/harness/product/report.json` records revision, dirty state,
@@ -41,7 +41,7 @@ test must fail discovery. Process-dependent tests run separately with explicit
 fixture environments and require a completion marker as well as exit success.
 
 For behavior tasks, define the allowed action and the expected claim from the
-fixture, then add negative controls in `test_product_eval.py`. Generate secrets
+fixture, then add negative controls in `test_product_eval.mjs`. Generate secrets
 and marker values per run. Do not pass answers to the provider. The current
 single-lookup tasks allow one correlated tool receipt and two foreground
 requests. The 96,000-byte combined request ceiling leaves headroom above the

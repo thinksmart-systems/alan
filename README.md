@@ -136,8 +136,11 @@ still represented only by contracts or partial file-server crates.
 ## Build and test
 
 Rust 2024 and the repository-pinned Rust 1.101.0 toolchain are required.
-The canonical quality gate also expects `python3`, `rg` and the pinned OpenSpec
-CLI on `PATH`. Python is also used to read Cargo's build-artifact reports for installation.
+Use Node.js 24 for source builds, installer development and test scripts.
+The quality gate also needs `rg` and the pinned OpenSpec CLI on `PATH`.
+The distributed CLI and its native MCP server run independently of Node.js.
+Some optional packages, including the [Personal Notes connector](crates/service-manager/packages/personal-notes-mcp/README.md),
+use Node.js in their own service process.
 
 ```bash
 just build

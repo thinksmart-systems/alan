@@ -153,7 +153,7 @@ run_profile() {
     start_epoch="$(date +%s)"
 
     set +e
-    python3 "$repo_root/scripts/build_artifacts.py" --owner "$repo_root" run \
+    node "$repo_root/scripts/build_artifacts.mjs" --owner "$repo_root" run \
         --workspace "$workspace_root" --target-dir "$cargo_target_dir" --purpose task \
         --evidence-dir "$profile_dir/build-evidence" -- \
         env HARNESS_PROFILE=default ALAN_AUTONOMY_ARTIFACT_ROOT="$autonomy_artifacts" \

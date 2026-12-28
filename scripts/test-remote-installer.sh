@@ -79,21 +79,13 @@ for target in "${TARGETS[@]}"; do
     build_stub_tarball "0.3.0" "$target" "$HTTP_ROOT/releases/download/v0.3.0"
 done
 
-# Pick a free local port and start python3 http.server
-PORT="$(python3 - <<'PY'
-import socket
-s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-s.bind(("127.0.0.1", 0))
-print(s.getsockname()[1])
-s.close()
-PY
-)"
-
-BASE_URL="http://127.0.0.1:$PORT"
-python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$HTTP_ROOT" \
-    >"$TEST_ROOT/http.log" 2>&1 &
+node "$SCRIPT_DIR/installer-fixtures.mjs" serve "$HTTP_ROOT" "$TEST_ROOT/port" >"$TEST_ROOT/http.log" 2>&1 &
 SERVER_PID="$!"
-
+for _ in $(seq 1 100); do
+    [[ -s "$TEST_ROOT/port" ]] && break
+    sleep 0.1
+done
+BASE_URL="http://127.0.0.1:$(cat "$TEST_ROOT/port")"
 # Wait until server responds
 for _ in $(seq 1 30); do
     if curl -fsS "$BASE_URL/" >/dev/null 2>&1; then
@@ -118,53 +110,7 @@ write_manifest() {
             tag="v$version"
         fi
     fi
-    python3 - "$version" "$BASE_URL" "$asset_dir" "$out_path" "$compact" "$override_sha" "$override_url" "$channel" "$tag" <<'PY'
-import hashlib, json, os, sys
-
-version, base_url, asset_dir, out_path, compact, override_sha, override_url, channel, tag = sys.argv[1:]
-targets = {}
-for triple in [
-    "aarch64-apple-darwin",
-    "x86_64-apple-darwin",
-    "x86_64-unknown-linux-gnu",
-    "aarch64-unknown-linux-gnu",
-]:
-    asset = f"alan-{version}-{triple}.tar.gz"
-    path = os.path.join(asset_dir, asset)
-    with open(path, "rb") as f:
-        data = f.read()
-    digest = override_sha if override_sha else hashlib.sha256(data).hexdigest()
-    url = override_url if override_url else f"{base_url}/releases/download/{tag}/{asset}"
-    targets[triple] = {
-        "asset": asset,
-        "url": url,
-        "sha256": digest,
-        "size": len(data),
-        "signed": triple.endswith("apple-darwin"),
-        "notarized": triple.endswith("apple-darwin"),
-    }
-
-payload = {
-    "schema_version": 1,
-    "product": "alan",
-    "channel": channel,
-    "version": version,
-    "tag": tag,
-    "published_at": "2026-11-20T00:00:00Z",
-    "release_url": f"https://github.com/thinksmart-systems/alan/releases/tag/{tag}",
-    "notes_url": f"https://github.com/thinksmart-systems/alan/releases/tag/{tag}",
-    "installer_url": "https://alanworks.app/install.sh",
-    "targets": targets,
-}
-if channel == "beta":
-    payload["commit"] = "6c1dfd7"
-with open(out_path, "w", encoding="utf-8") as f:
-    if compact == "1":
-        json.dump(payload, f, separators=(",", ":"))
-    else:
-        json.dump(payload, f, indent=2)
-        f.write("\n")
-PY
+    node "$SCRIPT_DIR/installer-fixtures.mjs" manifest "$version" "$BASE_URL" "$asset_dir" "$out_path" "$compact" "$override_sha" "$override_url" "$channel" "$tag"
 }
 
 BETA_VERSION="0.2.0-beta.20261123.42"
@@ -185,20 +131,7 @@ printf 'not a gzip archive\n' >"$HTTP_ROOT/corrupt.tar.gz"
 write_manifest "0.2.0" "$HTTP_ROOT/latest-bad-sha.json" 0 "0000000000000000000000000000000000000000000000000000000000000000"
 write_manifest "0.2.0" "$HTTP_ROOT/latest-corrupt.json" 0 "$(sha256 "$HTTP_ROOT/corrupt.tar.gz")" "$BASE_URL/corrupt.tar.gz"
 
-python3 - "$HTTP_ROOT/traversal.tar.gz" <<'PY'
-import io, sys, tarfile
-with tarfile.open(sys.argv[1], "w:gz") as tf:
-    info = tarfile.TarInfo("../escape")
-    data = b"pwned\n"
-    info.size = len(data)
-    info.mode = 0o755
-    tf.addfile(info, io.BytesIO(data))
-    info2 = tarfile.TarInfo("./alan")
-    data2 = b"#!/bin/sh\necho hi\n"
-    info2.size = len(data2)
-    info2.mode = 0o755
-    tf.addfile(info2, io.BytesIO(data2))
-PY
+node "$SCRIPT_DIR/installer-fixtures.mjs" traversal "$HTTP_ROOT/traversal.tar.gz"
 write_manifest "0.2.0" "$HTTP_ROOT/latest-traversal.json" 0 "$(sha256 "$HTTP_ROOT/traversal.tar.gz")" "$BASE_URL/traversal.tar.gz"
 
 # 1. --help
@@ -392,7 +325,7 @@ HOME="$RC_HOME" SHELL="/bin/zsh" "$INSTALLER" \
 # 13. Unsupported OS rejection & Rosetta 2 detection
 MOCK_BIN="$TEST_ROOT/mock-bin"
 mkdir -p "$MOCK_BIN"
-for cmd in sh awk sed tr grep mkdir rmdir rm mv cp chmod mktemp tar gzip curl wget shasum sha256sum openssl sleep cat python3 jq dirname basename; do
+for cmd in sh awk sed tr grep mkdir rmdir rm mv cp chmod mktemp tar gzip curl wget shasum sha256sum openssl sleep cat jq dirname basename; do
     if resolved="$(command -v "$cmd" 2>/dev/null)"; then
         ln -sf "$resolved" "$MOCK_BIN/$cmd"
     fi
@@ -449,7 +382,7 @@ grep -Fq "ALAN_INSTALL_CHANNEL" "$TEST_ROOT/ret-beta.err" \
 # 15. Beta channel default manifest URL mapping, precedence, and POSIX awk beta parsing
 BETA_MOCK_BIN="$TEST_ROOT/beta-mock-bin"
 mkdir -p "$BETA_MOCK_BIN"
-for cmd in sh awk sed tr grep mkdir rmdir rm mv cp chmod mktemp tar gzip uname wget shasum sha256sum openssl sleep cat python3 jq dirname basename; do
+for cmd in sh awk sed tr grep mkdir rmdir rm mv cp chmod mktemp tar gzip uname wget shasum sha256sum openssl sleep cat jq dirname basename; do
     if resolved="$(command -v "$cmd" 2>/dev/null)"; then
         ln -sf "$resolved" "$BETA_MOCK_BIN/$cmd"
     fi
@@ -573,28 +506,7 @@ EOF
         rm -rf "$stub_tmp"
         return 0
     fi
-    python3 - "$version" "$out_zip" "$extra_entry" <<'PY'
-import sys, zipfile
-version, out_zip, extra = sys.argv[1], sys.argv[2], sys.argv[3]
-plist = (
-    '<?xml version="1.0" encoding="UTF-8"?>\n'
-    '<plist version="1.0"><dict>\n'
-    '  <key>CFBundleIdentifier</key><string>systems.thinksmart.alan</string>\n'
-    f'  <key>CFBundleShortVersionString</key><string>{version}</string>\n'
-    '</dict></plist>\n'
-).encode("utf-8")
-with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-    for rel, data, mode in [
-        ("Alan.app/Contents/MacOS/Alan", b"#!/bin/sh\necho gui\n", 0o100755),
-        ("Alan.app/Contents/Resources/bin/alan", b"#!/bin/sh\necho cli\n", 0o100755),
-        ("Alan.app/Contents/Info.plist", plist, 0o100644),
-    ]:
-        info = zipfile.ZipInfo(rel)
-        info.external_attr = mode << 16
-        zf.writestr(info, data)
-    if extra:
-        zf.writestr(extra, b"bad")
-PY
+    node "$SCRIPT_DIR/installer-fixtures.mjs" zip "$version" "$out_zip" "$extra_entry"
 }
 
 APP_TEST_DIR="$TEST_ROOT/app-dir"
@@ -607,77 +519,7 @@ done
 build_stub_app_zip "0.2.0" "$HTTP_ROOT/app-assets/Alan-0.2.0-badzip.zip" "../escape"
 build_stub_app_zip "0.2.0" "$HTTP_ROOT/app-assets/Alan-0.2.0-badmacosx.zip" "__MACOSX/Evil.app/._x"
 
-python3 - "$BASE_URL" "$HTTP_ROOT/releases/download/v0.2.0" "$HTTP_ROOT/app-assets" "$HTTP_ROOT" <<'PY'
-import hashlib, json, os, sys
-base_url, cli_dir, app_dir, out_root = sys.argv[1:]
-targets = {}
-apps = {}
-bad_sha_apps = {}
-bad_zip_apps = {}
-bad_macosx_apps = {}
-for t in [
-    "aarch64-apple-darwin",
-    "x86_64-apple-darwin",
-    "x86_64-unknown-linux-gnu",
-    "aarch64-unknown-linux-gnu",
-]:
-    cli_name = f"alan-0.2.0-{t}.tar.gz"
-    cli_data = open(os.path.join(cli_dir, cli_name), "rb").read()
-    app_name = f"Alan-0.2.0-{t}.zip"
-    app_data = open(os.path.join(app_dir, app_name), "rb").read()
-    bad_data = open(os.path.join(app_dir, "Alan-0.2.0-badzip.zip"), "rb").read()
-    bad_macosx_data = open(os.path.join(app_dir, "Alan-0.2.0-badmacosx.zip"), "rb").read()
-    targets[t] = {
-        "asset": cli_name,
-        "url": f"{base_url}/releases/download/v0.2.0/{cli_name}",
-        "sha256": hashlib.sha256(cli_data).hexdigest(),
-        "size": len(cli_data),
-        "signed": False,
-        "notarized": False,
-    }
-    app_entry = {
-        "asset": app_name,
-        "url": f"{base_url}/app-assets/{app_name}",
-        "sha256": hashlib.sha256(app_data).hexdigest(),
-        "size": len(app_data),
-        "signed": False,
-        "notarized": False,
-    }
-    apps[t] = app_entry
-    bad_sha = dict(app_entry)
-    bad_sha["sha256"] = "0" * 64
-    bad_sha_apps[t] = bad_sha
-    bad_zip = dict(app_entry)
-    bad_zip["url"] = f"{base_url}/app-assets/Alan-0.2.0-badzip.zip"
-    bad_zip["sha256"] = hashlib.sha256(bad_data).hexdigest()
-    bad_zip_apps[t] = bad_zip
-    bad_macosx = dict(app_entry)
-    bad_macosx["url"] = f"{base_url}/app-assets/Alan-0.2.0-badmacosx.zip"
-    bad_macosx["sha256"] = hashlib.sha256(bad_macosx_data).hexdigest()
-    bad_macosx_apps[t] = bad_macosx
-
-for fname, app_map, compact in [
-    ("latest-with-app.json", apps, False),
-    ("latest-with-app-min.json", apps, True),
-    ("latest-app-bad-sha.json", bad_sha_apps, False),
-    ("latest-app-bad-zip.json", bad_zip_apps, False),
-    ("latest-app-bad-macosx.json", bad_macosx_apps, False),
-]:
-    payload = {
-        "schema_version": 1,
-        "product": "alan",
-        "channel": "stable",
-        "version": "0.2.0",
-        "tag": "v0.2.0",
-        "targets": targets,
-        "apps": app_map,
-    }
-    with open(os.path.join(out_root, fname), "w", encoding="utf-8") as f:
-        if compact:
-            json.dump(payload, f, separators=(",", ":"))
-        else:
-            json.dump(payload, f, indent=2)
-PY
+node "$SCRIPT_DIR/installer-fixtures.mjs" apps "$BASE_URL" "$HTTP_ROOT/releases/download/v0.2.0" "$HTTP_ROOT/app-assets" "$HTTP_ROOT"
 
 # --no-app skips Alan.app even when present
 HOME="$FRESH_HOME" "$INSTALLER" \
@@ -855,18 +697,7 @@ PATH="$POSIX_TOOLS" HOME="$RECEIPT_HOME" XDG_DATA_HOME="" "$INSTALLER" \
     --no-modify-path >/dev/null
 [[ ! -e "$TRAP_FILE" ]] || fail "beta receipt write invoked a third-party runtime"
 [[ -f "$RECEIPT_FILE" && ! -L "$RECEIPT_FILE" ]] || fail "install.sh did not write install-receipt.json"
-python3 - "$RECEIPT_FILE" "$BETA_VERSION" "$(sha256 "$RECEIPT_BIN/alan")" "$RECEIPT_BIN/alan" <<'PY'
-import json, pathlib, sys
-receipt_path, expected_ver, expected_bin_sha, expected_cli = sys.argv[1:]
-doc = json.loads(pathlib.Path(receipt_path).read_text(encoding="utf-8"))
-assert doc["schema_version"] == 1, doc
-assert doc["version"] == expected_ver, doc
-assert doc["channel"] == "beta", doc
-assert doc["tag"] == "beta", doc
-assert doc["commit"] == "6c1dfd7", doc
-assert doc["binary_sha256"] == expected_bin_sha, doc
-assert doc["cli_path"] == expected_cli, doc
-PY
+node "$SCRIPT_DIR/installer-fixtures.mjs" receipt "$RECEIPT_FILE" "$BETA_VERSION" "$(sha256 "$RECEIPT_BIN/alan")" "$RECEIPT_BIN/alan"
 
 # Alan.app install persists app_bundle_path + bundled CLI binary_sha256
 RECEIPT_APP_DIR="$TEST_ROOT/receipt-app-dir"
@@ -875,16 +706,7 @@ HOME="$RECEIPT_HOME" XDG_DATA_HOME="" "$INSTALLER" \
     --install-dir "$RECEIPT_BIN" \
     --app-dir "$RECEIPT_APP_DIR" \
     --no-modify-path >/dev/null
-python3 - "$RECEIPT_FILE" "$(dirname "$RECEIPT_FILE")/app-install-receipt.json" "$(cd "$RECEIPT_APP_DIR" && pwd -P)/Alan.app" "$(sha256 "$RECEIPT_APP_DIR/Alan.app/Contents/Resources/bin/alan")" <<'PY'
-import json, pathlib, sys
-receipt_path, app_receipt_path, expected_app, expected_bin_sha = sys.argv[1:]
-for path in (receipt_path, app_receipt_path):
-    doc = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
-    assert doc["version"] == "0.2.0", (path, doc)
-    assert doc["channel"] == "stable", (path, doc)
-    assert doc["app_bundle_path"] == expected_app, (path, doc)
-    assert doc["binary_sha256"] == expected_bin_sha, (path, doc)
-PY
+node "$SCRIPT_DIR/installer-fixtures.mjs" app-receipt "$RECEIPT_FILE" "$(dirname "$RECEIPT_FILE")/app-install-receipt.json" "$(cd "$RECEIPT_APP_DIR" && pwd -P)/Alan.app" "$(sha256 "$RECEIPT_APP_DIR/Alan.app/Contents/Resources/bin/alan")"
 
 # Symlink at install-receipt.json must never be followed or clobbered
 SYM_VICTIM="$TEST_ROOT/receipt-victim.json"
