@@ -17,6 +17,12 @@ The Rust NSH 0.10 desktop displays multiple Alan instances on one horizontally s
 | **Composer** | ↩ sends, ⇧↩ inserts a newline. During a run an empty draft shows Stop. Type a message to replace it with a send arrow (Follow up, ↩) and chevron. The chevron offers Steer (⌘↩) for the current turn and Stop without clearing the draft. Esc stops the run when no popover is open. Settings → General → Keyboard shortcuts can swap ↩ and ⌘↩ while running. The plus selects a project in a draft or mounts a folder in a live chat (`⌘⇧M`, RO by default). The connection opens model settings. A leading `!` switches to Shell and monospace input. Posture and usage share the toolbar. The Activity Shelf takes one row above it while work is active. Click the amber label for a local decision, the activity count to open a local Agent, or the controls on the right for a plan, changes, queued input and drafts. |
 | **Inspector** (`⌘I`) | `Context` (host mounts, explicit Finder mount, memory, inbox), `Usage` (tokens, cost, context window, budget limits, model connections). Browse files in Files (`⇧⌘B`). |
 
+In **Agents Monitor**, with two or more visible rows, choose **Why?** on one
+and **Pick** on another. The snapshot shows the deciding key and both
+sets of inputs in display order. Hover over a row in the snapshot for its
+full boot ID. If the inputs change, choose **Done** and compare again.
+Pending requests cannot tell you whether an external operation succeeded.
+
 Use Quick Open to attach a Host by boot. A new automation attachment needs
 **Allow control** before it can write. During work, **Steer** adds the draft
 at the next available turn boundary. **Take over** blocks further delegated

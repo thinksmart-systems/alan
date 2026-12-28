@@ -112,6 +112,7 @@ fn filter_pill(tab: MonitorFilter, summary: Memo<MonitorSummary>, store: Store) 
         .on_press(move || {
             store.yield_inspect_open.set(false);
             store.desktop.monitor_detail.set(None);
+            store.desktop.monitor_order.set(None);
             active_filter.set(tab);
         })
         .child(
@@ -190,6 +191,7 @@ fn render_agent_row(
     store: Store,
     entry: AgentEntry,
     host_label: Option<String>,
+    inspect_order: View,
     group_count: usize,
     multiple: bool,
 ) -> View {
@@ -244,7 +246,8 @@ fn render_agent_row(
         copy = copy.child(caption(activity_line).text_color(ink::muted).truncate());
     }
     let clickable_body = row()
-        .w_full()
+        .flex_1()
+        .min_w(px(0.))
         .px(px(8.))
         .h(px(if brief { 28. } else { 40. }))
         .gap(px(7.))
@@ -267,6 +270,7 @@ fn render_agent_row(
         .label(row_a11y_label.clone())
         .tooltip(hint(row_a11y_label))
         .on_press(move || {
+            store.desktop.monitor_order.set(None);
             if entry.state == AgentState::NeedsYou {
                 review_entry(store, &key.0, &key.1, entry.first_request_id.as_deref());
             } else {
@@ -287,6 +291,12 @@ fn render_agent_row(
                 }
             },
         ));
+    let clickable_body = row()
+        .w_full()
+        .items_center()
+        .gap(px(0.))
+        .child(clickable_body)
+        .child(inspect_order);
     if group_count == 0 {
         clickable_body
     } else {
@@ -398,6 +408,13 @@ pub(crate) fn monitor_content(store: Store, id: u64) -> View {
     });
     let show_detail = computed(move || inspecting() || selected.with(Option::is_some));
     let split = computed(move || show_detail.get() && store.scoped_width(id) >= 500.);
+    let choosing = computed(move || {
+        !show_detail.get()
+            && store.desktop.monitor_order.with(|detail| match detail {
+                Some(pair) => all_entries.with(|rows| pair.choosing(rows)),
+                None => visible.with(|rows| rows.len() > 1),
+            })
+    });
     let list_y = stored(0f32);
     let list_body = move || {
         let list = element_ref();
@@ -434,7 +451,9 @@ pub(crate) fn monitor_content(store: Store, id: u64) -> View {
                         },
                         move |item, _| {
                             let (entry, host_label, count, multiple) = item.get();
-                            render_agent_row(store, entry, host_label, count, multiple)
+                            let pick =
+                                super::order::pick(store.desktop, all_entries, &entry, choosing);
+                            render_agent_row(store, entry, host_label, pick, count, multiple)
                         },
                     )),
             )
@@ -476,6 +495,7 @@ pub(crate) fn monitor_content(store: Store, id: u64) -> View {
         .gap(px(0.))
         .child(header)
         .child(divider_h())
+        .child(super::order::panel(store.desktop, all_entries))
         .child(
             row()
                 .items_stretch()
