@@ -169,7 +169,11 @@ impl AlanIosController {
             selected_capture_agent: self.selected_capture_agent().map(str::to_owned),
             status_banner: self.display_status(),
             last_sync: self.last_sync,
-            update_status: self.update_status.clone(),
+            update_status: if self.ota_manifest_url.is_some() {
+                self.update_status.clone()
+            } else {
+                UpdateStatus::Unconfigured
+            },
             installed_version: self.installed_version.clone(),
         }
     }

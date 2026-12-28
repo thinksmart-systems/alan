@@ -686,6 +686,10 @@ async fn ota_unconfigured_fails_closed_and_mismatched_bundle_id_is_rejected() {
     )
     .with_ota_manifest_url("");
 
+    assert_eq!(
+        controller.ui_state().update_status,
+        UpdateStatus::Unconfigured
+    );
     assert!(controller.begin_update_check().is_none());
     assert!(matches!(
         controller.update_status(),

@@ -254,17 +254,32 @@ pub fn host_connection_section(
     grouped_section("MACHINE", content)
 }
 
-/// App Version, OTA Update, and Disconnect section inside Settings & Hosts Sheet.
-pub fn host_update_and_disconnect_section(
-    host_label: &str,
+fn about_rows(
     update_status: &UpdateStatus,
     installed_ver: &str,
     on_action: &ActionCallback,
-    on_close: Arc<dyn Fn() + Send + Sync>,
 ) -> View {
     let ota_cb = Arc::clone(on_action);
-    let disconnect_cb = Arc::clone(on_action);
+    let mut app_rows = vstack().w_full().child(
+        hstack()
+            .w_full()
+            .min_h(px(HIG_MIN_TAP_TARGET_PT))
+            .px(px(16.0))
+            .py(px(12.0))
+            .justify_between()
+            .child(
+                text("Version")
+                    .text_size(px(15.5))
+                    .text_color(ThemePalette::TEXT_PRIMARY),
+            )
+            .child(
+                text(installed_ver.to_string())
+                    .text_size(px(15.0))
+                    .text_color(ThemePalette::TEXT_SECONDARY),
+            ),
+    );
     let (ota_value, ota_detail, ota_color, ota_action) = match update_status {
+        UpdateStatus::Unconfigured => return app_rows,
         UpdateStatus::Available { latest_version, .. } => (
             format!("Install v{latest_version}"),
             None,
@@ -297,53 +312,32 @@ pub fn host_update_and_disconnect_section(
         ),
     };
 
-    let mut app_rows = vstack()
-        .w_full()
-        .child(
-            hstack()
-                .w_full()
-                .min_h(px(HIG_MIN_TAP_TARGET_PT))
-                .px(px(16.0))
-                .py(px(12.0))
-                .justify_between()
-                .child(
-                    text("Version")
-                        .text_size(px(15.5))
-                        .text_color(ThemePalette::TEXT_PRIMARY),
-                )
-                .child(
-                    text(installed_ver.to_string())
-                        .text_size(px(15.0))
-                        .text_color(ThemePalette::TEXT_SECONDARY),
-                ),
-        )
-        .child(inset_divider())
-        .child(
-            hstack()
-                .w_full()
-                .min_h(px(HIG_MIN_TAP_TARGET_PT))
-                .px(px(16.0))
-                .py(px(12.0))
-                .justify_between()
-                .cursor_pointer()
-                .on_press(move || {
-                    if let Some(act) = &ota_action {
-                        haptic(Haptic::Impact(HapticImpact::Light));
-                        ota_cb(act.clone());
-                    }
-                })
-                .child(
-                    text("Software Update")
-                        .text_size(px(15.5))
-                        .text_color(ThemePalette::TEXT_PRIMARY),
-                )
-                .child(
-                    text(ota_value)
-                        .text_size(px(15.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ota_color),
-                ),
-        );
+    app_rows = app_rows.child(inset_divider()).child(
+        hstack()
+            .w_full()
+            .min_h(px(HIG_MIN_TAP_TARGET_PT))
+            .px(px(16.0))
+            .py(px(12.0))
+            .justify_between()
+            .cursor_pointer()
+            .on_press(move || {
+                if let Some(act) = &ota_action {
+                    haptic(Haptic::Impact(HapticImpact::Light));
+                    ota_cb(act.clone());
+                }
+            })
+            .child(
+                text("Software Update")
+                    .text_size(px(15.5))
+                    .text_color(ThemePalette::TEXT_PRIMARY),
+            )
+            .child(
+                text(ota_value)
+                    .text_size(px(15.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ota_color),
+            ),
+    );
 
     if let Some(detail) = ota_detail {
         app_rows = app_rows.child(
@@ -355,6 +349,19 @@ pub fn host_update_and_disconnect_section(
         );
     }
 
+    app_rows
+}
+
+/// App Version, OTA Update, and Disconnect section inside Settings & Hosts Sheet.
+pub fn host_update_and_disconnect_section(
+    host_label: &str,
+    update_status: &UpdateStatus,
+    installed_ver: &str,
+    on_action: &ActionCallback,
+    on_close: Arc<dyn Fn() + Send + Sync>,
+) -> View {
+    let disconnect_cb = Arc::clone(on_action);
+    let app_rows = about_rows(update_status, installed_ver, on_action);
     let mut stack = vstack()
         .w_full()
         .gap(px(20.0))

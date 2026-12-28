@@ -584,5 +584,44 @@ async fn ota_update_controller_detects_newer_version_and_opens_itms_services_url
     assert!(matches!(controller.update_status(), UpdateStatus::Error(_)));
 }
 
+#[tokio::test]
+async fn ota_bridge_leaves_checking_and_allows_retry_after_https_failure() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let controller = AlanIosController::new(
+        Arc::new(HostStubPlatform::default()),
+        Arc::new(NoopConnector),
+        "Test iPhone",
+        None,
+    )
+    .with_ota_manifest_url(format!("https://{address}/manifest.plist"));
+    let (tx, mut statuses) = tokio::sync::mpsc::unbounded_channel();
+    let dispatch = crate::spawn_controller_bridge(
+        controller,
+        Arc::new(move |state| {
+            let _ = tx.send(state.update_status);
+        }),
+    );
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        assert_eq!(statuses.recv().await, Some(UpdateStatus::Idle));
+        for _ in 0..2 {
+            dispatch(UiAction::CheckForUpdate);
+            assert_eq!(statuses.recv().await, Some(UpdateStatus::Checking));
+
+            // Keep the port reserved and close each connection during the TLS handshake.
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(stream);
+            let result = statuses.recv().await;
+            assert!(
+                matches!(&result, Some(UpdateStatus::Error(message)) if !message.is_empty() && !message.contains("https://")),
+                "expected a visible update error, got {result:?}"
+            );
+        }
+    })
+    .await
+    .expect("both update attempts should leave Checking");
+}
+
 #[path = "feedback_view_tests.rs"]
 mod feedback_view_tests;
