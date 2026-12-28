@@ -92,6 +92,11 @@ fn build_harness(store: Option<ProjectWorkstreamStoreRef>) -> TestHarness {
         InProcessTransport::new(crate::runtime::test_host_mount::TestHostMountFs::new()),
         Access::ReadWrite,
     );
+    ns.mount(
+        "/memory",
+        InProcessTransport::new(Arc::new(alan_memfs::MemFs::new())),
+        Access::ReadWrite,
+    );
     let root = InProcessTransport::new(Arc::new(MountFs::new(ns)));
 
     let registry = ToolRegistry::new();
@@ -387,6 +392,10 @@ async fn async_persistent_workstream_returns_immediately_and_transitions_on_comp
     };
 
     let mut harness = build_harness(Some(store));
+    let memory = temp.path().join("memory");
+    harness.inputs = harness
+        .inputs
+        .with_memory_store_backing(Some(memory.clone()));
     let gate = Arc::new(Notify::new());
     let gate_for_spawn = gate.clone();
     let rollout_ckpt = temp.path().join("rollout-auth-async.jsonl");
@@ -398,6 +407,14 @@ async fn async_persistent_workstream_returns_immediately_and_transitions_on_comp
             let rollout = rollout_clone.clone();
             let (child_agent_files, child_process_files) = synthetic_child_files("2");
             Box::pin(async move {
+                let mut run = crate::runtime::child_runs::ChildRunRecord::new(
+                    "run-auth-async".into(),
+                    "/proc/1".into(),
+                    "/proc/2".into(),
+                    None,
+                    None,
+                );
+                run.rollout_id = Some(uuid::Uuid::from_u128(2));
                 Ok(LaunchedAsyncChild {
                     child_pid: "2".to_string(),
                     child_run_id: "run-auth-async".to_string(),
@@ -414,11 +431,13 @@ async fn async_persistent_workstream_returns_immediately_and_transitions_on_comp
                                 rollout_path: Some(rollout),
                                 output_text: "auth scan complete".to_string(),
                                 turn_summary: Some("auth scan complete".to_string()),
-                                structured_output: None,
+                                structured_output: Some(json!({"memory_proposals": [{
+                                    "kind": "decision", "summary": "Check the calendar before release"
+                                }]})),
                                 warnings: Vec::new(),
                                 error_message: None,
                                 pause: None,
-                                child_run: None,
+                                child_run: Some(run),
                             }),
                             _ = cancel.cancelled() => Ok(ChildRuntimeResult::cancelled_before_launch()),
                         }
@@ -521,6 +540,22 @@ async fn async_persistent_workstream_returns_immediately_and_transitions_on_comp
         .unwrap()
         .unwrap();
     assert_eq!(idle_record.state, WorkstreamState::Idle);
+    let note = crate::runtime::memory_proposals::try_read_ap_file(
+        harness.agent_files.root_transport(),
+        "/memory/project-memory.md",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let note = String::from_utf8(note).unwrap();
+    assert!(note.contains("Check the calendar before release"));
+    assert!(note.contains(&format!("rollout://{}", uuid::Uuid::from_u128(2))));
+    let summary = crate::runtime::memory_surfaces::project_summary::inspect_project_summary(
+        &memory,
+        Some("/mnt/project"),
+    )
+    .unwrap();
+    assert!(summary.exists);
     assert_eq!(
         idle_record.last_checkpoint_ref.as_deref(),
         Some(rollout_ckpt.to_string_lossy().as_ref())

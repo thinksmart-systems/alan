@@ -26,9 +26,27 @@ use super::super::write_isolation::{
 use super::SubagentSpawnRequest;
 use super::batch::PrelaunchFailure;
 
+/// Parent binding captured before dispatch. The child neither selects a domain nor
+/// needs read access to propose a memory for Root to review and persist.
+#[derive(Debug, Clone)]
+pub(super) struct WorkstreamMemory {
+    pub(super) backing: PathBuf,
+    pub(super) cwd: PathBuf,
+}
+
+impl WorkstreamMemory {
+    fn for_parent(runtime: &DelegatedSkillRuntime<'_>) -> Option<Self> {
+        Some(Self {
+            backing: runtime.memory_store_backing()?.to_owned(),
+            cwd: runtime.child_namespace_cwd().to_owned(),
+        })
+    }
+}
+
 /// Workstream metadata carried on a prepared/executed `spawn_subagent` slot.
 #[derive(Debug, Clone)]
 pub(in crate::runtime) struct TrackedWorkstream {
+    pub(super) memory: Option<WorkstreamMemory>,
     pub(in crate::runtime) store: ProjectWorkstreamStoreRef,
     pub(in crate::runtime) name: String,
     pub(in crate::runtime) persistence: WorkstreamPersistence,
@@ -385,6 +403,7 @@ pub(super) async fn prepare_workstream_launch(
 
                     return Ok(PreparedWorkstreamLaunch {
                         tracked: Some(TrackedWorkstream {
+                            memory: WorkstreamMemory::for_parent(runtime),
                             store,
                             name: persisted.name,
                             persistence: WorkstreamPersistence::OneOff,
@@ -474,6 +493,7 @@ pub(super) async fn prepare_workstream_launch(
 
                 return Ok(PreparedWorkstreamLaunch {
                     tracked: Some(TrackedWorkstream {
+                        memory: WorkstreamMemory::for_parent(runtime),
                         store,
                         name: resumed.name,
                         persistence: WorkstreamPersistence::Persistent,
@@ -535,6 +555,7 @@ pub(super) async fn prepare_workstream_launch(
 
     Ok(PreparedWorkstreamLaunch {
         tracked: Some(TrackedWorkstream {
+            memory: WorkstreamMemory::for_parent(runtime),
             store,
             name: persisted.name,
             persistence,

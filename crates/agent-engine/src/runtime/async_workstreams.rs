@@ -25,7 +25,6 @@ use crate::agent_machine::pending_resume::ResumeTarget;
 use super::child_agents::{ChildLaunchRuntime, spawn_child_runtime_cancellable};
 use super::child_runs::ChildRunRegistry;
 use super::delegated_child_run::{ChildRuntimeResult, ChildRuntimeStatus};
-use super::memory_proposals::{commit_memory_proposals_over_ap, extract_memory_proposals};
 use super::project_workstreams::{WorkstreamPersistence, WorkstreamWriteMode};
 use super::subagent_tool::{
     ActionProgressTracker, PreparedSubagent, SlotExecutionError, TrackedWorkstream,
@@ -570,7 +569,7 @@ impl AsyncWorkstreamRegistry {
             } else {
                 None
             };
-            let output_reference = finalize_action_record(
+            let (output_reference, _) = finalize_action_record(
                 &parent_agent_files,
                 action_id.as_deref(),
                 &kind,
@@ -616,20 +615,6 @@ impl AsyncWorkstreamRegistry {
             } else {
                 None
             };
-            let proposals =
-                extract_memory_proposals(result.structured_output.as_ref(), rollout_ref.as_deref());
-            if !proposals.is_empty()
-                && let Err(err) = commit_memory_proposals_over_ap(
-                    parent_agent_files.root_transport(),
-                    "/mnt/mem",
-                    &proposals,
-                    None,
-                    None,
-                )
-                .await
-            {
-                warn!(%err, "Failed to commit background child memory_proposals");
-            }
             let terminal_status = AsyncWorkstreamStatus::from(&result.status);
             registry.mark_terminal(
                 &task_entry_id,

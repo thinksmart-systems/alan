@@ -276,9 +276,12 @@ impl EmbeddedConfig {
             in_memory_stores,
         ) = match self.storage {
             StorageMode::Ephemeral => {
-                if namespace.resolve("/memory").is_err() {
+                if namespace
+                    .resolve(alan_agent_engine::MEMORY_STORE_MOUNT)
+                    .is_err()
+                {
                     namespace.mount(
-                        "/memory",
+                        alan_agent_engine::MEMORY_STORE_MOUNT,
                         InProcessTransport::new(Arc::new(alan_ap::reference::MemFs::writable())),
                         Access::ReadWrite,
                     );
@@ -293,7 +296,7 @@ impl EmbeddedConfig {
                 let mut ctx = ProcessLaunchContext::new(namespace, Credentials::system(), "/")?
                     .with_descriptor(
                         alan_agent_engine::MEMORY_STORE_DESCRIPTOR,
-                        ProcessDescriptor::new("/memory")?,
+                        ProcessDescriptor::new(alan_agent_engine::MEMORY_STORE_MOUNT)?,
                     );
                 if let Some(tree) = self.definition {
                     ctx = ctx.with_descriptor(

@@ -1,9 +1,8 @@
 //! Root-owned single-writer governance for structured child `memory_proposals`.
 //!
-//! Child workstreams mount project `alan-memfs` strictly read-only (`recall/<query>`)
-//! and attach structured `memory_proposals` carrying rollout provenance on handoff.
-//! Root scrubs secrets, deduplicates against existing committed entries, resolves
-//! `supersedes` links, commits atomically to `memfs` over aP, and updates `/summary`
+//! Children may inherit read-only access. Root attaches the actual rollout to
+//! child proposals, scrubs secrets, deduplicates, resolves `supersedes` links,
+//! replaces each file over aP in its bound Memory Store, and updates `/summary`
 //! continuity state compatibly with user edit/delete/revision rollback controls.
 
 use std::collections::{BTreeSet, HashMap};
@@ -51,6 +50,7 @@ impl MemoryProposalKind {
 pub struct MemoryProposal {
     pub kind: MemoryProposalKind,
     pub summary: String,
+    #[serde(default)]
     pub provenance_rollout: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersedes: Option<String>,
@@ -78,6 +78,9 @@ pub struct MemoryProposalCommitOutcome {
     pub rejected_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memfs_file: Option<String>,
+    /// The primary record and Markdown can be durable even if the derived summary failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// Extract structured `memory_proposals` from a child's `structured_output` JSON payload.
@@ -218,7 +221,17 @@ pub fn render_proposals_markdown(entries: &[CommittedMemoryProposal]) -> String 
     out
 }
 
-/// Atomically commit Root-governed `proposals` onto a mounted `alan-memfs` over aP (`memfs_mount`)
+// Individual aP file replacements do not serialize the read/merge/write cycle.
+// Hold the same store-local lock across foreground, background and other Hosts.
+async fn lock_proposals(dir: &Path) -> Result<std::fs::File> {
+    let dir = dir.to_owned();
+    tokio::task::spawn_blocking(move || {
+        super::memory_surfaces::lock_store_file(&dir, ".memory-proposals.lock")
+    })
+    .await?
+}
+
+/// Commit Root-governed `proposals` to the mounted Memory Store over aP
 /// and optionally sync into `/summary` continuity state under `memory_dir`.
 pub async fn commit_memory_proposals_over_ap(
     root: &InProcessTransport,
@@ -230,6 +243,14 @@ pub async fn commit_memory_proposals_over_ap(
     if proposals.is_empty() {
         return Ok(MemoryProposalCommitOutcome::default());
     }
+    let _lock = match memory_dir {
+        Some(dir) => Some(
+            lock_proposals(dir)
+                .await
+                .context("lock project memory proposals")?,
+        ),
+        None => None,
+    };
     let mount = memfs_mount.trim_end_matches('/');
     let json_path = format!("{mount}/{MEMORY_PROPOSALS_JSON_FILE}");
     let md_path = format!("{mount}/{MEMORY_PROPOSALS_MARKDOWN_FILE}");
@@ -243,16 +264,22 @@ pub async fn commit_memory_proposals_over_ap(
     };
 
     let mut outcome = apply_memory_proposals(&mut existing, proposals);
-    if outcome.committed.is_empty() && outcome.superseded_count == 0 {
-        return Ok(outcome);
-    }
-
-    let json_bytes = serde_json::to_vec_pretty(&existing)?;
+    // Each replacement is atomic, but a Host may stop after writing the JSON.
+    // An exact redelivery can restore its projection without appending a second
+    // summary revision. Never rewrite JSON for a duplicate or rejected batch.
     let md_bytes = render_proposals_markdown(&existing).into_bytes();
-
-    write_or_create_ap_file(root, &json_path, &json_bytes)
-        .await
-        .with_context(|| format!("commit proposals JSON to {json_path}"))?;
+    if outcome.committed.is_empty() {
+        if outcome.skipped_duplicates == 0
+            || try_read_ap_file(root, &md_path).await?.as_ref() == Some(&md_bytes)
+        {
+            return Ok(outcome);
+        }
+    } else {
+        let json_bytes = serde_json::to_vec_pretty(&existing)?;
+        write_or_create_ap_file(root, &json_path, &json_bytes)
+            .await
+            .with_context(|| format!("commit proposals JSON to {json_path}"))?;
+    }
     write_or_create_ap_file(root, &md_path, &md_bytes)
         .await
         .with_context(|| format!("commit proposals Markdown to {md_path}"))?;
@@ -260,8 +287,11 @@ pub async fn commit_memory_proposals_over_ap(
 
     if let Some(dir) = memory_dir
         && !outcome.committed.is_empty()
+        && let Err(error) =
+            record_memory_proposals_into_summary(dir, project_cwd, &outcome.committed)
     {
-        record_memory_proposals_into_summary(dir, project_cwd, &outcome.committed)?;
+        tracing::warn!(%error, "Committed project memory but failed to update summary");
+        outcome.warning = Some("summary_sync_failed".into());
     }
 
     Ok(outcome)

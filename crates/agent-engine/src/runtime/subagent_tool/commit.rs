@@ -11,7 +11,9 @@ use crate::evidence::redact_durable_evidence_text;
 use crate::skills::{DelegatedSkillResult, DelegatedSkillResultStatus};
 
 use super::super::async_workstreams::AsyncWorkstreamInfo;
-use super::super::delegated_child_run::{ChildRuntimeResult, DelegatedChildRunReference};
+use super::super::delegated_child_run::{
+    ChildRuntimeResult, ChildRuntimeStatus, DelegatedChildRunReference,
+};
 use super::super::delegated_skill_evidence::{
     attach_workstream_action_metadata, build_bounded_delegated_invocation_persistence,
     build_subagent_action_metadata, resolve_action_output_reference,
@@ -44,6 +46,54 @@ pub(in crate::runtime) async fn allocate_running_subagent_action(
     Ok(agent_files.start_running_action(record).await.ok())
 }
 
+// Both foreground and detached children cross this boundary before the stream
+// becomes idle. Read the original result, not the size-limited display record.
+async fn commit_workstream_memory(
+    agent_files: &NamespaceAgentFiles,
+    kind: &PreparedSubagent,
+    result: &ChildRuntimeResult,
+) -> Option<Value> {
+    if result.status != ChildRuntimeStatus::Completed {
+        return None;
+    }
+    let tracked = kind.workstream.as_ref()?;
+    let mut proposals = extract_memory_proposals(result.structured_output.as_ref(), None);
+    if proposals.is_empty() {
+        return None;
+    }
+    let Some(memory) = tracked.memory.as_ref() else {
+        return Some(json!({"error": "memory_store_unavailable"}));
+    };
+    // A child cannot attest its own source. Never use an old checkpoint, host
+    // path, transient PID or model-supplied rollout as durable provenance.
+    let Some(id) = result.child_run.as_ref().and_then(|run| run.rollout_id) else {
+        return Some(json!({"error": "rollout_unavailable"}));
+    };
+    for proposal in &mut proposals {
+        proposal.provenance_rollout = format!("rollout://{id}");
+    }
+    match commit_memory_proposals_over_ap(
+        agent_files.root_transport(),
+        crate::MEMORY_STORE_MOUNT,
+        &proposals,
+        Some(&memory.backing),
+        Some(&memory.cwd.to_string_lossy()),
+    )
+    .await
+    {
+        Ok(outcome) => Some(
+            super::super::delegated_skill_evidence::truncate_structured_output(
+                json!(outcome),
+                super::super::delegated_skill_evidence::MAX_DELEGATED_STRUCTURED_OUTPUT_CHARS,
+            ),
+        ),
+        Err(err) => {
+            tracing::warn!(%err, stream = %tracked.name, "Workstream memory commit failed");
+            Some(json!({"error": "memory_commit_failed"}))
+        }
+    }
+}
+
 pub(in crate::runtime) async fn finalize_action_record(
     agent_files: &NamespaceAgentFiles,
     action_id: Option<&str>,
@@ -51,8 +101,14 @@ pub(in crate::runtime) async fn finalize_action_record(
     label: &str,
     result: &ChildRuntimeResult,
     taint_provenance: Option<&crate::agent_machine::TaintProvenance>,
-) -> Option<crate::skills::DelegatedSkillOutputRef> {
-    let action_id = action_id?;
+) -> (
+    Option<crate::skills::DelegatedSkillOutputRef>,
+    Option<Value>,
+) {
+    let memory_commit = commit_workstream_memory(agent_files, kind, result).await;
+    let Some(action_id) = action_id else {
+        return (None, memory_commit);
+    };
     let redacted = redact_durable_evidence_text(&result.output_text);
     let child_pid = result
         .process_path
@@ -87,6 +143,9 @@ pub(in crate::runtime) async fn finalize_action_record(
     {
         doc["child_agent_path"] = json!(agent_path);
     }
+    if let Some(receipt) = &memory_commit {
+        doc["memory_proposals_commit"] = receipt.clone();
+    }
     if let Some(error) = result.error_message.as_deref() {
         doc["error"] = json!(error);
     }
@@ -104,13 +163,14 @@ pub(in crate::runtime) async fn finalize_action_record(
         record = record.with_process(result.process_path.clone());
     }
     let _ = agent_files.finish_action(action_id, record).await;
-    if !result.output_text.trim().is_empty()
+    let output_reference = if !result.output_text.trim().is_empty()
         && result.requires_output_reference(redacted.text.chars().count())
     {
         resolve_action_output_reference(agent_files, action_id, result).await
     } else {
         None
-    }
+    };
+    (output_reference, memory_commit)
 }
 
 #[allow(
@@ -124,6 +184,7 @@ pub(super) async fn record_slot_completion<E, F>(
     result: DelegatedSkillResult,
     child_run_ref: Option<DelegatedChildRunReference>,
     workstream_record: Option<&WorkstreamRecord>,
+    memory_commit: Option<Value>,
     merge_handoff: Option<&WorkspaceMergeHandoff>,
     child_context_taint: Option<&crate::agent_machine::ContextTaintState>,
     prelaunch_rejected: bool,
@@ -206,34 +267,8 @@ where
             tape_payload["worktree_ref"] = json!(wt_ref);
         }
     }
-    let fallback_rollout = workstream_record
-        .and_then(|ws| ws.rollout_ref.as_deref())
-        .or_else(|| {
-            child_run_ref
-                .as_ref()
-                .and_then(|r| r.rollout_debug_path.as_deref())
-        })
-        .or_else(|| child_run_ref.as_ref().map(|r| r.process_path.as_str()));
-    let proposals =
-        extract_memory_proposals(tape_payload.get("structured_output"), fallback_rollout);
-    if !proposals.is_empty() {
-        let cwd_str = runtime.child_namespace_cwd().to_string_lossy().to_string();
-        match commit_memory_proposals_over_ap(
-            runtime.agent_files.root_transport(),
-            "/mnt/mem",
-            &proposals,
-            runtime.memory_store_backing(),
-            Some(&cwd_str),
-        )
-        .await
-        {
-            Ok(outcome) => {
-                tape_payload["memory_proposals_commit"] = json!(outcome);
-            }
-            Err(err) => {
-                tracing::warn!(%err, "Failed to commit child memory_proposals to /mnt/mem");
-            }
-        }
+    if let Some(receipt) = memory_commit {
+        tape_payload["memory_proposals_commit"] = receipt;
     }
     if let Some(child_taint) = child_context_taint.filter(|state| state.is_tainted()) {
         let subagent_label = request

@@ -67,6 +67,7 @@ async fn an_attempt_without_a_recorder_does_not_claim_its_predecessors_checkpoin
     previous.last_checkpoint_ref = previous.rollout_ref.clone();
     upsert_workstream(&store.projects_root, &store.project_key, previous).unwrap();
     let tracked = TrackedWorkstream {
+        memory: None,
         name: "docs".into(),
         persistence: WorkstreamPersistence::Persistent,
         store: store.clone(),
