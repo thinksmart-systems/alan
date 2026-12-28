@@ -49,6 +49,7 @@ These are accepted plans, not claims of shipped trust modes or daily-use qualifi
 - [ADR-0073 · Workstation Host, high-reach Personal Root and reverse terminal companion](adr/0073-workstation-host-personal-root-and-reverse-terminal.md)
 - [ADR-0074 · Unified Quartermaster package model, first-class desktop app and signed remote distribution](adr/0074-unified-quartermaster-package-model-app-and-signed-distribution.md)
 - [ADR-0075 · App-owned replication over ordinary files](adr/0075-app-owned-replication.md)
+- [ADR-0076 · AlanOS Linux distribution and compositor boundary (proposed)](adr/0076-alan-os-distribution-and-compositor-boundary.md)
 
 ## Current Behavior And Guides
 
