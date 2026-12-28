@@ -51,6 +51,54 @@ fn publish_root_agent_pid(namespace: &alan_kernel::LiveNamespace, pid: impl std:
 }
 
 #[tokio::test]
+async fn one_shot_uses_only_the_explicit_agent_even_when_root_disappears() {
+    let (shell, agents, namespace, _) = stdio_tests::live_root_agent().await;
+    let pid = stdio_tests::bind_independent_session(&shell, &agents).await;
+    let path = format!("/agent/{pid}");
+    let mut attachment = open_stdio_tail_attachment(&shell, &path).await.unwrap();
+    publish_root_agent_pid(&namespace, 0);
+    let task = task("independent task");
+    submit_stdio_task(&shell, &task, &attachment).await.unwrap();
+    assert!(shell.cat("/agent/root/io/input").await.unwrap().is_empty());
+    let input = shell.cat(&format!("{path}/io/input")).await.unwrap();
+    assert!(String::from_utf8_lossy(&input).contains(&task.record.submission_id));
+    let answer = {
+        let waiting = wait_for_stdio_answer_after_submit(
+            &shell,
+            task,
+            &mut attachment,
+            std::future::pending(),
+        );
+        tokio::pin!(waiting);
+        tokio::time::timeout(std::time::Duration::from_millis(10), &mut waiting)
+            .await
+            .expect_err("a missing Root must not end an independent task");
+        let record = correlated_records(
+            br#"{"version":1,"kind":"message","role":"assistant","content":"independent answer"}"#,
+        );
+        shell
+            .write_exclusive(&format!("{path}/machine/tape"), &record)
+            .await
+            .unwrap();
+        shell
+            .write_exclusive(
+                &format!("{path}/machine/ui/events"),
+                &completion(alan_agent_protocol::UiInputStatus::Completed, None),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiting)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(answer.agent_answer(), "independent answer");
+    close_stdio_tails(attachment.tape_tail, attachment.ui_tail)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn one_shot_start_waits_for_initial_root_agent_publication() {
     let (shell, _agent_root, namespace, pid) = stdio_tests::live_root_agent().await;
     publish_root_agent_pid(&namespace, 0);
@@ -70,7 +118,7 @@ async fn one_shot_start_waits_for_initial_root_agent_publication() {
         .unwrap()
         .unwrap();
 
-    assert_eq!(attachment.root_agent_pid, pid.parse::<u64>().unwrap());
+    assert_eq!(attachment.root_agent_pid, Some(pid.parse::<u64>().unwrap()));
     close_stdio_tails(attachment.tape_tail, attachment.ui_tail)
         .await
         .unwrap();
@@ -348,8 +396,14 @@ async fn one_shot_fails_when_final_tape_read_races_root_agent_replacement() {
         (answer, new_pid)
     };
     assert!(answer.to_string().contains("outcome is unknown"));
-    assert_ne!(attachment.root_agent_pid, new_pid.parse::<u64>().unwrap());
-    assert_eq!(attachment.root_agent_pid, old_pid.parse::<u64>().unwrap());
+    assert_ne!(
+        attachment.root_agent_pid,
+        Some(new_pid.parse::<u64>().unwrap())
+    );
+    assert_eq!(
+        attachment.root_agent_pid,
+        Some(old_pid.parse::<u64>().unwrap())
+    );
     close_stdio_tails(attachment.tape_tail, attachment.ui_tail)
         .await
         .unwrap();

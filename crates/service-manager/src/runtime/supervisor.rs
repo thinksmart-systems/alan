@@ -415,7 +415,7 @@ impl SupervisorRuntime {
                 &unit,
                 &template,
                 None,
-                options.external_trigger,
+                &options,
             )
             .await
     }
@@ -446,7 +446,7 @@ impl SupervisorRuntime {
                 &unit,
                 &template,
                 Some(parent_pid),
-                options.external_trigger,
+                &options,
             )
             .await
     }

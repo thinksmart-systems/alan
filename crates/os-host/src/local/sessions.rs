@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use alan_agent_engine::{AgentProcessConfig, TrustPosture};
+use crate::boot::SessionDefaults;
+use alan_agent_engine::{MemoryDomain, TrustPosture, resolve_bound_project};
 use alan_kernel::Pid;
 use alan_service_manager::{HostMountAccess, ServiceManager, SessionLaunchOptions};
 use anyhow::{Context, Result, ensure};
@@ -107,7 +108,7 @@ impl ResumeOperations {
     pub async fn handle(
         &mut self,
         manager: &Arc<ServiceManager>,
-        config: &AgentProcessConfig,
+        config: &SessionDefaults,
         boot: Uuid,
         request: ResumeSessionRequest,
     ) -> LocalResponse {
@@ -130,10 +131,16 @@ impl ResumeOperations {
                 request.project_fingerprint.clone(),
                 request.source_rollout_id.clone(),
             );
-            let result =
-                open_session_inner(manager, config, boot, request.open.clone(), Some(selection))
-                    .await
-                    .map_err(|error| format!("{error:#}"));
+            let result = open_session_inner(
+                manager,
+                config,
+                boot,
+                request.open.clone(),
+                None,
+                Some(selection),
+            )
+            .await
+            .map_err(|error| format!("{error:#}"));
             self.0.insert(request.request_id, (request, result.clone()));
             result
         };
@@ -160,10 +167,23 @@ impl HostCommandPlane {
     /// Open an isolated Agent Process inside the running `alan9` Host with optional per-Process
     /// Host Mount Grants and trust/sandbox posture. Never leaks mounts to `/agent/root` or siblings.
     pub async fn open_session(&self, request: OpenSessionRequest) -> Result<OpenedSession> {
-        self.call(LocalRequest::OpenSession(request))
-            .await?
-            .session
-            .context("Host open_session returned no session metadata")
+        self.open_session_at(request, None).await
+    }
+
+    /// Select an existing project by exact local directory without granting
+    /// filesystem access. Older Hosts must reject this request, not ignore the selector.
+    pub async fn open_session_at(
+        &self,
+        request: OpenSessionRequest,
+        directory: Option<PathBuf>,
+    ) -> Result<OpenedSession> {
+        self.call(match directory {
+            Some(directory) => LocalRequest::OpenProjectSession { directory, request },
+            None => LocalRequest::OpenSession(request),
+        })
+        .await?
+        .session
+        .context("Host open_session returned no session metadata")
     }
 
     /// Continue an exact authorized recording in a distinct Agent Process.
@@ -191,12 +211,13 @@ impl HostCommandPlane {
 
 pub(super) async fn handle_open_session(
     service_manager: &Arc<ServiceManager>,
-    base_process_config: &AgentProcessConfig,
+    defaults: &SessionDefaults,
     boot_id: Uuid,
     request: OpenSessionRequest,
+    directory: Option<PathBuf>,
 ) -> LocalResponse {
     let result =
-        open_session_inner(service_manager, base_process_config, boot_id, request, None).await;
+        open_session_inner(service_manager, defaults, boot_id, request, directory, None).await;
     match result {
         Ok(session) => LocalResponse {
             session: Some(session),
@@ -211,13 +232,14 @@ pub(super) async fn handle_open_session(
 
 async fn open_session_inner(
     service_manager: &Arc<ServiceManager>,
-    base_process_config: &AgentProcessConfig,
+    defaults: &SessionDefaults,
     boot_id: Uuid,
     request: OpenSessionRequest,
+    directory: Option<PathBuf>,
     selection: Option<(String, String)>,
 ) -> Result<OpenedSession> {
     let mut options = SessionLaunchOptions::default();
-    let mut process = base_process_config.clone();
+    let mut process = defaults.process.clone();
     // Independent scoped sessions must not inherit the Root Agent's project ledger/inbox context.
     process.set_project_startup_context(None);
     if let Some(trust_posture) = request.trust_posture {
@@ -253,11 +275,20 @@ async fn open_session_inner(
     if request.external_trigger {
         options = options.with_external_trigger(true);
     }
+    ensure!(
+        directory
+            .as_ref()
+            .is_none_or(|path| path.is_absolute() && request.host_mounts.is_empty()),
+        "project selector requires an absolute directory and no mounts"
+    );
+    let durable = request.ephemeral_rollout == Some(false)
+        && !request.external_trigger
+        && !process.ephemeral_context;
     options = options.with_process(process);
 
     // Validate all requested host mount directories (and saved grant records) before spawning.
     let mut canonical_mounts = Vec::with_capacity(request.host_mounts.len());
-    let mut cwd_covered = deferred_cwd.is_none();
+    let mut cwd_mount = None;
     for spec in request.host_mounts {
         if let Some(grant_id) = spec.saved_grant_id {
             let record = crate::SavedProjectGrantStore::system()?.revalidate_grant(&grant_id)?;
@@ -277,7 +308,7 @@ async fn open_session_inner(
                     dir.is_dir() && dir.starts_with(&record.canonical_path),
                     "invalid saved mount directory"
                 );
-                cwd_covered = true;
+                cwd_mount = Some(dir);
             }
             canonical_mounts.push((
                 record.canonical_path,
@@ -299,13 +330,37 @@ async fn open_session_inner(
         }
     }
 
-    ensure!(cwd_covered, "session cwd requires a matching saved mount");
+    ensure!(
+        deferred_cwd.is_none() || cwd_mount.is_some(),
+        "session cwd requires a matching saved mount"
+    );
+    // GUI supplies the primary project first. A saved cwd may select a
+    // separately bound subdirectory. The CLI selector never installs a grant.
+    let selected = directory
+        .or(cwd_mount)
+        .or_else(|| canonical_mounts.first().map(|m| m.0.clone()));
+    let (mount, backing, project_key) = if durable
+        && let (Some(store), Some(dir)) = (&defaults.store, &selected)
+        && let Some(binding) = resolve_bound_project(&store.projects()?, dir)?
+    {
+        let domain = MemoryDomain::project(&binding.project_key)?;
+        let (mount, path) = crate::boot::open_memory_store(store, &domain)?;
+        (mount, Some(path), Some(binding.project_key))
+    } else {
+        (
+            alan_ap::InProcessTransport::new(Arc::new(alan_ap::reference::MemFs::empty())),
+            None,
+            None,
+        )
+    };
+    options = options.with_session_memory(mount, backing);
     let host_mount = service_manager.host_mount();
     let grants = Arc::new(std::sync::Mutex::new(Vec::new()));
     let scoped = request.ephemeral_rollout == Some(false)
         && !request.external_trigger
         && !canonical_mounts.is_empty();
     if scoped {
+        let product_store = defaults.store.clone().filter(|_| durable);
         let prepared = grants.clone();
         let mounts = host_mount.clone();
         let specs = std::mem::take(&mut canonical_mounts);
@@ -331,9 +386,21 @@ async fn open_session_inner(
                     );
                     mounted.push(grant);
                 }
+                if let (Some(store), Some(dir)) = (&product_store, &selected) {
+                    let current = resolve_bound_project(&store.projects()?, dir)?;
+                    ensure!(
+                        current.map(|binding| binding.project_key) == project_key,
+                        "project binding changed during mount"
+                    );
+                }
                 let ids = mounted.iter().map(|m| m.grant.id.clone()).collect();
                 *prepared.lock().unwrap_or_else(|e| e.into_inner()) = mounted;
-                Ok((serde_json::to_string(&key)?, ids))
+                // Identical mounts need not select the same project. Reject
+                // continuation after a cwd switch or a new binding at the same path.
+                let cwd = selected
+                    .as_deref()
+                    .map(|path| path.as_os_str().as_encoded_bytes());
+                Ok((serde_json::to_string(&(key, cwd, &project_key))?, ids))
             },
             selection,
         );

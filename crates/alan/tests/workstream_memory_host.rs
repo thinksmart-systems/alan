@@ -1,9 +1,13 @@
-//! Each isolated CLI exits before the next starts, sharing one temporary System Store.
-//! Only the writer emits the decision. Check what the model actually receives in the
-//! reader's tool result. Check unrelated model calls too, including memory consolidation.
+//! Each test uses its own temporary System Store, runtime endpoint and loopback model.
+//! Verify the reader's tool result and unrelated model calls, including memory consolidation.
 use std::path::Path;
+use std::process::Stdio;
 use std::time::Duration;
 
+use alan_os_host::{
+    HostCommandPlane, HostEndpointPaths, HostMountAccess, LocalAttachment, OpenSessionRequest,
+    SessionMountSpec,
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -14,21 +18,24 @@ const DECISION: &str = "Publish sapphire releases on Monday";
 const READ_PATH: &str = "/memory/project-memory.md";
 const ROOT_TASK: &str = "Delegate release calendar review";
 
+fn command(home: &Path, project: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_alan"));
+    cmd.current_dir(project)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home)
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("XDG_RUNTIME_DIR", home.join("runtime"))
+        .env("TMPDIR", home)
+        .env("ALAN_NO_UPDATE_CHECK", "1")
+        .kill_on_drop(true);
+    cmd
+}
+
 async fn alan(home: &Path, project: &Path, args: &[&str]) -> Result<String> {
     let output = tokio::time::timeout(
         Duration::from_secs(30),
-        Command::new(env!("CARGO_BIN_EXE_alan"))
-            .current_dir(project)
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("HOME", home)
-            .env("XDG_DATA_HOME", home.join("data"))
-            .env("XDG_RUNTIME_DIR", home.join("runtime"))
-            .env("TMPDIR", home)
-            .env("ALAN_NO_UPDATE_CHECK", "1")
-            .kill_on_drop(true)
-            .args(args)
-            .output(),
+        command(home, project).args(args).output(),
     )
     .await??;
     ensure!(output.status.success(), "{args:?}: {output:?}");
@@ -152,18 +159,17 @@ async fn serve(
 
 async fn run(
     listener: &TcpListener,
-    home: &Path,
-    project: &Path,
     reader: &str,
     allowed: bool,
+    completion: &str,
+    task: impl Future<Output = Result<String>>,
 ) -> Result<Vec<Value>> {
     let mut requests = vec![];
-    let task = alan(home, project, &["--isolated", "-p", ROOT_TASK]);
     tokio::pin!(task);
     loop {
         tokio::select! {
             result = &mut task => {
-                ensure!(result?.contains("root finished"), "incomplete root");
+                ensure!(result?.contains(completion), "missing {completion}");
                 break;
             }
             socket = listener.accept() => {
@@ -185,21 +191,11 @@ fn result_for(requests: &[Value], call: &str) -> Result<Value> {
     )?)
 }
 
-#[tokio::test]
-async fn only_authorized_workstreams_retain_project_memory_across_restarts() -> Result<()> {
-    let temp = tempfile::tempdir_in("/tmp")?;
-    let home = temp.path().join("home");
-    let project = temp.path().join("project");
-    let other = temp.path().join("other");
-    std::fs::create_dir_all(home.join("runtime"))?;
-    for dir in [&project, &other] {
-        std::fs::create_dir_all(dir)?;
-        alan(&home, dir, &["project", "bind"]).await?;
-    }
+async fn model(home: &Path, project: &Path) -> Result<TcpListener> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     alan(
-        &home,
-        &project,
+        home,
+        project,
         &[
             "account",
             "add",
@@ -215,6 +211,21 @@ async fn only_authorized_workstreams_retain_project_memory_across_restarts() -> 
         ],
     )
     .await?;
+    Ok(listener)
+}
+
+#[tokio::test]
+async fn only_authorized_workstreams_retain_project_memory_across_restarts() -> Result<()> {
+    let temp = tempfile::tempdir_in("/tmp")?;
+    let home = temp.path().join("home");
+    let project = temp.path().join("project");
+    let other = temp.path().join("other");
+    std::fs::create_dir_all(home.join("runtime"))?;
+    for dir in [&project, &other] {
+        std::fs::create_dir_all(dir)?;
+        alan(&home, dir, &["project", "bind"]).await?;
+    }
+    let listener = model(&home, &project).await?;
     let mut source = String::new();
     for (dir, name, allowed) in [
         (&project, "review", true),
@@ -222,7 +233,8 @@ async fn only_authorized_workstreams_retain_project_memory_across_restarts() -> 
         (&project, "no-grant", false),
         (&other, "foreign", true),
     ] {
-        let requests = run(&listener, &home, dir, name, allowed).await?;
+        let task = alan(&home, dir, &["--isolated", "-p", ROOT_TASK]);
+        let requests = run(&listener, name, allowed, "root finished", task).await?;
         if name == "review" {
             let writer = result_for(&requests, "writer")?;
             assert_eq!(writer["stream_name"], "writer");
@@ -281,4 +293,206 @@ async fn only_authorized_workstreams_retain_project_memory_across_restarts() -> 
         }
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn independent_sessions_use_their_bound_project_on_one_live_host() -> Result<()> {
+    let temp = tempfile::tempdir_in("/tmp")?;
+    let home = temp.path().join("home");
+    let a = temp.path().join("a");
+    let b = a.join("b");
+    std::fs::create_dir_all(home.join("runtime"))?;
+    let unbound = temp.path().join("unbound");
+    std::fs::create_dir_all(&unbound)?;
+    const B: &str = "Publish amber releases on Tuesday";
+    let mut keys = Vec::new();
+    for (dir, note) in [(&a, DECISION), (&b, B)] {
+        std::fs::create_dir_all(dir)?;
+        let binding: Value =
+            serde_json::from_str(&alan(&home, dir, &["project", "bind", "--json"]).await?)?;
+        let key = binding["project_key"].as_str().context("missing binding")?;
+        keys.push(key.to_owned());
+        alan(
+            &home,
+            dir,
+            &[
+                "memory",
+                "edit",
+                "project-memory.md",
+                "--domain",
+                &format!("project:{key}"),
+                "--content",
+                note,
+            ],
+        )
+        .await?;
+    }
+    assert_ne!(keys[0], keys[1]);
+    alan(
+        &home,
+        &a,
+        &[
+            "host",
+            "grant",
+            "save",
+            "outer",
+            a.to_str().context("project path")?,
+        ],
+    )
+    .await?;
+    let listener = model(&home, &a).await?;
+    let mut host = command(&home, &a)
+        .args(["host", "serve", "--no-auto-mount"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut lines = BufReader::new(host.stdout.take().context("missing host output")?).lines();
+    let line = tokio::time::timeout(Duration::from_secs(30), lines.next_line())
+        .await??
+        .context("missing host ready")?;
+    let ready: Value = serde_json::from_str(&line)?;
+    assert_eq!(ready["type"], "instance_ready");
+    let runtime = Path::new(ready["runtime_dir"].as_str().context("runtime")?);
+    ensure!(runtime.canonicalize()?.starts_with(home.canonicalize()?));
+    let paths = HostEndpointPaths::from_endpoint_dir(runtime)?;
+    let client = HostCommandPlane::new(paths.clone());
+    let shell = alan_shell::Shell::new(LocalAttachment::new(paths.clone()).connect().await?.root);
+    let catalog: Value = serde_json::from_slice(&shell.cat("/mnt/work/catalog").await?)?;
+    assert_eq!(catalog["boot_id"], ready["boot_id"]);
+    assert_eq!(catalog["project_key"], keys[0]);
+    assert_eq!(catalog["root_pid"], ready["root_pid"]);
+
+    let mount_b = |ephemeral| OpenSessionRequest {
+        ephemeral_rollout: Some(ephemeral),
+        host_mounts: vec![SessionMountSpec {
+            host_path: b.clone(),
+            access: HostMountAccess::ReadOnly,
+            saved_grant_id: None,
+            saved_grant_revision: None,
+        }],
+        ..Default::default()
+    };
+    let fingerprint = async |agent: &str| -> Result<String> {
+        let path = format!("{agent}/machine/ui/recovery");
+        let recovery: Value = serde_json::from_slice(&shell.cat(&path).await?)?;
+        Ok(recovery["active_project_fingerprint"]
+            .as_str()
+            .context("missing history fingerprint")?
+            .to_owned())
+    };
+    let mut original = None;
+    #[derive(Debug, Clone, Copy)]
+    enum Via {
+        Mounted,
+        Temporary,
+        Cli,
+        Json,
+        External,
+        Nested,
+        Root,
+    }
+    use Via::*;
+    // The CLI selects by cwd without mounting it. A scoped client can also explicitly
+    // mount B. Neither route should inherit A, or change what the live Root sees.
+    let prompt = child_task("attached");
+    for (via, dir, expected) in [
+        (Mounted, &b, Some(B)),
+        (Temporary, &b, None),
+        (Cli, &a, Some(DECISION)),
+        (Cli, &b, Some(B)),
+        (Json, &b, Some(B)),
+        (External, &b, None),
+        (Nested, &b, Some(B)),
+        (Cli, &unbound, None),
+        (Cli, &a, Some(DECISION)),
+        (Root, &a, Some(DECISION)),
+    ] {
+        let task = async {
+            match via {
+                Cli => alan(&home, dir, &["-p", &prompt]).await,
+                Json => alan(&home, dir, &["--json", "-p", &prompt]).await,
+                Root => send_prompt(&shell, "/agent/root", &prompt).await,
+                Mounted | Temporary | External | Nested => {
+                    let mut open = mount_b(matches!(via, Temporary));
+                    open.external_trigger = matches!(via, External);
+                    if matches!(via, Nested) {
+                        open.cwd = Some("/mnt/grants/outer/b".into());
+                        let mount = &mut open.host_mounts[0];
+                        mount.host_path = a.clone();
+                        mount.saved_grant_id = Some("outer".into());
+                        mount.access = HostMountAccess::ReadWrite;
+                    }
+                    let session = client.open_session(open).await?;
+                    assert_eq!(session.boot_id.to_string(), ready["boot_id"]);
+                    if matches!(via, Mounted) {
+                        original = Some(fingerprint(&session.agent_path).await?);
+                    }
+                    let output = send_prompt(&shell, &session.agent_path, &prompt).await?;
+                    client.close_session(session.pid).await?;
+                    Ok(output)
+                }
+            }
+        };
+        let requests = run(&listener, "attached", true, "reader finished", task)
+            .await
+            .with_context(|| format!("{via:?} in {dir:?}"))?;
+        let result = result_for(&requests, "inspect")?;
+        assert_eq!(
+            result["success"],
+            expected.is_some(),
+            "{via:?} {dir:?}: {result}"
+        );
+        if let Some(note) = expected {
+            assert_eq!(result["path"], READ_PATH);
+            assert!(
+                result["content"].as_str().is_some_and(|s| s.contains(note)),
+                "{via:?} {dir:?}: {result}"
+            );
+        }
+        let body = serde_json::to_string(&requests)?;
+        for note in [DECISION, B] {
+            if expected != Some(note) {
+                assert!(!body.contains(note), "{via:?} {dir:?} received {note}");
+            }
+        }
+        assert_eq!(paths.read_status()?.boot_id.to_string(), ready["boot_id"]);
+    }
+    // Rebinding the exact same directory must not restore the old project's history.
+    alan(&home, &b, &["project", "unbind"]).await?;
+    let rebound: Value =
+        serde_json::from_str(&alan(&home, &b, &["project", "bind", "--json"]).await?)?;
+    assert_ne!(
+        rebound["project_key"]
+            .as_str()
+            .context("missing new binding")?,
+        keys[1]
+    );
+    let fresh = client.open_session(mount_b(false)).await?;
+    assert_ne!(
+        fingerprint(&fresh.agent_path).await?,
+        original.context("missing previous history")?
+    );
+    client.close_session(fresh.pid).await?;
+    drop(host.stdin.take());
+    ensure!(
+        tokio::time::timeout(Duration::from_secs(15), host.wait())
+            .await??
+            .success()
+    );
+    Ok(())
+}
+
+async fn send_prompt(shell: &alan_shell::Shell, agent: &str, prompt: &str) -> Result<String> {
+    let mut output = shell.tail(&format!("{agent}/io/output")).await?;
+    shell
+        .write(&format!("{agent}/io/input"), prompt.as_bytes())
+        .await?;
+    let mut contents = String::new();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !contents.contains("reader finished") {
+            contents.push_str(&String::from_utf8(output.read(4096).await?)?);
+        }
+        Ok::<_, anyhow::Error>(contents)
+    })
+    .await?
 }

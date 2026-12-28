@@ -149,7 +149,7 @@ impl LocalEntryService {
         Arc::new(MountFs::from_live_namespace(namespace))
     }
 
-    /// Project existing mounts read-only and replace only the Agent view.
+    /// Project read-only mounts and bind automation to the selected Agent.
     pub async fn namespace_for_automation(
         &self,
         process: &str,
@@ -166,6 +166,30 @@ impl LocalEntryService {
             )
             .map_err(|_| ErrorCode::NoAccess)?;
         let (view, connection) = root.automation_view(process, initial).await?;
+        if process != "root" {
+            // The login namespace carries Root's store and the human multi-domain browser.
+            // A scoped attachment may read only its Process's own Memory Store.
+            let memory = alan_agent_engine::MEMORY_STORE_MOUNT;
+            for (path, _) in mounts {
+                let mount = std::path::Path::new(&path);
+                if mount.starts_with(memory) || mount.starts_with("/mnt/mem") {
+                    ns.unmount(&path);
+                }
+            }
+            let pid = Pid::new(process.parse().map_err(|_| ErrorCode::NotFound)?);
+            if let Some(target) = self.procfs.live_namespace(pid).await
+                && let Ok(store) =
+                    target
+                        .snapshot()
+                        .project_mounts([("/", memory, Access::ReadOnly)])
+            {
+                ns.mount(
+                    memory,
+                    alan_ap::InProcessTransport::new(Arc::new(MountFs::new(store))),
+                    Access::ReadOnly,
+                );
+            }
+        }
         ns.unmount("/agent");
         ns.mount(
             "/agent",
@@ -498,6 +522,10 @@ fn qid(node: &Node) -> Qid {
         path: hasher.finish(),
     }
 }
+
+#[cfg(test)]
+#[path = "local_entry/automation_tests.rs"]
+mod automation_tests;
 
 #[cfg(test)]
 mod tests {

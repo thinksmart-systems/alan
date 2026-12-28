@@ -9,13 +9,13 @@ use serde::Serialize;
 use super::app::humanize_protocol_message;
 use super::file_surface::{
     TapeRecordV1, action_ids_from_events, action_title, read_action_snapshot,
-    read_latest_pending_request, write_agent_input, write_machine_ctl,
+    read_latest_pending_request, write_machine_ctl,
 };
 use super::resume_picker::{HISTORY_CATALOG_PATH, RolloutHistoryCatalogView};
 use super::stdio_completion;
 use super::stdio_runner::{
     StdioTaskSnapshot, StdioTaskWaitContext, finish_stdio_task_if_ready,
-    probe_root_agent_attachment,
+    probe_root_agent_attachment, submit_stdio_task,
 };
 use super::tail::{
     StdioTailAttachment, close_stdio_tails, open_stdio_tail_attachment, tail_with_history,
@@ -122,7 +122,7 @@ pub async fn run_stdio_task_with_options(
                     error_code: "ATTACHMENT_FAILED",
                     message: msg.clone(),
                     remediation: Some(
-                        "Ensure the Alan instance is running and `/agent/root` is reachable.",
+                        "Ensure the Alan instance is running and the selected Agent is reachable.",
                     ),
                 })
                 .await;
@@ -236,13 +236,7 @@ async fn wait_for_stdio_json_answer_with_emitter(
     interrupt: impl Future<Output = Result<()>>,
     emitter: &mut JsonEventEmitter<'_>,
 ) -> Result<i32> {
-    write_agent_input(
-        shell,
-        "/agent/root",
-        Some(attachment.root_agent_pid),
-        &task.record,
-    )
-    .await?;
+    submit_stdio_task(shell, &task, attachment).await?;
 
     tokio::pin!(interrupt);
     let mut tape_pending = Vec::new();
@@ -392,11 +386,7 @@ async fn wait_for_stdio_json_answer_with_emitter(
                     break Err(anyhow::anyhow!("Agent input cancellation requested"));
                 }
                 if snapshot.completion.is_none() && snapshot.waiting_for_response {
-                    let yield_event = inspect_pending_yield_request(
-                        shell,
-                        &attachment.agent_process_path,
-                    )
-                    .await;
+                    let yield_event = inspect_pending_yield_request(shell, attachment).await;
                     break Ok(yield_event);
                 }
                 stdio_completion::refresh_answer_after_completion(
@@ -554,9 +544,10 @@ async fn wait_for_stdio_json_answer_with_emitter(
 
 async fn inspect_pending_yield_request(
     shell: &alan_shell::Shell,
-    agent_path: &str,
+    attachment: &StdioTailAttachment,
 ) -> JsonTurnOutcome {
-    let rollout_id = read_current_rollout_id(shell).await;
+    let agent_path = &attachment.agent_process_path;
+    let rollout_id = read_current_rollout_id(shell, attachment).await;
     if let Ok(Some(req)) = read_latest_pending_request(shell, agent_path).await {
         let parsed = serde_json::from_str::<serde_json::Value>(&req.options).ok();
         let options = parsed
@@ -588,12 +579,22 @@ async fn inspect_pending_yield_request(
     }
 }
 
-async fn read_current_rollout_id(shell: &alan_shell::Shell) -> Option<String> {
-    let bytes = shell.cat(HISTORY_CATALOG_PATH).await.ok()?;
-    let catalog: RolloutHistoryCatalogView = serde_json::from_slice(&bytes).ok()?;
-    catalog
-        .current_rollout_id
-        .filter(|id| !id.trim().is_empty())
+async fn read_current_rollout_id(
+    shell: &alan_shell::Shell,
+    target: &StdioTailAttachment,
+) -> Option<String> {
+    let id = if target.root_agent_pid.is_some() {
+        let bytes = shell.cat(HISTORY_CATALOG_PATH).await.ok()?;
+        let catalog: RolloutHistoryCatalogView = serde_json::from_slice(&bytes).ok()?;
+        catalog.current_rollout_id?
+    } else {
+        // A one-shot Process may have a recording without a mounted project history.
+        let path = format!("{}/machine/ui/continuity", target.agent_process_path);
+        let bytes = shell.cat(&path).await.ok()?;
+        let view: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        view["runtime"]["recording"].as_str()?.to_owned()
+    };
+    (!id.trim().is_empty()).then_some(id)
 }
 
 async fn emit_utf8_text_delta(
@@ -830,16 +831,25 @@ mod tests {
 
     #[tokio::test]
     async fn json_mode_yield_emits_yield_requested_and_returns_exit_code_42() {
+        check_json_yield(false).await;
+        check_json_yield(true).await;
+    }
+
+    async fn check_json_yield(independent: bool) {
         use super::super::stdio_tests;
         use alan_agent_protocol::UiActivitySnapshot;
         use alan_ap::FileServer;
 
         assert_eq!(YIELD_EXIT_CODE, 42);
-        let (shell, agent_root, _, pid) = stdio_tests::live_root_agent().await;
+        let (shell, agent_root, _, root_pid) = stdio_tests::live_root_agent().await;
+        let pid = if independent {
+            stdio_tests::bind_independent_session(&shell, &agent_root).await
+        } else {
+            root_pid
+        };
         let path = format!("/agent/{pid}");
-        let mut attachment = super::super::tail::open_stdio_tail_attachment(&shell, "/agent/root")
-            .await
-            .unwrap();
+        let target = if independent { &path } else { "/agent/root" };
+        let mut attachment = open_stdio_tail_attachment(&shell, target).await.unwrap();
 
         let fid = alan_ap::Fid::new(910_001);
         agent_root
@@ -857,21 +867,16 @@ mod tests {
         let req_id = String::from_utf8(agent_root.read(fid, 0, 4096).await.unwrap()).unwrap();
         agent_root.clunk(fid).await.unwrap();
         let req_path = format!("{path}/requests/{}", req_id.trim());
-        shell
-            .write(&format!("{req_path}/kind"), b"confirmation")
-            .await
-            .unwrap();
-        shell
-            .write(&format!("{req_path}/prompt"), b"Approve deployment?")
-            .await
-            .unwrap();
-        shell
-            .write(
-                &format!("{req_path}/options"),
-                br#"{"options":["approve","deny"]}"#,
-            )
-            .await
-            .unwrap();
+        for (field, value) in [
+            ("kind", "confirmation"),
+            ("prompt", "Approve deployment?"),
+            ("options", r#"{"options":["approve","deny"]}"#),
+        ] {
+            shell
+                .write(&format!("{req_path}/{field}"), value.as_bytes())
+                .await
+                .unwrap();
+        }
 
         let task = StdioTaskWaitContext::new("deploy").unwrap();
         let mut activity = UiActivitySnapshot::paused(None);
@@ -908,6 +913,10 @@ mod tests {
         assert_eq!(code, YIELD_EXIT_CODE);
         assert_eq!(recorded_events.len(), 2, "{:?}", recorded_events);
         assert_eq!(recorded_events[0]["type"], "yield_requested");
+        if independent {
+            assert_eq!(recorded_events[0]["rollout_id"], "session-rollout");
+            assert!(shell.cat("/agent/root/io/input").await.unwrap().is_empty());
+        }
         assert_eq!(recorded_events[0]["request_id"], req_id.trim());
         assert_eq!(recorded_events[0]["kind"], "confirmation");
         assert_eq!(recorded_events[0]["prompt"], "Approve deployment?");

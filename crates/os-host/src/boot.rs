@@ -22,6 +22,11 @@ mod workstation;
 use crate::paths::{HostStorePaths, SystemStorePaths};
 use crate::{SecretStore, apply_profile_to_config};
 
+pub(crate) struct SessionDefaults {
+    pub process: AgentProcessConfig,
+    pub store: Option<SystemStorePaths>,
+}
+
 /// Host-supplied adapters and durable bindings needed by Service Manager.
 pub struct HostBootConfig {
     service_manager: ServiceManagerConfig,
@@ -533,8 +538,14 @@ impl HostBootConfig {
         self.owner_kind
     }
 
-    pub(crate) fn base_process_config(&self) -> AgentProcessConfig {
-        self.service_manager.process.clone()
+    pub(crate) fn session_defaults(&self) -> SessionDefaults {
+        SessionDefaults {
+            process: self.service_manager.process.clone(),
+            store: self
+                .product_store
+                .clone()
+                .filter(|_| !self.ephemeral_rollout),
+        }
     }
 
     /// Configure a dedicated Connection profile for Guardian escalation reviews.
@@ -821,18 +832,26 @@ fn bind_memory(
     process: &mut AgentProcessConfig,
     domain: &MemoryDomain,
 ) -> Result<()> {
-    let path = system_store.memory_store_for_domain(domain)?;
-    std::fs::create_dir_all(&path).context("failed to prepare Memory Store backing")?;
-    let fs = alan_hostfs::HostDirFs::new(&path, alan_hostfs::HostDirAccess::ReadWrite)
-        .context("failed to open Memory Store backing")?;
+    let (transport, path) = open_memory_store(system_store, domain)?;
     launch.namespace.mount(
         alan_agent_engine::MEMORY_STORE_MOUNT,
-        InProcessTransport::new(Arc::new(fs)),
+        transport,
         Access::ReadWrite,
     );
     process.memory_store_backing = Some(path);
     process.goals_dir = system_store.service("goals").ok();
     Ok(())
+}
+
+pub(crate) fn open_memory_store(
+    system_store: &SystemStorePaths,
+    domain: &MemoryDomain,
+) -> Result<(InProcessTransport, std::path::PathBuf)> {
+    let path = system_store.memory_store_for_domain(domain)?;
+    std::fs::create_dir_all(&path).context("failed to prepare Memory Store backing")?;
+    let fs = alan_hostfs::HostDirFs::new(&path, alan_hostfs::HostDirAccess::ReadWrite)
+        .context("failed to open Memory Store backing")?;
+    Ok((InProcessTransport::new(Arc::new(fs)), path))
 }
 
 fn prepare_root_launch(

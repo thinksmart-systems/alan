@@ -1,5 +1,4 @@
 use super::app::FileBackedEvent;
-use alan_agent_protocol::UiActivitySnapshot;
 use anyhow::{Context, Result, anyhow, bail};
 
 // ponytail: two 250ms retries cap initial readiness wait at 500ms.
@@ -62,10 +61,21 @@ pub(super) fn spawn_root_agent_pid_refresh(
     })
 }
 
-pub(super) async fn wait_for_root_agent_activity(
+async fn wait_for_stdio_target(
     shell: &alan_shell::Shell,
-    root_agent_path: &str,
-) -> Result<(u64, UiActivitySnapshot)> {
+    agent_path: &str,
+) -> Result<(Option<u64>, String)> {
+    if agent_path != "/agent/root" {
+        let pid = agent_path
+            .strip_prefix("/agent/")
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|pid| *pid > 0)
+            .context("one-shot tasks require /agent/root or /agent/<pid>")?;
+        let path = format!("/agent/{pid}");
+        anyhow::ensure!(path == agent_path, "invalid Agent Process path");
+        super::file_surface::read_activity_snapshot(shell, &path).await?;
+        return Ok((None, path));
+    }
     let mut last_activity_error = None;
     let mut pinned_pid = None;
     for attempt in 0..ROOT_AGENT_ATTACH_ATTEMPTS {
@@ -84,23 +94,19 @@ pub(super) async fn wait_for_root_agent_activity(
             continue;
         };
         pinned_pid = Some(pid);
-        let Some(agent_process_path) = root_agent_path_for_pid(root_agent_path, pid) else {
-            bail!("one-shot tasks require the /agent/root path");
-        };
+        let agent_process_path = format!("/agent/{pid}");
         let activity =
-            match super::file_surface::read_activity_snapshot(shell, &agent_process_path).await {
-                Ok(activity) => activity,
-                Err(error) => {
-                    require_root_agent_pid(shell, pid).await?;
-                    last_activity_error = Some(error.context("read Agent activity failed"));
-                    if attempt + 1 < ROOT_AGENT_ATTACH_ATTEMPTS {
-                        tokio::time::sleep(ROOT_AGENT_ATTACH_RETRY_DELAY).await;
-                    }
-                    continue;
+            super::file_surface::read_activity_snapshot(shell, &agent_process_path).await;
+        require_root_agent_pid(shell, pinned_pid).await?;
+        match activity {
+            Ok(_) => return Ok((pinned_pid, agent_process_path)),
+            Err(error) => {
+                last_activity_error = Some(error.context("read Agent activity failed"));
+                if attempt + 1 < ROOT_AGENT_ATTACH_ATTEMPTS {
+                    tokio::time::sleep(ROOT_AGENT_ATTACH_RETRY_DELAY).await;
                 }
-            };
-        require_root_agent_pid(shell, pid).await?;
-        return Ok((pid, activity));
+            }
+        }
     }
     if let Some(error) = last_activity_error {
         return Err(error);
@@ -200,7 +206,8 @@ fn is_root_agent_path(path: &str) -> bool {
 }
 
 pub(super) struct StdioTailAttachment {
-    pub(super) root_agent_pid: u64,
+    // Only an attachment requested through /agent/root tracks its publication.
+    pub(super) root_agent_pid: Option<u64>,
     pub(super) agent_process_path: String,
     pub(super) tape_tail: alan_shell::Tail,
     pub(super) ui_tail: alan_shell::Tail,
@@ -208,11 +215,9 @@ pub(super) struct StdioTailAttachment {
 
 pub(super) async fn open_stdio_tail_attachment(
     shell: &alan_shell::Shell,
-    root_agent_path: &str,
+    agent_path: &str,
 ) -> Result<StdioTailAttachment> {
-    let (root_agent_pid, _) = wait_for_root_agent_activity(shell, root_agent_path).await?;
-    let agent_process_path = root_agent_path_for_pid(root_agent_path, root_agent_pid)
-        .ok_or_else(|| anyhow!("one-shot tasks require the /agent/root path"))?;
+    let (root_agent_pid, agent_process_path) = wait_for_stdio_target(shell, agent_path).await?;
     for attempt in 0..ROOT_AGENT_ATTACH_ATTEMPTS {
         require_root_agent_pid(shell, root_agent_pid).await?;
         let (tape_tail, _) =
@@ -256,7 +261,7 @@ pub(super) async fn open_stdio_tail_attachment(
         }
         return Ok(attachment);
     }
-    bail!("Root Agent streams are unavailable")
+    bail!("Agent streams are unavailable")
 }
 
 pub(super) async fn require_stdio_attachment_current(
@@ -266,8 +271,8 @@ pub(super) async fn require_stdio_attachment_current(
     require_root_agent_pid(shell, attachment.root_agent_pid).await
 }
 
-async fn require_root_agent_pid(shell: &alan_shell::Shell, pid: u64) -> Result<()> {
-    if current_root_agent_pid(shell).await? != Some(pid) {
+async fn require_root_agent_pid(shell: &alan_shell::Shell, pid: Option<u64>) -> Result<()> {
+    if root_agent_pid_changed(shell, pid).await? {
         bail!("Root Agent changed or disappeared; task outcome is unknown")
     }
     Ok(())
