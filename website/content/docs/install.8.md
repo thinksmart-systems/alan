@@ -15,7 +15,8 @@ install - install and update the standalone `alan` binary
 ```text
 curl -fsSL https://alanworks.app/install.sh | sh
 curl -fsSL https://alanworks.app/install.sh | sh -s -- [--channel stable|beta]
-     [--version VER] [--install-dir DIR] [--force] [--dry-run] [--no-modify-path]
+     [--version VER] [--install-dir DIR] [--app-dir DIR] [--app|--no-app]
+     [--force] [--dry-run] [--no-modify-path]
 
 alan update [--check] [--json] [--channel stable|beta] [--version VER] [--force]
 alan update channel [stable|beta]
@@ -23,10 +24,12 @@ alan update channel [stable|beta]
 
 ## DESCRIPTION
 
-`install.sh` is pure POSIX `sh`. It installs only the standalone `alan` binary,
-by default into `~/.local/bin`. It verifies the archive's SHA-256 before
+`install.sh` is pure POSIX `sh`. It verifies the archive's SHA-256 before
 unpacking or replacing anything, never touches System Store or Host Store data,
-and starts no background services.
+and starts no background services. On macOS Apple Silicon, when a release
+publishes `Alan.app`, it installs `Alan.app` into `/Applications` (or
+`~/Applications`) and links `alan` into `~/.local/bin`; pass `--no-app` to
+install only the standalone `alan` binary.
 
 After installing:
 
@@ -79,7 +82,13 @@ when an update is available. Piped runs and `--ephemeral` skip it.
 : Install a specific version, `0.1.0` or `v0.1.0`.
 
 `--install-dir DIR` (`ALAN_INSTALL_DIR`)
-: Destination directory.
+: Destination directory for the `alan` binary or symlink.
+
+`--app-dir DIR` (`ALAN_APP_DIR`)
+: Destination directory for `Alan.app` (default `/Applications` or `~/Applications`).
+
+`--app` / `--no-app` (`ALAN_NO_APP=1`)
+: Require or skip installing `Alan.app` on platforms that publish an app bundle.
 
 `--force` (`ALAN_INSTALL_FORCE=1`)
 : Overwrite an unowned or modified `alan`.

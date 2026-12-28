@@ -7,6 +7,22 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 ## [Unreleased]
 
+## [0.1.15] - 2026-12-26
+
+### Added
+
+- Add canonical single-instance OS Host, Iroh remote aP transport (`/srv/remote-access`, `/mnt/peer`, `/mnt/term`), and Alan Anywhere iOS (`#1494`, `#1507`, `#1508`).
+- Add Workstation Host & persistent Local VM with Secret Guard, taint gate, JIT leases, `/mnt/desktop`, and `/mnt/browser` (`#1530`, `#1531`, `#1536`, `#1539`).
+- Expand remote peer & workstation integration with single-host `Alan.app` consolidation (`#1506`), bidirectional reverse terminal mounts (`#1517`, `#1545`), `/mnt/desktop` (`#1537`), JIT read-only leases (`#1543`), VM placement UI (`#1567`), headless Linux `browserfs` (`#1580`), and iOS Liquid Glass + QR pairing (`#1557`, `#1560`, `#1562`).
+- Upgrade `Alan.app` with native Linux/Wayland support (`#1541`, `#1546`), unified Activity Shelf with typing-guarded approvals (`#1574`, `#1575`, `#1589`), composer Draft/Live parity and Zone 1 chips (`#1573`, `#1578`), primary-Mac Companion overlay (`#1566`), model pools and per-turn routing (`#1500`–`#1504`, `#1522`), and the two-gear pixel rabbit mascot (`#1572`).
+- Add System 1 pre-turn memory routing (`#1505`, `#1516`), contrastive reflection and probing (`#1493`, `#1498`), owner-verified goals (`#1529`), `/agent/<pid>/machine/identity` (`#1579`), and zero-rebuild beta-to-stable release promotion (`#1596`).
+
+### Fixed
+
+- Remediate security audit findings with 7-layer hardening, Chromium isolation, and unified ThinkSmart FS integration (`#1581`), unblock `pnpm` under macOS Seatbelt via `XDG_CONFIG_HOME` (`#1577`), and gate TUI attach behind `cfg(feature = "tui")` (`#1570`).
+- Raise default `max_tokens` to `65536` with reasoning-exhausted recovery (`#1558`), wire HTTP 429 rate-limit backoff (`#1553`), retain early corrections across compactions (`#1525`), and recover empty model stops, shared cooldowns, and late steering (`#1487`, `#1512`).
+- Upgrade toolchain to Rust `1.101.0`, NSH `0.11.0`, and `nsh-ui-sdk v0.19.0`, accelerate change-aware verification gates, and isolate `GIT_*` env vars in hook tests (`#1586`, `#1592`, `#1593`).
+
 ## [0.1.14] - 2026-12-22
 
 ### Added
