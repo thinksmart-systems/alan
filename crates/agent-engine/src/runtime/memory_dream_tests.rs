@@ -22,6 +22,7 @@ fn write_jsonl(path: &Path, items: &[RolloutItem]) {
 fn sample_meta(rollout_id: &str, started_at: &str) -> RolloutItem {
     RolloutItem::AgentMachineMeta(AgentMachineMeta {
         rollout_id: rollout_id.to_string(),
+        memory_store_id: None,
         process_path: "/agent/root".to_string(),
         started_at: started_at.to_string(),
         cwd: "/project".to_string(),

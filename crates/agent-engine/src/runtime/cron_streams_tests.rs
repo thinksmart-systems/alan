@@ -137,6 +137,7 @@ async fn cron_stream_compacts_over_threshold_enforces_budget_and_pauses_on_conse
     // Create a real rollout checkpoint exceeding 150 tokens.
     let ckpt_path = temp.path().join("triage-ckpt.jsonl");
     let meta = RolloutItem::AgentMachineMeta(AgentMachineMeta {
+        memory_store_id: None,
         rollout_id: "triage-ckpt".to_string(),
         process_path: "/proc/1".to_string(),
         cwd: repo_dir.display().to_string(),

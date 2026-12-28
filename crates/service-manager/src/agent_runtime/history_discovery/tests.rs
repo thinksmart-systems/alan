@@ -7,6 +7,7 @@ use crate::temporary_store::test_stores;
 
 fn meta_line(rollout_id: &str, cwd: &str, started_at: &str) -> String {
     serde_json::to_string(&RolloutItem::AgentMachineMeta(AgentMachineMeta {
+        memory_store_id: None,
         rollout_id: rollout_id.to_string(),
         process_path: "/proc/1".to_string(),
         started_at: started_at.to_string(),

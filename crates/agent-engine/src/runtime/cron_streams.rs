@@ -439,13 +439,12 @@ pub async fn maybe_compact_rollout_checkpoint(
     if !matches!(items.first(), Some(RolloutItem::AgentMachineMeta(_))) {
         return Ok((None, None));
     }
-    let (mut machine, _) = AgentMachine::load_from_rollout_with_recorder_cwd(
+    let (mut machine, _) = AgentMachine::load_from_rollout_with_recorder_options(
         &path_buf,
         "/proc/cron",
         "cron",
         None,
-        None,
-        None,
+        crate::rollout::RecorderOptions::default(),
         false,
     )
     .await?;

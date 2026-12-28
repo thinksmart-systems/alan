@@ -147,13 +147,16 @@ async fn reset_session_via_machine_ctl_unpauses_clears_tape_and_rotates_rollout(
 
     let mut core =
         crate::Config::for_openai_chat_completions_compatible("sk-test", None, Some("test-model"));
-    core.memory.enabled = false;
+    let memory = temp.path().join("memory");
+    core.memory.enabled = true;
     core.streaming_mode = crate::config::StreamingMode::Off;
     let capabilities = crate::provider_capabilities_for_config(&core);
     let mut runtime = spawn_with_namespace_environment(
         AgentProcessConfig {
             agent_config: crate::AgentConfig::from(core),
             store_bindings: Some(stores.clone()),
+            memory_store_bound: true,
+            memory_store_backing: Some(memory.clone()),
             recovery_rollout_path: Some(initial_rollout_path.clone()),
             ..Default::default()
         },
@@ -162,7 +165,12 @@ async fn reset_session_via_machine_ctl_unpauses_clears_tape_and_rotates_rollout(
         capabilities,
     )
     .unwrap();
-    runtime.wait_until_ready().await.unwrap();
+    let recovered = runtime
+        .wait_until_ready()
+        .await
+        .unwrap()
+        .rollout_path
+        .unwrap();
 
     let paused: UiActivitySnapshot =
         serde_json::from_slice(&shell.cat("/agent/2/machine/ui/activity").await.unwrap()).unwrap();
@@ -203,12 +211,23 @@ async fn reset_session_via_machine_ctl_unpauses_clears_tape_and_rotates_rollout(
         .filter_map(|entry| entry.ok().map(|e| e.path()))
         .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
         .collect::<Vec<_>>();
-    assert!(
-        rollout_files.len() >= 2 && rollout_files.iter().any(|p| p != &initial_rollout_path),
-        "reset-session must create a distinct rollout file: {rollout_files:?}"
-    );
-
     runtime.shutdown().await.unwrap();
+    let reset = rollout_files
+        .iter()
+        .find(|p| **p != initial_rollout_path && **p != recovered)
+        .expect("reset-session must create a distinct rollout file");
+    for (path, expected) in [
+        (&recovered, None),
+        (reset, Some(crate::rollout::memory_store_id(&memory))),
+    ] {
+        let history = crate::rollout::RolloutRecorder::load_history(path)
+            .await
+            .unwrap();
+        let Some(crate::rollout::RolloutItem::AgentMachineMeta(meta)) = history.first() else {
+            panic!("missing rollout header");
+        };
+        assert_eq!(meta.memory_store_id, expected);
+    }
 }
 
 #[tokio::test]

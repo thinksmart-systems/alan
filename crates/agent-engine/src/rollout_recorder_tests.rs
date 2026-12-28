@@ -537,7 +537,13 @@ async fn first_history_scan_can_only_see_an_owned_initialized_recorder() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("rollout-first.jsonl");
     let open = |id| {
-        RolloutRecorder::new_with_rollout_path(id, "/proc/8", "model", path.clone(), None, None)
+        RolloutRecorder::new_with_rollout_path(
+            id,
+            "/proc/8",
+            "model",
+            path.clone(),
+            RecorderOptions::default(),
+        )
     };
     let opening = open("first");
     tokio::pin!(opening);

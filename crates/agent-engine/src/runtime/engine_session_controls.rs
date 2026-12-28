@@ -195,8 +195,15 @@ impl RuntimeSubmissionQueues {
                 &state.process_path(),
                 &effective_model,
                 rollouts_dir,
-                rollout_cwd,
-                reasoning_effort,
+                crate::rollout::RecorderOptions {
+                    cwd: rollout_cwd,
+                    reasoning_effort,
+                    memory_store_id: state
+                        .runtime_config
+                        .memory_store_backing
+                        .as_deref()
+                        .map(crate::rollout::memory_store_id),
+                },
             )
             .await
         {

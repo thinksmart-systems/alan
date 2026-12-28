@@ -25,6 +25,7 @@ fn write_rollout_jsonl(path: &std::path::Path, id: &str, started_at: &str, conte
     let items = [
         RolloutItem::AgentMachineMeta(AgentMachineMeta {
             rollout_id: id.to_string(),
+            memory_store_id: None,
             process_path: "/proc/1".to_string(),
             started_at: started_at.to_string(),
             cwd: "/".to_string(),
