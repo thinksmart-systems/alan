@@ -96,6 +96,7 @@ pub(super) async fn initialize_agent_machine(
         warnings,
     );
     metadata.resumed_from_rollout_id = machine.resumed_from_rollout_id.clone();
+    metadata.recovered_unknown_effects = machine.has_unknown_effects();
     metadata.evaluation_observation = machine.evaluation_observation.clone();
     Ok(AgentMachineStartupOutcome { metadata, machine })
 }

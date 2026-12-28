@@ -87,6 +87,7 @@ async fn live_host_iroh_remote_access_full_lifecycle_and_transitive_revocation()
         .expect("enable remote reachability backed by real RemoteAccessService");
     assert!(!info.node_id.is_empty());
 
+    let original_boot = host.status().boot_id.to_string();
     let remote_service = host
         .remote_access_service()
         .expect("real RemoteAccessService must be active after enable_remote_reachability");
@@ -175,6 +176,32 @@ async fn live_host_iroh_remote_access_full_lifecycle_and_transitive_revocation()
         .await
         .expect("ls /agent/root over remote namespace");
     assert!(!root_entries.is_empty());
+
+    // Use the same independent identity reads as the mobile client. A reattached
+    // transport must resolve the live Process again before showing a verdict.
+    async fn observe(shell: &Shell, expected_boot: &str) -> String {
+        let boot =
+            String::from_utf8(shell.cat("/proc/host/boot_id").await.expect("remote boot")).unwrap();
+        assert_eq!(boot.trim(), expected_boot);
+        let pid = String::from_utf8(
+            shell
+                .cat("/mnt/service-manager/units/root-agent/pid")
+                .await
+                .expect("root PID"),
+        )
+        .unwrap();
+        let agent = format!("/agent/{}", pid.trim());
+        let bytes = shell
+            .cat(&format!("{agent}/machine/ui/continuity"))
+            .await
+            .expect("remote observation");
+        let observation =
+            alan_agent_protocol::continuity::Observation::parse(&bytes, boot.trim(), &agent)
+                .expect("same Host and Process");
+        assert!(observation.summary(false, None)[4].contains("Reconnect"));
+        agent
+    }
+    let observed_agent = observe(&remote_shell, &original_boot).await;
 
     // Remote entry /proc must preserve live AgentRuntimeService + ToolProcessRunner (not None, None).
     let runner_probe = remote_shell
@@ -273,6 +300,11 @@ async fn live_host_iroh_remote_access_full_lifecycle_and_transitive_revocation()
         lease_id
     );
 
+    assert_eq!(
+        observe(&reattached_shell, &original_boot).await,
+        observed_agent
+    );
+
     // 7. Revoke peer -> removes allowlist, drops active QUIC stream, kills entire transitive lineage.
     let report = command_plane
         .revoke_remote_peer("travel-air")
@@ -318,6 +350,12 @@ async fn live_host_iroh_remote_access_full_lifecycle_and_transitive_revocation()
         matches!(post_revoke, Ok(Err(_)) | Err(_)),
         "active QUIC aP stream must drop immediately after revocation"
     );
+
+    let evidence = format!("{observed_agent}/machine/ui/continuity");
+    assert!(!matches!(
+        tokio::time::timeout(Duration::from_secs(2), reattached_shell.cat(&evidence)).await,
+        Ok(Ok(_))
+    ));
 
     // Subsequent reconnect attempt from revoked peer must fail closed.
     assert!(

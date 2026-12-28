@@ -76,6 +76,76 @@ mod option_trust_posture_serde {
     }
 }
 
+/// An explicit selection from an independent Process. Old Hosts reject this operation.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResumeSessionRequest {
+    pub boot_id: Uuid,
+    pub request_id: Uuid,
+    pub source_rollout_id: String,
+    pub project_fingerprint: String,
+    #[serde(flatten)]
+    pub open: OpenSessionRequest,
+}
+
+type Outcome = std::result::Result<OpenedSession, String>;
+#[derive(Default)]
+pub(super) struct ResumeOperations(
+    std::collections::HashMap<Uuid, (ResumeSessionRequest, Outcome)>,
+);
+
+impl ResumeOperations {
+    pub fn lookup(&self, boot: Uuid, request: ResumeSessionRequest) -> LocalResponse {
+        let mut response = LocalResponse::empty(boot);
+        match self.0.get(&request.request_id) {
+            Some((prior, Ok(session))) if prior == &request && request.boot_id == boot => {
+                response.session = Some(session.clone())
+            }
+            _ => response.error = Some("Continuation unconfirmed. Refresh running Agents.".into()),
+        }
+        response
+    }
+    pub async fn handle(
+        &mut self,
+        manager: &Arc<ServiceManager>,
+        config: &AgentProcessConfig,
+        boot: Uuid,
+        request: ResumeSessionRequest,
+    ) -> LocalResponse {
+        let outcome = if request.boot_id != boot
+            || request.open.external_trigger
+            || request.open.ephemeral_rollout != Some(false)
+            || request.open.host_mounts.is_empty()
+        {
+            Err("resume requires this boot and a durable mounted project".into())
+        } else if let Some((prior, result)) = self.0.get(&request.request_id) {
+            if prior == &request {
+                result.clone()
+            } else {
+                Err("resume request changed".into())
+            }
+        } else if self.0.len() >= 1024 {
+            Err("Host resume request capacity reached".into())
+        } else {
+            let selection = (
+                request.project_fingerprint.clone(),
+                request.source_rollout_id.clone(),
+            );
+            let result =
+                open_session_inner(manager, config, boot, request.open.clone(), Some(selection))
+                    .await
+                    .map_err(|error| format!("{error:#}"));
+            self.0.insert(request.request_id, (request, result.clone()));
+            result
+        };
+        let mut response = LocalResponse::empty(boot);
+        match outcome {
+            Ok(session) => response.session = Some(session),
+            Err(error) => response.error = Some(error),
+        }
+        response
+    }
+}
+
 /// Result returned when an isolated Workstream / Project Agent Process is opened on the Host.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OpenedSession {
@@ -96,6 +166,22 @@ impl HostCommandPlane {
             .context("Host open_session returned no session metadata")
     }
 
+    /// Continue an exact authorized recording in a distinct Agent Process.
+    pub async fn resume_session(&self, request: ResumeSessionRequest) -> Result<OpenedSession> {
+        self.call(LocalRequest::ResumeSession(request))
+            .await?
+            .session
+            .context("Host resume unconfirmed")
+    }
+
+    /// Inspect an operation after a lost reply without starting another Process.
+    pub async fn lookup_resume(&self, request: ResumeSessionRequest) -> Result<OpenedSession> {
+        self.call(LocalRequest::LookupResume(request))
+            .await?
+            .session
+            .context("Host resume unconfirmed")
+    }
+
     /// Close and release a scoped Agent Process opened via [`Self::open_session`].
     pub async fn close_session(&self, pid: u64) -> Result<()> {
         self.call(LocalRequest::CloseSession { pid }).await?;
@@ -109,7 +195,8 @@ pub(super) async fn handle_open_session(
     boot_id: Uuid,
     request: OpenSessionRequest,
 ) -> LocalResponse {
-    let result = open_session_inner(service_manager, base_process_config, boot_id, request).await;
+    let result =
+        open_session_inner(service_manager, base_process_config, boot_id, request, None).await;
     match result {
         Ok(session) => LocalResponse {
             session: Some(session),
@@ -127,6 +214,7 @@ async fn open_session_inner(
     base_process_config: &AgentProcessConfig,
     boot_id: Uuid,
     request: OpenSessionRequest,
+    selection: Option<(String, String)>,
 ) -> Result<OpenedSession> {
     let mut options = SessionLaunchOptions::default();
     let mut process = base_process_config.clone();
@@ -212,38 +300,50 @@ async fn open_session_inner(
     }
 
     ensure!(cwd_covered, "session cwd requires a matching saved mount");
-    let session = service_manager.open_session(options).await?;
     let host_mount = service_manager.host_mount();
-    let mut grants = Vec::with_capacity(canonical_mounts.len());
-
-    for (canonical, access, saved_grant_id) in canonical_mounts {
-        let grant_result = (|| -> Result<HostProjectMount> {
-            let grant = if let Some((grant_id, revision)) = saved_grant_id {
-                crate::SavedProjectGrantStore::system()?.activate_at_revision(
-                    &grant_id,
-                    Some(revision),
-                    &host_mount,
-                    session.pid,
-                )?
-            } else {
-                let request_id = host_mount.request_project_mount(session.pid, access)?;
-                crate::host_mounts::approve_host_mount(
-                    &host_mount,
-                    &request_id,
-                    &canonical,
-                    "scoped-session",
-                    "local-user",
-                )?
-            };
-            Ok(HostProjectMount {
-                grant,
-                host_path: canonical,
-            })
-        })();
-        match grant_result {
+    let grants = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let scoped = request.ephemeral_rollout == Some(false)
+        && !request.external_trigger
+        && !canonical_mounts.is_empty();
+    if scoped {
+        let prepared = grants.clone();
+        let mounts = host_mount.clone();
+        let specs = std::mem::take(&mut canonical_mounts);
+        options = options.with_session_project(
+            move |pid| {
+                use std::os::unix::fs::MetadataExt;
+                let mut key = Vec::new();
+                let mut mounted = Vec::new();
+                for (canonical, access, saved) in specs.clone() {
+                    let meta = canonical.metadata()?;
+                    key.push((
+                        canonical.as_os_str().as_encoded_bytes().to_vec(),
+                        meta.dev(),
+                        meta.ino(),
+                        access,
+                        saved.clone(),
+                    ));
+                    let grant = activate(&mounts, pid, canonical.clone(), access, saved)?;
+                    let after = canonical.metadata()?;
+                    ensure!(
+                        after.dev() == meta.dev() && after.ino() == meta.ino(),
+                        "project changed during mount"
+                    );
+                    mounted.push(grant);
+                }
+                let ids = mounted.iter().map(|m| m.grant.id.clone()).collect();
+                *prepared.lock().unwrap_or_else(|e| e.into_inner()) = mounted;
+                Ok((serde_json::to_string(&key)?, ids))
+            },
+            selection,
+        );
+    }
+    let session = service_manager.open_session(options).await?;
+    let mut grants = std::mem::take(&mut *grants.lock().unwrap_or_else(|e| e.into_inner()));
+    for (canonical, access, saved) in canonical_mounts {
+        match activate(&host_mount, session.pid, canonical, access, saved) {
             Ok(mounted) => grants.push(mounted),
             Err(error) => {
-                // Clean up the newly spawned session so failed mount setup leaves no orphan Process.
                 let _ = service_manager.close_session(session.pid).await;
                 return Err(error);
             }
@@ -284,4 +384,35 @@ impl super::AlanOsHost {
     pub fn catalog_service(&self) -> Arc<alan_service_manager::CatalogService> {
         self.service_manager.catalog()
     }
+}
+
+fn activate(
+    host_mount: &alan_service_manager::HostMountService,
+    pid: Pid,
+    canonical: PathBuf,
+    access: HostMountAccess,
+    saved_grant_id: Option<(String, u64)>,
+) -> Result<HostProjectMount> {
+    let grant = if let Some((grant_id, revision)) = saved_grant_id {
+        crate::SavedProjectGrantStore::system()?.activate_at_revision(
+            &grant_id,
+            Some(revision),
+            host_mount,
+            pid,
+        )?
+    } else {
+        let request_id = host_mount.request_project_mount(pid, access)?;
+        crate::host_mounts::approve_host_mount(
+            host_mount,
+            &request_id,
+            &canonical,
+            "scoped-session",
+            "local-user",
+        )?
+    };
+
+    Ok(HostProjectMount {
+        grant,
+        host_path: canonical,
+    })
 }

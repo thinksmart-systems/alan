@@ -62,6 +62,32 @@ impl PackageScriptProjection {
 }
 
 impl HostMountService {
+    /// Read the count and Process-local namespace generation under the same
+    /// lock. Replacing one grant with another can leave the count unchanged.
+    pub(crate) fn mount_observation(&self, pid: Pid) -> Option<(usize, u32)> {
+        let state = self.state.lock().ok()?;
+        let generation = state.processes.get(&pid)?.namespace.generation();
+        Some((Self::active_roots(&state, pid).len(), generation))
+    }
+
+    fn active_roots(state: &super::State, pid: Pid) -> Vec<PathBuf> {
+        let mut roots = state
+            .grants
+            .values()
+            .filter(|grant| grant.public.active)
+            .flat_map(|grant| {
+                grant
+                    .projections
+                    .iter()
+                    .filter(|projection| projection.pid == pid)
+                    .map(|projection| PathBuf::from(&projection.namespace_path))
+            })
+            .collect::<Vec<_>>();
+        roots.sort();
+        roots.dedup();
+        roots
+    }
+
     /// Bind active package `scripts/` directories for read-only shell sandbox projection on `pid`.
     /// Never registers a `/mnt` Host Mount grant or audit entry.
     pub fn set_process_package_scripts(&self, pid: Pid, scripts: Vec<PackageScriptProjection>) {
@@ -243,21 +269,7 @@ impl ToolExecutionAuthority for HostMountService {
             return Vec::new();
         };
         let pid = Pid::new(pid);
-        let mut roots = state
-            .grants
-            .values()
-            .filter(|grant| grant.public.active)
-            .flat_map(|grant| {
-                grant
-                    .projections
-                    .iter()
-                    .filter(|projection| projection.pid == pid)
-                    .map(|projection| PathBuf::from(&projection.namespace_path))
-            })
-            .collect::<Vec<_>>();
-        roots.sort();
-        roots.dedup();
-        roots
+        Self::active_roots(&state, pid)
     }
 
     fn reconcile(
