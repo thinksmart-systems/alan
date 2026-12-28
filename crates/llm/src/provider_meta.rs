@@ -119,7 +119,7 @@ pub fn elective_text_token_discount(model: &str, text: &str) -> usize {
         return 0;
     }
     // Retain 1/16 headroom above bytes/4 for elective pressure. Round
-    // the discount down. See scripts/harness/chinese_tokens.py.
+    // the discount down. See scripts/harness/chinese_tokens.mjs.
     excess.saturating_sub(text.len().div_ceil(16)) / 4
 }
 

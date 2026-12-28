@@ -11,6 +11,6 @@ timeout_secs = 15
 
 [services.transport]
 type = "stdio"
-command = "bin/notes-mcp.py"
+command = "bin/notes-mcp.mjs"
 args = []
 allow_network = false

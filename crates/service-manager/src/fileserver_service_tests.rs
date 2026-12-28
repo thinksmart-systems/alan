@@ -144,47 +144,22 @@ kind = \"fileserver\"
 
 [fileserver]
 id = \"racefs\"
-entrypoint = \"bin/server.py\"
+entrypoint = \"bin/server.cjs\"
 
 [fileserver.transport]
 type = \"stdio\"
-command = \"bin/server.py\"
+command = \"bin/server.cjs\"
 ";
-    let script = r#"#!/usr/bin/env python3
-import json, sys, time
-time.sleep(0.05)
-for line in sys.stdin:
-    if not line.strip():
-        continue
-    frame = json.loads(line)
-    req = frame["request"]
-    op = req.get("op")
-    if op == "stat":
-        resp = {
-            "status": "ok",
-            "tag": frame["tag"],
-            "response": {
-                "op": "stat",
-                "stat": {
-                    "name": "",
-                    "qid": {"kind": "dir", "version": 0, "path": 1},
-                    "length": 0,
-                    "executable": False,
-                    "writable": False,
-                },
-            },
-        }
-    elif op == "clunk":
-        resp = {"status": "ok", "tag": frame["tag"], "response": {"op": "clunk"}}
-    else:
-        resp = {"status": "error", "tag": frame["tag"], "code": "unsupported"}
-    sys.stdout.write(json.dumps(resp) + "\n")
-    sys.stdout.flush()
-"#;
+    let script = concat!(
+        include_str!("../tests/fixtures/stdio.cjs"),
+        r#"
+setTimeout(() => serveAp({}), 50);
+"#
+    );
     std::fs::write(pkg_dir.join("alan-package.toml"), manifest).unwrap();
-    std::fs::write(pkg_dir.join("bin/server.py"), script).unwrap();
+    std::fs::write(pkg_dir.join("bin/server.cjs"), script).unwrap();
     std::fs::set_permissions(
-        pkg_dir.join("bin/server.py"),
+        pkg_dir.join("bin/server.cjs"),
         std::fs::Permissions::from_mode(0o755),
     )
     .unwrap();
@@ -304,33 +279,25 @@ kind = \"fileserver\"
 
 [fileserver]
 id = \"fail-sock\"
-entrypoint = \"bin/server.py\"
+entrypoint = \"bin/server.sh\"
 timeout_secs = 1
 
 [fileserver.transport]
 type = \"unix_socket\"
 socket_name = \"fail.sock\"
 ";
-    let script = r#"#!/usr/bin/env python3
-import os, subprocess, sys, time
-
-helper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-pid_file = os.environ["HELPER_PID_FILE"]
-tmp_file = pid_file + ".tmp"
-with open(tmp_file, "w", encoding="utf-8") as f:
-    f.write(str(helper.pid))
-    f.flush()
-    os.fsync(f.fileno())
-os.replace(tmp_file, pid_file)
-
-if os.environ.get("FAIL_MODE") == "exit":
-    sys.exit(1)
-time.sleep(30)
+    let script = r#"#!/bin/sh
+set -eu
+sleep 30 &
+printf '%s' "$!" > "$HELPER_PID_FILE.tmp"
+mv "$HELPER_PID_FILE.tmp" "$HELPER_PID_FILE"
+if [ "$FAIL_MODE" = "exit" ]; then exit 1; fi
+wait
 "#;
     std::fs::write(pkg_dir.join("alan-package.toml"), manifest).unwrap();
-    std::fs::write(pkg_dir.join("bin/server.py"), script).unwrap();
+    std::fs::write(pkg_dir.join("bin/server.sh"), script).unwrap();
     std::fs::set_permissions(
-        pkg_dir.join("bin/server.py"),
+        pkg_dir.join("bin/server.sh"),
         std::fs::Permissions::from_mode(0o755),
     )
     .unwrap();
@@ -418,80 +385,26 @@ kind = \"fileserver\"
 
 [fileserver]
 id = \"github\"
-entrypoint = \"bin/server.py\"
+entrypoint = \"bin/server.cjs\"
 allow_network = true
 
 [fileserver.transport]
 type = \"stdio\"
-command = \"bin/server.py\"
+command = \"bin/server.cjs\"
 ";
-    let server_script = r#"#!/usr/bin/env python3
-import json, os, sys
-
-PAYLOAD = json.dumps({
-    "gh_token": os.environ.get("GH_TOKEN"),
-    "github_token": os.environ.get("GITHUB_TOKEN"),
-}).encode("utf-8")
-
-def qid(kind, path):
-    return {"kind": kind, "version": 0, "path": path}
-
-fids = {0: "root"}
-
-for line in sys.stdin:
-    if not line.strip():
-        continue
-    frame = json.loads(line)
-    req = frame["request"]
-    op = req.get("op")
-    if op == "stat":
-        is_env = fids.get(req["fid"]) == "env"
-        resp = {
-            "status": "ok",
-            "tag": frame["tag"],
-            "response": {
-                "op": "stat",
-                "stat": {
-                    "name": "env" if is_env else "",
-                    "qid": qid("file" if is_env else "dir", 2 if is_env else 1),
-                    "length": len(PAYLOAD) if is_env else 0,
-                    "executable": False,
-                    "writable": False,
-                },
-            },
-        }
-    elif op == "walk":
-        names = req.get("names", [])
-        base = fids.get(req["fid"], "root")
-        if names == ["env"] and base == "root":
-            fids[req["newfid"]] = "env"
-            resp = {"status": "ok", "tag": frame["tag"], "response": {"op": "walk", "qid": qid("file", 2)}}
-        elif not names:
-            fids[req["newfid"]] = base
-            is_env = base == "env"
-            resp = {"status": "ok", "tag": frame["tag"], "response": {"op": "walk", "qid": qid("file" if is_env else "dir", 2 if is_env else 1)}}
-        else:
-            resp = {"status": "error", "tag": frame["tag"], "code": "not_found"}
-    elif op == "open":
-        is_env = fids.get(req["fid"]) == "env"
-        resp = {"status": "ok", "tag": frame["tag"], "response": {"op": "open", "qid": qid("file" if is_env else "dir", 2 if is_env else 1)}}
-    elif op == "read":
-        off = req["offset"]
-        cnt = req["count"]
-        chunk = PAYLOAD[off : off + cnt] if fids.get(req["fid"]) == "env" else b""
-        resp = {"status": "ok", "tag": frame["tag"], "response": {"op": "read", "data": list(chunk)}}
-    elif op == "clunk":
-        fids.pop(req["fid"], None)
-        resp = {"status": "ok", "tag": frame["tag"], "response": {"op": "clunk"}}
-    else:
-        resp = {"status": "error", "tag": frame["tag"], "code": "unsupported"}
-    sys.stdout.write(json.dumps(resp) + "\n")
-    sys.stdout.flush()
-"#;
+    let server_script = concat!(
+        include_str!("../tests/fixtures/stdio.cjs"),
+        r#"
+statusFile('env', {
+  gh_token: process.env.GH_TOKEN ?? null,
+  github_token: process.env.GITHUB_TOKEN ?? null,
+});
+"#
+    );
     std::fs::write(pkg_dir.join("alan-package.toml"), manifest).unwrap();
-    std::fs::write(pkg_dir.join("bin/server.py"), server_script).unwrap();
+    std::fs::write(pkg_dir.join("bin/server.cjs"), server_script).unwrap();
     std::fs::set_permissions(
-        pkg_dir.join("bin/server.py"),
+        pkg_dir.join("bin/server.cjs"),
         std::fs::Permissions::from_mode(0o755),
     )
     .unwrap();
@@ -668,7 +581,7 @@ for line in sys.stdin:
     let export = FileserverPackageExport {
         service_id: "github".into(),
         description: None,
-        entrypoint: "bin/server.py".into(),
+        entrypoint: "bin/server.cjs".into(),
         allow_network: true,
         network_domains: Vec::new(),
         required_secrets: Vec::new(),
@@ -677,7 +590,7 @@ for line in sys.stdin:
         max_message_bytes: 65536,
         descriptor_path: "fileservers/github/server.json".into(),
         transport: FileserverTransportSpec::Stdio {
-            command: "bin/server.py".into(),
+            command: "bin/server.cjs".into(),
             args: Vec::new(),
             env: BTreeMap::new(),
         },
@@ -720,60 +633,13 @@ async fn stdio_ap_fileserver_enforces_network_domains_via_loopback_proxy() {
     });
 
     let script = format!(
-        r#"#!/usr/bin/env python3
-import json, os, sys, urllib.error, urllib.request
-def probe(url):
-    try:
-        with urllib.request.urlopen(url, timeout=5) as r:
-            return r.status
-    except urllib.error.HTTPError as e:
-        return e.code
-    except Exception:
-        return 0
-PAYLOAD = json.dumps({{
-    "allowed": probe("http://127.0.0.1:{port}/ok"),
-    "blocked": probe("http://blocked.example.com/"),
-    "proxy": os.environ.get("HTTP_PROXY", ""),
-}}).encode()
-def qid(kind, path):
-    return {{"kind": kind, "version": 1, "path": path}}
-fids = {{0: "root"}}
-for line in sys.stdin:
-    if not line.strip():
-        continue
-    frame = json.loads(line)
-    req = frame["request"]
-    op = req.get("op")
-    if op == "stat":
-        is_probe = fids.get(req["fid"]) == "probe"
-        resp = {{"status":"ok","tag":frame["tag"],"response":{{"op":"stat","stat":{{"name":"probe" if is_probe else "","qid":qid("file" if is_probe else "dir", 2 if is_probe else 1),"length":len(PAYLOAD) if is_probe else 0,"executable":False,"writable":False}}}}}}
-    elif op == "walk":
-        names = req.get("names", [])
-        base = fids.get(req["fid"], "root")
-        if names == ["probe"] and base == "root":
-            fids[req["newfid"]] = "probe"
-            resp = {{"status":"ok","tag":frame["tag"],"response":{{"op":"walk","qid":qid("file", 2)}}}}
-        elif not names:
-            fids[req["newfid"]] = base
-            is_probe = base == "probe"
-            resp = {{"status":"ok","tag":frame["tag"],"response":{{"op":"walk","qid":qid("file" if is_probe else "dir", 2 if is_probe else 1)}}}}
-        else:
-            resp = {{"status":"error","tag":frame["tag"],"code":"not_found"}}
-    elif op == "open":
-        is_probe = fids.get(req["fid"]) == "probe"
-        resp = {{"status":"ok","tag":frame["tag"],"response":{{"op":"open","qid":qid("file" if is_probe else "dir", 2 if is_probe else 1)}}}}
-    elif op == "read":
-        off, cnt = req["offset"], req["count"]
-        chunk = PAYLOAD[off:off+cnt] if fids.get(req["fid"]) == "probe" else b""
-        resp = {{"status":"ok","tag":frame["tag"],"response":{{"op":"read","data":list(chunk)}}}}
-    elif op == "clunk":
-        fids.pop(req["fid"], None)
-        resp = {{"status":"ok","tag":frame["tag"],"response":{{"op":"clunk"}}}}
-    else:
-        resp = {{"status":"error","tag":frame["tag"],"code":"unsupported"}}
-    sys.stdout.write(json.dumps(resp) + "\n")
-    sys.stdout.flush()
-"#
+        r#"{base}
+Promise.all([probe('http://127.0.0.1:{port}/ok'), probe('http://blocked.example.com/')])
+  .then(([allowed, blocked]) => statusFile('probe', {{
+    allowed: allowed.status, blocked: blocked.status, proxy: allowed.proxy,
+  }}));
+"#,
+        base = include_str!("../tests/fixtures/stdio.cjs")
     );
 
     let pkg_service = PackageService::ephemeral().unwrap();
@@ -796,13 +662,13 @@ network_domains = ["127.0.0.1"]
 
 [services.transport]
 type = "stdio"
-command = "bin/server.py"
+command = "bin/server.cjs"
 "#
                         .to_vec(),
                         executable: false,
                     },
                     PackageSnapshotEntry {
-                        path: "bin/server.py".into(),
+                        path: "bin/server.cjs".into(),
                         bytes: script.into_bytes(),
                         executable: true,
                     },

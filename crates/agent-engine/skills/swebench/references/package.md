@@ -18,6 +18,8 @@ remains alan steward orchestration plus `$repo-coding` repo-worker delegation.
 
 ## Quick entrypoints
 
+Provide an external `swebench eval` CLI and Docker. Use `--swebench-bin` to select an executable. Setup checks the CLI and daemon and prints an export for this shell. Alan never installs the evaluator or its dependencies.
+
 ```bash
 crates/agent-engine/skills/swebench/bin/swebench-lite-prepare-workspaces ...
 crates/agent-engine/skills/swebench/bin/swebench-lite-materialize-subset ...

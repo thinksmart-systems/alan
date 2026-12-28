@@ -107,6 +107,62 @@ async fn concurrent_external_mcp_clients_share_canonical_host_with_distinct_scop
     assert_ne!(codex_start["pid"], agy_start["pid"]);
     assert_ne!(codex_start["target"], agy_start["target"]);
 
+    // Only the owner can authorize a scoped process. A progress update must
+    // never enqueue a prompt, and cannot be redirected to a sibling.
+    let owner = alan_shell::Shell::new(
+        LocalAttachment::new(paths.clone())
+            .connect()
+            .await
+            .unwrap()
+            .root,
+    );
+    let target = codex_start["target"].as_str().unwrap();
+    let report = json!({"instance_id":codex_start["instance_id"],"verb":"progress","args":{"text":"Regression passed"}});
+    let (_, denied) = parse_tool_result(
+        &dispatch_tool_call(&codex_registry, "alan_control", report.clone(), rx.clone()).await,
+    );
+    assert!(denied);
+    let status = String::from_utf8(
+        owner
+            .cat(&format!("{target}/machine/delegation"))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let revision = status.strip_prefix("waiting ").unwrap();
+    owner
+        .write(
+            &format!("{target}/machine/ctl"),
+            format!("grant {revision}").as_bytes(),
+        )
+        .await
+        .unwrap();
+    let input = format!("{target}/io/input");
+    let before = owner.stat(&input).await.unwrap().length;
+    let (result, failed) = parse_tool_result(
+        &dispatch_tool_call(&codex_registry, "alan_control", report.clone(), rx.clone()).await,
+    );
+    assert!(!failed && result["ok"] == true, "{result}");
+    assert_eq!(owner.stat(&input).await.unwrap().length, before);
+    let activity = owner
+        .cat(&format!("{target}/machine/ui/activity"))
+        .await
+        .unwrap();
+    assert_eq!(
+        alan_agent_protocol::UiActivitySnapshot::external_progress(
+            &activity,
+            result["revision"].as_u64().unwrap()
+        )
+        .as_deref(),
+        Some("Regression passed")
+    );
+    let mut redirected = report;
+    redirected["target"] = agy_start["target"].clone();
+    let (_, denied) = parse_tool_result(
+        &dispatch_tool_call(&codex_registry, "alan_control", redirected, rx.clone()).await,
+    );
+    assert!(denied);
+
     // Stopping Codex's MCP attachment detaches without terminating the canonical host.
     let (codex_stop, stop_err) = parse_tool_result(
         &dispatch_tool_call(

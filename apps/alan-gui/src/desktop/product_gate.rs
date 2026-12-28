@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 fn observe_update_transfer() -> anyhow::Result<()> {
     let home = std::path::PathBuf::from(
         std::env::var_os("ALAN_TRANSFER_FIXTURE")
-            .ok_or_else(|| anyhow::anyhow!("run via scripts/harness/product_gate.py"))?,
+            .ok_or_else(|| anyhow::anyhow!("run via scripts/harness/product_gate.mjs"))?,
     );
     assert_eq!(std::env::var_os("HOME").as_deref(), Some(home.as_os_str()));
     assert_eq!(

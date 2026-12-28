@@ -619,13 +619,8 @@ async fn changed_extended_metadata_prevents_rollback_without_losing_canonical_da
         .arg(&file)
         .status();
     #[cfg(target_os = "linux")]
-    let status = std::process::Command::new("python3")
-        .args([
-            "-c",
-            "import os,sys; os.setxattr(sys.argv[1], 'user.alan-migration-test', b'new metadata')",
-        ])
-        .arg(&file)
-        .status();
+    super::super::tests::set_fixture_attr(&file, c"user.alan-migration-test", b"new metadata");
+    #[cfg(target_os = "macos")]
     assert!(status.unwrap().success());
     let error = migrate(
         &paths,

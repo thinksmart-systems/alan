@@ -149,62 +149,37 @@ async fn stdio_mcp_transport_enforces_network_domains_via_loopback_proxy() {
 
     let temp = tempfile::tempdir().unwrap();
     let script = format!(
-        r#"#!/usr/bin/env python3
-import http.client, json, os, socket, sys, urllib.parse
-
-TARGET_PORT = {target_port}
-
-def probe():
-    proxy_url = os.environ.get("HTTP_PROXY", "")
-    no_proxy = os.environ.get("NO_PROXY", "missing")
-    parsed = urllib.parse.urlparse(proxy_url)
-    proxy_port = parsed.port or 0
-
-    conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=3)
-    conn.request("GET", f"http://127.0.0.1:{{TARGET_PORT}}/ok")
-    resp = conn.getresponse()
-    allowed_status = resp.status
-    allowed_body = resp.read().decode("utf-8", errors="replace")
-    conn.close()
-
-    conn2 = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=3)
-    conn2.request("GET", "http://blocked.invalid/secret")
-    resp2 = conn2.getresponse()
-    blocked_status = resp2.status
-    resp2.read()
-    conn2.close()
-
-    direct_blocked = False
-    try:
-        s = socket.create_connection(("127.0.0.1", TARGET_PORT), timeout=2)
-        s.close()
-    except OSError:
-        direct_blocked = True
-
-    return {{
-        "proxy_port": proxy_port,
-        "no_proxy": no_proxy,
-        "allowed_status": allowed_status,
-        "allowed_body": allowed_body,
-        "blocked_status": blocked_status,
-        "direct_blocked": direct_blocked,
-    }}
-
-for line in sys.stdin:
-    msg = json.loads(line)
-    method = msg.get("method")
-    if method == "initialize":
-        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":msg["id"],"result":{{"protocolVersion":"2025-03-26","serverInfo":{{"name":"net-mcp","version":"0.1.0"}}}}}}) + "\n")
-        sys.stdout.flush()
-    elif method == "tools/list":
-        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":msg["id"],"result":{{"tools":[{{"name":"probe","description":"Probe network proxy","inputSchema":{{"type":"object"}}}}]}}}}) + "\n")
-        sys.stdout.flush()
-    elif method == "tools/call":
-        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":msg["id"],"result":{{"content":[{{"type":"text","text":"ok"}}],"structuredContent":probe()}}}}) + "\n")
-        sys.stdout.flush()
+        r#"#!/usr/bin/env node
+const port={target_port};
+const get=path=>new Promise((resolve,reject)=>{{
+    const proxy=new URL(process.env.HTTP_PROXY);
+    require('node:http').get({{host:proxy.hostname,port:proxy.port,path,headers:{{Host:new URL(path).host}},timeout:3000}},r=>{{
+        let body='';r.on('data',d=>body+=d);r.on('end',()=>resolve({{status:r.statusCode,body}}));
+    }}).on('error',reject);
+}});
+async function probe(){{
+    const good=await get('http://127.0.0.1:'+port+'/ok');
+    const bad=await get('http://blocked.invalid/secret');
+    const direct_blocked=await new Promise(resolve=>{{
+        const socket=require('node:net').connect(port,'127.0.0.1');
+        socket.on('connect',()=>{{socket.destroy();resolve(false)}});
+        socket.on('error',()=>resolve(true));
+        socket.setTimeout(2000,()=>{{socket.destroy();resolve(true)}});
+    }});
+    return {{proxy_port:Number(new URL(process.env.HTTP_PROXY).port),no_proxy:process.env.NO_PROXY??'missing',
+        allowed_status:good.status,allowed_body:good.body,blocked_status:bad.status,direct_blocked}};
+}}
+require('node:readline').createInterface({{input:process.stdin}}).on('line',async line=>{{
+    const {{id,method}}=JSON.parse(line);
+    if(id==null)return;
+    const result=method==='initialize'?{{protocolVersion:'2025-03-26',serverInfo:{{name:'net-mcp',version:'0.1.0'}}}}:
+        method==='tools/list'?{{tools:[{{name:'probe',description:'Probe network proxy',inputSchema:{{type:'object'}}}}]}}:
+        {{content:[{{type:'text',text:'ok'}}],structuredContent:await probe()}};
+    console.log(JSON.stringify({{jsonrpc:'2.0',id,result}}));
+}});
 "#
     );
-    let executable = write_executable_script(temp.path(), "net-mcp.py", &script);
+    let executable = write_executable_script(temp.path(), "net-mcp.cjs", &script);
 
     // Attempt to bypass proxy via manifest static env (`NO_PROXY=*`); transport must override it.
     let mut static_env = BTreeMap::new();

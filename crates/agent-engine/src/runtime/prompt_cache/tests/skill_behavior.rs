@@ -494,7 +494,7 @@ Use this skill when asked.
             Some("builtin:alan-skill-creator")
         );
         assert!(resource_root.join("references/authoring.md").is_file());
-        assert!(resource_root.join("scripts/quick_validate.py").is_file());
+        assert!(resource_root.join("scripts/quick_validate.sh").is_file());
         assert!(resource_root.join("agents/openai.yaml").is_file());
         assert_eq!(
             active_skill.metadata.execution,

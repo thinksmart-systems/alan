@@ -314,10 +314,10 @@ expect_pass "source-size all-zero base ref fallback" \
     bash "$repo_root/scripts/check-rust-source-size.sh"
 
 # ---------------------------------------------------------------------------
-# 4. check-dead-exports.py
+# 4. check-dead-exports.mjs
 # ---------------------------------------------------------------------------
 expect_pass "dead-exports unit tests" \
-    python3 "$repo_root/scripts/test_dead_exports.py"
+    node "$repo_root/scripts/test_dead_exports.mjs"
 
 # ---------------------------------------------------------------------------
 # 5. pre-push must let quality checks create independent Git repositories.

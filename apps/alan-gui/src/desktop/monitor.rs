@@ -105,6 +105,7 @@ impl Store {
         {
             d.monitor_return.set(Some(self.return_point()));
         }
+        self.attach_monitor_host_if_live();
     }
 
     pub(crate) fn show_monitor(&self, filter: MonitorFilter) {

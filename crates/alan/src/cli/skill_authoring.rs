@@ -465,7 +465,7 @@ pub fn eval_skill_package(
             stdout: String::new(),
             stderr: if require_hook {
                 format!(
-                    "No eval workflow found. Add {} or scripts/eval.sh or scripts/eval.py.",
+                    "No eval workflow found. Add {} or scripts/eval.sh or scripts/eval.mjs.",
                     default_manifest.display()
                 )
             } else {
@@ -761,7 +761,7 @@ fn collect_resource_dirs(
 }
 
 fn find_eval_hook(package_root: &Path) -> Option<PathBuf> {
-    ["scripts/eval.sh", "scripts/eval.py"]
+    ["scripts/eval.sh", "scripts/eval.mjs"]
         .into_iter()
         .map(|candidate| package_root.join(candidate))
         .find(|path| path.is_file())
@@ -774,13 +774,13 @@ fn eval_command_for_hook(path: &Path) -> Result<Command> {
             command.arg(path);
             Ok(command)
         }
-        Some("py") => {
-            let mut command = Command::new("python3");
+        Some("mjs") => {
+            let mut command = Command::new("node");
             command.arg(path);
             Ok(command)
         }
         _ => Err(anyhow!(
-            "Unsupported eval hook {}; expected scripts/eval.sh or scripts/eval.py",
+            "Unsupported eval hook {}; expected scripts/eval.sh or scripts/eval.mjs",
             path.display()
         )),
     }

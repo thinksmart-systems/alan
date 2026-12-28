@@ -20,7 +20,7 @@ operator must explicitly store `colab-adc` and activate `colab-compute`.
 
 ## Credential & Network Boundary
 
-- **Forced `--auth=adc`**: `bin/colab-compute` enforces `--auth=adc` so confined subprocesses never invoke Python `keyring` against macOS Keychain.
+- **Forced `--auth=adc`**: `bin/colab-compute` enforces `--auth=adc` so confined subprocesses never invoke `keyring` against macOS Keychain.
 - **Ephemeral `0600` ADC Projection**: Alan resolves `credential_id = "colab-adc"` from Host Store (`SecretStore`) and projects `GOOGLE_APPLICATION_CREDENTIALS` into a short-lived `0600` file unlinked on completion.
 - **Verified ADC Scopes**: `openid`, `https://www.googleapis.com/auth/cloud-platform`, `https://www.googleapis.com/auth/userinfo.email`, `https://www.googleapis.com/auth/colaboratory`, and optional `https://www.googleapis.com/auth/drive.file` when Drive-mounted input/output is needed.
 - **Egress Allowlist**: Outbound network is restricted strictly to `colab.research.google.com`, `colaboratory.googleapis.com`, `colab.pa.googleapis.com`, `oauth2.googleapis.com`, and `www.googleapis.com`.
@@ -52,7 +52,7 @@ Pass exact CLI arguments via `{"args": [...], "stdin": "..."}` (never shell stri
 ```
 
 ```json
-{ "args": ["run", "--accelerator", "T4", "python train_probe.py"] }
+{ "args": ["run", "--accelerator", "T4", "nvidia-smi"] }
 ```
 
 - Check `colab --help` or `colab run --help` for subcommand flags before inventing flags.

@@ -2,6 +2,20 @@
 # Idempotently configure the 6 Apple Developer ID & notarization secrets on GitHub Actions.
 set -euo pipefail
 
+validate_base64() {
+    node -e '
+        const p8 = process.argv[1] === "p8";
+        const raw = require("node:fs").readFileSync(0,"utf8");
+        const text = p8 ? raw.replace(/\s/g,"") : raw;
+        const bytes = Buffer.from(text,"base64");
+        if (!bytes.length || bytes.toString("base64") !== text ||
+            (p8 ? !bytes.includes("PRIVATE KEY") : bytes[0] !== 0x30)) {
+            console.error(p8 ? "ASC_API_KEY_P8 is not a PEM private key" : "MACOS_CERT_P12_BASE64 is not a PKCS#12 certificate");
+            process.exit(1);
+        }
+    ' "$1"
+}
+
 DEFAULT_REPO="thinksmart-systems/alan"
 REQUIRED_SECRETS=(
     MACOS_CERT_P12_BASE64
@@ -166,25 +180,13 @@ fi
 p12_base64=""
 if [[ -n "$p12_path" ]]; then
     [[ -f "$p12_path" ]] || fail ".p12 file not found: $p12_path"
-    magic="$(python3 - "$p12_path" <<'PY'
-import pathlib, sys
-data = pathlib.Path(sys.argv[1]).read_bytes()
-print(f"{data[0]:02x}" if data else "")
-PY
+    magic="$(od -An -tx1 -N1 "$p12_path" | tr -d '[:space:]'
 )"
     [[ "$magic" == "30" ]] || fail "$p12_path does not appear to be a valid PKCS#12 file (magic=$magic, expected 30)"
     p12_base64="$(base64 < "$p12_path" | tr -d '[:space:]')"
 elif [[ "$from_env" -eq 1 && -n "${MACOS_CERT_P12_BASE64:-}" ]]; then
     p12_base64="$(printf '%s' "$MACOS_CERT_P12_BASE64" | tr -d '[:space:]')"
-    python3 - "$p12_base64" <<'PY'
-import base64, sys
-try:
-    raw = base64.b64decode(sys.argv[1], validate=True)
-except Exception as exc:
-    sys.exit(f"MACOS_CERT_P12_BASE64 is not valid base64: {exc}")
-if not raw or raw[0] != 0x30:
-    sys.exit("MACOS_CERT_P12_BASE64 did not decode to a PKCS#12 certificate")
-PY
+    printf '%s' "$p12_base64" | validate_base64 p12
 fi
 
 if [[ -n "$p12_base64" && "$p12_password_set" -ne 1 && "$dry_run" -ne 1 && -t 0 ]]; then
@@ -220,15 +222,7 @@ if [[ -n "$p8_path" ]]; then
 elif [[ "$from_env" -eq 1 && -n "${ASC_API_KEY_P8:-}" ]]; then
     p8_content="$ASC_API_KEY_P8"
     if ! printf '%s' "$p8_content" | grep -q "PRIVATE KEY"; then
-        python3 - "$p8_content" <<'PY'
-import base64, sys
-try:
-    decoded = base64.b64decode("".join(sys.argv[1].split()), validate=True).decode("utf-8", errors="replace")
-except Exception as exc:
-    sys.exit(f"ASC_API_KEY_P8 is neither PEM nor base64 PEM: {exc}")
-if "PRIVATE KEY" not in decoded:
-    sys.exit("ASC_API_KEY_P8 is not a PEM private key")
-PY
+        printf '%s' "$p8_content" | validate_base64 p8
     fi
 fi
 

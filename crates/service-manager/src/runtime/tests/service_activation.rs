@@ -6,91 +6,12 @@ use alan_ap::ErrorCode;
 use alan_llm::GenerationResponse;
 use serde_json::json;
 
-const MOCK_GITHUB_STDIO_FILESERVER: &str = r#"#!/usr/bin/env python3
-import json
-import os
-import sys
-
-STATUS_PAYLOAD = json.dumps({"service": "github", "pid": os.getpid()}).encode("utf-8")
-FIDS = {}
-WRITES = []
-
-def stat_for(node):
-    if node == "root":
-        return {"name": "", "qid": {"kind": "dir", "version": 0, "path": 1}, "length": 10, "executable": False, "writable": False}
-    if node == "status":
-        return {"name": "status", "qid": {"kind": "file", "version": 0, "path": 2}, "length": len(STATUS_PAYLOAD), "executable": False, "writable": False}
-    if node == "ctl":
-        return {"name": "ctl", "qid": {"kind": "file", "version": 0, "path": 3}, "length": 0, "executable": False, "writable": True}
-    return None
-
-def handle(req):
-    op = req["op"]
-    if op == "walk":
-        fid, newfid, names = req["fid"], req["newfid"], req["names"]
-        base = "root" if fid == 0 else FIDS.get(fid, {}).get("node")
-        if base is None:
-            return False, "not_found"
-        if not names:
-            FIDS[newfid] = {"node": base, "mode": None}
-            return True, {"op": "walk", "qid": stat_for(base)["qid"]}
-        if base == "root" and len(names) == 1 and names[0] in ("status", "ctl"):
-            FIDS[newfid] = {"node": names[0], "mode": None}
-            return True, {"op": "walk", "qid": stat_for(names[0])["qid"]}
-        return False, "not_found"
-    if op == "open":
-        fid, mode = req["fid"], req["mode"]
-        if fid == 0:
-            return True, {"op": "open", "qid": stat_for("root")["qid"]}
-        st = FIDS.get(fid)
-        if st is None:
-            return False, "not_found"
-        if st["node"] == "status" and mode != "read":
-            return False, "no_access"
-        st["mode"] = mode
-        return True, {"op": "open", "qid": stat_for(st["node"])["qid"]}
-    if op == "stat":
-        fid = req["fid"]
-        node = "root" if fid == 0 else FIDS.get(fid, {}).get("node")
-        if node is None:
-            return False, "not_found"
-        return True, {"op": "stat", "stat": stat_for(node)}
-    if op == "read":
-        fid, off, cnt = req["fid"], req["offset"], req["count"]
-        node = "root" if fid == 0 else FIDS.get(fid, {}).get("node")
-        if node == "root":
-            raw = b"ctl\nstatus"
-        elif node == "status":
-            raw = STATUS_PAYLOAD
-        elif node == "ctl":
-            raw = b""
-        else:
-            return False, "not_found"
-        return True, {"op": "read", "data": list(raw[off:off + cnt])}
-    if op == "write":
-        st = FIDS.get(req["fid"])
-        if st is None or st["node"] != "ctl" or st["mode"] not in ("write", "read_write"):
-            return False, "no_access"
-        WRITES.append(bytes(req["data"]))
-        return True, {"op": "write", "count": len(req["data"])}
-    if op == "clunk":
-        if req["fid"] != 0:
-            FIDS.pop(req["fid"], None)
-        return True, {"op": "clunk"}
-    return False, "unsupported"
-
-while True:
-    line = sys.stdin.readline()
-    if not line:
-        break
-    if not line.strip():
-        continue
-    frame = json.loads(line)
-    ok, body = handle(frame["request"])
-    resp = {"status": "ok", "tag": frame["tag"], "response": body} if ok else {"status": "error", "tag": frame["tag"], "code": body}
-    sys.stdout.write(json.dumps(resp) + "\n")
-    sys.stdout.flush()
-"#;
+const MOCK_GITHUB_STDIO_FILESERVER: &str = concat!(
+    include_str!("../../../tests/fixtures/stdio.cjs"),
+    r#"
+statusFile('status', { service: 'github', pid: process.pid }, true);
+"#
+);
 
 fn install_github_fileserver_package(store_root: &std::path::Path) -> Arc<PackageService> {
     let service = PackageService::open(store_root.to_path_buf()).unwrap();
@@ -607,7 +528,7 @@ description = "Composable v2 package with two aP services"
 [[services]]
 id = "alpha_srv"
 protocol = "ap"
-entrypoint = "bin/alpha.py"
+entrypoint = "bin/alpha.cjs"
 allow_network = false
 description = "Primary aP service"
 
@@ -617,7 +538,7 @@ type = "stdio"
 [[services]]
 id = "beta_srv"
 protocol = "ap"
-entrypoint = "bin/beta.py"
+entrypoint = "bin/beta.cjs"
 allow_network = false
 description = "Secondary aP service"
 
@@ -628,12 +549,12 @@ type = "stdio"
                 executable: false,
             },
             PackageSnapshotEntry {
-                path: "bin/alpha.py".to_string(),
+                path: "bin/alpha.cjs".to_string(),
                 bytes: MOCK_GITHUB_STDIO_FILESERVER.as_bytes().to_vec(),
                 executable: true,
             },
             PackageSnapshotEntry {
-                path: "bin/beta.py".to_string(),
+                path: "bin/beta.cjs".to_string(),
                 bytes: MOCK_GITHUB_STDIO_FILESERVER.as_bytes().to_vec(),
                 executable: true,
             },

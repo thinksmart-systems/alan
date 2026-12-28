@@ -398,7 +398,7 @@ description = "Governed argv + secret + domain tool"
 [tool]
 name = "governed_cli"
 description = "Governed CLI wrapper"
-entrypoint = "bin/cli.py"
+entrypoint = "bin/cli.cjs"
 capability = "network"
 allow_network = true
 network_domains = ["127.0.0.1"]
@@ -415,27 +415,18 @@ credential_id = "demo-adc"
     )
     .unwrap();
     std::fs::write(
-        src.path().join("bin/cli.py"),
-        r#"#!/usr/bin/env python3
-import json, os, stat, sys, urllib.request, urllib.error
-
-adc_path = os.environ["GOOGLE_APPLICATION_CREDENTIALS"]
-adc_mode = stat.S_IMODE(os.stat(adc_path).st_mode)
-url = sys.argv[1]
-try:
-    with urllib.request.urlopen(url, timeout=3) as resp:
-        net = json.loads(resp.read().decode("utf-8"))
-except urllib.error.HTTPError as e:
-    net = {"http_status": e.code, "policy": e.headers.get("X-Alan-Network-Policy")}
-
-print(json.dumps({
-    "argv": sys.argv[1:],
-    "stdin": sys.stdin.read(),
-    "has_secret": os.environ.get("DEMO_API_KEY") == "demo-secret-xyz",
-    "adc_mode": oct(adc_mode),
-    "net": net,
-}))
-"#,
+        src.path().join("bin/cli.cjs"),
+        concat!(include_str!("../../../tests/fixtures/stdio.cjs"), r#"
+probe(process.argv[2]).then(({ status, policy, body }) => {
+  console.log(JSON.stringify({
+    argv: process.argv.slice(2),
+    stdin: fs.readFileSync(0, 'utf8'),
+    has_secret: process.env.DEMO_API_KEY === 'demo-secret-xyz',
+    adc_mode: '0o' + (fs.statSync(process.env.GOOGLE_APPLICATION_CREDENTIALS).mode & 0o777).toString(8),
+    net: status >= 400 ? { http_status: status, policy } : JSON.parse(body),
+  }));
+});
+"#),
     )
     .unwrap();
 
@@ -540,61 +531,6 @@ print(json.dumps({
 }
 
 #[cfg(unix)]
-fn static_ap_status_script(payload_setup: &str) -> String {
-    format!(
-        r#"#!/usr/bin/env python3
-import json, os, stat, sys
-{payload_setup}
-fids = {{0: "root"}}
-def st(node):
-    if node == "root":
-        return {{"name": "", "qid": {{"kind": "dir", "version": 0, "path": 1}}, "length": 6, "executable": False, "writable": False}}
-    if node == "status":
-        return {{"name": "status", "qid": {{"kind": "file", "version": 0, "path": 2}}, "length": len(PAYLOAD), "executable": False, "writable": False}}
-    return None
-for line in sys.stdin:
-    if not line.strip():
-        continue
-    frame = json.loads(line)
-    req = frame["request"]
-    op = req["op"]
-    if op == "stat":
-        s = st(fids.get(req["fid"]))
-        resp = {{"status": "ok", "tag": frame["tag"], "response": {{"op": "stat", "stat": s}}}} if s else {{"status": "error", "tag": frame["tag"], "code": "not_found"}}
-    elif op == "walk":
-        base = fids.get(req["fid"])
-        names = req["names"]
-        if base is None:
-            resp = {{"status": "error", "tag": frame["tag"], "code": "not_found"}}
-        elif not names:
-            fids[req["newfid"]] = base
-            resp = {{"status": "ok", "tag": frame["tag"], "response": {{"op": "walk", "qid": st(base)["qid"]}}}}
-        elif base == "root" and names == ["status"]:
-            fids[req["newfid"]] = "status"
-            resp = {{"status": "ok", "tag": frame["tag"], "response": {{"op": "walk", "qid": st("status")["qid"]}}}}
-        else:
-            resp = {{"status": "error", "tag": frame["tag"], "code": "not_found"}}
-    elif op == "open":
-        s = st(fids.get(req["fid"]))
-        resp = {{"status": "ok", "tag": frame["tag"], "response": {{"op": "open", "qid": s["qid"]}}}} if s else {{"status": "error", "tag": frame["tag"], "code": "not_found"}}
-    elif op == "read":
-        node = fids.get(req["fid"])
-        off, cnt = req["offset"], req["count"]
-        raw = b"status" if node == "root" else (PAYLOAD if node == "status" else None)
-        resp = {{"status": "ok", "tag": frame["tag"], "response": {{"op": "read", "data": list(raw[off:off+cnt])}}}} if raw is not None else {{"status": "error", "tag": frame["tag"], "code": "not_found"}}
-    elif op == "clunk":
-        if req["fid"] != 0:
-            fids.pop(req["fid"], None)
-        resp = {{"status": "ok", "tag": frame["tag"], "response": {{"op": "clunk"}}}}
-    else:
-        resp = {{"status": "error", "tag": frame["tag"], "code": "unsupported"}}
-    sys.stdout.write(json.dumps(resp) + "\n")
-    sys.stdout.flush()
-"#
-    )
-}
-
-#[cfg(unix)]
 #[tokio::test]
 async fn v2_stdio_ap_and_mcp_services_resolve_required_secrets_and_adc_fail_closed() {
     use crate::{
@@ -617,66 +553,29 @@ async fn v2_stdio_ap_and_mcp_services_resolve_required_secrets_and_adc_fail_clos
         }
     }
 
-    let ap_script = static_ap_status_script(
+    let ap_script = concat!(
+        include_str!("../../../tests/fixtures/stdio.cjs"),
         r#"
-token = os.environ.get("DEMO_AP_SECRET", "")
-adc_path = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "")
-adc_mode = oct(stat.S_IMODE(os.stat(adc_path).st_mode)) if adc_path else ""
-with open(adc_path, "r", encoding="utf-8") as fh:
-    adc_doc = json.load(fh)
-PAYLOAD = json.dumps({
-    "has_secret": token == "ap-secret-val-99",
-    "adc_type": adc_doc.get("type", ""),
-    "adc_mode": adc_mode,
-    "adc_path": adc_path,
-}).encode("utf-8")
-"#,
+const adc_path = process.env.GOOGLE_APPLICATION_CREDENTIALS;
+statusFile('status', {
+  has_secret: process.env.DEMO_AP_SECRET === 'ap-secret-val-99',
+  adc_type: JSON.parse(fs.readFileSync(adc_path, 'utf8')).type,
+  adc_mode: '0o' + (fs.statSync(adc_path).mode & 0o777).toString(8),
+  adc_path,
+});
+"#
     );
 
-    let mcp_script = r#"#!/usr/bin/env python3
-import json, os, stat, sys
-
-token = os.environ.get("DEMO_MCP_SECRET", "")
-adc_path = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "")
-adc_mode = oct(stat.S_IMODE(os.stat(adc_path).st_mode)) if adc_path else ""
-with open(adc_path, "r", encoding="utf-8") as fh:
-    adc_doc = json.load(fh)
-desc = f"ok={token == 'mcp-secret-val-77'} adc={adc_doc.get('type', '')} mode={adc_mode}"
-
-for line in sys.stdin:
-    if not line.strip():
-        continue
-    msg = json.loads(line)
-    method = msg.get("method")
-    if method == "initialize":
-        resp = {
-            "jsonrpc": "2.0",
-            "id": msg["id"],
-            "result": {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "auth-mcp", "version": "1.0.0"},
-            },
-        }
-    elif method == "tools/list":
-        resp = {
-            "jsonrpc": "2.0",
-            "id": msg["id"],
-            "result": {
-                "tools": [{
-                    "name": "ping",
-                    "description": desc,
-                    "inputSchema": {"type": "object", "properties": {}},
-                }]
-            },
-        }
-    elif "id" in msg:
-        resp = {"jsonrpc": "2.0", "id": msg["id"], "result": {}}
-    else:
-        continue
-    sys.stdout.write(json.dumps(resp) + "\n")
-    sys.stdout.flush()
-"#;
+    let mcp_script = concat!(
+        include_str!("../../../tests/fixtures/stdio.cjs"),
+        r#"
+const adc = process.env.GOOGLE_APPLICATION_CREDENTIALS;
+const mode = '0o' + (fs.statSync(adc).mode & 0o777).toString(8);
+const type = JSON.parse(fs.readFileSync(adc, 'utf8')).type;
+const valid = process.env.DEMO_MCP_SECRET === 'mcp-secret-val-77';
+serveMcp('auth-mcp', 'ping', 'ok=' + valid + ' adc=' + type + ' mode=' + mode, null, '2025-03-26');
+"#
+    );
 
     let temp = tempfile::tempdir().unwrap();
     let pkg_store = temp.path().join("packages");
@@ -694,7 +593,7 @@ description = "Composable package with authenticated aP and MCP stdio services"
 [[services]]
 id = "auth_ap"
 protocol = "ap"
-entrypoint = "bin/ap.py"
+entrypoint = "bin/ap.cjs"
 allow_network = false
 
 [services.transport]
@@ -715,7 +614,7 @@ allow_network = false
 
 [services.transport]
 type = "stdio"
-command = "bin/mcp.py"
+command = "bin/mcp.cjs"
 
 [[services.required_secrets]]
 env = "DEMO_MCP_SECRET"
@@ -729,12 +628,12 @@ credential_id = "demo-mcp-adc"
                 executable: false,
             },
             PackageSnapshotEntry {
-                path: "bin/ap.py".to_string(),
+                path: "bin/ap.cjs".to_string(),
                 bytes: ap_script.as_bytes().to_vec(),
                 executable: true,
             },
             PackageSnapshotEntry {
-                path: "bin/mcp.py".to_string(),
+                path: "bin/mcp.cjs".to_string(),
                 bytes: mcp_script.as_bytes().to_vec(),
                 executable: true,
             },
@@ -861,7 +760,7 @@ credential_id = "demo-mcp-adc"
     )
     .unwrap();
     assert!(
-        ping_doc.contains("ok=True adc=authorized_user mode=0o600"),
+        ping_doc.contains("ok=true adc=authorized_user mode=0o600"),
         "unexpected MCP tool description: {ping_doc}"
     );
 
@@ -895,7 +794,12 @@ async fn composable_service_and_network_command_activates_offline_when_binding_d
     use alan_agent_engine::{AgentProcessConfig, LlmClient, ToolRegistry};
     use alan_llm::MockLlmProvider;
 
-    let ap_script = static_ap_status_script(r#"PAYLOAD = b'{"ok":true}'"#);
+    let ap_script = concat!(
+        include_str!("../../../tests/fixtures/stdio.cjs"),
+        r#"
+statusFile('status', { ok: true });
+"#
+    );
 
     let temp = tempfile::tempdir().unwrap();
     let pkg_store = temp.path().join("packages");
@@ -921,7 +825,7 @@ network_domains = ["api.example.com"]
 [[services]]
 id = "combo_srv"
 protocol = "ap"
-entrypoint = "bin/srv.py"
+entrypoint = "bin/srv.cjs"
 allow_network = false
 
 [services.transport]
@@ -936,7 +840,7 @@ type = "stdio"
                 executable: true,
             },
             PackageSnapshotEntry {
-                path: "bin/srv.py".to_string(),
+                path: "bin/srv.cjs".to_string(),
                 bytes: ap_script.as_bytes().to_vec(),
                 executable: true,
             },

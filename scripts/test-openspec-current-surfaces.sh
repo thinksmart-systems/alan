@@ -7,6 +7,7 @@ guard="$repo_root/scripts/check-openspec-current-surfaces.sh"
 tmp_root="$(mktemp -d /tmp/alan-openspec-current-surfaces.XXXXXX)"
 trap 'rm -rf "$tmp_root"' EXIT
 fallback_path="$(dirname "$(command -v bash)"):$(dirname "$(command -v find)"):$(dirname "$(command -v grep)"):$(dirname "$(command -v sort)"):$(dirname "$(command -v mktemp)"):$(dirname "$(command -v cp)"):$(dirname "$(command -v mkdir)"):$(dirname "$(command -v rm)")"
+fallback_path="$fallback_path:$(dirname "$(node -p process.execPath)")"
 
 make_case() {
     local name="$1"

@@ -6,91 +6,12 @@ use crate::{
 };
 use alan_ap::ErrorCode;
 
-const PID_STATUS_STDIO_FILESERVER: &str = r#"#!/usr/bin/env python3
-import json
-import os
-import sys
-
-PID_PAYLOAD = json.dumps({"pid": os.getpid()}).encode("utf-8")
-FIDS = {}
-WRITES = []
-
-def stat_for(node):
-    if node == "root":
-        return {"name": "", "qid": {"kind": "dir", "version": 0, "path": 1}, "length": 10, "executable": False, "writable": False}
-    if node == "status":
-        return {"name": "status", "qid": {"kind": "file", "version": 0, "path": 2}, "length": len(PID_PAYLOAD), "executable": False, "writable": False}
-    if node == "ctl":
-        return {"name": "ctl", "qid": {"kind": "file", "version": 0, "path": 3}, "length": 0, "executable": False, "writable": True}
-    return None
-
-def handle(req):
-    op = req["op"]
-    if op == "walk":
-        fid, newfid, names = req["fid"], req["newfid"], req["names"]
-        base = "root" if fid == 0 else FIDS.get(fid, {}).get("node")
-        if base is None:
-            return False, "not_found"
-        if not names:
-            FIDS[newfid] = {"node": base, "mode": None, "buf": bytearray()}
-            return True, {"op": "walk", "qid": stat_for(base)["qid"]}
-        if base == "root" and len(names) == 1 and names[0] in ("status", "ctl"):
-            FIDS[newfid] = {"node": names[0], "mode": None, "buf": bytearray()}
-            return True, {"op": "walk", "qid": stat_for(names[0])["qid"]}
-        return False, "not_found"
-    if op == "open":
-        fid, mode = req["fid"], req["mode"]
-        if fid == 0:
-            return True, {"op": "open", "qid": stat_for("root")["qid"]}
-        st = FIDS.get(fid)
-        if st is None:
-            return False, "not_found"
-        if st["node"] == "status" and mode != "read":
-            return False, "no_access"
-        st["mode"] = mode
-        return True, {"op": "open", "qid": stat_for(st["node"])["qid"]}
-    if op == "stat":
-        fid = req["fid"]
-        node = "root" if fid == 0 else FIDS.get(fid, {}).get("node")
-        if node is None:
-            return False, "not_found"
-        return True, {"op": "stat", "stat": stat_for(node)}
-    if op == "read":
-        fid, off, cnt = req["fid"], req["offset"], req["count"]
-        node = "root" if fid == 0 else FIDS.get(fid, {}).get("node")
-        if node == "root":
-            raw = b"ctl\nstatus"
-        elif node == "status":
-            raw = PID_PAYLOAD
-        elif node == "ctl":
-            raw = b""
-        else:
-            return False, "not_found"
-        return True, {"op": "read", "data": list(raw[off:off + cnt])}
-    if op == "write":
-        st = FIDS.get(req["fid"])
-        if st is None or st["node"] != "ctl" or st["mode"] not in ("write", "read_write"):
-            return False, "no_access"
-        WRITES.append(bytes(req["data"]))
-        return True, {"op": "write", "count": len(req["data"])}
-    if op == "clunk":
-        if req["fid"] != 0:
-            FIDS.pop(req["fid"], None)
-        return True, {"op": "clunk"}
-    return False, "unsupported"
-
-while True:
-    line = sys.stdin.readline()
-    if not line:
-        break
-    if not line.strip():
-        continue
-    frame = json.loads(line)
-    ok, body = handle(frame["request"])
-    resp = {"status": "ok", "tag": frame["tag"], "response": body} if ok else {"status": "error", "tag": frame["tag"], "code": body}
-    sys.stdout.write(json.dumps(resp) + "\n")
-    sys.stdout.flush()
-"#;
+const PID_STATUS_STDIO_FILESERVER: &str = concat!(
+    include_str!("../../../tests/fixtures/stdio.cjs"),
+    r#"
+statusFile('status', { pid: process.pid }, true);
+"#
+);
 
 fn install_demo_fileserver_package(store_root: &std::path::Path) {
     let service = PackageService::open(store_root.to_path_buf()).unwrap();
@@ -106,7 +27,7 @@ description = "Demo plugin with Companion Skill"
 
 [fileserver]
 id = "demo_srv"
-entrypoint = "bin/server.py"
+entrypoint = "bin/server.cjs"
 allow_network = false
 
 [fileserver.transport]
@@ -116,7 +37,7 @@ type = "stdio"
                 executable: false,
             },
             PackageSnapshotEntry {
-                path: "bin/server.py".to_string(),
+                path: "bin/server.cjs".to_string(),
                 bytes: PID_STATUS_STDIO_FILESERVER.as_bytes().to_vec(),
                 executable: true,
             },
@@ -489,7 +410,7 @@ async fn child_workstream_mount_allowlist_enforces_least_privilege_end_to_end() 
         let service = PackageService::open(store_root.to_path_buf()).unwrap();
         let manifest = format!(
             "schema_version = 1\nkind = \"fileserver\"\ndescription = \"{pkg_id}\"\n\n\
-             [fileserver]\nid = \"{service_id}\"\nentrypoint = \"bin/server.py\"\n\
+             [fileserver]\nid = \"{service_id}\"\nentrypoint = \"bin/server.cjs\"\n\
              allow_network = false\n\n[fileserver.transport]\ntype = \"stdio\"\n"
         );
         let snap = PackageSnapshot {
@@ -501,7 +422,7 @@ async fn child_workstream_mount_allowlist_enforces_least_privilege_end_to_end() 
                     executable: false,
                 },
                 PackageSnapshotEntry {
-                    path: "bin/server.py".to_string(),
+                    path: "bin/server.cjs".to_string(),
                     bytes: PID_STATUS_STDIO_FILESERVER.as_bytes().to_vec(),
                     executable: true,
                 },
@@ -818,8 +739,8 @@ async fn explicit_package_projects_only_active_scripts_and_rejects_symlink_escap
     let pkg_store = temp.path().join("packages");
     let packages = PackageService::open(pkg_store.clone()).unwrap();
     for (pkg_id, skill_id, script_name) in [
-        ("active-pack", "audit-skill", "verify.py"),
-        ("catalog-only-pack", "dormant-skill", "dormant.py"),
+        ("active-pack", "audit-skill", "verify.sh"),
+        ("catalog-only-pack", "dormant-skill", "dormant.sh"),
     ] {
         let installed = packages
             .execute(PackageCommand::Install {
@@ -838,7 +759,7 @@ async fn explicit_package_projects_only_active_scripts_and_rejects_symlink_escap
                         },
                         PackageSnapshotEntry {
                             path: format!("scripts/{script_name}"),
-                            bytes: b"#!/usr/bin/env python3\nprint('ok')\n".to_vec(),
+                            bytes: b"#!/bin/sh\necho ok\n".to_vec(),
                             executable: true,
                         },
                     ],
@@ -916,11 +837,11 @@ async fn explicit_package_projects_only_active_scripts_and_rejects_symlink_escap
     manager.shutdown().await.unwrap();
 
     // Tampering with an installed package's `scripts/` via an escaping symlink must fail closed.
-    let outside = temp.path().join("outside.py");
-    std::fs::write(&outside, "print('escape')\n").unwrap();
+    let outside = temp.path().join("outside.sh");
+    std::fs::write(&outside, "echo escape\n").unwrap();
     let lease = packages.acquire("active-pack").unwrap();
     let scripts_dir = lease.content_root().join("skills/audit-skill/scripts");
-    std::os::unix::fs::symlink(&outside, scripts_dir.join("escape.py")).unwrap();
+    std::os::unix::fs::symlink(&outside, scripts_dir.join("escape.sh")).unwrap();
     let mut ctx = ProcessLaunchContext::root();
     let err =
         crate::runtime::packages::project_package_skills_only(&packages, &mut ctx, "active-pack")

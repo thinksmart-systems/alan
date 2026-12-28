@@ -101,6 +101,23 @@ const APP_BACKGROUND_ENV: &str = "ALAN_GUI_BACKGROUND";
 #[allow(clippy::print_stderr, reason = "CLI usage error output")]
 fn main() -> std::process::ExitCode {
     init_tracing();
+    if std::env::args().nth(1).as_deref() == Some("--setup-agents") {
+        let flags: Vec<_> = std::env::args().skip(2).collect();
+        if !flags.is_empty() && flags != ["--check"] {
+            eprintln!("usage: alan-gui --setup-agents [--check]");
+            return std::process::ExitCode::FAILURE;
+        }
+        return match alan_gui::setup_agents(!flags.is_empty()) {
+            Ok(message) => {
+                eprintln!("{message}");
+                std::process::ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("Setup failed: {err:#}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {

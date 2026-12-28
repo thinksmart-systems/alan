@@ -530,6 +530,31 @@ pub fn render(store: Store) -> View {
             }))
     };
 
+    let setup_refresh = refresh.clone();
+    let pending = signal(false);
+    let setup = button_sized(
+        "Set up Codex & Antigravity",
+        Tone::Primary,
+        BtnSize::Sm,
+        move || {
+            if pending.get() {
+                return;
+            }
+            pending.set(true);
+            let refresh = setup_refresh.clone();
+            spawn_detached(async move {
+                let result = blocking(|| integrations::setup_agents(false)).await;
+                let toast = match result {
+                    Ok(Ok(message)) => (message, true),
+                    Ok(Err(err)) => (format!("Setup failed: {err:#}"), false),
+                    Err(err) => (format!("Setup failed: {err}"), false),
+                };
+                let _ = pending.try_set(false);
+                let _ = store.toast.try_set(Some(toast));
+                refresh();
+            });
+        },
+    );
     let binary_banner = row()
         .py(px(10.0))
         .px(px(12.0))
@@ -561,6 +586,8 @@ pub fn render(store: Store) -> View {
                 button_sized("Refresh", Tone::Plain, BtnSize::Xs, refresh),
             ))
             .child(binary_banner)
+            .child(small("Back up changed files, register both MCP clients and share one skill. Reload both clients after setup."))
+            .child(setup)
             .child(cli_link_group)
             .child(skill_group)
             .child(codex_group)

@@ -563,6 +563,9 @@ async fn apple_guest_text_requires_reviewed_host_promotion() {
 #[tokio::test]
 #[ignore = "requires KVM, libkrun, embedded guest binaries and a CoW volume"]
 async fn linux_kvm_requires_reviewed_host_promotion() {
+    // libtest cannot dispatch VMM children. Use the production entry point.
+    alan_os_host::krun::set_child_executable(Path::new(env!("CARGO_BIN_EXE_alan-os-host")))
+        .unwrap();
     check_promotion(Some("microvm")).await;
 }
 

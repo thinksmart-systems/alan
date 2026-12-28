@@ -2,8 +2,8 @@
 
 > **Status: deferred-research / parked (ADR-0061, 2026-11-20).** Automatic input
 > routing remains disabled and unauthorized. This directory stays in place solely
-> because `scripts/harness/collect_routing_shadow_clients.py`,
-> `scripts/harness/score_routing_shadow.py`, and
+> because `scripts/harness/collect_routing_shadow_clients.mjs`,
+> `scripts/harness/score_routing_shadow.mjs`, and
 > `crates/tui/src/file_backed/shadow_admission_tests.rs` reference its pinned
 > `shadow-corpus.v1.json` and `shadow-budgets.v1.json` paths. Do not execute or
 > sync these deltas without an explicit new planning decision.

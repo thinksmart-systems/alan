@@ -185,6 +185,7 @@ pub(crate) fn tool_definitions() -> Value {
                         "verb": {
                             "type": "string",
                             "enum": [
+                                "progress",
                                 "compact",
                                 "interrupt",
                                 "clear_queue",
@@ -200,8 +201,9 @@ pub(crate) fn tool_definitions() -> Value {
                         },
                         "args": {
                             "type": "object",
-                            "description": "Verb-specific arguments: interrupt { submission_id? }, rollback { turns? }, rollback_if_current { checkpoint, turns? }, select_model { model }, set_project_cwd { path }, set_trust_posture { posture }.",
+                            "description": "Verb-specific arguments: progress { text } (live status for the delegated process, no model call), interrupt { submission_id? }, rollback { turns? }, rollback_if_current { checkpoint, turns? }, select_model { model }, set_project_cwd { path }, set_trust_posture { posture }.",
                             "properties": {
+                                "text": { "type":"string", "minLength":1, "maxLength":240, "description":"Single-line external progress, no secrets." },
                                 "submission_id": { "type": "string", "description": "Optional submission ID for interrupt." },
                                 "turns": { "type": "integer", "minimum": 1, "description": "Turns to roll back (default 1) for rollback / rollback_if_current." },
                                 "checkpoint": { "type": "string", "pattern": "^sha256:[0-9a-fA-F]{64}$", "description": "Expected current tape checkpoint (sha256:<64 hex>) for rollback_if_current CAS." },
@@ -740,6 +742,7 @@ mod tests {
             .filter_map(Value::as_str)
             .collect();
         for expected in [
+            "progress",
             "compact",
             "interrupt",
             "clear_queue",

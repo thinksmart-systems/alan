@@ -151,3 +151,17 @@ fn same_name_keeps_both_destinations_and_offline_history_visible() {
         BTreeSet::from([ROOT.to_string(), "/agent/9".to_string()])
     );
 }
+
+#[test]
+fn external_progress_keeps_an_idle_root_reachable_without_faking_a_turn() {
+    let mut state = home();
+    state.snapshot.workstreams[0].delegation = Some(crate::ap_model::DelegationControl {
+        action: "takeover",
+        revision: 4,
+    });
+    state.snapshot.workstreams[0].external_progress = Some("Checks complete".into());
+    let (labels, opened) = render(state);
+    assert!(labels.contains("External · Checks complete"), "{labels:?}");
+    assert!(opened.contains(ROOT));
+    assert!(!labels.contains("Live"));
+}

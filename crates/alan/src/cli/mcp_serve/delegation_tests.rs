@@ -57,6 +57,17 @@ async fn automation_view_allows_bounded_control_verbs_and_blocks_trust_widening(
         .await;
     let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
 
+    let report = dispatch_tool_call(
+        &registry,
+        "alan_control",
+        json!({"instance_id":"auto-1","verb":"progress","args":{"text":"Verified both clients"}}),
+        cancel_rx.clone(),
+    )
+    .await;
+    let result: Value =
+        serde_json::from_str(report["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(result["ok"], true, "{result}");
+
     let cases = [
         ("compact", None),
         ("interrupt", None),

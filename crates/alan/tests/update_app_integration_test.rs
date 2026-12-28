@@ -181,6 +181,8 @@ fn build_stub_tar_gz(binary_bytes: &[u8]) -> Vec<u8> {
     out.stdout
 }
 
+#[path = "support/app_zip.rs"]
+mod app_zip;
 fn build_app_zip(version: &str, bundle_id: &str, extra_unsafe_entry: Option<&str>) -> Vec<u8> {
     let temp = tempfile::tempdir().unwrap();
     let stage = temp.path().join("src");
@@ -197,37 +199,7 @@ fn build_app_zip(version: &str, bundle_id: &str, extra_unsafe_entry: Option<&str
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n  <key>CFBundleIdentifier</key>\n  <string>{bundle_id}</string>\n  <key>CFBundleShortVersionString</key>\n  <string>{version}</string>\n</dict></plist>\n"
     );
     std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
-    let zip_path = temp.path().join("Alan.zip");
-    let out = Command::new("python3")
-        .arg("-c")
-        .arg(
-            r#"
-import os, sys, zipfile
-stage_dir, zip_out, extra = sys.argv[1], sys.argv[2], sys.argv[3]
-with zipfile.ZipFile(zip_out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-    for root, _, files in os.walk(stage_dir):
-        for fn in files:
-            full = os.path.join(root, fn)
-            rel = os.path.relpath(full, stage_dir)
-            info = zipfile.ZipInfo(rel)
-            info.external_attr = (0o100755 << 16) if fn.lower() == "alan" else (0o100644 << 16)
-            with open(full, "rb") as f:
-                zf.writestr(info, f.read())
-    if extra:
-        zf.writestr(extra, b"evil")
-"#,
-        )
-        .arg(&stage)
-        .arg(&zip_path)
-        .arg(extra_unsafe_entry.unwrap_or(""))
-        .output()
-        .expect("build zip with python3");
-    assert!(
-        out.status.success(),
-        "zip helper failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    std::fs::read(&zip_path).unwrap()
+    app_zip::archive(&stage, extra_unsafe_entry)
 }
 
 fn manifest_json_with_app(

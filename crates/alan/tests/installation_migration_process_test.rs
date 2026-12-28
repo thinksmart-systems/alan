@@ -34,7 +34,7 @@ impl Drop for Consumer {
 }
 
 #[test]
-#[ignore = "requires no other Alan invocation and working ps/lsof/python3"]
+#[ignore = "requires no other Alan invocation and working ps/lsof/sh"]
 fn real_process_probe_and_source_independent_rollback() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
@@ -67,10 +67,11 @@ fn real_process_probe_and_source_independent_rollback() {
     assert!(!paths.journal().exists());
     assert!(!paths.product.join("installation.lock").exists());
 
-    let child = Command::new("python3")
+    let child = Command::new("sh")
         .args([
             "-c",
-            "import sys; f=open(sys.argv[1]); print('ready', flush=True); sys.stdin.read()",
+            "exec 3<\"$1\" || exit 1; echo ready; exec cat",
+            "hold-open",
         ])
         .arg(&note)
         .stdin(Stdio::piped())

@@ -9,9 +9,9 @@ test:
     #!/usr/bin/env bash
     set -euo pipefail
     if command -v cargo-nextest >/dev/null 2>&1; then
-        python3 scripts/build_artifacts.py run -- cargo nextest run --locked --workspace
+        node scripts/build_artifacts.mjs run -- cargo nextest run --locked --workspace
     else
-        python3 scripts/build_artifacts.py run -- cargo test --locked --workspace
+        node scripts/build_artifacts.mjs run -- cargo test --locked --workspace
     fi
 
 # Mount-table lock discipline tests, with tokio task ids in the output
@@ -44,7 +44,11 @@ arch:
 
 # Check high-risk pub Rust exports for zero non-test production callers
 dead-exports:
-    python3 scripts/check-dead-exports.py
+    node scripts/check-dead-exports.mjs
+
+# Check first-party scripts, embedded interpreters and workflow commands
+guard-no-python:
+    node scripts/check-no-python.mjs
 
 # Reject implicit Host-directory sources and ambient Host cwd in runtime metadata
 guard-host-source-boundaries:
@@ -56,42 +60,16 @@ guard-openspec-current-surfaces:
 
 # Fast (<3s) parallel static inner-loop gate for coding agents
 fast-check:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    python3 - <<'PY'
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-    import subprocess, sys
-    checks = [
-        ("ast-check", ["just", "ast-check"]),
-        ("source-size", ["./scripts/check-rust-source-size.sh"]),
-        ("arch", ["./scripts/check-rust-architecture.sh"]),
-        ("host-boundaries", ["./scripts/check-host-source-boundaries.sh"]),
-        ("dead-exports", ["python3", "scripts/check-dead-exports.py"]),
-        ("openspec-surface", ["bash", "scripts/check-openspec-current-surfaces.sh"]),
-    ]
-    failures = []
-    with ThreadPoolExecutor(max_workers=len(checks)) as pool:
-        futs = {pool.submit(subprocess.run, cmd, capture_output=True, text=True): name for name, cmd in checks}
-        for fut in as_completed(futs):
-            name = futs[fut]
-            res = fut.result()
-            if res.returncode != 0:
-                failures.append((name, res.returncode, res.stdout, res.stderr))
-    if failures:
-        for name, rc, out, err in sorted(failures):
-            sys.stderr.write(f"\n=== FAILED: {name} (exit {rc}) ===\n{out}{err}")
-        sys.exit(1)
-    print("✅ Fast static checks passed (6 parallel gates)")
-    PY
+    node scripts/static-checks.mjs fast
 
 # Change-aware fast verification loop (static fast-check + affected crates clippy & nextest)
 verify-fast base="":
     #!/usr/bin/env bash
     set -euo pipefail
     if [[ -n "{{base}}" ]]; then
-        python3 scripts/verify-changed.py --base "{{base}}"
+        node scripts/verify-changed.mjs --base "{{base}}"
     else
-        python3 scripts/verify-changed.py
+        node scripts/verify-changed.mjs
     fi
 
 # Run OpenSpec guard fixtures, current-surface checks, and strict validation
@@ -122,42 +100,24 @@ formal-check:
         printf 'error: quint is not installed (install via: npm install -g @informalsystems/quint@0.35.0)\n' >&2
         exit 1
     fi
-    python3 - <<'PY'
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-    import subprocess, sys
-
-    specs = [
-        ("formal/mountfs_lifecycle.qnt", False),
-        ("formal/agent_transition.qnt", True),
-        ("formal/ios_pairing_lifecycle.qnt", True),
-        ("formal/remote_delegation.qnt", True),
-        ("formal/taint_and_takeover.qnt", True),
-    ]
-
-    def run_spec(item):
-        spec, has_tests = item
-        cmds = [["quint", "typecheck", spec]]
-        if has_tests:
-            cmds.append(["quint", "test", "--backend=typescript", spec])
-        cmds.append(["quint", "run", "--backend=typescript", "--invariant=safetyInv", "--max-samples=1000", "--max-steps=50", spec])
-        for cmd in cmds:
-            proc = subprocess.run(cmd, capture_output=True, text=True)
-            if proc.returncode != 0:
-                return spec, proc.returncode, proc.stdout, proc.stderr
-        return spec, 0, "", ""
-
-    failures = []
-    with ThreadPoolExecutor(max_workers=len(specs)) as pool:
-        for fut in as_completed([pool.submit(run_spec, s) for s in specs]):
-            spec, rc, out, err = fut.result()
-            if rc != 0:
-                failures.append((spec, rc, out, err))
-    if failures:
-        for spec, rc, out, err in sorted(failures):
-            sys.stderr.write(f"\n=== FAILED: {spec} (exit {rc}) ===\n{out}{err}")
-        sys.exit(1)
-    print("✅ All 5 Quint specs passed in parallel")
-    PY
+    node --input-type=module - <<'JS'
+    import {execFile} from 'node:child_process';
+    import {promisify} from 'node:util';
+    const run = promisify(execFile);
+    const specs = ['mountfs_lifecycle', 'agent_transition', 'ios_pairing_lifecycle', 'remote_delegation', 'taint_and_takeover'];
+    await Promise.all(specs.map(async name => {
+        const spec = 'formal/' + name + '.qnt';
+        try {
+            await run('quint', ['typecheck', spec]);
+            if (name !== 'mountfs_lifecycle') await run('quint', ['test', '--backend=typescript', spec]);
+            await run('quint', ['run', '--backend=typescript', '--invariant=safetyInv', '--max-samples=1000', '--max-steps=50', spec]);
+        } catch (error) {
+            console.error('=== FAILED: ' + spec + ' (exit ' + error.code + ') ===', error.stdout, error.stderr);
+            process.exitCode = 1;
+        }
+    }));
+    if (!process.exitCode) console.log('✅ All 5 Quint specs passed in parallel');
+    JS
 
 # Symbolically check reachable lifecycle states through four transitions (Java 21).
 formal-verify:
@@ -205,19 +165,19 @@ install-hooks:
 
 # Show coverage summary in terminal
 coverage:
-    CARGO_LLVM_COV_TARGET_DIR=target/llvm-cov-target python3 scripts/build_artifacts.py run --target-dir target/llvm-cov-target -- cargo llvm-cov --workspace --summary-only
+    CARGO_LLVM_COV_TARGET_DIR=target/llvm-cov-target node scripts/build_artifacts.mjs run --target-dir target/llvm-cov-target -- cargo llvm-cov --workspace --summary-only
 
 # Show detailed coverage with uncovered lines
 coverage-detail:
-    CARGO_LLVM_COV_TARGET_DIR=target/llvm-cov-target python3 scripts/build_artifacts.py run --target-dir target/llvm-cov-target -- cargo llvm-cov --workspace
+    CARGO_LLVM_COV_TARGET_DIR=target/llvm-cov-target node scripts/build_artifacts.mjs run --target-dir target/llvm-cov-target -- cargo llvm-cov --workspace
 
 # Generate HTML coverage report (target/coverage/html)
 coverage-html:
-    CARGO_LLVM_COV_TARGET_DIR=target/llvm-cov-target python3 scripts/build_artifacts.py run --target-dir target/llvm-cov-target -- cargo llvm-cov --workspace --html --output-dir target/coverage
+    CARGO_LLVM_COV_TARGET_DIR=target/llvm-cov-target node scripts/build_artifacts.mjs run --target-dir target/llvm-cov-target -- cargo llvm-cov --workspace --html --output-dir target/coverage
 
 # Build release
 build:
-    python3 scripts/build_artifacts.py run -- cargo build --release
+    node scripts/build_artifacts.mjs run -- cargo build --release
 
 # Install the standalone foreground CLI locally
 install:
@@ -229,12 +189,11 @@ standalone-distribution-test:
 
 # Run offline zero-rebuild beta-to-stable promotion tests
 promote-test:
-    python3 scripts/test_release_manifest.py
-    python3 scripts/test-promote-release.py
+    cargo test --locked --manifest-path scripts/release-tools/Cargo.toml
 
 # Check standalone release inputs without assembling an app bundle
 release-check:
-    python3 scripts/build_artifacts.py run -- cargo check --locked -p alan --bin alan
+    node scripts/build_artifacts.mjs run -- cargo check --locked -p alan --bin alan
 
 # Build and archive the standalone CLI release
 release:
@@ -246,18 +205,18 @@ uninstall:
 
 # Report exact build output roots and ownership without changing them
 cache-status *args:
-    python3 scripts/build_artifacts.py status {{args}}
+    node scripts/build_artifacts.mjs status {{args}}
 
 # Preview cleanup; use `just cache-clean --apply` to remove eligible idle output
 cache-clean *args:
-    python3 scripts/build_artifacts.py clean {{args}}
+    node scripts/build_artifacts.mjs clean {{args}}
 
 # Keep the familiar clean entry point non-destructive by default
 clean: cache-clean
 
 # Mock smoke tests (CI safe, no LLM needed)
 smoke:
-    python3 scripts/build_artifacts.py run -- cargo test -p alan --test smoke_test -- --nocapture
+    node scripts/build_artifacts.mjs run -- cargo test -p alan --test smoke_test -- --nocapture
 
 # Live provider protocol harness (ignored tests + explicit opt-in env)
 live-providers:
@@ -277,7 +236,7 @@ harness-autonomy-ci:
 
 # Offline product E2E and behavior checks using a fresh native GUI and Host (macOS)
 product-gate:
-    python3 -B scripts/harness/product_gate.py
+    node scripts/harness/product_gate.mjs
 
 # Run self-eval profile regression in local mode
 self-eval:

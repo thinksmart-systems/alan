@@ -22,28 +22,28 @@
       "type": "command",
       "prompt": "Compare the skill-aware path against a baseline path.",
       "command": [
-        "python3",
-        "scripts/example_candidate.py",
+        "sh",
+        "scripts/example.sh", "candidate",
         "Compare the skill-aware path against a baseline path."
       ],
       "comparison": {
         "mode": "with_without_skill",
         "baseline_command": [
-          "python3",
-          "scripts/example_baseline.py",
+          "sh",
+          "scripts/example.sh", "baseline",
           "Compare the skill-aware path against a baseline path."
         ]
       },
       "grading": {
-        "command": ["python3", "scripts/example_grade.py"],
+        "command": ["sh", "scripts/example.sh", "grade"],
         "prompt_file": "agents/grader.md"
       },
       "analyzer": {
-        "command": ["python3", "scripts/example_analyze.py"],
+        "command": ["sh", "scripts/example.sh", "analyze"],
         "prompt_file": "agents/analyzer.md"
       },
       "comparator": {
-        "command": ["python3", "scripts/example_compare.py"],
+        "command": ["sh", "scripts/example.sh", "compare"],
         "prompt_file": "agents/comparator.md"
       }
     },
@@ -52,20 +52,20 @@
       "type": "command",
       "prompt": "Compare a revised skill package against its older version.",
       "command": [
-        "python3",
-        "scripts/example_candidate.py",
+        "sh",
+        "scripts/example.sh", "candidate",
         "Compare a revised skill package against its older version."
       ],
       "comparison": {
         "mode": "new_old_skill",
         "baseline_command": [
-          "python3",
-          "scripts/example_baseline.py",
+          "sh",
+          "scripts/example.sh", "baseline",
           "Compare a revised skill package against its older version."
         ]
       },
       "comparator": {
-        "command": ["python3", "scripts/example_compare.py"],
+        "command": ["sh", "scripts/example.sh", "compare"],
         "prompt_file": "agents/comparator.md"
       }
     }

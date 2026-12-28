@@ -21,42 +21,6 @@ impl Store {
             .is_some_and(|p| self.is_starting_project(&p.canonical_root_path))
     }
 
-    /// True when `Alan.app` currently owns the single canonical `alan host serve` child.
-    pub fn owns_canonical_host(&self) -> bool {
-        self.canonical_host.with(|h| h.is_some())
-    }
-
-    /// Return the currently attached live canonical `alan9` instance, whether owned or external.
-    pub fn canonical_instance(&self) -> Option<Instance> {
-        let owned_boot = self
-            .canonical_host
-            .with(|h| h.as_ref().map(|host| host.candidate.status.boot_id.clone()));
-        self.instances.with_untracked(|list| {
-            list.iter()
-                .find(|i| {
-                    !matches!(i.link, Link::Lost(_))
-                        && (owned_boot.as_deref() == Some(i.key()) || i.candidate.is_canonical())
-                })
-                .cloned()
-        })
-    }
-
-    /// Attach to an already-live canonical `alan9` instance as a non-owning client.
-    /// Never spawns a host automatically; host creation requires an explicit user action.
-    pub fn attach_canonical_if_live(&self) {
-        if self.quitting.get_untracked()
-            || self.canonical_instance().is_some()
-            || self.workstation.with_untracked(|w| {
-                w.placement == crate::workstation::WorkstationPlacement::LocalVm
-            })
-        {
-            return;
-        }
-        if let Ok(candidate) = crate::discovery::inspect_canonical() {
-            self.attach(candidate);
-        }
-    }
-
     /// Open a project as an isolated Workstream / Agent Process inside the single canonical host.
     pub fn open_project(&self, project_dir: PathBuf, mode: LaunchMode, posture: Posture) {
         self.spawn_project_host(project_dir, mode, posture, Vec::new(), None, None);

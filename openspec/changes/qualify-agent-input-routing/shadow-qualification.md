@@ -77,7 +77,7 @@ changed by this planning/scoring slice.
 
 ## Scoring exported observations
 
-Run `python3 scripts/harness/score_routing_shadow.py --self-test` for the pure
+Run `node scripts/harness/score_routing_shadow.mjs --self-test` for the pure
 scorer regression. Pass an exported JSON document instead of `--self-test` to
 score measurements. The envelope has `version: 1`, corpus/budget SHA-256 and
 `records`. Each record contains case_id, surface, zero-based repeat,
@@ -135,7 +135,7 @@ No qualification records or numeric pass are inferred from these fixture counts.
 ## Native client measurement entry — 2026-10-07
 
 `cargo build -p alan --example shadow_client_fixture` builds an isolated test Host.
-`scripts/harness/collect_routing_shadow_clients.py --binary <example> --output <new-dir>`
+`node scripts/harness/collect_routing_shadow_clients.mjs --binary <example> --output <new-dir>`
 drives the real TUI through a PTY and the real redirected task client. The fixture
 boots Service Manager and the Root Machine, mounts the actual TypeSafe Connection,
 and waits for a submission-correlated completion before exporting the refreshed
@@ -178,7 +178,7 @@ observations, terminal captures, original manifest, supplemental failure ledger 
 partial summary. The hardened collector subsequently passed ordinary `pwd` and
 explicit `!pwd` smoke checks on both native surfaces; those diagnostic runs are
 separate from the failed corpus attempt, and never replace its denominator.
-`python3 -m unittest discover -s scripts/harness -p test_collect_routing_shadow_clients.py`
+`node --test scripts/harness/test_collect_routing_shadow_clients.mjs`
 checks failure retention and redirected timeout output; the frozen scorer self-test
 also passes. Next work is to diagnose the unsettled abort, then complete evidence
 collection and baseline comparison without changing the frozen labels or gates.

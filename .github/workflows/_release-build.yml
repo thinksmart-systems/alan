@@ -72,6 +72,11 @@ jobs:
         with:
           ref: ${{ inputs.target_sha || github.sha }}
 
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
       - name: Validate workflow inputs
         env:
           RELEASE_CHANNEL: ${{ inputs.channel }}
@@ -163,7 +168,7 @@ jobs:
             exit 1
           fi
 
-          if printf '%s' "$ASC_API_KEY_P8" | grep -q "BEGIN "; then
+          if grep -q "BEGIN " <<< "$ASC_API_KEY_P8"; then
             printf '%s\n' "$ASC_API_KEY_P8" > "$p8"
           else
             printf '%s' "$ASC_API_KEY_P8" | tr -d '[:space:]' | base64 --decode > "$p8"
@@ -204,7 +209,7 @@ jobs:
             exit 1
           fi
           echo "signing identity: $identity"
-          if ! printf '%s' "$identity" | grep -q "($APPLE_TEAM_ID)"; then
+          if ! grep -q "($APPLE_TEAM_ID)" <<< "$identity"; then
             echo "imported identity is not for APPLE_TEAM_ID" >&2
             exit 1
           fi
@@ -279,7 +284,6 @@ jobs:
             tar -xzf "dist/alan-${ALAN_RELEASE_VERSION}-${ALAN_TARGET}.tar.gz" -C "$app_tmp" ./alan
             mv "$app_tmp/alan" "$app_tmp/alan-cli"
             chmod 755 "$app_tmp/alan-cli"
-            ALAN_TARGET="$ALAN_TARGET" \
             ALAN_APP_VERSION="$BASE_VERSION" \
             ALAN_APP_BUNDLE_VERSION="${GITHUB_RUN_NUMBER:-$BASE_VERSION}" \
             ALAN_SKIP_CLI_BUILD=1 \
@@ -303,36 +307,14 @@ jobs:
           test -f "$notary"
           grep -F -q "signed=true" "$proof"
           grep -F -q "notarized=true" "$proof"
-          python3 - "$notary" <<'PY'
-          import json
-          import pathlib
-          import sys
-
-          raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
-          data = json.loads(raw[raw.find("{"):])
-          print("notary id=" + str(data.get("id")))
-          print("notary status=" + str(data.get("status")))
-          if data.get("status") != "Accepted":
-              sys.exit(1)
-          PY
+          jq -Rse 'sub("^[^{]*"; "") | fromjson | select(.status == "Accepted") | {id, status}' "$notary"
           host_proof="dist/signing-proof-host-${RELEASE_TARGET}.txt"
           host_notary="dist/notary-host-${RELEASE_TARGET}.json"
           test -f "$host_proof"
           test -f "$host_notary"
           grep -F -q "signed=true" "$host_proof"
           grep -F -q "notarized=true" "$host_proof"
-          python3 - "$host_notary" <<'PY'
-          import json
-          import pathlib
-          import sys
-
-          raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
-          data = json.loads(raw[raw.find("{"):])
-          print("host notary id=" + str(data.get("id")))
-          print("host notary status=" + str(data.get("status")))
-          if data.get("status") != "Accepted":
-              sys.exit(1)
-          PY
+          jq -Rse 'sub("^[^{]*"; "") | fromjson | select(.status == "Accepted") | {id, status}' "$host_notary"
           if [ "$RELEASE_TARGET" = "aarch64-apple-darwin" ]; then
             app_notary="dist/notary-app-${RELEASE_TARGET}.json"
             app_proof="dist/signing-proof-app-${RELEASE_TARGET}.txt"
@@ -343,18 +325,7 @@ jobs:
             grep -F -q "signed=true" "$app_proof"
             grep -F -q "notarized=true" "$app_proof"
             grep -F -q "source=Notarized Developer ID" "$app_proof"
-            python3 - "$app_notary" <<'PY'
-          import json
-          import pathlib
-          import sys
-
-          raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
-          data = json.loads(raw[raw.find("{"):])
-          print("app notary id=" + str(data.get("id")))
-          print("app notary status=" + str(data.get("status")))
-          if data.get("status") != "Accepted":
-              sys.exit(1)
-          PY
+            jq -Rse 'sub("^[^{]*"; "") | fromjson | select(.status == "Accepted") | {id, status}' "$app_notary"
             verify_app_dir="$(mktemp -d)"
             trap 'rm -rf "$verify_app_dir"' EXIT
             ditto -xk "$app_zip" "$verify_app_dir"
@@ -383,31 +354,29 @@ jobs:
             fi
             listing="$(tar -tzf "dist/${asset}")"
             echo "$listing"
-            printf '%s\n' "$listing" | grep -F -q "./alan"
-            printf '%s\n' "$listing" | grep -F -q "./manifest.json"
-            if printf '%s\n' "$listing" | grep -Eq 'alan-dev|alan-os-host'; then
+            grep -F -q "./alan" <<< "$listing"
+            grep -F -q "./manifest.json" <<< "$listing"
+            if grep -Eq 'alan-dev|alan-os-host' <<< "$listing"; then
               echo "forbidden legacy executable found in archive" >&2
               exit 1
             fi
             smoke_dir="$(mktemp -d)"
             tar -xzf "dist/${asset}" -C "$smoke_dir" ./alan ./manifest.json
-            python3 - "$smoke_dir/manifest.json" "$smoke_dir/alan" "$RELEASE_VERSION" "$RELEASE_CHANNEL" "$RELEASE_TARGET" <<'PY'
-          import hashlib, json, pathlib, sys
-          manifest_path, bin_path, exp_ver, exp_chan, exp_target = sys.argv[1:]
-          doc = json.loads(pathlib.Path(manifest_path).read_text(encoding="utf-8"))
-          assert doc.get("version") == exp_ver, f"manifest version {doc.get('version')!r} != {exp_ver!r}"
-          assert doc.get("channel") == exp_chan, f"manifest channel {doc.get('channel')!r} != {exp_chan!r}"
-          assert doc.get("target") == exp_target, f"manifest target {doc.get('target')!r} != {exp_target!r}"
-          actual_sha = hashlib.sha256(pathlib.Path(bin_path).read_bytes()).hexdigest()
-          assert doc.get("binary_sha256") == actual_sha, f"manifest binary_sha256 {doc.get('binary_sha256')!r} != {actual_sha!r}"
-          PY
+            if command -v shasum >/dev/null 2>&1; then
+              binary_sha="$(shasum -a 256 "$smoke_dir/alan" | cut -d " " -f1)"
+            else
+              binary_sha="$(sha256sum "$smoke_dir/alan" | cut -d " " -f1)"
+            fi
+            jq -e --arg sha "$binary_sha" \
+              '.version == env.RELEASE_VERSION and .channel == env.RELEASE_CHANNEL and
+               .target == env.RELEASE_TARGET and .binary_sha256 == $sha' "$smoke_dir/manifest.json"
             if [ "${RELEASE_TARGET}" = "x86_64-unknown-linux-gnu" ] || [ "${RELEASE_TARGET}" = "aarch64-apple-darwin" ]; then
               long_ver="$("$smoke_dir/alan" --version)"
               echo "$long_ver"
               short_ver="$("$smoke_dir/alan" -V)"
               test "$short_ver" = "alan $BASE_VERSION"
               if [ -n "${RELEASE_COMMIT:-}" ]; then
-                printf '%s\n' "$long_ver" | grep -F -q "$RELEASE_COMMIT"
+                grep -F -q "$RELEASE_COMMIT" <<< "$long_ver"
               fi
               "$smoke_dir/alan" host serve --help >/dev/null
             fi
@@ -420,18 +389,11 @@ jobs:
             (cd dist && shasum -a 256 -c "${app_zip}.sha256")
             app_listing="$(unzip -l "dist/${app_zip}")"
             echo "$app_listing"
-            printf '%s\n' "$app_listing" | grep -F -q "Alan.app/Contents/MacOS/Alan"
-            printf '%s\n' "$app_listing" | grep -F -q "Alan.app/Contents/Resources/bin/alan"
-            printf '%s\n' "$app_listing" | grep -F -q "Alan.app/Contents/Info.plist"
-            python3 - "dist/${app_zip}" "$BASE_VERSION" <<'PY'
-          import plistlib, sys, zipfile
-          zip_path, expected_base = sys.argv[1:]
-          with zipfile.ZipFile(zip_path, "r") as zf:
-              plist = plistlib.loads(zf.read("Alan.app/Contents/Info.plist"))
-          assert plist.get("CFBundleShortVersionString") == expected_base, (
-              f"Alan.app Info.plist CFBundleShortVersionString={plist.get('CFBundleShortVersionString')!r} != {expected_base!r}"
-          )
-          PY
+            grep -F -q "Alan.app/Contents/MacOS/Alan" <<< "$app_listing"
+            grep -F -q "Alan.app/Contents/Resources/bin/alan" <<< "$app_listing"
+            grep -F -q "Alan.app/Contents/Info.plist" <<< "$app_listing"
+            short_version="$(unzip -p "dist/$app_zip" Alan.app/Contents/Info.plist | plutil -extract CFBundleShortVersionString raw -)"
+            test "$short_version" = "$BASE_VERSION"
           fi
 
       - name: Upload target release artifacts
@@ -486,7 +448,8 @@ jobs:
           if [ -n "${TARGET_SHA:-}" ]; then
             extra_flags+=(--target-sha "$TARGET_SHA")
           fi
-          python3 scripts/generate-release-manifest.py \
+          cargo build --locked --manifest-path scripts/release-tools/Cargo.toml --target-dir "$RUNNER_TEMP/alan-release-tools"
+          "$RUNNER_TEMP/alan-release-tools/debug/alan-release" manifest \
             --assets-dir release-assets \
             --version "$VERSION" \
             --tag "$TAG" \
@@ -569,30 +532,8 @@ jobs:
           }
 
           verify_payload() {
-            python3 - "$1" "${payload_assets[@]}" <<'PY'
-          import hashlib
-          import json
-          import os
-          from pathlib import Path
-          import subprocess
-          import sys
-
-          tag, *paths = sys.argv[1:]
-          response = subprocess.check_output(
-              ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/releases/tags/{tag}"],
-              text=True,
-          )
-          assets = {asset["name"]: asset for asset in json.loads(response)["assets"]}
-          archives = [Path(path) for path in paths if path.endswith((".tar.gz", ".zip"))]
-          if not archives:
-              raise SystemExit("No release archive to verify")
-          for archive in archives:
-              with archive.open("rb") as stream:
-                  digest = f"sha256:{hashlib.file_digest(stream, 'sha256').hexdigest()}"
-              remote = assets.get(archive.name, {})
-              if remote.get("state") != "uploaded" or remote.get("digest") != digest:
-                  raise SystemExit(f"Published archive digest mismatch: {archive.name}")
-          PY
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$1" |
+              "$RUNNER_TEMP/alan-release-tools/debug/alan-release" verify-payload "${payload_assets[@]}"
           }
 
           update_beta_tag() {
@@ -619,75 +560,13 @@ jobs:
               publish_manifest beta
             fi
 
-            python3 - <<'PY'
-          import json
-          import os
-          import re
-          import subprocess
-
-          current_version = os.environ["VERSION"]
-          targets = (
-              "aarch64-apple-darwin",
-              "x86_64-apple-darwin",
-              "x86_64-unknown-linux-gnu",
-              "aarch64-unknown-linux-gnu",
-          )
-          target_pat = "|".join(re.escape(t) for t in targets)
-          asset_re = re.compile(
-              rf"^(?:(?:alan-host|alan)-(.+)-({target_pat})\.tar\.gz|Alan-(.+)-({target_pat})\.zip)(?:\.sha256)?$"
-          )
-
-          def semver_key(ver: str):
-              try:
-                  core_pre = ver.split("+", 1)[0]
-                  core, _, pre = core_pre.partition("-")
-                  major, minor, patch = (int(part) for part in core.split("."))
-                  pre_key = []
-                  if pre:
-                      for part in pre.split("."):
-                          if part.isdigit():
-                              pre_key.append((0, int(part), ""))
-                          else:
-                              pre_key.append((1, 0, part))
-                  return (1, major, minor, patch, 1 if not pre else 0, pre_key)
-              except Exception:
-                  return (0, 0, 0, 0, 0, [(1, 0, ver)])
-
-          raw = subprocess.check_output(
-              ["gh", "release", "view", "beta", "--json", "assets"],
-              text=True,
-          )
-          asset_names = [item["name"] for item in json.loads(raw).get("assets", [])]
-          versions_to_assets: dict[str, list[str]] = {}
-          for name in asset_names:
-              match = asset_re.match(name)
-              if match:
-                  ver = match.group(1) or match.group(3)
-                  versions_to_assets.setdefault(ver, []).append(name)
-
-          other_versions = sorted(
-              (ver for ver in versions_to_assets if ver != current_version),
-              key=semver_key,
-              reverse=True,
-          )
-          keep_versions = {current_version}
-          if other_versions:
-              keep_versions.add(other_versions[0])
-
-          to_delete = [
-              name
-              for ver, names in sorted(versions_to_assets.items())
-              if ver not in keep_versions
-              for name in sorted(names)
-          ]
-          print(f"Keeping beta asset versions: {sorted(keep_versions)}")
-          for name in to_delete:
-              print(f"Pruning old beta asset: {name}")
-              subprocess.run(
-                  ["gh", "release", "delete-asset", "beta", name, "--yes"],
-                  check=True,
-              )
-          PY
+            old_assets="$readback_dir/old-beta-assets"
+            gh release view beta --json assets |
+              "$RUNNER_TEMP/alan-release-tools/debug/alan-release" old-beta-assets "$VERSION" > "$old_assets"
+            while IFS= read -r name; do
+              echo "Pruning old beta asset: $name"
+              gh release delete-asset beta "$name" --yes
+            done < "$old_assets"
           else
             prerelease_flags=()
             edit_prerelease_flags=(--prerelease=false)

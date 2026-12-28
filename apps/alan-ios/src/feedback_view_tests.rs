@@ -43,6 +43,7 @@ fn render_with_observation(
         title_source: crate::ap_model::TitleSource::Root,
         no_model,
         activity: WorkstreamActivity::Idle,
+        external_progress: None,
         delegation: None,
         continuity: observation.map(|obs| (obs, Some(vec![]))),
         pending_yield_count: 0,

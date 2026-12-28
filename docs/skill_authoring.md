@@ -58,7 +58,7 @@ For first-party skill authoring and evaluation flows:
 - if a deterministic executable is private to one skill package and should ship
   with that package, prefer a package-local binary in `bin/` over a script in
   `scripts/`
-- avoid introducing new shell, Python, or TypeScript scripts unless they are
+- avoid introducing new scripts unless they are
   genuinely required by an external ecosystem, a trivial package-private glue
   step, or compatibility
 - prefer `evals/evals.json` over legacy eval hooks
@@ -145,14 +145,10 @@ Structured eval writes stable artifacts under the selected output directory:
 - `review/index.html`
 - per-case artifacts under `cases/<case-id>/`
 
-If no manifest is present, alan falls back to legacy hooks:
-
-- `scripts/eval.sh`
-- `scripts/eval.py`
-
-These legacy hooks remain for compatibility. New first-party packages should
-prefer `evals/evals.json`, and should not add new Python eval hooks unless the
-underlying workflow is unavoidably Python-native.
+If no manifest is present, Alan checks `scripts/eval.sh` and then
+`scripts/eval.mjs`. The first uses `sh` and the second uses Node.js. New
+first-party packages should use `evals/evals.json` so validation, execution
+and artifact generation follow the same structured workflow.
 
 Legacy hooks run with the package root as the current working directory and
 export:
@@ -197,7 +193,7 @@ Promotion path:
 - Keep `SKILL.md` short and procedural.
 - Prefer deterministic tooling over repeatedly rewritten code. For first-party
   helpers, default to package-local `bin/` binaries or shared Rust CLI/bin
-  surfaces over shell, Python, or TypeScript scripts.
+  surfaces over ad hoc scripts.
 - Use `references/` for detailed schemas, examples, and background material.
 - Keep package clutter low. Do not add extra README/changelog/process-history
   files inside skill packages unless they are part of the skill itself.

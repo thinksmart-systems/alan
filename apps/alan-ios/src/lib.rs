@@ -186,6 +186,7 @@ fn fallback_workstream_summary(agent_path: &str) -> WorkstreamSummary {
         title_source,
         no_model: false,
         activity: WorkstreamActivity::Idle,
+        external_progress: None,
         delegation: None,
         continuity: None,
         pending_yield_count: 0,

@@ -123,7 +123,7 @@ impl CowWorkspaceIsolationAdapter {
                         .args(["--cgroup-manager=disabled", "run", "--no-new-keyring", "--bundle"])
                         .arg(dir).arg("check");
                 } else {
-                    launch.args(["/usr/bin/python3", "-IS", "-c", include_str!("krun.py")]).arg(&root);
+                    launch.args(crate::krun::child_args("cow")?).arg(&root);
                     if let Some(dir) = &bridge {
                         let socket = dir.path().join("ap");
                         launch.arg(&socket);
