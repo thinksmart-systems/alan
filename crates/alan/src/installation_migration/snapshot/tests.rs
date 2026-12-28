@@ -77,6 +77,7 @@ fn loaded_inventory_rejects_escaping_paths_and_missing_parents() {
 
 #[test]
 fn staging_preserves_extended_permissions_and_detects_attribute_changes() {
+    #[cfg(target_os = "macos")]
     use std::process::Command;
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("source");
@@ -94,9 +95,23 @@ fn staging_preserves_extended_permissions_and_detects_attribute_changes() {
             .success()
     );
     #[cfg(target_os = "linux")]
-    assert!(Command::new("python3").args(["-c",
-        "import os,struct,sys; entries=[(1,6,0xffffffff),(2,4,os.getuid()+1),(4,0,0xffffffff),(16,4,0xffffffff),(32,0,0xffffffff)]; acl=struct.pack('<I',2)+b''.join(struct.pack('<HHI',*e) for e in entries); os.setxattr(sys.argv[1],'system.posix_acl_access',acl)"])
-        .arg(&file).status().unwrap().success());
+    {
+        use std::os::unix::fs::MetadataExt;
+        let uid = file.metadata().unwrap().uid();
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, bits, id) in [
+            (1u16, 6u16, u32::MAX),
+            (2, 4, uid + 1),
+            (4, 0, u32::MAX),
+            (16, 4, u32::MAX),
+            (32, 0, u32::MAX),
+        ] {
+            acl.extend(tag.to_le_bytes());
+            acl.extend(bits.to_le_bytes());
+            acl.extend(id.to_le_bytes());
+        }
+        super::super::tests::set_fixture_attr(&file, c"system.posix_acl_access", &acl);
+    }
     let before = Snapshot::read(&source, false).unwrap();
     let destination = temp.path().join("stage");
     before.stage(&source, &destination).unwrap();
@@ -117,8 +132,7 @@ fn set_test_attribute(path: &Path, value: &str) {
         .arg(path)
         .status();
     #[cfg(target_os = "linux")]
-    let status = std::process::Command::new("python3").args(["-c",
-        "import os,sys; os.setxattr(sys.argv[1], 'user.alan-migration-test', sys.argv[2].encode())"])
-        .arg(path).arg(value).status();
+    super::super::tests::set_fixture_attr(path, c"user.alan-migration-test", value.as_bytes());
+    #[cfg(target_os = "macos")]
     assert!(status.unwrap().success());
 }

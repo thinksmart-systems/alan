@@ -21,6 +21,9 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
     steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -34,7 +37,7 @@ jobs:
             .
             apps/alan-gui
       - name: Drive isolated desktop, Host, CLI and scripted provider
-        run: python3 -B scripts/harness/product_gate.py
+        run: node scripts/harness/product_gate.mjs
       - name: Preserve sanitized gate results
         if: always()
         uses: actions/upload-artifact@v7

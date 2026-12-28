@@ -22,18 +22,13 @@ out_ipa="$TMP_ROOT/out-ipa"
 [[ -f "$out_ipa/alan-ios.ipa" && -f "$out_ipa/manifest.plist" && -f "$out_ipa/index.html" ]] || fail "missing generated files"
 if command -v plutil >/dev/null 2>&1; then plutil -lint "$out_ipa/manifest.plist" >/dev/null; fi
 
-python3 - "$out_ipa/manifest.plist" "$out_ipa/index.html" "$SCRIPT_DIR/../Cargo.toml" <<'PY'
-import plistlib, re, sys
-plist = plistlib.load(open(sys.argv[1], "rb"))
-cargo_toml = open(sys.argv[3], encoding="utf-8").read()
-expected_ver = re.search(r'^version\s*=\s*"([^"]+)"', cargo_toml, re.M).group(1)
-item = plist["items"][0]
-assert item["assets"][0] == {"kind": "software-package", "url": "https://macbook.tail1234.ts.net/alan-ios.ipa"}
-assert item["metadata"] == {"bundle-identifier": "systems.thinksmart.alan.ios", "bundle-version": expected_ver, "kind": "software", "title": "Alan"}
-html = open(sys.argv[2], encoding="utf-8").read()
-assert "itms-services://?action=download-manifest&amp;url=https://macbook.tail1234.ts.net/manifest.plist" in html
-assert "Surge" in html and "Iroh" in html
-PY
+expected_ver="$(awk -F '"' '/^version *=/{print $2;exit}' "$SCRIPT_DIR/../Cargo.toml")"
+plutil -convert json -o - "$out_ipa/manifest.plist" | jq -e --arg v "$expected_ver" '
+  .items[0] | .assets[0] == {kind:"software-package",url:"https://macbook.tail1234.ts.net/alan-ios.ipa"} and
+  .metadata == {"bundle-identifier":"systems.thinksmart.alan.ios","bundle-version":$v,kind:"software",title:"Alan"}' >/dev/null
+for text in "itms-services://?action=download-manifest&amp;url=https://macbook.tail1234.ts.net/manifest.plist" Surge Iroh; do
+    grep -Fq "$text" "$out_ipa/index.html"
+done
 
 # A shared Serve node must not send the installer to a different root handler.
 out_path="$TMP_ROOT/out-path"
@@ -50,22 +45,15 @@ special_title='Alan & "Beta" <iOS>'\''s'
     --title "$special_title" --version "1.2.3-rc1" --generate-only >/dev/null
 if command -v plutil >/dev/null 2>&1; then plutil -lint "$out_esc/manifest.plist" >/dev/null; fi
 
-python3 - "$out_esc/manifest.plist" "$out_esc/index.html" "$special_title" <<'PY'
-import plistlib, sys
-meta = plistlib.load(open(sys.argv[1], "rb"))["items"][0]["metadata"]
-assert meta["title"] == sys.argv[3] and meta["bundle-version"] == "1.2.3-rc1"
-assert "Alan &amp; &quot;Beta&quot; &lt;iOS&gt;&apos;s" in open(sys.argv[2], encoding="utf-8").read()
-PY
+plutil -convert json -o - "$out_esc/manifest.plist" | jq -e --arg title "$special_title" '.items[0].metadata| .title==$title and ."bundle-version"=="1.2.3-rc1"' >/dev/null
+grep -qF 'Alan &amp; &quot;Beta&quot; &lt;iOS&gt;&apos;s' "$out_esc/index.html"
 
 # 3. --app packaging produces Payload/<App>.app inside zip
 dummy_app="$TMP_ROOT/Alan.app"
 mkdir -p "$dummy_app" && printf 'binary-placeholder' > "$dummy_app/alan-ios"
 out_app="$TMP_ROOT/out-app"
 "$OTA_SCRIPT" --app "$dummy_app" --out-dir "$out_app" --ts-fqdn "macbook.tail1234.ts.net" --generate-only >/dev/null
-python3 - "$out_app/alan-ios.ipa" <<'PY'
-import sys, zipfile
-assert "Payload/Alan.app/alan-ios" in zipfile.ZipFile(sys.argv[1]).namelist()
-PY
+unzip -Z1 "$out_app/alan-ios.ipa" | grep -Fx 'Payload/Alan.app/alan-ios' >/dev/null
 
 # 4. Fail-closed errors
 expect_fail "missing mode" "choose one mode" "$OTA_SCRIPT" --ts-fqdn "macbook.tail1234.ts.net" --generate-only
@@ -85,23 +73,18 @@ expect_fail "APS prebuilt input" "requires --build" "$OTA_SCRIPT" --ipa "$dummy_
     export HOME="$TMP_ROOT/home" PATH="$TMP_ROOT/bin:$PATH"
     profiles="$HOME/Library/MobileDevice/Provisioning Profiles"
     mkdir -p "$profiles" "$TMP_ROOT/bin"
-    cat > "$TMP_ROOT/bin/security" <<'PY'
-#!/usr/bin/env python3
-import hashlib, pathlib, plistlib, sys
-cert = b"test certificate"
-if sys.argv[1] == "find-identity":
-    print(f'1) {hashlib.sha1(cert).hexdigest().upper()} "Test Development"')
-elif sys.argv[1] == "cms":
-    env = pathlib.Path(sys.argv[-1]).stem
-    ent = {"application-identifier": "TEAM.test.app"}
-    if env != "none":
-        ent["aps-environment"] = env
-    sys.stdout.buffer.write(plistlib.dumps({
-        "Entitlements": ent, "ProvisionedDevices": ["fixture"], "DeveloperCertificates": [cert],
-    }))
-else:
-    sys.exit(1)
-PY
+    cat > "$TMP_ROOT/bin/security" <<'STUB'
+#!/bin/sh
+case "$1" in
+    find-identity) echo '1) EF5C2CCB8965288CED56BC278E413D0DCD93EBC7 "Test Development"' ;;
+    cms)
+        env="$(basename "$4" .mobileprovision)"
+        echo '<plist version="1.0"><dict><key>Entitlements</key><dict><key>application-identifier</key><string>TEAM.test.app</string>'
+        if [ "$env" != none ]; then echo "<key>aps-environment</key><string>$env</string>"; fi
+        echo '</dict><key>ProvisionedDevices</key><array><string>fixture</string></array><key>DeveloperCertificates</key><array><data>dGVzdCBjZXJ0aWZpY2F0ZQ==</data></array></dict></plist>' ;;
+    *) exit 1 ;;
+esac
+STUB
     chmod +x "$TMP_ROOT/bin/security"
     sed -n '/^discover_profile() {/,/^}/p; /^prepare_profile_signing() {/,/^}/p' "$OTA_SCRIPT" > "$TMP_ROOT/profiles.sh"
     # shellcheck disable=SC1091
@@ -118,7 +101,7 @@ PY
         expected="$profiles/$APS_ENVIRONMENT.mobileprovision"
         [[ "${selected%%$'\t'*}" == "$expected" ]] || fail "incorrect APNs profile selected"
         prepare_profile_signing "$expected" test.app "" "" "$ent" >/dev/null
-        python3 -c 'import plistlib, sys; assert plistlib.load(open(sys.argv[1], "rb"))["aps-environment"] == sys.argv[2]' "$ent" "$APS_ENVIRONMENT"
+        [[ "$(plutil -extract aps-environment raw -o - "$ent")" == "$APS_ENVIRONMENT" ]]
     done
 )
 

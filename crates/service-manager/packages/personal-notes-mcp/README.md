@@ -11,6 +11,10 @@ corresponding Host Mount grant must be supplied explicitly by the caller.
 
 ## Install
 
+The confined service uses Node.js built-in modules. Put a Node.js runtime on the service
+PATH that supports ES modules in extensionless scripts (tested with Node.js 26.15.0).
+No npm installation is needed.
+
 ```bash
 alan q install crates/service-manager/packages/personal-notes-mcp
 ```

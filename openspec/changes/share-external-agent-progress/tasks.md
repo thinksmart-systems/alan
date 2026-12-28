@@ -5,5 +5,5 @@
 - [x] 1.4 Verify active, stale, denied and withdrawn writes and both client projections.
 
 ## 2. Tooling
-- [ ] 2.1 Migrate repository entrypoints, helpers and fixtures, including CI.
-- [ ] 2.2 Validate offline workflows and gate new interpreter dependencies.
+- [x] 2.1 Migrate repository entrypoints, helpers and fixtures, including CI.
+- [x] 2.2 Validate offline workflows and gate new interpreter dependencies.

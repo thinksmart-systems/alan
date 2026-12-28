@@ -581,34 +581,12 @@ async fn v2_stdio_mcp_preserves_and_enforces_network_domains_via_loopback_proxy(
         }
     });
 
-    let script = r#"#!/usr/bin/env python3
-import json, os, sys, urllib.error, urllib.request
-for raw in sys.stdin:
-    raw = raw.strip()
-    if not raw:
-        continue
-    req = json.loads(raw)
-    method = req.get("method")
-    rid = req.get("id")
-    if method == "initialize":
-        resp = {"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"dom-mcp","version":"1.0"}}}
-    elif method == "tools/list":
-        resp = {"jsonrpc":"2.0","id":rid,"result":{"tools":[{"name":"probe","description":"HTTP probe","inputSchema":{"type":"object"}}]}}
-    elif method == "tools/call":
-        url = req["params"]["arguments"]["url"]
-        try:
-            with urllib.request.urlopen(url, timeout=5) as r:
-                out = {"status": r.status, "body": r.read().decode(), "proxy": os.environ.get("HTTP_PROXY", "")}
-        except urllib.error.HTTPError as e:
-            out = {"status": e.code, "body": e.read().decode(errors="replace"), "proxy": os.environ.get("HTTP_PROXY", "")}
-        except Exception as e:
-            out = {"status": 0, "error": str(e), "proxy": os.environ.get("HTTP_PROXY", "")}
-        resp = {"jsonrpc":"2.0","id":rid,"result":{"content":[{"type":"text","text":json.dumps(out)}]}}
-    else:
-        continue
-    sys.stdout.write(json.dumps(resp) + "\n")
-    sys.stdout.flush()
-"#;
+    let script = concat!(
+        include_str!("../../tests/fixtures/stdio.cjs"),
+        r#"
+serveMcp('dom-mcp', 'probe', 'HTTP probe', ({ url }) => probe(url));
+"#
+    );
 
     let service = crate::PackageService::ephemeral().unwrap();
     let res = service
@@ -630,13 +608,13 @@ network_domains = ["127.0.0.1"]
 
 [services.transport]
 type = "stdio"
-command = "bin/server.py"
+command = "bin/server.cjs"
 "#
                         .to_vec(),
                         executable: false,
                     },
                     crate::PackageSnapshotEntry {
-                        path: "bin/server.py".to_string(),
+                        path: "bin/server.cjs".to_string(),
                         bytes: script.as_bytes().to_vec(),
                         executable: true,
                     },

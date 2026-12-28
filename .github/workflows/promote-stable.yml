@@ -110,7 +110,8 @@ jobs:
             extra_args+=(--source-beta-version "$INPUT_SOURCE_BETA_VERSION")
           fi
 
-          python3 scripts/promote-release.py \
+          cargo build --locked --manifest-path scripts/release-tools/Cargo.toml --target-dir "$RUNNER_TEMP/alan-release-tools"
+          "$RUNNER_TEMP/alan-release-tools/debug/alan-release" promote \
             --beta-dir "$work/beta-assets" \
             --beta-release-json "$work/beta-release.json" \
             --require-release-digest \
@@ -220,49 +221,10 @@ jobs:
 
           release_id="$(gh release view "$TAG" --json databaseId --jq .databaseId)"
           verify_remote_digests() {
-            python3 - "$release_id" "$1" "${payload_assets[@]}" <<'PY'
-          import hashlib
-          import json
-          import os
-          from pathlib import Path
-          import subprocess
-          import sys
-
-          release_id, expect_published, *paths = sys.argv[1:]
-          response = subprocess.check_output(
-              ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/releases/{release_id}"],
-              text=True,
-          )
-          doc = json.loads(response)
-          assets = {asset["name"]: asset for asset in doc.get("assets", [])}
-          expected_payload_names = {Path(p).name for p in paths}
-          if expect_published == "true":
-              if doc.get("draft") is not False or doc.get("prerelease") is not False:
-                  raise SystemExit(
-                      f"Release state mismatch: draft={doc.get('draft')!r}, prerelease={doc.get('prerelease')!r}"
-                  )
-              if doc.get("tag_name") != os.environ["TAG"]:
-                  raise SystemExit(f"Release tag mismatch: {doc.get('tag_name')!r}")
-              expected_all = expected_payload_names | {"checksums.txt", "latest.json"}
-              if set(assets.keys()) != expected_all:
-                  extra = sorted(set(assets.keys()) - expected_all)
-                  missing = sorted(expected_all - set(assets.keys()))
-                  raise SystemExit(
-                      f"Published asset set mismatch: missing={missing!r} extra={extra!r}"
-                  )
-          archives = [Path(p) for p in paths if p.endswith((".tar.gz", ".zip"))]
-          if len(archives) != 9:
-              raise SystemExit(f"Expected 9 release archives to verify, got {len(archives)}")
-          for archive in archives:
-              with archive.open("rb") as fh:
-                  expected = f"sha256:{hashlib.file_digest(fh, 'sha256').hexdigest()}"
-              remote = assets.get(archive.name, {})
-              if remote.get("state") != "uploaded" or remote.get("digest") != expected:
-                  raise SystemExit(
-                      f"Published archive digest mismatch for {archive.name}: "
-                      f"state={remote.get('state')!r} digest={remote.get('digest')!r} expected={expected!r}"
-                  )
-          PY
+            local flags=(--promotion)
+            if [ "$1" = "true" ]; then flags+=(--published-tag "$TAG"); fi
+            gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" |
+              "$RUNNER_TEMP/alan-release-tools/debug/alan-release" verify-payload "${flags[@]}" "${payload_assets[@]}"
           }
 
           verify_remote_digests false
@@ -297,22 +259,4 @@ jobs:
           TARGET_SHA: ${{ steps.promote.outputs.target_sha }}
           SUMMARY_JSON: ${{ runner.temp }}/alan-promote/promotion-summary.json
         run: |
-          python3 - "$SUMMARY_JSON" <<'PY' >> "$GITHUB_STEP_SUMMARY"
-          import json, os, pathlib, sys
-
-          summary = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-          mode = "dry-run (not published)" if os.environ["DRY_RUN"] == "true" else "published"
-          print("### Alan Zero-Rebuild Stable Promotion\n")
-          print(f"- **Mode**: `{mode}`")
-          print(f"- **Stable Release**: `{summary['tag']}` (`{summary['version']}`)")
-          print(f"- **Promoted From Beta**: `{summary['promoted_from']}`")
-          print(f"- **Commit**: `{summary['target_sha']}`\n")
-          print("| Variant | Target | Archive | Untouched Binary / App SHA-256 |")
-          print("| --- | --- | --- | --- |")
-          for target, info in summary["targets"].items():
-              print(f"| `alan` | `{target}` | `{info['archive']}` | `{info['binary_sha256']}` |")
-          for target, info in summary["host_bundles"].items():
-              print(f"| `alan-host` | `{target}` | `{info['archive']}` | `{info['binary_sha256']}` |")
-          for target, info in summary["apps"].items():
-              print(f"| `Alan.app` | `{target}` | `{info['archive']}` | `{info['archive_sha256']}` |")
-          PY
+          "$RUNNER_TEMP/alan-release-tools/debug/alan-release" summary "$SUMMARY_JSON" >> "$GITHUB_STEP_SUMMARY"

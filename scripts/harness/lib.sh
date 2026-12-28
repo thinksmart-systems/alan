@@ -61,7 +61,11 @@ build_kpi_tag_counts_json() {
 
 run_harness_command() {
     local root="$1" command="$2"
-    python3 "$root/scripts/build_artifacts.py" --owner "${ALAN_BUILD_OWNER:-$root}" \
+    # The evaluated release may predate the current harness. Only the command
+    # and its Cargo metadata belong to that checkout.
+    local tools_dir
+    tools_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || return 1
+    node "$tools_dir/build_artifacts.mjs" --owner "${ALAN_BUILD_OWNER:-$root}" \
         run --workspace "$root" -- bash -lc "$command"
 }
 

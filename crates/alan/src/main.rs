@@ -37,8 +37,14 @@ use std::{
     sync::Arc,
 };
 
+fn main() -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    alan_os_host::krun::dispatch_child()?;
+    run_alan()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run_alan() -> Result<()> {
     #[cfg(feature = "tui")]
     alan_tui::terminal::install_panic_hook();
     let cli = parse_cli();

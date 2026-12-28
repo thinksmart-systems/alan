@@ -6,6 +6,8 @@ on:
       - .github/workflows/linux-guest.yml
       - crates/guest-mount/**
       - crates/os-host/build.rs
+      - crates/os-host/src/krun.rs
+      - crates/os-host/src/bin/alan-os-host.rs
       - crates/os-host/src/cow_workspaces/**
       - crates/os-host/src/workstation_vm/**
       - crates/os-host/tests/cow_branch_arena_e2e.rs

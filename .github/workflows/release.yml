@@ -61,59 +61,7 @@ jobs:
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
           INPUT_SIGN_MACOS: ${{ inputs.sign_macos }}
         run: |
-          python3 - <<'PY'
-          import os
-          import pathlib
-          import tomllib
-
-          cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
-          version = cargo["workspace"]["package"]["version"].strip()
-          if not version or version.startswith("v"):
-              raise SystemExit(f"Invalid Cargo.toml workspace.package.version: {version!r}")
-
-          expected_tag = f"v{version}"
-          event_name = os.environ["EVENT_NAME"]
-          ref = os.environ["REF"]
-          ref_name = os.environ["REF_NAME"]
-          target_sha = os.environ["GITHUB_SHA"].strip()
-          commit_sha = target_sha[:7]
-          input_tag = os.environ.get("INPUT_TAG", "").strip()
-          dry_run = os.environ.get("INPUT_DRY_RUN", "true").lower() == "true"
-          sign_macos_input = os.environ.get("INPUT_SIGN_MACOS", "false").lower() == "true"
-
-          if event_name == "push" and ref.startswith("refs/tags/v"):
-              tag = ref_name
-              should_publish = True
-              should_sign_macos = True
-          elif event_name == "workflow_dispatch":
-              if input_tag:
-                  tag = input_tag
-              elif ref.startswith("refs/tags/v"):
-                  tag = ref_name
-              else:
-                  tag = expected_tag
-              should_publish = not dry_run
-              should_sign_macos = should_publish or sign_macos_input
-          else:
-              raise SystemExit(f"Unsupported trigger event/ref: {event_name} {ref}")
-
-          if tag != expected_tag:
-              raise SystemExit(
-                  f"Version/tag mismatch: resolved tag {tag!r} != expected {expected_tag!r} from Cargo.toml"
-              )
-
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-              fh.write(f"version={version}\n")
-              fh.write(f"tag={tag}\n")
-              fh.write(f"commit_sha={commit_sha}\n")
-              fh.write(f"target_sha={target_sha}\n")
-              fh.write(f"should_publish={'true' if should_publish else 'false'}\n")
-              fh.write(f"should_sign_macos={'true' if should_sign_macos else 'false'}\n")
-          print(
-              f"Resolved stable release version={version} tag={tag} commit={commit_sha} "
-              f"should_publish={should_publish} should_sign_macos={should_sign_macos}"
-          )
-          PY
+          cargo run --quiet --locked --manifest-path scripts/release-tools/Cargo.toml -- prepare stable
 
   release:
     needs: prepare

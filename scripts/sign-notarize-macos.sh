@@ -291,22 +291,7 @@ if [[ "$skip_notarize" -ne 1 ]]; then
 
     parsed_info=""
     set +e
-    parsed_info="$(python3 - "$notary_raw" "$notary_clean" <<'PY'
-import json
-import pathlib
-import sys
-
-raw_path = pathlib.Path(sys.argv[1])
-clean_path = pathlib.Path(sys.argv[2])
-raw = raw_path.read_text(encoding="utf-8", errors="replace") if raw_path.exists() else ""
-start = raw.find("{")
-if start < 0:
-    sys.exit(2)
-data = json.loads(raw[start:])
-clean_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-print(data.get("id", ""))
-print(data.get("status", ""))
-PY
+    parsed_info="$(node "$(dirname "${BASH_SOURCE[0]}")/read-notary.mjs" "$notary_raw" "$notary_clean"
 )"
     parse_rc=$?
     set -e

@@ -185,7 +185,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "offline corpus supplied by scripts/harness/chinese_tokens.py"]
+    #[ignore = "offline corpus supplied by scripts/harness/chinese_tokens.mjs"]
     fn chinese_token_corpus() {
         let Ok(path) = std::env::var("ALAN_TOKEN_CORPUS") else {
             return;

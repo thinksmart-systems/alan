@@ -518,9 +518,12 @@ fn gemini_api_wrapper_enforces_no_interactive_dry_run_and_diagnostics() {
     let fake_bin = tempfile::tempdir().unwrap();
     write_executable(
         &fake_bin.path().join("gemini-api"),
-        "#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps({'argv': sys.argv[1:]}))\n",
+        "#!/usr/bin/env node\nconsole.log(JSON.stringify({argv:process.argv.slice(2)}))\n",
     );
-    let fake_path = format!("{}:/usr/bin:/bin", fake_bin.path().display());
+    let fake_path = format!(
+        "{}:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin",
+        fake_bin.path().display()
+    );
     let interactive =
         run_wrapper_with_retry(&wrapper, &["--interactive", "generate", "hi"], &fake_path);
     assert_eq!(interactive.status.code(), Some(2));
@@ -578,20 +581,14 @@ fn gemini_api_wrapper_enforces_no_interactive_dry_run_and_diagnostics() {
 
     // Also verify secret injection + stderr secret scrubbing via PackagedTool on an offline echo script.
     let script_dir = tempfile::tempdir().unwrap();
-    let probe_script = script_dir.path().join("probe.py");
+    let probe_script = script_dir.path().join("probe.cjs");
     write_executable(
         &probe_script,
-        r#"#!/usr/bin/env python3
-import json, os, sys
-if "--fail" in sys.argv:
-    sys.stderr.write("leak:" + os.environ.get("GEMINI_API_KEY", ""))
-    sys.exit(3)
-print(json.dumps({
-    "dry_run": True,
-    "has_key": os.environ.get("GEMINI_API_KEY") == "gm-test-secret-xyz",
-    "has_proxy": "HTTP_PROXY" in os.environ,
-    "argv": sys.argv[1:]
-}))
+        r#"#!/usr/bin/env node
+if(process.argv.includes("--fail")){
+    console.error("leak:"+(process.env.GEMINI_API_KEY||""));process.exit(3);
+}
+console.log(JSON.stringify({dry_run:true,has_key:process.env.GEMINI_API_KEY==="gm-test-secret-xyz",has_proxy:"HTTP_PROXY" in process.env,argv:process.argv.slice(2)}));
 "#,
     );
     let mut probe_manifest = tool.manifest().clone();
@@ -638,9 +635,12 @@ fn colab_compute_wrapper_enforces_auth_adc_and_ephemeral_adc_projection() {
     let fake_bin = tempfile::tempdir().unwrap();
     write_executable(
         &fake_bin.path().join("colab"),
-        "#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps({'argv': sys.argv[1:]}))\n",
+        "#!/usr/bin/env node\nconsole.log(JSON.stringify({argv:process.argv.slice(2)}))\n",
     );
-    let fake_path = format!("{}:/usr/bin:/bin", fake_bin.path().display());
+    let fake_path = format!(
+        "{}:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin",
+        fake_bin.path().display()
+    );
     for bad_args in [
         vec!["--auth=keyring", "usage"],
         vec!["--auth", "oauth", "usage"],
@@ -689,21 +689,12 @@ fn colab_compute_wrapper_enforces_auth_adc_and_ephemeral_adc_projection() {
         )
         .unwrap();
     let script_dir = tempfile::tempdir().unwrap();
-    let adc_probe = script_dir.path().join("adc_probe.py");
+    let adc_probe = script_dir.path().join("adc_probe.cjs");
     write_executable(
         &adc_probe,
-        r#"#!/usr/bin/env python3
-import json, os, stat, sys
-adc_path = os.environ["GOOGLE_APPLICATION_CREDENTIALS"]
-mode = stat.S_IMODE(os.stat(adc_path).st_mode)
-with open(adc_path) as f:
-    payload = json.load(f)
-print(json.dumps({
-    "adc_path": adc_path,
-    "mode": oct(mode),
-    "type": payload["type"],
-    "argv": sys.argv[1:],
-}))
+        r#"#!/usr/bin/env node
+const fs=require("node:fs"), adc_path=process.env.GOOGLE_APPLICATION_CREDENTIALS;
+console.log(JSON.stringify({adc_path,mode:"0o"+(fs.statSync(adc_path).mode&0o7777).toString(8),type:JSON.parse(fs.readFileSync(adc_path)).type,argv:process.argv.slice(2)}));
 "#,
     );
     let mut probe_manifest = missing_adc_tool.manifest().clone();

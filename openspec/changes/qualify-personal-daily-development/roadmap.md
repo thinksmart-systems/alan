@@ -73,8 +73,8 @@ their implementation slices contributing real-task evidence toward `Qualificatio
 remains the single active execution milestone.
 
 `qualify-agent-input-routing` remains in place under `openspec/changes/` solely as
-a `deferred-research / parked` directory because `scripts/harness/collect_routing_shadow_clients.py`,
-`scripts/harness/score_routing_shadow.py`, and `crates/tui/src/file_backed/shadow_admission_tests.rs`
+a `deferred-research / parked` directory because `scripts/harness/collect_routing_shadow_clients.mjs`,
+`scripts/harness/score_routing_shadow.mjs`, and `crates/tui/src/file_backed/shadow_admission_tests.rs`
 read its pinned corpus and budget JSON artifacts. `add-cognitive-model-routing` is
 archived at `openspec/changes/archive/2026-11-20-add-cognitive-model-routing/`
 without syncing deferred research into canonical specs.

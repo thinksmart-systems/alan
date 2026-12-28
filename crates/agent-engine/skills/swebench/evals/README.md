@@ -13,8 +13,8 @@ It does not define Agent Process execution or repository-coding behavior.
 - `../bin/swebench-lite-materialize-subset`: creates case and suite manifests.
 - `../scripts/check_swebench_harness_env.sh`: validates the official harness
   prerequisites.
-- `../scripts/setup_swebench_harness_env.sh`: prepares a dedicated harness
-  environment.
+- `../scripts/setup_swebench_harness_env.sh`: checks Docker and prints the
+  environment assignment for a supplied `swebench eval` executable.
 - `../scripts/score_swebench_predictions.sh`: scores an existing predictions
   file with the official harness.
 

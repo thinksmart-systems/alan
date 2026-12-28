@@ -150,7 +150,7 @@ perl -0pi -e 's/a - b/a + b/' "$workspace_dir/src/lib.rs"
 echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] edit: patched src/lib.rs" >>"$trace_file"
 
 set +e
-python3 "$repo_root/scripts/build_artifacts.py" --owner "$repo_root" run \
+node "$repo_root/scripts/build_artifacts.mjs" --owner "$repo_root" run \
     --workspace "$workspace_dir" --target-dir "$artifact_root/cargo-target" --purpose task \
     --evidence-dir "$artifact_root/build-evidence" -- cargo test --quiet >"$artifact_root/verify.log" 2>&1
 verify_exit=$?
