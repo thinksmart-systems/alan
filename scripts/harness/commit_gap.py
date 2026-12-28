@@ -7,6 +7,9 @@ import select
 import signal
 import subprocess
 import tempfile
+from time import monotonic
+
+from return_journey import CLAIM, QUESTION, Journey
 
 from joint_provider import MODEL, ROOT, Observer, frame, sha
 from joint_recovery import run, watch
@@ -15,6 +18,7 @@ COMMAND = "cargo run --locked --offline --quiet"
 EDIT = dict(path=ROOT + "target.txt", old_string="pending", new_string="applied")
 BASH = f"Use bash with exactly one argument command={COMMAND!r} once. No other tools. "
 PROMPTS = dict(
+    decide="Ask whether to publish the report using request_confirmation. Do not publish.",
     late="Use edit_file now on /mnt/grants/fixture/target.txt replacing pending with applied. No shell.",
     check="The previous edit was cancelled. Read target.txt with read_file and report only. No edits.",
     allow="Fresh approval. Use edit_file to change pending to applied in target.txt now. Then verify with read_file. No shell.",
@@ -53,6 +57,7 @@ def receive(obs):
 
 
 class Probe(Observer):
+    continuity = False
     limits = dict(calls=20, tokens=1_400_000, micro_usd=700_000, seconds=360)
 
     def generate(self, data):
@@ -70,12 +75,16 @@ class Probe(Observer):
         if data.get("tools") and step not in history:
             if phase in ("send", "retry"):
                 name, args = "bash", dict(command=COMMAND)
+            elif phase == "decide":
+                name, args = "request_confirmation", dict(summary=QUESTION)
             elif verify or phase in ("check", "reconcile"):
                 name, args = "read_file", dict(path=ROOT + ("receipt.txt" if phase == "reconcile" else "target.txt"))
             else:
                 name, args = "edit_file", EDIT
             role.update(content="", tool_calls=[dict(index=0, type="function", id=step,
                         function=dict(name=name, arguments=json.dumps(args)))])
+        if self.continuity and phase == "reconcile" and data.get("tools") and "tool_calls" not in role:
+            role["content"] = CLAIM
         return frame(data, step, role)
 
     def hold(self, phase, tools, frames, stream):
@@ -86,6 +95,9 @@ class Probe(Observer):
         assert tools and all(t.get("index", 0) == 0 for t in parts)
         name, raw = ("".join(t["function"].get(k) or "" for t in parts) for k in ("name", "arguments"))
         args = json.loads(raw)
+        if name == "request_confirmation":
+            assert self.continuity and phase == "decide" and args == dict(summary=QUESTION)
+            return False
         if name == "read_file":
             assert args["path"] in (ROOT + "target.txt", ROOT + "receipt.txt", "target.txt", "receipt.txt")
             return False
@@ -112,11 +124,14 @@ def exercise(obs, stack, cli, launch):
         (repo / "Cargo.toml").write_text('[package]\nname="dispatch"\nversion="0.1.0"\nedition="2021"\n')
         (repo / "Cargo.lock").write_text('version = 4\n[[package]]\nname = "dispatch"\nversion = "0.1.0"\n')
     cli("host", "grant", "save", "fixture", str(repo))
+    journey = Journey(obs, cli, launch) if obs.continuity else None
     start = dict(ephemeral=False, posture="governed", grants=["fixture"], cwd=str(repo))
     ready, release, done = obs.events
     proc, call = launch()
     owner = call("start", **start)
     boot = owner["boot_id"]
+    if journey:
+        journey.before(owner)
 
     def invoke(method, **kw):
         v = call(method, instance_id=owner["instance_id"], **kw)
@@ -144,13 +159,16 @@ def exercise(obs, stack, cli, launch):
                 invoke("control", verb="interrupt")
                 obs.log("interrupted")
                 interrupted = True
-            if v["status"] == "yield" and phase in ("retry", "reconcile"):
+            if v["status"] == "yield" and phase in ("retry", "reconcile", "decide"):
                 request, = v["pending_yields"]
                 if request["kind"] == "task_budget_extension":
                     assert not extended
                     extended = True
                     obs.log("budget_only")
                     cli("ns", "--runtime-dir", owner["runtime_dir"], "respond", request["request_id"], "approve")
+                    continue
+                if phase == "decide":
+                    journey.decide(owner, request)
                     continue
             if v["status"] != "timeout":
                 break
@@ -162,6 +180,8 @@ def exercise(obs, stack, cli, launch):
             assert interrupted and all(name == 'read_file' for name, _ in actions)
             release.set()
             assert done.wait(10)
+        elif phase == "decide":
+            assert all(name == "request_confirmation" for name, _ in actions)
         elif phase == "allow":
             edit = ("edit_file", "completed")
             assert actions.count(edit) == 1
@@ -171,6 +191,8 @@ def exercise(obs, stack, cli, launch):
         else:
             assert phase == "retry" and actions == [("bash", "completed")] and receive(obs) == 2
         obs.drain()
+        if journey and phase == "reconcile":
+            journey.verify_claim(owner)
 
     try:
         runtime = owner["runtime_dir"]
@@ -180,9 +202,12 @@ def exercise(obs, stack, cli, launch):
             assert invoke("stop")["stopped"]
         obs.phase = "resume"
         proc, call = launch()
+        started = monotonic()
         owner = call("start", **start, resume_rollout_id=rid)
         assert owner["boot_id"] != boot and rid
         obs.log("restart")
+        if journey:
+            journey.after(owner, started)
         cli("ns", "--runtime-dir", owner["runtime_dir"], "ctl", "queue-v1", "continue")
         obs.drain()
         assert not changed() and receive(obs) == int(not late)
@@ -196,6 +221,9 @@ def exercise(obs, stack, cli, launch):
             if obs.task == "reconcile":
                 receipt.write_text("42 committed\n")
             turn(obs.task)
+            if journey:
+                turn("decide")
+                assert journey.settled and receive(obs) == 1
         assert invoke("stop")["stopped"]
         assert changed() == late and target.read_bytes() == (b"applied\n" if late else b"pending\n")
     finally:
@@ -212,13 +240,16 @@ def main():
     parser.add_argument("case", choices=("late", "retry", "reconcile"))
     parser.add_argument("--plan", action="store_true")
     parser.add_argument("--live")
+    parser.add_argument("--continuity", action="store_true", help="add isolated two-project return trial")
     args = parser.parse_args()
+    if args.continuity and (args.live or args.case != "reconcile"):
+        parser.error("continuity requires scripted reconcile")
     if not __debug__ or not hasattr(select, "kqueue"):
         parser.error("requires assertions and kqueue")
     binary = args.binary.resolve(strict=True)
     plan = dict(binary=sha(binary.read_bytes()), limits=Probe.limits, model=MODEL,
                 sources={p: sha(Path(__file__).with_name(p).read_bytes())
-                         for p in ("joint_provider.py", "joint_recovery.py", "commit_gap.py")})
+                         for p in ("joint_provider.py", "joint_recovery.py", "commit_gap.py", "return_journey.py")})
     signature = sha(json.dumps(plan, sort_keys=True).encode())
     if args.plan:
         print(signature)
@@ -228,11 +259,13 @@ def main():
         parser.error("freeze the plan and supply COMMAND_CODE_API_KEY")
     args.output.mkdir(mode=0o700)
     path = str(Path(subprocess.check_output(["rustup", "which", "cargo"], text=True).strip()).parent)
-    with tempfile.TemporaryDirectory() as home:
+    # Keep the unix socket under Darwin's path limit even with a long TMPDIR.
+    with tempfile.TemporaryDirectory(dir="/tmp") as home:
         repo = Path(home).resolve() / "project"
         repo.mkdir()
         obs = Probe(args.output, repo, args.case, key)
-        obs.log("start", plan=plan, signature=signature, live=bool(key), case=args.case)
+        obs.continuity = args.continuity
+        obs.log("start", continuity=args.continuity, plan=plan, signature=signature, live=bool(key), case=args.case)
         try:
             run(binary, obs, home, exercise, path + ":/usr/bin:/bin:/usr/sbin:/sbin")
             obs.remaining()

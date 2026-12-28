@@ -198,9 +198,9 @@ def run(binary, obs, home, scenario=None, path=None, config=None):
         if config is not None:
             env["ALAN_CONFIG_PATH"] = str(config)
 
-        def cli(*args, runtime=None):
+        def cli(*args, runtime=None, stdin=""):
             e = dict(env, ALAN_INSTANCE_RUNTIME_DIR=runtime) if runtime else env
-            result = subprocess.run([binary, *args], env=e, cwd=home, timeout=25, input="", capture_output=True, text=True)
+            result = subprocess.run([binary, *args], env=e, cwd=home, timeout=25, input=stdin, capture_output=True, text=True)
             if result.returncode:
                 raise RuntimeError("failed CLI " + args[0])
             return result.stdout
@@ -210,15 +210,19 @@ def run(binary, obs, home, scenario=None, path=None, config=None):
         cli("connection", "set-secret", "local", "--value=" + obs.secret)
         cli("connection", "default", "set", "local")
         if scenario:
-            scenario(obs, stack, cli, lambda: stack.enter_context(controller(binary, home, env)))
+            scenario(obs, stack, cli, lambda: stack.enter_context(controller(binary, home, env, isolated=True)))
         else:
-            with controller(binary, home, env) as (_, call):
+            with controller(binary, home, env, isolated=True) as (_, call):
                 observe(obs, stack, call, cli)
 
 
 @contextmanager
-def controller(binary, home, env):
-    with subprocess.Popen([binary, "mcp-serve"], cwd=home, env=env, stdin=subprocess.PIPE,
+def controller(binary, home, env, *, isolated=False):
+    # Recovery trials must own an isolated Host. Delivery Lab attaches to its live one.
+    command = [binary, "mcp-serve"]
+    if isolated:
+        command.append("--isolated")
+    with subprocess.Popen(command, cwd=home, env=env, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as proc:
         seq = 0
 
