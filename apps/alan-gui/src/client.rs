@@ -213,6 +213,7 @@ impl Session {
             project_root,
             completed,
             work,
+            root_known,
             census_listed: root_known && coverage.listed,
             census_complete: root_known && coverage.complete,
             queue,
@@ -282,6 +283,7 @@ impl Session {
         Ok(Snapshot {
             agent: agent.into(),
             root_agent,
+            root_known: true,
             processes,
             census_listed: coverage.listed,
             census_complete: coverage.complete,
@@ -907,6 +909,7 @@ pub struct Snapshot {
     pub census_complete: bool,
     pub observed: Option<std::time::Instant>,
     pub peers_observed: Option<std::time::Instant>,
+    pub root_known: bool,
     pub root_agent: String,
     pub agent: String,
     pub activity: Activity,

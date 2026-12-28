@@ -160,18 +160,54 @@ fn agent_detail(store: Store, entry: AgentEntry) -> impl IntoElement {
     };
     let host = host_label_for_instance(store, &entry.instance_key)
         .unwrap_or_else(|| entry.source.label().into());
+    let mut location = format!("{host} · {}", entry.instance_label);
+    if !location.ends_with(&entry.short_id) {
+        location.push_str(&format!(" · {}", entry.short_id));
+    }
     let mut body = column()
         .p(px(12.))
         .gap(px(8.))
         .child(section(entry.state.label()).text_color(status_dot_color(entry.state)))
         .child(title(entry.display_title().to_owned()))
-        .child(small(format!(
-            "{host} · {} · {}",
-            entry.instance_label, entry.short_id
-        )))
-        .child(path(entry.agent_path.clone()))
+        .child(small(location))
+        .child(path(entry.agent_path.clone()));
+    if entry.path_badge == "root" {
+        body = body.child(small("Root Agent"));
+    }
+    if let Some((kind, project, stream)) = &entry.stream {
+        let project = project.clone();
+        let kind = *kind;
+        body = body.child(small(move || {
+            let label = store
+                .projects
+                .with(|ps| {
+                    ps.iter()
+                        .find(|p| p.project_key == project)
+                        .map(|p| p.display_name())
+                })
+                .unwrap_or_else(|| preview(&project, 16));
+            format!("{kind} · {label}")
+        }));
+        if stream != entry.display_title() && !stream.starts_with("agent-") {
+            body = body.child(small(stream.clone()));
+        }
+    }
+    if let Some((parent, name)) = entry.parent.clone() {
+        let key = entry.instance_key.clone();
+        body = body
+            .child(small(format!("Subagent of {name} · {parent}")))
+            .child(
+                row().child(
+                    button_sized("Go to parent ↗", Tone::Plain, BtnSize::Xs, move || {
+                        store.visit_monitored_agent(&key, &parent);
+                    })
+                    .test_id("alan.monitor.parent"),
+                ),
+            );
+    }
+    body = body
         .child(divider_h())
-        .child(body(format_agent_activity_line(&entry)));
+        .child(crate::components::body(format_agent_activity_line(&entry)));
     if let Some(action) = primary_action {
         body = body.child(row().child(action));
     }
@@ -196,6 +232,8 @@ fn render_agent_row(
     multiple: bool,
 ) -> View {
     let name = entry.display_title().to_owned();
+    let inset = if entry.parent.is_some() { 16. } else { 8. };
+    let relation = entry.relationship();
     let dot_color = status_dot_color(entry.state);
     let activity_line = format_agent_activity_line(&entry);
     let key = (entry.instance_key, entry.agent_path);
@@ -213,7 +251,7 @@ fn render_agent_row(
             .with(|detail| detail.as_ref() == Some(&selection))
     };
     let row_a11y_label = format!(
-        "Inspect {name} · {} · {} · {}",
+        "Inspect {name} · {relation} · {} · {} · {}",
         entry.instance_label, entry.path_badge, activity_line
     );
     let context = if name == entry.instance_label {
@@ -241,6 +279,14 @@ fn render_agent_row(
         entry.state,
         AgentState::Idle | AgentState::ExternalActive | AgentState::Unknown
     ) || activity_line == entry.state.label();
+    let mut activity_line = activity_line;
+    if !relation.is_empty() {
+        if brief {
+            line_one = line_one.child(caption(relation).max_w(px(104.)).truncate());
+        } else {
+            activity_line = format!("{relation} · {activity_line}");
+        }
+    }
     let mut copy = column().gap(px(0.)).flex_1().min_w(px(0.)).child(line_one);
     if !brief {
         copy = copy.child(caption(activity_line).text_color(ink::muted).truncate());
@@ -248,7 +294,8 @@ fn render_agent_row(
     let clickable_body = row()
         .flex_1()
         .min_w(px(0.))
-        .px(px(8.))
+        .pl(px(inset))
+        .pr(px(8.))
         .h(px(if brief { 28. } else { 40. }))
         .gap(px(7.))
         .rounded(px(R_SM))
@@ -267,8 +314,8 @@ fn render_agent_row(
         .accessible(true)
         .role(AccessibilityRole::Button)
         .test_id(&format!("alan.monitor.row.{}.{}", key.0, key.1))
-        .label(row_a11y_label.clone())
-        .tooltip(hint(row_a11y_label))
+        .label(row_a11y_label)
+        .tooltip(hint(entry.title))
         .on_press(move || {
             store.desktop.monitor_order.set(None);
             if entry.state == AgentState::NeedsYou {
@@ -515,6 +562,8 @@ mod tests {
 
     fn sample_entry(source: AgentSource, state: AgentState, preview: &str) -> AgentEntry {
         AgentEntry {
+            stream: None,
+            parent: None,
             instance_key: "boot-1".into(),
             instance_label: "alan".into(),
             short_id: "boot-1".into(),

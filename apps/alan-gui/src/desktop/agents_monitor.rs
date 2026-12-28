@@ -108,6 +108,8 @@ pub(crate) struct AgentEntry {
     pub short_id: String,
     pub agent_path: String,
     pub path_badge: String,
+    pub parent: Option<(String, String)>,
+    pub stream: Option<(&'static str, String, String)>,
     pub title: String,
     pub source: AgentSource,
     pub state: AgentState,
@@ -163,9 +165,26 @@ impl AgentEntry {
         }
     }
 
+    pub(crate) fn relationship(&self) -> String {
+        if self.path_badge == "root" {
+            return "Root".into();
+        }
+        let mut parts = Vec::new();
+        if let Some((_, parent)) = &self.parent {
+            parts.push(format!("↳ {parent}"));
+        }
+        if let Some((kind, ..)) = &self.stream {
+            parts.push((*kind).to_string());
+        }
+        parts.join(" · ")
+    }
+
     pub(crate) fn row_key(&self) -> String {
         let content_sig = crate::model::content_hash(&(
             &self.preview,
+            &self.parent,
+            &self.path_badge,
+            &self.stream,
             &self.first_request_id,
             &self.title,
             &self.instance_label,
@@ -290,6 +309,44 @@ pub(crate) fn filter_agents(entries: &[AgentEntry], filter: MonitorFilter) -> Ve
         .collect()
 }
 
+// A service process is not a parent Agent. Follow only Agent edges from
+// this boot and reject cyclic chains, even if the first edge looks valid.
+fn parent_agent(inst: &Instance, path: &str) -> Option<(String, String)> {
+    let snap = &inst.snap;
+    let child = snap.processes.iter().find(|n| n.agent_path == path)?;
+    let mut seen = std::collections::HashSet::from([child.pid]);
+    let mut next = child.parent_pid;
+    let mut parent = None;
+    while let Some(pid) = next {
+        if !seen.insert(pid) {
+            return None;
+        }
+        let Some(node) = snap
+            .processes
+            .iter()
+            .find(|p| p.pid == pid && p.status == "running")
+        else {
+            break;
+        };
+        let root = snap.root_known && node.agent_path == snap.root_agent;
+        parent.get_or_insert_with(|| {
+            let label = if root {
+                "Root".to_string()
+            } else if unnamed(&node.title) {
+                format!("#{pid}")
+            } else {
+                preview(&node.title, 24)
+            };
+            (node.agent_path.clone(), label)
+        });
+        if root {
+            break;
+        }
+        next = node.parent_pid;
+    }
+    parent
+}
+
 fn build_entry(inst: &Instance, agent_path: &str, proc_title: &str) -> AgentEntry {
     let is_focused_snap = inst.snap_current() && inst.snap.agent == agent_path;
     let peer = if is_focused_snap {
@@ -297,7 +354,27 @@ fn build_entry(inst: &Instance, agent_path: &str, proc_title: &str) -> AgentEntr
     } else {
         inst.snap.peers.iter().find(|p| p.path == agent_path)
     };
-    let is_root = !inst.snap.root_agent.is_empty() && agent_path == inst.snap.root_agent;
+    let is_root = inst.snap.root_known && agent_path == inst.snap.root_agent;
+    let parent = (!is_root).then(|| parent_agent(inst, agent_path)).flatten();
+    // A Workstream can be running in a child. Retained history and resumable
+    // checkpoints are not additional live Agents.
+    let mut owners = inst.snap.work.iter().filter(|choice| {
+        matches!(&choice.destination, crate::work::Destination::Focus { path, run }
+            if path == agent_path && !run.is_empty())
+            && choice.current(inst)
+    });
+    let owner = owners.next().filter(|_| owners.next().is_none());
+    let stream = owner.map(|choice| {
+        let kind = match choice.persistent {
+            Some(true) => "Workstream",
+            Some(false) => "One-off",
+            None => "Work",
+        };
+        (kind, choice.root.project_key.clone(), choice.name.clone())
+    });
+    let proc_title = owner
+        .filter(|c| c.title != c.name)
+        .map_or(proc_title, |c| c.title.as_str());
     let path_badge = if is_root {
         "root".to_string()
     } else {
@@ -387,6 +464,8 @@ fn build_entry(inst: &Instance, agent_path: &str, proc_title: &str) -> AgentEntr
         short_id: inst.candidate.short_id(),
         agent_path: agent_path.to_string(),
         path_badge,
+        parent,
+        stream,
         // Match the conversation tile when a process has no user-facing name.
         title: if unnamed(proc_title)
             && let Some(input) = messages
@@ -517,6 +596,7 @@ mod tests {
     fn make_instance(boot: &str, label: &str, managed: bool) -> Instance {
         let mut i = mock_live_instance(boot, "/agent/1", "/agent/1");
         i.managed = managed;
+        i.snap.root_known = true;
         i.project_name = Some(label.into());
         i.snap.observed = Some(std::time::Instant::now());
         i.snap.peers_observed = Some(std::time::Instant::now());
@@ -552,6 +632,59 @@ mod tests {
         check(&b, &a, "Instance label in text order");
         a.instance_label = b.instance_label.clone();
         check(&b, &a, "Agent path in text order");
+    }
+
+    #[test]
+    fn a_delegated_stream_is_one_live_agent_with_two_independent_relationships() {
+        use crate::work::{Choice, Destination, ProjectRoot};
+        let mut i = make_instance("host", "docs", true);
+        for (pid, parent, title) in [(2, 1, "Check"), (3, 2, "Index"), (4, 9, "Independent")] {
+            i.snap.processes.push(ProcessNode {
+                pid,
+                parent_pid: Some(parent),
+                agent_path: format!("/agent/{pid}"),
+                title: title.into(),
+                status: "running".into(),
+            });
+        }
+        let root = ProjectRoot {
+            boot_id: i.key().into(),
+            root_pid: 1,
+            project_key: "docs".into(),
+            root_rollout_id: None,
+        };
+        i.snap.project_root = Some(root.clone());
+        i.snap.work.push(Choice {
+            root,
+            title: "Readme".into(),
+            name: "check-docs".into(),
+            persistent: Some(true),
+            destination: Destination::Focus {
+                path: "/agent/2".into(),
+                run: "run".into(),
+            },
+        });
+        let lookup = |i: &Instance, pid| {
+            project_agents(std::slice::from_ref(i))
+                .into_iter()
+                .find(|e| e.agent_path == format!("/agent/{pid}"))
+                .expect("live row")
+        };
+        assert_eq!(summarize(std::slice::from_ref(&i)).total, 4);
+        assert_eq!(lookup(&i, 1).relationship(), "Root");
+        let child = lookup(&i, 2);
+        assert_eq!(child.relationship(), "↳ Root · Workstream");
+        assert_eq!(child.display_title(), "Readme");
+        assert_eq!(lookup(&i, 3).relationship(), "↳ Check");
+        assert_eq!(lookup(&i, 4).relationship(), "");
+        i.snap.work[0].persistent = Some(false);
+        assert_eq!(lookup(&i, 2).relationship(), "↳ Root · One-off");
+        i.snap.work[0].root.boot_id = "other".into();
+        assert_eq!(lookup(&i, 2).relationship(), "↳ Root");
+        i.snap.root_known = false;
+        assert_eq!(lookup(&i, 1).relationship(), "");
+        i.snap.processes[1].parent_pid = Some(3);
+        assert_eq!(lookup(&i, 3).relationship(), "");
     }
 
     #[test]
