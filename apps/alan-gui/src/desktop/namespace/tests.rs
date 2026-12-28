@@ -99,9 +99,9 @@ fn product_scoped_history() -> anyhow::Result<()> {
         );
         (view().flex_1().child(panel), store)
     });
-    let key = boot.clone();
+    let key = boot;
     let source = ids[0].clone();
-    let original = current.agent_path.clone();
+    let original = current.agent_path;
     h.with_agent(move |_| {
         store.instances.set(vec![inst]);
         store.focus.set(Some(key.clone()));
@@ -296,7 +296,7 @@ fn missing_project_receipt_preserves_draft_focus_and_does_not_launch() {
         store.instances.set(vec![instance]);
         store.focus.set(Some("boot".into()));
         store.draft.set("unsent".into());
-        let before = store.focused().unwrap().agent_path().to_string();
+        let before = store.focused().unwrap().agent_path();
         store.independent(Some(("boot".into(), "unverified".into())));
         assert_eq!(store.focused().unwrap().agent_path(), before);
         assert_eq!(store.draft.get(), "unsent");
