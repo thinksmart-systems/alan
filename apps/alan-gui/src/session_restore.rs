@@ -30,12 +30,24 @@ const MAX_CONCURRENT_RESTORES: usize = 2;
 /// and accumulated shutdown failures across overlapping drain batches.
 #[derive(Default)]
 pub(crate) struct QuitSnapshotTracker {
+    pub mounts: HashMap<(Key, String), Vec<String>>,
+    pub pending_resume: HashMap<(String, String), String>,
     pub scoped: HashMap<(Key, String), (String, String)>,
     pub boot_to_slot: HashMap<Key, String>,
     pub seeded_grants: HashMap<Key, Vec<String>>,
     pub failed_slots: HashSet<String>,
     pub any_error: bool,
     pub active: bool,
+}
+
+impl QuitSnapshotTracker {
+    pub fn prepare_resume(&mut self, r: &mut crate::client::ResumeSelection) {
+        r.request_id = self
+            .pending_resume
+            .entry((r.scope.clone(), r.source.clone()))
+            .or_insert_with(crate::client::fresh_uuid_v4)
+            .clone();
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -249,7 +261,12 @@ impl Store {
                     rollout_id,
                     session_scope,
                     posture,
-                    grant_ids: Vec::new(),
+                    grant_ids: self.quit_snapshot_slots.with(|t| {
+                        t.mounts
+                            .get(&(boot.clone(), agent_path.clone()))
+                            .cloned()
+                            .unwrap_or_default()
+                    }),
                     stage_tab,
                     was_running: work.running > 0,
                     had_pending_requests: work.waiting > 0,
@@ -616,6 +633,8 @@ impl Store {
                 meta.project_dir,
                 Some(crate::client::ResumeSelection {
                     boot: None,
+                    grants: meta.grant_ids,
+                    request_id: String::new(),
                     scope,
                     source,
                     slot: Some(id.to_string()),

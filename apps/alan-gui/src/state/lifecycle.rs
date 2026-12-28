@@ -121,7 +121,7 @@ impl Store {
         draft: Option<(u64, bool)>,
         after_attach: Option<fn(Store, String)>,
         placement_override: Option<crate::workstation::WorkstationPlacement>,
-        resume: Option<crate::client::ResumeSelection>,
+        mut resume: Option<crate::client::ResumeSelection>,
     ) {
         if self.quitting.get_untracked() {
             return;
@@ -168,6 +168,9 @@ impl Store {
         if !started_new {
             return;
         }
+        if let Some(r) = &mut resume {
+            self.quit_snapshot_slots.with(|t| t.prepare_resume(r));
+        }
         let draft_key = self.projects.with_untracked(|list| {
             list.iter()
                 .find(|p| p.canonical_root_path == project_dir)
@@ -194,6 +197,9 @@ impl Store {
                         let _ = crate::cli_bridge::bind_project_sync(&dir, None);
                     }
                     let mut resolved_chips = Vec::with_capacity(mounts.len());
+                    if let Some(selection) = &continuation {
+                        resolved_chips = selection.saved_mounts()?;
+                    }
                     for mut chip in mounts {
                         if chip.grant_id.is_none() || chip.namespace_path.is_none() {
                             let id = canonical_grant_id_for_path(&chip.path);
@@ -297,6 +303,19 @@ impl Store {
             match booted {
                 Ok(Ok((owned_host, candidate, opened, resolved_chips))) => {
                     let agent_path = opened.agent_path;
+                    store.quit_snapshot_slots.with(|t| {
+                        if let Some(r) = &resume {
+                            t.pending_resume
+                                .remove(&(r.scope.clone(), r.source.clone()));
+                        }
+                        let ids = resolved_chips
+                            .iter()
+                            .filter(|c| !same_dir(&c.path, &project_dir))
+                            .filter_map(|c| c.grant_id.clone())
+                            .collect();
+                        t.mounts
+                            .insert((candidate.status.boot_id.clone(), agent_path.clone()), ids);
+                    });
                     let opened_pid = opened.pid;
                     let project_ns_path = opened
                         .grants

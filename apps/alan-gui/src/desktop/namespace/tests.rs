@@ -41,7 +41,20 @@ fn product_scoped_history() -> anyhow::Result<()> {
     let _guard = rt.enter();
     let session = rt.block_on(attach(&candidate))?;
     let root = rt.block_on(session.root_agent())?;
-    let open = || open_session_sync(&candidate, &dir, LaunchMode::Fresh, Posture::Governed, &[]);
+    let extra = home.join("second-directory");
+    std::fs::create_dir_all(&extra)?;
+    let saved = crate::cli_bridge::save_host_grant_sync("extra", &extra, false)?;
+    let mounts = [crate::model::MountChip::new(extra, false)
+        .with_grant(saved.id.clone(), saved.namespace_path)];
+    let open = || {
+        open_session_sync(
+            &candidate,
+            &dir,
+            LaunchMode::Fresh,
+            Posture::Governed,
+            &mounts,
+        )
+    };
     let receipt = |agent: &str| -> anyhow::Result<crate::session_snapshot::SessionReceipt> {
         let bytes = rt.block_on(session.shell.cat(&format!("{agent}/machine/ui/recovery")))?;
         Ok(serde_json::from_slice(&bytes)?)
@@ -105,6 +118,10 @@ fn product_scoped_history() -> anyhow::Result<()> {
     h.with_agent(move |_| {
         store.instances.set(vec![inst]);
         store.focus.set(Some(key.clone()));
+        store.quit_snapshot_slots.with(|t| {
+            t.mounts
+                .insert((key.clone(), original.clone()), vec![saved.id]);
+        });
         store
             .scoped_workstreams
             .with(|v| v.push((key.clone(), original, dir, "governed".into())));

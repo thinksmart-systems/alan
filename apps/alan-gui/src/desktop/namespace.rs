@@ -368,6 +368,13 @@ impl Store {
                     dir,
                     crate::client::ResumeSelection {
                         boot: Some(key.into()),
+                        grants: self.quit_snapshot_slots.with(|t| {
+                            t.mounts
+                                .get(&(key.into(), inst.snap.agent.clone()))
+                                .cloned()
+                                .unwrap_or_default()
+                        }),
+                        request_id: String::new(),
                         scope: scope.clone(),
                         source: id.into(),
                         slot: None,
@@ -766,7 +773,7 @@ fn history(store: Store, key: String, catalog: Catalog) -> View {
                     ))
                 } else if available {
                     v.child(small(
-                        "The current Agent stays open. Additional mounts are not forwarded.",
+                        "The current Agent stays open. Saved mounts will be rechecked.",
                     ))
                     .child(
                         row()

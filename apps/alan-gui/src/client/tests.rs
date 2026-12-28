@@ -123,14 +123,19 @@ fn lost_resume_reply_only_looks_up_the_original_request_and_legacy_hosts_fail_cl
     let mut candidate =
         crate::agent_bridge::tests::mock_live_instance("boot", "/agent/2", "/agent/1").candidate;
     candidate.runtime_dir = fixture.0.clone();
-    let request = ResumeSelection {
+    let request = || ResumeSelection {
+        grants: vec![],
+        request_id: String::new(),
         boot: Some("boot".into()),
         scope: "bound-project".into(),
         source: "older".into(),
         slot: None,
     };
     let client = std::thread::spawn(move || {
+        let mut tracker = crate::session_restore::QuitSnapshotTracker::default();
         for _ in 0..2 {
+            let mut request = request();
+            tracker.prepare_resume(&mut request);
             assert!(
                 launch_session_sync(
                     &candidate,
@@ -178,5 +183,5 @@ fn lost_resume_reply_only_looks_up_the_original_request_and_legacy_hosts_fail_cl
     received[0]["op"] = "lookup_resume".into();
     assert_eq!(received[0], received[1]);
     assert_eq!(received[2]["op"], "resume_session");
-    assert_ne!(received[2]["request_id"], received[1]["request_id"]);
+    assert_eq!(received[2]["request_id"], received[1]["request_id"]);
 }

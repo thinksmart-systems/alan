@@ -94,10 +94,32 @@ pub(crate) fn fresh_uuid_v4() -> String {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ResumeSelection {
+    pub grants: Vec<String>,
+    pub request_id: String,
     pub boot: Option<String>,
     pub scope: String,
     pub source: String,
     pub slot: Option<String>,
+}
+
+impl ResumeSelection {
+    pub(crate) fn saved_mounts(&self) -> Result<Vec<MountChip>> {
+        if self.grants.is_empty() {
+            return Ok(Vec::new());
+        }
+        let saved = crate::cli_bridge::list_host_grants_sync()?;
+        self.grants
+            .iter()
+            .map(|id| {
+                let g = saved
+                    .iter()
+                    .find(|g| g.id == *id)
+                    .context("Saved mount unavailable. Review project access.")?;
+                Ok(MountChip::new(g.canonical_path.clone(), g.is_read_write())
+                    .with_grant(id.clone(), g.namespace_path.clone()))
+            })
+            .collect()
+    }
 }
 
 /// Request a new isolated Agent Process inside an already-running canonical host.
@@ -160,7 +182,7 @@ pub(crate) fn launch_session_sync(
         req["boot_id"] = candidate.status.boot_id.clone().into();
         req["source_rollout_id"] = selection.source.clone().into();
         req["project_fingerprint"] = selection.scope.clone().into();
-        req["request_id"] = fresh_uuid_v4().into();
+        req["request_id"] = selection.request_id.clone().into();
     }
     let send = |req: &Value| -> Result<OpenSessionWireResponse> {
         let req_bytes = serde_json::to_vec(req)?;
