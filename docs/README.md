@@ -15,6 +15,9 @@ durable contract.
 
 ## Start Here
 
+- [North Star · Alan as its own development environment](adr/0077-self-hosting-personal-computing.md)
+- [Roadmap · From using Alan to developing Alan](../openspec/changes/qualify-alan-self-hosting/roadmap.md)
+
 - [alan9 system naming decision](./adr/0057-name-the-agent-operating-system-alan9.md)
 - [Unified command and Agent interaction (accepted direction)](./adr/0058-unify-command-and-agent-interaction.md)
 - [Terminal actions without role labels (implemented)](./adr/0059-present-terminal-actions-without-role-labels.md)

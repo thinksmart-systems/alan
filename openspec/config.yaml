@@ -8,6 +8,8 @@ context: |
   ADR-0054 retired the legacy desktop. ADR-0068 guides the optional file-native
   desktop, personal environment and scoped intelligence. Preserve existing
   qualification gates and the parked automatic command classifier.
+  ADR-0077 sets the North Star for personal programmability and self-hosting.
+  qualify-alan-self-hosting/roadmap.md tracks evidence beyond supervised edits.
   ADR-0055 accepts mixed Machine direction
   beyond the shipped finite-choice Connection and no-effect input shadow slice.
   General mixed transitions and automatic routing remain unfinished.

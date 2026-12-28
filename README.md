@@ -72,7 +72,18 @@ package reference.
 
 ## Where Alan is heading
 
-**You should be able to change models and keep your work.** Imagine starting
+Our [North Star](docs/adr/0077-self-hosting-personal-computing.md) is a
+**self-hosting, malleable personal computing environment**. Alan should
+be the best place to develop Alan itself.
+
+Imagine pointing to two jobs in the Monitor and saying “I want this one
+first.” You can inspect the rule, try a change on those jobs and keep it
+for tomorrow. If the rule cannot express what you mean, you can use Alan
+to extend it. The version you build can then help you improve the next one.
+The [roadmap](openspec/changes/qualify-alan-self-hosting/roadmap.md)
+sets out how we intend to prove that works.
+
+That requires being able to **change models and keep your work**. Start
 a repair with a hosted model and finishing it with an open-weight model on
 your laptop. You choose what the next model can see. You can inspect the
 patch, run the tests and take over even if the original provider is gone.

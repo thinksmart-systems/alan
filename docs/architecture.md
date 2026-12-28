@@ -3,7 +3,9 @@
 Alan separates file-system substrate, Process lifecycle, agent computation,
 and rendering into explicit owners.
 
-For the personal environment and delivery boundaries see [ADR-0068](adr/0068-personal-computing-and-composable-intelligence.md).
+[ADR-0077](adr/0077-self-hosting-personal-computing.md) sets the North Star
+for changing behavior and developing Alan inside Alan. For the personal
+environment and delivery boundaries see [ADR-0068](adr/0068-personal-computing-and-composable-intelligence.md).
 
 ## Layering
 

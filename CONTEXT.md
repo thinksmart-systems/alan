@@ -6,6 +6,9 @@ decisions live in `docs/adr/`.
 ## Product and system
 
 **Alan** — A programmable personal computing environment.
+The [North Star](docs/adr/0077-self-hosting-personal-computing.md) is a
+self-hosting, malleable environment. Users should be able to inspect and
+change behavior in place and develop subsequent versions through Alan.
 
 **alan9** — The system boundary formed by alan9 Kernel, File-Server Services,
 Service Manager, Root Agent Process, Agent Runtime Service, hosts, and app

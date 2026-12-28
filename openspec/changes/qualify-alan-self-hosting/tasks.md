@@ -1,0 +1,17 @@
+## 1. Implementation through scoped owner changes
+
+- [ ] 1.1 Recheck readiness dependencies and open the bounded read-only Monitor change. Verify native ordering and unavailable evidence.
+- [ ] 1.2 Prove local draft comparison, executable examples, restart and undo with explicit outcome coverage.
+- [ ] 1.3 Demonstrate reuse in a second production consumer before extracting shared machinery. Test pin, follow, fork and denied access.
+- [ ] 1.4 Extend a real behavior through Rust. Verify compatibility, candidate rejection, confinement and retention.
+
+## 2. Qualification
+
+- [ ] 2.1 Link five supervised runs and independent review corrections. Keep daily-use scoring separate.
+- [ ] 2.2 Freeze independent checks and exercise A → B → C from actual foreground binaries. Retain failures, interventions and artifact identities.
+- [ ] 2.3 Verify the development improvement on fresh work and rehearse failed handover, revocation, incompatible data and offline recovery.
+
+## 3. Review and closure
+
+- [ ] 3.1 Review the evidence and exact PR head, resolve findings and verify current CI for each delivery.
+- [ ] 3.2 After implementation merges, sync the accepted delta, validate strictly and check archive readiness. Archive with evidence and repair active links.
