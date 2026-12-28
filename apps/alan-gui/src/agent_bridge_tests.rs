@@ -539,6 +539,7 @@ fn yield_confirm_token_rejects_stale_or_missing_request_identity() {
 
     with_core_bridge(|registry, store| {
         let mk_req = |id: &str, title: &str| PendingRequest {
+            review: None,
             id: id.to_string(),
             raw_kind: "confirmation".to_string(),
             kind: RequestKind::Confirmation,

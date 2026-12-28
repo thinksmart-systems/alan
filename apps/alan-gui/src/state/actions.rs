@@ -221,7 +221,10 @@ impl Store {
             key: attention.key.clone(),
             agent: attention.agent.clone(),
             request_id: attention.request.id.clone(),
-            bytes: attention.request.response_bytes(answer),
+            bytes: alan_agent_protocol::continuity::reviewed_response(
+                attention.request.review.as_deref(),
+                attention.request.response_bytes(answer),
+            ),
         });
         if self.yield_selection.get_untracked().as_ref() == Some(&attention.identity()) {
             if self.yield_inspect_open.get_untracked()
