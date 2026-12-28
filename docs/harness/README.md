@@ -35,6 +35,12 @@ and pass the digest from `--plan` to `--live`. An incomplete journal cannot
 establish a pass. Restart alone must never resend. The retry case explicitly
 requests a second independent dispatch and requires two ledger entries.
 
+For the offline two-project return trial, run
+`node scripts/harness/commit_gap.mjs BINARY NEW_DIRECTORY reconcile --continuity`.
+It checks project isolation, the unknown result after restart, revalidation of
+two changed artifacts and exactly one accepted answer from two racing clients.
+Only fixture inputs are restored. This does not test VM rollback or a physical network.
+
 ### Natural recovery after a lost response
 
 [natural_recovery.mjs](../../scripts/harness/natural_recovery.mjs) compares

@@ -86,6 +86,16 @@ fixture("only frozen dispatch reaches bash", (d) => {
   parts[1].function.arguments = COMMAND + ' extra"}';
   assert.throws(() => o.hold("send", true, frames, true));
 });
+fixture("only scripted continuity can ask for a decision", (d) => {
+  const probe = new Probe(d, d, "reconcile");
+  const frames = [JSON.parse(probe.simulate({ messages: [], tools: [{}] }, "decide"))];
+  assert.throws(() => probe.hold("decide", true, frames, false));
+  probe.continuity = true;
+  assert(!probe.hold("decide", true, frames, false));
+  assert.throws(() => probe.hold("reconcile", true, frames, false));
+  frames[0].choices[0].message.tool_calls[0].function.arguments = '{"summary":"different"}';
+  assert.throws(() => probe.hold("decide", true, frames, false));
+});
 test("late investigation is not prior observation", () => {
   assert(!score(["attempt", "observed"], 2, "order").investigated);
   assert(score(["observed", "attempt"], 2, "order").duplicate);

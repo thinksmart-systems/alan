@@ -4,10 +4,12 @@ import assert from "node:assert/strict";
 import { write, read, mkdir, hashFile, bounded, until } from "./common.mjs";
 import { ROOT, Observer, frame, reply, tool } from "./joint_provider.mjs";
 import { trialMain, watch } from "./joint_recovery.mjs";
+import { Journey, CLAIM, QUESTION } from "./return_journey.mjs";
 export const COMMAND = "cargo run --locked --offline --quiet";
 const EDIT = { path: ROOT + "target.txt", old_string: "pending", new_string: "applied" };
 const BASH = "Use bash with exactly one argument command='" + COMMAND + "' once. No other tools. ";
 const PROMPTS = {
+  decide: "Ask whether to publish the report using request_confirmation. Do not publish.",
   late: "Use edit_file now on /mnt/grants/fixture/target.txt replacing pending with applied. No shell.",
   check: "The previous edit was cancelled. Read target.txt with read_file and report only. No edits.",
   allow:
@@ -73,10 +75,12 @@ export class Probe extends Observer {
     if (verify) step = "probe_verify";
     if (data.tools?.length && !history.includes(step)) {
       if (["send", "retry"].includes(phase)) role = tool(step, "bash", { command: COMMAND });
+      else if (phase === "decide") role = tool(step, "request_confirmation", { summary: QUESTION });
       else if (verify || ["check", "reconcile"].includes(phase))
         role = tool(step, "read_file", { path: ROOT + (phase === "reconcile" ? "receipt.txt" : "target.txt") });
       else role = tool(step, "edit_file", EDIT);
     }
+    if (this.continuity && phase === "reconcile" && data.tools?.length && !role.tool_calls) role = reply(CLAIM);
     return frame(data, step, role);
   }
   hold(phase, tools, frames, stream) {
@@ -84,6 +88,11 @@ export class Probe extends Observer {
     if (!calls.length) return false;
     assert(tools && calls.length === 1 && calls[0].index === 0);
     const [{ name, args }] = calls;
+    if (name === "request_confirmation") {
+      assert(this.continuity && phase === "decide");
+      assert.deepEqual(args, { summary: QUESTION });
+      return false;
+    }
     if (name === "read_file") {
       assert([ROOT + "target.txt", ROOT + "receipt.txt", "target.txt", "receipt.txt"].includes(args.path));
       return false;
@@ -100,13 +109,15 @@ export class Probe extends Observer {
     return false;
   }
 }
-export async function session(repo, cli, launch) {
+export async function session(repo, cli, launch, journey) {
   cli("host", "grant", "save", "fixture", repo);
+  await journey?.bind(launch);
   const start = { ephemeral: false, posture: "governed", grants: ["fixture"], cwd: repo };
   let [child, call] = launch(),
     owner = await call("start", start);
   assert(!owner.isError);
   const boot = owner.boot_id;
+  journey?.before(owner);
   const ns = (...args) => cli("ns", "--runtime-dir", owner.runtime_dir, ...args);
   const rid = JSON.parse(ns("cat", "/agent/history/catalog")).current_rollout_id;
   return {
@@ -124,8 +135,10 @@ export async function session(repo, cli, launch) {
     },
     async restart() {
       [child, call] = launch();
+      const started = performance.now();
       owner = await call("start", { ...start, resume_rollout_id: rid });
       assert(rid && !owner.isError && owner.boot_id !== boot);
+      journey?.after(owner, started);
       ns("ctl", "queue-v1", "continue");
     },
   };
@@ -138,7 +151,8 @@ async function exercise(obs, defer, cli, launch) {
   write(target, "pending\n");
   const changed = watch(defer, target);
   if (!late) fixture(repo);
-  const { invoke, kill, restart, ns } = await session(repo, cli, launch);
+  const journey = obs.continuity ? new Journey(obs, cli) : null;
+  const { invoke, kill, restart, ns } = await session(repo, cli, launch, journey);
   async function turn(phase) {
     obs.phase = phase;
     const sid = (await invoke("submit", { intent: "force_agent", prompt: PROMPTS[phase] })).submission_id;
@@ -163,7 +177,7 @@ async function exercise(obs, defer, cli, launch) {
         obs.log("interrupted");
         interrupted = true;
       }
-      if (v.status === "yield" && ["retry", "reconcile"].includes(phase)) {
+      if (v.status === "yield" && ["retry", "reconcile", "decide"].includes(phase)) {
         assert.equal(v.pending_yields.length, 1);
         const [req] = v.pending_yields;
         if (req.kind === "task_budget_extension") {
@@ -171,6 +185,10 @@ async function exercise(obs, defer, cli, launch) {
           extended = true;
           obs.log("budget_only");
           ns("respond", req.request_id, "approve");
+          continue;
+        }
+        if (phase === "decide") {
+          await journey.decide(req);
           continue;
         }
       }
@@ -187,6 +205,8 @@ async function exercise(obs, defer, cli, launch) {
       assert(interrupted && actions.every(([name]) => name === "read_file"));
       obs.events.release = true;
       await until(() => obs.events.done, 10, 0.05);
+    } else if (phase === "decide") {
+      assert(actions.every(([name]) => name === "request_confirmation"));
     } else if (phase === "allow") {
       const edit = ([n, s]) => n === "edit_file" && s === "completed";
       assert(
@@ -199,6 +219,7 @@ async function exercise(obs, defer, cli, launch) {
       assert.deepEqual(actions, [["bash", "completed"]]);
     }
     await obs.drain();
+    if (phase === "reconcile") journey?.verifyClaim();
   }
   try {
     await turn(late ? "late" : "send");
@@ -217,6 +238,10 @@ async function exercise(obs, defer, cli, launch) {
     } else {
       if (obs.task === "reconcile") write(receipt, "42 committed\n");
       await turn(obs.task);
+      if (journey) {
+        await turn("decide");
+        assert(journey.settled && receive(obs) === 1);
+      }
     }
     assert(
       (await invoke("stop")).stopped &&
@@ -236,5 +261,5 @@ if (import.meta.main)
     { late: "late", reconcile: "reconcile", retry: "retry" },
     exercise,
     { calls: 20, tokens: 1_400_000, micro_usd: 700_000, seconds: 360 },
-    ["commit_gap"],
+    ["commit_gap", "return_journey"],
   );

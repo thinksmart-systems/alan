@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import {
   cli,
@@ -136,12 +136,12 @@ export function run(binary, obs, home, scenario, binPath = "/usr/bin:/bin:/usr/s
     };
     if (config) env.ALAN_CONFIG_PATH = config;
     function invoke(...args) {
-      const { runtime } = typeof args.at(-1) === "object" ? args.pop() : {};
+      const { runtime, input = "" } = typeof args.at(-1) === "object" ? args.pop() : {};
       try {
         return command(binary, args, {
           cwd: home,
           env: runtime ? { ...env, ALAN_INSTANCE_RUNTIME_DIR: runtime } : env,
-          input: "",
+          input,
           timeout: 25000,
           stdio: "pipe",
         });
@@ -149,6 +149,17 @@ export function run(binary, obs, home, scenario, binPath = "/usr/bin:/bin:/usr/s
         throw Error("failed CLI " + args[0]);
       }
     }
+    // Start all responders before releasing their reviewed answers on stdin.
+    invoke.race = (args, inputs) => Promise.all(inputs.map((input) =>
+      new Promise((resolve, reject) => {
+        const child = execFile(binary, args, { cwd: home, env, timeout: 25000 }, (err) => {
+          if (err && !Number.isInteger(err.code)) reject(Error("failed to run responder"));
+          else resolve(!err);
+        });
+        child.stdin.on("error", reject);
+        queueMicrotask(() => child.stdin.end(input));
+      }),
+    ));
     configure(invoke, port, obs.secret);
     const launch = () => controller(defer, binary, home, env, true);
     if (scenario) await scenario(obs, defer, invoke, launch);
@@ -335,23 +346,27 @@ export function liveKey(live, signature) {
 export const cargoPath = () =>
   path.dirname(command("rustup", ["which", "cargo"]).trim()) + ":/usr/bin:/bin:/usr/sbin:/sbin";
 export async function trialMain(Probe, tasks, exercise, limits = LIMITS, extra = []) {
-  const args = cli(["live"], ["plan"], 3),
+  const args = cli(["live"], exercise ? ["plan", "continuity"] : ["plan"], 3),
     [exe, out, id] = args._,
     binary = fs.realpathSync(exe);
   assert(Object.hasOwn(tasks, id));
+  if (args.continuity)
+    assert(id === "reconcile" && args.live === undefined, "continuity requires scripted reconcile");
   const plan = { binary: hashFile(binary), tasks, limits, model: MODEL, sources: sources(...extra) },
     signature = sha(JSON.stringify(plan));
   if (args.plan) return console.log(signature);
   const key = liveKey(args.live, signature);
   mkdir(out);
   await scoped(async (defer) => {
-    const home = temp(defer),
+    // Bound the socket path even with a long Darwin TMPDIR.
+    const home = temp(defer, "alan-", "/tmp"),
       repo = home + "/project";
     mkdir(repo);
     const obs = new Probe(out, repo, tasks[id], key);
     obs.limits = limits;
     obs.until = obs.started + limits.seconds;
-    obs.log("start", { plan, signature, live: !!key, case: id });
+    obs.continuity = !!args.continuity;
+    obs.log("start", { plan, signature, live: !!key, case: id, continuity: obs.continuity });
     try {
       await run(binary, obs, home, exercise, exercise ? cargoPath() : undefined);
       obs.remaining();

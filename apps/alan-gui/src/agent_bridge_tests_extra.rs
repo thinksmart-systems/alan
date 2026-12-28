@@ -139,6 +139,7 @@ fn confirmed_guarded_controls_reject_missing_explicit_targets() {
     with_core_bridge(|registry, store| {
         let mut inst = mock_live_instance("boot-g1", "/agent/root", "/agent/root");
         inst.snap.requests.push(PendingRequest {
+            review: None,
             id: "req-1".to_string(),
             raw_kind: "input".to_string(),
             kind: RequestKind::Input,
