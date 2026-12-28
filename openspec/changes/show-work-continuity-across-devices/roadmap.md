@@ -26,7 +26,7 @@
 
 | 顺序 | 交付内容 | 通过的证据 |
 | --- | --- | --- |
-| 1 · P0 | [工作站磁盘保护](../recover-interrupted-workstation-switch/tasks.md)。先补异常退出测试，区分首次创建和未完成的切换 | 正常首启仍可用。旧盘、新盘都在暂存区时不再自动建空盘 |
+| 1 · P0 | [工作站磁盘保护](../archive/2026-12-28-recover-interrupted-workstation-switch/tasks.md)。先补异常退出测试，区分首次创建和未完成的切换 | 正常首启仍可用。旧盘、新盘都在暂存区时不再自动建空盘 |
 | 2 · P0 | [桌面历史止损](../resume-scoped-agent-history/tasks.md)。恢复能力不可用时保留预览和草稿，只能明确选择新建 | 点「继续」不会误开空白任务，不切换共享 Root，已经运行的任务可直接定位 |
 | 3 · P0 | [回滚与重置恢复](../recover-interrupted-workstation-switch/design.md)。持锁核对卷身份，完成或撤回切换，单列容器状态与清理结果 | 逐步中断并再重启两次。旧卷、新卷或明确阻断三者之一。确认新盘已生效时只补未完成步骤 |
 | 4 · P0 | [独立历史恢复](../resume-scoped-agent-history/design.md)。先验证项目归属，再接通 Host、Agent Runtime 和客户端 | 两个同名历史选中较早的一条。新记录明确来自它，旁边的任务和 Root 不变，提交次数为零 |
