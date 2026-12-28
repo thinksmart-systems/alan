@@ -1,7 +1,8 @@
-"""Offline CLI trial. All paths and the randomly named Workstation are disposable.
+"""CLI trial. All paths and the randomly named Workstation are disposable.
 
 Construct the two interrupted layouts at the filesystem boundary. The child-exit
-tests exercise the actual rename sites separately. No guest or model is needed.
+tests exercise the actual rename sites separately. With --boot, let a real
+guest startup trigger recovery before any offline mutation. No model is needed.
 """
 import argparse
 import json
@@ -11,7 +12,7 @@ import tempfile
 import uuid
 
 
-def run(binary):
+def run(binary, boot=False):
     if not __debug__:
         raise RuntimeError("requires assertions")
     name = "eval-" + uuid.uuid4().hex
@@ -22,12 +23,14 @@ def run(binary):
 
         def cli(*args):
             result = subprocess.run([binary, "workstation", *args, "--name", name, "--json"],
-                                    cwd=home, env=env, capture_output=True, text=True, timeout=45)
+                                    cwd=home, env=env, capture_output=True, text=True, timeout=110)
             if result.returncode:
-                raise RuntimeError(f"{args[0]} failed {result.stderr[:400]}")
+                raise RuntimeError(f"{args[0]} failed {result.stderr[:800]}")
             return json.loads(result.stdout)
 
         status = cli("status")
+        if boot and not status["backend_available"]:
+            raise RuntimeError(f'{status["backend"]} unavailable for boot trial')
         disk = Path(status["disk_dir"]).resolve()
         assert base in disk.parents and not disk.exists() and not status["provisioned"]
         assert disk.name == "disk" and disk.parent.name == name
@@ -79,6 +82,15 @@ def run(binary):
             assert ("applied" if applied else "interrupted") in notice
             assert journal.exists() and old.exists() and disk.exists() == applied
             for index in range(2):
+                if boot:
+                    try:
+                        running = cli("boot", "--runtime-dir", str(base / "rt"), "--disk-size-gib", "1")
+                        assert running["state"] == cli("status")["state"] == "running"
+                        assert not journal.exists() and not old.exists() and not new.exists()
+                    finally:
+                        stopped = cli("stop")
+                        assert stopped["state"] == "stopped"
+                    verify(b"C" if applied else b"B")
                 cli("snapshot", f"restart-{int(applied)}-{index}")
                 verify(b"C" if applied else b"B")
                 assert not journal.exists() and not old.exists() and not new.exists()
@@ -90,7 +102,7 @@ def run(binary):
         purged = cli("reset", "--disk-size-gib", "1", "--purge-snapshots")
         assert not purged["snapshots"] and not cli("status")["snapshots"]
         assert outside.read_text() == "untouched"
-        return dict(backend=status["backend"], available=status["backend_available"], guest_booted=False,
+        return dict(backend=status["backend"], available=status["backend_available"], guest_booted=boot,
                     backing=snapshot["backing"], interrupted_layouts=2, restarts_each=2,
                     retained=len(kept["snapshots"]), purged=len(purged["snapshots"]))
 
@@ -98,4 +110,6 @@ def run(binary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    print(json.dumps(run(parser.parse_args().binary.resolve(strict=True))))
+    parser.add_argument("--boot", action="store_true", help="require two guest boots per interrupted layout")
+    args = parser.parse_args()
+    print(json.dumps(run(args.binary.resolve(strict=True), args.boot)))

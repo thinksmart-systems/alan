@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/linux-guest.yml
+      - scripts/harness/workstation_cli.py
       - crates/guest-mount/**
       - crates/os-host/build.rs
       - crates/os-host/src/cow_workspaces/**
@@ -99,3 +100,7 @@ jobs:
             workstation_vm::execution_tests::linux_guest_framed_exec_handles_no_trailing_newline_multiline_stderr_timeout_and_cancel_recovery -- --nocapture
           TMPDIR="$RUNNER_TEMP/cow" cargo test --locked -p alan-os-host --lib \
             workstation_vm::tests::unavailable_platform_substrate_fails_closed_without_host_native_downgrade -- --nocapture
+          TMPDIR="$RUNNER_TEMP/cow" cargo test --locked -p alan-os-host --lib \
+            interrupted_replacements_recover_once -- --nocapture
+          cargo build --locked -p alan --bin alan
+          TMPDIR="$RUNNER_TEMP/cow" python3 -B scripts/harness/workstation_cli.py target/debug/alan --boot
