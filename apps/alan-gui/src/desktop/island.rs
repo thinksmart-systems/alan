@@ -1,10 +1,5 @@
-//! Centered `Alan` Dynamic Island and unified anchored Island Drawer.
-//!
-//! Unifies the dead-center `Alan` wordmark + live status controls
-//! in the 40pt System Bar with the anchored floating Yield Strip (Mode A) and
-//! minimalist Needs You + Live Agents Drawer (Mode B). All status counts are
-//! projected globally across every live instance and are never filtered by the
-//! top-left Namespace switcher.
+//! Centered Alan wordmark and global status wings. Background requests update
+//! the count without placing controls over the current work.
 
 mod bar;
 mod drawer;
@@ -16,7 +11,7 @@ pub(crate) use drawer::island_overlay;
 use super::agents_monitor::MonitorSummary;
 use crate::{
     remote::{RemoteState, short_node_id},
-    state::{Store, preview},
+    state::Store,
     workstation::{WorkstationPlacement, WorkstationState},
 };
 
@@ -161,32 +156,9 @@ pub(crate) fn host_label_for_instance(store: Store, boot_id: &str) -> Option<Str
     })
 }
 
-/// The floating preview only considers undismissed requests from background windows.
-pub(crate) fn notification<'a>(
-    pending: &'a [crate::state::Attention],
-    dismissed: &[String],
-) -> Option<&'a crate::state::Attention> {
-    pending.iter().find(|a| !dismissed.contains(&a.identity()))
-}
-
 /// Compact `[1/N]` Yield cycling readout.
 pub(crate) fn format_yield_counter(index: usize, total: usize) -> String {
     format!("{}/{}", index + 1, total)
-}
-
-/// Heading text for a pending Yield card (inspect mode shows exact agent path;
-/// collapsed mode previews the request title).
-pub(crate) fn format_yield_heading(
-    instance_label: &str,
-    agent: &str,
-    title: &str,
-    inspect_open: bool,
-) -> String {
-    if inspect_open {
-        format!("{instance_label} · {agent}")
-    } else {
-        format!("{instance_label} · {}", preview(title, 64))
-    }
 }
 
 #[cfg(test)]
@@ -404,41 +376,6 @@ mod tests {
     }
 
     #[test]
-    fn yield_strip_visibility_and_formatting_match_contract() {
-        let mut inst =
-            crate::agent_bridge::tests::mock_live_instance("other", "/agent/3", "/agent/3");
-        inst.snap.requests = ["a", "b"]
-            .into_iter()
-            .map(|id| {
-                crate::model::PendingRequest::from_files(id, "confirmation", "Continue?", "{}")
-            })
-            .collect();
-        let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
-        h.with_agent(move |_| {
-            store.instances.set(vec![inst]);
-            let items = store.background_attention();
-            assert_eq!(items.len(), 2);
-            let mut hidden = Vec::new();
-            for item in &items {
-                assert_eq!(notification(&items, &hidden), Some(item));
-                hidden.push(item.identity());
-            }
-            assert!(notification(&items, &hidden).is_none());
-            assert_eq!(store.attention().len(), 2);
-        });
-        assert_eq!(format_yield_counter(0, 3), "1/3");
-        assert_eq!(format_yield_counter(2, 3), "3/3");
-        assert_eq!(
-            format_yield_heading("alan", "/agent/7", "Approve shell command", false),
-            "alan · Approve shell command"
-        );
-        assert_eq!(
-            format_yield_heading("alan", "/agent/7", "Approve shell command", true),
-            "alan · /agent/7"
-        );
-    }
-
-    #[test]
     fn reviewing_a_background_item_does_not_roll_over_to_an_unreviewed_request() {
         let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
             let store = Store::new();
@@ -457,7 +394,8 @@ mod tests {
             (island_overlay(store), store)
         });
         h.with_agent(move |_| {
-            let request = store.background_attention().remove(0);
+            assert_eq!(store.attention().len(), 2);
+            let request = store.attention().remove(0);
             store.review_yield(&request);
         });
         h.with_agent(move |_| {
