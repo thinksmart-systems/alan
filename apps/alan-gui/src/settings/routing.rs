@@ -563,29 +563,94 @@ fn decision_pool_requires_an_eligible_candidate_for_generation() {
     assert!(pool_available(&pool, &["chat"]));
 }
 
-pub(crate) fn symbol(name: &str) -> View {
-    let lower = name.to_ascii_lowercase();
-    if lower.starts_with("gpt") || lower == "chatgpt" {
-        return view().flex_shrink_0().child(line_glyph(
-            "M4.5 7A5.4 5.4 0 0 1 15.3 7V14L12 16M12.6 3A5.4 5.4 0 0 1 18 12.4L12 16 8.6 14M20 8A5.4 5.4 0 0 1 14.6 17.4L8.6 14V10M19.5 17A5.4 5.4 0 0 1 8.7 17V10L12 8M11.4 21A5.4 5.4 0 0 1 6 11.6L12 8 15.4 10M4 16A5.4 5.4 0 0 1 9.4 6.6L15.4 10V14",
-            ink::text,
-            false,
-        ));
+fn is_openai_o_series(lower: &str) -> bool {
+    ["o1", "o3", "o4"].iter().any(|prefix| {
+        lower
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', ' ', '.']))
+    })
+}
+
+fn match_provider_mark(lower: &str) -> Option<&'static str> {
+    if lower.starts_with("gpt")
+        || lower.starts_with("chatgpt")
+        || lower.starts_with("openai")
+        || lower.starts_with("codex")
+        || is_openai_o_series(lower)
+    {
+        return Some(include_str!("../../assets/providers/openai.path"));
+    }
+    if lower.starts_with("openrouter") {
+        return Some(include_str!("../../assets/providers/openrouter.path"));
     }
     if lower.starts_with("deepseek") {
-        return view().flex_shrink_0().child(line_glyph(
-            "M2 12Q5 3 14 10L17 13Q20 11 18 7L17 4 20 6 23 5 20 10Q18 22 8 19Q2 18 2 12ZM3 11Q7 8 10 13L14 17Q4 18 3 11",
-            ink::text,
-            false,
-        ));
+        return Some(include_str!("../../assets/providers/deepseek.path"));
     }
-    if lower == "openrouter" {
-        return view().flex_shrink_0().child(line_glyph(
-            "M2 12H5C11 12 11 5 17 5H22M18 2L22 5 18 8M5 12C11 12 11 19 17 19H22M18 16L22 19 18 22",
-            ink::text,
-            false,
-        ));
+    if lower.starts_with("vertex") {
+        return Some(include_str!("../../assets/providers/vertexai.path"));
     }
+    if lower.starts_with("gemini") {
+        return Some(include_str!("../../assets/providers/gemini.path"));
+    }
+    if lower.starts_with("google") {
+        return Some(include_str!("../../assets/providers/google.path"));
+    }
+    if lower.starts_with("claude") {
+        return Some(include_str!("../../assets/providers/claude.path"));
+    }
+    if lower.starts_with("anthropic") {
+        return Some(include_str!("../../assets/providers/anthropic.path"));
+    }
+    if lower.starts_with("qwen") {
+        return Some(include_str!("../../assets/providers/qwen.path"));
+    }
+    if lower.starts_with("kimi") {
+        return Some(include_str!("../../assets/providers/kimi.path"));
+    }
+    if lower.starts_with("moonshot") {
+        return Some(include_str!("../../assets/providers/moonshot.path"));
+    }
+    if lower.starts_with("minimax") {
+        return Some(include_str!("../../assets/providers/minimax.path"));
+    }
+    if lower.starts_with("zhipu") || lower.starts_with("glm") || lower.starts_with("zai") {
+        return Some(include_str!("../../assets/providers/zhipu.path"));
+    }
+    if lower.starts_with("grok") {
+        return Some(include_str!("../../assets/providers/grok.path"));
+    }
+    if lower.starts_with("xai") || lower.starts_with("x-ai") {
+        return Some(include_str!("../../assets/providers/xai.path"));
+    }
+    if lower.starts_with("meta") || lower.starts_with("llama") {
+        return Some(include_str!("../../assets/providers/meta.path"));
+    }
+    if lower.starts_with("mistral")
+        || lower.starts_with("codestral")
+        || lower.starts_with("pixtral")
+        || lower.starts_with("devstral")
+    {
+        return Some(include_str!("../../assets/providers/mistral.path"));
+    }
+    if lower.starts_with("ollama") {
+        return Some(include_str!("../../assets/providers/ollama.path"));
+    }
+    None
+}
+
+pub(crate) fn provider_mark_path(name: &str) -> Option<&'static str> {
+    let lower = name.trim().to_ascii_lowercase();
+    if let Some((vendor, model)) = lower.split_once('/') {
+        return match_provider_mark(model).or_else(|| match_provider_mark(vendor));
+    }
+    match_provider_mark(&lower)
+}
+
+pub(crate) fn symbol(name: &str) -> View {
+    if let Some(path) = provider_mark_path(name) {
+        return brand_mark(path, 16., ink::text);
+    }
+    let lower = name.trim().to_ascii_lowercase();
     let (path, tint): (&'static str, fn() -> Hsla) = match lower.as_str() {
         "pool" => (
             include_str!("../../assets/iconmcp/layers.path"),
@@ -773,4 +838,93 @@ pub(crate) fn compact(store: Store) -> bool {
         store.settings_tab.get(),
         SettingsTab::Routing | SettingsTab::Accounts | SettingsTab::Pools
     ) && store.desktop.settings_width() < 620.
+}
+
+#[cfg(test)]
+mod provider_mark_tests {
+    use super::provider_mark_path;
+
+    #[test]
+    fn resolves_official_provider_and_model_marks_and_parses_all_paths() {
+        let cases = [
+            (
+                "ChatGPT",
+                include_str!("../../assets/providers/openai.path"),
+            ),
+            (
+                "GPT-5.4",
+                include_str!("../../assets/providers/openai.path"),
+            ),
+            (
+                "o3-mini",
+                include_str!("../../assets/providers/openai.path"),
+            ),
+            (
+                "OpenRouter",
+                include_str!("../../assets/providers/openrouter.path"),
+            ),
+            (
+                "DeepSeek V3",
+                include_str!("../../assets/providers/deepseek.path"),
+            ),
+            (
+                "Vertex AI",
+                include_str!("../../assets/providers/vertexai.path"),
+            ),
+            (
+                "gemini-2.5-pro",
+                include_str!("../../assets/providers/gemini.path"),
+            ),
+            ("Google", include_str!("../../assets/providers/google.path")),
+            (
+                "anthropic/claude-sonnet-4",
+                include_str!("../../assets/providers/claude.path"),
+            ),
+            (
+                "Anthropic",
+                include_str!("../../assets/providers/anthropic.path"),
+            ),
+            (
+                "qwen3-coder",
+                include_str!("../../assets/providers/qwen.path"),
+            ),
+            ("kimi-k2", include_str!("../../assets/providers/kimi.path")),
+            (
+                "moonshot-v1",
+                include_str!("../../assets/providers/moonshot.path"),
+            ),
+            (
+                "MiniMax-M1",
+                include_str!("../../assets/providers/minimax.path"),
+            ),
+            ("glm-4.5", include_str!("../../assets/providers/zhipu.path")),
+            (
+                "x-ai/grok-3",
+                include_str!("../../assets/providers/grok.path"),
+            ),
+            ("xAI", include_str!("../../assets/providers/xai.path")),
+            (
+                "meta-llama/llama-3.3",
+                include_str!("../../assets/providers/meta.path"),
+            ),
+            (
+                "mistral-large",
+                include_str!("../../assets/providers/mistral.path"),
+            ),
+            ("Ollama", include_str!("../../assets/providers/ollama.path")),
+        ];
+        for (name, expected) in cases {
+            let resolved = provider_mark_path(name)
+                .unwrap_or_else(|| panic!("expected official provider mark for {name}"));
+            assert_eq!(resolved, expected, "wrong mark for {name}");
+            let ops = nsh_core::canvas::parse_svg_path(resolved);
+            assert!(!ops.is_empty(), "empty parsed SVG path for {name}");
+        }
+        for non_provider in ["Pool", "Pools", "Accounts", "CommandCode", "custom-local"] {
+            assert!(
+                provider_mark_path(non_provider).is_none(),
+                "unexpected provider mark for {non_provider}"
+            );
+        }
+    }
 }

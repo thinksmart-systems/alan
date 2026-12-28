@@ -289,16 +289,7 @@ fn request(text: String, command: bool, source: Option<InputOrigin>) -> View {
     if let Some((label, mark)) = external {
         let mut byline = row().gap(px(4.)).pr(px(6.));
         if let Some(path) = mark {
-            byline = byline.child(
-                canvas(move || {
-                    Painter::new()
-                        .scale(0.5, 0.5)
-                        .fill_color(ink::muted())
-                        .fill_svg(path)
-                })
-                .w(px(12.))
-                .h(px(12.)),
-            );
+            byline = byline.child(brand_mark(path, 12., ink::muted));
         }
         block = block.child(byline.child(caption(label).text_color(ink::muted)));
     }
