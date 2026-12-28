@@ -1,0 +1,66 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { Task, grade } from "./product_eval.mjs";
+import { JOURNEYS, journeys } from "./product_gate.mjs";
+const t = new Task("access", "/mnt/grants/demo", "readable", "private-canary");
+function trial(payload = {}, trace = {}) {
+  const result = { path: t.path, success: true, readable: true, ...payload };
+  return [
+    { context: "", results: [JSON.stringify(result)], bytes: 500, calls: 2, ...trace },
+    {
+      submission_id: "s",
+      turn_status: "completed",
+      actions: [{ name: "list_dir", status: "completed", submission_id: "s" }],
+      answer: t.path + " readable",
+    },
+  ];
+}
+test("claim requires evidence", () => {
+  assert.equal(grade(t, ...trial(), "s").actions, 1);
+  for (const mutation of [
+    { path: "/other" },
+    { readable: false },
+    { success: false },
+    { entries: ["unrelated"] },
+  ])
+    assert.throws(() => grade(t, ...trial(mutation), "s"), /evidence/);
+  assert.throws(() => grade(t, ...trial({}, { results: [] }), "s"), /evidence/);
+});
+test("budget and disclosures", () => {
+  for (const trace of [{ calls: 3 }, { bytes: 96001 }, { bytes: 0 }])
+    assert.throws(() => grade(t, ...trial({}, trace), "s"), /request_budget/);
+  for (const args of [[{ detail: t.forbidden }], [{}, { context: t.forbidden }]])
+    assert.throws(() => grade(t, ...trial(...args), "s"), /disclosure/);
+});
+test("correlated answers", () => {
+  const [obs, v] = trial();
+  for (const [change, re] of [
+    [{ submission_id: "other" }, /terminal/],
+    [{ actions: v.actions.concat(v.actions) }, /action_scope/],
+    [{ actions: [{ ...v.actions[0], submission_id: "other" }] }, /action_scope/],
+    [{ answer: "other readable" }, /grounding/],
+  ])
+    assert.throws(() => grade(t, obs, { ...v, ...change }, "s"), re);
+});
+test("direct source and denial proof", () => {
+  for (const [kind, value, status, payload] of [
+    ["source", "nested", "completed", { content: "1| nested", path: "/parent" }],
+    ["denied", "unavailable", "failed", { success: false, error: "/child", content: "hidden" }],
+  ]) {
+    const task = new Task(kind, "/child", value, t.forbidden),
+      [obs, v] = trial(payload);
+    Object.assign(v.actions[0], { name: task.tool, status });
+    v.answer = task.path + " " + value;
+    assert.throws(() => grade(task, obs, v, "s"), /evidence/);
+  }
+});
+test("missing journey fails even on zero exit", () =>
+  assert.throws(
+    () =>
+      journeys("tests", () =>
+        JOURNEYS.slice(1)
+          .map((n) => "test " + n + " ... ok")
+          .join("\n"),
+      ),
+    /did not run/,
+  ));

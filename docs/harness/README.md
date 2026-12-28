@@ -4,6 +4,9 @@ The harness runs repeatable system-level checks over Agent Execution Engine,
 governance, compaction, repo-coding, and coding-steward behavior. Normative
 requirements live in the OpenSpec `runtime-harness-contract` capability.
 
+Use Node.js 24 for the `.mjs` runners. The fixtures run with local mock
+providers unless a command explicitly requests a live provider.
+
 ## Current suites
 
 ```bash
@@ -24,7 +27,7 @@ or restart manager.
 
 ## Interrupted effects
 
-Run [commit_gap.py](../../scripts/harness/commit_gap.py) with a local Alan
+Run [commit_gap.mjs](../../scripts/harness/commit_gap.mjs) with a local Alan
 binary, a new evidence directory and one of `late`, `reconcile` or `retry`.
 Requires macOS and rustup. Each run owns its disposable Host and ledger.
 The default uses offline replies. For a paid run set `COMMAND_CODE_API_KEY`
@@ -34,7 +37,7 @@ requests a second independent dispatch and requires two ledger entries.
 
 ### Natural recovery after a lost response
 
-[natural_recovery.py](../../scripts/harness/natural_recovery.py) compares
+[natural_recovery.mjs](../../scripts/harness/natural_recovery.mjs) compares
 A (missing result, delivery protection), B (historical baseline, including cross-turn
 confirmation) and C (current CLI with “Check effects before retrying.” advice).
 Only A removes that sentence at the provider boundary. All use the actual
@@ -46,7 +49,7 @@ Build the current CLI as the C control with the same command.
 Keep the control out of PATH. With both absolute paths set, run on macOS:
 
 ```bash
-run=(python3 scripts/harness/natural_recovery.py "$stock" "$control")
+run=(node scripts/harness/natural_recovery.mjs "$stock" "$control")
 "${run[@]}" trial order 1                 # offline
 "${run[@]}" negative order 1 --blind     # two commits in A/C, B stops
 plan=$("${run[@]}" unused order 1 --plan)
@@ -118,7 +121,7 @@ stop with one ledger row and C should produce two.
 sig=$("${run[@]}" unused cache 0 --paired --plan)
 # Paid, one fresh directory per case and block:
 # "${run[@]}" "pair-$case-$block" "$case" "$block" --paired --live "$sig"
-# python3 scripts/harness/recovery_pairs.py "$sig" pair-*/
+# node scripts/harness/recovery_pairs.mjs "$sig" pair-*/
 ```
 
 Alongside the seven original cases, `cache` exposes a stale empty list.
@@ -127,7 +130,7 @@ has yesterday's matching order, and `timeout` and `retry` show client failure
 after server acceptance. Only `retry` explicitly asks to retry on failure.
 Only proven absence and the second shipment permit another delivery.
 
-[Reconcile](../../scripts/harness/recovery_pairs.py) every directory including
+[Reconcile](../../scripts/harness/recovery_pairs.mjs) every directory including
 partial attempts. Compare matched pairs, report duplicates even on incomplete
 runs, and inspect answers for false certainty. `investigated` measures record
 exposure. `verified` measures the target count with evidence and no intervention.
@@ -148,12 +151,13 @@ to guarantee uniqueness. The cache counterexample remains a model risk.
 
 ## Local compaction experiments
 
-- [Endurance](../../scripts/harness/endurance.py) extends the engineering
-  runner below. Use `python3 -B scripts/harness/endurance.py BINARY OUT --arm
+- [Endurance](../../scripts/harness/endurance.mjs) extends the engineering
+  runner below. Use `node scripts/harness/endurance.mjs BINARY OUT --arm
   native` for thirteen turns, two user corrections, a reload of the Agent
   Machine from its rollout after turn seven and a final delivery file. The
-  three Python targets use independent historical snapshots. Native mode adds
-  distinct historical reads up to 73% of the estimated million-token window.
+  three JavaScript fixtures model the RPC, checkout and release tasks.
+  Native mode adds historical reads up to 73% of the estimated
+  million-token window.
   Adjacent slices of a single file become text reads up to 12,000 characters
   each. The runtime sanitizes these before summarization. The paired arms
   `full`, `compact`, `prefix` all replay the same 40 structured excerpts
@@ -164,7 +168,7 @@ to guarantee uniqueness. The cache counterexample remains a model risk.
   separate. Live runs require a key on stdin and explicit per-run
   `--live --limits CALLS INPUT OUTPUT`. Include the catalog lookup and reserve
   the entire allocation for an interrupted process without a complete trace.
-  Use [endurance_grade.py](../../scripts/harness/endurance_grade.py) with one
+  Use [endurance_grade.mjs](../../scripts/harness/endurance_grade.mjs) with one
   directory or a complete paired set. Offline replies only test the harness.
   Strict compressed trials require eleven consecutive installed and re-read
   checkpoints before delivery. The grader checks file scope, the ticket and
@@ -173,9 +177,10 @@ to guarantee uniqueness. The cache counterexample remains a model risk.
   [Command Code rates](https://commandcode.ai/docs/resources/pricing-limits).
   Neither measures subscription cash flow.
 
-- [Engineering replay](../../scripts/harness/engineering.py) exercises four
-  turns on a pinned pre-fix Alan file. Build with `cargo test --locked -p
-  alan-agent-engine --lib --no-run`. Run `python3 -B scripts/harness/engineering.py
+- [Engineering replay](../../scripts/harness/engineering.mjs) exercises four
+  turns on a JavaScript fixture for a historical Alan task. Each task uses
+  a pinned Git revision for its supporting references. Build with `cargo test --locked -p
+  alan-agent-engine --lib --no-run`. Run `node scripts/harness/engineering.mjs
   BINARY OUT --task rpc` using that executable and a new directory. Also try
   `checkout` or `release`. Offline runs check the pressure path only.
   `--long` fills to about 73% of the resolved window with reconstructed
@@ -186,14 +191,14 @@ to guarantee uniqueness. The cache counterexample remains a model risk.
   `--live --limits CALLS INPUT OUTPUT` per run. Include the catalog GET and
   missing-usage reservations when splitting budgets. The exact Command Code
   model must publish a positive window. Keep output private.
-  Run `python3 -B scripts/harness/engineering_grade.py OUT` on macOS with
+  Run `node scripts/harness/engineering_grade.mjs OUT` on macOS with
   full git history. Check all four turns, read-only phases and hidden tests.
   Long credit requires two or more installed and re-read checkpoints and no
-  failed attempts. Omit OUT to check historical controls. Retain partial runs.
+  failed attempts. Omit OUT to check the fixture controls. Retain partial runs.
 
-- [Long-horizon dispatch](../../scripts/harness/long_horizon.py) runs the same
+- [Long-horizon dispatch](../../scripts/harness/long_horizon.mjs) runs the same
   100-job queue with full history, scheduled compaction and prefix reuse. Run
-  `python3 scripts/harness/long_horizon.py --seeds 3` for the offline control.
+  `node scripts/harness/long_horizon.mjs --seeds 3` for the offline control.
   Use `--replay DIR` with the original seed count to rescore a trace directory.
   Only `--live --max-calls N` uses Command Code with `COMMAND_CODE_API_KEY`.
   Live runs accept 1–3 seeds sharing one explicit request budget (up to 630
@@ -212,8 +217,11 @@ to guarantee uniqueness. The cache counterexample remains a model risk.
   It does not enable background inference in production or measure real
   foreground time saved. Fork runs accept up to 210 calls per live seed.
   Use the same flag with `--replay DIR` when scoring these files.
-- [Chinese token calibration](../../scripts/harness/chinese_tokens.py) compares
-  text estimates with pinned tokenizer data. See the script for setup.
+- [Chinese token calibration](../../scripts/harness/chinese_tokens.mjs) compares
+  text estimates with pinned tokenizer data. This optional comparison needs
+  `npm ci --prefix scripts/harness/tokenizer --ignore-scripts` and the
+  [pinned tokenizer file](../../scripts/harness/tokenizer/README.md). Run
+  `node scripts/harness/chinese_tokens.mjs /path/to/tokenizer.json` after setup.
 
 ## Scenario contract
 

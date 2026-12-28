@@ -51,7 +51,7 @@ If an override is missing, the suite fails instead of silently falling back to d
 
 ## Offline product probe
 
-Run `python3 scripts/harness/probe_cli_mcp.py /absolute/path/to/alan` and
+Run `node scripts/harness/probe_cli_mcp.mjs /absolute/path/to/alan` and
 repeat with `--per-turn` for each trusted binary. Compare the JSON records.
 The probe uses disposable homes and a loopback provider. An exit of zero
 means observations were collected, including possible product failures.

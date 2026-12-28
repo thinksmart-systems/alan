@@ -184,7 +184,9 @@ Build and installation reuse Cargo's configured target directory (the checkout's
 The installer selects the executable reported by that Cargo build, including
 configured cross-target output. Controlled verification callers that set
 `ALAN_SKIP_BUILD=1` must also supply `ALAN_CLI_SOURCE` from their verified build;
-the installer does not guess a binary path. These scripts require `python3`.
+the installer does not guess a binary path. The source scripts use Node.js 24
+to read Cargo reports and the pinned Rust compiler for build output locks.
+The public installer works without these development tools.
 
 Owned command files can be removed without removing stores:
 
@@ -196,7 +198,13 @@ just uninstall
 
 ```bash
 just release
+just promote-test  # offline manifest and promotion checks
 ```
+
+The [release tooling workspace](../scripts/release-tools/Cargo.toml) owns manifest
+creation and promotion. Inspect the exact inputs locally with
+`cargo run --locked --manifest-path scripts/release-tools/Cargo.toml -- manifest --help`
+and `cargo run --locked --manifest-path scripts/release-tools/Cargo.toml -- promote --help`.
 
 `scripts/assemble-cli-release.sh` builds `alan-<version>-<target>.tar.gz`
 containing `./alan` and `./manifest.json`, along with `<archive>.sha256`. Set

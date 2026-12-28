@@ -25,5 +25,5 @@ fi
 
 echo "Running live runtime smoke for: ${configured[*]}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-python3 "$ROOT/scripts/build_artifacts.py" --owner "${ALAN_BUILD_OWNER:-$ROOT}" \
+node "$ROOT/scripts/build_artifacts.mjs" --owner "${ALAN_BUILD_OWNER:-$ROOT}" \
     run --workspace "$ROOT" -- cargo test -p alan --test live_runtime_smoke_test -- --ignored --nocapture

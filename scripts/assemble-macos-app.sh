@@ -23,7 +23,7 @@ if [ -n "$ALAN_BUILD_COMMIT" ] && [[ ! "$ALAN_BUILD_COMMIT" =~ ^[0-9a-fA-F]{7,40
   exit 1
 fi
 
-RAW_VERSION="${ALAN_APP_VERSION:-$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1],"rb"))["package"]["version"])' "$GUI_DIR/Cargo.toml")}"
+RAW_VERSION="${ALAN_APP_VERSION:-$(cargo metadata --manifest-path "$GUI_DIR/Cargo.toml" --no-deps --format-version 1 | jq -er '.packages[]|select(.name=="alan-gui")|.version')}"
 # Keep Alan.app bundle metadata channel-neutral (base SemVer X.Y.Z and monotonic
 # numeric CFBundleVersion) so notarized+stapled beta builds can be promoted
 # byte-for-byte to Stable without re-signing or re-notarizing.
@@ -65,8 +65,8 @@ if [ "$ALAN_SKIP_BUILD" != "1" ]; then
   fi
 fi
 
-CLI_TARGET_DIR="$(cd "$ROOT_DIR" && cargo metadata --no-deps --format-version 1 | python3 -c 'import sys,json; print(json.load(sys.stdin)["target_directory"])')"
-GUI_TARGET_DIR="$(cd "$GUI_DIR" && cargo metadata --no-deps --format-version 1 | python3 -c 'import sys,json; print(json.load(sys.stdin)["target_directory"])')"
+CLI_TARGET_DIR="$(cd "$ROOT_DIR" && cargo metadata --no-deps --format-version 1 | jq -er '.target_directory')"
+GUI_TARGET_DIR="$(cd "$GUI_DIR" && cargo metadata --no-deps --format-version 1 | jq -er '.target_directory')"
 
 CLI_BIN="${ALAN_CLI_BIN:-$CLI_TARGET_DIR/$ALAN_TARGET/$PROFILE_SUBDIR/alan}"
 GUI_BIN="${ALAN_GUI_BIN:-$GUI_TARGET_DIR/$ALAN_TARGET/$PROFILE_SUBDIR/alan-gui}"
@@ -130,15 +130,10 @@ ${BUILD_COMMIT_PLIST_ENTRY}  <key>LSApplicationCategoryType</key>
 EOF
 /usr/bin/plutil -lint "$APP_BUNDLE/Contents/Info.plist" >/dev/null
 
-python3 - "$GUI_DIR/nsh.json" "$APP_BUNDLE/Contents/Resources/nsh/app.json" "$VERSION" "$BUNDLE_VERSION" <<'PY'
-import json, pathlib, sys
-src, dst, version, bundle_version = sys.argv[1:]
-doc = json.loads(pathlib.Path(src).read_text(encoding="utf-8"))
-doc["version"] = version
-if bundle_version.isdigit() and int(bundle_version) > 0:
-    doc["build"] = int(bundle_version)
-pathlib.Path(dst).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
-PY
+jq --arg version "$VERSION" --arg build "$BUNDLE_VERSION" '
+  .version = $version | if ($build|test("^[0-9]+$")) and ($build|tonumber > 0)
+  then .build = ($build|tonumber) else . end
+' "$GUI_DIR/nsh.json" > "$APP_BUNDLE/Contents/Resources/nsh/app.json"
 
 # The 16/32 px slots use “a” and “a9”. macOS 27 adds the inset through 64 px,
 # so keep these full bleed and omit the duplicate 16 pt @2x slot.
@@ -184,20 +179,7 @@ if [ -n "$SIGN_IDENTITY" ] && [ "$SIGN_IDENTITY" != "-" ]; then
       --issuer "$ALAN_NOTARY_ISSUER" \
       --wait \
       --output-format json > "$notary_json"
-    parsed_notary="$(python3 - "$notary_json" <<'PY'
-import json, pathlib, sys
-raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
-start = raw.find("{")
-if start < 0:
-    raise SystemExit(f"notary output missing JSON: {raw!r}")
-data = json.loads(raw[start:])
-nid = str(data.get("id", ""))
-status = str(data.get("status", ""))
-print(nid)
-print(status)
-if status != "Accepted":
-    raise SystemExit(f"Apple notarization failed for Alan.app: {data!r}")
-PY
+    parsed_notary="$(node "$SCRIPT_DIR/read-notary.mjs" "$notary_json"
 )"
     notary_id="$(printf '%s\n' "$parsed_notary" | sed -n '1p')"
     notary_status="$(printf '%s\n' "$parsed_notary" | sed -n '2p')"

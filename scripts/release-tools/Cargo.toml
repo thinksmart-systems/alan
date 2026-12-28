@@ -1,0 +1,28 @@
+[package]
+name = "alan-release"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# Release automation stays out of the product's dependency graph.
+[workspace]
+resolver = "3"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+flate2 = "1"
+hex = "0.4"
+plist = "1"
+semver = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11"
+tar = { version = "0.4", default-features = false }
+tempfile = "3"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+toml = "1"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+
+[lints.rust]
+unsafe_code = "forbid"

@@ -3,6 +3,7 @@ use super::*;
 use serde_json::Value;
 use std::time::Instant;
 
+const OUTPUT_CAP: i32 = 16_384;
 const MODEL: &str = "deepseek/deepseek-v4.1-flash";
 
 #[derive(Default)]
@@ -130,7 +131,7 @@ impl Meter {
             return self.reject("host_path");
         }
         let limit = req.max_tokens.unwrap_or_default();
-        if limit == 0 || limit > if summary { 8192 } else { 16384 } {
+        if limit <= 0 || limit > if summary { 8192 } else { OUTPUT_CAP } {
             return self.reject("output_cap");
         }
         let mut calls = self.calls.lock().unwrap();
@@ -290,7 +291,7 @@ fn append_history<'a>(
 }
 
 #[tokio::test]
-#[ignore = "scripts/harness/engineering.py supplies a pinned scenario"]
+#[ignore = "scripts/harness/engineering.mjs supplies a pinned scenario"]
 async fn engineering_history() {
     let case: Value = serde_json::from_slice(
         &std::fs::read(std::env::var("ALAN_ENGINEERING_CASE").unwrap()).unwrap(),
@@ -311,6 +312,8 @@ async fn engineering_history() {
         Some("https://api.commandcode.ai/provider/v1"),
         Some(MODEL),
     );
+    // Keep the replay budget stable when the interactive default changes.
+    config.max_tokens = Some(OUTPUT_CAP);
     config.llm_provider_preset = Some(alan_llm::routing::ProviderPreset::CommandCode);
     let mut limits = serde_json::from_value::<[u64; 3]>(case["limits"].clone()).unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -484,12 +487,18 @@ async fn engineering_history() {
 fn smoke_check(task: &str, source: &str) -> bool {
     use std::io::Write;
     use std::process::{Command, Stdio};
-    let mut child = Command::new("python3")
-        .args(["-I", "-B", "-S", "-c", "import sys;sys.path.insert(0,sys.argv[1]);from engineering_grade import grade;sys.exit(0 if grade(sys.argv[2],sys.stdin.read(),smoke=True)[0]['ok'] else 1)"])
-        .arg(concat!(env!("CARGO_MANIFEST_DIR"),"/../../scripts/harness"))
+    let mut child = Command::new("node")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../scripts/harness/engineering_grade.mjs"
+        ))
+        .arg("--smoke")
         .arg(task)
-        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
-        .spawn().expect("start public check");
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start public check");
     child
         .stdin
         .take()

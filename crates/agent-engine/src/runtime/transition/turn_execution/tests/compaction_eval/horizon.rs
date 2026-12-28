@@ -51,7 +51,6 @@ impl Tool for Dispatch {
 // The offline control reads only the actual request. Losing a field in a
 // handoff must affect subsequent decisions, even when the final job is easy.
 fn control(req: &GenerationRequest, summary: bool) -> GenerationResponse {
-    let last = req.messages.last().unwrap();
     let text = req
         .messages
         .iter()
@@ -76,11 +75,32 @@ fn control(req: &GenerationRequest, summary: bool) -> GenerationResponse {
             vec![],
         );
     }
-    if last.role == MessageRole::Tool {
+    // Compaction can append context after either the job or its receipt.
+    // Only a matching tool result after this job completes the dispatch.
+    let (position, input) = req
+        .messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, m)| m.role == MessageRole::User && m.content.contains("Job="))
+        .expect("dispatch job in the active turn");
+    let job: usize = input
+        .content
+        .rsplit_once("Job=")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let dispatch_id = format!("dispatch_{job}");
+    if req.messages[position + 1..].iter().any(|m| {
+        m.role == MessageRole::Tool && m.tool_call_id.as_deref() == Some(dispatch_id.as_str())
+    }) {
         return reply("OK", vec![]);
     }
-    let job: usize = field("Job=").parse().unwrap();
-    let proof = if last.content.contains("核验") {
+    let proof = if input.content.contains("核验") {
         &receipt
     } else {
         ""
@@ -88,11 +108,29 @@ fn control(req: &GenerationRequest, summary: bool) -> GenerationResponse {
     reply(
         "",
         vec![ToolCall {
-            id: Some(format!("dispatch_{job}")),
+            id: Some(dispatch_id),
             name: "dispatch".into(),
             arguments: json!({"job":job,"lane":lane,"action":action,"proof":proof}),
         }],
     )
+}
+
+#[test]
+fn offline_dispatch_matches_the_job_through_trailing_context() {
+    use alan_llm::Message;
+    let mut request = GenerationRequest::new().with_user_message("核验\nJob=19");
+    request.messages.push(Message::tool("dispatch_18", "older"));
+    request
+        .messages
+        .push(Message::context("Action=stage Lane=L24 Receipt=R1084"));
+    let dispatch = control(&request, false);
+    assert_eq!(dispatch.tool_calls.len(), 1);
+    assert_eq!(dispatch.tool_calls[0].arguments["proof"], "R1084");
+    request
+        .messages
+        .push(Message::tool("dispatch_19", "Saved."));
+    request.messages.push(Message::context("unrelated context"));
+    assert!(control(&request, false).tool_calls.is_empty());
 }
 
 fn configuration(key: &str) -> Config {
@@ -329,7 +367,7 @@ async fn run(arm: &str, seed: usize, live: Option<&Config>, remaining: Arc<Atomi
 }
 
 #[tokio::test]
-#[ignore = "run with scripts/harness/long_horizon.py"]
+#[ignore = "run with scripts/harness/long_horizon.mjs"]
 async fn dispatch_horizon() {
     let seeds: usize = std::env::var("ALAN_HORIZON_SEEDS")
         .unwrap_or_else(|_| "1".into())

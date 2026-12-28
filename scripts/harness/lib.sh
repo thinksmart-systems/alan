@@ -61,7 +61,7 @@ build_kpi_tag_counts_json() {
 
 run_harness_command() {
     local root="$1" command="$2"
-    python3 "$root/scripts/build_artifacts.py" --owner "${ALAN_BUILD_OWNER:-$root}" \
+    node "$root/scripts/build_artifacts.mjs" --owner "${ALAN_BUILD_OWNER:-$root}" \
         run --workspace "$root" -- bash -lc "$command"
 }
 
