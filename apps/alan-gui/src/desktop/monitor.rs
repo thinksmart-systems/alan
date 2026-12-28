@@ -165,6 +165,7 @@ impl Store {
         d.monitor_filter.set(filter);
         self.yield_inspect_open.set(false);
         d.monitor_detail.set(None);
+        d.monitor_order.set(None);
         let id = d.place_monitor();
         let m = ScopeMatcher::for_store_untracked(*self);
         d.scroll_to(d.board.with_untracked(|b| {
@@ -187,6 +188,7 @@ impl Store {
             }
             d.monitor_return.set(None);
             d.monitor_detail.set(None);
+            d.monitor_order.set(None);
             self.yield_inspect_open.set(false);
             self.dismiss(id, false);
             self.restore_position(&at);
@@ -213,6 +215,7 @@ impl Store {
             .unwrap_or_else(|| self.return_point());
         self.yield_inspect_open.set(false);
         d.monitor_detail.set(None);
+        d.monitor_order.set(None);
         if let Some(path) = self.live_agent(key, agent) {
             let from = untracked(|| d.monitor_id());
             let target = Target::Agent(key.into(), path);
@@ -232,8 +235,9 @@ impl Store {
 
     pub(crate) fn exit_monitor(&self) -> bool {
         let d = self.desktop;
-        if d.monitor_detail.get_untracked().is_some() {
+        if d.monitor_detail.get_untracked().is_some() || d.monitor_order.get_untracked().is_some() {
             d.monitor_detail.set(None);
+            d.monitor_order.set(None);
             return true;
         }
         let Some(at) = d.monitor_return.get_untracked() else {

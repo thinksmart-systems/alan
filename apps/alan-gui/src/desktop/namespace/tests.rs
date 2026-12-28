@@ -1,28 +1,5 @@
 use super::*;
-
-fn press_history(h: &mut nsh_ui_sdk::AgentCoreHarness, label: &str, count: usize) {
-    use nsh_core::{EventKind, EventPayload, MountItem};
-    let core = h.core_mut();
-    let id = core
-        .commit()
-        .expect("history frame")
-        .items
-        .into_iter()
-        .find_map(|item| match item {
-            MountItem::Text { id, text, .. } if text.text == label => Some(id),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("missing history label {label}"));
-    let mut ancestors = Vec::new();
-    core.key_path(id, &mut ancestors);
-    let target = ancestors
-        .into_iter()
-        .find(|id| core.listens(*id, EventKind::Press))
-        .expect("pressable history control");
-    for _ in 0..count {
-        assert!(core.component_event(target, EventKind::Press, &EventPayload::None));
-    }
-}
+use crate::desktop::tests::press_text;
 
 #[test]
 #[ignore = "requires the disposable product gate Host"]
@@ -99,6 +76,14 @@ fn product_scoped_history() -> anyhow::Result<()> {
     inst.agent = Some(current.agent_path.clone());
     inst.snap = rt.block_on(session.snapshot(&current.agent_path))?;
     inst.snap.observed = Some(std::time::Instant::now());
+    // Compare the fresh scoped Agent and Root from the same live Host census.
+    let mut monitor = inst.clone();
+    monitor.project_name = None;
+    monitor.snap.peers = rt.block_on(session.peers(&current.agent_path))?.0;
+    monitor.snap.peers_observed = Some(std::time::Instant::now());
+    let mut paths = [root.as_str(), current.agent_path.as_str()];
+    paths.sort();
+    crate::desktop::product_gate::inspect_order(vec![monitor], "Agent path in text order", paths);
     crate::attach_on_launch(runtime);
     let history_data = catalog.clone();
     let history_boot = boot.clone();
@@ -139,8 +124,8 @@ fn product_scoped_history() -> anyhow::Result<()> {
     });
     h.core_mut()
         .host_event("show-history", &serde_json::Value::Null);
-    press_history(&mut h, &ids[0], 1);
-    press_history(&mut h, "Continue in new Agent →", 2);
+    press_text(&mut h, &ids[0], 0, 1);
+    press_text(&mut h, "Continue in new Agent →", 0, 2);
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
         h.flush_tasks();

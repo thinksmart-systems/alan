@@ -127,6 +127,28 @@ fn unnamed(title: &str) -> bool {
 }
 
 impl AgentEntry {
+    /// Sorting and inspection must agree even on the final stable tie.
+    pub(crate) fn order_against(&self, other: &Self) -> (std::cmp::Ordering, &'static str) {
+        use std::cmp::Ordering::Equal;
+        let state = self.state.priority_rank().cmp(&other.state.priority_rank());
+        if state != Equal {
+            return (state, "Lower state rank first");
+        }
+        let pending = other.pending_requests.cmp(&self.pending_requests);
+        if pending != Equal {
+            return (pending, "More pending requests first");
+        }
+        let label = self.instance_label.cmp(&other.instance_label);
+        if label != Equal {
+            return (label, "Instance label in text order");
+        }
+        let path = self.agent_path.cmp(&other.agent_path);
+        if path != Equal {
+            return (path, "Agent path in text order");
+        }
+        (Equal, "Equal keys · original order kept")
+    }
+
     /// Use the workspace for an unnamed root. Unnamed children still need distinct labels.
     pub(crate) fn display_title(&self) -> &str {
         match self.title.trim() {
@@ -256,14 +278,7 @@ pub(crate) fn project_agents(instances: &[Instance]) -> Vec<AgentEntry> {
             entries.push(build_entry(inst, &inst.snap.agent, title));
         }
     }
-    entries.sort_by(|a, b| {
-        a.state
-            .priority_rank()
-            .cmp(&b.state.priority_rank())
-            .then_with(|| b.pending_requests.cmp(&a.pending_requests))
-            .then_with(|| a.instance_label.cmp(&b.instance_label))
-            .then_with(|| a.agent_path.cmp(&b.agent_path))
-    });
+    entries.sort_by(|a, b| a.order_against(b).0);
     entries
 }
 
@@ -514,6 +529,29 @@ mod tests {
             status: "running".into(),
         }];
         i
+    }
+
+    #[test]
+    fn first_difference_explains_the_actual_precedence() {
+        let mut a = project_agents(&[make_instance("boot", "Beta", true)]).remove(0);
+        let mut b = a.clone();
+        a.state = AgentState::NeedsYou;
+        b.state = AgentState::Idle;
+        b.pending_requests = 2;
+        b.instance_label = "Alpha".into();
+        b.agent_path = "/agent/10".into();
+        a.agent_path = "/agent/2".into();
+        let check = |a: &AgentEntry, b: &AgentEntry, why| {
+            assert_eq!(a.order_against(b), (std::cmp::Ordering::Less, why));
+            assert!(b.order_against(a).0.is_gt());
+        };
+        check(&a, &b, "Lower state rank first");
+        b.state = a.state;
+        check(&b, &a, "More pending requests first");
+        a.pending_requests = 2;
+        check(&b, &a, "Instance label in text order");
+        a.instance_label = b.instance_label.clone();
+        check(&b, &a, "Agent path in text order");
     }
 
     #[test]
