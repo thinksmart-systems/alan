@@ -10,6 +10,7 @@ mod layout;
 mod look;
 mod menu;
 mod mini;
+mod monitor;
 mod namespace;
 pub(crate) mod scope;
 mod surface;
@@ -45,7 +46,9 @@ pub(crate) struct Desktop {
     scroll_x: Signal<f32>,
     reveal: Signal<u64>,
     pub delegation: Signal<bool>,
-    pub agents_monitor: Signal<bool>,
+    pub monitor_detail: Signal<Option<(String, String)>>,
+    monitor_return: Signal<Option<monitor::ReturnTo>>,
+    scroll_request: Stored<Option<f32>>,
     pub monitor_filter: Signal<agents_monitor::MonitorFilter>,
     pub scope: Signal<scope::NamespaceScope>,
     pub scope_open: Signal<bool>,
@@ -134,7 +137,9 @@ impl Desktop {
             scroll_x: signal(0.),
             reveal: signal(0),
             delegation: signal(false),
-            agents_monitor: signal(false),
+            monitor_detail: signal(None),
+            monitor_return: signal(None),
+            scroll_request: stored(None),
             monitor_filter: signal(agents_monitor::MonitorFilter::All),
             scope: signal(scope::NamespaceScope::All),
             scope_open: signal(false),
@@ -268,6 +273,7 @@ pub(crate) fn install(store: Store) {
         });
     }
     let d = store.desktop;
+    monitor::install(store);
     effect(move || {
         let next = current(store);
         if d.owner.get_untracked() == next {
@@ -320,7 +326,7 @@ pub(crate) fn install(store: Store) {
                 if let Some(tile) = b.active.and_then(|id| b.tile(id))
                     && (tile.target == next
                         || (next == Target::Home
-                            && matches!(tile.target, Target::Blank(_) | Target::Welcome))
+                            && matches!(tile.target, Target::Blank(_) | Target::RestoringSlot(_) | Target::Monitor | Target::Welcome))
                         || matches!(&tile.target, Target::Namespace(k) | Target::Diff(k) if Some(k.as_str()) == next.boot()))
                 {
                     return;
@@ -381,6 +387,7 @@ impl Store {
                 Target::Project(project) => {
                     json!({"kind":"project","tile_id":id,"project_key":project})
                 }
+                Target::Monitor => json!({"kind":"monitor","tile_id":id}),
                 Target::Welcome => json!({"kind":"welcome","tile_id":id}),
                 Target::Settings => json!({"kind":"settings","tile_id":id}),
                 Target::Quartermaster => {
@@ -512,6 +519,7 @@ impl Store {
                     Target::Namespace(_)
                         | Target::Diff(_)
                         | Target::Blank(_)
+                        | Target::Monitor
                         | Target::Settings
                         | Target::Quartermaster
                         | Target::Memory
@@ -685,39 +693,6 @@ impl Store {
             self.desktop.scope.set(scope::NamespaceScope::All);
         }
     }
-    pub(super) fn scoped_width(&self, id: Id) -> f32 {
-        self.desktop
-            .board
-            .with(|b| b.tile(id).map_or(0., |t| b.width(t)))
-    }
-    pub(super) fn scoped_extent(&self, tracked: bool) -> f32 {
-        if tracked {
-            let m = scope::ScopeMatcher::for_store(*self);
-            self.desktop
-                .board
-                .with(|b| b.extent_where(|t| m.matches(&t.target)))
-        } else {
-            let m = scope::ScopeMatcher::for_store_untracked(*self);
-            self.desktop
-                .board
-                .with_untracked(|b| b.extent_where(|t| m.matches(&t.target)))
-        }
-    }
-    pub(super) fn scoped_has_multiple(&self) -> bool {
-        let m = scope::ScopeMatcher::for_store(*self);
-        self.desktop
-            .board
-            .with(|b| b.visible_where(|t| m.matches(&t.target)).nth(1).is_some())
-    }
-    pub(super) fn scoped_dock_rect(&self, id: Id, track: f32) -> (f32, f32) {
-        let m = scope::ScopeMatcher::for_store(*self);
-        self.desktop.board.with(|b| {
-            let ext = b.extent_where(|t| m.matches(&t.target));
-            let left = track * b.start_where(id, |t| m.matches(&t.target)) / ext;
-            let width = b.tile(id).map_or(0., |t| track * b.width(t) / ext);
-            (left, width)
-        })
-    }
     pub(crate) fn open_tile(&self, target: Target, another: bool) {
         let source = self.desktop.board.with_untracked(|b| b.active);
         self.open_tile_from(source, target, another);
@@ -735,10 +710,14 @@ impl Store {
         let d = self.desktop;
         d.menu.set(None);
         d.scope_open.set(false);
-        d.agents_monitor.set(false);
         let target = d
             .board
             .with_untracked(|b| b.active.and_then(|id| b.tile(id)).map(|t| t.target.clone()));
+        if target != Some(Target::Monitor)
+            && untracked(|| d.monitor_visit().is_none_or(|id| d.active_id() != Some(id)))
+        {
+            d.monitor_return.set(None);
+        }
         let is_settings = target == Some(Target::Settings);
         if self.settings_open.get_untracked() != is_settings {
             if !is_settings {
@@ -755,7 +734,13 @@ impl Store {
             self.memory_open.set(is_memory);
         }
         match target {
-            Some(Target::Settings | Target::Quartermaster | Target::Memory | Target::Welcome) => {}
+            Some(
+                Target::Monitor
+                | Target::Settings
+                | Target::Quartermaster
+                | Target::Memory
+                | Target::Welcome,
+            ) => {}
             Some(Target::Agent(key, path)) => {
                 if path == "/agent/root" {
                     self.select_instance(&key);
@@ -788,7 +773,6 @@ impl Store {
             || self.open_prompt.with_untracked(Option::is_some)
             || self.desktop.delegation.get_untracked()
             || self.desktop.scope_open.get_untracked()
-            || self.desktop.agents_monitor.get_untracked()
             || self.workstream_form_open.get_untracked()
             || self.mount_picker_open.get_untracked()
             || self.palette_open.get_untracked()
@@ -813,6 +797,10 @@ impl Store {
         self.activate(id);
     }
     fn close_view(&self, id: Id) {
+        if surface::target(*self, id) == Target::Monitor {
+            self.close_monitor();
+            return;
+        }
         if self
             .desktop
             .board
@@ -847,6 +835,9 @@ impl Store {
             .board
             .with_untracked(|b| b.tile(id).map(|t| t.target.clone()))
         {
+            if target == Target::Monitor {
+                self.remember_monitor_origin();
+            }
             self.ensure_target_in_scope(&target);
         }
         self.desktop.board.update(|b| b.select(id));

@@ -6,7 +6,6 @@ use crate::{
     decision,
     state::{Attention, Store},
 };
-use nsh_core::TransformKind;
 use nsh_core::prelude::*;
 use nsh_ui_sdk::{ButtonParts, DisclosureParts, StatusParts, use_part};
 
@@ -89,7 +88,7 @@ pub(super) fn render_yield_triage(store: Store) -> View {
     } else {
         header
     };
-    let detail = scroll().max_h(px(310.)).child(each(
+    let detail = scroll().flex_1().min_h(px(0.)).child(each(
         move || {
             store
                 .current_yield()
@@ -133,29 +132,17 @@ pub(super) fn render_yield_triage(store: Store) -> View {
     } else {
         detail
     };
-    let content = view().child(detail);
+    let content = column().flex_1().min_h(px(0.)).child(detail);
     let content = if let Some(d) = inspect {
         d.bind_content(content)
     } else {
         content
     };
     column()
+        .flex_1()
+        .min_h(px(0.))
         .gap(px(0.))
         .child(header)
         .child(divider_h())
         .child(content)
-}
-
-/// Bind compositor-only enter/exit motion (`opacity`, and `translateY` + `scale`
-/// when Reduce Motion is off) onto an anchored Island panel.
-pub(super) fn bind_panel_motion(mut panel: View, progress: &AnimatedValue) -> View {
-    panel = panel.bind_opacity(progress);
-    if !reduce_motion() {
-        let ty = progress.interpolate(&[0.0, 1.0], &[-4.0, 0.0]);
-        let sc = progress.interpolate(&[0.0, 1.0], &[0.985, 1.0]);
-        panel = panel
-            .bind_transform(TransformKind::TranslateY, &ty)
-            .bind_transform(TransformKind::Scale, &sc);
-    }
-    panel
 }

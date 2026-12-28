@@ -1,0 +1,319 @@
+//! The monitor is a global view. Looking at it must never retarget a draft.
+use super::{
+    Desktop, Target,
+    agents_monitor::MonitorFilter,
+    layout::Id,
+    scope::{NamespaceScope, ScopeMatcher},
+    surface,
+};
+use crate::{components::*, state::Store};
+use nsh_core::prelude::*;
+
+#[derive(Clone, PartialEq)]
+pub(super) struct ReturnTo {
+    active: Option<Id>,
+    left: f32,
+    scope: NamespaceScope,
+    opened: bool,
+    owner: Target,
+    temporary: bool,
+    visit: Option<Id>,
+}
+
+impl Desktop {
+    pub(crate) fn monitor_open(&self) -> bool {
+        self.monitor_id().is_some()
+    }
+
+    fn monitor_id(&self) -> Option<Id> {
+        self.board.with(|b| {
+            b.visible()
+                .find(|t| t.target == Target::Monitor)
+                .map(|t| t.id)
+        })
+    }
+
+    pub(super) fn monitor_visit(&self) -> Option<Id> {
+        self.monitor_return
+            .with(|r| r.as_ref().and_then(|r| r.visit))
+    }
+
+    pub(crate) fn scroll_to(&self, x: f32) {
+        self.scroll_request.replace(Some(x));
+        self.reveal.update(|n| *n += 1);
+    }
+
+    fn place_monitor(&self) -> Id {
+        let mut id = 0;
+        self.board.update(|b| {
+            let active = b.active;
+            id = b.open_from(None, Target::Monitor, false);
+            b.active = active.or(Some(id));
+        });
+        id
+    }
+}
+
+pub(super) fn install(store: Store) {
+    let d = store.desktop;
+    effect(move || {
+        if store.yield_inspect_open.get()
+            && (!d.monitor_open()
+                || store
+                    .yield_selection
+                    .get()
+                    .is_some_and(|id| !store.attention().iter().any(|a| a.identity() == id)))
+        {
+            store.yield_inspect_open.set(false);
+            store.answer_draft.set(String::new());
+        }
+    });
+}
+
+impl Store {
+    fn return_point(&self) -> ReturnTo {
+        let d = self.desktop;
+        let scope = ScopeMatcher::for_store_untracked(*self);
+        let (active, left) = d.board.with_untracked(|b| {
+            let id = b.active.filter(|&id| {
+                b.tile(id).is_some_and(|t| {
+                    !t.hidden && t.target != Target::Monitor && scope.matches(&t.target)
+                })
+            });
+            (
+                id,
+                id.map_or(0., |i| b.start_where(i, |t| scope.matches(&t.target)))
+                    - d.scroll_x.get_untracked(),
+            )
+        });
+        ReturnTo {
+            active,
+            left,
+            scope: d.scope.get_untracked(),
+            opened: !d.monitor_open(),
+            owner: super::current(*self),
+            temporary: false,
+            visit: None,
+        }
+    }
+
+    // Dock selection and title-bar drags can activate a monitor placed at launch.
+    pub(super) fn remember_monitor_origin(&self) {
+        let d = self.desktop;
+        if d.monitor_return
+            .with_untracked(|r| r.as_ref().is_none_or(|r| r.visit.is_some()))
+        {
+            d.monitor_return.set(Some(self.return_point()));
+        }
+    }
+
+    pub(crate) fn show_monitor(&self, filter: MonitorFilter) {
+        let d = self.desktop;
+        d.menu.set(None);
+        d.scope_open.set(false);
+        self.remember_monitor_origin();
+        d.monitor_filter.set(filter);
+        self.yield_inspect_open.set(false);
+        d.monitor_detail.set(None);
+        let id = d.place_monitor();
+        let m = ScopeMatcher::for_store_untracked(*self);
+        d.scroll_to(d.board.with_untracked(|b| {
+            b.reveal_where(id, d.scroll_x.get_untracked(), |t| m.matches(&t.target))
+        }));
+    }
+
+    pub(crate) fn close_monitor(&self) {
+        let d = self.desktop;
+        if let Some(id) = untracked(|| d.monitor_id()) {
+            let mut at = self.return_point();
+            if d.active_id() == Some(id)
+                && let Some(origin) = d.monitor_return.get_untracked()
+                && let Some(previous) = origin.active
+                && d.board
+                    .with_untracked(|b| b.tile(previous).is_some_and(|t| !t.hidden))
+            {
+                self.activate(previous);
+                at = origin;
+            }
+            d.monitor_return.set(None);
+            d.monitor_detail.set(None);
+            self.yield_inspect_open.set(false);
+            self.dismiss(id, false);
+            self.restore_position(&at);
+        }
+    }
+
+    fn restore_position(&self, at: &ReturnTo) {
+        let d = self.desktop;
+        let m = ScopeMatcher::for_store_untracked(*self);
+        if let Some(id) = at.active {
+            d.scroll_to(
+                d.board
+                    .with_untracked(|b| b.start_where(id, |t| m.matches(&t.target)))
+                    - at.left,
+            );
+        }
+    }
+
+    pub(crate) fn visit_monitored_agent(&self, key: &str, agent: &str) {
+        let d = self.desktop;
+        let mut origin = d
+            .monitor_return
+            .get_untracked()
+            .unwrap_or_else(|| self.return_point());
+        self.yield_inspect_open.set(false);
+        d.monitor_detail.set(None);
+        if let Some(path) = self.live_agent(key, agent) {
+            let from = untracked(|| d.monitor_id());
+            let target = Target::Agent(key.into(), path);
+            origin.temporary = !d
+                .board
+                .with_untracked(|b| b.visible().any(|t| t.target == target));
+            self.open_tile_from(from, target, false);
+            origin.visit = d.active_id();
+            if from.is_some() && origin.active.is_some() {
+                d.monitor_return.set(Some(origin));
+            }
+        } else {
+            self.toast
+                .set(Some(("Agent no longer available".into(), false)));
+        }
+    }
+
+    pub(crate) fn exit_monitor(&self) -> bool {
+        let d = self.desktop;
+        if d.monitor_detail.get_untracked().is_some() {
+            d.monitor_detail.set(None);
+            return true;
+        }
+        let Some(at) = d.monitor_return.get_untracked() else {
+            return false;
+        };
+        d.monitor_return.set(None);
+        let destination = at.active.filter(|&i| {
+            d.board
+                .with_untracked(|b| b.tile(i).is_some_and(|t| !t.hidden))
+        });
+        if at.visit.is_none()
+            && let Some(id) = destination
+            && d.active_id() != Some(id)
+        {
+            self.activate(id);
+        }
+        if at.opened {
+            self.close_monitor();
+        }
+        if let Some(id) = destination {
+            if let Some(visited) = at.visit {
+                // Files and Diff select an instance, not the Agent that owned
+                // its draft. Restore that attachment before selecting the view.
+                batch(|| {
+                    if let Target::Agent(key, path) = &at.owner
+                        && at.owner != super::current(*self)
+                        && let Some(path) = self.live_agent(key, path)
+                    {
+                        self.focus_agent(key, path);
+                    }
+                    d.scope.set(at.scope.clone());
+                    self.activate(id);
+                    if at.temporary {
+                        self.dismiss(visited, false);
+                    }
+                });
+            }
+            self.restore_position(&at);
+        }
+        true
+    }
+}
+
+pub(super) fn controls(store: Store, id: Id) -> View {
+    let d = store.desktop;
+    row().child(when(
+        move || d.monitor_visit() == Some(id),
+        move || {
+            surface::tag_button("Return to previous work · Esc", move || {
+                store.exit_monitor();
+            })
+            .child(small("Back"))
+        },
+    ))
+}
+
+#[test]
+fn visit_from_files_returns_to_the_original_agent_and_its_draft() {
+    use crate::agent_bridge::tests::mock_live_instance;
+    use crate::model::ProcessNode;
+    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        super::install(store);
+        (super::render(store), store)
+    });
+    let root = Target::Agent("host".into(), "/agent/1".into());
+    harness.with_agent(move |_| {
+        let mut inst = mock_live_instance("host", "/agent/1", "/agent/1");
+        inst.snap.processes = [1, 2]
+            .map(|pid| ProcessNode {
+                pid,
+                agent_path: format!("/agent/{pid}"),
+                parent_pid: (pid == 2).then_some(1),
+                title: format!("Task {pid}"),
+                status: "running".into(),
+            })
+            .to_vec();
+        store.instances.set(vec![inst]);
+        store.open_tile(root, false);
+    });
+    harness.with_agent(move |_| {
+        store.open_tile(Target::Agent("host".into(), "/agent/2".into()), false);
+    });
+    harness.with_agent(move |_| {
+        store.draft.set("second".into());
+        let monitor = store.desktop.place_monitor();
+        store.activate(monitor);
+        store.close_view(monitor);
+    });
+    harness.with_agent(move |_| {
+        assert_eq!(store.focused().unwrap().agent_path(), "/agent/2");
+        assert_eq!(store.draft.get(), "second");
+        store.dismiss(store.desktop.active_id().unwrap(), true);
+    });
+    harness.with_agent(move |_| {
+        store.open_agents_monitor();
+        store.visit_monitored_agent("host", "/agent/1");
+        assert!(store.exit_monitor());
+        assert!(!store.desktop.monitor_open());
+        store.draft.set("unfinished".into());
+        let files = Target::Namespace("host".into());
+        store.open_tile(files.clone(), false);
+        let pinned = store.desktop.place_monitor();
+        store.activate(pinned);
+        assert!(store.exit_monitor());
+        assert_eq!(store.active_target(), Some(files));
+        store.close_monitor();
+        store.open_agents_monitor();
+        store.show_monitor(MonitorFilter::Running);
+        store.activate(pinned); // Dock selection
+        store.activate(pinned); // title-bar drag
+        store.visit_monitored_agent("host", "/agent/2");
+        let visited = store.desktop.active_id().unwrap();
+        store.activate(visited);
+        store.activate_tab(visited, crate::state::StageTab::Tape);
+    });
+    harness.with_agent(move |_| {
+        assert_eq!(store.focused().unwrap().agent_path(), "/agent/2");
+        assert!(store.exit_monitor());
+    });
+    harness.with_agent(move |_| {
+        assert_eq!(store.focused().unwrap().agent_path(), "/agent/1");
+        assert_eq!(store.draft.get(), "unfinished");
+        assert_eq!(
+            store.active_target(),
+            Some(Target::Namespace("host".into()))
+        );
+        assert!(!store.desktop.board.with(|b| {
+            b.visible()
+                .any(|t| matches!(&t.target,Target::Agent(_,a) if a=="/agent/2"))
+        }));
+    });
+}

@@ -338,12 +338,12 @@ fn all_scope_host_badges_and_explicit_navigation_widens_scope() {
             scope::NamespaceScope::Host(scope::HostScope::LocalVm)
         );
 
-        // Jump to an out-of-scope remote Yield closes Island drawer & widens scope to All.
+        // Explicit navigation may widen the scope. The monitor remains on the board.
         store.open_agents_monitor();
-        assert!(store.desktop.agents_monitor.get_untracked());
+        assert!(store.desktop.monitor_open());
         let att = store.attention().into_iter().next().expect("remote yield");
         store.jump_to_yield(&att);
-        assert!(!store.desktop.agents_monitor.get_untracked());
+        assert!(store.desktop.monitor_open());
         assert_eq!(
             store.desktop.scope.get_untracked(),
             scope::NamespaceScope::All
@@ -370,14 +370,11 @@ fn dynamic_island_remains_global_and_surfaces_out_of_scope_yields() {
         let store = Store::new();
         install(store);
         let _ = crate::agent_bridge::install_agent_bridge(store);
-        let root = view()
-            .child(bar(store))
-            .child(island::island_overlay(store))
-            .child(scope::switcher_popover(
-                store,
-                store.desktop.scope,
-                store.desktop.scope_open,
-            ));
+        let root = view().child(bar(store)).child(scope::switcher_popover(
+            store,
+            store.desktop.scope,
+            store.desktop.scope_open,
+        ));
         (root, store)
     });
     harness.with_agent(move |_| {
@@ -425,7 +422,7 @@ fn dynamic_island_remains_global_and_surfaces_out_of_scope_yields() {
 }
 
 #[test]
-fn escape_lifo_dismisses_menu_palette_scope_island_yield_in_order() {
+fn escape_dismisses_layers_without_closing_the_monitor() {
     let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
         let store = Store::new();
         let _ = crate::agent_bridge::install_agent_bridge(store);
@@ -440,14 +437,13 @@ fn escape_lifo_dismisses_menu_palette_scope_island_yield_in_order() {
         // Opening agents monitor / update popover closes scope_open cleanly.
         store.open_agents_monitor();
         assert!(!store.desktop.scope_open.get_untracked());
-        assert!(store.desktop.agents_monitor.get_untracked());
+        assert!(store.desktop.monitor_open());
         store.open_update_popover();
-        assert!(!store.desktop.agents_monitor.get_untracked());
+        assert!(store.desktop.monitor_open());
         assert_eq!(store.desktop.menu.get_untracked(), Some("Update"));
 
         // Stack all overlays and verify strict LIFO Esc cascade.
         store.yield_inspect_open.set(true);
-        store.desktop.agents_monitor.set(true);
         store.desktop.scope_open.set(true);
         store.palette_open.set(true);
         store.desktop.menu.set(Some("Alan"));
@@ -462,13 +458,10 @@ fn escape_lifo_dismisses_menu_palette_scope_island_yield_in_order() {
 
         crate::handle_escape(store);
         assert!(!store.desktop.scope_open.get_untracked());
-        assert!(store.desktop.agents_monitor.get_untracked());
+        assert!(store.desktop.monitor_open());
 
         crate::handle_escape(store);
-        assert!(!store.desktop.agents_monitor.get_untracked());
-        assert!(store.yield_inspect_open.get_untracked());
-
-        crate::handle_escape(store);
+        assert!(store.desktop.monitor_open());
         assert!(!store.yield_inspect_open.get_untracked());
     });
 }
@@ -481,7 +474,6 @@ fn three_zone_system_bar_and_files_rename_preserve_contracts() {
         let root = view()
             .child(bar(store))
             .child(render(store))
-            .child(island::island_overlay(store))
             .child(scope::switcher_popover(
                 store,
                 store.desktop.scope,
@@ -511,50 +503,26 @@ fn three_zone_system_bar_and_files_rename_preserve_contracts() {
 }
 
 #[test]
-fn opening_settings_palette_delegate_files_or_mount_picker_closes_island_drawer() {
+fn opening_other_tools_keeps_one_monitor_and_leaves_shortcuts_available() {
     let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
         let store = Store::new();
         install(store);
-        (view(), store)
+        (render(store), store)
     });
     harness.with_agent(move |_| {
-        let inst = live_root_instance("boot-1", "alan");
-        store.instances.set(vec![inst]);
-        store.select_instance("boot-1");
-
-        // Opening Settings closes Island Drawer.
         store.open_agents_monitor();
-        assert!(store.desktop.agents_monitor.get_untracked());
         store.open_settings();
-        assert!(!store.desktop.agents_monitor.get_untracked());
-
-        // Opening Quick Open (open_palette & quick) closes Island Drawer.
-        store.open_agents_monitor();
         store.open_palette();
-        assert!(!store.desktop.agents_monitor.get_untracked());
         store.close_palette();
-
         store.open_agents_monitor();
-        store.quick("Agent");
-        assert!(!store.desktop.agents_monitor.get_untracked());
-        store.close_palette();
-
-        // Opening Delegate closes Island Drawer.
-        store.open_agents_monitor();
-        store.delegate();
-        assert!(!store.desktop.agents_monitor.get_untracked());
-        store.desktop.delegation.set(false);
-
-        // Opening Files (browse_active) closes Island Drawer.
-        store.open_agents_monitor();
-        store.browse_active("/");
-        assert!(!store.desktop.agents_monitor.get_untracked());
-
-        // Opening Mount Picker closes Island Drawer and Scope Switcher.
-        store.open_agents_monitor();
-        store.open_mount_picker();
-        assert!(!store.desktop.agents_monitor.get_untracked());
-        store.close_mount_picker();
+        assert!(!store.desktop_shortcuts_blocked());
+        assert_eq!(
+            store
+                .desktop
+                .board
+                .with(|b| b.visible().filter(|t| t.target == Target::Monitor).count()),
+            1
+        );
     });
 }
 
@@ -633,7 +601,7 @@ fn desktop_scope_and_island_disclosures_toggle_on_channel_a_and_deny_channel_b()
             open_island.ok,
             "Channel A island open failed: {open_island:?}"
         );
-        assert!(store.desktop.agents_monitor.get_untracked());
+        assert!(store.desktop.monitor_open());
         assert!(!store.desktop.scope_open.get_untracked());
 
         let close_island = dispatch_external_ipc_request(
@@ -645,7 +613,7 @@ fn desktop_scope_and_island_disclosures_toggle_on_channel_a_and_deny_channel_b()
             ),
         );
         assert!(close_island.ok);
-        assert!(!store.desktop.agents_monitor.get_untracked());
+        assert!(!store.desktop.monitor_open());
 
         // Channel B strictly denies both desktop disclosures and files ask destinations.
         for control_id in [
@@ -673,7 +641,7 @@ fn desktop_scope_and_island_disclosures_toggle_on_channel_a_and_deny_channel_b()
             );
         }
         assert!(!store.desktop.scope_open.get_untracked());
-        assert!(!store.desktop.agents_monitor.get_untracked());
+        assert!(!store.desktop.monitor_open());
     });
 }
 

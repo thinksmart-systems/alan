@@ -318,7 +318,8 @@ fn placement_host(pin: Option<WorkstationPlacement>, global: WorkstationPlacemen
 
 fn classify_target_pure(snap: &ScopeSnapshot, target: &Target) -> Option<(HostScope, DomainKey)> {
     match target {
-        Target::Settings
+        Target::Monitor
+        | Target::Settings
         | Target::Quartermaster
         | Target::Memory
         | Target::Welcome
@@ -370,7 +371,7 @@ pub(crate) fn tile_matches_scope_pure(
         return true;
     }
     match target {
-        Target::Settings | Target::Welcome | Target::Home => true,
+        Target::Monitor | Target::Settings | Target::Welcome | Target::Home => true,
         Target::RestoringSlot(_) => matches!(scope, NamespaceScope::Host(HostScope::LocalNative)),
         _ => classify_target_pure(snap, target)
             .is_some_and(|(host, domain)| scope_matches_classified(scope, &host, &domain)),

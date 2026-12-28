@@ -133,6 +133,7 @@ pub(super) fn topic(store: Store, t: &Target) -> String {
         Target::Project(_) => "Project".into(),
         Target::Blank(_) => "Draft".into(),
         Target::RestoringSlot(_) => "Restoring".into(),
+        Target::Monitor => "Agents Monitor".into(),
         Target::Welcome => "Welcome".into(),
         Target::Settings => "Settings".into(),
         Target::Quartermaster => "Quartermaster".into(),
@@ -239,7 +240,7 @@ impl Store {
     }
 }
 
-fn tag_button(label: impl Into<SharedString>, click: impl Fn() + 'static) -> View {
+pub(super) fn tag_button(label: impl Into<SharedString>, click: impl Fn() + 'static) -> View {
     let label: SharedString = label.into();
     view()
         .p(px(6.))
@@ -259,7 +260,11 @@ fn tag(store: Store, id: Id) -> View {
     let ns = matches!(initial, Target::Namespace(_));
     let standalone = matches!(
         initial,
-        Target::Settings | Target::Quartermaster | Target::Memory | Target::Welcome
+        Target::Monitor
+            | Target::Settings
+            | Target::Quartermaster
+            | Target::Memory
+            | Target::Welcome
     );
     let diff = matches!(initial, Target::Diff(_));
     let is_agent_like = !blank && !ns && !standalone && !diff;
@@ -299,6 +304,7 @@ fn tag(store: Store, id: Id) -> View {
                 })
                 .child(symbol(
                     match initial {
+                        Target::Monitor => include_str!("../../assets/iconmcp/monitor.path"),
                         Target::Settings => include_str!("../../assets/iconmcp/settings.path"),
                         Target::Quartermaster => include_str!("../../assets/iconmcp/box.path"),
                         Target::Memory => include_str!("../../assets/iconmcp/memory-drawers.path"),
@@ -419,6 +425,7 @@ fn tag(store: Store, id: Id) -> View {
     let chrome = crate::platform_chrome::PlatformChrome::current();
     let bar = group(1).gap(px(1.)).pl(px(7.)).pr(px(4.));
     let trailing = bar
+        .child(super::monitor::controls(store, id))
         .child(
             tag_button(
                 chrome.hint_with_shortcut("Toggle full width", &chrome.shift_mod_key("F")),
@@ -472,7 +479,12 @@ fn tag(store: Store, id: Id) -> View {
         .child(leading)
         .child(view().flex_1())
         .child(trailing.opacity(move || {
-            f32::from(active(store, id) || d.look().always_show_controls || hover.get())
+            f32::from(
+                initial == Target::Monitor
+                    || active(store, id)
+                    || d.look().always_show_controls
+                    || hover.get(),
+            )
         }))
 }
 fn tag_tab(
@@ -497,7 +509,9 @@ fn tile(store: Store, id: Id, drag: Stored<Option<super::layout::Resize>>) -> Vi
         .min_w(px(0.))
         .min_h(px(0.))
         .overflow_hidden();
-    if let Target::Blank(_) = target(store, id) {
+    if target(store, id) == Target::Monitor {
+        content = content.child(super::island::monitor_content(store, id));
+    } else if let Target::Blank(_) = target(store, id) {
         content = content.child(super::blank::render(store, id));
     } else if let Target::RestoringSlot(slot_id) = target(store, id) {
         content = content.child(crate::session_restore::render_restoring_tile(
@@ -690,6 +704,10 @@ pub(crate) fn render(store: Store) -> View {
     effect(move || {
         d.reveal.get();
         d.scope.get();
+        if let Some(offset) = d.scroll_request.replace(None) {
+            jump(offset);
+            return;
+        }
         let m = super::scope::ScopeMatcher::for_store_untracked(store);
         let next = d.board.with_untracked(|b| {
             b.active.map_or(0., |id| {

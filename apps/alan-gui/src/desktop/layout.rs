@@ -17,6 +17,7 @@ pub(crate) enum Target {
     Namespace(String),
     Diff(String),
     Project(String),
+    Monitor,
     Welcome,
     Settings,
     Quartermaster,
@@ -121,7 +122,11 @@ impl Board {
                     .tiles
                     .iter()
                     .position(|t| Some(t.id) == source && !t.hidden);
-                let index = from.map_or(self.tiles.len(), |p| p + 1);
+                let index = if target == Target::Monitor {
+                    0
+                } else {
+                    from.map_or(self.tiles.len(), |p| p + 1)
+                };
                 let width = from.map(|p| {
                     let spare = self.pair_budget() - self.width(&self.tiles[p]);
                     let original = self.preferred(&self.tiles[p].target, None);
@@ -206,6 +211,7 @@ impl Board {
     fn preferred(&self, target: &Target, spare: Option<f32>) -> f32 {
         const FILE_MIN: f32 = 512.;
         let (min, ideal) = match target {
+            Target::Monitor => return 440.,
             Target::Namespace(_) => (FILE_MIN, 680.),
             Target::Diff(_) => (720., 880.),
             Target::Settings | Target::Quartermaster | Target::Memory => (800., 960.),

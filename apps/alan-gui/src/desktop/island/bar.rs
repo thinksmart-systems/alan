@@ -147,7 +147,6 @@ fn wordmark_button(d: Desktop) -> View {
         })
         .hover(move |s| s.bg(d.frame_hover()))
         .on_press(move || {
-            d.agents_monitor.set(false);
             d.scope_open.set(false);
             d.menu
                 .update(|m| *m = (*m != Some("Alan")).then_some("Alan"));
@@ -274,10 +273,10 @@ pub(crate) fn bar_island(store: Store) -> View {
     };
     let status_hint = move || {
         hint(move || island_accessible_label(summary.get()))
-            .opacity(move || if d.agents_monitor.get() { 0_f32 } else { 1_f32 })
+            .opacity(move || if d.monitor_open() { 0_f32 } else { 1_f32 })
     };
     let selected = move |filter| {
-        if d.agents_monitor.get() && d.monitor_filter.get() == filter {
+        if d.monitor_open() && d.monitor_filter.get() == filter {
             d.frame_hover()
         } else {
             ink::clear()
@@ -301,7 +300,7 @@ pub(crate) fn bar_island(store: Store) -> View {
         .role(AccessibilityRole::Button)
         .label(move || format!("Needs you · {}", visual.get().needs_you_count()))
         .tooltip(status_hint())
-        .on_press(move || store.toggle_monitor_filter(pending))
+        .on_press(move || store.show_monitor(pending))
         .bind_opacity(&left_anim)
         .bind_transform(TransformKind::Scale, &left_scale)
         .child(attention_glyph(d))
@@ -366,7 +365,7 @@ pub(crate) fn bar_island(store: Store) -> View {
             )
         })
         .tooltip(status_hint())
-        .on_press(move || store.toggle_monitor_filter(activity()))
+        .on_press(move || store.show_monitor(activity()))
         .bind_opacity(&right_anim)
         .bind_transform(TransformKind::Scale, &right_scale)
         .child(right_glyph)

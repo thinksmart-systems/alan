@@ -694,7 +694,6 @@ impl Store {
     pub(crate) fn open_palette(&self) {
         self.desktop.menu.set(None);
         self.desktop.scope_open.set(false);
-        self.desktop.agents_monitor.set(false);
         self.mount_picker_open.set(false);
         if self.choosing_boot.get_untracked().is_some() {
             self.choosing_boot.set(None);
@@ -714,7 +713,6 @@ impl Store {
     pub(crate) fn quick(&self, query: &str) {
         self.desktop.menu.set(None);
         self.desktop.scope_open.set(false);
-        self.desktop.agents_monitor.set(false);
         self.mount_picker_open.set(false);
         if self.choosing_boot.get_untracked().is_some() {
             self.choosing_boot.set(None);
@@ -727,7 +725,6 @@ impl Store {
     pub(crate) fn delegate(&self) {
         self.desktop.menu.set(None);
         self.desktop.scope_open.set(false);
-        self.desktop.agents_monitor.set(false);
         self.desktop.resuming.set(None);
         self.desktop.delegation.set(true);
     }

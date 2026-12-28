@@ -906,7 +906,6 @@ impl Store {
     pub fn open_mount_picker(&self) {
         self.desktop.menu.set(None);
         self.desktop.scope_open.set(false);
-        self.desktop.agents_monitor.set(false);
         self.close_palette();
         self.mount_picker_query.set(String::new());
         self.mount_picker_open.set(true);
