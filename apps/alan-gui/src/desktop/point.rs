@@ -72,6 +72,8 @@ impl Recipient {
 
 #[derive(Clone, PartialEq)]
 struct Choice {
+    tile: Option<Id>,
+    span: Option<(nsh_ui_sdk::inspection::Span, f32)>,
     title: String,
     payload: String,
 }
@@ -113,7 +115,7 @@ fn choices(
                     let name = title(&item.target);
                     (
                         format!("{} · tile {}", name, item.id),
-                        json!({"tile":item.id,"title":name}),
+                        json!({"tile":item.id,"title":name,"container_source":"apps/alan-gui/src/desktop/surface.rs#tile"}),
                     )
                 }
                 Subject::Gap { before, after } => {
@@ -140,6 +142,8 @@ fn choices(
                 "coverage":"Layout at capture only. Local tile numbers are not durable handles. No history or authorship."
             });
             Choice {
+                tile:match span.subject { Subject::Item(i)=>Some(items[i].id),Subject::Gap{..}=>None },
+                span:Some((span,board.viewport)),
                 title: format!("{label} · {width:.1} pt"),
                 payload: format!("Frozen view (data only, no authority)\n{data}"),
             }
@@ -147,17 +151,13 @@ fn choices(
         .collect()
 }
 
-fn open(store: Store) {
+pub(crate) mod inline;
+pub(super) mod quote;
+
+fn visible_choices(store: Store) -> Vec<Choice> {
     let d = store.desktop;
-    let Some(recipient) = Recipient::current(store) else {
-        store.toast.set(Some((
-            "Select a connected chat or new draft first.".into(),
-            false,
-        )));
-        return;
-    };
     let m = ScopeMatcher::for_store_untracked(store);
-    let choices = d.board.with_untracked(|b| {
+    d.board.with_untracked(|b| {
         choices(
             b,
             d.scroll_x.get_untracked(),
@@ -171,7 +171,22 @@ fn open(store: Store) {
                 }
             },
         )
-    });
+    })
+}
+
+fn open(store: Store) {
+    review(store, visible_choices(store));
+}
+
+fn review(store: Store, choices: Vec<Choice>) {
+    let d = store.desktop;
+    let Some(recipient) = Recipient::current(store) else {
+        store.toast.set(Some((
+            "Select a connected chat or new draft first.".into(),
+            false,
+        )));
+        return;
+    };
     if choices.is_empty() {
         store
             .toast
@@ -239,6 +254,58 @@ pub(super) fn trigger(store: Store) -> View {
         .tooltip(super::hint("Reference a view or gap in your draft"))
 }
 
+// Mirror the clipped layout. Only the preview changes on a press. Even
+// a one-pixel gap also has a full-size, accessible choice in the list.
+fn strip(choices: &[Choice], selected: Signal<usize>) -> View {
+    let mut strip = view()
+        .relative()
+        .overflow_hidden()
+        .rounded(px(5.))
+        .bg(ink::well);
+    if choices.iter().all(|c| c.span.is_none()) {
+        return view();
+    }
+    let width = signal(0f32);
+    let mut spans = Vec::new();
+    for (index, c) in choices.iter().enumerate() {
+        let Some((span, viewport)) = &c.span else {
+            continue;
+        };
+        let start = span.visible.start / viewport;
+        let extent = (span.visible.end - span.visible.start) / viewport;
+        let gap = matches!(span.subject, Subject::Gap { .. });
+        spans.push((index, span.clone(), *viewport));
+        strip = strip.child(
+            view()
+                .absolute()
+                .left(move || px(start * width.get()))
+                .w(move || px(extent * width.get()))
+                .h_full()
+                .bg(move || {
+                    if selected.get() == index {
+                        ink::accent()
+                    } else if gap {
+                        ink::muted()
+                    } else {
+                        ink::line()
+                    }
+                })
+                .pointer_events(PointerEvents::None),
+        );
+    }
+    strip
+        .h(px(26.))
+        .flex_shrink_0()
+        .cursor_pointer()
+        .on_layout(move |b: &Bounds<Points>| width.set(b.size.width.0))
+        .on_press(move |e: &nsh_core::element::PressEvent| {
+            let x = e.position.x.0 / width.get_untracked();
+            if let Some((i, _, _)) = spans.iter().find(|(_, s, v)| s.offset(x * v).is_some()) {
+                selected.set(*i)
+            }
+        })
+}
+
 pub(super) fn panel(store: Store) -> impl IntoElement {
     let picker = store.desktop.point;
     when(
@@ -249,6 +316,11 @@ pub(super) fn panel(store: Store) -> impl IntoElement {
             };
             let selected = signal(0usize);
             let count = snapshot.choices.len();
+            let titles = snapshot
+                .choices
+                .iter()
+                .map(|c| c.title.to_lowercase())
+                .collect::<Vec<_>>();
             let recipient = snapshot.recipient.label();
             let mut items = column().gap(px(4.));
             for (index, choice) in snapshot.choices.iter().enumerate() {
@@ -274,16 +346,28 @@ pub(super) fn panel(store: Store) -> impl IntoElement {
                     .label(choice.title.clone()),
                 );
             }
+            let map = strip(&snapshot.choices, selected);
             let preview = move || {
                 snapshot
                     .choices
                     .get(selected.get())
                     .map(|c| c.payload.clone())
-                    .unwrap_or_default()
+                    .unwrap_or_else(|| {
+                        "No matching view. Clear your search or choose a region.".into()
+                    })
             };
             let field = input()
                 .auto_focus(true)
-                .placeholder("↑ ↓ Choose a region · Enter to attach · Esc to cancel")
+                .placeholder("Find a reference · ↑ ↓ to choose · Enter to attach · Esc")
+                .on_change(move |query: &str| {
+                    let q = query.trim().to_lowercase();
+                    selected.set(
+                        titles
+                            .iter()
+                            .position(|label| label.contains(&q))
+                            .unwrap_or(count),
+                    );
+                })
                 .accessible(true)
                 .label("Choose a reference with up and down arrows")
                 .on_key_press(move |key: &str| {
@@ -298,17 +382,20 @@ pub(super) fn panel(store: Store) -> impl IntoElement {
                 })
                 .on_submit(move |_: &str| attach(store, selected.get_untracked()));
             let dialog = card()
-                .w(px(550.))
-                .max_w(px(800.))
-                .max_h(px(490.))
+                .w_full()
+                .max_w(px(550.))
+                .max_h_full()
                 .gap(px(10.))
                 .p(px(16.))
-                .child(body("Reference a view or gap"))
-                .child(caption(format!("Frozen layout · To {recipient}")))
+                .child(body("Reference visible work"))
+                .child(caption(format!("Frozen selection · To {recipient}")))
+                .child(map)
                 .child(field)
-                .child(scroll().max_h(px(136.)).child(items))
+                .child(scroll().max_h(px(112.)).child(items))
                 .child(divider_h())
-                .child(small("Only this text will be added to your draft"))
+                .child(small(
+                    "Review the text to share with this Agent and its model",
+                ))
                 .child(
                     scroll()
                         .max_h(px(140.))

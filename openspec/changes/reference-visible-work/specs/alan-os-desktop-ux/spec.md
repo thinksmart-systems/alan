@@ -26,3 +26,15 @@ The desktop SHALL let the user select visible views and interior spaces on a rea
 
 - **WHEN** an authorized reader restores the retained conversation
 - **THEN** the submitted observation travels with the question without resolving a former tile ID against a new display
+
+#### Scenario: Quote a passage from a previously unregistered tile
+
+- **WHEN** a user selects ordinary selectable text and chooses Reference in Alan from the native selection menu
+- **THEN** the desktop previews just the selected text, its available UTF-16 start, tile and build context
+- **AND** empty, unsettled or oversized selections cannot replace the reviewed text with a guess
+
+#### Scenario: Refer to the same attachment more than once
+
+- **WHEN** the user inserts an attachment label into a live or blank draft
+- **THEN** insert at the matching editor's known caret or append if that position is unavailable
+- **AND** the message identifies that attachment once, preserves distinct labels, and omits the attachment on the command path

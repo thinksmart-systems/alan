@@ -207,3 +207,124 @@ fn equal_measurements_reveal_different_inputs_without_attributing_history() {
         assert!(!reference.contains("private title"));
     }
 }
+
+#[test]
+fn ordinary_unregistered_content_can_quote_an_exact_passage_without_pressing_the_sibling() {
+    use nsh_core::desktop::MenuItem as Item;
+    use nsh_core::{EventKind, EventPayload, MountItem, PayloadValue as Value, ROOT_ID};
+    let (mut h, (store, presses)) = AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        store
+            .instances
+            .set(vec![crate::agent_bridge::tests::mock_live_instance(
+                "one", "/agent/2", "/agent/2",
+            )]);
+        store.focus.set(Some("one".into()));
+        let mut tile = None;
+        store.desktop.board.update(|b| {
+            b.viewport = 1200.;
+            tile = Some(b.open(Target::Settings, false));
+            b.open(Target::Monitor, false);
+        });
+        let tile = tile.unwrap();
+        let shown = signal(false);
+        let presses = signal(0usize);
+        on_host_event("show", move |_| shown.set(true));
+        let content = move || {
+            quote::area(
+                store,
+                tile,
+                view()
+                    .child(text("unrelated private line"))
+                    .child(text("this sentence").selectable(true))
+                    .child(button("Approve", Tone::Danger, move || {
+                        presses.update(|n| *n += 1)
+                    })),
+            )
+        };
+        (
+            view()
+                .child(when(move || shown.get(), content))
+                .child(panel(store)),
+            (store, presses),
+        )
+    });
+    h.core_mut().host_event("show", &serde_json::Value::Null);
+    let c = h.core_mut();
+    let (id, action) = c
+        .commit()
+        .unwrap()
+        .items
+        .into_iter()
+        .find_map(|item| {
+            if let MountItem::ViewProps { id, props, .. } = item
+                && props.selectable_view
+                && let [Item::Action(command)] = &props.selection_menu[..]
+            {
+                return Some((id, command.id));
+            }
+            None
+        })
+        .unwrap();
+    let selection = EventPayload::Map(vec![
+        ("text", Value::Str("this sentence".into())),
+        ("start", Value::Number(23.)),
+    ]);
+    assert!(c.component_event(id, EventKind::SelectionChange, &selection));
+    assert!(c.component_event(
+        ROOT_ID,
+        EventKind::Menu,
+        &EventPayload::Map(vec![("id", Value::Number(action as f64))])
+    ));
+    h.with_agent(move |_| {
+        let picker = store.desktop.point.get().unwrap();
+        assert_eq!(picker.choices.len(), 2);
+        assert!(picker.choices[0].payload.contains("this sentence"));
+        assert!(picker.choices[1].title.contains("Settings"));
+        assert!(!picker.choices[1].payload.contains("this sentence"));
+    });
+    press_text(&mut h, "Attach", 0, 1);
+    h.with_agent(move |_| {
+        let scope = canvas::live_scope_key(store);
+        let sent = store.composer_chips.with(|chips| {
+            chips
+                .reviewed_payload(store, &scope, "Change this.")
+                .unwrap()
+        });
+        assert!(sent.contains("this sentence"));
+        assert!(!sent.contains("private"));
+        assert!(!sent.contains("Approve"));
+        assert_eq!(presses.get(), 0);
+    });
+}
+
+#[test]
+fn two_quoted_subjects_keep_distinct_inline_labels_and_one_copy_each() {
+    let (mut h, store) = mounted();
+    h.with_agent(move |_| {
+        let who = Recipient::current(store).unwrap();
+        let scope = canvas::live_scope_key(store);
+        for index in [0, 2] {
+            open(store);
+            attach(store, index);
+        }
+        store.draft.set("Compare ".into());
+        who.mark(store, &scope, "〔ref 2〕", false);
+        store.draft.update(|s| s.push_str(" to "));
+        who.mark(store, &scope, "〔ref 1〕", false);
+        let body = store.composer_chips.with(|c| {
+            c.reviewed_payload(store, &scope, &store.draft.get())
+                .unwrap()
+        });
+        assert!(body.starts_with("Compare 〔ref 2〕 to 〔ref 1〕"));
+        assert_eq!(body.matches("Frozen view").count(), 2);
+        for n in [1, 2] {
+            assert!(body.contains(&format!("〔ref {n}〕 Frozen view")));
+        }
+        who.mark(store, &scope, "〔ref 1〕", true);
+        assert_eq!(store.draft.get(), "Compare 〔ref 2〕 to ");
+        store.draft.set("!pwd".into());
+        who.mark(store, &scope, "〔ref 2〕", false);
+        assert_eq!(store.draft.get(), "!pwd");
+    });
+}

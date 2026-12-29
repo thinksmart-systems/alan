@@ -25,6 +25,12 @@ pub(crate) struct ReferenceChip {
     pub preview: String,
 }
 
+impl ReferenceChip {
+    fn marker(&self) -> String {
+        format!("〔ref {}〕", self.id)
+    }
+}
+
 /// Structured large-paste block collapsed out of the composer textarea.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PasteChip {
@@ -275,6 +281,10 @@ impl ComposerChips {
         }
         for r in &entry.references {
             if !head.is_empty() {
+                head.push(' ');
+            }
+            if r.recipient.is_some() && text.contains(&r.marker()) {
+                head.push_str(&r.marker());
                 head.push(' ');
             }
             head.push_str(&r.reference);
@@ -557,20 +567,37 @@ pub(crate) fn mount_chip_view(store: Store, chip: MountChip) -> View {
 
 fn reference_chip_view(store: Store, scope: String, chip: ReferenceChip) -> View {
     let id = chip.id;
+    let marker = chip.marker();
     let tip = chip.preview;
-    chip_shell()
+    let mut shell = chip_shell()
         .tooltip(crate::desktop::hint(tip))
         .child(symbol_sized(
             include_str!("../../assets/iconmcp/file-code.path"),
             12.0,
             ink::accent,
         ))
-        .child(mono_small(chip.display_label).text_color(ink::text))
-        .child(chip_close_btn(move || {
-            store
-                .composer_chips
-                .update(|c| c.remove_reference(&scope, id));
-        }))
+        .child(mono_small(chip.display_label).text_color(ink::text));
+    if let Some(recipient) = chip.recipient.clone() {
+        let key = scope.clone();
+        let tag = marker.clone();
+        shell = shell.child(
+            button_sized(marker.clone(), Tone::Quiet, BtnSize::Xs, move || {
+                recipient.mark(store, &key, &tag, false)
+            })
+            .accessible(true)
+            .role(AccessibilityRole::Button)
+            .label("Insert reference at caret")
+            .tooltip(crate::desktop::hint("Insert at caret")),
+        );
+    }
+    shell.child(chip_close_btn(move || {
+        if let Some(to) = &chip.recipient {
+            to.mark(store, &scope, &marker, true);
+        }
+        store
+            .composer_chips
+            .update(|c| c.remove_reference(&scope, id));
+    }))
 }
 
 fn paste_chip_view(store: Store, scope: String, chip: PasteChip) -> View {

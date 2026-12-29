@@ -865,37 +865,38 @@ pub(super) fn render(store: Store, id: Id) -> View {
                                         .child(crate::canvas::shell_mode_badge(is_cmd))
                                         .child(
                                             view().flex_1().min_w(px(0.)).child(
-                                                input()
-                                                    .on_focus(move || editing.set(true))
-                                                    .on_blur(move || editing.set(false))
-                                                    .multiline(true)
-                                                    .placeholder(PROMPT)
-                                                    .h(move || {
-                                                        d.composer_height(&draft(), Some(id))
+                                                super::point::inline::editor(
+                                                    store,
+                                                    Some(id),
+                                                    input(),
+                                                )
+                                                .on_focus(move || editing.set(true))
+                                                .on_blur(move || editing.set(false))
+                                                .multiline(true)
+                                                .placeholder(PROMPT)
+                                                .h(move || d.composer_height(&draft(), Some(id)))
+                                                .font_family(move || draft_font(&draft()))
+                                                .text_size(px(ts::READING))
+                                                .text_color(ink::text)
+                                                .caret_color(ink::accent())
+                                                .value(draft)
+                                                .auto_focus(true)
+                                                .element_ref(&editor)
+                                                .submit_behavior(SubmitBehavior::Submit)
+                                                .on_change(move |s: &str| {
+                                                    let scope = crate::canvas::draft_scope_key(id);
+                                                    let prev = d
+                                                        .blank_text
+                                                        .with_untracked(|m| m.get(&id).cloned())
+                                                        .unwrap_or_default();
+                                                    let next = crate::canvas::apply_draft_input(
+                                                        store, &scope, &prev, s,
+                                                    );
+                                                    d.blank_text.update(|m| {
+                                                        m.insert(id, next);
                                                     })
-                                                    .font_family(move || draft_font(&draft()))
-                                                    .text_size(px(ts::READING))
-                                                    .text_color(ink::text)
-                                                    .caret_color(ink::accent())
-                                                    .value(draft)
-                                                    .auto_focus(true)
-                                                    .element_ref(&editor)
-                                                    .submit_behavior(SubmitBehavior::Submit)
-                                                    .on_change(move |s: &str| {
-                                                        let scope =
-                                                            crate::canvas::draft_scope_key(id);
-                                                        let prev = d
-                                                            .blank_text
-                                                            .with_untracked(|m| m.get(&id).cloned())
-                                                            .unwrap_or_default();
-                                                        let next = crate::canvas::apply_draft_input(
-                                                            store, &scope, &prev, s,
-                                                        );
-                                                        d.blank_text.update(|m| {
-                                                            m.insert(id, next);
-                                                        })
-                                                    })
-                                                    .on_submit(move |_: &str| submit()),
+                                                })
+                                                .on_submit(move |_: &str| submit()),
                                             ),
                                         ),
                                 )
