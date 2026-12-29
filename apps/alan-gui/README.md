@@ -21,7 +21,16 @@ In **Agents Monitor**, with two or more visible rows, choose **Why?** on one
 and **Pick** on another. The snapshot shows the deciding key and both
 sets of inputs in display order. Hover over a row in the snapshot for its
 full boot ID. If the inputs change, choose **Done** and compare again.
-Pending requests cannot tell you whether an external operation succeeded.
+**Definition** opens the exact Rust comparator, source digest and available
+build information. Changing it requires a rebuild. **State** explains the
+classification using the observations at capture. A pending count is the
+number observed, which may be incomplete. It cannot establish the outcome
+of an external operation.
+
+**Ask Alan** previews the two frozen inputs, decision and built-in source
+for the current live Agent. Verify the recipient and choose **Attach to draft**.
+Remove the chip to discard it. Only sending the draft shares it with the
+Agent and its model. Changes after capture do not update the attachment.
 
 Use Quick Open to attach a Host by boot. A new automation attachment needs
 **Allow control** before it can write. During work, **Steer** adds the draft

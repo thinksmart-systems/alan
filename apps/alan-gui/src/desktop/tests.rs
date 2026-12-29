@@ -970,26 +970,8 @@ pub(super) fn press_text(
     index: usize,
     count: usize,
 ) {
-    use nsh_core::{EventKind, EventPayload, MountItem};
-    let core = h.core_mut();
-    let id = core
-        .commit()
-        .expect("frame")
-        .items
-        .into_iter()
-        .filter_map(|item| match item {
-            MountItem::Text { id, text, .. } if text.text == label => Some(id),
-            _ => None,
-        })
-        .nth(index)
-        .unwrap_or_else(|| panic!("missing label {label}"));
-    let mut ancestors = Vec::new();
-    core.key_path(id, &mut ancestors);
-    let target = ancestors
-        .into_iter()
-        .find(|id| core.listens(*id, EventKind::Press))
-        .expect("pressable control");
+    let press = super::product_gate::find_press(h, label, index);
     for _ in 0..count {
-        assert!(core.component_event(target, EventKind::Press, &EventPayload::None));
+        press(h);
     }
 }

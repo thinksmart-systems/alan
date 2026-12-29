@@ -11,6 +11,25 @@ use crate::{
 };
 use alan_agent_protocol::UiQueueSnapshot;
 
+mod evidence;
+mod ordering;
+
+pub(super) const ORDER_SOURCE: &str = include_str!("agents_monitor/ordering.rs");
+pub(super) const ORDER_PATH: &str = "apps/alan-gui/src/desktop/agents_monitor/ordering.rs";
+pub(super) static ORDER_REVISION: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("sha256:{}", digest(ORDER_SOURCE)));
+
+pub(super) fn digest(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for byte in Sha256::digest(text) {
+        out.push(HEX[usize::from(byte >> 4)] as char);
+        out.push(HEX[usize::from(byte & 15)] as char);
+    }
+    out
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum MonitorFilter {
     #[default]
@@ -74,19 +93,6 @@ pub(crate) enum AgentState {
 }
 
 impl AgentState {
-    pub(crate) fn priority_rank(self) -> u8 {
-        match self {
-            Self::NeedsYou => 0,
-            Self::WaitingPermission => 1,
-            Self::Running => 2,
-            Self::ExternalActive => 3,
-            Self::Held => 4,
-            Self::Paused => 5,
-            Self::Idle => 6,
-            Self::Unknown => 7,
-        }
-    }
-
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::NeedsYou => "Needs You",
@@ -113,6 +119,7 @@ pub(crate) struct AgentEntry {
     pub title: String,
     pub source: AgentSource,
     pub state: AgentState,
+    pub(super) evidence: evidence::Evidence,
     pub delegation: Option<(&'static str, u64)>,
     pub pending_requests: usize,
     pub first_request_id: Option<String>,
@@ -129,28 +136,6 @@ fn unnamed(title: &str) -> bool {
 }
 
 impl AgentEntry {
-    /// Sorting and inspection must agree even on the final stable tie.
-    pub(crate) fn order_against(&self, other: &Self) -> (std::cmp::Ordering, &'static str) {
-        use std::cmp::Ordering::Equal;
-        let state = self.state.priority_rank().cmp(&other.state.priority_rank());
-        if state != Equal {
-            return (state, "Lower state rank first");
-        }
-        let pending = other.pending_requests.cmp(&self.pending_requests);
-        if pending != Equal {
-            return (pending, "More pending requests first");
-        }
-        let label = self.instance_label.cmp(&other.instance_label);
-        if label != Equal {
-            return (label, "Instance label in text order");
-        }
-        let path = self.agent_path.cmp(&other.agent_path);
-        if path != Equal {
-            return (path, "Agent path in text order");
-        }
-        (Equal, "Equal keys · original order kept")
-    }
-
     /// Use the workspace for an unnamed root. Unnamed children still need distinct labels.
     pub(crate) fn display_title(&self) -> &str {
         match self.title.trim() {
@@ -447,10 +432,10 @@ fn build_entry(inst: &Instance, agent_path: &str, proc_title: &str) -> AgentEntr
             )
         };
 
-    let state = classify_state(
+    let (state, reason) = evidence::classify_state(
         activity,
         queue,
-        requests,
+        requests.len(),
         requests_complete,
         delegation,
         fresh,
@@ -496,6 +481,29 @@ fn build_entry(inst: &Instance, agent_path: &str, proc_title: &str) -> AgentEntr
         },
         source,
         state,
+        evidence: evidence::Evidence {
+            observation: if is_focused_snap {
+                if inst.snap.child_issue.is_some() {
+                    "Focused · child unavailable"
+                } else if inst.snap.observed.is_none() {
+                    "Focused · unobserved"
+                } else if fresh {
+                    "Focused · fresh"
+                } else {
+                    "Focused · stale"
+                }
+            } else if peer.is_none() || inst.snap.peers_observed.is_none() {
+                "Peer · unobserved"
+            } else if fresh {
+                "Peer · fresh"
+            } else {
+                "Peer · stale"
+            },
+            activity,
+            complete: requests_complete,
+            reason,
+            queue: queue.filter(|q| q.known).map(Into::into),
+        },
         delegation,
         pending_requests: requests.len(),
         first_request_id: requests.first().map(|r| r.id.clone()),
@@ -503,43 +511,6 @@ fn build_entry(inst: &Instance, agent_path: &str, proc_title: &str) -> AgentEntr
         queue_paused,
         preview: latest_preview,
     }
-}
-
-fn classify_state(
-    activity: Activity,
-    queue: Option<&UiQueueSnapshot>,
-    requests: &[PendingRequest],
-    requests_complete: bool,
-    delegation: Option<(&'static str, u64)>,
-    fresh: bool,
-) -> AgentState {
-    if !fresh {
-        return AgentState::Unknown;
-    }
-    if !requests.is_empty() {
-        return AgentState::NeedsYou;
-    }
-    if matches!(delegation, Some(("grant", _))) {
-        return AgentState::WaitingPermission;
-    }
-    if activity == Activity::Running
-        || queue.is_some_and(|q| !q.active_submission_ids.is_empty() && !q.paused)
-    {
-        return AgentState::Running;
-    }
-    if matches!(delegation, Some(("handback", _))) {
-        return AgentState::Held;
-    }
-    if activity == Activity::Paused || queue.is_some_and(|q| q.paused) {
-        return AgentState::Paused;
-    }
-    if matches!(delegation, Some(("takeover", _))) {
-        return AgentState::ExternalActive;
-    }
-    if activity == Activity::Idle && requests_complete {
-        return AgentState::Idle;
-    }
-    AgentState::Unknown
 }
 
 fn build_preview(
@@ -759,6 +730,8 @@ mod tests {
         ext_active.snap.delegation = parse_control(b"active 9");
 
         let entries = project_agents(&[idle, held, running, waiting_perm, needs_you, ext_active]);
+        assert!(entries[0].state_evidence().contains("First request · r1"));
+        assert!(!entries[0].state_evidence().contains("Approve patch?"));
         let states: Vec<AgentState> = entries.iter().map(|e| e.state).collect();
         assert_eq!(
             states,
@@ -958,6 +931,15 @@ mod tests {
         });
 
         let entries = project_agents(&[stale, incomplete, stale_peer]);
+        let traces: Vec<_> = entries.iter().map(AgentEntry::state_evidence).collect();
+        for expected in [
+            "Focused · stale",
+            "Peer · stale",
+            "Incomplete request list",
+            "Queue unavailable",
+        ] {
+            assert!(traces.iter().any(|t| t.contains(expected)), "{traces:?}");
+        }
         let state_of = |boot: &str, path: &str| {
             entries
                 .iter()
@@ -969,6 +951,38 @@ mod tests {
         assert_eq!(state_of("b-inc", "/agent/1"), AgentState::Unknown);
         assert_eq!(state_of("b-peer", "/agent/9"), AgentState::Unknown);
         assert_eq!(state_of("b-peer", "/agent/1"), AgentState::Idle);
+    }
+
+    #[test]
+    fn queue_evidence_distinguishes_held_from_paused_and_running() {
+        let mut i = make_instance("b", "b", true);
+        i.snap.activity = Activity::Idle;
+        i.snap.queue = UiQueueSnapshot {
+            known: true,
+            revision: 12,
+            active_submission_ids: vec!["private".into()],
+            ..Default::default()
+        };
+        let row = |i: &Instance| project_agents(std::slice::from_ref(i)).remove(0);
+        let running = row(&i);
+        assert_eq!(running.state, AgentState::Running);
+        assert!(
+            running
+                .state_evidence()
+                .contains("Queue revision 12 · 1 active")
+        );
+        assert!(!running.state_evidence().contains("private"));
+        i.snap.queue.paused = true;
+        let paused = row(&i);
+        assert_eq!(paused.state, AgentState::Paused);
+        assert!(paused.state_evidence().contains("Queue paused"));
+        i.snap.delegation = parse_control(b"held 6");
+        let held = row(&i);
+        assert_eq!(held.state, AgentState::Held);
+        assert!(
+            held.state_evidence()
+                .contains("Control · handback · revision 6")
+        );
     }
 
     #[test]
