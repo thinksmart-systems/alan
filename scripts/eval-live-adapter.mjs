@@ -187,14 +187,19 @@ export class SpendTracker {
     this.settledMicroUsd = 0;
     this.reservedMicroUsd = 0;
     this.inFlightCount = 0;
+    this.rejectedBeforeSendCount = 0;
   }
 
   reserve(payloadBytes, maxOutputTokens = MAX_OUTPUT) {
     // 1 UTF-8 byte is a strict upper bound on token count for any tokenizer.
+    // Reserve the full outbound output token limit actually forwarded upstream
+    // (never clamp below the request's max_tokens, e.g. delivery_run Job.maxOutput = 16384).
     const worstInputTokens = Math.min(MAX_INPUT, Math.max(1024, Number(payloadBytes) || 1024));
-    const worstOutputTokens = Math.min(MAX_OUTPUT, Math.max(1, Number(maxOutputTokens) || MAX_OUTPUT));
+    const parsedOut = Number(maxOutputTokens);
+    const worstOutputTokens = Number.isInteger(parsedOut) && parsedOut > 0 ? parsedOut : MAX_OUTPUT;
     const reserveMicroUsd = computeModelMicroUsd(worstInputTokens, worstOutputTokens, this.pricing);
     if (this.settledMicroUsd + this.reservedMicroUsd + reserveMicroUsd > this.budgetMicroUsd) {
+      this.rejectedBeforeSendCount += 1;
       throw new Error(
         `budget_exceeded: required reservation $${(reserveMicroUsd / 1e6).toFixed(4)} exceeds remaining budget $${(Math.max(0, this.budgetMicroUsd - this.settledMicroUsd - this.reservedMicroUsd) / 1e6).toFixed(4)}`,
       );
@@ -355,7 +360,13 @@ export function createProviderChat(providerConfig, send = fetch, spendTracker = 
       const parsed = JSON.parse(body);
       if (parsed && typeof parsed === 'object') {
         stream = Boolean(parsed.stream);
-        maxTokens = Number(parsed.max_tokens ?? parsed.max_completion_tokens ?? MAX_OUTPUT) || MAX_OUTPUT;
+        const requestedOut = Number(parsed.max_tokens ?? parsed.max_completion_tokens);
+        if (Number.isInteger(requestedOut) && requestedOut > 0) {
+          maxTokens = requestedOut;
+        } else {
+          maxTokens = MAX_OUTPUT;
+          parsed.max_tokens = MAX_OUTPUT;
+        }
         if (model) parsed.model = model;
         payloadBody = JSON.stringify(parsed);
       }
@@ -440,6 +451,17 @@ export function computeObserverMetering(observers, spendTracker = null) {
       unsettledReserveMicroUsd +=
         unsettled * (pricing ? computeModelMicroUsd(MAX_INPUT, maxOut, pricing) : providerMicroUsdCost(MAX_INPUT, maxOut));
     }
+  }
+
+  // When spendTracker accounted for every upstream call observed (sent or rejected pre-send),
+  // trust its reconciled selected-model settlements, unbilled releases (e.g. HTTP 429), and
+  // in-flight reservations instead of resurrecting Observer.unsettled counters.
+  if (
+    spendTracker &&
+    spendTracker.calls + spendTracker.rejectedBeforeSendCount > 0 &&
+    spendTracker.calls + spendTracker.rejectedBeforeSendCount >= calls
+  ) {
+    return spendTracker.snapshot();
   }
 
   const observerCostUsd = Number(((settledMicroUsd + unsettledReserveMicroUsd) / 1e6).toFixed(6));

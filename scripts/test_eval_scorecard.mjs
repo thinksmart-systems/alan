@@ -807,22 +807,78 @@ test('production eval-live-adapter covers all 12 J1-J6 tasks, classifies errors,
   const mergedMeter = computeObserverMetering([{ calls: 1, tokens: 110_000, spend: 60_000, unsettled: 0 }], gpt54Tracker);
   assert.equal(mergedMeter.cost_usd, 0.4);
 
-  // Tight budget rejects gpt-5.4 request BEFORE calling upstream
-  const tightTracker = new SpendTracker(gpt54Pricing, 0.01);
-  let tightCalled = false;
-  const tightChat = createProviderChat(
+  // Tight budget rejects gpt-5.4 request BEFORE calling upstream (including full 16,384 output reservation!)
+  const cap16kTracker = new SpendTracker(gpt54Pricing, 0.2);
+  let cap16kCalled = false;
+  const cap16kChat = createProviderChat(
     { apiUrl: 'https://example.invalid/v1/chat/completions', model: 'gpt-5.4', pricing: gpt54Pricing },
     async () => {
-      tightCalled = true;
+      cap16kCalled = true;
       return { status: 200, body: (async function* () {})() };
     },
-    tightTracker,
+    cap16kTracker,
   );
+  // 16,384 output tokens at $15/M alone = $0.24576 > $0.20 cap -> MUST reject before upstream call!
   await assert.rejects(
-    () => tightChat('sk-oai', JSON.stringify({ model: HARNESS_MODEL, max_tokens: 4096, messages: [] }), 30),
+    () => cap16kChat('sk-oai', JSON.stringify({ model: HARNESS_MODEL, max_tokens: 16384, messages: [] }), 30),
     /budget_exceeded/,
   );
-  assert.equal(tightCalled, false);
+  assert.equal(cap16kCalled, false);
+
+  // Real Observer + HTTP 429 reconciles unbilled rejection so status stays transient_error with $0 cost;
+  // Real Observer + HTTP 503 retains fail-closed model-priced reservation and marks status fail!
+  const reconcileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'alan-obs-429-'));
+  try {
+    const tracker429 = new SpendTracker(gpt54Pricing, 5.0);
+    const obs429 = new Observer(reconcileDir, reconcileDir, null, 'sk-oai');
+    obs429.chat = createProviderChat(
+      { apiUrl: 'https://example.invalid/v1/chat/completions', model: 'gpt-5.4', pricing: gpt54Pricing },
+      async () => ({ status: 429, body: { cancel: async () => {} } }),
+      tracker429,
+    );
+    let err429;
+    try {
+      await obs429.generate({
+        model: HARNESS_MODEL,
+        stream: false,
+        max_tokens: 1024,
+        messages: [{ role: 'user', content: 'rate limited' }],
+      });
+    } catch (e) {
+      err429 = e;
+    }
+    assert.ok(err429 instanceof TransientUpstream);
+    assert.equal(obs429.unsettled, 1, 'Observer leaves unsettled=1 when chat throws');
+    const payload429 = formatAdapterErrorPayload(err429, [obs429], 200, tracker429);
+    assert.equal(payload429.status, 'transient_error', 'HTTP 429 must stay retryable transient_error');
+    assert.equal(payload429.cost_usd, 0, 'HTTP 429 must not consume fictitious budget');
+
+    const tracker503 = new SpendTracker(gpt54Pricing, 5.0);
+    const obs503 = new Observer(reconcileDir, reconcileDir, null, 'sk-oai');
+    obs503.chat = createProviderChat(
+      { apiUrl: 'https://example.invalid/v1/chat/completions', model: 'gpt-5.4', pricing: gpt54Pricing },
+      async () => ({ status: 503, body: { cancel: async () => {} } }),
+      tracker503,
+    );
+    let err503;
+    try {
+      await obs503.generate({
+        model: HARNESS_MODEL,
+        stream: false,
+        max_tokens: 1024,
+        messages: [{ role: 'user', content: 'server error' }],
+      });
+    } catch (e) {
+      err503 = e;
+    }
+    assert.ok(err503 instanceof TransientUpstream);
+    const payload503 = formatAdapterErrorPayload(err503, [obs503], 200, tracker503);
+    assert.equal(payload503.status, 'fail', 'HTTP 503 leaves reservation locked fail-closed');
+    assert.ok(payload503.cost_usd > 0, 'HTTP 503 reserves model-priced ceiling');
+    assert.match(payload503.failure_reason, /unresolved_spend_reservation:1/);
+  } finally {
+    fs.rmSync(reconcileDir, { recursive: true, force: true });
+  }
 
   // Provider HTTP client: rewrites outbound model, validates upstream response model,
   // normalizes response model for Observer.generate(), and throws TransientUpstream on 429/503
