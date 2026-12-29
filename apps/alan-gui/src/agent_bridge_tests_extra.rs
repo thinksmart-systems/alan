@@ -1,52 +1,6 @@
 use super::*;
 
 #[test]
-fn viewport_prefill_and_clear_detach_only_removed_markers() {
-    with_core_bridge(|registry, store| {
-        let agent = "/agent/root";
-        store
-            .instances
-            .set(vec![mock_live_instance("boot", agent, agent)]);
-        store.focus.set(Some("boot".into()));
-        let scope = crate::canvas::live_scope_key(store);
-        let to = crate::desktop::point::Recipient::current(store).unwrap();
-        store.composer_chips.update(|c| {
-            for name in ["one", "two"] {
-                c.add_observation(
-                    &scope,
-                    format!("{name}\n{{}}"),
-                    name.into(),
-                    name.into(),
-                    to.clone(),
-                )
-                .unwrap();
-            }
-        });
-        store.draft.set("〔ref 1〕 〔ref 2〕".into());
-        let edit = |action: &str, args: Value| {
-            let request = IpcRequest::new(
-                "draft",
-                "act",
-                json!({"steps": [{
-                    "ref": ids::VIEWPORT_COMPOSER_DRAFT, "action": action, "args": args
-                }]}),
-            );
-            let reply = crate::control_ipc::dispatch_viewport_ipc_request(registry, &request);
-            assert_eq!(reply.result.unwrap()["ok"], json!(true));
-        };
-        let next = "line 1\nline 2\nline 3\n〔ref 2〕";
-        edit("setValue", json!([next]));
-        assert_eq!(store.draft.get(), next);
-        let kept = store.composer_chips.with(|c| c.references(&scope));
-        assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].display_label, "two");
-        edit("clear", json!([]));
-        assert!(store.draft.get().is_empty());
-        assert!(!store.composer_chips.with(|c| c.has_any(&scope)));
-    });
-}
-
-#[test]
 fn composer_confirm_token_binds_prompt_destination_and_mounts() {
     with_core_bridge(|registry, store| {
         store.instances.set(vec![

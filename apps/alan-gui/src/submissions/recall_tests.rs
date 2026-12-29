@@ -87,6 +87,12 @@ fn recall_resolves_the_reviewed_submission_not_an_identical_preview() {
         store.instances.update(|list| list[0].focus_epoch += 1);
         assert!(payload().is_err());
         store.composer_chips.update(|c| c.remove_scope(&scope));
+        assert!(!recall_item(store, row));
+        assert!(store.toast.get().unwrap().0.contains("Queue changed"));
+        store.instances.update(|list| {
+            let i = &mut list[0];
+            i.apply_snapshot(i.snap.clone(), i.focus_epoch);
+        });
         store.prompt_history.with(|h| h.remove_scope(&scope));
         assert!(!recall_item(store, row));
         assert!(store.draft.get().is_empty());
