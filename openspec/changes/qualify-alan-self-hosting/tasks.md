@@ -1,6 +1,7 @@
 ## 1. Implementation through scoped owner changes
 
 - [x] 1.1 Recheck readiness dependencies and verify read-only Monitor ordering and unavailable evidence. See the [Inspect results](../archive/2026-12-29-inspect-monitor-order/verification.md).
+- [x] 1.1a Verify the built-in ordering source and state evidence, explicit transfer of captured inputs to a draft, and handback pause through admission. See [Inspect 1.5](../archive/2026-12-29-inspect-monitor-definition/verification.md).
 - [ ] 1.2 Prove local draft comparison, executable examples, restart and undo with explicit outcome coverage.
 - [ ] 1.3 Demonstrate reuse in a second production consumer before extracting shared machinery. Test pin, follow, fork and denied access.
 - [ ] 1.4 Extend a real behavior through Rust. Verify compatibility, candidate rejection, confinement and retention.
