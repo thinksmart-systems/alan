@@ -143,6 +143,8 @@ fn review_distinguishes_destinations_on_the_same_draft() {
 fn multiple_references_have_one_shared_budget_and_a_pinned_blank_environment() {
     let (mut h, store) = mounted();
     h.with_agent(move |_| {
+        use crate::workstation::WorkstationPlacement::{LocalHostNative, LocalVm};
+        store.workstation.update(|w| w.placement = LocalVm);
         let mut id = 0;
         store
             .desktop
@@ -164,6 +166,25 @@ fn multiple_references_have_one_shared_budget_and_a_pinned_blank_environment() {
                     .contains("Frozen view")
             );
         });
+        assert!(
+            Recipient::current(store)
+                .unwrap()
+                .label()
+                .contains("Local VM")
+        );
+        store.workstation.update(|w| w.placement = LocalHostNative);
+        let accepted = || {
+            store
+                .composer_chips
+                .with(|c| c.reviewed_payload(store, &scope, "Explain"))
+                .is_ok()
+        };
+        assert!(!accepted());
+        store.desktop.board.update(|b| {
+            b.tiles.iter_mut().find(|t| t.id == id).unwrap().target =
+                Target::Blank(Environment::Home(Some(LocalVm)));
+        });
+        assert!(accepted());
         store.desktop.board.update(|b| {
             b.open(Target::Settings, false);
         });

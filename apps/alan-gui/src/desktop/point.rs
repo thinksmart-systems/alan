@@ -45,7 +45,12 @@ pub(crate) enum Recipient {
 
 impl Recipient {
     pub(crate) fn current(store: Store) -> Option<Self> {
-        if let Some(Target::Blank(env)) = store.active_target() {
+        if let Some(Target::Blank(mut env)) = store.active_target() {
+            // Launch resolves an unpinned draft against the current workstation.
+            // Review that actual destination even if the draft keeps its default.
+            if let Environment::Home(pin) | Environment::Project(_, pin) = &mut env {
+                pin.get_or_insert_with(|| store.workstation.with(|w| w.placement));
+            }
             return store.desktop.board.with(|b| {
                 let id = b.active?;
                 (!b.tile(id)?.starting).then_some(Self::Draft(id, env))
