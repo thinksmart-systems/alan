@@ -105,20 +105,22 @@ pub fn spawn_controller_bridge(
     let (user_action_tx, mut user_action_rx) = tokio::sync::watch::channel(0u64);
     let pending_disconnects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let pending_disconnects_cb = Arc::clone(&pending_disconnects);
-    let loop_tx = tx.clone();
+    // A retired machine must not keep its own action channel open.
+    let loop_tx = tx.downgrade();
     on_state(controller.ui_state());
 
-    let _ = std::thread::Builder::new()
-        .name("alan-ios-controller".to_string())
-        .spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            else {
-                tracing::error!("failed to build tokio runtime for AlanIosController");
-                return;
-            };
-            rt.block_on(async move {
+    // Iroh endpoints can outlive any individual peer's controller.
+    static RUNTIME: std::sync::OnceLock<Option<tokio::runtime::Runtime>> =
+        std::sync::OnceLock::new();
+    if let Some(rt) = RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(3)
+            .thread_name("alan-ios-controller")
+            .enable_all()
+            .build()
+            .ok()
+    }) {
+        rt.spawn(async move {
                 let mut controller = controller;
                 let mut pairing_in_flight = false;
                 let mut scan_gen: u64 = 0;
@@ -136,7 +138,7 @@ pub fn spawn_controller_bridge(
                                 BridgeMsg::Action(UiAction::CheckForUpdate) => {
                                     if let Some(url) = controller.begin_update_check() {
                                         on_state(controller.ui_state());
-                                        let done_tx = loop_tx.clone();
+                                        let Some(done_tx) = loop_tx.upgrade() else { break };
                                         tokio::spawn(async move {
                                             let handle = tokio::spawn(async move {
                                                 crate::ota_update::fetch_manifest(&url)
@@ -186,7 +188,7 @@ pub fn spawn_controller_bridge(
                                     pairing_in_flight = true;
                                     let this_gen = scan_gen;
                                     let platform = controller.platform();
-                                    let done_tx = loop_tx.clone();
+                                    let Some(done_tx) = loop_tx.upgrade() else { break };
                                     tokio::spawn(async move {
                                         let outcome = match tokio::task::spawn_blocking(move || {
                                             platform
@@ -374,7 +376,9 @@ pub fn spawn_controller_bridge(
                     }
                 }
             });
-        });
+    } else {
+        tracing::error!("failed to build controller runtime");
+    }
 
     Arc::new(move |action: UiAction| {
         if matches!(action, UiAction::DisconnectHost) {

@@ -131,3 +131,60 @@ async fn retained_expired_lease_bootstraps_once_but_denial_never_bootstraps() ->
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn two_live_hosts_share_one_phone_endpoint_and_close_independently() -> Result<()> {
+    async fn host() -> Result<Endpoint> {
+        Ok(Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?
+            .relay_mode(RelayMode::Disabled)
+            .alpns(vec![ALPN_AP_V1.to_vec()])
+            .bind()
+            .await?)
+    }
+    let phone = IrohApConnector::default();
+    let key = SecretKey::generate();
+    let attach = |server: &Endpoint| {
+        let addr = EndpointAddr::new(server.id()).with_ip_addr(server.bound_sockets()[0]);
+        connect_with_relay_fallback(
+            &phone.endpoint,
+            key.clone(),
+            addr,
+            ALPN_AP_V1,
+            false,
+            "loopback",
+            Duration::from_secs(12),
+        )
+    };
+    let first = host().await?;
+    let second = host().await?;
+    async fn accept(server: &Endpoint) -> Result<Connection> {
+        Ok(server.accept().await.context("accept")?.await?)
+    }
+    let ((p1, c1), (p2, c2), s1, s2) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::try_join!(
+            attach(&first),
+            attach(&second),
+            accept(&first),
+            accept(&second)
+        )
+    })
+    .await??;
+    assert!(Arc::ptr_eq(&p1, &p2));
+    assert_eq!(s1.remote_id(), key.public());
+    assert_eq!(s2.remote_id(), key.public());
+    c1.close(VarInt::from_u32(0), b"switch");
+    drop(p1);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut send = c2.open_uni().await?;
+        send.write_all(b"still online").await?;
+        send.finish()?;
+        let bytes = s2.accept_uni().await?.read_to_end(64).await?;
+        assert_eq!(bytes, b"still online");
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    assert!(!p2.is_closed());
+    Ok(())
+}
