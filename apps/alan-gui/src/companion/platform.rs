@@ -536,7 +536,7 @@ impl SystemRevocationGuard {
     pub fn is_armed(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
-            return self.linux.as_ref().is_some_and(|g| g.is_armed());
+            self.linux.as_ref().is_some_and(|g| g.is_armed())
         }
         #[cfg(not(target_os = "linux"))]
         {
