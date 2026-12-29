@@ -42,6 +42,7 @@ pub struct Instance {
     pub candidate: Candidate,
     pub agent: Option<String>,
     pub focus_epoch: u64,
+    pub snapshot_epoch: u64,
     pub link: Link,
     pub snap: Snapshot,
     /// Assistant text streamed since the last Tape commit.
@@ -88,31 +89,30 @@ impl Instance {
         }
     }
 
-    /// True when `self.snap` belongs to the currently selected Agent Process.
+    /// Returning to A before B responds must not reactivate A's old controls.
     pub fn snap_current(&self) -> bool {
-        !self.snap.agent.is_empty() && self.snap.agent == self.agent_path()
+        self.snapshot_epoch == self.focus_epoch
+            && !self.snap.agent.is_empty()
+            && self.snap.agent == self.agent_path()
     }
 
-    pub fn begin_reattach(&mut self) -> u64 {
+    fn change_focus(&mut self, agent: Option<String>) -> u64 {
         self.focus_epoch += 1;
-        self.snap.observed = None;
-        self.snap.peers_observed = None;
-        self.agent = None;
+        self.agent = agent;
         self.live.clear();
         self.output_watermark = 0;
         self.focus_epoch
     }
 
-    pub fn select_agent(&mut self, agent: String) -> Option<u64> {
-        if self.agent.as_deref() == Some(agent.as_str()) {
-            return None;
-        }
-        self.focus_epoch += 1;
+    pub fn begin_reattach(&mut self) -> u64 {
         // Keyboard focus cannot invalidate evidence owned by this Host.
-        self.agent = Some(agent);
-        self.live.clear();
-        self.output_watermark = 0;
-        Some(self.focus_epoch)
+        self.snap.observed = None;
+        self.snap.peers_observed = None;
+        self.change_focus(None)
+    }
+
+    pub fn select_agent(&mut self, agent: String) -> Option<u64> {
+        (self.agent.as_ref() != Some(&agent)).then(|| self.change_focus(Some(agent)))
     }
 
     pub fn apply_attaching(&mut self, epoch: u64) {
@@ -143,7 +143,8 @@ impl Instance {
         {
             return false;
         }
-        let agent_changed = snap.agent != self.snap.agent;
+        let agent_changed = self.snapshot_epoch != epoch || snap.agent != self.snap.agent;
+        self.snapshot_epoch = epoch;
         let cleared_live = agent_changed
             || snap.messages != self.snap.messages
             || snap.activity != Activity::Running;
@@ -272,6 +273,7 @@ impl Instance {
             candidate,
             agent: None,
             focus_epoch: 0,
+            snapshot_epoch: 0,
             link: Link::Attaching,
             snap: Snapshot::default(),
             live: String::new(),
@@ -313,7 +315,7 @@ pub struct Store {
     pub mount_picker_query: Signal<String>,
     pub recent_mount_grants: Signal<Vec<String>>,
     pub saved_grants: Signal<Vec<SavedGrantDto>>,
-    pub(crate) yield_selection: Signal<Option<String>>,
+    pub(crate) yield_selection: Signal<Option<Attention>>,
     pub yield_inspect_open: Signal<bool>,
     pub(crate) receipts: Signal<Vec<crate::submissions::ChildReceipt>>,
     pub toast: Signal<Option<(String, bool)>>,

@@ -162,20 +162,21 @@ pub(crate) struct ScopedWorkstream {
     pub dir: PathBuf,
     pub posture: String,
     pub project_key: Option<String>,
+    pub project_grant_ref: Option<String>,
 }
 
 impl ScopedWorkstream {
-    pub(crate) fn belongs_to(&self, key: &str, dir: &Path) -> bool {
-        self.project_key.as_deref() == Some(key) && same_dir(&self.dir, dir)
+    pub(crate) fn belongs_to(&self, project: &ProjectRecordDto) -> bool {
+        self.project_key.as_ref() == Some(&project.project_key)
+            && self.project_grant_ref == project.grant_ref
+            && same_dir(&self.dir, &project.canonical_root_path)
     }
 
-    pub(super) fn project<'a>(
+    pub(crate) fn project<'a>(
         &self,
         projects: &'a [ProjectRecordDto],
     ) -> Option<&'a ProjectRecordDto> {
-        projects
-            .iter()
-            .find(|p| self.belongs_to(&p.project_key, &p.canonical_root_path))
+        projects.iter().find(|p| self.belongs_to(p))
     }
 }
 

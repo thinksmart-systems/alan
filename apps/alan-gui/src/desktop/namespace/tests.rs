@@ -110,6 +110,7 @@ fn product_scoped_history() -> anyhow::Result<()> {
         });
         store.scoped_workstreams.with(|v| {
             v.push(crate::state::ScopedWorkstream {
+                project_grant_ref: current.project_grant_ref,
                 boot: key.clone(),
                 agent: original,
                 dir,

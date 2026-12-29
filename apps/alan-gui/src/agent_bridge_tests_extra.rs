@@ -247,7 +247,10 @@ fn rollback_frame_rejects_stale_snapshot_during_agent_switch() {
         // Once snapshot catches up to `/agent/9`, confirmed frame rollback succeeds.
         store.instances.update(|list| {
             if let Some(i) = list.iter_mut().find(|i| i.key() == "boot-rb-1") {
-                i.snap.agent = "/agent/9".to_string();
+                let mut next = i.snap.clone();
+                next.agent = "/agent/9".to_string();
+                i.apply_snapshot(next, i.focus_epoch);
+                assert!(i.snap_current());
             }
         });
         let stale_revision = confirm_after(
@@ -447,6 +450,89 @@ fn selected_decision_follows_the_request_across_peer_refresh() {
             selected.identity()
         );
     });
+}
+
+#[test]
+fn jump_to_yield_keeps_the_second_draft_only_for_the_same_review() {
+    use crate::model::{PendingRequest, ProcessNode};
+
+    for replaced in [false, true] {
+        let (mut h, store) = AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            crate::desktop::install(store);
+            (view(), store)
+        });
+        h.with_agent(move |_| {
+            let mut i = mock_live_instance("a", "/agent/7", "/agent/7");
+            i.snap.root_known = true;
+            i.snap.observed = Some(std::time::Instant::now());
+            i.snap.peers_observed = i.snap.observed;
+            i.snap.processes.push(ProcessNode {
+                pid: 9,
+                parent_pid: Some(7),
+                agent_path: "/agent/9".into(),
+                status: "running".into(),
+                title: "Inspect".into(),
+            });
+            i.snap.peers.push(crate::client::Peer {
+                path: "/agent/9".into(),
+                requests: ["first", "second"]
+                    .map(|id| {
+                        let mut r = PendingRequest::from_files(id, "question", "Choose", "{}");
+                        r.review = Some(format!("review-{id}"));
+                        r
+                    })
+                    .to_vec(),
+                requests_complete: true,
+                ..Default::default()
+            });
+            let mut other = mock_live_instance("b", "/agent/9", "/agent/9");
+            other
+                .snap
+                .requests
+                .push(i.snap.peers[0].requests[1].clone());
+            store.instances.set(vec![i, other]);
+            store.select_instance("a");
+        });
+        h.flush_tasks();
+        h.with_agent(move |_| {
+            let selected = store.inline_attention().remove(1);
+            store.select_yield(&selected);
+            store.answer_draft.set("second answer".into());
+            store.jump_to_yield(&selected);
+        });
+        h.flush_tasks();
+        h.with_agent(move |_| {
+            assert!(!store.focused().unwrap().snap_current());
+            assert!(store.inline_attention().is_empty());
+            let selected = store.yield_selection.get().unwrap();
+            assert_eq!(store.attention()[0].key, "b");
+            assert!(store.current_yield().is_none());
+            assert_eq!(store.answer_draft.get(), "second answer");
+            assert!(!store.respond(&selected, "too early"));
+            store.instances.update(|instances| {
+                let i = &mut instances[0];
+                let mut snap = mock_live_instance("a", "/agent/9", "/agent/7").snap;
+                snap.requests = i.snap.peers[0].requests.clone();
+                if replaced {
+                    snap.requests[1].review = Some("replacement".into());
+                }
+                i.apply_snapshot(snap, i.focus_epoch);
+            });
+        });
+        h.flush_tasks();
+        h.with_agent(move |_| {
+            if replaced {
+                assert!(store.yield_selection.get().is_none());
+                assert!(store.answer_draft.get().is_empty());
+            } else {
+                let (index, count, shown) = store.current_inline_attention().unwrap();
+                assert_eq!((index, count), (1, 2));
+                assert_eq!(shown.request.id, "second");
+                assert_eq!(store.answer_draft.get(), "second answer");
+            }
+        });
+    }
 }
 
 #[test]

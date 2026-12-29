@@ -87,6 +87,17 @@ pub(crate) fn fresh(t: Option<std::time::Instant>) -> bool {
 }
 
 impl Instance {
+    /// On read failure the client uses the focused path as a display fallback.
+    /// Only a verified current Root can aggregate its peers.
+    pub(crate) fn focused_root(&self) -> bool {
+        self.link == Link::Live
+            && self.snap_current()
+            && self.snap.root_known
+            && self.snap.agent == self.snap.root_agent
+            && self.snap.child_issue.is_none()
+            && fresh(self.snap.observed)
+    }
+
     /// /proc reports Process lifetime. Only the Machine and its requests
     /// can tell us whether that Process is working or waiting for the user.
     pub(crate) fn agent_status(&self, path: &str) -> &'static str {
@@ -204,6 +215,49 @@ impl Instance {
 }
 
 impl Store {
+    /// Follow live parent links to a known launch. An unrelated session, a
+    /// revoked project binding or a cycle cannot borrow Personal's identity.
+    pub(crate) fn root_peer_label(&self, i: &Instance, path: &str) -> Option<String> {
+        if !i.focused_root() || !fresh(i.snap.peers_observed) {
+            return None;
+        }
+        let mut node = i.snap.processes.iter().find(|p| p.agent_path == path)?;
+        let mut visited = std::collections::HashSet::new();
+        while node.status == "running" && visited.insert(node.pid) {
+            if self.is_ephemeral_scoped_agent(i.key(), &node.agent_path) {
+                return None;
+            }
+            if let Some(label) = self.scoped_workstreams.with(|scopes| {
+                let origin = scopes
+                    .iter()
+                    .find(|s| s.boot == i.key() && s.agent == node.agent_path)?;
+                Some(self.projects.with(|projects| {
+                    let project = origin.project(projects)?;
+                    let label = project.display_name();
+                    let ambiguous = projects
+                        .iter()
+                        .any(|p| p.project_key != project.project_key && p.display_name() == label);
+                    Some(if ambiguous {
+                        project.canonical_root_path.display().to_string()
+                    } else {
+                        label
+                    })
+                }))
+            }) {
+                return label;
+            }
+            let pid = node.parent_pid?;
+            if format!("/agent/{pid}") == i.snap.root_agent {
+                return Some(match node.title.trim() {
+                    "" | "Subagent" | "Process" | "Agent" => format!("Agent #{}", node.pid),
+                    title => crate::state::preview(title, 32),
+                });
+            }
+            node = i.snap.processes.iter().find(|p| p.pid == pid)?;
+        }
+        None
+    }
+
     /// Pending decisions surfaced inline in the focused Conversation shelf.
     ///
     /// When focused on Root, aggregates both Root and live child Workstream
@@ -213,20 +267,19 @@ impl Store {
         if self.stage_obscured() || self.stage_tab.get() != crate::state::StageTab::Conversation {
             return Vec::new();
         }
-        let Some((key, agent, is_root)) = self.with_focused(|i| {
-            let active = i.agent_path();
-            let root = i.snap.root_agent.is_empty() || active == i.snap.root_agent;
-            (i.key().to_string(), active, root)
-        }) else {
-            return Vec::new();
-        };
-        let mut items: Vec<_> = self
-            .attention()
-            .into_iter()
-            .filter(|a| a.key == key && (is_root || a.agent == agent))
-            .collect();
-        items.sort_by_key(|a| a.agent != agent);
-        items
+        self.with_focused(|i| {
+            let mut seen = std::collections::HashSet::new();
+            let mut items = crate::state::collect_attention(std::slice::from_ref(i));
+            items.retain(|a| {
+                seen.insert(a.identity())
+                    && (a.agent == i.snap.agent
+                        || (a.request.review.as_ref().is_some_and(|t| !t.is_empty())
+                            && self.root_peer_label(i, &a.agent).is_some()))
+            });
+            items.sort_by_key(|a| a.agent != i.snap.agent);
+            items
+        })
+        .unwrap_or_default()
     }
 
     /// Active `(index, total, attention)` for the single-card inline shelf pager.
@@ -238,14 +291,10 @@ impl Store {
         if len == 0 {
             return None;
         }
-        let idx = self
-            .yield_selection
-            .with(|selected| {
-                selected
-                    .as_ref()
-                    .and_then(|id| list.iter().position(|a| a.identity() == *id))
-            })
-            .unwrap_or(0);
+        let idx = self.yield_selection.with(|selected| match selected {
+            Some(shown) => list.iter().position(|a| a == shown),
+            None => Some(0),
+        })?;
         list.into_iter().nth(idx).map(|att| (idx, len, att))
     }
 
@@ -260,7 +309,7 @@ impl Store {
             .with_untracked(|selected| {
                 selected
                     .as_ref()
-                    .and_then(|id| list.iter().position(|a| a.identity() == *id))
+                    .and_then(|shown| list.iter().position(|a| a == shown))
             })
             .unwrap_or(0);
         let next = (current as isize + offset).rem_euclid(len as isize) as usize;
@@ -395,7 +444,7 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
-    use super::AgentPhase;
+    use super::{AgentPhase, Instance, Store};
     use crate::{
         agent_bridge::tests::mock_live_instance,
         client::Peer,
@@ -501,6 +550,9 @@ mod tests {
         use crate::client::Peer;
         use crate::model::{Activity, PendingRequest, ProcessNode};
         let mut inst = crate::agent_bridge::tests::mock_live_instance(boot, "/agent/8", "/agent/8");
+        inst.snap.root_known = true;
+        inst.snap.observed = Some(std::time::Instant::now());
+        inst.snap.peers_observed = inst.snap.observed;
         inst.snap.activity = Activity::Idle;
         inst.snap.processes = vec![
             ProcessNode {
@@ -559,6 +611,9 @@ mod tests {
                 delegation: None,
             },
         ];
+        for peer in &mut inst.snap.peers {
+            peer.requests[0].review = Some(format!("review-{}", peer.path));
+        }
         inst
     }
 
@@ -568,7 +623,12 @@ mod tests {
             (nsh_core::prelude::view(), crate::state::Store::new())
         });
         harness.with_agent(move |_| {
-            let root_inst = root_with_waiting_children("boot-1");
+            let mut root_inst = root_with_waiting_children("boot-1");
+            // The Host roster includes the focused Agent. Its stale request
+            // must not resurrect a decision absent from the focused snapshot.
+            let mut stale = root_inst.snap.peers[0].clone();
+            stale.path = root_inst.snap.agent.clone();
+            root_inst.snap.peers.push(stale);
             let mut other_boot =
                 crate::agent_bridge::tests::mock_live_instance("boot-2", "/agent/20", "/agent/20");
             other_boot.snap.requests = vec![PendingRequest::from_files(
@@ -579,6 +639,7 @@ mod tests {
             )];
 
             store.instances.set(vec![root_inst, other_boot]);
+            assert_eq!(store.attention().len(), 3);
             store.focus.set(Some("boot-1".into()));
 
             let inline = store.inline_attention();
@@ -602,6 +663,126 @@ mod tests {
                     .map(|(i, n, a)| (i, n, a.agent)),
                 Some((1, 2, "/agent/13".into()))
             );
+        });
+    }
+
+    #[test]
+    fn root_checks_live_ownership_and_deduplicates_only_within_an_agent() {
+        use crate::state::ScopedWorkstream;
+
+        let (mut h, store) =
+            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (nsh_core::prelude::view(), Store::new()));
+        h.with_agent(move |_| {
+            store.focus.set(Some("boot".into()));
+            let mut i = root_with_waiting_children("boot");
+            let request = i.snap.peers[0].requests[0].clone();
+            i.snap.peers[0].requests.push(request.clone());
+            i.snap.peers[1].requests = vec![request];
+            i.snap.processes[1].parent_pid = None;
+            i.snap.processes[2].parent_pid = Some(12);
+            store.instances.set(vec![i.clone()]);
+            assert!(store.inline_attention().is_empty(), "unrelated sessions");
+            store.scoped_workstreams.with(|list| {
+                list.push(ScopedWorkstream {
+                    project_grant_ref: None,
+                    agent: "/agent/12".into(),
+                    boot: "boot".into(),
+                    dir: "/one/docs".into(),
+                    project_key: Some("one".into()),
+                    posture: "governed".into(),
+                })
+            });
+            store.projects.set(
+                ["one", "two"]
+                    .map(|key| {
+                        serde_json::from_value(serde_json::json!({
+                            "project_key": key, "canonical_root_path": format!("/{key}/docs")
+                        }))
+                        .unwrap()
+                    })
+                    .to_vec(),
+            );
+            let list = store.inline_attention();
+            assert_eq!(list.len(), 2);
+            assert_ne!(list[0].agent, list[1].agent);
+            for a in &list {
+                assert_eq!(
+                    store.root_peer_label(&i, &a.agent).as_deref(),
+                    Some("/one/docs")
+                );
+            }
+            let mut intents = store.record_intents();
+            store.select_yield(&list[1]);
+            store
+                .projects
+                .update(|p| p[0].grant_ref = Some("replacement".into()));
+            assert!(!store.respond(&list[1], "yes"));
+            assert!(intents.try_recv().is_err());
+            assert!(store.inline_attention().is_empty());
+            store.projects.update(|p| {
+                p[0].grant_ref = None;
+                p[0].project_key = "rebound".into();
+            });
+            assert!(!store.respond(&list[1], "yes"));
+            assert!(intents.try_recv().is_err());
+            assert!(store.inline_attention().is_empty());
+            assert_eq!(store.attention().len(), 3, "Monitor remains available");
+        });
+    }
+
+    #[test]
+    fn fallback_root_stale_or_unreviewable_peers_cannot_raise_decisions() {
+        let (mut h, store) =
+            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (nsh_core::prelude::view(), Store::new()));
+        h.with_agent(move |_| {
+            store.focus.set(Some("boot".into()));
+            let check = |mutate: fn(&mut Instance)| {
+                let mut i = root_with_waiting_children("boot");
+                mutate(&mut i);
+                store.instances.set(vec![i]);
+                assert!(store.inline_attention().is_empty());
+            };
+            check(|i| i.snap.root_known = false);
+            check(|i| i.snap.observed = None);
+            check(|i| i.snap.peers_observed = None);
+            check(|i| {
+                i.snap.processes[1].parent_pid = Some(13);
+                i.snap.processes[2].parent_pid = Some(12);
+            });
+            check(|i| {
+                i.snap.peers[0].requests[0].review = None;
+                i.snap.peers[1].requests[0].review = Some("".into());
+            });
+        });
+    }
+
+    #[test]
+    fn replacing_the_same_request_path_retires_the_answer_and_requires_new_review() {
+        let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            crate::desktop::install(store);
+            (nsh_core::prelude::view(), store)
+        });
+        h.with_agent(move |_| {
+            store.focus.set(Some("boot".into()));
+            store
+                .instances
+                .set(vec![root_with_waiting_children("boot")]);
+            let selected = store.inline_attention().remove(0);
+            store.select_yield(&selected);
+            store.answer_draft.set("private answer".into());
+            let mut intents = store.record_intents();
+            store
+                .instances
+                .update(|v| v[0].snap.peers[0].requests[0].review = Some("replacement".into()));
+            assert!(!store.respond(&selected, "approve"));
+            assert!(intents.try_recv().is_err());
+        });
+        h.flush_tasks();
+        h.with_agent(move |_| {
+            assert!(store.yield_selection.get().is_none());
+            assert!(store.answer_draft.get().is_empty());
+            assert_eq!(store.inline_attention().len(), 2);
         });
     }
 

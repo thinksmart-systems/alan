@@ -198,6 +198,7 @@ fn new_view_from_scoped_project_stays_pinned_after_switching_agents() {
         store.instances.set(vec![inst]);
         store.scoped_workstreams.with(|list| {
             list.push(crate::state::ScopedWorkstream {
+                project_grant_ref: None,
                 boot: "canonical".into(),
                 agent: "/agent/2".into(),
                 dir: std::path::PathBuf::from("/tmp/alpha"),
@@ -205,6 +206,7 @@ fn new_view_from_scoped_project_stays_pinned_after_switching_agents() {
                 project_key: Some("proj-a".into()),
             });
             list.push(crate::state::ScopedWorkstream {
+                project_grant_ref: None,
                 boot: "canonical".into(),
                 agent: "/agent/3".into(),
                 dir: std::path::PathBuf::from("/tmp/beta"),
@@ -621,6 +623,7 @@ fn browse_active_from_project_scoped_draft_focuses_project_agent_and_preserves_s
         store.instances.set(vec![canon]);
         store.scoped_workstreams.with(|list| {
             list.push(crate::state::ScopedWorkstream {
+                project_grant_ref: None,
                 boot: "canonical".into(),
                 agent: "/agent/2".into(),
                 dir: std::path::PathBuf::from("/tmp/alpha"),
@@ -628,6 +631,7 @@ fn browse_active_from_project_scoped_draft_focuses_project_agent_and_preserves_s
                 project_key: Some("proj-a".into()),
             });
             list.push(crate::state::ScopedWorkstream {
+                project_grant_ref: None,
                 boot: "canonical".into(),
                 agent: "/agent/3".into(),
                 dir: std::path::PathBuf::from("/tmp/beta"),
@@ -795,6 +799,7 @@ fn find_live_scoped_agent_skips_lost_instances_and_exited_agents() {
         // Older live workstream followed by an exited agent and a Link::Lost instance.
         store.scoped_workstreams.with(|list| {
             list.push(crate::state::ScopedWorkstream {
+                project_grant_ref: None,
                 boot: "boot-live".into(),
                 agent: "/agent/2".into(),
                 dir: proj_dir.clone(),
@@ -802,6 +807,7 @@ fn find_live_scoped_agent_skips_lost_instances_and_exited_agents() {
                 project_key: Some("proj-a".into()),
             });
             list.push(crate::state::ScopedWorkstream {
+                project_grant_ref: None,
                 boot: "boot-live".into(),
                 agent: "/agent/3".into(),
                 dir: proj_dir.clone(),
@@ -809,6 +815,7 @@ fn find_live_scoped_agent_skips_lost_instances_and_exited_agents() {
                 project_key: Some("proj-a".into()),
             });
             list.push(crate::state::ScopedWorkstream {
+                project_grant_ref: None,
                 boot: "boot-lost".into(),
                 agent: "/agent/4".into(),
                 dir: proj_dir.clone(),
@@ -956,6 +963,7 @@ fn attaching_new_host_for_scoped_project_preserves_project_scope() {
 
         store.scoped_workstreams.with(|list| {
             list.push(crate::state::ScopedWorkstream {
+                project_grant_ref: None,
                 boot: "boot-fresh".into(),
                 agent: "/agent/2".into(),
                 dir: project_dir.clone(),

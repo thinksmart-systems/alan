@@ -352,6 +352,7 @@ fn only_a_matching_live_agent_replaces_its_card_and_recovers_unsent_text() {
         let path = "/agent/7";
         before.scoped_workstreams.with(|s| {
             s.push(crate::state::ScopedWorkstream {
+                project_grant_ref: None,
                 boot: "same".into(),
                 agent: path.into(),
                 dir,

@@ -162,6 +162,9 @@ pub struct OpenedSession {
     /// Durable binding selected at open. A later binding at the same path is a different project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_key: Option<String>,
+    /// Saved binding reference at launch, for comparison only. No mount authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_grant_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grants: Vec<HostProjectMount>,
 }
@@ -342,16 +345,22 @@ async fn open_session_inner(
     let selected = directory
         .or(cwd_mount)
         .or_else(|| canonical_mounts.first().map(|m| m.0.clone()));
-    let (mount, backing, project_key) = if durable
+    let (mount, backing, project_key, project_grant_ref) = if durable
         && let (Some(store), Some(dir)) = (&defaults.store, &selected)
         && let Some(binding) = resolve_bound_project(&store.projects()?, dir)?
     {
         let domain = MemoryDomain::project(&binding.project_key)?;
         let (mount, path) = crate::boot::open_memory_store(store, &domain)?;
-        (mount, Some(path), Some(binding.project_key))
+        (
+            mount,
+            Some(path),
+            Some(binding.project_key),
+            binding.grant_ref,
+        )
     } else {
         (
             alan_ap::InProcessTransport::new(Arc::new(alan_ap::reference::MemFs::empty())),
+            None,
             None,
             None,
         )
@@ -364,6 +373,7 @@ async fn open_session_inner(
         && !canonical_mounts.is_empty();
     if scoped {
         let project_key = project_key.clone();
+        let grant_ref = project_grant_ref.clone();
         let product_store = defaults.store.clone().filter(|_| durable);
         let prepared = grants.clone();
         let mounts = host_mount.clone();
@@ -393,7 +403,9 @@ async fn open_session_inner(
                 if let (Some(store), Some(dir)) = (&product_store, &selected) {
                     let current = resolve_bound_project(&store.projects()?, dir)?;
                     ensure!(
-                        current.map(|binding| binding.project_key) == project_key,
+                        current.as_ref().map(|b| &b.project_key) == project_key.as_ref()
+                            && current.as_ref().and_then(|b| b.grant_ref.as_ref())
+                                == grant_ref.as_ref(),
                         "project binding changed during mount"
                     );
                 }
@@ -404,7 +416,11 @@ async fn open_session_inner(
                 let cwd = selected
                     .as_deref()
                     .map(|path| path.as_os_str().as_encoded_bytes());
-                Ok((serde_json::to_string(&(key, cwd, &project_key))?, ids))
+                let fingerprint = match &grant_ref {
+                    Some(grant) => serde_json::to_string(&(key, cwd, &project_key, grant))?,
+                    None => serde_json::to_string(&(key, cwd, &project_key))?,
+                };
+                Ok((fingerprint, ids))
             },
             selection,
         );
@@ -440,6 +456,7 @@ async fn open_session_inner(
         pid: session.pid.as_u64(),
         agent_path: session.agent_path,
         project_key,
+        project_grant_ref,
         grants,
     })
 }
