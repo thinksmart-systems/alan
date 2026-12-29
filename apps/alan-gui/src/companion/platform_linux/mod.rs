@@ -298,7 +298,7 @@ mod tests {
 
     #[test]
     fn unavailable_linux_driver_fails_closed_across_every_surface() {
-        let driver = select_driver();
+        let driver = UnavailableLinuxDriver;
         let caps = driver.probe_capabilities();
         assert!(!caps.platform_supported);
         assert_eq!(caps.platform, CompanionPlatformKind::Unsupported);
@@ -315,6 +315,17 @@ mod tests {
                 .is_none()
         );
         assert!(driver.create_overlay_controller().is_none());
+    }
+
+    #[test]
+    fn selected_linux_driver_always_reports_unverifiable_without_compositor_attestation() {
+        let driver = select_driver();
+        assert_eq!(driver.secure_input_state(), SecureInputState::Unverifiable);
+        let caps = driver.probe_capabilities();
+        assert!(matches!(
+            caps.platform,
+            CompanionPlatformKind::Unsupported | CompanionPlatformKind::LinuxDirectWayland { .. }
+        ));
     }
 
     #[test]
