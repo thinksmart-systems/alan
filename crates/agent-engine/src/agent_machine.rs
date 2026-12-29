@@ -1,6 +1,5 @@
 //! AgentMachine state management.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tracing::error;
 
@@ -13,6 +12,7 @@ use crate::tape::{ContextItem, ContextItemsDelta, Tape};
 
 mod context_observation;
 pub(crate) mod context_taint;
+pub(crate) mod effects;
 pub(crate) mod evaluation;
 pub(crate) mod input_queue;
 pub(crate) mod owner_work;
@@ -55,7 +55,7 @@ pub(crate) struct AgentMachine {
     /// In-memory transition and input admission state.
     transition_state: MachineTransitionState,
     /// Latest effect record by idempotency key (used for side-effect dedupe).
-    effect_index: HashMap<String, EffectRecord>,
+    effect_index: effects::EffectsIndex,
     /// Last prompt snapshot fingerprint written to rollout (used to skip duplicates).
     last_turn_context_snapshot_fingerprint: Option<String>,
     /// Monotonic user turn ordinal (never decremented by rollback/compaction).
@@ -98,7 +98,7 @@ impl AgentMachine {
             memory_record_id: uuid::Uuid::new_v4().to_string(),
             has_active_task: false,
             transition_state: MachineTransitionState::default(),
-            effect_index: HashMap::new(),
+            effect_index: Default::default(),
             last_turn_context_snapshot_fingerprint: None,
             user_turn_ordinal: 0,
             compaction_failure_streak: 0,
@@ -775,25 +775,12 @@ impl AgentMachine {
 
     /// Record an effect state transition and update in-memory dedupe index.
     pub fn record_effect(&mut self, effect: EffectRecord) {
-        self.effect_index
-            .insert(effect.idempotency_key.clone(), effect.clone());
+        self.effect_index.insert(effect.clone(), false);
         if let Some(recorder) = self.recorder.as_ref()
             && let Err(err) = recorder.record_effect_nowait(effect)
         {
             error!(error = %err, "Failed to record effect");
         }
-    }
-
-    /// Whether the latest durable effect state still contains uncertain outcomes.
-    pub(crate) fn has_unknown_effects(&self) -> bool {
-        self.effect_index
-            .values()
-            .any(|effect| matches!(effect.status, crate::rollout::EffectStatus::Unknown))
-    }
-
-    /// Lookup latest effect record by idempotency key.
-    pub fn effect_by_idempotency_key(&self, key: &str) -> Option<EffectRecord> {
-        self.effect_index.get(key).cloned()
     }
 
     /// Count user turns currently present on the tape.

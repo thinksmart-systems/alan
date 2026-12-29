@@ -47,11 +47,33 @@ fn test_record_effect_updates_lookup_index() {
         timestamp: "2026-03-03T10:00:00Z".to_string(),
     };
 
+    let reader = machine.effect_reader();
+    assert!(reader.observe().unwrap().operations().is_empty());
     machine.record_effect(effect);
+    assert!(reader.observe().is_none());
 
     let restored = machine.effect_by_idempotency_key("idem-1").unwrap();
     assert_eq!(restored.effect_id, "ef-1");
     assert_eq!(restored.status, EffectStatus::Unknown);
+    use alan_agent_protocol::continuity::Outcome;
+    let mut recovered = restored;
+    recovered.effect_id = format!("ef-{}", uuid::Uuid::new_v4());
+    machine.effect_index.insert(recovered.clone(), true);
+    let before = reader.observe().unwrap();
+    assert_eq!(before.operations()[0].outcome, Outcome::Unknown);
+    recovered.status = EffectStatus::Failed;
+    recovered.result_payload = Some(serde_json::json!("private"));
+    machine.record_effect(recovered);
+    let after = reader.observe().unwrap();
+    assert!(after.revision() > before.revision());
+    assert_eq!(after.operations().len(), 1);
+    assert_eq!(after.operations()[0].outcome, Outcome::Failed);
+    let encoded = serde_json::to_string(&after).unwrap();
+    assert!(!encoded.contains("private") && !encoded.contains("idem-1"));
+    machine.effect_index.clear();
+    assert!(reader.observe().unwrap().operations().is_empty());
+    drop(machine);
+    assert!(reader.observe().is_none());
 }
 
 #[test]

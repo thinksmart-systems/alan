@@ -32,6 +32,7 @@ pub struct RuntimeStartupMetadata {
     pub resumed_from_rollout_id: Option<String>,
     /// Whether replay encountered an external effect with no recorded outcome.
     pub recovered_unknown_effects: bool,
+    pub(crate) effects: crate::agent_machine::effects::Reader,
     /// Host-owned rollout file used for durable execution evidence, when available.
     pub rollout_path: Option<PathBuf>,
     /// Effective durability state of the Agent Machine.
@@ -47,6 +48,14 @@ pub struct RuntimeStartupMetadata {
 }
 
 impl RuntimeStartupMetadata {
+    /// Read only the current Machine's bounded, redacted Tool effect outcomes.
+    pub fn effect_reader(
+        &self,
+    ) -> impl Fn() -> Option<alan_agent_protocol::continuity::Effects> + use<> {
+        let reader = self.effects.clone();
+        move || reader.observe()
+    }
+
     pub(super) fn ready(
         process_path: String,
         agent_path: String,
@@ -62,6 +71,7 @@ impl RuntimeStartupMetadata {
             rollout_id,
             resumed_from_rollout_id: None,
             recovered_unknown_effects: false,
+            effects: Default::default(),
             rollout_path,
             durability,
             execution_backend: crate::tools::active_backend_name().to_string(),

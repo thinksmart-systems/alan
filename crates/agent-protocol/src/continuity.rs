@@ -1,6 +1,68 @@
 //! Read-only AgentFS observations for desktop and mobile. Facts refer to one
 //! Process at a single observation. No inference from an assistant message.
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+
+/// Status of the latest checkpoint for one tracked Tool operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Applied,
+    Failed,
+    Unknown,
+}
+
+/// An opaque Machine-assigned operation identity, never the request or its key.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Effect {
+    pub id: String,
+    pub outcome: Outcome,
+}
+
+/// Complete only for the producing Machine's current dedupe index.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Effects {
+    revision: u64,
+    count: usize,
+    operations: Vec<Effect>,
+}
+
+impl Effects {
+    pub const LIMIT: usize = 64;
+
+    /// No truncated prefixes. Reject duplicate IDs and noncanonical ordering.
+    pub fn complete(revision: u64, operations: Vec<Effect>) -> Option<Self> {
+        let value = Self {
+            revision,
+            count: operations.len(),
+            operations,
+        };
+        value.valid().then_some(value)
+    }
+    fn valid(&self) -> bool {
+        self.revision > 0
+            && self.count == self.operations.len()
+            && self.count <= Self::LIMIT
+            && self.operations.windows(2).all(|w| w[0].id < w[1].id)
+            && self.operations.iter().all(|o| {
+                o.id.strip_prefix("ef-").is_some_and(|id| {
+                    id.len() == 36
+                        && id.bytes().enumerate().all(|(i, b)| {
+                            if matches!(i, 8 | 13 | 18 | 23) {
+                                b == b'-'
+                            } else {
+                                b.is_ascii_hexdigit()
+                            }
+                        })
+                })
+            })
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn operations(&self) -> &[Effect] {
+        &self.operations
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct Runtime {
@@ -12,6 +74,7 @@ struct Runtime {
     recovered: bool,
     #[serde(default)]
     recovered_unknown: bool,
+    effects: Option<Effects>,
     mounts: Option<usize>,
     namespace_generation: Option<u32>,
 }
@@ -48,6 +111,19 @@ impl Observation {
             && value.observed_at > 0
             && value.pending.len() <= 33)
             .then_some(value)
+    }
+
+    /// Return evidence only for a complete, recent owner observation.
+    pub fn effects(&self, max_age: std::time::Duration) -> Option<&Effects> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        let age = now.checked_sub(self.observed_at)?;
+        self.runtime
+            .effects
+            .as_ref()
+            .filter(|e| e.valid() && age <= max_age.as_secs())
     }
 
     /// Bind an evidence link to its original observation across a refresh.
@@ -209,6 +285,36 @@ pub fn reviewed_response(token: Option<&str>, answer: Vec<u8>) -> Vec<u8> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn effect_coverage_requires_fresh_complete_identified_operations() {
+        let mut doc = json!({"version":1,"runtime":{"boot_id":"host","pid":2,"backend":"local","recovered":false},
+        "completed":0,"failed":0,"unresolved":1,"has_work":false,"pending":[],"observed_at":1});
+        let read = |v: &serde_json::Value| {
+            Observation::parse(&serde_json::to_vec(v).unwrap(), "host", "/agent/2")
+                .unwrap()
+                .effects(std::time::Duration::from_secs(12))
+                .cloned()
+        };
+        assert!(read(&doc).is_none());
+        let op = Effect {
+            id: "ef-00000000-0000-4000-8000-000000000001".into(),
+            outcome: Outcome::Unknown,
+        };
+        assert!(Effects::complete(2, vec![op.clone(), op.clone()]).is_none());
+        assert!(Effects::complete(0, vec![]).is_none());
+        doc["runtime"]["effects"] = json!(Effects::complete(2, vec![op.clone()]));
+        assert!(read(&doc).is_none());
+        doc["observed_at"] = json!(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        );
+        assert_eq!(read(&doc).unwrap().operations(), &[op]);
+        doc["runtime"]["effects"]["count"] = json!(2);
+        assert!(read(&doc).is_none());
+    }
 
     #[test]
     fn partial_observation_never_proves_zero_or_current_artifact_validity() {
