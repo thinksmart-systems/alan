@@ -172,7 +172,7 @@ fn picker_consumes_workbench_shortcuts_until_escape() {
             _ => None,
         })
         .unwrap();
-    let mut intents = h.with_agent(move |_| {
+    h.with_agent(move |_| {
         store
             .instances
             .set(vec![crate::agent_bridge::tests::mock_live_instance(
@@ -180,8 +180,9 @@ fn picker_consumes_workbench_shortcuts_until_escape() {
             )]);
         store.select_instance("one");
         store.desktop.board.update(|b| b.viewport = 800.);
-        store.record_intents()
     });
+    let _ = h.core_mut().commit();
+    let mut intents = h.with_agent(move |_| store.record_intents());
     let fire = |h: &mut AgentCoreHarness, key: &str| {
         let stroke = Keystroke::parse_with(key, true).unwrap();
         let id = keys.find(stroke, true, false).fired().unwrap();
