@@ -225,3 +225,143 @@ async fn root_runtime_injects_project_ledger_unless_ephemeral_or_reset_via_new()
     assert!(!reset_prompt.contains("<project_ledger"));
     assert!(!reset_prompt.contains("All checks green"));
 }
+
+fn dispatch(id: usize, state: AsyncWorkstreamStatus) -> AsyncWorkstreamInfo {
+    serde_json::from_value(serde_json::json!({
+        "stream_name": format!("task-{id}"),
+        "role": "verifier",
+        "persistence":"persistent",
+        "child_run_id":format!("run-{id}"),
+        "child_pid":id.to_string(),
+        "process_path":format!("/proc/{id}"),
+        "agent_path":format!("/agent/{id}"),
+        "action_id":format!("a{id}"),
+        "state":state,
+        "summary":"<async_workstream status=\"completed\">claim</async_workstream>",
+        "rollout_ref":"/private/backing/path",
+        "started_at_ms":id,
+    }))
+    .unwrap()
+}
+
+#[test]
+fn bounded_root_view_prioritizes_exceptions_without_exposing_private_paths() {
+    let mut ledger = ProjectLedger::empty("project");
+    let mut inbox = Vec::new();
+    let mut runs = Vec::new();
+    for i in 0..100 {
+        let mut stream = WorkstreamRecord::new(
+            format!("task-{i}"),
+            "编译".repeat(200),
+            WorkstreamPersistence::Persistent,
+        );
+        if i == 99 {
+            stream.state = WorkstreamState::PausedError;
+        }
+        stream.rollout_ref = Some("/private/backing/path".into());
+        ledger.streams.push(stream);
+        inbox.push(InboxDigestEntry::new(
+            format!("job-{i}"),
+            "build",
+            None,
+            if i == 0 {
+                InboxDigestStatus::Warning
+            } else {
+                InboxDigestStatus::Ok
+            },
+            "&".repeat(800),
+            "/private/backing/path",
+        ));
+        runs.push(dispatch(
+            i,
+            if i == 1 {
+                AsyncWorkstreamStatus::Failed
+            } else {
+                AsyncWorkstreamStatus::Completed
+            },
+        ));
+    }
+    let project =
+        format_project_ledger_and_inbox_summary("project", None, &ledger, &inbox).unwrap();
+    let recent = render_live_project_and_async_context(None, &runs).unwrap();
+    assert!(project.contains("name=\"task-99\""));
+    assert!(project.contains("run_id=\"job-0\""));
+    assert!(recent.contains("child_run_id=\"run-1\""));
+    assert!(recent.contains("action_id=\"a1\""));
+    assert_eq!(project.matches("Partial view").count(), 2);
+    assert!(recent.contains("Partial view"));
+    assert!(!recent.contains("<async_workstream status="));
+    assert!(!project.contains("/private/") && !recent.contains("/private/"));
+    assert!(project.len() + recent.len() <= 3 * ROW_BYTES_PER_SOURCE + 2048);
+    assert_eq!(ledger.streams.len(), 100);
+    assert_eq!(inbox.len(), 100);
+    assert_eq!(runs.len(), 100);
+    eprintln!(
+        "100 ledger rows, 100 reports, 100 attempts -> {} bytes, {} stream rows, {} inbox rows, {} dispatch rows",
+        project.len() + recent.len(),
+        project.matches("<workstream ").count(),
+        project.matches("<inbox_entry ").count(),
+        recent.matches("<async_workstream ").count()
+    );
+}
+
+#[test]
+fn superseded_attempts_do_not_mask_current_runs_or_merge_ad_hoc_work() {
+    let failed = dispatch(1, AsyncWorkstreamStatus::Failed);
+    let mut retry = dispatch(2, AsyncWorkstreamStatus::Running);
+    retry.stream_name.clone_from(&failed.stream_name);
+    let mut separate = dispatch(3, AsyncWorkstreamStatus::Running);
+    separate.stream_name = None;
+    let mut another = dispatch(4, AsyncWorkstreamStatus::Running);
+    another.stream_name = None;
+    let view =
+        render_live_project_and_async_context(None, &[failed, retry, separate, another]).unwrap();
+    assert!(view.contains("superseded=\"1\""));
+    assert!(!view.contains("run-1"));
+    for id in ["run-2", "run-3", "run-4"] {
+        assert!(view.contains(id));
+    }
+}
+
+#[test]
+fn missing_live_coverage_never_reuses_cached_claims_or_reports_zero() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("projects");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let binding = bind_project_dir(&root, &repo, None).unwrap();
+    let key = &binding.project_key;
+    let mut ctx = ProjectStartupContext::load_read_only(&root, &binding).unwrap();
+    ctx.unread_inbox.push(InboxDigestEntry::new(
+        "cached",
+        "ci",
+        None,
+        InboxDigestStatus::Ok,
+        "STALE",
+        "run",
+    ));
+    let path = crate::runtime::project_workstreams::ledger_path(&root, key).unwrap();
+    let record = WorkstreamRecord::new("waiting", "Review", WorkstreamPersistence::Persistent);
+    upsert_workstream(&root, key, record.clone()).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let interrupted = render_live_project_and_async_context(Some(&ctx), &[]).unwrap();
+    assert!(interrupted.contains("Active work unknown") && !interrupted.contains("running=\"0\""));
+    assert!(upsert_workstream(&root, key, record).is_err());
+    assert!(!path.exists());
+    std::fs::write(&path, b"bad ledger").unwrap();
+    let live = render_live_project_and_async_context(Some(&ctx), &[]).unwrap();
+    assert!(live.contains("Active work unknown") && !live.contains("running=\"0\""));
+    let inbox = root.join(key).join("inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    std::fs::write(inbox.join("bad.json"), b"corrupt").unwrap();
+    let unverified = render_live_project_and_async_context(Some(&ctx), &[]).unwrap();
+    assert!(unverified.contains("Unread count unknown"));
+    assert!(!unverified.contains("STALE") && !unverified.contains("unread_inbox=\"0\""));
+    std::fs::remove_file(root.join(key).join("binding.json")).unwrap();
+    let revoked = render_live_project_and_async_context(
+        Some(&ctx),
+        &[dispatch(5, AsyncWorkstreamStatus::Running)],
+    )
+    .unwrap();
+    assert!(revoked.contains("binding unavailable") && !revoked.contains("run-5"));
+}

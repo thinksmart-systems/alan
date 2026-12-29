@@ -5,8 +5,8 @@
 Phase A (`add-workstation-personal-root`) solves namespace starvation on a
 single Mac using a Local Host-Native Workstation, but single-machine users also
 want the **Digital Employee Workstation (Mode B)** experience out of the box—an
-isolated, persistent, snapshot-and-rollback-capable computer where `Personal`
-Root can run a dedicated browser, install Linux toolchains, and perform
+isolated, persistent, snapshot-and-rollback-capable computer where the
+Root Agent can run a dedicated browser, install Linux toolchains, and perform
 long-running web/research workflows without risking the primary Mac or
 contending for its keyboard and mouse. Most non-coding computer tasks happen in
 a browser, where DOM/CDP plus visual inspection is far more reliable than blind
@@ -60,7 +60,7 @@ pixel clicking.
 
 ## Impact
 
-- Implements **Phase B** of [ADR-0073](../../../docs/adr/0073-workstation-host-personal-root-and-reverse-terminal.md).
+- Implements **Phase B** of [ADR-0073](../../../docs/adr/0073-workstation-host-root-agent-and-reverse-terminal.md).
 - Entry dependency: depends on Phase A (`add-workstation-personal-root`) for
   the Two-Layer Secret Guard, `/mnt/catalog`, JIT RO Leases, and V0
   `context_tainted` egress gate.

@@ -1,4 +1,4 @@
-# Workstation Host, High-Reach Personal Root, and Reverse Terminal Companion
+# Workstation Host, Root Agent, and Reverse Terminal Companion
 
 Accepted direction, 2026-12-23 (decisions Q1–Q9 confirmed). Amends
 [ADR-0035](0035-host-files-enter-only-through-explicit-host-mounts.md),
@@ -9,7 +9,7 @@ Accepted direction, 2026-12-23 (decisions Q1–Q9 confirmed). Amends
 Delivery is tracked in OpenSpec. Phase A is implemented, synchronized into
 canonical specs (`host-directory-mounts`, `agent-mount-escalation`,
 `os-boundary-security`), and archived under
-[`2026-12-24-add-workstation-personal-root`](../../openspec/changes/archive/2026-12-24-add-workstation-personal-root/proposal.md).
+[Phase A](../../openspec/changes/archive/2026-12-24-add-workstation-personal-root/proposal.md).
 Existing canonical contracts remain in force for Phases B and C until their
 respective OpenSpec changes are implemented and synchronized.
 
@@ -21,7 +21,7 @@ but creates three structural friction and safety problems in daily personal comp
 
 1. **Namespace starvation degrades model capability**: Coupling discoverability,
    read-only situational awareness, and write/secret authority behind one coarse
-   pre-mount gate leaves `Personal` and child Workstreams blind to sibling
+   pre-mount gate leaves the Root Agent and child Workstreams blind to sibling
    repositories, shared docs, local toolchains, and active project ledgers.
    Models waste turns hitting `ENOENT`/`EPERM` walls and cannot even discover
    what to request. Worse, users who grow frustrated manually mount their entire
@@ -37,11 +37,11 @@ but creates three structural friction and safety problems in daily personal comp
      directly on the user's primary Mac (inspecting the active screen/selection
      or operating a specific app with a visible overlay).
    Treating these as separate agents splits memory, context, and supervision.
-3. **Upward prompt injection ("confused deputy") against an unconstrained Root**:
-   Making Root completely unsandboxed on the user's primary Mac while sandboxing
+3. **Upward prompt injection ("confused deputy") against an unconstrained Root Agent**:
+   Making the Root Agent completely unsandboxed on the user's primary Mac while sandboxing
    subagents stops malicious build scripts and runaway worker loops, but does
    not stop indirect prompt injections returned inside subagent summaries, web
-   pages, or external issues from steering an over-privileged Root into
+   pages, or external issues from steering an over-privileged Root Agent into
    exfiltrating private data or mutating the host (the Lethal Trifecta / Meta's
    Agents Rule of Two).
 
@@ -51,8 +51,14 @@ but creates three structural friction and safety problems in daily personal comp
 
 Define one protocol-level concept—**Workstation Host**—for a user's canonical
 `alan9` instance ([ADR-0072](0072-single-instance-host-and-alan-anywhere.md))
-that hosts `Personal` Root and its Sandboxed Workstreams over `aP`. Placement is
-a replaceable backend behind the same `aP` attachment and reverse-mount contract:
+that exposes the Root Agent and its Sandboxed Workstreams over `aP`.
+Each instance exposes its Root Agent at `/agent/root`. It coordinates the
+instance’s child Agent Processes.
+[`Personal`](../../CONTEXT.md#personal-computing-adr-0068-direction) names the default
+environment when no project is selected. Selecting a project changes the
+working context. The Host determines which mounts each Process can access.
+
+Placement can change while the `aP` attachment and reverse-mount contract stays the same.
 
 | Placement | Target Use Case | Isolation Outer Boundary |
 | --- | --- | --- |
@@ -69,9 +75,9 @@ Workstream contract.
 Instead of applying one uniform mount posture to every Process, Alan separates
 authority across three explicit tiers:
 
-| Dimension | Layer 1: Personal Root (Workstation Coordinator) | Layer 2: Sandboxed Workstreams (Subagents) | Layer 3: Reverse Terminal (`/mnt/term`, Mode A) |
+| Dimension | Layer 1: Root Agent | Layer 2: Sandboxed Workstreams (Subagents) | Layer 3: Reverse Terminal (`/mnt/term`, Mode A) |
 | --- | --- | --- | --- |
-| **Role** | High-reach coordinator, cross-project context, memory, scheduling, workstation orchestration | Coding, builds/tests, dependency installs, external research, parallel/unattended execution | Human-present, short-lived primary-Mac capabilities projected on demand |
+| **Role** | Coordinates authorized work across projects, memory and scheduling | Coding, builds/tests, dependency installs, external research, parallel/unattended execution | Human-present, short-lived primary-Mac capabilities projected on demand |
 | **Filesystem Read** | **Default Workstation read root at `/mnt/workstation`** (`$HOME` by default, narrowable or disableable in Host config) under the non-bypassable **Two-Layer Secret Guard** | **Strict explicit namespace mounts** (target project + **zero-prompt JIT Read-Only Leases** via `request_mount` for user-initiated Workstreams) | **Unmounted by default**; Tier 1 exposes only active selection/clipboard and on-demand screen capture |
 | **Filesystem Write** | Personal Memory and scratch only; controlled repository mutations delegate to Workstreams | **Scoped CoW clone / granted workspace only**; changes promote to source only after review | Read-only in Tier 1; Tier 2 UI actuation requires per-app allowlist, TCC, and visible overlay |
 | **Execution & Tools** | Lightweight orchestration + Host-brokered FileServers (`/mnt/browser`, `/mnt/ui/<app>`, `/mnt/desktop`, `/mnt/github`, `/mnt/mcp`); never runs untrusted repo builds directly | Trusted daily dev: **Tier C wide sandbox** (Seatbelt + CoW + curated dev-registry egress proxy); untrusted/overnight: **Tier A microVM** ([ADR-0067](0067-plan9-fileserver-containers-and-nsh-live-apps.md) `ExecutionArena`) | Two-tier projection (`/mnt/term/selection`, `/mnt/term/screen`, `/mnt/term/ui/<app>`); **never exports raw primary-Mac shell** |
@@ -80,7 +86,7 @@ authority across three explicit tiers:
 
 #### Two-Layer Secret Guard (Enforced in `hostfs` / OS Confinement)
 
-Broad read access for Personal Root is strictly paired with non-bypassable read
+Broad read access for the Root Agent is strictly paired with non-bypassable read
 exclusions enforced by `HostDirPolicy` and OS confinement (never delegated to
 prompt compliance):
 
@@ -102,7 +108,7 @@ prompt compliance):
 
 #### Discovery Catalog (`/mnt/catalog`) and Zero-Prompt JIT Read-Only Leases
 
-To eliminate blind guessing inside both Personal Root and Sandboxed Workstreams:
+To eliminate blind guessing for the Root Agent and Sandboxed Workstreams:
 
 1. Expose a lightweight read-only **`/mnt/catalog`** index describing known
    Workstation repositories, enabled FileServers, installed services, and active
@@ -120,7 +126,7 @@ To eliminate blind guessing inside both Personal Root and Sandboxed Workstreams:
 
 Following Plan 9's `cpu(1)` convention, Mode A (primary-Mac foreground
 companion) is not a second Agent runtime—it is a **reverse `aP` mount** exported
-by the user's attached `Alan.app` into the Workstation Host's same Personal Root:
+by the user's attached `Alan.app` into the Root Agent's namespace on the Workstation Host:
 
 - When the user is away or working independently (**Mode B**), `/mnt/term` is
   not mounted. The Workstation Host cannot see or touch the user's primary Mac;
@@ -185,13 +191,13 @@ Phase C exit.
 
 | Phase | OpenSpec owner | Observable Exit Condition |
 | --- | --- | --- |
-| **Phase A** | [`2026-12-24-add-workstation-personal-root`](../../openspec/changes/archive/2026-12-24-add-workstation-personal-root/proposal.md) (archived; [verification](../../openspec/changes/archive/2026-12-24-add-workstation-personal-root/verification.md)) | On the canonical single-instance Host ([ADR-0072](0072-single-instance-host-and-alan-anywhere.md) M1), Personal Root mounts `/mnt/workstation` read-only by default while Layer 1 (`~/Library/`, credentials) stays hidden/non-escalatable and Layer 2 (`.env`/`*.key`) fails closed as `secret-redacted`; user-initiated Workstreams (including Tier A MicroVM) obtain zero-prompt JIT RO Leases via `request_mount` while event-triggered workers and writes still yield; `context_tainted` blocks unapproved external egress across the tainted context lifecycle. |
+| **Phase A** | [Workstation access](../../openspec/changes/archive/2026-12-24-add-workstation-personal-root/proposal.md) (archived; [verification](../../openspec/changes/archive/2026-12-24-add-workstation-personal-root/verification.md)) | On the canonical single-instance Host ([ADR-0072](0072-single-instance-host-and-alan-anywhere.md) M1), the Root Agent mounts `/mnt/workstation` read-only by default while Layer 1 (`~/Library/`, credentials) stays hidden/non-escalatable and Layer 2 (`.env`/`*.key`) fails closed as `secret-redacted`; user-initiated Workstreams (including Tier A MicroVM) obtain zero-prompt JIT RO Leases via `request_mount` while event-triggered workers and writes still yield; `context_tainted` blocks unapproved external egress across the tainted context lifecycle. |
 | **Phase B** | [`add-local-vm-workstation-and-browser`](../../openspec/changes/add-local-vm-workstation-and-browser/proposal.md) | Single-Mac user boots, snapshots, and rolls back a dual-volume persistent Local VM Workstation (private persistent disk + optional host-side Secret-Guard-filtered RO host projection + reviewed promotion) and drives `/mnt/browser` (isolated persistent Chromium profile default + human takeover + opt-in scoped primary-browser bridge + taint-gated form submissions). |
 | **Phase C** | [`add-reverse-terminal-companion`](../../openspec/changes/add-reverse-terminal-companion/proposal.md) | Primary Mac attaches to a remote dedicated Mac Workstation (over [ADR-0072](0072-single-instance-host-and-alan-anywhere.md) Iroh `aP`) or Local VM Workstation, activates two-tier `/mnt/term` companion projection with `/mnt/desktop` (`nsh-agent/0.3` preferred + Accessibility + click-through overlay), gates tainted `/mnt/term` mutations, and revokes all `/mnt/term` handles immediately on toggle-off, screen lock, 15-minute idle timeout, or Takeover. |
 
 ## Explicit Non-Goals
 
-- **No unconstrained primary-Mac raw shell for Root**: High reach comes from
+- **No unconstrained primary-Mac raw shell for the Root Agent**: High reach comes from
   guarded workstation read visibility, brokered FileServers, and optional
   dedicated Workstation isolation—never from exposing raw primary-Mac
   credentials or Alan's own `Host Store` to same-account shell execution.
@@ -211,13 +217,13 @@ Phase C exit.
   daily engineering; preserves strict least privilege where execution risk
   actually lives (Sandboxed Workstreams and the user's primary Mac); unifies
   Mode B (digital employee workstation) and Mode A (foreground companion) under
-  one Plan 9 mental model and one Personal Root.
+  one Plan 9 mental model and one Root Agent.
 - **Reconciliation with ADR-0035 / ADR-0050 / ADR-0068**: `Host Mount Service`
-  remains the sole grant and projection owner. Canonical Workstation `Personal`
-  Root receives a default guarded read-only root at `/mnt/workstation`
-  (narrowable or disableable in Host config) rather than an empty room, while
-  Sandboxed Workstreams, writable mounts, `--isolated`/`--ephemeral` boots, and
-  reverse `/mnt/term` projections keep strict default-closed explicit isolation.
+  remains the sole grant and projection owner. On the canonical Workstation Host,
+  the Root Agent receives guarded read-only access at `/mnt/workstation` by
+  default. Host configuration can narrow or disable it. Sandboxed Workstreams,
+  writable mounts, `--isolated` and `--ephemeral` boots, and reverse `/mnt/term`
+  projections retain their explicit grant requirements.
 - **Denylist maintenance**: Any secret denylist requires continuous test
   coverage and conservative defaults (excluding all of `~/Library/` on macOS
   Host-Native Workstations mitigates most drift, and dedicated VM/hardware

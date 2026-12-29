@@ -446,3 +446,42 @@ fn a_damaged_index_cannot_advance_the_stream_record() {
         assert_eq!(fs::read(&index).unwrap(), bytes);
     }
 }
+
+#[test]
+fn first_ledger_read_waits_for_publication_but_never_invents_a_missing_index() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let projects = TempDir::new().unwrap();
+    let root = projects.path();
+    let key = "first-write";
+    let stream = WorkstreamRecord::new("daily", "cron", WorkstreamPersistence::Persistent);
+    upsert_workstream(root, key, stream.clone()).unwrap();
+    let path = ledger_path(root, key).unwrap();
+    let published = fs::read(&path).unwrap();
+    let writer = fs::OpenOptions::new()
+        .write(true)
+        .open(root.join(key).join("ledger.lock"))
+        .unwrap();
+    writer.lock().unwrap();
+    fs::remove_file(&path).unwrap();
+    // Hold exactly the window between the two atomic renames in upsert.
+    std::thread::scope(|scope| {
+        let (start, started) = mpsc::channel();
+        let (done, result) = mpsc::channel();
+        scope.spawn(move || {
+            start.send(()).unwrap();
+            done.send(load_project_ledger(root, key)).unwrap();
+        });
+        started.recv().unwrap();
+        let early = result.recv_timeout(Duration::from_millis(100));
+        fs::write(&path, published).unwrap();
+        drop(writer);
+        assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)));
+        assert_eq!(result.recv().unwrap().unwrap().streams[0].name, "daily");
+    });
+    fs::remove_file(&path).unwrap();
+    assert!(load_project_ledger(root, key).is_err());
+    assert!(upsert_workstream(root, key, stream).is_err());
+    assert!(!path.exists());
+}

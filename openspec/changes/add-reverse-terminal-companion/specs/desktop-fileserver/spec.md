@@ -9,7 +9,7 @@ show a click-through visible overlay while acting, gate sensitive system and
 credential surfaces, and halt immediately on Takeover.
 
 #### Scenario: Desktop FileServer prefers nsh-agent semantic bridge for nsh apps
-- **WHEN** an allowlisted app exposes an `nsh-agent/0.3` semantic bridge and `Personal` Root reads `apps/<id>/snapshot` or writes to `apps/<id>/act`
+- **WHEN** an allowlisted app exposes an `nsh-agent/0.3` semantic bridge and the Root Agent reads `apps/<id>/snapshot` or writes to `apps/<id>/act`
 - **THEN** `/mnt/desktop` serves structured semantic snapshots and routes actions through the `nsh-agent/0.3` bridge rather than blind pixel clicking
 
 #### Scenario: Unallowlisted or security-sensitive apps fail closed or yield to human

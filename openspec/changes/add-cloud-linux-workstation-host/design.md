@@ -9,7 +9,7 @@ cloud Workstation:
   (`alan/ap/1` + `alan/pair/1`, ADR-0072 M1–M2).
 - Bidirectional peer mounting (`/mnt/peer/<alias>` and `/mnt/term/<name>`,
   ADR-0072 M4) and two-tier primary-Mac Companion projection (ADR-0073 Phase C).
-- Workstation Personal Root with Two-Layer Secret Guard, JIT RO Leases,
+- Root Agent on the Workstation Host with Two-Layer Secret Guard, JIT RO Leases,
   `context_tainted` egress gating, and `/mnt/browser` with remote takeover
   viewport (ADR-0073 Phases A–B).
 - Cross-platform Linux `x86_64-unknown-linux-gnu` and

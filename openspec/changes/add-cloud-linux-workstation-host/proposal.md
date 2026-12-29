@@ -3,7 +3,7 @@
 ## Why
 
 [ADR-0072](../../../docs/adr/0072-single-instance-host-and-alan-anywhere.md) and
-[ADR-0073](../../../docs/adr/0073-workstation-host-personal-root-and-reverse-terminal.md)
+[ADR-0073](../../../docs/adr/0073-workstation-host-root-agent-and-reverse-terminal.md)
 define a dedicated, always-on remote `Workstation Host` placement reached over
 zero-account Iroh `aP` with optional primary-Mac `/mnt/term` Companion
 projection. Running that placement on a headless cloud Linux VM (such as a

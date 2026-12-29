@@ -67,7 +67,7 @@ content cannot drive silent data exfiltration.
 
 ## Impact
 
-- Implements **Phase A** of [ADR-0073](../../../../docs/adr/0073-workstation-host-personal-root-and-reverse-terminal.md).
+- Implements **Phase A** of [ADR-0073](../../../../docs/adr/0073-workstation-host-root-agent-and-reverse-terminal.md).
 - Entry dependency: builds on archived M1 (`2026-12-22-consolidate-single-instance-host`).
 - Affects `crates/hostfs` (`HostDirPolicy`, `secret-redacted` status),
   `crates/service-manager` (`HostMountService`, `/mnt/catalog`, JIT RO Lease),

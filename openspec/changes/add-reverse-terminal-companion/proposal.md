@@ -3,7 +3,7 @@
 ## Why
 
 Phase A (`add-workstation-personal-root`) and Phase B
-(`add-local-vm-workstation-and-browser`) deliver a high-reach `Personal` Root,
+(`add-local-vm-workstation-and-browser`) deliver a Root Agent with guarded workstation access,
 Sandboxed Workstreams, and a single-Mac Mode B Workstation. Two gaps remain to
 complete the full organic fusion of **Mode B (Digital Employee Workstation)**
 and **Mode A (Primary-Mac Foreground Companion)**:
@@ -11,8 +11,8 @@ and **Mode A (Primary-Mac Foreground Companion)**:
 1. Users running a dedicated 24/7 Workstation (such as a Mac Mini attached over
    [ADR-0072](../../../docs/adr/0072-single-instance-host-and-alan-anywhere.md)
    Iroh `aP`) or a Local VM Workstation need a seamless, human-present way to
-   share what is currently on their primary Mac screen—or let the *same*
-   `Personal` Root assist inside an explicitly chosen local app—without
+   share what is currently on their primary Mac screen—or let the same
+   Root Agent assist inside an explicitly chosen local app—without
    creating a second Agent context or exposing their primary Mac while away.
 2. General non-browser desktop applications need a unified, visible,
    per-app-governed **`/mnt/desktop`** FileServer that prefers `nsh-agent/0.3`
@@ -68,9 +68,9 @@ and **Mode A (Primary-Mac Foreground Companion)**:
 
 ## Impact
 
-- Implements **Phase C** of [ADR-0073](../../../docs/adr/0073-workstation-host-personal-root-and-reverse-terminal.md).
+- Implements **Phase C** of [ADR-0073](../../../docs/adr/0073-workstation-host-root-agent-and-reverse-terminal.md).
 - Entry dependencies:
-  - Phase A (`add-workstation-personal-root`) for Personal Root, Secret Guard,
+  - Phase A (`add-workstation-personal-root`) for the Root Agent, Secret Guard,
     and `context_tainted` gating;
   - Phase B (`add-local-vm-workstation-and-browser`) for single-Mac Mode B
     Workstation placement;
