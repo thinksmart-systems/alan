@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+fail() {
+    printf 'error: %s\n' "$*" >&2
+    exit 1
+}
+
+usage() {
+    cat <<'EOF'
+Usage: scripts/install-dev-cli.sh [OPTIONS]
+
+Install a locally built Alan CLI binary to ${ALAN_DEV_BIN_DIR:-$HOME/.local/bin}/alan-dev
+without touching ~/.local/bin/alan, /Applications/Alan.app, or user stores.
+
+Options:
+  --binary <path>   Explicit executable to install (overrides ALAN_DEV_SOURCE)
+  --bin-dir <dir>   Destination bin directory (overrides ALAN_DEV_BIN_DIR)
+  --build           Force rebuilding via cargo even if warm target binary exists
+  --release         Use/build release profile instead of debug
+  -h, --help        Show this help message
+EOF
+}
+
+sha256_file() {
+    if command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    elif command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    else
+        fail "neither shasum nor sha256sum is available on PATH"
+    fi
+}
+
+binary_arg=""
+has_binary_arg=0
+bin_dir_arg=""
+force_build=0
+profile="${ALAN_DEV_PROFILE:-debug}"
+
+while (($# > 0)); do
+    case "$1" in
+        --binary)
+            (($# >= 2)) || fail "--binary requires a path argument"
+            binary_arg="$2"
+            has_binary_arg=1
+            shift 2
+            ;;
+        --binary=*)
+            binary_arg="${1#--binary=}"
+            has_binary_arg=1
+            shift
+            ;;
+        --bin-dir)
+            (($# >= 2)) || fail "--bin-dir requires a directory argument"
+            bin_dir_arg="$2"
+            shift 2
+            ;;
+        --bin-dir=*)
+            bin_dir_arg="${1#--bin-dir=}"
+            shift
+            ;;
+        --build | --force-build)
+            force_build=1
+            shift
+            ;;
+        --release)
+            profile="release"
+            shift
+            ;;
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        *)
+            fail "unknown argument: $1 (run with --help for usage)"
+            ;;
+    esac
+done
+
+if [[ "$profile" != "debug" && "$profile" != "release" ]]; then
+    fail "ALAN_DEV_PROFILE must be debug or release (got: $profile)"
+fi
+
+if [[ -n "$bin_dir_arg" ]]; then
+    install_dir="$bin_dir_arg"
+elif [[ -n "${ALAN_DEV_BIN_DIR:-}" ]]; then
+    install_dir="$ALAN_DEV_BIN_DIR"
+else
+    [[ -n "${HOME:-}" ]] || fail "HOME must be set when neither --bin-dir nor ALAN_DEV_BIN_DIR is provided"
+    install_dir="$HOME/.local/bin"
+fi
+
+target_path="$install_dir/alan-dev"
+provenance_path="$install_dir/.alan-dev-provenance.json"
+
+if [[ -d "$target_path" ]]; then
+    fail "refusing to overwrite directory at $target_path"
+fi
+
+source_bin=""
+if [[ "$has_binary_arg" == 1 ]]; then
+    [[ -n "$binary_arg" ]] || fail "--binary path must not be empty"
+    source_bin="$binary_arg"
+elif [[ ${ALAN_DEV_SOURCE+x} ]]; then
+    [[ -n "$ALAN_DEV_SOURCE" ]] || fail "ALAN_DEV_SOURCE is set but empty"
+    source_bin="$ALAN_DEV_SOURCE"
+else
+    target_dir="${CARGO_TARGET_DIR:-$PROJECT_ROOT/target}"
+    if [[ -n "${CARGO_BUILD_TARGET:-}" ]]; then
+        candidate="$target_dir/$CARGO_BUILD_TARGET/$profile/alan"
+    else
+        candidate="$target_dir/$profile/alan"
+    fi
+
+    if [[ "$force_build" == 0 && -f "$candidate" && ! -d "$candidate" && -x "$candidate" ]]; then
+        source_bin="$candidate"
+    else
+        build_args=(build --manifest-path "$PROJECT_ROOT/Cargo.toml" --locked -p alan --bin alan)
+        if [[ "$profile" == "release" ]]; then
+            build_args+=(--release)
+        fi
+        printf 'Building local alan-dev binary (%s)...\n' "$profile"
+        cargo "${build_args[@]}"
+        source_bin="$candidate"
+    fi
+fi
+
+[[ -e "$source_bin" ]] || fail "source binary does not exist: $source_bin"
+[[ -f "$source_bin" && ! -d "$source_bin" ]] || fail "source binary is not a regular file: $source_bin"
+[[ -x "$source_bin" ]] || fail "source binary is not executable: $source_bin"
+
+mkdir -p "$install_dir"
+stage_dir="$(mktemp -d "$install_dir/.alan-dev-stage.XXXXXX")"
+cleanup() {
+    rm -rf "$stage_dir"
+}
+trap cleanup EXIT
+
+staged_bin="$stage_dir/alan-dev"
+staged_prov="$stage_dir/.alan-dev-provenance.json"
+
+cp "$source_bin" "$staged_bin"
+chmod 0755 "$staged_bin"
+
+if ! version_output="$("$staged_bin" --version 2>&1)"; then
+    fail "staged alan-dev failed --version smoke check: $version_output"
+fi
+version_line="$(printf '%s\n' "$version_output" | awk 'NF { print; exit }')"
+[[ -n "$version_line" ]] || fail "staged alan-dev produced empty --version output"
+
+digest="$(sha256_file "$staged_bin")"
+git_commit="$(git -C "$PROJECT_ROOT" rev-parse --short=12 HEAD 2>/dev/null || printf 'unknown')"
+installed_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+ALAN_DEV_PROV_VERSION="$version_line" \
+ALAN_DEV_PROV_SHA256="$digest" \
+ALAN_DEV_PROV_SOURCE="$source_bin" \
+ALAN_DEV_PROV_COMMIT="$git_commit" \
+ALAN_DEV_PROV_TIME="$installed_at" \
+    node -e '
+const fs = require("node:fs");
+const payload = {
+  schema_version: 1,
+  binary: "alan-dev",
+  version: process.env.ALAN_DEV_PROV_VERSION,
+  sha256: process.env.ALAN_DEV_PROV_SHA256,
+  source: process.env.ALAN_DEV_PROV_SOURCE,
+  git_commit: process.env.ALAN_DEV_PROV_COMMIT,
+  installed_at: process.env.ALAN_DEV_PROV_TIME,
+};
+fs.writeFileSync(process.argv[1], JSON.stringify(payload, null, 2) + "\n", "utf8");
+' -- "$staged_prov"
+
+# Atomic same-directory rename into place; never touches alan or user stores.
+mv -f "$staged_bin" "$target_path"
+mv -f "$staged_prov" "$provenance_path"
+
+# Post-install smoke check on the published binary.
+"$target_path" --version >/dev/null || fail "installed binary failed post-install --version check: $target_path"
+
+printf 'Installed alan-dev (%s, sha256=%s) to %s. Installed alan and user stores were left untouched.\n' \
+    "$version_line" "${digest:0:12}" "$target_path"
