@@ -1,0 +1,196 @@
+//! Only the two unknown flags in built-in order and the user's desired winner
+//! survive a visit. Never serialize an AgentEntry or infer a preference.
+use super::{ORDER_REVISION, promote};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Example {
+    pub unknown: [bool; 2],
+    pub reverse: bool,
+}
+
+impl Example {
+    fn passes(self, personal: bool) -> bool {
+        let [a, b] = self.unknown.map(|u| promote(personal, u));
+        (!a && b) == self.reverse
+    }
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Rules {
+    evaluator: String,
+    pub generation: u64,
+    pub active: bool,
+    pub prior: Option<bool>,
+    pub saved: Option<bool>,
+    pub examples: Vec<Example>,
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Self {
+            evaluator: ORDER_REVISION.clone(),
+            generation: 0,
+            active: false,
+            prior: None,
+            saved: None,
+            examples: vec![],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Change {
+    Teach(Example),
+    Forget,
+    Save(bool),
+    Use(bool),
+    Undo,
+}
+
+impl Rules {
+    pub fn failures(&self, personal: bool) -> usize {
+        self.examples.iter().filter(|e| !e.passes(personal)).count()
+    }
+    fn change(&mut self, change: Change) -> Option<()> {
+        match change {
+            Change::Teach(e) => {
+                self.examples.retain(|v| v.unknown != e.unknown);
+                self.examples.push(e);
+            }
+            Change::Forget => {
+                self.examples.pop()?;
+            }
+            Change::Save(v) => self.saved = Some(v),
+            Change::Use(v)
+                if self.saved == Some(v) && self.active != v && self.failures(v) == 0 =>
+            {
+                self.prior = Some(self.active);
+                self.active = v;
+            }
+            Change::Undo => self.active = self.prior.take()?,
+            _ => return None,
+        }
+        self.generation = self.generation.checked_add(1)?;
+        Some(())
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct Book {
+    path: Option<PathBuf>,
+    pub(super) rules: Rules,
+    pub(super) unavailable: bool,
+}
+
+fn read(path: &Path) -> Option<Rules> {
+    let file = match File::open(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Rules::default()),
+        other => other.ok()?,
+    };
+    let mut bytes = Vec::new();
+    file.take(4097).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 4096 {
+        return None;
+    }
+    let rules: Rules = serde_json::from_slice(&bytes).ok()?;
+    (rules.evaluator == *ORDER_REVISION && rules.examples.len() <= 4 && rules.generation > 0)
+        .then_some(rules)
+}
+
+impl Book {
+    pub(crate) fn load() -> Self {
+        let path = if cfg!(test) {
+            None
+        } else {
+            crate::prefs::prefs_path().map(|p| p.with_file_name("monitor-order.json"))
+        };
+        Self::open(path)
+    }
+
+    pub(crate) fn open(path: Option<PathBuf>) -> Self {
+        let rules = path.as_deref().and_then(read);
+        Self {
+            path,
+            unavailable: rules.is_none(),
+            rules: rules.unwrap_or_default(),
+        }
+    }
+
+    pub(super) fn write(&self, change: Change) -> Option<Self> {
+        let path = self.path.as_ref()?;
+        let mut next = self.clone();
+        next.rules.change(change)?;
+        fs::create_dir_all(path.parent()?).ok()?;
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path.with_extension("lock"))
+            .ok()?;
+        lock.try_lock().ok()?;
+        if self.unavailable || read(path)? != self.rules {
+            return None;
+        }
+        let bytes = serde_json::to_vec(&next.rules).ok()?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
+        let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), stamp));
+        let mut f = File::create_new(&temp).ok()?;
+        if f.write_all(&bytes)
+            .and_then(|_| f.sync_all())
+            .and_then(|_| fs::rename(&temp, path))
+            .is_err()
+        {
+            let _ = fs::remove_file(temp);
+            return None;
+        }
+        Some(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn examples_gate_activation_and_old_writers_cannot_replace_a_newer_binding() {
+        let dir = std::env::temp_dir().join(format!("alan-order-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("test.json");
+        let open = || Book::open(Some(path.clone()));
+        let initial = open();
+        let draft = initial.write(Change::Save(true)).unwrap();
+        assert!(!open().rules.active);
+        assert!(initial.write(Change::Use(true)).is_none());
+        let lesson = |reverse| {
+            Change::Teach(Example {
+                unknown: [false, true],
+                reverse,
+            })
+        };
+        let blocked = draft.write(lesson(false)).unwrap();
+        assert!(blocked.write(Change::Use(true)).is_none());
+        let taught = blocked.write(lesson(true)).unwrap();
+        assert_eq!(taught.rules.failures(false), 1);
+        let active = taught.write(Change::Use(true)).unwrap();
+        assert_eq!(active, open());
+        assert!(open().rules.active);
+        open().write(Change::Undo).unwrap();
+        assert!(!open().rules.active);
+        assert!(active.write(Change::Undo).is_none());
+        fs::write(&path, "future").unwrap();
+        assert!(open().unavailable);
+        assert!(open().write(Change::Save(false)).is_none());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "future");
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

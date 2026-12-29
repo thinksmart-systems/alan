@@ -6,7 +6,7 @@ use crate::{
     desktop::{
         agents_monitor::{
             AgentEntry, AgentSource, AgentState, MonitorFilter, MonitorSummary, apply_delegation,
-            filter_agents, project_agents,
+            filter_agents,
         },
         hint,
     },
@@ -358,7 +358,7 @@ pub(crate) fn monitor_content(store: Store, id: u64) -> View {
     let active_filter = store.desktop.monitor_filter;
     let detail = store.desktop.monitor_detail;
     let all_entries = computed(move || {
-        let mut entries = store.instances.with(|list| project_agents(list));
+        let mut entries = super::order::entries(store);
         for e in &mut entries {
             if e.display_title() == e.path_badge
                 && let Some(label) = store.agent_project_label(&e.instance_key, &e.agent_path)
@@ -467,7 +467,7 @@ pub(crate) fn monitor_content(store: Store, id: u64) -> View {
         !show_detail.get()
             && store.desktop.monitor_order.with(|detail| match detail {
                 Some(pair) => all_entries.with(|rows| pair.choosing(rows)),
-                None => visible.with(|rows| rows.len() > 1),
+                None => !visible.with(Vec::is_empty),
             })
     });
     let list_y = stored(0f32);
@@ -550,6 +550,7 @@ pub(crate) fn monitor_content(store: Store, id: u64) -> View {
         .gap(px(0.))
         .child(header)
         .child(divider_h())
+        .child(super::order::binding(store, all_entries))
         .child(super::order::panel(store, all_entries))
         .child(
             row()
@@ -570,6 +571,8 @@ mod tests {
 
     fn sample_entry(source: AgentSource, state: AgentState, preview: &str) -> AgentEntry {
         AgentEntry {
+            personal: false,
+            effects: None,
             stream: None,
             parent: None,
             instance_key: "boot-1".into(),

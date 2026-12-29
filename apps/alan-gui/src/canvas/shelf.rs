@@ -743,6 +743,7 @@ mod tests {
                         status: "running".into(),
                     });
                     inst.snap.peers.push(Peer {
+                        continuity: None,
                         external_progress: None,
                         path,
                         activity: Activity::Running,

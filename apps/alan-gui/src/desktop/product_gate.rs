@@ -79,6 +79,7 @@ fn observe_update_transfer() -> anyhow::Result<()> {
 }
 
 pub(super) fn inspect_order(instances: Vec<Instance>, reason: &str, expected: [&str; 2]) {
+    let live = reason == "Agent path in text order";
     let original_label = instances[0].project_name.clone();
     let activity = instances[0].snap.activity;
     let focus = instances[0].key().to_owned();
@@ -144,6 +145,22 @@ pub(super) fn inspect_order(instances: Vec<Instance>, reason: &str, expected: [&
         assert!(trace.contains("Queue unavailable"));
     }
     back(&mut h);
+    let trial = find_press(&mut h, "Try order", 0);
+    let start = Instant::now();
+    trial(&mut h);
+    let back = find_press(&mut h, "Back", 0);
+    let result = rendered(&mut h);
+    if live {
+        assert!(trace.contains("Tool effects r"), "{trace}");
+        assert!(
+            result.contains("1 → 1") && result.contains("2 → 2"),
+            "{result}"
+        );
+        eprintln!("Monitor scoped Host trial {:?}", start.elapsed());
+    } else {
+        assert!(result.contains("Built-in order kept"), "{result}");
+    }
+    back(&mut h);
     let ask = find_press(&mut h, "Ask Alan", 0);
     assert_eq!(rendered(&mut h), before);
     ask(&mut h);
@@ -165,7 +182,14 @@ pub(super) fn inspect_order(instances: Vec<Instance>, reason: &str, expected: [&
             assert_eq!(data["revision"], agents_monitor::ORDER_REVISION.as_str());
             assert_eq!(data["rust"], agents_monitor::ORDER_SOURCE);
             assert_eq!(data["captured_order"].as_array().unwrap().len(), 2);
-            assert_eq!(data["external_outcomes"], "unavailable");
+            assert_eq!(
+                data["external_outcomes"],
+                if live {
+                    "tracked_tool_flags_only"
+                } else {
+                    "unavailable"
+                }
+            );
             assert!(!refs[0].reference.contains("Continue?"));
             chips.remove_reference(&attached, refs[0].id);
             assert!(!chips.has_any(&attached));
@@ -184,7 +208,11 @@ pub(super) fn inspect_order(instances: Vec<Instance>, reason: &str, expected: [&
         reason,
         "rank ",
         " pending",
-        "External outcomes are unavailable",
+        if live {
+            "tracked Tool effects"
+        } else {
+            "External outcomes are unavailable"
+        },
         "Monitor v1",
         "AgentEntry::order_against",
         "matches live order",
@@ -381,4 +409,157 @@ pub(super) fn find_press(
         let core = h.core_mut();
         assert!(core.component_event(target, EventKind::Press, &EventPayload::None));
     }
+}
+
+fn show_monitor(store: Store) -> View {
+    let show = signal(false);
+    on_host_event("inspect", move |_| show.set(true));
+    view().child(when(
+        move || show.get(),
+        move || island::monitor_content(store, 1),
+    ))
+}
+
+#[test]
+fn inspect_one_row_attaches_only_that_selection_without_a_comparison() {
+    let (mut h, (store, mut intents)) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        store
+            .instances
+            .set(vec![crate::agent_bridge::tests::mock_live_instance(
+                "one", "/agent/2", "/agent/2",
+            )]);
+        store.focus.set(Some("one".into()));
+        store.draft.set("What changed here?".into());
+        (show_monitor(store), (store, store.record_intents()))
+    });
+    h.core_mut().host_event("inspect", &serde_json::Value::Null);
+    for label in ["Why?", "Ask Alan", "Attach to draft"] {
+        super::tests::press_text(&mut h, label, 0, 1);
+    }
+    h.with_agent(move |_| {
+        assert_eq!(store.draft.get(), "What changed here?");
+        store.composer_chips.with(|chips| {
+            let refs = chips.references("agent:one:/agent/2");
+            let data: serde_json::Value =
+                serde_json::from_str(refs[0].reference.lines().nth(1).unwrap()).unwrap();
+            assert_eq!(data["captured_order"].as_array().unwrap().len(), 1);
+            assert!(data["decision"].is_null());
+            assert_eq!(data["captured_order"][0]["unfiltered_position"], 1);
+            assert!(
+                data["coverage"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Selected rows only")
+            );
+        });
+    });
+    assert!(intents.try_recv().is_err());
+}
+
+#[test]
+fn inspect_modify_trial_preserves_decisions_and_restores_the_local_order() {
+    use crate::desktop::island::order::Book;
+    let dir = std::env::temp_dir().join(format!("alan-trial-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("local.json");
+    let book = Book::open(Some(path.clone()));
+    let (mut h, (store, mut intents)) = nsh_ui_sdk::AgentCoreHarness::mount_with(move || {
+        let store = Store::new();
+        let row = |key: &str, outcome: &str| {
+            let mut i = crate::agent_bridge::tests::mock_live_instance(key, "/agent/2", "/agent/2");
+            i.project_name = Some(key.into());
+            i.snap.census_complete = true;
+            i.snap.observed = Some(Instant::now());
+            i.snap.requests_complete = true;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let data = serde_json::json!({"version":1,"runtime":{"boot_id":key,"pid":2,"backend":"local","recovered":false,
+                "effects":{"revision":2,"count":1,"operations":[{"id":"ef-00000000-0000-4000-8000-000000000001","outcome":outcome}]}},
+                "completed":0,"failed":0,"unresolved":0,"has_work":false,"pending":[],"observed_at":now});
+            i.snap.continuity = alan_agent_protocol::continuity::Observation::parse(
+                data.to_string().as_bytes(),
+                key,
+                "/agent/2",
+            );
+            i
+        };
+        let mut a = row("Alpha", "failed");
+        a.snap
+            .requests
+            .push(crate::model::PendingRequest::from_files(
+                "1",
+                "confirmation",
+                "private",
+                "{}",
+            ));
+        store.instances.set(vec![a, row("Beta", "unknown")]);
+        store.focus.set(Some("Alpha".into()));
+        store.draft.set("keep writing".into());
+        store.desktop.monitor_rules.set(book);
+        (show_monitor(store), (store, store.record_intents()))
+    });
+    let press =
+        |h: &mut nsh_ui_sdk::AgentCoreHarness, label| super::tests::press_text(h, label, 0, 1);
+    h.core_mut().host_event("inspect", &serde_json::Value::Null);
+    let check = |h: &mut nsh_ui_sdk::AgentCoreHarness, winner: &'static str| {
+        h.with_agent(move |_| {
+            let rows = island::order::entries(store);
+            assert_eq!(rows[0].instance_key, winner);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(
+                agents_monitor::MonitorSummary::from_entries(&rows).needs_you,
+                1
+            );
+            assert_eq!(store.draft.get(), "keep writing");
+            assert_eq!(store.focus.get().as_deref(), Some("Alpha"));
+        })
+    };
+    let start = Instant::now();
+    press(&mut h, "Why?");
+    press(&mut h, "Pick");
+    press(&mut h, "Try order");
+    let edit = find_press(&mut h, "Try built-in", 0);
+    let first = start.elapsed();
+    let changed = Instant::now();
+    edit(&mut h);
+    let restore = find_press(&mut h, "Try unknown first", 0);
+    let edited = changed.elapsed();
+    restore(&mut h);
+    // NSH retains unchanged controls. Ask for the full platform frame
+    // before locating buttons that did not change in the last diff.
+    h.core_mut().remount();
+    let teach = find_press(&mut h, "B first", 0);
+    eprintln!("Monitor selection to diff {first:?}, edit to diff {edited:?}");
+    assert!(first < Duration::from_secs(2) && edited < Duration::from_secs(1));
+    teach(&mut h);
+    h.core_mut().remount();
+    press(&mut h, "Save revision");
+    let apply = find_press(&mut h, "Use here", 0);
+    check(&mut h, "Alpha");
+    apply(&mut h);
+    check(&mut h, "Beta");
+    let json = std::fs::read_to_string(&path).unwrap();
+    assert!(!json.contains("Alpha") && !json.contains("ef-") && !json.contains("private"));
+    let reopen = Book::open(Some(path));
+    h.with_agent(move |_| {
+        store.desktop.monitor_rules.set(reopen);
+        store
+            .instances
+            .update(|list| list[1].snap.census_complete = false);
+    });
+    check(&mut h, "Alpha");
+    h.with_agent(move |_| {
+        store
+            .instances
+            .update(|list| list[1].snap.census_complete = true)
+    });
+    check(&mut h, "Beta");
+    h.core_mut().remount();
+    press(&mut h, "Undo order");
+    check(&mut h, "Alpha");
+    assert!(intents.try_recv().is_err());
+    std::fs::remove_dir_all(dir).unwrap();
 }

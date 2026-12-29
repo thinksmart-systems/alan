@@ -1,0 +1,277 @@
+//! Try the same key on the frozen Monitor list and the user's examples.
+use super::book::{Change, Example};
+use super::*;
+use crate::desktop::agents_monitor::{AgentState, project_agents};
+use crate::state::Link;
+use alan_agent_protocol::continuity::Effects;
+
+#[derive(Clone, PartialEq)]
+pub(super) struct Input {
+    boot: String,
+    path: String,
+    label: String,
+    state: AgentState,
+    pending: usize,
+    requests_complete: bool,
+    position: usize,
+    personal: bool,
+    effects: Option<Effects>,
+    unknown: bool,
+}
+
+const LIMIT: usize = 128;
+
+pub(super) fn capture(rows: &[AgentEntry]) -> Vec<Input> {
+    if rows.len() > LIMIT {
+        return vec![];
+    }
+    let mut order: Vec<_> = rows.iter().enumerate().collect();
+    order.sort_by(|(_, a), (_, b)| a.builtin(b).0);
+    order
+        .into_iter()
+        .map(|(i, row)| Input {
+            position: i + 1,
+            requests_complete: row.evidence.complete,
+            boot: row.instance_key.clone(),
+            path: row.agent_path.clone(),
+            label: row.instance_label.clone(),
+            state: row.state,
+            pending: row.pending_requests,
+            personal: row.personal,
+            effects: row.effects.clone(),
+            unknown: row.unknown(),
+        })
+        .collect()
+}
+
+pub(in crate::desktop) fn entries(store: Store) -> Vec<AgentEntry> {
+    let active = store.desktop.monitor_rules.with(|b| b.rules.active);
+    store.instances.with(|list| {
+        let mut rows = project_agents(list);
+        if rows.len() > LIMIT
+            || list.iter().filter(|i| i.link == Link::Live).any(|i| {
+                !i.snap_current()
+                    || !i.snap.census_complete
+                    || i.snap.child_issue.is_some()
+                    || !crate::activity::fresh(i.snap.observed)
+            })
+        {
+            return rows;
+        }
+        for row in &mut rows {
+            let Some(inst) = list
+                .iter()
+                .find(|i| i.link == Link::Live && i.key() == row.instance_key)
+            else {
+                continue;
+            };
+            let snap = &inst.snap;
+            let obs = if snap.agent == row.agent_path {
+                snap.continuity.as_ref()
+            } else if crate::activity::fresh(snap.peers_observed) {
+                snap.peers
+                    .iter()
+                    .find(|p| p.path == row.agent_path)
+                    .and_then(|p| p.continuity.as_ref())
+            } else {
+                None
+            };
+            row.effects = obs
+                .and_then(|o| o.effects(crate::worker::HEARTBEAT * 3))
+                .cloned();
+        }
+        if active && rows.iter().all(|row| row.effects.is_some()) {
+            for row in &mut rows {
+                row.personal = true
+            }
+            rows.sort_by(|a, b| a.order_against(b).0);
+        }
+        rows
+    })
+}
+
+fn persist(store: Store, base: &Book, change: Change, snapshot: Option<&OrderInspection>) {
+    let book = store.desktop.monitor_rules;
+    if !book.with_untracked(|b| b == base)
+        || snapshot.is_some_and(|s| {
+            !store
+                .desktop
+                .monitor_order
+                .with_untracked(|v| v.as_ref() == Some(s))
+                || !untracked(|| s.current(&entries(store)))
+        })
+    {
+        store
+            .toast
+            .set(Some(("Inputs changed. Inspect again.".into(), false)));
+    } else if let Some(next) = base.write(change) {
+        let changed = next.rules.active != base.rules.active;
+        book.set(next);
+        if changed {
+            store.desktop.monitor_order.set(None)
+        }
+    } else {
+        store.toast.set(Some((
+            "Could not save. Check permissions or reopen after another edit.".into(),
+            false,
+        )));
+    }
+}
+
+pub(in crate::desktop::island) fn binding(store: Store, rows: Memo<Vec<AgentEntry>>) -> View {
+    view().child(dynamic(move || {
+        let book = store.desktop.monitor_rules.get();
+        let rules = &book.rules;
+        if book.unavailable {
+            return view().child(caption(
+                "Built-in · local preferences unavailable or incompatible",
+            ));
+        }
+        if !rules.active && rules.prior.is_none() {
+            return view();
+        }
+        let label = if !rules.active {
+            "Built-in"
+        } else if rows.with(|r| r.first().is_some_and(|e| e.personal)) {
+            "Unknown first"
+        } else {
+            "Built-in · missing evidence"
+        };
+        row()
+            .items_center()
+            .gap(px(5.))
+            .child(caption(label))
+            .child(button_sized(
+                "Undo order",
+                Tone::Plain,
+                BtnSize::Xs,
+                move || persist(store, &book, Change::Undo, None),
+            ))
+    }))
+}
+
+fn name(personal: bool) -> &'static str {
+    if personal {
+        "Unknown first"
+    } else {
+        "Built-in"
+    }
+}
+
+impl OrderInspection {
+    fn index(&self, entry: &AgentEntry) -> Option<usize> {
+        self.frame
+            .iter()
+            .position(|r| r.boot == entry.instance_key && r.path == entry.agent_path)
+    }
+    pub(super) fn captured_position(&self, entry: &AgentEntry) -> Option<usize> {
+        self.index(entry).map(|i| self.frame[i].position)
+    }
+    fn example(&self, first: bool) -> Option<Example> {
+        let a = self.index(&self.first)?;
+        let b = self.index(self.second.as_ref()?)?;
+        Some(Example {
+            unknown: [self.frame[a.min(b)].unknown, self.frame[a.max(b)].unknown],
+            reverse: first != (a < b),
+        })
+    }
+    pub(super) fn trial(&self, store: Store, rows: Memo<Vec<AgentEntry>>) -> View {
+        let snapshot = self.clone();
+        let choice = signal(!self.first.personal);
+        view().child(dynamic(move || {
+            let book = store.desktop.monitor_rules.get();
+            let rules = &book.rules;
+            let personal = choice.get();
+            let mut body = column()
+                .gap(px(6.))
+                .child(small("All rows · this device’s Monitor only"));
+            if snapshot.frame.is_empty() || snapshot.frame.iter().any(|r| r.effects.is_none()) {
+                return body.child(caption("Built-in order kept. Need recent, complete Tool effects for every row and at most 128 rows."));
+            }
+            let mut order: Vec<_> = (0..snapshot.frame.len()).collect();
+            order.sort_by_key(|&i| !promote(personal, snapshot.frame[i].unknown));
+            let failures = rules.failures(personal);
+            let current = rows.with(|r| snapshot.current(r));
+            let control = |label: &'static str, change: Change| {
+                let base = book.clone();
+                let snap = snapshot.clone();
+                button_sized(label, Tone::Plain, BtnSize::Xs, move || {
+                    persist(store, &base, change, Some(&snap))
+                })
+            };
+            body = body
+                .child(
+                    row()
+                        .gap(px(6.))
+                        .child(small(name(personal)))
+                        .child(button_sized(
+                            if personal {
+                                "Try built-in"
+                            } else {
+                                "Try unknown first"
+                            },
+                            Tone::Plain,
+                            BtnSize::Xs,
+                            move || choice.set(!personal),
+                        )),
+                )
+                .child(caption(format!(
+                    "{} examples · {failures} failed",
+                    rules.examples.len()
+                )));
+            if current && !book.unavailable {
+                let mut actions = row().gap(px(5.));
+                if rules.saved != Some(personal) {
+                    actions = actions.child(control("Save revision", Change::Save(personal)));
+                } else if failures == 0 && rules.active != personal {
+                    actions = actions.child(control("Use here", Change::Use(personal)));
+                } else {
+                    actions = actions.child(caption("Saved"))
+                }
+                if !rules.examples.is_empty() {
+                    actions = actions.child(control("Forget last", Change::Forget))
+                }
+                body = body.child(actions);
+                if let (Some(a), Some(b)) = (snapshot.example(true), snapshot.example(false)) {
+                    body = body
+                        .child(caption("Save expected order for these flags"))
+                        .child(
+                            row()
+                                .gap(px(5.))
+                                .child(control("A first", Change::Teach(a)))
+                                .child(control("B first", Change::Teach(b))),
+                        );
+                }
+            } else {
+                body = body.child(caption("Preview only · check inputs and preferences"))
+            }
+            body = body.child(caption("Built-in → trial · tracked Tool effects"));
+            for (to, i) in order.into_iter().enumerate() {
+                let r = &snapshot.frame[i];
+                let mark = if snapshot.index(&snapshot.first) == Some(i) {
+                    "A · "
+                } else if snapshot
+                    .second
+                    .as_ref()
+                    .is_some_and(|b| snapshot.index(b) == Some(i))
+                {
+                    "B · "
+                } else {
+                    ""
+                };
+                body = body.child(
+                    small(format!(
+                        "{mark}{} → {} · {} {} · {}",
+                        i + 1,
+                        to + 1,
+                        r.label,
+                        r.path,
+                        if r.unknown { "unknown" } else { "none unknown" }
+                    ))
+                    .selectable(true),
+                );
+            }
+            body
+        }))
+    }
+}

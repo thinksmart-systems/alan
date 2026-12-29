@@ -12,7 +12,7 @@ use crate::{
 use alan_agent_protocol::UiQueueSnapshot;
 
 mod evidence;
-mod ordering;
+pub(super) mod ordering;
 
 pub(super) const ORDER_SOURCE: &str = include_str!("agents_monitor/ordering.rs");
 pub(super) const ORDER_PATH: &str = "apps/alan-gui/src/desktop/agents_monitor/ordering.rs";
@@ -109,6 +109,8 @@ impl AgentState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AgentEntry {
+    pub(super) effects: Option<alan_agent_protocol::continuity::Effects>,
+    pub(super) personal: bool,
     pub instance_key: String,
     pub instance_label: String,
     pub short_id: String,
@@ -173,6 +175,7 @@ impl AgentEntry {
             &self.first_request_id,
             &self.title,
             &self.instance_label,
+            self.personal,
             self.source.label(),
             self.queue_paused,
         ));
@@ -462,6 +465,8 @@ fn build_entry(inst: &Instance, agent_path: &str, proc_title: &str) -> AgentEntr
     };
 
     AgentEntry {
+        personal: false,
+        effects: None,
         instance_key: inst.key().to_string(),
         instance_label: inst.label(),
         short_id: inst.candidate.short_id(),

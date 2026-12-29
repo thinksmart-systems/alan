@@ -42,12 +42,16 @@ pub(super) fn preview(store: Store, page: Signal<Page>) {
     }
 }
 
-fn inputs(entry: &AgentEntry) -> Value {
+fn inputs(snapshot: &OrderInspection, entry: &AgentEntry) -> Value {
     json!({
         "boot": entry.instance_key, "agent": entry.agent_path,
+        "unfiltered_position":snapshot.captured_position(entry),
         "instance": entry.instance_label, "state": entry.state.label(),
         "rank": entry.state.priority_rank(), "pending": entry.pending_requests,
         "requests_complete": entry.evidence.complete,
+        "effect_revision":entry.effects.as_ref().map(|e|e.revision()),
+        "unknown_tool_effect":entry.effects.as_ref().map(|_|entry.unknown()),
+        "unknown_first":entry.personal,
     })
 }
 
@@ -57,33 +61,38 @@ pub(super) fn review(
     target: Destination,
     page: Signal<Page>,
 ) -> View {
-    let Some(second) = snapshot.second.as_ref() else {
-        return view();
-    };
+    let selected = std::iter::once(&snapshot.first)
+        .chain(snapshot.second.as_ref())
+        .collect::<Vec<_>>();
+    let decision = snapshot
+        .second
+        .as_ref()
+        .map(|b| snapshot.first.order_against(b).1);
     // Whitelist the displayed facts. AgentEntry also carries private previews.
     let data = json!({
         "definition": "monitor.order", "revision": ORDER_REVISION.as_str(),
         "build": provenance(), "path": ORDER_PATH, "rust": ORDER_SOURCE,
-        "captured_order": [inputs(&snapshot.first), inputs(second)],
-        "decision": snapshot.first.order_against(second).1,
-        "external_outcomes": "unavailable",
+        "captured_order": selected.iter().map(|r|inputs(&snapshot,r)).collect::<Vec<_>>(),
+        "coverage":"Selected rows only. Positions are before filtering. Other rows and later updates are not included.",
+        "decision": decision,
+        "external_outcomes": if selected.iter().all(|e|e.effects.is_some()) {"tracked_tool_flags_only"}else{"unavailable"},
     })
     .to_string();
-    let payload = format!("Monitor comparison (frozen data, no live access)\n{data}");
+    let payload = format!("Monitor selection (frozen data, no live access)\n{data}");
     if payload.len() > 16384 {
         return view().child(small("Comparison exceeds 16 KiB. Nothing attached."));
     }
     let id = digest(&payload);
     let recipient = format!("{} · {} · boot {}", target.label, target.agent, target.boot);
     let tip = format!(
-        "Frozen Monitor comparison · {}\n{} {}\n{} {}",
+        "Frozen Monitor selection · {} · {} row(s)",
         &id[..8],
-        snapshot.first.instance_label,
-        snapshot.first.agent_path,
-        second.instance_label,
-        second.agent_path
+        selected.len()
     );
-    let pair = column().child(facts(&snapshot.first)).child(facts(second));
+    let mut pair = column();
+    for entry in selected {
+        pair = pair.child(facts(entry))
+    }
     let attach = move || {
         let current = store
             .desktop
@@ -114,19 +123,28 @@ pub(super) fn review(
         });
         store.toast.set(Some((
             if added {
-                "Comparison attached to draft"
+                "Selection attached to draft"
             } else {
-                "Comparison already attached"
+                "Selection already attached"
             }
             .into(),
             false,
         )));
         page.set(Page::Summary);
     };
-    column().gap(px(6.)).min_w(px(0.))
+    column()
+        .gap(px(6.))
+        .min_w(px(0.))
         .child(small(format!("Draft for {recipient}")).selectable(true))
         .child(pair)
-        .child(caption("Sending later shares both rows and built-in Rust source with this Agent and its model."))
-        .child(button_sized("Attach to draft", Tone::Plain, BtnSize::Xs, attach))
+        .child(caption(
+            "Sending later shares selected facts and Rust source with this Agent and its model.",
+        ))
+        .child(button_sized(
+            "Attach to draft",
+            Tone::Plain,
+            BtnSize::Xs,
+            attach,
+        ))
         .child(mono_small(data).selectable(true))
 }
