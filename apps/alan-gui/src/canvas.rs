@@ -60,6 +60,13 @@ fn submit_composer_or_slash(store: Store, steer: bool) {
     if !store.composer_in_view(None) {
         return;
     }
+    if store.with_focused_untracked(|i| i.link == Link::Live && !i.snap_current()) == Some(true) {
+        store.toast.set(Some((
+            "Draft kept. Send again when this Agent is ready.".into(),
+            false,
+        )));
+        return;
+    }
     let draft = store.draft.get_untracked();
     if !draft.trim().is_empty() {
         let domain = store.active_memory_domain();
@@ -304,7 +311,6 @@ pub(crate) fn register_canvas_controls(store: Store) {
 
 pub fn render(store: Store, reading_position: Signal<Option<f32>>) -> View {
     let has_target = move || store.has_focused() || store.focused_project().is_some();
-    let show_dock = move || has_target() && store.stage_tab.get() == StageTab::Conversation;
 
     view()
         .flex()
@@ -328,94 +334,6 @@ pub fn render(store: Store, reading_position: Signal<Option<f32>>) -> View {
             move || has_target() && store.stage_tab.get() == StageTab::Usage,
             move || crate::inspector::render_usage(store),
         ))
-        .child(when(show_dock, move || dock(store)))
-}
-
-fn calm_sibling_status(raw: &str) -> String {
-    let trimmed = raw.trim();
-    match trimmed.to_ascii_lowercase().as_str() {
-        "" | "idle" | "sleeping" => String::new(),
-        "switching" | "attaching" | "starting" | "starting…" | "starting..." => {
-            "Connecting…".into()
-        }
-        "working" | "running" | "busy" => "Working…".into(),
-        "needs you" | "yield" | "paused" | "waiting" => "Waiting for approval".into(),
-        "disconnected" | "lost" => "Disconnected".into(),
-        "exited" => "Exited".into(),
-        "unavailable" => "Unavailable".into(),
-        "error" | "paused_error" | "failed" => "Attention needed".into(),
-        _ => {
-            let mut chars = trimmed.chars();
-            match chars.next() {
-                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
-                None => String::new(),
-            }
-        }
-    }
-}
-
-/// Read-only projection for a second Agent tile when another Agent tile owns
-/// the live composer; preserves messages and any unsent draft without a ghost toolbar.
-pub(crate) fn sibling_view(
-    height: impl Fn(&str) -> Points + Copy + 'static,
-    reading_position: Option<f32>,
-    messages: impl Fn() -> Vec<Message> + Copy + 'static,
-    status: impl Fn() -> String + Copy + 'static,
-    draft: impl Fn() -> String + Copy + 'static,
-    live: impl Fn() -> String + Copy + 'static,
-    activate: impl Fn() + Copy + 'static,
-) -> View {
-    let has_draft = move || !draft().trim().is_empty();
-    let draft_height = move || height(&draft());
-    let draft_preview = when(has_draft, move || {
-        reading(
-            column().gap(px(0.)).pb(px(10.)).child(
-                composer_frame().child(
-                    composer_text().pb(px(8.)).child(
-                        view()
-                            .h(draft_height)
-                            .overflow_hidden()
-                            .child(text(draft).text_size(px(ts::READING)).text_color(ink::text)),
-                    ),
-                ),
-            ),
-        )
-    });
-    let status_label = move || calm_sibling_status(&status());
-    // Clamping a shorter preview must not overwrite the live reading position.
-    let preview = reading_scroll(element_ref(), signal(reading_position), false);
-    column()
-        .flex_1()
-        .min_h(px(0.))
-        .gap(px(0.))
-        .on_press(activate)
-        .child(
-            preview.flex_1().min_h(px(0.)).child(reading(
-                column()
-                    .py(px(12.))
-                    .gap(px(12.))
-                    .child(when(
-                        move || messages().is_empty() && status_label().is_empty(),
-                        crate::desktop::empty_conversation,
-                    ))
-                    .child(when(
-                        move || messages().is_empty() && !status_label().is_empty(),
-                        move || {
-                            column()
-                                .pt(px(96.))
-                                .items_center()
-                                .child(small(status_label))
-                        },
-                    ))
-                    .child(each(
-                        move || messages().into_iter().enumerate().collect::<Vec<_>>(),
-                        |(n, m): &(usize, Message)| (*n, content_hash(m)),
-                        |m, _| message_row(m.get().1, None),
-                    ))
-                    .child(body(live)),
-            )),
-        )
-        .child(draft_preview)
 }
 
 /// Centered reading column (`max_w 776px`).
@@ -530,39 +448,47 @@ fn stage_conversation(store: Store, position: Signal<Option<f32>>) -> View {
         .flex_col()
         .flex_1()
         .min_h(px(0.0))
-        .child(
-            reading_scroll(end, position, store.reading.jump.get_untracked().is_some())
-                .flex_1()
-                .min_h(px(0.0))
-                .child(reading(
-                    column()
-                        .gap(px(16.0))
-                        .py(px(12.0))
-                        .child(when(
-                            move || !has_focus() && has_project(),
-                            move || project_launchpad(store),
-                        ))
-                        .child(when(has_focus, move || {
-                            column()
-                                .gap(px(0.))
-                                .child(lost_banner(store))
-                                .child(notice_banner(store))
-                                .child(when(
-                                    move || is_empty.get(),
-                                    crate::desktop::empty_conversation,
-                                ))
-                                .child(when(
-                                    move || !is_empty.get(),
-                                    move || {
-                                        column()
-                                            .gap(px(0.))
-                                            .child(transcript(store))
-                                            .child(handoff_receipt(store))
-                                    },
-                                ))
-                        })),
-                )),
-        )
+        .child(when(
+            move || is_empty.get(),
+            move || {
+                column()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .gap(px(0.))
+                    .child(reading(
+                        column()
+                            .gap(px(0.))
+                            .child(lost_banner(store))
+                            .child(notice_banner(store)),
+                    ))
+                    .child(crate::desktop::empty_conversation())
+            },
+        ))
+        .child(when(
+            move || !is_empty.get(),
+            move || {
+                reading_scroll(end, position, store.reading.jump.get_untracked().is_some())
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .child(reading(
+                        column()
+                            .gap(px(16.0))
+                            .py(px(12.0))
+                            .child(when(
+                                move || !has_focus() && has_project(),
+                                move || project_launchpad(store),
+                            ))
+                            .child(when(has_focus, move || {
+                                column()
+                                    .gap(px(0.))
+                                    .child(lost_banner(store))
+                                    .child(notice_banner(store))
+                                    .child(transcript(store))
+                                    .child(handoff_receipt(store))
+                            })),
+                    ))
+            },
+        ))
         .child(jump_to_latest)
 }
 

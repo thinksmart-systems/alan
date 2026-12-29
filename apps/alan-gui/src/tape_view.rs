@@ -176,8 +176,18 @@ fn edit_command(store: Store, scope: &str, index: usize) -> Result<(), &'static 
 }
 
 pub fn render(store: Store) -> View {
-    let filter_parts = use_part::<TabsParts>(ids::STAGE_TAPE_FILTER);
-    let rollback_parts = use_part::<ButtonParts>(ids::STAGE_ROLLBACK);
+    let filter_parts = store
+        .desktop
+        .reading_tile
+        .is_none()
+        .then(|| use_part::<TabsParts>(ids::STAGE_TAPE_FILTER))
+        .flatten();
+    let rollback_parts = store
+        .desktop
+        .reading_tile
+        .is_none()
+        .then(|| use_part::<ButtonParts>(ids::STAGE_ROLLBACK))
+        .flatten();
     let expanded = store.viewport_tape_frame;
     let selected_checkpoint = signal::<Option<RollbackPreview>>(None);
     struct CancelRollbackOnDispose(Store, std::sync::Arc<std::sync::atomic::AtomicU64>);

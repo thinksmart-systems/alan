@@ -510,12 +510,21 @@ fn running_composer_steers_by_return_and_primary_press_without_changing_client_a
             .update(|i| i[0].snap.agent = "/agent/7".into());
         store.draft.set("stale".into());
     });
-    // Switching targets unmounts the old editor until the new snapshot arrives.
+    // The editor remains mounted while the new observation is pending.
+    // Return reaches it, but stale evidence cannot authorize sending.
     assert!(
-        !harness
+        harness
             .core_mut()
             .component_event(editor, EventKind::SubmitEditing, &draft_event())
     );
     assert!(intents.try_recv().is_err());
-    harness.with_agent(move |_| assert_eq!(store.draft.get(), "stale"));
+    harness.with_agent(move |_| {
+        assert_eq!(store.draft.get(), "stale");
+        assert!(
+            store
+                .toast
+                .get()
+                .is_some_and(|(text, _)| text.starts_with("Draft kept."))
+        );
+    });
 }

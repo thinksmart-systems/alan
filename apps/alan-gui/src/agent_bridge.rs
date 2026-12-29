@@ -288,8 +288,7 @@ fn focus_link(store: Store, focused: Option<&crate::state::Instance>) -> &'stati
         Some(i) => match &i.link {
             Link::Attaching => "attaching",
             Link::Lost(_) => "lost",
-            Link::Live if !i.snap_current() => "attaching",
-            Link::Live if i.snap.child_issue.is_some() => "lost",
+            Link::Live if i.snap_current() && i.snap.child_issue.is_some() => "lost",
             Link::Live => "live",
         },
         None if store.is_starting_selected_project() => "starting",

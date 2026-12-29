@@ -641,8 +641,9 @@ pub fn model_tool(
     draft: Option<u64>,
 ) -> View {
     use crate::settings::routing::{Selection, chooser};
+    let tile = draft.or(store.desktop.reading_tile);
     let selection = move || {
-        store.desktop.tile_model(draft).or_else(|| {
+        store.desktop.tile_model(tile).or_else(|| {
             if draft.is_some() {
                 return store
                     .routing
@@ -683,7 +684,7 @@ pub fn model_tool(
         }
         info
     };
-    let has_override = move || store.desktop.tile_model(draft).is_some();
+    let has_override = move || store.desktop.tile_model(tile).is_some();
     row()
         .gap(px(0.))
         .child(when(command, || {

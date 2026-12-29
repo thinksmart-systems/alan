@@ -891,7 +891,7 @@ mod composer_cache_tests {
             let store = Store::new();
             let rx = store.record_intents();
             crate::desktop::install(store);
-            (crate::canvas::composer::composer(store), (store, rx))
+            (crate::canvas::composer::composer(store, None), (store, rx))
         });
 
         harness.with_agent(move |_| {

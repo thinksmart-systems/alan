@@ -352,7 +352,9 @@ fn trigger(
 
 /// A single local strip. Only the selected panel is mounted, above the strip.
 pub(super) fn render(store: Store) -> impl IntoElement {
-    effect(move || store.refresh_memory_brief(store.active_memory_domain()));
+    if store.desktop.reading_tile.is_none() {
+        effect(move || store.refresh_memory_brief(store.active_memory_domain()));
+    }
     let steps = computed(move || {
         store
             .with_focused(|i| i.snap.plan.clone())
@@ -396,7 +398,9 @@ pub(super) fn render(store: Store) -> impl IntoElement {
     });
     let more = move || extra.get().is_some();
     let open = signal(None::<Panel>);
-    if let Some(stack) = use_layer_stack() {
+    if store.desktop.reading_tile.is_none()
+        && let Some(stack) = use_layer_stack()
+    {
         stack.register_layer_with_getter(
             "composer.activity",
             move || open.get_untracked().is_some(),

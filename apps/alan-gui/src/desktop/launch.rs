@@ -20,7 +20,16 @@ pub(super) fn render(store: Store, id: Id) -> View {
             .child(body(move || {
                 store.desktop.launch_preview(store, id).unwrap_or_default()
             }))
-            .child(small("Connecting to Alan…")),
+            .child(small(move || {
+                if store
+                    .with_focused(|i| i.link == Link::Attaching)
+                    .unwrap_or(false)
+                {
+                    "Connecting to Alan…"
+                } else {
+                    "Waiting for the first message…"
+                }
+            })),
     )
 }
 
