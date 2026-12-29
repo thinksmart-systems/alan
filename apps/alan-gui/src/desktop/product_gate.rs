@@ -239,6 +239,19 @@ fn project_attention_expands_read_only_and_drops_previous_project_details() {
             && switched.contains("Unread —"),
         "{switched}"
     );
+    // Only a fresh observation for the peer itself can fill this gap.
+    h.with_agent(move |_| {
+        store.instances.update(|items| {
+            let peer = &mut items[0].snap.peers[1];
+            peer.continuity = alan_agent_protocol::continuity::Observation::parse(
+                json!({"version":1, "runtime":{"boot_id":"boot","pid":4,"backend":"local","recovered":false},
+                    "completed":0,"failed":0,"unresolved":1,"uncertain":0,"has_work":false,
+                    "observed_at":1,"pending":["one"]}).to_string().as_bytes(),
+                "boot", &peer.path);
+        });
+    });
+    let observed = panel_text(&mut h, panel);
+    assert!(observed.contains("Verify 1+"), "{observed}");
     // An unbind followed by a bind at the same path gives the directory a
     // new project key. The previous Agent and pending request remain live.
     h.with_agent(move |_| {
@@ -264,7 +277,7 @@ fn project_attention_expands_read_only_and_drops_previous_project_details() {
     });
     let stale = panel_text(&mut h, panel);
     assert!(
-        stale.contains("Replies —") && stale.contains("Running —"),
+        stale.contains("Replies —") && stale.contains("Running —") && stale.contains("Verify —"),
         "{stale}"
     );
     assert!(intents.try_recv().is_err());

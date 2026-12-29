@@ -59,10 +59,18 @@ fn summarize(store: Store, project: &ProjectRecordDto, rows: &[AgentEntry]) -> S
             let current = i.snap_current();
             let focused = current && i.snap.agent == row.agent_path;
             let snap = &i.snap;
-            let (complete, observed) = if focused {
-                (snap.requests_complete, snap.observed)
+            let (complete, observed, observation) = if focused {
+                (
+                    snap.requests_complete,
+                    snap.observed,
+                    snap.continuity.as_ref(),
+                )
             } else if let Some(peer) = snap.peers.iter().find(|p| p.path == row.agent_path) {
-                (peer.requests_complete, snap.peers_observed)
+                (
+                    peer.requests_complete,
+                    snap.peers_observed,
+                    peer.continuity.as_ref(),
+                )
             } else {
                 result.partial = true;
                 continue;
@@ -82,7 +90,6 @@ fn summarize(store: Store, project: &ProjectRecordDto, rows: &[AgentEntry]) -> S
             if MonitorFilter::Running.matches(row) {
                 result.running.push(row.clone());
             }
-            let observation = snap.continuity.as_ref().filter(|_| focused);
             match observation.and_then(|o| o.needs_verification()) {
                 Some(true) => result.verify.push(row.clone()),
                 None => result.unchecked.push(row.clone()),
