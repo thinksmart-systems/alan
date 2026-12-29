@@ -94,6 +94,7 @@ pub struct MobileUiState {
     pub snapshot: MobileSnapshot,
     pub tape_by_agent: BTreeMap<String, Vec<TapeEntry>>,
     pub(crate) pairing_status: Option<String>,
+    pub(crate) pairing_in_progress: bool,
     pub pairing_token_draft: String,
     pub yield_drafts: BTreeMap<(String, String), String>,
     pub guidance_drafts: BTreeMap<String, String>,

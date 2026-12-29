@@ -155,6 +155,7 @@ impl AlanIosController {
             paired: self.paired_host.clone(),
             machines: Default::default(),
             selection: 0,
+            pairing_in_progress: false,
             history: self.history.clone(),
             host_label: self
                 .paired_host

@@ -135,7 +135,15 @@ async fn migration_simultaneous_progress_scoped_writes_wake_and_forget() {
     assert_eq!(failed.status_banner, draft.status_banner);
     assert_eq!(failed.transport_state, draft.transport_state);
     old(token(b));
+    let during = phone.until(|s| s.pairing_in_progress).await;
+    assert_eq!(during.host_label, initial.host_label);
+    assert_eq!(during.transport_state, initial.transport_state);
+    assert_eq!(
+        during.pairing_action_state(),
+        (String::new(), TransportState::Connecting)
+    );
     let s = phone.until(both).await;
+    assert!(!s.pairing_in_progress);
     assert_ne!(s.machines[0].label, s.machines[1].label);
     assert!(s.machines[0].progress[0].1.contains("mac test"));
     assert!(s.machines[1].progress[0].1.contains("cloud build"));

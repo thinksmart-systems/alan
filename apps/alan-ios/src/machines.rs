@@ -270,10 +270,10 @@ impl Machines {
         s.selection = self.selection;
         s.pairing_token_draft
             .clone_from(&pairing.pairing_token_draft);
-        if pairing.transport_state == TransportState::Connecting {
-            s.transport_state = TransportState::Connecting;
+        s.pairing_in_progress = pairing.transport_state == TransportState::Connecting;
+        if !s.pairing_in_progress {
+            s.pairing_status.clone_from(&pairing.status_banner);
         }
-        s.pairing_status.clone_from(&pairing.status_banner);
         if let Some(error) = &self.error {
             s.status_banner = Some(error.clone());
         }

@@ -480,6 +480,18 @@ pub fn manual_token_section(
     card
 }
 
+impl MobileUiState {
+    /// A new peer's handshake has no label yet. Keep the active peer's
+    /// connection independent so its workstreams remain usable.
+    pub(crate) fn pairing_action_state(&self) -> (String, TransportState) {
+        if self.pairing_in_progress {
+            (String::new(), TransportState::Connecting)
+        } else {
+            (self.host_label.clone(), self.transport_state.clone())
+        }
+    }
+}
+
 /// Reactive pairing / reconnect primary actions inside Settings & Hosts Sheet.
 /// Disables taps while `TransportState::Connecting` so users never double-scan.
 pub fn pairing_actions_section(
@@ -633,7 +645,8 @@ pub fn host_settings_sheet(
         &state.transport_state,
         state.status_banner.as_deref(),
     );
-    let pairing = pairing_actions_section(&state.host_label, &state.transport_state, on_action);
+    let (label, transport) = state.pairing_action_state();
+    let pairing = pairing_actions_section(&label, &transport, on_action);
     let token_snapshot = state.pairing_token_draft.clone();
     let manual = manual_token_section(
         false,

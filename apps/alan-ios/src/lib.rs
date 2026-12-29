@@ -264,6 +264,8 @@ pub fn AlanIosApp() -> impl IntoElement {
                 was_connecting,
                 &next_state,
                 active_sheet.get_untracked() == ActiveSheet::HostSettings
+                    && !next_state.pairing_in_progress
+                    && !manual_token_expanded.get_untracked()
                     && next_state.pairing_token_draft.is_empty(),
             );
             let _ = ui_state.try_set(next_state);
@@ -813,17 +815,19 @@ pub fn AlanIosApp() -> impl IntoElement {
                             )
                         },
                     );
+                    let pairing_state =
+                        computed(move || ui_state.with(MobileUiState::pairing_action_state));
                     let pairing_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
                     let pairing_cb = Arc::clone(&cb);
                     let pairing_slot = each(
                         move || {
-                            let val = chrome_memo.get();
+                            let val = pairing_state.get();
                             let r = pairing_rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             vec![(r, val)]
                         },
                         |(r, _)| *r,
                         move |entry, _| {
-                            let (_, (host_label, transport, _, _, _)) = entry.get();
+                            let (_, (host_label, transport)) = entry.get();
                             pairing_actions_section(&host_label, &transport, &pairing_cb)
                         },
                     );
