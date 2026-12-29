@@ -8,15 +8,21 @@ Select a passage in another view and choose **Reference in Alan…**. The passag
 
 ## What the layers know
 
-- NSH owns ordinary focus, text selection and input dispatch. [Upstream discussion](https://github.com/longbridge/nsh/issues/8885) concerns inspecting deeper native targets without activating them. The experiment works without that extension.
+- NSH owns ordinary focus, text selection and input dispatch. [Upstream discussion](https://github.com/longbridge/nsh/issues/8885) concerns inspecting deeper native targets without activating them. The [upstream response](https://github.com/longbridge/nsh/issues/8885#issuecomment-8179567008) declines a second cross-platform hit-test contract. Our selector requires no such extension.
 - [nsh-ui-sdk](https://github.com/realmorrisliu/nsh-ui-sdk/pull/44) clips ordered frames and exposes half-open item and gap spans. It knows nothing about conversations.
 - Alan owns scope, private labels, the bounded preview and the destination. A new tile uses the shared wrapper. Custom drawing still has a containing region. The Agent can investigate from the evidence under its existing grants. The captured number cannot identify a later occupant of a tile.
+
+### Development and release
+
+A development host can inspect [layout snapshots](https://github.com/longbridge/nsh/blob/ce167c4bad056fa1ea638a653cded08d867982ac/website/docs/testing-and-trace.md#L513) with `nsh test --attach`. Use this in a compatible `nsh run` or `nsh dev` session to compare measured frames after an edit. [Release builds cannot attach](https://github.com/longbridge/nsh/blob/ce167c4bad056fa1ea638a653cded08d867982ac/website/docs/testing-and-trace.md#L925-L928). The desktop does not enable a test server or send the tree to a model.
+
+An opaque third-party view could generate a control under a popover at runtime. A host rectangle cannot establish which inner control was in front when the user pointed. Offer the enclosing region or a selected passage, and ask for missing detail. The [follow-up](https://github.com/longbridge/nsh/issues/8885#issuecomment-8180104313) describes that limit as a design case. Revisit it with a reproducible shipped case if the fallback proves inadequate.
 
 ## Product checks
 
 [PR 1678](https://github.com/thinksmart-systems/alan/pull/1678) passed [all eight product stages](https://github.com/thinksmart-systems/alan/actions/runs/52478436025/job/162347132257) on the integration of `d2b1496fe`. The scoped launch produced three setup turns and zero on restore. The source lookup and passage tests below extend that baseline.
 
-Run `just product-gate` on macOS. The [desktop tests](../../../apps/alan-gui/src/desktop/point/tests.rs) exercise unregistered siblings, read-only selection, reordering, clipping, cancellation, recipient replacement and draft isolation. The [history journey](../../../apps/alan-gui/src/desktop/namespace/tests.rs) sends a captured gap and an unanticipated question through a disposable real Host. The loopback provider checks the delivered data, an independent session must omit it, and a newly attached reader must recover the original submission once. The scripted provider also requests the referenced implementation through the existing read-only grant and checks the actual tool result for compact mode and the viewport threshold. This verifies authorized evidence retrieval and retained work. It does not measure autonomous tool choice, device pairing or live model quality.
+Run `just product-gate` on macOS. The [desktop tests](../../../../apps/alan-gui/src/desktop/point/tests.rs) exercise unregistered siblings, read-only selection, reordering, clipping, cancellation, recipient replacement and draft isolation. The [history journey](../../../../apps/alan-gui/src/desktop/namespace/tests.rs) sends a captured gap and an unanticipated question through a disposable real Host. The loopback provider checks the delivered data, an independent session must omit it, and a newly attached reader must recover the original submission once. The scripted provider also requests the referenced implementation through the existing read-only grant and checks the actual tool result for compact mode and the viewport threshold. This verifies authorized evidence retrieval and retained work. It does not measure autonomous tool choice, device pairing or live model quality.
 
 ## What the model can infer
 
@@ -29,7 +35,7 @@ In a six-call, synthetic Vertex Gemini 3.8 Flash comparison (6,433 total tokens)
 
 ## Precision
 
-The affected GUI suite passed 488 tests locally with three host-dependent tests skipped. A first harness run consumed the incremental frame before finding Attach. Capturing its actual handler before inspecting the preview fixed the test.
+After integration with the history changes, the affected GUI suite passed 497 tests locally with three skipped. The NSH harness injects selection and menu events. Physical pointer and VoiceOver acceptance remain unverified. A first harness run consumed the incremental frame before finding Attach. Capturing its actual handler before inspecting the preview fixed the test.
 
 Check the shared tile wrapper with an ordinary, unregistered selection area, a neighboring line and an Approve button. Dispatch selection and the native menu action in the NSH harness, then attach through the rendered preview. Switching to the containing tile must change the preview without leaking the passage. Attaching the passage must exclude its neighboring line and button. Press counts must stay zero.
 

@@ -7,4 +7,4 @@
 ## 2. Precision and qualification
 
 - [x] 2.1 Add explicit text excerpts, location evidence and inline references without changing normal clicks.
-- [ ] 2.2 Record native and offline checks, review the exact head, and publish verified coverage and limits.
+- [x] 2.2 Record native and offline checks, review the exact head, and publish verified coverage and limits.
