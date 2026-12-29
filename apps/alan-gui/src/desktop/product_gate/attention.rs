@@ -246,5 +246,106 @@ fn project_decisions() -> anyhow::Result<()> {
         });
         h.with_agent(move |_| assert!(store.exit_monitor()));
     }
+    // Independently started project Agents now ask the *same* question while
+    // the user is composing an unrelated message in Personal.
+    let root = rt.block_on(session.root_agent())?;
+    let target = Target::Agent(boot, root.clone());
+    h.with_agent(move |_| {
+        store.close_monitor();
+        store.open_tile(target, false);
+    });
+    let original = wait(&mut h, store, "Root Agent", |s| {
+        (s.focused()?.focused_root() && s.inline_attention().is_empty())
+            .then(|| s.desktop.active_id().unwrap())
+    });
+    const DRAFT: &str = "Unsent personal note";
+    h.with_agent(move |_| store.draft.set(DRAFT.into()));
+    let before = rt.block_on(session.snapshot(&root))?.tape_hash;
+    for (name, _, a) in &projects {
+        rt.block_on(session.submit_draft(
+            &a.agent,
+            &format!("follow-up-for-{name}"),
+            false,
+            &[],
+            None,
+        ))?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let trigger = loop {
+        let core = h.core_mut();
+        core.run_component_tasks();
+        if let Some(id) = core.commit().and_then(|frame| {
+            frame.items.into_iter().find_map(|item| match item {
+                MountItem::ViewProps { id, props }
+                    if props.test_id.as_deref() == Some("alan.chat.decisions") =>
+                {
+                    Some(id)
+                }
+                _ => None,
+            })
+        }) {
+            break id;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no proactive request in Root chat"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    for (index, label) in [(1, "Allow once"), (0, "Reject")] {
+        let (name, _, a) = &projects[index];
+        let first = wait(&mut h, store, "Root pending requests", move |s| {
+            let (_, n, first) = s.current_inline_attention()?;
+            (n == index + 1).then_some(first.agent)
+        });
+        if index == 1 {
+            // A second observation must not add another card or send a turn.
+            let (observed, pending) = h.with_agent(move |_| {
+                (
+                    store.focused().unwrap().snap.peers_observed.unwrap(),
+                    store.inline_attention(),
+                )
+            });
+            wait(&mut h, store, "another peer observation", move |s| {
+                (s.focused()?.snap.peers_observed? > observed).then_some(())
+            });
+            h.with_agent(move |_| assert_eq!(store.inline_attention(), pending));
+        }
+        assert!(
+            h.core_mut()
+                .component_event(trigger, EventKind::Press, &EventPayload::None)
+        );
+        if first != a.agent {
+            find_press(&mut h, "›", 0)(&mut h);
+        }
+        let press = find_press(&mut h, label, 0);
+        let shown = h.with_agent(move |_| store.yield_selection.get().unwrap());
+        assert_eq!(shown.agent, a.agent);
+        assert_eq!(shown.request.title, "Confirm changes");
+        assert!(shown.request.review.is_some());
+        let content = panel_text(&mut h, screen);
+        assert!(
+            content.contains(&format!("{name} · {}", a.agent)),
+            "{content}"
+        );
+        press(&mut h);
+        let agent = a.agent.clone();
+        wait(&mut h, store, "peer receipt", move |s| {
+            let snap = s.focused()?.snap;
+            let peer = snap.peers.iter().find(|p| p.path == agent)?;
+            (peer.requests_complete
+                && peer.requests.is_empty()
+                && peer.messages.iter().any(|m| m.text.contains("Confirmed ")))
+            .then_some(())
+        });
+        h.with_agent(move |_| {
+            assert_eq!(store.draft.get(), DRAFT);
+            assert_eq!(store.desktop.active_id(), Some(original));
+            assert!(!store.desktop.monitor_open());
+            assert!(store.focused().unwrap().focused_root());
+            assert_eq!(store.inline_attention().len(), index);
+        });
+    }
+    assert_eq!(before, rt.block_on(session.snapshot(&root))?.tape_hash);
     Ok(())
 }
