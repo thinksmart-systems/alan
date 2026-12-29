@@ -219,7 +219,7 @@ impl NiriCompositorBackend {
         let parsed_windows = parse_niri_windows_with_workspaces(&win_reply, &workspace_outputs)?;
         let parsed_outputs = parse_niri_outputs_reply(&out_reply)?;
 
-        let (opened, closed, new_focus, display_deltas) = {
+        let (opened, closed, new_focus, win_deltas, display_deltas) = {
             let mut st = self.state.lock().await;
             st.backend_connected = true;
             let prev_focused = st
@@ -240,6 +240,47 @@ impl NiriCompositorBackend {
             let closed: Vec<String> = prev_ids.difference(&next_ids).cloned().collect();
             for gone in &closed {
                 st.privacy_overrides.remove(gone);
+            }
+            let mut win_deltas: Vec<(&'static str, Value)> = Vec::new();
+            for (id, next) in &next_map {
+                let Some(prev) = st.windows.get(id) else {
+                    continue;
+                };
+                if prev.output != next.output
+                    || prev.column_index != next.column_index
+                    || prev.rect != next.rect
+                {
+                    win_deltas.push((
+                        "layout_changed",
+                        json!({
+                            "window_id": id,
+                            "output": next.output,
+                            "column_index": next.column_index,
+                            "rect": next.rect,
+                        }),
+                    ));
+                }
+                if prev.privacy_shield != next.privacy_shield {
+                    win_deltas.push((
+                        "privacy_changed",
+                        json!({
+                            "window_id": id,
+                            "privacy_shield": next.privacy_shield,
+                        }),
+                    ));
+                }
+                if prev.title != next.title
+                    || prev.app_id != next.app_id
+                    || prev.pid != next.pid
+                    || prev.cgroup != next.cgroup
+                    || prev.alan_process != next.alan_process
+                {
+                    // Metadata-only event: never include raw window titles in `/mnt/sys/win/events`.
+                    win_deltas.push((
+                        "window_changed",
+                        json!({ "window_id": id, "app_id": next.app_id }),
+                    ));
+                }
             }
             let next_focused = next_map.values().find(|w| w.focused).map(|w| w.id.clone());
             if st.windows != next_map {
@@ -310,6 +351,7 @@ impl NiriCompositorBackend {
                 opened,
                 closed,
                 (next_focused != prev_focused).then_some(next_focused),
+                win_deltas,
                 display_deltas,
             )
         };
@@ -325,6 +367,9 @@ impl NiriCompositorBackend {
         if let Some(focused) = new_focus {
             self.win_events
                 .emit("focus_changed", json!({ "window_id": focused }));
+        }
+        for (event, data) in win_deltas {
+            self.win_events.emit(event, data);
         }
         for (event, data) in display_deltas {
             self.display_events.emit(event, data);

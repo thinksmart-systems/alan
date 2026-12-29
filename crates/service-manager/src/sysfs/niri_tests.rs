@@ -588,14 +588,21 @@ async fn niri_refresh_emits_display_events_and_serializes_concurrent_snapshots()
                 let p = phase_ref.load(Ordering::Acquire);
                 let reply = match line.trim() {
                     "\"Windows\"" => {
+                        let (w1_title, w1_col, w1_size) = if p >= 3 {
+                            ("t1-sensitive-title", 2, [1200, 750])
+                        } else {
+                            ("t1", 1, [800, 600])
+                        };
                         let mut wins = vec![json!({
-                            "id": 1, "app_id": "ghostty", "title": "t1", "is_focused": true,
-                            "layout": { "window_size": [800, 600] }
+                            "id": 1, "app_id": "ghostty", "title": w1_title, "workspace_id": 10,
+                            "is_focused": true,
+                            "layout": { "pos_in_scrolling_layout": [w1_col, 1], "window_size": w1_size }
                         })];
                         if p >= 2 {
                             wins.push(json!({
-                                "id": 2, "app_id": "cadio", "title": "c2", "is_focused": false,
-                                "layout": { "window_size": [900, 700] }
+                                "id": 2, "app_id": "cadio", "title": "c2", "workspace_id": 10,
+                                "is_focused": false,
+                                "layout": { "pos_in_scrolling_layout": [2, 1], "window_size": [900, 700] }
                             }));
                         }
                         if p == 1 {
@@ -703,9 +710,46 @@ async fn niri_refresh_emits_display_events_and_serializes_concurrent_snapshots()
         "got: {added}"
     );
 
-    // Phase 3: eDP-1 scale changes -> output_changed. Phase 4: HDMI-A-1 disconnects -> output_removed.
+    // Phase 3: existing window w-1 moves/resizes + updates title (no focus change) and eDP-1
+    // scale changes -> must emit `layout_changed`, `window_changed` (no title leak), and `output_changed`.
+    let win_stream = UnixStream::connect(service.socket_path(SysDomain::Win))
+        .await
+        .unwrap_or_else(|e| panic!("connect sys-win: {e}"));
+    let (wr, ww) = win_stream.into_split();
+    let win_client = ImportedFileServer::new(BufReader::new(wr), ww);
+    let win_ev_fid = Fid::fresh();
+    win_client
+        .walk(Fid::ROOT, win_ev_fid, &["events".to_string()])
+        .await
+        .unwrap_or_else(|e| panic!("walk win events: {e:?}"));
+    win_client
+        .open(win_ev_fid, OpenMode::Read)
+        .await
+        .unwrap_or_else(|e| panic!("open win events: {e:?}"));
+    let win_offset = win_client
+        .stat(win_ev_fid)
+        .await
+        .unwrap_or_else(|e| panic!("stat win events: {e:?}"))
+        .length;
+
     phase.store(3, Ordering::Release);
     assert_eq!(backend.refresh_from_niri().await, Ok(()));
+    let win_changed = String::from_utf8(
+        win_client
+            .read(win_ev_fid, win_offset, 4096)
+            .await
+            .unwrap_or_else(|e| panic!("read win layout_changed: {e:?}")),
+    )
+    .unwrap_or_default();
+    assert!(
+        win_changed.contains("layout_changed")
+            && win_changed.contains("window_changed")
+            && win_changed.contains("w-1")
+            && !win_changed.contains("t1-sensitive-title"),
+        "got: {win_changed}"
+    );
+    let _ = win_client.clunk(win_ev_fid).await;
+
     let changed = String::from_utf8(
         disp_client
             .read(ev_fid, offset, 4096)
