@@ -1,3 +1,6 @@
+# CI serves both as the required gate for external contributor pull requests
+# and as the asynchronous Linux/cross-OS safety net for direct linear
+# fast-forward Merge Queue pushes to `main`.
 name: CI
 
 on:
@@ -16,6 +19,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  NEXTEST_NO_TESTS: fail
 
 jobs:
   changes:
@@ -49,16 +53,41 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            range="$BASE_SHA...$HEAD_SHA"
-          elif [[ -n "$BASE_SHA" ]] && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
-            range="$BASE_SHA..$HEAD_SHA"
-          else
-            # Initial push or an unavailable previous tip. Validate everything.
+          fail_closed_all() {
             printf 'rust=true\ngui=true\nios=true\napns=true\nformal=true\nopenspec=true\n' >> "$GITHUB_OUTPUT"
             exit 0
+          }
+          is_valid_commit() {
+            local sha="${1:-}"
+            [[ -n "$sha" ]] && [[ ! "$sha" =~ ^0+$ ]] && git cat-file -e "${sha}^{commit}" 2>/dev/null
+          }
+          base_sha="${BASE_SHA:-}"
+          head_sha="${HEAD_SHA:-}"
+          event_name="${GITHUB_EVENT_NAME:-}"
+          if ! is_valid_commit "$base_sha" || ! is_valid_commit "$head_sha"; then
+            # Initial push, zeroed before SHA, or an unavailable base/head tip. Validate everything.
+            fail_closed_all
+          fi
+          if [[ "$event_name" == pull_request ]]; then
+            if ! git merge-base "$base_sha" "$head_sha" >/dev/null 2>&1; then
+              fail_closed_all
+            fi
+            range="$base_sha...$head_sha"
+          elif [[ "$event_name" == push ]]; then
+            # Direct linear fast-forward Merge Queue pushes (single- or multi-commit) always have
+            # base_sha as a strict ancestor of head_sha. Fail closed on equal or non-linear tips.
+            if [[ "$base_sha" == "$head_sha" ]] || ! git merge-base --is-ancestor "$base_sha" "$head_sha" 2>/dev/null; then
+              fail_closed_all
+            fi
+            range="$base_sha..$head_sha"
+          else
+            fail_closed_all
           fi
           changed="$(git diff --name-only --no-renames -z "$range" | tr '\0' '\n')"
+          if [[ "$event_name" == push ]] && [[ -z "$changed" ]]; then
+            # Empty push diff (e.g. --allow-empty trigger commit): fail closed rather than doing zero work.
+            fail_closed_all
+          fi
           match() {
             if grep -Eq "$1" <<< "$changed"; then
               echo "true"
@@ -67,7 +96,7 @@ jobs:
             fi
           }
           {
-            echo "rust=$(match '^(justfile$|ast-grep/|\.cargo/|\.config/|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|deny\.toml|clippy\.toml|rustfmt\.toml|deploy/|packaging/|crates/|fuzz/|docs/harness/scenarios/|docs/harness/self_eval/.*[.]env$|scripts/|\.github/workflows/(ci|_product-gate|promote-stable|_release-build|release|release-beta)\.yml)')"
+            echo "rust=$(match '^(justfile$|ast-grep/|\.cargo/|\.config/|\.githooks/|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|deny\.toml|clippy\.toml|rustfmt\.toml|deploy/|packaging/|crates/|fuzz/|docs/harness/scenarios/|docs/harness/self_eval/.*[.]env$|scripts/|\.github/workflows/(ci|_product-gate|promote-stable|_release-build|release|release-beta)\.yml)')"
             echo "gui=$(match '^(Cargo\.toml|Cargo\.lock|\.cargo/|apps/alan-gui/|crates/ap/|crates/shell/|crates/agent-protocol/|rust-toolchain\.toml|\.github/workflows/ci\.yml)')"
             echo "ios=$(match '^(Cargo\.toml|Cargo\.lock|\.cargo/|apps/alan-ios/|crates/ap/|crates/shell/|crates/agent-protocol/|rust-toolchain\.toml|\.github/workflows/ci\.yml)')"
             echo "apns=$(match '^(services/apns-wake-bridge/|\.github/workflows/ci\.yml)')"
@@ -199,35 +228,53 @@ jobs:
 
       - if: needs.changes.outputs.rust == 'true'
         name: Run macOS workspace tests
-        run: cargo nextest run --locked --workspace --all-targets --no-fail-fast
+        run: cargo nextest run --locked --workspace --all-targets --no-fail-fast --no-tests=fail
 
       - if: needs.changes.outputs.rust == 'true'
         name: Run macOS mount-table lock discipline tests
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target/tokio-unstable
           RUSTFLAGS: --cfg tokio_unstable
-        run: cargo test --locked -p alan-kernel --lib mountfs::lock_discipline_tests -- --nocapture
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          trap 'rm -f "$log"' EXIT
+          cargo test --locked -p alan-kernel --lib mountfs::lock_discipline_tests -- --nocapture 2>&1 | tee "$log"
+          node --input-type=module -e 'import fs from "node:fs"; const t = fs.readFileSync(process.argv[1], "utf8").replace(/\x1b\[[0-9;]*[A-Za-z]/g, ""); const n = [...t.matchAll(/test result:\s*ok\.\s*(\d+)\s+passed;/g)].reduce((s, m) => s + Number(m[1]), 0); if (n < 1) { console.error("zero-work guard: cargo test executed 0 tests"); process.exit(1); }' "$log"
 
       - if: needs.changes.outputs.rust == 'true'
         name: Verify explicit migration with real process consumers (macOS)
-        run: cargo test --locked -p alan --test installation_migration_process_test -- --ignored --test-threads=1
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          trap 'rm -f "$log"' EXIT
+          cargo test --locked -p alan --test installation_migration_process_test -- --ignored --test-threads=1 2>&1 | tee "$log"
+          node --input-type=module -e 'import fs from "node:fs"; const t = fs.readFileSync(process.argv[1], "utf8").replace(/\x1b\[[0-9;]*[A-Za-z]/g, ""); const n = [...t.matchAll(/test result:\s*ok\.\s*(\d+)\s+passed;/g)].reduce((s, m) => s + Number(m[1]), 0); if (n < 1) { console.error("zero-work guard: cargo test executed 0 tests"); process.exit(1); }' "$log"
 
       - if: needs.changes.outputs.gui == 'true'
         name: Format, boundary, unused deps, clippy and test apps/alan-gui
         run: |
+          set -euo pipefail
           cargo fmt --manifest-path apps/alan-gui/Cargo.toml --all -- --check
           cargo machete apps/alan-gui
           ./scripts/check-rust-architecture.sh --gui-only
           cargo clippy --manifest-path apps/alan-gui/Cargo.toml --locked --all-targets -- -D warnings
-          cargo test --manifest-path apps/alan-gui/Cargo.toml --locked
+          log="$(mktemp)"
+          trap 'rm -f "$log"' EXIT
+          cargo test --manifest-path apps/alan-gui/Cargo.toml --locked 2>&1 | tee "$log"
+          node --input-type=module -e 'import fs from "node:fs"; const t = fs.readFileSync(process.argv[1], "utf8").replace(/\x1b\[[0-9;]*[A-Za-z]/g, ""); const n = [...t.matchAll(/test result:\s*ok\.\s*(\d+)\s+passed;/g)].reduce((s, m) => s + Number(m[1]), 0); if (n < 1) { console.error("zero-work guard: cargo test executed 0 tests"); process.exit(1); }' "$log"
 
       - if: needs.changes.outputs.ios == 'true'
         name: Format, unused deps, clippy, test, Obj-C syntax and OTA script checks for apps/alan-ios
         run: |
+          set -euo pipefail
           cargo fmt --manifest-path apps/alan-ios/Cargo.toml --all -- --check
           cargo machete apps/alan-ios
           cargo clippy --manifest-path apps/alan-ios/Cargo.toml --locked --all-targets -- -D warnings
-          cargo test --manifest-path apps/alan-ios/Cargo.toml --locked
+          log="$(mktemp)"
+          trap 'rm -f "$log"' EXIT
+          cargo test --manifest-path apps/alan-ios/Cargo.toml --locked 2>&1 | tee "$log"
+          node --input-type=module -e 'import fs from "node:fs"; const t = fs.readFileSync(process.argv[1], "utf8").replace(/\x1b\[[0-9;]*[A-Za-z]/g, ""); const n = [...t.matchAll(/test result:\s*ok\.\s*(\d+)\s+passed;/g)].reduce((s, m) => s + Number(m[1]), 0); if (n < 1) { console.error("zero-work guard: cargo test executed 0 tests"); process.exit(1); }' "$log"
           xcrun --sdk iphoneos clang -target arm64-apple-ios17.0 -fsyntax-only -fobjc-arc -Wall -Wextra -Werror -x objective-c apps/alan-ios/src/ios_qr_scanner.m
           bash apps/alan-ios/scripts/test-ota-tailscale.sh
 
@@ -274,11 +321,15 @@ jobs:
 
       - name: Format, boundary, unused deps, clippy and test apps/alan-gui
         run: |
+          set -euo pipefail
           cargo fmt --manifest-path apps/alan-gui/Cargo.toml --all -- --check
           cargo machete apps/alan-gui
           ./scripts/check-rust-architecture.sh --gui-only
           cargo clippy --manifest-path apps/alan-gui/Cargo.toml --locked --all-targets -- -D warnings
-          cargo test --manifest-path apps/alan-gui/Cargo.toml --locked
+          log="$(mktemp)"
+          trap 'rm -f "$log"' EXIT
+          cargo test --manifest-path apps/alan-gui/Cargo.toml --locked 2>&1 | tee "$log"
+          node --input-type=module -e 'import fs from "node:fs"; const t = fs.readFileSync(process.argv[1], "utf8").replace(/\x1b\[[0-9;]*[A-Za-z]/g, ""); const n = [...t.matchAll(/test result:\s*ok\.\s*(\d+)\s+passed;/g)].reduce((s, m) => s + Number(m[1]), 0); if (n < 1) { console.error("zero-work guard: cargo test executed 0 tests"); process.exit(1); }' "$log"
 
   apns-wake-bridge:
     name: APNs Wake Bridge Check
@@ -395,14 +446,19 @@ jobs:
         name: Run tests
         env:
           RUSTFLAGS: -C link-arg=-fuse-ld=mold
-        run: cargo nextest run --locked --workspace --all-targets --no-fail-fast
+        run: cargo nextest run --locked --workspace --all-targets --no-fail-fast --no-tests=fail
 
       - if: needs.changes.outputs.rust == 'true'
         name: Run mount-table lock discipline tests
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target/tokio-unstable
           RUSTFLAGS: --cfg tokio_unstable -C link-arg=-fuse-ld=mold
-        run: cargo test --locked -p alan-kernel --lib mountfs::lock_discipline_tests -- --nocapture
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          trap 'rm -f "$log"' EXIT
+          cargo test --locked -p alan-kernel --lib mountfs::lock_discipline_tests -- --nocapture 2>&1 | tee "$log"
+          node --input-type=module -e 'import fs from "node:fs"; const t = fs.readFileSync(process.argv[1], "utf8").replace(/\x1b\[[0-9;]*[A-Za-z]/g, ""); const n = [...t.matchAll(/test result:\s*ok\.\s*(\d+)\s+passed;/g)].reduce((s, m) => s + Number(m[1]), 0); if (n < 1) { console.error("zero-work guard: cargo test executed 0 tests"); process.exit(1); }' "$log"
 
       - if: needs.changes.outputs.rust == 'true'
         name: Install migration process probe tools
@@ -415,11 +471,21 @@ jobs:
         name: Verify explicit migration with real process consumers
         env:
           RUSTFLAGS: -C link-arg=-fuse-ld=mold
-        run: cargo test --locked -p alan --test installation_migration_process_test -- --ignored --test-threads=1
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          trap 'rm -f "$log"' EXIT
+          cargo test --locked -p alan --test installation_migration_process_test -- --ignored --test-threads=1 2>&1 | tee "$log"
+          node --input-type=module -e 'import fs from "node:fs"; const t = fs.readFileSync(process.argv[1], "utf8").replace(/\x1b\[[0-9;]*[A-Za-z]/g, ""); const n = [...t.matchAll(/test result:\s*ok\.\s*(\d+)\s+passed;/g)].reduce((s, m) => s + Number(m[1]), 0); if (n < 1) { console.error("zero-work guard: cargo test executed 0 tests"); process.exit(1); }' "$log"
 
       - if: needs.changes.outputs.rust != 'true'
-        name: Skip test suite on non-Rust PR
-        run: echo "No Rust/script changes; skipping Test Suite."
+        name: Skip test suite on non-Rust change
+        run: |
+          if [[ "${{ needs.changes.outputs.rust }}" != "false" ]]; then
+            echo "error: zero-work guard failed: unexpected changes.outputs.rust='${{ needs.changes.outputs.rust }}'" >&2
+            exit 1
+          fi
+          echo "No Rust/script changes; skipping Test Suite."
 
   harness-autonomy:
     env: *check-env
@@ -502,7 +568,12 @@ jobs:
         env:
           CARGO_LLVM_COV_TARGET_DIR: ${{ github.workspace }}/target/llvm-cov-target
         run: |
+          set -euo pipefail
           node scripts/build_artifacts.mjs run --target-dir target/llvm-cov-target -- cargo llvm-cov --locked --workspace --lcov --output-path lcov.info
+          if [[ ! -s lcov.info ]]; then
+            echo "error: zero-work guard failed: lcov.info is missing or empty" >&2
+            exit 1
+          fi
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7
@@ -565,9 +636,16 @@ jobs:
           RESULTS: ${{ toJSON(needs) }}
         run: |
           jq -e '
+            def bool_output(v): v == "true" or v == "false";
             def gate(active; job):
               if active then job.result == "success" else job.result == "skipped" end;
             .changes.result == "success" and
+            bool_output(.changes.outputs.rust) and
+            bool_output(.changes.outputs.gui) and
+            bool_output(.changes.outputs.ios) and
+            bool_output(.changes.outputs.apns) and
+            bool_output(.changes.outputs.formal) and
+            bool_output(.changes.outputs.openspec) and
             gate(.changes.outputs.rust == "true" or .changes.outputs.gui == "true" or .changes.outputs.ios == "true" or .changes.outputs.apns == "true"; .quality) and
             gate(.changes.outputs.rust == "true" or .changes.outputs.gui == "true" or .changes.outputs.ios == "true"; ."rust-quality-macos") and
             .test.result == "success" and
