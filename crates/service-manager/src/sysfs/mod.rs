@@ -14,6 +14,8 @@ pub mod compositor;
 pub mod display;
 pub mod niri;
 mod niri_ipc;
+#[cfg(all(test, unix))]
+mod niri_tests;
 pub mod server;
 #[cfg(test)]
 mod tests;
@@ -382,7 +384,11 @@ pub struct DisplayOutputMeta {
     pub logical_x: i32,
     pub logical_y: i32,
     pub scale: f32,
-    pub dpms_on: bool,
+    /// Whether the output is currently mapped to a logical desktop region (enabled).
+    pub enabled: bool,
+    /// Authoritative DPMS power state when observed (`None` when the compositor does not report it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpms_on: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brightness_percent: Option<u8>,
 }

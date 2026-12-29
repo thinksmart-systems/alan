@@ -27,7 +27,9 @@ use super::compositor::{
     ClipboardControlCommand, CompositorDomainServers, DisplayControlCommand, InputControlCommand,
     SecurityControlCommand, SysCompositorBackend, WinControlCommand,
 };
-use super::niri_ipc::{niri_ipc_request, parse_niri_window_id, run_niri_event_stream};
+use super::niri_ipc::{
+    niri_ipc_request, parse_niri_mode_to_set, parse_niri_window_id, run_niri_event_stream,
+};
 pub use super::niri_ipc::{parse_niri_outputs_reply, parse_niri_windows_reply};
 use super::{
     ClipboardStatus, DisplayOutputMeta, DisplayStatus, InputStatus, LockState, OverlayRuntimeState,
@@ -239,6 +241,9 @@ impl NiriCompositorBackend {
             for mut output in parsed_outputs {
                 if let Some(prev) = st.outputs.get(&output.name) {
                     output.brightness_percent = prev.brightness_percent;
+                    // `niri` IPC `Outputs` does not report monitor DPMS state; preserve any
+                    // previously observed state rather than inferring it from `logical`.
+                    output.dpms_on = prev.dpms_on;
                 }
                 out_map.insert(output.name.clone(), output);
             }
@@ -260,6 +265,7 @@ impl NiriCompositorBackend {
                             || prev.refresh_mhz != next.refresh_mhz
                             || prev.logical_x != next.logical_x
                             || prev.logical_y != next.logical_y
+                            || prev.enabled != next.enabled
                             || (prev.scale - next.scale).abs() > f32::EPSILON;
                         if geometry_or_mode_changed {
                             display_deltas.push((
@@ -270,6 +276,7 @@ impl NiriCompositorBackend {
                                     "height": next.height,
                                     "refresh_mhz": next.refresh_mhz,
                                     "scale": next.scale,
+                                    "enabled": next.enabled,
                                 }),
                             ));
                         }
@@ -353,23 +360,49 @@ impl NiriCompositorBackend {
     }
 
     async fn send_niri_action(&self, action: Value) -> Result<(), ErrorCode> {
-        let Some(socket_path) = self.niri_socket.as_deref() else {
-            self.state.lock().await.backend_connected = false;
-            return Err(ErrorCode::Io);
-        };
-        let payload = serde_json::to_string(&json!({ "Action": action }))
-            .map_err(|_| ErrorCode::BadRequest)?;
-        let reply = match niri_ipc_request(socket_path, &payload).await {
-            Ok(reply) => reply,
-            Err(code) => {
-                self.state.lock().await.backend_connected = false;
-                return Err(code);
-            }
-        };
+        let reply = self.send_niri_request(json!({ "Action": action })).await?;
         if reply.get("Err").is_some() {
             return Err(ErrorCode::BadRequest);
         }
         Ok(())
+    }
+
+    async fn send_niri_output_action(&self, output: &str, action: Value) -> Result<(), ErrorCode> {
+        let reply = self
+            .send_niri_request(json!({
+                "Output": {
+                    "output": output,
+                    "action": action,
+                }
+            }))
+            .await?;
+        if reply.get("Err").is_some() {
+            return Err(ErrorCode::BadRequest);
+        }
+        match reply
+            .get("Ok")
+            .and_then(|ok| ok.get("OutputConfigChanged"))
+            .and_then(Value::as_str)
+        {
+            Some("Applied") => Ok(()),
+            Some("OutputWasMissing") => Err(ErrorCode::NotFound),
+            _ => Err(ErrorCode::Io),
+        }
+    }
+
+    async fn send_niri_request(&self, request: Value) -> Result<Value, ErrorCode> {
+        let Some(socket_path) = self.niri_socket.as_deref() else {
+            self.state.lock().await.backend_connected = false;
+            return Err(ErrorCode::Io);
+        };
+        let payload = serde_json::to_string(&request).map_err(|_| ErrorCode::BadRequest)?;
+        match niri_ipc_request(socket_path, &payload).await {
+            Ok(reply) => Ok(reply),
+            Err(code) => {
+                self.state.lock().await.backend_connected = false;
+                Err(code)
+            }
+        }
     }
 }
 
@@ -675,7 +708,7 @@ impl SysCompositorBackend for NiriCompositorBackend {
                 {
                     let mut st = self.state.lock().await;
                     for meta in st.outputs.values_mut() {
-                        meta.dpms_on = on;
+                        meta.dpms_on = Some(on);
                     }
                     st.display_gen = st.display_gen.saturating_add(1);
                 }
@@ -684,12 +717,10 @@ impl SysCompositorBackend for NiriCompositorBackend {
                 Ok(())
             }
             DisplayControlCommand::SetScale { output, scale } => {
-                if !self.state.lock().await.outputs.contains_key(&output) {
-                    return Err(ErrorCode::NotFound);
-                }
-                self.send_niri_action(json!({
-                    "OutputScale": { "output": output, "scale": scale }
-                }))
+                self.send_niri_output_action(
+                    &output,
+                    json!({ "Scale": { "scale": { "Specific": f64::from(scale) } } }),
+                )
                 .await?;
                 self.display_events.emit(
                     "output_changed",
@@ -698,13 +729,9 @@ impl SysCompositorBackend for NiriCompositorBackend {
                 Ok(())
             }
             DisplayControlCommand::SetMode { output, mode } => {
-                if !self.state.lock().await.outputs.contains_key(&output) {
-                    return Err(ErrorCode::NotFound);
-                }
-                self.send_niri_action(json!({
-                    "OutputMode": { "output": output, "mode": mode }
-                }))
-                .await?;
+                let mode_to_set = parse_niri_mode_to_set(&mode)?;
+                self.send_niri_output_action(&output, json!({ "Mode": { "mode": mode_to_set } }))
+                    .await?;
                 self.display_events
                     .emit("output_changed", json!({ "output": output, "mode": mode }));
                 Ok(())

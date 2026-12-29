@@ -185,7 +185,7 @@ fn parse_top_display_ctl(line: &str) -> Result<DisplayControlCommand, ErrorCode>
             if valid_sys_entry_id(output)
                 && !mode.is_empty()
                 && mode.len() <= 32
-                && mode.contains('x') =>
+                && (mode.eq_ignore_ascii_case("auto") || mode.contains('x')) =>
         {
             Ok(DisplayControlCommand::SetMode {
                 output: (*output).to_string(),

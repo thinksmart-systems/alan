@@ -22,6 +22,45 @@ pub(super) fn parse_niri_window_id(id: &str) -> Result<u64, ErrorCode> {
     raw.parse::<u64>().map_err(|_| ErrorCode::BadRequest)
 }
 
+/// Encode a `/mnt/sys/display/ctl` mode string (`auto`, `WxH`, or `WxH@Hz`) into upstream
+/// `niri_ipc::ModeToSet` JSON (`"Automatic"` or `{"Specific":{"width":..,"height":..,"refresh":..}}`).
+pub(super) fn parse_niri_mode_to_set(mode: &str) -> Result<Value, ErrorCode> {
+    if mode.eq_ignore_ascii_case("auto") || mode.eq_ignore_ascii_case("automatic") {
+        return Ok(serde_json::json!("Automatic"));
+    }
+    let (dims, refresh_raw) = match mode.split_once('@') {
+        Some((d, r)) => (d, Some(r)),
+        None => (mode, None),
+    };
+    let (w_raw, h_raw) = dims.split_once('x').ok_or(ErrorCode::BadRequest)?;
+    let width = w_raw.parse::<u16>().map_err(|_| ErrorCode::BadRequest)?;
+    let height = h_raw.parse::<u16>().map_err(|_| ErrorCode::BadRequest)?;
+    if width == 0 || height == 0 {
+        return Err(ErrorCode::BadRequest);
+    }
+    let refresh = match refresh_raw {
+        Some(raw) => {
+            let trimmed = raw
+                .strip_suffix("Hz")
+                .or_else(|| raw.strip_suffix("hz"))
+                .unwrap_or(raw);
+            let hz = trimmed.parse::<f64>().map_err(|_| ErrorCode::BadRequest)?;
+            if !hz.is_finite() || hz <= 0.0 {
+                return Err(ErrorCode::BadRequest);
+            }
+            Some(hz)
+        }
+        None => None,
+    };
+    Ok(serde_json::json!({
+        "Specific": {
+            "width": width,
+            "height": height,
+            "refresh": refresh,
+        }
+    }))
+}
+
 /// Read a single newline-delimited JSON frame without ever allocating past `max_bytes`.
 #[cfg(unix)]
 async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
@@ -252,7 +291,9 @@ pub fn parse_niri_outputs_reply(reply: &Value) -> Result<Vec<DisplayOutputMeta>,
         .ok_or(ErrorCode::Io)?;
     let mut out = Vec::with_capacity(map.len());
     for (name, val) in map {
-        let logical = val.get("logical");
+        // Upstream `niri_ipc::Output.logical` serializes as `null` when an output is disabled;
+        // check `as_object()` rather than `is_some()` and never infer DPMS power state from it.
+        let logical = val.get("logical").and_then(Value::as_object);
         let modes = val.get("modes").and_then(Value::as_array);
         let current_idx = val
             .get("current_mode")
@@ -302,7 +343,8 @@ pub fn parse_niri_outputs_reply(reply: &Value) -> Result<Vec<DisplayOutputMeta>,
             logical_x,
             logical_y,
             scale,
-            dpms_on: logical.is_some(),
+            enabled: logical.is_some(),
+            dpms_on: None,
             brightness_percent: None,
         });
     }
