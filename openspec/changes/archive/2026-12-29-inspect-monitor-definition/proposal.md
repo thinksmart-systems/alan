@@ -1,6 +1,6 @@
 ## Why
 
-[ADR-0077](../../../docs/adr/0077-self-hosting-personal-computing.md)
+[ADR-0077](../../../../docs/adr/0077-self-hosting-personal-computing.md)
 asks Alan to follow a result to the running implementation and facts.
 A symbol name leaves the user to find the correct checkout and retype a
 comparison. A state rank alone hides how the Agent was classified.

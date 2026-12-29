@@ -22,6 +22,7 @@ can do the development itself.
 ## Next · Make one behavior changeable
 
 [Inspect is verified for Monitor ordering](../archive/2026-12-29-inspect-monitor-order/verification.md).
+[Inspect 1.5](../archive/2026-12-29-inspect-monitor-definition/verification.md) follows that result to the compiled Rust rule, observed state and an explicitly chosen draft.
 The [two-row experiment](design.md#one-result-two-rows) exposes an evidence
 gap. Pending requests cannot establish the outcome of an external operation.
 **Modify** is next. Before trying a personal order based on unknown outcomes,
@@ -32,6 +33,7 @@ scope. Keep failed attempts.
 | Milestone | User outcome | Exit evidence |
 | --- | --- | --- |
 | 1 · Inspect | “Why is this job ahead of that one?” | From a native selection, recover the actual sort keys, rule revision and evidence gaps. Refresh and reconnect cannot silently change the explanation. |
+| 1.5 · Inspect the implementation | “Show me the rule and let me ask Alan about these two rows.” | Inspect the compiled source and captured classification evidence. Confirm a named draft and preserve the frozen comparison through submission. |
 | 2 · Modify | “Try my ordering here.” | Compare on captured rows, save an example, accept locally and undo after restart. No model, installation, hidden alert or lost draft. Missing facts remain visible. |
 | 3 · Compose | “Use this method again.” | A second real consumer uses the same typed result on different data. Show one update followed, one pin preserved and a fork diverging. If no second use exists, keep the implementation local. |
 
