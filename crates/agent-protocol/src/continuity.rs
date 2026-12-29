@@ -246,37 +246,7 @@ impl Observation {
             |id| format!("recording {}", id.chars().take(8).collect::<String>()),
         );
         let environment = format!("{} · {mounts} · {recording}", r.backend);
-        let verdict = if let Some(verdict) = self.artifacts.as_deref() {
-            match (live, verdict) {
-                (true, "matching_pass") => "Goal passed. Checked artifact bytes still match.",
-                (true, "matching_fail") => "Goal failed. Checked artifact bytes still match.",
-                (true, "changed_after_pass") => {
-                    "Previously passed. Artifacts changed. Recheck the goal."
-                }
-                (true, "changed_after_fail") => {
-                    "Previously failed. Artifacts changed. Recheck the goal."
-                }
-                _ => "Current goal or artifact evidence unavailable.",
-            }
-        } else if self.has_work {
-            "Work receipt available. Artifact validity needs a new check."
-        } else if self.uncertain.is_none() {
-            "Incomplete evidence. Current results unverified."
-        } else {
-            "Past actions only. Current artifacts unverified."
-        };
-        let (sources, covered) = self.verification_sources(std::time::Duration::MAX);
-        let results = if r.recovered_unknown && sources.contains(&"machine/ui/continuity") {
-            format!(
-                "{verdict} Recovery found unconfirmed outcomes. Check external receipts before retrying."
-            )
-        } else if !sources.is_empty() {
-            format!("{verdict} Unconfirmed outcomes. Inspect receipts before retrying.")
-        } else if !covered && self.uncertain.is_some() {
-            format!("{verdict} Tool outcome evidence incomplete.")
-        } else {
-            verdict.to_owned()
-        };
+        let results = self.results(live);
         let decisions = if !live {
             "Reconnect to check requests".into()
         } else if !matched {
@@ -291,6 +261,45 @@ impl Observation {
             )
         };
         [header, history, environment, results, decisions]
+    }
+
+    fn results(&self, live: bool) -> String {
+        let (sources, covered) = self.verification_sources(std::time::Duration::MAX);
+        if !live {
+            // A cached warning can still prevent a duplicate retry. A cached
+            // verdict cannot establish current artifact or tool state.
+            return if sources.is_empty() {
+                "Goal and tool outcomes unverified.".into()
+            } else {
+                "Unconfirmed. Check receipts before retrying.".into()
+            };
+        }
+        let verdict = if let Some(verdict) = self.artifacts.as_deref() {
+            match verdict {
+                "matching_pass" => "Goal passed. Checked artifact bytes still match.",
+                "matching_fail" => "Goal failed. Checked artifact bytes still match.",
+                "changed_after_pass" => "Previously passed. Artifacts changed. Recheck the goal.",
+                "changed_after_fail" => "Previously failed. Artifacts changed. Recheck the goal.",
+                _ => "Current goal or artifact evidence unavailable.",
+            }
+        } else if self.has_work {
+            "Work receipt available. Artifact validity needs a new check."
+        } else if self.uncertain.is_none() {
+            "Incomplete evidence. Current results unverified."
+        } else {
+            "Past actions only. Current artifacts unverified."
+        };
+        if self.runtime.recovered_unknown && sources.contains(&"machine/ui/continuity") {
+            format!(
+                "{verdict} Recovery found unconfirmed outcomes. Check external receipts before retrying."
+            )
+        } else if !sources.is_empty() {
+            format!("{verdict} Unconfirmed outcomes. Inspect receipts before retrying.")
+        } else if !covered && self.uncertain.is_some() {
+            format!("{verdict} Tool outcome evidence incomplete.")
+        } else {
+            verdict.to_owned()
+        }
     }
 }
 
@@ -369,6 +378,7 @@ mod tests {
         assert!(checked.summary(true, None)[3].contains("still match"));
         assert!(checked.summary(true, None)[3].contains("Unconfirmed"));
         assert!(!checked.summary(false, None)[3].contains("still match"));
+        assert!(checked.summary(false, None)[3].contains("Check receipts before retrying"));
         doc["artifacts"] = json!("changed_after_pass");
         let changed =
             Observation::parse(&serde_json::to_vec(&doc).unwrap(), "yesterday", "/agent/7")
