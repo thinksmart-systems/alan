@@ -35,13 +35,11 @@ use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notification_v1::{
 };
 use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notifier_v1::ExtIdleNotifierV1;
 
+use super::super::{HidIdleSample, PlatformAppSummary, SelectionPayload, should_read_pasteboard};
 use super::layer_shell::{WakeSender, drain_wake_fd};
 use super::wayland::{
     IDLE_NOTIFY_TIMEOUT_MS, MAX_CLIPBOARD_BYTES, WaylandIdleState, decode_clipboard_bytes,
     normalize_toplevel_apps, select_preferred_text_mime,
-};
-use crate::companion::{
-    HidIdleSample, PlatformAppSummary, SelectionPayload, should_read_pasteboard,
 };
 
 const WAYLAND_INIT_TIMEOUT: Duration = Duration::from_millis(300);
