@@ -9,7 +9,7 @@ pub(super) struct Region {
     pub edges: [f32; 4],
 }
 
-fn unchanged(store: Store, snapshot: &Picker) -> bool {
+pub(super) fn unchanged(store: Store, snapshot: &Picker) -> bool {
     let (Some(parent), Some(region)) = (snapshot.choices.get(1), snapshot.region.as_ref()) else {
         return false;
     };
@@ -49,7 +49,14 @@ pub(super) fn control(
         move || {
             let copy = copy.clone();
             let busy = signal(false);
-            let local = signal(None::<std::sync::Arc<str>>);
+            let local = signal(None::<(std::sync::Arc<str>, String)>);
+            let frame = copy.clone();
+            effect(move || {
+                // Subscribe to the same board and scroll position used for capture.
+                if local.with(Option::is_some) && !unchanged(store, &frame) {
+                    local.set(None);
+                }
+            });
             let button = button(
                 move || {
                     if local.with(Option::is_some) {
@@ -89,7 +96,8 @@ pub(super) fn control(
                             .as_deref()
                             .and_then(crate::browser::encode_png_data_uri)
                         {
-                            local.set(Some(uri));
+                            let time = chrono::Local::now().format("%H:%M:%S").to_string();
+                            local.set(Some((uri, time)));
                         } else {
                             store.toast.set(Some((
                                 "Local preview unavailable. Only the text below can be attached."
@@ -107,12 +115,19 @@ pub(super) fn control(
                         .items_center()
                         .gap(px(6.))
                         .child(button)
-                        .child(small("Current redraw · may omit layers · never attached")),
+                        .child(small(move || {
+                            local.with(|frame| match frame {
+                                Some((_, time)) => {
+                                    format!("Redrawn at {time} · static · never attached")
+                                }
+                                None => "May omit layers · never attached".to_string(),
+                            })
+                        })),
                 )
                 .child(when(
                     move || local.with(Option::is_some),
                     move || {
-                        let Some(uri) = local.get_untracked() else {
+                        let Some((uri, _)) = local.get_untracked() else {
                             return view();
                         };
                         view()

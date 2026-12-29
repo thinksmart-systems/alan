@@ -128,7 +128,24 @@ fn unfamiliar_drawing_with_identical_buttons_can_be_boxed_without_activation() {
             &EventPayload::Touch(Box::new(event)),
         );
     }
-    press_text(&mut h, "Attach", 0, 1);
+    let attach = crate::desktop::product_gate::find_press(&mut h, "Attach", 0);
+    #[cfg(target_os = "macos")]
+    {
+        let eligible = h.with_agent(move |_| {
+            let picked = store.desktop.point.get().unwrap();
+            computed(move || preview::unchanged(store, &picked))
+        });
+        h.with_agent(move |_| {
+            assert!(eligible.get());
+            store.desktop.scroll_x.set(40.);
+        });
+        h.with_agent(move |_| {
+            assert!(!eligible.get());
+            store.desktop.scroll_x.set(0.);
+        });
+        h.with_agent(move |_| assert!(eligible.get()));
+    }
+    attach(&mut h);
     h.with_agent(move |_| {
         assert_eq!(presses.get(), 0);
         assert_eq!(store.draft.get(), "Explain the lower one");

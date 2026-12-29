@@ -182,10 +182,10 @@ pub(super) mod region;
 fn visible_choices(store: Store) -> Vec<Choice> {
     let d = store.desktop;
     let m = ScopeMatcher::for_store_untracked(store);
-    d.board.with_untracked(|b| {
+    d.board.with(|b| {
         choices(
             b,
-            d.scroll_x.get_untracked(),
+            d.scroll_x.get(),
             |t| m.matches(&t.target),
             |t| {
                 // An Agent's usual title includes private prompt text.
