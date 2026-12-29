@@ -90,6 +90,7 @@ mod tests {
         let mut intents = harness.with_agent(move |_| store.record_intents());
         harness.core_mut().host_event("show", &json!(null));
         press_text(&mut harness, "Reuse reference…", 0, 1);
+        let attach = crate::desktop::product_gate::find_press(&mut harness, "Attach", 0);
         harness.with_agent(move |_| {
             assert!(
                 !store
@@ -97,7 +98,7 @@ mod tests {
                     .with(|c| c.has_any(&canvas::live_scope_key(store)))
             );
         });
-        press_text(&mut harness, "Attach", 0, 1);
+        attach(&mut harness);
         harness.with_agent(move |_| {
             let sent = store.composer_chips.with(|c| {
                 c.reviewed_payload(store, &canvas::live_scope_key(store), &store.draft.get())
