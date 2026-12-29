@@ -18,8 +18,8 @@ use super::bridge::{
     parse_bridge_tier,
 };
 use super::platform::{
-    hid_idle_sample, install_system_revocation_monitor, list_running_apps, open_tcc_settings,
-    probe_tcc_status, secure_input_state,
+    hid_idle_sample, install_system_revocation_monitor, open_tcc_settings, probe_environment,
+    secure_input_state,
 };
 use super::policy::{
     current_device_label, now_rfc3339, now_unix_ms, reconcile_allowlist_delta,
@@ -48,16 +48,10 @@ impl Store {
         let lock_guard = install_system_revocation_monitor(Arc::new(move |event| {
             let _ = lock_tx.send(CompanionInbound::SystemRevocation(event));
         }));
-        let (lock_armed, tcc, apps) = (
-            lock_guard.is_armed(),
-            probe_tcc_status(),
-            list_running_apps(),
-        );
-        self.companion.update(|c| {
-            c.tcc = tcc;
-            c.screen_lock_guard_armed = lock_armed;
-            c.merge_discovered_apps(apps);
-        });
+        let lock_armed = lock_guard.is_armed();
+        let (tcc, apps, secure_state) = probe_environment();
+        self.companion
+            .update(|c| c.apply_environment_probe(tcc, apps, secure_state, Some(lock_armed)));
         let overlay_tx = tx.clone();
         self.companion_runtime.with(|rt| {
             rt.inbound_tx = Some(tx);
@@ -140,25 +134,35 @@ impl Store {
         })
     }
 
-    /// Refresh macOS TCC permissions and running desktop applications.
+    /// Refresh OS Companion capabilities, running apps, and secure-input posture.
     pub fn refresh_companion_environment(&self) {
         let store = *self;
         spawn_detached(async move {
-            let res = blocking(|| (probe_tcc_status(), list_running_apps())).await;
-            if let Ok((tcc, apps)) = res
+            if let Ok((tcc, apps, secure_state)) = blocking(probe_environment).await
                 && store.companion.try_get().is_some()
             {
-                store.companion.update(|c| {
-                    c.tcc = tcc;
-                    c.merge_discovered_apps(apps);
-                });
+                store
+                    .companion
+                    .update(|c| c.apply_environment_probe(tcc, apps, secure_state, None));
             }
         });
     }
 
-    /// Open the corresponding macOS Privacy & Security pane on explicit user click.
     pub fn open_companion_tcc_settings(&self, kind: TccPaneKind) {
         open_tcc_settings(kind);
+    }
+
+    /// Explicit human-only per-session opt-in for unverified Wayland secure-input posture.
+    pub fn set_allow_unverified_wayland_session(&self, allow: bool) {
+        if allow && nsh_ui_sdk::is_agent_action_in_progress() {
+            return;
+        }
+        let mut changed = false;
+        self.companion
+            .update(|c| changed = c.set_allow_unverified_wayland_session(allow));
+        if changed {
+            self.sync_native_overlay();
+        }
     }
 
     /// One-click toggle for Tier 1 Read-Only Companion (turns off if currently active).
@@ -184,7 +188,7 @@ impl Store {
         // permissions take effect without restarting Alan.app.
         #[cfg(not(test))]
         {
-            let live_tcc = probe_tcc_status();
+            let live_tcc = super::platform::probe_tcc_status();
             self.companion.update(|c| {
                 if c.tcc.platform_supported || live_tcc.platform_supported {
                     c.tcc = live_tcc;
@@ -234,8 +238,7 @@ impl Store {
             (rt.active_generation, rt.inbound_tx.clone())
         });
 
-        let overlay_connected =
-            cfg!(target_os = "macos") && tier == CompanionTier::Tier2Interactive;
+        let overlay_connected = tcc.has_native_overlay() && tier == CompanionTier::Tier2Interactive;
         let cmd = CompanionBridgeCommand::CompanionActivate {
             request_id: Some(generation),
             tier: tier_wire.to_string(),
@@ -405,19 +408,12 @@ impl Store {
         }
     }
 
-    /// Toggle an app in the Tier 2 allowlist, persisting the allowlist and pushing live updates
-    /// when Tier 2 is currently active.
-    pub fn toggle_companion_app(&self, app_id: &str, allow: bool) -> Result<bool, String> {
-        let mut result = Ok(false);
-        self.companion
-            .update(|c| result = c.toggle_app(app_id, allow));
-        let now_allowed = result.inspect_err(|err| self.toast.set(Some((err.clone(), false))))?;
-        self.persist_prefs();
+    fn push_tier2_allowlist_change(&self, app_id: &str, allowed: bool) {
         if self
             .companion
             .with_untracked(|c| c.tier == CompanionTier::Tier2Interactive)
         {
-            let cmd = if now_allowed {
+            let cmd = if allowed {
                 CompanionBridgeCommand::CompanionAllowApp {
                     app_id: app_id.to_string(),
                 }
@@ -429,6 +425,17 @@ impl Store {
             self.send_active_companion_command(&cmd);
             self.record_companion_human_presence();
         }
+    }
+
+    /// Toggle an app in the Tier 2 allowlist, persisting the allowlist and pushing live updates
+    /// when Tier 2 is currently active.
+    pub fn toggle_companion_app(&self, app_id: &str, allow: bool) -> Result<bool, String> {
+        let mut result = Ok(false);
+        self.companion
+            .update(|c| result = c.toggle_app(app_id, allow));
+        let now_allowed = result.inspect_err(|err| self.toast.set(Some((err.clone(), false))))?;
+        self.persist_prefs();
+        self.push_tier2_allowlist_change(app_id, now_allowed);
         Ok(now_allowed)
     }
 
@@ -438,15 +445,7 @@ impl Store {
         self.companion.update(|c| result = c.add_custom_app(raw));
         let added = result.inspect_err(|err| self.toast.set(Some((err.clone(), false))))?;
         self.persist_prefs();
-        if self
-            .companion
-            .with_untracked(|c| c.tier == CompanionTier::Tier2Interactive)
-        {
-            self.send_active_companion_command(&CompanionBridgeCommand::CompanionAllowApp {
-                app_id: added.clone(),
-            });
-            self.record_companion_human_presence();
-        }
+        self.push_tier2_allowlist_change(&added, true);
         self.toast
             .set(Some((format!("Added `{added}` to Tier 2 allowlist"), true)));
         Ok(added)
@@ -500,18 +499,27 @@ impl Store {
         }
     }
 
-    /// Global Takeover emergency stop: immediately halts pending actuation, hides the overlay,
-    /// and revokes `/mnt/term` without disrupting background Workstation Workstreams.
-    pub fn trigger_companion_takeover(&self, source: &str) {
-        if self
-            .companion
-            .with_untracked(|c| c.tier.is_active() || c.activating)
-        {
-            self.revoke_companion(
-                CompanionRevocationReason::Takeover,
-                Some(source.to_string()),
-            );
+    fn revoke_or_clear_pending_opt_in(&self, reason: CompanionRevocationReason, detail: String) {
+        let (active, opt_in) = self.companion.with_untracked(|c| {
+            (
+                c.tier.is_active() || c.activating,
+                c.allow_unverified_wayland_session,
+            )
+        });
+        if active {
+            self.revoke_companion(reason, Some(detail));
+        } else if opt_in {
+            self.companion
+                .update(|c| c.allow_unverified_wayland_session = false);
         }
+    }
+
+    /// Global Takeover emergency stop: halts actuation, hides overlay, clears opt-in, revokes `/mnt/term`.
+    pub fn trigger_companion_takeover(&self, source: &str) {
+        self.revoke_or_clear_pending_opt_in(
+            CompanionRevocationReason::Takeover,
+            source.to_string(),
+        );
     }
 
     /// Immediately revoke `/mnt/term`, close the click-through overlay, and tear down the
@@ -579,8 +587,6 @@ impl Store {
         self.toast.set(Some((msg, false)));
     }
 
-    /// Revoke companion immediately if the Workstation Host attachment carrying `/mnt/term`
-    /// detaches or drops.
     pub(crate) fn on_companion_target_lost(&self, boot_id: &str) {
         let matches = self.companion.with_untracked(|c| {
             c.active_transport
@@ -646,10 +652,10 @@ impl Store {
         self.remote_proxies.with(|map| {
             if let Some(proxy) = map.get_mut(boot_id) {
                 if let Some(reason) = revoke_reason {
-                    let _ =
-                        proxy.send_companion_command(&CompanionBridgeCommand::CompanionRevoke {
-                            reason: reason.to_string(),
-                        });
+                    let cmd = CompanionBridgeCommand::CompanionRevoke {
+                        reason: reason.to_string(),
+                    };
+                    let _ = proxy.send_companion_command(&cmd);
                 }
                 proxy.set_companion_listener(None);
             }
@@ -657,15 +663,14 @@ impl Store {
     }
 
     fn stop_active_remote_companion_stream(&self, reason: &str) -> bool {
-        let remote_boot = self
-            .companion_runtime
-            .with(|rt| match rt.active_bridge.take() {
-                Some(ActiveBridge::Remote { boot_id }) => Some(boot_id),
-                other => {
-                    rt.active_bridge = other;
-                    None
-                }
-            });
+        let remote_boot = self.companion_runtime.with(|rt| {
+            if matches!(rt.active_bridge, Some(ActiveBridge::Remote { .. }))
+                && let Some(ActiveBridge::Remote { boot_id }) = rt.active_bridge.take()
+            {
+                return Some(boot_id);
+            }
+            None
+        });
         if let Some(boot_id) = remote_boot {
             self.detach_remote_proxy_stream(&boot_id, Some(reason));
             return true;
@@ -713,9 +718,7 @@ impl Store {
         let spec = self
             .companion
             .with_untracked(|c| c.overlay_render_spec(takeover_shortcut_display()));
-        self.companion_runtime.with(|rt| {
-            rt.overlay.sync(&spec);
-        });
+        self.companion_runtime.with(|rt| rt.overlay.sync(&spec));
     }
 
     pub(super) fn handle_companion_inbound(&self, msg: CompanionInbound) {
@@ -744,15 +747,10 @@ impl Store {
                 }
             }
             CompanionInbound::SystemRevocation(ev) => {
-                let active = self
-                    .companion
-                    .with_untracked(|c| c.tier.is_active() || c.activating);
-                if active {
-                    self.revoke_companion(
-                        CompanionRevocationReason::ScreenLocked,
-                        Some(ev.detail().to_string()),
-                    );
-                }
+                self.revoke_or_clear_pending_opt_in(
+                    CompanionRevocationReason::ScreenLocked,
+                    ev.detail().to_string(),
+                );
             }
             CompanionInbound::BridgeEvent { generation, event } => {
                 if !self

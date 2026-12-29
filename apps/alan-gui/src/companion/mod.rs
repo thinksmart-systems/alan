@@ -26,8 +26,8 @@ use serde::{Deserialize, Serialize};
 
 pub use bridge::CompanionRuntimeHandles;
 pub use platform::{
-    HidIdleSample, HidIdleSource, OverlayRenderSpec, SecureInputState, SystemRevocationEvent,
-    TccPaneKind,
+    CompanionPlatformKind, CompanionTccStatus, HidIdleSample, HidIdleSource, OverlayRenderSpec,
+    SecureInputState, SystemRevocationEvent, TccPaneKind, TccPermissionState,
 };
 use policy::is_known_nsh_app;
 pub(crate) use policy::takeover_shortcut_display;
@@ -222,99 +222,6 @@ pub struct CompanionRevocationRecord {
     pub at_rfc3339: String,
 }
 
-/// Pre-flight OS permission posture for one macOS TCC capability.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TccPermissionState {
-    Granted,
-    Denied,
-    #[default]
-    Unavailable,
-}
-
-impl TccPermissionState {
-    pub fn is_granted(self) -> bool {
-        self == Self::Granted
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Granted => "Granted",
-            Self::Denied => "Not granted",
-            Self::Unavailable => "Unavailable on this OS",
-        }
-    }
-
-    pub fn wire(self) -> &'static str {
-        match self {
-            Self::Granted => "granted",
-            Self::Denied => "denied",
-            Self::Unavailable => "unavailable",
-        }
-    }
-}
-
-/// Underlying OS permission and attestation model backing Companion mode.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CompanionPlatformKind {
-    MacOsTcc,
-    LinuxSysFs {
-        compositor_attested: bool,
-        native_overlay: bool,
-        virtual_seat: bool,
-    },
-    LinuxDirectWayland {
-        logind_lock_guard: bool,
-        data_control: bool,
-        layer_shell_overlay: bool,
-        portal_screencast: bool,
-    },
-    #[default]
-    Unsupported,
-}
-
-/// Pre-flight OS Screen Recording & Accessibility permission status.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CompanionTccStatus {
-    pub screen_recording: TccPermissionState,
-    pub accessibility: TccPermissionState,
-    pub platform_supported: bool,
-    pub platform: CompanionPlatformKind,
-}
-
-impl CompanionTccStatus {
-    pub fn macos(screen_recording: bool, accessibility: bool) -> Self {
-        Self {
-            screen_recording: if screen_recording {
-                TccPermissionState::Granted
-            } else {
-                TccPermissionState::Denied
-            },
-            accessibility: if accessibility {
-                TccPermissionState::Granted
-            } else {
-                TccPermissionState::Denied
-            },
-            platform_supported: true,
-            platform: CompanionPlatformKind::MacOsTcc,
-        }
-    }
-
-    pub fn unavailable() -> Self {
-        Self {
-            screen_recording: TccPermissionState::Unavailable,
-            accessibility: TccPermissionState::Unavailable,
-            platform_supported: false,
-            platform: CompanionPlatformKind::Unsupported,
-        }
-    }
-
-    pub fn can_activate_tier2(&self) -> bool {
-        self.screen_recording.is_granted() && self.accessibility.is_granted()
-    }
-}
-
 /// One discovered or manually configured desktop app shown in the Tier 2 allowlist.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompanionAppEntry {
@@ -490,6 +397,22 @@ impl CompanionState {
                 );
             }
         }
+    }
+
+    /// Apply a freshly probed OS environment snapshot (capabilities, apps, secure-input posture).
+    pub fn apply_environment_probe(
+        &mut self,
+        tcc: CompanionTccStatus,
+        apps: Vec<platform::PlatformAppSummary>,
+        secure_state: SecureInputState,
+        lock_armed: Option<bool>,
+    ) {
+        self.tcc = tcc;
+        self.secure_input_state = secure_state;
+        if let Some(armed) = lock_armed {
+            self.screen_lock_guard_armed = armed;
+        }
+        self.merge_discovered_apps(apps);
     }
 
     /// Merge live discovered running desktop apps while preserving user checkmarks and
@@ -694,17 +617,23 @@ impl CompanionState {
                 );
             }
             if !self.tcc.can_activate_tier2() {
-                let mut missing = Vec::new();
-                if !self.tcc.screen_recording.is_granted() {
-                    missing.push("Screen Recording");
+                if self.tcc.is_macos() {
+                    let mut missing = Vec::new();
+                    if !self.tcc.screen_recording.is_granted() {
+                        missing.push("Screen Recording");
+                    }
+                    if !self.tcc.accessibility.is_granted() {
+                        missing.push("Accessibility");
+                    }
+                    return Err(format!(
+                        "Grant macOS {} permission(s) before enabling Tier 2 interactive companion.",
+                        missing.join(" and ")
+                    ));
                 }
-                if !self.tcc.accessibility.is_granted() {
-                    missing.push("Accessibility");
-                }
-                return Err(format!(
-                    "Grant macOS {} permission(s) before enabling Tier 2 interactive companion.",
-                    missing.join(" and ")
-                ));
+                return Err(
+                    "Tier 2 interactive companion requires a visible click-through presence overlay on this Linux Wayland session."
+                        .into(),
+                );
             }
             let allowlisted = self.allowlisted_app_ids();
             if allowlisted.is_empty() {
@@ -899,6 +828,21 @@ impl CompanionState {
     pub fn record_secure_input_probe(&mut self, state: SecureInputState) -> bool {
         self.secure_input_state = state;
         self.secure_input_blocks_capture(state)
+    }
+
+    /// Update the non-persistent per-session unverified-Wayland opt-in and refresh overlay suspension.
+    /// Returns `true` when the presence overlay suspension posture changed.
+    pub fn set_allow_unverified_wayland_session(&mut self, allow: bool) -> bool {
+        self.allow_unverified_wayland_session = allow;
+        let blocked = self.secure_input_blocks_capture(self.secure_input_state);
+        if self.tier.is_active() && self.overlay.suspended_for_secure_input != blocked {
+            self.overlay.suspended_for_secure_input = blocked;
+            self.overlay.visible = self.tier == CompanionTier::Tier2Interactive && !blocked;
+            self.overlay.generation = self.overlay.generation.saturating_add(1);
+            true
+        } else {
+            false
+        }
     }
 
     /// Record the latest HID idle provenance and extract raw idle seconds for `tick()`.

@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 
 use crate::agent_bridge::{base_state, ids};
 use crate::companion::{
-    CompanionAppEntry, CompanionTier, IDLE_TIMEOUT_PRESETS_SECS, TccPaneKind, TccPermissionState,
-    format_countdown, format_timeout_preset,
+    CompanionAppEntry, CompanionTier, IDLE_TIMEOUT_PRESETS_SECS, SecureInputState, TccPaneKind,
+    TccPermissionState, format_countdown, format_timeout_preset,
 };
 use crate::components::*;
 use crate::state::Store;
@@ -95,6 +95,11 @@ pub(super) fn register_controls(store: Store) {
                         map.insert(
                             "overlay_suspended_secure_input".into(),
                             json!(c.overlay.suspended_for_secure_input),
+                        );
+                        map.insert("secure_input_state".into(), json!(c.secure_input_state));
+                        map.insert(
+                            "allow_unverified_wayland_session".into(),
+                            json!(c.allow_unverified_wayland_session),
                         );
                         map.insert("allowlisted_apps".into(), json!(c.allowlisted_app_ids()));
                         map.insert(
@@ -359,16 +364,19 @@ pub fn render(store: Store) -> View {
     let takeover_hint_for_card = takeover_hint.clone();
 
     let status_strip = dynamic(move || {
-        let (tier, activating, transport, remaining, overlay, tcc) = store.companion.with(|c| {
-            (
-                c.tier,
-                c.activating,
-                c.active_transport.clone(),
-                c.remaining_idle_secs,
-                c.overlay.clone(),
-                c.tcc,
-            )
-        });
+        let (tier, activating, transport, remaining, overlay, tcc, secure_state, unverified_opt_in) =
+            store.companion.with(|c| {
+                (
+                    c.tier,
+                    c.activating,
+                    c.active_transport.clone(),
+                    c.remaining_idle_secs,
+                    c.overlay.clone(),
+                    c.tcc,
+                    c.secure_input_state,
+                    c.allow_unverified_wayland_session,
+                )
+            });
         let tier_pill = if activating {
             warn_pill("Activating…")
         } else if tier.is_active() {
@@ -398,6 +406,13 @@ pub fn render(store: Store) -> View {
             r = r.child(overlay_badge);
         } else if !tcc.platform_supported {
             r = r.child(pill_tag("Linux · TCC unavailable", false));
+        }
+        if secure_state == SecureInputState::Unverifiable {
+            if unverified_opt_in {
+                r = r.child(warn_pill("Unverified Wayland (session opt-in)"));
+            } else if tier.is_active() {
+                r = r.child(warn_pill("Secure input unverifiable · Fail-closed"));
+            }
         }
         r
     });
@@ -660,6 +675,39 @@ pub fn render(store: Store) -> View {
                         hotkey_ok,
                     ))
             })),
+        ))
+        .child(when(
+            move || {
+                store
+                    .companion
+                    .with(|c| c.secure_input_state == SecureInputState::Unverifiable || !c.tcc.is_macos())
+            },
+            move || {
+                let opt_in_bar = segmented_bar()
+                    .child(segment(
+                        "Fail-closed",
+                        move || {
+                            store
+                                .companion
+                                .with(|c| !c.allow_unverified_wayland_session)
+                        },
+                        move || store.set_allow_unverified_wayland_session(false),
+                    ))
+                    .child(segment(
+                        "Allow (session)",
+                        move || {
+                            store
+                                .companion
+                                .with(|c| c.allow_unverified_wayland_session)
+                        },
+                        move || store.set_allow_unverified_wayland_session(true),
+                    ));
+                column().gap(px(0.0)).child(hairline()).child(setting_row(
+                    "Unverified Wayland capture",
+                    "This compositor cannot attest password fields in other apps. Sensitive capture stays blocked unless enabled for this session only (resets on lock, sleep, idle, Takeover, or restart; password-manager MIME filtering stays active).",
+                    opt_in_bar,
+                ))
+            },
         ))
         .child(dynamic(move || {
             match store.companion.with(|c| c.last_revocation.clone()) {

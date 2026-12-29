@@ -31,10 +31,9 @@ use nsh_platform_macos::objc2_foundation::{
     NSSize, NSString, NSURL, ns_string,
 };
 
-use super::super::CompanionTccStatus;
 use super::{
-    OverlayAckCallback, OverlayRenderSpec, PlatformAppSummary, ScreenFrame, SelectionPayload,
-    SystemRevocationEvent, TccPaneKind, cg_point_to_overlay_view_point,
+    CompanionTccStatus, OverlayAckCallback, OverlayRenderSpec, PlatformAppSummary, ScreenFrame,
+    SelectionPayload, SystemRevocationEvent, TccPaneKind, cg_point_to_overlay_view_point,
     select_overlay_screen_index,
 };
 
