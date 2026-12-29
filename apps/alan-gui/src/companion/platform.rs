@@ -106,7 +106,7 @@ impl CompanionTccStatus {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn linux_direct_wayland(
         logind_lock_guard: bool,
         data_control: bool,

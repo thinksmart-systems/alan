@@ -2,10 +2,17 @@
 //!
 //! Defines [`LinuxCompanionDriver`] and [`LinuxCompanionOverlay`] so `Alan.app` can prefer
 //! `/mnt/sys/*` (`SysFsCompanionDriver`, Slice 4) when mounted and fall back to pure-Rust
-//! Wayland/D-Bus (`DirectWaylandDriver`, Slice 3b) or fail-closed [`UnavailableLinuxDriver`]
+//! Wayland/D-Bus (`DirectLinuxDriver`, Slice 3b) or fail-closed [`UnavailableLinuxDriver`]
 //! without linking GTK4 C layer-shell bindings or altering macOS TCC paths.
 
+#[cfg(target_os = "linux")]
+mod layer_shell;
+mod logind;
+mod overlay_shm;
+
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::OnceLock;
 
 use super::{
     CompanionTccStatus, HidIdleSample, OverlayAckCallback, OverlayRenderSpec, PlatformAppSummary,
@@ -93,14 +100,85 @@ impl LinuxCompanionDriver for UnavailableLinuxDriver {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct DirectLinuxDriver;
+
+#[cfg(target_os = "linux")]
+impl LinuxCompanionDriver for DirectLinuxDriver {
+    fn probe_capabilities(&self) -> CompanionTccStatus {
+        let logind_lock_guard = logind::probe_logind_available();
+        let layer_shell_overlay = layer_shell::probe_layer_shell_available();
+        if !logind_lock_guard && !layer_shell_overlay {
+            return CompanionTccStatus::unavailable();
+        }
+        CompanionTccStatus::linux_direct_wayland(
+            logind_lock_guard,
+            false,
+            layer_shell_overlay,
+            false,
+        )
+    }
+
+    fn secure_input_state(&self) -> SecureInputState {
+        // Generic Wayland compositors cannot attest other clients' password fields.
+        SecureInputState::Unverifiable
+    }
+
+    fn hid_idle_sample(&self) -> Option<HidIdleSample> {
+        logind::read_logind_idle_sample()
+    }
+
+    fn list_running_apps(&self) -> Vec<PlatformAppSummary> {
+        Vec::new()
+    }
+
+    fn read_selection_snapshot(
+        &self,
+        _secure_input_blocks: bool,
+        _last_serial: &mut Option<isize>,
+    ) -> Option<SelectionPayload> {
+        None
+    }
+
+    fn install_revocation_monitor(
+        &self,
+        on_event: Arc<dyn Fn(SystemRevocationEvent) + Send + Sync>,
+    ) -> Option<Box<dyn Send + Sync>> {
+        logind::install_logind_revocation_monitor(on_event)
+    }
+
+    fn create_overlay_controller(&self) -> Option<Box<dyn LinuxCompanionOverlay>> {
+        layer_shell::LayerShellOverlay::try_new()
+            .map(|overlay| Box::new(overlay) as Box<dyn LinuxCompanionOverlay>)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 static UNAVAILABLE_DRIVER: UnavailableLinuxDriver = UnavailableLinuxDriver;
 
 /// Select the active Linux Companion driver.
 ///
-/// Slice 3a installs the fail-closed [`UnavailableLinuxDriver`] baseline; Slice 3b wires
-/// `DirectWaylandDriver` (`zbus` + `wayland-client`) and Slice 4 prioritizes `SysFsCompanionDriver`.
+/// On Linux, selects the pure-Rust [`DirectLinuxDriver`] (`zbus` `systemd-logind` +
+/// `zwlr-layer-shell-v1`) when either subsystem is reachable, falling back fail-closed to
+/// [`UnavailableLinuxDriver`] in headless containers.
 pub(crate) fn select_driver() -> &'static dyn LinuxCompanionDriver {
-    &UNAVAILABLE_DRIVER
+    #[cfg(target_os = "linux")]
+    {
+        static DRIVER: OnceLock<Box<dyn LinuxCompanionDriver>> = OnceLock::new();
+        DRIVER
+            .get_or_init(|| {
+                if logind::probe_logind_available() || layer_shell::probe_layer_shell_available() {
+                    Box::new(DirectLinuxDriver)
+                } else {
+                    Box::new(UnavailableLinuxDriver)
+                }
+            })
+            .as_ref()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        &UNAVAILABLE_DRIVER
+    }
 }
 
 #[cfg(test)]
