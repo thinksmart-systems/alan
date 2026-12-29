@@ -21,6 +21,39 @@ use crate::boot::HostBootConfig;
 use crate::cow_workspaces::{CowWorkspaceConfig, CowWorkspaceManager};
 use crate::paths::SystemStorePaths;
 
+pub(super) fn detached_supervisor_command(dir: &Path) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "workstation_vm::tests::detached_supervisor_helper",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("ALAN_TEST_WS_STORE", dir.join("System Store"))
+        .env("ALAN_TEST_WS_RUNTIME", dir.join("rt-detached"))
+        .stdin(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    command
+}
+
+#[tokio::test]
+async fn detached_supervisor_exits_on_parent_pipe_eof() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let mut child = detached_supervisor_command(dir.path())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdin.take());
+    let output = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output())
+        .await
+        .expect("supervisor outlived the test parent")
+        .unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{log}");
+    assert!(log.contains("test parent disconnected"), "{log}");
+}
+
 fn mock_text_response(content: &str) -> GenerationResponse {
     GenerationResponse {
         content: content.to_string(),
