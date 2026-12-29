@@ -83,6 +83,7 @@ pub(super) fn inspect_order(instances: Vec<Instance>, reason: &str, expected: [&
     let activity = instances[0].snap.activity;
     let focus = instances[0].key().to_owned();
     let original = focus.clone();
+    let agent = instances[0].agent_path();
     let (mut h, (store, panel, mut intents)) =
         nsh_ui_sdk::AgentCoreHarness::mount_with(move || {
             let store = Store::new();
@@ -120,7 +121,58 @@ pub(super) fn inspect_order(instances: Vec<Instance>, reason: &str, expected: [&
         h.flush_tasks();
         text.take()
     };
+    let press = find_press(&mut h, "Definition", 0);
     let before = rendered(&mut h);
+    press(&mut h);
+    let press = find_press(&mut h, "Back", 0);
+    let source = rendered(&mut h);
+    assert!(source.contains(agents_monitor::ORDER_SOURCE));
+    assert!(source.contains(agents_monitor::ORDER_PATH));
+    assert!(source.contains(agents_monitor::ORDER_REVISION.as_str()));
+    assert!(source.contains("requires rebuilding"));
+    press(&mut h);
+    let state = find_press(&mut h, "State", 0);
+    assert_eq!(rendered(&mut h), before);
+    state(&mut h);
+    let back = find_press(&mut h, "Back", 0);
+    let trace = rendered(&mut h);
+    assert!(trace.contains("State at capture"));
+    assert_eq!(trace.matches("Requests ·").count(), 2, "{trace}");
+    if reason == "More pending requests first" {
+        assert!(trace.contains("First request · 0"));
+        assert!(trace.contains("Pending request observed"));
+        assert!(trace.contains("Queue unavailable"));
+    }
+    back(&mut h);
+    let ask = find_press(&mut h, "Ask Alan", 0);
+    assert_eq!(rendered(&mut h), before);
+    ask(&mut h);
+    let press = find_press(&mut h, "Attach to draft", 0);
+    let preview = rendered(&mut h);
+    assert!(preview.contains(&format!("boot {original}")));
+    assert!(preview.contains("Attach to draft"));
+    assert!(intents.try_recv().is_err());
+    press(&mut h);
+    let attached = format!("agent:{original}:{agent}");
+    h.with_agent(move |_| {
+        assert_eq!(store.draft.get(), "keep writing");
+        store.composer_chips.update(|chips| {
+            let refs = chips.references(&attached);
+            assert_eq!(refs.len(), 1);
+            let data: serde_json::Value =
+                serde_json::from_str(refs[0].reference.lines().nth(1).unwrap_or_default())
+                    .unwrap_or_else(|e| panic!("invalid comparison JSON: {e}"));
+            assert_eq!(data["revision"], agents_monitor::ORDER_REVISION.as_str());
+            assert_eq!(data["rust"], agents_monitor::ORDER_SOURCE);
+            assert_eq!(data["captured_order"].as_array().unwrap().len(), 2);
+            assert_eq!(data["external_outcomes"], "unavailable");
+            assert!(!refs[0].reference.contains("Continue?"));
+            chips.remove_reference(&attached, refs[0].id);
+            assert!(!chips.has_any(&attached));
+        });
+    });
+    assert!(intents.try_recv().is_err());
+    assert_eq!(rendered(&mut h), before);
     let assert_pair = |text: &str| {
         let (_, later) = text
             .split_once(expected[0])
@@ -237,4 +289,96 @@ fn inspect_pending_counts_without_opening_review() {
         "More pending requests first",
         ["rank 0 · 2 pending", "rank 0 · 1 pending"],
     );
+}
+
+#[test]
+fn inspect_reference_pins_destination_and_the_original_inputs_until_send() {
+    let (mut h, (store, mut intents)) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        let row = |id| crate::agent_bridge::tests::mock_live_instance(id, "/agent/7", "/agent/7");
+        store.instances.set(vec![row("first"), row("second")]);
+        store.focus.set(Some("first".into()));
+        store.draft.set("Change this rule".into());
+        let show = signal(false);
+        on_host_event("inspect", move |_| show.set(true));
+        (
+            when(
+                move || show.get(),
+                move || island::monitor_content(store, 1),
+            ),
+            (store, store.record_intents()),
+        )
+    });
+    h.core_mut().host_event("inspect", &serde_json::Value::Null);
+    let press =
+        |h: &mut nsh_ui_sdk::AgentCoreHarness, text| super::tests::press_text(h, text, 0, 1);
+    press(&mut h, "Why?");
+    press(&mut h, "Pick");
+    press(&mut h, "Ask Alan");
+    let attach = find_press(&mut h, "Attach to draft", 0);
+    h.with_agent(move |_| store.focus.set(Some("second".into())));
+    attach(&mut h);
+    let retry = find_press(&mut h, "Ask Alan", 0);
+    h.with_agent(move |_| {
+        assert!(
+            !store
+                .composer_chips
+                .with(|c| c.has_any("agent:first:/agent/7") || c.has_any("agent:second:/agent/7"))
+        );
+        store.focus.set(Some("first".into()));
+        store
+            .instances
+            .update(|rows| rows[1].project_name = Some("Changed".into()));
+    });
+    retry(&mut h);
+    press(&mut h, "Attach to draft");
+    h.with_agent(move |_| assert!(store.exit_monitor()));
+    assert!(intents.try_recv().is_err());
+    h.with_agent(move |_| store.submit(false));
+    let crate::worker::Intent::Submit {
+        key, agent, body, ..
+    } = intents.try_recv().unwrap()
+    else {
+        panic!("expected draft submission")
+    };
+    assert_eq!(key, "first");
+    assert_eq!(agent, "/agent/7");
+    assert!(body.starts_with("Change this rule"));
+    let data: serde_json::Value = serde_json::from_str(body.lines().last().unwrap()).unwrap();
+    assert_eq!(data["captured_order"][0]["boot"], "first");
+    assert_eq!(data["captured_order"][1]["boot"], "second");
+    assert_eq!(data["captured_order"][1]["instance"], "alan");
+    assert_eq!(data["decision"], "Equal keys · original order kept");
+    assert!(intents.try_recv().is_err());
+}
+
+// Capture the button from the incremental mount before text_content flushes it.
+pub(super) fn find_press(
+    h: &mut nsh_ui_sdk::AgentCoreHarness,
+    label: &str,
+    index: usize,
+) -> impl Fn(&mut nsh_ui_sdk::AgentCoreHarness) + use<> {
+    use nsh_core::{EventKind, EventPayload, MountItem};
+    let core = h.core_mut();
+    let id = core
+        .commit()
+        .unwrap_or_else(|| panic!("no new frame for {label}"))
+        .items
+        .into_iter()
+        .filter_map(|item| match item {
+            MountItem::Text { id, text, .. } if text.text == label => Some(id),
+            _ => None,
+        })
+        .nth(index)
+        .unwrap_or_else(|| panic!("missing label {label}"));
+    let mut ancestors = Vec::new();
+    core.key_path(id, &mut ancestors);
+    let target = ancestors
+        .into_iter()
+        .find(|id| core.listens(*id, EventKind::Press))
+        .unwrap_or_else(|| panic!("missing press handler for {label}"));
+    move |h| {
+        let core = h.core_mut();
+        assert!(core.component_event(target, EventKind::Press, &EventPayload::None));
+    }
 }

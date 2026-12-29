@@ -87,6 +87,22 @@ impl ComposerChips {
         reference: String,
         preview: String,
     ) -> bool {
+        let label = reference_display_label(reference.trim());
+        let tip = if preview.is_empty() {
+            reference.trim().to_owned()
+        } else {
+            format!("{}\n{preview}", reference.trim())
+        };
+        self.add_named_reference(scope, reference, label, tip)
+    }
+
+    pub(crate) fn add_named_reference(
+        &mut self,
+        scope: &str,
+        reference: String,
+        display_label: String,
+        preview: String,
+    ) -> bool {
         let trimmed = reference.trim();
         if trimmed.is_empty() {
             return false;
@@ -98,7 +114,7 @@ impl ComposerChips {
         }
         entry.references.push(ReferenceChip {
             id,
-            display_label: reference_display_label(trimmed),
+            display_label,
             reference: trimmed.to_owned(),
             preview,
         });
@@ -488,11 +504,7 @@ pub(crate) fn mount_chip_view(store: Store, chip: MountChip) -> View {
 
 fn reference_chip_view(store: Store, scope: String, chip: ReferenceChip) -> View {
     let id = chip.id;
-    let tip = if chip.preview.is_empty() {
-        chip.reference.clone()
-    } else {
-        format!("{}\n{}", chip.reference, chip.preview)
-    };
+    let tip = chip.preview;
     chip_shell()
         .tooltip(crate::desktop::hint(tip))
         .child(symbol_sized(

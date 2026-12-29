@@ -550,7 +550,7 @@ pub(crate) fn monitor_content(store: Store, id: u64) -> View {
         .gap(px(0.))
         .child(header)
         .child(divider_h())
-        .child(super::order::panel(store.desktop, all_entries))
+        .child(super::order::panel(store, all_entries))
         .child(
             row()
                 .items_stretch()
@@ -580,6 +580,7 @@ mod tests {
             title: "Root".into(),
             source,
             state,
+            evidence: Default::default(),
             delegation: None,
             pending_requests: 0,
             first_request_id: None,

@@ -1,9 +1,24 @@
 //! A comparison lives only for the current Monitor visit.
+use crate::state::Store;
 use crate::{
     components::*,
-    desktop::{Desktop, agents_monitor::AgentEntry, hint},
+    desktop::{
+        Desktop,
+        agents_monitor::{AgentEntry, ORDER_PATH, ORDER_REVISION, ORDER_SOURCE},
+        hint,
+    },
 };
 use nsh_core::prelude::*;
+
+mod reference;
+
+#[derive(Clone, PartialEq)]
+enum Page {
+    Summary,
+    Definition,
+    Evidence,
+    Preview(reference::Destination),
+}
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct OrderInspection {
@@ -108,6 +123,11 @@ fn facts(row: &AgentEntry) -> View {
         row.state.priority_rank(),
         row.pending_requests
     );
+    let keys = if row.evidence.complete {
+        keys
+    } else {
+        format!("{keys} · incomplete")
+    };
     column()
         .min_w(px(0.))
         .gap(px(1.))
@@ -125,8 +145,30 @@ fn facts(row: &AgentEntry) -> View {
         )))
 }
 
-pub(super) fn panel(d: Desktop, rows: Memo<Vec<AgentEntry>>) -> View {
-    let detail = d.monitor_order;
+fn provenance() -> String {
+    let build = option_env!("ALAN_BUILD_COMMIT")
+        .filter(|v| !v.is_empty())
+        .unwrap_or("commit unavailable");
+    format!("Monitor v1 · GUI {} · {build}", env!("CARGO_PKG_VERSION"))
+}
+
+fn definition() -> View {
+    column()
+        .gap(px(6.))
+        .min_w(px(0.))
+        .child(small("monitor.order · Built-in Rust"))
+        .child(small(
+            "Read only. Changing this rule requires rebuilding Alan GUI.",
+        ))
+        .child(caption(provenance()).selectable(true))
+        .child(mono_small(ORDER_PATH).selectable(true))
+        .child(mono_small(ORDER_REVISION.as_str()).selectable(true))
+        .child(divider_h())
+        .child(mono_small(ORDER_SOURCE).selectable(true))
+}
+
+pub(super) fn panel(store: Store, rows: Memo<Vec<AgentEntry>>) -> View {
+    let detail = store.desktop.monitor_order;
     view().child(dynamic(move || {
         let Some(snapshot) = detail.get() else {
             return view();
@@ -135,30 +177,15 @@ pub(super) fn panel(d: Desktop, rows: Memo<Vec<AgentEntry>>) -> View {
             .second
             .as_ref()
             .map_or("Pick another row", |b| snapshot.first.order_against(b).1);
-        let mut card = column()
-            .gap(px(6.))
-            .px(px(12.))
-            .py(px(8.))
-            .bg(ink::well)
-            .child(
-                row()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(small(title).font_weight(FontWeight::MEDIUM))
-                    .child(view().flex_1())
-                    .child(button_sized("Done", Tone::Plain, BtnSize::Xs, move || {
-                        detail.set(None)
-                    })),
-            )
-            .child(facts(&snapshot.first));
+        let page = signal(Page::Summary);
+        let pair = snapshot.second.is_some();
+        let frozen = snapshot.clone();
+        let mut summary = column().gap(px(5.)).child(facts(&snapshot.first));
         if let Some(second) = &snapshot.second {
-            card = card.child(facts(second));
+            summary = summary.child(facts(second));
         }
-        let build = option_env!("ALAN_BUILD_COMMIT")
-            .filter(|v| !v.is_empty())
-            .unwrap_or("commit unavailable");
-        let provenance = format!("Monitor v1 · GUI {} · {build}", env!("CARGO_PKG_VERSION"));
-        let card = card
+        let build = provenance();
+        let summary = summary
             .child(caption(move || {
                 if rows.with(|list| snapshot.current(list)) {
                     "Snapshot · matches live order"
@@ -168,12 +195,85 @@ pub(super) fn panel(d: Desktop, rows: Memo<Vec<AgentEntry>>) -> View {
             }))
             .child(
                 view()
-                    .tooltip(hint(provenance.clone()))
-                    .child(caption(provenance).truncate()),
+                    .tooltip(hint(build.clone()))
+                    .child(caption(build).truncate()),
             )
             .child(caption("External outcomes are unavailable"))
-            .child(caption("agents_monitor.rs"))
             .child(mono_small("AgentEntry::order_against"));
-        view().child(scroll().max_h(px(268.)).child(card))
+        let header = row()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                small(move || match page.get() {
+                    Page::Summary => title,
+                    Page::Definition => "Ordering definition",
+                    Page::Evidence => "State at capture",
+                    Page::Preview(_) => "Review attachment",
+                })
+                .font_weight(FontWeight::MEDIUM),
+            )
+            .child(view().flex_1())
+            .child(button_sized("Done", Tone::Plain, BtnSize::Xs, move || {
+                detail.set(None)
+            }));
+        let actions = dynamic(move || {
+            if page.get() != Page::Summary {
+                return row().child(button_sized("Back", Tone::Plain, BtnSize::Xs, move || {
+                    page.set(Page::Summary)
+                }));
+            }
+            let actions = row()
+                .gap(px(6.))
+                .child(button_sized(
+                    "Definition",
+                    Tone::Plain,
+                    BtnSize::Xs,
+                    move || page.set(Page::Definition),
+                ))
+                .child(button_sized("State", Tone::Plain, BtnSize::Xs, move || {
+                    page.set(Page::Evidence)
+                }));
+            if pair {
+                actions.child(button_sized(
+                    "Ask Alan",
+                    Tone::Plain,
+                    BtnSize::Xs,
+                    move || reference::preview(store, page),
+                ))
+            } else {
+                actions
+            }
+        });
+        view().child(
+            column()
+                .gap(px(5.))
+                .px(px(12.))
+                .py(px(8.))
+                .bg(ink::well)
+                .child(header)
+                .child(dynamic(move || {
+                    let body = match page.get() {
+                        Page::Summary => summary.clone(),
+                        Page::Definition => definition(),
+                        Page::Evidence => {
+                            let mut body = column().gap(px(5.));
+                            for entry in
+                                std::iter::once(&frozen.first).chain(frozen.second.as_ref())
+                            {
+                                body = body
+                                    .child(facts(entry))
+                                    .child(caption(entry.state_evidence()).selectable(true))
+                                    .child(divider_h());
+                            }
+                            body.child(caption("External outcomes are unavailable"))
+                        }
+                        Page::Preview(target) => {
+                            reference::review(store, frozen.clone(), target, page)
+                        }
+                    };
+                    view().child(scroll().max_h(px(200.)).child(body))
+                }))
+                .child(actions),
+        )
     }))
 }
