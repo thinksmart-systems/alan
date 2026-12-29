@@ -71,12 +71,13 @@ export function loadWorkspaceGraph(root) {
   return { dirs, reverse };
 }
 
-export function classifyChangedFiles(files, { dirs, reverse }) {
+export function classifyChangedFiles(files, { dirs, reverse }, { exists } = {}) {
   let full = false,
     gui = false,
     ios = false;
   const direct = new Set();
   const unmapped = new Set();
+  const deletedUnmapped = new Set();
   const ordered = [...dirs].sort((a, b) => b[1].length - a[1].length);
   for (const raw of files) {
     const file = raw.replaceAll('\\', '/').replace(/^(?:\.\/)+/, '');
@@ -87,13 +88,21 @@ export function classifyChangedFiles(files, { dirs, reverse }) {
     else {
       const match = ordered.find(([, dir]) => file.startsWith(dir + '/'));
       if (match) direct.add(match[0]);
-      else if (isRustSourceOrManifest(file)) unmapped.add(file);
+      else if (isRustSourceOrManifest(file)) {
+        if (exists && !exists(file)) deletedUnmapped.add(file);
+        else unmapped.add(file);
+      }
     }
   }
   // Set iteration includes newly appended entries and visits each exactly once.
   const affected = new Set(direct);
   for (const name of affected) {
     for (const dep of reverse.get(name) ?? []) affected.add(dep);
+  }
+  // Deleting Rust files outside current workspace members (e.g. crate retirement)
+  // escalates to a full-workspace verification if nothing else was already triggered.
+  if (deletedUnmapped.size > 0 && !full && affected.size === 0 && !gui && !ios) {
+    full = gui = ios = true;
   }
   if (['alan-ap', 'alan-shell', 'alan-agent-protocol'].some((name) => affected.has(name)))
     gui = ios = true;
@@ -223,7 +232,9 @@ async function main() {
   }
   const root = args.root ? path.resolve(args.root) : fileURLToPath(new URL('../', import.meta.url));
   const changed = gitChangedFiles(root, args.base);
-  const plan = classifyChangedFiles(changed, loadWorkspaceGraph(root));
+  const plan = classifyChangedFiles(changed, loadWorkspaceGraph(root), {
+    exists: (file) => fs.existsSync(path.join(root, file)),
+  });
   plan.changed_count = changed.length;
   if (args['dry-run']) {
     console.log(JSON.stringify(plan, null, 2));

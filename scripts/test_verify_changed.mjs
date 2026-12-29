@@ -83,6 +83,28 @@ test('zero-work guard fails closed when Rust paths under crates/ or apps/ map to
   assert.throws(() => assertZeroWorkPlan(unmappedApp), /zero-work guard failed/);
 });
 
+test('crate retirement/removal deletes former crate paths without tripping unmapped-source guard', () => {
+  const existing = new Set(['Cargo.toml']);
+  const retiredWithManifest = classifyChangedFiles(
+    ['Cargo.toml', 'crates/retired/Cargo.toml', 'crates/retired/src/lib.rs'],
+    graph,
+    { exists: (file) => existing.has(file) },
+  );
+  assert.equal(retiredWithManifest.full_workspace, true);
+  assert.equal(retiredWithManifest.check_gui, true);
+  assert.equal(retiredWithManifest.check_ios, true);
+  assert.deepEqual(retiredWithManifest.unmapped_rust_paths, []);
+  assert.doesNotThrow(() => assertZeroWorkPlan(retiredWithManifest));
+
+  // Deleting an unmapped Rust file even without Cargo.toml escalates fail-closed to full workspace.
+  const deletedOnly = classifyChangedFiles(['crates/retired/src/lib.rs'], graph, {
+    exists: () => false,
+  });
+  assert.equal(deletedOnly.full_workspace, true);
+  assert.deepEqual(deletedOnly.unmapped_rust_paths, []);
+  assert.doesNotThrow(() => assertZeroWorkPlan(deletedOnly));
+});
+
 test('nextest command args always include --no-tests=fail zero-work flag', () => {
   assert.deepEqual(buildTestCommandArgs({ hasNextest: true, flags: ['-p', 'alan'] }), [
     'nextest',
@@ -269,6 +291,37 @@ test('CLI zero-work guard fails closed when unmapped Rust path under crates/ cha
   );
   assert.notEqual(res.status, 0, 'unmapped Rust path must fail closed');
   assert.match(res.stderr, /zero-work guard failed.*crates\/orphan\/src\/lib\.rs/);
+});
+
+test('CLI crate retirement (deleted former crate + Cargo.toml) passes via full workspace verification', (t) => {
+  const fx = setupCliFixture(t, {
+    withNextest: true,
+    testOutput: 'Summary [ 0.05s] 5 tests run: 5 passed, 0 skipped\n',
+  });
+  // Seed a retired crate in git history, then remove it and update Cargo.toml.
+  fs.mkdirSync(path.join(fx.root, 'crates', 'retired', 'src'), { recursive: true });
+  fs.writeFileSync(path.join(fx.root, 'crates', 'retired', 'Cargo.toml'), '[package]\nname = "alan-retired"\n');
+  fs.writeFileSync(path.join(fx.root, 'crates', 'retired', 'src', 'lib.rs'), 'pub fn old() {}\n');
+  fs.writeFileSync(path.join(fx.root, 'Cargo.toml'), '[workspace]\nmembers = ["crates/demo", "crates/retired"]\n');
+  git(fx.root, 'add', '-A');
+  git(fx.root, 'commit', '-qm', 'add retired crate');
+  const beforeRetire = git(fx.root, 'rev-parse', 'HEAD');
+
+  git(fx.root, 'rm', '-qr', 'crates/retired');
+  fs.writeFileSync(path.join(fx.root, 'Cargo.toml'), '[workspace]\nmembers = ["crates/demo"]\n');
+  fs.mkdirSync(path.join(fx.root, 'apps', 'alan-gui'), { recursive: true });
+  fs.writeFileSync(path.join(fx.root, 'apps', 'alan-gui', 'Cargo.toml'), '[package]\nname = "alan-gui"\n');
+  fs.mkdirSync(path.join(fx.root, 'apps', 'alan-ios'), { recursive: true });
+  fs.writeFileSync(path.join(fx.root, 'apps', 'alan-ios', 'Cargo.toml'), '[package]\nname = "alan-ios"\n');
+
+  const res = spawnSync(
+    process.execPath,
+    [verifyChangedScript, '--root', fx.root, '--base', beforeRetire, '--skip-static'],
+    { env: fx.env, encoding: 'utf8' },
+  );
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const calls = fs.readFileSync(fx.logFile, 'utf8');
+  assert.match(calls, /nextest run --locked --no-tests=fail --workspace/);
 });
 
 test('CLI legitimate affected crate run passes with nextest and cargo-test fallback', (t) => {

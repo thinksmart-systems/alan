@@ -32,8 +32,11 @@ function makeEnv(homeDir, extra = {}) {
   delete env.ALAN_DEV_BIN_DIR;
   delete env.ALAN_DEV_SOURCE;
   delete env.ALAN_DEV_PROFILE;
+  delete env.ALAN_BUILD_LEASE;
+  delete env.ALAN_BUILD_OWNER;
   delete env.CARGO_TARGET_DIR;
   delete env.CARGO_BUILD_TARGET;
+  delete env.CARGO_BUILD_BUILD_DIR;
   return { ...env, ...extra };
 }
 
@@ -46,7 +49,7 @@ function runInstaller(args, env) {
 }
 
 function setupFixture(t) {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'alan-install-dev-test-'));
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'alan-install-dev-test-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const homeDir = path.join(tmp, 'home');
   const binDir = path.join(homeDir, '.local', 'bin');
@@ -176,4 +179,79 @@ test('reuses warm CARGO_TARGET_DIR/debug/alan without invoking cargo and respect
   assert.equal(res.status, 0, res.stdout + res.stderr);
   assert.deepEqual(fs.readFileSync(path.join(customBinDir, 'alan-dev')), fs.readFileSync(warmBin));
   assert.deepEqual(fs.readFileSync(fx.stableAlanPath), fx.stableAlanBytes);
+});
+
+test('subsequent stable scripts/install-cli.sh upgrade succeeds and preserves managed alan-dev', (t) => {
+  const fx = setupFixture(t);
+  const stableInstaller = path.join(repoRoot, 'scripts', 'install-cli.sh');
+  const devBin = makeFakeBinary(fx.srcDir, 'alan-dev-src', 'alan 0.10.0-dev+compat');
+  const stableV2 = makeFakeBinary(fx.srcDir, 'alan-stable-v2', 'alan 0.9.1-stable');
+
+  // 1. Install alan-dev alongside stable alan.
+  const devRes = runInstaller(['--binary', devBin], makeEnv(fx.homeDir));
+  assert.equal(devRes.status, 0, devRes.stdout + devRes.stderr);
+
+  const installedDev = path.join(fx.binDir, 'alan-dev');
+  const provPath = path.join(fx.binDir, '.alan-dev-provenance.json');
+  const devBytesBefore = fs.readFileSync(installedDev);
+  const provBytesBefore = fs.readFileSync(provPath);
+
+  // 2. Run stable install-cli.sh upgrade in the same bin dir; must succeed and preserve alan-dev.
+  // Keep real HOME so cargo/rustup shims resolve during build_artifacts lease metadata lookup;
+  // ALAN_CLI_INSTALL_DIR confines install-cli.sh strictly to the temporary binDir.
+  const stableUpgradeEnv = makeEnv(process.env.HOME || fx.homeDir, {
+    ALAN_CLI_INSTALL_DIR: fx.binDir,
+    ALAN_SKIP_BUILD: '1',
+    ALAN_CLI_SOURCE: stableV2,
+    ALAN_STANDALONE_TARGET_DIR: path.join(fx.tmp, 'standalone-target'),
+  });
+  const stableRes = spawnSync('bash', [stableInstaller], {
+    cwd: repoRoot,
+    env: stableUpgradeEnv,
+    encoding: 'utf8',
+  });
+  assert.equal(stableRes.status, 0, stableRes.stdout + stableRes.stderr);
+  assert.deepEqual(fs.readFileSync(fx.stableAlanPath), fs.readFileSync(stableV2));
+  assert.deepEqual(fs.readFileSync(installedDev), devBytesBefore);
+  assert.deepEqual(fs.readFileSync(provPath), provBytesBefore);
+
+  // 3. If alan-dev is tampered with after install-dev, stable install-cli.sh still fails closed.
+  fs.appendFileSync(installedDev, '# tampered\n');
+  const tamperedRes = spawnSync('bash', [stableInstaller], {
+    cwd: repoRoot,
+    env: stableUpgradeEnv,
+    encoding: 'utf8',
+  });
+  assert.notEqual(tamperedRes.status, 0, 'tampered alan-dev must fail closed in install-cli.sh');
+  assert.match(tamperedRes.stderr, /alan-dev/);
+});
+
+test('install-dev migrates matching legacy .alan-cli-manifest-dev so stable upgrades stay unblocked', (t) => {
+  const fx = setupFixture(t);
+  const stableInstaller = path.join(repoRoot, 'scripts', 'install-cli.sh');
+  const legacyDev = makeFakeBinary(fx.binDir, 'alan-dev', 'alan 0.8.0-legacy-dev');
+  const legacyManifest = path.join(fx.binDir, '.alan-cli-manifest-dev');
+  fs.writeFileSync(legacyManifest, `alan-dev|${sha256(fs.readFileSync(legacyDev))}\n`, 'utf8');
+
+  const newDev = makeFakeBinary(fx.srcDir, 'alan-dev-new', 'alan 0.10.0-dev+migrated');
+  const stableV2 = makeFakeBinary(fx.srcDir, 'alan-stable-v2', 'alan 0.9.2-stable');
+
+  const devRes = runInstaller(['--binary', newDev], makeEnv(fx.homeDir));
+  assert.equal(devRes.status, 0, devRes.stdout + devRes.stderr);
+  assert.equal(fs.existsSync(legacyManifest), false, 'legacy manifest-dev should be retired');
+  assert.deepEqual(fs.readFileSync(path.join(fx.binDir, 'alan-dev')), fs.readFileSync(newDev));
+
+  const stableRes = spawnSync('bash', [stableInstaller], {
+    cwd: repoRoot,
+    env: makeEnv(process.env.HOME || fx.homeDir, {
+      ALAN_CLI_INSTALL_DIR: fx.binDir,
+      ALAN_SKIP_BUILD: '1',
+      ALAN_CLI_SOURCE: stableV2,
+      ALAN_STANDALONE_TARGET_DIR: path.join(fx.tmp, 'standalone-target'),
+    }),
+    encoding: 'utf8',
+  });
+  assert.equal(stableRes.status, 0, stableRes.stdout + stableRes.stderr);
+  assert.deepEqual(fs.readFileSync(fx.stableAlanPath), fs.readFileSync(stableV2));
+  assert.deepEqual(fs.readFileSync(path.join(fx.binDir, 'alan-dev')), fs.readFileSync(newDev));
 });

@@ -96,9 +96,13 @@ fi
 
 target_path="$install_dir/alan-dev"
 provenance_path="$install_dir/.alan-dev-provenance.json"
+legacy_dev_manifest="$install_dir/.alan-cli-manifest-dev"
 
-if [[ -d "$target_path" ]]; then
-    fail "refusing to overwrite directory at $target_path"
+if [[ -d "$target_path" || -L "$target_path" ]]; then
+    fail "refusing to overwrite non-regular path at $target_path"
+fi
+if [[ -d "$provenance_path" || -L "$provenance_path" ]]; then
+    fail "refusing to overwrite non-regular provenance path at $provenance_path"
 fi
 
 source_bin=""
@@ -134,11 +138,42 @@ fi
 [[ -x "$source_bin" ]] || fail "source binary is not executable: $source_bin"
 
 mkdir -p "$install_dir"
-stage_dir="$(mktemp -d "$install_dir/.alan-dev-stage.XXXXXX")"
+install_lock="$install_dir/.alan-cli-install.lock"
+mkdir "$install_lock" 2>/dev/null \
+    || fail "installation lock exists at $install_lock; stop any installer before retrying"
+
+stage_dir=""
 cleanup() {
-    rm -rf "$stage_dir"
+    [[ -z "$stage_dir" ]] || rm -rf "$stage_dir"
+    rmdir "$install_lock" 2>/dev/null || true
 }
 trap cleanup EXIT
+
+retire_legacy_dev_manifest=0
+if [[ -e "$legacy_dev_manifest" || -L "$legacy_dev_manifest" ]]; then
+    [[ -f "$legacy_dev_manifest" && ! -L "$legacy_dev_manifest" ]] \
+        || fail "non-regular legacy receipt at $legacy_dev_manifest"
+    legacy_entries=0
+    legacy_digest=""
+    while IFS='|' read -r entry_name entry_digest entry_extra || [[ -n "${entry_name:-}${entry_digest:-}${entry_extra:-}" ]]; do
+        [[ -z "${entry_name:-}${entry_digest:-}${entry_extra:-}" ]] && continue
+        if [[ "$entry_name" != "alan-dev" || ! "${entry_digest:-}" =~ ^[[:xdigit:]]{64}$ || -n "${entry_extra:-}" ]]; then
+            fail "unsupported legacy receipt at $legacy_dev_manifest; run scripts/install-cli.sh first"
+        fi
+        legacy_entries=$((legacy_entries + 1))
+        legacy_digest="$entry_digest"
+    done <"$legacy_dev_manifest"
+    if ((legacy_entries != 1)); then
+        fail "invalid legacy receipt at $legacy_dev_manifest; run scripts/install-cli.sh first"
+    fi
+    if [[ -e "$target_path" ]]; then
+        [[ -f "$target_path" && ! -L "$target_path" && "$(sha256_file "$target_path")" == "$legacy_digest" ]] \
+            || fail "existing $target_path does not match legacy receipt $legacy_dev_manifest"
+    fi
+    retire_legacy_dev_manifest=1
+fi
+
+stage_dir="$(mktemp -d "$install_dir/.alan-dev-stage.XXXXXX")"
 
 staged_bin="$stage_dir/alan-dev"
 staged_prov="$stage_dir/.alan-dev-provenance.json"
@@ -178,6 +213,9 @@ fs.writeFileSync(process.argv[1], JSON.stringify(payload, null, 2) + "\n", "utf8
 # Atomic same-directory rename into place; never touches alan or user stores.
 mv -f "$staged_bin" "$target_path"
 mv -f "$staged_prov" "$provenance_path"
+if [[ "$retire_legacy_dev_manifest" == 1 ]]; then
+    rm -f "$legacy_dev_manifest"
+fi
 
 # Post-install smoke check on the published binary.
 "$target_path" --version >/dev/null || fail "installed binary failed post-install --version check: $target_path"
