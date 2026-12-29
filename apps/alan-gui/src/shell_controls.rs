@@ -452,50 +452,67 @@ pub(crate) fn register_confirm_action_control(store: Store) {
     );
 }
 
+impl Store {
+    /// NSH dispatches window shortcuts before a focused input. Consume these
+    /// while the picker owns the desktop, keeping Escape available to dismiss it.
+    pub(crate) fn workbench_action(self, action: impl Fn() + 'static) -> impl Fn() + 'static {
+        move || {
+            if self.desktop.point.with_untracked(Option::is_none) {
+                action();
+            }
+        }
+    }
+
+    pub(crate) fn workbench_key(self, key: &str, action: impl Fn() + 'static) {
+        let guarded = self.workbench_action(action);
+        on_key(key, move |_| guarded());
+    }
+}
+
 pub(crate) fn shortcuts(store: Store) {
-    on_key("mod+k", move |_| {
+    store.workbench_key("mod+k", move || {
         if store.palette_open.get_untracked() {
             store.close_palette();
         } else {
             store.open_palette();
         }
     });
-    on_key("mod+e", move |_| store.quick("Agent"));
-    on_key("mod+shift+e", move |_| store.quick("Go to"));
-    on_key("mod+shift+m", move |_| store.toggle_mount_picker());
-    on_key("mod+o", move |_| store.pick_project());
-    on_key("mod+0", move |_| store.toggle_desktop());
-    on_key("mod+,", move |_| {
+    store.workbench_key("mod+e", move || store.quick("Agent"));
+    store.workbench_key("mod+shift+e", move || store.quick("Go to"));
+    store.workbench_key("mod+shift+m", move || store.toggle_mount_picker());
+    store.workbench_key("mod+o", move || store.pick_project());
+    store.workbench_key("mod+0", move || store.toggle_desktop());
+    store.workbench_key("mod+,", move || {
         if store.settings_open.get_untracked() {
             store.close_settings();
         } else {
             store.open_settings();
         }
     });
-    on_key("mod+\\", move |_| store.toggle_inspector_tab());
-    on_key("mod+i", move |_| store.toggle_inspector_tab());
-    on_key("mod+d", move |_| store.show_diff());
-    on_key("mod+t", move |_| {
+    store.workbench_key("mod+\\", move || store.toggle_inspector_tab());
+    store.workbench_key("mod+i", move || store.toggle_inspector_tab());
+    store.workbench_key("mod+d", move || store.show_diff());
+    store.workbench_key("mod+t", move || {
         let next = match store.stage_tab.get_untracked() {
             state::StageTab::Tape => state::StageTab::Conversation,
             _ => state::StageTab::Tape,
         };
         store.open_stage_tab(next);
     });
-    on_key("mod+.", move |_| {
+    store.workbench_key("mod+.", move || {
         if !store.stage_obscured() {
             store.interrupt();
         }
     });
-    on_key("mod+j", move |_| store.cycle_and_jump_yield());
-    on_key("mod+shift+c", move |_| store.copy_attach());
-    on_key("mod+shift+l", move |_| store.cycle_theme());
-    on_key("mod+r", move |_| {
+    store.workbench_key("mod+j", move || store.cycle_and_jump_yield());
+    store.workbench_key("mod+shift+c", move || store.copy_attach());
+    store.workbench_key("mod+shift+l", move || store.cycle_theme());
+    store.workbench_key("mod+r", move || {
         store.scan();
         store.refresh_projects();
     });
     for n in 1..=9usize {
-        on_key(format!("mod+{n}").as_str(), move |_| {
+        store.workbench_key(format!("mod+{n}").as_str(), move || {
             let project_key = store
                 .projects
                 .with_untracked(|list| list.get(n - 1).map(|p| p.project_key.clone()));

@@ -43,7 +43,7 @@ pub(crate) enum Recipient {
 }
 
 impl Recipient {
-    fn current(store: Store) -> Option<Self> {
+    pub(crate) fn current(store: Store) -> Option<Self> {
         if let Some(t @ Target::Blank(_)) = store.active_target() {
             return store.desktop.board.with(|b| {
                 let id = b.active?;
@@ -62,7 +62,7 @@ impl Recipient {
             }
         }
     }
-    fn label(&self) -> String {
+    pub(crate) fn label(&self) -> String {
         match self {
             Self::Live(d) => format!("{} · {} · {}", d.label, d.agent, d.boot),
             Self::Draft(id, _) => format!("New chat · local draft {id}"),
@@ -82,6 +82,7 @@ struct Choice {
 pub(crate) struct Picker {
     recipient: Recipient,
     choices: Vec<Choice>,
+    pointing: bool,
 }
 
 fn choices(
@@ -153,6 +154,7 @@ fn choices(
 
 pub(crate) mod inline;
 pub(super) mod quote;
+pub(super) mod region;
 
 fn visible_choices(store: Store) -> Vec<Choice> {
     let d = store.desktop;
@@ -174,7 +176,26 @@ fn visible_choices(store: Store) -> Vec<Choice> {
     })
 }
 
+/// Native keyboard traversal and accessibility have their own eligibility
+/// checks. Disable those paths as well as pointer input during selection.
+pub(crate) fn shield(store: Store, v: View) -> View {
+    let blocked = move || store.desktop.point.with(Option::is_some);
+    v.disabled(blocked)
+        .pointer_events(move || {
+            if blocked() {
+                PointerEvents::None
+            } else {
+                PointerEvents::Auto
+            }
+        })
+        .accessibility_elements_hidden(blocked)
+}
+
 fn open(store: Store) {
+    if store.desktop_shortcuts_blocked() {
+        return;
+    }
+    store.desktop.menu.set(None);
     review(store, visible_choices(store));
 }
 
@@ -193,7 +214,11 @@ fn review(store: Store, choices: Vec<Choice>) {
             .set(Some(("No visible layout to reference.".into(), false)));
         return;
     }
-    d.point.set(Some(Picker { recipient, choices }));
+    d.point.set(Some(Picker {
+        recipient,
+        choices,
+        pointing: false,
+    }));
 }
 
 fn attach(store: Store, index: usize) {
@@ -201,6 +226,9 @@ fn attach(store: Store, index: usize) {
     let Some(picker) = d.point.get_untracked() else {
         return;
     };
+    if picker.pointing {
+        return;
+    }
     let Some(choice) = picker.choices.get(index) else {
         return;
     };
@@ -309,7 +337,7 @@ fn strip(choices: &[Choice], selected: Signal<usize>) -> View {
 pub(super) fn panel(store: Store) -> impl IntoElement {
     let picker = store.desktop.point;
     when(
-        move || picker.with(Option::is_some),
+        move || picker.with(|p| p.as_ref().is_some_and(|p| !p.pointing)),
         move || {
             let Some(snapshot) = picker.get_untracked() else {
                 return view();
@@ -404,6 +432,9 @@ pub(super) fn panel(store: Store) -> impl IntoElement {
                 .child(
                     row()
                         .gap(px(8.))
+                        .child(button("Point or drag…", Tone::Quiet, move || {
+                            region::begin(store)
+                        }))
                         .child(button("Cancel", Tone::Plain, move || picker.set(None)))
                         .child(button("Attach", Tone::Primary, move || {
                             attach(store, selected.get_untracked())

@@ -29,7 +29,19 @@ The [pointing experiment](design.md#let-me-point-before-i-know-the-question)
 lets a person refer to a view, gap or selected passage before asking a
 question. [Check the evidence and limits](../archive/2026-12-29-reference-visible-work/verification.md)
 before extending this to deeper targets.
-Compose still needs a second real consumer of a behavior.
+[Phase 2.5](../point-to-visible-regions/proposal.md) tests the path from a
+question in one draft to an unfamiliar region in another view and back.
+First prove common, non-activating selection without upstream NSH changes
+(P0-A), recipient and observation continuity (P0-B), then authorized
+investigation and correction of a proposal (P0-C). Improve precision and
+local preview only after those checks (P1). Freeze the selector and tool
+instructions before introducing an unfamiliar view. Record wrong targets,
+accidental actions, excess disclosure and time to a verified proposal.
+Separate scripted evidence from model choices and platform acceptance.
+
+Compose still needs a second real consumer of a behavior. Try Quick Open
+work results only if real searches need the Monitor's unknown-outcome
+judgment. Preserve text relevance, decision order and unavailable evidence.
 Each milestone requires the preceding proof and its own approved delivery
 scope. Keep failed attempts.
 
@@ -38,6 +50,7 @@ scope. Keep failed attempts.
 | 1 · Inspect | “Why is this job ahead of that one?” | From a native selection, recover the actual sort keys, rule revision and evidence gaps. Refresh and reconnect cannot silently change the explanation. |
 | 1.5 · Inspect the implementation | “Show me the rule and let me ask Alan about these two rows.” | Inspect the compiled source and captured classification evidence. Confirm a named draft and preserve the frozen comparison through submission. |
 | 2 · Modify | “Try my ordering here.” | Compare on captured rows, save an example, accept locally and undo after restart. No model, installation, hidden alert or lost draft. Missing facts remain visible. |
+| 2.5 · Point | “This here. Why, and can you try a change?” | Refer to a new tile with no reference code. Preserve the original observation across recovery. Investigate with existing grants, find a counterexample and refer to the proposed correction. |
 | 3 · Compose | “Use this method again.” | A second real consumer uses the same typed result on different data. Show one update followed, one pin preserved and a fork diverging. If no second use exists, keep the implementation local. |
 
 ## Later · Develop Alan inside Alan
