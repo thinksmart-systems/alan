@@ -570,7 +570,15 @@ fn inspect_reference_pins_destination_and_the_original_inputs_until_send() {
     assert_eq!(key, "first");
     assert_eq!(agent, "/agent/7");
     assert!(body.starts_with("Change this rule"));
-    let data: serde_json::Value = serde_json::from_str(body.lines().last().unwrap()).unwrap();
+    let (_, frame) = body
+        .split_once(alan_agent_protocol::FROZEN_REFERENCES_HEADER)
+        .unwrap();
+    let [entry]: [serde_json::Value; 1] = serde_json::from_str(frame).unwrap();
+    assert_eq!(
+        entry["kind"],
+        "Monitor selection (frozen data, no live access)"
+    );
+    let data = &entry["data"];
     assert_eq!(data["captured_order"][0]["boot"], "first");
     assert_eq!(data["captured_order"][1]["boot"], "second");
     assert_eq!(data["captured_order"][1]["instance"], "alan");
