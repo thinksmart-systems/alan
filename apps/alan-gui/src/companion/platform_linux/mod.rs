@@ -9,6 +9,8 @@
 mod layer_shell;
 mod logind;
 mod overlay_shm;
+#[cfg(unix)]
+pub(crate) mod sysfs;
 mod wayland;
 #[cfg(target_os = "linux")]
 mod wayland_session;
@@ -199,16 +201,20 @@ static UNAVAILABLE_DRIVER: UnavailableLinuxDriver = UnavailableLinuxDriver;
 
 /// Select the active Linux Companion driver.
 ///
-/// On Linux, selects the pure-Rust [`DirectWaylandDriver`] (`zbus` `systemd-logind` +
-/// `zwlr-layer-shell-v1` + `ext-{idle-notify,foreign-toplevel-list,data-control}-v1`) when any
-/// subsystem is reachable, falling back fail-closed to [`UnavailableLinuxDriver`] in headless
-/// containers.
+/// On Linux, prefers [`sysfs::SysFsCompanionDriver`] whenever `/srv/sys-security` is reachable
+/// (upgrading automatically from Step 2 `niri` to Steps 3–4 `alan-comp`), then falls back to
+/// pure-Rust [`DirectWaylandDriver`] (`zbus` `systemd-logind` + `zwlr-layer-shell-v1` +
+/// `ext-{idle-notify,foreign-toplevel-list,data-control}-v1`), and finally fails closed to
+/// [`UnavailableLinuxDriver`] in headless containers.
 pub(crate) fn select_driver() -> &'static dyn LinuxCompanionDriver {
     #[cfg(target_os = "linux")]
     {
         static DRIVER: OnceLock<Box<dyn LinuxCompanionDriver>> = OnceLock::new();
         DRIVER
             .get_or_init(|| {
+                if let Some(sysfs_driver) = sysfs::SysFsCompanionDriver::try_connect() {
+                    return Box::new(sysfs_driver);
+                }
                 let wayland = wayland_session::WaylandSessionClient::try_connect();
                 if wayland.is_some()
                     || logind::probe_logind_available()

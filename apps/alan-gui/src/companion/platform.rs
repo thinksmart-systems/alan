@@ -107,6 +107,32 @@ impl CompanionTccStatus {
     }
 
     #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn linux_sysfs(
+        compositor_attested: bool,
+        native_overlay: bool,
+        virtual_seat: bool,
+    ) -> Self {
+        Self {
+            screen_recording: if compositor_attested {
+                TccPermissionState::Granted
+            } else {
+                TccPermissionState::Unavailable
+            },
+            accessibility: if virtual_seat {
+                TccPermissionState::Granted
+            } else {
+                TccPermissionState::Unavailable
+            },
+            platform_supported: true,
+            platform: CompanionPlatformKind::LinuxSysFs {
+                compositor_attested,
+                native_overlay,
+                virtual_seat,
+            },
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn linux_direct_wayland(
         logind_lock_guard: bool,
         data_control: bool,

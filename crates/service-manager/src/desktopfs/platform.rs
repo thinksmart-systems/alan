@@ -167,7 +167,14 @@ pub fn default_platform() -> Arc<dyn DesktopPlatform> {
     {
         Arc::new(super::platform_macos::MacOsDesktopPlatform::new())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(platform) = super::platform_linux::LinuxSysFsDesktopPlatform::try_default() {
+            return Arc::new(platform);
+        }
+        Arc::new(UnavailableDesktopPlatform)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         Arc::new(UnavailableDesktopPlatform)
     }
