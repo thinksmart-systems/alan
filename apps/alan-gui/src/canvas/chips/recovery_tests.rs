@@ -110,7 +110,17 @@ fn failed_submission_parks_exactly_the_original_quote_and_checks_replacement_bef
         store.submit(false);
         assert!(requests.try_recv().is_err());
         store.review_observations(scope.clone());
+        assert!(store.confirm_action.with(Option::is_none));
+        let refresh = || {
+            store.instances.update(|list| {
+                let i = &mut list[0];
+                i.apply_snapshot(i.snap.clone(), i.focus_epoch);
+            });
+        };
+        refresh();
+        store.review_observations(scope.clone());
         store.instances.update(|list| list[0].focus_epoch += 1);
+        refresh();
         store.accept_confirm();
         assert!(read().is_err());
         store.review_observations(scope.clone());

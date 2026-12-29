@@ -128,6 +128,29 @@ fn changing_destination_after_attachment_preserves_the_draft_and_blocks_delivery
 }
 
 #[test]
+fn a_first_command_cannot_discard_unsent_attachments() {
+    let (mut harness, store) = AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        store.new_unbound_view();
+        let id = store.desktop.active_id().unwrap();
+        store.set_draft_project(id, "offline".into());
+        let scope = canvas::draft_scope_key(id);
+        let to = Recipient::current(store).unwrap();
+        store.composer_chips.update(|c| {
+            c.add_observation(&scope, "Quote\n{}".into(), "Q".into(), "Q".into(), to)
+                .unwrap();
+        });
+        for command in ["  !pwd", "/model"] {
+            store.desktop.blank_text.set([(id, command.into())].into());
+            assert!(store.ask_from_view(id).unwrap_err().contains("attachments"));
+            assert!(!store.desktop.board.get().tile(id).unwrap().starting);
+            assert_eq!(store.desktop.blank_text.get()[&id], command);
+            assert!(store.composer_chips.with(|c| c.has_any(&scope)));
+        }
+    });
+}
+
+#[test]
 fn review_distinguishes_destinations_on_the_same_draft() {
     use crate::workstation::WorkstationPlacement::{LocalHostNative, LocalVm};
     let label = |env| Recipient::Draft(7, env).label();
