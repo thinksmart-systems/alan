@@ -99,6 +99,8 @@ pub(crate) struct Picker {
     recipient: Recipient,
     choices: Vec<Choice>,
     pointing: bool,
+    #[cfg(target_os = "macos")]
+    region: Option<preview::Region>,
 }
 
 fn choices(
@@ -168,7 +170,12 @@ fn choices(
         .collect()
 }
 
+#[cfg(target_os = "macos")]
+mod capture;
+pub(crate) mod history;
 pub(crate) mod inline;
+#[cfg(target_os = "macos")]
+mod preview;
 pub(super) mod quote;
 pub(super) mod region;
 
@@ -234,10 +241,41 @@ fn review(store: Store, choices: Vec<Choice>) {
         recipient,
         choices,
         pointing: false,
+        #[cfg(target_os = "macos")]
+        region: None,
     }));
 }
 
+impl Choice {
+    // A personal description is distinct from both layout facts and the
+    // question. Only a newly pointed region can be annotated during review.
+    fn region(&self) -> bool {
+        self.tile.is_some()
+            && self
+                .payload
+                .starts_with("Frozen region (data only, no authority)\n")
+    }
+
+    fn described(&self, note: &str) -> String {
+        if self.region()
+            && !note.trim().is_empty()
+            && let Some((kind, json)) = self.payload.split_once('\n')
+            && let Ok(mut data) = serde_json::from_str::<serde_json::Value>(json)
+            && data.is_object()
+        {
+            data["user_description"] = json!(note.trim());
+            return format!("{kind}\n{data}");
+        }
+        self.payload.clone()
+    }
+}
+
+#[cfg(test)]
 fn attach(store: Store, index: usize) {
+    attach_reviewed(store, index, "");
+}
+
+fn attach_reviewed(store: Store, index: usize, note: &str) {
     let d = store.desktop;
     let Some(picker) = d.point.get_untracked() else {
         return;
@@ -271,17 +309,20 @@ fn attach(store: Store, index: usize) {
         d.point.set(None);
         return;
     }
+    let payload = choice.described(note);
     let mut attached = Ok(false);
     store.composer_chips.update(|chips| {
         attached = chips.add_observation(
             &scope,
-            choice.payload.clone(),
+            payload.clone(),
             choice.title.clone(),
-            choice.payload.clone(),
+            payload,
             picker.recipient,
         );
     });
-    d.point.set(None);
+    if attached.is_ok() {
+        d.point.set(None);
+    }
     let message = match attached {
         Ok(true) => ("View attached to draft".into(), true),
         Ok(false) => ("Already attached".into(), false),
@@ -350,7 +391,14 @@ fn strip(choices: &[Choice], selected: Signal<usize>) -> View {
         })
 }
 
-pub(super) fn panel(store: Store) -> impl IntoElement {
+#[cfg(test)]
+fn panel(store: Store) -> impl IntoElement {
+    panel_for(store, element_ref())
+}
+
+fn panel_for(store: Store, owner: nsh_core::element::ElementRef) -> impl IntoElement {
+    #[cfg(not(target_os = "macos"))]
+    let _ = owner;
     let picker = store.desktop.point;
     when(
         move || picker.with(|p| p.as_ref().is_some_and(|p| !p.pointing)),
@@ -360,6 +408,8 @@ pub(super) fn panel(store: Store) -> impl IntoElement {
             };
             let selected = signal(0usize);
             let count = snapshot.choices.len();
+            let note = signal(String::new());
+            let describe = snapshot.choices.first().is_some_and(Choice::region);
             let titles = snapshot
                 .choices
                 .iter()
@@ -391,11 +441,13 @@ pub(super) fn panel(store: Store) -> impl IntoElement {
                 );
             }
             let map = strip(&snapshot.choices, selected);
+            #[cfg(target_os = "macos")]
+            let redraw = preview::control(store, owner, &snapshot, selected);
             let preview = move || {
                 snapshot
                     .choices
                     .get(selected.get())
-                    .map(|c| c.payload.clone())
+                    .map(|c| c.described(&note.get()))
                     .unwrap_or_else(|| {
                         "No matching view. Clear your search or choose a region.".into()
                     })
@@ -424,38 +476,52 @@ pub(super) fn panel(store: Store) -> impl IntoElement {
                         picker.set(None)
                     }
                 })
-                .on_submit(move |_: &str| attach(store, selected.get_untracked()));
+                .on_submit(move |_: &str| {
+                    attach_reviewed(store, selected.get_untracked(), &note.get_untracked())
+                });
             let dialog = card()
                 .w_full()
                 .max_w(px(550.))
                 .max_h_full()
-                .gap(px(10.))
-                .p(px(16.))
+                .gap(px(7.))
+                .p(px(14.))
                 .child(body("Reference visible work"))
                 .child(caption(format!("Frozen selection · To {recipient}")))
                 .child(map)
                 .child(field)
                 .child(scroll().max_h(px(112.)).child(items))
-                .child(divider_h())
-                .child(small(
-                    "Review the text to share with this Agent and its model",
+                .child(divider_h());
+            let details = column().gap(px(5.));
+            #[cfg(target_os = "macos")]
+            let details = details.child(redraw);
+            let details = details
+                .child(when(
+                    move || describe && selected.get() == 0,
+                    move || {
+                        input()
+                            .value(move || note.get())
+                            .placeholder("Geometry only · optionally describe what you see")
+                            .accessible(true)
+                            .label("Describe this region for the Agent")
+                            .on_change(move |v: &str| note.set(v.to_owned()))
+                    },
                 ))
-                .child(
-                    scroll()
-                        .max_h(px(140.))
-                        .child(mono_small(preview).selectable(true)),
-                )
-                .child(
-                    row()
-                        .gap(px(8.))
-                        .child(button("Point or drag…", Tone::Quiet, move || {
-                            region::begin(store)
-                        }))
-                        .child(button("Cancel", Tone::Plain, move || picker.set(None)))
-                        .child(button("Attach", Tone::Primary, move || {
-                            attach(store, selected.get_untracked())
-                        })),
-                );
+                .child(small(
+                    "Shared with this Agent and model on send · stays in chat history",
+                ))
+                .child(small("Automatic shared memory pauses for this chat."))
+                .child(mono_small(preview).selectable(true));
+            let dialog = dialog.child(scroll().max_h(px(245.)).child(details)).child(
+                row()
+                    .gap(px(8.))
+                    .child(button("Point or drag…", Tone::Quiet, move || {
+                        region::begin(store)
+                    }))
+                    .child(button("Cancel", Tone::Plain, move || picker.set(None)))
+                    .child(button("Attach", Tone::Primary, move || {
+                        attach_reviewed(store, selected.get_untracked(), &note.get_untracked())
+                    })),
+            );
             crate::modal_backdrop(store, None, dialog)
         },
     )
