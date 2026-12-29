@@ -208,14 +208,14 @@ impl HostMountFs {
             Node::Grants if self.service.grant_is_visible_to(name, self.requesting_pid) => {
                 Ok(Node::Grant(name.to_string()))
             }
+            Node::Grants => Err(ErrorCode::NotFound),
             Node::Grant(id) if name == "record" => Ok(Node::GrantRecord(id.clone())),
+            Node::Grant(_) => Err(ErrorCode::NotFound),
             Node::RequestsClone
             | Node::RequestsEvents
             | Node::RequestField(..)
             | Node::GrantRecord(_)
-            | Node::Events
-            | Node::Grants
-            | Node::Grant(_) => Err(ErrorCode::NotDirectory),
+            | Node::Events => Err(ErrorCode::NotDirectory),
         }
     }
 
