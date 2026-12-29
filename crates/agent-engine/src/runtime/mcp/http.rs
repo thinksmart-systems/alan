@@ -5,8 +5,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
-use eventsource_stream::Eventsource;
-use futures::StreamExt;
 use serde_json::Value;
 use tokio::sync::Mutex;
 
@@ -94,42 +92,35 @@ impl StreamableHttpMcpTransport {
 
     async fn read_sse_response(
         &self,
-        response: reqwest::Response,
+        mut response: reqwest::Response,
         expected_id: u64,
         method: &str,
         timeout: Duration,
     ) -> Result<Value> {
         let mut remaining = MAX_JSON_RESPONSE_BYTES;
-        let mut events = response
-            .bytes_stream()
-            .map(move |chunk| {
-                let chunk = chunk.map_err(std::io::Error::other)?;
-                remaining = remaining.checked_sub(chunk.len()).ok_or_else(|| {
-                    std::io::Error::other("MCP event stream exceeded response limit")
-                })?;
-                Ok::<_, std::io::Error>(chunk)
-            })
-            .eventsource();
+        let mut parser = alan_llm::SseEventParser::new();
         tokio::time::timeout(timeout, async {
-            while let Some(item) = events.next().await {
-                let event = item.map_err(|error| {
-                    anyhow!(
-                        "invalid SSE frame from MCP server `{}`: {error}",
-                        self.server_id
-                    )
+            while let Some(chunk) = response.chunk().await.context("reading MCP event stream")? {
+                remaining = remaining
+                    .checked_sub(chunk.len())
+                    .context("MCP event stream exceeded response limit")?;
+                let events = parser.try_push(&chunk).with_context(|| {
+                    format!("invalid SSE frame from MCP server `{}`", self.server_id)
                 })?;
-                let payload = event.data.trim();
-                if payload.is_empty() || payload == "[DONE]" {
-                    continue;
+                for data in events {
+                    let payload = data.trim();
+                    if payload.is_empty() || payload == "[DONE]" {
+                        continue;
+                    }
+                    let Ok(rpc) = serde_json::from_str::<JsonRpcResponse>(payload) else {
+                        continue;
+                    };
+                    if rpc.id.as_ref().and_then(Value::as_u64) == Some(expected_id) {
+                        return extract_rpc_outcome(&self.server_id, rpc);
+                    }
                 }
-                let Ok(rpc) = serde_json::from_str::<JsonRpcResponse>(payload) else {
-                    continue;
-                };
-                if rpc.id.as_ref().and_then(Value::as_u64) != Some(expected_id) {
-                    continue;
-                }
-                return extract_rpc_outcome(&self.server_id, rpc);
             }
+            // A truncated MCP response must never complete an outstanding call.
             bail!(
                 "MCP SSE stream ended without response to `{method}` on `{}`",
                 self.server_id
@@ -295,8 +286,7 @@ mod tests {
         assert!(StreamableHttpMcpTransport::new("fixture", config).is_err());
     }
 
-    #[tokio::test]
-    async fn http_429_preserves_retry_after_header_for_rate_limit_backoff() {
+    async fn request_error(reply: String) -> anyhow::Error {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -306,7 +296,6 @@ mod tests {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut buf = [0u8; 1024];
             let _ = socket.read(&mut buf).await;
-            let reply = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             socket.write_all(reply.as_bytes()).await.unwrap();
         });
 
@@ -318,9 +307,28 @@ mod tests {
         let err = transport
             .request("tools/call", None, Duration::from_secs(5))
             .await
-            .expect_err("429 should fail");
+            .expect_err("request should fail");
         server.await.unwrap();
+        err
+    }
 
+    #[tokio::test]
+    async fn mcp_requires_a_complete_event_before_returning_an_rpc_result() {
+        let body = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":true}\r\n";
+        let err = request_error(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )).await;
+        assert!(
+            err.to_string().contains("ended without response"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_429_preserves_retry_after_header_for_rate_limit_backoff() {
+        let reply = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let err = request_error(reply.into()).await;
         let (dur, reason) =
             crate::retry::rate_limit_backoff(&err).expect("429 must classify as rate limit");
         assert_eq!(dur, Duration::from_secs(120));

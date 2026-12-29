@@ -86,12 +86,6 @@ pub mod quota;
 pub mod routing;
 #[cfg(feature = "provider-openai")]
 pub mod session_affinity;
-#[cfg(any(
-    feature = "provider-openai",
-    feature = "provider-vertex",
-    feature = "provider-openrouter",
-    feature = "provider-anthropic-adapter"
-))]
 mod sse;
 
 #[cfg(feature = "provider-anthropic-adapter")]
@@ -119,13 +113,7 @@ pub use provider::{LlmProvider, ProviderModel, SharedLlmProvider};
 pub use provider_meta::{
     ReasoningEffortMap, elective_text_token_discount, supports_non_reasoning_checkpoint,
 };
-#[cfg(any(
-    feature = "provider-openai",
-    feature = "provider-vertex",
-    feature = "provider-openrouter",
-    feature = "provider-anthropic-adapter"
-))]
-pub(crate) use sse::SseEventParser;
+pub use sse::SseEventParser;
 
 #[cfg(test)]
 mod safe_failure_tests;
