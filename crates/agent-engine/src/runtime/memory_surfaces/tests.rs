@@ -528,3 +528,43 @@ async fn memory_rollout_reference_preserves_identity_without_recorder_directory(
         assert!(body.contains(&format!("inspect rollout {id} for full text")));
     }
 }
+
+#[tokio::test]
+async fn frozen_input_stays_on_tape_and_out_of_shared_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let memory = dir.path().join("memory");
+    let mut machine = AgentMachine::new();
+    let input = format!(
+        "Why?\n\n{}[ {{\"marker\":\"m\",\"kind\":\"k\",\"data\":{{\"text\":\"selected\"}}}}]\n\n[Mounted namespace paths]\n- extra",
+        alan_agent_protocol::FROZEN_REFERENCES_HEADER
+    );
+    machine.add_user_message(&input);
+    machine.add_assistant_message("selected", None);
+    machine.add_user_message("Discuss it again.");
+    machine.add_assistant_message("echoed selected", None);
+    refresh_turn_memory_surfaces(&machine, Some(&memory), "/proc/1")
+        .await
+        .unwrap();
+    assert!(!memory.exists());
+    assert_eq!(machine.messages()[0].text_content(), input);
+    let promote = |m: &AgentMachine| {
+        super::super::memory_promotion::build_turn_memory_promotion_job(
+            m,
+            Some(memory.clone()),
+            "/proc/1".into(),
+            1,
+            "test",
+        )
+        .is_some()
+    };
+    assert!(!promote(&machine));
+    let mut other = AgentMachine::new();
+    other.add_user_message("Keep ordinary continuity");
+    refresh_turn_memory_surfaces(&other, Some(&memory), "/proc/2")
+        .await
+        .unwrap();
+    assert!(promote(&other));
+    let handoff = std::fs::read_to_string(latest_handoff_path(&memory)).unwrap();
+    assert!(handoff.contains("Keep ordinary continuity"));
+    assert!(!handoff.contains("selected"));
+}

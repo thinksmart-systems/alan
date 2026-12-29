@@ -309,6 +309,7 @@ impl AgentMachine {
         // Recovery is explicitly scoped to the newly launched Agent Process. The
         // source rollout is evidence, not a globally addressable execution identity.
         let mut machine = Self::new();
+        machine.has_observations = Self::rollout_has_observations(&items);
 
         let recovered_latest_compaction_attempt =
             Self::latest_compaction_attempt_from_rollout_items_internal(&items);
@@ -450,13 +451,13 @@ impl AgentMachine {
             };
 
         if let Some(recorder) = machine.recorder.as_ref() {
-            let mut recovered = machine
-                .messages()
-                .iter()
-                .map(|message| {
-                    RolloutItem::Message(RolloutRecorder::message_record_from_tape_message(message))
-                })
-                .collect::<Vec<_>>();
+            // A torn batch may leave a readable prefix after compaction has
+            // dropped the attachment. Persist the restriction before any echo.
+            let mut recovered = Vec::new();
+            recovered.extend(machine.observation_marker(&mut event_records));
+            recovered.extend(machine.messages().iter().map(|message| {
+                RolloutItem::Message(RolloutRecorder::message_record_from_tape_message(message))
+            }));
             recovered.extend(
                 compaction_attempt_records
                     .into_iter()

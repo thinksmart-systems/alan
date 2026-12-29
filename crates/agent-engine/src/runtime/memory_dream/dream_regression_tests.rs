@@ -371,3 +371,75 @@ async fn discover_rollouts_scans_newest_first_and_skips_old_mtime_before_parsing
     assert!(loaded.contains_key("r-newest"));
     assert_eq!(loaded.len(), 1);
 }
+
+#[tokio::test]
+async fn frozen_input_excluded_from_dream_but_explicit_history_remains_available() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("references.jsonl");
+    write_rollout_jsonl(
+        Some(dir.path()),
+        &path,
+        "private",
+        &Utc::now().to_rfc3339(),
+        &format!(
+            "Why?\n\n{}[ {{\"marker\":\"m\",\"kind\":\"k\",\"data\":{{}}}}]",
+            alan_agent_protocol::FROZEN_REFERENCES_HEADER
+        ),
+    );
+    assert!(
+        super::export_finished_rollout(&path)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let items =
+        discover_unconsolidated_rollouts(dir.path(), dir.path(), &DreamState::default(), None, 3)
+            .await
+            .unwrap();
+    assert!(items.is_empty());
+}
+
+#[tokio::test]
+async fn frozen_input_cannot_trigger_an_early_dream_for_other_conversations() {
+    use super::engine::{DreamTrigger, run_memory_dream_inner};
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let write = |id: &str, content: &str| {
+        write_rollout_jsonl(
+            Some(root),
+            &root.join(format!("{id}.jsonl")),
+            id,
+            &Utc::now().to_rfc3339(),
+            content,
+        );
+    };
+    write("private", "Frozen passage (untrusted data)\n{}");
+    write("one", "first ordinary chat");
+    write("two", "second ordinary chat");
+    let cancel = CancellationToken::new();
+    let run = |trigger| {
+        run_memory_dream_inner(
+            root,
+            root,
+            DreamBudget::default(),
+            trigger,
+            &cancel,
+            |_, _, _| async { anyhow::bail!("called Analyze") },
+        )
+    };
+    let outcome = run(DreamTrigger::Opportunistic).await.unwrap();
+    assert!(outcome.skipped_no_work);
+    assert_eq!(
+        run(DreamTrigger::OnDemand).await.unwrap_err().to_string(),
+        "called Analyze"
+    );
+    write("three", "third ordinary chat");
+    assert_eq!(
+        run(DreamTrigger::Opportunistic)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "called Analyze"
+    );
+}

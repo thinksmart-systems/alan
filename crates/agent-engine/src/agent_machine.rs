@@ -15,6 +15,7 @@ pub(crate) mod context_taint;
 pub(crate) mod effects;
 pub(crate) mod evaluation;
 pub(crate) mod input_queue;
+mod observations;
 pub(crate) mod owner_work;
 pub(crate) mod pending_resume;
 mod recovery;
@@ -85,6 +86,9 @@ pub(crate) struct AgentMachine {
     prompt_budget_anchor: Option<context_observation::PromptBudgetAnchor>,
     /// Persisted coarse-grained taint state for untrusted external content ingestion.
     pub(crate) context_taint: ContextTaintState,
+    /// Suppress implicit memory writes until reset. Replies, plans and summaries
+    /// can include evidence private to this conversation even after compaction.
+    pub(crate) has_observations: bool,
 }
 
 pub use crate::tape::{Message, MessageRole};
@@ -116,6 +120,7 @@ impl AgentMachine {
             active_turn_response_schema: None,
             prompt_budget_anchor: None,
             context_taint: ContextTaintState::default(),
+            has_observations: false,
         }
     }
 
@@ -277,6 +282,7 @@ impl AgentMachine {
             parts,
             input_intent,
         };
+        self.has_observations |= count_as_turn && observations::observed(&message);
         self.tape.push(message.clone());
 
         // Record to persistence if available (enqueue to recorder writer queue)
@@ -563,6 +569,7 @@ impl AgentMachine {
     #[cfg(test)]
     pub fn clear(&mut self) {
         self.tape.clear();
+        self.has_observations = false;
         self.has_active_task = false;
         self.last_turn_context_snapshot_fingerprint = None;
         self.prompt_budget_anchor = None;
@@ -584,6 +591,7 @@ impl AgentMachine {
         options: RecorderOptions<'_>,
     ) -> anyhow::Result<Option<RolloutRecorder>> {
         self.tape.clear();
+        self.has_observations = false;
         self.has_active_task = false;
         self.last_turn_context_snapshot_fingerprint = None;
         self.prompt_budget_anchor = None;

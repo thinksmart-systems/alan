@@ -308,7 +308,7 @@ pub(crate) fn build_turn_memory_promotion_job(
     llm_request_timeout_secs: u64,
     warning_context: &'static str,
 ) -> Option<TurnMemoryPromotionJob> {
-    let memory_dir = memory_dir?;
+    let memory_dir = memory_dir.filter(|_| !machine.has_observations)?;
     let active_turn_user_messages =
         active_turn_user_messages(machine.messages(), machine.active_turn_message_start());
     if active_turn_user_messages.is_empty() {

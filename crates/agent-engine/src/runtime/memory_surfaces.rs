@@ -59,6 +59,9 @@ pub(crate) async fn refresh_turn_memory_surfaces_for_project(
     process_path: &str,
     project_cwd: Option<&str>,
 ) -> Result<()> {
+    if machine.has_observations {
+        return Ok(());
+    }
     let Some(memory_dir) = memory_dir else {
         return Ok(());
     };
