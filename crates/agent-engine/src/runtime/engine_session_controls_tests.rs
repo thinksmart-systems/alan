@@ -149,9 +149,6 @@ async fn reset_session_via_machine_ctl_unpauses_clears_tape_and_rotates_rollout(
         crate::Config::for_openai_chat_completions_compatible("sk-test", None, Some("test-model"));
     let memory = temp.path().join("memory");
     core.memory.enabled = true;
-    // Only the new turn should use the mock. Recall routing can issue a
-    // separate model request before the turn when memory is enabled.
-    core.memory.routing_mode = crate::MemoryRoutingMode::Off;
     core.streaming_mode = crate::config::StreamingMode::Off;
     let capabilities = crate::provider_capabilities_for_config(&core);
     let mut runtime = spawn_with_namespace_environment(
@@ -199,7 +196,16 @@ async fn reset_session_via_machine_ctl_unpauses_clears_tape_and_rotates_rollout(
     .await
     .unwrap();
 
-    let requests = mock.recorded_requests();
+    // The writable store also schedules a turn-end promotion. Collect
+    // after shutdown drains pending work, then count only conversation turns.
+    runtime.shutdown().await.unwrap();
+    let requests: Vec<_> = mock
+        .recorded_requests()
+        .into_iter()
+        .filter(|request| {
+            request.system_prompt.as_deref() != Some(crate::prompts::MEMORY_PROMOTION_PROMPT)
+        })
+        .collect();
     assert_eq!(requests.len(), 1);
     let user_texts: Vec<&str> = requests[0]
         .messages
@@ -214,7 +220,6 @@ async fn reset_session_via_machine_ctl_unpauses_clears_tape_and_rotates_rollout(
         .filter_map(|entry| entry.ok().map(|e| e.path()))
         .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
         .collect::<Vec<_>>();
-    runtime.shutdown().await.unwrap();
     let reset = rollout_files
         .iter()
         .find(|p| **p != initial_rollout_path && **p != recovered)
