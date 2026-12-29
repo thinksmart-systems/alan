@@ -345,11 +345,9 @@ pub struct Store {
     pub(crate) stopping: Signal<usize>,
     pub(crate) stop_failures: Signal<Vec<String>>,
     pub(crate) mounting: Signal<HashSet<Key>>,
-    /// Center stage view tab: Conversation | Tape | Context | Usage.
     pub stage_tab: Signal<StageTab>,
-    /// Turing Tape filter (`All | Tools | Checkpoints`).
     pub tape_filter: Signal<TapeFilter>,
-    /// Highlighted tape frame index selected for the Tape viewport.
+    pub(crate) reading: crate::tape_view::Navigation,
     pub viewport_tape_frame: Signal<Option<usize>>,
     /// Persistent bound projects from `alan project list`.
     pub projects: Signal<Vec<ProjectRecordDto>>,
@@ -465,6 +463,7 @@ impl Store {
             mounting: signal(HashSet::new()),
             stage_tab: signal(StageTab::Conversation),
             tape_filter: signal(TapeFilter::All),
+            reading: crate::tape_view::Navigation::new(),
             viewport_tape_frame: signal(None),
             projects: signal(Vec::new()),
             selected_project: signal(None),

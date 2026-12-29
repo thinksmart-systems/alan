@@ -142,16 +142,21 @@ pub(super) fn actions(store: Store) -> View {
                             }
                         )
                     };
+                    let link = tape_view::action_link(store, scope, g.id);
                     let items_for_list = g.items;
                     let is_open = move || expanded_group.get().as_deref() == Some(gid.as_str());
                     column()
                         .gap(px(4.0))
-                        .child(row().child(disclosure(label, is_open.clone(), move || {
-                            expanded_group.update(|cur| {
-                                *cur =
-                                    (cur.as_ref() != Some(&toggle_gid)).then(|| toggle_gid.clone());
-                            });
-                        })))
+                        .child(
+                            row()
+                                .child(disclosure(label, is_open.clone(), move || {
+                                    expanded_group.update(|cur| {
+                                        *cur = (cur.as_ref() != Some(&toggle_gid))
+                                            .then(|| toggle_gid.clone());
+                                    });
+                                }))
+                                .child(link),
+                        )
                         .child(when(is_open, move || {
                             let mut inner = column().gap(px(3.0)).pl(px(13.)).py(px(2.));
                             for a in &items_for_list {

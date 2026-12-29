@@ -350,7 +350,7 @@ pub(crate) fn sibling_view(
     });
     let status_label = move || calm_sibling_status(&status());
     // Clamping a shorter preview must not overwrite the live reading position.
-    let preview = chat_scroll(element_ref(), signal(reading_position));
+    let preview = reading_scroll(element_ref(), signal(reading_position), false);
     column()
         .flex_1()
         .min_h(px(0.))
@@ -422,7 +422,11 @@ fn is_empty_live_session(i: &Instance, has_live: bool) -> bool {
 
 /// A tile follows the tail (None) until the user scrolls back. NSH reports
 /// layout and motion together, including the first layout after a remount.
-fn chat_scroll(end: ElementRef, position: Signal<Option<f32>>) -> Scroll {
+pub(crate) fn reading_scroll(
+    end: ElementRef,
+    position: Signal<Option<f32>>,
+    jumping: bool,
+) -> Scroll {
     let previous = stored(None::<f32>);
     let pending = stored(std::collections::VecDeque::<f32>::new());
     watch_scroll(
@@ -434,7 +438,7 @@ fn chat_scroll(end: ElementRef, position: Signal<Option<f32>>) -> Scroll {
             let bottom = (ev.content_size.height.0 - ev.size.height.0).max(0.);
             let target = position.get_untracked().unwrap_or(bottom).min(bottom);
             let y = ev.offset.y.0.max(0.);
-            let moved = previous.replace(Some(y)).is_some_and(|last| last != y);
+            let moved = previous.replace(Some(y)).map_or(jumping, |last| last != y);
             // Native scroll reports can lag behind streaming layouts or coalesce
             // several commands. Retire every command up through the reported one.
             if moved
@@ -494,7 +498,7 @@ fn stage_conversation(store: Store, position: Signal<Option<f32>>) -> View {
         .flex_1()
         .min_h(px(0.0))
         .child(
-            chat_scroll(end, position)
+            reading_scroll(end, position, store.reading.jump.get_untracked().is_some())
                 .flex_1()
                 .min_h(px(0.0))
                 .child(reading(
@@ -834,7 +838,17 @@ fn transcript(store: Store) -> View {
         .child(each(
             move || messages.get(),
             |(scope, idx, m): &(String, usize, Message)| (scope.clone(), *idx, content_hash(m)),
-            move |m, _| message_row(m.get().2, Some(store)),
+            move |m, _| {
+                let (scope, _, message) = m.get();
+                let assistant = message.role == Role::Assistant;
+                let anchor = message.frame;
+                let view = message_row(message, Some(store));
+                if let Some(index) = anchor {
+                    tape_view::linked_message(store, scope, index, assistant, view)
+                } else {
+                    view
+                }
+            },
         ))
         .child(when(
             move || store.focused_has_live(),
