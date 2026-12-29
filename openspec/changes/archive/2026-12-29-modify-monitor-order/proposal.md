@@ -1,6 +1,6 @@
 ## Why
 
-[ADR-0077](../../../docs/adr/0077-self-hosting-personal-computing.md) calls for
+[ADR-0077](../../../../docs/adr/0077-self-hosting-personal-computing.md) calls for
 changing a behavior where its result is visible. The first Monitor comparison
 cannot distinguish a missing response from a confirmed failure or missing access.
 
