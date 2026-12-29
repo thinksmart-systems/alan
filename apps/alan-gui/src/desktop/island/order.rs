@@ -10,13 +10,20 @@ use crate::{
 };
 use nsh_core::prelude::*;
 
+mod book;
+mod modify;
 mod reference;
+use crate::desktop::agents_monitor::ordering::promote;
+pub(crate) use book::Book;
+pub(super) use modify::binding;
+pub(in crate::desktop) use modify::entries;
 
 #[derive(Clone, PartialEq)]
 enum Page {
     Summary,
     Definition,
     Evidence,
+    Trial,
     Preview(reference::Destination),
 }
 
@@ -24,23 +31,25 @@ enum Page {
 pub(crate) struct OrderInspection {
     first: AgentEntry,
     second: Option<AgentEntry>,
+    frame: Vec<modify::Input>,
 }
 
 fn position(rows: &[AgentEntry], saved: &AgentEntry) -> Option<usize> {
     rows.iter().position(|row| {
         row.instance_key == saved.instance_key
             && row.agent_path == saved.agent_path
-            && row.order_against(saved).0.is_eq()
+            && row.builtin(saved).0.is_eq()
     })
 }
 
 impl OrderInspection {
     fn current(&self, rows: &[AgentEntry]) -> bool {
-        position(rows, &self.first).is_some_and(|i| {
-            self.second
-                .as_ref()
-                .is_none_or(|b| position(rows, b).is_some_and(|j| i < j))
-        })
+        self.frame == modify::capture(rows)
+            && position(rows, &self.first).is_some_and(|i| {
+                self.second
+                    .as_ref()
+                    .is_none_or(|b| position(rows, b).is_some_and(|j| i < j))
+            })
     }
 
     pub(super) fn choosing(&self, rows: &[AgentEntry]) -> bool {
@@ -52,6 +61,7 @@ impl OrderInspection {
             return;
         };
         if self.second.is_none() && i != picked {
+            self.frame = modify::capture(rows);
             self.first = rows[i.min(picked)].clone();
             self.second = Some(rows[i.max(picked)].clone());
         }
@@ -91,6 +101,7 @@ pub(super) fn pick(
                         *saved = Some(OrderInspection {
                             first: live[index].clone(),
                             second: None,
+                            frame: modify::capture(live),
                         })
                     }
                 });
@@ -100,7 +111,7 @@ pub(super) fn pick(
     .accessible(true)
     .role(AccessibilityRole::Button)
     .label(label)
-    .tooltip(hint("Why this order? Compare two Agents"));
+    .tooltip(hint("Inspect this row or compare two Agents"));
     let boot = entry.instance_key.clone();
     let path = entry.agent_path.clone();
     view().child(when(
@@ -176,9 +187,22 @@ pub(super) fn panel(store: Store, rows: Memo<Vec<AgentEntry>>) -> View {
         let title = snapshot
             .second
             .as_ref()
-            .map_or("Pick another row", |b| snapshot.first.order_against(b).1);
+            .map_or("Order · pick to compare", |b| {
+                snapshot.first.order_against(b).1
+            });
         let page = signal(Page::Summary);
-        let pair = snapshot.second.is_some();
+        let coverage = if snapshot.first.effects.is_none()
+            || snapshot
+                .second
+                .as_ref()
+                .is_some_and(|r| r.effects.is_none())
+        {
+            "External outcomes are unavailable"
+        } else if snapshot.first.personal {
+            "Unknown first · tracked Tool effects"
+        } else {
+            "Built-in · tracked Tool effects"
+        };
         let frozen = snapshot.clone();
         let mut summary = column().gap(px(5.)).child(facts(&snapshot.first));
         if let Some(second) = &snapshot.second {
@@ -198,7 +222,7 @@ pub(super) fn panel(store: Store, rows: Memo<Vec<AgentEntry>>) -> View {
                     .tooltip(hint(build.clone()))
                     .child(caption(build).truncate()),
             )
-            .child(caption("External outcomes are unavailable"))
+            .child(caption(coverage))
             .child(mono_small("AgentEntry::order_against"));
         let header = row()
             .items_center()
@@ -208,6 +232,7 @@ pub(super) fn panel(store: Store, rows: Memo<Vec<AgentEntry>>) -> View {
                     Page::Summary => title,
                     Page::Definition => "Ordering definition",
                     Page::Evidence => "State at capture",
+                    Page::Trial => "Try order",
                     Page::Preview(_) => "Review attachment",
                 })
                 .font_weight(FontWeight::MEDIUM),
@@ -233,16 +258,22 @@ pub(super) fn panel(store: Store, rows: Memo<Vec<AgentEntry>>) -> View {
                 .child(button_sized("State", Tone::Plain, BtnSize::Xs, move || {
                     page.set(Page::Evidence)
                 }));
-            if pair {
-                actions.child(button_sized(
-                    "Ask Alan",
-                    Tone::Plain,
-                    BtnSize::Xs,
-                    move || reference::preview(store, page),
-                ))
-            } else {
-                actions
-            }
+            column().gap(px(5.)).child(actions).child(
+                row()
+                    .gap(px(6.))
+                    .child(button_sized(
+                        "Ask Alan",
+                        Tone::Plain,
+                        BtnSize::Xs,
+                        move || reference::preview(store, page),
+                    ))
+                    .child(button_sized(
+                        "Try order",
+                        Tone::Plain,
+                        BtnSize::Xs,
+                        move || page.set(Page::Trial),
+                    )),
+            )
         });
         view().child(
             column()
@@ -254,6 +285,7 @@ pub(super) fn panel(store: Store, rows: Memo<Vec<AgentEntry>>) -> View {
                 .child(dynamic(move || {
                     let body = match page.get() {
                         Page::Summary => summary.clone(),
+                        Page::Trial => frozen.trial(store, rows),
                         Page::Definition => definition(),
                         Page::Evidence => {
                             let mut body = column().gap(px(5.));
@@ -264,8 +296,21 @@ pub(super) fn panel(store: Store, rows: Memo<Vec<AgentEntry>>) -> View {
                                     .child(facts(entry))
                                     .child(caption(entry.state_evidence()).selectable(true))
                                     .child(divider_h());
+                                if let Some(set) = &entry.effects {
+                                    body = body.child(caption(format!(
+                                        "Tool effects r{} · {}",
+                                        set.revision(),
+                                        set.operations().len()
+                                    )));
+                                    for op in set.operations() {
+                                        body = body.child(
+                                            mono_small(format!("{} · {:?}", op.id, op.outcome))
+                                                .selectable(true),
+                                        );
+                                    }
+                                }
                             }
-                            body.child(caption("External outcomes are unavailable"))
+                            body.child(caption(coverage))
                         }
                         Page::Preview(target) => {
                             reference::review(store, frozen.clone(), target, page)

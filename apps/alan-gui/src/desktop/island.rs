@@ -3,7 +3,7 @@
 
 mod bar;
 mod drawer;
-mod order;
+pub(super) mod order;
 pub(super) use order::OrderInspection;
 mod yield_strip;
 

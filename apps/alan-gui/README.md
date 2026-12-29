@@ -17,9 +17,8 @@ The Rust NSH 0.10 desktop displays multiple Alan instances on one horizontally s
 | **Composer** | ↩ sends, ⇧↩ inserts a newline. During a run an empty draft shows Stop. Type a message to replace it with a send arrow (Follow up, ↩) and chevron. The chevron offers Steer (⌘↩) for the current turn and Stop without clearing the draft. Esc stops the run when no popover is open. Settings → General → Keyboard shortcuts can swap ↩ and ⌘↩ while running. The plus selects a project in a draft or mounts a folder in a live chat (`⌘⇧M`, RO by default). The connection opens model settings. A leading `!` switches to Shell and monospace input. Posture and usage share the toolbar. The Activity Shelf takes one row above it while work is active. Click the amber label for a local decision, the activity count to open a local Agent, or the controls on the right for a plan, changes, queued input and drafts. |
 | **Inspector** (`⌘I`) | `Context` (host mounts, explicit Finder mount, memory, inbox), `Usage` (tokens, cost, context window, budget limits, model connections). Browse files in Files (`⇧⌘B`). |
 
-In **Agents Monitor**, with two or more visible rows, choose **Why?** on one
-and **Pick** on another. The snapshot shows the deciding key and both
-sets of inputs in display order. Hover over a row in the snapshot for its
+In **Agents Monitor**, choose **Why?** on a row. Optionally **Pick** a
+second row to see the deciding key and both sets of inputs in display order. Hover over a row in the snapshot for its
 full boot ID. If the inputs change, choose **Done** and compare again.
 **Definition** opens the exact Rust comparator, source digest and available
 build information. Changing it requires a rebuild. **State** explains the
@@ -27,10 +26,25 @@ classification using the observations at capture. A pending count is the
 number observed, which may be incomplete. It cannot establish the outcome
 of an external operation.
 
-**Ask Alan** previews the two frozen inputs, decision and built-in source
+**Ask Alan** previews the selected facts, any comparison and built-in source
 for the current live Agent. Verify the recipient and choose **Attach to draft**.
 Remove the chip to discard it. Only sending the draft shares it with the
 Agent and its model. Changes after capture do not update the attachment.
+
+**Try order** previews every row before filtering. **Unknown first** moves
+Agents with an explicitly unknown tracked Tool effect ahead of the rest.
+State and pending decisions remain visible. Any missing or stale evidence,
+incomplete census, more than 128 rows or over 64 operations in one Machine
+keeps the built-in order. Untracked external actions have no bearing here.
+
+With two selected rows, **A first** or **B first** records your expectation
+for that pair of unknown flags in built-in order. It replaces the example
+with the same flags. **Forget last** removes the newest example. No row
+names or operation IDs are saved. **Save revision** keeps the choice locally.
+**Use here** changes this device’s Monitor after all examples pass.
+**Undo order** restores the previous choice even after restart. If the
+comparator changes, the old preferences stay on disk and Alan uses the
+built-in order.
 
 Use Quick Open to attach a Host by boot. A new automation attachment needs
 **Allow control** before it can write. During work, **Steer** adds the draft

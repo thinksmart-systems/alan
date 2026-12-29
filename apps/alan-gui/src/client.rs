@@ -334,6 +334,17 @@ impl Session {
                 _ => Vec::new(),
             };
             peers.push(Peer {
+                continuity: sh
+                    .cat(&format!("{path}/machine/ui/continuity"))
+                    .await
+                    .ok()
+                    .and_then(|bytes| {
+                        alan_agent_protocol::continuity::Observation::parse(
+                            &bytes,
+                            &self.boot_id,
+                            path,
+                        )
+                    }),
                 path: path.clone(),
                 queue,
                 delegation,
@@ -878,6 +889,7 @@ fn peer_tape_range(size: u64) -> (u64, u64) {
 /// Bounded read-only projection for sibling tiles and cross-Agent attention.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Peer {
+    pub continuity: Option<alan_agent_protocol::continuity::Observation>,
     pub path: String,
     pub activity: Activity,
     pub external_progress: Option<String>,
