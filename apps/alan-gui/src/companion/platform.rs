@@ -10,11 +10,157 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::CompanionTccStatus;
-
 #[cfg(target_os = "macos")]
 #[path = "platform_macos.rs"]
 mod macos;
+
+#[cfg(any(target_os = "linux", test))]
+#[path = "platform_linux/mod.rs"]
+pub(crate) mod platform_linux;
+
+/// Pre-flight OS permission posture for one macOS TCC capability.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TccPermissionState {
+    Granted,
+    Denied,
+    #[default]
+    Unavailable,
+}
+
+impl TccPermissionState {
+    pub fn is_granted(self) -> bool {
+        self == Self::Granted
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Granted => "Granted",
+            Self::Denied => "Not granted",
+            Self::Unavailable => "Unavailable on this OS",
+        }
+    }
+
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Granted => "granted",
+            Self::Denied => "denied",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// Underlying OS permission and attestation model backing Companion mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompanionPlatformKind {
+    MacOsTcc,
+    LinuxSysFs {
+        compositor_attested: bool,
+        native_overlay: bool,
+        virtual_seat: bool,
+    },
+    LinuxDirectWayland {
+        logind_lock_guard: bool,
+        data_control: bool,
+        layer_shell_overlay: bool,
+        portal_screencast: bool,
+    },
+    #[default]
+    Unsupported,
+}
+
+/// Pre-flight OS Screen Recording, Accessibility, and Linux capability status.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompanionTccStatus {
+    pub screen_recording: TccPermissionState,
+    pub accessibility: TccPermissionState,
+    pub platform_supported: bool,
+    pub platform: CompanionPlatformKind,
+}
+
+impl CompanionTccStatus {
+    pub fn macos(screen_recording: bool, accessibility: bool) -> Self {
+        Self {
+            screen_recording: if screen_recording {
+                TccPermissionState::Granted
+            } else {
+                TccPermissionState::Denied
+            },
+            accessibility: if accessibility {
+                TccPermissionState::Granted
+            } else {
+                TccPermissionState::Denied
+            },
+            platform_supported: true,
+            platform: CompanionPlatformKind::MacOsTcc,
+        }
+    }
+
+    pub fn unavailable() -> Self {
+        Self {
+            screen_recording: TccPermissionState::Unavailable,
+            accessibility: TccPermissionState::Unavailable,
+            platform_supported: false,
+            platform: CompanionPlatformKind::Unsupported,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn linux_direct_wayland(
+        logind_lock_guard: bool,
+        data_control: bool,
+        layer_shell_overlay: bool,
+        portal_screencast: bool,
+    ) -> Self {
+        Self {
+            screen_recording: if portal_screencast {
+                TccPermissionState::Granted
+            } else {
+                TccPermissionState::Unavailable
+            },
+            accessibility: TccPermissionState::Unavailable,
+            platform_supported: logind_lock_guard || data_control || layer_shell_overlay,
+            platform: CompanionPlatformKind::LinuxDirectWayland {
+                logind_lock_guard,
+                data_control,
+                layer_shell_overlay,
+                portal_screencast,
+            },
+        }
+    }
+
+    pub fn is_macos(&self) -> bool {
+        matches!(self.platform, CompanionPlatformKind::MacOsTcc)
+    }
+
+    /// Whether this platform session has a real visible click-through presence overlay renderer.
+    pub fn has_native_overlay(&self) -> bool {
+        match self.platform {
+            CompanionPlatformKind::MacOsTcc => true,
+            CompanionPlatformKind::LinuxSysFs { native_overlay, .. } => native_overlay,
+            CompanionPlatformKind::LinuxDirectWayland {
+                layer_shell_overlay,
+                ..
+            } => layer_shell_overlay,
+            CompanionPlatformKind::Unsupported => false,
+        }
+    }
+
+    pub fn can_activate_tier2(&self) -> bool {
+        match self.platform {
+            CompanionPlatformKind::MacOsTcc => {
+                self.screen_recording.is_granted() && self.accessibility.is_granted()
+            }
+            CompanionPlatformKind::LinuxSysFs { native_overlay, .. } => native_overlay,
+            CompanionPlatformKind::LinuxDirectWayland {
+                layer_shell_overlay,
+                ..
+            } => layer_shell_overlay,
+            CompanionPlatformKind::Unsupported => false,
+        }
+    }
+}
 
 /// Canonical window title set on `Alan.app`'s click-through Companion presence overlay window
 /// (must stay in sync with `desktopfs::COMPANION_OVERLAY_WINDOW_TITLE`).
@@ -209,8 +355,10 @@ pub fn select_overlay_screen_index(
     Some(0)
 }
 
-/// Read-only pre-flight probe of macOS Screen Recording & Accessibility TCC permissions.
-/// Gracefully reports `Unavailable` on Linux/Wayland.
+/// Read-only pre-flight probe of OS Companion permissions & capabilities.
+///
+/// Queries macOS TCC on macOS, delegates to [`platform_linux::select_driver`] on Linux,
+/// and reports `Unavailable` on unsupported platforms or headless unit tests.
 pub fn probe_tcc_status() -> CompanionTccStatus {
     #[cfg(target_os = "macos")]
     {
@@ -219,10 +367,30 @@ pub fn probe_tcc_status() -> CompanionTccStatus {
         }
         macos::probe_tcc_status()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        if cfg!(test) {
+            return CompanionTccStatus::unavailable();
+        }
+        platform_linux::select_driver().probe_capabilities()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         CompanionTccStatus::unavailable()
     }
+}
+
+/// Probe Companion capabilities, running apps, and secure-input posture together.
+pub(crate) fn probe_environment() -> (
+    CompanionTccStatus,
+    Vec<PlatformAppSummary>,
+    SecureInputState,
+) {
+    (
+        probe_tcc_status(),
+        list_running_apps(),
+        secure_input_state(),
+    )
 }
 
 /// Open the relevant macOS Privacy & Security System Settings pane on explicit user click.
@@ -252,7 +420,11 @@ pub fn secure_input_state() -> SecureInputState {
     {
         SecureInputState::from_attested_active(macos::is_secure_input_active())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        platform_linux::select_driver().secure_input_state()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         SecureInputState::Unverifiable
     }
@@ -261,17 +433,21 @@ pub fn secure_input_state() -> SecureInputState {
 /// Return elapsed seconds since the last real hardware HID input event paired with provenance.
 /// Returns `None` when unsupported or during headless tests.
 pub fn hid_idle_sample() -> Option<HidIdleSample> {
+    if cfg!(test) {
+        return None;
+    }
     #[cfg(target_os = "macos")]
     {
-        if cfg!(test) {
-            return None;
-        }
         macos::hardware_hid_idle_secs().map(|idle_secs| HidIdleSample {
             idle_secs,
             source: HidIdleSource::PhysicalHid,
         })
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        platform_linux::select_driver().hid_idle_sample()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         None
     }
@@ -279,14 +455,18 @@ pub fn hid_idle_sample() -> Option<HidIdleSample> {
 
 /// Enumerate visible regular desktop applications for the Tier 2 allowlist picker.
 pub fn list_running_apps() -> Vec<PlatformAppSummary> {
+    if cfg!(test) {
+        return Vec::new();
+    }
     #[cfg(target_os = "macos")]
     {
-        if cfg!(test) {
-            return Vec::new();
-        }
         macos::list_running_apps()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        platform_linux::select_driver().list_running_apps()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         Vec::new()
     }
@@ -316,7 +496,12 @@ pub fn read_selection_snapshot(
     {
         macos::read_selection_snapshot(last_change_count)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        platform_linux::select_driver()
+            .read_selection_snapshot(secure_input_active, last_change_count)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = last_change_count;
         None
@@ -329,6 +514,8 @@ pub struct SystemRevocationGuard {
     armed: bool,
     #[cfg(target_os = "macos")]
     _inner: Option<macos::MacOsLockMonitor>,
+    #[cfg(target_os = "linux")]
+    _linux: Option<Box<dyn Send + Sync>>,
 }
 
 impl SystemRevocationGuard {
@@ -337,6 +524,8 @@ impl SystemRevocationGuard {
             armed: false,
             #[cfg(target_os = "macos")]
             _inner: None,
+            #[cfg(target_os = "linux")]
+            _linux: None,
         }
     }
 
@@ -349,11 +538,11 @@ impl SystemRevocationGuard {
 pub fn install_system_revocation_monitor(
     on_event: Arc<dyn Fn(SystemRevocationEvent) + Send + Sync>,
 ) -> SystemRevocationGuard {
+    if cfg!(test) {
+        return SystemRevocationGuard::inactive();
+    }
     #[cfg(target_os = "macos")]
     {
-        if cfg!(test) {
-            return SystemRevocationGuard::inactive();
-        }
         match macos::MacOsLockMonitor::install(on_event) {
             Some(monitor) => SystemRevocationGuard {
                 armed: true,
@@ -362,7 +551,17 @@ pub fn install_system_revocation_monitor(
             None => SystemRevocationGuard::inactive(),
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        match platform_linux::select_driver().install_revocation_monitor(on_event) {
+            Some(guard) => SystemRevocationGuard {
+                armed: true,
+                _linux: Some(guard),
+            },
+            None => SystemRevocationGuard::inactive(),
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = on_event;
         SystemRevocationGuard::inactive()
@@ -378,6 +577,8 @@ pub struct PresenceOverlayController {
     last_spec: OverlayRenderSpec,
     #[cfg(target_os = "macos")]
     native: Option<macos::MacOsPresenceOverlay>,
+    #[cfg(target_os = "linux")]
+    linux: Option<Box<dyn platform_linux::LinuxCompanionOverlay>>,
 }
 
 impl Default for PresenceOverlayController {
@@ -395,6 +596,12 @@ impl PresenceOverlayController {
                 None
             } else {
                 Some(macos::MacOsPresenceOverlay::new())
+            },
+            #[cfg(target_os = "linux")]
+            linux: if cfg!(test) {
+                None
+            } else {
+                platform_linux::select_driver().create_overlay_controller()
             },
         }
     }
@@ -436,8 +643,13 @@ impl PresenceOverlayController {
             native.sync_with_ack(&effective, on_ack);
             return;
         }
+        #[cfg(target_os = "linux")]
+        if let Some(linux) = self.linux.as_mut() {
+            linux.sync_with_ack(&effective, on_ack);
+            return;
+        }
         if let Some(cb) = on_ack {
-            // Headless tests (`cfg!(test)`) and non-macOS builds have no native AppKit overlay:
+            // Headless tests (`cfg!(test)`) and unsupported platforms have no native overlay:
             // confirm only when testing with a visible, non-suspended overlay spec.
             let displayed =
                 cfg!(test) && effective.visible && !effective.suspended_for_secure_input;
@@ -451,6 +663,10 @@ impl PresenceOverlayController {
         #[cfg(target_os = "macos")]
         if let Some(native) = self.native.as_mut() {
             native.hide_and_close();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(linux) = self.linux.as_mut() {
+            linux.hide_and_close();
         }
     }
 
