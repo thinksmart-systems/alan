@@ -169,3 +169,69 @@ async fn root_commits_proposals_to_memfs_searchable_via_ro_child_and_supports_su
     assert!(!restored.deleted);
     assert_eq!(restored.goal, "Curated user goal");
 }
+
+#[tokio::test]
+async fn competing_workstreams_merge_once_and_redelivery_repairs_a_missing_projection() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path();
+    let fs = Arc::new(MemFs::new());
+    let mut ns = Namespace::new();
+    ns.mount(
+        "/memory",
+        InProcessTransport::new(fs.clone()),
+        Access::ReadWrite,
+    );
+    let root = InProcessTransport::new(Arc::new(MountFs::new(ns)));
+    let proposal = |text: &str| {
+        [MemoryProposal {
+            kind: MemoryProposalKind::Decision,
+            summary: text.into(),
+            provenance_rollout: format!("rollout://{text}"),
+            supersedes: None,
+        }]
+    };
+    let a = proposal("alpha");
+    let b = proposal("beta");
+    let commit = |proposals| {
+        commit_memory_proposals_over_ap(
+            &root,
+            "/memory",
+            proposals,
+            Some(dir),
+            Some("/mnt/project"),
+        )
+    };
+
+    // A separate open file description models another Host in mid-merge.
+    let guard = lock_proposals(dir).await.unwrap();
+    let first = commit(&a);
+    tokio::pin!(first);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), &mut first)
+            .await
+            .is_err()
+    );
+    assert!(fs.list_files().await.is_empty());
+    drop(guard);
+    let (first, second) = tokio::join!(first, commit(&b));
+    assert_eq!(first.unwrap().committed.len(), 1);
+    assert_eq!(second.unwrap().committed.len(), 1);
+    let read = || try_read_ap_file(&root, "/memory/project-memory.md");
+    let before = read().await.unwrap().unwrap();
+    for key in ["alpha", "beta"] {
+        assert!(String::from_utf8_lossy(&before).contains(key));
+    }
+    fs.delete_file(MEMORY_PROPOSALS_MARKDOWN_FILE)
+        .await
+        .unwrap();
+    let replay = commit(&a).await.unwrap();
+    assert_eq!(replay.skipped_duplicates, 1);
+    assert!(replay.committed.is_empty());
+    assert_eq!(read().await.unwrap().unwrap(), before);
+    let summary = inspect_project_summary(dir, Some("/mnt/project"))
+        .unwrap()
+        .summary
+        .unwrap();
+    assert_eq!(summary.revision, 2);
+    assert_eq!(summary.source_rollouts.len(), 2);
+}

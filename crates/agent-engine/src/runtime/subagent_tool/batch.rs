@@ -612,7 +612,7 @@ where
                 return Ok(VirtualToolOutcome::EndTurn);
             }
 
-            let output_reference = finalize_action_record(
+            let (output_reference, memory_commit) = finalize_action_record(
                 &runtime.agent_files,
                 slot.action_id.as_deref(),
                 &slot.kind,
@@ -666,6 +666,7 @@ where
                 delegated_result,
                 child_run_ref,
                 updated_workstream.as_ref(),
+                memory_commit,
                 merge_handoff.as_ref(),
                 child_taint.is_tainted().then_some(&child_taint),
                 false,
@@ -714,7 +715,7 @@ where
             let mut failed_child = ChildRuntimeResult::cancelled_before_launch();
             failed_child.status = super::super::delegated_child_run::ChildRuntimeStatus::Failed;
             failed_child.error_message = Some(summary.clone());
-            let output_reference = finalize_action_record(
+            let (output_reference, memory_commit) = finalize_action_record(
                 &runtime.agent_files,
                 slot.action_id.as_deref(),
                 &slot.kind,
@@ -742,6 +743,7 @@ where
                 result,
                 None,
                 updated_workstream.as_ref(),
+                memory_commit,
                 None,
                 None,
                 true,
@@ -760,19 +762,20 @@ where
             let mut failed = ChildRuntimeResult::cancelled_before_launch();
             failed.status = super::super::delegated_child_run::ChildRuntimeStatus::Failed;
             failed.error_message = Some(prelaunch.message.clone());
-            let output_reference = if let Some(action_id) = slot.action_id.as_deref() {
-                finalize_action_record(
-                    &runtime.agent_files,
-                    Some(action_id),
-                    &slot.kind,
-                    &slot.label,
-                    &failed,
-                    None,
-                )
-                .await
-            } else {
-                None
-            };
+            let (output_reference, memory_commit) =
+                if let Some(action_id) = slot.action_id.as_deref() {
+                    finalize_action_record(
+                        &runtime.agent_files,
+                        Some(action_id),
+                        &slot.kind,
+                        &slot.label,
+                        &failed,
+                        None,
+                    )
+                    .await
+                } else {
+                    (None, None)
+                };
             let _ = finalize_tracked_workstream(
                 slot.kind.workstream.as_ref(),
                 runtime.rollouts_dir(),
@@ -788,6 +791,7 @@ where
                     delegated_result,
                     None,
                     None,
+                    memory_commit,
                     None,
                     None,
                     true,

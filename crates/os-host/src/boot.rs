@@ -780,7 +780,7 @@ fn bind_product_memory(store: &SystemStorePaths, manager: &mut ServiceManagerCon
     if manager.ephemeral_rollout {
         // Root still needs its boot descriptor, with no durable backing.
         manager.launch_context.namespace.mount(
-            "/memory",
+            alan_agent_engine::MEMORY_STORE_MOUNT,
             InProcessTransport::new(Arc::new(alan_ap::reference::MemFs::empty())),
             Access::ReadWrite,
         );
@@ -826,7 +826,7 @@ fn bind_memory(
     let fs = alan_hostfs::HostDirFs::new(&path, alan_hostfs::HostDirAccess::ReadWrite)
         .context("failed to open Memory Store backing")?;
     launch.namespace.mount(
-        "/memory",
+        alan_agent_engine::MEMORY_STORE_MOUNT,
         InProcessTransport::new(Arc::new(fs)),
         Access::ReadWrite,
     );
@@ -876,7 +876,7 @@ fn prepare_root_launch(
         )
         .with_descriptor(
             alan_agent_engine::MEMORY_STORE_DESCRIPTOR,
-            ProcessDescriptor::new("/memory")?,
+            ProcessDescriptor::new(alan_agent_engine::MEMORY_STORE_MOUNT)?,
         );
     process.store_bindings = Some(system_store.agent_runtime_bindings()?);
     Ok(launch_context)

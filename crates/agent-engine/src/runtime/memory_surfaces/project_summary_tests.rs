@@ -82,6 +82,9 @@ fn deleted_summary_suppresses_recall_and_blocks_stale_regeneration() {
     machine.add_assistant_message("Completed TokenZetaContinuity pass", None);
 
     refresh_project_summary_from_turn(&memory_dir, &machine, Some("/mnt/proj")).unwrap();
+    // Read-only recall must not recreate missing store files.
+    let user_memory = memory_dir.join("USER.md");
+    std::fs::remove_file(&user_memory).unwrap();
     let md_before = active_summary_markdown_path(&memory_dir, Some("/mnt/proj"));
     assert!(md_before.is_some());
 
@@ -94,6 +97,7 @@ fn deleted_summary_suppresses_recall_and_blocks_stale_regeneration() {
     )
     .unwrap();
     assert!(recall_before.contains("TokenZetaContinuity"));
+    assert!(!user_memory.exists());
 
     let outcome = delete_project_summary(&memory_dir, Some("/mnt/proj"), Some(1)).unwrap();
     assert!(outcome.deleted);
@@ -152,4 +156,31 @@ fn summary_operations_reject_symlinked_topic_target() {
 
     let err = inspect_project_summary(&memory_dir, Some("/mnt/proj")).unwrap_err();
     assert!(err.to_string().contains("symlink"));
+}
+
+#[test]
+fn concurrent_summary_edits_cannot_both_claim_the_same_revision() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let edit = |goal: &str| {
+            start.wait();
+            edit_project_summary(
+                dir,
+                None,
+                Some(0),
+                ProjectSummaryEdit {
+                    goal: Some(goal.into()),
+                    ..Default::default()
+                },
+            )
+        };
+        let a = scope.spawn(move || edit("one"));
+        let b = edit("two");
+        let a = a.join().unwrap();
+        assert_ne!(a.is_ok(), b.is_ok());
+        let err = a.err().or_else(|| b.err()).unwrap();
+        assert!(err.to_string().contains("revision conflict"));
+    });
 }

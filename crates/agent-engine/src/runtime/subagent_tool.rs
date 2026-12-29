@@ -273,7 +273,7 @@ pub(super) fn spawn_subagent_tool_definition() -> ToolDefinition {
                 },
                 "read_memory": {
                     "type": "boolean",
-                    "description": "When true, pass a strictly read-only shared project memory descriptor to the child for recall/<query> lookups."
+                    "description": "When true, grant read-only access to project memory, including /memory/project-memory.md when present. A named workstream may return memory_proposals in its final JSON (kind and summary) for Root to commit without granting the child write access."
                 },
                 "evidence_refs": {
                     "type": "array",

@@ -313,7 +313,10 @@ fn is_critical_structured_output_key(key: &str) -> bool {
     )
 }
 
-fn truncate_structured_output(value: serde_json::Value, max_size: usize) -> serde_json::Value {
+pub(super) fn truncate_structured_output(
+    value: serde_json::Value,
+    max_size: usize,
+) -> serde_json::Value {
     let rendered = value.to_string();
     if rendered.len() <= max_size {
         return value;

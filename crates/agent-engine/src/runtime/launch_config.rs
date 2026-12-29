@@ -396,6 +396,7 @@ impl AgentProcessConfig {
     pub fn child_for_spawn(&self, request: &alan_agent_protocol::AgentExecutableRequest) -> Self {
         let spec = &request.spawn;
         let mut child = self.clone();
+        child.agent_config.runtime_config.memory_store_read_only = true;
         if !spec.has_handle(alan_agent_protocol::SpawnHandle::Memory) {
             child.agent_config.core_config.memory.store_dir = None;
             child.memory_store_backing = None;
@@ -470,7 +471,9 @@ impl AgentProcessConfig {
 
         let mut runtime_config = agent_config.runtime_config;
         runtime_config.store_bindings = self.store_bindings.clone();
-        runtime_config.memory_store_backing = self.memory_store_backing.clone();
+        runtime_config.memory_store_backing = runtime_config
+            .writable_memory_dir(&core_config.memory)
+            .map(Path::to_owned);
         runtime_config.goals_dir = self.goals_dir.clone();
         runtime_config.trust_posture = self.trust_posture;
         runtime_config.system_prompt_mode = self.system_prompt_mode.clone();
@@ -492,6 +495,17 @@ impl AgentProcessConfig {
 }
 
 impl RuntimeConfig {
+    /// Host-side memory writers must respect the same read-only boundary as the namespace.
+    pub(super) fn writable_memory_dir<'a>(
+        &self,
+        memory: &'a crate::MemoryConfig,
+    ) -> Option<&'a Path> {
+        if self.memory_store_read_only || !memory.enabled {
+            return None;
+        }
+        memory.store_dir.as_deref()
+    }
+
     pub(crate) fn delegated_workstream_refs(
         &self,
     ) -> (

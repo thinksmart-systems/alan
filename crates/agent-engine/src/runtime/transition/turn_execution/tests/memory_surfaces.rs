@@ -1,6 +1,70 @@
 use super::*;
 
 #[tokio::test]
+async fn delegated_memory_allows_recall_without_turn_writes() {
+    let temp = TempDir::new().unwrap();
+    let memory_dir = temp.path();
+    let identity = "# User Memory\n- Favorite runtime marker: PRIVATE_MARKER\n";
+    std::fs::write(memory_dir.join("USER.md"), identity).unwrap();
+    let parent = crate::AgentProcessConfig {
+        memory_store_bound: true,
+        memory_store_backing: Some(memory_dir.to_owned()),
+        ..Default::default()
+    };
+    for (handles, allowed) in [(vec![], false), (vec![crate::SpawnHandle::Memory], true)] {
+        let request = serde_json::from_value(json!({
+            "spawn": {
+                "target": {"kind":"ad_hoc_subagent", "role":"reader"},
+                "launch": {"task":"recall"},
+                "handles": handles
+            },
+            "initial_task":"recall"
+        }))
+        .unwrap();
+        let child = parent
+            .child_for_spawn(&request)
+            .resolve_runtime_launch()
+            .unwrap();
+        assert!(child.runtime_config.memory_store_backing.is_none());
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mut state = create_test_state_with_provider(
+            RecordingToolCallProvider::new(Vec::new(), "Done.", Arc::default())
+                .with_seen_requests(requests.clone()),
+        );
+        state.core_config.memory = child.core_config.memory;
+        state.core_config.memory.routing_mode = crate::MemoryRoutingMode::Off;
+        state.runtime_config = child.runtime_config;
+        state.runtime_config.streaming_mode = crate::StreamingMode::Off;
+        run_turn_with_cancel(
+            &mut state,
+            TurnRunKind::NewTurn,
+            Some(vec![ContentPart::text(
+                "What is my favorite runtime marker?",
+            )]),
+            &mut |_event: Event| async {},
+            &CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let recalled = requests.lock().unwrap().iter().any(|request| {
+            request.messages.iter().any(|message| {
+                message.role == alan_llm::MessageRole::Context
+                    && message.content.contains("PRIVATE_MARKER")
+            })
+        });
+        assert_eq!(recalled, allowed);
+        assert!(state.machine.drain_deferred_runtime_actions().is_empty());
+        assert_eq!(std::fs::read_dir(memory_dir).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read_to_string(memory_dir.join("USER.md")).unwrap(),
+            identity
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_run_turn_refreshes_memory_surfaces_when_tool_batch_ends_turn() {
     let temp = TempDir::new().unwrap();
     let memory_dir = temp.path().join("memory-store");

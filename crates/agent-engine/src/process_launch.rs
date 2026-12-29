@@ -9,6 +9,8 @@ use crate::skills::{
 };
 
 pub const MEMORY_STORE_DESCRIPTOR: &str = "memory-store";
+/// Root's single-domain Memory Store mount, also inherited read-only by authorized children.
+pub const MEMORY_STORE_MOUNT: &str = "/memory";
 
 /// Host backing paths handed to the current Agent Runtime service adapter.
 #[derive(Clone, Debug, PartialEq, Eq)]

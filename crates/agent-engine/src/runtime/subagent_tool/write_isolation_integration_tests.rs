@@ -165,7 +165,7 @@ fn build_isolation_harness(
         Access::ReadWrite,
     );
     ns.mount(
-        "/mnt/mem",
+        "/memory",
         InProcessTransport::new(memfs as Arc<dyn alan_ap::FileServer>),
         Access::ReadWrite,
     );
@@ -514,6 +514,14 @@ async fn worktree_isolation_narrows_mounts_emits_merge_handoff_and_commits_ro_ch
                 assert_eq!(spec.host_mounts[0].access, SpawnMountAccess::ReadWrite);
                 assert_eq!(spec.launch.cwd.as_deref(), Some(isolated_ns.as_path()));
                 assert_eq!(spec.host_mounts[0].grant, "isolated");
+                let mut run = crate::runtime::child_runs::ChildRunRecord::new(
+                    "run-wt-92".into(),
+                    "/proc/1".into(),
+                    "/proc/92".into(),
+                    None,
+                    None,
+                );
+                run.rollout_id = Some(uuid::Uuid::from_u128(92));
                 Ok(ChildRuntimeResult {
                     status: ChildRuntimeStatus::Completed,
                     process_path: "/proc/92".to_string(),
@@ -531,7 +539,7 @@ async fn worktree_isolation_narrows_mounts_emits_merge_handoff_and_commits_ro_ch
                     warnings: Vec::new(),
                     error_message: None,
                     pause: None,
-                    child_run: None,
+                    child_run: Some(run),
                 })
             })
         })
@@ -598,13 +606,14 @@ async fn worktree_isolation_narrows_mounts_emits_merge_handoff_and_commits_ro_ch
             .ends_with(".patch")
     );
 
-    let mem_bytes = try_read_ap_file(&harness.root_transport, "/mnt/mem/project-memory.md")
+    let mem_bytes = try_read_ap_file(&harness.root_transport, "/memory/project-memory.md")
         .await
         .unwrap()
         .expect("project-memory.md written via Root AP transport");
     let mem_text = String::from_utf8(mem_bytes).unwrap();
     assert!(mem_text.contains("the isolated workspace"));
-    assert!(mem_text.contains("rollout://wt-92"));
+    assert!(!mem_text.contains("rollout://wt-92"));
+    assert!(mem_text.contains(&format!("rollout://{}", uuid::Uuid::from_u128(92))));
 
     let summary_view = inspect_project_summary(&memory_dir, Some("/mnt/project")).unwrap();
     assert!(summary_view.exists);

@@ -226,8 +226,10 @@ pub struct RuntimeConfig {
     pub durability_required: bool,
     /// Durable service backing inherited by child Agent Processes.
     pub store_bindings: Option<crate::AgentRuntimeStoreBindings>,
-    /// Memory Service backing inherited only with an explicit Memory handle.
+    /// Memory Service backing available to the owner for proposal commits.
     pub memory_store_backing: Option<std::path::PathBuf>,
+    /// Delegated Memory handles allow recall without automatic writes to the parent's store.
+    pub memory_store_read_only: bool,
     /// Owner goal service directory (`System Store/services/goals`) for read-only `goal_ref` projection.
     pub goals_dir: Option<std::path::PathBuf>,
     /// Whether this runtime is allowed to expose and invoke `spawn_subagent`.
@@ -290,6 +292,7 @@ impl Default for RuntimeConfig {
             durability_required: false,
             store_bindings: None,
             memory_store_backing: None,
+            memory_store_read_only: false,
             goals_dir: None,
             ad_hoc_subagent_spawn_enabled: true,
             system_prompt_mode: crate::SystemPromptMode::Append,
@@ -329,6 +332,7 @@ impl From<&crate::config::Config> for RuntimeConfig {
             durability_required: config.durability.required,
             store_bindings: None,
             memory_store_backing: None,
+            memory_store_read_only: false,
             goals_dir: None,
             ad_hoc_subagent_spawn_enabled: true,
             system_prompt_mode: crate::SystemPromptMode::Append,

@@ -225,7 +225,10 @@ pub(super) fn compaction_runtime(
     );
     let memory = super::compaction::CompactionMemory::new(
         state.core_config.memory.enabled,
-        state.core_config.memory.store_dir.clone(),
+        state
+            .runtime_config
+            .writable_memory_dir(&state.core_config.memory)
+            .map(ToOwned::to_owned),
         process_path,
     );
     super::compaction::CompactionRuntime::new(
@@ -365,11 +368,9 @@ pub(super) fn turn_memory_runtime(
     state: &mut RuntimeLoopState,
 ) -> super::turn_memory::TurnMemoryRuntime<'_> {
     let memory_dir = state
-        .core_config
-        .memory
-        .enabled
-        .then(|| state.core_config.memory.store_dir.clone())
-        .flatten();
+        .runtime_config
+        .writable_memory_dir(&state.core_config.memory)
+        .map(ToOwned::to_owned);
     let process_path = state.process_path();
     let project_cwd = state
         .tool_execution()
@@ -909,11 +910,8 @@ where
         })
         .await;
         let memory_dir = state
-            .core_config
-            .memory
-            .enabled
-            .then_some(state.core_config.memory.store_dir.as_deref())
-            .flatten();
+            .runtime_config
+            .writable_memory_dir(&state.core_config.memory);
         let process_path = state.process_path();
         super::memory_surfaces::refresh_active_turn_memory_surfaces_best_effort(
             &state.machine,

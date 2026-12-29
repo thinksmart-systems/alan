@@ -36,6 +36,7 @@ fn parent_mounts() -> Vec<ProcessNamespaceMount> {
         mount("/lib/agents/root", ReadOnly),
         mount("/lib/pkg/example", ReadOnly),
         mount("/memory", ReadWrite),
+        mount("/mnt/mem", ReadOnly),
         mount("/mnt/source", ReadWrite),
     ]
 }
@@ -298,6 +299,12 @@ fn child_namespace_passes_memory_only_by_descriptor_handle() {
 
     spec.handles.push(SpawnHandle::Memory);
     let with_mem = plan(&spec).unwrap();
+    assert!(
+        !with_mem
+            .effective_mounts
+            .iter()
+            .any(|m| m.path == "/mnt/mem")
+    );
     assert!(with_mem.effective_mounts.iter().any(|mount| {
         mount.path == "/memory" && mount.access == ProcessNamespaceAccess::ReadOnly
     }));

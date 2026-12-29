@@ -69,8 +69,8 @@ pub use policy::{
     TaintEgressCategory, TaintGatedAction, TrustPosture, TrustPostureError,
 };
 pub use process_launch::{
-    AgentRuntimeStoreBindings, MEMORY_STORE_DESCRIPTOR, ProcessDescriptor, ProcessPackageKind,
-    ProcessPackageReference, ProcessPackageSkillReference,
+    AgentRuntimeStoreBindings, MEMORY_STORE_DESCRIPTOR, MEMORY_STORE_MOUNT, ProcessDescriptor,
+    ProcessPackageKind, ProcessPackageReference, ProcessPackageSkillReference,
 };
 pub use prompts::{PromptLoader, SystemPromptMode};
 pub use request_controls::{
