@@ -38,8 +38,8 @@ use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notifier_v1::ExtId
 use super::super::{HidIdleSample, PlatformAppSummary, SelectionPayload};
 use super::layer_shell::{WakeSender, drain_wake_fd};
 use super::wayland::{
-    IDLE_NOTIFY_TIMEOUT_MS, MAX_CLIPBOARD_BYTES, OfferMimeCollector, WaylandIdleState,
-    decode_clipboard_bytes, normalize_toplevel_apps,
+    IDLE_NOTIFY_TIMEOUT_MS, MAX_CLIPBOARD_BYTES, OfferMimeCollector, SelectionReadAction,
+    WaylandIdleState, decode_clipboard_bytes, normalize_toplevel_apps, plan_selection_read,
 };
 
 const WAYLAND_INIT_TIMEOUT: Duration = Duration::from_millis(300);
@@ -250,10 +250,13 @@ impl SessionState {
             device.destroy();
         }
         if let Ok(mut snap) = self.shared.lock() {
+            let had_access = snap.has_data_control || snap.selection_serial != 0;
             snap.has_data_control = false;
             snap.has_readable_selection = false;
             snap.has_readable_primary = false;
-            snap.selection_serial = next_nonzero_serial(snap.selection_serial);
+            if had_access {
+                snap.selection_serial = next_nonzero_serial(snap.selection_serial);
+            }
         }
     }
 
@@ -881,24 +884,25 @@ impl WaylandSessionClient {
         &self,
         last_serial: &mut Option<isize>,
     ) -> Option<SelectionPayload> {
-        let (serial, has_sel, has_prim) = {
+        let action = {
             let snap = self.shared.lock().ok()?;
-            if !snap.connected || !snap.has_data_control {
-                return None;
-            }
-            (
+            plan_selection_read(
+                snap.connected,
+                snap.has_data_control,
                 snap.selection_serial,
                 snap.has_readable_selection,
                 snap.has_readable_primary,
+                *last_serial,
             )
         };
-        if serial == 0 || *last_serial == Some(serial) {
-            return None;
-        }
-        if !has_sel && !has_prim {
-            *last_serial = Some(serial);
-            return Some(SelectionPayload::default());
-        }
+        let serial = match action {
+            SelectionReadAction::Skip => return None,
+            SelectionReadAction::Clear { serial } => {
+                *last_serial = Some(serial);
+                return Some(SelectionPayload::default());
+            }
+            SelectionReadAction::ReadPipes { serial } => serial,
+        };
         let (reply_tx, reply_rx) = mpsc::sync_channel::<SelectionPipes>(1);
         {
             let tx = self.tx.lock().ok()?;

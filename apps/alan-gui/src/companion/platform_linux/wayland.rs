@@ -209,6 +209,41 @@ where
     out
 }
 
+/// Decision returned when evaluating Wayland `ext-data-control-v1` snapshot state against
+/// `last_serial` so disconnect or `Finished` clears exported Host selections fail-closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SelectionReadAction {
+    /// Unchanged serial (or data-control was never bound) — skip transfer and keep `last_serial`.
+    Skip,
+    /// Authoritative empty state (cleared selection, sensitive offer rejected, `Finished`, or
+    /// Wayland disconnect after prior access) — commit `serial` and emit empty `SelectionPayload`.
+    Clear { serial: isize },
+    /// Active readable clipboard and/or primary offer — read transfer pipes and commit serial
+    /// only after the transfer finishes cleanly.
+    ReadPipes { serial: isize },
+}
+
+pub(super) fn plan_selection_read(
+    connected: bool,
+    has_data_control: bool,
+    selection_serial: isize,
+    has_readable_selection: bool,
+    has_readable_primary: bool,
+    last_serial: Option<isize>,
+) -> SelectionReadAction {
+    if selection_serial == 0 || last_serial == Some(selection_serial) {
+        return SelectionReadAction::Skip;
+    }
+    if !connected || !has_data_control || (!has_readable_selection && !has_readable_primary) {
+        return SelectionReadAction::Clear {
+            serial: selection_serial,
+        };
+    }
+    SelectionReadAction::ReadPipes {
+        serial: selection_serial,
+    }
+}
+
 /// Pure state machine for `ext-idle-notify-v1` idle/resume tracking.
 ///
 /// Fails closed (`None`) before the first `Idled` event, on compositor disconnect, and on v1
@@ -456,5 +491,39 @@ mod tests {
             Some(0.0)
         );
         assert_eq!(v1.sample(t_resume + V1_ACTIVE_TRUST_WINDOW), None);
+    }
+
+    #[test]
+    fn plan_selection_read_clears_exported_selections_when_data_control_ends_or_disconnects() {
+        // Never bound -> skip.
+        assert_eq!(
+            plan_selection_read(true, false, 0, false, false, None),
+            SelectionReadAction::Skip
+        );
+        // Active readable offer on new serial -> read pipes.
+        assert_eq!(
+            plan_selection_read(true, true, 2, true, false, Some(1)),
+            SelectionReadAction::ReadPipes { serial: 2 }
+        );
+        // Same serial -> skip.
+        assert_eq!(
+            plan_selection_read(true, true, 2, true, false, Some(2)),
+            SelectionReadAction::Skip
+        );
+        // Compositor sent `Finished` (`has_data_control = false`) and bumped serial to 3 -> clear.
+        assert_eq!(
+            plan_selection_read(true, false, 3, false, false, Some(2)),
+            SelectionReadAction::Clear { serial: 3 }
+        );
+        // Once serial 3 is committed -> skip.
+        assert_eq!(
+            plan_selection_read(true, false, 3, false, false, Some(3)),
+            SelectionReadAction::Skip
+        );
+        // Wayland disconnect (`connected = false`) bumping serial to 4 -> clear.
+        assert_eq!(
+            plan_selection_read(false, false, 4, false, false, Some(2)),
+            SelectionReadAction::Clear { serial: 4 }
+        );
     }
 }
