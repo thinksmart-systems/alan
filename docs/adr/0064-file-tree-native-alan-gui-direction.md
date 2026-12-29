@@ -107,9 +107,9 @@ On a fresh ordinary launch, show Welcome in its own tile. Closing it opens
 the ordinary Agent draft. Preserve explicit launch targets, existing preferences
 and restored work. Let people connect a model and choose a project as needed
 without installing an external client. Keep the draft across cancellation and retry.
-Discover minimal Host metadata before explicit attachment. Keep guidance with
-the draft and pair takeover and hand-back with the external control status.
-Offer the same actions in Quick Open. Keep the tag stable while typing. Follow [ADR-0071](0071-revocable-agent-delegation.md).
+Discover minimal Host metadata before explicit attachment. Send ordinary
+guidance from the draft. Manage external client access separately under
+[ADR-0071](0071-revocable-agent-delegation.md).
 
 ### 4. Coexistence with Vertical Alan Apps
 

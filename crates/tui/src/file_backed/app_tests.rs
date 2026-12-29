@@ -316,8 +316,17 @@ fn one_enter_executes_a_selected_slash_command_and_idle_ctrl_c_clears_the_draft(
 
 #[test]
 fn pending_response_keeps_prefixes_as_literal_response_data() {
-    for input in ["!answer", ":!answer", "/clear"] {
+    use crate::file_backed::{PendingRootAgentTurn, dispatch_with_pending_submissions};
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    let pending = std::collections::VecDeque::from([PendingRootAgentTurn {
+        input: "task".into(),
+        submission_id: "active".into(),
+        submitted_process: Some(1),
+        submitted_at_ms: 0,
+    }]);
+    for input in ["!answer", ":!answer", "/clear", "/model", "/project"] {
         let mut app = FileBackedApp::new("/agent/root".into());
+        app.activity = alan_agent_protocol::UiActivitySnapshot::running(1);
         app.set_pending_yield(crate::history::PendingYieldCell {
             request_id: "request-1".into(),
             kind: alan_agent_protocol::YieldKind::Custom("text".into()),
@@ -335,9 +344,16 @@ fn pending_response_keeps_prefixes_as_literal_response_data() {
             request_id,
             response,
             retry_input,
-        }) = app.handle_submit()
+        }) = dispatch_with_pending_submissions(
+            &mut app,
+            FileBackedEvent::Terminal(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            ))),
+            &pending,
+        )
         else {
-            panic!("expected response to existing request")
+            panic!("expected literal response to existing request for {input}")
         };
         assert_eq!(request_id, "request-1");
         assert_eq!(response, input);

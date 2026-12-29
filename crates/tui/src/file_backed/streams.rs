@@ -597,12 +597,10 @@ pub(in crate::file_backed) fn footer_status_line(
     let badge = app.streams.status_badge(width);
 
     if running {
-        let hint = if width >= 52 {
-            "Enter queue next · Ctrl+S steer now · Esc stop"
-        } else if width >= 38 {
-            "Enter queue · Ctrl+S steer · Esc stop"
+        let hint = if width >= 34 {
+            "Enter send · Tab queue · Esc stop"
         } else {
-            "Ctrl+S steer · Esc stop"
+            "Tab queue · Esc stop"
         };
         let combined = match badge {
             Some(badge) => {

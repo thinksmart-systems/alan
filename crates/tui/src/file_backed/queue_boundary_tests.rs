@@ -70,6 +70,32 @@ async fn boundary_acknowledged_paused_dispatch_opens_and_confirms_project() {
     assert!(!String::from_utf8(events).unwrap().contains("continue"));
 }
 #[tokio::test]
+async fn active_turn_blocks_project_changes_but_accepts_paths_and_literal_guidance() {
+    let (_, mut app, pending) = fixture().await;
+    app.queue.apply(
+        &app.queue.owner.clone(),
+        Some(UiQueueSnapshot {
+            known: true,
+            revision: 2,
+            active_submission_ids: vec!["mine".into()],
+            ..Default::default()
+        }),
+    );
+    app.activity = UiActivitySnapshot::running(1);
+    app.composer.set_text("/project");
+    assert!(dispatch_with_pending_submissions(&mut app, enter(), &pending).is_none());
+    assert!(app.project_selection.is_none());
+    for text in ["/projects/demo audit this", ":/project"] {
+        app.composer.set_text("");
+        app.insert_input_text(text);
+        assert!(matches!(
+            dispatch_with_pending_submissions(&mut app, enter(), &pending),
+            Some(FileBackedAction::Submit(input)) if input.mode == alan_agent_protocol::InputMode::Steer
+        ));
+    }
+}
+
+#[tokio::test]
 async fn boundary_receipt_visible_once_and_repeated_receipt_preserves_new_draft() {
     let (_, mut app, pending) = fixture().await;
     queue::confirm_local_receipts(&mut app, &pending);
@@ -307,6 +333,39 @@ async fn boundary_hydration_does_not_restore_other_owner() {
         app.rendered_history_lines(80).is_empty(),
         "old Root receipt cannot enter new Root hydration"
     );
+}
+
+#[tokio::test]
+async fn late_guidance_is_reported_and_recallable_without_replacing_a_new_draft() {
+    for reason in [
+        alan_agent_protocol::STEER_AFTER_TURN,
+        alan_agent_protocol::STEER_WITHOUT_TURN,
+    ] {
+        let (_shell, mut app, mut pending) = fixture().await;
+        let draft = app.composer.text().to_owned();
+        app.composer.set_text("newer draft");
+        interrupt::observe_root_agent_completion(
+            &mut pending,
+            &UiEvent::InputCompleted {
+                submission_ids: vec!["mine".into()],
+                status: alan_agent_protocol::UiInputStatus::Failed,
+                error: Some(reason.into()),
+            },
+            &mut app,
+        );
+        assert!(pending.is_empty());
+        assert!(
+            app.rendered_history_lines(100)
+                .join(" ")
+                .contains("missed the active turn")
+        );
+        assert_eq!(app.composer.text(), "newer draft");
+        assert!(
+            app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE))
+                .is_none()
+        );
+        assert_eq!(app.composer.text(), draft);
+    }
 }
 
 #[tokio::test]

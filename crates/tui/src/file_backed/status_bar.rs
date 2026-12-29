@@ -441,15 +441,18 @@ pub(in crate::file_backed) fn row2_line(app: &FileBackedApp, width: usize) -> Li
         .then(|| Segment::new("no-resume", theme.muted_style()));
 
     let has_details = !app.projected_actions.is_empty() || !app.plan_owners.is_empty();
-    let hint_levels: Vec<Option<Segment>> = if running {
+    let hint_levels: Vec<Option<Segment>> = if running
+        && app.input_intent != alan_agent_protocol::InputIntent::Command
+        && app.pending_yield.is_none()
+    {
         // The activity line already carries `Esc stop`; do not repeat it here.
         vec![
             Some(Segment::new(
-                format!("Enter queue{sep}^S steer{sep}^T status"),
+                format!("Enter send{sep}Tab queue{sep}^T status"),
                 theme.faint_style(),
             )),
             Some(Segment::new(
-                format!("^S steer{sep}^T status"),
+                format!("Tab queue{sep}^T status"),
                 theme.faint_style(),
             )),
             Some(Segment::new("^T status", theme.faint_style())),
