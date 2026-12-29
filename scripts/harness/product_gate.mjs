@@ -4,7 +4,7 @@ import os from "node:os";
 import assert from "node:assert/strict";
 import { ROOT, lines, mkdir, run, exec, scoped, temp, now, save } from "./common.mjs";
 import { Lab, Offline, smoke } from "./delivery_lab.mjs";
-import { frame, reply } from "./joint_provider.mjs";
+import { frame, reply, tool } from "./joint_provider.mjs";
 import { evaluate } from "./product_eval.mjs";
 import { transfer } from "./product_transfer.mjs";
 const GUI = ROOT + "/apps/alan-gui",
@@ -16,6 +16,8 @@ export const JOURNEYS = [
   "state::tests::late_child_completion_cannot_settle_or_notify_another_boot",
   "desktop::point::tests::select_with_the_real_controls_then_refresh_without_changing_the_attachment",
   "desktop::point::tests::changing_destination_after_attachment_preserves_the_draft_and_blocks_delivery",
+  "desktop::point::tests::ordinary_unregistered_content_can_quote_an_exact_passage_without_pressing_the_sibling",
+  "desktop::point::tests::two_quoted_subjects_keep_distinct_inline_labels_and_one_copy_each",
   "submissions::tests::deferred_runtime_actions_do_not_require_queue_intervention",
 ];
 export function build(dir, dest, cwd, args, invoke = run) {
@@ -44,6 +46,13 @@ export function journeys(tests, invoke = run) {
 function launch(cli, tests, root) {
   return scoped(async (defer) => {
     const lab = new Lab(defer, cli, root);
+    // Use the existing read-only grant. Never turn a captured path into host authority.
+    const source = "apps/alan-gui/src/desktop/layout.rs";
+    const fixture = path.join(lab.home, "second-directory", source);
+    fs.mkdirSync(path.dirname(fixture), { recursive: true });
+    const definition = fs.readFileSync(path.join(ROOT, source), "utf8").match(/    pub fn gap\(&self\)[^]*?\n    }/);
+    assert(definition, "missing Board::gap source");
+    fs.writeFileSync(fixture, definition[0]);
     class FirstReply extends Offline {
       turns = 0;
       unexpected = 0;
@@ -53,13 +62,21 @@ function launch(cli, tests, root) {
           if (fs.existsSync(lab.home + "/resume-started")) this.unexpected++;
           const content = JSON.stringify(data.messages);
           assert(content.includes("launch-probe"));
-          if (this.turns === 2) {
+          if (this.turns === 2 || this.turns === 3) {
             assert(content.includes("narrowing this"));
             assert(content.includes("Frozen view"));
             assert(content.includes("between") && content.includes("width_pt"));
-          } else {
-            assert(!content.includes("Frozen view"));
+            assert(content.includes(source + "#Board::gap"));
+            if (this.turns === 2) {
+              return frame(data, phase, tool("inspect_gap", "read_file", {
+                path: "/mnt/grants/extra/" + source,
+              }));
+            }
+            const result = data.messages.find((m) => m.role === "tool");
+            assert(result?.content.includes("self.look.compact || self.viewport <= 850."));
+            return frame(data, phase, reply("reply-received: Board::gap explains spacing, authorship unknown."));
           }
+          assert(!content.includes("Frozen view") && !content.includes("inspect_gap"));
         }
         return frame(data, phase, reply(data.tools?.length ? "reply-received" : '{"writes":[]}'));
       }
@@ -77,12 +94,12 @@ function launch(cli, tests, root) {
     const receipt = lab.home + "/resume-confirmed";
     assert(fs.statSync(receipt).isFile());
     await provider.drain();
-    assert.equal(provider.turns, 3);
+    assert.equal(provider.turns, 4);
     assert.equal(provider.unexpected, 0);
     const elapsed = fs.readFileSync(receipt, "utf8").trim();
     assert(/^\d+$/.test(elapsed));
     return {
-      first_reply: true, views: 1, scoped_resume: true, setup_turns: provider.turns,
+      first_reply: true, views: 1, scoped_resume: true, referenced_source_read: true, setup_turns: provider.turns,
       resume_turns: provider.unexpected, foreground_to_summary_ms: Number(elapsed),
     };
   });

@@ -807,7 +807,7 @@ pub(crate) fn composer(store: Store) -> View {
 
     let frame = element_ref();
     let draft_input = {
-        let inp = input()
+        let inp = crate::desktop::point::inline::editor(store, None, input())
             .on_focus(move || editing.set(true))
             .on_blur(move || editing.set(false))
             .auto_focus(true)

@@ -665,7 +665,7 @@ fn tile(store: Store, id: Id, drag: Stored<Option<super::layout::Resize>>) -> Vi
         })
         .child(tag(store, id))
         .child(divider_h())
-        .child(content)
+        .child(super::point::quote::area(store, id, content))
         .child(
             view()
                 .absolute()

@@ -25,8 +25,10 @@ can do the development itself.
 [Inspect 1.5](../archive/2026-12-29-inspect-monitor-definition/verification.md) follows that result to the compiled Rust rule, observed state and an explicitly chosen draft.
 [Modify](../archive/2026-12-29-modify-monitor-order/verification.md) verifies
 a local Monitor choice on tracked Tool outcomes. Keep that scope explicit.
-Before repeating its controls across tiles, [test pointing at existing work](design.md#let-me-point-before-i-know-the-question).
-Let the Agent investigate a question the UI author did not anticipate.
+The [pointing experiment](design.md#let-me-point-before-i-know-the-question)
+lets a person refer to a view, gap or selected passage before asking a
+question. [Check the evidence and limits](../archive/2026-12-29-reference-visible-work/verification.md)
+before extending this to deeper targets.
 Compose still needs a second real consumer of a behavior.
 Each milestone requires the preceding proof and its own approved delivery
 scope. Keep failed attempts.

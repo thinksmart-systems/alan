@@ -10,4 +10,4 @@ A person should be able to refer to a view, a gap, or a passage before they know
 
 ## Impact
 
-Alan GUI, the desktop product gate and the Rust SDK dependency. No additional remote controls, grants, stores or new AgentFS verbs. See [the experiment](../qualify-alan-self-hosting/design.md#let-me-point-before-i-know-the-question).
+Alan GUI, the desktop product gate and the Rust SDK dependency. No additional remote controls, grants, stores or new AgentFS verbs. See [the experiment](../../qualify-alan-self-hosting/design.md#let-me-point-before-i-know-the-question).
