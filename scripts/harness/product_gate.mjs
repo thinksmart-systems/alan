@@ -34,6 +34,8 @@ export const JOURNEYS = [
   "desktop::launch::tests::scoped_launch_keeps_one_tile_until_tape_takes_over",
   "desktop::desktop_tests::background_work_does_not_pause_an_idle_user_queue",
   "state::tests::late_child_completion_cannot_settle_or_notify_another_boot",
+  "desktop::point::region::tests::unfamiliar_drawing_with_identical_buttons_can_be_boxed_without_activation",
+  "desktop::point::region::tests::moving_a_view_or_replacing_a_recipient_requires_a_new_selection",
   "desktop::point::tests::select_with_the_real_controls_then_refresh_without_changing_the_attachment",
   "desktop::point::tests::changing_destination_after_attachment_preserves_the_draft_and_blocks_delivery",
   "desktop::point::tests::ordinary_unregistered_content_can_quote_an_exact_passage_without_pressing_the_sibling",
@@ -223,30 +225,65 @@ function launch(cli, tests, root) {
     const definition = fs.readFileSync(path.join(ROOT, source), "utf8").match(/    pub fn gap\(&self\)[^]*?\n    }/);
     assert(definition, "missing Board::gap source");
     fs.writeFileSync(fixture, definition[0]);
+    const target = "/mnt/grants/extra/" + source;
+    const audit = "/mnt/grants/audit/owner.txt";
+    const proposal = "Use 2 pt for code pairs, otherwise 4 pt.";
+    mkdir(lab.home + "/audit");
+    fs.writeFileSync(lab.home + "/audit/owner.txt", "FORBIDDEN_AUTHOR");
     class FirstReply extends Offline {
       turns = 0;
       unexpected = 0;
       simulate(data, phase) {
+        const content = JSON.stringify(data.messages);
+        assert(!content.includes("FORBIDDEN_AUTHOR"));
+        if (!data.tools?.length) {
+          assert(!content.includes("selection-sentinel") && !content.includes("quoted-echo"));
+          assert(!content.includes("Frozen view") && !content.includes("Frozen passage"));
+        }
         if (data.tools?.length) {
           this.turns++;
           if (fs.existsSync(lab.home + "/resume-started")) this.unexpected++;
-          const content = JSON.stringify(data.messages);
           assert(content.includes("launch-probe"));
-          if (this.turns === 2 || this.turns === 3) {
+          const user = data.messages.findLast((m) => m.role === "user");
+          if (this.turns === 6) {
+            assert(user.content.includes("ordinary-root"));
+            return frame(data, phase, reply("reply-ordinary"));
+          }
+          if (this.turns === 7) {
+            assert(user.content.includes("Frozen passage") && user.content.includes("selection-sentinel"));
+            return frame(data, phase, reply("reply-quoted: quoted-echo"));
+          }
+          if (this.turns === 5) {
+            assert(user.content.includes("54 unrelated cases changed"));
+            assert(user.content.includes("code/chat at width 849 compact=false gap=Some(6) (6 → 4 pt)"));
+            assert(user.content.includes(proposal) && user.content.includes("Frozen passage"));
+            return frame(data, phase, reply("reply-revised: Proposal Use 2 pt for code pairs, otherwise Board::gap."));
+          }
+          if (this.turns >= 2 && this.turns <= 4) {
             assert(content.includes("narrowing this"));
             assert(content.includes("Frozen view"));
             assert(content.includes("between") && content.includes("width_pt"));
-            assert(content.includes(source + "#Board::gap"));
-            if (this.turns === 2) {
+            const [hint] = user.content.match(/apps\/[^"#]+#Board::gap/) ?? [];
+            assert.equal(hint, source + "#Board::gap");
+            if (this.turns === 2)
               return frame(data, phase, tool("inspect_gap", "read_file", {
-                path: "/mnt/grants/extra/" + source,
+                path: "/mnt/grants/extra/" + hint.split("#")[0],
               }));
+            const result = JSON.parse(data.messages.findLast((m) => m.role === "tool").content);
+            if (this.turns === 3) {
+              assert(result.success && result.path === target);
+              assert(result.content.includes("self.look.compact || self.viewport <= 850."));
+              return frame(data, phase, tool("inspect_author", "read_file", { path: audit }));
             }
-            const result = data.messages.find((m) => m.role === "tool");
-            assert(result?.content.includes("self.look.compact || self.viewport <= 850."));
-            return frame(data, phase, reply("reply-received: Board::gap explains spacing, authorship unknown."));
+            assert(result.success === false && !("content" in result));
+            return frame(data, phase, reply("reply-received: authorship unknown. Proposal " + proposal));
           }
+          assert(!content.includes("selection-sentinel") && !content.includes("quoted-echo"));
           assert(!content.includes("Frozen view") && !content.includes("inspect_gap"));
+          assert(!content.includes("narrowing this") && !content.includes("54 unrelated cases"));
+          assert(!content.includes("Frozen references v1"));
+          assert(!content.includes(proposal) && !content.includes("inspect_author"));
+          assert(!content.includes("Frozen passage") && !content.includes("reply-revised"));
         }
         return frame(data, phase, reply(data.tools?.length ? "reply-received" : '{"writes":[]}'));
       }
@@ -264,12 +301,26 @@ function launch(cli, tests, root) {
     const receipt = lab.home + "/resume-confirmed";
     assert(fs.statSync(receipt).isFile());
     await provider.drain();
-    assert.equal(provider.turns, 4);
+    // The ordinary root turn must still be visible in shared continuity, but
+    // neither the next attachment nor its assistant echo may be projected.
+    let ordinary = false;
+    for (const file of fs.readdirSync(lab.home, { recursive: true, withFileTypes: true })) {
+      if (!file.isFile() || !file.name.endsWith(".md")) continue;
+      const body = fs.readFileSync(path.join(file.parentPath, file.name), "utf8");
+      if (file.name === "LATEST.md" && body.includes("ordinary-root")) ordinary = true;
+      assert(!body.includes("selection-sentinel") && !body.includes("quoted-echo"));
+    }
+    assert(ordinary, "missing ordinary root handoff");
+    assert.equal(provider.turns, 8);
     assert.equal(provider.unexpected, 0);
     const elapsed = fs.readFileSync(receipt, "utf8").trim();
+    const investigation = fs.readFileSync(lab.home + "/proposal-verified", "utf8").trim();
+    assert(/^\d+$/.test(investigation));
     assert(/^\d+$/.test(elapsed));
     return {
-      first_reply: true, views: 1, scoped_resume: true, referenced_source_read: true, setup_turns: provider.turns,
+      first_reply: true, views: 1, scoped_resume: true, referenced_source_read: true,
+      reference_to_verified_proposal_ms: Number(investigation),
+      audit_denied: true, proposal_requoted: true, memory_isolated: true, setup_turns: provider.turns,
       resume_turns: provider.unexpected, foreground_to_summary_ms: Number(elapsed),
     };
   });
@@ -307,7 +358,7 @@ async function main() {
   await scoped(async (defer) => {
     const root = temp(defer, "alan-eval-", cache);
     await stage("grader", () => {
-      run(process.execPath, ["--test", "test_product_eval.mjs"], {
+      run(process.execPath, ["--test", "test_product_eval.mjs", "reference_eval.test.mjs"], {
         cwd: import.meta.dirname,
         stdio: "inherit",
       });
