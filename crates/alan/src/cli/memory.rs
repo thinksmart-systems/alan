@@ -1,10 +1,11 @@
-//! Domain-scoped Memory Store CLI (`alan memory list|show|edit|revert`).
+//! Domain-scoped Memory Store CLI (`alan memory list|show|audit|edit|revert`).
 //!
 //! Operates strictly within `SystemStorePaths::memory_stores()` (never implicit
 //! Host-directory stores), enforces cross-domain isolation, scrubs secrets via
 //! `alan_agent_engine::redact_secret_tokens`, and atomically snapshots prior
 //! versions in store-local `.revisions/` before updating or reverting.
 
+mod audit;
 mod gc;
 mod reflect;
 mod revisions;
@@ -25,6 +26,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 
+pub use audit::MemoryAuditArgs;
 pub use gc::MemoryGcArgs;
 pub use reflect::MemoryReflectArgs;
 pub use revisions::MemoryRevisionEntry;
@@ -48,6 +50,8 @@ pub struct MemoryArgs {
 /// Supported `alan memory` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum MemoryAction {
+    /// Compare existing citations and Dream processing history to original store IDs (read-only).
+    Audit(MemoryAuditArgs),
     /// List memory files in a domain, or search them with BM25 + CJK ranking.
     List {
         /// Domain to inspect (`default`, `personal`, `continuity`, `app:<id>`, `project:<slug>`, or `all`).
@@ -295,6 +299,7 @@ pub fn run_with_stores_root(
             dismiss,
             json,
         ),
+        MemoryAction::Audit(_) => bail!("memory audit requires the rollout directory"),
         MemoryAction::Dream { .. } => {
             bail!("`alan memory dream` requires async execution via `run_with_stores_and_rollouts`")
         }
@@ -311,6 +316,11 @@ pub async fn run_with_stores_and_rollouts(
     stdin_content: Option<String>,
 ) -> Result<String> {
     match args.action {
+        MemoryAction::Audit(args) => audit::run_audit(
+            stores_root,
+            rollouts_dir.context("memory audit requires the rollout directory")?,
+            args,
+        ),
         MemoryAction::Dream {
             domain,
             dry_run,

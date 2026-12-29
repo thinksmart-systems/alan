@@ -21,6 +21,7 @@ use crate::rollout::{
     MessageRecord, RolloutItem, RolloutMessageRole, RolloutRecorder, ToolCallRecord,
 };
 
+pub mod audit;
 #[cfg(test)]
 mod dream_regression_tests;
 mod engine;
