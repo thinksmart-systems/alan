@@ -154,6 +154,15 @@ impl Observation {
         }
     }
 
+    /// A positive signal survives missing queue data. A negative requires coverage.
+    pub fn needs_verification(&self) -> Option<bool> {
+        if self.runtime.recovered_unknown || self.unresolved > 0 {
+            Some(true)
+        } else {
+            self.uncertain.map(|n| n > 0)
+        }
+    }
+
     /// Reconcile independent request reads. A truncated or stale list cannot prove zero.
     pub fn summary(&self, live: bool, requests: Option<&[&str]>) -> [String; 5] {
         let r = &self.runtime;
@@ -240,7 +249,7 @@ impl Observation {
             format!(
                 "{verdict} Recovery found unconfirmed outcomes. Check external receipts before retrying."
             )
-        } else if self.unresolved > 0 || self.uncertain.is_some_and(|n| n > 0) {
+        } else if self.needs_verification() == Some(true) {
             format!("{verdict} Unconfirmed outcomes. Inspect receipts before retrying.")
         } else {
             verdict.to_owned()
@@ -326,6 +335,7 @@ mod tests {
         assert!(Observation::parse(&bytes, "yesterday", "/agent/8").is_none());
         let obs = Observation::parse(&bytes, "yesterday", "/agent/7").unwrap();
         assert_eq!(obs.evidence(), "/agent/7/actions/a12/result");
+        assert_eq!(obs.needs_verification(), Some(true));
         assert!(obs.summary(true, Some(&["r2"]))[3].contains("Unconfirmed"));
         assert!(obs.summary(true, Some(&[]))[4].contains("incomplete"));
         assert!(obs.summary(false, Some(&["r2"]))[4].contains("Reconnect"));
@@ -347,6 +357,7 @@ mod tests {
         let bytes = serde_json::to_vec(&doc).unwrap();
         let obs = Observation::parse(&bytes, "yesterday", "/agent/7").unwrap();
         assert!(obs.summary(true, None)[4].contains("incomplete"));
+        assert_eq!(obs.needs_verification(), Some(false));
         assert!(obs.summary(true, Some(&[]))[4].contains("No pending"));
         assert!(obs.summary(true, Some(&[]))[3].contains("new check"));
         assert!(obs.summary(true, None)[0].contains("scope unavailable"));
@@ -355,6 +366,19 @@ mod tests {
             Observation::parse(&serde_json::to_vec(&doc).unwrap(), "yesterday", "/agent/7")
                 .unwrap();
         assert!(replay.summary(true, None)[3].contains("Recovery found"));
+        assert_eq!(replay.needs_verification(), Some(true));
         assert!(!obs.same_source(&replay));
+    }
+
+    #[test]
+    fn missing_queue_evidence_alone_does_not_signal_an_unconfirmed_outcome() {
+        let doc = json!({"version":1,"runtime":{"boot_id":"boot","pid":7,"backend":"local","recovered":false},
+            "completed":0,"failed":0,"unresolved":0,"has_work":false,"observed_at":1,"pending":[]});
+        let mut obs =
+            Observation::parse(&serde_json::to_vec(&doc).unwrap(), "boot", "/agent/7").unwrap();
+        assert_eq!(obs.needs_verification(), None);
+        assert!(obs.summary(true, Some(&[]))[3].contains("Incomplete evidence"));
+        obs.unresolved = 1;
+        assert_eq!(obs.needs_verification(), Some(true));
     }
 }

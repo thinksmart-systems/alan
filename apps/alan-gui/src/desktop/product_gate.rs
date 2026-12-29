@@ -78,6 +78,174 @@ fn observe_update_transfer() -> anyhow::Result<()> {
     }
 }
 
+fn panel_text(h: &mut nsh_ui_sdk::AgentCoreHarness, panel: ElementRef) -> String {
+    let text = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+    let output = text.clone();
+    h.with_agent(move |_| {
+        let content = panel.text_content();
+        drop(spawn(async move {
+            output.replace(content.await);
+        }));
+    });
+    h.flush_tasks();
+    text.take()
+}
+
+#[test]
+fn project_attention_expands_read_only_and_drops_previous_project_details() {
+    use crate::{cli_bridge::ProjectRecordDto, store_cli::Inbox};
+    use nsh_core::{EventKind, EventPayload, MountItem};
+    use serde_json::{from_value, json};
+    const DIGEST: &str = "Invoice reconciliation finished";
+    let owner = || Target::Agent("boot".into(), "/agent/2".into());
+    let (mut h, (store, panel, mut intents)) = nsh_ui_sdk::AgentCoreHarness::mount_with(
+        move || {
+            let store = Store::new();
+            let project = |name: &str| {
+                from_value::<ProjectRecordDto>(json!({
+                    "project_key": name, "canonical_root_path": format!("/projects/{name}"),
+                    "unread_inbox_count": 1
+                }))
+                .unwrap()
+            };
+            let alpha = project("Alpha");
+            let mut inst =
+                crate::agent_bridge::tests::mock_live_instance("boot", "/agent/2", "/agent/2");
+            inst.snap.root_known = true;
+            inst.snap.census_listed = true;
+            inst.snap.census_complete = true;
+            inst.snap.requests_complete = true;
+            inst.snap.observed = Some(Instant::now());
+            inst.snap.peers_observed = inst.snap.observed;
+            inst.snap.project_root = Some(crate::work::ProjectRoot {
+                boot_id: "boot".into(),
+                root_pid: 2,
+                project_key: "Alpha".into(),
+                root_rollout_id: None,
+            });
+            let request = |id| {
+                crate::model::PendingRequest::from_files(id, "confirmation", "Continue?", "{}")
+            };
+            inst.snap.requests = vec![request("one"), request("two")];
+            inst.snap.continuity = alan_agent_protocol::continuity::Observation::parse(
+                json!({"version":1, "runtime":{"boot_id":"boot","pid":2,"backend":"local","recovered":false},
+                    "completed":0,"failed":0,"unresolved":1,"uncertain":1,"has_work":false,
+                    "observed_at":1,"pending":["one","two"]}).to_string().as_bytes(),
+                "boot", "/agent/2");
+            // Same Host, different scoped projects. Never copy Root's
+            // unconfirmed outcome into the peer or count a digest as a request.
+            for (pid, name) in [(3, "Alpha"), (4, "Beta")] {
+                let path = format!("/agent/{pid}");
+                store.scoped_workstreams.with(|s| {
+                    s.push((
+                        "boot".into(),
+                        path.clone(),
+                        project(name).canonical_root_path,
+                        "governed".into(),
+                    ))
+                });
+                inst.snap.processes.push(crate::model::ProcessNode {
+                    pid,
+                    agent_path: path.clone(),
+                    parent_pid: None,
+                    status: "live".into(),
+                    title: name.into(),
+                });
+                inst.snap.peers.push(crate::client::Peer {
+                    path,
+                    activity: crate::model::Activity::Running,
+                    requests_complete: pid == 3,
+                    requests: if pid == 4 {
+                        vec![request("one")]
+                    } else {
+                        vec![]
+                    },
+                    ..Default::default()
+                });
+            }
+            inst.project_dir = Some(alpha.canonical_root_path.clone());
+            store.instances.set(vec![inst]);
+            store.focus.set(Some("boot".into()));
+            store.desktop.owner.set(owner());
+            store.draft.set("keep writing".into());
+            store.projects.set(vec![alpha, project("Beta")]);
+            store.selected_project.set(Some("Alpha".into()));
+            let report = from_value(json!({
+                "project_key": "Alpha", "unread_count": 1, "entries": [{
+                    "run_id": "r1", "workflow_id": "billing", "status": "ok",
+                    "summary": DIGEST, "created_at": "2026-12-29T00:00:00Z"
+                }]
+            }))
+            .unwrap();
+            store.project_inbox.set(Inbox::Ready(report));
+            let panel = element_ref();
+            let show = signal(false);
+            on_host_event("inspect", move |_| show.set(true));
+            let monitor = when(
+                move || show.get(),
+                move || island::monitor_content(store, 1),
+            );
+            let root = view().w(px(264.)).h(px(600.)).element_ref(&panel);
+            (root.child(monitor), (store, panel, store.record_intents()))
+        },
+    );
+    h.core_mut().host_event("inspect", &serde_json::Value::Null);
+    let items = h.core_mut().commit().expect("Monitor frame").items;
+    let id = items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::ViewProps { id, props }
+                if props.test_id.as_deref() == Some("alan.monitor.project") =>
+            {
+                let label = props.accessibility.label.as_deref().expect("project name");
+                assert!(label.starts_with("Alpha"), "{label}");
+                for expected in ["Replies 2", "Verify 1+", "Running 1", "Unread 1"] {
+                    assert!(label.contains(expected), "{label}");
+                }
+                Some(*id)
+            }
+            _ => None,
+        })
+        .expect("current project control");
+    assert!(!panel_text(&mut h, panel).contains(DIGEST));
+    let core = h.core_mut();
+    assert!(core.component_event(id, EventKind::Press, &EventPayload::None));
+    let expanded = panel_text(&mut h, panel);
+    for expected in ["Replies", "Verify", "Running", "Unread", DIGEST] {
+        assert!(
+            expanded.contains(expected),
+            "missing {expected}: {expanded}"
+        );
+    }
+    h.with_agent(move |_| {
+        assert_eq!(store.inbox_report().unwrap().unread_count, 1);
+        assert_eq!(store.focus.get().as_deref(), Some("boot"));
+        assert_eq!(store.desktop.owner.get(), owner());
+        assert_eq!(store.draft.get(), "keep writing");
+        store.selected_project.set(Some("Beta".into()));
+    });
+    let switched = panel_text(&mut h, panel);
+    assert!(switched.contains("Beta"), "{switched}");
+    assert!(!switched.contains(DIGEST), "{switched}");
+    assert!(
+        switched.contains("Replies 1+")
+            && switched.contains("Verify —")
+            && switched.contains("Unread —"),
+        "{switched}"
+    );
+    h.with_agent(move |_| {
+        store
+            .instances
+            .update(|items| items[0].snap.peers_observed = None)
+    });
+    let stale = panel_text(&mut h, panel);
+    assert!(
+        stale.contains("Replies —") && stale.contains("Running —"),
+        "{stale}"
+    );
+    assert!(intents.try_recv().is_err());
+}
+
 pub(super) fn inspect_order(instances: Vec<Instance>, reason: &str, expected: [&str; 2]) {
     let live = reason == "Agent path in text order";
     let original_label = instances[0].project_name.clone();
@@ -110,18 +278,7 @@ pub(super) fn inspect_order(instances: Vec<Instance>, reason: &str, expected: [&
     h.core_mut().host_event("inspect", &serde_json::Value::Null);
     super::tests::press_text(&mut h, "Why?", 1, 1);
     super::tests::press_text(&mut h, "Pick", 0, 1);
-    let rendered = |h: &mut nsh_ui_sdk::AgentCoreHarness| {
-        let text = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
-        let output = text.clone();
-        h.with_agent(move |_| {
-            let content = panel.text_content();
-            drop(spawn(async move {
-                output.replace(content.await);
-            }));
-        });
-        h.flush_tasks();
-        text.take()
-    };
+    let rendered = |h: &mut nsh_ui_sdk::AgentCoreHarness| panel_text(h, panel);
     let press = find_press(&mut h, "Definition", 0);
     let before = rendered(&mut h);
     press(&mut h);
