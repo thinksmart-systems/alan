@@ -11,7 +11,7 @@ use clap::Args;
 /// Arguments for `alan memory audit`.
 #[derive(Debug, Args)]
 pub struct MemoryAuditArgs {
-    /// One explicit Memory Domain, for example project:<key>.
+    /// One explicit Memory Domain, for example `project:<key>`.
     #[arg(long, value_name = "DOMAIN")]
     domain: String,
     /// Skip this many findings, ordered by file and then citation position.
