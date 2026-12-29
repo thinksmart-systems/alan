@@ -27,7 +27,7 @@ pub(super) async fn hint_tail(session: Session, path: String, dirty: std::sync::
 pub(super) async fn output_tail(
     session: Session,
     agent: String,
-    epoch: u64,
+    route: tokio::sync::watch::Receiver<super::feeds::Route>,
     key: String,
     updates: mpsc::UnboundedSender<Update>,
 ) {
@@ -46,7 +46,20 @@ pub(super) async fn output_tail(
         }
         offset = offset.saturating_add(bytes.len() as u64);
         let text = carry.push(&bytes);
+        let route = *route.borrow();
         if !text.is_empty()
+            && let Some(ticket) = route.ticket
+        {
+            let _ = updates.send(Update::TileOutput {
+                key: key.clone(),
+                agent: agent.clone(),
+                ticket,
+                end_offset: offset,
+                text: text.clone(),
+            });
+        }
+        if !text.is_empty()
+            && let Some(epoch) = route.epoch
             && updates
                 .send(Update::Output {
                     key: key.clone(),

@@ -1,0 +1,265 @@
+//! Last observed presentation for each open Agent, including offscreen windows.
+//! Never installs a previous observation as command authority.
+use super::*;
+use crate::{client::Snapshot, state::Link, worker::Intent};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+
+#[derive(Clone, Default, PartialEq)]
+pub(super) struct Frame {
+    ticket: u64,
+    pub snap: Option<Arc<Snapshot>>,
+    pub live: String,
+    pub offset: u64,
+}
+
+fn open(store: Store) -> Vec<Target> {
+    store.desktop.board.with(|b| {
+        store.instances.with(|instances| {
+            let mut open = Vec::new();
+            for tile in &b.tiles {
+                if let Target::Agent(k, path) = &tile.target
+                    && path
+                        .strip_prefix("/agent/")
+                        .is_some_and(|p| p.parse::<u64>().is_ok())
+                    && instances
+                        .iter()
+                        .any(|i| i.key() == k && i.link == Link::Live)
+                    && !open.contains(&tile.target)
+                {
+                    open.push(tile.target.clone());
+                }
+            }
+            open
+        })
+    })
+}
+
+pub(super) fn install(store: Store) {
+    let paths = computed(move || open(store));
+    effect(move || {
+        let next = paths.get();
+        untracked(move || store.sync_feeds(next));
+    });
+}
+
+impl Store {
+    pub(crate) fn sync_feeds(&self, next: Vec<Target>) {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let frames = self.desktop.frames;
+        let mut changed = std::collections::HashSet::new();
+        let mut map = frames.get_untracked();
+        map.retain(|t, _| {
+            if next.contains(t) {
+                return true;
+            }
+            if let Target::Agent(boot, _) = t {
+                changed.insert(boot.clone());
+            }
+            false
+        });
+        for target in next {
+            if let Target::Agent(key, agent) = &target
+                && !map.contains_key(&target)
+            {
+                changed.insert(key.clone());
+                let mut frame = Frame {
+                    ticket: NEXT.fetch_add(1, Ordering::Relaxed),
+                    ..Default::default()
+                };
+                if let Some(i) = self.instances.with_untracked(|list| {
+                    list.iter()
+                        .find(|i| i.key() == key && i.snap.agent == *agent && i.snap_current())
+                        .cloned()
+                }) {
+                    frame.offset = i.output_watermark;
+                    frame.snap = Some(Arc::new(i.snap));
+                    frame.live = self
+                        .live_output
+                        .with_untracked(|m| m.get(key).cloned().unwrap_or_default());
+                }
+                map.insert(target, frame);
+            }
+        }
+        if changed.is_empty() {
+            return;
+        }
+        frames.set(map);
+        for key in changed {
+            let open = frames.with_untracked(|map| {
+                map.iter()
+                    .filter_map(|(t, f)| match t {
+                        Target::Agent(k, p) if *k == key => Some((p.clone(), f.ticket)),
+                        _ => None,
+                    })
+                    .collect()
+            });
+            self.send(Intent::ObserveAgents { key, open });
+        }
+    }
+
+    pub(crate) fn record_frame(&self, key: &str, ticket: Option<u64>, snap: &Snapshot) {
+        let target = Target::Agent(key.to_owned(), snap.agent.clone());
+        let frames = self.desktop.frames;
+        let Some(mut f) = frames.with_untracked(|m| m.get(&target).cloned()) else {
+            return;
+        };
+        if ticket.is_some_and(|id| id != f.ticket)
+            || f.snap
+                .as_ref()
+                .is_some_and(|prev| prev.observed > snap.observed)
+        {
+            return;
+        }
+        if f.snap
+            .as_ref()
+            .is_some_and(|prev| prev.messages != snap.messages)
+            || snap.activity != crate::model::Activity::Running
+        {
+            f.live.clear();
+            f.offset = f.offset.max(snap.output_offset);
+        }
+        f.snap = Some(Arc::new(snap.clone()));
+        frames.update(|m| {
+            m.insert(target, f);
+        });
+    }
+
+    pub(crate) fn resume_tile_output(&self, key: &str, epoch: u64) {
+        let target = self.instances.with_untracked(|list| {
+            list.iter()
+                .find(|i| {
+                    i.key() == key
+                        && i.focus_epoch == epoch
+                        && i.snap_current()
+                        && i.link == Link::Live
+                })
+                .map(|i| Target::Agent(key.into(), i.snap.agent.clone()))
+        });
+        if let Some(target) = target
+            && let Some(f) = self
+                .desktop
+                .frames
+                .with_untracked(|m| m.get(&target).cloned())
+            && !f.live.is_empty()
+        {
+            self.live_output.update(|m| {
+                m.insert(key.to_owned(), f.live);
+            });
+        }
+    }
+
+    pub(crate) fn tile_chunk(
+        &self,
+        key: String,
+        agent: String,
+        ticket: u64,
+        end: u64,
+        text: String,
+    ) {
+        let target = Target::Agent(key, agent);
+        self.desktop.frames.update(|m| {
+            if let Some(f) = m.get_mut(&target)
+                && f.ticket == ticket
+                && end > f.offset
+            {
+                f.live.push_str(&text);
+                f.offset = end;
+            }
+        });
+    }
+}
+
+impl Desktop {
+    // Keep terminal evidence available for a one-off child whose Tape is gone.
+    pub(super) fn results_for(&self, store: Store, id: Id) -> Vec<String> {
+        match self.board.with(|b| b.tile(id).map(|t| t.target.clone())) {
+            Some(Target::Agent(boot, agent)) => store.child_results(&boot, &agent),
+            _ => Vec::new(),
+        }
+    }
+
+    pub(super) fn streaming(&self, target: &Target) -> String {
+        self.frames.with(|records| {
+            records
+                .get(target)
+                .map(|f| f.live.clone())
+                .unwrap_or_default()
+        })
+    }
+    pub(super) fn inactive_status(&self, store: Store, target: &Target) -> String {
+        if let Some(snap) = self
+            .frames
+            .with(|records| records.get(target)?.snap.clone())
+        {
+            if snap.child_issue.is_some() {
+                return "unavailable".into();
+            }
+            if !snap.requests.is_empty() {
+                return "needs you".into();
+            }
+            return snap.activity.label().into();
+        }
+        if target
+            .boot()
+            .and_then(|key| instance(store, key))
+            .is_some_and(|i| matches!(i.link, Link::Lost(_)))
+        {
+            "disconnected".into()
+        } else {
+            String::new()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn output_and_history_follow_the_open_process_and_not_the_keyboard() {
+        let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        h.with_agent(move |_| {
+            let a = Target::Agent("host".into(), "/agent/8".into());
+            let b = Target::Agent("host".into(), "/agent/9".into());
+            let other = Target::Agent("other".into(), "/agent/8".into());
+            let hosts = vec![
+                crate::agent_bridge::tests::mock_live_instance("host", "/agent/9", "/agent/8"),
+                crate::agent_bridge::tests::mock_live_instance("other", "/agent/8", "/agent/8"),
+            ];
+            store.instances.set(hosts);
+            store.focus.set(Some("host".into()));
+            store.sync_feeds(vec![a.clone(), b.clone(), other.clone()]);
+            let ticket = store.desktop.frames.with(|m| m[&a].ticket);
+            let mut snap = Snapshot {
+                agent: "/agent/8".into(),
+                activity: crate::model::Activity::Running,
+                ..Default::default()
+            };
+            store.record_frame("host", Some(ticket), &snap);
+            let append = |end, s: &str| {
+                store.tile_chunk("host".into(), "/agent/8".into(), ticket, end, s.into())
+            };
+            append(3, "新");
+            append(3, "duplicate");
+            append(6, "增");
+            assert_eq!(store.desktop.streaming(&a), "新增");
+            assert_eq!(store.desktop.streaming(&b), "");
+            assert_eq!(store.desktop.streaming(&other), "");
+            assert_eq!(store.focused().unwrap().agent_path(), "/agent/9");
+            snap.messages = crate::model::parse_tape(
+                br#"{"kind":"message","role":"assistant","content":"done"}"#,
+                10,
+            );
+            store.record_frame("host", Some(ticket), &snap);
+            assert_eq!(store.desktop.streaming(&a), "");
+            store.sync_feeds(vec![b.clone()]);
+            store.sync_feeds(vec![a.clone(), b]);
+            append(12, "stale");
+            store.record_frame("host", Some(ticket), &snap);
+            assert_eq!(store.desktop.streaming(&a), "");
+            assert!(store.desktop.frames.with(|m| m[&a].snap.is_none()));
+        });
+    }
+}

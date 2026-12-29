@@ -37,7 +37,7 @@ async fn test_session() -> Session {
     fixture_session(true).await
 }
 
-async fn fixture_session(events: bool) -> Session {
+pub(super) async fn fixture_session(events: bool) -> Session {
     use alan_ap::{Fid, FileKind, FileServer, InProcessTransport, reference::MemFs};
     let fs = std::sync::Arc::new(MemFs::writable());
     let entries = [
@@ -185,7 +185,7 @@ async fn missing_child_receipt_stream_preserves_input_before_write() {
         &mut 0,
         &mut target,
         &mut tokio::task::JoinSet::new(),
-        &std::sync::Arc::new(Notify::new()),
+        &mut feeds::Feeds::default(),
         &mut commands,
         &updates,
     )
@@ -252,7 +252,7 @@ async fn missing_child_tape_does_not_disconnect_a_live_sibling() {
         &mut epoch,
         &mut target,
         &mut tokio::task::JoinSet::new(),
-        &std::sync::Arc::new(Notify::new()),
+        &mut feeds::Feeds::default(),
         &mut commands,
         &updates,
     )
@@ -878,7 +878,6 @@ async fn control_interrupt_is_not_blocked_by_in_flight_quartermaster_op_and_disc
         let mut epoch = 0;
         let mut target = None;
         let mut observers = tokio::task::JoinSet::new();
-        let dirty = Arc::new(Notify::new());
         let outcome = refresh_loop(
             "first",
             &loop_session,
@@ -886,7 +885,7 @@ async fn control_interrupt_is_not_blocked_by_in_flight_quartermaster_op_and_disc
             &mut epoch,
             &mut target,
             &mut observers,
-            &dirty,
+            &mut feeds::Feeds::default(),
             &mut commands,
             &updates,
         )

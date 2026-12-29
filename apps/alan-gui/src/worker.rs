@@ -16,7 +16,7 @@ use crate::client::{Session, Snapshot, attach};
 use crate::discovery::Candidate;
 use crate::model::{MountChip, parse_submission_intent};
 
-#[path = "worker/tails.rs"]
+mod feeds;
 mod tails;
 use tails::{hint_tail, output_tail};
 
@@ -45,6 +45,10 @@ pub enum Intent {
         epoch: u64,
     },
     Detach(Key),
+    ObserveAgents {
+        key: Key,
+        open: Vec<(String, u64)>,
+    },
     FocusAgent {
         key: Key,
         agent: String,
@@ -117,6 +121,18 @@ pub enum Intent {
 
 #[derive(Debug)]
 pub enum Update {
+    TileSnapshot {
+        key: Key,
+        ticket: u64,
+        snap: Box<Snapshot>,
+    },
+    TileOutput {
+        key: Key,
+        agent: String,
+        ticket: u64,
+        end_offset: u64,
+        text: String,
+    },
     Peers {
         key: Key,
         epoch: u64,
@@ -251,6 +267,7 @@ async fn run(mut intents: mpsc::UnboundedReceiver<Intent>, updates: mpsc::Unboun
                     | Intent::Submit { key, .. }
                     | Intent::Respond { key, .. }
                     | Intent::RevokeHostGrant { key, .. }
+                    | Intent::ObserveAgents { key, .. }
                     | Intent::FocusAgent { key, .. }
                     | Intent::Control { key, .. } => key.clone(),
                     Intent::Browser(cmd) => cmd.key.clone(),
@@ -357,6 +374,20 @@ async fn supervise(
     // inputs. Detaching the owning boot cancels its parked readers.
     let mut observers = tokio::task::JoinSet::new();
     let mut target_agent: Option<String> = None;
+    let mut feeds = feeds::Feeds::default();
+    let _host = AbortOnDrop(vec![
+        tokio::spawn(hint_tail(
+            session.clone(),
+            "/mnt/host-mount/events".into(),
+            feeds.dirty.clone(),
+        )),
+        tokio::spawn(crate::quartermaster::ap_client::events_tail(
+            session.clone(),
+            key.clone(),
+            feeds.dirty.clone(),
+            updates.clone(),
+        )),
+    ]);
     loop {
         let root_agent = match session.root_agent().await {
             Ok(agent) => agent,
@@ -378,6 +409,7 @@ async fn supervise(
             &active,
             &mut epoch,
             &mut target_agent,
+            &mut feeds,
             &mut observers,
             commands,
             updates,
@@ -414,6 +446,7 @@ async fn follow(
     agent: &str,
     epoch: &mut u64,
     next_agent: &mut Option<String>,
+    feeds: &mut feeds::Feeds,
     observers: &mut tokio::task::JoinSet<()>,
     commands: &mut mpsc::UnboundedReceiver<Intent>,
     updates: &mpsc::UnboundedSender<Update>,
@@ -424,33 +457,8 @@ async fn follow(
         agent: agent.to_string(),
         epoch: cur_epoch,
     });
-    let dirty = std::sync::Arc::new(Notify::new());
+    feeds.select(session, agent, cur_epoch, updates, None);
     let mut tails = Vec::new();
-    for stream in ["events", "requests/events", "actions/events"] {
-        tails.push(tokio::spawn(hint_tail(
-            session.clone(),
-            format!("{agent}/{stream}"),
-            dirty.clone(),
-        )));
-    }
-    tails.push(tokio::spawn(hint_tail(
-        session.clone(),
-        "/mnt/host-mount/events".to_string(),
-        dirty.clone(),
-    )));
-    tails.push(tokio::spawn(crate::quartermaster::ap_client::events_tail(
-        session.clone(),
-        key.to_string(),
-        dirty.clone(),
-        updates.clone(),
-    )));
-    tails.push(tokio::spawn(output_tail(
-        session.clone(),
-        agent.to_string(),
-        cur_epoch,
-        key.to_string(),
-        updates.clone(),
-    )));
     let background = session.clone();
     let tx = updates.clone();
     let boot = key.to_owned();
@@ -476,7 +484,7 @@ async fn follow(
     }));
     let _tail_guard = AbortOnDrop(tails);
     refresh_loop(
-        key, session, agent, epoch, next_agent, observers, &dirty, commands, updates,
+        key, session, agent, epoch, next_agent, observers, feeds, commands, updates,
     )
     .await
 }
@@ -534,10 +542,12 @@ async fn refresh_loop(
     epoch: &mut u64,
     next_agent: &mut Option<String>,
     observers: &mut tokio::task::JoinSet<()>,
-    dirty: &std::sync::Arc<Notify>,
+    feeds: &mut feeds::Feeds,
     commands: &mut mpsc::UnboundedReceiver<Intent>,
     updates: &mpsc::UnboundedSender<Update>,
 ) -> Follow {
+    let signal = feeds.dirty.clone();
+    let dirty = &signal;
     let mut last: Option<Snapshot> = None;
     let mut cursor = None;
     let mut published = std::time::Instant::now();
@@ -579,6 +589,7 @@ async fn refresh_loop(
                 };
                 while observers.try_join_next().is_some() {}
                 match command {
+                    Intent::ObserveAgents{open,..}=>feeds.select(session,agent,*epoch,updates,Some(open)),
                     Intent::FocusAgent { agent: target, epoch: next_epoch, .. } => {
                         *epoch = next_epoch;
                         *next_agent = Some(target);

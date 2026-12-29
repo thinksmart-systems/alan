@@ -9,9 +9,7 @@ use nsh_core::prelude::*;
 
 pub(super) fn connecting(store: Store, id: Id) -> bool {
     surface::owns_canvas(store, id)
-        && (store
-            .focused()
-            .is_some_and(|i| i.link == Link::Live && !i.snap_current())
+        && (store.focused().is_some_and(|i| i.link == Link::Attaching)
             || store.desktop.launch_preview(store, id).is_some())
 }
 

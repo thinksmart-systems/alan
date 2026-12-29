@@ -697,6 +697,16 @@ impl Store {
 
     pub(super) fn apply(&self, update: Update) {
         match update {
+            Update::TileSnapshot { key, ticket, snap } => {
+                self.record_frame(&key, Some(ticket), &snap)
+            }
+            Update::TileOutput {
+                key,
+                agent,
+                ticket,
+                end_offset,
+                text,
+            } => self.tile_chunk(key, agent, ticket, end_offset, text),
             Update::Attaching { key, epoch } => {
                 let mut matched = false;
                 self.edit(&key, |i| {
@@ -758,6 +768,16 @@ impl Store {
                 }
             }),
             Update::Snapshot { key, epoch, snap } => {
+                if self.instances.with_untracked(|list| {
+                    list.iter().any(|i| {
+                        i.key() == key
+                            && i.focus_epoch == epoch
+                            && i.agent_path() == snap.agent
+                            && i.link == Link::Live
+                    })
+                }) {
+                    self.record_frame(&key, None, &snap);
+                }
                 let prev_wm = self.live_watermarks.with(|m| m.get(&key).copied());
                 let mut cleared = None;
                 let browser_snap = snap.browser.clone();
@@ -792,6 +812,7 @@ impl Store {
                 }
                 if let Some(wm) = cleared {
                     self.clear_live_for(&key, Some(wm));
+                    self.resume_tile_output(&key, epoch);
                 }
                 self.reconnect_session_views(&key);
                 if browser_snap.is_some()

@@ -112,6 +112,9 @@ fn agent_messages(store: Store, target: &Target) -> Vec<crate::model::Message> {
     if let Target::Agent(k, p) = target
         && let Some(i) = instance(store, k)
     {
+        if let Some(snap) = store.desktop.frames.with(|m| m.get(target)?.snap.clone()) {
+            return snap.messages.clone();
+        }
         if i.snap.agent == *p {
             return i.snap.messages;
         }
@@ -563,6 +566,12 @@ fn tile(store: Store, id: Id, drag: Stored<Option<super::layout::Resize>>) -> Vi
             content = content.child(crate::session_restore::render_restore_notice(store, boot));
         }
         let connecting = move || super::launch::connecting(store, id);
+        let editing = move || {
+            owns_canvas(store, id)
+                && !store
+                    .with_focused(|i| i.link == Link::Live && !i.snap_current())
+                    .unwrap_or(false)
+        };
         let issue = move || {
             store
                 .focused()
@@ -587,7 +596,7 @@ fn tile(store: Store, id: Id, drag: Stored<Option<super::layout::Resize>>) -> Vi
                 },
             ))
             .child(when(
-                move || owns_canvas(store, id) && !connecting() && issue().is_none(),
+                move || editing() && !connecting() && issue().is_none(),
                 move || canvas::render(store, reading_position),
             ))
             .child(when(
@@ -611,19 +620,14 @@ fn tile(store: Store, id: Id, drag: Stored<Option<super::layout::Resize>>) -> Vi
             ))
             .child(when(connecting, move || super::launch::render(store, id)))
             .child(when(
-                move || !owns_canvas(store, id),
+                move || !editing() && !connecting(),
                 move || {
                     let tile_target = move || target(store, id);
                     canvas::sibling_view(
                         move |text| d.composer_height(text, Some(id)),
                         reading_position.get_untracked(),
                         move || agent_messages(store, &tile_target()),
-                        move || {
-                            tile_target()
-                                .boot()
-                                .and_then(|k| instance(store, k))
-                                .map_or_else(|| "Open project".into(), |i| i.state_text())
-                        },
+                        move || d.inactive_status(store, &tile_target()),
                         move || {
                             store.desktop.drafts.with(|m| {
                                 m.get(&tile_target())
@@ -631,16 +635,7 @@ fn tile(store: Store, id: Id, drag: Stored<Option<super::layout::Resize>>) -> Vi
                                     .unwrap_or_default()
                             })
                         },
-                        move || match tile_target() {
-                            Target::Agent(k, p)
-                                if store.instances.with(|l| {
-                                    l.iter().any(|i| i.key() == k && i.agent_path() == p)
-                                }) =>
-                            {
-                                store.live_for(&k)
-                            }
-                            _ => String::new(),
-                        },
+                        move || d.streaming(&tile_target()),
                         move || store.activate_at_pointer(id),
                     )
                 },

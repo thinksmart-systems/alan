@@ -5,6 +5,7 @@ mod blank;
 pub(crate) use blank::empty_conversation;
 pub(crate) mod delegation;
 mod drafts;
+mod feeds;
 pub(crate) mod island;
 mod launch;
 mod layout;
@@ -44,6 +45,7 @@ struct Draft {
 #[derive(Clone, Copy)]
 pub(crate) struct Desktop {
     board: Signal<Board>,
+    frames: Signal<HashMap<Target, feeds::Frame>>,
     pub menu: Signal<Option<&'static str>>,
     blank_text: Signal<HashMap<Id, String>>,
     drafts: Signal<HashMap<Target, Draft>>,
@@ -139,6 +141,7 @@ impl Desktop {
     pub fn new() -> Self {
         Self {
             board: signal(Board::default()),
+            frames: signal(HashMap::new()),
             menu: signal(None),
             blank_text: signal(HashMap::new()),
             drafts: signal(HashMap::new()),
@@ -183,14 +186,6 @@ fn current(store: Store) -> Target {
 }
 
 impl Desktop {
-    // Keep terminal evidence available for a one-off child whose Tape is gone.
-    fn results_for(&self, store: Store, id: Id) -> Vec<String> {
-        match self.board.with(|b| b.tile(id).map(|t| t.target.clone())) {
-            Some(Target::Agent(boot, agent)) => store.child_results(&boot, &agent),
-            _ => Vec::new(),
-        }
-    }
-
     pub(crate) fn contains(&self, target: &Target) -> bool {
         self.board
             .with(|b| b.tiles.iter().any(|t| &t.target == target))
@@ -258,6 +253,7 @@ impl Desktop {
 }
 
 pub(crate) fn install(store: Store) {
+    feeds::install(store);
     on_key("alt+[", move |_| store.step(-1));
     on_key("alt+]", move |_| store.step(1));
     on_key("mod+n", move |_| store.new_view());
@@ -959,7 +955,6 @@ pub(crate) use namespace::{HISTORY, read_page};
 pub(crate) use surface::hint;
 
 #[cfg(test)]
-#[path = "desktop_tests.rs"]
 mod desktop_tests;
 #[cfg(test)]
 mod product_gate;
