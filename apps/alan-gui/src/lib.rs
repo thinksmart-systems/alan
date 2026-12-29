@@ -643,10 +643,10 @@ fn setup_menu(store: Store) {
             "Alan",
             [
                 MenuItem::role(MenuRole::About),
-                MenuItem::new("Check for Updates…").on_select(move || {
+                MenuItem::new("Check for Updates…").on_select(store.workbench_action(move || {
                     store.open_settings_tab(state::SettingsTab::General);
                     store.start_update_check(true);
-                }),
+                })),
                 MenuItem::separator(),
                 MenuItem::role(MenuRole::Hide),
                 MenuItem::role(MenuRole::HideOthers),
@@ -660,7 +660,7 @@ fn setup_menu(store: Store) {
             [
                 MenuItem::new("Open Project…")
                     .shortcut("mod+o")
-                    .on_select(move || store.pick_project()),
+                    .on_select(store.workbench_action(move || store.pick_project())),
                 MenuItem::separator(),
                 MenuItem::role(MenuRole::Close),
             ],
@@ -680,8 +680,10 @@ fn setup_menu(store: Store) {
         MenuItem::submenu(
             "Window",
             [
-                MenuItem::new("Quartermaster").on_select(move || store.open_quartermaster()),
-                MenuItem::new("Memory").on_select(move || store.open_memory()),
+                MenuItem::new("Quartermaster")
+                    .on_select(store.workbench_action(move || store.open_quartermaster())),
+                MenuItem::new("Memory")
+                    .on_select(store.workbench_action(move || store.open_memory())),
                 MenuItem::separator(),
                 MenuItem::role(MenuRole::Minimize),
                 MenuItem::role(MenuRole::Zoom),

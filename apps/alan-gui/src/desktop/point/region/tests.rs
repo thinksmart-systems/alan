@@ -135,26 +135,8 @@ fn unfamiliar_drawing_with_identical_buttons_can_be_boxed_without_activation() {
     assert!(intents.try_recv().is_err());
 }
 
-#[test]
-fn picker_consumes_workbench_shortcuts_until_escape() {
-    use crate::worker::{Control, Intent};
+fn installed_keys(h: &mut AgentCoreHarness) -> impl Fn(&mut AgentCoreHarness, &str) + use<> {
     use nsh_core::{PayloadValue, ROOT_ID, keymap::Keystroke};
-
-    let (mut h, store) = AgentCoreHarness::mount_with(|| {
-        let store = Store::new();
-        // Expose the actual keymap after the harness consumes its first commit.
-        let ready = signal(false);
-        on_host_event("install", move |_| ready.set(true));
-        let root = when(
-            move || ready.get(),
-            move || {
-                crate::shell_controls::shortcuts(store);
-                crate::desktop::install(store);
-                view()
-            },
-        );
-        (root, store)
-    });
     let core = h.core_mut();
     core.set_environment(nsh_core::element::Environment {
         os: nsh_core::platform::Os::MacOs,
@@ -172,6 +154,78 @@ fn picker_consumes_workbench_shortcuts_until_escape() {
             _ => None,
         })
         .unwrap();
+    move |h: &mut AgentCoreHarness, key: &str| {
+        let stroke = Keystroke::parse_with(key, true).unwrap();
+        let id = keys.find(stroke, true, false).fired().unwrap();
+        let payload = EventPayload::Value(PayloadValue::Number(id as f64));
+        assert!(
+            h.core_mut()
+                .component_event(ROOT_ID, EventKind::KeyCommand, &payload)
+        );
+    }
+}
+
+#[test]
+fn picker_blocks_first_message_even_with_the_editor_focused() {
+    let (mut h, (store, id)) = AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        store.new_unbound_view();
+        let id = store.desktop.active_id().unwrap();
+        store.desktop.board.update(|b| b.viewport = 950.);
+        store.desktop.blank_text.update(|m| {
+            m.insert(id, "Unsent question".into());
+        });
+        let ready = signal(false);
+        on_host_event("install", move |_| ready.set(true));
+        (
+            when(
+                move || ready.get(),
+                move || crate::desktop::blank::render(store, id),
+            ),
+            (store, id),
+        )
+    });
+    let fire = installed_keys(&mut h);
+    let mut intents = h.with_agent(move |_| store.record_intents());
+    h.with_agent(move |_| open(store));
+    for pointing in [false, true] {
+        if pointing {
+            h.with_agent(move |_| begin(store));
+        }
+        fire(&mut h, "mod+enter");
+        h.with_agent(move |_| {
+            assert_eq!(store.desktop.point.get().unwrap().pointing, pointing);
+            assert_eq!(store.desktop.active_id(), Some(id));
+            assert_eq!(store.desktop.blank_text.get()[&id], "Unsent question");
+            assert!(!store.desktop.board.get().tile(id).unwrap().starting);
+        });
+        assert!(intents.try_recv().is_err());
+    }
+    // With no model configured, a regular send opens connection setup.
+    h.with_agent(move |_| store.desktop.point.set(None));
+    fire(&mut h, "mod+enter");
+    h.with_agent(move |_| assert_eq!(store.active_target(), Some(Target::Welcome)));
+}
+
+#[test]
+fn picker_consumes_workbench_shortcuts_until_escape() {
+    use crate::worker::{Control, Intent};
+    let (mut h, store) = AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        // Expose the actual keymap after the harness consumes its first commit.
+        let ready = signal(false);
+        on_host_event("install", move |_| ready.set(true));
+        let root = when(
+            move || ready.get(),
+            move || {
+                crate::shell_controls::shortcuts(store);
+                crate::desktop::install(store);
+                view()
+            },
+        );
+        (root, store)
+    });
+    let fire = installed_keys(&mut h);
     h.with_agent(move |_| {
         store
             .instances
@@ -183,15 +237,6 @@ fn picker_consumes_workbench_shortcuts_until_escape() {
     });
     let _ = h.core_mut().commit();
     let mut intents = h.with_agent(move |_| store.record_intents());
-    let fire = |h: &mut AgentCoreHarness, key: &str| {
-        let stroke = Keystroke::parse_with(key, true).unwrap();
-        let id = keys.find(stroke, true, false).fired().unwrap();
-        let payload = EventPayload::Value(PayloadValue::Number(id as f64));
-        assert!(
-            h.core_mut()
-                .component_event(ROOT_ID, EventKind::KeyCommand, &payload)
-        );
-    };
     for pointing in [false, true] {
         let active = h.with_agent(move |_| {
             open(store);

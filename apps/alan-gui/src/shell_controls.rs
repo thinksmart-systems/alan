@@ -455,12 +455,17 @@ pub(crate) fn register_confirm_action_control(store: Store) {
 impl Store {
     /// NSH dispatches window shortcuts before a focused input. Consume these
     /// while the picker owns the desktop, keeping Escape available to dismiss it.
-    pub(crate) fn workbench_key(self, key: &str, action: impl Fn() + 'static) {
-        on_key(key, move |_| {
+    pub(crate) fn workbench_action(self, action: impl Fn() + 'static) -> impl Fn() + 'static {
+        move || {
             if self.desktop.point.with_untracked(Option::is_none) {
                 action();
             }
-        });
+        }
+    }
+
+    pub(crate) fn workbench_key(self, key: &str, action: impl Fn() + 'static) {
+        let guarded = self.workbench_action(action);
+        on_key(key, move |_| guarded());
     }
 }
 

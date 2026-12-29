@@ -597,13 +597,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
     };
     let submit = move || {
         if !active()
-            || store.confirm_quit.get_untracked()
-            || store.confirm_action.with_untracked(Option::is_some)
-            || d.delegation.get_untracked()
-            || d.scope_open.get_untracked()
-            || store.mount_picker_open.get_untracked()
-            || store.open_prompt.with_untracked(Option::is_some)
-            || store.palette_open.get_untracked()
+            || store.desktop_shortcuts_blocked()
             || store.settings_open.get_untracked()
             || d.menu.get_untracked().is_some()
             || !store.composer_in_view(Some(id))
