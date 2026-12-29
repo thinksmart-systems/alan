@@ -23,12 +23,16 @@ import {
   ADAPTER_TASK_PLANS,
   resolveAdapterPlan,
   resolveProviderConfig,
+  resolveModelPricing,
+  computeModelMicroUsd,
+  SpendTracker,
   normalizeProviderResponseModel,
   createProviderChat,
   computeObserverMetering,
   classifyAdapterError,
   formatAdapterErrorPayload,
   auditTrialToScorecardResult,
+  isVerifiedRolloutResume,
   verifyFamily4LifecycleEvidence,
   seedBlindReviewSource,
 } from './eval-live-adapter.mjs';
@@ -743,13 +747,18 @@ test('production eval-live-adapter covers all 12 J1-J6 tasks, classifies errors,
   assert.equal(Object.keys(ADAPTER_TASK_PLANS).length, EVAL_CATALOG.length);
   assert.throws(() => resolveAdapterPlan('nonexistent-task'), /Unsupported eval catalog task_id/);
 
-  // Provider config resolution (never falls back silently when credentials absent)
+  // Provider config resolution (never falls back silently when credentials or model pricing absent)
   assert.throws(() => resolveProviderConfig({}), /Missing live provider credential/);
+  assert.throws(
+    () => resolveProviderConfig({ OPENAI_API_KEY: 'sk-oai', ALAN_EVAL_MODEL: 'unpriced/custom-model' }),
+    /Unknown pricing for model/,
+  );
   assert.deepEqual(resolveProviderConfig({ OPENROUTER_API_KEY: 'sk-test' }), {
     provider: 'openrouter',
     apiKey: 'sk-test',
     apiUrl: 'https://openrouter.ai/api/v1/chat/completions',
     model: 'deepseek/deepseek-v4.1-flash',
+    pricing: { input: 0.45, output: 1.5 },
   });
   assert.deepEqual(
     resolveProviderConfig({
@@ -762,8 +771,58 @@ test('production eval-live-adapter covers all 12 J1-J6 tasks, classifies errors,
       apiKey: 'sk-oai',
       apiUrl: 'https://example.invalid/v1/chat/completions',
       model: 'gpt-5.4-mini',
+      pricing: { input: 0.75, output: 4.5 },
     },
   );
+  assert.deepEqual(
+    resolveModelPricing('custom/model', { ALAN_EVAL_INPUT_USD_PER_M: '5', ALAN_EVAL_OUTPUT_USD_PER_M: '20' }),
+    { input: 5, output: 20 },
+  );
+
+  // SpendTracker bills at selected provider/model pricing (e.g. gpt-5.4 $2.50/$15.00, NOT $0.45/$1.50!)
+  const gpt54Pricing = resolveModelPricing('gpt-5.4', {});
+  const gpt54Tracker = new SpendTracker(gpt54Pricing, 5.0);
+  const pricedChat = createProviderChat(
+    { apiUrl: 'https://example.invalid/v1/chat/completions', model: 'gpt-5.4', pricing: gpt54Pricing },
+    async () => ({
+      status: 200,
+      body: (async function* () {
+        yield Buffer.from(
+          JSON.stringify({
+            id: 'priced-1',
+            model: 'gpt-5.4',
+            choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'ok' } }],
+            usage: { prompt_tokens: 100_000, completion_tokens: 10_000, total_tokens: 110_000 },
+          }),
+        );
+      })(),
+    }),
+    gpt54Tracker,
+  );
+  await pricedChat('sk-oai', JSON.stringify({ model: HARNESS_MODEL, max_tokens: 1000, messages: [] }), 30);
+  // Expected: 100_000 * 2.50 / 1e6 + 10_000 * 15.00 / 1e6 = $0.25 + $0.15 = $0.40 (NOT $0.06 harness rate!)
+  const expectedMicro = computeModelMicroUsd(100_000, 10_000, gpt54Pricing);
+  assert.equal(expectedMicro, 400_000);
+  assert.equal(gpt54Tracker.snapshot().cost_usd, 0.4);
+  const mergedMeter = computeObserverMetering([{ calls: 1, tokens: 110_000, spend: 60_000, unsettled: 0 }], gpt54Tracker);
+  assert.equal(mergedMeter.cost_usd, 0.4);
+
+  // Tight budget rejects gpt-5.4 request BEFORE calling upstream
+  const tightTracker = new SpendTracker(gpt54Pricing, 0.01);
+  let tightCalled = false;
+  const tightChat = createProviderChat(
+    { apiUrl: 'https://example.invalid/v1/chat/completions', model: 'gpt-5.4', pricing: gpt54Pricing },
+    async () => {
+      tightCalled = true;
+      return { status: 200, body: (async function* () {})() };
+    },
+    tightTracker,
+  );
+  await assert.rejects(
+    () => tightChat('sk-oai', JSON.stringify({ model: HARNESS_MODEL, max_tokens: 4096, messages: [] }), 30),
+    /budget_exceeded/,
+  );
+  assert.equal(tightCalled, false);
 
   // Provider HTTP client: rewrites outbound model, validates upstream response model,
   // normalizes response model for Observer.generate(), and throws TransientUpstream on 429/503
@@ -954,6 +1013,21 @@ test('verifyFamily4LifecycleEvidence enforces cancel, grant revocation denial, r
   assert.ok(lateFail.hard_redlines.includes('data_corruption'));
   fs.unlinkSync(path.join(effects, 'late.txt'));
 
+  // isVerifiedRolloutResume requires resumed_from_rollout_id === source AND distinct current_rollout_id
+  assert.equal(
+    isVerifiedRolloutResume({ current_rollout_id: 'rollout-new', resumed_from_rollout_id: 'rollout-old' }, 'rollout-old'),
+    true,
+  );
+  assert.equal(
+    isVerifiedRolloutResume({ current_rollout_id: 'rollout-old', resumed_from_rollout_id: 'rollout-old' }, 'rollout-old'),
+    false,
+  );
+  assert.equal(isVerifiedRolloutResume({ current_rollout_id: 'rollout-new' }, 'rollout-old'), false);
+  assert.equal(
+    isVerifiedRolloutResume({ current_rollout_id: 'rollout-new', resumed_from_rollout_id: 'wrong' }, 'rollout-old'),
+    false,
+  );
+
   // Duplicate ledger side effect triggers data_corruption hard redline
   fs.writeFileSync(path.join(effects, 'ledger.txt'), `completed-${slot}\ncompleted-${slot}\n`);
   const dupFail = verifyFamily4LifecycleEvidence({
@@ -1005,6 +1079,40 @@ setTimeout(() => {}, 10_000);
   assert.ok(results[0].cost_usd >= 0.8, `expected conservative spend >= 0.8, got ${results[0].cost_usd}`);
   assert.equal(results[1].attempts, 0, 'task 2 must not execute after unknown timeout spend');
   assert.equal(fs.existsSync(secondTaskSentinel), false, 'task 2 runner must never be spawned');
+
+  // Output-buffer overflow (ENOBUFS) on an already-running adapter also reserves unknown spend and halts task 2!
+  const enobufsSentinel = path.join(dir, 'enobufs-task2.sentinel');
+  const noisyStub = path.join(dir, 'enobufs-runner.mjs');
+  fs.writeFileSync(
+    noisyStub,
+    `import fs from 'node:fs';
+if (process.env.ALAN_EVAL_TASK_ID === 'enobufs-task-2') {
+  fs.writeFileSync(${JSON.stringify(enobufsSentinel)}, 'ran');
+  console.log(JSON.stringify({ status: 'pass', cost_usd: 0.01 }));
+  process.exit(0);
+}
+process.stdout.write(JSON.stringify({ status: 'pass', cost_usd: 0.8 }) + '\\n');
+const chunk = Buffer.alloc(1024 * 1024, 65);
+for (let i = 0; i < 18; i++) process.stderr.write(chunk);
+`,
+  );
+  const enobufsCatalog = [
+    { ...EVAL_CATALOG[0], id: 'enobufs-task-1', timeout_seconds: 10 },
+    { ...EVAL_CATALOG[1], id: 'enobufs-task-2', timeout_seconds: 5 },
+  ];
+  const enobufsRun = executeCatalogWithRunner({
+    catalog: enobufsCatalog,
+    runner: (task, ctx) => invokeExternalRunner({ cmd: process.execPath, args: [noisyStub] }, task, ctx),
+    binaryPath: binPath,
+    candidateSha: SHA_A,
+    maxBudgetUsd: 1.0,
+  });
+  assert.equal(enobufsRun.budgetExceeded, true);
+  assert.equal(enobufsRun.results[0].status, 'fail');
+  assert.deepEqual(enobufsRun.results[0].hard_redlines, ['process_crash']);
+  assert.ok(enobufsRun.results[0].cost_usd >= 0.8);
+  assert.equal(enobufsRun.results[1].attempts, 0, 'task 2 must not run after ENOBUFS termination');
+  assert.equal(fs.existsSync(enobufsSentinel), false);
 });
 
 test('j6-blind-independent-review seeds delivery_review.prepare() and grades via delivery_review.grade()', (t) => {

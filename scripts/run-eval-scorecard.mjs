@@ -911,11 +911,26 @@ function invokeExternalRunner(runnerSpec, task, context) {
     };
   }
   if (result.error) {
+    // Distinguish failures to launch (e.g. ENOENT/EACCES where pid is 0) from errors that
+    // terminated an already-running process (e.g. ENOBUFS output overflow, signal, pid > 0).
+    const LAUNCH_ONLY_CODES = new Set(['ENOENT', 'EACCES', 'ENOEXEC', 'ENOTDIR', 'EISDIR', 'E2BIG', 'EINVAL']);
+    const processStarted =
+      result.error.code === 'ENOBUFS' ||
+      Boolean(result.signal) ||
+      (Number.isInteger(result.pid) && result.pid > 0 && !LAUNCH_ONLY_CODES.has(result.error.code));
     return {
       status: 'fail',
       hard_redlines: ['process_crash'],
-      failure_reason: `Runner spawn error: ${result.error.message}`,
-      cost_usd: partialCost,
+      failure_reason: processStarted
+        ? `Runner terminated after launch (${result.error.code ?? result.error.message}; unknown spend reserved)`
+        : `Runner spawn error: ${result.error.message}`,
+      cost_usd: processStarted
+        ? Math.max(partialCost, nonNegativeNumber(context.remainingBudgetUsd))
+        : partialCost,
+      unknown_spend: processStarted,
+      tool_steps: nonNegativeNumber(parsed?.tool_steps),
+      input_tokens: nonNegativeNumber(parsed?.input_tokens),
+      output_tokens: nonNegativeNumber(parsed?.output_tokens),
       latency_ms: elapsedMs,
     };
   }
