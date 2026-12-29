@@ -10,7 +10,7 @@
 
 ## 3. Mobile HITE Views (Yield Triage, Workstreams, Quick Capture)
 - [x] 3.1 Implement **Yield Triage Cards** rendering evidence/diff previews over `aP` and gating human-only approvals / Host Mount grants behind FaceID/TouchID confirmation (`owner_mobile` role).
-- [x] 3.2 Implement **Active Workstreams** view showing live progress, brief Guidance submission, and Interrupt / Takeover controls.
+- [x] 3.2 Implement **Active Workstreams** view showing live progress, brief Guidance submission, and Interrupt with separate client write access settings.
 - [x] 3.3 Implement **Quick Capture** with voice dictation and dispatch to the verified Root or an explicitly selected live target in the controller.
 - [ ] 3.4 Extract shared UI-free `aP` projection models between `apps/alan-gui` and `apps/alan-ios` where both clients consume identical state.
 - [x] 3.5 Separate an empty Root, named work and ad hoc executions on Home. Test missing identity, duplicate names, draft retention and decision access.

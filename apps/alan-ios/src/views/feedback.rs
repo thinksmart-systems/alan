@@ -65,6 +65,7 @@ impl MobileUiState {
                     | MessageStatus::Waiting { delayed: true, .. }
                     | MessageStatus::Unknown => "Unconfirmed",
                     MessageStatus::Waiting { .. } => "Waiting",
+                    MessageStatus::MissedTurn => "Message not delivered",
                     MessageStatus::Failed | MessageStatus::NoModel => "Last request failed",
                     MessageStatus::Cancelled => "Cancelled",
                     MessageStatus::Complete => "Completed",

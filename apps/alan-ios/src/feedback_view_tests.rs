@@ -131,6 +131,10 @@ fn narrow_detail_wraps_chinese_and_keeps_receipts_below_the_message() {
         (MessageStatus::Cancelled, "Request cancelled"),
         (MessageStatus::Complete, "Completed"),
         (MessageStatus::Failed, "Request failed"),
+        (
+            MessageStatus::MissedTurn,
+            "Not delivered to the current turn",
+        ),
         (MessageStatus::NoModel, "No model was available"),
     ] {
         let texts = render(

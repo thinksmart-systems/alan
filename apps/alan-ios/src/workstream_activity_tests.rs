@@ -105,6 +105,111 @@ async fn quick_capture_typed_and_dictated_input_follows_the_displayed_project() 
     let bytes = shell.cat("/agent/200/io/input").await.unwrap();
     let input = UserInputRecord::decode_payload(&bytes).unwrap().unwrap();
     assert_eq!(input.body, "typed dictated");
+    assert_eq!(input.mode, InputMode::Steer);
+    for path in ["/agent/200/machine/ctl", "/agent/200/requests/r7/response"] {
+        assert!(shell.cat(path).await.unwrap().is_empty());
+    }
+    assert_eq!(
+        shell.cat("/agent/200/machine/delegation").await.unwrap(),
+        b"active 42"
+    );
+}
+
+#[tokio::test]
+async fn home_rechecks_live_root_before_routing_each_draft() {
+    use InputIntent::{Agent, Command, ForceAgent};
+    use InputMode::{FollowUp, Steer};
+    let (mut c, shell) = attached().await;
+    for (activity, draft, intent, mode) in [
+        (UiActivitySnapshot::running(1), "guide", Agent, Steer),
+        (UiActivitySnapshot::running(1), ":guide", ForceAgent, Steer),
+        (UiActivitySnapshot::running(1), "!pwd", Command, FollowUp),
+        (UiActivitySnapshot::idle(), "next", Agent, FollowUp),
+    ] {
+        publish(&shell, 100, activity).await;
+        c.handle_action(UiAction::NavigateHome).await;
+        c.handle_action(UiAction::UpdateCaptureDraft(draft.into()))
+            .await;
+        c.handle_action(UiAction::SubmitCapture).await;
+        let payload = shell.cat("/agent/100/io/input").await.unwrap();
+        let input = UserInputRecord::decode_payload(&payload).unwrap().unwrap();
+        assert_eq!((input.intent, input.mode), (intent, mode));
+    }
+}
+
+#[tokio::test]
+async fn missed_turn_shows_undelivered_and_never_resends_as_follow_up() {
+    use crate::ap_model::{MessageStatus, TapeEntry};
+    use alan_agent_protocol::{STEER_AFTER_TURN, STEER_WITHOUT_TURN, UiEvent, UiInputStatus};
+    let (mut c, shell) = attached().await;
+    let path = "/agent/200";
+    let mut events = Vec::new();
+    for reason in [STEER_AFTER_TURN, STEER_WITHOUT_TURN] {
+        let id = c.submit_quick_capture(path, "guide").await.unwrap();
+        let saved = shell.cat("/agent/200/io/input").await.unwrap();
+        let failure = UiEvent::InputCompleted {
+            submission_ids: vec![id],
+            status: UiInputStatus::Failed,
+            error: Some(reason.into()),
+        };
+        serde_json::to_writer(&mut events, &failure).unwrap();
+        events.push(b'\n');
+        shell
+            .write("/agent/200/machine/ui/events", &events)
+            .await
+            .unwrap();
+        c.poll_refresh_once().await.unwrap();
+        assert!(matches!(
+            c.ui_state().tape_by_agent[path].last(),
+            Some(TapeEntry::User {
+                status: MessageStatus::MissedTurn,
+                ..
+            })
+        ));
+        assert_eq!(shell.cat("/agent/200/io/input").await.unwrap(), saved);
+    }
+}
+
+#[tokio::test]
+async fn queue_only_the_current_detail_draft_while_running() {
+    let (mut c, shell) = attached().await;
+    let path = "/agent/100";
+    let input = "/agent/100/io/input";
+    publish(&shell, 100, UiActivitySnapshot::running(7)).await;
+    c.refresh().await.unwrap();
+    c.handle_action(UiAction::OpenWorkstream(path.into())).await;
+    c.handle_action(UiAction::UpdateGuidanceDraft {
+        agent_path: path.into(),
+        draft: "!literal".into(),
+    })
+    .await;
+    let queue = |text: &str| UiAction::QueueWorkstreamDraft {
+        agent_path: path.into(),
+        draft: text.into(),
+    };
+    c.handle_action(UiAction::OpenWorkstream("/agent/200".into()))
+        .await;
+    c.handle_action(queue("!literal")).await;
+    c.handle_action(UiAction::SteerWorkstream {
+        agent_path: path.into(),
+    })
+    .await;
+    assert_no_input(&shell).await;
+    c.handle_action(UiAction::OpenWorkstream(path.into())).await;
+    c.handle_action(queue("older")).await;
+    publish(&shell, 100, UiActivitySnapshot::idle()).await;
+    let stale = c.handle_action(queue("!literal")).await;
+    assert_eq!(stale.guidance_drafts[path], "!literal");
+    assert!(shell.cat(input).await.unwrap().is_empty());
+    publish(&shell, 100, UiActivitySnapshot::running(8)).await;
+    c.handle_action(queue("!literal")).await;
+    let bytes = shell.cat(input).await.unwrap();
+    let record = UserInputRecord::decode_payload(&bytes).unwrap().unwrap();
+    assert_eq!(record.intent, InputIntent::Agent);
+    assert_eq!(record.mode, InputMode::FollowUp);
+    assert_eq!(record.body, "!literal");
+    c.handle_action(queue("!literal")).await;
+    assert_eq!(shell.cat(input).await.unwrap(), bytes);
 }
 
 #[tokio::test]
@@ -260,7 +365,11 @@ async fn root_switch_preserves_home_draft_until_explicit_selection_and_resubmit(
 
 #[tokio::test]
 async fn root_switch_before_next_poll_blocks_stale_home_and_detail_writes() {
-    for detail in [false, true] {
+    for (detail, draft) in [
+        (false, "not yet sent"),
+        (true, "  !pwd"),
+        (true, ":literal"),
+    ] {
         let (mut c, shell) = attached().await;
         let path = "/agent/100".to_owned();
         let tap = if detail {
@@ -268,25 +377,32 @@ async fn root_switch_before_next_poll_blocks_stale_home_and_detail_writes() {
                 .await;
             c.handle_action(UiAction::UpdateGuidanceDraft {
                 agent_path: path.clone(),
-                draft: "not yet sent".into(),
+                draft: draft.into(),
             })
             .await;
             UiAction::SteerWorkstream { agent_path: path }
         } else {
-            c.set_capture_draft("not yet sent");
+            c.set_capture_draft(draft);
             UiAction::SubmitCapture
         };
         // Both pids remain writable. Only the authoritative Root changed.
         shell.write(ROOT_PID, b"200").await.unwrap();
         let blocked = c.handle_action(tap.clone()).await;
         assert_eq!(blocked.route, MobileRoute::Home);
-        assert_eq!(blocked.capture_draft, "not yet sent");
+        assert!(blocked.capture_draft.ends_with(draft));
         assert!(blocked.selected_capture_agent.is_none());
         assert!(blocked.status_banner.unwrap().contains("Choose"));
         c.poll_refresh_once().await.unwrap();
         c.handle_action(tap).await;
         assert!(c.selected_capture_agent().is_none());
         assert_no_input(&shell).await;
+        c.handle_action(UiAction::SelectCaptureTarget("/agent/200".into()))
+            .await;
+        c.handle_action(UiAction::SubmitCapture).await;
+        let bytes = shell.cat("/agent/200/io/input").await.unwrap();
+        let input = UserInputRecord::decode_payload(&bytes).unwrap().unwrap();
+        assert_ne!(input.intent, InputIntent::Command);
+        assert_eq!(input.body, draft.trim());
     }
 }
 
@@ -360,6 +476,9 @@ async fn root_switch_cannot_turn_an_explicit_project_capture_into_a_root_submiss
 
 async fn send_reply(controller: &mut AlanIosController, shell: &Shell, pid: u64) -> InputMode {
     let agent_path = format!("/agent/{pid}");
+    controller
+        .handle_action(UiAction::OpenWorkstream(agent_path.clone()))
+        .await;
     controller
         .handle_action(UiAction::UpdateGuidanceDraft {
             agent_path: agent_path.clone(),

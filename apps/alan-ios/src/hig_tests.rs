@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use nsh_core::prelude::{EdgeInsets, Points};
 
 use crate::ap_model::{
-    DelegationControl, TapeEntry, WorkstreamActivity, WorkstreamSummary, YieldCard,
+    ExternalAccess, TapeEntry, WorkstreamActivity, WorkstreamSummary, YieldCard,
     append_output_delta_to_tape,
 };
 use crate::controller::{AlanIosController, MobileRoute, UiAction};
@@ -334,10 +334,7 @@ fn two_layer_views_morphing_dock_and_sheets_construct_cleanly() {
         no_model: false,
         activity: WorkstreamActivity::Paused,
         external_progress: None,
-        delegation: Some(DelegationControl {
-            action: "takeover",
-            revision: 3,
-        }),
+        delegation: Some(ExternalAccess::Allowed(3)),
         continuity: None,
         pending_yield_count: 1,
         stream_offset: 0,
@@ -444,7 +441,14 @@ fn two_layer_views_morphing_dock_and_sheets_construct_cleanly() {
     // Sheets: Settings & Hosts, Diff Evidence, and Workstream Actions.
     let _host_sheet = host_settings_sheet(&state, insets, &cb, Arc::clone(&noop));
     let _diff_sheet = diff_evidence_sheet(&card, insets, &cb, Arc::clone(&noop));
-    let _actions_sheet = workstream_actions_sheet(&ws, true, noop.clone(), insets, &cb, noop);
+    let _actions_sheet = workstream_actions_sheet(
+        &ws,
+        Some((ws.activity, None)),
+        noop.clone(),
+        insets,
+        &cb,
+        noop,
+    );
 
     assert_eq!(ActiveSheet::default(), ActiveSheet::None);
     assert_ne!(

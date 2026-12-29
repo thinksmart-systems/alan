@@ -40,7 +40,7 @@ or repository paths.
 ### Requirement: Mobile HITE workflows support Yield triage, Workstream steering, and voice/text Quick Capture
 `alan-ios` SHALL present three primary mobile workflows backed by `aP`: Yield
 triage cards with evidence previews, active Workstream status with Guidance and
-Interrupt/Takeover actions, and Quick Capture allowing voice or text task
+Interrupt actions, and Quick Capture allowing voice or text task
 dispatch to the current workstation's Root Agent or a chosen authorized live
 project Workstream. Home SHALL distinguish named work from ad hoc Agent
 executions and preserve access to pending decisions, drafts and receipts.

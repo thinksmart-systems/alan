@@ -102,6 +102,11 @@ impl AlanIosController {
             && let Some(draft) = self.guidance_drafts.remove(&path)
         {
             self.capture_draft = draft;
+            // Detail replies are literal. Escape prefixes that Quick Capture
+            // would otherwise interpret as a command or an Agent override.
+            if self.capture_draft.trim_start().starts_with(['!', ':']) {
+                self.capture_draft.insert(0, ':');
+            }
             self.root.needs_choice = true;
         }
     }

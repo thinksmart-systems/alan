@@ -3,7 +3,7 @@
 //! Coordinates `PlatformIos`, `RemoteNamespaceConnector`, and `MobileApClient`
 //! so every mobile workflow (QR pairing, APNs wake deep-linking, foreground/
 //! background lease recovery without replay, biometric-gated Yield triage,
-//! Workstream steering/interrupt/takeover, and Quick Capture) is testable
+//! Workstream guidance, interruption, external access settings and Quick Capture) is testable
 //! headlessly without UI coupling.
 
 mod actions;
@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
-use alan_agent_protocol::InputMode;
+use alan_agent_protocol::{InputIntent, InputMode, UserInputRecord, parse_input_prefix};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use crate::ap_model::{
@@ -69,12 +69,17 @@ pub enum UiAction {
     SteerWorkstream {
         agent_path: String,
     },
+    QueueWorkstreamDraft {
+        agent_path: String,
+        draft: String,
+    },
     InterruptWorkstream {
         agent_path: String,
     },
-    ChangeDelegation {
+    ChangeClientAccess {
         agent_path: String,
-        control: crate::ap_model::DelegationControl,
+        expected: crate::ap_model::ExternalAccess,
+        boot: Option<String>,
     },
     SelectCaptureTarget(String),
     UpdateCaptureDraft(String),
@@ -85,6 +90,21 @@ pub enum UiAction {
     CheckForUpdate,
     UpdateCheckCompleted(std::result::Result<OtaManifest, String>),
     InstallUpdate,
+}
+
+impl UiAction {
+    pub(crate) fn is_submission(&self) -> bool {
+        matches!(
+            self,
+            Self::SubmitCapture | Self::SteerWorkstream { .. } | Self::QueueWorkstreamDraft { .. }
+        )
+    }
+}
+
+enum DraftKind {
+    Capture,
+    Reply,
+    Queue,
 }
 
 /// Two-layer Apple HIG navigation route: Master Home list -> Workstream Detail push.
@@ -745,34 +765,41 @@ impl AlanIosController {
         })
     }
 
-    /// Submit a reply or steering message into a Workstream (`InputMode::Steer` while the
-    /// workstream is actively running, or `InputMode::FollowUp` when idle/paused so a new
-    /// turn starts cleanly after a completed answer).
+    /// Detail replies remain Agent text. Only Quick Capture interprets explicit commands.
     pub async fn send_workstream_guidance(
         &mut self,
         agent_path: &str,
         guidance: &str,
     ) -> Result<String> {
+        self.send_draft(agent_path, guidance, DraftKind::Reply)
+            .await
+    }
+
+    async fn send_draft(&mut self, path: &str, text: &str, kind: DraftKind) -> Result<String> {
+        let (intent, body) = match kind {
+            DraftKind::Capture => parse_input_prefix(text.trim()),
+            _ => (InputIntent::Agent, text),
+        };
+        ensure!(!body.trim().is_empty(), "empty message");
         let client = self.ap_client()?;
-        // A turn can finish while the user is composing. Check the live
-        // turn alongside the receipt cursor instead of trusting a cached row.
+        // The cached row may no longer reflect the turn or Root the user saw.
         let (activity, edge, root) = tokio::join!(
-            client.read_activity(agent_path),
-            client.receipt_edge(agent_path),
-            self.verify_root(&client, agent_path),
+            client.read_activity(path),
+            client.receipt_edge(path),
+            self.verify_root(&client, path),
         );
         root?;
-        let mode = if activity.context("Not sent. Check your connection and try again.")?
-            == WorkstreamActivity::Running
-        {
-            InputMode::Steer
-        } else {
+        let running = activity? == WorkstreamActivity::Running;
+        let mode = if matches!(kind, DraftKind::Queue) {
+            ensure!(running, "turn changed");
             InputMode::FollowUp
+        } else {
+            InputMode::for_send(intent, running)
         };
         let result = client
-            .send_workstream_input(agent_path, guidance, mode)
+            .write_input(path, UserInputRecord::new(intent, mode, body.trim()))
             .await;
-        self.record_submission(agent_path, guidance, edge, result)
+        self.record_submission(path, text, edge, result)
     }
 
     fn record_control(&mut self, path: &str, verb: &str, event: &str, revision: Option<u64>) {
@@ -784,7 +811,7 @@ impl AlanIosController {
             .unwrap_or_else(|| "the workstream".into());
         let label = format!("{event} {name}");
         let revision = revision
-            .map(|value| format!(" {value}"))
+            .map(|value| format!(" · revision {value}"))
             .unwrap_or_default();
         self.tape_seq += 1;
         self.push_tape_entry(
@@ -792,7 +819,7 @@ impl AlanIosController {
             TapeEntry::Steps {
                 id: format!("{verb}-{}", self.tape_seq),
                 label: label.clone(),
-                items: vec![format!("{path}/machine/ctl -> {verb}{revision}")],
+                items: vec![format!("{event} {path}{revision}")],
             },
         );
         self.last_status = Some(label);
@@ -806,59 +833,32 @@ impl AlanIosController {
         Ok(())
     }
 
-    /// Take over an externally delegated Workstream under ADR-0071 using its current revision.
-    pub async fn takeover_workstream(&mut self, agent_path: &str) -> Result<()> {
-        let ws = self
+    async fn change_client_access(
+        &mut self,
+        path: &str,
+        expected: crate::ap_model::ExternalAccess,
+        boot: Option<String>,
+    ) -> Result<()> {
+        use crate::ap_model::ExternalAccess;
+        let current = self
             .snapshot
             .workstreams
             .iter()
-            .find(|w| w.agent_path == agent_path)
-            .ok_or_else(|| anyhow!("Workstream `{agent_path}` not found"))?;
-        let delegation = ws
-            .delegation
-            .ok_or_else(|| anyhow!("Workstream `{agent_path}` has no active delegation"))?;
+            .find(|w| w.agent_path == path)
+            .and_then(|w| w.delegation);
         ensure!(
-            delegation.action == "takeover",
-            "Workstream `{agent_path}` is not currently delegated for takeover"
+            self.is_connected() && self.host_boot_id == boot && current == Some(expected),
+            "Access changed. Check Settings again."
         );
-        let client = self.ap_client()?;
-        client
-            .takeover_workstream(agent_path, delegation.revision)
+        let (event, rev) = match expected {
+            ExternalAccess::Allowed(rev) => ("Revoked external access to", rev),
+            ExternalAccess::Revoked(rev) => ("Restored external access to", rev),
+            ExternalAccess::Waiting => bail!("Initial access requires the workstation."),
+        };
+        self.ap_client()?
+            .change_client_access(path, expected)
             .await?;
-        self.record_control(
-            agent_path,
-            "takeover",
-            "You took over",
-            Some(delegation.revision),
-        );
-        Ok(())
-    }
-
-    /// Hand back a human-held Workstream under ADR-0071 using its current revision.
-    pub async fn handback_workstream(&mut self, agent_path: &str) -> Result<()> {
-        let ws = self
-            .snapshot
-            .workstreams
-            .iter()
-            .find(|w| w.agent_path == agent_path)
-            .ok_or_else(|| anyhow!("Workstream `{agent_path}` not found"))?;
-        let delegation = ws
-            .delegation
-            .ok_or_else(|| anyhow!("Workstream `{agent_path}` has no active delegation"))?;
-        ensure!(
-            delegation.action == "handback",
-            "Workstream `{agent_path}` is not currently held for handback"
-        );
-        let client = self.ap_client()?;
-        client
-            .handback_workstream(agent_path, delegation.revision)
-            .await?;
-        self.record_control(
-            agent_path,
-            "handback",
-            "You handed back",
-            Some(delegation.revision),
-        );
+        self.record_control(path, "access", event, Some(rev));
         Ok(())
     }
 
@@ -887,24 +887,18 @@ impl AlanIosController {
             !self.root.needs_choice,
             "choose a destination before sending"
         );
-        let Some(target) = self
-            .snapshot
-            .capture_destination(target_agent_path)
-            .cloned()
-        else {
-            bail!("capture target `{target_agent_path}` is not an authorized destination");
-        };
-        let client = self.ap_client()?;
-        let (edge, root) = tokio::join!(
-            client.receipt_edge(&target.agent_path),
-            self.verify_root(&client, &target.agent_path),
+        ensure!(
+            self.snapshot
+                .capture_destination(target_agent_path)
+                .is_some(),
+            "capture target `{target_agent_path}` is not an authorized destination"
         );
-        root?;
-        let result = client.dispatch_quick_capture(&target, text).await;
-        let sub_id = self.record_submission(&target.agent_path, text, edge, result)?;
+        let sub_id = self
+            .send_draft(target_agent_path, text, DraftKind::Capture)
+            .await?;
         self.capture_draft.clear();
         self.route = MobileRoute::WorkstreamDetail {
-            agent_path: target.agent_path.clone(),
+            agent_path: target_agent_path.to_owned(),
         };
         Ok(sub_id)
     }

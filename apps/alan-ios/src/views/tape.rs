@@ -216,7 +216,9 @@ pub(crate) fn detail_with_evidence(
                 );
                 let label = status.label();
                 let color = match status {
-                    MessageStatus::NoModel | MessageStatus::Failed => ThemePalette::STATUS_DANGER,
+                    MessageStatus::NoModel | MessageStatus::Failed | MessageStatus::MissedTurn => {
+                        ThemePalette::STATUS_DANGER
+                    }
                     _ => ThemePalette::TEXT_SECONDARY,
                 };
                 message = message.child(

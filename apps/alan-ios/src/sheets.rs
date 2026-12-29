@@ -1,11 +1,11 @@
 //! Native iOS detent sheets (`UISheetPresentationController` via `nsh_core::element::modal`)
 //! for progressive disclosure in `apps/alan-ios`:
 //! 1. **Settings & Hosts Sheet** (`Medium`/`Large`): Paired Machines, QR pairing,
-//!    paste `alan-pair-v1:...` token, `Version 0.2.2`, and OTA `Check for Updates` / `Install`.
+//!    paste `alan-pair-v1:...` token, installed version, and OTA `Check for Updates` / `Install`.
 //! 2. **Diff Sheet** (`Large`): full-height unified diff viewer with green/red lines
 //!    and `Approve with Face ID`.
-//! 3. **Workstream Actions Sheet** (`Medium`): `Takeover` / `Hand Back` (ADR-0071) and
-//!    `Interrupt Run` invoked from the Detail top-right `···` Liquid Glass button.
+//! 3. **Workstream Actions Sheet** (`Medium`): recent messages, queue
+//!    message, and interruption. External client access lives only in Settings.
 
 use std::sync::Arc;
 
@@ -23,6 +23,7 @@ use crate::theme::{
 };
 use crate::views::{ActionCallback, MobileUiState, SafeAreaInsets, pill_button};
 
+pub(crate) mod access;
 pub(crate) mod capture;
 pub(crate) mod history;
 
@@ -41,7 +42,7 @@ pub enum ActiveSheet {
         agent_path: String,
         request_id: String,
     },
-    /// Secondary Workstream actions (`Takeover` / `Hand Back`, `Interrupt Run`).
+    /// Recent messages, draft scheduling and interruption.
     WorkstreamActions {
         agent_path: String,
     },
@@ -516,18 +517,21 @@ impl MobileUiState {
     pub(crate) fn action_menu(
         &self,
         path: &str,
-    ) -> Option<(
-        crate::ap_model::WorkstreamActivity,
-        Option<crate::ap_model::DelegationControl>,
-    )> {
+    ) -> Option<(crate::ap_model::WorkstreamActivity, Option<String>)> {
         if !matches!(self.transport_state, TransportState::Connected { .. }) {
             return None;
         }
-        self.snapshot
+        let ws = self
+            .snapshot
             .workstreams
             .iter()
-            .find(|w| w.agent_path == path)
-            .map(|w| (w.activity, w.delegation))
+            .find(|w| w.agent_path == path)?;
+        let draft = self.guidance_drafts.get(path).filter(|s| {
+            ws.activity == crate::ap_model::WorkstreamActivity::Running
+                && ws.pending_yield_count == 0
+                && !s.trim().is_empty()
+        });
+        Some((ws.activity, draft.cloned()))
     }
 
     /// Reconnecting an existing peer must not move or disable pairing a new one.
@@ -650,10 +654,11 @@ pub fn host_settings_sheet(
     on_action: &ActionCallback,
     on_close: Arc<dyn Fn() + Send + Sync>,
 ) -> Dialog {
-    let conn = host_connection_section(
+    let conn = access::connection(
         &state.host_label,
         &state.transport_state,
         state.status_banner.as_deref(),
+        state.client_access(),
         on_action,
     );
     let pairing = pairing_actions_section(state.pairing_action_state(), on_action);
@@ -861,7 +866,7 @@ pub fn diff_evidence_sheet(
 /// Show controls available on the current, live workstream.
 pub fn workstream_actions_sheet(
     ws: &WorkstreamSummary,
-    live: bool,
+    menu: Option<(crate::ap_model::WorkstreamActivity, Option<String>)>,
     on_recent: Arc<dyn Fn() + Send + Sync>,
     insets: SafeAreaInsets,
     on_action: &ActionCallback,
@@ -883,42 +888,34 @@ pub fn workstream_actions_sheet(
                     .text_color(ThemePalette::ACCENT_BLUE),
             ),
     );
-    if !live {
+    if menu.is_none() {
         action_rows = vstack().w_full().px(px(16.)).py(px(14.)).child(
             text("Reconnect to manage this workstream.")
                 .text_size(px(16.))
                 .text_color(ThemePalette::TEXT_SECONDARY),
         );
     } else {
-        if let Some(control) = ws.delegation
-            && matches!(control.action, "takeover" | "handback")
-        {
-            let handback = control.action == "handback";
-            let label = if handback { "Hand Back" } else { "Take Over" };
+        if let Some((_, Some(draft))) = menu {
             let cb = Arc::clone(on_action);
             let close = Arc::clone(&on_close);
             let path = ws.agent_path.clone();
             action_rows = action_rows.child(inset_divider()).child(
-                hstack()
-                    .w_full()
-                    .min_h(px(50.))
-                    .px(px(16.))
-                    .role(AccessibilityRole::Button)
-                    .label(label)
-                    .cursor_pointer()
-                    .on_press(move || {
-                        haptic(Haptic::Impact(HapticImpact::Medium));
-                        cb(UiAction::ChangeDelegation {
+                pill_button(
+                    "Queue Message",
+                    None,
+                    ThemePalette::SURFACE_GROUPED_CARD,
+                    ThemePalette::ACTION_PRIMARY,
+                    move || {
+                        cb(UiAction::QueueWorkstreamDraft {
                             agent_path: path.clone(),
-                            control,
+                            draft: draft.clone(),
                         });
                         close();
-                    })
-                    .child(
-                        text(label)
-                            .text_size(px(17.))
-                            .text_color(ThemePalette::ACCENT_BLUE),
-                    ),
+                    },
+                )
+                .role(AccessibilityRole::Button)
+                .label("Queue Message")
+                .w_full(),
             );
         }
         if ws.activity == crate::ap_model::WorkstreamActivity::Running {

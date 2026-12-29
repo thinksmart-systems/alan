@@ -122,6 +122,8 @@ async fn two_taps_send_one_draft_once_without_losing_the_next_edit() {
     let tap = UiAction::SteerWorkstream {
         agent_path: AGENT.into(),
     };
+    c.handle_action(UiAction::OpenWorkstream(AGENT.into()))
+        .await;
     c.handle_action(edit("测试")).await;
     c.handle_action(tap.clone()).await;
     let input = shell.cat("/agent/100/io/input").await.unwrap();

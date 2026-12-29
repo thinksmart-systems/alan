@@ -155,6 +155,7 @@ impl AlanIosController {
             paired: self.paired_host.clone(),
             machines: Default::default(),
             selection: 0,
+            host_boot_id: self.host_boot_id.clone(),
             pairing_in_progress: false,
             history: self.history.clone(),
             host_label: self
@@ -185,10 +186,7 @@ impl AlanIosController {
 
     /// Execute one UI action from the NSH view layer or native iOS callback and return the updated [`crate::views::MobileUiState`].
     pub async fn handle_action(&mut self, action: UiAction) -> crate::views::MobileUiState {
-        let sending = matches!(
-            action,
-            UiAction::SubmitCapture | UiAction::SteerWorkstream { .. }
-        );
+        let sending = action.is_submission();
         if sending && !self.is_connected() {
             self.last_status = Some("Not sent. Draft kept. Reconnect before sending.".into());
             return self.ui_state();
@@ -317,25 +315,11 @@ impl AlanIosController {
                 self.guidance_drafts.insert(agent_path, draft);
                 Ok(())
             }
-            // Consume the draft owned by this queue, not a second copy from
-            // the rendered button. A second tap sees the already-cleared draft.
             UiAction::SteerWorkstream { agent_path } => {
-                let Some(guidance) = self
-                    .guidance_drafts
-                    .get(&agent_path)
-                    .filter(|draft| !draft.trim().is_empty())
-                    .cloned()
-                else {
-                    return self.ui_state();
-                };
-                let res = self
-                    .send_workstream_guidance(&agent_path, &guidance)
-                    .await
-                    .map(|_| ());
-                if res.is_ok() {
-                    self.guidance_drafts.remove(&agent_path);
-                }
-                res
+                self.send_reply_draft(&agent_path, None).await
+            }
+            UiAction::QueueWorkstreamDraft { agent_path, draft } => {
+                self.send_reply_draft(&agent_path, Some(&draft)).await
             }
             UiAction::InterruptWorkstream { agent_path } => {
                 let res = self.interrupt_workstream(&agent_path).await;
@@ -344,29 +328,17 @@ impl AlanIosController {
                 }
                 res
             }
-            UiAction::ChangeDelegation {
+            UiAction::ChangeClientAccess {
                 agent_path,
-                control,
+                expected,
+                boot,
             } => {
-                let current = self
-                    .snapshot
-                    .workstreams
-                    .iter()
-                    .find(|w| w.agent_path == agent_path)
-                    .and_then(|w| w.delegation);
-                if !self.is_connected() || current != Some(control) {
-                    self.last_status = Some("Control changed. Reopen Actions to check.".into());
-                    return self.ui_state();
-                }
-                let res = match control.action {
-                    "takeover" => self.takeover_workstream(&agent_path).await,
-                    "handback" => self.handback_workstream(&agent_path).await,
-                    _ => Err(anyhow!("This action is unavailable.")),
-                };
-                if res.is_ok() {
+                if let Err(err) = self.change_client_access(&agent_path, expected, boot).await {
+                    self.last_status = Some(err.to_string());
+                } else {
                     let _ = self.refresh().await;
                 }
-                res
+                Ok(())
             }
             UiAction::SelectCaptureTarget(agent_path) => {
                 self.set_selected_capture_agent(Some(agent_path));
@@ -416,5 +388,38 @@ impl AlanIosController {
             });
         }
         self.ui_state()
+    }
+
+    // Consume only the current draft, once. Never queue a newer edit from an old menu.
+    async fn send_reply_draft(&mut self, path: &str, queue: Option<&str>) -> Result<()> {
+        if !matches!(&self.route, MobileRoute::WorkstreamDetail { agent_path } if agent_path == path)
+        {
+            return Ok(());
+        }
+        let Some(text) = self
+            .guidance_drafts
+            .get(path)
+            .filter(|s| !s.trim().is_empty())
+            .cloned()
+        else {
+            return Ok(());
+        };
+        if let Some(draft) = queue {
+            ensure!(
+                draft == text
+                    && self
+                        .snapshot
+                        .workstreams
+                        .iter()
+                        .any(|w| w.agent_path == path && w.pending_yield_count == 0),
+                "draft changed"
+            );
+            self.send_draft(path, &text, super::DraftKind::Queue)
+                .await?;
+        } else {
+            self.send_workstream_guidance(path, &text).await?;
+        }
+        self.guidance_drafts.remove(path);
+        Ok(())
     }
 }

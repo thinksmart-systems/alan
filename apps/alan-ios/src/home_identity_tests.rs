@@ -165,10 +165,7 @@ fn same_name_keeps_both_destinations_and_offline_history_visible() {
 #[test]
 fn external_progress_keeps_an_idle_root_reachable_without_faking_a_turn() {
     let mut state = home();
-    state.snapshot.workstreams[0].delegation = Some(crate::ap_model::DelegationControl {
-        action: "takeover",
-        revision: 4,
-    });
+    state.snapshot.workstreams[0].delegation = Some(crate::ap_model::ExternalAccess::Allowed(4));
     state.snapshot.workstreams[0].external_progress = Some("Checks complete".into());
     let (labels, opened) = render(state);
     assert!(labels.contains("External · Checks complete"), "{labels:?}");
@@ -187,10 +184,7 @@ fn narrow_home_shows_both_peer_updates_and_only_switches_to_the_other_host() {
             progress: vec![(false, line.into())],
         });
     }
-    state.snapshot.workstreams[0].delegation = Some(crate::ap_model::DelegationControl {
-        action: "takeover",
-        revision: 1,
-    });
+    state.snapshot.workstreams[0].delegation = Some(crate::ap_model::ExternalAccess::Allowed(1));
     state.snapshot.workstreams[0].external_progress = Some("Built package".into());
     let (labels, actions) = render(state);
     assert!(
@@ -231,25 +225,36 @@ fn reconnect_keeps_add_machine_open_before_and_after_paste() {
 }
 
 #[test]
-fn actions_follow_connection_and_delegation_but_ignore_unrelated_progress() {
+fn workstream_actions_follow_activity_and_drafts_independently_of_permissions() {
+    use crate::ap_model::ExternalAccess;
     let mut s = home();
-    let active = crate::ap_model::DelegationControl {
-        action: "takeover",
-        revision: 5,
-    };
-    s.snapshot.workstreams[0].delegation = Some(active);
     let menu = s.action_menu(ROOT);
-    assert_eq!(menu, Some((WorkstreamActivity::Idle, Some(active))));
-    s.snapshot.workstreams[0].external_progress = Some("Checking".into());
+    assert_eq!(menu, Some((WorkstreamActivity::Idle, None)));
+    for control in [
+        ExternalAccess::Allowed(5),
+        ExternalAccess::Revoked(6),
+        ExternalAccess::Waiting,
+    ] {
+        s.snapshot.workstreams[0].delegation = Some(control);
+        assert_eq!(s.action_menu(ROOT), menu);
+        assert_eq!(s.client_access().len(), 1);
+    }
+    s.guidance_drafts.insert(ROOT.into(), "later".into());
     assert_eq!(s.action_menu(ROOT), menu);
+    s.snapshot.workstreams[0].activity = WorkstreamActivity::Running;
+    assert_eq!(
+        s.action_menu(ROOT),
+        Some((WorkstreamActivity::Running, Some("later".into())))
+    );
+    s.snapshot.workstreams[0].pending_yield_count = 1;
+    assert_eq!(
+        s.action_menu(ROOT),
+        Some((WorkstreamActivity::Running, None))
+    );
     s.transport_state = TransportState::Connecting;
     assert!(s.action_menu(ROOT).is_none());
+    assert!(s.client_access().is_empty());
     s.transport_state = home().transport_state;
-    s.snapshot.workstreams[0].delegation = Some(crate::ap_model::DelegationControl {
-        action: "handback",
-        revision: 6,
-    });
-    assert_ne!(s.action_menu(ROOT), menu);
     s.snapshot.workstreams.clear();
     assert!(s.action_menu(ROOT).is_none());
 }
