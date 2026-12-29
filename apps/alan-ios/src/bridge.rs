@@ -20,6 +20,13 @@ async fn run_pair_and_connect_with_progress(
     if pending_disconnects.load(std::sync::atomic::Ordering::SeqCst) > 0 {
         return;
     }
+    // A second tap can already be queued when the pairing worker becomes
+    // a live machine. Never let that tap replace the newly attached peer.
+    if controller.paired_host().is_some() {
+        controller.finish_pairing_failure(&anyhow::anyhow!("Already paired. Use Add Machine."));
+        on_state(controller.ui_state());
+        return;
+    }
     controller.begin_pairing("Pairing with host…");
     on_state(controller.ui_state());
     let pair_result = tokio::select! {

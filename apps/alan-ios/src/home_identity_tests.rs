@@ -41,6 +41,7 @@ fn home() -> MobileUiState {
 
 fn render(state: MobileUiState) -> (BTreeSet<String>, BTreeSet<String>) {
     let (tx, rx) = std::sync::mpsc::channel();
+    let selected = tx.clone();
     let open = Arc::new(move |path| tx.send(path).unwrap());
     let mut harness = AgentCoreHarness::mount(move || {
         let visible = signal(false);
@@ -58,6 +59,15 @@ fn render(state: MobileUiState) -> (BTreeSet<String>, BTreeSet<String>) {
                 Arc::new(|| {}),
                 Arc::new(|| {}),
                 Arc::new(|| {}),
+                &state.machines,
+                {
+                    let selected = selected.clone();
+                    Arc::new(move |action| {
+                        if let crate::controller::UiAction::SelectMachine(peer) = action {
+                            selected.send(peer).unwrap();
+                        }
+                    })
+                },
             )
         };
         scroll()
@@ -164,4 +174,22 @@ fn external_progress_keeps_an_idle_root_reachable_without_faking_a_turn() {
     assert!(labels.contains("External · Checks complete"), "{labels:?}");
     assert!(opened.contains(ROOT));
     assert!(!labels.contains("Live"));
+}
+
+#[test]
+fn narrow_home_shows_both_peer_updates_and_only_switches_to_the_other_host() {
+    let mut state = home();
+    for (peer, line) in [("Mac", "Built package"), ("Cloud", "Reading logs")] {
+        state.machines.push(crate::machines::MachineRow {
+            peer: peer.into(),
+            label: peer.into(),
+            status: "Online",
+            progress: vec![(false, line.into())],
+        });
+    }
+    let (labels, actions) = render(state);
+    for line in ["✓  Mac", "Cloud", "Built package", "Reading logs"] {
+        assert!(labels.contains(line), "{labels:?}");
+    }
+    assert_eq!(actions, BTreeSet::from(["Cloud".to_owned()]));
 }

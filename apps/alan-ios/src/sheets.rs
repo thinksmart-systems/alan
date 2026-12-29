@@ -385,7 +385,7 @@ pub fn host_update_and_disconnect_section(
                     on_close();
                 })
                 .child(
-                    text("Disconnect Machine")
+                    text("Forget This Machine")
                         .text_size(px(15.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(ThemePalette::STATUS_DANGER),
@@ -451,6 +451,7 @@ pub fn manual_token_section(
                 .child(
                     input()
                         .placeholder("alan-pair-v1:…")
+                        .masked(true)
                         .value(token_value)
                         .on_change(move |next: &str| {
                             token_change_cb(UiAction::UpdatePairingTokenDraft(next.to_owned()));
@@ -520,7 +521,7 @@ pub fn pairing_actions_section(
 
     let qr_cb = Arc::clone(on_action);
     let scan_label = if is_paired {
-        "Pair Different Machine (QR)"
+        "Add Machine (QR)"
     } else {
         "Scan QR Code"
     };

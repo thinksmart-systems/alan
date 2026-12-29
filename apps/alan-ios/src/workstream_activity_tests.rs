@@ -528,3 +528,6 @@ async fn external_progress_follows_the_active_delegation_only() {
         );
     }
 }
+
+#[path = "machine_tests.rs"]
+mod machines;

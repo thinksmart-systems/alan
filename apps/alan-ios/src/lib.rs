@@ -33,7 +33,7 @@ use nsh_core::platform::NetworkKind;
 use nsh_core::prelude::*;
 
 use crate::ap_model::{TitleSource, WorkstreamActivity, WorkstreamSummary};
-use crate::controller::{AlanIosController, MobileRoute, UiAction};
+use crate::controller::{MobileRoute, UiAction};
 use crate::platform_ios::{AppLifecycleEvent, PlatformIos, default_paired_host_path};
 #[cfg(not(target_os = "ios"))]
 use crate::platform_ios::{default_device_key_path, load_or_create_persisted_device_key};
@@ -60,7 +60,7 @@ fn active_dispatcher_slot() -> &'static Mutex<Option<ActionCallback>> {
 }
 
 /// Register the active app-wide action dispatcher so native iOS lifecycle and APNs
-/// delegate callbacks forward directly into the live [`AlanIosController`] loop.
+/// delegate callbacks forward directly into the live [`controller::AlanIosController`] loop.
 pub fn register_app_dispatcher(cb: ActionCallback) {
     let mut guard = active_dispatcher_slot()
         .lock()
@@ -166,6 +166,7 @@ fn build_default_platform() -> Arc<dyn PlatformIos> {
 }
 
 mod bridge;
+mod machines;
 use bridge::should_auto_dismiss_host_settings;
 pub use bridge::spawn_controller_bridge;
 
@@ -226,19 +227,11 @@ fn network_changes_only_signal_a_new_or_restored_route() {
 }
 
 /// Root `nsh` component for the Two-Layer Apple HIG × Authentic Alan Liquid Glass shell,
-/// wired directly to [`AlanIosController`] with fine-grained reactive slices.
+/// wired directly to [`controller::AlanIosController`] with fine-grained reactive slices.
 #[component]
 pub fn AlanIosApp() -> impl IntoElement {
     crate::ota_update::ensure_crypto_provider();
-    let controller = AlanIosController::new(
-        build_default_platform(),
-        Arc::new(IrohApConnector::default()),
-        "Alan iOS",
-        None,
-    )
-    .with_paired_host_storage(default_paired_host_path());
-    let has_paired_host = controller.paired_host().is_some();
-    let ui_state = signal(controller.ui_state());
+    let ui_state = signal(MobileUiState::default());
     let active_sheet = signal(ActiveSheet::None);
     let expanded_steps = signal(BTreeSet::<String>::new());
     let collapsed_groups = signal(BTreeSet::<String>::new());
@@ -246,20 +239,32 @@ pub fn AlanIosApp() -> impl IntoElement {
     let manual_token_expanded = signal(false);
 
     let (state_tx, mut state_rx) = tokio::sync::mpsc::unbounded_channel::<MobileUiState>();
-    let dispatch = spawn_controller_bridge(
-        controller,
-        Arc::new(move |next_state| {
-            let _ = state_tx.send(next_state);
-        }),
+    let send = machines::spawn(
+        default_paired_host_path(),
+        build_default_platform(),
+        Arc::new(IrohApConnector::default()),
+        move |state| {
+            let _ = state_tx.send(state);
+        },
     );
+    let native = send.clone();
+    let dispatch: ActionCallback = Arc::new(move |a| native(None, a));
     drop(spawn(async move {
         let mut was_connecting = false;
         while let Some(next_state) = state_rx.recv().await {
+            if ui_state.with_untracked(|s| s.selection) != next_state.selection {
+                let _ = active_sheet.try_set(ActiveSheet::None);
+                let _ = manual_token_expanded.try_set(false);
+                let _ = needs_you_filter.try_set(false);
+                let _ = collapsed_groups.try_set(Default::default());
+                let _ = expanded_steps.try_set(Default::default());
+            }
             let is_connecting = matches!(next_state.transport_state, TransportState::Connecting);
             let should_dismiss = should_auto_dismiss_host_settings(
                 was_connecting,
                 &next_state,
-                active_sheet.get_untracked() == ActiveSheet::HostSettings,
+                active_sheet.get_untracked() == ActiveSheet::HostSettings
+                    && next_state.pairing_token_draft.is_empty(),
             );
             let _ = ui_state.try_set(next_state);
             if should_dismiss {
@@ -294,12 +299,10 @@ pub fn AlanIosApp() -> impl IntoElement {
             }
         });
     }
-    if has_paired_host {
-        dispatch(UiAction::Refresh);
-    }
+
     mascot::install_clock(move || ui_state.with(mascot::should_animate_state));
 
-    let route_memo = computed(move || ui_state.with(|s| s.route.clone()));
+    let route_memo = computed(move || ui_state.with(|s| (s.selection, s.route.clone())));
     let transport_memo = computed(move || ui_state.with(|s| s.transport_state.clone()));
     let hero_screen_memo = computed(move || ui_state.with(mascot::hero_screen_key));
     effect(move || {
@@ -323,6 +326,7 @@ pub fn AlanIosApp() -> impl IntoElement {
             (
                 s.snapshot.workstreams.clone(),
                 s.home_feedback(),
+                s.machines.clone(),
                 s.host_label.clone(),
             )
         })
@@ -381,7 +385,7 @@ pub fn AlanIosApp() -> impl IntoElement {
         manual_token_expanded.update(|open| *open = !*open);
     });
 
-    let route_dispatch = Arc::clone(&dispatch);
+    let route_send = send.clone();
     let route_open_settings = Arc::clone(&open_settings_sheet);
     let route_open_diff = Arc::clone(&open_diff_sheet);
     let route_open_actions = Arc::clone(&open_actions_sheet);
@@ -394,7 +398,8 @@ pub fn AlanIosApp() -> impl IntoElement {
         move || vec![route_memo.get()],
         |route| route.clone(),
         move |route_sig, _| {
-            let route = route_sig.get();
+            let (selection, route) = route_sig.get();
+            let route_dispatch = machines::scoped(&route_send, selection);
             match route {
                 MobileRoute::Home => {
                     let home_scroll_ref = element_ref();
@@ -419,7 +424,7 @@ pub fn AlanIosApp() -> impl IntoElement {
                             let (
                                 _,
                                 (
-                                    (workstreams, feedback, host_label),
+                                    (workstreams, feedback, machines, host_label),
                                     filter_only,
                                     collapsed,
                                     reported,
@@ -446,6 +451,8 @@ pub fn AlanIosApp() -> impl IntoElement {
                                         controller::history::HistoryAction::Open,
                                     ));
                                 }),
+                                &machines,
+                                list_open_ws_cb.clone(),
                             )
                         },
                     );
@@ -737,7 +744,6 @@ pub fn AlanIosApp() -> impl IntoElement {
         },
     );
 
-    let sheet_cb = Arc::clone(&dispatch);
     let sheet_close = Arc::clone(&close_sheet);
 
     let active_sheet_overlay = each(
@@ -746,12 +752,13 @@ pub fn AlanIosApp() -> impl IntoElement {
             if current == ActiveSheet::None {
                 Vec::new()
             } else {
-                vec![current]
+                vec![(ui_state.with(|s| s.selection), current)]
             }
         },
         |sheet| sheet.clone(),
         move |sheet_sig, _| {
-            let sheet = sheet_sig.get();
+            let (selection, sheet) = sheet_sig.get();
+            let sheet_cb = machines::scoped(&send, selection);
             let insets = effective_safe_area_insets(safe_area(), cfg!(target_os = "ios"));
             match sheet {
                 ActiveSheet::None => view().hidden().into_element(),
