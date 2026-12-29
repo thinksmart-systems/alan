@@ -117,11 +117,22 @@ async fn concurrent_external_mcp_clients_share_canonical_host_with_distinct_scop
             .root,
     );
     let target = codex_start["target"].as_str().unwrap();
+    assert_eq!(codex_start["delegation_state"], "waiting");
+    assert_eq!(codex_start["mount_count"], 0);
+    assert_eq!(codex_start["grants"], json!([]));
+
     let report = json!({"instance_id":codex_start["instance_id"],"verb":"progress","args":{"text":"Regression passed"}});
-    let (_, denied) = parse_tool_result(
+    let (denied_payload, denied) = parse_tool_result(
         &dispatch_tool_call(&codex_registry, "alan_control", report.clone(), rx.clone()).await,
     );
     assert!(denied);
+    assert_eq!(denied_payload["error_code"], "PERMISSION_DENIED");
+    assert!(
+        denied_payload["remediation"].as_str().is_some_and(|r| r
+            .contains(&format!("{target}/machine/ctl"))
+            && !r.contains("/agent/root")),
+        "expected scoped remediation for {target}, got: {denied_payload}"
+    );
     let status = String::from_utf8(
         owner
             .cat(&format!("{target}/machine/delegation"))
@@ -158,10 +169,11 @@ async fn concurrent_external_mcp_clients_share_canonical_host_with_distinct_scop
     );
     let mut redirected = report;
     redirected["target"] = agy_start["target"].clone();
-    let (_, denied) = parse_tool_result(
+    let (redir_payload, denied) = parse_tool_result(
         &dispatch_tool_call(&codex_registry, "alan_control", redirected, rx.clone()).await,
     );
     assert!(denied);
+    assert_eq!(redir_payload["error_code"], "TARGET_MISMATCH");
 
     // Stopping Codex's MCP attachment detaches without terminating the canonical host.
     let (codex_stop, stop_err) = parse_tool_result(
@@ -265,4 +277,231 @@ fn scoped_start_resolves_nested_cwd_from_the_selected_grant_revision() {
         std::path::Path::new("/mnt/grants/work/crates/alan")
     );
     assert!(resolve(tmp.path()).is_err());
+}
+
+#[tokio::test]
+async fn canonical_mcp_preflight_scoped_remediation_and_overlay_consistency() {
+    use alan_os_host::{HostMountAccess, SavedProjectGrantStore};
+
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let runtime = tmp.path().join("runtime");
+    std::fs::create_dir_all(&runtime).unwrap();
+    let repo = tmp.path().join("secret_host_dir_sentinel");
+    std::fs::create_dir_all(&repo).unwrap();
+    let store_path = tmp.path().join("grants.json");
+    SavedProjectGrantStore::from_path(store_path.clone())
+        .save_grant("repo", &repo, HostMountAccess::ReadWrite, None, vec![])
+        .unwrap();
+
+    let paths = HostEndpointPaths::from_endpoint_dir(&runtime).unwrap();
+    let config = HostBootConfig::ephemeral(
+        AgentProcessConfig {
+            trust_posture: TrustPosture::Governed,
+            ..Default::default()
+        },
+        LlmClient::new(MockLlmProvider::new()),
+        ToolRegistry::new(),
+    )
+    .with_saved_grant_store_path(store_path)
+    .with_saved_grants(vec!["repo".to_string()]);
+    let host = AlanOsHost::boot(config, paths.clone()).await.unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let server_task = tokio::spawn(async move {
+        host.serve_until(async move {
+            let _ = stop_rx.await;
+        })
+        .await
+    });
+
+    let registry = McpRegistry::with_options(false, Some(runtime.clone()));
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+
+    // 1. Scoped canonical alan_start exposes waiting delegation and 0 mounts without leaking Root's grant.
+    let (scoped, err) = parse_tool_result(
+        &dispatch_tool_call(&registry, "alan_start", json!({}), rx.clone()).await,
+    );
+    assert!(!err, "scoped alan_start failed: {scoped}");
+    let inst_id = scoped["instance_id"].as_str().unwrap();
+    let target = scoped["target"].as_str().unwrap();
+    assert_ne!(target, "/agent/root");
+    assert_eq!(scoped["delegation_state"], "waiting");
+    assert_eq!(scoped["mount_count"], 0);
+    assert_eq!(scoped["grants"], json!([]));
+
+    // Scoped /mnt/host-mount hides Root's grant fail-closed.
+    let (hm_ls, hm_err) = parse_tool_result(
+        &dispatch_tool_call(
+            &registry,
+            "alan_inspect",
+            json!({ "instance_id": inst_id, "path": "/mnt/host-mount/grants" }),
+            rx.clone(),
+        )
+        .await,
+    );
+    assert!(!hm_err, "{hm_ls}");
+    assert_eq!(hm_ls["entries"], json!([]));
+    let (hm_hidden, hidden_err) = parse_tool_result(
+        &dispatch_tool_call(
+            &registry,
+            "alan_inspect",
+            json!({ "instance_id": inst_id, "path": "/mnt/host-mount/grants/repo/record" }),
+            rx.clone(),
+        )
+        .await,
+    );
+    assert!(hidden_err);
+    assert_eq!(hm_hidden["error_code"], "NOT_FOUND");
+
+    // 2. PERMISSION_DENIED remediation points to scoped target/machine/ctl (never /agent/root).
+    for (tool, args) in [
+        (
+            "alan_inspect",
+            json!({ "instance_id": inst_id, "path": format!("{target}/machine/request") }),
+        ),
+        (
+            "alan_submit",
+            json!({ "instance_id": inst_id, "prompt": "blocked before delegation" }),
+        ),
+    ] {
+        let (denied, is_err) =
+            parse_tool_result(&dispatch_tool_call(&registry, tool, args, rx.clone()).await);
+        assert!(is_err, "{tool} must fail before delegation: {denied}");
+        assert_eq!(denied["error_code"], "PERMISSION_DENIED", "{denied}");
+        let remediation = denied["remediation"].as_str().unwrap_or_default();
+        assert!(
+            remediation.contains(&format!("{target}/machine/ctl"))
+                && !remediation.contains("/agent/root"),
+            "{tool} remediation must target {target}: {denied}"
+        );
+    }
+
+    // 3. No ghost readdir entries under /agent/<pid>: isolation, descriptors, and wait all inspect cleanly.
+    let (dir, dir_err) = parse_tool_result(
+        &dispatch_tool_call(
+            &registry,
+            "alan_inspect",
+            json!({ "instance_id": inst_id, "path": target }),
+            rx.clone(),
+        )
+        .await,
+    );
+    assert!(!dir_err, "{dir}");
+    let entries: Vec<&str> = dir["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for entry in ["isolation", "descriptors", "wait"] {
+        assert!(entries.contains(&entry), "missing {entry} in {entries:?}");
+        let (res, is_err) = parse_tool_result(
+            &dispatch_tool_call(
+                &registry,
+                "alan_inspect",
+                json!({ "instance_id": inst_id, "path": format!("{target}/{entry}") }),
+                rx.clone(),
+            )
+            .await,
+        );
+        assert!(!is_err, "inspect `{target}/{entry}` failed: {res}");
+        assert_eq!(res["writable"], false, "{res}");
+    }
+
+    // 4. Attaching to /agent/root exposes non-secret grant summary without raw Host path, and
+    //    a second observer after active delegation truthfully sees `read_only` (never `active`).
+    let (root_att, root_err) = parse_tool_result(
+        &dispatch_tool_call(
+            &registry,
+            "alan_start",
+            json!({ "attach_runtime_dir": runtime.display().to_string() }),
+            rx.clone(),
+        )
+        .await,
+    );
+    assert!(!root_err, "{root_att}");
+    assert_eq!(root_att["delegation_state"], "waiting");
+    assert_eq!(root_att["mount_count"], 1);
+    assert_eq!(
+        root_att["grants"],
+        json!([{ "id": "repo", "namespace_path": "/mnt/grants/repo", "access": "read_write" }])
+    );
+    assert!(
+        !root_att.to_string().contains("secret_host_dir_sentinel"),
+        "alan_start must never leak raw Host OS paths: {root_att}"
+    );
+
+    // Owner view preflight truthfully reports `owner`; granting delegation turns a second attach into `read_only`.
+    let owner = alan_shell::Shell::new(
+        LocalAttachment::new(paths.clone())
+            .connect()
+            .await
+            .unwrap()
+            .root,
+    );
+    let owner_preflight = super::read_start_preflight(&owner, "/agent/root").await;
+    assert_eq!(owner_preflight.delegation_state, "owner");
+    assert_eq!(owner_preflight.mount_count, 1);
+
+    let root_deleg =
+        String::from_utf8(owner.cat("/agent/root/machine/delegation").await.unwrap()).unwrap();
+    let rev = root_deleg.strip_prefix("waiting ").unwrap();
+    owner
+        .write("/agent/root/machine/ctl", format!("grant {rev}").as_bytes())
+        .await
+        .unwrap();
+
+    let (observer_att, obs_err) = parse_tool_result(
+        &dispatch_tool_call(
+            &registry,
+            "alan_start",
+            json!({ "attach_runtime_dir": runtime.display().to_string() }),
+            rx,
+        )
+        .await,
+    );
+    assert!(!obs_err, "{observer_att}");
+    assert_eq!(observer_att["delegation_state"], "read_only");
+    assert_eq!(observer_att["mount_count"], 1);
+
+    registry.shutdown_all().await;
+    let _ = stop_tx.send(());
+    server_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn dispatch_tool_call_emits_structured_error_code_and_remediation() {
+    let registry = McpRegistry::new();
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+
+    let unknown = dispatch_tool_call(&registry, "nope_tool", json!({}), rx.clone()).await;
+    assert_eq!(unknown["isError"], true);
+    let text = unknown["content"][0]["text"].as_str().unwrap();
+    assert!(!text.contains('\n'));
+    let payload: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(payload["error_code"], "UNKNOWN_COMMAND");
+    assert!(payload["remediation"].as_str().is_some());
+
+    let bad_posture = dispatch_tool_call(
+        &registry,
+        "alan_start",
+        json!({ "posture": "unsafe-host-account" }),
+        rx.clone(),
+    )
+    .await;
+    let payload: Value =
+        serde_json::from_str(bad_posture["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["error_code"], "POSTURE_FORBIDDEN");
+    assert!(payload["remediation"].as_str().is_some());
+
+    let missing_inst = dispatch_tool_call(
+        &registry,
+        "alan_stop",
+        json!({ "instance_id": "missing" }),
+        rx,
+    )
+    .await;
+    let payload: Value =
+        serde_json::from_str(missing_inst["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["error_code"], "UNKNOWN_INSTANCE");
+    assert!(payload["remediation"].as_str().is_some());
 }

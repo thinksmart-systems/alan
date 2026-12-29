@@ -93,15 +93,20 @@ impl McpInstance {
         let text = text.trim();
         self.shell
             .write(&ctl, format!("progress-v1 {text}").as_bytes())
-            .await?;
+            .await
+            .map_err(|err| anyhow::anyhow!("write `{ctl}` failed: {err:?}"))?;
+        let activity_path = format!("{target}/machine/ui/activity");
         let bytes = self
             .shell
-            .cat(&format!("{target}/machine/ui/activity"))
-            .await?;
+            .cat(&activity_path)
+            .await
+            .map_err(|err| anyhow::anyhow!("read `{activity_path}` failed: {err:?}"))?;
+        let delegation_path = format!("{target}/machine/delegation");
         let delegation = self
             .shell
-            .cat(&format!("{target}/machine/delegation"))
-            .await?;
+            .cat(&delegation_path)
+            .await
+            .map_err(|err| anyhow::anyhow!("read `{delegation_path}` failed: {err:?}"))?;
         let revision = std::str::from_utf8(&delegation)?
             .trim()
             .strip_prefix("active ")
@@ -215,6 +220,24 @@ impl McpRegistry {
             .with_context(|| format!("unknown `instance_id`: `{instance_id}`"))
     }
 
+    pub(crate) fn error_target_for_args(&self, arguments: &Value) -> Option<String> {
+        if let Some(target) = arguments.get("target").and_then(Value::as_str)
+            && let Ok(valid) = validate_agent_target(target)
+        {
+            return Some(valid);
+        }
+        if let Some(path) = arguments.get("path").and_then(Value::as_str)
+            && let Some(agent) = crate::cli::rpc::protocol::extract_agent_target(path)
+        {
+            return Some(agent);
+        }
+        arguments
+            .get("instance_id")
+            .and_then(Value::as_str)
+            .and_then(|id| self.get(id).ok())
+            .map(|inst| inst.default_target.clone())
+    }
+
     pub(crate) fn resolve_for_resource(
         &self,
         host: &str,
@@ -301,6 +324,7 @@ impl McpRegistry {
         let reified_str = reified_mount
             .as_ref()
             .map(|m| m.mount_point().display().to_string());
+        let preflight = read_start_preflight(&shell, &target).await;
         let inst = Arc::new(McpInstance {
             runtime_dir: runtime_dir.clone(),
             owned: false,
@@ -326,6 +350,7 @@ impl McpRegistry {
             "root_pid": root_pid,
             "attach_cmd": attach_cmd,
         });
+        preflight.apply_to(&mut resp);
         if let Some(mount) = reified_str {
             resp["reified_mount"] = Value::String(mount);
         }
@@ -395,6 +420,98 @@ impl McpRegistry {
                 collectors: StdMutex::new(HashMap::from([(target, collector)])),
             }),
         );
+    }
+}
+
+/// Truthful pre-flight summary returned by `alan_start` from live `aP` state.
+pub(crate) struct StartPreflight {
+    pub(crate) delegation_state: &'static str,
+    pub(crate) mount_count: usize,
+    pub(crate) grants: Vec<Value>,
+}
+
+impl StartPreflight {
+    pub(crate) fn apply_to(self, out: &mut Value) {
+        out["delegation_state"] = json!(self.delegation_state);
+        out["mount_count"] = json!(self.mount_count);
+        out["grants"] = Value::Array(self.grants);
+    }
+}
+
+/// Inspect delegation status and active non-secret Host Mount scope for `target` over `aP`.
+/// Never exposes raw Host OS paths or secret material.
+pub(crate) async fn read_start_preflight(shell: &Shell, target: &str) -> StartPreflight {
+    let ctl_writable = shell
+        .stat(&format!("{target}/machine/ctl"))
+        .await
+        .is_ok_and(|stat| stat.writable);
+    let delegation_raw = shell
+        .cat(&format!("{target}/machine/delegation"))
+        .await
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok());
+    let delegation_state = match (
+        delegation_raw
+            .as_deref()
+            .and_then(|text| text.split_whitespace().next()),
+        ctl_writable,
+    ) {
+        (Some("waiting"), false) => "waiting",
+        (Some("held"), false) => "held",
+        (Some("active"), true) => "active",
+        (_, true) => "owner",
+        _ => "read_only",
+    };
+
+    let mut ns_mounts = std::collections::BTreeMap::new();
+    if let Ok(bytes) = shell.cat(&format!("{target}/namespace")).await
+        && let Ok(text) = String::from_utf8(bytes)
+    {
+        for line in text.lines() {
+            if let Some((path, access)) = line.trim().rsplit_once(' ') {
+                ns_mounts.insert(path.to_string(), access.to_string());
+            }
+        }
+    }
+
+    let mut grants = Vec::new();
+    if let Ok(grant_ids) = shell
+        .ls_bounded("/mnt/host-mount/grants", 256, 64 * 1024)
+        .await
+    {
+        for grant_id in grant_ids {
+            let record_path = format!("/mnt/host-mount/grants/{grant_id}/record");
+            let Ok(bytes) = shell.cat(&record_path).await else {
+                continue;
+            };
+            let Ok(record) =
+                serde_json::from_slice::<alan_service_manager::HostMountGrantRecord>(&bytes)
+            else {
+                continue;
+            };
+            if !record.active {
+                continue;
+            }
+            let Some(eff_access) = ns_mounts.get(&record.namespace_path) else {
+                continue;
+            };
+            let access = if eff_access == "rw" {
+                "read_write"
+            } else {
+                "read_only"
+            };
+            grants.push(json!({
+                "id": record.id,
+                "namespace_path": record.namespace_path,
+                "access": access,
+            }));
+        }
+    }
+    let mount_count = grants.len();
+    StartPreflight {
+        delegation_state,
+        mount_count,
+        grants,
     }
 }
 
