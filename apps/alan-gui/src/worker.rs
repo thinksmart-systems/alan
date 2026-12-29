@@ -50,6 +50,8 @@ pub enum Intent {
         open: Vec<(String, u64)>,
     },
     FocusAgent {
+        // The initial Live update may be in flight for an older selection.
+        awaiting_attach: bool,
         key: Key,
         agent: String,
         epoch: u64,
@@ -372,7 +374,6 @@ async fn supervise(
     // A view change must not orphan receipts for already sent child
     // inputs. Detaching the owning boot cancels its parked readers.
     let mut observers = tokio::task::JoinSet::new();
-    let mut target_agent: Option<String> = None;
     let mut feeds = feeds::Feeds::default();
     let _host = AbortOnDrop(vec![
         tokio::spawn(hint_tail(
@@ -398,10 +399,7 @@ async fn supervise(
                 return;
             }
         };
-        if target_agent.as_deref() == Some(root_agent.as_str()) {
-            target_agent = None;
-        }
-        let active = target_agent.clone().unwrap_or(root_agent);
+        let active = root_agent;
         let _ = updates.send(Update::Live {
             key: key.clone(),
             agent: active.clone(),
@@ -412,7 +410,7 @@ async fn supervise(
             &session,
             &active,
             &mut epoch,
-            &mut target_agent,
+            true,
             &mut observers,
             &mut feeds,
             commands,
@@ -420,7 +418,7 @@ async fn supervise(
         )
         .await
         {
-            Follow::AgentChanged => continue,
+            Follow::RootChanged => continue,
             Follow::Lost(reason) => reason,
         };
         let _ = updates.send(Update::Lost { key, reason });
@@ -429,7 +427,7 @@ async fn supervise(
 }
 
 enum Follow {
-    AgentChanged,
+    RootChanged,
     Lost(String),
 }
 
@@ -494,7 +492,7 @@ async fn refresh_loop(
     session: &Session,
     agent: &str,
     epoch: &mut u64,
-    next_agent: &mut Option<String>,
+    mut follows_root: bool,
     observers: &mut tokio::task::JoinSet<()>,
     feeds: &mut feeds::Feeds,
     commands: &mut mpsc::UnboundedReceiver<Intent>,
@@ -505,11 +503,13 @@ async fn refresh_loop(
     feeds.select(session, agent, *epoch, updates, None);
     let mut selected = feeds.selected(agent);
     let mut last: Option<Snapshot> = None;
+    let mut current = agent.to_owned();
     loop {
+        let agent = current.as_str();
         while observers.try_join_next().is_some() {}
-        if next_agent.is_none() {
+        if follows_root {
             match session.root_agent().await {
-                Ok(current) if current != agent => return Follow::AgentChanged,
+                Ok(current) if current != agent => return Follow::RootChanged,
                 Ok(_) => {}
                 Err(err) => return Follow::Lost(format!("{err:#}")),
             }
@@ -534,10 +534,17 @@ async fn refresh_loop(
                 while observers.try_join_next().is_some() {}
                 match command {
                     Intent::ObserveAgents{open,..}=>feeds.select(session,agent,*epoch,updates,Some(open)),
-                    Intent::FocusAgent { agent: target, epoch: next_epoch, .. } => {
+                    Intent::FocusAgent { agent: target, epoch: next_epoch, awaiting_attach, .. } => {
+                        // Only move the write cursor. Keep the Host, its readers and receipt
+                        // observers intact. No command may use the previous process's evidence.
+                        follows_root = last.take().is_some_and(|s| s.root_agent == target);
                         *epoch = next_epoch;
-                        *next_agent = Some(target);
-                        return Follow::AgentChanged;
+                        current = target;
+                        feeds.select(session, &current, *epoch, updates, None);
+                        selected = feeds.selected(&current);
+                        if awaiting_attach {
+                            let _ = updates.send(Update::Live {key:key.into(),agent:current.clone(),epoch:*epoch});
+                        }
                     }
                     Intent::ReferenceTargets { path, agent, reply, .. } => {
                         let Some(snap) = &last else {continue};
@@ -594,7 +601,7 @@ async fn refresh_loop(
                         reject_write(other,updates);
                     }
                     other => {
-                        let Ok(observer) = crate::submissions::observe_receipt(session,agent,next_agent.is_some(),&other).await else {
+                        let Ok(observer) = crate::submissions::observe_receipt(session,agent,!follows_root,&other).await else {
                             reject_write(other,updates);
                             continue;
                         };
