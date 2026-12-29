@@ -451,13 +451,13 @@ impl AgentMachine {
             };
 
         if let Some(recorder) = machine.recorder.as_ref() {
-            let mut recovered = machine
-                .messages()
-                .iter()
-                .map(|message| {
-                    RolloutItem::Message(RolloutRecorder::message_record_from_tape_message(message))
-                })
-                .collect::<Vec<_>>();
+            // A torn batch may leave a readable prefix after compaction has
+            // dropped the attachment. Persist the restriction before any echo.
+            let mut recovered = Vec::new();
+            recovered.extend(machine.observation_marker(&mut event_records));
+            recovered.extend(machine.messages().iter().map(|message| {
+                RolloutItem::Message(RolloutRecorder::message_record_from_tape_message(message))
+            }));
             recovered.extend(
                 compaction_attempt_records
                     .into_iter()
@@ -474,7 +474,6 @@ impl AgentMachine {
                 RolloutItem::Compacted(compacted)
             }));
             recovered.extend(effect_records.into_iter().map(RolloutItem::Effect));
-            machine.preserve_observations(&mut event_records);
             recovered.extend(event_records.into_iter().map(RolloutItem::Event));
             if let Err(error) = recorder.persist_batch(recovered).await {
                 if durability_required {

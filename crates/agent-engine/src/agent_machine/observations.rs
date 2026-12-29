@@ -70,23 +70,27 @@ impl AgentMachine {
         })
     }
 
-    // A replacement rollout can start with only a compacted tail. Carry the
-    // restriction even if the original attachment is no longer in that tail.
-    pub(super) fn preserve_observations(&self, events: &mut Vec<EventRecord>) {
-        if self.has_observations && !events.iter().any(|e| e.event_type == MARK) {
-            events.push(EventRecord {
+    pub(super) fn observation_marker(&self, events: &mut Vec<EventRecord>) -> Option<RolloutItem> {
+        if !self.has_observations {
+            return None;
+        }
+        let marker = events
+            .iter()
+            .position(|e| e.event_type == MARK)
+            .map(|i| events.remove(i))
+            .unwrap_or_else(|| EventRecord {
                 event_type: MARK.into(),
                 payload: serde_json::json!({}),
                 timestamp: chrono::Utc::now().to_rfc3339(),
             });
-        }
+        Some(RolloutItem::Event(marker))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rollout::CompactedItem;
+    use crate::rollout::{CompactedItem, RolloutRecorder};
     use alan_agent_protocol::FROZEN_REFERENCES_HEADER;
 
     #[test]
@@ -130,6 +134,7 @@ mod tests {
         let mut boundary = CompactedItem::new("summary");
         boundary.retained_messages = Some(Vec::new());
         machine.record_compaction(boundary);
+        machine.add_assistant_message("echo after compaction", None);
         for process in ["/proc/2", "/proc/3"] {
             machine.flush().await;
             let path = machine.rollout_path().unwrap().clone();
@@ -137,8 +142,17 @@ mod tests {
             machine = AgentMachine::load_from_rollout_in_dir(&path, process, "mock", dir.path())
                 .await
                 .unwrap();
-            assert!(machine.messages().is_empty());
+            assert_eq!(machine.messages().len(), 1);
             assert!(machine.has_observations);
+            // Simulate interruption immediately after writing the first reply.
+            let rows = RolloutRecorder::load_history(machine.rollout_path().unwrap())
+                .await
+                .unwrap();
+            let first = rows
+                .iter()
+                .position(|row| matches!(row, RolloutItem::Message(_)))
+                .unwrap();
+            assert!(AgentMachine::rollout_has_observations(&rows[..=first]));
         }
     }
 }

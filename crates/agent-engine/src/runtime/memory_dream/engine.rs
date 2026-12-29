@@ -90,6 +90,7 @@ pub(crate) async fn run_memory_dream_job_for_runtime_with_cancel(
         &job.memory_dir,
         &job.rollouts_dir,
         job.dream_budget,
+        DreamTrigger::Opportunistic,
         cancel,
         |system_prompt, user_prompt, max_tokens| async move {
             let request = build_generation_request(
@@ -157,6 +158,7 @@ pub async fn run_memory_dream_with_client(
         memory_dir,
         rollouts_dir,
         budget,
+        DreamTrigger::OnDemand,
         cancel,
         move |system_prompt, user_prompt, max_tokens| {
             let client = std::sync::Arc::clone(&client);
@@ -180,10 +182,16 @@ pub async fn run_memory_dream_with_client(
     .await
 }
 
-async fn run_memory_dream_inner<F, Fut>(
+pub(super) enum DreamTrigger {
+    OnDemand,
+    Opportunistic,
+}
+
+pub(super) async fn run_memory_dream_inner<F, Fut>(
     memory_dir: &Path,
     rollouts_dir: &Path,
     budget: DreamBudget,
+    trigger: DreamTrigger,
     cancel: &CancellationToken,
     invoke_llm: F,
 ) -> Result<DreamRunOutcome>
@@ -211,7 +219,17 @@ where
     .await?;
     let discovered_inbox = collect_pending_inbox_items(memory_dir);
 
-    if discovered_rollouts.is_empty() && discovered_inbox.is_empty() {
+    // Header probes are only a scheduling hint. Recheck the quiet threshold
+    // after the background scan has excluded conversations with observations.
+    let ready = match trigger {
+        DreamTrigger::OnDemand => !discovered_rollouts.is_empty() || !discovered_inbox.is_empty(),
+        DreamTrigger::Opportunistic => state.should_trigger_dream(
+            discovered_rollouts.len(),
+            discovered_inbox.len(),
+            Utc::now(),
+        ),
+    };
+    if !ready {
         return Ok(DreamRunOutcome {
             skipped_no_work: true,
             ..Default::default()
