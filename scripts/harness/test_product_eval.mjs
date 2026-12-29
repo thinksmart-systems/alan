@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { waitForPausedInput } from "./delivery_lab.mjs";
 import { Task, grade } from "./product_eval.mjs";
 import { scoped, temp, mkdir, write } from "./common.mjs";
 import { JOURNEYS, build, journeys } from "./product_gate.mjs";
@@ -79,3 +80,30 @@ test("missing journey fails even on zero exit", () =>
       ),
     /did not run/,
   ));
+
+const paused = {
+  version: 1, revision: 1, known: true, paused: true, deferred: false,
+  pending_submission_ids: ["s"], active_submission_ids: [], uncertain_submission_ids: [],
+};
+test("hand-back waits for the first admission receipt after input delivery", async () => {
+  const unknown = { ...paused, revision: 0, known: false, paused: false, pending_submission_ids: [] };
+  const snapshots = [unknown, unknown, paused];
+  await waitForPausedInput(() => snapshots.shift(), "s");
+  assert.equal(snapshots.length, 0);
+});
+test("hand-back cannot retry past a conflicting disposition", async () => {
+  for (const change of [
+    { known: false },
+    { revision: 0 },
+    { paused: false },
+    { active_submission_ids: ["s"] },
+    { pending_submission_ids: ["other"] },
+    { pending_submission_ids: [] },
+    { pending_submission_ids: ["s", "extra"] },
+    { uncertain_submission_ids: ["s"] },
+  ]) {
+    const snapshots = [{ ...paused, ...change }, paused];
+    await assert.rejects(waitForPausedInput(() => snapshots.shift(), "s"), assert.AssertionError);
+    assert.equal(snapshots.length, 1);
+  }
+});

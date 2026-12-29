@@ -165,6 +165,25 @@ export class Lab {
   }
 }
 
+export async function waitForPausedInput(readQueue, submissionId) {
+  // alan_submit confirms the input write. A fresh queue stays unknown until
+  // the engine publishes its first durable admission, even when paused.
+  const q = await until(() => {
+    const snapshot = readQueue();
+    if (snapshot.known === true) return snapshot;
+    assert.deepEqual(snapshot, {
+      version: 1, revision: 0, known: false, paused: false, deferred: false,
+      active_submission_ids: [], pending_submission_ids: [], uncertain_submission_ids: [],
+    });
+    return false;
+  }, 10, 0.05);
+  assert(q.revision > 0, "missing queue admission revision");
+  assert.equal(q.paused, true);
+  assert.deepEqual(q.active_submission_ids, []);
+  assert.deepEqual(q.uncertain_submission_ids, []);
+  assert.deepEqual(q.pending_submission_ids, [submissionId]);
+}
+
 export function smoke(binary, dir, gui, { checkProgress = false } = {}) {
   return scoped(async (defer) => {
     const lab = new Lab(defer, binary, dir, gui),
@@ -186,12 +205,12 @@ export function smoke(binary, dir, gui, { checkProgress = false } = {}) {
       assert((await invoke("submit", { prompt: "blocked" })).isError);
       const text = "Checking " + grants[i];
       const report = () => invoke("control", { verb: "progress", args: { text } });
+      const queue = () => lab.cli("ns", "cat", target + "/machine/ui/queue");
       const progress = (path) =>
         JSON.parse(lab.cli("ns", "cat", path + "/machine/ui/activity")).external_progress;
       if (checkProgress) assert((await report()).isError);
       lab.ownerFixture(target, "grant");
       if (checkProgress) {
-        const queue = () => lab.cli("ns", "cat", target + "/machine/ui/queue");
         const before = queue();
         const status = await report();
         assert(status.ok && status.target === target);
@@ -208,9 +227,8 @@ export function smoke(binary, dir, gui, { checkProgress = false } = {}) {
       assert((await invoke("submit", { prompt: "blocked" })).isError);
       lab.ownerFixture(target, "handback");
       const s = await invoke("submit", { prompt: "verify scoped project", intent: "force_agent" });
-      const q = JSON.parse(lab.cli("ns", "cat", target + "/machine/ui/queue"));
-      assert(q.paused && !q.active_submission_ids.length);
-      assert.deepEqual(q.pending_submission_ids, [s.submission_id]);
+      assert(!s.isError && s.submission_id, "hand-back submission failed");
+      await waitForPausedInput(() => JSON.parse(queue()), s.submission_id);
       lab.cli("ns", "write", target + "/machine/ctl", { input: "queue-v1 continue" });
       const v = await lab.wait(invoke, s.submission_id);
       await obs.drain();
