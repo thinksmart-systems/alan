@@ -74,7 +74,7 @@ impl Store {
                         .find(|i| i.key() == key && i.snap.agent == *agent && i.snap_current())
                         .cloned()
                 }) {
-                    frame.offset = i.output_watermark;
+                    frame.offset = self.live_watermark(key, i.output_watermark);
                     frame.snap = Some(Arc::new(i.snap));
                     frame.live = self
                         .live_output
@@ -127,7 +127,7 @@ impl Store {
         });
     }
 
-    pub(crate) fn resume_tile_output(&self, key: &str, epoch: u64) {
+    pub(crate) fn resume_tile_output(&self, key: &str, epoch: u64, watermark: u64) {
         let target = self.instances.with_untracked(|list| {
             list.iter()
                 .find(|i| {
@@ -145,9 +145,10 @@ impl Store {
                 .with_untracked(|m| m.get(&target).cloned())
             && !f.live.is_empty()
         {
-            self.live_output.update(|m| {
-                m.insert(key.to_owned(), f.live);
-            });
+            // The output tail can advance between a snapshot read and its delivery.
+            self.replace_live_for(key, Some(watermark.max(f.offset)), Some(f.live));
+        } else {
+            self.clear_live_for(key, Some(watermark));
         }
     }
 
@@ -217,6 +218,54 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn refocus_restores_the_chunk_and_its_byte_offset_together() {
+        use crate::worker::Update;
+        let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        h.with_agent(move |_| {
+            let key = "host".to_owned();
+            let agent = "/agent/8".to_owned();
+            let target = Target::Agent(key.clone(), agent.clone());
+            let mut host = crate::agent_bridge::tests::mock_live_instance(&key, "/agent/9", &agent);
+            let epoch = host.select_agent(agent.clone()).unwrap();
+            store.instances.set(vec![host]);
+            store.focus.set(Some(key.clone()));
+            store.sync_feeds(vec![target.clone()]);
+            let ticket = store.desktop.frames.with(|m| m[&target].ticket);
+            let output = |end_offset, text: &str| Update::Output {
+                key: key.clone(),
+                agent: agent.clone(),
+                epoch,
+                end_offset,
+                text: text.into(),
+            };
+            // A snapshot started at byte 10. The tail reaches byte 13 while
+            // the snapshot is in flight, before its focused delivery arrives.
+            store.apply_batch(vec![
+                Update::TileOutput {
+                    key: key.clone(),
+                    agent: agent.clone(),
+                    ticket,
+                    end_offset: 13,
+                    text: "新".into(),
+                },
+                Update::Snapshot {
+                    key: key.clone(),
+                    epoch,
+                    snap: Box::new(Snapshot {
+                        agent: agent.clone(),
+                        activity: crate::model::Activity::Running,
+                        output_offset: 10,
+                        ..Default::default()
+                    }),
+                },
+                output(13, "新"),
+                output(16, "增"),
+            ]);
+            assert_eq!(store.focused_live(), "新增");
+        });
+    }
+
     #[test]
     fn output_and_history_follow_the_open_process_and_not_the_keyboard() {
         let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));

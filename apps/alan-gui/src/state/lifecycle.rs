@@ -591,6 +591,10 @@ impl Store {
     }
 
     pub(crate) fn clear_live_for(&self, key: &str, watermark: Option<u64>) {
+        self.replace_live_for(key, watermark, None);
+    }
+
+    pub(crate) fn replace_live_for(&self, key: &str, watermark: Option<u64>, text: Option<String>) {
         self.live_watermarks.with(|map| match watermark {
             Some(wm) => {
                 map.insert(key.to_owned(), wm);
@@ -599,7 +603,11 @@ impl Store {
                 map.remove(key);
             }
         });
-        if self.live_output.with_untracked(|m| m.contains_key(key)) {
+        if let Some(text) = text {
+            self.live_output.update(|map| {
+                map.insert(key.to_owned(), text);
+            });
+        } else if self.live_output.with_untracked(|m| m.contains_key(key)) {
             self.live_output.update(|map| {
                 map.remove(key);
             });
@@ -617,8 +625,12 @@ impl Store {
                 })
                 .map(|i| i.output_watermark)
         })?;
+        Some(self.live_watermark(key, inst_wm))
+    }
+
+    pub(crate) fn live_watermark(&self, key: &str, inst_wm: u64) -> u64 {
         let live_wm = self.live_watermarks.with(|m| m.get(key).copied());
-        Some(live_wm.map_or(inst_wm, |wm| wm.max(inst_wm)))
+        live_wm.map_or(inst_wm, |wm| wm.max(inst_wm))
     }
 
     pub(super) fn apply_output_chunk(

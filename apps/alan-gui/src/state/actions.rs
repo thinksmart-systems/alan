@@ -811,8 +811,7 @@ impl Store {
                     self.retire_launch_preview(&key, &agent);
                 }
                 if let Some(wm) = cleared {
-                    self.clear_live_for(&key, Some(wm));
-                    self.resume_tile_output(&key, epoch);
+                    self.resume_tile_output(&key, epoch, wm);
                 }
                 self.reconnect_session_views(&key);
                 if browser_snap.is_some()
