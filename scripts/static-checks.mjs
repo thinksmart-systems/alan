@@ -10,6 +10,14 @@ const checks = [
   ['host-boundaries', 'scripts/check-host-source-boundaries.sh'],
   ['openspec-surface', 'bash', 'scripts/check-openspec-current-surfaces.sh'],
 ];
+const requiredScriptTests = [
+  'test_blind_review.mjs',
+  'test_ci_workflow_guards.mjs',
+  'test_install_dev.mjs',
+  'test_merge_queue.mjs',
+  'test_pre_push_scope.mjs',
+  'test_verify_changed.mjs',
+];
 if (hook) checks.push(['fmt', 'cargo', 'fmt', '--all', '--', '--check']);
 else if (process.argv[2] === 'fast') {
   checks.push(
@@ -29,10 +37,19 @@ else if (process.argv[2] === 'fast') {
       'scripts/release-tools/Cargo.toml',
     ],
   );
+  const discoveredScriptTests = new Set();
   for (const directory of ['scripts', 'scripts/harness']) {
     for (const file of readdirSync(directory).sort()) {
-      if (/^test[_-].*\.mjs$/.test(file)) checks.push([file, process.execPath, directory + '/' + file]);
+      if (/^test[_-].*\.mjs$/.test(file)) {
+        if (directory === 'scripts') discoveredScriptTests.add(file);
+        checks.push([file, process.execPath, directory + '/' + file]);
+      }
     }
+  }
+  const missing = requiredScriptTests.filter((file) => !discoveredScriptTests.has(file));
+  if (missing.length) {
+    console.error('Missing required script test suite(s) under scripts/: ' + missing.join(', '));
+    process.exit(1);
   }
 }
 async function worker() {

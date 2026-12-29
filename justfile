@@ -91,6 +91,11 @@ quality:
 # Keep the familiar lint entry point aligned with the canonical quality gate
 lint: quality
 
+# Run local Apple Silicon single-writer merge queue operations
+[positional-arguments]
+merge-queue *args:
+    @exec node scripts/merge-queue.mjs "$@"
+
 # Check dependency licenses, advisories, bans, and sources via cargo-deny
 deny:
     cargo deny check
