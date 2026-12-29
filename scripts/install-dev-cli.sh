@@ -105,6 +105,89 @@ if [[ -d "$provenance_path" || -L "$provenance_path" ]]; then
     fail "refusing to overwrite non-regular provenance path at $provenance_path"
 fi
 
+resolve_cargo_target_dir() {
+    if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+        node -e 'process.stdout.write(require("node:path").resolve(process.argv[1]))' -- "$CARGO_TARGET_DIR"
+        printf '\n'
+        return 0
+    fi
+    if [[ -n "${CARGO_BUILD_TARGET_DIR:-}" ]]; then
+        node -e 'process.stdout.write(require("node:path").resolve(process.argv[1]))' -- "$CARGO_BUILD_TARGET_DIR"
+        printf '\n'
+        return 0
+    fi
+    local meta_json resolved
+    if ! meta_json="$(cd "$PROJECT_ROOT" && cargo metadata --manifest-path "$PROJECT_ROOT/Cargo.toml" --locked --offline --no-deps --format-version 1)"; then
+        fail "failed to resolve Cargo target directory via cargo metadata"
+    fi
+    resolved="$(printf '%s' "$meta_json" | node -e '
+const data = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+if (!data || typeof data.target_directory !== "string" || !data.target_directory) {
+  process.exit(1);
+}
+process.stdout.write(data.target_directory);
+')" || fail "cargo metadata did not report a valid target_directory"
+    printf '%s\n' "$resolved"
+}
+
+build_alan_cli_binary() {
+    local target_dir="$1"
+    local build_args=(
+        build
+        --manifest-path "$PROJECT_ROOT/Cargo.toml"
+        --locked
+        -p alan
+        --bin alan
+        --target-dir "$target_dir"
+        --message-format=json-render-diagnostics
+    )
+    if [[ "$profile" == "release" ]]; then
+        build_args+=(--release)
+    fi
+    printf 'Building local alan-dev binary (%s)...\n' "$profile" >&2
+    local artifact_log built_bin
+    artifact_log="$(mktemp "${TMPDIR:-/tmp}/alan-dev-build-json.XXXXXX")"
+    if ! (cd "$PROJECT_ROOT" && cargo "${build_args[@]}") >"$artifact_log"; then
+        rm -f "$artifact_log"
+        fail "cargo build failed for alan-dev"
+    fi
+    if ! built_bin="$(node -e '
+const fs = require("node:fs");
+const lines = fs.readFileSync(process.argv[1], "utf8").split(/\r?\n/);
+const executables = new Set();
+for (const line of lines) {
+  if (!line.trim()) continue;
+  let msg;
+  try {
+    msg = JSON.parse(line);
+  } catch {
+    continue;
+  }
+  if (
+    msg.reason === "compiler-artifact" &&
+    msg.target &&
+    msg.target.name === "alan" &&
+    Array.isArray(msg.target.kind) &&
+    msg.target.kind.includes("bin") &&
+    typeof msg.executable === "string" &&
+    msg.executable.length > 0
+  ) {
+    executables.add(msg.executable);
+  }
+}
+if (executables.size !== 1) {
+  process.stderr.write("error: Cargo did not report exactly one alan executable\n");
+  process.exit(1);
+}
+process.stdout.write([...executables][0]);
+' -- "$artifact_log")"; then
+        rm -f "$artifact_log"
+        fail "could not determine built alan executable from Cargo output"
+    fi
+    rm -f "$artifact_log"
+    printf '%s\n' "$built_bin"
+}
+
 source_bin=""
 if [[ "$has_binary_arg" == 1 ]]; then
     [[ -n "$binary_arg" ]] || fail "--binary path must not be empty"
@@ -113,7 +196,7 @@ elif [[ ${ALAN_DEV_SOURCE+x} ]]; then
     [[ -n "$ALAN_DEV_SOURCE" ]] || fail "ALAN_DEV_SOURCE is set but empty"
     source_bin="$ALAN_DEV_SOURCE"
 else
-    target_dir="${CARGO_TARGET_DIR:-$PROJECT_ROOT/target}"
+    target_dir="$(resolve_cargo_target_dir)"
     if [[ -n "${CARGO_BUILD_TARGET:-}" ]]; then
         candidate="$target_dir/$CARGO_BUILD_TARGET/$profile/alan"
     else
@@ -123,13 +206,7 @@ else
     if [[ "$force_build" == 0 && -f "$candidate" && ! -d "$candidate" && -x "$candidate" ]]; then
         source_bin="$candidate"
     else
-        build_args=(build --manifest-path "$PROJECT_ROOT/Cargo.toml" --locked -p alan --bin alan)
-        if [[ "$profile" == "release" ]]; then
-            build_args+=(--release)
-        fi
-        printf 'Building local alan-dev binary (%s)...\n' "$profile"
-        cargo "${build_args[@]}"
-        source_bin="$candidate"
+        source_bin="$(build_alan_cli_binary "$target_dir")"
     fi
 fi
 

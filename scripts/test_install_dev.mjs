@@ -36,6 +36,7 @@ function makeEnv(homeDir, extra = {}) {
   delete env.ALAN_BUILD_OWNER;
   delete env.CARGO_TARGET_DIR;
   delete env.CARGO_BUILD_TARGET;
+  delete env.CARGO_BUILD_TARGET_DIR;
   delete env.CARGO_BUILD_BUILD_DIR;
   return { ...env, ...extra };
 }
@@ -179,6 +180,64 @@ test('reuses warm CARGO_TARGET_DIR/debug/alan without invoking cargo and respect
   assert.equal(res.status, 0, res.stdout + res.stderr);
   assert.deepEqual(fs.readFileSync(path.join(customBinDir, 'alan-dev')), fs.readFileSync(warmBin));
   assert.deepEqual(fs.readFileSync(fx.stableAlanPath), fx.stableAlanBytes);
+});
+
+test('resolves configured Cargo target-dir via cargo metadata and installs exact built executable on --build', (t) => {
+  const fx = setupFixture(t);
+  const configuredTargetDir = path.join(fx.tmp, 'configured-output');
+  const tripleBinDir = path.join(configuredTargetDir, 'aarch64-apple-darwin', 'debug');
+  const staleDebugDir = path.join(configuredTargetDir, 'debug');
+  const customBinDir = path.join(fx.tmp, 'custom-bin');
+  const fakeToolsDir = path.join(fx.tmp, 'fake-tools');
+  const cargoLog = path.join(fx.tmp, 'cargo-args.log');
+  fs.mkdirSync(tripleBinDir, { recursive: true });
+  fs.mkdirSync(staleDebugDir, { recursive: true });
+  fs.mkdirSync(fakeToolsDir, { recursive: true });
+
+  const staleBin = makeFakeBinary(staleDebugDir, 'alan', 'alan 0.0.1-stale');
+  const builtBin = makeFakeBinary(tripleBinDir, 'alan', 'alan 0.10.0-dev+built-json');
+
+  const metaJson = JSON.stringify({ target_directory: configuredTargetDir });
+  const artifactJson = JSON.stringify({
+    reason: 'compiler-artifact',
+    target: { name: 'alan', kind: ['bin'] },
+    executable: builtBin,
+  });
+  const stubCargo = path.join(fakeToolsDir, 'cargo');
+  fs.writeFileSync(
+    stubCargo,
+    `#!/usr/bin/env bash\n` +
+      `set -euo pipefail\n` +
+      `printf '%s\\n' "$*" >> ${JSON.stringify(cargoLog)}\n` +
+      `if [[ "\${1:-}" == "metadata" ]]; then\n` +
+      `  printf '%s\\n' ${JSON.stringify(metaJson)}\n` +
+      `  exit 0\n` +
+      `fi\n` +
+      `if [[ "\${1:-}" == "build" ]]; then\n` +
+      `  printf '%s\\n' ${JSON.stringify(artifactJson)}\n` +
+      `  exit 0\n` +
+      `fi\n` +
+      `exit 1\n`,
+    { mode: 0o755 },
+  );
+
+  const env = makeEnv(fx.homeDir, {
+    ALAN_DEV_BIN_DIR: customBinDir,
+    PATH: `${fakeToolsDir}:${process.env.PATH || ''}`,
+  });
+
+  // 1. Without --build, warm binary from cargo metadata target_directory/debug/alan is reused.
+  const warmRes = runInstaller([], env);
+  assert.equal(warmRes.status, 0, warmRes.stdout + warmRes.stderr);
+  assert.deepEqual(fs.readFileSync(path.join(customBinDir, 'alan-dev')), fs.readFileSync(staleBin));
+
+  // 2. With --build, --target-dir is passed consistently and exact JSON-reported executable is installed (not stale debug/alan).
+  const buildRes = runInstaller(['--build'], env);
+  assert.equal(buildRes.status, 0, buildRes.stdout + buildRes.stderr);
+  assert.deepEqual(fs.readFileSync(path.join(customBinDir, 'alan-dev')), fs.readFileSync(builtBin));
+  const logged = fs.readFileSync(cargoLog, 'utf8');
+  assert.match(logged, new RegExp(`--target-dir ${configuredTargetDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+  assert.match(logged, /--message-format=json-render-diagnostics/);
 });
 
 test('subsequent stable scripts/install-cli.sh upgrade succeeds and preserves managed alan-dev', (t) => {
