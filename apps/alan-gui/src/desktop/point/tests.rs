@@ -276,6 +276,7 @@ fn ordinary_unregistered_content_can_quote_an_exact_passage_without_pressing_the
         EventKind::Menu,
         &EventPayload::Map(vec![("id", Value::Number(action as f64))])
     ));
+    let confirm = crate::desktop::product_gate::find_press(&mut h, "Attach", 0);
     h.with_agent(move |_| {
         let picker = store.desktop.point.get().unwrap();
         assert_eq!(picker.choices.len(), 2);
@@ -283,7 +284,7 @@ fn ordinary_unregistered_content_can_quote_an_exact_passage_without_pressing_the
         assert!(picker.choices[1].title.contains("Settings"));
         assert!(!picker.choices[1].payload.contains("this sentence"));
     });
-    press_text(&mut h, "Attach", 0, 1);
+    confirm(&mut h);
     h.with_agent(move |_| {
         let scope = canvas::live_scope_key(store);
         let sent = store.composer_chips.with(|chips| {
