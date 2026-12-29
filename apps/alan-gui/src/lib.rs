@@ -413,7 +413,7 @@ fn workbench_root(store: Store) -> View {
                 store.window_height.set(h);
             }
         })
-        .child(desktop::bar(store))
+        .child(desktop::point::shield(store, desktop::bar(store)))
         .child(
             view()
                 .relative()

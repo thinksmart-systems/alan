@@ -1,0 +1,176 @@
+use super::*;
+use crate::desktop::tests::press_text;
+use nsh_core::{EventKind, EventPayload, MountItem, PointerType, TouchPoint};
+use nsh_ui_sdk::AgentCoreHarness;
+
+#[test]
+fn clipped_locations_do_not_slide_across_tiles() {
+    let mut b = Board::default();
+    b.viewport = 850.;
+    b.open(Target::Settings, false);
+    b.open(Target::Monitor, false);
+    let visible = choices(&b, 100., |_| true, |_| "Private".into());
+    let at = |coords| locate(&visible, [850., 500.], b.gap(), Area::parse(coords)?);
+    let left = at("15,20,5,18").unwrap();
+    assert_eq!(left[0].tile, left[1].tile);
+    assert!(
+        left[0]
+            .payload
+            .contains("\"from_top_left_pt\":[101.0,14.0,111.0,16.0]")
+    );
+    for value in [
+        "15,20,828,120",
+        "15,20,20,499",
+        "NaN,4",
+        "1,2,3",
+        "1,2,3,4,5",
+        "-1,3",
+    ] {
+        assert!(at(value).is_none(), "{value}");
+    }
+    // Monitor inserts at the leading edge. A 244-pt tile starts at
+    // 4 - 100, so the four-point gap owns [148, 152).
+    let gap = at("148,20").unwrap();
+    assert!(at("147,20,148,20").is_none());
+    assert!(at("152,20").unwrap()[0].tile.is_some());
+    assert!(gap[0].title.starts_with("Gap"));
+    assert!(!gap[0].payload.contains("Private"));
+}
+
+#[test]
+fn unfamiliar_drawing_with_identical_buttons_can_be_boxed_without_activation() {
+    let (mut h, (store, presses)) = AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        store
+            .instances
+            .set(vec![crate::agent_bridge::tests::mock_live_instance(
+                "one", "/agent/2", "/agent/2",
+            )]);
+        store.focus.set(Some("one".into()));
+        store.draft.set("Explain the lower one".into());
+        store.desktop.board.update(|b| {
+            b.viewport = 800.;
+            b.open(Target::Settings, false);
+        });
+        let presses = signal(0usize);
+        // The content has no reference handler, label registration or text selection.
+        let approve = move || button("Approve", Tone::Plain, move || presses.update(|n| *n += 1));
+        let content = column()
+            .child(approve())
+            .child(approve())
+            .child(view().absolute().child(text("Private overlay")));
+        let show = signal(false);
+        on_host_event("show", move |_| show.set(true));
+        let dock = row().child(when(move || show.get(), move || trigger(store)));
+        (desktop(store, content, dock), (store, presses))
+    });
+    let mut intents = h.with_agent(move |_| store.record_intents());
+    h.core_mut().host_event("show", &json!(null));
+    press_text(&mut h, "Reference", 0, 1);
+    press_text(&mut h, "Point or drag…", 0, 1);
+    let c = h.core_mut();
+    let id = c
+        .commit()
+        .unwrap()
+        .items
+        .into_iter()
+        .find_map(|item| match item {
+            MountItem::Events { id, events } if events.contains(EventKind::Touch) => Some(id),
+            _ => None,
+        })
+        .unwrap();
+    let bounds = Bounds::new(point(px(0.), px(0.)), Size::new(px(800.), px(400.)));
+    assert!(c.component_event(id, EventKind::Layout, &EventPayload::Layout(bounds)));
+    for (phase, x, y) in [
+        (TouchPhase::Start, 20., 40.),
+        (TouchPhase::Cancel, 20., 40.),
+        (TouchPhase::Start, 20., 150.),
+        (TouchPhase::Move, 80., 177.),
+        (TouchPhase::End, 90., 180.),
+    ] {
+        let pos = point(px(x), px(y));
+        let event = TouchEvent {
+            phase,
+            timestamp: 1.,
+            modifiers: Default::default(),
+            activated: None,
+            points: vec![TouchPoint {
+                id: 7,
+                target: id,
+                path: if phase == TouchPhase::Start {
+                    vec![id]
+                } else {
+                    vec![]
+                },
+                page: point(px(x + 6.), px(y + 32.)),
+                location: pos,
+                changed: true,
+                pointer_type: PointerType::Mouse,
+                pressure: 0.,
+                tilt_x: 0.,
+                tilt_y: 0.,
+                coalesced: vec![],
+                eraser: false,
+                barrel: false,
+            }],
+        };
+        c.component_event(
+            nsh_core::ROOT_ID,
+            EventKind::Touch,
+            &EventPayload::Touch(Box::new(event)),
+        );
+    }
+    press_text(&mut h, "Attach", 0, 1);
+    h.with_agent(move |_| {
+        assert_eq!(presses.get(), 0);
+        assert_eq!(store.draft.get(), "Explain the lower one");
+        let text = store.composer_chips.with(|c| {
+            c.reviewed_payload(store, &canvas::live_scope_key(store), &store.draft.get())
+                .unwrap()
+        });
+        assert!(text.contains("desktop/region"), "{text}");
+        assert!(text.contains("[16.0,146.0,86.0,176.0]"));
+        assert!(!text.contains("Approve") && !text.contains("Private overlay"));
+    });
+    assert!(intents.try_recv().is_err());
+}
+
+#[test]
+fn moving_a_view_or_replacing_a_recipient_requires_a_new_selection() {
+    let (mut h, store) = AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        store
+            .instances
+            .set(vec![crate::agent_bridge::tests::mock_live_instance(
+                "one", "/agent/2", "/agent/2",
+            )]);
+        store.focus.set(Some("one".into()));
+        store.desktop.board.update(|b| {
+            b.viewport = 800.;
+            b.open(Target::Settings, false);
+        });
+        (view(), store)
+    });
+    h.with_agent(move |_| {
+        let p = store.desktop.point;
+        for change_focus in [false, true] {
+            open(store);
+            begin(store);
+            assert!(p.get().is_some_and(|s| s.pointing));
+            if change_focus {
+                store.instances.update(|l| l[0].focus_epoch += 1);
+            } else {
+                store.desktop.board.update(|b| {
+                    b.open(Target::Monitor, false);
+                });
+            }
+            confirm(store, [800., 400.], Area::parse("60,60").unwrap());
+            assert!(p.get().is_none());
+            assert!(
+                !store
+                    .composer_chips
+                    .with(|chips| chips.has_any(&canvas::live_scope_key(store)))
+            );
+        }
+    });
+}

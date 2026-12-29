@@ -965,30 +965,21 @@ pub(crate) fn render(store: Store) -> View {
             include_str!("../../assets/iconmcp/monitor.path"),
             |s| s.toggle_desktop(),
         ));
-    column()
-        .flex_1()
-        .min_w(px(0.))
-        .gap(px(0.))
-        .relative()
-        .bg(move || d.frame())
-        .child(workspace)
-        .child(dock)
-        .child(super::point::panel(store))
-        .child(when(
-            move || store.toast.get().is_some() || store.viewport_notice.get().is_some(),
-            move || {
-                hint(move || {
-                    store
-                        .toast
-                        .get()
-                        .map(|(m, _)| m)
-                        .or_else(|| store.viewport_notice.get())
-                        .unwrap_or_default()
-                })
-                .absolute()
-                .bottom(px(49.))
-                .right(px(16.))
-                .max_w(px(420.))
-            },
-        ))
+    super::point::region::desktop(store, workspace, dock).child(when(
+        move || store.toast.get().is_some() || store.viewport_notice.get().is_some(),
+        move || {
+            hint(move || {
+                store
+                    .toast
+                    .get()
+                    .map(|(m, _)| m)
+                    .or_else(|| store.viewport_notice.get())
+                    .unwrap_or_default()
+            })
+            .absolute()
+            .bottom(px(49.))
+            .right(px(16.))
+            .max_w(px(420.))
+        },
+    ))
 }
