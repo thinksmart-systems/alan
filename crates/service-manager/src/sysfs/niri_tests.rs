@@ -41,12 +41,27 @@ async fn niri_ipc_unix_socket_and_ap_wire_export_roundtrip_end_to_end() {
                                 "app_id": "com.mitchellh.ghostty",
                                 "title": "alan — zsh",
                                 "pid": 4821,
+                                "workspace_id": 10,
                                 "is_focused": true,
-                                "output": "eDP-1",
                                 "layout": {
                                     "pos_in_scrolling_layout": [1, 1],
                                     "window_size": [1100, 1360]
                                 }
+                            }]
+                        }
+                    })
+                } else if trimmed == "\"Workspaces\"" {
+                    json!({
+                        "Ok": {
+                            "Workspaces": [{
+                                "id": 10,
+                                "idx": 1,
+                                "name": null,
+                                "output": "eDP-1",
+                                "is_urgent": false,
+                                "is_active": true,
+                                "is_focused": true,
+                                "active_window_id": 14
                             }]
                         }
                     })
@@ -131,6 +146,7 @@ async fn niri_ipc_unix_socket_and_ap_wire_export_roundtrip_end_to_end() {
         serde_json::from_slice(&meta_bytes).unwrap_or_else(|e| panic!("parse WindowMeta: {e}"));
     assert_eq!(meta.id, "w-14");
     assert_eq!(meta.app_id, "com.mitchellh.ghostty");
+    assert_eq!(meta.output.as_deref(), Some("eDP-1"));
     assert!(meta.focused);
 
     // Concurrent Unix clients on the same domain socket must maintain isolated `aP` fid tables
@@ -356,16 +372,26 @@ async fn niri_ipc_unix_socket_and_ap_wire_export_roundtrip_end_to_end() {
 
 #[tokio::test]
 async fn niri_event_observer_emits_window_events_without_snapshot_reads() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
     let niri_sock = dir.path().join("niri-obs.sock");
     let sys_dir = dir.path().join("sys-obs");
-    let window_count = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+    let window_count = Arc::new(AtomicUsize::new(1));
+    let output_added = Arc::new(AtomicBool::new(false));
+    let event_stream_connected = Arc::new(tokio::sync::Notify::new());
+    let (stream_hold_tx, stream_hold_rx) = tokio::sync::watch::channel(false);
     let count_srv = Arc::clone(&window_count);
+    let output_srv = Arc::clone(&output_added);
+    let conn_srv = Arc::clone(&event_stream_connected);
 
     let listener = UnixListener::bind(&niri_sock).unwrap_or_else(|e| panic!("bind niri mock: {e}"));
     let niri_task = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let count_ref = Arc::clone(&count_srv);
+            let output_ref = Arc::clone(&output_srv);
+            let conn_ref = Arc::clone(&conn_srv);
+            let mut hold_rx = stream_hold_rx.clone();
             tokio::spawn(async move {
                 let (r, mut w) = stream.into_split();
                 let mut reader = BufReader::new(r);
@@ -374,28 +400,64 @@ async fn niri_event_observer_emits_window_events_without_snapshot_reads() {
                     return;
                 }
                 let trimmed = line.trim();
+                if trimmed == "\"EventStream\"" {
+                    let _ = w.write_all(b"{\"Ok\":\"Handled\"}\n").await;
+                    let _ = w.flush().await;
+                    conn_ref.notify_waiters();
+                    // Hold stream healthy and silent (no niri output events exist upstream)
+                    // until test shutdown so display-only refresh must come from the stream timer.
+                    while !*hold_rx.borrow() {
+                        if hold_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    return;
+                }
                 let reply = if trimmed == "\"Windows\"" {
                     let mut wins = vec![json!({
                         "id": 1,
                         "app_id": "ghostty",
                         "title": "term-1",
+                        "workspace_id": 10,
                         "is_focused": true,
                         "layout": { "window_size": [800, 600] }
                     })];
-                    if count_ref.load(std::sync::atomic::Ordering::Acquire) >= 2 {
+                    if count_ref.load(Ordering::Acquire) >= 2 {
                         wins.push(json!({
                             "id": 2,
                             "app_id": "cadio",
                             "title": "Cadio",
+                            "workspace_id": 10,
                             "is_focused": false,
                             "layout": { "window_size": [1000, 700] }
                         }));
                     }
                     json!({ "Ok": { "Windows": wins } })
+                } else if trimmed == "\"Workspaces\"" {
+                    json!({ "Ok": { "Workspaces": [{ "id": 10, "idx": 1, "output": "eDP-1", "is_urgent": false, "is_active": true, "is_focused": true }] } })
                 } else if trimmed == "\"Outputs\"" {
-                    json!({ "Ok": { "Outputs": {} } })
+                    let mut outputs = serde_json::Map::new();
+                    outputs.insert(
+                        "eDP-1".into(),
+                        json!({
+                            "logical": { "x": 0, "y": 0, "width": 1280, "height": 800, "scale": 1.0 },
+                            "modes": [{ "width": 2560, "height": 1600, "refresh_rate": 60000 }],
+                            "current_mode": 0
+                        }),
+                    );
+                    if output_ref.load(Ordering::Acquire) {
+                        outputs.insert(
+                            "HDMI-A-1".into(),
+                            json!({
+                                "logical": { "x": 1280, "y": 0, "width": 1920, "height": 1080, "scale": 1.0 },
+                                "modes": [{ "width": 1920, "height": 1080, "refresh_rate": 60000 }],
+                                "current_mode": 0
+                            }),
+                        );
+                    }
+                    json!({ "Ok": { "Outputs": outputs } })
                 } else {
-                    json!({ "Err": "EventStream unsupported in mock" })
+                    json!({ "Err": "unsupported in observer mock" })
                 };
                 let mut bytes = serde_json::to_vec(&reply).unwrap_or_default();
                 bytes.push(b'\n');
@@ -414,13 +476,15 @@ async fn niri_event_observer_emits_window_events_without_snapshot_reads() {
 
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let observer = backend.spawn_event_observer(stop_rx, Duration::from_millis(60));
+    tokio::time::timeout(Duration::from_secs(2), event_stream_connected.notified())
+        .await
+        .unwrap_or_else(|_| panic!("observer never connected EventStream"));
 
     let win_stream = UnixStream::connect(service.socket_path(SysDomain::Win))
         .await
         .unwrap_or_else(|e| panic!("connect sys-win: {e}"));
     let (r, w) = win_stream.into_split();
     let win_client = ImportedFileServer::new(BufReader::new(r), w);
-
     let ev_fid = Fid::fresh();
     win_client
         .walk(Fid::ROOT, ev_fid, &["events".to_string()])
@@ -436,8 +500,30 @@ async fn niri_event_observer_emits_window_events_without_snapshot_reads() {
         .unwrap_or_else(|e| panic!("stat win events: {e:?}"))
         .length;
 
-    // External window appears with ZERO client snapshot reads -> background observer emits it.
-    window_count.store(2, std::sync::atomic::Ordering::Release);
+    let disp_stream = UnixStream::connect(service.socket_path(SysDomain::Display))
+        .await
+        .unwrap_or_else(|e| panic!("connect sys-display: {e}"));
+    let (dr, dw) = disp_stream.into_split();
+    let disp_client = ImportedFileServer::new(BufReader::new(dr), dw);
+    let disp_fid = Fid::fresh();
+    disp_client
+        .walk(Fid::ROOT, disp_fid, &["events".to_string()])
+        .await
+        .unwrap_or_else(|e| panic!("walk disp events: {e:?}"));
+    disp_client
+        .open(disp_fid, OpenMode::Read)
+        .await
+        .unwrap_or_else(|e| panic!("open disp events: {e:?}"));
+    let disp_initial_len = disp_client
+        .stat(disp_fid)
+        .await
+        .unwrap_or_else(|e| panic!("stat disp events: {e:?}"))
+        .length;
+
+    // External window + display-only monitor hotplug while EventStream stays open and silent:
+    // periodic timer alongside the connected stream must emit both without snapshot reads.
+    window_count.store(2, Ordering::Release);
+    output_added.store(true, Ordering::Release);
     let chunk = tokio::time::timeout(
         Duration::from_secs(2),
         win_client.read(ev_fid, initial_len, 4096),
@@ -450,9 +536,23 @@ async fn niri_event_observer_emits_window_events_without_snapshot_reads() {
         text.contains("window_opened") && text.contains("w-2"),
         "got: {text}"
     );
+    let disp_chunk = tokio::time::timeout(
+        Duration::from_secs(2),
+        disp_client.read(disp_fid, disp_initial_len, 4096),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("timeout waiting for display output_added while EventStream open"))
+    .unwrap_or_else(|e| panic!("read disp events: {e:?}"));
+    let disp_text = String::from_utf8(disp_chunk).unwrap_or_default();
+    assert!(
+        disp_text.contains("output_added") && disp_text.contains("HDMI-A-1"),
+        "got: {disp_text}"
+    );
 
     let _ = win_client.clunk(ev_fid).await;
+    let _ = disp_client.clunk(disp_fid).await;
     let _ = stop_tx.send(true);
+    let _ = stream_hold_tx.send(true);
     let _ = observer.await;
     service.shutdown().await;
     niri_task.abort();
@@ -502,6 +602,9 @@ async fn niri_refresh_emits_display_events_and_serializes_concurrent_snapshots()
                             win_notify.notify_waiters();
                         }
                         json!({ "Ok": { "Windows": wins } })
+                    }
+                    "\"Workspaces\"" => {
+                        json!({ "Ok": { "Workspaces": [{ "id": 10, "idx": 1, "output": "eDP-1", "is_urgent": false, "is_active": true, "is_focused": true }] } })
                     }
                     "\"Outputs\"" => {
                         let n = out_ref.fetch_add(1, Ordering::AcqRel);

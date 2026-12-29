@@ -28,7 +28,8 @@ use super::compositor::{
     SecurityControlCommand, SysCompositorBackend, WinControlCommand,
 };
 use super::niri_ipc::{
-    niri_ipc_request, parse_niri_mode_to_set, parse_niri_window_id, run_niri_event_stream,
+    niri_ipc_request, parse_niri_mode_to_set, parse_niri_window_id,
+    parse_niri_windows_with_workspaces, parse_niri_workspaces_reply, run_niri_event_stream,
 };
 pub use super::niri_ipc::{parse_niri_outputs_reply, parse_niri_windows_reply};
 use super::{
@@ -194,6 +195,15 @@ impl NiriCompositorBackend {
                 return Err(code);
             }
         };
+        let ws_reply = match niri_ipc_request(socket_path, "\"Workspaces\"").await {
+            Ok(val) => val,
+            Err(code) => {
+                let mut st = self.state.lock().await;
+                st.backend_connected = false;
+                st.windows.clear();
+                return Err(code);
+            }
+        };
         let out_reply = match niri_ipc_request(socket_path, "\"Outputs\"").await {
             Ok(val) => val,
             Err(code) => {
@@ -205,7 +215,8 @@ impl NiriCompositorBackend {
             }
         };
 
-        let parsed_windows = parse_niri_windows_reply(&win_reply)?;
+        let workspace_outputs = parse_niri_workspaces_reply(&ws_reply)?;
+        let parsed_windows = parse_niri_windows_with_workspaces(&win_reply, &workspace_outputs)?;
         let parsed_outputs = parse_niri_outputs_reply(&out_reply)?;
 
         let (opened, closed, new_focus, display_deltas) = {
@@ -344,7 +355,7 @@ impl NiriCompositorBackend {
                     }
                     continue;
                 };
-                if !run_niri_event_stream(&backend, &sock, &mut shutdown_rx).await {
+                if !run_niri_event_stream(&backend, &sock, &mut shutdown_rx, interval).await {
                     let _ = backend.refresh_from_niri().await;
                     tokio::select! {
                         changed = shutdown_rx.changed() => {

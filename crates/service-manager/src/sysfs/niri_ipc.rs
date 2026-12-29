@@ -1,5 +1,6 @@
 //! Wire-level `$NIRI_SOCKET` line-delimited JSON IPC helpers and reply parsers.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -62,13 +63,16 @@ pub(super) fn parse_niri_mode_to_set(mode: &str) -> Result<Value, ErrorCode> {
 }
 
 /// Read a single newline-delimited JSON frame without ever allocating past `max_bytes`.
+///
+/// Cancel-safe for use inside `tokio::select!`: callers own `buf` and clear it only after
+/// a complete frame is returned, so an interleaved cancellation during `fill_buf()` never
+/// discards bytes already read from the underlying stream.
 #[cfg(unix)]
 async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
     buf: &mut Vec<u8>,
     max_bytes: usize,
 ) -> std::io::Result<usize> {
-    buf.clear();
     loop {
         let available = reader.fill_buf().await?;
         if available.is_empty() {
@@ -103,6 +107,7 @@ pub(super) async fn run_niri_event_stream(
     backend: &NiriCompositorBackend,
     socket_path: &Path,
     shutdown_rx: &mut watch::Receiver<bool>,
+    poll_interval: Duration,
 ) -> bool {
     let Ok(Ok(mut stream)) =
         tokio::time::timeout(NIRI_IPC_TIMEOUT, UnixStream::connect(socket_path)).await
@@ -131,24 +136,44 @@ pub(super) async fn run_niri_event_stream(
     let Ok(ack) = serde_json::from_slice::<Value>(&line) else {
         return false;
     };
+    line.clear();
     if ack.get("Ok").is_none() {
         return false;
     }
     let _ = backend.refresh_from_niri().await;
+    // Upstream `niri_ipc::Event` has no output-configuration event, so keep a periodic refresh
+    // timer active alongside the healthy stream to detect display-only changes.
+    let mut refresh_tick = tokio::time::interval(poll_interval);
+    refresh_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    refresh_tick.tick().await;
+    enum StreamStep {
+        Shutdown,
+        Event(std::io::Result<usize>),
+        RefreshTick,
+    }
     loop {
-        let read_res = tokio::select! {
+        let step = tokio::select! {
             biased;
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
-                    return true;
+                    StreamStep::Shutdown
+                } else {
+                    continue;
                 }
-                continue;
             }
-            res = read_bounded_line(&mut reader, &mut line, NIRI_MAX_RESPONSE_BYTES) => res,
+            res = read_bounded_line(&mut reader, &mut line, NIRI_MAX_RESPONSE_BYTES) => {
+                StreamStep::Event(res)
+            }
+            _ = refresh_tick.tick() => StreamStep::RefreshTick,
         };
-        match read_res {
-            Ok(0) | Err(_) => return false,
-            Ok(_) => {
+        match step {
+            StreamStep::Shutdown => return true,
+            StreamStep::Event(Ok(0) | Err(_)) => return false,
+            StreamStep::Event(Ok(_)) => {
+                line.clear();
+                let _ = backend.refresh_from_niri().await;
+            }
+            StreamStep::RefreshTick => {
                 let _ = backend.refresh_from_niri().await;
             }
         }
@@ -160,6 +185,7 @@ pub(super) async fn run_niri_event_stream(
     _backend: &NiriCompositorBackend,
     _socket_path: &Path,
     _shutdown_rx: &mut watch::Receiver<bool>,
+    _poll_interval: Duration,
 ) -> bool {
     false
 }
@@ -206,8 +232,32 @@ pub(super) async fn niri_ipc_request(
     Err(ErrorCode::Unsupported)
 }
 
-/// Parse a `niri` IPC `"Windows"` reply (`{"Ok":{"Windows":[...]}}`) into canonical [`WindowMeta`].
-pub fn parse_niri_windows_reply(reply: &Value) -> Result<Vec<WindowMeta>, ErrorCode> {
+/// Parse a `niri` IPC `"Workspaces"` reply (`{"Ok":{"Workspaces":[...]}}`) into a
+/// `workspace_id -> output_name` lookup map.
+pub fn parse_niri_workspaces_reply(reply: &Value) -> Result<BTreeMap<u64, String>, ErrorCode> {
+    let arr = reply
+        .get("Ok")
+        .and_then(|ok| ok.get("Workspaces"))
+        .and_then(Value::as_array)
+        .ok_or(ErrorCode::Io)?;
+    let mut out = BTreeMap::new();
+    for item in arr {
+        let Some(id) = item.get("id").and_then(Value::as_u64) else {
+            continue;
+        };
+        if let Some(output) = item.get("output").and_then(Value::as_str) {
+            out.insert(id, output.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// Parse a `niri` IPC `"Windows"` reply (`{"Ok":{"Windows":[...]}}`) into canonical [`WindowMeta`],
+/// resolving each window's monitor name through `workspace_id` using `workspace_outputs`.
+pub fn parse_niri_windows_with_workspaces(
+    reply: &Value,
+    workspace_outputs: &BTreeMap<u64, String>,
+) -> Result<Vec<WindowMeta>, ErrorCode> {
     let arr = reply
         .get("Ok")
         .and_then(|ok| ok.get("Windows"))
@@ -230,7 +280,7 @@ pub fn parse_niri_windows_reply(reply: &Value) -> Result<Vec<WindowMeta>, ErrorC
             .to_string();
         let pid = item
             .get("pid")
-            .and_then(Value::as_u64)
+            .and_then(Value::as_i64)
             .and_then(|v| u32::try_from(v).ok());
         let focused = item
             .get("is_focused")
@@ -249,14 +299,19 @@ pub fn parse_niri_windows_reply(reply: &Value) -> Result<Vec<WindowMeta>, ErrorC
             .and_then(Value::as_array);
         let width = window_size
             .and_then(|s| s.first())
-            .and_then(Value::as_u64)
+            .and_then(Value::as_i64)
             .and_then(|v| u32::try_from(v).ok())
             .unwrap_or(0);
         let height = window_size
             .and_then(|s| s.get(1))
-            .and_then(Value::as_u64)
+            .and_then(Value::as_i64)
             .and_then(|v| u32::try_from(v).ok())
             .unwrap_or(0);
+        let output = item
+            .get("workspace_id")
+            .and_then(Value::as_u64)
+            .and_then(|ws_id| workspace_outputs.get(&ws_id))
+            .cloned();
         out.push(WindowMeta {
             id: format!("w-{raw_id}"),
             app_id,
@@ -264,10 +319,7 @@ pub fn parse_niri_windows_reply(reply: &Value) -> Result<Vec<WindowMeta>, ErrorC
             pid,
             cgroup: None,
             alan_process: None,
-            output: item
-                .get("output")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
+            output,
             column_index,
             rect: WindowRect {
                 x: 0,
@@ -280,6 +332,11 @@ pub fn parse_niri_windows_reply(reply: &Value) -> Result<Vec<WindowMeta>, ErrorC
         });
     }
     Ok(out)
+}
+
+/// Parse a `niri` IPC `"Windows"` reply without a workspace table (`output` left as `None`).
+pub fn parse_niri_windows_reply(reply: &Value) -> Result<Vec<WindowMeta>, ErrorCode> {
+    parse_niri_windows_with_workspaces(reply, &BTreeMap::new())
 }
 
 /// Parse a `niri` IPC `"Outputs"` reply (`{"Ok":{"Outputs":{...}}}`) into [`DisplayOutputMeta`].
