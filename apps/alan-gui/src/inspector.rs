@@ -635,7 +635,7 @@ fn inbox_section(store: Store) -> View {
                     move |key, _| {
                         let target = key.get();
                         button_sized("Ack all", Tone::Plain, BtnSize::Xs, move || {
-                            store.ack_project_inbox(&target);
+                            store.ack_project_inbox(&target, None);
                         })
                     },
                 )),

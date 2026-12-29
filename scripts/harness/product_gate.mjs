@@ -7,6 +7,7 @@ import { Lab, Offline, smoke } from "./delivery_lab.mjs";
 import { frame, reply, tool } from "./joint_provider.mjs";
 import { evaluate } from "./product_eval.mjs";
 import { transfer } from "./product_transfer.mjs";
+import { attention } from "./product_attention.mjs";
 const GUI = ROOT + "/apps/alan-gui",
   REPORT = ROOT + "/target/harness/product/report.json";
 export const JOURNEYS = [
@@ -149,6 +150,7 @@ async function main() {
     });
     await stage("view-transitions", () => journeys(tests));
     await stage("scoped-launch", () => launch(cli, tests, root));
+    await stage("project-attention", () => attention(cli, tests, root + "/attention"));
     for (const mode of ["known", "unknown"])
       await stage("transfer-" + mode, () => transfer(cli, tests, root + "/" + mode, mode === "known"));
     mkdir(root + "/native");
@@ -161,6 +163,7 @@ async function main() {
     "locked-build",
     "view-transitions",
     "scoped-launch",
+    "project-attention",
     "transfer-known",
     "transfer-unknown",
     "native-supervision",

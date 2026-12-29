@@ -8,7 +8,8 @@ use crate::state::{Attention, Instance, same_dir};
 struct Summary {
     replies: Vec<Attention>,
     running: Vec<AgentEntry>,
-    verify: Vec<AgentEntry>,
+    verify: Vec<(AgentEntry, Vec<&'static str>)>,
+    verify_partial: bool,
     unchecked: Vec<AgentEntry>,
     partial: bool,
 }
@@ -76,6 +77,7 @@ fn summarize(store: Store, project: &ProjectRecordDto, rows: &[AgentEntry]) -> S
                 continue;
             };
             if !current
+                || i.link != crate::state::Link::Live
                 || !crate::activity::fresh(observed)
                 || (focused && snap.child_issue.is_some())
             {
@@ -90,10 +92,14 @@ fn summarize(store: Store, project: &ProjectRecordDto, rows: &[AgentEntry]) -> S
             if MonitorFilter::Running.matches(row) {
                 result.running.push(row.clone());
             }
-            match observation.and_then(|o| o.needs_verification()) {
-                Some(true) => result.verify.push(row.clone()),
-                None => result.unchecked.push(row.clone()),
-                Some(false) => {}
+            let (sources, covered) = observation
+                .map(|o| o.verification_sources(crate::worker::HEARTBEAT * 3))
+                .unwrap_or_default();
+            result.verify_partial |= !covered;
+            if !sources.is_empty() {
+                result.verify.push((row.clone(), sources));
+            } else if !covered {
+                result.unchecked.push(row.clone());
             }
         }
     });
@@ -115,25 +121,30 @@ fn count(n: usize, partial: bool) -> String {
     }
 }
 
+fn local_project(store: Store) -> Option<ProjectRecordDto> {
+    let project = store.focused_project()?;
+    match store.desktop.scope.get() {
+        NamespaceScope::All | NamespaceScope::Host(HostScope::LocalNative) => {}
+        NamespaceScope::Domain {
+            host: HostScope::LocalNative,
+            domain: DomainKey::Project { key, .. },
+        } if key == project.project_key => {}
+        _ => return None,
+    }
+    Some(project)
+}
+
 pub(super) fn panel(store: Store, rows: Memo<Vec<AgentEntry>>) -> View {
     let expanded = signal(None::<String>);
     view().child(dynamic(move || {
-        let Some(project) = store.focused_project() else {
+        let Some(project) = local_project(store) else {
             return view();
         };
-        match store.desktop.scope.get() {
-            NamespaceScope::All | NamespaceScope::Host(HostScope::LocalNative) => {}
-            NamespaceScope::Domain {
-                host: HostScope::LocalNative,
-                domain: DomainKey::Project { key, .. },
-            } if key == project.project_key => {}
-            _ => return view(),
-        }
         let summary = rows.with(|list| summarize(store, &project, list));
         let inbox = store.inbox_report();
-        let verify_partial = summary.partial || !summary.unchecked.is_empty();
+        let verify_partial = summary.partial || summary.verify_partial;
         let name = project.display_name();
-        let key = project.project_key;
+        let key = project.project_key.clone();
         let open = expanded.with(|value| value.as_ref() == Some(&key));
         let first = format!(
             "Replies {}    Verify {}",
@@ -185,6 +196,15 @@ pub(super) fn panel(store: Store, rows: Memo<Vec<AgentEntry>>) -> View {
         if !open {
             return card;
         }
+        let current = move || {
+            local_project(store).filter(|p| {
+                p.project_key == project.project_key
+                    && same_dir(&p.canonical_root_path, &project.canonical_root_path)
+                    && expanded.get().as_ref() == Some(&p.project_key)
+            })
+        };
+        let selected = current.clone();
+        let updated = move || selected().map(|p| rows.with(|list| summarize(store, &p, list)));
         if incomplete {
             card = card.child(small("Partial view. + means at least. — means unknown."));
         }
@@ -192,20 +212,63 @@ pub(super) fn panel(store: Store, rows: Memo<Vec<AgentEntry>>) -> View {
             card = card.child(small("Verify counts Agents with unconfirmed outcomes."));
         }
         for a in summary.replies {
-            card = card.child(button_sized(
-                format!(
-                    "{} · {} · {}",
-                    preview(&a.request.title, 22),
-                    a.agent,
-                    preview(&a.request.id, 8)
-                ),
-                Tone::Plain,
-                BtnSize::Xs,
-                move || review_entry(store, &a.key, &a.agent, Some(&a.request.id)),
-            ));
+            let check = updated.clone();
+            let id = format!("alan.monitor.project.request.{}", a.identity());
+            card = card.child(
+                button_sized(
+                    format!(
+                        "{} · {} · {}",
+                        preview(&a.request.title, 22),
+                        a.agent,
+                        preview(&a.request.id, 8)
+                    ),
+                    Tone::Plain,
+                    BtnSize::Xs,
+                    move || {
+                        if check().is_some_and(|s| {
+                            s.replies
+                                .iter()
+                                .any(|r| r.identity() == a.identity() && r.request == a.request)
+                        }) {
+                            store.desktop.monitor_detail.set(None);
+                            store.review_yield(&a);
+                        }
+                    },
+                )
+                .test_id(&id),
+            );
+        }
+        for (entry, sources) in summary.verify {
+            let agent = entry.agent_path;
+            let pid = agent.rsplit('/').next().unwrap_or_default();
+            card = card.child(small(format!("Verify · {agent}")));
+            for source in sources {
+                let check = updated.clone();
+                let key = entry.instance_key.clone();
+                let path = agent.clone();
+                let title = match source {
+                    "actions" => "Inspect actions",
+                    "machine/ui/queue" => "Inspect submission queue",
+                    _ => "Inspect tool outcomes",
+                };
+                let kind = source.rsplit('/').next().unwrap_or_default();
+                card = card.child(
+                    button_sized(title, Tone::Plain, BtnSize::Xs, move || {
+                        if check().is_some_and(|s| {
+                            s.verify.iter().any(|(row, paths)| {
+                                row.instance_key == key
+                                    && row.agent_path == path
+                                    && paths.contains(&source)
+                            })
+                        }) {
+                            store.visit_monitored_source(&key, &path, Some(source));
+                        }
+                    })
+                    .test_id(&format!("alan.monitor.project.evidence.{pid}.{kind}")),
+                );
+            }
         }
         for (label, entries) in [
-            ("Verify", summary.verify),
             ("Running", summary.running),
             ("No outcome data", summary.unchecked),
         ] {
@@ -215,8 +278,16 @@ pub(super) fn panel(store: Store, rows: Memo<Vec<AgentEntry>>) -> View {
                     entry.path_badge,
                     preview(entry.display_title(), 32)
                 );
+                let check = updated.clone();
                 card = card.child(button_sized(title, Tone::Plain, BtnSize::Xs, move || {
-                    store.visit_monitored_agent(&entry.instance_key, &entry.agent_path)
+                    if check().is_some_and(|s| {
+                        s.running.iter().chain(&s.unchecked).any(|row| {
+                            row.instance_key == entry.instance_key
+                                && row.agent_path == entry.agent_path
+                        })
+                    }) {
+                        store.visit_monitored_agent(&entry.instance_key, &entry.agent_path)
+                    }
                 }));
             }
         }
@@ -228,6 +299,24 @@ pub(super) fn panel(store: Store, rows: Memo<Vec<AgentEntry>>) -> View {
                         digest.workflow_id, digest.status
                     )))
                     .child(caption(digest.summary.clone()));
+                if !store.cli_busy.get() {
+                    let digest = digest.clone();
+                    let check = current.clone();
+                    let id = format!("alan.monitor.project.ack.{}", digest.run_id);
+                    card = card.child(
+                        button_sized(
+                            format!("Mark read · {}", preview(&digest.run_id, 12)),
+                            Tone::Plain,
+                            BtnSize::Xs,
+                            move || {
+                                if let Some(p) = check() {
+                                    store.ack_project_inbox(&p.project_key, Some(&digest));
+                                }
+                            },
+                        )
+                        .test_id(&id),
+                    );
+                }
             }
         } else {
             card = card.child(small(store.inbox_caption()));

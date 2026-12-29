@@ -154,13 +154,33 @@ impl Observation {
         }
     }
 
-    /// A positive signal survives missing queue data. A negative requires coverage.
-    pub fn needs_verification(&self) -> Option<bool> {
-        if self.runtime.recovered_unknown || self.unresolved > 0 {
-            Some(true)
-        } else {
-            self.uncertain.map(|n| n > 0)
+    /// Agent-relative evidence for independent kinds of uncertainty, plus coverage.
+    /// The last action can be unrelated. A complete live index supersedes the
+    /// recovery flag, which was sampled only once at startup.
+    pub fn verification_sources(&self, max_age: std::time::Duration) -> (Vec<&'static str>, bool) {
+        let mut sources = Vec::new();
+        if self.unresolved > 0 {
+            sources.push("actions");
         }
+        if self.uncertain.is_some_and(|n| n > 0) {
+            sources.push("machine/ui/queue");
+        }
+        let effects = self.effects(max_age);
+        if effects.map_or(self.runtime.recovered_unknown, |index| {
+            index
+                .operations()
+                .iter()
+                .any(|op| op.outcome == Outcome::Unknown)
+        }) {
+            sources.push("machine/ui/continuity");
+        }
+        (sources, effects.is_some() && self.uncertain.is_some())
+    }
+
+    /// Verdict at observation time. Live surfaces must additionally check freshness.
+    pub fn needs_verification(&self) -> Option<bool> {
+        let (sources, covered) = self.verification_sources(std::time::Duration::MAX);
+        (covered || !sources.is_empty()).then_some(!sources.is_empty())
     }
 
     /// Reconcile independent request reads. A truncated or stale list cannot prove zero.
@@ -226,34 +246,7 @@ impl Observation {
             |id| format!("recording {}", id.chars().take(8).collect::<String>()),
         );
         let environment = format!("{} · {mounts} · {recording}", r.backend);
-        let verdict = if let Some(verdict) = self.artifacts.as_deref() {
-            match (live, verdict) {
-                (true, "matching_pass") => "Goal passed. Checked artifact bytes still match.",
-                (true, "matching_fail") => "Goal failed. Checked artifact bytes still match.",
-                (true, "changed_after_pass") => {
-                    "Previously passed. Artifacts changed. Recheck the goal."
-                }
-                (true, "changed_after_fail") => {
-                    "Previously failed. Artifacts changed. Recheck the goal."
-                }
-                _ => "Current goal or artifact evidence unavailable.",
-            }
-        } else if self.has_work {
-            "Work receipt available. Artifact validity needs a new check."
-        } else if self.uncertain.is_none() {
-            "Incomplete evidence. Current results unverified."
-        } else {
-            "Past actions only. Current artifacts unverified."
-        };
-        let results = if r.recovered_unknown {
-            format!(
-                "{verdict} Recovery found unconfirmed outcomes. Check external receipts before retrying."
-            )
-        } else if self.needs_verification() == Some(true) {
-            format!("{verdict} Unconfirmed outcomes. Inspect receipts before retrying.")
-        } else {
-            verdict.to_owned()
-        };
+        let results = self.results(live);
         let decisions = if !live {
             "Reconnect to check requests".into()
         } else if !matched {
@@ -268,6 +261,45 @@ impl Observation {
             )
         };
         [header, history, environment, results, decisions]
+    }
+
+    fn results(&self, live: bool) -> String {
+        let (sources, covered) = self.verification_sources(std::time::Duration::MAX);
+        if !live {
+            // A cached warning can still prevent a duplicate retry. A cached
+            // verdict cannot establish current artifact or tool state.
+            return if sources.is_empty() {
+                "Goal and tool outcomes unverified.".into()
+            } else {
+                "Unconfirmed. Check receipts before retrying.".into()
+            };
+        }
+        let verdict = if let Some(verdict) = self.artifacts.as_deref() {
+            match verdict {
+                "matching_pass" => "Goal passed. Checked artifact bytes still match.",
+                "matching_fail" => "Goal failed. Checked artifact bytes still match.",
+                "changed_after_pass" => "Previously passed. Artifacts changed. Recheck the goal.",
+                "changed_after_fail" => "Previously failed. Artifacts changed. Recheck the goal.",
+                _ => "Current goal or artifact evidence unavailable.",
+            }
+        } else if self.has_work {
+            "Work receipt available. Artifact validity needs a new check."
+        } else if self.uncertain.is_none() {
+            "Incomplete evidence. Current results unverified."
+        } else {
+            "Past actions only. Current artifacts unverified."
+        };
+        if self.runtime.recovered_unknown && sources.contains(&"machine/ui/continuity") {
+            format!(
+                "{verdict} Recovery found unconfirmed outcomes. Check external receipts before retrying."
+            )
+        } else if !sources.is_empty() {
+            format!("{verdict} Unconfirmed outcomes. Inspect receipts before retrying.")
+        } else if !covered && self.uncertain.is_some() {
+            format!("{verdict} Tool outcome evidence incomplete.")
+        } else {
+            verdict.to_owned()
+        }
     }
 }
 
@@ -346,6 +378,7 @@ mod tests {
         assert!(checked.summary(true, None)[3].contains("still match"));
         assert!(checked.summary(true, None)[3].contains("Unconfirmed"));
         assert!(!checked.summary(false, None)[3].contains("still match"));
+        assert!(checked.summary(false, None)[3].contains("Check receipts before retrying"));
         doc["artifacts"] = json!("changed_after_pass");
         let changed =
             Observation::parse(&serde_json::to_vec(&doc).unwrap(), "yesterday", "/agent/7")
@@ -357,7 +390,7 @@ mod tests {
         let bytes = serde_json::to_vec(&doc).unwrap();
         let obs = Observation::parse(&bytes, "yesterday", "/agent/7").unwrap();
         assert!(obs.summary(true, None)[4].contains("incomplete"));
-        assert_eq!(obs.needs_verification(), Some(false));
+        assert_eq!(obs.needs_verification(), None);
         assert!(obs.summary(true, Some(&[]))[4].contains("No pending"));
         assert!(obs.summary(true, Some(&[]))[3].contains("new check"));
         assert!(obs.summary(true, None)[0].contains("scope unavailable"));
@@ -368,6 +401,17 @@ mod tests {
         assert!(replay.summary(true, None)[3].contains("Recovery found"));
         assert_eq!(replay.needs_verification(), Some(true));
         assert!(!obs.same_source(&replay));
+        let mut settled = replay;
+        settled.runtime.effects = Effects::complete(3, vec![]);
+        assert_eq!(settled.needs_verification(), Some(false));
+        assert!(!settled.summary(true, None)[3].contains("Recovery found"));
+        assert_eq!(
+            settled.verification_sources(std::time::Duration::from_secs(12)),
+            (vec!["machine/ui/continuity"], false)
+        );
+        settled.uncertain = Some(1);
+        let results = &settled.summary(true, None)[3];
+        assert!(results.contains("Unconfirmed") && !results.contains("Recovery found"));
     }
 
     #[test]

@@ -419,19 +419,26 @@ pub fn list_project_inbox_sync(dir: &Path, project_key: &str) -> Result<ProjectI
     serde_json::from_str(&raw).context("parse `alan project inbox --all --json`")
 }
 
-pub fn ack_project_inbox_sync(dir: &Path, project_key: &str) -> Result<ProjectInboxDto> {
+pub fn ack_project_inbox_sync(
+    dir: &Path,
+    project_key: &str,
+    run: Option<&str>,
+) -> Result<ProjectInboxDto> {
     let dir_str = dir.to_string_lossy();
-    let raw = run_alan_sync(&[
+    let mut args = vec![
         "project",
         "inbox",
         "--path",
         dir_str.as_ref(),
         "--expect-project",
         project_key,
-        "--ack-all",
         "--json",
-    ])?;
-    serde_json::from_str(&raw).context("parse `alan project inbox --ack-all --json`")
+    ];
+    match run {
+        Some(id) => args.extend(["--ack", id]),
+        None => args.push("--ack-all"),
+    }
+    serde_json::from_str(&run_alan_sync(&args)?).context("parse project Inbox receipt")
 }
 
 #[cfg(test)]

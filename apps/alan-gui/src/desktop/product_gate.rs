@@ -1,4 +1,7 @@
 //! Native view checks shared between local tests and the isolated product gate.
+mod attention;
+mod evidence;
+
 use super::*;
 use std::time::{Duration, Instant};
 

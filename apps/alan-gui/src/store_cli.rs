@@ -9,9 +9,9 @@ use nsh_core::prelude::*;
 use serde::Deserialize;
 
 use crate::cli_bridge::{
-    ProjectInboxDto, ProjectRecordDto, ack_project_inbox_sync, archive_workstream_sync,
-    create_workstream_sync, list_host_grants_sync, list_project_inbox_sync, list_projects_sync,
-    load_routing_sync, run_alan_sync,
+    InboxDigestDto, ProjectInboxDto, ProjectRecordDto, ack_project_inbox_sync,
+    archive_workstream_sync, create_workstream_sync, list_host_grants_sync,
+    list_project_inbox_sync, list_projects_sync, load_routing_sync, run_alan_sync,
 };
 use crate::state::{Store, same_dir};
 
@@ -177,17 +177,21 @@ impl Store {
             return;
         }
         let current = inbox_matches_project(self.focused_project().as_ref(), dir, key);
-        self.project_inbox.set(
-            report
-                .filter(|r| {
-                    current
-                        && r.project_key == key
-                        && r.acknowledged_count.is_none()
-                        && r.unread_count
-                            == r.entries.iter().filter(|e| e.digested_at.is_none()).count()
-                })
-                .map_or(Inbox::Unavailable, Inbox::Ready),
-        );
+        let valid = report.filter(|r| {
+            current
+                && r.project_key == key
+                && r.acknowledged_count.is_none()
+                && r.unread_count == r.entries.iter().filter(|e| e.digested_at.is_none()).count()
+        });
+        if let Some(report) = &valid {
+            self.projects.update(|items| {
+                if let Some(item) = items.iter_mut().find(|i| i.project_key == key) {
+                    item.unread_inbox_count = report.unread_count;
+                }
+            });
+        }
+        self.project_inbox
+            .set(valid.map_or(Inbox::Unavailable, Inbox::Ready));
     }
 
     pub fn refresh_host_grants(&self) {
@@ -294,29 +298,39 @@ impl Store {
         });
     }
 
-    pub(crate) fn ack_project_inbox(&self, key: &str) {
+    pub(crate) fn ack_project_inbox(&self, key: &str, digest: Option<&InboxDigestDto>) {
         let Some(p) = self.focused_project().filter(|p| p.project_key == key) else {
             return;
         };
-        if self.cli_busy.get_untracked() || !self.inbox_report().is_some_and(|r| r.unread_count > 0)
+        if self.cli_busy.get_untracked()
+            || !self.inbox_report().is_some_and(|r| {
+                r.unread_count > 0
+                    && digest.is_none_or(|d| d.digested_at.is_none() && r.entries.contains(d))
+            })
         {
             return;
         }
         let store = *self;
+        let run = digest.map(|d| d.run_id.clone());
         store.cli_busy.set(true);
         store.project_inbox.set(Inbox::Unavailable);
         Owner::detached().run(move || {
             drop(spawn(async move {
                 let key = p.project_key.clone();
-                let dir = p.canonical_root_path;
-                let res = blocking(move || ack_project_inbox_sync(&dir, &key)).await;
+                let dir = p.canonical_root_path.clone();
+                let id = run.clone();
+                let res = blocking(move || ack_project_inbox_sync(&dir, &key, id.as_deref())).await;
                 store.cli_busy.set(false);
-                // Ack returns only changed entries. Re-read all digests, including already read ones.
-                store.refresh_projects();
+                if !inbox_matches_project(store.focused_project().as_ref(), &p.canonical_root_path, &p.project_key) {
+                    return;
+                }
+                store.refresh_project_inbox(p.canonical_root_path);
                 let receipt = res
                     .ok()
                     .and_then(Result::ok)
                     .filter(|r| r.project_key == p.project_key)
+                    .filter(|r| run.as_ref().is_none_or(|id| r.acknowledged_count == Some(1)
+                        && matches!(r.entries.as_slice(), [e] if e.run_id == *id && e.digested_at.is_some())))
                     .and_then(|r| r.acknowledged_count);
                 store.toast.set(Some(match receipt {
                     Some(count) => (format!("Acknowledged {count} inbox item(s)"), true),
@@ -706,9 +720,14 @@ mod tests {
             store.project_inbox.set(Inbox::Loading(5));
             store.finish_inbox_read(5, path, "a", Some(report));
             assert_eq!(store.inbox_report().unwrap().unread_count, 1);
+            let mut old = store.inbox_report().unwrap().entries.remove(0);
+            old.summary = "replaced report".into();
+            store.ack_project_inbox("a", Some(&old));
+            assert!(!store.cli_busy.get_untracked());
+            assert_eq!(store.inbox_report().unwrap().unread_count, 1);
             store.selected_project.set(Some("b".into()));
             assert!(store.inbox_report().is_none());
-            store.ack_project_inbox("a");
+            store.ack_project_inbox("a", None);
             assert!(!store.cli_busy.get_untracked());
         });
     }

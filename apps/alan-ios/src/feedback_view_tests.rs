@@ -181,25 +181,25 @@ fn offline_empty_detail_displays_offline_instead_of_connected() {
 
 #[test]
 fn narrow_detail_shows_four_answers_and_retires_live_evidence_offline() {
-    let doc = serde_json::json!({"version":1,"runtime":{"boot_id":"host","pid":8,"mounts":1,
+    let mut doc = serde_json::json!({"version":1,"runtime":{"boot_id":"host","pid":8,"mounts":1,
         "backend":"local","recovered":true,"scope":"bound-project","recording":"one"},
         "stream":"Review","activity":"idle","completed":1,"failed":0,"unresolved":0,
         "uncertain":0,"last_action":5,"last_tool":"read_file","has_work":true,
         "observed_at":1,"pending":[],"artifacts":"matching_pass"});
-    let observation = alan_agent_protocol::continuity::Observation::parse(
-        &serde_json::to_vec(&doc).unwrap(),
-        "host",
-        "/agent/8",
-    )
-    .unwrap();
-    let copy = |transport| {
-        render_with_observation(transport, false, vec![], Some(observation.clone()), None)
+    let copy = |transport, doc: &serde_json::Value| {
+        let observation = alan_agent_protocol::continuity::Observation::parse(
+            &serde_json::to_vec(doc).unwrap(),
+            "host",
+            "/agent/8",
+        )
+        .unwrap();
+        render_with_observation(transport, false, vec![], Some(observation), None)
             .into_iter()
             .map(|(s, _)| s)
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let online = copy(connected());
+    let online = copy(connected(), &doc);
     for expected in [
         "Activity",
         "Environment",
@@ -207,12 +207,14 @@ fn narrow_detail_shows_four_answers_and_retires_live_evidence_offline() {
         "Decisions",
         "Inspect evidence",
         "still match",
+        "Tool outcome evidence incomplete",
         "No pending",
     ] {
         assert!(online.contains(expected), "{online}");
     }
     for state in [TransportState::Disconnected, TransportState::Connecting] {
-        let offline = copy(state);
+        let offline = copy(state, &doc);
+        assert!(offline.contains("outcomes unverified"), "{offline}");
         assert!(
             offline.contains("last seen") && offline.contains("Reconnect"),
             "{offline}"
@@ -221,6 +223,13 @@ fn narrow_detail_shows_four_answers_and_retires_live_evidence_offline() {
             assert!(!offline.contains(stale), "{offline}");
         }
     }
+    doc["uncertain"] = serde_json::json!(1);
+    let offline = copy(TransportState::Disconnected, &doc);
+    assert!(
+        offline.contains("Check receipts before retrying"),
+        "{offline}"
+    );
+    assert!(!offline.contains("still match"), "{offline}");
 }
 
 #[test]

@@ -218,6 +218,10 @@ impl Store {
     }
 
     pub(crate) fn visit_monitored_agent(&self, key: &str, agent: &str) {
+        self.visit_monitored_source(key, agent, None);
+    }
+
+    pub(crate) fn visit_monitored_source(&self, key: &str, agent: &str, evidence: Option<&str>) {
         let d = self.desktop;
         let mut origin = d
             .monitor_return
@@ -228,11 +232,18 @@ impl Store {
         d.monitor_order.set(None);
         if let Some(path) = self.live_agent(key, agent) {
             let from = untracked(|| d.monitor_id());
-            let target = Target::Agent(key.into(), path);
+            let target = match evidence {
+                Some(_) => Target::Namespace(key.into()),
+                None => Target::Agent(key.into(), path.clone()),
+            };
             origin.temporary = !d
                 .board
                 .with_untracked(|b| b.visible().any(|t| t.target == target));
-            self.open_tile_from(from, target, false);
+            if let Some(source) = evidence {
+                self.browse_from(from, key.into(), format!("{path}/{source}"));
+            } else {
+                self.open_tile_from(from, target, false);
+            }
             origin.visit = d.active_id();
             if from.is_some() && origin.active.is_some() {
                 d.monitor_return.set(Some(origin));
