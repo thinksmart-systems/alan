@@ -149,6 +149,9 @@ async fn reset_session_via_machine_ctl_unpauses_clears_tape_and_rotates_rollout(
         crate::Config::for_openai_chat_completions_compatible("sk-test", None, Some("test-model"));
     let memory = temp.path().join("memory");
     core.memory.enabled = true;
+    // Only the new turn should use the mock. Recall routing can issue a
+    // separate model request before the turn when memory is enabled.
+    core.memory.routing_mode = crate::MemoryRoutingMode::Off;
     core.streaming_mode = crate::config::StreamingMode::Off;
     let capabilities = crate::provider_capabilities_for_config(&core);
     let mut runtime = spawn_with_namespace_environment(
