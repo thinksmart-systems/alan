@@ -483,6 +483,15 @@ impl SecureInputState {
         if active { Self::Active } else { Self::Inactive }
     }
 
+    /// Canonical snake_case wire label used across `/mnt/sys/security/secure_input` and status JSON.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inactive => "inactive",
+            Self::Active => "active",
+            Self::Unverifiable => "unverifiable",
+        }
+    }
+
     /// Fail-closed gate for sensitive capture and overlay suspension.
     pub const fn blocks_sensitive_capture(self, allow_unverified_session_opt_in: bool) -> bool {
         match self {
