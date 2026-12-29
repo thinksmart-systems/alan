@@ -817,3 +817,143 @@ async fn concurrent_walk_rechecks_newfid_before_insert() {
     agent_root.clunk(shared_fid).await.unwrap();
     assert_eq!(backing.bound_fid_count(), 0);
 }
+
+#[tokio::test]
+async fn agent_dir_listing_and_proc_overlay_entries_are_consistent() {
+    let (_, shell, agent_root, proc) = namespace_shell_with_agent_root();
+    let mut spawn_ns = Namespace::new();
+    spawn_ns.mount(
+        "/definition",
+        InProcessTransport::new(Arc::new(MemFs::new())),
+        Access::ReadOnly,
+    );
+    let spawner = proc.for_spawner(None, spawn_ns, Credentials::user("alan"));
+    let clone_fid = Fid::new(14_050);
+    spawner
+        .walk(Fid::ROOT, clone_fid, &["clone".into()])
+        .await
+        .unwrap();
+    spawner.open(clone_fid, OpenMode::ReadWrite).await.unwrap();
+    let pid = String::from_utf8(spawner.read(clone_fid, 0, 64).await.unwrap()).unwrap();
+    spawner
+        .write(
+            clone_fid,
+            0,
+            br#"{"executable":"/bin/alan-agent","args":[],"namespace":{"generation":0,"mounts":[{"path":"/definition","access":"ro"}]},"descriptors":{"3":"/definition"}}"#,
+        )
+        .await
+        .unwrap();
+    spawner.clunk(clone_fid).await.unwrap();
+    agent_root
+        .bind_process(pid.clone(), Arc::new(AgentFs::new()))
+        .await;
+    agent_root.set_root_process(pid.clone()).await;
+
+    for prefix in [format!("/agent/{pid}"), "/agent/root".to_string()] {
+        let entries = shell.ls(&prefix).await.unwrap();
+        for required in ["isolation", "descriptors", "wait"] {
+            assert!(
+                entries.iter().any(|entry| entry == required),
+                "{prefix} should list {required}: {entries:?}"
+            );
+        }
+        // Every entry listed by readdir MUST succeed on stat (zero ghost entries).
+        for entry in &entries {
+            let path = format!("{prefix}/{entry}");
+            shell
+                .stat(&path)
+                .await
+                .unwrap_or_else(|err| panic!("listed entry `{path}` failed stat: {err:?}"));
+        }
+        let descriptors = shell.cat(&format!("{prefix}/descriptors")).await.unwrap();
+        assert_eq!(
+            descriptors,
+            shell
+                .cat(&format!("/proc/{pid}/descriptors"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            String::from_utf8(descriptors).unwrap(),
+            r#"{"3":"/definition"}"#
+        );
+        assert_eq!(
+            shell.cat(&format!("{prefix}/isolation")).await.unwrap(),
+            shell.cat(&format!("/proc/{pid}/isolation")).await.unwrap()
+        );
+        assert_eq!(
+            shell.stat(&format!("{prefix}/wait")).await.unwrap().qid.kind,
+            FileKind::Stream
+        );
+        for ro_entry in ["isolation", "descriptors", "wait"] {
+            assert_eq!(
+                shell
+                    .write(&format!("{prefix}/{ro_entry}"), b"forged")
+                    .await,
+                Err(ErrorCode::NoAccess),
+                "{prefix}/{ro_entry} must reject writes fail-closed"
+            );
+        }
+    }
+
+    // Overlay names remain reserved against backing file creation.
+    let mem_pid = shell
+        .spawn(r#"{"executable":"/bin/alan-agent","args":[],"namespace":{"generation":0,"mounts":[]}}"#)
+        .await
+        .unwrap();
+    agent_root
+        .bind_process(mem_pid.clone(), Arc::new(MemFs::new()))
+        .await;
+    let dir_fid = Fid::new(14_100);
+    agent_root
+        .walk(Fid::ROOT, dir_fid, std::slice::from_ref(&mem_pid))
+        .await
+        .unwrap();
+    for (idx, name) in ["isolation", "descriptors", "wait"].into_iter().enumerate() {
+        assert_eq!(
+            agent_root
+                .create(dir_fid, Fid::new(14_101 + idx as u64), name, FileKind::File)
+                .await,
+            Err(ErrorCode::BadRequest),
+            "{name} should stay reserved for the proc overlay"
+        );
+    }
+    agent_root.clunk(dir_fid).await.unwrap();
+}
+
+#[tokio::test]
+async fn agent_dir_listing_omits_unforwarded_proc_entries() {
+    let pid_dir = Arc::new(MemFs::new());
+    for (idx, name) in ["status", "isolation", "future_proc_only"]
+        .into_iter()
+        .enumerate()
+    {
+        let fid = Fid::new(14_201 + idx as u64);
+        pid_dir
+            .create(Fid::ROOT, fid, name, FileKind::File)
+            .await
+            .unwrap();
+        pid_dir.clunk(fid).await.unwrap();
+    }
+    let mut proc_ns = Namespace::new();
+    proc_ns.mount("/1", InProcessTransport::new(pid_dir), Access::ReadOnly);
+    let proc_fs: Arc<dyn FileServer> = Arc::new(MountFs::new(proc_ns));
+
+    let agent_root = Arc::new(AgentRootFs::new(proc_fs));
+    agent_root
+        .bind_process("1", Arc::new(AgentFs::new()))
+        .await;
+    let agent_shell = Shell::new(InProcessTransport::new(agent_root));
+
+    let entries = agent_shell.ls("/1").await.unwrap();
+    assert!(entries.iter().any(|e| e == "status"), "{entries:?}");
+    assert!(entries.iter().any(|e| e == "isolation"), "{entries:?}");
+    assert!(
+        !entries.iter().any(|e| e == "future_proc_only"),
+        "unforwarded proc entry must not appear in /agent/<pid> readdir: {entries:?}"
+    );
+    assert_eq!(
+        agent_shell.stat("/1/future_proc_only").await,
+        Err(ErrorCode::NotFound)
+    );
+}
