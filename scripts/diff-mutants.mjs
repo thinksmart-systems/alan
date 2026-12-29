@@ -752,7 +752,7 @@ export function runDiffMutants(options = {}) {
         exitCode: execResult.exit_code,
         spawnError: execResult.spawn_error,
         parsed,
-        policy,
+        policy: { ...policy, minMutants: 0 },
       });
 
       const counts = parsed?.valid
@@ -787,6 +787,54 @@ export function runDiffMutants(options = {}) {
     }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+
+  const aggregateReasons = [];
+  let aggregateStatus = null;
+  if (aggregated.missed > 0) {
+    aggregateStatus ??= 'failed_missed_mutants';
+    aggregateReasons.push(`combined: missed mutants (${aggregated.missed}) exceed 0`);
+  }
+  if (aggregated.timeout > policy.maxTimeouts) {
+    aggregateStatus ??= 'failed_timeout_policy';
+    aggregateReasons.push(
+      `combined: timeout mutants (${aggregated.timeout}) exceed max (${policy.maxTimeouts})`,
+    );
+  }
+  if (policy.maxUnviable !== null && aggregated.unviable > policy.maxUnviable) {
+    aggregateStatus ??= 'failed_unviable_policy';
+    aggregateReasons.push(
+      `combined: unviable mutants (${aggregated.unviable}) exceed max (${policy.maxUnviable})`,
+    );
+  }
+  if (
+    !policy.allowAllUnviable &&
+    aggregated.total > 0 &&
+    aggregated.caught === 0 &&
+    aggregated.missed === 0 &&
+    aggregated.timeout === 0 &&
+    aggregated.unviable === aggregated.total
+  ) {
+    aggregateStatus ??= 'failed_unviable_policy';
+    aggregateReasons.push(
+      `combined: all ${aggregated.total} generated mutant(s) were unviable; zero viable mutants tested`,
+    );
+  }
+  if (overallPassed && aggregated.total < policy.minMutants) {
+    aggregateStatus ??= 'failed_zero_work';
+    aggregateReasons.push(
+      `combined: generated mutants (${aggregated.total}) below min-mutants (${policy.minMutants})`,
+    );
+  }
+
+  if (aggregateReasons.length > 0) {
+    if (overallPassed) {
+      overallPassed = false;
+      overallStatus = aggregateStatus;
+    }
+    for (const reason of aggregateReasons) {
+      if (!allReasons.includes(reason)) allReasons.push(reason);
+    }
   }
 
   if (overallPassed && aggregated.total === 0) {

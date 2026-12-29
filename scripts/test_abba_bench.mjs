@@ -217,8 +217,8 @@ process.stdout.write(JSON.stringify({ exit_code: 0, wall_ms: 80, peak_rss_bytes 
   assert.equal(receipt.summary.rss_delta_pct, 18);
 });
 
-test('combined latency and RSS regressions report both reasons and fail closed', () => {
-  const receipt = runAbbaBench({
+test('combined latency and RSS regressions report both reasons and fail closed', async () => {
+  const receipt = await runAbbaBench({
     baseCmd: 'a',
     headCmd: 'b',
     pairs: 2,
@@ -239,7 +239,7 @@ test('combined latency and RSS regressions report both reasons and fail closed',
   assert.equal(receipt.reasons.length, 2);
 });
 
-test('non-zero command exit, invalid pairs, zero samples, and missing RSS fail closed', (t) => {
+test('non-zero command exit, invalid pairs, zero samples, and missing RSS fail closed', async (t) => {
   const dir = makeTempDir(t);
   const failMidRun = path.join(dir, 'fail-mid.mjs');
   fs.writeFileSync(
@@ -290,7 +290,7 @@ if (pair === 0 && slot === 2) {
   assert.throws(() => buildAbbaSchedule(0), /integer >= 1/);
 
   // Missing RSS fails closed
-  const missingRss = runAbbaBench({
+  const missingRss = await runAbbaBench({
     baseCmd: 'a',
     headCmd: 'b',
     pairs: 1,
@@ -308,9 +308,9 @@ if (pair === 0 && slot === 2) {
   assert.equal(missingRss.status, 'failed_zero_work');
 });
 
-test('warmup runs before timed A-B-B-A samples, is excluded from stats, and fails closed on warmup error', () => {
+test('warmup runs before timed A-B-B-A samples, is excluded from stats, and fails closed on warmup error', async () => {
   const calls = [];
-  const receipt = runAbbaBench({
+  const receipt = await runAbbaBench({
     baseCmd: 'a',
     headCmd: 'b',
     pairs: 1,
@@ -340,7 +340,7 @@ test('warmup runs before timed A-B-B-A samples, is excluded from stats, and fail
   assert.deepEqual(receipt.execution_order, ['A', 'B', 'B', 'A']);
   assert.equal(receipt.summary.base_median_ms, 50);
 
-  const failedWarmup = runAbbaBench({
+  const failedWarmup = await runAbbaBench({
     baseCmd: 'a',
     headCmd: 'b',
     pairs: 1,
@@ -358,6 +358,67 @@ test('warmup runs before timed A-B-B-A samples, is excluded from stats, and fail
   assert.equal(failedWarmup.passed, false);
   assert.equal(failedWarmup.status, 'failed_command');
   assert.equal(failedWarmup.sample_count, 0);
+});
+
+test('sample timeout terminates and reaps child workload process group before returning', {
+  skip: process.platform === 'win32',
+}, async (t) => {
+  const dir = makeTempDir(t);
+  const leakedFile = path.join(dir, 'leaked.txt');
+  const fakeTime = path.join(dir, 'fake-time.sh');
+  const workload = path.join(dir, 'slow-workload.mjs');
+
+  // Workload ignores SIGTERM to also verify SIGKILL escalation on the entire process group.
+  fs.writeFileSync(
+    workload,
+    `
+import fs from 'node:fs';
+process.on('SIGTERM', () => {});
+setTimeout(() => {
+  fs.writeFileSync(${JSON.stringify(leakedFile)}, 'leaked-after-timeout');
+}, 400);
+`,
+    'utf8',
+  );
+
+  // Timing wrapper mimics /usr/bin/time spawning a child workload and waiting on it.
+  fs.writeFileSync(
+    fakeTime,
+    `#!/bin/sh
+shift
+"$@" &
+child=$!
+wait "$child"
+`,
+    { mode: 0o755 },
+  );
+
+  const cmd = `${process.execPath} ${workload}`;
+  const res = runCli([
+    '--base-cmd',
+    cmd,
+    '--head-cmd',
+    cmd,
+    '--pairs',
+    '1',
+    '--timeout-ms',
+    '80',
+    '--time-bin',
+    fakeTime,
+  ]);
+  assert.equal(res.status, 1);
+  const receipt = JSON.parse(res.stdout);
+  assert.equal(receipt.passed, false);
+  assert.equal(receipt.status, 'failed_command');
+  assert.match(receipt.reasons[0], /timed out/i);
+
+  // Wait past the workload's 400ms write timer and confirm the child never wrote the file.
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(
+    fs.existsSync(leakedFile),
+    false,
+    'descendant workload survived timeout and wrote leaked.txt',
+  );
 });
 
 test('real /usr/bin/time end-to-end execution works for direct argv, leading VAR=val env, and shell commands', {

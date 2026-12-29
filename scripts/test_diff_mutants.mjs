@@ -658,6 +658,47 @@ fs.writeFileSync(path.join(outDir, 'outcomes.json'), JSON.stringify({
   assert.match(patches[0].patch, /b\/crates\/core\/src\/lib\.rs/);
   assert.match(patches[1].patch, /b\/src\/lib\.rs/);
   assert.doesNotMatch(patches[1].patch, /b\/apps\/alan-gui\/src\/lib\.rs/);
+
+  // Combined allowances across manifest runs must be enforced on aggregated totals.
+  const combinedAllowanceRunner = writeMockRunner(
+    artifacts,
+    'combined-allowance.mjs',
+    `
+import fs from 'node:fs';
+import path from 'node:path';
+const outDir = process.argv[process.argv.indexOf('-o') + 1];
+fs.writeFileSync(path.join(outDir, 'outcomes.json'), JSON.stringify({
+  total_mutants: 3, caught: 1, missed: 0, timeout: 1, unviable: 1,
+}));
+process.exit(3);
+`,
+  );
+  const exceeded = runDiffMutants({
+    repo: root,
+    base: baseSha,
+    head: 'HEAD',
+    runner: combinedAllowanceRunner,
+    maxTimeouts: 1,
+    maxUnviable: 1,
+  });
+  assert.equal(exceeded.passed, false);
+  assert.equal(exceeded.status, 'failed_timeout_policy');
+  assert.equal(exceeded.mutants.timeout, 2);
+  assert.equal(exceeded.mutants.unviable, 2);
+  assert.ok(exceeded.reasons.some((r) => r.includes('combined: timeout mutants (2) exceed max (1)')));
+  assert.ok(exceeded.reasons.some((r) => r.includes('combined: unviable mutants (2) exceed max (1)')));
+
+  // Raising combined allowances to 2 allows the exact same multi-manifest run to pass.
+  const withinBudget = runDiffMutants({
+    repo: root,
+    base: baseSha,
+    head: 'HEAD',
+    runner: combinedAllowanceRunner,
+    maxTimeouts: 2,
+    maxUnviable: 2,
+  });
+  assert.equal(withinBudget.passed, true);
+  assert.equal(withinBudget.status, 'passed');
 });
 
 test('unresolved base ref, baseline failure in outcomes.json, and poisoned GIT_DIR fail closed safely', (t) => {

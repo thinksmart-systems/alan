@@ -7,7 +7,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
@@ -140,7 +140,141 @@ function defaultTimeFlag(platform) {
   throw new Error(`unsupported platform for /usr/bin/time RSS measurement: "${platform}"`);
 }
 
-function invokeSample({
+const MAX_CAPTURED_BYTES = 16 * 1024 ** 2;
+const KILL_GRACE_MS = 200;
+const REAP_POLL_MS = 20;
+const REAP_DEADLINE_MS = 5_000;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function appendBounded(current, chunk, maxBytes) {
+  const next = current + chunk;
+  if (Buffer.byteLength(next, 'utf8') <= maxBytes) return next;
+  // Preserve the tail so appended `/usr/bin/time` stderr stats are never lost.
+  return next.slice(-maxBytes);
+}
+
+function signalProcessGroup(pid, signal) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    if (process.platform === 'win32') {
+      process.kill(pid, signal);
+    } else {
+      process.kill(-pid, signal);
+    }
+    return true;
+  } catch (err) {
+    if (err && (err.code === 'ESRCH' || err.code === 'EPERM')) return false;
+    throw err;
+  }
+}
+
+async function waitForProcessGroupExit(pid, deadlineMs) {
+  if (!Number.isInteger(pid) || pid <= 0 || process.platform === 'win32') return;
+  const deadline = Date.now() + deadlineMs;
+  while (Date.now() < deadline) {
+    const alive = signalProcessGroup(pid, 0);
+    if (!alive) return;
+    signalProcessGroup(pid, 'SIGKILL');
+    await sleep(REAP_POLL_MS);
+  }
+}
+
+function spawnInProcessGroup(cmd, args, { cwd, env, timeoutMs, maxBuffer = MAX_CAPTURED_BYTES }) {
+  return new Promise((resolve) => {
+    const detached = process.platform !== 'win32';
+    const startedNs = process.hrtime.bigint();
+    let child;
+    try {
+      child = spawn(cmd, args, {
+        cwd,
+        env,
+        detached,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      resolve({
+        status: null,
+        signal: null,
+        stdout: '',
+        stderr: '',
+        wallMs: Number(process.hrtime.bigint() - startedNs) / 1e6,
+        timedOut: false,
+        error: err,
+      });
+      return;
+    }
+
+    const pgid = child.pid;
+    let stdout = '';
+    let stderr = '';
+    let exitWallMs = null;
+    let timedOut = false;
+    let spawnError = null;
+    let settled = false;
+    let killEscalationTimer = null;
+
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk) => {
+      stdout = appendBounded(stdout, chunk, maxBuffer);
+    });
+    child.stderr?.on('data', (chunk) => {
+      stderr = appendBounded(stderr, chunk, maxBuffer);
+    });
+
+    const finalize = async (status, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutTimer);
+      clearTimeout(killEscalationTimer);
+      if (timedOut && pgid != null) {
+        signalProcessGroup(pgid, 'SIGKILL');
+        await waitForProcessGroupExit(pgid, REAP_DEADLINE_MS);
+      }
+      const wallMs = exitWallMs ?? Number(process.hrtime.bigint() - startedNs) / 1e6;
+      resolve({
+        status,
+        signal,
+        stdout,
+        stderr,
+        wallMs,
+        timedOut,
+        error: spawnError,
+      });
+    };
+
+    const timeoutTimer = setTimeout(() => {
+      if (settled) return;
+      timedOut = true;
+      if (pgid != null) {
+        signalProcessGroup(pgid, 'SIGTERM');
+        killEscalationTimer = setTimeout(() => {
+          signalProcessGroup(pgid, 'SIGKILL');
+        }, KILL_GRACE_MS);
+        killEscalationTimer.unref?.();
+      }
+    }, timeoutMs);
+    timeoutTimer.unref?.();
+
+    child.on('error', (err) => {
+      spawnError = err;
+      void finalize(null, null);
+    });
+    child.on('exit', () => {
+      if (exitWallMs === null) {
+        exitWallMs = Number(process.hrtime.bigint() - startedNs) / 1e6;
+      }
+    });
+    child.on('close', (code, signal) => {
+      void finalize(code, signal);
+    });
+  });
+}
+
+async function invokeSample({
   arm,
   pair,
   slot,
@@ -172,11 +306,10 @@ function invokeSample({
         ? [resolvedRunner, ...runnerArgs]
         : runnerArgs;
 
-    const result = spawnSync(execCmd, execArgs, {
+    const result = await spawnInProcessGroup(execCmd, execArgs, {
       cwd,
-      encoding: 'utf8',
-      timeout: timeoutMs,
-      maxBuffer: 16 * 1024 ** 2,
+      env: process.env,
+      timeoutMs,
     });
     if (result.error) {
       return {
@@ -187,6 +320,17 @@ function invokeSample({
         wall_ms: null,
         peak_rss_bytes: null,
         error: `runner spawn error: ${result.error.message}`,
+      };
+    }
+    if (result.timedOut) {
+      return {
+        arm,
+        pair,
+        slot,
+        exit_code: null,
+        wall_ms: roundWallMs(result.wallMs),
+        peak_rss_bytes: null,
+        error: `runner timed out after ${timeoutMs}ms (process group terminated)`,
       };
     }
     if (result.status !== 0) {
@@ -231,15 +375,11 @@ function invokeSample({
   const parsedCmd = parseCommandSpec(rawCommand);
   const timeFlag = defaultTimeFlag(platform);
   const env = { ...process.env, ...parsedCmd.env };
-  const startedNs = process.hrtime.bigint();
-  const result = spawnSync(timeBin, [timeFlag, parsedCmd.cmd, ...parsedCmd.args], {
+  const result = await spawnInProcessGroup(timeBin, [timeFlag, parsedCmd.cmd, ...parsedCmd.args], {
     cwd,
     env,
-    encoding: 'utf8',
-    timeout: timeoutMs,
-    maxBuffer: 32 * 1024 ** 2,
+    timeoutMs,
   });
-  const wallMs = Number(process.hrtime.bigint() - startedNs) / 1e6;
 
   if (result.error) {
     return {
@@ -247,9 +387,21 @@ function invokeSample({
       pair,
       slot,
       exit_code: null,
-      wall_ms: roundWallMs(wallMs),
+      wall_ms: roundWallMs(result.wallMs),
       peak_rss_bytes: null,
       error: `command execution error: ${result.error.message}`,
+    };
+  }
+
+  if (result.timedOut) {
+    return {
+      arm,
+      pair,
+      slot,
+      exit_code: null,
+      wall_ms: roundWallMs(result.wallMs),
+      peak_rss_bytes: null,
+      error: `command timed out after ${timeoutMs}ms (process group terminated)`,
     };
   }
 
@@ -267,7 +419,7 @@ function invokeSample({
     pair,
     slot,
     exit_code: exitCode,
-    wall_ms: roundWallMs(wallMs),
+    wall_ms: roundWallMs(result.wallMs),
     peak_rss_bytes: peakRssBytes,
     error,
   };
@@ -378,7 +530,7 @@ export function computePairedStats(samples, pairs) {
   };
 }
 
-export function runAbbaBench(options) {
+export async function runAbbaBench(options) {
   const baseCmd = options.baseCmd;
   const headCmd = options.headCmd;
   if (!baseCmd || !String(baseCmd).trim()) throw new Error('--base-cmd is required');
@@ -414,7 +566,7 @@ export function runAbbaBench(options) {
       ['A', baseCmd],
       ['B', headCmd],
     ]) {
-      const warmResult = execSample({
+      const warmResult = await execSample({
         arm,
         pair: -(w + 1),
         slot: arm === 'A' ? 0 : 1,
@@ -451,7 +603,7 @@ export function runAbbaBench(options) {
 
   for (const step of schedule) {
     const rawCommand = step.arm === 'A' ? baseCmd : headCmd;
-    const sample = execSample({
+    const sample = await execSample({
       arm: step.arm,
       pair: step.pair,
       slot: step.slot,
@@ -643,7 +795,7 @@ function printHelp() {
   );
 }
 
-function main(argv) {
+async function main(argv) {
   const { values } = parseArgs({
     args: argv,
     allowPositionals: false,
@@ -669,7 +821,7 @@ function main(argv) {
     return;
   }
 
-  const receipt = runAbbaBench({
+  const receipt = await runAbbaBench({
     baseCmd: values['base-cmd'],
     headCmd: values['head-cmd'],
     pairs: values.pairs != null ? parseIntArg(values.pairs, '--pairs', 1) : 3,
@@ -709,7 +861,7 @@ function findReceiptOutArg(argv) {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const cliArgs = process.argv.slice(2);
   try {
-    main(cliArgs);
+    await main(cliArgs);
   } catch (err) {
     const errorReceipt = {
       schema_version: 1,
