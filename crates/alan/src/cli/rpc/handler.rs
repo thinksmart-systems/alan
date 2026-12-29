@@ -96,9 +96,11 @@ pub(crate) async fn read_bounded_ap_file(
     })
 }
 
+#[cfg(test)]
+pub(crate) use super::protocol::classify_control_error;
 pub(crate) use super::protocol::{
-    classify_control_error, enforce_posture_ceiling, parse_confined_posture, validate_agent_target,
-    validate_checkpoint_sha256, validate_ns_path,
+    classify_control_error_for_target, enforce_posture_ceiling, parse_confined_posture,
+    validate_agent_target, validate_checkpoint_sha256, validate_ns_path,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -302,9 +304,22 @@ pub(crate) async fn execute_rpc_command(
     command: &str,
     payload: Value,
 ) -> RpcResponse {
+    let error_target = payload
+        .get("target")
+        .and_then(Value::as_str)
+        .and_then(|t| validate_agent_target(t).ok())
+        .or_else(|| {
+            payload
+                .get("path")
+                .and_then(Value::as_str)
+                .and_then(extract_agent_target)
+        })
+        .unwrap_or_else(|| ctx.default_target.clone());
     match dispatch_rpc_command(ctx, command, payload).await {
         Ok(data) => RpcResponse::ok(id, command, data),
-        Err(err) => RpcResponse::err(id, command, format!("{err:#}")),
+        Err(err) => {
+            RpcResponse::err_for_target(id, command, format!("{err:#}"), Some(&error_target))
+        }
     }
 }
 

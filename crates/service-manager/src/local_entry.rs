@@ -167,30 +167,40 @@ impl LocalEntryService {
             .map_err(|_| ErrorCode::NoAccess)?;
         let (view, connection) = root.automation_view(process, initial).await?;
         if process != "root" {
-            // The login namespace carries Root's store and the human multi-domain browser.
-            // A scoped attachment may read only its Process's own Memory Store.
+            // The login namespace carries Root's store, host-wide grants, and the human
+            // multi-domain browser. A scoped attachment may read only its Process's own
+            // Memory Store and Host Mount grant view.
             let memory = alan_agent_engine::MEMORY_STORE_MOUNT;
             for (path, _) in mounts {
                 let mount = std::path::Path::new(&path);
                 if mount.starts_with(memory)
                     || mount.starts_with("/mnt/mem")
                     || mount.starts_with("/mnt/work")
+                    || mount.starts_with("/mnt/host-mount")
                 {
                     ns.unmount(&path);
                 }
             }
             let pid = Pid::new(process.parse().map_err(|_| ErrorCode::NotFound)?);
-            if let Some(target) = self.procfs.live_namespace(pid).await
-                && let Ok(store) =
-                    target
-                        .snapshot()
-                        .project_mounts([("/", memory, Access::ReadOnly)])
-            {
-                ns.mount(
-                    memory,
-                    alan_ap::InProcessTransport::new(Arc::new(MountFs::new(store))),
-                    Access::ReadOnly,
-                );
+            if let Some(target) = self.procfs.live_namespace(pid).await {
+                let target_snapshot = target.snapshot();
+                if let Ok(store) = target_snapshot.project_mounts([("/", memory, Access::ReadOnly)])
+                {
+                    ns.mount(
+                        memory,
+                        alan_ap::InProcessTransport::new(Arc::new(MountFs::new(store))),
+                        Access::ReadOnly,
+                    );
+                }
+                if let Ok(host_mount) =
+                    target_snapshot.project_mounts([("/", "/mnt/host-mount", Access::ReadOnly)])
+                {
+                    ns.mount(
+                        "/mnt/host-mount",
+                        alan_ap::InProcessTransport::new(Arc::new(MountFs::new(host_mount))),
+                        Access::ReadOnly,
+                    );
+                }
             }
         }
         ns.unmount("/agent");

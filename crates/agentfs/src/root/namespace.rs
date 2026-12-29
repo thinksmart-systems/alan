@@ -101,7 +101,16 @@ pub(super) async fn read_listing(
 pub(super) fn is_proc_overlay_name(name: &str) -> bool {
     matches!(
         name,
-        "status" | "parent" | "credentials" | "exit" | "ctl" | "namespace" | "io"
+        "status"
+            | "isolation"
+            | "parent"
+            | "credentials"
+            | "exit"
+            | "wait"
+            | "ctl"
+            | "namespace"
+            | "descriptors"
+            | "io"
     )
 }
 
