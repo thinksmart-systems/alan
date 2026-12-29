@@ -84,8 +84,10 @@ fn sheet_header(
         .child(left)
         .child(
             hstack()
-                .w(px(36.0))
-                .h(px(36.0))
+                .w(px(HIG_MIN_TAP_TARGET_PT))
+                .h(px(HIG_MIN_TAP_TARGET_PT))
+                .role(AccessibilityRole::Button)
+                .label("Close")
                 .justify_center()
                 .rounded(px(PILL_RADIUS_PT))
                 .border_curve(BorderCurve::Continuous)
@@ -147,21 +149,26 @@ pub fn host_connection_section(
     };
     let (transport_detail, status_text, status_color, badge_bg, badge_fg) = match transport_state {
         TransportState::Connected { transport_path } => (
-            format!("Connected · {transport_path}"),
+            match transport_path.as_str() {
+                "relay" => "Via relay",
+                "direct" => "Direct connection",
+                _ => "Connected",
+            }
+            .into(),
             "Online",
             ThemePalette::STATUS_LIVE,
             ThemePalette::STATUS_LIVE_TINT,
             ThemePalette::STATUS_LIVE,
         ),
         TransportState::Connecting => (
-            "Connecting over Iroh…".to_string(),
+            "Contacting machine…".to_string(),
             "Connecting",
             ThemePalette::STATUS_AMBER,
             ThemePalette::STATUS_AMBER_TINT,
             ThemePalette::STATUS_AMBER,
         ),
-        TransportState::Suspended { lease_id } => (
-            format!("Standby · {lease_id}"),
+        TransportState::Suspended { .. } => (
+            "Waiting to resume".into(),
             "Standby",
             ThemePalette::TEXT_TERTIARY,
             ThemePalette::SURFACE_ELEVATED,
@@ -430,7 +437,7 @@ pub fn manual_token_section(
                     on_toggle_manual();
                 })
                 .child(
-                    text("Enter Pairing Token Manually")
+                    text("Enter Pairing Code")
                         .text_size(px(15.5))
                         .text_color(ThemePalette::TEXT_PRIMARY),
                 )
@@ -450,7 +457,7 @@ pub fn manual_token_section(
                 .gap(px(HIG_CONTROL_GAP_PT))
                 .child(
                     input()
-                        .placeholder("alan-pair-v1:…")
+                        .placeholder("Paste pairing code")
                         .masked(true)
                         .value(token_value)
                         .on_change(move |next: &str| {
@@ -481,6 +488,25 @@ pub fn manual_token_section(
 }
 
 impl MobileUiState {
+    // Include only action-relevant state in the sheet key. A new snapshot
+    // timestamp must not dismiss the sheet, but stale controls must retire.
+    pub(crate) fn action_menu(
+        &self,
+        path: &str,
+    ) -> Option<(
+        crate::ap_model::WorkstreamActivity,
+        Option<crate::ap_model::DelegationControl>,
+    )> {
+        if !matches!(self.transport_state, TransportState::Connected { .. }) {
+            return None;
+        }
+        self.snapshot
+            .workstreams
+            .iter()
+            .find(|w| w.agent_path == path)
+            .map(|w| (w.activity, w.delegation))
+    }
+
     /// A new peer's handshake has no label yet. Keep the active peer's
     /// connection independent so its workstreams remain usable.
     pub(crate) fn pairing_action_state(&self) -> (String, TransportState) {
@@ -533,7 +559,7 @@ pub fn pairing_actions_section(
 
     let qr_cb = Arc::clone(on_action);
     let scan_label = if is_paired {
-        "Add Machine (QR)"
+        "Scan Code to Add Machine"
     } else {
         "Scan QR Code"
     };
@@ -848,11 +874,10 @@ pub fn diff_evidence_sheet(
         )
 }
 
-/// Compact native iOS Workstream Actions sheet invoked by the Detail top-right `···` button.
-/// Houses secondary controls (`Takeover` / `Hand Back`, `Interrupt Run`) so the Tape canvas
-/// remains completely uncluttered.
+/// Show controls available on the current, live workstream.
 pub fn workstream_actions_sheet(
     ws: &WorkstreamSummary,
+    live: bool,
     on_recent: Arc<dyn Fn() + Send + Sync>,
     insets: SafeAreaInsets,
     on_action: &ActionCallback,
@@ -869,86 +894,75 @@ pub fn workstream_actions_sheet(
             .cursor_pointer()
             .on_press(move || on_recent())
             .child(
-                text("Recent messages")
-                    .text_size(px(15.5))
+                text("Recent Messages")
+                    .text_size(px(17.))
                     .text_color(ThemePalette::ACCENT_BLUE),
             ),
     );
-    let mut has_delegation_row = false;
-
-    if let Some(delegation) = ws.delegation
-        && matches!(delegation.action, "takeover" | "handback")
-    {
-        has_delegation_row = true;
-        let is_handback = delegation.action == "handback";
-        let label = if is_handback { "Hand Back" } else { "Takeover" };
-        let cb = Arc::clone(on_action);
-        let close_after = Arc::clone(&on_close);
-        let agent_path = ws.agent_path.clone();
-        action_rows = action_rows.child(
-            hstack()
-                .w_full()
-                .min_h(px(HIG_MIN_TAP_TARGET_PT))
-                .px(px(16.0))
-                .py(px(14.0))
-                .justify_between()
-                .cursor_pointer()
-                .on_press(move || {
-                    haptic(Haptic::Impact(HapticImpact::Medium));
-                    if is_handback {
-                        cb(UiAction::HandbackWorkstream {
-                            agent_path: agent_path.clone(),
-                        });
-                    } else {
-                        cb(UiAction::TakeoverWorkstream {
-                            agent_path: agent_path.clone(),
-                        });
-                    }
-                    close_after();
-                })
-                .child(
-                    text(label)
-                        .text_size(px(15.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ThemePalette::TEXT_PRIMARY),
-                )
-                .child(
-                    text("ADR-0071")
-                        .text_size(px(12.0))
-                        .font_family("Menlo")
-                        .text_color(ThemePalette::TEXT_TERTIARY),
-                ),
+    if !live {
+        action_rows = vstack().w_full().px(px(16.)).py(px(14.)).child(
+            text("Reconnect to manage this workstream.")
+                .text_size(px(16.))
+                .text_color(ThemePalette::TEXT_SECONDARY),
         );
+    } else {
+        if let Some(control) = ws.delegation
+            && matches!(control.action, "takeover" | "handback")
+        {
+            let handback = control.action == "handback";
+            let label = if handback { "Hand Back" } else { "Take Over" };
+            let cb = Arc::clone(on_action);
+            let close = Arc::clone(&on_close);
+            let path = ws.agent_path.clone();
+            action_rows = action_rows.child(inset_divider()).child(
+                hstack()
+                    .w_full()
+                    .min_h(px(50.))
+                    .px(px(16.))
+                    .role(AccessibilityRole::Button)
+                    .label(label)
+                    .cursor_pointer()
+                    .on_press(move || {
+                        haptic(Haptic::Impact(HapticImpact::Medium));
+                        cb(UiAction::ChangeDelegation {
+                            agent_path: path.clone(),
+                            control,
+                        });
+                        close();
+                    })
+                    .child(
+                        text(label)
+                            .text_size(px(17.))
+                            .text_color(ThemePalette::ACCENT_BLUE),
+                    ),
+            );
+        }
+        if ws.activity == crate::ap_model::WorkstreamActivity::Running {
+            let path = ws.agent_path.clone();
+            let cb = Arc::clone(on_action);
+            action_rows = action_rows.child(inset_divider()).child(
+                hstack()
+                    .w_full()
+                    .min_h(px(50.))
+                    .px(px(16.))
+                    .role(AccessibilityRole::Button)
+                    .label("Interrupt Run")
+                    .cursor_pointer()
+                    .on_press(move || {
+                        haptic(Haptic::Notification(HapticNotification::Warning));
+                        cb(UiAction::InterruptWorkstream {
+                            agent_path: path.clone(),
+                        });
+                        on_close();
+                    })
+                    .child(
+                        text("Interrupt Run")
+                            .text_size(px(17.))
+                            .text_color(ThemePalette::STATUS_DANGER),
+                    ),
+            );
+        }
     }
-
-    let interrupt_cb = Arc::clone(on_action);
-    let close_after_interrupt = Arc::clone(&on_close);
-    let interrupt_path = ws.agent_path.clone();
-    let mut interrupt_row = hstack()
-        .w_full()
-        .min_h(px(HIG_MIN_TAP_TARGET_PT))
-        .px(px(16.0))
-        .py(px(14.0))
-        .cursor_pointer()
-        .on_press(move || {
-            haptic(Haptic::Notification(HapticNotification::Warning));
-            interrupt_cb(UiAction::InterruptWorkstream {
-                agent_path: interrupt_path.clone(),
-            });
-            close_after_interrupt();
-        })
-        .child(
-            text("Interrupt Run")
-                .text_size(px(15.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(ThemePalette::STATUS_DANGER),
-        );
-    if has_delegation_row {
-        interrupt_row = interrupt_row
-            .border_t_1()
-            .border_color(ThemePalette::BORDER_HAIRLINE);
-    }
-    action_rows = action_rows.child(interrupt_row);
 
     let body = vstack()
         .w_full()
@@ -957,11 +971,7 @@ pub fn workstream_actions_sheet(
         .pb(px(insets.bottom + 24.0))
         .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT))
         .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT))
-        .child(sheet_header(
-            ws.title.clone(),
-            Some(ws.agent_path.clone()),
-            move || close_btn(),
-        ))
+        .child(sheet_header(ws.title.clone(), None, move || close_btn()))
         .child(grouped_section("ACTIONS", action_rows));
 
     modal()
@@ -975,8 +985,8 @@ pub fn workstream_actions_sheet(
             vstack()
                 .w_full()
                 .h_full()
-                .bg(ThemePalette::BG_CANVAS)
-                .child(body),
+                .bg(ThemePalette::BG_GROUPED)
+                .child(scroll().flex_1().w_full().child(body)),
         )
 }
 

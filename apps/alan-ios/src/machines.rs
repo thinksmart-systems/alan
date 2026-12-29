@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{self, WeakUnboundedSender};
 
 mod dashboard;
-pub(crate) use dashboard::{MachineRow, rows};
+pub(crate) use dashboard::{MachineRow, MachineStatus, row_title, rows};
 
 #[derive(Serialize, Deserialize)]
 struct Saved {

@@ -41,6 +41,7 @@ fn home() -> MobileUiState {
 
 fn render(state: MobileUiState) -> (BTreeSet<String>, BTreeSet<String>) {
     let (tx, rx) = std::sync::mpsc::channel();
+    let selected = tx.clone();
     let open = Arc::new(move |path| tx.send(path).unwrap());
     let mut harness = AgentCoreHarness::mount(move || {
         let visible = signal(false);
@@ -59,7 +60,14 @@ fn render(state: MobileUiState) -> (BTreeSet<String>, BTreeSet<String>) {
                 Arc::new(|| {}),
                 Arc::new(|| {}),
                 &state.machines,
-                Arc::new(|_| {}),
+                {
+                    let selected = selected.clone();
+                    Arc::new(move |action| {
+                        if let crate::controller::UiAction::SelectMachine(peer) = action {
+                            selected.send(peer).unwrap();
+                        }
+                    })
+                },
             )
         };
         scroll()
@@ -166,4 +174,82 @@ fn external_progress_keeps_an_idle_root_reachable_without_faking_a_turn() {
     assert!(labels.contains("External · Checks complete"), "{labels:?}");
     assert!(opened.contains(ROOT));
     assert!(!labels.contains("Live"));
+}
+
+#[test]
+fn narrow_home_shows_both_peer_updates_and_only_switches_to_the_other_host() {
+    let mut state = home();
+    for (peer, line) in [("Mac", "Built package"), ("Cloud", "Reading logs")] {
+        state.machines.push(crate::machines::MachineRow {
+            peer: peer.into(),
+            label: peer.into(),
+            status: crate::machines::MachineStatus::Online,
+            progress: vec![(false, line.into())],
+        });
+    }
+    state.snapshot.workstreams[0].delegation = Some(crate::ap_model::DelegationControl {
+        action: "takeover",
+        revision: 1,
+    });
+    state.snapshot.workstreams[0].external_progress = Some("Built package".into());
+    let (labels, actions) = render(state);
+    assert!(
+        !labels.contains("Built package"),
+        "Do not duplicate active progress"
+    );
+    for line in [
+        "Mac",
+        "✓",
+        "Cloud",
+        "External · Built package",
+        "Reading logs",
+    ] {
+        assert!(labels.contains(line), "{labels:?}");
+    }
+    assert_eq!(
+        actions,
+        BTreeSet::from(["Cloud".to_owned(), ROOT.to_string()])
+    );
+}
+
+#[test]
+fn reconnect_keeps_add_machine_open_before_and_after_paste() {
+    use crate::{ActiveSheet, idle_settings, should_auto_dismiss_host_settings};
+    let mut s = home();
+    let dismiss = |s: &MobileUiState, manual| {
+        should_auto_dismiss_host_settings(
+            true,
+            s,
+            idle_settings(ActiveSheet::HostSettings, manual, s),
+        )
+    };
+    assert!(dismiss(&s, false));
+    assert!(!dismiss(&s, true));
+    s.pairing_token_draft = "in progress".into();
+    assert!(!dismiss(&s, false));
+    assert!(!dismiss(&s, true));
+}
+
+#[test]
+fn actions_follow_connection_and_delegation_but_ignore_unrelated_progress() {
+    let mut s = home();
+    let active = crate::ap_model::DelegationControl {
+        action: "takeover",
+        revision: 5,
+    };
+    s.snapshot.workstreams[0].delegation = Some(active);
+    let menu = s.action_menu(ROOT);
+    assert_eq!(menu, Some((WorkstreamActivity::Idle, Some(active))));
+    s.snapshot.workstreams[0].external_progress = Some("Checking".into());
+    assert_eq!(s.action_menu(ROOT), menu);
+    s.transport_state = TransportState::Connecting;
+    assert!(s.action_menu(ROOT).is_none());
+    s.transport_state = home().transport_state;
+    s.snapshot.workstreams[0].delegation = Some(crate::ap_model::DelegationControl {
+        action: "handback",
+        revision: 6,
+    });
+    assert_ne!(s.action_menu(ROOT), menu);
+    s.snapshot.workstreams.clear();
+    assert!(s.action_menu(ROOT).is_none());
 }

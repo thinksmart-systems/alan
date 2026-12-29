@@ -167,6 +167,15 @@ fn build_default_platform() -> Arc<dyn PlatformIos> {
 
 mod bridge;
 mod machines;
+
+// Switching peers closes the sheet on selection change. A reconnect on
+// the current peer must never dismiss another machine’s pairing form.
+fn idle_settings(sheet: ActiveSheet, manual: bool, state: &MobileUiState) -> bool {
+    sheet == ActiveSheet::HostSettings
+        && !state.pairing_in_progress
+        && !manual
+        && state.pairing_token_draft.is_empty()
+}
 use bridge::should_auto_dismiss_host_settings;
 pub use bridge::spawn_controller_bridge;
 
@@ -263,10 +272,11 @@ pub fn AlanIosApp() -> impl IntoElement {
             let should_dismiss = should_auto_dismiss_host_settings(
                 was_connecting,
                 &next_state,
-                active_sheet.get_untracked() == ActiveSheet::HostSettings
-                    && !next_state.pairing_in_progress
-                    && !manual_token_expanded.get_untracked()
-                    && next_state.pairing_token_draft.is_empty(),
+                idle_settings(
+                    active_sheet.get_untracked(),
+                    manual_token_expanded.get_untracked(),
+                    &next_state,
+                ),
             );
             let _ = ui_state.try_set(next_state);
             if should_dismiss {
@@ -311,6 +321,17 @@ pub fn AlanIosApp() -> impl IntoElement {
         if hero_screen_memo.get().is_some() {
             mascot::reset_hero_idle();
         }
+    });
+    let machine_counts = computed(move || {
+        ui_state.with(|s| {
+            (
+                s.machines.len(),
+                s.machines
+                    .iter()
+                    .filter(|m| m.status == machines::MachineStatus::Online)
+                    .count(),
+            )
+        })
     });
     let chrome_memo = computed(move || {
         ui_state.with(|s| {
@@ -465,19 +486,36 @@ pub fn AlanIosApp() -> impl IntoElement {
                     let top_scroll = home_scroll_ref;
                     let top_chrome = each(
                         move || {
-                            let val = (chrome_memo.get(), needs_you_filter.get(), safe_area());
+                            let val = (
+                                chrome_memo.get(),
+                                needs_you_filter.get(),
+                                safe_area(),
+                                machine_counts.get(),
+                            );
                             let r = top_rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             vec![(r, val)]
                         },
                         |(r, _)| *r,
                         move |entry, _| {
-                            let (_, ((host_label, transport, update, _, _), filter_only, reported)) =
-                                entry.get();
+                            let (
+                                _,
+                                (
+                                    (host_label, transport, update, _, _),
+                                    filter_only,
+                                    reported,
+                                    (count, online),
+                                ),
+                            ) = entry.get();
                             let insets =
                                 effective_safe_area_insets(reported, cfg!(target_os = "ios"));
+                            let title = if count > 1 {
+                                format!("{online} of {count} online")
+                            } else {
+                                host_label
+                            };
                             home_top_chrome(
-                                &host_label,
-                                &transport,
+                                &title,
+                                (count <= 1).then_some(&transport),
                                 &update,
                                 filter_only,
                                 insets,
@@ -635,9 +673,9 @@ pub fn AlanIosApp() -> impl IntoElement {
                                 .cloned()
                                 .unwrap_or_else(|| fallback_workstream_summary(&top_agent));
                             let subtitle = if host_label.is_empty() {
-                                ws.agent_path.clone()
+                                format!("Agent #{}", ws.pid)
                             } else {
-                                format!("{host_label} · {}", ws.agent_path)
+                                host_label
                             };
                             let on_back_dispatch = Arc::clone(&back_cb);
                             let on_actions = Arc::clone(&actions_cb);
@@ -754,12 +792,19 @@ pub fn AlanIosApp() -> impl IntoElement {
             if current == ActiveSheet::None {
                 Vec::new()
             } else {
-                vec![(ui_state.with(|s| s.selection), current)]
+                let (selection, menu) = ui_state.with(|s| {
+                    let menu = match &current {
+                        ActiveSheet::WorkstreamActions { agent_path } => s.action_menu(agent_path),
+                        _ => None,
+                    };
+                    (s.selection, menu)
+                });
+                vec![(selection, current, menu)]
             }
         },
         |sheet| sheet.clone(),
         move |sheet_sig, _| {
-            let (selection, sheet) = sheet_sig.get();
+            let (selection, sheet, menu) = sheet_sig.get();
             let sheet_cb = machines::scoped(&send, selection);
             let insets = effective_safe_area_insets(safe_area(), cfg!(target_os = "ios"));
             match sheet {
@@ -894,6 +939,7 @@ pub fn AlanIosApp() -> impl IntoElement {
                     });
                     workstream_actions_sheet(
                         &ws,
+                        menu.is_some(),
                         recent,
                         insets,
                         &sheet_cb,

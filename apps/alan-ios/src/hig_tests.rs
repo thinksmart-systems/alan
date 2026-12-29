@@ -294,7 +294,7 @@ fn two_layer_views_morphing_dock_and_sheets_construct_cleanly() {
     // and 2-element floating Liquid Glass bottom bar.
     let _home_top = home_top_chrome(
         &state.host_label,
-        &state.transport_state,
+        Some(&state.transport_state),
         &state.update_status,
         false,
         insets,
@@ -304,7 +304,7 @@ fn two_layer_views_morphing_dock_and_sheets_construct_cleanly() {
     );
     let _home_top_unpaired = home_top_chrome(
         "",
-        &TransportState::Disconnected,
+        None,
         &UpdateStatus::Idle,
         false,
         insets,
@@ -444,7 +444,7 @@ fn two_layer_views_morphing_dock_and_sheets_construct_cleanly() {
     // Sheets: Settings & Hosts, Diff Evidence, and Workstream Actions.
     let _host_sheet = host_settings_sheet(&state, insets, &cb, Arc::clone(&noop));
     let _diff_sheet = diff_evidence_sheet(&card, insets, &cb, Arc::clone(&noop));
-    let _actions_sheet = workstream_actions_sheet(&ws, noop.clone(), insets, &cb, noop);
+    let _actions_sheet = workstream_actions_sheet(&ws, true, noop.clone(), insets, &cb, noop);
 
     assert_eq!(ActiveSheet::default(), ActiveSheet::None);
     assert_ne!(
@@ -639,3 +639,44 @@ async fn ota_bridge_leaves_checking_and_allows_retry_after_https_failure() {
 
 #[path = "feedback_view_tests.rs"]
 mod feedback_view_tests;
+
+#[test]
+fn text_contrast_on_home_and_actions_in_both_appearances() {
+    use ThemePalette as P;
+    fn luminance(c: nsh_core::prelude::Hsla) -> f32 {
+        let c = c.to_rgb();
+        let linear = |v: f32| {
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+    }
+    let check = |fg: nsh_core::prelude::AdaptiveColor, bg: nsh_core::prelude::AdaptiveColor| {
+        for (a, b) in [(fg.light, bg.light), (fg.dark, bg.dark)] {
+            let (x, y) = (luminance(a), luminance(b));
+            let ratio = (x.max(y) + 0.05) / (x.min(y) + 0.05);
+            assert!(ratio >= 4.5, "{fg:?} on {bg:?} has contrast {ratio}");
+        }
+    };
+    for bg in [
+        P::BG_CANVAS,
+        P::SURFACE_CARD,
+        P::ACCENT_BLUE_TINT,
+        P::SURFACE_ELEVATED,
+    ] {
+        for fg in [
+            P::TEXT_SECONDARY,
+            P::TEXT_TERTIARY,
+            P::ACCENT_BLUE,
+            P::STATUS_LIVE,
+            P::STATUS_AMBER,
+            P::STATUS_DANGER,
+        ] {
+            check(fg, bg);
+        }
+    }
+    check(P::TEXT_ON_ACCENT, P::ACTION_PRIMARY);
+}

@@ -226,7 +226,7 @@ pub(crate) fn home_list_view(
 ) -> View {
     let mut list = vstack()
         .w_full()
-        .gap(px(20.0))
+        .gap(px(12.0))
         .pt(px(content_top_clearance(insets)))
         .pb(px(insets.bottom + HOME_BOTTOM_CLEARANCE_PT))
         .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT + 4.0))
@@ -266,12 +266,12 @@ pub(crate) fn home_list_view(
         let (headline, subtitle) = if host_label.is_empty() {
             (
                 "Pair Your Machine",
-                "Connect a paired Mac or Linux host over Iroh to triage workstreams and approvals.",
+                "Scan the code on your Mac or Linux workstation to see its work and review requests.",
             )
         } else if feedback.stale {
             (
                 "Waiting for connection",
-                "Open the machine menu to check your connection.",
+                "Check your connection in Settings.",
             )
         } else if root_needs_model {
             (
@@ -293,7 +293,7 @@ pub(crate) fn home_list_view(
             .w_full()
             .items_center()
             .gap(px(12.0))
-            .pt(px(80.0))
+            .pt(px(if machines.is_empty() { 68. } else { 20. }))
             .pb(px(56.0))
             .px(px(24.0))
             .child(mascot::hero_view(112.0))
@@ -354,7 +354,7 @@ pub(crate) fn home_list_view(
                 )
                 .child(
                     hstack()
-                        .min_h(px(28.0))
+                        .min_h(px(HIG_MIN_TAP_TARGET_PT))
                         .px(px(8.0))
                         .cursor_pointer()
                         .on_press(move || {
@@ -413,7 +413,7 @@ pub(crate) fn home_list_view(
         let mut section = vstack().w_full().gap(px(2.0)).child(
             hstack()
                 .w_full()
-                .min_h(px(34.0))
+                .min_h(px(HIG_MIN_TAP_TARGET_PT))
                 .py(px(6.0))
                 .gap(px(8.0))
                 .cursor_pointer()
@@ -451,6 +451,8 @@ pub(crate) fn home_list_view(
                         _ => ThemePalette::TEXT_SECONDARY,
                     };
                     hstack().child(text(label).text_size(px(13.0)).text_color(color))
+                } else if ws.external_progress.is_some() && !is_running && !is_needs_you {
+                    hstack()
                 } else if is_running {
                     let cue_label = if row_mood == MascotMood::TurboGallop {
                         "Turbo"
@@ -482,18 +484,10 @@ pub(crate) fn home_list_view(
                     )
                 };
 
-                let title = if ws.title_source != TitleSource::Root
-                    && workstreams
-                        .iter()
-                        .any(|other| other.pid != ws.pid && other.title == ws.title)
-                {
-                    format!("#{} · {}", ws.pid, ws.title)
-                } else {
-                    ws.title.clone()
-                };
+                let title = crate::machines::row_title(ws, workstreams);
                 let mut label = vstack().flex_1().gap(px(3.0)).child(
                     text(title)
-                        .text_size(px(16.0))
+                        .text_size(px(17.0))
                         .letter_spacing(px(-0.2))
                         .text_color(ThemePalette::TEXT_PRIMARY)
                         .truncate(),
@@ -503,9 +497,9 @@ pub(crate) fn home_list_view(
                 {
                     label = label.child(
                         text(format!("External · {progress}"))
-                            .text_size(px(13.0))
-                            .text_color(ThemePalette::TEXT_TERTIARY)
-                            .truncate(),
+                            .text_size(px(15.0))
+                            .line_height(LineHeight::Multiple(1.32))
+                            .text_color(ThemePalette::TEXT_SECONDARY),
                     );
                 }
                 let row = hstack()
@@ -601,11 +595,6 @@ pub fn home_quick_dispatch_dock(
         .bg(ThemePalette::glass_chrome_tint())
         .backdrop_blur(px(26.0))
         .glass_effect(GlassEffect::Regular.interactive())
-        .child(icons::symbol_svg(
-            icons::PLUS,
-            16.0,
-            ThemePalette::TEXT_SECONDARY,
-        ))
         .child(
             input()
                 .placeholder("New task…")
@@ -620,8 +609,10 @@ pub fn home_quick_dispatch_dock(
         )
         .child(
             hstack()
-                .w(px(38.0))
-                .h(px(38.0))
+                .w(px(HIG_MIN_TAP_TARGET_PT))
+                .h(px(HIG_MIN_TAP_TARGET_PT))
+                .role(AccessibilityRole::Button)
+                .label("Send task")
                 .justify_center()
                 .rounded(px(PILL_RADIUS_PT))
                 .border_curve(BorderCurve::Continuous)
@@ -639,6 +630,8 @@ pub fn home_quick_dispatch_dock(
         );
 
     let voice_orb = hstack()
+        .role(AccessibilityRole::Button)
+        .label("Dictate task")
         .w(px(48.0))
         .h(px(48.0))
         .justify_center()
@@ -746,7 +739,7 @@ pub fn workstream_detail_bottom_dock(
             let diff_id = card.id.clone();
             header_row = header_row.child(
                 hstack()
-                    .min_h(px(36.0))
+                    .min_h(px(HIG_MIN_TAP_TARGET_PT))
                     .px(px(12.0))
                     .py(px(6.0))
                     .rounded(px(PILL_RADIUS_PT))

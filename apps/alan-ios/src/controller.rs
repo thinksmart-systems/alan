@@ -72,11 +72,9 @@ pub enum UiAction {
     InterruptWorkstream {
         agent_path: String,
     },
-    TakeoverWorkstream {
+    ChangeDelegation {
         agent_path: String,
-    },
-    HandbackWorkstream {
-        agent_path: String,
+        control: crate::ap_model::DelegationControl,
     },
     SelectCaptureTarget(String),
     UpdateCaptureDraft(String),
@@ -934,6 +932,10 @@ pub fn humanize_pairing_error(err: &anyhow::Error) -> String {
     {
         "Pairing QR code expired or already used. Run 'alan remote pair' to generate a fresh code."
             .to_string()
+    } else if matches!(lower.as_str(), "read pairresponse" | "parse pairresponse")
+        || lower.starts_with("pairing timed out")
+    {
+        "Couldn’t confirm pairing. Generate a new code on the machine and try again.".into()
     } else if lower.contains("timed out") {
         "Host did not respond in time. Make sure 'alan host serve --remote' is running and try again."
             .to_string()
