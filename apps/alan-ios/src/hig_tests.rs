@@ -357,6 +357,8 @@ fn two_layer_views_morphing_dock_and_sheets_construct_cleanly() {
         Arc::clone(&noop),
         Arc::clone(&noop),
         Arc::clone(&noop),
+        &[],
+        Arc::new(|_| {}),
     );
     let _home_list_filtered = home_list_view(
         std::slice::from_ref(&ws),
@@ -370,6 +372,8 @@ fn two_layer_views_morphing_dock_and_sheets_construct_cleanly() {
         Arc::clone(&noop),
         Arc::clone(&noop),
         Arc::clone(&noop),
+        &[],
+        Arc::new(|_| {}),
     );
     let _empty_home = home_list_view(
         &[],
@@ -383,6 +387,8 @@ fn two_layer_views_morphing_dock_and_sheets_construct_cleanly() {
         Arc::clone(&noop),
         Arc::clone(&noop),
         Arc::clone(&noop),
+        &[],
+        Arc::new(|_| {}),
     );
 
     // Level 2: Detail top chrome, continuous editorial Tape, and morphing Decision/Reply dock.

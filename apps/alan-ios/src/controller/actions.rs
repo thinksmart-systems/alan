@@ -152,6 +152,10 @@ impl AlanIosController {
     pub fn ui_state(&self) -> crate::views::MobileUiState {
         crate::views::MobileUiState {
             route: self.route.clone(),
+            paired: self.paired_host.clone(),
+            machines: Default::default(),
+            selection: 0,
+            pairing_in_progress: false,
             history: self.history.clone(),
             host_label: self
                 .paired_host
@@ -162,6 +166,7 @@ impl AlanIosController {
             focused_yield_id: self.focused_yield_id.clone(),
             snapshot: self.snapshot.clone(),
             tape_by_agent: self.tape_by_agent.clone(),
+            pairing_status: None,
             pairing_token_draft: self.pairing_token_draft.clone(),
             yield_drafts: self.yield_drafts.clone(),
             guidance_drafts: self.guidance_drafts.clone(),
@@ -233,6 +238,7 @@ impl AlanIosController {
                 Ok(None) => Ok(()),
                 Err(err) => Err(anyhow!(err)),
             },
+            UiAction::SelectMachine(_) => Err(anyhow!("Select a saved machine from Home")),
             UiAction::DisconnectHost => {
                 if let Some(old) = self.attachment.take() {
                     old.suspend();
@@ -243,9 +249,6 @@ impl AlanIosController {
                 self.session = LeaseSessionState::default();
                 self.clear_workstream_state();
                 self.pairing_token_draft.clear();
-                if let Some(path) = &self.paired_host_path {
-                    let _ = std::fs::remove_file(path);
-                }
                 self.last_status = Some("Disconnected from paired Mac".to_string());
                 Ok(())
             }

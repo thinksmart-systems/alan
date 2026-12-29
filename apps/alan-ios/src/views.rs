@@ -79,12 +79,13 @@ pub fn effective_safe_area_insets(reported: EdgeInsets, is_ios: bool) -> SafeAre
     }
 }
 
-/// Callback invoked by thin NSH views whenever the user triggers an interactive mobile action.
 pub type ActionCallback = Arc<dyn Fn(UiAction) + Send + Sync>;
 
-/// Pure view model passed into the thin NSH root component.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MobileUiState {
+    pub(crate) paired: Option<crate::remote_client::PairedHost>,
+    pub(crate) machines: Vec<crate::machines::MachineRow>,
+    pub(crate) selection: u64,
     pub route: MobileRoute,
     pub history: crate::controller::history::HistoryPanel,
     pub host_label: String,
@@ -92,6 +93,8 @@ pub struct MobileUiState {
     pub focused_yield_id: Option<String>,
     pub snapshot: MobileSnapshot,
     pub tape_by_agent: BTreeMap<String, Vec<TapeEntry>>,
+    pub(crate) pairing_status: Option<String>,
+    pub(crate) pairing_in_progress: bool,
     pub pairing_token_draft: String,
     pub yield_drafts: BTreeMap<(String, String), String>,
     pub guidance_drafts: BTreeMap<String, String>,
@@ -103,11 +106,11 @@ pub struct MobileUiState {
     pub installed_version: String,
 }
 
-fn hstack() -> View {
+pub(crate) fn hstack() -> View {
     view().flex().flex_row().items_center()
 }
 
-fn vstack() -> View {
+pub(crate) fn vstack() -> View {
     view().flex().flex_col()
 }
 
@@ -201,16 +204,12 @@ fn workstream_row_cue(ws: &WorkstreamSummary) -> &'static str {
     }
 }
 
-/// Level 1 Home content: ZERO boxed cards / ZERO inset borders on the full-bleed canvas.
-/// Collapsible muted section headers (`folder` icon + group name + `⌄` chevron, with
-/// `Needs You` pinned at top only when blocking Yields exist) and generous borderless
-/// single-line rows (`~46pt` tall, clean `16pt` title on left, subtle activity dot or
-/// muted relative status on right).
+/// Home shows machine summaries above the selected workstation’s grouped list.
 #[allow(
     clippy::too_many_arguments,
     reason = "pure borderless Home list projection taking workstreams, yields, filter/collapse state, insets, and callbacks"
 )]
-pub fn home_list_view(
+pub(crate) fn home_list_view(
     workstreams: &[WorkstreamSummary],
     feedback: &HomeFeedback,
     host_label: &str,
@@ -222,6 +221,8 @@ pub fn home_list_view(
     on_open_settings: Arc<dyn Fn() + Send + Sync>,
     on_clear_filter: Arc<dyn Fn() + Send + Sync>,
     on_history: Arc<dyn Fn() + Send + Sync>,
+    machines: &[crate::machines::MachineRow],
+    select: ActionCallback,
 ) -> View {
     let mut list = vstack()
         .w_full()
@@ -231,6 +232,7 @@ pub fn home_list_view(
         .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT + 4.0))
         .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT + 4.0));
 
+    list = crate::machines::rows(list, machines, needs_you_only, select);
     if !host_label.is_empty() && !needs_you_only && !feedback.stale {
         list = list.child(
             hstack()

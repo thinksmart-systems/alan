@@ -385,7 +385,7 @@ pub fn host_update_and_disconnect_section(
                     on_close();
                 })
                 .child(
-                    text("Disconnect Machine")
+                    text("Forget This Machine")
                         .text_size(px(15.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(ThemePalette::STATUS_DANGER),
@@ -451,6 +451,7 @@ pub fn manual_token_section(
                 .child(
                     input()
                         .placeholder("alan-pair-v1:…")
+                        .masked(true)
                         .value(token_value)
                         .on_change(move |next: &str| {
                             token_change_cb(UiAction::UpdatePairingTokenDraft(next.to_owned()));
@@ -477,6 +478,18 @@ pub fn manual_token_section(
     }
 
     card
+}
+
+impl MobileUiState {
+    /// A new peer's handshake has no label yet. Keep the active peer's
+    /// connection independent so its workstreams remain usable.
+    pub(crate) fn pairing_action_state(&self) -> (String, TransportState) {
+        if self.pairing_in_progress {
+            (String::new(), TransportState::Connecting)
+        } else {
+            (self.host_label.clone(), self.transport_state.clone())
+        }
+    }
 }
 
 /// Reactive pairing / reconnect primary actions inside Settings & Hosts Sheet.
@@ -520,7 +533,7 @@ pub fn pairing_actions_section(
 
     let qr_cb = Arc::clone(on_action);
     let scan_label = if is_paired {
-        "Pair Different Machine (QR)"
+        "Add Machine (QR)"
     } else {
         "Scan QR Code"
     };
@@ -632,7 +645,8 @@ pub fn host_settings_sheet(
         &state.transport_state,
         state.status_banner.as_deref(),
     );
-    let pairing = pairing_actions_section(&state.host_label, &state.transport_state, on_action);
+    let (label, transport) = state.pairing_action_state();
+    let pairing = pairing_actions_section(&label, &transport, on_action);
     let token_snapshot = state.pairing_token_draft.clone();
     let manual = manual_token_section(
         false,

@@ -13,7 +13,6 @@ pub mod recent;
 mod submission;
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -49,6 +48,7 @@ pub enum UiAction {
     PairViaQr,
     QrScanCompleted(std::result::Result<Option<String>, String>),
     DisconnectHost,
+    SelectMachine(String),
     NetworkChanged,
     Refresh,
     UpdateYieldDraft {
@@ -142,7 +142,6 @@ pub struct AlanIosController {
     connector: Arc<dyn RemoteNamespaceConnector>,
     device_label: String,
     wake_bridge_url: Option<String>,
-    paired_host_path: Option<PathBuf>,
     paired_host: Option<PairedHost>,
     attachment: Option<RemoteAttachment>,
     session: LeaseSessionState,
@@ -182,7 +181,6 @@ impl AlanIosController {
             connector,
             device_label: device_label.into(),
             wake_bridge_url,
-            paired_host_path: None,
             paired_host: None,
             attachment: None,
             session: LeaseSessionState::default(),
@@ -227,17 +225,6 @@ impl AlanIosController {
     /// Current OTA update check status.
     pub fn update_status(&self) -> &UpdateStatus {
         &self.update_status
-    }
-
-    /// Enable automatic `0600` persistence and startup restoration of the paired Mac host.
-    pub fn with_paired_host_storage(mut self, path: PathBuf) -> Self {
-        if let Ok(raw) = std::fs::read_to_string(&path)
-            && let Ok(host) = serde_json::from_str::<PairedHost>(&raw)
-        {
-            self.set_paired_host(host);
-        }
-        self.paired_host_path = Some(path);
-        self
     }
 
     /// Configure an already-paired Mac host (for startup restore or tests).
@@ -377,9 +364,6 @@ impl AlanIosController {
         self.retry_attempts = 0;
         self.paired_host = Some(paired.clone());
         self.pairing_token_draft.clear();
-        if let Some(path) = &self.paired_host_path {
-            let _ = crate::platform_ios::write_private_json(path, &paired);
-        }
         self.last_status = Some(format!("Paired with {}", paired.host_label));
         Ok(paired)
     }

@@ -58,6 +58,8 @@ fn render(state: MobileUiState) -> (BTreeSet<String>, BTreeSet<String>) {
                 Arc::new(|| {}),
                 Arc::new(|| {}),
                 Arc::new(|| {}),
+                &state.machines,
+                Arc::new(|_| {}),
             )
         };
         scroll()
