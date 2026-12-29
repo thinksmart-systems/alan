@@ -36,10 +36,11 @@ fn product_scoped_history() -> anyhow::Result<()> {
         let bytes = rt.block_on(session.shell.cat(&format!("{agent}/machine/ui/recovery")))?;
         Ok(serde_json::from_slice(&bytes)?)
     };
+    let prompt = crate::desktop::point::tests::reference_probe();
     let mut ids = Vec::new();
-    for _ in 0..2 {
+    for body in [prompt.as_str(), "launch-probe"] {
         let old = open()?;
-        rt.block_on(session.submit_draft(&old.agent_path, "launch-probe", false, &[], None))?;
+        rt.block_on(session.submit_draft(&old.agent_path, body, false, &[], None))?;
         let until = std::time::Instant::now() + Duration::from_secs(15);
         loop {
             let snap = rt.block_on(session.snapshot(&old.agent_path))?;
@@ -152,7 +153,7 @@ fn product_scoped_history() -> anyhow::Result<()> {
             let lines = observation.summary(true, Some(&[]));
             assert!(lines[1].contains("recovered"), "{lines:?}");
             assert!(lines[4].contains("No pending"), "{lines:?}");
-            for marker in ["launch-probe", "reply-received"] {
+            for marker in [prompt.as_str(), "reply-received"] {
                 let matches = snapshot.messages.iter().filter(|m| m.text.contains(marker));
                 assert_eq!(matches.count(), 1);
             }

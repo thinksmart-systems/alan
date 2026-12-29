@@ -1682,7 +1682,7 @@ dependencies = [
 [[package]]
 name = "nsh-ui-agent"
 version = "0.19.0"
-source = "git+https://github.com/realmorrisliu/nsh-ui-sdk.git?tag=v0.19.0#df35d3d75e4241f73b4bdee76f5ae0adc7cb678a"
+source = "git+https://github.com/realmorrisliu/nsh-ui-sdk.git?rev=71b9c7f9a8fb0da115f4a69170136d0d18e2087a#71b9c7f9a8fb0da115f4a69170136d0d18e2087a"
 dependencies = [
  "libc",
  "serde",
@@ -1693,7 +1693,7 @@ dependencies = [
 [[package]]
 name = "nsh-ui-behaviors"
 version = "0.19.0"
-source = "git+https://github.com/realmorrisliu/nsh-ui-sdk.git?tag=v0.19.0#df35d3d75e4241f73b4bdee76f5ae0adc7cb678a"
+source = "git+https://github.com/realmorrisliu/nsh-ui-sdk.git?rev=71b9c7f9a8fb0da115f4a69170136d0d18e2087a#71b9c7f9a8fb0da115f4a69170136d0d18e2087a"
 dependencies = [
  "serde",
 ]
@@ -1701,7 +1701,7 @@ dependencies = [
 [[package]]
 name = "nsh-ui-sdk"
 version = "0.19.0"
-source = "git+https://github.com/realmorrisliu/nsh-ui-sdk.git?tag=v0.19.0#df35d3d75e4241f73b4bdee76f5ae0adc7cb678a"
+source = "git+https://github.com/realmorrisliu/nsh-ui-sdk.git?rev=71b9c7f9a8fb0da115f4a69170136d0d18e2087a#71b9c7f9a8fb0da115f4a69170136d0d18e2087a"
 dependencies = [
  "nsh-core",
  "nsh-ui-agent",

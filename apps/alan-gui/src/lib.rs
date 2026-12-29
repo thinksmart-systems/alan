@@ -934,6 +934,10 @@ fn modal_backdrop(store: Store, dialog_parts: Option<DialogParts>, dialog: View)
         d.bind_backdrop(backdrop)
     } else {
         backdrop.on_press(move || {
+            if store.desktop.point.with_untracked(Option::is_some) {
+                store.desktop.point.set(None);
+                return;
+            }
             store.close_open_prompt();
             if store.confirm_quit.get_untracked() {
                 store.cancel_shutdown();

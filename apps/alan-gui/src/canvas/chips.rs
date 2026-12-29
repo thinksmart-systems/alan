@@ -20,6 +20,7 @@ const PROMPT_HISTORY_CAP: usize = 50;
 pub(crate) struct ReferenceChip {
     pub id: u64,
     pub reference: String,
+    recipient: Option<crate::desktop::point::Recipient>,
     pub display_label: String,
     pub preview: String,
 }
@@ -93,15 +94,66 @@ impl ComposerChips {
         } else {
             format!("{}\n{preview}", reference.trim())
         };
-        self.add_named_reference(scope, reference, label, tip)
+        self.add_named_reference(scope, reference, label, tip, None)
     }
 
-    pub(crate) fn add_named_reference(
+    pub(crate) fn add_observation(
+        &mut self,
+        scope: &str,
+        payload: String,
+        label: String,
+        preview: String,
+        recipient: crate::desktop::point::Recipient,
+    ) -> Result<bool, String> {
+        let mut bytes = payload.len();
+        if let Some(entry) = self.scopes.get(scope) {
+            for r in &entry.references {
+                if let Some(to) = &r.recipient {
+                    if to != &recipient {
+                        return Err(
+                            "Recipient changed. Remove the previous references and review again."
+                                .into(),
+                        );
+                    }
+                    if r.reference == payload {
+                        return Ok(false);
+                    }
+                    bytes = bytes.saturating_add(1 + r.reference.len());
+                }
+            }
+        }
+        if bytes > 16 * 1024 {
+            return Err("References exceed 16 KiB. Remove a reference or choose less text.".into());
+        }
+        Ok(self.add_named_reference(scope, payload, label, preview, Some(recipient)))
+    }
+
+    pub(crate) fn reviewed_payload(
+        &self,
+        store: Store,
+        scope: &str,
+        text: &str,
+    ) -> Result<String, String> {
+        if !text.trim_start().starts_with(['!', '/'])
+            && let Some(chips) = self.scopes.get(scope)
+            && chips
+                .references
+                .iter()
+                .filter_map(|r| r.recipient.as_ref())
+                .any(|to| !to.valid(store, scope))
+        {
+            return Err("Recipient changed or unavailable. Draft preserved. Review references again before sending.".into());
+        }
+        Ok(self.compose_payload(scope, text))
+    }
+
+    fn add_named_reference(
         &mut self,
         scope: &str,
         reference: String,
         display_label: String,
         preview: String,
+        recipient: Option<crate::desktop::point::Recipient>,
     ) -> bool {
         let trimmed = reference.trim();
         if trimmed.is_empty() {
@@ -114,6 +166,7 @@ impl ComposerChips {
         }
         entry.references.push(ReferenceChip {
             id,
+            recipient,
             display_label,
             reference: trimmed.to_owned(),
             preview,

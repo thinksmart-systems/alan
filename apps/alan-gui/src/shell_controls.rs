@@ -17,6 +17,10 @@ use serde_json::{Value, json};
 /// `confirm_quit` -> `mount_picker` -> `open_prompt` -> `palette` -> `settings` ->
 /// `yield_inspect` -> `StageTab::Conversation` -> interrupt running agent.
 pub(crate) fn handle_escape(store: Store) {
+    if store.desktop.point.with_untracked(Option::is_some) {
+        store.desktop.point.set(None);
+        return;
+    }
     if store.desktop.menu.get_untracked().is_some() {
         store.desktop.menu.set(None);
         return;
