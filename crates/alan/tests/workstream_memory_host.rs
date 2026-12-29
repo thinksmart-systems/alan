@@ -569,7 +569,7 @@ async fn memory_audit_checks_original_host_recordings_without_touching_memory() 
 
     let domain = format!("project:{}", keys[0]);
     let target = projects.join(&keys[0]);
-    let topic = target.join("topics/mixed.md");
+    let topic = target.join("topics/team/mixed.md");
     fs::create_dir_all(topic.parent().context("topics")?)?;
     let missing = uuid::Uuid::new_v4();
     let text = format!(
@@ -577,6 +577,13 @@ async fn memory_audit_checks_original_host_recordings_without_touching_memory() 
         sources[0], sources[1], missing,
     );
     fs::write(&topic, &text)?;
+    // Simulate an old cross-store handoff with actual Host output. The quoted
+    // second header and its ID in the body must not count as a second citation.
+    let latest = target.join("handoffs/LATEST.md");
+    let original = fs::read_to_string(&latest)?;
+    let other = fs::read_to_string(projects.join(&keys[1]).join("handoffs/LATEST.md"))?;
+    fs::write(&latest, format!("{other}\n{original}"))?;
+    fs::write(target.join("episodic/misleading.md"), &other)?;
     let state = target.join(".dream-state.json");
     let history = json!({"processed_rollout_ids": [&sources[1], missing]}).to_string();
     fs::write(&state, &history)?;
@@ -609,7 +616,7 @@ async fn memory_audit_checks_original_host_recordings_without_touching_memory() 
     let entries = report["findings"].as_array().context("missing findings")?;
     let mixed: Vec<_> = entries
         .iter()
-        .filter(|row| row["relative_path"] == "topics/mixed.md")
+        .filter(|row| row["relative_path"] == "topics/team/mixed.md")
         .collect();
     assert_eq!(mixed.len(), 4, "{output}");
     assert_eq!(mixed[0]["classification"], "same_store");
@@ -617,7 +624,26 @@ async fn memory_audit_checks_original_host_recordings_without_touching_memory() 
     assert_eq!(mixed[1]["source_index"], 2);
     assert_eq!(mixed[2]["reason"], "recording_unavailable");
     assert_eq!(mixed[3]["reason"], "invalid_reference");
-    assert!(human.contains("topics/mixed.md#2  foreign_store"));
+    assert!(human.contains("topics/team/mixed.md#2  foreign_store"));
+    let handoffs: Vec<_> = entries
+        .iter()
+        .filter(|r| r["relative_path"] == "handoffs/LATEST.md")
+        .collect();
+    assert_eq!(handoffs.len(), 1, "{output}");
+    assert_eq!(handoffs[0]["classification"], "foreign_store");
+    assert!(
+        entries.iter().any(|r| r["relative_path"]
+            .as_str()
+            .is_some_and(|p| p.starts_with("episodic/"))
+            && r["classification"] == "same_store"),
+        "{output}"
+    );
+    assert!(entries.iter().any(
+        |r| r["relative_path"] == "episodic/misleading.md" && r["classification"] == "unknown"
+    ));
+    assert!(entries.iter().any(|r| r["reason"] == "daily_log"
+        && r["classification"] == "unknown"
+        && r.get("source_index").is_none()));
     assert!(
         entries
             .iter()
@@ -625,7 +651,7 @@ async fn memory_audit_checks_original_host_recordings_without_touching_memory() 
                 && row["reason"] == "unscoped_recording"),
         "{output}"
     );
-    assert_eq!(report["citations"]["foreign_store"], 1);
+    assert_eq!(report["citations"]["foreign_store"], 2);
     assert_eq!(
         report["dream_history"],
         json!({"same_store":0,"foreign_store":1,"unknown":1})
@@ -745,6 +771,9 @@ async fn memory_audit_does_not_infer_missing_or_ambiguous_ownership() -> Result<
         format!("Only a body mention of rollout://{foreign}"),
     )?;
     symlink(&external, topics.join("external.md"))?;
+    // Traversal must ignore linked subtrees, including cycles below nested topics.
+    fs::create_dir(topics.join("team"))?;
+    symlink(&target, topics.join("team/cycle"))?;
     let reflections = target.join("proposals/reflections");
     fs::create_dir_all(&reflections)?;
     fs::write(

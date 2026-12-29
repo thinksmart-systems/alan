@@ -91,6 +91,45 @@ fn classify(reference: &Value, headers: &HashMap<Uuid, Origin>) -> Origin {
         .unwrap_or(Origin::Unknown("recording_unavailable"))
 }
 
+// Match the fixed leading fields emitted by render_memory_surfaces. Goals
+// and message excerpts can quote another record, including its entire header.
+fn activity_reference(relative: &str, text: &str) -> Option<Value> {
+    let mut lines = text.lines();
+    let title = lines.next()?;
+    if !lines.next()?.is_empty() {
+        return None;
+    }
+    let (a, b, c) = (lines.next()?, lines.next()?, lines.next()?);
+    let (timestamp, process, source) = match title {
+        "# Latest Handoff" if relative == "handoffs/LATEST.md" => (a, b, c),
+        "# Agent Process Activity" if relative.starts_with("episodic/") => (c, a, b),
+        _ => return None,
+    };
+    let at = chrono::DateTime::parse_from_rfc3339(timestamp.strip_prefix("updated_at: ")?).ok()?;
+    process
+        .strip_prefix("process_path: /proc/")?
+        .parse::<u64>()
+        .ok()?;
+    let id = source.strip_prefix("memory_record_id: ")?;
+    if Uuid::parse_str(id).ok()?.to_string() != id
+        || !lines.next()?.is_empty()
+        || lines.next()? != "## Current Goal"
+    {
+        return None;
+    }
+    if relative.starts_with("episodic/")
+        && relative
+            != format!(
+                "episodic/{}/process-{}.md",
+                at.format("%Y/%m/%d"),
+                crate::process_storage_key(id)
+            )
+    {
+        return None;
+    }
+    Some(Value::String(id.into()))
+}
+
 // Read only the known reference fields. Invalid citations in a list must not
 // hide an adjacent cross-store reference. Never follow a citation as a path.
 fn references(path: &Path, relative: &str) -> Result<Option<Vec<Value>>> {
@@ -104,6 +143,11 @@ fn references(path: &Path, relative: &str) -> Result<Option<Vec<Value>>> {
         "oversized memory document"
     );
     if relative.ends_with(".md") {
+        if relative == "handoffs/LATEST.md" || relative.starts_with("episodic/") {
+            return Ok(Some(
+                activity_reference(relative, &text).into_iter().collect(),
+            ));
+        }
         if !text.trim_start().starts_with("---") {
             return Ok(Some(vec![]));
         }
@@ -148,28 +192,35 @@ fn take_array(doc: &mut Value, key: &str) -> Result<Vec<Value>> {
 // or a link into another Memory Store. Prefer source JSON over its projection.
 fn documents(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
-    'roots: for subdir in ["", "topics", REFLECTION_PROPOSALS_DIR] {
-        let mut root = dir.to_owned();
-        for part in Path::new(subdir).components() {
-            root.push(part);
-            match root.symlink_metadata() {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue 'roots,
-                meta => ensure!(meta?.is_dir(), "unsafe memory subdirectory"),
-            }
-        }
+    let canonical = dir.canonicalize()?;
+    let mut pending = vec![dir.to_owned()];
+    while let Some(root) = pending.pop() {
+        ensure!(
+            root.symlink_metadata()?.is_dir() && root.canonicalize()?.starts_with(&canonical),
+            "unsafe memory subdirectory"
+        );
+        let subdir = root
+            .strip_prefix(dir)?
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/");
         for entry in fs::read_dir(root)? {
             let entry = entry?;
-            if !entry.file_type()?.is_file() {
-                continue;
-            }
             let path = entry.path();
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            if name.starts_with('.') && name != DREAM_STATE_FILENAME {
+            if name.starts_with('.') && !(subdir.is_empty() && name == DREAM_STATE_FILENAME) {
+                continue;
+            }
+            let kind = entry.file_type()?;
+            if kind.is_dir() && !matches!(name, "inbox" | "working") {
+                pending.push(path);
+                continue;
+            }
+            if !kind.is_file() {
                 continue;
             }
             let regular = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.is_file());
-            let include = match (subdir, name) {
+            let include = match (subdir.as_str(), name) {
                 ("", MEMORY_PROPOSALS_JSON_FILE | DREAM_STATE_FILENAME) => true,
                 ("", MEMORY_PROPOSALS_MARKDOWN_FILE) => {
                     !regular(&dir.join(MEMORY_PROPOSALS_JSON_FILE))
@@ -261,6 +312,16 @@ pub fn audit_memory_sources(
             }
             result.total += 1;
         };
+        // Daily entries are appended without escaping user text. An apparent
+        // record boundary within the body is indistinguishable from a new turn.
+        if relative
+            .strip_prefix("daily/")
+            .and_then(|s| s.strip_suffix(".md"))
+            .is_some_and(|date| chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok())
+        {
+            add(None, Origin::Unknown("daily_log"));
+            continue;
+        }
         match references(&path, &relative) {
             Err(_) => add(None, Origin::Unknown("unreadable_document")),
             Ok(None) => continue,

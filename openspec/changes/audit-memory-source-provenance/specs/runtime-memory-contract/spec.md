@@ -9,6 +9,12 @@ Alan SHALL audit a single explicitly selected domain by comparing recorded rollo
 - **THEN** the CLI identifies the affected target-relative note and the position and classification of each citation
 - **AND** neither text nor JSON exposes foreign paths, recording bodies or memory contents
 
+#### Scenario: Nested topics and recorded handoffs
+- **WHEN** a domain contains nested notes, a latest handoff, episodic records and daily logs
+- **THEN** the audit checks nested note citations and the fixed leading record fields of handoffs and episodic records without following links or scanning revisions, working memory or pending inbox items
+- **AND** quoted headers in message bodies do not count as citations
+- **AND** each daily log produces a document-level unknown finding because its appended entries lack unambiguous boundaries
+
 #### Scenario: Incomplete history
 - **WHEN** a reference is malformed, unavailable, ambiguous or lacks a valid original store identifier
 - **THEN** the audit reports unknown provenance and does not infer ownership from a filename, project path or later header
