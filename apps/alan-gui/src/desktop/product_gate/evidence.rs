@@ -67,6 +67,7 @@ fn verify_opens_the_peers_own_sources_and_tracks_resolution() {
             })).unwrap()]);
             store.scoped_workstreams.with(|scopes| {
                 scopes.push(crate::state::ScopedWorkstream {
+                    project_grant_ref: None,
                     boot: "boot".into(),
                     agent: "/agent/4".into(),
                     dir: "/projects/Beta".into(),

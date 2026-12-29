@@ -670,6 +670,7 @@ fn canonical_host_focused_project_child_never_reclassifies_personal_root() {
         store.instances.set(vec![canon]);
         store.scoped_workstreams.with(|list| {
             list.push(crate::state::ScopedWorkstream {
+                project_grant_ref: None,
                 boot: "boot-canon".into(),
                 agent: "/agent/42".into(),
                 dir: proj_dir.clone(),
@@ -918,6 +919,7 @@ fn host_filtered_project_workstream_lookup_never_crosses_hosts() {
         // Older Host-Native workstream followed by a newer Local VM workstream for the same project.
         store.scoped_workstreams.with(|list| {
             list.push(crate::state::ScopedWorkstream {
+                project_grant_ref: None,
                 boot: "boot-canon".into(),
                 agent: "/agent/10".into(),
                 dir: proj_dir.clone(),
@@ -925,6 +927,7 @@ fn host_filtered_project_workstream_lookup_never_crosses_hosts() {
                 project_key: Some("proj-alan".into()),
             });
             list.push(crate::state::ScopedWorkstream {
+                project_grant_ref: None,
                 boot: "boot-vm".into(),
                 agent: "/agent/20".into(),
                 dir: proj_dir.clone(),

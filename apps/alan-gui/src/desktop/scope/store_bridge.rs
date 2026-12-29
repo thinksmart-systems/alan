@@ -127,10 +127,9 @@ fn snapshot_facts(store: Store, open_targets: Vec<Target>) -> ScopeSnapshot {
             .map(|s| ScopedAgentFact {
                 boot_id: s.boot.clone(),
                 agent_path: s.agent.clone(),
-                project_key: projects
-                    .iter()
-                    .find(|(k, dir, _)| s.belongs_to(k, dir))
-                    .map(|(key, _, _)| key.clone()),
+                project_key: store
+                    .projects
+                    .with(|ps| s.project(ps).map(|p| p.project_key.clone())),
                 ephemeral: false,
             })
             .collect()
@@ -441,22 +440,15 @@ pub(crate) fn find_live_scoped_agent_for_project(
     host: &HostScope,
     project_key: &str,
 ) -> Option<(String, String)> {
-    let dir = store.projects.with_untracked(|list| {
-        list.iter()
-            .find(|p| p.project_key == project_key)
-            .map(|p| p.canonical_root_path.clone())
-    })?;
     let snap = untracked(|| snapshot_facts(store, Vec::new()));
-    store.scoped_workstreams.with(|list| {
-        list.iter().rev().find_map(|s| {
-            if !s.belongs_to(project_key, &dir)
-                || !super::projection::classify_boot_host_pure(&snap, &s.boot).same_host(host)
-            {
-                return None;
-            }
-            let live_path = untracked(|| store.live_agent(&s.boot, &s.agent))?;
-            Some((s.boot.clone(), live_path))
-        })
+    snap.scoped_agents.iter().rev().find_map(|s| {
+        if s.project_key.as_deref() != Some(project_key)
+            || !super::projection::classify_boot_host_pure(&snap, &s.boot_id).same_host(host)
+        {
+            return None;
+        }
+        let live_path = untracked(|| store.live_agent(&s.boot_id, &s.agent_path))?;
+        Some((s.boot_id.clone(), live_path))
     })
 }
 

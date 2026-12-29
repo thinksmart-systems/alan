@@ -31,7 +31,15 @@ pub(super) fn switch(store: Store, next: &Target) {
         if prev != Target::Home {
             store.stage_tab.set(draft.stage);
         }
-        store.answer_draft.set(String::new());
+        // An explicit visit carries the reviewed answer to its owner. Monitor
+        // revalidates the entire request when the destination snapshot arrives.
+        let visiting_owner = store.yield_selection.with_untracked(|selected| {
+            matches!((next, selected), (Target::Agent(boot, path), Some(shown))
+                if boot == &shown.key && path == &shown.agent)
+        });
+        if !visiting_owner {
+            store.answer_draft.set(String::new());
+        }
         draft.tape.restore(store);
     }
 }

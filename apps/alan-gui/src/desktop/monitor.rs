@@ -111,15 +111,36 @@ impl Store {
 pub(super) fn install(store: Store) {
     let d = store.desktop;
     effect(move || {
-        if store.yield_inspect_open.get()
-            && (!d.monitor_open()
-                || store
-                    .yield_selection
-                    .get()
-                    .is_some_and(|id| !store.attention().iter().any(|a| a.identity() == id)))
+        // The shelf and Monitor share a draft. A replacement at the same request
+        // path must retire the old draft and require a new review.
+        let inspecting = store.yield_inspect_open.get();
+        if (inspecting && !d.monitor_open())
+            || store.yield_selection.get().is_some_and(|shown| {
+                // An explicit visit switches focus before the destination
+                // snapshot arrives. No request is actionable in that gap.
+                // Preserve the draft only for that exact boot and Agent, then
+                // check the entire request, including its review token.
+                if !inspecting
+                    && store.with_focused(|i| {
+                        i.link == crate::state::Link::Live
+                            && i.key() == shown.key
+                            && i.agent.as_deref() == Some(shown.agent.as_str())
+                            && !i.snap_current()
+                    }) == Some(true)
+                {
+                    return false;
+                }
+                let list = if inspecting {
+                    store.attention()
+                } else {
+                    store.inline_attention()
+                };
+                !list.contains(&shown)
+            })
         {
             store.yield_inspect_open.set(false);
             store.answer_draft.set(String::new());
+            store.yield_selection.set(None);
         }
     });
 }

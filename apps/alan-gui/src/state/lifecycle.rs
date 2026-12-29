@@ -135,10 +135,11 @@ impl Store {
         if let Some(r) = &mut resume {
             self.quit_snapshot_slots.with(|t| t.prepare_resume(r));
         }
-        let draft_key = self.projects.with_untracked(|list| {
+        let (draft_key, draft_grant) = self.projects.with_untracked(|list| {
             list.iter()
                 .find(|p| p.canonical_root_path == project_dir)
-                .map(|p| p.project_key.clone())
+                .map(|p| (Some(p.project_key.clone()), p.grant_ref.clone()))
+                .unwrap_or_default()
         });
         let store = *self;
         let launched_in_vm = vm_endpoint.is_some();
@@ -363,6 +364,11 @@ impl Store {
                                         draft_key
                                     } else {
                                         opened.project_key
+                                    },
+                                    project_grant_ref: if mode == LaunchMode::Ephemeral {
+                                        draft_grant
+                                    } else {
+                                        opened.project_grant_ref
                                     },
                                 });
                             }
@@ -670,19 +676,17 @@ impl Store {
     }
 
     fn scoped_workstream_for_dir(&self, dir: &Path) -> Option<(Key, String)> {
-        let key = self.projects.with(|projects| {
-            projects
-                .iter()
-                .find(|p| same_dir(&p.canonical_root_path, dir))
-                .map(|p| p.project_key.clone())
-        })?;
         let live_boots: Vec<Key> = self
             .instances
             .with(|list| list.iter().map(|i| i.key().to_string()).collect());
         self.scoped_workstreams.with(|list| {
             list.iter()
                 .rev()
-                .find(|s| live_boots.contains(&s.boot) && s.belongs_to(&key, dir))
+                .find(|s| {
+                    live_boots.contains(&s.boot)
+                        && same_dir(&s.dir, dir)
+                        && self.projects.with(|projects| s.project(projects).is_some())
+                })
                 .map(|s| (s.boot.clone(), s.agent.clone()))
         })
     }

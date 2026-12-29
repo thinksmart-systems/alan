@@ -247,8 +247,9 @@ fn morning_brief_capsule(store: Store) -> View {
         ))
 }
 
-use crate::desktop::agents_monitor::{AgentEntry, MonitorFilter, project_agents};
 use crate::desktop::hint;
+mod roster;
+use roster::{Row, local_agents};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Panel {
@@ -258,27 +259,18 @@ enum Panel {
     More,
 }
 
-fn inline_attention_key(item: &(usize, usize, crate::state::Attention)) -> String {
-    item.2.identity()
+fn inline_attention_key(item: &(usize, usize, crate::state::Attention)) -> crate::state::Attention {
+    item.2.clone()
 }
 
-fn local_agents(inst: &Instance) -> Vec<AgentEntry> {
-    let focused = inst.agent_path();
-    let root = inst.snap.root_agent.is_empty() || focused == inst.snap.root_agent;
-    project_agents(std::slice::from_ref(inst))
-        .into_iter()
-        .filter(|entry| root || entry.agent_path == focused)
-        .collect()
-}
-
-fn agents_panel(store: Store, agents: Memo<Vec<AgentEntry>>, open: Signal<Option<Panel>>) -> View {
+fn agents_panel(store: Store, agents: Memo<Vec<Row>>, open: Signal<Option<Panel>>) -> View {
     column().p(px(5.)).child(each(
         move || agents.get(),
-        AgentEntry::row_key,
+        |r| (r.agent.row_key(), r.alert),
         move |item, _| {
-            let e = item.get();
+            let Row { agent: e, alert } = item.get();
             let name = e.display_title().to_owned();
-            let status = e.state.label();
+            let status = alert.unwrap_or_else(|| e.state.label());
             let seed = e.agent_path.clone();
             row()
                 .gap(px(8.))
@@ -367,28 +359,22 @@ pub(super) fn render(store: Store) -> impl IntoElement {
             .unwrap_or_default()
     });
     let diff = computed(move || store.with_focused(branch_diff_summary).flatten());
-    let agents = computed(move || store.with_focused(local_agents).unwrap_or_default());
-    let running = computed(move || {
-        agents.with(|entries| {
-            let mut names = entries
-                .iter()
-                .filter(|e| MonitorFilter::Running.matches(e))
-                .map(AgentEntry::display_title);
-            names
-                .next()
-                .map(|name| (name.to_owned(), 1 + names.count()))
-        })
+    let agents = computed(move || {
+        store
+            .with_focused(|i| local_agents(store, i))
+            .unwrap_or_default()
     });
+    let summary = computed(move || agents.with(|rows| roster::summary(rows)));
     let decision = computed(move || {
         store.current_inline_attention().map(|(_, n, a)| {
             let name = crate::decision::child_workstream_name(store, &a)
                 .1
-                .unwrap_or_else(|| "Needs you".into());
+                .map_or_else(|| "Needs you".into(), |label| format!("Review {label}"));
             (name, n, a.request.title)
         })
     });
     let has_decision = move || decision.with(Option::is_some);
-    let has_agents = move || running.with(Option::is_some);
+    let has_agents = move || summary.with(Option::is_some);
     let has_plan = move || !steps.with(Vec::is_empty);
     let has_diff = move || diff.with(Option::is_some);
     let delegation = move || crate::desktop::delegation::control_item(store).is_some();
@@ -433,7 +419,7 @@ pub(super) fn render(store: Store) -> impl IntoElement {
             Some(Panel::Decision) => store.current_inline_attention().is_some_and(|(_, _, a)| {
                 store
                     .yield_selection
-                    .with(|id| id.as_ref() == Some(&a.identity()))
+                    .with(|shown| shown.as_ref() == Some(&a))
             }),
             Some(Panel::Agents) => has_agents(),
             Some(Panel::Plan) => has_plan(),
@@ -479,6 +465,7 @@ pub(super) fn render(store: Store) -> impl IntoElement {
                                 .unwrap_or_default()
                         })
                     })
+                    .test_id("alan.chat.decisions")
                     .child(status_dot(6., ink::wait))
                     .child(
                         small(move || {
@@ -504,37 +491,15 @@ pub(super) fn render(store: Store) -> impl IntoElement {
                 }))
                 .child(when(has_agents, move || {
                     trigger(store, open, Panel::Agents, move || {
-                        running.with(|a| {
-                            format!(
-                                "Show local agents · {} running",
-                                a.as_ref().map_or(0, |(_, n)| *n)
-                            )
-                        })
+                        format!("Show local agents · {}", summary.get().unwrap_or_default())
                     })
+                    .test_id("alan.chat.agents")
                     .child(symbol_sized(
                         include_str!("../../assets/iconmcp/activity.path"),
                         13.,
                         ink::accent,
                     ))
-                    .child(
-                        small(move || {
-                            running.with(|a| {
-                                let Some((title, count)) = a else {
-                                    return String::new();
-                                };
-                                if compact.get() {
-                                    return count.to_string();
-                                }
-                                let name = preview(title, 16);
-                                if *count > 1 {
-                                    format!("{name}  +{}", count - 1)
-                                } else {
-                                    name
-                                }
-                            })
-                        })
-                        .truncate(),
-                    )
+                    .child(small(move || summary.get().unwrap_or_default()).truncate())
                 }))
                 .child(view().flex_1())
                 .child(when(more, move || {
@@ -637,6 +602,9 @@ pub(super) fn render(store: Store) -> impl IntoElement {
                                 move || {
                                     store
                                         .current_inline_attention()
+                                        .filter(|(_, _, a)| {
+                                            store.yield_selection.with(|v| v.as_ref() == Some(a))
+                                        })
                                         .into_iter()
                                         .collect::<Vec<_>>()
                                 },
@@ -721,6 +689,7 @@ mod tests {
         for count in [3, 8] {
             harness.with_agent(move |_| {
                 let mut inst = mock_live_instance("local", "/agent/1", "/agent/1");
+                inst.snap.root_known = true;
                 inst.snap.observed = Some(std::time::Instant::now());
                 inst.snap.peers_observed = inst.snap.observed;
                 inst.snap.requests = vec![PendingRequest::from_files(
@@ -754,21 +723,22 @@ mod tests {
                         delegation: None,
                     });
                 }
-                let roster = local_agents(&inst);
+                let roster = local_agents(store, &inst);
                 assert_eq!(roster.len(), count as usize);
                 assert_eq!(
                     roster
                         .iter()
-                        .filter(|e| MonitorFilter::Running.matches(e))
+                        .filter(|e| crate::desktop::agents_monitor::MonitorFilter::Running
+                            .matches(&e.agent))
                         .count(),
                     (count - 1) as usize
                 );
                 let mut child = inst.clone();
                 child.agent = Some("/agent/2".into());
                 assert!(
-                    local_agents(&child)
+                    local_agents(store, &child)
                         .iter()
-                        .all(|entry| entry.agent_path == "/agent/2")
+                        .all(|entry| entry.agent.agent_path == "/agent/2")
                 );
                 store.instances.set(vec![inst]);
                 store.focus.set(Some("local".into()));

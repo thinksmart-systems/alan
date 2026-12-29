@@ -392,6 +392,7 @@ fn live_instance(
         },
         agent: Some("/agent/8".into()),
         focus_epoch: 1,
+        snapshot_epoch: 1,
         link: Link::Live,
         snap: Snapshot {
             root_agent: "/agent/8".into(),

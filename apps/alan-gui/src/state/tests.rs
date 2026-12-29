@@ -29,6 +29,7 @@ fn instance(boot: &str, link: Link, requests: usize) -> Instance {
         },
         agent: Some("/agent/7".into()),
         focus_epoch: 0,
+        snapshot_epoch: 0,
         link,
         snap,
         live: String::new(),
