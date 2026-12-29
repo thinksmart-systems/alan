@@ -4,6 +4,7 @@ use tempfile::TempDir;
 #[test]
 fn test_rollout_item_serialization() {
     let meta = RolloutItem::AgentMachineMeta(AgentMachineMeta {
+        memory_store_id: None,
         rollout_id: "rollout-123".to_string(),
         process_path: "/proc/7".to_string(),
         started_at: "2026-01-29T14:30:52Z".to_string(),
@@ -17,6 +18,7 @@ fn test_rollout_item_serialization() {
     assert!(json.contains("rollout-123"));
     assert!(json.contains("/proc/7"));
     assert!(json.contains("gemini-test"));
+    assert!(!json.contains("memory_store_id"));
 
     let deserialized: RolloutItem = serde_json::from_str(&json).unwrap();
     match deserialized {

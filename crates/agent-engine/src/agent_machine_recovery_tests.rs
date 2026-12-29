@@ -96,6 +96,7 @@ fn test_load_from_rollout_recovers_only_unsettled_logical_host_mount_waits() {
         };
         let mut items = vec![
             RolloutItem::AgentMachineMeta(AgentMachineMeta {
+                memory_store_id: None,
                 rollout_id: "test-host-mount-wait".to_string(),
                 process_path: "/proc/test".to_string(),
                 started_at: "2026-07-19T00:00:00Z".to_string(),
@@ -212,6 +213,7 @@ fn test_load_from_rollout_prefers_rich_message_payload_when_available() {
 
         let items = [
             RolloutItem::AgentMachineMeta(AgentMachineMeta {
+                memory_store_id: None,
                 rollout_id: "test-rich-rollout".to_string(),
                 process_path: "/proc/test".to_string(),
                 started_at: "2026-01-29T14:30:52Z".to_string(),
@@ -276,6 +278,7 @@ fn test_load_from_rollout_recovers_complete_records_before_torn_tail() {
 
         let items = [
             RolloutItem::AgentMachineMeta(AgentMachineMeta {
+                memory_store_id: None,
                 rollout_id: "test-torn-tail".to_string(),
                 process_path: "/proc/1".to_string(),
                 started_at: "2026-01-29T14:30:52Z".to_string(),
@@ -322,6 +325,7 @@ fn test_load_from_rollout_does_not_count_runtime_confirmation_control_messages_a
 
         let items = [
             RolloutItem::AgentMachineMeta(AgentMachineMeta {
+                memory_store_id: None,
                 rollout_id: "test-control-turn-ordinal".to_string(),
                 process_path: "/proc/test".to_string(),
                 started_at: "2026-01-29T14:30:52Z".to_string(),
@@ -452,6 +456,7 @@ fn test_load_from_rollout_excludes_current_runtime_control_from_turn_ordinal() {
 
         let items = [
             RolloutItem::AgentMachineMeta(AgentMachineMeta {
+                memory_store_id: None,
                 rollout_id: "test-strict-control-without-checkpoint".to_string(),
                 process_path: "/proc/test".to_string(),
                 started_at: "2026-01-29T14:30:52Z".to_string(),
@@ -516,6 +521,7 @@ fn test_load_from_rollout_counts_user_payloads_without_internal_control_marker()
 
         let items = [
             RolloutItem::AgentMachineMeta(AgentMachineMeta {
+                memory_store_id: None,
                 rollout_id: "test-user-payload-turn-ordinal".to_string(),
                 process_path: "/proc/test".to_string(),
                 started_at: "2026-01-29T14:30:52Z".to_string(),
@@ -595,6 +601,7 @@ fn test_load_from_rollout_preserves_turn_ordinal_across_repeated_recovery() {
 
         let items = [
             RolloutItem::AgentMachineMeta(AgentMachineMeta {
+                memory_store_id: None,
                 rollout_id: "test-turn-ordinal-recovery".to_string(),
                 process_path: "/proc/test".to_string(),
                 started_at: "2026-01-29T14:30:52Z".to_string(),
@@ -671,6 +678,7 @@ fn test_load_from_rollout_preserves_turn_ordinal_floor_from_effect_keys_after_co
 
         let items = [
             RolloutItem::AgentMachineMeta(AgentMachineMeta {
+                memory_store_id: None,
                 rollout_id: "sess-compaction-floor".to_string(),
                 process_path: "/proc/test".to_string(),
                 started_at: "2026-01-29T14:30:52Z".to_string(),
@@ -756,6 +764,7 @@ fn test_load_from_rollout_preserves_generic_event_records_across_recovery() {
 
         let items = [
             RolloutItem::AgentMachineMeta(AgentMachineMeta {
+                memory_store_id: None,
                 rollout_id: "sess-events".to_string(),
                 process_path: "/proc/test".to_string(),
                 started_at: "2026-01-29T14:30:52Z".to_string(),
@@ -834,6 +843,7 @@ fn test_load_from_rollout_repersists_memory_flush_attempt_records() {
 
         let items = [
             RolloutItem::AgentMachineMeta(AgentMachineMeta {
+                memory_store_id: None,
                 rollout_id: "sess-memory-flush-attempt".to_string(),
                 process_path: "/proc/test".to_string(),
                 started_at: "2026-03-03T09:59:52Z".to_string(),

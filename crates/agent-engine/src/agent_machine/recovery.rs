@@ -10,7 +10,9 @@ use super::{
     HOST_MOUNT_REQUEST_WAIT_CLEARED_EVENT_TYPE, HOST_MOUNT_REQUEST_WAITING_EVENT_TYPE,
     PendingHostMountRequest, ResponsesContinuationState, runtime_control,
 };
-use crate::rollout::{CompactedItem, EffectRecord, EventRecord, RolloutItem, RolloutRecorder};
+use crate::rollout::{
+    CompactedItem, EffectRecord, EventRecord, RecorderOptions, RolloutItem, RolloutRecorder,
+};
 use crate::tape::ContextItem;
 
 impl AgentMachine {
@@ -272,47 +274,24 @@ impl AgentMachine {
         model: &str,
         rollouts_dir: &Path,
     ) -> anyhow::Result<Self> {
-        Self::load_from_rollout_impl(
+        Self::load_from_rollout_with_recorder_options(
             path,
             process_path,
             model,
             Some(rollouts_dir),
-            None,
-            None,
+            RecorderOptions::default(),
             true,
         )
         .await
         .map(|(machine, _)| machine)
     }
 
-    pub(crate) async fn load_from_rollout_with_recorder_cwd(
+    pub(crate) async fn load_from_rollout_with_recorder_options(
         path: &PathBuf,
         process_path: &str,
         model: &str,
         rollouts_dir: Option<&Path>,
-        rollout_cwd: Option<&Path>,
-        reasoning_effort: Option<alan_agent_protocol::ReasoningEffort>,
-        durability_required: bool,
-    ) -> anyhow::Result<(Self, Option<anyhow::Error>)> {
-        Self::load_from_rollout_impl(
-            path,
-            process_path,
-            model,
-            rollouts_dir,
-            rollout_cwd,
-            reasoning_effort,
-            durability_required,
-        )
-        .await
-    }
-
-    async fn load_from_rollout_impl(
-        path: &PathBuf,
-        process_path: &str,
-        model: &str,
-        rollouts_dir: Option<&Path>,
-        rollout_cwd: Option<&Path>,
-        reasoning_effort: Option<alan_agent_protocol::ReasoningEffort>,
+        mut options: RecorderOptions<'_>,
         durability_required: bool,
     ) -> anyhow::Result<(Self, Option<anyhow::Error>)> {
         let mut items = RolloutRecorder::load_history(path).await?;
@@ -320,6 +299,10 @@ impl AgentMachine {
             anyhow::bail!("rollout does not begin with current Agent Machine metadata");
         };
         let source_id = meta.rollout_id.clone();
+        // A replay copies the old tape. A new binding cannot claim its history.
+        if options.memory_store_id != meta.memory_store_id {
+            options.memory_store_id = None;
+        }
 
         action_evidence::rebase(&mut items, process_path)?;
 
@@ -454,23 +437,17 @@ impl AgentMachine {
         }
 
         // Semantic replay must succeed before creating replacement durable evidence.
-        let mut durability_error = match Self::new_with_recorder_options(
-            process_path,
-            model,
-            rollouts_dir,
-            rollout_cwd,
-            reasoning_effort,
-        )
-        .await
-        {
-            Ok(durable) => {
-                machine.recorder = durable.recorder;
-                machine.memory_record_id = durable.memory_record_id;
-                None
-            }
-            Err(error) if !durability_required => Some(error),
-            Err(error) => return Err(error),
-        };
+        let mut durability_error =
+            match Self::new_with_recorder_options(process_path, model, rollouts_dir, options).await
+            {
+                Ok(durable) => {
+                    machine.recorder = durable.recorder;
+                    machine.memory_record_id = durable.memory_record_id;
+                    None
+                }
+                Err(error) if !durability_required => Some(error),
+                Err(error) => return Err(error),
+            };
 
         if let Some(recorder) = machine.recorder.as_ref() {
             let mut recovered = machine

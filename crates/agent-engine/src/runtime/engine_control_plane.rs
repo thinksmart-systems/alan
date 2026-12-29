@@ -23,6 +23,7 @@ pub(super) struct AgentMachineLaunchContext<'a> {
     pub(super) process_path: &'a str,
     pub(super) agent_path: &'a str,
     pub(super) model: &'a str,
+    pub(super) memory_store_backing: Option<&'a std::path::Path>,
 }
 
 pub(super) async fn initialize_agent_machine(
@@ -34,16 +35,21 @@ pub(super) async fn initialize_agent_machine(
     request_controls: crate::ResolvedRequestControls,
 ) -> anyhow::Result<AgentMachineStartupOutcome> {
     let mut warnings = Vec::new();
-    let reasoning_effort = request_controls.reasoning_effort();
+    let options = crate::rollout::RecorderOptions {
+        cwd: rollout_cwd,
+        reasoning_effort: request_controls.reasoning_effort(),
+        memory_store_id: launch
+            .memory_store_backing
+            .map(crate::rollout::memory_store_id),
+    };
 
     let machine = if let Some(path) = recovery_rollout_path {
-        let (machine, durability_error) = AgentMachine::load_from_rollout_with_recorder_cwd(
+        let (machine, durability_error) = AgentMachine::load_from_rollout_with_recorder_options(
             path,
             launch.process_path,
             launch.model,
             rollouts_dir.map(|dir| dir.as_path()),
-            rollout_cwd,
-            reasoning_effort,
+            options,
             durability_required,
         )
         .await
@@ -62,8 +68,7 @@ pub(super) async fn initialize_agent_machine(
             launch.process_path,
             launch.model,
             rollouts_dir.map(|dir| dir.as_path()),
-            rollout_cwd,
-            reasoning_effort,
+            options,
         )
         .await
         {

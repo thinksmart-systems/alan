@@ -7,7 +7,7 @@ use alan_agent_protocol::{
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::fs;
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufWriter};
@@ -49,6 +49,9 @@ pub struct AgentMachineMeta {
     pub process_path: String,
     pub started_at: String, // ISO 8601
     pub cwd: String,
+    /// Opaque provenance for consolidation. Legacy or unbound evidence has no domain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_store_id: Option<String>,
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<alan_agent_protocol::ReasoningEffort>,
@@ -56,6 +59,19 @@ pub struct AgentMachineMeta {
 
 pub fn process_storage_key(process_path: &str) -> String {
     hex::encode(Sha256::digest(process_path.as_bytes()))
+}
+
+pub(crate) fn memory_store_id(dir: &Path) -> String {
+    let canonical = dir.canonicalize();
+    let path = canonical.as_deref().unwrap_or(dir);
+    hex::encode(Sha256::digest(path.as_os_str().as_encoded_bytes()))
+}
+
+#[derive(Default)]
+pub(crate) struct RecorderOptions<'a> {
+    pub(crate) cwd: Option<&'a Path>,
+    pub(crate) reasoning_effort: Option<alan_agent_protocol::ReasoningEffort>,
+    pub(crate) memory_store_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -244,7 +260,7 @@ fn checkpoint_record(
 }
 
 /// Persistent recorder for machine history
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct RolloutRecorder {
     writer: Arc<RolloutWriter>,
     rollout_id: String,
@@ -297,14 +313,7 @@ impl RolloutRecorder {
         model: &str,
         rollouts_dir: &std::path::Path,
     ) -> anyhow::Result<Self> {
-        Self::new_in_dir_with_cwd_and_reasoning_effort(
-            process_path,
-            model,
-            rollouts_dir,
-            None,
-            None,
-        )
-        .await
+        Self::new_in_dir_with_cwd(process_path, model, rollouts_dir, None).await
     }
 
     /// Create a new recorder under a specific rollouts directory and capture the Alan OS cwd in
@@ -326,17 +335,28 @@ impl RolloutRecorder {
         cwd: Option<&std::path::Path>,
         reasoning_effort: Option<alan_agent_protocol::ReasoningEffort>,
     ) -> anyhow::Result<Self> {
-        let rollout_id = uuid::Uuid::new_v4().to_string();
-        let rollout_path = Self::build_rollout_path_in_dir(&rollout_id, rollouts_dir).await?;
-        Self::new_with_rollout_path(
-            &rollout_id,
+        Self::new_with_options(
             process_path,
             model,
-            rollout_path,
-            cwd,
-            reasoning_effort,
+            rollouts_dir,
+            RecorderOptions {
+                cwd,
+                reasoning_effort,
+                memory_store_id: None,
+            },
         )
         .await
+    }
+
+    pub(crate) async fn new_with_options(
+        process_path: &str,
+        model: &str,
+        rollouts_dir: &Path,
+        options: RecorderOptions<'_>,
+    ) -> anyhow::Result<Self> {
+        let rollout_id = uuid::Uuid::new_v4().to_string();
+        let rollout_path = Self::build_rollout_path_in_dir(&rollout_id, rollouts_dir).await?;
+        Self::new_with_rollout_path(&rollout_id, process_path, model, rollout_path, options).await
     }
 
     async fn new_with_rollout_path(
@@ -344,18 +364,19 @@ impl RolloutRecorder {
         process_path: &str,
         model: &str,
         rollout_path: PathBuf,
-        cwd: Option<&std::path::Path>,
-        reasoning_effort: Option<alan_agent_protocol::ReasoningEffort>,
+        options: RecorderOptions<'_>,
     ) -> anyhow::Result<Self> {
         let meta = AgentMachineMeta {
             rollout_id: rollout_id.to_string(),
             process_path: process_path.to_string(),
             started_at: chrono::Utc::now().to_rfc3339(),
-            cwd: cwd
+            cwd: options
+                .cwd
                 .map(|path| path.to_string_lossy().to_string())
                 .unwrap_or_else(|| "/".to_string()),
             model: model.to_string(),
-            reasoning_effort,
+            reasoning_effort: options.reasoning_effort,
+            memory_store_id: options.memory_store_id,
         };
         // A scan can take a shared lock as soon as the .jsonl name exists.
         // Publish the locked file with its first complete record, and keep
@@ -955,16 +976,6 @@ impl RolloutRecorder {
     async fn flush_writer<W: AsyncWrite + Unpin>(writer: &mut W) -> anyhow::Result<()> {
         writer.flush().await?;
         Ok(())
-    }
-}
-
-impl Clone for RolloutRecorder {
-    fn clone(&self) -> Self {
-        Self {
-            writer: Arc::clone(&self.writer),
-            rollout_id: self.rollout_id.clone(),
-            rollout_path: self.rollout_path.clone(),
-        }
     }
 }
 

@@ -96,6 +96,7 @@ async fn test_initialize_agent_machine_from_rollout_preserves_current_process_cw
             process_path: "/proc/42",
             agent_path: "/agent/42",
             model: "gemini-2.0-flash",
+            memory_store_backing: Some(temp.path()),
         },
         Some(&rollout_path),
         Some(&recovered_rollouts),
@@ -133,6 +134,7 @@ async fn test_initialize_agent_machine_from_rollout_preserves_current_process_cw
         persisted_meta.as_ref().map(|meta| meta.cwd.as_str()),
         Some("/mnt/source/src")
     );
+    assert_eq!(persisted_meta.as_ref().unwrap().memory_store_id, None);
     assert_eq!(
         persisted_meta
             .as_ref()
@@ -148,6 +150,60 @@ async fn test_initialize_agent_machine_from_rollout_preserves_current_process_cw
 
     drop(startup);
     let _ = tokio::fs::remove_file(persisted_path).await;
+}
+
+#[tokio::test]
+async fn rollout_recovery_retains_only_a_matching_memory_store() {
+    use crate::rollout::{RolloutItem, RolloutRecorder, memory_store_id};
+    let root = TempDir::new().unwrap();
+    let rollouts = root.path().join("rollouts");
+    let first = root.path().join("private-project");
+    let alias = first.join("../private-project");
+    let other = root.path().join("other-project");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let id = memory_store_id(&first);
+    let mut source = None;
+    for (backing, expected) in [
+        (Some(first.as_path()), Some(&id)),
+        (Some(alias.as_path()), Some(&id)),
+        (Some(other.as_path()), None),
+        (None, None),
+    ] {
+        let mut startup = initialize_agent_machine(
+            AgentMachineLaunchContext {
+                process_path: "/proc/42",
+                agent_path: "/agent/42",
+                model: "mock",
+                memory_store_backing: backing,
+            },
+            source.as_ref(),
+            Some(&rollouts),
+            true,
+            None,
+            crate::ResolvedRequestControls::default(),
+        )
+        .await
+        .unwrap();
+        let path = startup.metadata.rollout_path.unwrap();
+        let history = RolloutRecorder::load_history(&path).await.unwrap();
+        let Some(RolloutItem::AgentMachineMeta(meta)) = history.first() else {
+            panic!("missing rollout header");
+        };
+        assert_eq!(meta.memory_store_id.as_ref(), expected);
+        assert!(
+            !serde_json::to_string(meta)
+                .unwrap()
+                .contains("private-project")
+        );
+        if source.is_none() {
+            startup.machine.add_user_message("source work");
+            startup.machine.flush_recorder().await.unwrap();
+            source = Some(path);
+        } else {
+            assert_eq!(startup.machine.messages()[0].text_content(), "source work");
+        }
+    }
 }
 
 #[tokio::test]
@@ -173,6 +229,7 @@ async fn selected_recovery_failure_never_creates_a_fresh_machine() {
                     process_path: "/proc/42",
                     agent_path: "/agent/42",
                     model: "mock",
+                    memory_store_backing: None,
                 },
                 Some(source),
                 Some(&output),
@@ -214,6 +271,7 @@ async fn best_effort_recovery_preserves_history_without_new_persistence() {
                     process_path: "/proc/2",
                     agent_path: "/agent/2",
                     model: "mock",
+                    memory_store_backing: None,
                 },
                 Some(path),
                 destination,

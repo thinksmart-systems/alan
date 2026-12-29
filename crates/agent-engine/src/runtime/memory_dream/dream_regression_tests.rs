@@ -21,10 +21,31 @@ use crate::llm::LlmClient;
 use crate::rollout::{AgentMachineMeta, MessageRecord, RolloutItem, RolloutMessageRole};
 use crate::tape::{ContentPart, Message, ToolRequest, ToolResponse};
 
-fn write_rollout_jsonl(path: &std::path::Path, id: &str, started_at: &str, content: &str) {
+pub(super) async fn record_for_store(
+    process: &str,
+    rollouts: &std::path::Path,
+    memory: &std::path::Path,
+) -> crate::rollout::RolloutRecorder {
+    let options = crate::rollout::RecorderOptions {
+        memory_store_id: Some(crate::rollout::memory_store_id(memory)),
+        ..Default::default()
+    };
+    crate::rollout::RolloutRecorder::new_with_options(process, "mock-model", rollouts, options)
+        .await
+        .unwrap()
+}
+
+fn write_rollout_jsonl(
+    memory_dir: Option<&std::path::Path>,
+    path: &std::path::Path,
+    id: &str,
+    started_at: &str,
+    content: &str,
+) {
     let items = [
         RolloutItem::AgentMachineMeta(AgentMachineMeta {
             rollout_id: id.to_string(),
+            memory_store_id: memory_dir.map(crate::rollout::memory_store_id),
             process_path: "/proc/1".to_string(),
             started_at: started_at.to_string(),
             cwd: "/".to_string(),
@@ -155,12 +176,14 @@ async fn dream_aborts_before_committing_state_when_persisting_proposals_fails() 
 
     let now_rfc3339 = Utc::now().to_rfc3339();
     write_rollout_jsonl(
+        Some(&memory_dir),
         &rollouts_dir.join("rollout-a.jsonl"),
         "r-order-1",
         &now_rfc3339,
         "run cargo fmt before push",
     );
     write_rollout_jsonl(
+        Some(&memory_dir),
         &rollouts_dir.join("rollout-b.jsonl"),
         "r-order-2",
         &now_rfc3339,
@@ -248,7 +271,13 @@ async fn discover_rollouts_scans_newest_first_and_skips_old_mtime_before_parsing
 
     // Write 2 recent rollouts with distinct mtimes; newest must be returned first when capped at 1.
     let older_recent = temp.path().join("rollout-01-older.jsonl");
-    write_rollout_jsonl(&older_recent, "r-older", &now_rfc, "older work");
+    write_rollout_jsonl(
+        Some(temp.path()),
+        &older_recent,
+        "r-older",
+        &now_rfc,
+        "older work",
+    );
     fs::File::options()
         .write(true)
         .open(&older_recent)
@@ -257,15 +286,52 @@ async fn discover_rollouts_scans_newest_first_and_skips_old_mtime_before_parsing
         .unwrap();
 
     let newest = temp.path().join("rollout-02-newest.jsonl");
-    write_rollout_jsonl(&newest, "r-newest", &now_rfc, "newest work");
+    write_rollout_jsonl(
+        Some(temp.path()),
+        &newest,
+        "r-newest",
+        &now_rfc,
+        "newest work",
+    );
 
     let since = now - chrono::Duration::hours(24);
-    let found =
-        discover_unconsolidated_rollouts(temp.path(), &DreamState::default(), Some(since), 1)
-            .await
-            .expect("stale corrupt file skipped by mtime and newest discovered");
+    let found = discover_unconsolidated_rollouts(
+        temp.path(),
+        temp.path(),
+        &DreamState::default(),
+        Some(since),
+        1,
+    )
+    .await
+    .expect("stale corrupt file skipped by mtime and newest discovered");
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].rollout_id, "r-newest");
+
+    let other = temp.path().join("other");
+    fs::create_dir_all(&other).unwrap();
+    let foreign = temp.path().join("foreign.jsonl");
+    write_rollout_jsonl(
+        Some(&other),
+        &foreign,
+        "r-foreign",
+        &now_rfc,
+        "unrelated work",
+    );
+    let legacy = temp.path().join("legacy.jsonl");
+    write_rollout_jsonl(None, &legacy, "r-legacy", &now_rfc, "unrelated work");
+    let state = DreamState::default();
+    assert_eq!(
+        super::sources::count_candidates(temp.path(), temp.path(), &stale_corrupt, &state),
+        2
+    );
+    let same = discover_unconsolidated_rollouts(temp.path(), temp.path(), &state, Some(since), 10)
+        .await
+        .unwrap();
+    assert_eq!(same.len(), 2);
+    assert!(
+        same.iter()
+            .all(|r| !r.rendered_text.contains("unrelated work"))
+    );
 
     // Direct eval loader resolves cited IDs from known rollout paths without scanning rollouts_dir.
     let proposal = DreamReflectionProposal {
@@ -274,7 +340,7 @@ async fn discover_rollouts_scans_newest_first_and_skips_old_mtime_before_parsing
         target_path: "system/diagnostic".into(),
         pattern_key: "direct-path".into(),
         summary: "Direct load test".into(),
-        evidence_rollouts: vec!["r-newest".into()],
+        evidence_rollouts: vec!["r-newest".into(), "r-foreign".into(), "r-legacy".into()],
         unified_diff: None,
         dimension: None,
         experience: None,
@@ -290,9 +356,18 @@ async fn discover_rollouts_scans_newest_first_and_skips_old_mtime_before_parsing
         rendered_text: String::new(),
         tool_call_count: 0,
     }];
+    let cited = load_rollout_items_for_proposals_with_known(
+        temp.path(),
+        temp.path(),
+        &[],
+        std::slice::from_ref(&proposal),
+    )
+    .await;
+    assert_eq!(cited.keys().collect::<Vec<_>>(), vec!["r-newest"]);
     let missing_dir = temp.path().join("does-not-exist");
     let loaded =
-        load_rollout_items_for_proposals_with_known(&missing_dir, &known, &[proposal]).await;
+        load_rollout_items_for_proposals_with_known(&missing_dir, temp.path(), &known, &[proposal])
+            .await;
     assert!(loaded.contains_key("r-newest"));
     assert_eq!(loaded.len(), 1);
 }

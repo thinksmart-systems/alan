@@ -12,7 +12,8 @@ use super::reflection::{
 };
 use super::{DreamAnalysisPatch, DreamBudget, DreamOrganizePlan, run_memory_dream_with_client};
 use crate::llm::LlmClient;
-use crate::rollout::{RolloutMessageRole, RolloutRecorder};
+use crate::rollout::RolloutMessageRole;
+use crate::runtime::memory_dream::dream_regression_tests::record_for_store;
 use crate::skills::{SkillContentSource, SkillScope, load_skill_from_content};
 
 fn make_candidate(
@@ -262,9 +263,7 @@ async fn passes_pending_pattern_keys_read_only_into_analyze_without_leaking_secr
     )
     .unwrap();
 
-    let rec = RolloutRecorder::new_in_dir("rollout-ctx-1", "mock-model", &rollouts_dir)
-        .await
-        .unwrap();
+    let rec = record_for_store("rollout-ctx-1", &rollouts_dir, &memory_dir).await;
     rec.record_message(RolloutMessageRole::User, Some("Reconcile ledger"), None)
         .await
         .unwrap();

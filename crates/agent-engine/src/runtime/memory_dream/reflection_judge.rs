@@ -18,10 +18,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::evidence::redact_secret_tokens;
+use crate::rollout::RolloutItem;
 use crate::rollout::decision_point_eval::{
     DecisionPoint, DecisionPointKind, extract_decision_points,
 };
-use crate::rollout::{RolloutItem, RolloutRecorder};
 
 use super::reflection::{
     DreamReflectionProposal, deterministic_decision_point_evaluator,
@@ -307,6 +307,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 /// `known_rollouts` paths directly before scanning `rollouts_dir` for any missing IDs.
 pub(super) async fn load_rollout_items_for_proposals_with_known(
     rollouts_dir: &Path,
+    memory_dir: &Path,
     known_rollouts: &[super::ExportedRollout],
     proposals: &[DreamReflectionProposal],
 ) -> BTreeMap<String, Vec<RolloutItem>> {
@@ -319,6 +320,7 @@ pub(super) async fn load_rollout_items_for_proposals_with_known(
     }
 
     let mut out = BTreeMap::new();
+    let store_id = crate::rollout::memory_store_id(memory_dir);
     let mut visited_paths = BTreeSet::new();
     for rollout in known_rollouts {
         if out.len() >= cited.len() {
@@ -328,7 +330,7 @@ pub(super) async fn load_rollout_items_for_proposals_with_known(
             continue;
         }
         visited_paths.insert(rollout.path.clone());
-        if let Some((id, items)) = load_unlocked_rollout_items(&rollout.path).await
+        if let Some((id, items)) = load_unlocked_rollout_items(&rollout.path, &store_id).await
             && cited.contains(id.as_str())
         {
             out.insert(id, items);
@@ -356,7 +358,7 @@ pub(super) async fn load_rollout_items_for_proposals_with_known(
         if out.len() >= cited.len() {
             break;
         }
-        if let Some((id, items)) = load_unlocked_rollout_items(&path).await
+        if let Some((id, items)) = load_unlocked_rollout_items(&path, &store_id).await
             && cited.contains(id.as_str())
         {
             out.insert(id, items);
@@ -365,27 +367,17 @@ pub(super) async fn load_rollout_items_for_proposals_with_known(
     out
 }
 
-async fn load_unlocked_rollout_items(path: &Path) -> Option<(String, Vec<RolloutItem>)> {
-    if super::is_rollout_writer_locked(path).unwrap_or(true) {
-        return None;
-    }
-    let items = RolloutRecorder::load_history(&path.to_path_buf())
+async fn load_unlocked_rollout_items(
+    path: &Path,
+    store_id: &str,
+) -> Option<(String, Vec<RolloutItem>)> {
+    let items = super::sources::load_for_store(path, store_id)
         .await
-        .ok()?;
-    let id = items
-        .iter()
-        .find_map(|item| match item {
-            RolloutItem::AgentMachineMeta(meta) if !meta.rollout_id.trim().is_empty() => {
-                Some(meta.rollout_id.trim().to_string())
-            }
-            _ => None,
-        })
-        .or_else(|| {
-            path.file_stem()
-                .and_then(|s| s.to_str())
-                .map(str::to_string)
-        })?;
-    Some((id, items))
+        .ok()??;
+    let RolloutItem::AgentMachineMeta(meta) = items.first()? else {
+        return None;
+    };
+    Some((meta.rollout_id.clone(), items))
 }
 
 #[cfg(test)]

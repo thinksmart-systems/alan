@@ -7,7 +7,7 @@ use alan_agent_protocol::{CompactionAttemptSnapshot, MemoryFlushAttemptSnapshot}
 
 #[cfg(test)]
 use crate::rollout::CompactedItem;
-use crate::rollout::{EffectRecord, RolloutRecorder, build_durable_tool_payload};
+use crate::rollout::{EffectRecord, RecorderOptions, RolloutRecorder, build_durable_tool_payload};
 use crate::tape::{ContextItem, ContextItemsDelta, Tape};
 
 mod context_observation;
@@ -224,19 +224,12 @@ impl AgentMachine {
         process_path: &str,
         model: &str,
         rollouts_dir: Option<&Path>,
-        rollout_cwd: Option<&Path>,
-        reasoning_effort: Option<alan_agent_protocol::ReasoningEffort>,
+        options: RecorderOptions<'_>,
     ) -> anyhow::Result<Self> {
         let rollouts_dir = rollouts_dir
             .ok_or_else(|| anyhow::anyhow!("Agent Process has no rollout store binding"))?;
-        let recorder = RolloutRecorder::new_in_dir_with_cwd_and_reasoning_effort(
-            process_path,
-            model,
-            rollouts_dir,
-            rollout_cwd,
-            reasoning_effort,
-        )
-        .await?;
+        let recorder =
+            RolloutRecorder::new_with_options(process_path, model, rollouts_dir, options).await?;
         let memory_record_id = recorder.rollout_id().to_string();
         let mut machine = Self::new();
         machine.recorder = Some(recorder);
@@ -251,7 +244,13 @@ impl AgentMachine {
         model: &str,
         rollouts_dir: &Path,
     ) -> anyhow::Result<Self> {
-        Self::new_with_recorder_options(process_path, model, Some(rollouts_dir), None, None).await
+        Self::new_with_recorder_options(
+            process_path,
+            model,
+            Some(rollouts_dir),
+            RecorderOptions::default(),
+        )
+        .await
     }
 
     /// Add a user message to the machine
@@ -574,7 +573,7 @@ impl AgentMachine {
     /// Reset in-memory session state and rotate to a fresh durable rollout when configured.
     #[tracing::instrument(
         level = "debug",
-        skip(self, rollouts_dir, rollout_cwd),
+        skip(self, rollouts_dir, options),
         fields(process_path, model)
     )]
     pub(crate) async fn reset_session(
@@ -582,8 +581,7 @@ impl AgentMachine {
         process_path: &str,
         model: &str,
         rollouts_dir: Option<&Path>,
-        rollout_cwd: Option<&Path>,
-        reasoning_effort: Option<alan_agent_protocol::ReasoningEffort>,
+        options: RecorderOptions<'_>,
     ) -> anyhow::Result<Option<RolloutRecorder>> {
         self.tape.clear();
         self.has_active_task = false;
@@ -619,14 +617,8 @@ impl AgentMachine {
         let Some(rollouts_dir) = rollouts_dir else {
             return Ok(None);
         };
-        let next_recorder = RolloutRecorder::new_in_dir_with_cwd_and_reasoning_effort(
-            process_path,
-            model,
-            rollouts_dir,
-            rollout_cwd,
-            reasoning_effort,
-        )
-        .await?;
+        let next_recorder =
+            RolloutRecorder::new_with_options(process_path, model, rollouts_dir, options).await?;
         self.memory_record_id = next_recorder.rollout_id().to_string();
         self.recorder = Some(next_recorder.clone());
         debug_assert!(

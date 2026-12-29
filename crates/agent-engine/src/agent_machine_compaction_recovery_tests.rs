@@ -35,6 +35,7 @@ fn test_load_from_rollout_restores_latest_compaction_attempt_item_when_summary_i
 
         let items = [
             RolloutItem::AgentMachineMeta(AgentMachineMeta {
+                memory_store_id: None,
                 rollout_id: "sess-compaction-attempt".to_string(),
                 process_path: "/proc/test".to_string(),
                 started_at: "2026-01-29T14:30:52Z".to_string(),
@@ -386,6 +387,7 @@ fn test_load_from_rollout_does_not_let_repersisted_linked_summary_override_newer
         };
         let items = [
             RolloutItem::AgentMachineMeta(AgentMachineMeta {
+                memory_store_id: None,
                 rollout_id: "sess-linked-summary".to_string(),
                 process_path: "/proc/test".to_string(),
                 started_at: "2026-01-29T14:30:52Z".to_string(),

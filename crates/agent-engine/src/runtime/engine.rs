@@ -289,6 +289,7 @@ fn spawn_with_prepared_runtime_environment(
                 process_path: &process_path,
                 agent_path: &agent_path,
                 model: &model,
+                memory_store_backing: runtime_config.memory_store_backing.as_deref(),
             },
             recovery_rollout_path.as_ref(),
             rollouts_dir.as_ref(),

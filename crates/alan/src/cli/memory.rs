@@ -876,11 +876,15 @@ async fn run_dream_inspect(
     let budget = DreamBudget::default();
     let since = Some(chrono::Utc::now() - chrono::Duration::days(14));
     let unconsolidated = match rollouts_dir {
-        Some(dir) if dir.is_dir() => {
-            discover_unconsolidated_rollouts(dir, &state, since, budget.max_rollouts_per_pass)
-                .await?
-                .len()
-        }
+        Some(dir) if dir.is_dir() => discover_unconsolidated_rollouts(
+            dir,
+            &domain_dir,
+            &state,
+            since,
+            budget.max_rollouts_per_pass,
+        )
+        .await?
+        .len(),
         _ => 0,
     };
     let pending_inbox = count_observed_inbox_files(&domain_dir);
