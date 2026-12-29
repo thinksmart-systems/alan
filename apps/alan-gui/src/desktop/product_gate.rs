@@ -134,15 +134,21 @@ fn project_attention_expands_read_only_and_drops_previous_project_details() {
                 "boot", "/agent/2");
             // Same Host, different scoped projects. Never copy Root's
             // unconfirmed outcome into the peer or count a digest as a request.
-            for (pid, name) in [(3, "Alpha"), (4, "Beta")] {
+            // Agent 5 predates Host binding evidence. Agent 6 has a mismatched directory.
+            for (pid, name) in [(3, "Alpha"), (4, "Beta"), (5, "Beta"), (6, "Alpha")] {
                 let path = format!("/agent/{pid}");
                 store.scoped_workstreams.with(|s| {
-                    s.push((
-                        "boot".into(),
-                        path.clone(),
-                        project(name).canonical_root_path,
-                        "governed".into(),
-                    ))
+                    s.push(crate::state::ScopedWorkstream {
+                        boot: "boot".into(),
+                        agent: path.clone(),
+                        dir: project(name).canonical_root_path,
+                        posture: "governed".into(),
+                        project_key: match pid {
+                            5 => None,
+                            6 => Some("Beta".into()),
+                            _ => Some(name.into()),
+                        },
+                    })
                 });
                 inst.snap.processes.push(crate::model::ProcessNode {
                     pid,
@@ -155,7 +161,7 @@ fn project_attention_expands_read_only_and_drops_previous_project_details() {
                     path,
                     activity: crate::model::Activity::Running,
                     requests_complete: pid == 3,
-                    requests: if pid == 4 {
+                    requests: if pid >= 4 {
                         vec![request("one")]
                     } else {
                         vec![]
@@ -233,7 +239,25 @@ fn project_attention_expands_read_only_and_drops_previous_project_details() {
             && switched.contains("Unread —"),
         "{switched}"
     );
+    // An unbind followed by a bind at the same path gives the directory a
+    // new project key. The previous Agent and pending request remain live.
     h.with_agent(move |_| {
+        store
+            .projects
+            .update(|p| p[1].project_key = "Rebound".into());
+        store.selected_project.set(Some("Rebound".into()));
+    });
+    let rebound = panel_text(&mut h, panel);
+    assert!(
+        rebound.contains("Replies —") && rebound.contains("Running —"),
+        "{rebound}"
+    );
+    h.with_agent(move |_| {
+        assert_eq!(store.project_key_for_scoped_agent("boot", "/agent/4"), None);
+        assert!(!store.has_project_boot(std::path::Path::new("/projects/Beta")));
+        assert_eq!(store.attention().len(), 5);
+        store.projects.update(|p| p[1].project_key = "Beta".into());
+        store.selected_project.set(Some("Beta".into()));
         store
             .instances
             .update(|items| items[0].snap.peers_observed = None)

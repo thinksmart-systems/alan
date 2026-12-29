@@ -47,8 +47,8 @@ impl Store {
     pub(super) fn agent_project_label(&self, boot: &str, path: &str) -> Option<String> {
         use crate::host_runner::project_label;
         let live = self.scoped_workstreams.with(|list| {
-            let (_, _, dir, _) = list.iter().find(|(b, a, _, _)| b == boot && a == path)?;
-            Some(project_label(dir))
+            let s = list.iter().find(|s| s.boot == boot && s.agent == path)?;
+            Some(project_label(&s.dir))
         });
         live.or_else(|| {
             self.restore_slots.with(|slots| {

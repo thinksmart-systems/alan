@@ -7,6 +7,11 @@ The desktop Monitor SHALL separate pending request count, Agents with unconfirme
 - **WHEN** multiple Agents have similarly titled requests and only some belong to the selected project
 - **THEN** the summary counts each distinct visible request by boot, process and request identity for that project and retains its review target
 
+#### Scenario: Project directory is unbound and bound again
+- **WHEN** the new binding occupies the same directory as an existing independent Agent
+- **THEN** only a session whose Host-reported launch key and directory match the current project contributes to its summary or is selected as its live Workstream
+- **AND** an Agent without a launch key remains accessible in the global Monitor without attributing its requests to the project
+
 #### Scenario: Inspection with missing evidence
 - **WHEN** an Agent has no current observation or its request coverage is incomplete
 - **THEN** the summary identifies the gap and keeps independently verified sources available

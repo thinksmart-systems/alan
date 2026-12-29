@@ -153,21 +153,55 @@ pub fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// A directory can be rebound while this Agent is still running. Only the
+/// launch binding can connect the live process to a current project.
+#[derive(Clone)]
+pub(crate) struct ScopedWorkstream {
+    pub boot: Key,
+    pub agent: String,
+    pub dir: PathBuf,
+    pub posture: String,
+    pub project_key: Option<String>,
+}
+
+impl ScopedWorkstream {
+    pub(crate) fn belongs_to(&self, key: &str, dir: &Path) -> bool {
+        self.project_key.as_deref() == Some(key) && same_dir(&self.dir, dir)
+    }
+
+    pub(super) fn project<'a>(
+        &self,
+        projects: &'a [ProjectRecordDto],
+    ) -> Option<&'a ProjectRecordDto> {
+        projects
+            .iter()
+            .find(|p| self.belongs_to(&p.project_key, &p.canonical_root_path))
+    }
+}
+
 pub(super) fn matched_project_for_instance_in<'a>(
     instances: &[Instance],
     projects: &'a [crate::cli_bridge::ProjectRecordDto],
+    scoped: &[ScopedWorkstream],
     key: &str,
 ) -> Option<&'a crate::cli_bridge::ProjectRecordDto> {
-    let dir = instances
-        .iter()
-        .find(|i| i.key() == key)
-        .and_then(|i| i.project_dir.as_ref())?;
+    let i = instances.iter().find(|i| i.key() == key)?;
+    let agent = i.agent_path();
+    if let Some(s) = scoped.iter().find(|s| s.boot == key && s.agent == agent) {
+        return s.project(projects);
+    }
+    let dir = i.project_dir.as_ref()?;
     projects
         .iter()
         .find(|p| same_dir(&p.canonical_root_path, dir))
 }
 
 pub(super) fn upsert_bound_project_in(list: &mut Vec<ProjectRecordDto>, bound: ProjectRecordDto) {
+    // A bind response precedes the async refresh. Retire any previous owner
+    // before select_project can look for a live Agent at this directory.
+    list.retain(|p| {
+        p.project_key == bound.project_key || p.canonical_root_path != bound.canonical_root_path
+    });
     if let Some(existing) = list.iter_mut().find(|p| p.project_key == bound.project_key) {
         existing.canonical_root_path = bound.canonical_root_path;
         if bound.grant_ref.is_some() {

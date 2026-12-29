@@ -21,8 +21,8 @@ fn belongs(store: Store, project: &ProjectRecordDto, i: &Instance, row: &AgentEn
     if let Some(matches) = store.scoped_workstreams.with(|scopes| {
         scopes
             .iter()
-            .find(|(boot, agent, _, _)| boot == i.key() && agent == path)
-            .map(|(_, _, dir, _)| same_dir(dir, &project.canonical_root_path))
+            .find(|s| s.boot == i.key() && s.agent == *path)
+            .map(|s| s.belongs_to(&project.project_key, &project.canonical_root_path))
     }) {
         return matches;
     }
@@ -33,15 +33,14 @@ fn belongs(store: Store, project: &ProjectRecordDto, i: &Instance, row: &AgentEn
     if !i.snap.root_known || path != &i.snap.root_agent || i.ephemeral {
         return false;
     }
-    if let Some(root) = &i.snap.project_root {
-        return root.boot_id == i.key()
+    i.snap.project_root.as_ref().is_some_and(|root| {
+        root.boot_id == i.key()
             && *path == format!("/agent/{}", root.root_pid)
-            && root.project_key == project.project_key;
-    }
-    !i.candidate.is_canonical()
-        && i.project_dir
-            .as_ref()
-            .is_some_and(|dir| same_dir(dir, &project.canonical_root_path))
+            && root.project_key == project.project_key
+            && i.project_dir
+                .as_ref()
+                .is_none_or(|dir| same_dir(dir, &project.canonical_root_path))
+    })
 }
 
 fn summarize(store: Store, project: &ProjectRecordDto, rows: &[AgentEntry]) -> Summary {
