@@ -56,13 +56,24 @@ pub(super) fn child_mount(path: &str) -> bool {
 }
 
 async fn spawn_child(shell: &alan_shell::Shell, root: Pid) -> String {
-    spawn_with_mounts(shell, root, child_mount).await
+    spawn_with_mounts(shell, root, child_mount, child_request()).await
+}
+
+fn child_request() -> Value {
+    json!({
+        "initial_task":"a child must not obtain a fresh parent allowance",
+        "spawn":{
+            "target":{"kind":"definition_descriptor","descriptor":"agent-definition"},
+            "launch":{"task":"check the parent budget"}, "handles":[]
+        }
+    })
 }
 
 async fn spawn_with_mounts(
     shell: &alan_shell::Shell,
     root: Pid,
     retain: fn(&str) -> bool,
+    request: Value,
 ) -> String {
     let descriptors: Value = serde_json::from_slice(
         &shell
@@ -83,15 +94,9 @@ async fn spawn_with_mounts(
         })
         .collect();
     let generation = shell.stat(&namespace_path).await.unwrap().qid.version;
-    let request = json!({
-        "initial_task":"a child must not obtain a fresh parent allowance",
-        "spawn":{
-            "target":{"kind":"definition_descriptor","descriptor":"agent-definition"},
-            "launch":{"task":"check the parent budget"}, "handles":[]
-        }
-    });
     let exec = json!({
         "executable":"/bin/alan-agent", "args":[request.to_string()],
+        "link_parent":request.get("async_workstream_lease").is_some(),
         "descriptors":{(descriptor.clone()):descriptors[&descriptor]},
         "namespace":{"generation":generation,"mounts":mounts}
     })
@@ -166,12 +171,29 @@ async fn agent_executable_cannot_start_without_or_escape_its_parent_task_budget(
     tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
         .await
         .unwrap();
-    let broad = spawn_with_mounts(&shell, manager.root_pid(), |path| {
-        !path.starts_with("/memory")
-    })
+    let broad = spawn_with_mounts(
+        &shell,
+        manager.root_pid(),
+        |path| !path.starts_with("/memory"),
+        child_request(),
+    )
     .await;
     let denied = String::from_utf8(child_output(&shell, &broad).await).unwrap();
     assert!(denied.contains("service outside its allowlist"), "{denied}");
+    // The parent has a live budget. A role and a Workstream name do not
+    // grant an independent budget or the right to delegate Workers.
+    let mut forged = child_request();
+    forged["spawn"]["target"] = json!({"kind":"ad_hoc_subagent","role":"coordinator"});
+    forged["spawn"]["runtime_overrides"] = json!({"read_only":true});
+    forged["workstream_name"] = json!("alpha");
+    forged["async_workstream_lease"] = json!("forged");
+    let pid = spawn_with_mounts(&shell, manager.root_pid(), child_mount, forged).await;
+    let denial = String::from_utf8(child_output(&shell, &pid).await).unwrap();
+    assert!(
+        denial.contains("async workstream lease is invalid"),
+        "{denial}"
+    );
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
     let pid = spawn_child(&shell, manager.root_pid()).await;
     let output = child_output(&shell, &pid).await;
     gate.release.notify_one();

@@ -365,6 +365,9 @@ pub(super) fn subagent_arguments_json(request: &SubagentSpawnRequest) -> Value {
     if request.background {
         arguments["background"] = json!(true);
     }
+    if request.coordinator {
+        arguments["coordinator"] = json!(true);
+    }
     if let Some(write_mode) = request.write_mode {
         arguments["write_mode"] = json!(match write_mode {
             WorkstreamWriteMode::ReadOnly => "read_only",

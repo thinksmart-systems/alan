@@ -296,40 +296,37 @@ pub(super) async fn prepare_workstream_launch(
             "Selected work is no longer available at that read-only checkpoint.",
         ));
     }
-    if create_only || existing.is_some() {
-        // Another boot may have accepted and even archived this request
-        // since the initial admission check. Never overwrite its evidence.
-        if create_only && existing.is_some() {
+    // Even a first launch uses the binding captured at Root startup. The
+    // user could have unbound the project or changed its grant since then.
+    // Another boot may have accepted and even archived this request
+    // since the initial admission check. Never overwrite its evidence.
+    if create_only && existing.is_some() {
+        return Err(prelaunch_err(
+            "workstream_exists",
+            "This creation identity already has a Workstream.",
+        ));
+    }
+    let bound = crate::load_project_binding(&store.projects_root, &store.project_key)
+        .map_err(|e| prelaunch_err("workstream_store_error", e.to_string()))?;
+    let bound = bound
+        .filter(|b| {
+            b.version == crate::runtime::PROJECT_BINDING_VERSION && b.grant_ref == store.grant_ref
+        })
+        .ok_or_else(|| prelaunch_err("project_not_bound", "Project changed before dispatch."))?;
+    if explicit {
+        let mount = runtime
+            .tool_execution()
+            .read_only_project_mount(&bound)
+            .map_err(|_| prelaunch_err("project_not_bound", "Project grant unavailable."))?;
+        if mount.as_slice() != request.host_mounts
+            || mount.as_ref().map(|m| &m.target) != request.cwd.as_ref()
+        {
             return Err(prelaunch_err(
-                "workstream_exists",
-                "This creation identity already has a Workstream.",
+                "project_not_bound",
+                "Project changed before dispatch.",
             ));
         }
-        let bound = crate::load_project_binding(&store.projects_root, &store.project_key)
-            .map_err(|e| prelaunch_err("workstream_store_error", e.to_string()))?;
-        let bound = bound
-            .filter(|b| {
-                b.version == crate::runtime::PROJECT_BINDING_VERSION
-                    && b.grant_ref == store.grant_ref
-            })
-            .ok_or_else(|| {
-                prelaunch_err("project_not_bound", "Project changed before dispatch.")
-            })?;
-        if explicit {
-            let mount = runtime
-                .tool_execution()
-                .read_only_project_mount(&bound)
-                .map_err(|_| prelaunch_err("project_not_bound", "Project grant unavailable."))?;
-            if mount.as_slice() != request.host_mounts
-                || mount.as_ref().map(|m| &m.target) != request.cwd.as_ref()
-            {
-                return Err(prelaunch_err(
-                    "project_not_bound",
-                    "Project changed before dispatch.",
-                ));
-            }
-            revalidate_live_task_budget(runtime).await?;
-        }
+        revalidate_live_task_budget(runtime).await?;
     }
     if let Some(existing) = existing {
         match existing.state {

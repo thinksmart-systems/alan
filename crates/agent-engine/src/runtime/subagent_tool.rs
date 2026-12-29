@@ -146,6 +146,7 @@ impl ActionProgressTracker {
 /// Parsed arguments for an ad-hoc `spawn_subagent` virtual tool call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::runtime) struct SubagentSpawnRequest {
+    pub(in crate::runtime) coordinator: bool,
     pub(in crate::runtime) role: String,
     pub(in crate::runtime) task: String,
     pub(in crate::runtime) model: Option<String>,
@@ -181,6 +182,10 @@ pub(super) fn spawn_subagent_tool_definition() -> ToolDefinition {
         parameters: json!({
             "type": "object",
             "properties": {
+                "coordinator": {
+                    "type": "boolean",
+                    "description": "Opt in only for a named project Workstream with background=true. Its Agent may delegate up to four foreground read-only checks within its own budget."
+                },
                 "role": {
                     "type": "string",
                     "description": "Concise single-line role name for the subagent (for example researcher, reviewer, verifier).",
@@ -277,7 +282,7 @@ pub(super) fn spawn_subagent_tool_definition() -> ToolDefinition {
                 },
                 "evidence_refs": {
                     "type": "array",
-                    "description": "Up to 4 parent-owned child_run_id, action_id, stream_name, or rollout_ref pointers whose retained raw output is projected read-only into the child instead of lossy summaries.",
+                    "description": "Up to 4 parent-owned references to retained action output. Prefer child_run_id or action_id to a reusable stream_name. Also accepts rollout_ref. Missing output or more than 4000 characters per reference or 12000 combined prevents launch.",
                     "maxItems": MAX_EVIDENCE_REFS,
                     "uniqueItems": true,
                     "items": {"type": "string", "minLength": 1, "maxLength": MAX_EVIDENCE_REF_CHARS}
@@ -315,6 +320,38 @@ pub(in crate::runtime) fn default_subagent_spawn_fn() -> SubagentSpawnFn {
             controller.join_until_cancelled(&cancel).await
         })
     })
+}
+
+const WORKER_FIELDS: &[&str] = &[
+    "role",
+    "task",
+    "read_only",
+    "host_mounts",
+    "cwd",
+    "timeout_secs",
+    "evidence_refs",
+];
+
+pub(super) fn worker_tool_definition() -> ToolDefinition {
+    let mut tool = spawn_subagent_tool_definition();
+    tool.description = "Delegate one foreground read-only check. Use at most four Workers per Workstream execution. Pass explicit read-only mounts or evidence_refs from earlier Workers. Verify results against the original objective before reporting.".into();
+    if let Some(properties) = tool.parameters["properties"].as_object_mut() {
+        properties.retain(|key, _| WORKER_FIELDS.contains(&key.as_str()));
+    }
+    tool.parameters["properties"]["read_only"] = json!({"type": "boolean", "enum": [true]});
+    tool.parameters["properties"]["host_mounts"]["items"]["properties"]["access"]["enum"] =
+        json!(["read_only"]);
+    tool.parameters["required"] = json!(["role", "task", "read_only"]);
+    tool
+}
+
+fn worker_request(arguments: &Value) -> bool {
+    arguments["read_only"] == true
+        && arguments.as_object().is_some_and(|fields| {
+            fields
+                .keys()
+                .all(|key| WORKER_FIELDS.contains(&key.as_str()))
+        })
 }
 
 pub(in crate::runtime) fn parse_subagent_spawn_request(
@@ -398,6 +435,14 @@ pub(in crate::runtime) fn parse_subagent_spawn_request(
         None | Some(Value::Null) => false,
         Some(value) => value.as_bool()?,
     };
+    let coordinator = match arguments.get("coordinator") {
+        None | Some(Value::Null) => false,
+        Some(value) => value.as_bool()?,
+    };
+    if coordinator && (!background || stream_name.is_none() || arguments.get("fork_from").is_some())
+    {
+        return None;
+    }
     let write_mode = match arguments.get("write_mode") {
         None | Some(Value::Null) => None,
         Some(value) => match value.as_str()?.trim() {
@@ -418,6 +463,7 @@ pub(in crate::runtime) fn parse_subagent_spawn_request(
     let evidence_refs = parse_evidence_refs(arguments)?;
     let goal_ref = parse_goal_ref(arguments)?;
     Some(SubagentSpawnRequest {
+        coordinator,
         role,
         task,
         model,
@@ -740,6 +786,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn coordination_is_explicit_and_worker_fields_are_narrower_than_root() {
+        let mut root = json!({"role":"coordinator","task":"Check release","read_only":false});
+        assert!(!parse_subagent_spawn_request(&root).unwrap().coordinator);
+        root["coordinator"] = json!(true);
+        assert!(parse_subagent_spawn_request(&root).is_none());
+        root["background"] = json!(true);
+        assert!(parse_subagent_spawn_request(&root).is_none());
+        root["stream_name"] = json!("release");
+        let request = parse_subagent_spawn_request(&root).unwrap();
+        assert!(request.coordinator);
+        assert_eq!(commit::subagent_arguments_json(&request), root);
+        let worker = json!({"role":"reviewer","task":"Check evidence","read_only":true,
+            "evidence_refs":["/agent/42"]});
+        assert!(worker_request(&worker));
+        let schema = worker_tool_definition().parameters;
+        for field in [
+            "stream_name",
+            "background",
+            "model",
+            "coordinator",
+            "allowed_mounts",
+            "goal_ref",
+            "read_memory",
+            "write_mode",
+        ] {
+            assert!(schema["properties"].get(field).is_none());
+            let mut invalid = worker.clone();
+            invalid[field] = json!(true);
+            assert!(!worker_request(&invalid), "{field}");
+        }
+        assert!(!worker_request(
+            &json!({"role":"r","task":"x","read_only":false})
+        ));
+    }
+
+    #[test]
     fn parse_subagent_spawn_request_validates_fields_and_mounts() {
         let req = parse_subagent_spawn_request(&json!({
             "role": "researcher",
@@ -781,6 +863,7 @@ mod tests {
     #[test]
     fn read_only_subagent_rejects_read_write_host_mounts() {
         let req = SubagentSpawnRequest {
+            coordinator: false,
             role: "reviewer".to_string(),
             task: "Inspect".to_string(),
             model: None,
@@ -811,6 +894,7 @@ mod tests {
     #[test]
     fn subagent_without_mounts_defaults_cwd_to_root() {
         let req = SubagentSpawnRequest {
+            coordinator: false,
             role: "planner".to_string(),
             task: "Draft checklist".to_string(),
             model: None,

@@ -52,6 +52,10 @@ where
         return Ok(VirtualToolOutcome::EndTurn);
     }
 
+    if state.environment.task_budget_binding.is_worker() && tool_call.name != "update_plan" {
+        // Also enforce the leaf tool surface when a provider emits a hidden call.
+        return Ok(VirtualToolOutcome::NotVirtual);
+    }
     match tool_call.name.as_str() {
         "request_confirmation" => {
             let runtime = agent_interaction_runtime(state);

@@ -516,7 +516,11 @@ impl AgentRuntimeService {
         launch.namespace.replace_mount(
             "/mnt/host-mount",
             InProcessTransport::new(self.host_mount.file_server_for_process(pid.as_u64())),
-            Access::ReadWrite,
+            if launch.template.task_budget_binding.is_worker() {
+                Access::ReadOnly
+            } else {
+                Access::ReadWrite
+            },
         );
         if self.connection.has_profile(&launch.template.llm_connection) {
             self.connection

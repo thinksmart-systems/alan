@@ -185,6 +185,7 @@ fn synthetic_registration(
     let pid_string = pid.to_string();
     let kind = PreparedSubagent {
         request: SubagentSpawnRequest {
+            coordinator: false,
             role: "researcher".to_string(),
             task: "Inspect crate".to_string(),
             model: None,
@@ -788,6 +789,7 @@ async fn stream_driven_quiescence_handles_paused_child_and_wakes_on_proc_wait() 
 
     let kind = PreparedSubagent {
         request: SubagentSpawnRequest {
+            coordinator: false,
             role: "worker".to_string(),
             task: "Long stream-watched work".to_string(),
             model: None,

@@ -19,6 +19,45 @@ pub(super) fn child_template(
     request: &AgentExecutableRequest,
 ) -> Result<RootAgentTemplate> {
     let spec = &request.spawn;
+    let budget = &parent.task_budget_binding;
+    let root_spawn = parent
+        .process
+        .agent_config
+        .runtime_config
+        .ad_hoc_subagent_spawn_enabled;
+    ensure!(!budget.is_worker(), "Workers cannot launch Agent Processes");
+    let task_budget_binding = if budget.coordinator().is_some() {
+        ensure!(
+            matches!(spec.target, SpawnTarget::AdHocSubagent { .. })
+                && request.async_workstream_lease.is_none()
+                && request.workstream_name.is_none()
+                && spec.runtime_overrides.read_only
+                && invocation.exec.link_parent,
+            "coordinators can only delegate linked foreground read-only Workers"
+        );
+        budget.child_for_worker(&serde_json::to_vec(&invocation.exec)?)?
+    } else if let Some(lease_id) = request.async_workstream_lease.as_deref() {
+        ensure!(
+            root_spawn,
+            "only Root Agent Process may launch async workstreams"
+        );
+        let child = budget.child_for_async_workstream(lease_id)?;
+        if let Some(stream) = child.coordinator() {
+            ensure!(
+                request.workstream_name.as_deref() == Some(stream)
+                    && matches!(spec.target, SpawnTarget::AdHocSubagent { .. })
+                    && invocation.exec.link_parent,
+                "coordinator requires a linked launch of the admitted Workstream"
+            );
+        }
+        child
+    } else {
+        ensure!(
+            root_spawn || !matches!(spec.target, SpawnTarget::AdHocSubagent { .. }),
+            "ad-hoc child launch requires Root or an authorized coordinator"
+        );
+        budget.child()?
+    };
     ensure!(
         !spec.runtime_overrides.read_only
             || spec
@@ -179,22 +218,6 @@ pub(super) fn child_template(
         .filter_map(|(path, _)| path.strip_prefix("/bin/").map(str::to_string))
         .filter(|name| name != "alan-agent" && name != "q")
         .collect::<Vec<_>>();
-    let task_budget_binding = match request.async_workstream_lease.as_deref() {
-        Some(lease_id) => {
-            ensure!(
-                parent
-                    .process
-                    .agent_config
-                    .runtime_config
-                    .ad_hoc_subagent_spawn_enabled,
-                "only Root Agent Process may launch async workstreams"
-            );
-            parent
-                .task_budget_binding
-                .child_for_async_workstream(lease_id)?
-        }
-        None => parent.task_budget_binding.child()?,
-    };
     Ok(RootAgentTemplate {
         goal: super::artifacts::GoalBinding::from_parent(parent, request),
         project: None,

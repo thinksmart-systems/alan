@@ -546,9 +546,67 @@ async fn an_exhausted_ancestor_refuses_even_while_paused() {
 }
 
 #[tokio::test]
+async fn coordinator_worker_is_bound_to_one_launch_and_charged_to_the_workstream() {
+    let root = TaskBudgetBinding::default();
+    let grant = || Some(("alpha", Some("goal rev 3".to_owned())));
+    assert!(root.authorize_async_workstream(grant()).await.is_err());
+    let root_turn = start(&root, "root", limits(10, 8, 8)).await;
+    let lease = root
+        .authorize_async_workstream(grant())
+        .await
+        .unwrap()
+        .unwrap();
+    let owner = root.child_for_async_workstream(&lease.id).unwrap();
+    root_turn.finish_foreground().await.unwrap();
+    assert_eq!(owner.coordinator(), Some("alpha"));
+    assert_eq!(owner.owner_objective(), Some("goal rev 3"));
+    let budget = start(&owner, "stream", limits(10, 8, 2)).await;
+    assert!(owner.child().is_err());
+    assert!(owner.authorize_async_workstream(None).await.is_err());
+    let exec = b"read-only linked Worker";
+    assert!(root.child_for_worker(exec).is_err());
+    owner.authorize_worker(exec).unwrap();
+    assert!(owner.child_for_worker(b"altered mount").is_err());
+    let leaf = owner.child_for_worker(exec).unwrap();
+    assert!(owner.child_for_worker(exec).is_err());
+    assert!(leaf.is_worker() && leaf.coordinator().is_none());
+    let worker = start(&leaf, "check", limits(10, 8, 8)).await;
+    assert!(leaf.child().is_err());
+    assert!(leaf.authorize_worker(exec).is_err());
+    assert!(leaf.authorize_async_workstream(grant()).await.is_err());
+    worker.reserve(Admission::Model).await.unwrap();
+    assert_eq!(budget.snapshot().await.model_calls, 1);
+    assert_eq!(root_turn.snapshot().await.model_calls, 0);
+    assert_eq!(worker.snapshot().await.parent_tasks, ["stream"]);
+    for _ in 1..4 {
+        owner.authorize_worker(exec).unwrap();
+        owner.child_for_worker(exec).unwrap();
+    }
+    assert!(owner.authorize_worker(exec).is_err());
+    budget.reserve(Admission::Model).await.unwrap();
+    let stop = worker.reserve(Admission::Model).await.unwrap_err();
+    assert_eq!(
+        stop.downcast_ref::<InheritedExhaustion>()
+            .unwrap()
+            .ancestor_task_id,
+        "stream"
+    );
+    assert_eq!(worker.snapshot().await.model_calls, 1);
+    root.process_exited();
+    assert!(leaf.process_stop.is_cancelled());
+    assert!(worker.reserve(Admission::Tool).await.is_err());
+}
+
+#[tokio::test]
 async fn async_workstream_lease_is_single_use_and_stays_bound_to_parent_process_stop() {
     let binding = TaskBudgetBinding::default();
-    assert_eq!(binding.authorize_async_workstream().await.unwrap(), None);
+    assert!(
+        binding
+            .authorize_async_workstream(None)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(binding.child_for_async_workstream("forged").is_err());
 
     let mut parent = TaskBudget::start("root-turn".into(), limits(10, 8, 8), None)
@@ -556,14 +614,25 @@ async fn async_workstream_lease_is_single_use_and_stays_bound_to_parent_process_
         .unwrap();
     binding.bind(&mut parent).await.unwrap();
 
+    let unused = binding
+        .authorize_async_workstream(Some(("unused", None)))
+        .await
+        .unwrap()
+        .unwrap();
+    let abandoned = unused.id.clone();
+    drop(unused);
+    assert!(binding.child_for_async_workstream(&abandoned).is_err());
+
     let lease = binding
-        .authorize_async_workstream()
+        .authorize_async_workstream(None)
         .await
         .unwrap()
         .expect("active bound budget mints a lease");
-    let child_binding = binding.child_for_async_workstream(&lease).unwrap();
+    let child_binding = binding.child_for_async_workstream(&lease.id).unwrap();
+    assert!(child_binding.coordinator().is_none());
+    assert!(child_binding.child_for_worker(b"forged").is_err());
     assert!(
-        binding.child_for_async_workstream(&lease).is_err(),
+        binding.child_for_async_workstream(&lease.id).is_err(),
         "lease must be single-use"
     );
 

@@ -109,6 +109,7 @@ pub(super) async fn env_with_static_runner(
 fn sample_triage_subagent(stream_name: &str, background: bool) -> PreparedSubagent {
     PreparedSubagent {
         request: SubagentSpawnRequest {
+            coordinator: false,
             role: "triage".to_string(),
             task: format!("Inspect {stream_name}"),
             read_only: true,
