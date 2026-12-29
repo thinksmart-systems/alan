@@ -72,6 +72,10 @@ verify-fast base="":
         node scripts/verify-changed.mjs
     fi
 
+# Run local flagship heterogeneous blind review
+blind-review *args:
+    node scripts/blind-review.mjs {{args}}
+
 # Run OpenSpec guard fixtures, current-surface checks, and strict validation
 openspec-check:
     bash scripts/test-openspec-current-surfaces.sh
