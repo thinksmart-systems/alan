@@ -316,7 +316,7 @@ pub fn AlanIosApp() -> impl IntoElement {
                 s.host_label.clone(),
                 s.transport_state.clone(),
                 s.update_status.clone(),
-                s.status_banner.clone(),
+                s.pairing_status.clone().or_else(|| s.status_banner.clone()),
                 s.installed_version.clone(),
             )
         })

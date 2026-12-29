@@ -165,6 +165,7 @@ impl AlanIosController {
             focused_yield_id: self.focused_yield_id.clone(),
             snapshot: self.snapshot.clone(),
             tape_by_agent: self.tape_by_agent.clone(),
+            pairing_status: None,
             pairing_token_draft: self.pairing_token_draft.clone(),
             yield_drafts: self.yield_drafts.clone(),
             guidance_drafts: self.guidance_drafts.clone(),

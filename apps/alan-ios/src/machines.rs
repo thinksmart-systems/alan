@@ -256,6 +256,7 @@ impl Machines {
             | UiAction::InstallUpdate => (self.live.first().unwrap_or(&self.spare).send)(action),
             _ => {
                 if let Some(active) = self.live.first() {
+                    self.error = None;
                     (active.send)(action)
                 }
             }
@@ -272,7 +273,8 @@ impl Machines {
         if pairing.transport_state == TransportState::Connecting {
             s.transport_state = TransportState::Connecting;
         }
-        if let Some(error) = self.error.as_ref().or(pairing.status_banner.as_ref()) {
+        s.pairing_status.clone_from(&pairing.status_banner);
+        if let Some(error) = &self.error {
             s.status_banner = Some(error.clone());
         }
         if self.live.len() > 1 {

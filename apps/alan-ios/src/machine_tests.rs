@@ -123,14 +123,17 @@ async fn migration_simultaneous_progress_scoped_writes_wake_and_forget() {
         .await;
     let old = machines::scoped(&phone.tx, initial.selection);
     old(UiAction::UpdateCaptureDraft("cloud draft".into()));
-    phone.until(|s| s.capture_draft == "cloud draft").await;
+    let draft = phone.until(|s| s.capture_draft == "cloud draft").await;
     old(UiAction::PairWithToken("bad".into()));
-    phone
+    let failed = phone
         .until(|s| {
-            matches!(s.transport_state, TransportState::Connected { .. })
-                && s.status_banner.is_some()
+            s.pairing_status
+                .as_deref()
+                .is_some_and(|msg| msg.contains("pairing token"))
         })
         .await;
+    assert_eq!(failed.status_banner, draft.status_banner);
+    assert_eq!(failed.transport_state, draft.transport_state);
     old(token(b));
     let s = phone.until(both).await;
     assert_ne!(s.machines[0].label, s.machines[1].label);
