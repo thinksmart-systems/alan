@@ -1,6 +1,6 @@
 use super::Worker;
 use crate::{
-    ap_model::{TitleSource, WorkstreamActivity, WorkstreamSummary},
+    ap_model::WorkstreamActivity,
     controller::UiAction,
     remote_client::TransportState,
     views::{ActionCallback, MobileUiState, ThemePalette, hstack, vstack},
@@ -32,18 +32,6 @@ pub(crate) struct MachineRow {
     pub(crate) label: String,
     pub(crate) status: MachineStatus,
     pub(crate) progress: Vec<(bool, String)>,
-}
-
-pub(crate) fn row_title(ws: &WorkstreamSummary, peers: &[WorkstreamSummary]) -> String {
-    if ws.title_source != TitleSource::Root
-        && peers
-            .iter()
-            .any(|other| other.pid != ws.pid && other.title == ws.title)
-    {
-        format!("#{} · {}", ws.pid, ws.title)
-    } else {
-        ws.title.clone()
-    }
 }
 
 impl MachineRow {
@@ -92,7 +80,7 @@ impl MachineRow {
                     needs,
                     format!(
                         "{cue}{} · {summary}",
-                        row_title(ws, &state.snapshot.workstreams)
+                        ws.display_title(&state.snapshot.workstreams)
                     ),
                 ));
             }

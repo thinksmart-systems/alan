@@ -775,21 +775,34 @@ impl AlanIosController {
         self.record_submission(agent_path, guidance, edge, result)
     }
 
+    fn record_control(&mut self, path: &str, verb: &str, event: &str, revision: Option<u64>) {
+        let streams = &self.snapshot.workstreams;
+        let name = streams
+            .iter()
+            .find(|ws| ws.agent_path == path)
+            .map(|ws| ws.display_title(streams))
+            .unwrap_or_else(|| "the workstream".into());
+        let label = format!("{event} {name}");
+        let revision = revision
+            .map(|value| format!(" {value}"))
+            .unwrap_or_default();
+        self.tape_seq += 1;
+        self.push_tape_entry(
+            path,
+            TapeEntry::Steps {
+                id: format!("{verb}-{}", self.tape_seq),
+                label: label.clone(),
+                items: vec![format!("{path}/machine/ctl -> {verb}{revision}")],
+            },
+        );
+        self.last_status = Some(label);
+    }
+
     /// Interrupt a running Workstream via `machine/ctl`.
     pub async fn interrupt_workstream(&mut self, agent_path: &str) -> Result<()> {
         let client = self.ap_client()?;
         client.interrupt_workstream(agent_path).await?;
-        self.tape_seq += 1;
-        let step_id = format!("interrupt-{}", self.tape_seq);
-        self.push_tape_entry(
-            agent_path,
-            TapeEntry::Steps {
-                id: step_id,
-                label: "Run interrupted".to_string(),
-                items: vec![format!("{agent_path}/machine/ctl -> interrupt")],
-            },
-        );
-        self.last_status = Some(format!("Interrupted {agent_path}"));
+        self.record_control(agent_path, "interrupt", "You interrupted", None);
         Ok(())
     }
 
@@ -812,20 +825,12 @@ impl AlanIosController {
         client
             .takeover_workstream(agent_path, delegation.revision)
             .await?;
-        self.tape_seq += 1;
-        let step_id = format!("takeover-{}", self.tape_seq);
-        self.push_tape_entry(
+        self.record_control(
             agent_path,
-            TapeEntry::Steps {
-                id: step_id,
-                label: "Human takeover active".to_string(),
-                items: vec![format!(
-                    "{agent_path}/machine/ctl -> takeover {}",
-                    delegation.revision
-                )],
-            },
+            "takeover",
+            "You took over",
+            Some(delegation.revision),
         );
-        self.last_status = Some(format!("Took over {agent_path}"));
         Ok(())
     }
 
@@ -848,20 +853,12 @@ impl AlanIosController {
         client
             .handback_workstream(agent_path, delegation.revision)
             .await?;
-        self.tape_seq += 1;
-        let step_id = format!("handback-{}", self.tape_seq);
-        self.push_tape_entry(
+        self.record_control(
             agent_path,
-            TapeEntry::Steps {
-                id: step_id,
-                label: "Handed back to delegate".to_string(),
-                items: vec![format!(
-                    "{agent_path}/machine/ctl -> handback {}",
-                    delegation.revision
-                )],
-            },
+            "handback",
+            "You handed back",
+            Some(delegation.revision),
         );
-        self.last_status = Some(format!("Handed back {agent_path}"));
         Ok(())
     }
 

@@ -141,10 +141,7 @@ async fn migration_simultaneous_progress_scoped_writes_wake_and_forget() {
     let during = phone.until(|s| s.pairing_in_progress).await;
     assert_eq!(during.host_label, initial.host_label);
     assert_eq!(during.transport_state, initial.transport_state);
-    assert_eq!(
-        during.pairing_action_state(),
-        (String::new(), TransportState::Connecting)
-    );
+    assert_eq!(during.pairing_action_state(), (true, true));
     let s = phone.until(both).await;
     assert!(!s.pairing_in_progress);
     assert_ne!(s.machines[0].label, s.machines[1].label);
@@ -374,4 +371,54 @@ async fn same_verb_from_an_old_menu_cannot_take_over_a_new_delegation() {
     );
     assert!(state.status_banner.unwrap().contains("Control changed"));
     assert_eq!(fixture.shell().cat(ctl).await.unwrap(), before);
+}
+
+#[tokio::test]
+async fn control_history_records_past_actions_and_receipts_name_the_workstream() {
+    let fixture = InMemoryRemoteFixture::new(&id()).await;
+    let mut controller = AlanIosController::new(
+        Arc::new(HostStubPlatform::default()),
+        fixture.clone(),
+        "Test",
+        None,
+    );
+    controller.set_paired_host(paired_host_for(&fixture.peer_id));
+    controller.connect_or_reattach().await.unwrap();
+    let path = "/agent/200";
+    controller.takeover_workstream(path).await.unwrap();
+    assert_eq!(
+        controller.ui_state().status_banner.as_deref(),
+        Some("You took over Alan iOS M3")
+    );
+    fixture
+        .shell()
+        .write("/agent/200/machine/delegation", b"held 43")
+        .await
+        .unwrap();
+    controller.refresh().await.unwrap();
+    controller.handback_workstream(path).await.unwrap();
+    assert_eq!(
+        fixture.shell().cat("/agent/200/machine/ctl").await.unwrap(),
+        b"handback 43"
+    );
+    let state = controller.ui_state();
+    assert_eq!(
+        state.status_banner.as_deref(),
+        Some("You handed back Alan iOS M3")
+    );
+    let receipts: Vec<_> = state.tape_by_agent[path]
+        .iter()
+        .filter_map(|entry| match entry {
+            crate::ap_model::TapeEntry::Steps { id, label, .. }
+                if id.starts_with("takeover-") || id.starts_with("handback-") =>
+            {
+                Some(label.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        receipts,
+        ["You took over Alan iOS M3", "You handed back Alan iOS M3"]
+    );
 }
