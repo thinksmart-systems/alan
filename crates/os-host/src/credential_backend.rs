@@ -32,13 +32,13 @@ use crate::secret_store::SECRET_STORE_FILE_NAME;
 const SECRET_ENC_FILE_NAME: &str = "secrets.enc";
 const SECRET_CRED_FILE_NAME: &str = "secrets.cred";
 const ENVELOPE_VERSION: u16 = 1;
+const SYSTEMD_CREDS_DOC_VERSION: u16 = 1;
 const ENVELOPE_CIPHER: &str = "aes-256-gcm";
 const ENVELOPE_AAD_PREFIX: &str = "alan-secret-store";
 const KEY_DERIVATION_DOMAIN: &[u8] = b"alan-secret-store-key-v1\0";
 const MIN_KEY_MATERIAL_BYTES: usize = 32;
 const MAX_KEY_FILE_BYTES: usize = 64 * 1024;
 const MAX_STORE_FILE_BYTES: usize = 4 * 1024 * 1024;
-const SYSTEMD_CREDS_NAME: &str = "alan-secrets";
 const SYSTEMD_CREDS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Environment override selecting the active [`CredentialBackend`] (`systemd-creds`, `envelope`,
@@ -177,6 +177,15 @@ impl SystemdCredsKeyMode {
             Self::Auto => "auto",
             Self::Tpm2 => "tpm2",
             Self::Host => "host",
+        }
+    }
+
+    /// Credential name cryptographically bound into the `systemd-creds` authenticated header.
+    const fn credential_name(self) -> &'static str {
+        match self {
+            Self::Auto => "alan-secrets-auto",
+            Self::Tpm2 => "alan-secrets-tpm2",
+            Self::Host => "alan-secrets-host",
         }
     }
 
@@ -436,6 +445,14 @@ impl CredentialBackend for EnvelopeCredentialBackend {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SystemdCredsEnvelopeDoc {
+    version: u16,
+    key_mode: SystemdCredsKeyMode,
+    blob_b64: String,
+}
+
 /// Hardware/host-sealed credential backend backed by `systemd-creds` (`secrets.cred`).
 #[derive(Debug, Clone)]
 pub struct SystemdCredsCredentialBackend {
@@ -550,6 +567,60 @@ impl SystemdCredsCredentialBackend {
 
 impl CredentialBackend for SystemdCredsCredentialBackend {
     fn report(&self) -> CredentialBackendReport {
+        if let Ok(path) = self.file_path() {
+            match read_regular_file_nofollow(&path, MAX_STORE_FILE_BYTES) {
+                Ok(None) => {}
+                Ok(Some(bytes)) => {
+                    match serde_json::from_slice::<SystemdCredsEnvelopeDoc>(&bytes) {
+                        Ok(doc) if doc.version == SYSTEMD_CREDS_DOC_VERSION => {
+                            if doc.key_mode == self.key_mode {
+                                let trust_level = doc.key_mode.trust_level();
+                                return CredentialBackendReport {
+                                    backend_id: "systemd_creds".to_string(),
+                                    trust_level,
+                                    disclosure: doc.key_mode.disclosure().to_string(),
+                                    encrypted_at_rest: true,
+                                    shared_with_same_uid_session: false,
+                                };
+                            }
+                            let persisted_trust = doc.key_mode.trust_level();
+                            return CredentialBackendReport {
+                                backend_id: "systemd_creds".to_string(),
+                                trust_level: persisted_trust,
+                                disclosure: format!(
+                                    "Persisted secrets.cred was sealed with --with-key={} rather than configured --with-key={}; reseal secrets.cred before relying on {} protection.",
+                                    doc.key_mode.cli_value(),
+                                    self.key_mode.cli_value(),
+                                    self.key_mode.cli_value()
+                                ),
+                                encrypted_at_rest: true,
+                                shared_with_same_uid_session: false,
+                            };
+                        }
+                        _ => {
+                            return CredentialBackendReport {
+                            backend_id: "systemd_creds".to_string(),
+                            trust_level: CredentialTrustLevel::SessionEnvelope,
+                            disclosure: "Existing secrets.cred has an unverified or legacy header; reseal under the configured systemd-creds key mode to verify protection."
+                                .to_string(),
+                            encrypted_at_rest: true,
+                            shared_with_same_uid_session: false,
+                        };
+                        }
+                    }
+                }
+                Err(_) => {
+                    return CredentialBackendReport {
+                        backend_id: "systemd_creds".to_string(),
+                        trust_level: CredentialTrustLevel::SessionEnvelope,
+                        disclosure: "Existing secrets.cred could not be inspected fail-closed; refusing to report hardware_sealed."
+                            .to_string(),
+                        encrypted_at_rest: true,
+                        shared_with_same_uid_session: false,
+                    };
+                }
+            }
+        }
         let trust_level = self.key_mode.trust_level();
         CredentialBackendReport {
             backend_id: "systemd_creds".to_string(),
@@ -566,13 +637,34 @@ impl CredentialBackend for SystemdCredsCredentialBackend {
 
     fn read_state(&self) -> Result<CredentialState> {
         let path = self.file_path()?;
-        let Some(sealed) = read_regular_file_nofollow(&path, MAX_STORE_FILE_BYTES)? else {
+        let Some(raw_bytes) = read_regular_file_nofollow(&path, MAX_STORE_FILE_BYTES)? else {
             return Ok(CredentialState::default());
         };
-        let plaintext = Zeroizing::new(self.run_systemd_creds(
-            &["decrypt", "--name", SYSTEMD_CREDS_NAME, "-", "-"],
-            &sealed,
-        )?);
+        let doc: SystemdCredsEnvelopeDoc =
+            serde_json::from_slice(&raw_bytes).with_context(|| {
+                format!(
+                    "failed to parse systemd-creds envelope {}; reseal credentials to migrate",
+                    path.display()
+                )
+            })?;
+        ensure!(
+            doc.version == SYSTEMD_CREDS_DOC_VERSION,
+            "unsupported systemd-creds envelope version {}",
+            doc.version
+        );
+        ensure!(
+            doc.key_mode == self.key_mode,
+            "persisted secrets.cred was sealed with --with-key={} but backend requires --with-key={}; reseal before loading",
+            doc.key_mode.cli_value(),
+            self.key_mode.cli_value()
+        );
+        let sealed = BASE64
+            .decode(doc.blob_b64.as_bytes())
+            .context("invalid base64 payload in systemd-creds secret store")?;
+        let cred_name = self.key_mode.credential_name();
+        let plaintext = Zeroizing::new(
+            self.run_systemd_creds(&["decrypt", "--name", cred_name, "-", "-"], &sealed)?,
+        );
         let text = std::str::from_utf8(&plaintext)
             .context("decrypted systemd-creds secret store is not valid UTF-8")?;
         toml::from_str(text).context("failed to parse decrypted systemd-creds payload")
@@ -587,15 +679,23 @@ impl CredentialBackend for SystemdCredsCredentialBackend {
             toml::to_string_pretty(state).context("failed to encode secret store while saving")?,
         );
         let with_key = format!("--with-key={}", self.key_mode.cli_value());
+        let cred_name = self.key_mode.credential_name();
         let sealed = self.run_systemd_creds(
-            &["encrypt", "--name", SYSTEMD_CREDS_NAME, &with_key, "-", "-"],
+            &["encrypt", "--name", cred_name, &with_key, "-", "-"],
             rendered.as_bytes(),
         )?;
         ensure!(
             !sealed.is_empty(),
             "systemd-creds encrypt returned an empty credential blob"
         );
-        atomic_write_0600(&self.credentials_dir, &path, &sealed)
+        let doc = SystemdCredsEnvelopeDoc {
+            version: SYSTEMD_CREDS_DOC_VERSION,
+            key_mode: self.key_mode,
+            blob_b64: BASE64.encode(&sealed),
+        };
+        let encoded = serde_json::to_vec_pretty(&doc)
+            .context("failed to serialize systemd-creds secret envelope")?;
+        atomic_write_0600(&self.credentials_dir, &path, &encoded)
     }
 }
 
@@ -795,6 +895,13 @@ fn remove_file_and_sync_dir(path: &Path, dir: &Path) -> Result<()> {
 }
 
 fn atomic_write_0600(dir: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
+    ensure!(
+        bytes.len() <= MAX_STORE_FILE_BYTES,
+        "encoded secret store {} ({} bytes) exceeds {} byte limit; existing store left unchanged",
+        path.display(),
+        bytes.len(),
+        MAX_STORE_FILE_BYTES
+    );
     if let Ok(meta) = std::fs::symlink_metadata(dir) {
         ensure!(
             meta.file_type().is_dir(),

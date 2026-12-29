@@ -172,19 +172,31 @@ fn systemd_creds_backend_seals_over_stdio_and_reports_hardware_sealed_trust() {
 
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
     let mock_bin = dir.path().join("mock-systemd-creds");
-    // Deterministic reversible wrapper simulating `systemd-creds encrypt|decrypt` via stdin/stdout.
+    // Deterministic reversible wrapper simulating `systemd-creds encrypt|decrypt` via stdin/stdout,
+    // cryptographically binding `--name <cred>` into the sealed blob just like real `systemd-creds`.
     std::fs::write(
         &mock_bin,
         "#!/bin/sh\n\
          set -eu\n\
          cmd=\"$1\"\n\
+         shift\n\
+         cred_name=\"\"\n\
+         while [ $# -gt 0 ]; do\n\
+           if [ \"$1\" = \"--name\" ]; then\n\
+             cred_name=\"$2\"\n\
+             shift 2\n\
+           else\n\
+             shift\n\
+           fi\n\
+         done\n\
          if [ \"$cmd\" = \"encrypt\" ]; then\n\
-           printf 'SEALED:'\n\
+           printf 'SEALED:%s:' \"$cred_name\"\n\
            base64 | tr -d '\\n'\n\
          elif [ \"$cmd\" = \"decrypt\" ]; then\n\
            input=$(cat)\n\
+           prefix=\"SEALED:${cred_name}:\"\n\
            case \"$input\" in\n\
-             SEALED:*) printf '%s' \"${input#SEALED:}\" | base64 -d ;;\n\
+             \"$prefix\"*) printf '%s' \"${input#\"$prefix\"}\" | base64 -d ;;\n\
              *) exit 1 ;;\n\
            esac\n\
          else\n\
@@ -210,8 +222,12 @@ fn systemd_creds_backend_seals_over_stdio_and_reports_hardware_sealed_trust() {
     assert!(auto_backend.report().disclosure.contains("--with-key=auto"));
 
     let backend = Arc::new(
-        SystemdCredsCredentialBackend::new(creds_dir.clone(), mock_bin, SystemdCredsKeyMode::Tpm2)
-            .unwrap_or_else(|e| panic!("systemd backend: {e}")),
+        SystemdCredsCredentialBackend::new(
+            creds_dir.clone(),
+            mock_bin.clone(),
+            SystemdCredsKeyMode::Tpm2,
+        )
+        .unwrap_or_else(|e| panic!("systemd backend: {e}")),
     );
     let store = SecretStore::with_backend(&creds_dir, Arc::clone(&backend) as _)
         .unwrap_or_else(|e| panic!("store: {e}"));
@@ -232,7 +248,7 @@ fn systemd_creds_backend_seals_over_stdio_and_reports_hardware_sealed_trust() {
             .unwrap_or_else(|e| panic!("cred path: {e}")),
     )
     .unwrap_or_else(|e| panic!("read cred: {e}"));
-    assert!(on_disk.starts_with("SEALED:"));
+    assert!(on_disk.contains("\"key_mode\": \"tpm2\""));
     assert!(!on_disk.contains(secret));
     assert_eq!(
         store
@@ -253,6 +269,77 @@ fn systemd_creds_backend_seals_over_stdio_and_reports_hardware_sealed_trust() {
             .load("vertex-main")
             .unwrap_or_else(|e| panic!("load after delete: {e}")),
         None
+    );
+
+    // A store sealed with `host` MUST NOT report `hardware_sealed` or silently decrypt when
+    // re-opened under `tpm2` mode (even if the outer JSON header is tampered with).
+    let host_dir = dir.path().join("host-sealed");
+    let host_backend = Arc::new(
+        SystemdCredsCredentialBackend::new(
+            host_dir.clone(),
+            mock_bin.clone(),
+            SystemdCredsKeyMode::Host,
+        )
+        .unwrap_or_else(|e| panic!("host backend: {e}")),
+    );
+    let host_store = SecretStore::with_backend(&host_dir, Arc::clone(&host_backend) as _)
+        .unwrap_or_else(|e| panic!("host store: {e}"));
+    host_store
+        .save("openrouter-main", "sk-host-sealed-only")
+        .unwrap_or_else(|e| panic!("host save: {e}"));
+
+    let upgraded_tpm2 = Arc::new(
+        SystemdCredsCredentialBackend::new(host_dir.clone(), mock_bin, SystemdCredsKeyMode::Tpm2)
+            .unwrap_or_else(|e| panic!("upgraded tpm2 backend: {e}")),
+    );
+    let upgraded_report = upgraded_tpm2.report();
+    assert_eq!(
+        upgraded_report.trust_level,
+        CredentialTrustLevel::SessionEnvelope
+    );
+    assert!(upgraded_report.disclosure.contains("reseal"));
+    let upgraded_store = SecretStore::with_backend(&host_dir, Arc::clone(&upgraded_tpm2) as _)
+        .unwrap_or_else(|e| panic!("upgraded store: {e}"));
+    assert!(upgraded_store.load("openrouter-main").is_err());
+
+    // Even if someone tampers the JSON `key_mode` to `tpm2`, `--name alan-secrets-tpm2` fails closed.
+    let cred_path = host_backend
+        .file_path()
+        .unwrap_or_else(|e| panic!("host cred path: {e}"));
+    let tampered = std::fs::read_to_string(&cred_path)
+        .unwrap_or_else(|e| panic!("read host cred: {e}"))
+        .replace("\"host\"", "\"tpm2\"");
+    std::fs::write(&cred_path, tampered).unwrap_or_else(|e| panic!("write tampered cred: {e}"));
+    assert!(upgraded_store.load("openrouter-main").is_err());
+}
+
+#[test]
+fn oversized_store_write_fails_before_replacing_existing_readable_store() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let backend = Arc::new(
+        EnvelopeCredentialBackend::from_raw_key(
+            dir.path().to_path_buf(),
+            &[0x33u8; 32],
+            EnvelopeKeySource::InMemoryKey,
+        )
+        .unwrap_or_else(|e| panic!("envelope backend: {e}")),
+    );
+    let store = SecretStore::with_backend(dir.path(), backend)
+        .unwrap_or_else(|e| panic!("secret store: {e}"));
+    store
+        .save("openrouter-main", "sk-existing-valid-secret")
+        .unwrap_or_else(|e| panic!("save valid: {e}"));
+
+    // 3.5 MiB plaintext expands past 4 MiB after base64 envelope encoding; must fail BEFORE
+    // replacing the existing file so previously saved credentials remain intact and readable.
+    let huge = "A".repeat(3_500_000);
+    assert!(store.save("oversized-entry", &huge).is_err());
+    assert_eq!(
+        store
+            .load("openrouter-main")
+            .unwrap_or_else(|e| panic!("load after rejected oversized save: {e}"))
+            .as_deref(),
+        Some("sk-existing-valid-secret")
     );
 }
 
