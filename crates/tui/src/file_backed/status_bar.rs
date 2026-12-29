@@ -10,7 +10,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::theme::{DotState, Theme};
 
 use super::app::presentation::{TuiTrustPosture, classify_trust_posture};
-use super::{FileBackedApp, ProjectAccess, UiActivityState};
+use super::{FileBackedApp, ProjectAccess};
 
 fn truncate_for_theme(value: &str, max_width: usize, is_dumb: bool) -> String {
     if value.width() <= max_width {
@@ -346,7 +346,7 @@ pub(in crate::file_backed) fn row2_line(app: &FileBackedApp, width: usize) -> Li
     let theme = app.theme;
     let sep = if theme.is_dumb { " | " } else { " · " };
     let mid_dot = if theme.is_dumb { "/" } else { "·" };
-    let running = matches!(app.activity.state, UiActivityState::Running);
+    let running = app.can_steer_turn();
 
     // --- Left segments ---
     let ctx_pct = app.usage.ctx_pct();

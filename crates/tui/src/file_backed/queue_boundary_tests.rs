@@ -70,6 +70,18 @@ async fn boundary_acknowledged_paused_dispatch_opens_and_confirms_project() {
     assert!(!String::from_utf8(events).unwrap().contains("continue"));
 }
 #[tokio::test]
+async fn unsupported_activity_does_not_steer() {
+    let (_, mut app, _) = fixture().await;
+    app.activity = UiActivitySnapshot::running(1);
+    app.activity.version = 0;
+    app.composer.set_text("new task");
+    assert!(matches!(
+        app.handle_submit(),
+        Some(FileBackedAction::Submit(input)) if input.mode == alan_agent_protocol::InputMode::FollowUp
+    ));
+}
+
+#[tokio::test]
 async fn active_turn_blocks_project_changes_but_accepts_paths_and_literal_guidance() {
     let (_, mut app, pending) = fixture().await;
     app.queue.apply(

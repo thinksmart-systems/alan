@@ -29,10 +29,15 @@ impl FileBackedApp {
         }
     }
 
+    pub(in crate::file_backed) fn can_steer_turn(&self) -> bool {
+        self.activity.version == alan_agent_protocol::UI_SURFACE_VERSION
+            && self.activity.state == UiActivityState::Running
+    }
+
     pub(in crate::file_backed) fn handle_submit(&mut self) -> Option<FileBackedAction> {
         self.submit_with_mode(alan_agent_protocol::InputMode::for_send(
             self.input_intent,
-            self.activity.state == UiActivityState::Running,
+            self.can_steer_turn(),
         ))
     }
 

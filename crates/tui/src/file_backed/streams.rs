@@ -592,7 +592,7 @@ pub(in crate::file_backed) fn footer_status_line(
         return None;
     }
 
-    let running = matches!(app.activity.state, super::UiActivityState::Running);
+    let running = app.can_steer_turn();
     let has_details = !app.projected_actions.is_empty() || !app.plan_owners.is_empty();
     let badge = app.streams.status_badge(width);
 

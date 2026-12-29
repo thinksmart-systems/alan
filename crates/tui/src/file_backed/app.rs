@@ -736,9 +736,7 @@ impl FileBackedApp {
                 code: KeyCode::Tab,
                 modifiers: KeyModifiers::NONE,
                 ..
-            } if self.activity.state == UiActivityState::Running
-                && self.enter_submits_agent_task() =>
-            {
+            } if self.can_steer_turn() && self.enter_submits_agent_task() => {
                 self.submit_with_mode(alan_agent_protocol::InputMode::FollowUp)
             }
             KeyEvent {
