@@ -309,6 +309,7 @@ impl AgentMachine {
         // Recovery is explicitly scoped to the newly launched Agent Process. The
         // source rollout is evidence, not a globally addressable execution identity.
         let mut machine = Self::new();
+        machine.has_observations = Self::rollout_has_observations(&items);
 
         let recovered_latest_compaction_attempt =
             Self::latest_compaction_attempt_from_rollout_items_internal(&items);
@@ -473,6 +474,7 @@ impl AgentMachine {
                 RolloutItem::Compacted(compacted)
             }));
             recovered.extend(effect_records.into_iter().map(RolloutItem::Effect));
+            machine.preserve_observations(&mut event_records);
             recovered.extend(event_records.into_iter().map(RolloutItem::Event));
             if let Err(error) = recorder.persist_batch(recovered).await {
                 if durability_required {

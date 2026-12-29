@@ -371,3 +371,30 @@ async fn discover_rollouts_scans_newest_first_and_skips_old_mtime_before_parsing
     assert!(loaded.contains_key("r-newest"));
     assert_eq!(loaded.len(), 1);
 }
+
+#[tokio::test]
+async fn frozen_input_excluded_from_dream_but_explicit_history_remains_available() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("references.jsonl");
+    write_rollout_jsonl(
+        Some(dir.path()),
+        &path,
+        "private",
+        &Utc::now().to_rfc3339(),
+        &format!(
+            "Why?\n\n{}[ {{\"marker\":\"m\",\"kind\":\"k\",\"data\":{{}}}}]",
+            alan_agent_protocol::FROZEN_REFERENCES_HEADER
+        ),
+    );
+    assert!(
+        super::export_finished_rollout(&path)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let items =
+        discover_unconsolidated_rollouts(dir.path(), dir.path(), &DreamState::default(), None, 3)
+            .await
+            .unwrap();
+    assert!(items.is_empty());
+}

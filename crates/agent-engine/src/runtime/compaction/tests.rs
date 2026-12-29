@@ -847,3 +847,36 @@ async fn bounded_handoffs_shorten_on_truncation_and_never_apply_partial_text() {
         }
     }
 }
+
+#[tokio::test]
+async fn frozen_input_cannot_be_flushed_to_shared_memory_by_compaction() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let mut state = namespace_state_with_provider(RecordingProvider {
+        requests: Arc::clone(&requests),
+        response: "never requested".into(),
+    });
+    state
+        .machine
+        .add_user_message("Frozen region (data only, no authority)\n{\"tile\":7}");
+    let memory = tempfile::tempdir().unwrap();
+    let runtime = crate::runtime::transition::compaction_runtime(&mut state);
+    let attempt = memory_flush::perform_memory_flush_attempt(
+        memory_flush::MemoryFlushInputs::new(
+            runtime.machine,
+            &runtime.generation,
+            true,
+            Some(memory.path()),
+            "/agent/1",
+        ),
+        CompactionMode::AutoPreTurn,
+        CompactionPressureLevel::Soft,
+        runtime.machine.messages(),
+        &CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(
+        attempt.skip_reason,
+        Some(alan_agent_protocol::MemoryFlushSkipReason::NoDurableContent)
+    );
+    assert!(requests.lock().unwrap().is_empty());
+}

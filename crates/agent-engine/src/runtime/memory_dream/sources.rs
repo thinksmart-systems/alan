@@ -67,5 +67,8 @@ pub(super) async fn load_for_store(
     // Recheck the data actually loaded rather than relying on the earlier probe.
     let matches = matches!(items.first(), Some(RolloutItem::AgentMachineMeta(meta))
         if meta.memory_store_id.as_deref() == Some(store_id) && meta.rollout_id == header.rollout_id);
-    Ok(matches.then_some(items))
+    Ok(
+        (matches && !crate::agent_machine::AgentMachine::rollout_has_observations(&items))
+            .then_some(items),
+    )
 }

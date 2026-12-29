@@ -89,12 +89,16 @@ pub(crate) async fn perform_memory_flush_attempt(
     let note_date = now.format("%F").to_string();
     let source_messages = Some(sanitized_messages.len());
 
-    if !inputs.memory_enabled {
+    if !inputs.memory_enabled || inputs.machine.has_observations {
         return skipped_attempt(
             attempt_id,
             compaction_mode,
             pressure_level,
-            MemoryFlushSkipReason::MemoryDisabled,
+            if inputs.memory_enabled {
+                MemoryFlushSkipReason::NoDurableContent
+            } else {
+                MemoryFlushSkipReason::MemoryDisabled
+            },
             source_messages,
             timestamp,
         );
