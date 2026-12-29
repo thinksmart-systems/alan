@@ -99,6 +99,9 @@ impl Default for NiriState {
 /// Step 2 `niri` adapter implementing [`SysCompositorBackend`].
 pub struct NiriCompositorBackend {
     niri_socket: Option<PathBuf>,
+    /// Serializes end-to-end `$NIRI_SOCKET` snapshot fetches and state commits so concurrent
+    /// reads and background observer refreshes can never overwrite newer state with a stale reply.
+    refresh_lock: Mutex<()>,
     state: Mutex<NiriState>,
     win_events: SysEventLog,
     sec_events: SysEventLog,
@@ -111,6 +114,7 @@ impl NiriCompositorBackend {
     pub fn new(config: NiriCompositorConfig) -> Self {
         Self {
             niri_socket: config.niri_socket,
+            refresh_lock: Mutex::new(()),
             state: Mutex::new(NiriState::default()),
             win_events: SysEventLog::new(SysDomain::Win),
             sec_events: SysEventLog::new(SysDomain::Security),
@@ -172,8 +176,9 @@ impl NiriCompositorBackend {
         );
     }
 
-    /// Perform one bounded IPC refresh of windows and outputs from `$NIRI_SOCKET`.
+    /// Perform one bounded, serialized IPC refresh of windows and outputs from `$NIRI_SOCKET`.
     pub async fn refresh_from_niri(&self) -> Result<(), ErrorCode> {
+        let _refresh_guard = self.refresh_lock.lock().await;
         let Some(socket_path) = self.niri_socket.as_deref() else {
             self.state.lock().await.backend_connected = false;
             return Err(ErrorCode::Io);
@@ -201,7 +206,7 @@ impl NiriCompositorBackend {
         let parsed_windows = parse_niri_windows_reply(&win_reply)?;
         let parsed_outputs = parse_niri_outputs_reply(&out_reply)?;
 
-        let (opened, closed, new_focus) = {
+        let (opened, closed, new_focus, display_deltas) = {
             let mut st = self.state.lock().await;
             st.backend_connected = true;
             let prev_focused = st
@@ -224,8 +229,10 @@ impl NiriCompositorBackend {
                 st.privacy_overrides.remove(gone);
             }
             let next_focused = next_map.values().find(|w| w.focused).map(|w| w.id.clone());
+            if st.windows != next_map {
+                st.win_gen = st.win_gen.saturating_add(1);
+            }
             st.windows = next_map;
-            st.win_gen = st.win_gen.saturating_add(1);
 
             let mut out_map = BTreeMap::new();
             let primary = parsed_outputs.first().map(|o| o.name.clone());
@@ -235,14 +242,57 @@ impl NiriCompositorBackend {
                 }
                 out_map.insert(output.name.clone(), output);
             }
+            let mut display_deltas: Vec<(&'static str, Value)> = Vec::new();
+            for (name, next) in &out_map {
+                match st.outputs.get(name) {
+                    None => {
+                        display_deltas.push(("output_added", json!({ "output": name })));
+                    }
+                    Some(prev) if prev != next => {
+                        if prev.dpms_on != next.dpms_on {
+                            display_deltas.push((
+                                "dpms_changed",
+                                json!({ "output": name, "dpms_on": next.dpms_on }),
+                            ));
+                        }
+                        let geometry_or_mode_changed = prev.width != next.width
+                            || prev.height != next.height
+                            || prev.refresh_mhz != next.refresh_mhz
+                            || prev.logical_x != next.logical_x
+                            || prev.logical_y != next.logical_y
+                            || (prev.scale - next.scale).abs() > f32::EPSILON;
+                        if geometry_or_mode_changed {
+                            display_deltas.push((
+                                "output_changed",
+                                json!({
+                                    "output": name,
+                                    "width": next.width,
+                                    "height": next.height,
+                                    "refresh_mhz": next.refresh_mhz,
+                                    "scale": next.scale,
+                                }),
+                            ));
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+            for name in st.outputs.keys() {
+                if !out_map.contains_key(name) {
+                    display_deltas.push(("output_removed", json!({ "output": name })));
+                }
+            }
+            if !display_deltas.is_empty() || st.primary_output != primary {
+                st.display_gen = st.display_gen.saturating_add(1);
+            }
             st.outputs = out_map;
             st.primary_output = primary;
-            st.display_gen = st.display_gen.saturating_add(1);
 
             (
                 opened,
                 closed,
                 (next_focused != prev_focused).then_some(next_focused),
+                display_deltas,
             )
         };
 
@@ -257,6 +307,9 @@ impl NiriCompositorBackend {
         if let Some(focused) = new_focus {
             self.win_events
                 .emit("focus_changed", json!({ "window_id": focused }));
+        }
+        for (event, data) in display_deltas {
+            self.display_events.emit(event, data);
         }
         Ok(())
     }

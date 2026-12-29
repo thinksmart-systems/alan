@@ -790,3 +790,180 @@ async fn niri_event_observer_emits_window_events_without_snapshot_reads() {
     service.shutdown().await;
     niri_task.abort();
 }
+
+#[tokio::test]
+async fn niri_refresh_emits_display_events_and_serializes_concurrent_snapshots() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let niri_sock = dir.path().join("niri-disp-serial.sock");
+    let sys_dir = dir.path().join("sys-disp-serial");
+    let phase = Arc::new(AtomicUsize::new(0));
+    let out_calls = Arc::new(AtomicUsize::new(0));
+    let first_win_fetched = Arc::new(tokio::sync::Notify::new());
+    let phase_srv = Arc::clone(&phase);
+    let out_calls_srv = Arc::clone(&out_calls);
+    let win_fetched_srv = Arc::clone(&first_win_fetched);
+
+    let listener = UnixListener::bind(&niri_sock).unwrap_or_else(|e| panic!("bind mock: {e}"));
+    let niri_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let phase_ref = Arc::clone(&phase_srv);
+            let out_ref = Arc::clone(&out_calls_srv);
+            let win_notify = Arc::clone(&win_fetched_srv);
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let p = phase_ref.load(Ordering::Acquire);
+                let reply = match line.trim() {
+                    "\"Windows\"" => {
+                        let mut wins = vec![json!({
+                            "id": 1, "app_id": "ghostty", "title": "t1", "is_focused": true,
+                            "layout": { "window_size": [800, 600] }
+                        })];
+                        if p >= 2 {
+                            wins.push(json!({
+                                "id": 2, "app_id": "cadio", "title": "c2", "is_focused": false,
+                                "layout": { "window_size": [900, 700] }
+                            }));
+                        }
+                        if p == 1 {
+                            win_notify.notify_waiters();
+                        }
+                        json!({ "Ok": { "Windows": wins } })
+                    }
+                    "\"Outputs\"" => {
+                        let n = out_ref.fetch_add(1, Ordering::AcqRel);
+                        if n == 1 {
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                        }
+                        let mut outputs = serde_json::Map::new();
+                        let scale = if p >= 3 { 2.0 } else { 1.0 };
+                        outputs.insert(
+                            "eDP-1".into(),
+                            json!({
+                                "logical": { "x": 0, "y": 0, "width": 1280, "height": 800, "scale": scale },
+                                "modes": [{ "width": 2560, "height": 1600, "refresh_rate": 60000 }],
+                                "current_mode": 0
+                            }),
+                        );
+                        if n >= 2 && (p == 2 || p == 3) {
+                            outputs.insert(
+                                "HDMI-A-1".into(),
+                                json!({
+                                    "logical": { "x": 1280, "y": 0, "width": 1920, "height": 1080, "scale": 1.0 },
+                                    "modes": [{ "width": 1920, "height": 1080, "refresh_rate": 60000 }],
+                                    "current_mode": 0
+                                }),
+                            );
+                        }
+                        json!({ "Ok": { "Outputs": outputs } })
+                    }
+                    _ => json!({ "Err": "unsupported" }),
+                };
+                let mut bytes = serde_json::to_vec(&reply).unwrap_or_default();
+                bytes.push(b'\n');
+                let _ = w.write_all(&bytes).await;
+            });
+        }
+    });
+
+    let backend = Arc::new(NiriCompositorBackend::new(NiriCompositorConfig {
+        niri_socket: Some(niri_sock),
+    }));
+    backend
+        .refresh_from_niri()
+        .await
+        .unwrap_or_else(|e| panic!("initial refresh: {e:?}"));
+
+    let service =
+        AlanSysCompositorService::bind(sys_dir, Arc::clone(&backend), SysMountPolicy::read_only())
+            .unwrap_or_else(|e| panic!("bind sys: {e}"));
+    let disp_stream = UnixStream::connect(service.socket_path(SysDomain::Display))
+        .await
+        .unwrap_or_else(|e| panic!("connect sys-display: {e}"));
+    let (dr, dw) = disp_stream.into_split();
+    let disp_client = ImportedFileServer::new(BufReader::new(dr), dw);
+    let ev_fid = Fid::fresh();
+    disp_client
+        .walk(Fid::ROOT, ev_fid, &["events".to_string()])
+        .await
+        .unwrap_or_else(|e| panic!("walk display events: {e:?}"));
+    disp_client
+        .open(ev_fid, OpenMode::Read)
+        .await
+        .unwrap_or_else(|e| panic!("open display events: {e:?}"));
+    let mut offset = disp_client
+        .stat(ev_fid)
+        .await
+        .unwrap_or_else(|e| panic!("stat display events: {e:?}"))
+        .length;
+
+    // Overlap a slow refresh (phase 1: only w-1) with a newer refresh (phase 2: w-1 + w-2 + HDMI-A-1).
+    // Serialization guarantees phase 1 completes first and cannot overwrite phase 2's snapshot.
+    phase.store(1, Ordering::Release);
+    let b1 = Arc::clone(&backend);
+    let slow_refresh = tokio::spawn(async move { b1.refresh_from_niri().await });
+    first_win_fetched.notified().await;
+    phase.store(2, Ordering::Release);
+    let b2 = Arc::clone(&backend);
+    let newer_refresh = tokio::spawn(async move { b2.refresh_from_niri().await });
+    assert_eq!(slow_refresh.await.unwrap_or(Err(ErrorCode::Io)), Ok(()));
+    assert_eq!(newer_refresh.await.unwrap_or(Err(ErrorCode::Io)), Ok(()));
+
+    let ids = backend
+        .list_window_ids()
+        .await
+        .unwrap_or_else(|e| panic!("list windows: {e:?}"));
+    assert_eq!(ids, vec!["w-1".to_string(), "w-2".to_string()]);
+    let added = String::from_utf8(
+        disp_client
+            .read(ev_fid, offset, 4096)
+            .await
+            .unwrap_or_else(|e| panic!("read output_added: {e:?}")),
+    )
+    .unwrap_or_default();
+    offset += added.len() as u64;
+    assert!(
+        added.contains("output_added") && added.contains("HDMI-A-1"),
+        "got: {added}"
+    );
+
+    // Phase 3: eDP-1 scale changes -> output_changed. Phase 4: HDMI-A-1 disconnects -> output_removed.
+    phase.store(3, Ordering::Release);
+    assert_eq!(backend.refresh_from_niri().await, Ok(()));
+    let changed = String::from_utf8(
+        disp_client
+            .read(ev_fid, offset, 4096)
+            .await
+            .unwrap_or_else(|e| panic!("read output_changed: {e:?}")),
+    )
+    .unwrap_or_default();
+    offset += changed.len() as u64;
+    assert!(
+        changed.contains("output_changed") && changed.contains("eDP-1"),
+        "got: {changed}"
+    );
+
+    phase.store(4, Ordering::Release);
+    assert_eq!(backend.refresh_from_niri().await, Ok(()));
+    let removed = String::from_utf8(
+        disp_client
+            .read(ev_fid, offset, 4096)
+            .await
+            .unwrap_or_else(|e| panic!("read output_removed: {e:?}")),
+    )
+    .unwrap_or_default();
+    assert!(
+        removed.contains("output_removed") && removed.contains("HDMI-A-1"),
+        "got: {removed}"
+    );
+
+    let _ = disp_client.clunk(ev_fid).await;
+    service.shutdown().await;
+    niri_task.abort();
+}
