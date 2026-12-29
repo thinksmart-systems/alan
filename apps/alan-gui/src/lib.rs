@@ -869,7 +869,7 @@ pub(crate) fn confirm_sheet_modal(
         .border_color(ink::line_strong)
         .shadow(components::floating())
         .child(components::title(title_text))
-        .child(body(body_text));
+        .child(scroll().max_h(px(300.)).child(body(body_text)));
     if let Some(extra_view) = extra {
         sheet = sheet.child(extra_view);
     }

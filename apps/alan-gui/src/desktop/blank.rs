@@ -217,15 +217,11 @@ impl Store {
             .board
             .with_untracked(|b| {
                 let tile = b.tile(id)?;
+                if tile.starting || tile.hidden || b.active != Some(id) || b.overview {
+                    return None;
+                }
                 match &tile.target {
-                    Target::Blank(env)
-                        if !tile.starting
-                            && !tile.hidden
-                            && b.active == Some(id)
-                            && !b.overview =>
-                    {
-                        Some(env.clone())
-                    }
+                    Target::Blank(env) => Some(env.clone()),
                     _ => None,
                 }
             })
@@ -235,9 +231,15 @@ impl Store {
             .blank_text
             .with_untracked(|m| m.get(&id).cloned())
             .unwrap_or_default();
-        let body = self
-            .composer_chips
-            .with_untracked(|c| c.reviewed_payload(*self, &scope, &raw_body))?;
+        let body = self.composer_chips.with_untracked(|c| {
+            // A successful launch retires this draft's scope.
+            if raw_body.trim_start().starts_with(['!', '/']) && c.has_any(&scope) {
+                return Err(
+                    "Commands skip attachments. Send a message or remove them first.".into(),
+                );
+            }
+            c.reviewed_payload(*self, &scope, &raw_body)
+        })?;
         if body.trim().is_empty() {
             return Err("Enter a question or command".into());
         }
@@ -291,13 +293,9 @@ impl Store {
                 t.starting = true
             }
         });
-        let mut sent = String::new();
-        self.composer_chips.update(|c| {
-            sent = c.take_payload(&scope, &raw_body);
-        });
-        self.prompt_history.with(|h| h.record(&scope, &sent));
+        self.record_submission(&scope, raw_body, body.clone());
         d.blank_text.update(|m| {
-            m.insert(id, sent);
+            m.insert(id, body);
         });
         let mounts = self.take_draft_mounts();
         self.spawn_project_host_with_placement(
@@ -322,9 +320,11 @@ impl Store {
         let d = self.desktop;
         let mut active = false;
         let mut bound_target = None;
+        let mut failed = false;
         d.board.update(|b| {
             if let Some(t) = b.tiles.iter_mut().find(|t| t.id == id && t.starting) {
                 t.starting = false;
+                failed = boot.is_none();
                 if let Some(k) = boot {
                     let path = agent_path.unwrap_or("/agent/root");
                     let target = Target::Agent(k.into(), path.into());
@@ -335,8 +335,13 @@ impl Store {
                 }
             }
         });
-        let bound_target = bound_target?;
         let draft_scope = crate::canvas::draft_scope_key(id);
+        let Some(bound_target) = bound_target else {
+            if failed {
+                self.restore_blank_observation(id, &draft_scope);
+            }
+            return None;
+        };
         let agent_scope = crate::canvas::target_scope_key(&bound_target);
         if self
             .composer_chips
@@ -543,19 +548,14 @@ fn handle_draft_editor_shortcut(store: Store, id: Id, editing: bool, key: &str) 
         let _ = crate::canvas::cycle_default_posture(store);
         return true;
     }
+    if !matches!(key, "ArrowUp" | "ArrowDown") {
+        return false;
+    }
     let scope = crate::canvas::draft_scope_key(id);
     let cur = d
         .blank_text
-        .with_untracked(|m| m.get(&id).cloned())
-        .unwrap_or_default();
-    let next = if key == "ArrowUp" {
-        store.prompt_history.with(|h| h.step_up(&scope, &cur))
-    } else if key == "ArrowDown" && store.prompt_history.with(|h| h.is_browsing(&scope)) {
-        store.prompt_history.with(|h| h.step_down(&scope))
-    } else {
-        None
-    };
-    if let Some(val) = next {
+        .with_untracked(|m| m.get(&id).cloned().unwrap_or_default());
+    if let Some(val) = store.recall_prompt(&scope, &cur, key == "ArrowUp") {
         d.blank_text.update(|m| {
             m.insert(id, val);
         });

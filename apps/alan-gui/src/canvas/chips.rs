@@ -15,17 +15,26 @@ const PASTE_CHAR_THRESHOLD: usize = 800;
 const PASTE_LINE_THRESHOLD: usize = 3;
 const PROMPT_HISTORY_CAP: usize = 50;
 
+mod recovery;
+#[cfg(test)]
+mod recovery_tests;
+
 /// Structured file/line reference attached via `Ask Alan ⌘↩` or namespace picker.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ReferenceChip {
     pub id: u64,
     pub reference: String,
     recipient: Option<crate::desktop::point::Recipient>,
+    detached: bool,
     pub display_label: String,
     pub preview: String,
 }
 
 impl ReferenceChip {
+    fn frozen(&self) -> bool {
+        self.detached || self.recipient.is_some()
+    }
+
     fn marker(&self) -> String {
         format!("〔ref {}〕", self.id)
     }
@@ -69,10 +78,34 @@ impl PasteChip {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct ScopeChips {
+pub(crate) struct ScopeChips {
     references: Vec<ReferenceChip>,
     pastes: Vec<PasteChip>,
     next_paste_index: usize,
+}
+
+impl ScopeChips {
+    fn frozen(&self) -> String {
+        let mut evidence = Vec::new();
+        for r in self.references.iter().filter(|r| r.frozen()) {
+            // add_observation validates a single JSON object. Keep its reviewed bytes.
+            if let Some((kind, data)) = r.reference.split_once('\n') {
+                evidence.push(format!(
+                    r#"{{"marker":{},"kind":{},"data":{data}}}"#,
+                    serde_json::json!(r.marker()),
+                    serde_json::json!(kind)
+                ));
+            }
+        }
+        if evidence.is_empty() {
+            return String::new();
+        }
+        format!(
+            "{}[{}]",
+            alan_agent_protocol::FROZEN_REFERENCES_HEADER,
+            evidence.join(",")
+        )
+    }
 }
 
 /// Per-scope Zone 1 attachment store for file references and collapsed pastes.
@@ -111,27 +144,32 @@ impl ComposerChips {
         preview: String,
         recipient: crate::desktop::point::Recipient,
     ) -> Result<bool, String> {
-        let mut bytes = payload.len();
-        if let Some(entry) = self.scopes.get(scope) {
-            for r in &entry.references {
-                if let Some(to) = &r.recipient {
-                    if to != &recipient {
-                        return Err(
-                            "Recipient changed. Remove the previous references and review again."
-                                .into(),
-                        );
-                    }
-                    if r.reference == payload {
-                        return Ok(false);
-                    }
-                    bytes = bytes.saturating_add(1 + r.reference.len());
-                }
-            }
+        if payload.len() > 16 * 1024
+            || !payload.split_once('\n').is_some_and(|(_, json)| {
+                !json.contains(['\n', '\r'])
+                    && serde_json::from_str::<serde_json::Value>(json).is_ok_and(|v| v.is_object())
+            })
+        {
+            return Err("Invalid or oversized frozen reference. Select again.".into());
         }
-        if bytes > 16 * 1024 {
+        if self.scopes.get(scope).is_some_and(|entry| {
+            entry
+                .references
+                .iter()
+                .any(|r| r.frozen() && r.recipient.as_ref() != Some(&recipient))
+        }) {
+            return Err("Recipient changed. Review existing references before adding more.".into());
+        }
+        if !self.add_named_reference(scope, payload, label, preview, Some(recipient)) {
+            return Ok(false);
+        }
+        if let Some(entry) = self.scopes.get_mut(scope)
+            && entry.frozen().len() > 16 * 1024
+        {
+            entry.references.pop();
             return Err("References exceed 16 KiB. Remove a reference or choose less text.".into());
         }
-        Ok(self.add_named_reference(scope, payload, label, preview, Some(recipient)))
+        Ok(true)
     }
 
     pub(crate) fn reviewed_payload(
@@ -142,11 +180,12 @@ impl ComposerChips {
     ) -> Result<String, String> {
         if !text.trim_start().starts_with(['!', '/'])
             && let Some(chips) = self.scopes.get(scope)
-            && chips
-                .references
-                .iter()
-                .filter_map(|r| r.recipient.as_ref())
-                .any(|to| !to.valid(store, scope))
+            && chips.references.iter().any(|r| {
+                r.frozen()
+                    && r.recipient
+                        .as_ref()
+                        .is_none_or(|to| !to.valid(store, scope))
+            })
         {
             return Err("Recipient changed or unavailable. Draft preserved. Review references again before sending.".into());
         }
@@ -173,6 +212,7 @@ impl ComposerChips {
         entry.references.push(ReferenceChip {
             id,
             recipient,
+            detached: false,
             display_label,
             reference: trimmed.to_owned(),
             preview,
@@ -183,6 +223,15 @@ impl ComposerChips {
     pub(crate) fn remove_reference(&mut self, scope: &str, id: u64) {
         if let Some(entry) = self.scopes.get_mut(scope) {
             entry.references.retain(|r| r.id != id);
+        }
+    }
+
+    pub(crate) fn detach_removed_markers(&mut self, scope: &str, prev: &str, next: &str) {
+        if let Some(entry) = self.scopes.get_mut(scope) {
+            entry.references.retain(|r| {
+                let marker = r.marker();
+                !r.frozen() || !prev.contains(&marker) || next.contains(&marker)
+            });
         }
     }
 
@@ -274,17 +323,9 @@ impl ComposerChips {
         if entry.references.is_empty() && entry.pastes.is_empty() {
             return text.to_owned();
         }
-        let mut head = String::new();
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            head.push_str(trimmed);
-        }
-        for r in &entry.references {
+        let mut head = text.trim().to_owned();
+        for r in entry.references.iter().filter(|r| !r.frozen()) {
             if !head.is_empty() {
-                head.push(' ');
-            }
-            if r.recipient.is_some() && text.contains(&r.marker()) {
-                head.push_str(&r.marker());
                 head.push(' ');
             }
             head.push_str(&r.reference);
@@ -296,21 +337,30 @@ impl ComposerChips {
         for p in &entry.pastes {
             blocks.push(p.content.clone());
         }
+        let evidence = entry.frozen();
+        if !evidence.is_empty() {
+            if blocks
+                .first()
+                .is_some_and(|s| s.trim_start().starts_with(['!', '/', ':']))
+                && text.trim().is_empty()
+            {
+                blocks.insert(0, "Pasted text".into());
+            }
+            blocks.push(evidence);
+        }
         blocks.join("\n\n")
     }
+}
 
-    pub(crate) fn take_payload(&mut self, scope: &str, text: &str) -> String {
-        let payload = self.compose_payload(scope, text);
-        if !text.trim_start().starts_with(['!', '/']) {
-            self.scopes.remove(scope);
-        }
-        payload
-    }
+#[derive(Clone, Debug)]
+struct Submission {
+    sent: String,
+    snapshot: Option<(String, ScopeChips)>,
 }
 
 #[derive(Clone, Debug, Default)]
 struct ScopeHistory {
-    entries: VecDeque<String>,
+    entries: VecDeque<Submission>,
     cursor: Option<usize>,
     saved_draft: String,
 }
@@ -322,22 +372,38 @@ pub(crate) struct PromptHistory {
 }
 
 impl PromptHistory {
+    #[cfg(test)]
     pub(crate) fn record(&mut self, scope: &str, text: &str) {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
+        self.append(
+            scope,
+            Submission {
+                sent: text.trim().into(),
+                snapshot: None,
+            },
+        );
+    }
+
+    fn append(&mut self, scope: &str, submission: Submission) {
+        if submission.sent.trim().is_empty() {
             return;
         }
         let entry = self.scopes.entry(scope.to_owned()).or_default();
-        if entry.entries.back().map(String::as_str) != Some(trimmed) {
-            if entry.entries.len() >= PROMPT_HISTORY_CAP {
-                entry.entries.pop_front();
-            }
-            entry.entries.push_back(trimmed.to_owned());
+        if entry
+            .entries
+            .back()
+            .is_some_and(|prev| prev.sent == submission.sent)
+        {
+            entry.entries.pop_back();
         }
+        if entry.entries.len() >= PROMPT_HISTORY_CAP {
+            entry.entries.pop_front();
+        }
+        entry.entries.push_back(submission);
         entry.cursor = None;
         entry.saved_draft.clear();
     }
 
+    #[cfg(test)]
     pub(crate) fn is_browsing(&self, scope: &str) -> bool {
         self.scopes.get(scope).is_some_and(|s| s.cursor.is_some())
     }
@@ -361,7 +427,7 @@ impl PromptHistory {
             return;
         };
         for entry in source.entries {
-            self.record(to, &entry);
+            self.append(to, entry);
         }
     }
 
@@ -386,7 +452,7 @@ impl PromptHistory {
             Some(idx) => idx.saturating_sub(1),
         };
         entry.cursor = Some(next_idx);
-        entry.entries.get(next_idx).cloned()
+        entry.entries.get(next_idx).map(|item| item.sent.clone())
     }
 
     pub(crate) fn step_down(&mut self, scope: &str) -> Option<String> {
@@ -395,7 +461,7 @@ impl PromptHistory {
         if cur + 1 < entry.entries.len() {
             let next_idx = cur + 1;
             entry.cursor = Some(next_idx);
-            entry.entries.get(next_idx).cloned()
+            entry.entries.get(next_idx).map(|item| item.sent.clone())
         } else {
             entry.cursor = None;
             Some(std::mem::take(&mut entry.saved_draft))
@@ -568,6 +634,7 @@ pub(crate) fn mount_chip_view(store: Store, chip: MountChip) -> View {
 fn reference_chip_view(store: Store, scope: String, chip: ReferenceChip) -> View {
     let id = chip.id;
     let marker = chip.marker();
+    let frozen = chip.frozen();
     let tip = chip.preview;
     let mut shell = chip_shell()
         .tooltip(crate::desktop::hint(tip))
@@ -577,21 +644,52 @@ fn reference_chip_view(store: Store, scope: String, chip: ReferenceChip) -> View
             ink::accent,
         ))
         .child(mono_small(chip.display_label).text_color(ink::text));
-    if let Some(recipient) = chip.recipient.clone() {
+    if frozen {
         let key = scope.clone();
         let tag = marker.clone();
-        shell = shell.child(
-            button_sized(marker.clone(), Tone::Quiet, BtnSize::Xs, move || {
-                recipient.mark(store, &key, &tag, false)
+        let lookup = scope.clone();
+        let to = computed(move || {
+            store.composer_chips.with(|all| {
+                let chip = all
+                    .scopes
+                    .get(&lookup)?
+                    .references
+                    .iter()
+                    .find(|r| r.id == id)?;
+                chip.recipient.clone().filter(|r| r.valid(store, &lookup))
             })
+        });
+        shell = shell.child(
+            button_sized(
+                move || {
+                    if to.get().is_some() {
+                        tag.clone()
+                    } else {
+                        "Review".into()
+                    }
+                },
+                Tone::Quiet,
+                BtnSize::Xs,
+                move || {
+                    if let Some(dest) = to.get_untracked() {
+                        dest.mark(store, &key, &format!("〔ref {id}〕"), false);
+                    } else {
+                        store.review_observations(key.clone());
+                    }
+                },
+            )
             .accessible(true)
             .role(AccessibilityRole::Button)
-            .label("Insert reference at caret")
-            .tooltip(crate::desktop::hint("Insert at caret")),
+            .label("Insert at caret or review changed destination"),
         );
     }
     shell.child(chip_close_btn(move || {
-        if let Some(to) = &chip.recipient {
+        if frozen
+            && let Some(to) = chip.recipient.clone().or_else(|| {
+                crate::desktop::point::Recipient::current(store)
+                    .filter(|to| to.valid(store, &scope))
+            })
+        {
             to.mark(store, &scope, &marker, true);
         }
         store
@@ -661,6 +759,7 @@ pub(crate) fn apply_draft_input(store: Store, scope: &str, prev: &str, next: &st
     let mut cleaned = None;
     store.composer_chips.update(|c| {
         cleaned = c.maybe_extract_paste(scope, prev, next);
+        c.detach_removed_markers(scope, prev, cleaned.as_deref().unwrap_or(next));
     });
     cleaned.unwrap_or_else(|| next.to_owned())
 }
@@ -745,9 +844,10 @@ mod tests {
         assert_eq!(chips.compose_payload("s", "!git status"), "!git status");
         assert_eq!(chips.compose_payload("s", "/model"), "/model");
 
-        // Normal prompt expands refs + pastes and clears on take_payload.
+        // Normal prompt expands references and pastes.
         let _ = chips.maybe_extract_paste("s", "", "a\nb\nc\nd");
-        let payload = chips.take_payload("s", "Explain");
+        let payload = chips.compose_payload("s", "Explain");
+        chips.exchange("s", None);
         assert_eq!(
             payload,
             "Explain @/mnt/work/src/surface.rs:12-24\n\na\nb\nc\nd"
