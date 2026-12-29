@@ -13,7 +13,7 @@ Status: Implemented, 2026-12-27 (merged via PRs [#1582](https://github.com/think
 [ADR-0055](0055-agent-machine-composes-typed-capabilities.md),
 [ADR-0065](0065-file-native-provider-accounts-quotas-and-routing.md),
 [ADR-0069](0069-app-fileserver-and-thin-ap-client.md), and
-[ADR-0073](0073-workstation-host-personal-root-and-reverse-terminal.md).
+[ADR-0073](0073-workstation-host-root-agent-and-reverse-terminal.md).
 Canonical contracts are synchronized in `openspec/specs/` and all three delivery
 changes are archived with verification records under `openspec/changes/archive/`.
 
@@ -125,7 +125,7 @@ Decision 6 (single authority per domain):
   [ADR-0069](0069-app-fileserver-and-thin-ap-client.md)) and remote peer or
   reverse-terminal mounts (`/mnt/peer/*`, `/mnt/term/*` per
   [ADR-0072](0072-single-instance-host-and-alan-anywhere.md) and
-  [ADR-0073](0073-workstation-host-personal-root-and-reverse-terminal.md)) own
+  [ADR-0073](0073-workstation-host-root-agent-and-reverse-terminal.md)) own
   their own lifecycles and self-document inside their exported `aP` trees (for
   example `/mnt/slowpage/README`). They are inspected and managed in the
   `Namespace` view alongside `q`-supervised `/mnt/<id>` mounts rather than being
@@ -248,7 +248,7 @@ permission diffs:
      diffs and reject invisible control characters and Unicode bidirectional
      override sequences (Trojan Source defense). OS confinement, Two-Layer
      Secret Guard, and the Context-Taint Egress Gate
-     ([ADR-0073](0073-workstation-host-personal-root-and-reverse-terminal.md))
+     ([ADR-0073](0073-workstation-host-root-agent-and-reverse-terminal.md))
      remain the hard runtime backstop.
 6. **Zero ambient authority preserved**: Even if a compromised package passes
    every supply-chain check, runtime blast radius stays bounded by OS
@@ -337,7 +337,7 @@ changes and verification evidence (honoring the
 - [ADR-0068: Personal Computing and Composable Intelligence](0068-personal-computing-and-composable-intelligence.md)
 - [ADR-0069: App-as-FileServer and Thin `aP` Client (`alan-app-sdk`)](0069-app-fileserver-and-thin-ap-client.md)
 - [ADR-0072: Single-Instance `alan9` Host and Alan Anywhere](0072-single-instance-host-and-alan-anywhere.md)
-- [ADR-0073: Workstation Host, High-Reach Personal Root, and Reverse Terminal Companion](0073-workstation-host-personal-root-and-reverse-terminal.md)
+- [ADR-0073: Workstation Host, Root Agent, and Reverse Terminal Companion](0073-workstation-host-root-agent-and-reverse-terminal.md)
 - [Package Management Contract](../../openspec/specs/package-management-contract/spec.md)
 - [mcp2fs and Metrics FileServer Contract](../../openspec/specs/mcp2fs-and-metrics-fileserver/spec.md)
 - [File-Server Plugin Contract](../../openspec/specs/file-server-plugin-contract/spec.md)

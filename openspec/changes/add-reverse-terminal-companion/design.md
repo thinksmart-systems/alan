@@ -15,7 +15,7 @@ short-lived companion tree that vanishes the instant human presence ends.
 
 **Goals:**
 - Unify Mode B (remote dedicated Mac Mini or local VM Workstation) and Mode A
-  (primary-Mac foreground companion) around a single `Personal` Root and memory
+  (primary-Mac foreground companion) around a single Root Agent and memory
   continuity.
 - Enforce two-tier `/mnt/term` activation (Tier 1 read-only selection/screen;
   Tier 2 per-app allowlisted UI with TCC and visual overlay) and hard
@@ -42,7 +42,7 @@ short-lived companion tree that vanishes the instant human presence ends.
   primary-Mac `Alan.app` may open a dedicated reverse-mount stream (`alan/term/1`
   or reverse `aP` channel bound to the active attachment lease).
 - The Workstation Host mounts that client-exported tree exclusively at
-  `/mnt/term` inside `Personal` Root's namespace (never automatically inherited
+  `/mnt/term` inside the Root Agent's namespace (never automatically inherited
   by Sandboxed Workstreams unless explicitly passed by an approved policy).
 - **Tier 1 (Read-Only Companion, one-click toggle)**:
   - `/mnt/term/status` (tier, active lease expiry, overlay state),
@@ -81,7 +81,7 @@ short-lived companion tree that vanishes the instant human presence ends.
   - Actions targeting macOS System Settings, Keychain Access, password
     managers, Terminal/shell apps, or account/security dialogs are denied or
     forced to explicit human Yield even if another app is allowlisted.
-  - When `Personal` Root has `context_tainted == true` (Phase A), every
+  - When the Root Agent has `context_tainted == true` (Phase A), every
     mutating action on `/mnt/term/ui/<app>` (and high-impact `/mnt/desktop`
     actions) requires explicit human Yield approval.
   - Pressing the Takeover hotkey interrupts active GUI actuation immediately
@@ -92,7 +92,7 @@ short-lived companion tree that vanishes the instant human presence ends.
   Remote Reachability, and `leases/` without introducing any second transport
   or semantic API.
 - On a dedicated Mac Mini Workstation, the operator runs a canonical
-  `Workstation Host` with Personal Root, Sandboxed Workstreams, `/mnt/browser`,
+  `Workstation Host` with the Root Agent, Sandboxed Workstreams, `/mnt/browser`,
   and `/mnt/desktop`; the operator's MacBook and iPhone attach remotely, and
   only the MacBook may project `/mnt/term` when interactively present.
 

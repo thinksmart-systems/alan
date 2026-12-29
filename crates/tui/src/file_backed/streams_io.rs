@@ -244,16 +244,28 @@ impl FileBackedApp {
         let status = snapshot.status.trim();
 
         if let Some(name) = stream_name {
-            if let Some(pid) = child_pid.filter(|pid| *pid > 0) {
-                if matches!(status, "running" | "pending")
-                    && !matches!(child_state, "completed" | "failed" | "cancelled")
-                {
-                    self.streams.observe_stream_pid(name, pid);
-                } else if matches!(status, "completed" | "failed" | "rejected" | "cancelled") {
-                    self.streams.remove_stream_pid(name);
+            let terminal = |state: &str| {
+                matches!(
+                    state,
+                    "completed"
+                        | "failed"
+                        | "rejected"
+                        | "cancelled"
+                        | "paused"
+                        | "timed_out"
+                        | "terminated"
+                )
+            };
+            if terminal(status) || terminal(child_state) {
+                if let Some(pid) = child_pid {
+                    self.streams.remove_stream_pid(name, pid);
                 }
+                return;
             }
             if matches!(status, "running" | "pending") {
+                if let Some(pid) = child_pid {
+                    self.streams.observe_stream_pid(name, pid);
+                }
                 let key = format!("dispatch:{}:{name}", snapshot.id);
                 if self.streams.record_route_key(key) {
                     self.push_turn_preview_cell(HistoryCell::RoutingReceipt {

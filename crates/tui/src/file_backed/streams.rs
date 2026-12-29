@@ -223,8 +223,11 @@ impl StreamsState {
         }
     }
 
-    pub(in crate::file_backed) fn remove_stream_pid(&mut self, name: &str) {
-        self.live_stream_pids.remove(name.trim());
+    pub(in crate::file_backed) fn remove_stream_pid(&mut self, name: &str, pid: u64) {
+        // An older terminal receipt may arrive after a retry under the same name.
+        if self.live_stream_pids.get(name.trim()) == Some(&pid) {
+            self.live_stream_pids.remove(name.trim());
+        }
     }
 
     #[cfg(test)]

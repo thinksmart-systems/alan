@@ -255,9 +255,46 @@ pub fn load_project_ledger(projects_root: &Path, project_key: &str) -> Result<Pr
     let Some(proj_dir) = verify_existing_subdir(projects_root, &[project_key])? else {
         return Ok(ProjectLedger::empty(project_key));
     };
+    read_index(projects_root, project_key, &proj_dir, None)
+}
+
+fn has_records(projects_root: &Path, project_key: &str) -> Result<bool> {
+    if let Some(dir) = verify_existing_subdir(projects_root, &[project_key, STREAMS_DIR_NAME])? {
+        for entry in fs::read_dir(dir)? {
+            if entry?.path().extension().is_some_and(|ext| ext == "json") {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn read_index(
+    projects_root: &Path,
+    project_key: &str,
+    proj_dir: &Path,
+    writer: Option<&fs::File>,
+) -> Result<ProjectLedger> {
     let path = proj_dir.join(LEDGER_FILE_NAME);
-    if !verify_existing_regular_file(&proj_dir, &path)? {
-        return Ok(ProjectLedger::empty(project_key));
+    if !verify_existing_regular_file(proj_dir, &path)? {
+        if !has_records(projects_root, project_key)? {
+            return Ok(ProjectLedger::empty(project_key));
+        }
+        // The first record is visible before the first index rename. Wait only
+        // in that window. An interrupted publication must still fail closed.
+        // An upsert already owns this lock and must never try to reacquire it.
+        ensure!(
+            writer.is_none(),
+            "missing project ledger for existing Workstreams"
+        );
+        let reader = open_ledger_lock(proj_dir, false)?;
+        reader
+            .lock_shared()
+            .context("wait for first project ledger")?;
+        ensure!(
+            verify_existing_regular_file(proj_dir, &path)?,
+            "missing project ledger for existing Workstreams"
+        );
     }
     let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
     let mut ledger = serde_json::from_slice::<ProjectLedger>(&bytes)
@@ -302,11 +339,15 @@ pub fn load_workstream_record(
 
 // A stream lease does not serialize two different names. The index itself is
 // replaced by rename, so locking its inode would let later writers bypass us.
-fn ledger_writer(dir: &Path) -> Result<fs::File> {
+fn open_ledger_lock(dir: &Path, write: bool) -> Result<fs::File> {
     let path = dir.join("ledger.lock");
     verify_existing_regular_file(dir, &path)?;
     let mut options = fs::OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
+    options
+        .read(true)
+        .write(write)
+        .create(write)
+        .truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -316,7 +357,6 @@ fn ledger_writer(dir: &Path) -> Result<fs::File> {
     }
     let file = options.open(&path).context("open project ledger lock")?;
     ensure!(file.metadata()?.is_file(), "invalid project ledger lock");
-    file.lock().context("lock project ledger")?;
     Ok(file)
 }
 
@@ -341,8 +381,9 @@ pub fn upsert_workstream(
     let proj_dir = ensure_projects_subdir(projects_root, &[project_key])?;
     let s_dir = ensure_projects_subdir(projects_root, &[project_key, STREAMS_DIR_NAME])?;
     let s_path = s_dir.join(format!("{}.json", record.name));
-    let _writer = ledger_writer(&proj_dir)?;
-    let mut ledger = load_project_ledger(projects_root, project_key)?;
+    let writer = open_ledger_lock(&proj_dir, true)?;
+    writer.lock().context("lock project ledger")?;
+    let mut ledger = read_index(projects_root, project_key, &proj_dir, Some(&writer))?;
     ensure!(
         ledger.version == PROJECT_LEDGER_VERSION,
         "unsupported project ledger version"

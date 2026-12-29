@@ -2,7 +2,7 @@
 
 Integrated `main` revision: `1e677977b0260ff6e6adf68e739c41a55b5c265e` (2026-12-24).
 
-All four implementation slices of [ADR-0073](../../../../docs/adr/0073-workstation-host-personal-root-and-reverse-terminal.md)
+All four implementation slices of [ADR-0073](../../../../docs/adr/0073-workstation-host-root-agent-and-reverse-terminal.md)
 Phase A merged to `main` with required GitHub Actions CI (`ubuntu-latest` +
 `macos-latest`) and `@codex review` gates green, and their delta requirements
 are synchronized into canonical specs:
@@ -23,6 +23,6 @@ are synchronized into canonical specs:
 ## Archive Sync Verification
 
 - Synced delta specs from `openspec/changes/add-workstation-personal-root/specs/` into canonical `openspec/specs/` with zero remaining delta markers (`ADDED Requirements` / `MODIFIED Requirements`).
-- Updated [ADR-0073](../../../../docs/adr/0073-workstation-host-personal-root-and-reverse-terminal.md) to reference this archived change and verified all relative links resolve cleanly.
+- Updated [ADR-0073](../../../../docs/adr/0073-workstation-host-root-agent-and-reverse-terminal.md) to reference this archived change and verified all relative links resolve cleanly.
 - Verified locally with `just openspec-check` and `just guard-host-source-boundaries` (0 errors; zero Rust code modified in the archive PR).
 - Follow-up phases remain tracked independently in active OpenSpec changes (`add-local-vm-workstation-and-browser` for Phase B and `add-reverse-terminal-companion` for Phase C).

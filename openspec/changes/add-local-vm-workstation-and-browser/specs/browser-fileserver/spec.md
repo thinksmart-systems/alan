@@ -10,7 +10,7 @@ under `~/Library/` and SHALL support live human window takeover for login, MFA,
 CAPTCHAs, and payments without exposing user credentials to the model.
 
 #### Scenario: Agent navigates and inspects a webpage in the isolated Workstation browser
-- **WHEN** `Personal` Root or an authorized Workstream opens a URL via `/mnt/browser/ctl` and reads `tabs/<id>/snapshot.txt`
+- **WHEN** the Root Agent or an authorized Workstream opens a URL via `/mnt/browser/ctl` and reads `tabs/<id>/snapshot.txt`
 - **THEN** the isolated Chromium profile renders the page and returns structured DOM/accessibility references without touching the user's primary browser profile
 
 #### Scenario: Login, CAPTCHA, or payment triggers human takeover without credential leakage

@@ -551,7 +551,7 @@ pub fn render(store: Store) -> View {
             Some("Zero raw shell or credential exposure"),
         ))
         .child(small(
-            "Check the exact desktop apps Personal Root may inspect or operate under /mnt/term/ui/<app>. Terminals, shells, Keychain Access, password managers, and System Settings are structurally blocked.",
+            "Choose which desktop apps the Root Agent may inspect or operate under /mnt/term/ui/<app>. Terminals, shells, Keychain Access, password managers, and System Settings are structurally blocked.",
         ))
         .child(
             row()

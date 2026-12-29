@@ -8,7 +8,7 @@ Amends (strictly scoped to the optional **AlanOS Linux Edition**):
 [ADR-0054](0054-retire-desktop-client-prefer-terminal-hosts.md),
 [ADR-0064](0064-file-tree-native-alan-gui-direction.md),
 [ADR-0068](0068-personal-computing-and-composable-intelligence.md), and
-[ADR-0073](0073-workstation-host-personal-root-and-reverse-terminal.md).
+[ADR-0073](0073-workstation-host-root-agent-and-reverse-terminal.md).
 Does not alter macOS, standard-terminal-native primary surfaces, or the
 [ADR-0068 delivery map](0068-personal-computing-and-composable-intelligence.md#delivery-map).
 
@@ -129,5 +129,5 @@ Smithay compositor (`alan-comp`) without changing `alan9`, `/mnt/sys/*`, or
 - [ADR-0064 · File-tree-native Alan GUI direction](0064-file-tree-native-alan-gui-direction.md)
 - [ADR-0067 · Plan 9 FileServers, Execution Arenas, and `nsh` Live Apps](0067-plan9-fileserver-containers-and-nsh-live-apps.md)
 - [ADR-0068 · Personal computing and composable intelligence](0068-personal-computing-and-composable-intelligence.md)
-- [ADR-0073 · Workstation Host, Personal Root, and reverse terminal](0073-workstation-host-personal-root-and-reverse-terminal.md)
+- [ADR-0073 · Workstation Host, Root Agent, and reverse terminal](0073-workstation-host-root-agent-and-reverse-terminal.md)
 - [ADR-0074 · Unified Quartermaster package model and signed distribution](0074-unified-quartermaster-package-model-app-and-signed-distribution.md)
