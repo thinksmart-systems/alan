@@ -2,15 +2,43 @@
 //!
 //! Defines [`LinuxCompanionDriver`] and [`LinuxCompanionOverlay`] so `Alan.app` can prefer
 //! `/mnt/sys/*` (`SysFsCompanionDriver`, Slice 4) when mounted and fall back to pure-Rust
-//! Wayland/D-Bus (`DirectWaylandDriver`, Slice 3b) or fail-closed [`UnavailableLinuxDriver`]
+//! Wayland/D-Bus (`DirectLinuxDriver`, Slice 3b) or fail-closed [`UnavailableLinuxDriver`]
 //! without linking GTK4 C layer-shell bindings or altering macOS TCC paths.
 
+#[cfg(target_os = "linux")]
+mod layer_shell;
+mod logind;
+mod overlay_shm;
+
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{
     CompanionTccStatus, HidIdleSample, OverlayAckCallback, OverlayRenderSpec, PlatformAppSummary,
     SecureInputState, SelectionPayload, SystemRevocationEvent,
 };
+
+/// Owned Linux revocation watcher guard whose live `is_armed()` flag flips to `false` if the
+/// underlying D-Bus/aP subscription ever terminates unexpectedly.
+pub(crate) struct LinuxRevocationGuard {
+    armed: Arc<AtomicBool>,
+    _inner: Box<dyn Send + Sync>,
+}
+
+impl LinuxRevocationGuard {
+    pub(crate) fn new(armed: Arc<AtomicBool>, inner: Box<dyn Send + Sync>) -> Self {
+        Self {
+            armed,
+            _inner: inner,
+        }
+    }
+
+    pub(crate) fn is_armed(&self) -> bool {
+        self.armed.load(Ordering::Acquire)
+    }
+}
 
 /// Owned Linux click-through presence overlay surface controller (`zwlr-layer-shell-v1` or
 /// `/mnt/sys/security/ctl` native compositor overlay).
@@ -47,7 +75,7 @@ pub(crate) trait LinuxCompanionDriver: Send + Sync {
     fn install_revocation_monitor(
         &self,
         on_event: Arc<dyn Fn(SystemRevocationEvent) + Send + Sync>,
-    ) -> Option<Box<dyn Send + Sync>>;
+    ) -> Option<LinuxRevocationGuard>;
 
     /// Create a click-through presence overlay controller if supported by this Linux session.
     fn create_overlay_controller(&self) -> Option<Box<dyn LinuxCompanionOverlay>>;
@@ -84,7 +112,7 @@ impl LinuxCompanionDriver for UnavailableLinuxDriver {
     fn install_revocation_monitor(
         &self,
         _on_event: Arc<dyn Fn(SystemRevocationEvent) + Send + Sync>,
-    ) -> Option<Box<dyn Send + Sync>> {
+    ) -> Option<LinuxRevocationGuard> {
         None
     }
 
@@ -93,14 +121,85 @@ impl LinuxCompanionDriver for UnavailableLinuxDriver {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct DirectLinuxDriver;
+
+#[cfg(target_os = "linux")]
+impl LinuxCompanionDriver for DirectLinuxDriver {
+    fn probe_capabilities(&self) -> CompanionTccStatus {
+        let logind_lock_guard = logind::probe_logind_available();
+        let layer_shell_overlay = layer_shell::probe_layer_shell_available();
+        if !logind_lock_guard && !layer_shell_overlay {
+            return CompanionTccStatus::unavailable();
+        }
+        CompanionTccStatus::linux_direct_wayland(
+            logind_lock_guard,
+            false,
+            layer_shell_overlay,
+            false,
+        )
+    }
+
+    fn secure_input_state(&self) -> SecureInputState {
+        // Generic Wayland compositors cannot attest other clients' password fields.
+        SecureInputState::Unverifiable
+    }
+
+    fn hid_idle_sample(&self) -> Option<HidIdleSample> {
+        logind::read_logind_idle_sample()
+    }
+
+    fn list_running_apps(&self) -> Vec<PlatformAppSummary> {
+        Vec::new()
+    }
+
+    fn read_selection_snapshot(
+        &self,
+        _secure_input_blocks: bool,
+        _last_serial: &mut Option<isize>,
+    ) -> Option<SelectionPayload> {
+        None
+    }
+
+    fn install_revocation_monitor(
+        &self,
+        on_event: Arc<dyn Fn(SystemRevocationEvent) + Send + Sync>,
+    ) -> Option<LinuxRevocationGuard> {
+        logind::install_logind_revocation_monitor(on_event)
+    }
+
+    fn create_overlay_controller(&self) -> Option<Box<dyn LinuxCompanionOverlay>> {
+        layer_shell::LayerShellOverlay::try_new()
+            .map(|overlay| Box::new(overlay) as Box<dyn LinuxCompanionOverlay>)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 static UNAVAILABLE_DRIVER: UnavailableLinuxDriver = UnavailableLinuxDriver;
 
 /// Select the active Linux Companion driver.
 ///
-/// Slice 3a installs the fail-closed [`UnavailableLinuxDriver`] baseline; Slice 3b wires
-/// `DirectWaylandDriver` (`zbus` + `wayland-client`) and Slice 4 prioritizes `SysFsCompanionDriver`.
+/// On Linux, selects the pure-Rust [`DirectLinuxDriver`] (`zbus` `systemd-logind` +
+/// `zwlr-layer-shell-v1`) when either subsystem is reachable, falling back fail-closed to
+/// [`UnavailableLinuxDriver`] in headless containers.
 pub(crate) fn select_driver() -> &'static dyn LinuxCompanionDriver {
-    &UNAVAILABLE_DRIVER
+    #[cfg(target_os = "linux")]
+    {
+        static DRIVER: OnceLock<Box<dyn LinuxCompanionDriver>> = OnceLock::new();
+        DRIVER
+            .get_or_init(|| {
+                if logind::probe_logind_available() || layer_shell::probe_layer_shell_available() {
+                    Box::new(DirectLinuxDriver)
+                } else {
+                    Box::new(UnavailableLinuxDriver)
+                }
+            })
+            .as_ref()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        &UNAVAILABLE_DRIVER
+    }
 }
 
 #[cfg(test)]
@@ -181,9 +280,12 @@ mod tests {
         fn install_revocation_monitor(
             &self,
             on_event: Arc<dyn Fn(SystemRevocationEvent) + Send + Sync>,
-        ) -> Option<Box<dyn Send + Sync>> {
+        ) -> Option<LinuxRevocationGuard> {
             on_event(SystemRevocationEvent::ScreenLocked);
-            Some(Box::new(()))
+            Some(LinuxRevocationGuard::new(
+                Arc::new(AtomicBool::new(true)),
+                Box::new(()),
+            ))
         }
 
         fn create_overlay_controller(&self) -> Option<Box<dyn LinuxCompanionOverlay>> {
@@ -196,7 +298,7 @@ mod tests {
 
     #[test]
     fn unavailable_linux_driver_fails_closed_across_every_surface() {
-        let driver = select_driver();
+        let driver = UnavailableLinuxDriver;
         let caps = driver.probe_capabilities();
         assert!(!caps.platform_supported);
         assert_eq!(caps.platform, CompanionPlatformKind::Unsupported);
@@ -213,6 +315,17 @@ mod tests {
                 .is_none()
         );
         assert!(driver.create_overlay_controller().is_none());
+    }
+
+    #[test]
+    fn selected_linux_driver_always_reports_unverifiable_without_compositor_attestation() {
+        let driver = select_driver();
+        assert_eq!(driver.secure_input_state(), SecureInputState::Unverifiable);
+        let caps = driver.probe_capabilities();
+        assert!(matches!(
+            caps.platform,
+            CompanionPlatformKind::Unsupported | CompanionPlatformKind::LinuxDirectWayland { .. }
+        ));
     }
 
     #[test]
@@ -246,7 +359,7 @@ mod tests {
                 list.push(ev);
             }
         }));
-        assert!(guard.is_some());
+        assert!(guard.as_ref().is_some_and(LinuxRevocationGuard::is_armed));
         assert_eq!(
             events.lock().map(|g| g.clone()).unwrap_or_default(),
             vec![SystemRevocationEvent::ScreenLocked]
@@ -379,10 +492,12 @@ mod tests {
                     .with_untracked(|c| c.last_revocation.is_none())
             );
 
-            // Re-enable while Off, then deliver lock/sleep SystemRevocation events.
+            // Re-enable while Off, then deliver lock/sleep/monitor-lost SystemRevocation events.
+            store.companion.update(|c| c.screen_lock_guard_armed = true);
             for event in [
                 SystemRevocationEvent::ScreenLocked,
                 SystemRevocationEvent::SystemWillSleep,
+                SystemRevocationEvent::MonitorLost,
             ] {
                 store.set_allow_unverified_wayland_session(true);
                 assert!(
@@ -397,6 +512,11 @@ mod tests {
                         .with_untracked(|c| c.allow_unverified_wayland_session)
                 );
             }
+            assert!(
+                !store
+                    .companion
+                    .with_untracked(|c| c.screen_lock_guard_armed)
+            );
         });
     }
 }

@@ -152,7 +152,6 @@ impl Store {
         open_tcc_settings(kind);
     }
 
-    /// Explicit human-only per-session opt-in for unverified Wayland secure-input posture.
     pub fn set_allow_unverified_wayland_session(&self, allow: bool) {
         if allow && nsh_ui_sdk::is_agent_action_in_progress() {
             return;
@@ -165,7 +164,6 @@ impl Store {
         }
     }
 
-    /// One-click toggle for Tier 1 Read-Only Companion (turns off if currently active).
     pub fn toggle_companion_tier1(&self) {
         if self.companion.with_untracked(|c| c.tier.is_active()) {
             self.revoke_companion(CompanionRevocationReason::ClientToggleOff, None);
@@ -747,6 +745,9 @@ impl Store {
                 }
             }
             CompanionInbound::SystemRevocation(ev) => {
+                if ev == super::SystemRevocationEvent::MonitorLost {
+                    self.companion.update(|c| c.screen_lock_guard_armed = false);
+                }
                 self.revoke_or_clear_pending_opt_in(
                     CompanionRevocationReason::ScreenLocked,
                     ev.detail().to_string(),
