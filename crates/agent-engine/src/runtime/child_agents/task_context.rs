@@ -30,7 +30,9 @@ pub(crate) fn project_child_task_context(
 }
 
 pub(super) fn build_child_task_text(parent: &ChildTaskContext, spec: &SpawnSpec) -> String {
-    let mut sections = vec![spec.launch.task.trim().to_string()];
+    // The task may end with retained evidence or a pinned owner objective.
+    // Field validation already trimmed model input before appending either.
+    let mut sections = vec![spec.launch.task.clone()];
 
     if let Some(metadata) = render_launch_metadata(spec) {
         sections.push(metadata);
@@ -192,6 +194,21 @@ mod tests {
             runtime_overrides: SpawnRuntimeOverrides::default(),
             delegated: None,
         }
+    }
+
+    #[test]
+    fn child_initial_task_preserves_the_last_retained_line() {
+        let mut spec = spawn_spec(Vec::new());
+        spec.target = SpawnTarget::AdHocSubagent {
+            role: "verifier".into(),
+        };
+        spec.launch.task = "Verify\n\n[child_run_id=inspect]\n  FAIL  \n".into();
+        let parent = project_child_task_context(None, &[], None, &[], &spec);
+        let request = super::super::build_child_executable_request(&parent, spec, None, None, None);
+        assert!(request.initial_task.starts_with(&format!(
+            "{}\n\nExecution Context",
+            request.spawn.launch.task
+        )));
     }
 
     #[test]

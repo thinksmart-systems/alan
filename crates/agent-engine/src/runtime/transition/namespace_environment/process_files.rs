@@ -178,7 +178,7 @@ impl NamespaceProcessFiles {
                     args.clone(),
                     namespace,
                     BTreeMap::new(),
-                    false,
+                    None,
                     retained,
                 )
                 .await
@@ -221,7 +221,7 @@ impl NamespaceProcessFiles {
                 mounts,
             },
             BTreeMap::new(),
-            false,
+            None,
             &mut None,
         )
         .await
@@ -232,7 +232,7 @@ impl NamespaceProcessFiles {
         request: &AgentExecutableRequest,
         namespace: ProcessNamespaceManifest,
         descriptors: BTreeMap<u32, String>,
-        link_parent: bool,
+        budget: &crate::TaskBudgetBinding,
     ) -> Result<String> {
         let request =
             serde_json::to_string(request).context("serialize /bin/alan-agent launch request")?;
@@ -241,7 +241,7 @@ impl NamespaceProcessFiles {
             vec![request],
             namespace,
             descriptors,
-            link_parent,
+            Some(budget),
             &mut None,
         )
         .await
@@ -265,7 +265,7 @@ impl NamespaceProcessFiles {
         args: Vec<String>,
         namespace: ProcessNamespaceManifest,
         descriptors: BTreeMap<u32, String>,
-        link_parent: bool,
+        agent_budget: Option<&crate::TaskBudgetBinding>,
         retained: &mut Option<String>,
     ) -> Result<String> {
         let exec_spec = serde_json::to_vec(&ProcessExecSpec {
@@ -273,10 +273,14 @@ impl NamespaceProcessFiles {
             args,
             namespace,
             descriptors,
-            link_parent,
+            link_parent: agent_budget.is_some(),
         })
         .context(CloneNotOpened)
         .context("serialize exec spec")?;
+        // Authorize the exact bytes sent to the kernel, after all narrowing.
+        if let Some(budget) = agent_budget {
+            budget.authorize_worker(&exec_spec)?;
+        }
         self.client()
             .clone_with_document_retained("/proc/clone", &exec_spec, retained)
             .await

@@ -285,7 +285,10 @@ impl ChildProcessLaunch<'_> {
                     &self.parent.task_context,
                     attempt_spec.clone(),
                     self.resume,
-                    self.parent.async_workstream_lease.clone(),
+                    self.parent
+                        .async_workstream_lease
+                        .as_ref()
+                        .map(|lease| lease.id.clone()),
                     self.parent.workstream_name.clone(),
                 );
                 Ok((plan, decision, descriptors, request))
@@ -309,7 +312,12 @@ impl ChildProcessLaunch<'_> {
             ensure_not_cancelled(self.cancel)?;
             match self
                 .process_files
-                .spawn_agent_process(&request, namespace, descriptors, true)
+                .spawn_agent_process(
+                    &request,
+                    namespace,
+                    descriptors,
+                    &self.parent.child_launch.budget,
+                )
                 .await
             {
                 Ok(pid) => return Ok((pid, attempt_spec, decision)),

@@ -232,8 +232,8 @@ pub struct RuntimeConfig {
     pub memory_store_read_only: bool,
     /// Owner goal service directory (`System Store/services/goals`) for read-only `goal_ref` projection.
     pub goals_dir: Option<std::path::PathBuf>,
-    /// Whether this runtime is allowed to expose and invoke `spawn_subagent`.
-    /// Root Agents enable this when child launch is configured; spawned children disable it.
+    /// Whether to expose the full Root `spawn_subagent` contract. Restricted
+    /// Worker launches require a separate Host-issued coordinator lease.
     pub ad_hoc_subagent_spawn_enabled: bool,
     /// Prompt composition mode (`Append` default or `Replace` custom prompt).
     pub system_prompt_mode: crate::SystemPromptMode,

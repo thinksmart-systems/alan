@@ -107,6 +107,7 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
             tool_call: tool_call.clone(),
             kind: PreparedSubagent {
                 request: SubagentSpawnRequest {
+                    coordinator: false,
                     role: "invalid".to_string(),
                     task: String::new(),
                     model: None,
@@ -147,7 +148,15 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
         .and_then(|b| b.isolation);
     request.isolation = request.isolation.max(inherited);
     let label = request.role.clone();
-    if !(subagent_spawn_enabled && runtime.prompt_cache.supports_delegated_skill_invocation()) {
+    let permitted = if runtime.budget_binding().coordinator().is_some() {
+        super::worker_request(tool_arguments)
+    } else {
+        !runtime.budget_binding().is_worker()
+            && subagent_spawn_enabled
+            && runtime.prompt_cache.supports_delegated_skill_invocation()
+            && (!request.coordinator || runtime.workstream_store().is_some())
+    };
+    if !permitted {
         let persisted_arguments = subagent_arguments_json(&request);
         return Ok(PreparedChildSlot {
             tool_call: tool_call.clone(),
@@ -162,7 +171,7 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
             launch: Err(PrelaunchFailure {
                 status: "subagent_spawn_unavailable".to_string(),
                 error_kind: "subagent_spawn_unavailable".to_string(),
-                message: "Ad-hoc subagent spawning is only available on Root Agent when child launch is configured."
+                message: "Root needs a bound project to launch a coordinator. A coordinator can only delegate a foreground read-only Worker."
                     .to_string(),
                 delegated_result: None,
             }),
@@ -207,7 +216,7 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
                 }
                 let admission = async {
                     revalidate_live_host_mounts(runtime, &request.host_mounts).await?;
-                    super::evidence_refs::apply_spawn_pointers(
+                    let objective = super::evidence_refs::apply_spawn_pointers(
                         runtime,
                         &request.evidence_refs,
                         request.goal_ref.as_ref(),
@@ -215,6 +224,10 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
                         &mut spec,
                     )
                     .await?;
+                    if let Some(verified) = runtime.budget_binding().owner_objective() {
+                        spec.launch.task.push_str("\n\n");
+                        spec.launch.task.push_str(verified);
+                    }
                     if request.background {
                         let has_rw_mount = request
                             .host_mounts
@@ -243,14 +256,23 @@ pub(in crate::runtime) async fn prepare_subagent_slot(
                                     delegated_result: None,
                                 })
                             })?;
-                        runtime.authorize_async_workstream().await.map_err(|err| {
-                            Box::new(PrelaunchFailure {
-                                status: "task_budget_exhausted".to_string(),
-                                error_kind: "task_budget_exhausted".to_string(),
-                                message: err.to_string(),
-                                delegated_result: None,
+                        let coordinator = request
+                            .stream_name
+                            .as_deref()
+                            .filter(|_| request.coordinator)
+                            .map(|name| (name, objective));
+                        runtime
+                            .budget_binding()
+                            .authorize_async_workstream(coordinator)
+                            .await
+                            .map_err(|err| {
+                                Box::new(PrelaunchFailure {
+                                    status: "task_budget_exhausted".to_string(),
+                                    error_kind: "task_budget_exhausted".to_string(),
+                                    message: err.to_string(),
+                                    delegated_result: None,
+                                })
                             })
-                        })
                     } else {
                         Ok(None)
                     }

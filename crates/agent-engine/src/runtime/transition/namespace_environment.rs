@@ -303,18 +303,17 @@ impl NamespaceAgentFiles {
         );
     }
 
-    pub(in crate::runtime) async fn try_read_action_file(
+    /// Return up to one byte past the limit so callers can reject incomplete evidence.
+    pub(in crate::runtime) async fn try_read_action_output(
         &self,
         action_id: &str,
-        file: &str,
-    ) -> Option<String> {
-        let path = format!("{}/actions/{action_id}/{file}", self.agent_path);
-        let bytes = client::NamespaceClient::new(self.root.clone())
-            .try_read_snapshot(&path)
+        max_bytes: usize,
+    ) -> Option<Vec<u8>> {
+        let path = format!("{}/actions/{action_id}/output", self.agent_path);
+        client::NamespaceClient::new(self.root.clone())
+            .try_read_file_bounded(&path, max_bytes)
             .await
-            .ok()??;
-        let text = String::from_utf8_lossy(&bytes).trim().to_string();
-        (!text.is_empty()).then_some(text)
+            .ok()?
     }
 }
 
@@ -336,6 +335,7 @@ pub(crate) use host_mount_requests::{HostMountTerminalResult, HostMountTerminalS
 /// Narrow handle for child Agent Process launch capabilities.
 #[derive(Clone)]
 pub(crate) struct NamespaceChildLaunch {
+    pub(in crate::runtime) budget: crate::TaskBudgetBinding,
     llm_connection: String,
     namespace_cwd: PathBuf,
     process_files: NamespaceProcessFiles,
@@ -671,6 +671,7 @@ impl NamespaceRuntimeEnvironment {
 
     pub(crate) fn child_launch(&self) -> NamespaceChildLaunch {
         NamespaceChildLaunch {
+            budget: self.task_budget_binding.clone(),
             llm_connection: self.llm_connection.clone(),
             namespace_cwd: self.namespace_cwd.clone(),
             process_files: self.process_files(),

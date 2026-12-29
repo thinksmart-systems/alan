@@ -1,10 +1,10 @@
 //! Fail-closed read-only projection of upstream child evidence and owner goals.
 
-use std::io::Read;
-
 use alan_agent_protocol::{SpawnGoalRef, SpawnHostMount, SpawnSpec};
 use serde::Deserialize;
+use tokio::io::AsyncReadExt;
 
+use super::super::async_workstreams::AsyncWorkstreamInfo;
 use super::super::delegated_skill_tool::DelegatedSkillRuntime;
 use super::batch::PrelaunchFailure;
 
@@ -32,8 +32,6 @@ struct MatchedUpstreamRun {
     child_run_id: String,
     role: Option<String>,
     action_id: Option<String>,
-    rollout_ref: Option<String>,
-    fallback_summary: Option<String>,
     tainted_provenance: Option<String>,
 }
 
@@ -44,12 +42,15 @@ pub(super) async fn apply_spawn_pointers(
     goal_ref: Option<&SpawnGoalRef>,
     source_host_mounts: &[SpawnHostMount],
     spec: &mut SpawnSpec,
-) -> std::result::Result<(), Box<PrelaunchFailure>> {
-    if let Some(goal) = goal_ref {
+) -> std::result::Result<Option<String>, Box<PrelaunchFailure>> {
+    let objective = if let Some(goal) = goal_ref {
         let section = resolve_owner_goal_objective(runtime, goal, source_host_mounts).await?;
         spec.launch.task.push_str("\n\n");
         spec.launch.task.push_str(&section);
-    }
+        Some(section)
+    } else {
+        None
+    };
 
     if !evidence_refs.is_empty() {
         let mut remaining = MAX_TOTAL_EVIDENCE_CHARS;
@@ -73,11 +74,14 @@ pub(super) async fn apply_spawn_pointers(
                 upstream_taint = Some(taint.clone());
             }
 
-            let raw_text = read_upstream_raw_evidence(runtime, &matched).await;
-            let budget = remaining.min(MAX_EVIDENCE_CHARS_PER_REF);
-            let bounded = truncate_chars(&raw_text, budget);
-            remaining = remaining.saturating_sub(bounded.chars().count());
-            blocks.push(format_upstream_evidence_block(&matched, &bounded));
+            let raw_text = read_upstream_raw_evidence(
+                runtime,
+                &matched,
+                remaining.min(MAX_EVIDENCE_CHARS_PER_REF),
+            )
+            .await?;
+            remaining -= raw_text.chars().count();
+            blocks.push(format_upstream_evidence_block(&matched, &raw_text));
         }
 
         if !blocks.is_empty() {
@@ -93,7 +97,7 @@ pub(super) async fn apply_spawn_pointers(
         }
     }
 
-    Ok(())
+    Ok(objective)
 }
 
 fn lookup_upstream_run(
@@ -101,15 +105,10 @@ fn lookup_upstream_run(
     reference: &str,
 ) -> Option<MatchedUpstreamRun> {
     let parent_agent_path = runtime.agent_files.agent_path();
-    // `list()` is ordered by ascending `started_at_ms`; search in reverse so reused
-    // `stream_name` pointers always resolve to the latest attempt.
+    // A user-selected stream name must never shadow a pinned run or action,
+    // including a foreground run that exists only in the child registry.
     let async_items = runtime.async_workstreams().list();
-    if let Some(info) = async_items.into_iter().rev().find(|item| {
-        item.child_run_id == reference
-            || item.action_id.as_deref() == Some(reference)
-            || item.stream_name.as_deref() == Some(reference)
-            || item.rollout_ref.as_deref() == Some(reference)
-    }) {
+    let from_async = |info: &AsyncWorkstreamInfo| {
         let taint = if info.context_tainted {
             Some(
                 info.taint_provenance
@@ -125,15 +124,21 @@ fn lookup_upstream_run(
                 Some(info.agent_path.as_str()),
             )
         };
-        return Some(MatchedUpstreamRun {
+        MatchedUpstreamRun {
             reference: reference.to_string(),
-            child_run_id: info.child_run_id,
-            role: Some(info.role),
-            action_id: info.action_id,
-            rollout_ref: info.rollout_ref,
-            fallback_summary: info.summary,
+            child_run_id: info.child_run_id.clone(),
+            role: Some(info.role.clone()),
+            action_id: info.action_id.clone(),
             tainted_provenance: taint,
-        });
+        }
+    };
+
+    if let Some(info) = async_items.iter().rev().find(|item| {
+        item.child_run_id == reference
+            || item.action_id.as_deref() == Some(reference)
+            || item.rollout_ref.as_deref() == Some(reference)
+    }) {
+        return Some(from_async(info));
     }
 
     let records = runtime.child_run_registry().list();
@@ -165,10 +170,15 @@ fn lookup_upstream_run(
                 child_run_id: record.id,
                 role: record.role,
                 action_id,
-                rollout_ref: record.rollout_id.map(|id| id.to_string()),
-                fallback_summary: record.latest_status_summary,
                 tainted_provenance: taint,
             }
+        })
+        .or_else(|| {
+            async_items
+                .iter()
+                .rev()
+                .find(|item| item.stream_name.as_deref() == Some(reference))
+                .map(from_async)
         })
 }
 
@@ -206,29 +216,56 @@ fn extract_action_id_from_path(path: &str) -> Option<String> {
 async fn read_upstream_raw_evidence(
     runtime: &DelegatedSkillRuntime<'_>,
     matched: &MatchedUpstreamRun,
-) -> String {
-    if let Some(action_id) = matched.action_id.as_deref() {
-        if let Some(text) = runtime
-            .agent_files
-            .try_read_action_file(action_id, "output")
-            .await
-        {
-            return text;
-        }
-        if let Some(text) = runtime
-            .agent_files
-            .try_read_action_file(action_id, "result")
-            .await
-        {
-            return text;
-        }
+    limit: usize,
+) -> std::result::Result<String, Box<PrelaunchFailure>> {
+    // Only AgentFS output is the retained observation. The adjacent result
+    // file is a status receipt, and registry summaries can be stale or lossy.
+    let unavailable = || {
+        Box::new(PrelaunchFailure {
+            status: "evidence_unavailable".into(),
+            error_kind: "evidence_unavailable".into(),
+            message: format!(
+                "No retained action output for {}. Check the source before requesting verification.",
+                matched.child_run_id
+            ),
+            delegated_result: None,
+        })
+    };
+    let action_id = matched.action_id.as_deref().ok_or_else(unavailable)?;
+    let too_large = || {
+        Box::new(PrelaunchFailure {
+            status: "evidence_too_large".into(),
+            error_kind: "evidence_too_large".into(),
+            message: format!(
+                "Retained output for {} cannot fit in full. Inspect the original action or select smaller evidence before verification.",
+                matched.child_run_id
+            ),
+            delegated_result: None,
+        })
+    };
+    // A scalar takes up to four bytes in UTF-8. Reject the extra byte before
+    // decoding, since it can end in the middle of a multibyte character.
+    let byte_limit = 4 * limit;
+    let bytes = runtime
+        .agent_files
+        .try_read_action_output(action_id, byte_limit)
+        .await
+        .ok_or_else(unavailable)?;
+    if bytes.len() > byte_limit {
+        return Err(too_large());
     }
-
-    matched
-        .fallback_summary
-        .clone()
-        .filter(|text| !text.trim().is_empty())
-        .unwrap_or_else(|| "(no retained output yet)".to_string())
+    // AgentFS keeps a readable expiration record at the original path.
+    if crate::evidence::is_retention_expired_record(&bytes) {
+        return Err(unavailable());
+    }
+    let text = String::from_utf8(bytes).map_err(|_| unavailable())?;
+    if text.trim().is_empty() {
+        return Err(unavailable());
+    }
+    if text.chars().count() > limit {
+        return Err(too_large());
+    }
+    Ok(text)
 }
 
 fn format_upstream_evidence_block(matched: &MatchedUpstreamRun, raw_body: &str) -> String {
@@ -239,9 +276,6 @@ fn format_upstream_evidence_block(matched: &MatchedUpstreamRun, raw_body: &str) 
     }
     if let Some(action_id) = matched.action_id.as_deref() {
         header.push(format!("action_id={action_id}"));
-    }
-    if let Some(rollout) = matched.rollout_ref.as_deref() {
-        header.push(format!("rollout_ref={rollout}"));
     }
     format!("[{}]\n{}", header.join(" "), raw_body)
 }
@@ -272,16 +306,28 @@ async fn resolve_owner_goal_objective(
     };
 
     let path = goals_dir.join(format!("{}.json", goal_ref.id));
-    let meta = std::fs::symlink_metadata(&path).map_err(|_| goal_unavailable(&goal_ref.id))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    let unavailable = |_| goal_unavailable(&goal_ref.id);
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(not(unix))]
+    if tokio::fs::symlink_metadata(&path)
+        .await
+        .map_err(unavailable)?
+        .is_symlink()
+    {
         return Err(goal_unavailable(&goal_ref.id));
     }
-
-    let file = std::fs::File::open(&path).map_err(|_| goal_unavailable(&goal_ref.id))?;
+    let file = options.open(path).await.map_err(unavailable)?;
+    if !file.metadata().await.map_err(unavailable)?.is_file() {
+        return Err(goal_unavailable(&goal_ref.id));
+    }
     let mut raw = Vec::new();
     file.take(MAX_GOAL_FILE_BYTES + 1)
         .read_to_end(&mut raw)
-        .map_err(|_| goal_unavailable(&goal_ref.id))?;
+        .await
+        .map_err(unavailable)?;
     if raw.len() as u64 > MAX_GOAL_FILE_BYTES {
         return Err(goal_unavailable(&goal_ref.id));
     }
@@ -319,8 +365,8 @@ async fn resolve_owner_goal_objective(
         }));
     }
 
-    let objective = truncate_chars(doc.requirements.objective.trim(), MAX_GOAL_OBJECTIVE_CHARS);
-    if objective.is_empty() {
+    let objective = doc.requirements.objective;
+    if objective.trim().is_empty() || objective.chars().count() > MAX_GOAL_OBJECTIVE_CHARS {
         return Err(goal_unavailable(&goal_ref.id));
     }
 
@@ -328,13 +374,4 @@ async fn resolve_owner_goal_objective(
         "Owner Objective (read-only quoted reference, goal {} rev {}, no authority):\n{}",
         doc.id, doc.revision, objective
     ))
-}
-
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    let mut out = text.chars().take(max_chars).collect::<String>();
-    out.push_str("...[truncated]");
-    out
 }
