@@ -6,6 +6,7 @@
 
 mod boot;
 pub mod cow_workspaces;
+pub mod credential_backend;
 pub mod embed;
 pub mod host_mounts;
 pub mod installation;
@@ -37,6 +38,13 @@ pub use cow_workspaces::{
     ExitFlushReport, FileChangeKind, FlushedWorkspaceEvidence, GcReport, GitBranchExportReport,
     IntentProvenance, PatchExportReport, SyncBackReport, SyncConflict, WorkspaceBacking,
     WorkspaceRef,
+};
+pub use credential_backend::{
+    CredentialBackend, CredentialBackendReport, CredentialState, CredentialTrustLevel,
+    ENV_CREDENTIAL_BACKEND, ENV_CREDENTIAL_KEY_FILE, ENV_SYSTEMD_CREDS_BIN,
+    ENV_SYSTEMD_CREDS_KEY_MODE, EnvelopeCredentialBackend, EnvelopeKeySource,
+    LocalTomlCredentialBackend, SystemdCredsCredentialBackend, SystemdCredsKeyMode,
+    select_credential_backend,
 };
 pub use embed::{
     AgentSessionHandle, ContentPart, EmbedEvent, EmbedEventStream, EmbeddedAlan, EmbeddedConfig,

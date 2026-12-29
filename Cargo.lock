@@ -339,6 +339,7 @@ dependencies = [
 name = "alan-os-host"
 version = "0.1.15"
 dependencies = [
+ "aes-gcm",
  "alan-agent-engine",
  "alan-agent-protocol",
  "alan-ap",
@@ -352,6 +353,7 @@ dependencies = [
  "alan-tools",
  "anyhow",
  "async-trait",
+ "base64 0.23.1",
  "dirs",
  "dunce",
  "hex",
@@ -362,6 +364,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -369,6 +372,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
