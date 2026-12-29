@@ -544,4 +544,74 @@ mod tests {
             );
         });
     }
+
+    #[test]
+    fn store_propagates_primary_selection_only_updates_and_clears_to_host() {
+        use nsh_core::prelude::view;
+
+        use crate::agent_bridge::install_agent_bridge;
+        use crate::companion::bridge::CompanionBridgeCommand;
+        use crate::state::Store;
+
+        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            install_agent_bridge(store);
+            (view(), store)
+        });
+
+        harness.with_agent(move |_| {
+            // 1. Primary-only selection with empty clipboard must propagate.
+            store.sync_companion_selection(SelectionPayload {
+                clipboard_text: None,
+                active_selection: Some("primary-initial".into()),
+                source_app: None,
+                source_window_title: None,
+            });
+            // 2. Identical snapshot must be deduplicated.
+            store.sync_companion_selection(SelectionPayload {
+                clipboard_text: None,
+                active_selection: Some("primary-initial".into()),
+                source_app: None,
+                source_window_title: None,
+            });
+            // 3. Changing primary selection while clipboard stays unchanged must propagate.
+            store.sync_companion_selection(SelectionPayload {
+                clipboard_text: None,
+                active_selection: Some("primary-updated".into()),
+                source_app: None,
+                source_window_title: None,
+            });
+            // 4. Clearing primary selection must propagate.
+            store.sync_companion_selection(SelectionPayload::default());
+
+            let sent = store
+                .companion_runtime
+                .with(|rt| rt.test_sent_commands.clone());
+            assert_eq!(sent.len(), 3);
+            assert!(matches!(
+                &sent[0],
+                CompanionBridgeCommand::CompanionSetSelection {
+                    clipboard_text: None,
+                    active_selection: Some(s),
+                    ..
+                } if s == "primary-initial"
+            ));
+            assert!(matches!(
+                &sent[1],
+                CompanionBridgeCommand::CompanionSetSelection {
+                    clipboard_text: None,
+                    active_selection: Some(s),
+                    ..
+                } if s == "primary-updated"
+            ));
+            assert!(matches!(
+                &sent[2],
+                CompanionBridgeCommand::CompanionSetSelection {
+                    clipboard_text: None,
+                    active_selection: None,
+                    ..
+                }
+            ));
+        });
+    }
 }

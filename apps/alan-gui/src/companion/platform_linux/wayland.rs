@@ -24,6 +24,9 @@ pub(super) const V1_ACTIVE_TRUST_WINDOW: Duration = Duration::from_secs(5);
 /// Maximum UTF-8 byte budget read from an `ext-data-control-v1` clipboard pipe.
 pub(super) const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
 
+/// Maximum MIME types accepted on a single `ext-data-control-v1` offer before failing closed.
+pub(super) const MAX_OFFER_MIMES: usize = 128;
+
 /// Return `true` when any advertised clipboard MIME type signals password-manager or concealed
 /// secret data (fail-closed — caller MUST destroy the offer without calling `receive`).
 pub(super) fn is_sensitive_clipboard_mime(mime_types: &[&str]) -> bool {
@@ -50,23 +53,78 @@ fn normalize_mime_token(raw: &str) -> String {
         .collect()
 }
 
-/// Select the preferred exact offered plain-text MIME string, or `None` fail-closed if any
-/// offered MIME type signals sensitive/password-manager data or no plain-text type is present.
-pub(super) fn select_preferred_text_mime<'a>(mime_types: &'a [&'a str]) -> Option<&'a str> {
-    if is_sensitive_clipboard_mime(mime_types) {
-        return None;
+fn text_mime_rank(raw: &str) -> Option<u8> {
+    match normalize_mime_token(raw).as_str() {
+        "text/plain;charset=utf-8" => Some(0),
+        "utf8_string" => Some(1),
+        "text/plain" => Some(2),
+        _ => None,
     }
-    let mut utf8_string = None;
-    let mut plain = None;
-    for &raw in mime_types {
-        match normalize_mime_token(raw).as_str() {
-            "text/plain;charset=utf-8" => return Some(raw),
-            "utf8_string" if utf8_string.is_none() => utf8_string = Some(raw),
-            "text/plain" if plain.is_none() => plain = Some(raw),
-            _ => {}
+}
+
+/// Streaming O(1)-memory MIME inspector for a single `ext-data-control-v1` offer.
+///
+/// Fails closed whenever any advertised MIME type signals sensitive/password-manager data
+/// (regardless of position) OR the total advertised MIME count exceeds [`MAX_OFFER_MIMES`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct OfferMimeCollector {
+    observed: usize,
+    sensitive: bool,
+    overflowed: bool,
+    best_rank: u8,
+    best_mime: Option<String>,
+}
+
+impl OfferMimeCollector {
+    pub(super) fn observe(&mut self, mime_type: &str) {
+        if is_sensitive_clipboard_mime(&[mime_type]) {
+            self.sensitive = true;
+            self.best_mime = None;
+            return;
+        }
+        if self.observed >= MAX_OFFER_MIMES {
+            self.overflowed = true;
+            self.best_mime = None;
+            return;
+        }
+        self.observed += 1;
+        if self.sensitive || self.overflowed {
+            return;
+        }
+        let Some(rank) = text_mime_rank(mime_type) else {
+            return;
+        };
+        if self.best_mime.is_none() || rank < self.best_rank {
+            self.best_rank = rank;
+            self.best_mime = Some(mime_type.to_string());
         }
     }
-    utf8_string.or(plain)
+
+    pub(super) fn into_selected_mime(self) -> Option<String> {
+        if self.sensitive || self.overflowed {
+            None
+        } else {
+            self.best_mime
+        }
+    }
+}
+
+/// Select the preferred exact offered plain-text MIME string, or `None` fail-closed if any
+/// offered MIME type signals sensitive/password-manager data or no plain-text type is present.
+#[cfg(test)]
+pub(super) fn select_preferred_text_mime<'a>(mime_types: &'a [&'a str]) -> Option<&'a str> {
+    if is_sensitive_clipboard_mime(mime_types) || mime_types.len() > MAX_OFFER_MIMES {
+        return None;
+    }
+    let mut best: Option<(u8, &'a str)> = None;
+    for &raw in mime_types {
+        if let Some(rank) = text_mime_rank(raw)
+            && best.is_none_or(|(best_rank, _)| rank < best_rank)
+        {
+            best = Some((rank, raw));
+        }
+    }
+    best.map(|(_, raw)| raw)
 }
 
 /// Decode a bounded clipboard byte slice into non-empty UTF-8 text, rejecting NUL bytes and
@@ -284,6 +342,37 @@ mod tests {
             select_preferred_text_mime(&["image/png", "text/html"]),
             None
         );
+    }
+
+    #[test]
+    fn offer_mime_collector_fails_closed_on_overflow_or_late_sensitive_marker() {
+        // Exactly at budget with benign types succeeds.
+        let mut exact = OfferMimeCollector::default();
+        exact.observe("text/plain;charset=utf-8");
+        for idx in 1..MAX_OFFER_MIMES {
+            exact.observe(&format!("application/x-custom-{idx}"));
+        }
+        assert_eq!(
+            exact.into_selected_mime().as_deref(),
+            Some("text/plain;charset=utf-8")
+        );
+
+        // Exceeding budget fails closed even when text/plain;charset=utf-8 came first.
+        let mut overflow = OfferMimeCollector::default();
+        overflow.observe("text/plain;charset=utf-8");
+        for idx in 1..=MAX_OFFER_MIMES {
+            overflow.observe(&format!("application/x-custom-{idx}"));
+        }
+        assert_eq!(overflow.into_selected_mime(), None);
+
+        // Sensitive MIME arriving after MAX_OFFER_MIMES still fails closed.
+        let mut late_secret = OfferMimeCollector::default();
+        late_secret.observe("text/plain;charset=utf-8");
+        for idx in 1..MAX_OFFER_MIMES {
+            late_secret.observe(&format!("application/x-custom-{idx}"));
+        }
+        late_secret.observe("x-kde-passwordManagerHint");
+        assert_eq!(late_secret.into_selected_mime(), None);
     }
 
     #[test]

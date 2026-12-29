@@ -421,6 +421,7 @@ pub struct CompanionRuntimeHandles {
     pub(super) lock_guard: Option<SystemRevocationGuard>,
     pub(super) inbound_tx: Option<tokio::sync::mpsc::UnboundedSender<CompanionInbound>>,
     pub(super) last_clipboard: Option<String>,
+    pub(super) last_active_selection: Option<String>,
     pub(super) last_pasteboard_change_count: Option<isize>,
     pub(super) installed: bool,
     #[cfg(test)]
@@ -446,6 +447,7 @@ impl CompanionRuntimeHandles {
         }
         self.pending_transport = None;
         self.last_clipboard = None;
+        self.last_active_selection = None;
         self.last_pasteboard_change_count = None;
         self.overlay.hide_and_close();
         self.active_bridge.take()
@@ -465,11 +467,21 @@ impl CompanionRuntimeHandles {
         )
     }
 
-    pub(super) fn record_clipboard_if_changed(&mut self, clipboard: &Option<String>) -> bool {
-        if &self.last_clipboard == clipboard {
+    pub(super) fn seed_selection(&mut self, sel: Option<&BridgeSelectionPayload>) {
+        self.last_clipboard = sel.and_then(|s| s.clipboard_text.clone());
+        self.last_active_selection = sel.and_then(|s| s.active_selection.clone());
+    }
+
+    pub(super) fn record_selection_if_changed(
+        &mut self,
+        clipboard: &Option<String>,
+        active_selection: &Option<String>,
+    ) -> bool {
+        if &self.last_clipboard == clipboard && &self.last_active_selection == active_selection {
             return false;
         }
         self.last_clipboard = clipboard.clone();
+        self.last_active_selection = active_selection.clone();
         true
     }
 

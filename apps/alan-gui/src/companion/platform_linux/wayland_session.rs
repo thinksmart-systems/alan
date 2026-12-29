@@ -35,11 +35,11 @@ use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notification_v1::{
 };
 use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notifier_v1::ExtIdleNotifierV1;
 
-use super::super::{HidIdleSample, PlatformAppSummary, SelectionPayload, should_read_pasteboard};
+use super::super::{HidIdleSample, PlatformAppSummary, SelectionPayload};
 use super::layer_shell::{WakeSender, drain_wake_fd};
 use super::wayland::{
-    IDLE_NOTIFY_TIMEOUT_MS, MAX_CLIPBOARD_BYTES, WaylandIdleState, decode_clipboard_bytes,
-    normalize_toplevel_apps, select_preferred_text_mime,
+    IDLE_NOTIFY_TIMEOUT_MS, MAX_CLIPBOARD_BYTES, OfferMimeCollector, WaylandIdleState,
+    decode_clipboard_bytes, normalize_toplevel_apps,
 };
 
 const WAYLAND_INIT_TIMEOUT: Duration = Duration::from_millis(300);
@@ -48,12 +48,18 @@ const SELECTION_PIPE_TIMEOUT: Duration = Duration::from_millis(60);
 const INIT_SYNC_GLOBALS: u64 = 1;
 const INIT_SYNC_SUBSCRIPTIONS: u64 = 2;
 const MAX_PENDING_OFFERS: usize = 32;
-const MAX_OFFER_MIMES: usize = 128;
 const MAX_TOPLEVELS: usize = 512;
 
+enum OfferPipe {
+    Absent,
+    Pipe(OwnedFd),
+    Failed,
+}
+
 struct SelectionPipes {
-    clipboard: Option<OwnedFd>,
-    primary: Option<OwnedFd>,
+    serial: isize,
+    clipboard: OfferPipe,
+    primary: OfferPipe,
 }
 
 enum SessionCmd {
@@ -91,7 +97,7 @@ impl WaylandSnapshot {
 
 struct OfferEntry {
     offer: ExtDataControlOfferV1,
-    mimes: Vec<String>,
+    collector: OfferMimeCollector,
 }
 
 struct ToplevelEntry {
@@ -193,14 +199,12 @@ impl SessionState {
             Some(offer) => {
                 let oid = offer.id();
                 self.pending_offer_order.retain(|id| id != &oid);
-                let mimes = self
+                let selected_mime = self
                     .pending_offers
                     .remove(&oid)
-                    .map(|entry| entry.mimes)
-                    .unwrap_or_default();
-                let mime_refs: Vec<&str> = mimes.iter().map(String::as_str).collect();
-                match select_preferred_text_mime(&mime_refs) {
-                    Some(mime) => Some((offer, mime.to_string())),
+                    .and_then(|entry| entry.collector.into_selected_mime());
+                match selected_mime {
+                    Some(mime) => Some((offer, mime)),
                     None => {
                         offer.destroy();
                         None
@@ -294,15 +298,28 @@ fn create_nonblocking_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
-fn request_offer_pipe(slot: Option<&(ExtDataControlOfferV1, String)>) -> Option<OwnedFd> {
-    let (offer, mime) = slot?;
-    let (read_fd, write_fd) = create_nonblocking_pipe().ok()?;
+fn request_offer_pipe(slot: Option<&(ExtDataControlOfferV1, String)>) -> OfferPipe {
+    let Some((offer, mime)) = slot else {
+        return OfferPipe::Absent;
+    };
+    let Ok((read_fd, write_fd)) = create_nonblocking_pipe() else {
+        return OfferPipe::Failed;
+    };
     offer.receive(mime.clone(), write_fd.as_fd());
     drop(write_fd);
-    Some(read_fd)
+    OfferPipe::Pipe(read_fd)
 }
 
-fn read_fd_bounded(fd: OwnedFd, max_bytes: usize, timeout: Duration) -> Option<Vec<u8>> {
+fn read_offer_pipe(pipe: OfferPipe) -> Result<Option<String>, ()> {
+    match pipe {
+        OfferPipe::Absent => Ok(None),
+        OfferPipe::Failed => Err(()),
+        OfferPipe::Pipe(fd) => read_fd_bounded(fd, MAX_CLIPBOARD_BYTES, SELECTION_PIPE_TIMEOUT)
+            .map(|bytes| decode_clipboard_bytes(&bytes)),
+    }
+}
+
+fn read_fd_bounded(fd: OwnedFd, max_bytes: usize, timeout: Duration) -> Result<Vec<u8>, ()> {
     let deadline = Instant::now() + timeout;
     let limit = max_bytes.saturating_add(1);
     let mut out = Vec::new();
@@ -310,10 +327,10 @@ fn read_fd_bounded(fd: OwnedFd, max_bytes: usize, timeout: Duration) -> Option<V
 
     loop {
         if out.len() >= limit {
-            return Some(out);
+            return Ok(out);
         }
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return (!out.is_empty()).then_some(out);
+            return Err(());
         };
         let timeout_ms =
             i32::try_from(remaining.as_millis().clamp(1, i32::MAX as u128)).unwrap_or(1);
@@ -328,20 +345,20 @@ fn read_fd_bounded(fd: OwnedFd, max_bytes: usize, timeout: Duration) -> Option<V
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            return None;
+            return Err(());
         }
         if ready == 0 {
-            return (!out.is_empty()).then_some(out);
+            return Err(());
         }
         loop {
             let want = (limit - out.len()).min(chunk.len());
             if want == 0 {
-                return Some(out);
+                return Ok(out);
             }
             // SAFETY: `fd` is open and non-blocking; `chunk[..want]` is valid writable memory.
             let n = unsafe { libc::read(fd.as_raw_fd(), chunk.as_mut_ptr().cast(), want) };
             if n == 0 {
-                return Some(out);
+                return Ok(out);
             }
             if let Ok(count) = usize::try_from(n) {
                 out.extend_from_slice(&chunk[..count]);
@@ -354,7 +371,7 @@ fn read_fd_bounded(fd: OwnedFd, max_bytes: usize, timeout: Duration) -> Option<V
             if err.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            return (!out.is_empty()).then_some(out);
+            return Err(());
         }
     }
 }
@@ -587,7 +604,7 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for SessionState {
                     key,
                     OfferEntry {
                         offer: id,
-                        mimes: Vec::new(),
+                        collector: OfferMimeCollector::default(),
                     },
                 );
             }
@@ -620,9 +637,8 @@ impl Dispatch<ExtDataControlOfferV1, ()> for SessionState {
     ) {
         if let ext_data_control_offer_v1::Event::Offer { mime_type } = event
             && let Some(entry) = state.pending_offers.get_mut(&offer.id())
-            && entry.mimes.len() < MAX_OFFER_MIMES
         {
-            entry.mimes.push(mime_type);
+            entry.collector.observe(&mime_type);
         }
     }
 }
@@ -725,10 +741,15 @@ fn run_session_loop(
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
                 SessionCmd::ReadSelection { reply_tx } => {
+                    let serial = state.shared.lock().map(|s| s.selection_serial).unwrap_or(0);
                     let clipboard = request_offer_pipe(state.active_selection.as_ref());
                     let primary = request_offer_pipe(state.active_primary.as_ref());
                     let _ = conn.flush();
-                    let _ = reply_tx.send(SelectionPipes { clipboard, primary });
+                    let _ = reply_tx.send(SelectionPipes {
+                        serial,
+                        clipboard,
+                        primary,
+                    });
                 }
                 SessionCmd::Shutdown => {
                     shutdown = true;
@@ -871,10 +892,11 @@ impl WaylandSessionClient {
                 snap.has_readable_primary,
             )
         };
-        if serial == 0 || !should_read_pasteboard(last_serial, serial) {
+        if serial == 0 || *last_serial == Some(serial) {
             return None;
         }
         if !has_sel && !has_prim {
+            *last_serial = Some(serial);
             return Some(SelectionPayload::default());
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel::<SelectionPipes>(1);
@@ -886,14 +908,18 @@ impl WaylandSessionClient {
         }
         self.wake.wake();
         let pipes = reply_rx.recv_timeout(SELECTION_CMD_TIMEOUT).ok()?;
-        let clipboard_text = pipes
-            .clipboard
-            .and_then(|fd| read_fd_bounded(fd, MAX_CLIPBOARD_BYTES, SELECTION_PIPE_TIMEOUT))
-            .and_then(|bytes| decode_clipboard_bytes(&bytes));
-        let active_selection = pipes
-            .primary
-            .and_then(|fd| read_fd_bounded(fd, MAX_CLIPBOARD_BYTES, SELECTION_PIPE_TIMEOUT))
-            .and_then(|bytes| decode_clipboard_bytes(&bytes));
+        let Ok(clipboard_text) = read_offer_pipe(pipes.clipboard) else {
+            return None;
+        };
+        let Ok(active_selection) = read_offer_pipe(pipes.primary) else {
+            return None;
+        };
+        let ack_serial = if pipes.serial != 0 {
+            pipes.serial
+        } else {
+            serial
+        };
+        *last_serial = Some(ack_serial);
         Some(SelectionPayload {
             clipboard_text,
             active_selection,
