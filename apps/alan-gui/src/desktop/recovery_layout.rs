@@ -121,7 +121,12 @@ impl Store {
                 .tiles
                 .iter()
                 .find(|t| t.target == Target::Monitor)
-                .map(|t| (t.width.unwrap_or(264.).round() as u16, t.hidden)),
+                .map(|t| {
+                    (
+                        t.width.unwrap_or_else(|| b.width(t)).round() as u16,
+                        t.hidden,
+                    )
+                }),
             monitor_index: b.tiles.iter().position(|t| t.target == Target::Monitor),
             offset: self.desktop.scroll_x.get_untracked().round() as u32,
         })

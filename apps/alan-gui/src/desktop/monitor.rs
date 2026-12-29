@@ -308,7 +308,7 @@ pub(super) fn controls(store: Store, id: Id, monitor: bool) -> View {
             let wide = store.scoped_width(id) >= 500.;
             d.board.update(|b| {
                 if let Some(t) = b.tiles.iter_mut().find(|t| t.id == id) {
-                    t.width = Some(if wide { 264. } else { 532. });
+                    t.width = (!wide).then_some(532.);
                     t.restore_left = None;
                 }
             });

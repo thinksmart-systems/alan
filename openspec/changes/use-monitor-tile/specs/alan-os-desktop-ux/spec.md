@@ -64,13 +64,14 @@
 
 #### Scenario: Start with concurrent work
 - **WHEN** there is no saved layout and the first live inventory has several Agents
-- **THEN** place a 264 pt monitor to the left of the untouched conversation or draft and keep the work fully visible on narrow screens
+- **THEN** place an automatic Monitor (20% of the usable viewport, bounded to 244–320 pt) to the left of the untouched conversation or draft. Use the remaining width for work, keeping the text and composer within a centered reading measure
+- **AND** below the threshold for both columns and a 672 pt work tile, reveal the complete work tile with the Monitor accessible to the left
 - **AND** later activity only updates the monitor and global counts. It cannot reopen a dismissed Tile or move the viewport
-- **AND** opening Files may use the space remaining beside this pair if at least 512 pt fits. Existing windows retain their widths
+- **AND** opening Files reclaims automatic first-screen margins before budgeting a readable pair. Keep the Monitor beside that pair when at least 512 pt remains for Files. Preserve manually chosen or restored sizes
 
 #### Scenario: Scan and inspect
 - **WHEN** the user selects a row
-- **THEN** compact groups expose human-readable task names and reserve a second line for actionable context
+- **THEN** compact groups expose human-readable task names, a single disambiguator and a second line for actionable context. Show request multiplicity before preview text and suppress stale progress when state is unknown
 - **AND** details replace the list in a narrow monitor and sit alongside it at 500 pt or more. A deliberate Go to Agent or Jump changes work
 
 #### Scenario: Distinguish delegation from a Workstream

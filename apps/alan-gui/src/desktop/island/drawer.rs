@@ -48,6 +48,9 @@ fn status_dot_color(state: AgentState) -> ColorFn {
 
 /// Concise second-line activity copy that omits `"No recent activity"` boilerplate.
 fn format_agent_activity_line(entry: &AgentEntry) -> String {
+    if entry.state == AgentState::Unknown {
+        return entry.state.label().into();
+    }
     let trimmed = entry.preview.trim();
     let trimmed = trimmed.strip_prefix("Needs you: ").unwrap_or(trimmed);
     let has_real_preview = !trimmed.is_empty()
@@ -63,7 +66,9 @@ fn format_agent_activity_line(entry: &AgentEntry) -> String {
         format!("{} · {}", entry.state.label(), entry.source.label())
     };
 
-    if entry.paused_queue_count > 0 {
+    if entry.pending_requests > 1 {
+        line = format!("{} requests · {line}", entry.pending_requests);
+    } else if entry.paused_queue_count > 0 {
         line.push_str(&format!(" · {} queued", entry.paused_queue_count));
     } else if entry.queue_paused && !matches!(entry.state, AgentState::Paused) {
         line.push_str(" · paused");
@@ -249,8 +254,11 @@ fn render_agent_row(
             .with(|detail| detail.as_ref() == Some(&selection))
     };
     let row_a11y_label = format!(
-        "Inspect {name} · {relation} · {} · {} · {}",
-        entry.instance_label, entry.path_badge, activity_line
+        "Inspect {name} · {relation} · {} · {} · {} · {}",
+        entry.instance_label,
+        entry.path_badge,
+        entry.state.label(),
+        activity_line
     );
     let context = if name == entry.instance_label {
         entry.path_badge
@@ -263,31 +271,37 @@ fn render_agent_row(
         context
     };
     let mut line_one = row().gap(px(6.)).min_w(px(0.)).child(
-        small(name.clone())
+        small(name)
             .text_color(ink::text)
             .font_weight(FontWeight::MEDIUM)
             .flex_1()
             .min_w(px(0.))
             .truncate(),
     );
-    if multiple {
-        line_one = line_one.child(caption(context).max_w(px(76.)).truncate());
-    }
+    // Keep a single qualifier on the title line. Preserve the leading words
+    // of the actual request even when the parent has a long name.
     let brief = matches!(
         entry.state,
         AgentState::Idle | AgentState::ExternalActive | AgentState::Unknown
     ) || activity_line == entry.state.label();
-    let mut activity_line = activity_line;
-    if !relation.is_empty() {
-        if brief {
-            line_one = line_one.child(caption(relation).max_w(px(104.)).truncate());
-        } else {
-            activity_line = format!("{relation} · {activity_line}");
-        }
+    if multiple {
+        line_one = line_one.child(caption(context).max_w(px(68.)).truncate());
+    } else if !relation.is_empty() {
+        line_one = line_one.child(caption(relation.clone()).max_w(px(80.)).truncate());
     }
     let mut copy = column().gap(px(0.)).flex_1().min_w(px(0.)).child(line_one);
     if !brief {
-        copy = copy.child(caption(activity_line).text_color(ink::muted).truncate());
+        let mut detail = row().gap(px(4.)).min_w(px(0.)).child(
+            caption(activity_line)
+                .text_color(ink::muted)
+                .flex_1()
+                .min_w(px(0.))
+                .truncate(),
+        );
+        if multiple && entry.parent.is_some() {
+            detail = detail.child(caption(relation).max_w(px(68.)).truncate());
+        }
+        copy = copy.child(detail);
     }
     let clickable_body = row()
         .flex_1()
@@ -312,8 +326,8 @@ fn render_agent_row(
         .accessible(true)
         .role(AccessibilityRole::Button)
         .test_id(&format!("alan.monitor.row.{}.{}", key.0, key.1))
-        .label(row_a11y_label)
-        .tooltip(hint(name))
+        .label(row_a11y_label.clone())
+        .tooltip(hint(row_a11y_label))
         .on_press(move || {
             store.desktop.monitor_order.set(None);
             if entry.state == AgentState::NeedsYou {
@@ -347,7 +361,7 @@ fn render_agent_row(
     } else {
         column()
             .gap(px(0.))
-            .child(row().h(px(26.)).px(px(8.)).child(
+            .child(row().h(px(22.)).px(px(8.)).child(
                 section(format!("{}  {group_count}", entry.state.label())).text_color(dot_color),
             ))
             .child(clickable_body)
@@ -591,6 +605,22 @@ mod tests {
             queue_paused: false,
             preview: preview.into(),
         }
+    }
+
+    #[test]
+    fn first_line_of_evidence_is_actionable_and_never_stale() {
+        let mut entry = sample_entry(
+            AgentSource::Terminal,
+            AgentState::NeedsYou,
+            "Needs you: Read reports",
+        );
+        entry.pending_requests = 2;
+        assert_eq!(
+            format_agent_activity_line(&entry),
+            "2 requests · Read reports"
+        );
+        entry.state = AgentState::Unknown;
+        assert_eq!(format_agent_activity_line(&entry), "Unknown");
     }
 
     #[test]
