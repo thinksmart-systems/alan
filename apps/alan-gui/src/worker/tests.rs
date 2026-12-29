@@ -259,11 +259,13 @@ async fn missing_child_tape_does_not_disconnect_a_live_sibling() {
     .await;
     assert!(matches!(result, Follow::AgentChanged));
     assert_eq!(target.as_deref(), Some("/agent/7"));
+    let mut relevant =
+        std::iter::from_fn(|| rx.try_recv().ok()).filter(|u| !matches!(u, Update::Peers { .. }));
     assert!(
-        matches!(rx.try_recv(),Ok(Update::Snapshot{snap,..}) if snap.child_issue==Some(ChildIssue::Exited))
+        matches!(relevant.next(), Some(Update::Snapshot{snap,..}) if snap.child_issue==Some(ChildIssue::Exited))
     );
     assert!(
-        matches!(rx.try_recv(),Ok(Update::SubmitFailed{agent,body,..}) if agent==child && body=="keep me")
+        matches!(relevant.next(), Some(Update::SubmitFailed{agent,body,..}) if agent==child && body=="keep me")
     );
     assert!(
         session

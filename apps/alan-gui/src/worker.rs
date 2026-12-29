@@ -402,14 +402,19 @@ async fn supervise(
             target_agent = None;
         }
         let active = target_agent.clone().unwrap_or(root_agent);
-        let reason = match follow(
+        let _ = updates.send(Update::Live {
+            key: key.clone(),
+            agent: active.clone(),
+            epoch,
+        });
+        let reason = match refresh_loop(
             &key,
             &session,
             &active,
             &mut epoch,
             &mut target_agent,
-            &mut feeds,
             &mut observers,
+            &mut feeds,
             commands,
             updates,
         )
@@ -436,31 +441,6 @@ impl Drop for AbortOnDrop {
             handle.abort();
         }
     }
-}
-
-#[allow(clippy::too_many_arguments, reason = "explicit loop state")]
-async fn follow(
-    key: &str,
-    session: &Session,
-    agent: &str,
-    epoch: &mut u64,
-    next_agent: &mut Option<String>,
-    feeds: &mut feeds::Feeds,
-    observers: &mut tokio::task::JoinSet<()>,
-    commands: &mut mpsc::UnboundedReceiver<Intent>,
-    updates: &mpsc::UnboundedSender<Update>,
-) -> Follow {
-    let cur_epoch = *epoch;
-    let _ = updates.send(Update::Live {
-        key: key.to_string(),
-        agent: agent.to_string(),
-        epoch: cur_epoch,
-    });
-    feeds.select(session, agent, cur_epoch, updates, None);
-    refresh_loop(
-        key, session, agent, epoch, next_agent, observers, feeds, commands, updates,
-    )
-    .await
 }
 
 /// A warning can replace the rollback snapshot in the same transition.
@@ -522,13 +502,11 @@ async fn refresh_loop(
 ) -> Follow {
     let signal = feeds.dirty.clone();
     let dirty = &signal;
+    feeds.select(session, agent, *epoch, updates, None);
+    let mut selected = feeds.selected(agent);
     let mut last: Option<Snapshot> = None;
-    let mut cursor = None;
-    let mut published = std::time::Instant::now();
     loop {
         while observers.try_join_next().is_some() {}
-        // Every wakeup (hint, heartbeat or own write) ends in one bounded re-read.
-        tokio::time::sleep(COALESCE).await;
         if next_agent.is_none() {
             match session.root_agent().await {
                 Ok(current) if current != agent => return Follow::AgentChanged,
@@ -536,28 +514,20 @@ async fn refresh_loop(
                 Err(err) => return Follow::Lost(format!("{err:#}")),
             }
         }
-        let start = std::time::Instant::now();
-        let mut snapshot = match session.snapshot(agent).await {
-            Ok(snapshot) => snapshot,
-            Err(err) => return Follow::Lost(format!("{err:#}")),
-        };
-        snapshot.rollback_event = rollback_hint(session, agent, &mut cursor)
-            .await
-            .or_else(|| last.as_ref().and_then(|s| s.rollback_event));
-        if last.as_ref() != Some(&snapshot) || published.elapsed() >= HEARTBEAT {
-            last = Some(snapshot.clone());
-            published = start;
-            snapshot.observed = Some(start);
-            let _ = updates.send(Update::Snapshot {
-                key: key.to_string(),
-                epoch: *epoch,
-                snap: Box::new(snapshot),
-            });
-        }
         tokio::select! {
-            _ = dirty.notified() => {}
-            _ = tokio::time::sleep(HEARTBEAT) => {}
-            command = commands.recv() => {
+            _ = dirty.notified() => feeds.refresh(agent),
+            change=selected.changed()=>{
+                if change.is_err(){return Follow::Lost("Agent reader closed".into());}
+                let Some((read_epoch,result))=selected.borrow_and_update().clone() else {continue};
+                if read_epoch!=*epoch {continue;}
+                let snap=match result {
+                    Ok(snap)=>snap,
+                    Err(reason)=>return Follow::Lost(reason),
+                };
+                let _=updates.send(Update::Snapshot{key:key.into(),epoch:*epoch,snap:Box::new(snap.clone())});
+                last=Some(snap);
+            }
+            command = commands.recv(), if last.is_some() => {
                 let Some(command) = command else {
                     return Follow::Lost("detached".into());
                 };
@@ -640,6 +610,7 @@ async fn refresh_loop(
                             _ => None,
                         };
                         let _ = updates.send(update);
+                        feeds.refresh(agent);
                         if let Some((agent,tail,partial,id)) = watch {
                             let tx = updates.clone();
                             let key = key.to_owned();
