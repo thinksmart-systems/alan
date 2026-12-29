@@ -1,9 +1,10 @@
+import fs from "node:fs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { waitForPausedInput } from "./delivery_lab.mjs";
 import { Task, grade } from "./product_eval.mjs";
 import { scoped, temp, mkdir, write } from "./common.mjs";
-import { JOURNEYS, build, journeys } from "./product_gate.mjs";
+import { JOURNEYS, build, journeys, parseGateArgs, resolveBinary } from "./product_gate.mjs";
 const t = new Task("access", "/mnt/grants/demo", "readable", "private-canary");
 function trial(payload = {}, trace = {}) {
   const result = { path: t.path, success: true, readable: true, ...payload };
@@ -106,4 +107,38 @@ test("hand-back cannot retry past a conflicting disposition", async () => {
     await assert.rejects(waitForPausedInput(() => snapshots.shift(), "s"), assert.AssertionError);
     assert.equal(snapshots.length, 1);
   }
+});
+test("resolveBinary copies prebuilt executable without invoking cargo", () =>
+  scoped((defer) => {
+    const root = temp(defer);
+    const src = root + "/prebuilt-alan";
+    const dest = root + "/copied-alan";
+    write(src, "#!/bin/sh\necho ok\n");
+    const info = resolveBinary({
+      prebuilt: src,
+      isolatedDir: root + "/cargo",
+      dest,
+      cwd: root,
+      args: ["build"],
+      invoke: () => assert.fail("prebuilt mode must not invoke cargo"),
+    });
+    assert.equal(info.mode, "prebuilt");
+    assert.equal(fs.readFileSync(dest, "utf8"), "#!/bin/sh\necho ok\n");
+  }));
+test("parseGateArgs supports prebuilt flags, warm target dir, and rejects unknown stages", () => {
+  const parsed = parseGateArgs([
+    "--prebuilt-bin",
+    "/tmp/alan",
+    "--prebuilt-gui-bin",
+    "/tmp/alan-gui",
+    "--warm-target-dir",
+    "/tmp/target",
+    "--stages",
+    "cold-launch,native-supervision",
+  ]);
+  assert.equal(parsed.prebuiltBin, "/tmp/alan");
+  assert.equal(parsed.prebuiltGuiBin, "/tmp/alan-gui");
+  assert.equal(parsed.warmTargetDir, "/tmp/target");
+  assert.deepEqual(parsed.selectedStages, ["locked-build", "cold-launch", "native-supervision"]);
+  assert.throws(() => parseGateArgs(["--stages", "not-a-real-stage"]), /unknown product_gate stage/);
 });

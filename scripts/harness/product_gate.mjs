@@ -1,15 +1,34 @@
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import os from "node:os";
+import { spawn } from "node:child_process";
+import { createInterface } from "node:readline";
 import assert from "node:assert/strict";
-import { ROOT, lines, mkdir, run, exec, scoped, temp, now, save } from "./common.mjs";
+import { parseArgs } from "node:util";
+import { ROOT, lines, mkdir, run, exec, scoped, temp, now, save, sleep, stop, until } from "./common.mjs";
 import { Lab, Offline, smoke } from "./delivery_lab.mjs";
 import { frame, reply, tool } from "./joint_provider.mjs";
 import { evaluate } from "./product_eval.mjs";
 import { transfer } from "./product_transfer.mjs";
 import { attention } from "./product_attention.mjs";
+
 const GUI = ROOT + "/apps/alan-gui",
   REPORT = ROOT + "/target/harness/product/report.json";
+
+export const ALL_STAGES = [
+  "grader",
+  "locked-build",
+  "cold-launch",
+  "view-transitions",
+  "scoped-launch",
+  "project-attention",
+  "transfer-known",
+  "transfer-unknown",
+  "native-supervision",
+  "behavior",
+];
+
 export const JOURNEYS = [
   "canvas::tests::journeys::product_journey_preserves_order_and_scope_at_every_commit",
   "desktop::launch::tests::scoped_launch_keeps_one_tile_until_tape_takes_over",
@@ -21,11 +40,15 @@ export const JOURNEYS = [
   "desktop::point::tests::two_quoted_subjects_keep_distinct_inline_labels_and_one_copy_each",
   "submissions::tests::deferred_runtime_actions_do_not_require_queue_intervention",
 ];
-export function build(dir, dest, cwd, args, invoke = run) {
+
+export function build(dir, dest, cwd, args, invoke = run, { warm = false } = {}) {
   // A different checkout can relink a shared binary between discovery and copy.
+  const env = warm
+    ? { ...process.env, CARGO_TARGET_DIR: dir }
+    : { ...process.env, CARGO_TARGET_DIR: dir, CARGO_BUILD_BUILD_DIR: dir, CARGO_INCREMENTAL: "0" };
   const output = invoke("cargo", [...args, "--locked", "--message-format=json-render-diagnostics"], {
     cwd,
-    env: { ...process.env, CARGO_TARGET_DIR: dir, CARGO_BUILD_BUILD_DIR: dir, CARGO_INCREMENTAL: "0" },
+    env,
     stdio: ["ignore", "pipe", "inherit"],
   });
   const artifacts = lines(output)
@@ -33,10 +56,62 @@ export function build(dir, dest, cwd, args, invoke = run) {
     .filter((m) => m.reason === "compiler-artifact" && m.executable);
   assert.equal(artifacts.length, 1);
   const artifact = fs.realpathSync(artifacts[0].executable);
-  assert(artifact.startsWith(fs.realpathSync(dir) + path.sep), "product binary outside isolated build directory");
+  if (!warm) {
+    assert(artifact.startsWith(fs.realpathSync(dir) + path.sep), "product binary outside isolated build directory");
+  }
   fs.copyFileSync(artifact, dest);
+  fs.chmodSync(dest, 0o755);
   return dest;
 }
+
+export function resolveBinary({ prebuilt, warmTargetDir, isolatedDir, dest, cwd, args, invoke = run }) {
+  if (prebuilt) {
+    const resolved = fs.realpathSync(prebuilt);
+    assert(fs.statSync(resolved).isFile(), "prebuilt binary is not a file: " + resolved);
+    fs.copyFileSync(resolved, dest);
+    fs.chmodSync(dest, 0o755);
+    return { path: dest, mode: "prebuilt", source: resolved };
+  }
+  if (warmTargetDir) {
+    fs.mkdirSync(warmTargetDir, { recursive: true });
+    const built = build(warmTargetDir, dest, cwd, args, invoke, { warm: true });
+    return { path: built, mode: "warm", target_dir: warmTargetDir };
+  }
+  const built = build(isolatedDir, dest, cwd, args, invoke, { warm: false });
+  return { path: built, mode: "isolated", target_dir: isolatedDir };
+}
+
+export function parseGateArgs(argv = process.argv.slice(2)) {
+  const { values } = parseArgs({
+    args: argv,
+    allowPositionals: false,
+    options: {
+      "prebuilt-bin": { type: "string" },
+      "prebuilt-gui-bin": { type: "string" },
+      "prebuilt-gui-tests": { type: "string" },
+      "warm-target-dir": { type: "string" },
+      stages: { type: "string" },
+    },
+  });
+  let selectedStages = ALL_STAGES;
+  if (values.stages) {
+    const requested = values.stages
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    assert(requested.length > 0, "--stages must name at least one stage");
+    for (const s of requested) assert(ALL_STAGES.includes(s), "unknown product_gate stage: " + s);
+    selectedStages = ALL_STAGES.filter((s) => s === "locked-build" || requested.includes(s));
+  }
+  return {
+    prebuiltBin: values["prebuilt-bin"],
+    prebuiltGuiBin: values["prebuilt-gui-bin"],
+    prebuiltGuiTests: values["prebuilt-gui-tests"],
+    warmTargetDir: values["warm-target-dir"],
+    selectedStages,
+  };
+}
+
 export function journeys(tests, invoke = run) {
   const output = invoke(tests, ["--exact", ...JOURNEYS], { cwd: GUI });
   for (const name of JOURNEYS)
@@ -44,6 +119,100 @@ export function journeys(tests, invoke = run) {
   console.log(output);
   return JOURNEYS;
 }
+
+async function readFocusSnapshot(socketPath) {
+  const s = net.connect(socketPath);
+  s.setTimeout(15000, () => s.destroy(Error("cold-launch snapshot timeout")));
+  const rows = createInterface({ input: s });
+  try {
+    s.write(JSON.stringify({ id: "cold-launch-check", method: "snapshot", params: { includeOffPage: true } }) + "\n");
+    function visit(o) {
+      if (!o || typeof o !== "object") return;
+      if (o.id === "alan.session.focus" && "link_state" in o) return o;
+      for (const child of Object.values(o)) {
+        const v = visit(child);
+        if (v) return v;
+      }
+    }
+    for await (const row of rows) return visit(JSON.parse(row));
+  } finally {
+    s.destroy();
+  }
+}
+
+export function coldLaunchNoAmbientDaemon(cli, app, root) {
+  return scoped(async (defer) => {
+    const home = temp(defer, "cold-home-", root);
+    const guiDir = path.join(home, "isolated-gui");
+    fs.mkdirSync(guiDir, { recursive: true });
+    // Place alan-gui in a directory without a sibling `alan` binary so `resolve_alan_bin()`
+    // deterministically resolves through `ALAN_BIN` (our invocation spy wrapper).
+    const isolatedApp = path.join(guiDir, "alan-gui");
+    fs.copyFileSync(app, isolatedApp);
+    fs.chmodSync(isolatedApp, 0o755);
+
+    const spyLog = path.join(home, "alan-invocations.log");
+    const spyBin = path.join(home, "alan-spy.sh");
+    fs.writeFileSync(
+      spyBin,
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(spyLog)}\nexec ${JSON.stringify(cli)} "$@"\n`,
+      { mode: 0o700 },
+    );
+
+    const controlSocket = path.join(home, "control.sock");
+    const viewportSocket = path.join(home, "viewport.sock");
+    const hostJson = path.join(home, "Library/Application Support/Alan/run/host.json");
+    const env = {
+      HOME: home,
+      XDG_DATA_HOME: path.join(home, "xdg"),
+      TMPDIR: home,
+      PATH: process.env.PATH,
+      LANG: "en_US.UTF-8",
+      ALAN_NO_UPDATE_CHECK: "1",
+      NSH_AGENT_BACKGROUND: "1",
+      ALAN_GUI_CONTROL_SOCKET: controlSocket,
+      ALAN_GUI_VIEWPORT_SOCKET: viewportSocket,
+      ALAN_BIN: spyBin,
+    };
+
+    const logFd = fs.openSync(path.join(root, "cold-launch-gui.log"), "w");
+    let proc;
+    try {
+      proc = spawn(isolatedApp, [], { env, cwd: home, stdio: ["pipe", logFd, logFd] });
+      defer(() => stop(proc, 20, true));
+    } finally {
+      fs.closeSync(logFd);
+    }
+
+    const firstFocus = await until(async () => {
+      assert(proc.exitCode === null && !proc.signalCode, "cold alan-gui exited prematurely");
+      const snap = await readFocusSnapshot(controlSocket);
+      return snap && snap.link_state ? snap : null;
+    }, 30, 0.25);
+
+    // Wait past initial discovery poll cycle to verify no delayed ambient host launch occurs.
+    await sleep(0.8);
+    const settledFocus = await readFocusSnapshot(controlSocket);
+    assert(settledFocus, "missing settled cold-launch focus snapshot");
+    assert.equal(settledFocus.link_state, "unlaunched", "cold GUI unexpectedly attached/launched: " + JSON.stringify(settledFocus));
+    assert.equal(settledFocus.boot_id, null, "cold GUI unexpectedly reported a live boot_id");
+    assert.equal(settledFocus.monitor?.live ?? 0, 0, "cold GUI unexpectedly reported live agents");
+    assert(!fs.existsSync(hostJson), "cold GUI unexpectedly created canonical host.json: " + hostJson);
+
+    const invocations = fs.existsSync(spyLog) ? lines(fs.readFileSync(spyLog, "utf8")) : [];
+    const hostServeCalls = invocations.filter((line) => /\bhost\s+serve\b/.test(line));
+    assert.deepEqual(hostServeCalls, [], "cold GUI spawned ambient `alan host serve`: " + JSON.stringify(invocations));
+
+    return {
+      first_link_state: firstFocus.link_state,
+      settled_link_state: settledFocus.link_state,
+      host_json_present: false,
+      spawned_host_serve_count: hostServeCalls.length,
+      total_cli_probes: invocations.length,
+    };
+  });
+}
+
 function launch(cli, tests, root) {
   return scoped(async (defer) => {
     const lab = new Lab(defer, cli, root);
@@ -105,8 +274,11 @@ function launch(cli, tests, root) {
     };
   });
 }
+
 async function main() {
   assert.equal(process.platform, "darwin", "product gate requires macOS");
+  const opts = parseGateArgs();
+  const enabled = new Set(opts.selectedStages);
   fs.mkdirSync(path.dirname(REPORT), { recursive: true });
   const git = (...args) => run("git", args, { cwd: ROOT }).trim();
   const report = {
@@ -117,6 +289,7 @@ async function main() {
     stages: {},
   };
   async function stage(name, check) {
+    if (!enabled.has(name)) return;
     console.log("Checking", name);
     const start = now(),
       item = (report.stages[name] = { passed: false });
@@ -143,11 +316,37 @@ async function main() {
     let cli, app, tests;
     await stage("locked-build", () => {
       const dir = root + "/cargo";
-      cli = build(dir, root + "/alan", ROOT, ["build", "-p", "alan", "--bin", "alan"]);
-      app = build(dir, root + "/alan-gui", GUI, ["build", "--bin", "alan-gui"]);
+      const cliInfo = resolveBinary({
+        prebuilt: opts.prebuiltBin,
+        warmTargetDir: opts.warmTargetDir,
+        isolatedDir: dir,
+        dest: root + "/alan",
+        cwd: ROOT,
+        args: ["build", "-p", "alan", "--bin", "alan"],
+      });
+      const appInfo = resolveBinary({
+        prebuilt: opts.prebuiltGuiBin,
+        warmTargetDir: opts.warmTargetDir,
+        isolatedDir: dir,
+        dest: root + "/alan-gui",
+        cwd: GUI,
+        args: ["build", "--bin", "alan-gui"],
+      });
       mkdir(root + "/harness");
-      tests = build(dir, root + "/harness/gui-tests", GUI, ["test", "--lib", "--no-run"]);
+      const testsInfo = resolveBinary({
+        prebuilt: opts.prebuiltGuiTests,
+        warmTargetDir: opts.warmTargetDir,
+        isolatedDir: dir,
+        dest: root + "/harness/gui-tests",
+        cwd: GUI,
+        args: ["test", "--lib", "--no-run"],
+      });
+      cli = cliInfo.path;
+      app = appInfo.path;
+      tests = testsInfo.path;
+      return { cli: cliInfo.mode, app: appInfo.mode, tests: testsInfo.mode };
     });
+    await stage("cold-launch", () => coldLaunchNoAmbientDaemon(cli, app, root));
     await stage("view-transitions", () => journeys(tests));
     await stage("scoped-launch", () => launch(cli, tests, root));
     await stage("project-attention", () => attention(cli, tests, root + "/attention"));
@@ -158,23 +357,14 @@ async function main() {
     mkdir(root + "/tasks");
     await stage("behavior", () => evaluate(cli, root + "/tasks"));
   });
-  for (const s of [
-    "grader",
-    "locked-build",
-    "view-transitions",
-    "scoped-launch",
-    "project-attention",
-    "transfer-known",
-    "transfer-unknown",
-    "native-supervision",
-    "behavior",
-  ])
-    assert(report.stages[s]?.passed, "missing stage: " + s);
-  for (const kind of ["access", "source", "denied"])
-    assert(
-      report.stages.behavior.evidence.some((r) => r.kind === kind),
-      "missing " + kind,
-    );
+  for (const s of opts.selectedStages) assert(report.stages[s]?.passed, "missing stage: " + s);
+  if (enabled.has("behavior")) {
+    for (const kind of ["access", "source", "denied"])
+      assert(
+        report.stages.behavior.evidence.some((r) => r.kind === kind),
+        "missing " + kind,
+      );
+  }
   report.passed = true;
   save(REPORT, report);
   console.log(report);
