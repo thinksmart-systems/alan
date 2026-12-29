@@ -349,7 +349,7 @@ async fn spawn_http_mcp_server(sse_for_call: bool) -> (String, Arc<Mutex<HttpMoc
                                     .to_string();
                                     if sse_for_call {
                                         let sse_body = format!(
-                                            "event: message\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{\"progress\":1}}}}\n\nevent: message\ndata: {rpc_res}\n\n"
+                                            "event: message\r\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{\"progress\":1}}}}\r\n\r\ndata: {{\"jsonrpc\":\"2.0\",\"id\":9999,\"result\":null}}\r\revent: message\ndata: {rpc_res}\n\n"
                                         );
                                         format!(
                                             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

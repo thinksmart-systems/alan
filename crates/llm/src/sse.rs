@@ -1,71 +1,89 @@
+use std::borrow::Cow;
+use std::convert::Infallible;
+
+/// Incremental server-sent event data shared by provider and MCP transports.
 #[derive(Debug, Default)]
-pub(crate) struct SseEventParser {
-    buffer: Vec<u8>,
+pub struct SseEventParser {
+    line: Vec<u8>,
     data_lines: Vec<String>,
+    started: bool,
+    after_cr: bool,
 }
 
 impl SseEventParser {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 
-    pub(crate) fn push(&mut self, chunk: &[u8]) -> Vec<String> {
-        self.buffer.extend_from_slice(chunk);
-
-        let mut events = Vec::new();
-        let mut consumed = 0usize;
-        while let Some(rel_pos) = self.buffer[consumed..]
-            .iter()
-            .position(|byte| *byte == b'\n')
-        {
-            let line_end = consumed + rel_pos;
-            let line = self.buffer[consumed..line_end].to_vec();
-            self.process_line(&line, &mut events);
-            consumed = line_end + 1;
-        }
-        if consumed > 0 {
-            self.buffer.drain(..consumed);
-        }
+    /// Providers tolerate incomplete character encodings in generated text.
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<String> {
+        let Ok(events) = self.push_with(chunk, |line| {
+            Ok::<_, Infallible>(String::from_utf8_lossy(line))
+        });
         events
     }
 
-    pub(crate) fn finish(&mut self) -> Vec<String> {
-        let mut events = Vec::new();
+    /// Protocol clients require valid UTF-8 and a blank line before dispatch.
+    /// Discard this parser on error.
+    pub fn try_push(&mut self, chunk: &[u8]) -> Result<Vec<String>, std::str::Utf8Error> {
+        self.push_with(chunk, |line| std::str::from_utf8(line).map(Cow::Borrowed))
+    }
 
-        if !self.buffer.is_empty() {
-            let line = std::mem::take(&mut self.buffer);
-            self.process_line(&line, &mut events);
+    fn push_with<E>(
+        &mut self,
+        chunk: &[u8],
+        decode: impl Fn(&[u8]) -> Result<Cow<'_, str>, E>,
+    ) -> Result<Vec<String>, E> {
+        let mut events = Vec::new();
+        let mut line = std::mem::take(&mut self.line);
+        for &byte in chunk {
+            // A CR completes its line immediately, even at a chunk boundary.
+            let after_cr = std::mem::replace(&mut self.after_cr, byte == b'\r');
+            if byte == b'\n' && after_cr {
+                continue;
+            }
+            if matches!(byte, b'\r' | b'\n') {
+                self.process_line(&decode(&line)?, &mut events);
+                line.clear();
+            } else {
+                line.push(byte);
+            }
+        }
+        self.line = line;
+        Ok(events)
+    }
+
+    /// Providers also accept a final event without a terminating blank line.
+    pub fn finish(&mut self) -> Vec<String> {
+        let mut events = Vec::new();
+        if !self.line.is_empty() {
+            let line = std::mem::take(&mut self.line);
+            self.process_line(&String::from_utf8_lossy(&line), &mut events);
         }
         self.flush_event(&mut events);
-
         events
     }
 
-    fn process_line(&mut self, line_bytes: &[u8], events: &mut Vec<String>) {
-        let line_bytes = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
-
-        if line_bytes.is_empty() {
+    fn process_line(&mut self, mut line: &str, events: &mut Vec<String>) {
+        if !self.started {
+            self.started = true;
+            line = line.strip_prefix('\u{feff}').unwrap_or(line);
+        }
+        if line.is_empty() {
             self.flush_event(events);
-            return;
-        }
-
-        if line_bytes.starts_with(b":") {
-            return;
-        }
-
-        if let Some(raw_data) = line_bytes.strip_prefix(b"data:") {
-            let data = raw_data.strip_prefix(b" ").unwrap_or(raw_data);
+        } else if line == "data" {
+            self.data_lines.push(String::new());
+        } else if let Some(value) = line.strip_prefix("data:") {
             self.data_lines
-                .push(String::from_utf8_lossy(data).into_owned());
+                .push(value.strip_prefix(' ').unwrap_or(value).to_owned());
         }
     }
 
     fn flush_event(&mut self, events: &mut Vec<String>) {
-        if self.data_lines.is_empty() {
-            return;
+        if !self.data_lines.is_empty() {
+            events.push(self.data_lines.join("\n"));
+            self.data_lines.clear();
         }
-        events.push(self.data_lines.join("\n"));
-        self.data_lines.clear();
     }
 }
 
@@ -116,5 +134,25 @@ mod tests {
         let mut parser = SseEventParser::new();
         assert!(parser.push(b"data: tail").is_empty());
         assert_eq!(parser.finish(), vec!["tail".to_string()]);
+    }
+
+    #[test]
+    fn complete_events_are_independent_of_chunk_boundaries() {
+        let body =
+            "\u{feff}data: 项目\r\ndata\r\ndata: 二\r\n\r\n: keepalive\rdata: OK\r\rdata: tail";
+        for cut in 0..=body.len() {
+            let mut parser = SseEventParser::new();
+            let mut got = parser.try_push(&body.as_bytes()[..cut]).unwrap();
+            got.extend(parser.try_push(&body.as_bytes()[cut..]).unwrap());
+            assert_eq!(got, ["项目\n\n二", "OK"]);
+            assert_eq!(parser.finish(), ["tail"]);
+        }
+    }
+
+    #[test]
+    fn rpc_requires_valid_utf8_while_provider_text_keeps_replacement_behavior() {
+        let body = b"data: \xff\n\n";
+        assert!(SseEventParser::new().try_push(body).is_err());
+        assert_eq!(SseEventParser::new().push(body), ["\u{fffd}"]);
     }
 }
