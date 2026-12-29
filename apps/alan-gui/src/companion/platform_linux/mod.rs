@@ -344,4 +344,59 @@ mod tests {
         );
         assert!(!state.allow_unverified_wayland_session);
     }
+
+    #[test]
+    fn store_clears_pending_unverified_opt_in_on_takeover_and_lock_sleep_while_off() {
+        use nsh_core::prelude::view;
+
+        use crate::agent_bridge::install_agent_bridge;
+        use crate::companion::bridge::CompanionInbound;
+        use crate::state::Store;
+
+        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            install_agent_bridge(store);
+            (view(), store)
+        });
+
+        harness.with_agent(move |_| {
+            // Enable session opt-in while Companion is still Off, then press Takeover.
+            store.set_allow_unverified_wayland_session(true);
+            assert!(
+                store
+                    .companion
+                    .with_untracked(|c| c.allow_unverified_wayland_session)
+            );
+            store.trigger_companion_takeover("test takeover while off");
+            assert!(
+                !store
+                    .companion
+                    .with_untracked(|c| c.allow_unverified_wayland_session)
+            );
+            assert!(
+                store
+                    .companion
+                    .with_untracked(|c| c.last_revocation.is_none())
+            );
+
+            // Re-enable while Off, then deliver lock/sleep SystemRevocation events.
+            for event in [
+                SystemRevocationEvent::ScreenLocked,
+                SystemRevocationEvent::SystemWillSleep,
+            ] {
+                store.set_allow_unverified_wayland_session(true);
+                assert!(
+                    store
+                        .companion
+                        .with_untracked(|c| c.allow_unverified_wayland_session)
+                );
+                store.handle_companion_inbound(CompanionInbound::SystemRevocation(event));
+                assert!(
+                    !store
+                        .companion
+                        .with_untracked(|c| c.allow_unverified_wayland_session)
+                );
+            }
+        });
+    }
 }

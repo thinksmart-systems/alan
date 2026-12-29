@@ -499,18 +499,27 @@ impl Store {
         }
     }
 
-    /// Global Takeover emergency stop: immediately halts pending actuation, hides the overlay,
-    /// and revokes `/mnt/term` without disrupting background Workstation Workstreams.
-    pub fn trigger_companion_takeover(&self, source: &str) {
-        if self
-            .companion
-            .with_untracked(|c| c.tier.is_active() || c.activating)
-        {
-            self.revoke_companion(
-                CompanionRevocationReason::Takeover,
-                Some(source.to_string()),
-            );
+    fn revoke_or_clear_pending_opt_in(&self, reason: CompanionRevocationReason, detail: String) {
+        let (active, opt_in) = self.companion.with_untracked(|c| {
+            (
+                c.tier.is_active() || c.activating,
+                c.allow_unverified_wayland_session,
+            )
+        });
+        if active {
+            self.revoke_companion(reason, Some(detail));
+        } else if opt_in {
+            self.companion
+                .update(|c| c.allow_unverified_wayland_session = false);
         }
+    }
+
+    /// Global Takeover emergency stop: halts actuation, hides overlay, clears opt-in, revokes `/mnt/term`.
+    pub fn trigger_companion_takeover(&self, source: &str) {
+        self.revoke_or_clear_pending_opt_in(
+            CompanionRevocationReason::Takeover,
+            source.to_string(),
+        );
     }
 
     /// Immediately revoke `/mnt/term`, close the click-through overlay, and tear down the
@@ -578,8 +587,6 @@ impl Store {
         self.toast.set(Some((msg, false)));
     }
 
-    /// Revoke companion immediately if the Workstation Host attachment carrying `/mnt/term`
-    /// detaches or drops.
     pub(crate) fn on_companion_target_lost(&self, boot_id: &str) {
         let matches = self.companion.with_untracked(|c| {
             c.active_transport
@@ -645,10 +652,10 @@ impl Store {
         self.remote_proxies.with(|map| {
             if let Some(proxy) = map.get_mut(boot_id) {
                 if let Some(reason) = revoke_reason {
-                    let _ =
-                        proxy.send_companion_command(&CompanionBridgeCommand::CompanionRevoke {
-                            reason: reason.to_string(),
-                        });
+                    let cmd = CompanionBridgeCommand::CompanionRevoke {
+                        reason: reason.to_string(),
+                    };
+                    let _ = proxy.send_companion_command(&cmd);
                 }
                 proxy.set_companion_listener(None);
             }
@@ -656,15 +663,14 @@ impl Store {
     }
 
     fn stop_active_remote_companion_stream(&self, reason: &str) -> bool {
-        let remote_boot = self
-            .companion_runtime
-            .with(|rt| match rt.active_bridge.take() {
-                Some(ActiveBridge::Remote { boot_id }) => Some(boot_id),
-                other => {
-                    rt.active_bridge = other;
-                    None
-                }
-            });
+        let remote_boot = self.companion_runtime.with(|rt| {
+            if matches!(rt.active_bridge, Some(ActiveBridge::Remote { .. }))
+                && let Some(ActiveBridge::Remote { boot_id }) = rt.active_bridge.take()
+            {
+                return Some(boot_id);
+            }
+            None
+        });
         if let Some(boot_id) = remote_boot {
             self.detach_remote_proxy_stream(&boot_id, Some(reason));
             return true;
@@ -741,15 +747,10 @@ impl Store {
                 }
             }
             CompanionInbound::SystemRevocation(ev) => {
-                let active = self
-                    .companion
-                    .with_untracked(|c| c.tier.is_active() || c.activating);
-                if active {
-                    self.revoke_companion(
-                        CompanionRevocationReason::ScreenLocked,
-                        Some(ev.detail().to_string()),
-                    );
-                }
+                self.revoke_or_clear_pending_opt_in(
+                    CompanionRevocationReason::ScreenLocked,
+                    ev.detail().to_string(),
+                );
             }
             CompanionInbound::BridgeEvent { generation, event } => {
                 if !self
