@@ -1,0 +1,365 @@
+name: Daily Eval & Promote Stable
+
+on:
+  schedule:
+    # Run daily at 06:00 UTC after overnight debounced beta packaging settles.
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Verify candidate SHA, cross-OS CI, Eval Scorecard, and promotion bundle without publishing a Stable release"
+        type: boolean
+        required: true
+        default: true
+      max_budget_usd:
+        description: "Hard LLM spend cap in USD for the Layer C Eval scorecard"
+        type: string
+        required: false
+        default: "15"
+      min_pass_rate:
+        description: "Minimum required Eval pass rate (0..1)"
+        type: string
+        required: false
+        default: "0.90"
+      max_regression_delta:
+        description: "Maximum allowed pass-rate regression relative to prior stable baseline receipt"
+        type: string
+        required: false
+        default: "0.05"
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: daily-eval-promote
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Resolve Candidate Beta & Cross-OS CI Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      should_eval: ${{ steps.resolve.outputs.should_eval }}
+      noop: ${{ steps.resolve.outputs.noop }}
+      skip_reason: ${{ steps.resolve.outputs.skip_reason }}
+      candidate_sha: ${{ steps.resolve.outputs.candidate_sha }}
+      beta_version: ${{ steps.resolve.outputs.beta_version }}
+      stable_sha: ${{ steps.resolve.outputs.stable_sha }}
+      stable_version: ${{ steps.resolve.outputs.stable_version }}
+      next_stable_version: ${{ steps.resolve.outputs.next_stable_version }}
+      next_stable_tag: ${{ steps.resolve.outputs.next_stable_tag }}
+      ci_green: ${{ steps.resolve.outputs.ci_green }}
+      eval_asset: ${{ steps.resolve.outputs.eval_asset }}
+      eval_asset_sha256: ${{ steps.resolve.outputs.eval_asset_sha256 }}
+      dry_run: ${{ steps.resolve.outputs.dry_run }}
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Refresh main branch and tags
+        run: git fetch --tags --force origin main
+
+      - name: Compare Beta candidate SHA against Stable and verify cross-OS CI
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/alan-daily-eval"
+          mkdir -p "$work"
+
+          dry_run="false"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "${INPUT_DRY_RUN:-true}" = "true" ]; then
+            dry_run="true"
+          fi
+
+          gh release download beta --dir "$work" --pattern latest.json --clobber
+          mv "$work/latest.json" "$work/beta-latest.json"
+
+          candidate_sha="$(jq -er '.target_sha' "$work/beta-latest.json" | tr '[:upper:]' '[:lower:]')"
+          beta_version="$(jq -er '.version' "$work/beta-latest.json")"
+          eval_asset="$(jq -er '.targets["aarch64-apple-darwin"].asset' "$work/beta-latest.json")"
+          eval_asset_sha256="$(jq -er '.targets["aarch64-apple-darwin"].sha256' "$work/beta-latest.json")"
+
+          if [[ ! "$candidate_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "error: invalid beta latest.json target_sha: '$candidate_sha'" >&2
+            exit 1
+          fi
+
+          stable_sha=""
+          stable_version=""
+          if latest_release="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" 2>&1)"; then
+            stable_tag="$(jq -er '.tag_name' <<< "$latest_release")"
+            stable_version="${stable_tag#v}"
+            if gh release download "$stable_tag" --dir "$work" --pattern latest.json --clobber >/dev/null 2>&1; then
+              stable_sha="$(jq -r '.target_sha // empty' "$work/latest.json" | tr '[:upper:]' '[:lower:]')"
+            fi
+            if [ -z "$stable_sha" ]; then
+              stable_sha="$(git rev-list -n 1 "$stable_tag" 2>/dev/null || jq -r '.target_commitish // empty' <<< "$latest_release")"
+              stable_sha="$(printf '%s' "$stable_sha" | tr '[:upper:]' '[:lower:]')"
+            fi
+          elif ! grep -Fq '(HTTP 404)' <<< "$latest_release"; then
+            echo "error: failed to inspect latest stable release: $latest_release" >&2
+            exit 1
+          fi
+
+          # No-op short-circuit: zero LLM spend and zero tag/release when no new commits landed.
+          if [ -n "$stable_sha" ] && [ "$candidate_sha" = "$stable_sha" ]; then
+            {
+              printf 'should_eval=false\n'
+              printf 'noop=true\n'
+              printf 'skip_reason=candidate_matches_stable\n'
+              printf 'candidate_sha=%s\n' "$candidate_sha"
+              printf 'beta_version=%s\n' "$beta_version"
+              printf 'stable_sha=%s\n' "$stable_sha"
+              printf 'stable_version=%s\n' "$stable_version"
+              printf 'next_stable_version=\n'
+              printf 'next_stable_tag=\n'
+              printf 'ci_green=true\n'
+              printf 'eval_asset=%s\n' "$eval_asset"
+              printf 'eval_asset_sha256=%s\n' "$eval_asset_sha256"
+              printf 'dry_run=%s\n' "$dry_run"
+            } >> "$GITHUB_OUTPUT"
+            {
+              echo "### Daily Eval & Promote Stable — No-Op"
+              echo ""
+              echo "- **Candidate Beta SHA**: \`${candidate_sha}\` (\`${beta_version}\`)"
+              echo "- **Current Stable SHA**: \`${stable_sha}\` (\`v${stable_version}\`)"
+              echo "- **Action**: Short-circuited cleanly with zero LLM spend and zero tag/release."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # Fail closed unless full cross-OS push CI workflow on main succeeded on CANDIDATE_SHA.
+          ci_runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=${candidate_sha}&event=push&per_page=20")"
+          ci_green="$(jq -r --arg sha "$candidate_sha" '
+            [.workflow_runs[] | select(.head_sha == $sha and .head_branch == "main" and .event == "push" and .status == "completed" and .conclusion == "success")]
+            | if length > 0 then "true" else "false" end
+          ' <<< "$ci_runs")"
+
+          if [ "$ci_green" != "true" ]; then
+            {
+              echo "### Daily Eval & Promote Stable — Blocked by Cross-OS CI"
+              echo ""
+              echo "- **Candidate Beta SHA**: \`${candidate_sha}\` (\`${beta_version}\`)"
+              echo "- **Cross-OS CI (\`ci.yml\`)**: not green on exact SHA; refusing to run Eval or promote."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "error: cross-OS CI (ci.yml) has no completed successful run on candidate SHA ${candidate_sha}" >&2
+            exit 1
+          fi
+
+          cargo_version="$(git show "${candidate_sha}:Cargo.toml" | awk '
+            /^\[workspace\.package\]/ { in_ws = 1; next }
+            /^\[/ { in_ws = 0 }
+            in_ws && /^version[[:space:]]*=/ {
+              gsub(/.*=[[:space:]]*"/, ""); gsub(/".*/, ""); print; exit
+            }
+          ')"
+
+          next_args=(--cargo-version "$cargo_version" --beta-version "$beta_version")
+          if [ -n "$stable_version" ]; then
+            next_args+=(--stable-version "$stable_version")
+          fi
+          next_json="$(node scripts/run-eval-scorecard.mjs next-version "${next_args[@]}")"
+          next_stable_version="$(jq -er '.version' <<< "$next_json")"
+          next_stable_tag="$(jq -er '.tag' <<< "$next_json")"
+
+          {
+            printf 'should_eval=true\n'
+            printf 'noop=false\n'
+            printf 'skip_reason=\n'
+            printf 'candidate_sha=%s\n' "$candidate_sha"
+            printf 'beta_version=%s\n' "$beta_version"
+            printf 'stable_sha=%s\n' "$stable_sha"
+            printf 'stable_version=%s\n' "$stable_version"
+            printf 'next_stable_version=%s\n' "$next_stable_version"
+            printf 'next_stable_tag=%s\n' "$next_stable_tag"
+            printf 'ci_green=true\n'
+            printf 'eval_asset=%s\n' "$eval_asset"
+            printf 'eval_asset_sha256=%s\n' "$eval_asset_sha256"
+            printf 'dry_run=%s\n' "$dry_run"
+          } >> "$GITHUB_OUTPUT"
+
+  eval:
+    name: Layer C Exact-SHA Eval Scorecard (macos-latest)
+    needs: [prepare]
+    if: ${{ needs.prepare.outputs.should_eval == 'true' }}
+    runs-on: macos-latest
+    timeout-minutes: 45
+    outputs:
+      passed: ${{ steps.scorecard.outputs.passed }}
+      receipt_artifact: ${{ steps.scorecard.outputs.receipt_artifact }}
+      receipt_sha256: ${{ steps.scorecard.outputs.receipt_sha256 }}
+      has_regressions: ${{ steps.scorecard.outputs.has_regressions }}
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.candidate_sha }}
+
+      - name: Download and verify exact-SHA signed Beta binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVAL_ASSET: ${{ needs.prepare.outputs.eval_asset }}
+          EVAL_ASSET_SHA256: ${{ needs.prepare.outputs.eval_asset_sha256 }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/alan-eval"
+          mkdir -p "$work/download" "$work/bin"
+          gh release download beta --dir "$work/download" \
+            --pattern "$EVAL_ASSET" \
+            --pattern "${EVAL_ASSET}.sha256" \
+            --clobber
+          actual_sha="$(shasum -a 256 "$work/download/$EVAL_ASSET" | awk '{print $1}')"
+          if [ "$actual_sha" != "$EVAL_ASSET_SHA256" ]; then
+            echo "error: downloaded beta archive SHA-256 ($actual_sha) != pinned latest.json SHA-256 ($EVAL_ASSET_SHA256)" >&2
+            exit 1
+          fi
+          (cd "$work/download" && shasum -a 256 -c "${EVAL_ASSET}.sha256")
+          tar -xzf "$work/download/$EVAL_ASSET" -C "$work/bin"
+          chmod +x "$work/bin/alan"
+
+      - name: Fetch prior Stable baseline Eval Receipt (if available)
+        id: baseline
+        if: ${{ needs.prepare.outputs.stable_sha != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STABLE_SHA: ${{ needs.prepare.outputs.stable_sha }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/alan-eval/baseline"
+          mkdir -p "$work"
+          artifact_name="eval-receipt-${STABLE_SHA}"
+          artifact_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=${artifact_name}&per_page=10" \
+            --jq '[.artifacts[] | select(.expired == false and .workflow_run.head_branch == "main")] | sort_by(.created_at) | last | .id // empty')"
+          if [ -n "$artifact_id" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/${artifact_id}/zip" > "$work/receipt.zip"
+            if unzip -j -q -o "$work/receipt.zip" eval-receipt.json -d "$work" 2>/dev/null && [ -f "$work/eval-receipt.json" ]; then
+              if node scripts/run-eval-scorecard.mjs verify-receipt \
+                --receipt "$work/eval-receipt.json" \
+                --expected-sha "$STABLE_SHA" >/dev/null 2>&1; then
+                printf 'path=%s\n' "$work/eval-receipt.json" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              echo "warning: ignoring unverified or non-passing baseline receipt artifact ${artifact_name}" >&2
+            fi
+          fi
+          printf 'path=\n' >> "$GITHUB_OUTPUT"
+
+      - name: Run Layer C Eval Scorecard
+        id: scorecard
+        env:
+          CANDIDATE_SHA: ${{ needs.prepare.outputs.candidate_sha }}
+          BETA_VERSION: ${{ needs.prepare.outputs.beta_version }}
+          BASELINE_RECEIPT: ${{ steps.baseline.outputs.path }}
+          DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
+          MAX_BUDGET_USD: ${{ inputs.max_budget_usd || '15' }}
+          MIN_PASS_RATE: ${{ inputs.min_pass_rate || '0.90' }}
+          MAX_REGRESSION_DELTA: ${{ inputs.max_regression_delta || '0.05' }}
+          ALAN_EVAL_API_KEY: ${{ secrets.ALAN_EVAL_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ALAN_EVAL_RUNNER: ${{ vars.ALAN_EVAL_RUNNER }}
+        run: |
+          set -euo pipefail
+          out_dir="$RUNNER_TEMP/alan-eval/out"
+          mkdir -p "$out_dir"
+          receipt="$out_dir/eval-receipt.json"
+          regressions="$out_dir/regression-candidates.json"
+          artifact_name="eval-receipt-${CANDIDATE_SHA}"
+
+          cmd=(
+            node scripts/run-eval-scorecard.mjs
+            --candidate-sha "$CANDIDATE_SHA"
+            --binary "$RUNNER_TEMP/alan-eval/bin/alan"
+            --beta-version "$BETA_VERSION"
+            --ci-green true
+            --max-budget-usd "$MAX_BUDGET_USD"
+            --min-pass-rate "$MIN_PASS_RATE"
+            --max-regression-delta "$MAX_REGRESSION_DELTA"
+            --receipt-out "$receipt"
+            --regression-out "$regressions"
+          )
+          if [ -n "${BASELINE_RECEIPT:-}" ] && [ -f "$BASELINE_RECEIPT" ]; then
+            cmd+=(--baseline-receipt "$BASELINE_RECEIPT")
+          fi
+
+          set +e
+          if [ -n "${ALAN_EVAL_RUNNER:-}" ]; then
+            "${cmd[@]}" --runner "$ALAN_EVAL_RUNNER"
+            rc=$?
+          elif [ "$DRY_RUN" = "true" ]; then
+            "${cmd[@]}" --dry-run
+            rc=$?
+          else
+            "${cmd[@]}" --live
+            rc=$?
+          fi
+          set -e
+
+          passed="false"
+          receipt_sha256=""
+          has_regressions="false"
+          if [ -f "$receipt" ]; then
+            passed="$(jq -r '.passed == true' "$receipt")"
+            receipt_sha256="$(jq -r '.receipt_sha256 // empty' "$receipt")"
+          fi
+          if [ -f "$regressions" ]; then
+            has_regressions="$(jq -r '.has_candidates == true' "$regressions")"
+          fi
+
+          {
+            printf 'passed=%s\n' "$passed"
+            printf 'receipt_artifact=%s\n' "$artifact_name"
+            printf 'receipt_sha256=%s\n' "$receipt_sha256"
+            printf 'has_regressions=%s\n' "$has_regressions"
+          } >> "$GITHUB_OUTPUT"
+
+          if [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
+
+      - name: Upload Eval Receipt artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: eval-receipt-${{ needs.prepare.outputs.candidate_sha }}
+          path: ${{ runner.temp }}/alan-eval/out/eval-receipt.json
+          if-no-files-found: warn
+          retention-days: 90
+
+      - name: Upload Layer B E2E regression candidates (on failure)
+        if: always() && steps.scorecard.outputs.has_regressions == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: eval-regression-candidates-${{ needs.prepare.outputs.candidate_sha }}
+          path: ${{ runner.temp }}/alan-eval/out/regression-candidates.json
+          if-no-files-found: warn
+          retention-days: 90
+
+  promote:
+    name: Auto-Promote Verified Beta to Stable
+    needs: [prepare, eval]
+    if: ${{ needs.prepare.outputs.should_eval == 'true' && needs.eval.outputs.passed == 'true' }}
+    uses: ./.github/workflows/promote-stable.yml
+    secrets: inherit
+    with:
+      version: ${{ needs.prepare.outputs.next_stable_version }}
+      source_beta_version: ${{ needs.prepare.outputs.beta_version }}
+      dry_run: ${{ needs.prepare.outputs.dry_run == 'true' }}
+      eval_receipt_artifact: ${{ needs.eval.outputs.receipt_artifact }}
+      require_eval_receipt: true

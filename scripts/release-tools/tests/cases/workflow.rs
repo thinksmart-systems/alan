@@ -54,6 +54,17 @@ fn prepare_rolls_patch_only_after_stable_tag_and_guards_publication() {
     let next = resolve(&mut fresh("beta"));
     assert!(next.starts_with("version=0.1.16-beta."));
     assert!(next.contains("should_publish=false\nshould_sign_macos=false"));
+    let scheduled = resolve(fresh("beta").env("EVENT_NAME", "schedule"));
+    assert!(scheduled.starts_with("version=0.1.16-beta."));
+    assert!(scheduled.contains("should_publish=true\nshould_sign_macos=true"));
+    git(d, &["tag", "v0.1.16"]);
+    let rolled_twice = resolve(fresh("beta").env("EVENT_NAME", "schedule"));
+    assert!(rolled_twice.starts_with("version=0.1.17-beta."));
+    assert!(rolled_twice.contains("should_publish=true\nshould_sign_macos=true"));
+    fails(
+        fresh("stable").env("EVENT_NAME", "schedule"),
+        "Unsupported event for stable: schedule",
+    );
     fails(fresh("beta").env("RUN_NUMBER", "0"), "Invalid run number");
 }
 

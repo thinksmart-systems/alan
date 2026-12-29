@@ -238,6 +238,10 @@ harness-autonomy-ci:
 product-gate:
     node scripts/harness/product_gate.mjs
 
+# Exact-SHA real-model J1-J6 Eval Scorecard (opt-in; pass --dry-run or --runner for offline checks)
+eval *args:
+    node scripts/run-eval-scorecard.mjs {{args}}
+
 # Run self-eval profile regression in local mode
 self-eval:
     bash scripts/harness/run_self_eval_suite.sh --mode local

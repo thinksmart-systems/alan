@@ -360,3 +360,122 @@ fn local_and_remote_tags_missing_ancestry_and_version_drift_refused() {
         "already exists on origin",
     );
 }
+
+#[test]
+fn promotes_auto_incremented_patch_only_when_prior_patch_tags_exist() {
+    let root = tempdir().unwrap();
+    let d = root.path();
+    let sha = repo(d);
+    git(d, &["init", "--bare", "origin.git"]);
+    git(d, &["remote", "add", "origin", "./origin.git"]);
+    git(d, &["push", "origin", "main"]);
+
+    let next_stable = "0.1.16";
+    let next_beta = "0.1.16-beta.20261229.401";
+    let assets = d.join("beta-assets");
+    for (prefix, suffix) in [("alan", ""), ("alan-host", "-host")] {
+        for target in TARGETS {
+            package(&assets, prefix, next_beta, target);
+            if target.ends_with("-apple-darwin") {
+                proof(&assets, suffix, target);
+            }
+        }
+    }
+    let app_path = assets.join(format!("Alan-{next_beta}-{MAC}.zip"));
+    {
+        let mut zip = ZipWriter::new(File::create(&app_path).unwrap());
+        let mut plist = plist::Dictionary::new();
+        for (k, v) in [
+            ("CFBundleIdentifier", "systems.thinksmart.alan"),
+            ("CFBundleShortVersionString", next_stable),
+            ("CFBundleVersion", "401"),
+        ] {
+            plist.insert(k.into(), v.into());
+        }
+        let mut data = Vec::new();
+        plist::Value::Dictionary(plist)
+            .to_writer_xml(&mut data)
+            .unwrap();
+        let app_json = json!({"version": next_stable, "build": 401}).to_string();
+        for (name, content) in [
+            (GUI, &b"gui bytes"[..]),
+            (CLI, b"cli bytes"),
+            (ICON, b"icns"),
+            (SEAL, b"signature"),
+            (TICKET, b"ticket"),
+            ("Alan.app/Contents/Info.plist", &data),
+            (
+                "Alan.app/Contents/Resources/nsh/app.json",
+                app_json.as_bytes(),
+            ),
+        ] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(content).unwrap();
+        }
+        zip.finish().unwrap();
+        sidecar(&app_path);
+    }
+    let app_proof_text = format!(
+        "signed=true\nnotarized=true\nnotary_id=id-1\nnotary_status=Accepted\nAuthority=Developer ID Application: Test\nsatisfies its Designated Requirement\napp=Alan.app\nbundle_id=systems.thinksmart.alan\ntarget={MAC}\nversion={next_stable}\nsource=Notarized Developer ID\nThe validate action worked!\n"
+    );
+    fs::write(
+        assets.join(format!("signing-proof-app-{MAC}.txt")),
+        app_proof_text,
+    )
+    .unwrap();
+    fs::write(
+        assets.join(format!("notary-app-{MAC}.json")),
+        "{\"status\":\"Accepted\",\"id\":\"id-1\"}\n",
+    )
+    .unwrap();
+    run(command(&assets, "manifest").args([
+        "--assets-dir",
+        ".",
+        "--version",
+        next_beta,
+        "--channel",
+        "beta",
+        "--target-sha",
+        &sha,
+        "--commit",
+        &sha[..7],
+        "--require-apple-notarized",
+        "--verify-archives",
+    ]));
+
+    // Without prior v0.1.15 tag, promoting 0.1.16 fails closed.
+    fails(
+        command(d, "promote").args([
+            "--beta-dir",
+            "beta-assets",
+            "--output-dir",
+            "release-assets",
+            "--version",
+            next_stable,
+            "--source-beta-version",
+            next_beta,
+        ]),
+        "skips missing tag refs/tags/v0.1.15",
+    );
+
+    // Once v0.1.15 exists, promoting auto-incremented patch 0.1.16 succeeds cleanly.
+    git(d, &["tag", TAG, &sha]);
+    run(command(d, "promote").args([
+        "--beta-dir",
+        "beta-assets",
+        "--output-dir",
+        "release-assets",
+        "--version",
+        next_stable,
+        "--source-beta-version",
+        next_beta,
+        "--summary-out",
+        "summary.json",
+        "--published-at",
+        TIMESTAMP,
+    ]));
+    let summary = read(d.join("summary.json"));
+    assert_eq!(summary["version"], next_stable);
+    assert_eq!(summary["tag"], "v0.1.16");
+    assert_eq!(summary["promoted_from"], next_beta);
+}

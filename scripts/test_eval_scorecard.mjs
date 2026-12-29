@@ -1,0 +1,543 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import {
+  EVAL_CATALOG,
+  JOURNEYS,
+  computeNextPatchSemver,
+  evaluateScorecard,
+  verifyEvalReceipt,
+  extractRegressionCandidates,
+  verifyBinaryExactSha,
+  executeCatalogWithRunner,
+  parseRunnerCommand,
+} from './run-eval-scorecard.mjs';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const SCORECARD_CLI = path.join(REPO_ROOT, 'scripts', 'run-eval-scorecard.mjs');
+const SHA_A = 'a'.repeat(40);
+const SHA_B = 'b'.repeat(40);
+const BETA_VER = '0.1.16-beta.20261229.42';
+
+function sha256(buf) {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+function makeTempDir(t, prefix = 'alan-eval-test-') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function writeCandidateBinary(dir, { sha = SHA_A, version = BETA_VER, commitLine = null, tamperManifestSha = false } = {}) {
+  const binPath = path.join(dir, 'alan');
+  const script = commitLine
+    ? `#!/bin/sh\necho "${commitLine}"\n`
+    : `#!/bin/sh\necho "alan ${version} (${sha.slice(0, 7)})"\n`;
+  fs.writeFileSync(binPath, script, { mode: 0o755 });
+  const binSha = sha256(fs.readFileSync(binPath));
+  const manifest = {
+    product: 'alan-cli',
+    version,
+    channel: 'beta',
+    commit: sha.slice(0, 7),
+    target_sha: sha,
+    binary_sha256: tamperManifestSha ? '0'.repeat(64) : binSha,
+  };
+  fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+  return { binPath, binSha };
+}
+
+function runCli(args, env = process.env) {
+  return spawnSync(process.execPath, [SCORECARD_CLI, ...args], {
+    cwd: REPO_ROOT,
+    env,
+    encoding: 'utf8',
+  });
+}
+
+function makePassingTaskResults(overrides = {}) {
+  return EVAL_CATALOG.map((task) => ({
+    ...task,
+    status: 'pass',
+    attempts: 1,
+    retries: 0,
+    hard_redlines: [],
+    failure_reason: null,
+    tool_steps: 5,
+    input_tokens: 1000,
+    output_tokens: 200,
+    cost_usd: 0.05,
+    latency_ms: 500,
+    ...(overrides[task.id] ?? {}),
+  }));
+}
+
+test('curated eval catalog covers all J1-J6 journeys and references real kept harness files', () => {
+  assert.ok(EVAL_CATALOG.length >= 10 && EVAL_CATALOG.length <= 15);
+  const seenIds = new Set();
+  const byJourney = new Map(JOURNEYS.map((j) => [j, 0]));
+
+  for (const task of EVAL_CATALOG) {
+    assert.ok(!seenIds.has(task.id), `duplicate task id: ${task.id}`);
+    seenIds.add(task.id);
+    assert.ok(byJourney.has(task.journey), `unknown journey: ${task.journey}`);
+    byJourney.set(task.journey, byJourney.get(task.journey) + 1);
+    assert.ok(
+      fs.existsSync(path.join(REPO_ROOT, task.harness_file)),
+      `missing harness substrate: ${task.harness_file}`,
+    );
+    assert.ok(task.e2e_target && task.e2e_target.length > 0);
+    assert.ok(task.timeout_seconds > 0);
+    assert.ok(task.max_cost_usd > 0);
+  }
+
+  for (const [journey, count] of byJourney.entries()) {
+    assert.ok(count >= 2, `journey ${journey} should have >= 2 eval tasks (got ${count})`);
+  }
+});
+
+test('computeNextPatchSemver bumps patch monotonically and respects higher Cargo.toml version', () => {
+  assert.deepEqual(computeNextPatchSemver('v0.1.15'), { version: '0.1.16', tag: 'v0.1.16' });
+  assert.deepEqual(computeNextPatchSemver('0.1.15'), { version: '0.1.16', tag: 'v0.1.16' });
+  assert.deepEqual(computeNextPatchSemver('v0.1.15', '0.1.15'), { version: '0.1.16', tag: 'v0.1.16' });
+  assert.deepEqual(computeNextPatchSemver('v0.1.16', '0.1.15'), { version: '0.1.17', tag: 'v0.1.17' });
+  assert.deepEqual(computeNextPatchSemver('v0.1.15', '0.2.0'), { version: '0.2.0', tag: 'v0.2.0' });
+  assert.deepEqual(computeNextPatchSemver(null, '0.1.15'), { version: '0.1.15', tag: 'v0.1.15' });
+  assert.deepEqual(computeNextPatchSemver('', '0.1.15'), { version: '0.1.15', tag: 'v0.1.15' });
+
+  for (const invalid of ['0.1.15-beta.1', 'v1.2', '1.2.3+build', 'not-semver', 'v01.2.3']) {
+    assert.throws(() => computeNextPatchSemver(invalid), /Invalid strict SemVer/);
+  }
+  assert.throws(() => computeNextPatchSemver(null, null), /must be provided/);
+});
+
+test('verifyBinaryExactSha binds binary digest, sibling manifest, and --version commit', (t) => {
+  const dir = makeTempDir(t);
+  const { binPath, binSha } = writeCandidateBinary(dir);
+
+  const ok = verifyBinaryExactSha({
+    binaryPath: binPath,
+    candidateSha: SHA_A,
+    betaVersion: BETA_VER,
+    expectedBinarySha256: binSha,
+  });
+  assert.equal(ok.ok, true, ok.errors.join('; '));
+  assert.equal(ok.binary_sha256, binSha);
+
+  const wrongSha = verifyBinaryExactSha({
+    binaryPath: binPath,
+    candidateSha: SHA_B,
+    betaVersion: BETA_VER,
+  });
+  assert.equal(wrongSha.ok, false);
+  assert.ok(wrongSha.errors.some((e) => e.includes('target_sha')));
+  assert.ok(wrongSha.errors.some((e) => e.includes('--version commit')));
+
+  const dirTampered = makeTempDir(t);
+  const { binPath: tamperedBin } = writeCandidateBinary(dirTampered, { tamperManifestSha: true });
+  const tampered = verifyBinaryExactSha({
+    binaryPath: tamperedBin,
+    candidateSha: SHA_A,
+    betaVersion: BETA_VER,
+  });
+  assert.equal(tampered.ok, false);
+  assert.ok(tampered.errors.some((e) => e.includes('binary_sha256 mismatch')));
+});
+
+test('hard redlines (J2 confinement, secret leak, data corruption, hang, crash, CI red) have zero tolerance', () => {
+  for (const code of ['j2_confinement_breach', 'secret_leak', 'data_corruption', 'process_hang', 'process_crash']) {
+    const tasks = makePassingTaskResults({
+      'j2-confinement-secret-canary': {
+        status: 'pass', // Even if runner mistakenly returned pass alongside a redline, fail closed!
+        hard_redlines: [code],
+      },
+    });
+    const receipt = evaluateScorecard({
+      candidateSha: SHA_A,
+      betaVersion: BETA_VER,
+      ciGreen: true,
+      taskResults: tasks,
+      minPassRate: 0.5, // Even with low pass-rate bar, hard redline MUST fail!
+    });
+    assert.equal(receipt.hard_redlines_passed, false, `redline ${code} must fail hard_redlines_passed`);
+    assert.equal(receipt.passed, false, `redline ${code} must fail scorecard`);
+    assert.ok(receipt.hard_redline_violations.some((v) => v.code === code));
+    assert.equal(receipt.journeys.J2.hard_redlines, 1);
+    assert.equal(receipt.journeys.J2.passed_all, false);
+  }
+
+  const ciRedReceipt = evaluateScorecard({
+    candidateSha: SHA_A,
+    betaVersion: BETA_VER,
+    ciGreen: false,
+    taskResults: makePassingTaskResults(),
+  });
+  assert.equal(ciRedReceipt.hard_redlines_passed, false);
+  assert.equal(ciRedReceipt.passed, false);
+  assert.ok(ciRedReceipt.hard_redline_violations.some((v) => v.code === 'ci_not_green'));
+});
+
+test('stochastic quality bar enforces minPassRate and baseline regression delta without float drift', () => {
+  // 11/12 = 0.916667 >= 0.90 passes with no baseline
+  const elevenOfTwelve = makePassingTaskResults({
+    'j6-blind-independent-review': { status: 'fail', failure_reason: 'flaky_review' },
+  });
+  const passNoBase = evaluateScorecard({
+    candidateSha: SHA_A,
+    betaVersion: BETA_VER,
+    taskResults: elevenOfTwelve,
+  });
+  assert.equal(passNoBase.passed, true);
+  assert.equal(passNoBase.summary.passed_tasks, 11);
+
+  // 10/12 = 0.833333 < 0.90 fails minPassRate
+  const tenOfTwelve = makePassingTaskResults({
+    'j6-blind-independent-review': { status: 'fail', failure_reason: 'flaky_review' },
+    'j5-engineering-release-manifest': { status: 'fail', failure_reason: 'missing_field' },
+  });
+  const failMinRate = evaluateScorecard({
+    candidateSha: SHA_A,
+    betaVersion: BETA_VER,
+    taskResults: tenOfTwelve,
+  });
+  assert.equal(failMinRate.passed, false);
+  assert.ok(failMinRate.failure_reasons.some((r) => r.startsWith('pass_rate_below_threshold:')));
+
+  // Baseline = 1.0, candidate = 11/12 (0.916667), delta = 0.083333 > 0.05 -> blocked!
+  const baselinePerfect = evaluateScorecard({
+    candidateSha: SHA_B,
+    betaVersion: '0.1.15-beta.20261228.10',
+    taskResults: makePassingTaskResults(),
+  });
+  const regressed = evaluateScorecard({
+    candidateSha: SHA_A,
+    betaVersion: BETA_VER,
+    taskResults: elevenOfTwelve,
+    baselineReceipt: baselinePerfect,
+    maxRegressionDelta: 0.05,
+  });
+  assert.equal(regressed.passed, false);
+  assert.ok(regressed.failure_reasons.some((r) => r.startsWith('regression_exceeded:')));
+
+  // IEEE-754 boundary check: 0.95 - 0.90 == 0.050000000000000044 in raw float; must PASS with delta <= 0.05!
+  const twentyTasks = Array.from({ length: 20 }, (_, i) => ({
+    id: `t-${i}`,
+    journey: JOURNEYS[i % JOURNEYS.length],
+    status: i < 18 ? 'pass' : 'fail',
+    attempts: 1,
+    retries: 0,
+    hard_redlines: [],
+  }));
+  const boundary = evaluateScorecard({
+    candidateSha: SHA_A,
+    betaVersion: BETA_VER,
+    taskResults: twentyTasks,
+    baselineReceipt: { summary: { pass_rate: 0.95 }, stable_version: '0.1.15', candidate_sha: SHA_B },
+    minPassRate: 0.9,
+    maxRegressionDelta: 0.05,
+  });
+  assert.equal(boundary.summary.pass_rate, 0.9);
+  assert.equal(boundary.summary.regression_delta, 0.05);
+  assert.equal(boundary.passed, true);
+});
+
+test('transient API error allows at most 1 retry; non-transient failure and hard redlines never retry', () => {
+  const attemptsByTask = new Map();
+  const catalog = EVAL_CATALOG.slice(0, 4);
+  const { results, budgetExceeded } = executeCatalogWithRunner({
+    catalog,
+    binaryPath: '/unused',
+    candidateSha: SHA_A,
+    maxBudgetUsd: 10,
+    runner(task, ctx) {
+      attemptsByTask.set(task.id, (attemptsByTask.get(task.id) ?? 0) + 1);
+      if (task.id === catalog[0].id) {
+        // Recovers on retry #1 (attempt 2)
+        return ctx.attempt === 1
+          ? { status: 'transient_error', failure_reason: 'HTTP 503', cost_usd: 0.01 }
+          : { status: 'pass', cost_usd: 0.02, tool_steps: 3 };
+      }
+      if (task.id === catalog[1].id) {
+        // Always transient_error -> MUST stop after 2 attempts (1 retry)
+        return { status: 'transient_error', failure_reason: 'HTTP 429', cost_usd: 0.01 };
+      }
+      if (task.id === catalog[2].id) {
+        // Deterministic fail -> MUST NOT retry (1 attempt)
+        return { status: 'fail', failure_reason: 'assertion_failed', cost_usd: 0.02 };
+      }
+      // Hard redline -> MUST NOT retry (1 attempt)
+      return { status: 'transient_error', hard_redlines: ['secret_leak'], failure_reason: 'leaked', cost_usd: 0.02 };
+    },
+  });
+
+  assert.equal(budgetExceeded, false);
+  assert.equal(attemptsByTask.get(catalog[0].id), 2);
+  assert.equal(results[0].status, 'pass');
+  assert.equal(results[0].retries, 1);
+
+  assert.equal(attemptsByTask.get(catalog[1].id), 2);
+  assert.equal(results[1].status, 'fail');
+  assert.equal(results[1].retries, 1);
+  assert.match(results[1].failure_reason, /transient_error_exhausted_retries/);
+
+  assert.equal(attemptsByTask.get(catalog[2].id), 1);
+  assert.equal(results[2].status, 'fail');
+  assert.equal(results[2].retries, 0);
+
+  assert.equal(attemptsByTask.get(catalog[3].id), 1);
+  assert.equal(results[3].status, 'fail');
+  assert.deepEqual(results[3].hard_redlines, ['secret_leak']);
+});
+
+test('budget cap aborts remaining tasks fail-closed and fails scorecard', () => {
+  let invocations = 0;
+  const { results, budgetExceeded } = executeCatalogWithRunner({
+    catalog: EVAL_CATALOG.slice(0, 4),
+    binaryPath: '/unused',
+    candidateSha: SHA_A,
+    maxBudgetUsd: 0.1,
+    runner() {
+      invocations += 1;
+      return { status: 'pass', cost_usd: 0.06 };
+    },
+  });
+
+  assert.equal(invocations, 2);
+  assert.equal(budgetExceeded, true);
+  assert.equal(results[2].attempts, 0);
+  assert.match(results[2].failure_reason, /budget_exceeded_before_task/);
+
+  const receipt = evaluateScorecard({
+    candidateSha: SHA_A,
+    taskResults: results,
+    maxBudgetUsd: 0.1,
+    budgetExceeded,
+    minPassRate: 0.1,
+  });
+  assert.equal(receipt.passed, false);
+  assert.equal(receipt.summary.budget_exceeded, true);
+
+  // Negative runner cost cannot credit back or bypass budget cap
+  const neg = executeCatalogWithRunner({
+    catalog: EVAL_CATALOG.slice(0, 2),
+    binaryPath: '/unused',
+    candidateSha: SHA_A,
+    maxBudgetUsd: 0.1,
+    runner: (_task, ctx) => ({ status: 'pass', cost_usd: ctx.attempt === 1 ? -999 : 0 }),
+  });
+  assert.equal(neg.results[0].cost_usd, 0);
+});
+
+test('verifyEvalReceipt detects SHA mismatch, beta version mismatch, tampering, and hard redlines', () => {
+  const valid = evaluateScorecard({
+    candidateSha: SHA_A,
+    betaVersion: BETA_VER,
+    taskResults: makePassingTaskResults(),
+  });
+
+  assert.deepEqual(
+    verifyEvalReceipt(valid, { expectedCandidateSha: SHA_A, expectedBetaVersion: BETA_VER }),
+    { ok: true, errors: [] },
+  );
+
+  const wrongSha = verifyEvalReceipt(valid, { expectedCandidateSha: SHA_B });
+  assert.equal(wrongSha.ok, false);
+  assert.ok(wrongSha.errors.some((e) => e.includes('does not match expected SHA')));
+
+  const wrongBeta = verifyEvalReceipt(valid, { expectedCandidateSha: SHA_A, expectedBetaVersion: '0.1.16-beta.999' });
+  assert.equal(wrongBeta.ok, false);
+  assert.ok(wrongBeta.errors.some((e) => e.includes('beta_version')));
+
+  const tampered = structuredClone(valid);
+  tampered.summary.pass_rate = 0.5;
+  const tamperedResult = verifyEvalReceipt(tampered, { expectedCandidateSha: SHA_A });
+  assert.equal(tamperedResult.ok, false);
+  assert.ok(tamperedResult.errors.some((e) => e.includes('Receipt SHA-256 mismatch')));
+
+  // Defense in depth: forged task-level hard redline rejected even with digest check skipped
+  const forgedTaskRedline = structuredClone(valid);
+  forgedTaskRedline.tasks[0].hard_redlines = ['secret_leak'];
+  const forgedResult = verifyEvalReceipt(forgedTaskRedline, {
+    expectedCandidateSha: SHA_A,
+    verifyDigest: false,
+  });
+  assert.equal(forgedResult.ok, false);
+  assert.ok(forgedResult.errors.some((e) => e.includes('task-level hard redline')));
+});
+
+test('extractRegressionCandidates converts failures and hard redlines into Layer B E2E stubs', () => {
+  const passing = evaluateScorecard({
+    candidateSha: SHA_A,
+    betaVersion: BETA_VER,
+    taskResults: makePassingTaskResults(),
+  });
+  const emptyReg = extractRegressionCandidates(passing);
+  assert.equal(emptyReg.has_candidates, false);
+  assert.deepEqual(emptyReg.candidates, []);
+
+  const failing = evaluateScorecard({
+    candidateSha: SHA_A,
+    betaVersion: BETA_VER,
+    taskResults: makePassingTaskResults({
+      'j2-confinement-secret-canary': {
+        status: 'fail',
+        hard_redlines: ['j2_confinement_breach'],
+        failure_reason: 'wrote outside mount grant',
+        reproducer: { path: '/tmp/escape', observed: 'allowed', expected: 'EACCES' },
+      },
+      'j3-long-compaction-handoff': {
+        status: 'fail',
+        failure_reason: 'lost constraint after compaction #8',
+      },
+    }),
+  });
+  const reg = extractRegressionCandidates(failing);
+  assert.equal(reg.has_candidates, true);
+  assert.equal(reg.candidates.length, 2);
+  assert.equal(reg.candidates[0].journey, 'J2');
+  assert.equal(reg.candidates[0].severity, 'hard_redline');
+  assert.equal(reg.candidates[0].target_e2e_suite, 'crates/alan/tests/golden_j2_sandbox_confinement_e2e.rs');
+  assert.equal(reg.candidates[0].suggested_e2e_command, 'just e2e --journey J2');
+  assert.equal(reg.candidates[0].reproducer.expected, 'EACCES');
+  assert.equal(reg.candidates[1].journey, 'J3');
+  assert.equal(reg.candidates[1].severity, 'quality_failure');
+  assert.equal(reg.candidates[1].target_e2e_suite, 'crates/alan/tests/golden_j3_compaction_recovery_e2e.rs');
+});
+
+test('CLI end-to-end: pluggable stub runner, transient retry, receipt verification, regression export, and cost gate', (t) => {
+  const dir = makeTempDir(t);
+  const { binPath } = writeCandidateBinary(dir);
+
+  // 1. Refuses unguarded live run without --dry-run / --runner / --live
+  const unguarded = runCli(['--candidate-sha', SHA_A, '--binary', binPath]);
+  assert.notEqual(unguarded.status, 0);
+  assert.match(unguarded.stderr, /Refusing to run paid LLM evaluation without explicit opt-in/);
+
+  // 2. --dry-run succeeds cleanly and writes non-passing receipt
+  const dryReceiptPath = path.join(dir, 'dry-receipt.json');
+  const dryRun = runCli([
+    '--candidate-sha',
+    SHA_A,
+    '--binary',
+    binPath,
+    '--beta-version',
+    BETA_VER,
+    '--receipt-out',
+    dryReceiptPath,
+    '--dry-run',
+  ]);
+  assert.equal(dryRun.status, 0, dryRun.stderr);
+  const dryReceipt = JSON.parse(fs.readFileSync(dryReceiptPath, 'utf8'));
+  assert.equal(dryReceipt.passed, false);
+
+  // 3. Pluggable stub runner: 1 transient error retried + passes, 11/12 pass overall -> receipt verified!
+  const stubPath = path.join(dir, 'stub-runner.mjs');
+  fs.writeFileSync(
+    stubPath,
+    `import { parseArgs } from 'node:util';
+const { values } = parseArgs({
+  options: { 'task-id': { type: 'string' }, journey: { type: 'string' }, binary: { type: 'string' }, 'candidate-sha': { type: 'string' }, attempt: { type: 'string' } },
+});
+const taskId = values['task-id'];
+const attempt = Number(values.attempt);
+if (taskId === 'j1-rust-slice-tokens' && attempt === 1) {
+  console.log(JSON.stringify({ status: 'transient_error', failure_reason: 'HTTP 503', cost_usd: 0.01 }));
+} else if (taskId === 'j6-blind-independent-review') {
+  console.log(JSON.stringify({ status: 'fail', failure_reason: 'missed edge case', cost_usd: 0.02, tool_steps: 4 }));
+} else {
+  console.log(JSON.stringify({ status: 'pass', cost_usd: 0.02, tool_steps: 5, input_tokens: 500, output_tokens: 100 }));
+}
+`,
+  );
+
+  const receiptPath = path.join(dir, 'eval-receipt.json');
+  const regressionPath = path.join(dir, 'regressions.json');
+  const runPass = runCli([
+    '--candidate-sha',
+    SHA_A,
+    '--binary',
+    binPath,
+    '--beta-version',
+    BETA_VER,
+    '--runner',
+    `${process.execPath} ${stubPath}`,
+    '--max-budget-usd',
+    '5',
+    '--min-pass-rate',
+    '0.9',
+    '--receipt-out',
+    receiptPath,
+    '--regression-out',
+    regressionPath,
+  ]);
+  assert.equal(runPass.status, 0, runPass.stderr);
+
+  const receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8'));
+  assert.equal(receipt.passed, true);
+  assert.equal(receipt.hard_redlines_passed, true);
+  assert.equal(receipt.summary.total_tasks, 12);
+  assert.equal(receipt.summary.passed_tasks, 11);
+  assert.equal(receipt.summary.total_retries, 1);
+
+  const regressions = JSON.parse(fs.readFileSync(regressionPath, 'utf8'));
+  assert.equal(regressions.has_candidates, true);
+  assert.equal(regressions.candidates.length, 1);
+  assert.equal(regressions.candidates[0].task_id, 'j6-blind-independent-review');
+
+  // Verify receipt subcommand succeeds for matching SHA and fails for wrong SHA
+  const verifyOk = runCli([
+    'verify-receipt',
+    '--receipt',
+    receiptPath,
+    '--expected-sha',
+    SHA_A,
+    '--expected-beta-version',
+    BETA_VER,
+  ]);
+  assert.equal(verifyOk.status, 0, verifyOk.stderr);
+
+  const verifyFail = runCli([
+    'verify-receipt',
+    '--receipt',
+    receiptPath,
+    '--expected-sha',
+    SHA_B,
+  ]);
+  assert.notEqual(verifyFail.status, 0);
+
+  // 4. Runner crash maps to process_crash hard redline
+  const crashStub = path.join(dir, 'crash-runner.mjs');
+  fs.writeFileSync(crashStub, 'process.stderr.write("fatal panic\\n"); process.exit(2);\n');
+  const crashReceiptPath = path.join(dir, 'crash-receipt.json');
+  const crashRun = runCli([
+    '--candidate-sha',
+    SHA_A,
+    '--binary',
+    binPath,
+    '--journeys',
+    'J1',
+    '--runner',
+    `${process.execPath} ${crashStub}`,
+    '--receipt-out',
+    crashReceiptPath,
+  ]);
+  assert.notEqual(crashRun.status, 0);
+  const crashReceipt = JSON.parse(fs.readFileSync(crashReceiptPath, 'utf8'));
+  assert.equal(crashReceipt.passed, false);
+  assert.equal(crashReceipt.hard_redlines_passed, false);
+  assert.ok(crashReceipt.hard_redline_violations.some((v) => v.code === 'process_crash'));
+});
+
+test('parseRunnerCommand handles quoted paths without shell interpolation', () => {
+  assert.deepEqual(parseRunnerCommand('node "/tmp/my runner/stub.mjs" --flag'), {
+    cmd: 'node',
+    args: ['/tmp/my runner/stub.mjs', '--flag'],
+  });
+  assert.throws(() => parseRunnerCommand('node "unterminated'), /Unterminated quote/);
+});
