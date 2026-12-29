@@ -836,6 +836,26 @@ export function extractRegressionCandidates(receipt) {
   };
 }
 
+function tryParseRunnerStdout(stdout) {
+  const stdoutLines = String(stdout ?? '')
+    .trim()
+    .split(/\r?\n/)
+    .filter(Boolean);
+  if (stdoutLines.length === 0) return null;
+  const lastLine = stdoutLines[stdoutLines.length - 1];
+  try {
+    const whole = JSON.parse(String(stdout).trim());
+    return whole && typeof whole === 'object' && !Array.isArray(whole) ? whole : null;
+  } catch {
+    try {
+      const tail = JSON.parse(lastLine);
+      return tail && typeof tail === 'object' && !Array.isArray(tail) ? tail : null;
+    } catch {
+      return null;
+    }
+  }
+}
+
 function invokeExternalRunner(runnerSpec, task, context) {
   const started = performance.now();
   const env = {
@@ -872,12 +892,21 @@ function invokeExternalRunner(runnerSpec, task, context) {
     },
   );
   const elapsedMs = Math.round(performance.now() - started);
+  const parsed = tryParseRunnerStdout(result.stdout);
+  const partialCost = nonNegativeNumber(parsed?.cost_usd);
 
   if (result.error?.code === 'ETIMEDOUT') {
+    // Runner was killed before reliable settlement: conservatively reserve remaining budget
+    // (at least any partial cost emitted) and halt further paid tasks fail-closed.
     return {
       status: 'fail',
       hard_redlines: ['process_hang'],
-      failure_reason: `Task timed out after ${task.timeout_seconds}s`,
+      failure_reason: `Task timed out after ${task.timeout_seconds}s (unknown spend reserved)`,
+      cost_usd: Math.max(partialCost, nonNegativeNumber(context.remainingBudgetUsd)),
+      unknown_spend: true,
+      tool_steps: nonNegativeNumber(parsed?.tool_steps),
+      input_tokens: nonNegativeNumber(parsed?.input_tokens),
+      output_tokens: nonNegativeNumber(parsed?.output_tokens),
       latency_ms: elapsedMs,
     };
   }
@@ -886,6 +915,7 @@ function invokeExternalRunner(runnerSpec, task, context) {
       status: 'fail',
       hard_redlines: ['process_crash'],
       failure_reason: `Runner spawn error: ${result.error.message}`,
+      cost_usd: partialCost,
       latency_ms: elapsedMs,
     };
   }
@@ -893,30 +923,17 @@ function invokeExternalRunner(runnerSpec, task, context) {
     return {
       status: 'fail',
       hard_redlines: ['process_crash'],
-      failure_reason: `Runner terminated by signal ${result.signal}`,
+      failure_reason: `Runner terminated by signal ${result.signal} (unknown spend reserved)`,
+      cost_usd: Math.max(partialCost, nonNegativeNumber(context.remainingBudgetUsd)),
+      unknown_spend: true,
+      tool_steps: nonNegativeNumber(parsed?.tool_steps),
+      input_tokens: nonNegativeNumber(parsed?.input_tokens),
+      output_tokens: nonNegativeNumber(parsed?.output_tokens),
       latency_ms: elapsedMs,
     };
   }
 
-  let parsed = null;
-  const stdoutLines = String(result.stdout ?? '')
-    .trim()
-    .split(/\r?\n/)
-    .filter(Boolean);
-  if (stdoutLines.length > 0) {
-    const lastLine = stdoutLines[stdoutLines.length - 1];
-    try {
-      parsed = JSON.parse(String(result.stdout).trim());
-    } catch {
-      try {
-        parsed = JSON.parse(lastLine);
-      } catch {
-        parsed = null;
-      }
-    }
-  }
-
-  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+  if (parsed) {
     const hardRedlines = Array.isArray(parsed.hard_redlines) ? [...parsed.hard_redlines.filter(Boolean)] : [];
     const rawStatus = String(parsed.status ?? (result.status === 0 ? 'pass' : 'fail'));
     let status = rawStatus;
@@ -955,6 +972,8 @@ function invokeExternalRunner(runnerSpec, task, context) {
       status: 'fail',
       hard_redlines: ['process_crash'],
       failure_reason: `Runner exited ${result.status} without structured JSON: ${String(result.stderr ?? '').trim().slice(0, 200)}`,
+      cost_usd: Math.max(partialCost, nonNegativeNumber(context.remainingBudgetUsd)),
+      unknown_spend: true,
       latency_ms: elapsedMs,
     };
   }
@@ -963,6 +982,8 @@ function invokeExternalRunner(runnerSpec, task, context) {
     status: 'fail',
     hard_redlines: [],
     failure_reason: 'Runner exited 0 but emitted no valid JSON result',
+    cost_usd: Math.max(partialCost, nonNegativeNumber(context.remainingBudgetUsd)),
+    unknown_spend: true,
     latency_ms: elapsedMs,
   };
 }
@@ -983,10 +1004,11 @@ export function executeCatalogWithRunner({
   }
   let cumulativeCost = 0;
   let budgetExceeded = false;
+  let haltReason = null;
   const results = [];
 
   for (const task of catalog) {
-    if (round6(cumulativeCost) >= round6(maxBudgetUsd)) {
+    if (haltReason || round6(cumulativeCost) >= round6(maxBudgetUsd)) {
       budgetExceeded = true;
       results.push({
         ...task,
@@ -994,7 +1016,8 @@ export function executeCatalogWithRunner({
         attempts: 0,
         retries: 0,
         hard_redlines: [],
-        failure_reason: `budget_exceeded_before_task:${round6(cumulativeCost)}>=${round6(maxBudgetUsd)}`,
+        failure_reason:
+          haltReason ?? `budget_exceeded_before_task:${round6(cumulativeCost)}>=${round6(maxBudgetUsd)}`,
         tool_steps: 0,
         input_tokens: 0,
         output_tokens: 0,
@@ -1029,6 +1052,11 @@ export function executeCatalogWithRunner({
       taskToolSteps += nonNegativeNumber(outcome.tool_steps);
       finalOutcome = outcome;
 
+      if (outcome.unknown_spend) {
+        budgetExceeded = true;
+        haltReason = `unknown_spend_after_${task.id}`;
+        break;
+      }
       const hasRedlines = Array.isArray(outcome.hard_redlines) && outcome.hard_redlines.length > 0;
       if (hasRedlines) break;
       if (outcome.status === 'pass') break;
@@ -1341,6 +1369,8 @@ function runScorecardCli(argv) {
   console.log(JSON.stringify(receipt, null, 2));
   if (!receipt.passed) process.exitCode = 1;
 }
+
+export { tryParseRunnerStdout, invokeExternalRunner };
 
 function main() {
   const argv = process.argv.slice(2);

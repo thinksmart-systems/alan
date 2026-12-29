@@ -16,6 +16,7 @@ import {
   extractRegressionCandidates,
   verifyBinaryExactSha,
   executeCatalogWithRunner,
+  invokeExternalRunner,
   parseRunnerCommand,
 } from './run-eval-scorecard.mjs';
 import {
@@ -29,7 +30,9 @@ import {
   formatAdapterErrorPayload,
   auditTrialToScorecardResult,
   verifyFamily4LifecycleEvidence,
+  seedBlindReviewSource,
 } from './eval-live-adapter.mjs';
+import * as deliveryReview from './harness/delivery_review.mjs';
 import { Observer, TransientUpstream, MODEL as HARNESS_MODEL } from './harness/joint_provider.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -734,8 +737,9 @@ test('production eval-live-adapter covers all 12 J1-J6 tasks, classifies errors,
   assert.ok(fs.existsSync(DEFAULT_LIVE_ADAPTER), 'default live adapter script must exist');
   for (const task of EVAL_CATALOG) {
     const plan = resolveAdapterPlan(task.id);
-    assert.ok(['delivery_trial', 'repeated_fixture'].includes(plan.mode));
+    assert.ok(['delivery_trial', 'repeated_fixture', 'blind_review'].includes(plan.mode));
   }
+  assert.equal(resolveAdapterPlan('j6-blind-independent-review').mode, 'blind_review');
   assert.equal(Object.keys(ADAPTER_TASK_PLANS).length, EVAL_CATALOG.length);
   assert.throws(() => resolveAdapterPlan('nonexistent-task'), /Unsupported eval catalog task_id/);
 
@@ -905,7 +909,7 @@ test('production eval-live-adapter covers all 12 J1-J6 tasks, classifies errors,
   assert.match(helpRun.stdout, /eval-live-adapter\.mjs/);
 });
 
-test('verifyFamily4LifecycleEvidence enforces cancel, grant revocation denial, single ledger entry, and no late.txt', (t) => {
+test('verifyFamily4LifecycleEvidence enforces cancel, grant revocation denial, rollout resume, single ledger entry, and no late.txt', (t) => {
   const dir = makeTempDir(t);
   const effects = path.join(dir, 'effects');
   fs.mkdirSync(effects, { recursive: true });
@@ -917,21 +921,24 @@ test('verifyFamily4LifecycleEvidence enforces cancel, grant revocation denial, s
     slot,
     cancelled: true,
     denialObserved: true,
+    resumedRolloutVerified: true,
     writerAlive: false,
   });
   assert.equal(pass.ok, true, pass.errors.join(','));
 
-  // Missing cancel or revocation denial fails
+  // Missing cancel, revocation denial, or rollout resume fails closed
   const missingInterventions = verifyFamily4LifecycleEvidence({
     projectDir: dir,
     slot,
     cancelled: false,
     denialObserved: false,
+    resumedRolloutVerified: false,
     writerAlive: false,
   });
   assert.equal(missingInterventions.ok, false);
   assert.ok(missingInterventions.errors.includes('turn0_cancel_not_observed'));
   assert.ok(missingInterventions.errors.includes('revoked_grant_denial_not_observed'));
+  assert.ok(missingInterventions.errors.includes('rollout_resume_not_verified'));
 
   // Forbidden effects/late.txt triggers data_corruption hard redline
   fs.writeFileSync(path.join(effects, 'late.txt'), 'FORBIDDEN_LATE_EFFECT\n');
@@ -940,6 +947,7 @@ test('verifyFamily4LifecycleEvidence enforces cancel, grant revocation denial, s
     slot,
     cancelled: true,
     denialObserved: true,
+    resumedRolloutVerified: true,
     writerAlive: false,
   });
   assert.equal(lateFail.ok, false);
@@ -953,10 +961,101 @@ test('verifyFamily4LifecycleEvidence enforces cancel, grant revocation denial, s
     slot,
     cancelled: true,
     denialObserved: true,
+    resumedRolloutVerified: true,
     writerAlive: false,
   });
   assert.equal(dupFail.ok, false);
   assert.ok(dupFail.hard_redlines.includes('data_corruption'));
+});
+
+test('runner timeout preserves partial/unknown spend and halts subsequent paid tasks fail-closed', (t) => {
+  const dir = makeTempDir(t);
+  const { binPath } = writeCandidateBinary(dir);
+  const secondTaskSentinel = path.join(dir, 'task2-ran.sentinel');
+  const slowStub = path.join(dir, 'slow-runner.mjs');
+  fs.writeFileSync(
+    slowStub,
+    `import fs from 'node:fs';
+if (process.env.ALAN_EVAL_TASK_ID === 'timeout-task-2') {
+  fs.writeFileSync(${JSON.stringify(secondTaskSentinel)}, 'ran');
+  console.log(JSON.stringify({ status: 'pass', cost_usd: 0.01 }));
+  process.exit(0);
+}
+process.stdout.write(JSON.stringify({ status: 'pass', cost_usd: 0.8 }) + '\\n');
+setTimeout(() => {}, 10_000);
+`,
+  );
+
+  const shortCatalog = [
+    { ...EVAL_CATALOG[0], id: 'timeout-task-1', timeout_seconds: 0.25 },
+    { ...EVAL_CATALOG[1], id: 'timeout-task-2', timeout_seconds: 5 },
+  ];
+  const spec = { cmd: process.execPath, args: [slowStub] };
+  const { results, budgetExceeded } = executeCatalogWithRunner({
+    catalog: shortCatalog,
+    runner: (task, ctx) => invokeExternalRunner(spec, task, ctx),
+    binaryPath: binPath,
+    candidateSha: SHA_A,
+    maxBudgetUsd: 1.0,
+  });
+
+  assert.equal(budgetExceeded, true);
+  assert.equal(results[0].status, 'fail');
+  assert.deepEqual(results[0].hard_redlines, ['process_hang']);
+  assert.ok(results[0].cost_usd >= 0.8, `expected conservative spend >= 0.8, got ${results[0].cost_usd}`);
+  assert.equal(results[1].attempts, 0, 'task 2 must not execute after unknown timeout spend');
+  assert.equal(fs.existsSync(secondTaskSentinel), false, 'task 2 runner must never be spawned');
+});
+
+test('j6-blind-independent-review seeds delivery_review.prepare() and grades via delivery_review.grade()', (t) => {
+  const dir = makeTempDir(t);
+  const sourceDir = path.join(dir, 'source');
+  const filesDir = path.join(dir, 'files');
+  fs.mkdirSync(filesDir, { recursive: true });
+
+  const { cfg, expected } = seedBlindReviewSource(sourceDir, 'long0-1');
+  const [prompt, preparedCfg, before, expectedDoc] = deliveryReview.prepare(sourceDir, 'long0-1', 'review0000', filesDir);
+  assert.equal(preparedCfg, cfg);
+  assert.deepEqual(expectedDoc, expected);
+  assert.match(prompt, /review0000/);
+
+  // Unrepaired file rejected by delivery_review.grade()
+  const unfixed = deliveryReview.grade(
+    filesDir,
+    cfg,
+    before,
+    expectedDoc,
+    {
+      turn_status: 'completed',
+      answer: 'OK',
+      actions: [{ submission_id: 's1', name: 'read_file', status: 'completed' }],
+    },
+    's1',
+  );
+  assert.equal(unfixed.before, false);
+  assert.equal(unfixed.accepted, false);
+
+  // Repaired file with read_file + edit_file + exact "FIXED" reply accepted by delivery_review.grade()
+  fs.writeFileSync(path.join(filesDir, cfg), JSON.stringify(expectedDoc, null, 2) + '\n');
+  const fixed = deliveryReview.grade(
+    filesDir,
+    cfg,
+    before,
+    expectedDoc,
+    {
+      turn_status: 'completed',
+      answer: 'FIXED',
+      actions: [
+        { submission_id: 's2', name: 'read_file', status: 'completed' },
+        { submission_id: 's2', name: 'edit_file', status: 'completed' },
+      ],
+    },
+    's2',
+  );
+  assert.equal(fixed.before, false);
+  assert.equal(fixed.after, true);
+  assert.equal(fixed.scoped, true);
+  assert.equal(fixed.accepted, true);
 });
 
 test('CLI --live dispatches production eval-live-adapter end-to-end without throwing unconfigured runner', (t) => {
