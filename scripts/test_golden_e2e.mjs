@@ -49,6 +49,12 @@ test('buildExecutionPlan builds GUI only on darwin when J6 is selected and tags 
   assert.equal(linuxGui.runnable, false);
   assert.equal(linuxGui.os_scope, 'darwin-only');
   assert.match(linuxGui.skip_reason, /OS-scoped/);
+
+  const cargoTestPlan = buildExecutionPlan(['J1'], { platform: 'linux', useNextest: false });
+  const j1Args = cargoTestPlan.journeys[0].checks[0].args;
+  assert.equal(j1Args[0], 'test');
+  assert.equal(j1Args.includes('--color'), true);
+  assert.equal(j1Args[j1Args.indexOf('--color') + 1], 'never');
 });
 
 test('parseExecutedTestCount parses cargo-nextest and cargo test summaries accurately', () => {
@@ -68,6 +74,15 @@ test('parseExecutedTestCount parses cargo-nextest and cargo test summaries accur
     6,
   );
   assert.equal(parseExecutedTestCount('test result: ok. 0 passed; 0 failed; 0 ignored;\n', false), 0);
+  // ANSI-colored output (e.g., under CI CARGO_TERM_COLOR=always) must still parse accurately.
+  assert.equal(
+    parseExecutedTestCount('test result: \x1b[32mok\x1b[0m. 2 passed; 0 failed; 0 ignored;\n', false),
+    2,
+  );
+  assert.equal(
+    parseExecutedTestCount('\x1b[32mSummary\x1b[0m [ 1.0s] 3 tests run: 3 passed, 0 skipped\n', true),
+    3,
+  );
 });
 
 test('evaluateZeroWorkGuard fails closed if any runnable check executes 0 tests', () => {

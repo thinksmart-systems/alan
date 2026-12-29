@@ -89,6 +89,7 @@ async fn j4_real_binary_concurrent_workstreams_write_isolation_and_explicit_roll
     std::fs::write(proj_beta.join("shared.txt"), "beta-baseline\n").unwrap();
 
     // Initialize git repo in proj_alpha so `/mnt/branch` CoW rollback check has a clean base tree.
+    // Isolate git config & repo-override env vars so ambient user signing/hooks cannot break tests.
     for args in [
         vec!["init", "-q"],
         vec!["config", "user.name", "Alan J4"],
@@ -96,11 +97,30 @@ async fn j4_real_binary_concurrent_workstreams_write_isolation_and_explicit_roll
         vec!["add", "."],
         vec!["commit", "-qm", "init"],
     ] {
-        let status = std::process::Command::new("git")
-            .args(&args)
-            .current_dir(&proj_alpha)
-            .status()
-            .expect("git init proj_alpha");
+        let mut cmd = std::process::Command::new("git");
+        cmd.args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(&args)
+        .current_dir(&proj_alpha)
+        .env("HOME", &home)
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+        for var in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_PREFIX",
+            "GIT_CONFIG_GLOBAL",
+        ] {
+            cmd.env_remove(var);
+        }
+        let status = cmd.status().expect("git init proj_alpha");
         assert!(status.success(), "git {args:?} failed");
     }
 

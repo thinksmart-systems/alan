@@ -447,14 +447,14 @@ fn j1_real_binary_pty_unconfigured_boot_granted_cwd_stream_and_clean_quit() -> R
 
             write_master(&master_write, b"/quit")?;
             screen.wait_for(
-                "/quit typed in Part A composer",
+                "/quit typed in Part B composer",
                 Duration::from_secs(5),
                 |s| s.contains(": /quit"),
             )?;
             write_master(&master_write, b"\r")?;
             let status = child.wait_exit(Duration::from_secs(15)).with_context(|| {
                 format!(
-                    "Part A screen:\n{}",
+                    "Part B screen:\n{}",
                     screen
                         .wait_for("snap", Duration::from_millis(1), |_| true)
                         .unwrap_or_default()

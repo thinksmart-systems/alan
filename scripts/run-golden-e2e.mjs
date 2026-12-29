@@ -105,7 +105,18 @@ export function buildExecutionPlan(journeys, { platform = process.platform, useN
           pkg,
           ...tests.flatMap((t) => ['--test', t]),
         ]
-      : ['test', '--locked', '-p', pkg, ...tests.flatMap((t) => ['--test', t])],
+      : [
+          'test',
+          '--locked',
+          '--color',
+          'never',
+          '-p',
+          pkg,
+          ...tests.flatMap((t) => ['--test', t]),
+          '--',
+          '--color',
+          'never',
+        ],
   });
 
   const definitions = {
@@ -214,11 +225,12 @@ export function buildExecutionPlan(journeys, { platform = process.platform, useN
 }
 
 export function parseExecutedTestCount(output, useNextest) {
+  const plain = String(output || '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
   if (useNextest) {
     // Nextest emits: `Summary [   1.234s] 3 tests run: 3 passed, 0 skipped`
     let total = 0;
     let matched = false;
-    for (const match of output.matchAll(/Summary\s+\[[^\]]+\]\s+(\d+)\s+tests?\s+run:/g)) {
+    for (const match of plain.matchAll(/Summary\s+\[[^\]]+\]\s+(\d+)\s+tests?\s+run:/g)) {
       total += Number(match[1]);
       matched = true;
     }
@@ -226,7 +238,7 @@ export function parseExecutedTestCount(output, useNextest) {
   }
   // Standard `cargo test` emits: `test result: ok. 2 passed; 0 failed; 0 ignored; ...`
   let total = 0;
-  for (const match of output.matchAll(/test result:\s+\w+\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;/g)) {
+  for (const match of plain.matchAll(/test result:\s+\w+\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;/g)) {
     total += Number(match[1]) + Number(match[2]);
   }
   return total;
