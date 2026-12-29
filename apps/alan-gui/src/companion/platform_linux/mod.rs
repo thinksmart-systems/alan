@@ -2,13 +2,16 @@
 //!
 //! Defines [`LinuxCompanionDriver`] and [`LinuxCompanionOverlay`] so `Alan.app` can prefer
 //! `/mnt/sys/*` (`SysFsCompanionDriver`, Slice 4) when mounted and fall back to pure-Rust
-//! Wayland/D-Bus (`DirectLinuxDriver`, Slice 3b) or fail-closed [`UnavailableLinuxDriver`]
+//! Wayland/D-Bus (`DirectWaylandDriver`, Slice 3b) or fail-closed [`UnavailableLinuxDriver`]
 //! without linking GTK4 C layer-shell bindings or altering macOS TCC paths.
 
 #[cfg(target_os = "linux")]
 mod layer_shell;
 mod logind;
 mod overlay_shm;
+mod wayland;
+#[cfg(target_os = "linux")]
+mod wayland_session;
 
 use std::sync::Arc;
 #[cfg(target_os = "linux")]
@@ -122,19 +125,25 @@ impl LinuxCompanionDriver for UnavailableLinuxDriver {
 }
 
 #[cfg(target_os = "linux")]
-struct DirectLinuxDriver;
+struct DirectWaylandDriver {
+    wayland: Option<wayland_session::WaylandSessionClient>,
+}
 
 #[cfg(target_os = "linux")]
-impl LinuxCompanionDriver for DirectLinuxDriver {
+impl LinuxCompanionDriver for DirectWaylandDriver {
     fn probe_capabilities(&self) -> CompanionTccStatus {
         let logind_lock_guard = logind::probe_logind_available();
+        let data_control = self
+            .wayland
+            .as_ref()
+            .is_some_and(wayland_session::WaylandSessionClient::has_data_control);
         let layer_shell_overlay = layer_shell::probe_layer_shell_available();
-        if !logind_lock_guard && !layer_shell_overlay {
+        if !logind_lock_guard && !data_control && !layer_shell_overlay {
             return CompanionTccStatus::unavailable();
         }
         CompanionTccStatus::linux_direct_wayland(
             logind_lock_guard,
-            false,
+            data_control,
             layer_shell_overlay,
             false,
         )
@@ -146,19 +155,30 @@ impl LinuxCompanionDriver for DirectLinuxDriver {
     }
 
     fn hid_idle_sample(&self) -> Option<HidIdleSample> {
-        logind::read_logind_idle_sample()
+        self.wayland
+            .as_ref()
+            .and_then(wayland_session::WaylandSessionClient::idle_sample)
+            .or_else(logind::read_logind_idle_sample)
     }
 
     fn list_running_apps(&self) -> Vec<PlatformAppSummary> {
-        Vec::new()
+        self.wayland.as_ref().map_or_else(
+            Vec::new,
+            wayland_session::WaylandSessionClient::running_apps,
+        )
     }
 
     fn read_selection_snapshot(
         &self,
-        _secure_input_blocks: bool,
-        _last_serial: &mut Option<isize>,
+        secure_input_blocks: bool,
+        last_serial: &mut Option<isize>,
     ) -> Option<SelectionPayload> {
-        None
+        if secure_input_blocks {
+            return None;
+        }
+        self.wayland
+            .as_ref()
+            .and_then(|client| client.read_selection_snapshot(last_serial))
     }
 
     fn install_revocation_monitor(
@@ -179,17 +199,22 @@ static UNAVAILABLE_DRIVER: UnavailableLinuxDriver = UnavailableLinuxDriver;
 
 /// Select the active Linux Companion driver.
 ///
-/// On Linux, selects the pure-Rust [`DirectLinuxDriver`] (`zbus` `systemd-logind` +
-/// `zwlr-layer-shell-v1`) when either subsystem is reachable, falling back fail-closed to
-/// [`UnavailableLinuxDriver`] in headless containers.
+/// On Linux, selects the pure-Rust [`DirectWaylandDriver`] (`zbus` `systemd-logind` +
+/// `zwlr-layer-shell-v1` + `ext-{idle-notify,foreign-toplevel-list,data-control}-v1`) when any
+/// subsystem is reachable, falling back fail-closed to [`UnavailableLinuxDriver`] in headless
+/// containers.
 pub(crate) fn select_driver() -> &'static dyn LinuxCompanionDriver {
     #[cfg(target_os = "linux")]
     {
         static DRIVER: OnceLock<Box<dyn LinuxCompanionDriver>> = OnceLock::new();
         DRIVER
             .get_or_init(|| {
-                if logind::probe_logind_available() || layer_shell::probe_layer_shell_available() {
-                    Box::new(DirectLinuxDriver)
+                let wayland = wayland_session::WaylandSessionClient::try_connect();
+                if wayland.is_some()
+                    || logind::probe_logind_available()
+                    || layer_shell::probe_layer_shell_available()
+                {
+                    Box::new(DirectWaylandDriver { wayland })
                 } else {
                     Box::new(UnavailableLinuxDriver)
                 }
@@ -517,6 +542,76 @@ mod tests {
                     .companion
                     .with_untracked(|c| c.screen_lock_guard_armed)
             );
+        });
+    }
+
+    #[test]
+    fn store_propagates_primary_selection_only_updates_and_clears_to_host() {
+        use nsh_core::prelude::view;
+
+        use crate::agent_bridge::install_agent_bridge;
+        use crate::companion::bridge::CompanionBridgeCommand;
+        use crate::state::Store;
+
+        let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            install_agent_bridge(store);
+            (view(), store)
+        });
+
+        harness.with_agent(move |_| {
+            // 1. Primary-only selection with empty clipboard must propagate.
+            store.sync_companion_selection(SelectionPayload {
+                clipboard_text: None,
+                active_selection: Some("primary-initial".into()),
+                source_app: None,
+                source_window_title: None,
+            });
+            // 2. Identical snapshot must be deduplicated.
+            store.sync_companion_selection(SelectionPayload {
+                clipboard_text: None,
+                active_selection: Some("primary-initial".into()),
+                source_app: None,
+                source_window_title: None,
+            });
+            // 3. Changing primary selection while clipboard stays unchanged must propagate.
+            store.sync_companion_selection(SelectionPayload {
+                clipboard_text: None,
+                active_selection: Some("primary-updated".into()),
+                source_app: None,
+                source_window_title: None,
+            });
+            // 4. Clearing primary selection must propagate.
+            store.sync_companion_selection(SelectionPayload::default());
+
+            let sent = store
+                .companion_runtime
+                .with(|rt| rt.test_sent_commands.clone());
+            assert_eq!(sent.len(), 3);
+            assert!(matches!(
+                &sent[0],
+                CompanionBridgeCommand::CompanionSetSelection {
+                    clipboard_text: None,
+                    active_selection: Some(s),
+                    ..
+                } if s == "primary-initial"
+            ));
+            assert!(matches!(
+                &sent[1],
+                CompanionBridgeCommand::CompanionSetSelection {
+                    clipboard_text: None,
+                    active_selection: Some(s),
+                    ..
+                } if s == "primary-updated"
+            ));
+            assert!(matches!(
+                &sent[2],
+                CompanionBridgeCommand::CompanionSetSelection {
+                    clipboard_text: None,
+                    active_selection: None,
+                    ..
+                }
+            ));
         });
     }
 }

@@ -35,6 +35,7 @@ nsh-platform-macos = { version = "=0.11.0", default-features = false }
 [target.'cfg(target_os = "linux")'.dependencies]
 nsh-platform-linux = { version = "=0.11.0", default-features = false }
 wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 zbus = { version = "6", default-features = false, features = ["tokio", "proxy"] }
 

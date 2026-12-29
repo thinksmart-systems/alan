@@ -46,12 +46,12 @@ enum OverlayCmd {
     Shutdown,
 }
 
-struct WakeSender {
+pub(super) struct WakeSender {
     write_fd: OwnedFd,
 }
 
 impl WakeSender {
-    fn new_pair() -> std::io::Result<(Self, OwnedFd)> {
+    pub(super) fn new_pair() -> std::io::Result<(Self, OwnedFd)> {
         let mut fds = [-1i32; 2];
         // SAFETY: `fds` is a valid 2-element `i32` array; `pipe2` initializes both descriptors
         // with `O_CLOEXEC | O_NONBLOCK` on success (`rc == 0`).
@@ -65,7 +65,7 @@ impl WakeSender {
         Ok((Self { write_fd }, read_fd))
     }
 
-    fn wake(&self) {
+    pub(super) fn wake(&self) {
         let byte = 1u8;
         // SAFETY: `write_fd` is a valid non-blocking pipe write end; writing 1 byte wakes `poll`.
         let _ = unsafe { libc::write(self.write_fd.as_raw_fd(), (&raw const byte).cast(), 1) };
@@ -536,7 +536,7 @@ impl Drop for LayerShellOverlay {
     }
 }
 
-fn drain_wake_fd(fd: &OwnedFd) {
+pub(super) fn drain_wake_fd(fd: &OwnedFd) {
     let mut buf = [0u8; 32];
     loop {
         // SAFETY: `fd` is a valid non-blocking pipe read descriptor and `buf` is writable.

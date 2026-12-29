@@ -230,9 +230,7 @@ impl Store {
         let (generation, inbound_tx) = self.companion_runtime.with(|rt| {
             rt.active_generation = rt.active_generation.saturating_add(1);
             rt.pending_transport = Some(target.clone());
-            rt.last_clipboard = initial_selection
-                .as_ref()
-                .and_then(|sel| sel.clipboard_text.clone());
+            rt.seed_selection(initial_selection.as_ref());
             (rt.active_generation, rt.inbound_tx.clone())
         });
 
@@ -970,7 +968,7 @@ impl Store {
     pub(super) fn sync_companion_selection(&self, sel: super::platform::SelectionPayload) {
         if self
             .companion_runtime
-            .with(|rt| rt.record_clipboard_if_changed(&sel.clipboard_text))
+            .with(|rt| rt.record_selection_if_changed(&sel.clipboard_text, &sel.active_selection))
         {
             self.send_active_companion_command(&CompanionBridgeCommand::CompanionSetSelection {
                 clipboard_text: sel.clipboard_text,
