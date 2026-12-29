@@ -46,6 +46,7 @@ pub(super) async fn output_tail(
         }
         offset = offset.saturating_add(bytes.len() as u64);
         let text = carry.push(&bytes);
+        let end_offset = carry.decoded_end(offset);
         let route = *route.borrow();
         if !text.is_empty()
             && let Some(ticket) = route.ticket
@@ -54,7 +55,7 @@ pub(super) async fn output_tail(
                 key: key.clone(),
                 agent: agent.clone(),
                 ticket,
-                end_offset: offset,
+                end_offset,
                 text: text.clone(),
             });
         }
@@ -65,7 +66,7 @@ pub(super) async fn output_tail(
                     key: key.clone(),
                     agent: agent.clone(),
                     epoch,
-                    end_offset: offset,
+                    end_offset,
                     text,
                 })
                 .is_err()

@@ -650,9 +650,10 @@ impl Store {
         self.live_watermarks.with(|m| {
             m.insert(key.clone(), end_offset);
         });
+        let text = crate::model::output_suffix(&text, end_offset, wm);
         if !text.is_empty() {
             self.live_output.update(|map| {
-                map.entry(key).or_default().push_str(&text);
+                map.entry(key).or_default().push_str(text);
             });
         }
     }

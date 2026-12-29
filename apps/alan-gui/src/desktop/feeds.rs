@@ -113,12 +113,17 @@ impl Store {
         {
             return;
         }
-        if f.snap
-            .as_ref()
-            .is_some_and(|prev| prev.messages != snap.messages)
+        fn assistant(s: &Snapshot) -> Option<&crate::model::Message> {
+            s.messages
+                .last()
+                .filter(|m| m.role == crate::model::Role::Assistant)
+        }
+        // A first observation can already include output from this tail.
+        // A user input or unchanged heartbeat alone cannot retire live text.
+        if assistant(snap).is_some_and(|m| f.snap.as_deref().and_then(assistant) != Some(m))
             || snap.activity != crate::model::Activity::Running
         {
-            f.live.clear();
+            f.live = crate::model::output_suffix(&f.live, f.offset, snap.output_offset).to_owned();
             f.offset = f.offset.max(snap.output_offset);
         }
         f.snap = Some(Arc::new(snap.clone()));
@@ -166,7 +171,8 @@ impl Store {
                 && f.ticket == ticket
                 && end > f.offset
             {
-                f.live.push_str(&text);
+                f.live
+                    .push_str(crate::model::output_suffix(&text, end, f.offset));
                 f.offset = end;
             }
         });
@@ -218,6 +224,50 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn first_tape_commit_retires_only_the_covered_bytes_in_either_order() {
+        let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        h.with_agent(move |_| {
+            let target = Target::Agent("host".into(), "/agent/8".into());
+            let mut snap = Snapshot {
+                agent: "/agent/8".into(),
+                activity: crate::model::Activity::Running,
+                output_offset: 16,
+                messages: crate::model::parse_tape(
+                    r#"{"kind":"message","role":"assistant","content":"已发"}"#.as_bytes(),
+                    10,
+                ),
+                ..Default::default()
+            };
+            for early in [true, false] {
+                store.sync_feeds(vec![target.clone()]);
+                let ticket = store.desktop.frames.with(|m| m[&target].ticket);
+                let append = || {
+                    store.tile_chunk(
+                        "host".into(),
+                        "/agent/8".into(),
+                        ticket,
+                        19,
+                        "已发新".into(),
+                    );
+                };
+                if early {
+                    append();
+                }
+                store.record_frame("host", Some(ticket), &snap);
+                if !early {
+                    append();
+                }
+                assert_eq!(store.desktop.streaming(&target), "新");
+                snap.output_offset = 19;
+                store.record_frame("host", Some(ticket), &snap);
+                assert_eq!(store.desktop.streaming(&target), "新");
+                snap.output_offset = 16;
+                store.sync_feeds(vec![]);
+            }
+        });
+    }
+
     #[test]
     fn refocus_restores_the_chunk_and_its_byte_offset_together() {
         use crate::worker::Update;
@@ -297,6 +347,7 @@ mod tests {
             assert_eq!(store.desktop.streaming(&b), "");
             assert_eq!(store.desktop.streaming(&other), "");
             assert_eq!(store.focused().unwrap().agent_path(), "/agent/9");
+            snap.output_offset = 6;
             snap.messages = crate::model::parse_tape(
                 br#"{"kind":"message","role":"assistant","content":"done"}"#,
                 10,

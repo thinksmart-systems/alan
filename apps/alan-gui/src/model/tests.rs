@@ -135,7 +135,10 @@ fn utf8_carry_rejoins_split_code_points() {
     let mut carry = Utf8Carry::default();
     assert_eq!(carry.push(&bytes[..2]), "");
     assert_eq!(carry.push(&bytes[2..4]), "你");
+    assert_eq!(carry.decoded_end(4), 3);
     assert_eq!(carry.push(&bytes[4..]), "好");
+    assert_eq!(carry.decoded_end(6), 6);
+    assert_eq!(output_suffix("你好", 6, 4), "好");
 }
 
 #[test]
