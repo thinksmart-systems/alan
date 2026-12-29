@@ -346,6 +346,14 @@ fn floating_ask_destination_picker_opens_dismisses_on_escape_and_inserts_referen
         while let Ok(intent) = rx.try_recv() {
             match intent {
                 Intent::FocusAgent { .. } => continue,
+                Intent::ObserveAgents { key, open } => {
+                    assert_eq!(key, "a");
+                    assert_eq!(open.len(), 2);
+                    assert!(
+                        open.iter()
+                            .all(|(path, _)| matches!(path.as_str(), "/agent/8" | "/agent/9"))
+                    );
+                }
                 Intent::ReferenceTargets {
                     key, path, reply, ..
                 } => {

@@ -1,0 +1,6 @@
+## 1. Observe
+- [x] Preserve subscriptions by process independently of selection and viewport.
+- [x] Verify stable streams, retirement and stale update rejection.
+## 2. Present
+- [ ] Use one reading layout across focus changes with one keyboard owner.
+- [ ] Align empty Agent and Draft layout and verify native focus, streaming and resource use.

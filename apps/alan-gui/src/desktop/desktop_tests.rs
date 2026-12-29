@@ -322,3 +322,51 @@ fn attached_root_takes_over_the_placeholder_before_the_first_snapshot() {
         assert_eq!(store.scoped_width(first), width);
     });
 }
+
+// Reproduce A → B → A on a single live Host. No network response is needed
+// to render a previously read conversation.
+#[test]
+fn refocusing_a_read_tile_never_returns_to_connecting() {
+    let (mut h, store) = AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    h.with_agent(move |_| {
+        let mut i = crate::agent_bridge::tests::mock_live_instance("host", "/agent/8", "/agent/8");
+        i.snap.messages = crate::model::parse_tape(
+            br#"{"kind":"message","role":"user","content":"Root request"}"#,
+            10,
+        );
+        store.instances.set(vec![i]);
+        let mut intents = store.record_intents();
+        store.open_agent("host".into(), "/agent/8".into(), false);
+        let root = store.desktop.active_id().unwrap();
+        store.sync_feeds(vec![Target::Agent("host".into(), "/agent/8".into())]);
+        store.open_agent("host".into(), "/agent/9".into(), false);
+        let child = store.desktop.active_id().unwrap();
+        assert_ne!(root, child);
+        let snapshot = |agent: &str| {
+            let mut snap =
+                crate::agent_bridge::tests::mock_live_instance("host", agent, "/agent/8").snap;
+            snap.messages = crate::model::parse_tape(
+                br#"{"kind":"message","role":"user","content":"Child request"}"#,
+                10,
+            );
+            store.apply_batch(vec![crate::worker::Update::Snapshot {
+                key: "host".into(),
+                epoch: store.instances.get_untracked()[0].focus_epoch,
+                snap: Box::new(snap),
+            }]);
+        };
+        snapshot("/agent/9");
+        assert_eq!(store.instances.get()[0].link, crate::state::Link::Live);
+        store.activate_at_pointer(root);
+        assert_eq!(store.instances.get()[0].link, crate::state::Link::Live);
+        while let Ok(intent) = intents.try_recv() {
+            assert!(!matches!(intent, crate::worker::Intent::Attach { .. }));
+        }
+        assert!(
+            !launch::connecting(store, root),
+            "already live, returning to Root showed Connecting"
+        );
+        let target = Target::Agent("host".into(), "/agent/8".into());
+        assert_eq!(surface::topic(store, &target), "Root request");
+    });
+}

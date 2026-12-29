@@ -418,6 +418,13 @@ pub fn turns_to_rollback_to_frame(frames: &[TapeFrame], frame_index: usize) -> O
         .and_then(|f| f.rollback_turns)
 }
 
+/// The tail and snapshot can arrive in either order, even across a chunk.
+/// Only render the bytes after the cursor, keeping a straddling scalar whole.
+pub(crate) fn output_suffix(text: &str, end: u64, cursor: u64) -> &str {
+    let remaining = end.saturating_sub(cursor).min(text.len() as u64) as usize;
+    &text[text.floor_char_boundary(text.len() - remaining)..]
+}
+
 /// UTF-8 decoder for `io/output` chunks that may split code points.
 #[derive(Default)]
 pub struct Utf8Carry {
@@ -425,6 +432,10 @@ pub struct Utf8Carry {
 }
 
 impl Utf8Carry {
+    pub fn decoded_end(&self, offset: u64) -> u64 {
+        offset.saturating_sub(self.pending.len() as u64)
+    }
+
     pub fn push(&mut self, chunk: &[u8]) -> String {
         self.pending.extend_from_slice(chunk);
         match std::str::from_utf8(&self.pending) {

@@ -49,15 +49,15 @@ fn new_view_detaches_both_project_and_process_without_starting_work() {
         crate::desktop::install(store);
         (view(), store)
     });
-    let mut rx = harness.with_agent(move |_| {
-        let rx = store.record_intents();
+    harness.with_agent(move |_| {
         let mut child = instance("a", Link::Live, 0);
         child.snap.root_agent = "/agent/8".into();
         store.instances.set(vec![child]);
         store.focus.set(Some("a".into()));
         store.selected_project.set(Some("source".into()));
-        rx
     });
+    // Record only the New action, after the original tile starts observing its process.
+    let mut rx = harness.with_agent(move |_| store.record_intents());
     harness.with_agent(move |_| {
         assert_eq!(store.focus_view()["kind"], "agent");
         store.draft.set("child draft".into());
