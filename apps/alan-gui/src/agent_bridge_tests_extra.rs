@@ -203,6 +203,7 @@ fn rollback_frame_rejects_stale_snapshot_during_agent_switch() {
     with_core_bridge(|registry, store| {
         let mut inst = mock_live_instance("boot-rb-1", "/agent/root", "/agent/root");
         inst.snap.tape_frames = vec![TapeFrame {
+            input_number: None,
             index: 0,
             kind: TapeKind::Checkpoint,
             label: "cp-0".into(),

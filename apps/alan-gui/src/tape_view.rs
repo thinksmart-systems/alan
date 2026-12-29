@@ -15,6 +15,9 @@ use crate::components::*;
 use crate::model::{TapeFrame, TapeKind, content_hash, turns_to_rollback_to_frame};
 use crate::state::{StageTab, Store, TapeFilter};
 use crate::tactile;
+mod navigation;
+mod receipts;
+pub(crate) use navigation::{Navigation, Reading, action_link, linked_message};
 
 /// Registers Turing Tape semantic controls (`STAGE_ROLLBACK` + revealed `STAGE_TAPE_FILTER`).
 pub(crate) fn register_tape_controls(store: Store) {
@@ -238,50 +241,19 @@ pub fn render(store: Store) -> View {
 
     let can_undo = computed(move || all_frames.with(|all| has_undoable_turn(all)));
 
-    let mut filter_bar = segmented_bar()
-        .child(if let Some(p) = &filter_parts {
-            p.bind_trigger(
-                segment_view("All", move || store.tape_filter.get() == TapeFilter::All),
-                "all",
-                "All",
-            )
+    let mut filter_bar = segmented_bar();
+    for (label, id, filter) in [
+        ("All", "all", TapeFilter::All),
+        ("Tools", "tools", TapeFilter::Tools),
+        ("Checkpoints", "checkpoints", TapeFilter::Checkpoints),
+    ] {
+        let selected = move || store.tape_filter.get() == filter;
+        filter_bar = filter_bar.child(if let Some(p) = &filter_parts {
+            p.bind_trigger(segment_view(label, selected), id, label)
         } else {
-            segment(
-                "All",
-                move || store.tape_filter.get() == TapeFilter::All,
-                move || store.tape_filter.set(TapeFilter::All),
-            )
-        })
-        .child(if let Some(p) = &filter_parts {
-            p.bind_trigger(
-                segment_view("Tools", move || {
-                    store.tape_filter.get() == TapeFilter::Tools
-                }),
-                "tools",
-                "Tools",
-            )
-        } else {
-            segment(
-                "Tools",
-                move || store.tape_filter.get() == TapeFilter::Tools,
-                move || store.tape_filter.set(TapeFilter::Tools),
-            )
-        })
-        .child(if let Some(p) = &filter_parts {
-            p.bind_trigger(
-                segment_view("Checkpoints", move || {
-                    store.tape_filter.get() == TapeFilter::Checkpoints
-                }),
-                "checkpoints",
-                "Checkpoints",
-            )
-        } else {
-            segment(
-                "Checkpoints",
-                move || store.tape_filter.get() == TapeFilter::Checkpoints,
-                move || store.tape_filter.set(TapeFilter::Checkpoints),
-            )
+            segment(label, selected, move || store.tape_filter.set(filter))
         });
+    }
     if let Some(p) = &filter_parts {
         filter_bar = p.bind_list(filter_bar);
     }
@@ -419,6 +391,18 @@ pub fn render(store: Store) -> View {
 
     let scope_key = computed(move || store.with_focused(tape_scope).unwrap_or_default());
 
+    let receipts = computed(move || {
+        if store.tape_filter.get() == TapeFilter::Checkpoints {
+            return Default::default();
+        }
+        store
+            .with_focused(|i| {
+                let (linked, other) =
+                    frames.with(|vis| receipts::partition(vis, i.snap.actions.clone()));
+                (i.snap.action_count, linked, other)
+            })
+            .unwrap_or_default()
+    });
     let scoped_frames = computed(move || {
         let prefix = scope_key.get();
         all_frames.with(|all| {
@@ -426,27 +410,22 @@ pub fn render(store: Store) -> View {
                 vis.iter()
                     .map(|f| {
                         let cp_turns = checkpoint_rollback_turns(all, f);
-                        (prefix.clone(), cp_turns, f.clone())
+                        let linked = receipts.with(|(_, rows, _)| {
+                            rows.iter()
+                                .filter(|r| r.input_number == f.input_number)
+                                .cloned()
+                                .collect::<Vec<_>>()
+                        });
+                        (prefix.clone(), cp_turns, f.clone(), linked)
                     })
                     .collect::<Vec<_>>()
             })
         })
     });
 
-    // Action files and machine/tape are separate streams. Never manufacture
-    // tape frame indexes or rollback targets from action receipts.
-    let receipts = computed(move || {
-        if store.tape_filter.get() == TapeFilter::Checkpoints {
-            return Default::default();
-        }
-        store
-            .with_focused(|i| (i.snap.action_count, i.snap.actions.clone()))
-            .unwrap_or_default()
-    });
     let body_col = column()
         .gap(px(10.0))
         .py(px(16.0))
-        .child(controls)
         .child(path(move || {
             if let Some(p) =
                 store.with_focused(|i| format!("{} · {}/machine/tape", i.label(), i.agent_path()))
@@ -458,11 +437,12 @@ pub fn render(store: Store) -> View {
                 "/agent/root/machine/tape".into()
             }
         }))
-        .child(preview_banner)
         .child(divider_h())
         .child(when(
             move || {
-                frames.with(Vec::is_empty) && receipts.with(|(n, rows)| *n == 0 && rows.is_empty())
+                frames.with(Vec::is_empty)
+                    && receipts
+                        .with(|(n, rows, other)| *n == 0 && rows.is_empty() && other.is_empty())
             },
             move || {
                 view().py(px(24.0)).child(small(move || {
@@ -475,36 +455,35 @@ pub fn render(store: Store) -> View {
             },
         ))
         .child(when(
-            move || receipts.with(|(n, rows)| *n > 0 || !rows.is_empty()),
+            move || receipts.with(|(n, rows, other)| *n > rows.len() || !other.is_empty()),
             move || {
                 column()
                     .gap(px(5.))
                     .child(section(move || {
-                        receipts.with(|(total, rows)| {
-                            if *total > rows.len() {
-                                format!("Recent actions · showing {} of {total}", rows.len())
+                        receipts.with(|(total, linked, other)| {
+                            let n = linked.len() + other.len();
+                            if *total > n {
+                                format!("Actions · showing {n} of {total}")
+                            } else if store.tape_filter.get() == TapeFilter::Tools {
+                                format!("Actions · {n}")
                             } else {
-                                format!("Actions · {}", rows.len())
+                                "Actions outside visible inputs".into()
                             }
                         })
                     }))
                     .child(each(
-                        move || receipts.get().1,
+                        move || {
+                            receipts
+                                .get()
+                                .2
+                                .into_iter()
+                                .map(|a| (scope_key.get(), a))
+                                .collect::<Vec<_>>()
+                        },
                         content_hash,
                         move |item, _| {
-                            let a = item.get();
-                            let scope = a
-                                .input_number
-                                .map_or_else(|| "Unassigned".into(), |n| format!("Input {n}"));
-                            row()
-                                .gap(px(8.))
-                                .child(caption(scope))
-                                .child(small(a.title.clone()).flex_1().min_w(px(0.)))
-                                .child(caption(a.status.clone()).text_color(if a.failed() {
-                                    ink::danger
-                                } else {
-                                    ink::muted
-                                }))
+                            let (scope, a) = item.get();
+                            receipts::receipt(store, scope, a)
                         },
                     ))
                     .child(divider_h())
@@ -512,14 +491,17 @@ pub fn render(store: Store) -> View {
         ))
         .child(column().gap(px(0.0)).child(each(
             move || scoped_frames.get(),
-            |(prefix, cp_turns, f): &(String, Option<usize>, TapeFrame)| {
-                (prefix.clone(), f.index, *cp_turns, content_hash(f))
-            },
+            content_hash,
             move |item, idx| {
-                let (scope, cp_turns, frame) = item.get();
+                let (scope, cp_turns, frame, linked) = item.get();
+                let input = frame.kind == TapeKind::Input;
+                let mut actions = column().gap(px(1.));
+                for a in linked {
+                    actions = actions.child(receipts::receipt(store, scope.clone(), a));
+                }
                 column()
                     .gap(px(0.0))
-                    .child(when(move || idx.get() > 0, hairline))
+                    .child(when(move || input && idx.get() > 0, hairline))
                     .child(frame_row(
                         store,
                         scope,
@@ -528,13 +510,14 @@ pub fn render(store: Store) -> View {
                         expanded,
                         selected_checkpoint,
                     ))
+                    .child(actions)
             },
         )));
 
     let tape_scroll = element_ref();
-    let scrolled_up = signal(false);
+    let position = store.reading.offset;
     let jump_to_latest = when(
-        move || scrolled_up.get() && !frames.with(Vec::is_empty),
+        move || position.get().is_some() && !frames.with(Vec::is_empty),
         move || {
             view()
                 .absolute()
@@ -546,7 +529,7 @@ pub fn render(store: Store) -> View {
                     Tone::Plain,
                     BtnSize::Xs,
                     move || {
-                        scrolled_up.set(false);
+                        position.set(None);
                         tape_scroll.scroll_to_end(true);
                     },
                 ))
@@ -559,18 +542,17 @@ pub fn render(store: Store) -> View {
         .flex_col()
         .flex_1()
         .min_h(px(0.0))
+        .child(reading(controls.py(px(6.))))
+        .child(reading(preview_banner))
         .child(
-            scroll()
-                .element_ref(&tape_scroll)
-                .flex_1()
-                .min_h(px(0.0))
-                .on_scroll(move |ev: &nsh_core::element::ScrollEvent| {
-                    let scrollable = ev.content_size.height.0 > ev.size.height.0 + 48.0;
-                    let near_bottom =
-                        ev.offset.y.0 + ev.size.height.0 + 48.0 >= ev.content_size.height.0;
-                    scrolled_up.set(scrollable && !near_bottom);
-                })
-                .child(reading(body_col)),
+            crate::canvas::reading_scroll(
+                tape_scroll,
+                position,
+                store.reading.jump.get_untracked().is_some(),
+            )
+            .flex_1()
+            .min_h(px(0.))
+            .child(reading(body_col)),
         )
         .child(jump_to_latest)
 }
@@ -599,10 +581,12 @@ fn frame_row(
     };
     let is_selected_frame = move || expanded.get() == Some(idx);
 
+    let input = frame.kind == TapeKind::Input;
     let mut head = row()
         .gap(px(8.0))
+        .ml(px(if input { 0. } else { 18. }))
         .px(px(8.0))
-        .py(px(7.0))
+        .py(px(if input { 7. } else { 4. }))
         .rounded(px(crate::components::R_MD))
         .border_1()
         .border_color(move || {
@@ -651,20 +635,29 @@ fn frame_row(
                 .rounded(px(crate::components::R_MD))
                 .bg(ink::well)
                 .child(
-                    text(frame.kind.tag())
-                        .font_family(MONO)
-                        .text_size(px(ts::CAPTION))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tag_color),
+                    text(if frame.is_command {
+                        "Command"
+                    } else {
+                        frame.kind.tag()
+                    })
+                    .font_family(MONO)
+                    .text_size(px(ts::CAPTION))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(tag_color),
                 ),
         )
         .child(
-            body(frame.label)
-                .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM),
-        )
-        .child(small(frame.summary))
-        .child(view().flex_1());
+            small(frame.summary)
+                .text_color(if input { ink::text } else { ink::muted })
+                .font_weight(if input {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .flex_1()
+                .min_w(px(0.))
+                .truncate(),
+        );
 
     if is_checkpoint {
         if let Some(turns) = cp_turns {
@@ -706,6 +699,8 @@ fn frame_row(
         }
     }));
 
+    let has_message = matches!(frame.kind, TapeKind::Input | TapeKind::Output);
+    let head = navigation::anchor(store, StageTab::Tape, idx, head);
     let payload = frame.body;
     let checkpoint_id = frame.checkpoint_id;
     let detail = when(
@@ -722,6 +717,30 @@ fn frame_row(
                 .bg(ink::well)
                 .child(mono(payload.clone()));
 
+            if has_message {
+                let scope = scope.clone();
+                box_view = box_view.child(
+                    row()
+                        .gap(px(8.))
+                        .child(button_sized(
+                            "Show in Chat ↗",
+                            Tone::Quiet,
+                            BtnSize::Xs,
+                            move || navigation::jump(store, &scope, idx, StageTab::Conversation),
+                        ))
+                        .child(caption(move || {
+                            let later = store
+                                .with_focused(|i| {
+                                    i.snap
+                                        .tape_frames
+                                        .last()
+                                        .map_or(0, |f| f.index.saturating_sub(idx))
+                                })
+                                .unwrap_or_default();
+                            format!("Through #{idx} · {later} later records")
+                        })),
+                );
+            }
             if frame.is_command {
                 let scope = scope.clone();
                 box_view = box_view.child(button_sized(

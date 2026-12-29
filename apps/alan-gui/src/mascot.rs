@@ -316,6 +316,7 @@ mod tests {
         inst.snap.activity = Activity::Idle;
         inst.snap.actions.clear();
         inst.snap.messages.push(Message {
+            frame: None,
             source: None,
             command_id: None,
             output: None,

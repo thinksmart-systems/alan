@@ -18,6 +18,7 @@ pub enum Role {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Message {
+    pub frame: Option<usize>,
     pub source: Option<alan_agent_protocol::InputOrigin>,
     pub command_id: Option<String>,
     pub output: Option<(String, i32, String)>,
@@ -236,8 +237,9 @@ pub(crate) fn tape_with_ids(bytes: &[u8], limit: usize) -> (Vec<Message>, Vec<St
     let mut messages: Vec<Message> = text
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|v| v["kind"] == "message")
-        .filter_map(|v| {
+        .enumerate()
+        .filter(|(_, v)| v["kind"] == "message")
+        .filter_map(|(idx, v)| {
             let content = v["content"].as_str().filter(|s| !s.trim().is_empty())?;
             let role = match v.get("role")?.as_str()? {
                 "user" if v["input_intent"] == "command" => Role::Command,
@@ -252,6 +254,7 @@ pub(crate) fn tape_with_ids(bytes: &[u8], limit: usize) -> (Vec<Message>, Vec<St
                 ids.push(id.to_owned());
             }
             Some(Message {
+                frame: Some(idx + 1),
                 source: serde::Deserialize::deserialize(&v).ok(),
                 command_id: submission
                     .filter(|_| role == Role::Command)
@@ -291,6 +294,7 @@ impl TapeKind {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TapeFrame {
+    pub input_number: Option<usize>,
     pub index: usize,
     pub kind: TapeKind,
     pub label: String,
@@ -304,6 +308,7 @@ pub struct TapeFrame {
 /// Structured view of `machine/tape` frames for the Turing Machine `Tape` tab.
 pub fn parse_tape_frames(bytes: &[u8], limit: usize) -> Vec<TapeFrame> {
     let text = String::from_utf8_lossy(bytes);
+    let mut inputs = 0;
     let mut frames: Vec<TapeFrame> = text
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
@@ -367,6 +372,10 @@ pub fn parse_tape_frames(bytes: &[u8], limit: usize) -> Vec<TapeFrame> {
                 .filter(|_| kind == TapeKind::Checkpoint)
                 .map(str::to_string);
             TapeFrame {
+                input_number: (kind == TapeKind::Input).then(|| {
+                    inputs += 1;
+                    inputs
+                }),
                 index: i + 1,
                 kind,
                 label,

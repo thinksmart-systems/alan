@@ -862,32 +862,28 @@ mod tests {
     fn row_key_invalidates_when_preview_or_request_changes() {
         let mut inst = make_instance("b-live", "alan", true);
         inst.snap.activity = Activity::Running;
-        inst.snap.messages.push(Message {
-            role: Role::User,
-            text: "Investigate launch latency".into(),
+        let message = |role, text: &str| Message {
+            role,
+            text: text.into(),
+            frame: None,
             source: None,
             command_id: None,
             output: None,
-        });
-        inst.snap.messages.push(Message {
-            role: crate::model::Role::Assistant,
-            text: "Step 1: reading files".into(),
-            source: None,
-            command_id: None,
-            output: None,
-        });
+        };
+        inst.snap
+            .messages
+            .push(message(Role::User, "Investigate launch latency"));
+        inst.snap
+            .messages
+            .push(message(Role::Assistant, "Step 1: reading files"));
         let first = project_agents(std::slice::from_ref(&inst));
         assert_eq!(first[0].display_title(), "Investigate launch latency");
         assert_eq!(first[0].preview, "Step 1: reading files");
         let key_1 = first[0].row_key();
 
-        inst.snap.messages.push(Message {
-            role: crate::model::Role::Assistant,
-            text: "Step 2: running tests".into(),
-            source: None,
-            command_id: None,
-            output: None,
-        });
+        inst.snap
+            .messages
+            .push(message(Role::Assistant, "Step 2: running tests"));
         let second = project_agents(std::slice::from_ref(&inst));
         let key_2 = second[0].row_key();
         assert_ne!(key_1, key_2, "preview change must invalidate row_key");

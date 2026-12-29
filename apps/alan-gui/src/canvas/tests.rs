@@ -75,6 +75,7 @@ fn bash_action(id: &str, status: &str, raw: &str) -> ActionReceipt {
 
 fn mk_msg(role: Role, text: &str) -> Message {
     Message {
+        frame: None,
         source: None,
         command_id: None,
         output: None,
@@ -554,7 +555,7 @@ fn chat_reading_position_survives_remounts_and_only_follows_at_the_tail() {
         let chat = when(
             move || height.get() > 0.,
             move || {
-                chat_scroll(pane, position)
+                reading_scroll(pane, position, false)
                     .flex_1()
                     .min_h(px(0.))
                     .child(view().h(move || px(height.get())).flex_shrink_0())

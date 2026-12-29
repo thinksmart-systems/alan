@@ -4,6 +4,7 @@ pub(crate) mod agents_monitor;
 mod blank;
 pub(crate) use blank::empty_conversation;
 pub(crate) mod delegation;
+mod drafts;
 pub(crate) mod island;
 mod launch;
 mod layout;
@@ -35,6 +36,7 @@ struct Draft {
     text: String,
     mounts: Vec<MountChip>,
     stage: StageTab,
+    tape: crate::tape_view::Reading,
     missed_steer: bool,
 }
 
@@ -300,36 +302,7 @@ pub(crate) fn install(store: Store) {
                 }
                 d.rebind(Target::Agent(boot.clone(), "/agent/root".into()), &next);
             }
-            let prev = d.owner.get_untracked();
-            if prev != next {
-                let draft = Draft {
-                    text: store.draft.get_untracked(),
-                    mounts: store.mount_chips.get_untracked(),
-                    stage: store.stage_tab.get_untracked(),
-                    ..Default::default()
-                };
-                let mut saved = None;
-                d.drafts.update(|m| {
-                    if prev != Target::Home
-                        && prev.boot().is_none_or(|key| {
-                            store
-                                .instances
-                                .with_untracked(|list| list.iter().any(|i| i.key() == key))
-                        })
-                    {
-                        m.insert(prev.clone(), draft);
-                    }
-                    saved = m.remove(&next);
-                });
-                let draft = saved.unwrap_or_default();
-                store.draft.set(draft.text);
-                store.mount_chips.set(draft.mounts);
-                if prev != Target::Home {
-                    store.stage_tab.set(draft.stage);
-                }
-                store.answer_draft.set(String::new());
-                store.viewport_tape_frame.set(None);
-            }
+            drafts::switch(store, &next);
             d.owner.set(next.clone());
             d.board.update(|b| {
                 if let Some(tile) = b.active.and_then(|id| b.tile(id))
