@@ -885,24 +885,25 @@ async fn detached_supervisor_helper() {
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
     // Signal readiness only after the file and SIGTERM handler are both ready.
     eprintln!("detached workstation ready pid={}", std::process::id());
-    term.recv().await;
-    eprintln!("detached workstation received SIGTERM, stopping cleanly");
+    // A detached reader cannot hold up Tokio shutdown when SIGTERM wins.
+    let (tx, parent_gone) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = std::io::stdin().read_exact(&mut [0]);
+        let _ = tx.send(());
+    });
+    tokio::select! {
+        _ = term.recv() => eprintln!("detached workstation received SIGTERM, stopping cleanly"),
+        _ = parent_gone => eprintln!("test parent disconnected, stopping cleanly"),
+    }
     vm.stop().await.unwrap();
 }
 
 #[tokio::test]
 async fn detached_supervisor_boot_status_and_sigterm_stop_round_trip() {
     use std::os::unix::fs::OpenOptionsExt;
-    use std::process::Stdio;
     use std::time::Duration;
 
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
-    let store_root = dir.path().join("System Store");
-    let runtime_dir = dir.path().join("rt-detached");
-    let store = SystemStorePaths::from_root(&store_root).unwrap();
-    let manager =
-        WorkstationVmManager::with_substrate(store.clone(), Arc::new(SimulatedVmSubstrate::new()));
-
+    let (dir, _, _, manager) = test_store_and_manager();
     let log_path = dir.path().join("supervisor.log");
     let log_file = fs::OpenOptions::new()
         .create(true)
@@ -911,24 +912,13 @@ async fn detached_supervisor_boot_status_and_sigterm_stop_round_trip() {
         .mode(0o600)
         .open(&log_path)
         .unwrap();
-    let log_err = log_file.try_clone().unwrap();
-
-    let exe = std::env::current_exe().unwrap();
-    let mut child = tokio::process::Command::new(exe)
-        .args([
-            "--exact",
-            "workstation_vm::tests::detached_supervisor_helper",
-            "--ignored",
-            "--nocapture",
-        ])
-        .env("ALAN_TEST_WS_STORE", &store_root)
-        .env("ALAN_TEST_WS_RUNTIME", &runtime_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log_file))
-        .stderr(Stdio::from(log_err))
-        .kill_on_drop(true)
+    let mut child = super::execution_tests::detached_supervisor_command(dir.path())
+        .stdout(log_file.try_clone().unwrap())
+        .stderr(log_file)
         .spawn()
         .unwrap();
+    // Child::wait closes stdin, so retain our writer until shutdown is verified.
+    let _parent_pipe = child.stdin.take().unwrap();
     let child_pid = child.id().unwrap();
 
     // Parallel VM boots can be slow. Running alone races the helper's setup.
