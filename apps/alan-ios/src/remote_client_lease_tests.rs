@@ -188,3 +188,41 @@ async fn two_live_hosts_share_one_phone_endpoint_and_close_independently() -> Re
     assert!(!p2.is_closed());
     Ok(())
 }
+
+#[tokio::test]
+async fn lone_relay_retry_keeps_direct_transport_for_future_machines() -> Result<()> {
+    let key = SecretKey::generate();
+    // Keep an Iroh handle for inspection without pinning the pool's Arc.
+    let ep = build_client_endpoint(key.clone(), false).await?;
+    let owner = Arc::new(ep.clone());
+    let pool = tokio::sync::Mutex::new(Arc::downgrade(&owner));
+    let target = EndpointAddr::new(SecretKey::generate().public())
+        .with_ip_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9).into())
+        .with_relay_url("http://127.0.0.1:9".parse()?);
+    let retry = relay_only_endpoint_addr(&target).context("relay hint")?;
+    assert_eq!(retry.id, target.id);
+    assert!(retry.ip_addrs().next().is_none());
+    assert_eq!(retry.relay_urls().count(), 1);
+    let attempt = connect_with_relay_fallback(
+        &pool,
+        key,
+        target,
+        ALPN_AP_V1,
+        true,
+        "unreachable",
+        RELAY_FALLBACK_GRACE + Duration::from_secs(1),
+    );
+    tokio::pin!(attempt);
+    tokio::select! {
+        biased;
+        _ = &mut attempt => anyhow::bail!("expected a pending direct dial"),
+        _ = tokio::task::yield_now() => {}
+    }
+    assert_eq!(Arc::strong_count(&owner), 2);
+    drop(owner);
+    let error = attempt.await.err().context("unreachable peer connected")?;
+    assert!(error.to_string().contains("relay connect"), "{error}");
+    assert!(!ep.is_closed());
+    assert!(!ep.bound_sockets().is_empty());
+    Ok(())
+}

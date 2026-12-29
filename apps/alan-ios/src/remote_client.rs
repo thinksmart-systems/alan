@@ -773,12 +773,8 @@ fn checked_lease_pid(
         .context("parse lease entry_pid")
 }
 
-async fn build_client_endpoint(
-    secret_key: SecretKey,
-    use_default_relay: bool,
-    disable_ip_transports: bool,
-) -> Result<Endpoint> {
-    let (mut builder, relay_mode) = if use_default_relay {
+async fn build_client_endpoint(secret_key: SecretKey, use_default_relay: bool) -> Result<Endpoint> {
+    let (builder, relay_mode) = if use_default_relay {
         (Endpoint::builder(presets::N0), RelayMode::Default)
     } else {
         (
@@ -789,9 +785,6 @@ async fn build_client_endpoint(
             RelayMode::Disabled,
         )
     };
-    if disable_ip_transports && use_default_relay {
-        builder = builder.clear_ip_transports();
-    }
     builder
         .secret_key(secret_key)
         .relay_mode(relay_mode)
@@ -839,9 +832,7 @@ async fn connect_with_relay_fallback(
             ensure!(ep.id() == secret_key.public(), "different device identity");
             ep
         } else {
-            let ep = Arc::new(
-                build_client_endpoint(secret_key.clone(), use_default_relay, false).await?,
-            );
+            let ep = Arc::new(build_client_endpoint(secret_key, use_default_relay).await?);
             *slot = Arc::downgrade(&ep);
             ep
         }
@@ -871,21 +862,10 @@ async fn connect_with_relay_fallback(
     let Some(relay_dest) = relay_addr else {
         anyhow::bail!("no relay URL available for `{peer_label}`");
     };
-    // Keep direct paths for other machines. When alone, retain the
-    // existing hard relay-only retry for broken local routes.
-    let relay_ep = {
-        let mut slot = pool.lock().await;
-        if Arc::strong_count(&primary_ep) == 1 {
-            primary_ep.close().await;
-            let ep = Arc::new(build_client_endpoint(secret_key, use_default_relay, true).await?);
-            *slot = Arc::downgrade(&ep);
-            ep
-        } else {
-            primary_ep
-        }
-    };
-    match tokio::time::timeout(remaining, relay_ep.connect(relay_dest, alpn)).await {
-        Ok(Ok(conn)) => Ok((relay_ep, conn)),
+    // Restrict only this retry's destination hints. A relay-only endpoint
+    // would also disable direct routes for machines added after this retry.
+    match tokio::time::timeout(remaining, primary_ep.connect(relay_dest, alpn)).await {
+        Ok(Ok(conn)) => Ok((primary_ep, conn)),
         Ok(Err(err)) => Err(err).with_context(|| format!("relay connect to `{peer_label}`")),
         Err(_) => {
             anyhow::bail!(
