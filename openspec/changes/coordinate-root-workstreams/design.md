@@ -1,0 +1,45 @@
+# Root, Workstream and worker responsibilities
+
+The Root Agent is the default point of contact. It retains priorities, dependencies and decisions across work it is allowed to see. The desktop can display a local decision to the human without copying project content into another session’s model input or memory. A binding is revalidated at the point of effect. An ambiguous instruction such as "clean those builds" with two candidate projects must not fan out.
+
+A Workstream is durable named work. Its current Agent owns the plan and may do the work itself. When independent evidence is useful it can delegate one bounded level of verification and reconcile the result against the original goal. An idle stream needs no live coordinator. A resumed stream uses the checkpoint and today's grants. A one-off stream archives. A directly launched worker has neither coordination privileges nor an implicit project binding.
+
+Use the existing process tree, leases and task budgets. Preserve cancellation, isolation, taint and receipt provenance down the tree. Do not import a worker transcript into the Root Agent’s conversation. Distinguish reported completion, verified artifacts, merge and deployment. If evidence is stale, missing, truncated or inaccessible, expose the gap. Never infer success from silence or retry an uncertain effect.
+
+The attention policy starts with deterministic evidence. Normal progress is quiet. Coalesce results under their owner. An actionable block can surface immediately, without starting a model turn. Preserve the draft, the original request token and its identity across review. A new boot, changed request, revoked grant or missing owner cannot inherit an answer. A direct visit to the worker and Monitor must remain possible when Root is unavailable.
+
+## Evaluation
+
+Use disposable stores, real processes and a scripted provider. Exercise simultaneous independent work and an unrelated foreground conversation. Compare model calls during idle periods and count distinct requests, duplicate presentations, answered targets and missed decisions. Stress bounded context with more work than fits, verify negative controls and count omitted records. Evaluate native controls against actual Host receipts. Keep corpus, run conditions and limitations explicit. Synthetic measurements cannot establish daily interaction share, real-model judgment or long-term interruption rates.
+
+This implements a bounded slice of [proactive computing](../../../docs/adr/0070-proactive-personal-computing.md) and [the Workstation Host](../../../docs/adr/0073-workstation-host-root-agent-and-reverse-terminal.md). Cross-boot federation, unattended external investigation, write-capable grandchildren and self-activation of new schedules are independent decisions.
+
+## Avoid lossy handoffs
+
+[Witsenhausen (1968)](https://doi.org/10.1137/0306011) gives a counterexample to affine optimality under a nonclassical information pattern. [Ho and Chu (1972)](https://cir.nii.ac.jp/crid/1363951795232425216) studied partial nestedness. If one decision affects what another decision maker observes, the latter has access to the predecessor's information under that condition. See also the [formal definition and assumptions](https://arxiv.org/pdf/1708.03991#page=10). These results concern specific control problems. They do not guarantee efficiency or correctness for language models.
+
+In Alan, use short summaries to allocate attention and pass references to verify claims. Keep the goal with its owner and the retained output with the AgentFS action. The Project Ledger indexes the work. A second database of copies would risk drift. Existing [evidence_refs and goal_ref](https://github.com/thinksmart-systems/alan/pull/1544) resolve under the parent's authority before dispatch. Prefer the immutable child run ID over a reusable stream name. A worker can inspect an authorized sibling's retained action output without importing that sibling's entire conversation. A pinned owner objective is quoted data at a specific revision. Preserve its source across the extra hop without forwarding private assertions or granting access to the goals directory.
+
+Require an explicit gap if the output was not retained. A process exit, status field and model summary cannot stand in for the original output. An action's retained output is still a report from that action. It cannot prove a file, CI status or remote effect that needs independent inspection. An evidence reference conveys no rights. When the owner cannot authorize the relevant evidence, stop or request a scoped review.
+
+## Operating limits
+
+Root receives at most eight rows and 4,096 escaped UTF-8 row bytes per source for the Project Ledger, workflow Inbox and local async registry. Headers and explicit omission counts are separate. Scope and digest previews use at most 240 and 320 characters plus an ellipsis. Prefer errors and warnings to normal activity. Count a repeated name once for presentation, retain run IDs for inspection, and retire a terminal PID only if it still owns that name. On a binding change drop the old view. No other project's transcripts are added to the Root Agent’s model input. An incomplete view requires inspection of the original records.
+
+Opt in through the existing Root tool. For example, a bound Root with an admitted task may send this request.
+
+```json
+{"role":"reviewer","task":"Review the release evidence and return blockers","stream_name":"release","background":true,"coordinator":true,"read_only":true,"persistence":"persistent"}
+```
+
+This example grants no project file access. Supply explicit authorized mounts or evidence when required. A role alone conveys no right to launch Workers. The coordinator can make at most four foreground Worker launch attempts per execution, including failed attempts once admitted. It can pass a previous Worker's run ID to the next Worker in the same execution.
+
+```json
+{"role":"verifier","task":"Check the claim against the retained observations","read_only":true,"evidence_refs":["<prior child_run_id>"]}
+```
+
+A single-use Workstream lease authorizes the coordinator. Worker admission is bound to the narrowed Process launch document. A Worker shares its coordinator's current task budget and lifetime. The asynchronous coordinator follows the existing Workstream lifetime, independent of the dispatch turn and tied to the Root Process. An idle checkpoint does not confer a fresh lease or extend an old grant. To delegate again on resume, explicitly opt in and revalidate. One-off work remains one-off.
+
+Use up to four references. Require nonblank UTF-8 retained output with at most 4,000 characters per reference and 12,000 combined. A pinned objective contains at most 4,096 characters. Reject oversize input before execution. A missing observation is an evidence gap even when the Process exited normally. The recipient sees the authorized text and provenance at dispatch time. This is a bounded projection, with no permanent access to the originating Agent or private store.
+
+The native Root surface follows verified live Process links or a known same-boot project launch. It groups activity, highlights blocked or uncertain observations and requires explicit selection to answer. Revalidate the request, review token, owner and session when sending. Drop a stale answer draft on replacement. Keep the user's unrelated conversation draft. Alerts use existing snapshots and never schedule an inference. Decisions in Monitor remain available separately. A textual report of a blocker does not automatically become a permission request.

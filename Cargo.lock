@@ -117,7 +117,6 @@ dependencies = [
  "chrono",
  "dirs",
  "dunce",
- "eventsource-stream",
  "futures",
  "hex",
  "include_dir",
@@ -339,6 +338,7 @@ dependencies = [
 name = "alan-os-host"
 version = "0.1.15"
 dependencies = [
+ "aes-gcm",
  "alan-agent-engine",
  "alan-agent-protocol",
  "alan-ap",
@@ -352,6 +352,7 @@ dependencies = [
  "alan-tools",
  "anyhow",
  "async-trait",
+ "base64 0.23.1",
  "dirs",
  "dunce",
  "hex",
@@ -362,6 +363,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -369,6 +371,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -1642,17 +1645,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1a05365e3b1c6d1650318537c7460c6923f1abdd272ad6842baa2b509957a06"
 dependencies = [
  "num-traits",
-]
-
-[[package]]
-name = "eventsource-stream"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74fef4569247a5f429d9156b9d0a2599914385dd189c539334c625d8099d90ab"
-dependencies = [
- "futures-core",
- "nom",
- "pin-project-lite",
 ]
 
 [[package]]

@@ -203,7 +203,14 @@ impl Store {
     pub fn respond(&self, attention: &Attention, answer: &str) -> bool {
         // Only explicit navigation may change focus or widen the Namespace filter.
         // A popover can outlive the request it was showing.
-        if !self.request_is_pending(attention) {
+        let selected = self
+            .yield_selection
+            .with_untracked(|s| s.as_ref() == Some(attention));
+        if !self.request_is_pending(attention)
+            || (selected
+                && !self.yield_inspect_open.get_untracked()
+                && !self.inline_attention().contains(attention))
+        {
             return false;
         }
         self.send(Intent::Respond {
@@ -215,7 +222,7 @@ impl Store {
                 attention.request.response_bytes(answer),
             ),
         });
-        if self.yield_selection.get_untracked().as_ref() == Some(&attention.identity()) {
+        if selected {
             self.answer_draft.set(String::new());
             self.yield_inspect_open.set(false);
             self.yield_selection.set(None);
@@ -578,18 +585,11 @@ impl Store {
         if len == 0 {
             return None;
         }
-        let selected = self.yield_selection.with(|selected| {
-            selected
-                .as_ref()
-                .and_then(|id| list.iter().position(|a| a.identity() == *id))
-        });
-        // A reactive read may run before the drawer closes on cancellation.
-        // Never retarget an open detail to the new head of the queue.
-        let current = if self.yield_inspect_open.get() {
-            selected?
-        } else {
-            selected.unwrap_or(0)
-        };
+        // A detail or a draft in transit must never follow the queue head.
+        let current = self.yield_selection.with(|selected| match selected {
+            Some(shown) => list.iter().position(|a| a == shown),
+            None => (!self.yield_inspect_open.get()).then_some(0),
+        })?;
         let idx = (current as isize + offset).rem_euclid(len as isize) as usize;
         list.into_iter().nth(idx).map(|att| (idx, len, att))
     }
@@ -616,9 +616,11 @@ impl Store {
     }
 
     pub(crate) fn select_yield(&self, attention: &Attention) {
-        let id = attention.identity();
-        if self.yield_selection.get_untracked().as_ref() != Some(&id) {
-            self.yield_selection.set(Some(id));
+        if self
+            .yield_selection
+            .with_untracked(|s| s.as_ref() != Some(attention))
+        {
+            self.yield_selection.set(Some(attention.clone()));
             self.answer_draft.set(String::new());
         }
     }

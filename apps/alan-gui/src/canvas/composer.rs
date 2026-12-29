@@ -830,6 +830,9 @@ pub(crate) fn composer(store: Store) -> View {
             .caret_color(ink::accent())
             .value(move || store.draft.get())
             .on_submit(move |_: &str| {
+                if modal_or_substage_active(store) {
+                    return;
+                }
                 if !at_mentions_cache.with_untracked(Vec::is_empty)
                     && accept_mention(selected.get_untracked())
                 {

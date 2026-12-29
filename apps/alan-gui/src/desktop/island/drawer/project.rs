@@ -23,7 +23,7 @@ fn belongs(store: Store, project: &ProjectRecordDto, i: &Instance, row: &AgentEn
         scopes
             .iter()
             .find(|s| s.boot == i.key() && s.agent == *path)
-            .map(|s| s.belongs_to(&project.project_key, &project.canonical_root_path))
+            .map(|s| s.belongs_to(project))
     }) {
         return matches;
     }

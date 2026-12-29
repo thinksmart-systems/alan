@@ -17,6 +17,7 @@ pub(crate) const EVENT_TYPE: &str = "agent_task_budget_v1";
 
 mod inheritance;
 pub(crate) mod waiting;
+pub(crate) use inheritance::AsyncWorkstreamLease;
 pub use inheritance::TaskBudgetBinding;
 
 /// Finite limits for one logical task, including retries and reviewer requests.

@@ -208,6 +208,7 @@ fn managed_live_instance(boot_id: &str, active_work: bool) -> Instance {
         },
         agent: Some("/agent/7".into()),
         focus_epoch: 1,
+        snapshot_epoch: 1,
         link: Link::Live,
         snap,
         live: String::new(),

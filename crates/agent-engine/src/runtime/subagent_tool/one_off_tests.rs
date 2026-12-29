@@ -205,3 +205,39 @@ fn project_mount_follows_live_exact_grant_without_changing_parent_cwd() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn first_named_launch_rechecks_the_binding_before_creating_work() {
+    let temp = TempDir::new().unwrap();
+    let projects_root = temp.path().join("projects");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let binding = bind_project_dir(&projects_root, &repo, None).unwrap();
+    let store = ProjectWorkstreamStoreRef {
+        projects_root: projects_root.clone(),
+        project_key: binding.project_key.clone(),
+        grant_ref: None,
+    };
+    let mut harness = build_harness(Some(store), None, None);
+    bind_project_dir(&projects_root, &repo, Some("replacement".into())).unwrap();
+    for coordinator in [false, true] {
+        let request = parse_subagent_spawn_request(&json!({
+            "stream_name":"audit", "background":true, "coordinator":coordinator,
+            "role":"reviewer", "read_only":true, "task":"check evidence"
+        }))
+        .unwrap();
+        let err = super::super::prepare_workstream_launch(
+            &runtime_from_harness(&mut harness),
+            &request,
+            super::super::LaunchGuard::Normal,
+        )
+        .await
+        .expect_err("stale binding");
+        assert_eq!(err.error_kind, "project_not_bound");
+        assert!(
+            load_workstream_record(&projects_root, &binding.project_key, "audit")
+                .unwrap()
+                .is_none()
+        );
+    }
+}

@@ -23,11 +23,7 @@ pub(crate) fn prepare_submission_payload(
     resolved_mounts: &[MountChip],
 ) -> Result<(InputIntent, InputMode, String), &'static str> {
     let (intent, parsed_body) = parse_submission_intent(raw_body)?;
-    let mode = if steer && intent != InputIntent::Command {
-        InputMode::Steer
-    } else {
-        InputMode::FollowUp
-    };
+    let mode = InputMode::for_send(intent, steer);
     let effective_body = if intent == InputIntent::Command {
         parsed_body
     } else {

@@ -222,7 +222,8 @@ async fn test_turn_tool_definitions_include_runtime_delegated_schema_when_suppor
     );
 
     let tool_execution = state.tool_execution();
-    let tools = turn_tool_definitions(true, true, false, false, &tool_execution)
+    let binding = &state.environment.task_budget_binding;
+    let tools = turn_tool_definitions(true, true, false, false, &tool_execution, binding)
         .await
         .unwrap();
     assert!(
@@ -232,10 +233,58 @@ async fn test_turn_tool_definitions_include_runtime_delegated_schema_when_suppor
     );
     assert!(tools.iter().any(|tool| tool.name == "spawn_subagent"));
 
-    let child_tools = turn_tool_definitions(true, false, false, false, &tool_execution)
+    let child_tools = turn_tool_definitions(true, false, false, false, &tool_execution, binding)
         .await
         .unwrap();
     assert!(!child_tools.iter().any(|tool| tool.name == "spawn_subagent"));
+}
+
+#[tokio::test]
+async fn coordinator_worker_tool_surface_stays_closed_even_with_root_flags() {
+    use crate::agent_machine::task_budget::TaskBudget;
+    let state = create_test_state_with_provider(ContentMockProvider::new("ok"));
+    let root = &state.environment.task_budget_binding;
+    let mut turn = TaskBudget::start("root".into(), Default::default(), None)
+        .await
+        .unwrap();
+    root.bind(&mut turn).await.unwrap();
+    let lease = root
+        .authorize_async_workstream(Some(("alpha", None)))
+        .await
+        .unwrap()
+        .unwrap();
+    let owner = root.child_for_async_workstream(&lease.id).unwrap();
+    let tools = turn_tool_definitions(true, true, true, true, &state.tool_execution(), &owner)
+        .await
+        .unwrap();
+    let mut spawn = tools.iter().filter(|tool| tool.name == "spawn_subagent");
+    assert!(
+        spawn.next().unwrap().parameters["properties"]
+            .get("background")
+            .is_none()
+    );
+    assert!(spawn.next().is_none());
+    assert!(
+        !tools
+            .iter()
+            .any(|tool| tool.name == "invoke_delegated_skill")
+    );
+
+    let mut check = TaskBudget::start("check".into(), Default::default(), None)
+        .await
+        .unwrap();
+    owner.bind(&mut check).await.unwrap();
+    owner.authorize_worker(b"exec").unwrap();
+    let leaf = owner.child_for_worker(b"exec").unwrap();
+    let tools = turn_tool_definitions(true, true, true, true, &state.tool_execution(), &leaf)
+        .await
+        .unwrap();
+    assert!(tools.iter().any(|tool| tool.name == "update_plan"));
+    for tool in virtual_tool_definitions(true, true, true, true) {
+        if tool.name != "update_plan" {
+            assert!(!tools.iter().any(|t| t.name == tool.name), "{}", tool.name);
+        }
+    }
 }
 
 #[tokio::test]
@@ -243,9 +292,16 @@ async fn unmounted_tool_is_not_model_callable() {
     let state = create_test_state_with_provider(ContentMockProvider::new("ok"));
 
     let tool_execution = state.tool_execution();
-    let tools = turn_tool_definitions(false, false, false, false, &tool_execution)
-        .await
-        .unwrap();
+    let tools = turn_tool_definitions(
+        false,
+        false,
+        false,
+        false,
+        &tool_execution,
+        &state.environment.task_budget_binding,
+    )
+    .await
+    .unwrap();
     assert!(!tools.iter().any(|tool| tool.name == "network_probe"));
 }
 

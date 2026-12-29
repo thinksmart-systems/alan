@@ -43,8 +43,8 @@ const COMMAND_ROWS: &[(&str, &str)] = &[
 
 const INPUT_ROWS: &[(&str, &str)] = &[
     (
-        "Enter / Ctrl+S",
-        "submit (: task, ! cmd, Tab / $ @) / steer",
+        "Enter / Tab / Ctrl+S",
+        "send (: task, ! cmd) / complete or queue / steer",
     ),
     (
         "Shift/Alt+Enter, Ctrl+J",

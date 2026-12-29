@@ -3,7 +3,7 @@
 //!
 //! Enables local `Alan.app` / Phase B Local VM Workstation attachments over the private
 //! same-user Unix socket (`namespace.ap.sock`) to export a bounded [`CompanionTermFs`]
-//! exclusively into `Personal` Root's `/mnt/term`, reusing M4's [`alan_ap::ImportedFileServer`] /
+//! exclusively into the Root Agent's `/mnt/term`, reusing M4's [`alan_ap::ImportedFileServer`] /
 //! [`alan_ap::export_file_server`] pattern and [`alan_service_manager::OwnerCompanionManager`].
 
 use std::sync::Arc;
@@ -30,7 +30,7 @@ use super::{
 
 impl LocalAttachment {
     /// Open an opt-in, human-present Owner Companion reverse `aP` channel over the local
-    /// Unix socket, projecting `term_fs` exclusively at `/mnt/term` inside `Personal` Root.
+    /// Unix socket, projecting `term_fs` exclusively at `/mnt/term` inside the Root Agent.
     ///
     /// Closing, revoking, locking the screen, triggering Takeover, hitting the idle timeout,
     /// or dropping the returned [`CompanionExportHandle`] immediately tears down the stream
@@ -137,7 +137,7 @@ impl HostCommandPlane {
     }
 
     /// Immediately revoke and unmount any active Owner Companion `/mnt/term` projection
-    /// on `Personal` Root (invalidating all open fids without affecting background Workstreams).
+    /// on the Root Agent (invalidating all open fids without affecting background Workstreams).
     pub async fn revoke_companion_term(
         &self,
         reason: impl Into<String>,
@@ -181,7 +181,7 @@ pub(super) async fn handle_mount_companion_term(
         write_local_response(
             &mut write,
             LocalResponse {
-                error: Some("Personal Root Process has no active live namespace".to_string()),
+                error: Some("The Root Agent has no active namespace".to_string()),
                 ..LocalResponse::empty(boot_id)
             },
         )

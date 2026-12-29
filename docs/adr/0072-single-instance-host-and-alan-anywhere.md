@@ -17,7 +17,7 @@ isolated `AlanOsHost`—creates three structural product failures:
 1. **Fragmented external-agent supervision**: When Codex or Antigravity invokes
    `alan_start`, `alan mcp-serve` spawns a separate headless host invisible to
    `Alan.app`. The user cannot see live work, approve human-only Yields, or
-   exercise [ADR-0071](0071-revocable-agent-delegation.md) Takeover and Hand-back
+   manage [external client access](0071-revocable-agent-delegation.md)
    from one place unless they manually wire `attach_runtime_dir` per boot.
 2. **Multi-boot complexity**: `Alan.app` manages multiple `alan host serve`
    child processes with colliding per-boot PIDs and duplicated service trees,
@@ -54,9 +54,10 @@ isolated `AlanOsHost`—creates three structural product failures:
      `alan_start` or `alan_submit`, it binds or creates a scoped Workstream /
      Agent Process inside the canonical instance instead of spawning an orphan
      headless host.
-   - Every externally delegated run appears immediately in `Alan.app` with its
-     delegation state, live evidence, human-only Yield prompts, and one-click
-     Takeover / Hand-back under [ADR-0071](0071-revocable-agent-delegation.md).
+   - Work submitted through an external client appears in `Alan.app` with
+     its origin, live evidence and human-only Yield prompts. Users can
+     guide it directly. [ADR-0071](0071-revocable-agent-delegation.md)
+     keeps client access management separate.
    - Multiple external agents (for example, Codex and Antigravity concurrently)
      bind separate Workstreams or Agent Processes under the single-delegate-per-Process
      rule without clobbering each other.
@@ -112,7 +113,7 @@ isolated `AlanOsHost`—creates three structural product failures:
      - **Yield Triage**: inspect diff/evidence and approve, reject, or answer
        structured prompts.
      - **Active Workstreams**: monitor progress, send brief guidance, or
-       interrupt / take over.
+       interrupt a running turn.
      - **Quick Capture**: dispatch a task by voice or text into Personal or a
        selected project Workstream.
 2. **Thin isolated `platform_ios` bridge**:
@@ -176,7 +177,7 @@ and does not reactivate deferred Phases 3–5 or paused Phase 8.
 
 | Milestone | OpenSpec owner | Observable Exit Condition |
 | --- | --- | --- |
-| **M1** | [`consolidate-single-instance-host`](../../openspec/changes/consolidate-single-instance-host/proposal.md) | Codex, Antigravity, terminal `alan`, and `Alan.app` share one canonical live instance; per-project namespace/grant/sandbox isolation holds; external runs appear in `Alan.app` with live ADR-0071 Takeover/Hand-back; `--isolated` keeps test/CI isolation. |
+| **M1** | [`consolidate-single-instance-host`](../../openspec/changes/consolidate-single-instance-host/proposal.md) | Codex, Antigravity, terminal `alan`, and `Alan.app` share one canonical live instance; per-project namespace/grant/sandbox isolation holds; external runs appear in `Alan.app` with guidance and separate ADR-0071 access management; `--isolated` keeps test/CI isolation. |
 | **M2** | [`add-iroh-remote-ap-access`](../../openspec/changes/add-iroh-remote-ap-access/proposal.md) | A MacBook attaches to a remote Mac across NAT/relay via `alan attach --remote` and `Alan.app`, survives network switch via `leases/` without replay, and immediately terminates remote lineage on revocation. |
 | **M3** | [`add-alan-anywhere-ios-nsh`](../../openspec/changes/add-alan-anywhere-ios-nsh/proposal.md) | An iPhone paired by QR receives an APNs wake alert for a blocking Yield, opens into the evidence card over Iroh `aP`, approves with FaceID, monitors Workstreams, and dispatches a voice/text task. |
 | **M4** | [`add-bidirectional-peer-mounts`](../../openspec/changes/add-bidirectional-peer-mounts/proposal.md) | Peer A directionally mounts Peer B at `/mnt/peer/<alias>` without exposing Peer A back to Peer B; `alan attach --remote <peer> --export <name>=<dir>[:ro|:rw]` exposes `/mnt/term/<name>` strictly inside the remote lease lineage with fail-closed `:ro` enforcement and immediate unmount on stream close, lease detach/expiry, or peer revocation. |

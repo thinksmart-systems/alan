@@ -216,8 +216,8 @@ async function check(home, port) {
     };
   }
   async function commands() {
-    const source = read(import.meta.dirname + "/lib.sh");
-    write(repo + "/lib.sh", source);
+    const source = read(import.meta.dirname + "/common.mjs");
+    write(repo + "/sample.mjs", source);
     const start = { ephemeral: true, cwd: repo, grants: ["sample"] };
     assert((await call("start", { ephemeral: true, cwd: repo })).isError);
     await cmd("host", "grant", "save", "sample", repo, "--access", "read-only");
@@ -227,7 +227,7 @@ async function check(home, port) {
     const uri = `alan://${owner.instance_id}/agent/root/namespace`;
     assert((await send("resources/list")).resources.some((r) => r.uri === uri));
     assert((await send("resources/read", { uri })).contents[0].text.includes("/mnt/grants/sample ro"));
-    assert((await call("inspect", { ...key, path: "/mnt/grants/sample/lib.sh" })).isError);
+    assert((await call("inspect", { ...key, path: "/mnt/grants/sample/sample.mjs" })).isError);
     const submit = async (prompt) =>
       (await call("submit", { ...key, intent: "command", prompt })).submission_id;
     async function action(sid) {
@@ -245,7 +245,7 @@ async function check(home, port) {
     assert((await call("start", start)).isError);
     await cmd("host", "grant", "save", "sample", repo, "--access", "read-write");
     key = { instance_id: (await call("start", start)).instance_id };
-    const ok = await action(await submit("head -n 5 lib.sh"));
+    const ok = await action(await submit("head -n 5 sample.mjs"));
     assert(ok.exit_code === 0 && !ok.presentation_truncated);
     const raw = await call("inspect", { ...key, path: ok.action_path + "/output" });
     assert.equal(JSON.parse(raw.content).stdout, source.split("\n").slice(0, 5).join("\n") + "\n");

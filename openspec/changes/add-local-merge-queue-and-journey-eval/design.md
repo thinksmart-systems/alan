@@ -46,7 +46,7 @@ All E2E verification and real-model evaluation map to six canonical journeys (ex
 | `J3` | Long-session compaction & recovery | Real `alan` process restart | Compaction preserves tape and constraints; crash/interrupt recovery via `/resume` or `/summary` avoids duplicate side effects |
 | `J4` | Multi-stream concurrency & write isolation | Real workstreams + CoW/BranchFS | Parallel workstreams/subagents do not clobber each other; handoff or rollback leaves clean state |
 | `J5` | Quartermaster (`q`) & `/mnt/<app>` mounts | Real `alan q` + mounted fileserver | Install grants zero authority; explicit `--grant-dir` enforces `:ro`/`:rw` boundaries on external apps |
-| `J6` | External control & companion GUI | Real Alan MCP + `alan-gui` | Scoped MCP submit/inspect/progress works; `alan-gui` spawns per-project `alan host serve` only on explicit action (no ambient daemon) |
+| `J6` | External control & companion GUI | Real Alan MCP + `alan-gui` | Scoped MCP submit/inspect/progress works; `alan-gui` attaches to an existing canonical Host or spawns at most one canonical `alan host serve` child with per-project scoped Agent Processes only on explicit user action (no ambient daemon) |
 
 Existing scripts under `scripts/harness/` are audited against `J1`–`J6`: scripts that directly exercise a journey are consolidated under `just e2e` (deterministic) or `just eval` (real LLM), and redundant or superseded scripts are archived or deleted.
 

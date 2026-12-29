@@ -1,5 +1,7 @@
 //! LF-only JSONL wire types and framing helpers for `alan rpc`.
 
+use std::borrow::Cow;
+
 use alan_agent_engine::TrustPosture;
 use alan_agent_protocol::{ReasoningEffort, UiInputStatus, UiUsageSnapshot, stream_schema};
 use alan_os_host::EmbedEvent;
@@ -149,37 +151,83 @@ pub(crate) fn validate_checkpoint_sha256(raw: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
+/// Extract the first concrete Agent Process target (`/agent/root` or `/agent/<pid>`)
+/// from a namespace path or error message. Ignores non-process paths like `/agent/history`.
+pub(crate) fn extract_agent_target(input: &str) -> Option<String> {
+    const PREFIX: &str = "/agent/";
+    let bytes = input.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = input[start..].find(PREFIX) {
+        let idx = start + rel;
+        let preceded_by_ident = idx > 0 && {
+            let prev = bytes[idx - 1];
+            prev.is_ascii_alphanumeric() || matches!(prev, b'-' | b'_' | b'.')
+        };
+        let seg_start = idx + PREFIX.len();
+        if !preceded_by_ident && seg_start < input.len() {
+            let tail = &input[seg_start..];
+            let seg_len = tail
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                .count();
+            let seg = &tail[..seg_len];
+            let boundary_ok = tail
+                .as_bytes()
+                .get(seg_len)
+                .is_none_or(|b| !b.is_ascii_alphanumeric() && !matches!(b, b'-' | b'_' | b'.'));
+            if boundary_ok
+                && (seg == "root" || (!seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit())))
+            {
+                return Some(format!("/agent/{seg}"));
+            }
+        }
+        start = seg_start;
+    }
+    None
+}
+
 /// Machine-readable error classification shared by `alan rpc` and `alan mcp-serve`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StructuredError {
     pub(crate) error_code: &'static str,
-    pub(crate) remediation: Option<&'static str>,
+    pub(crate) remediation: Option<Cow<'static, str>>,
 }
 
 /// Classify a control-plane error message into a stable `error_code` and optional remediation.
+#[cfg(test)]
 pub(crate) fn classify_control_error(message: &str) -> StructuredError {
+    classify_control_error_for_target(message, None)
+}
+
+/// Classify a control-plane error message with optional scoped Agent target context so
+/// `PERMISSION_DENIED` remediation points at `<target>/machine/ctl` rather than hardcoding
+/// `/agent/root`.
+pub(crate) fn classify_control_error_for_target(
+    message: &str,
+    target: Option<&str>,
+) -> StructuredError {
     if message.contains("HOST_NOT_RUNNING") {
         return StructuredError {
             error_code: "HOST_NOT_RUNNING",
-            remediation: Some(
+            remediation: Some(Cow::Borrowed(
                 "Start Alan.app or run `alan host serve` to boot the canonical instance, or pass `--isolated` for an ephemeral instance.",
-            ),
+            )),
         };
     }
     if message.contains("unsafe-host-account") || message.contains("HostAccountTrusted") {
         return StructuredError {
             error_code: "POSTURE_FORBIDDEN",
-            remediation: Some(
+            remediation: Some(Cow::Borrowed(
                 "Use a confined posture: `governed`, `confined-smart`, or `confined-trusted`.",
-            ),
+            )),
         };
     }
     if message.contains("exceeds boot trust posture ceiling") {
         return StructuredError {
             error_code: "POSTURE_CEILING_EXCEEDED",
-            remediation: Some(
+            remediation: Some(Cow::Borrowed(
                 "Choose a posture equal to or narrower than the instance boot posture.",
-            ),
+            )),
         };
     }
     if message.contains("not mounted by an explicit grant")
@@ -187,31 +235,35 @@ pub(crate) fn classify_control_error(message: &str) -> StructuredError {
     {
         return StructuredError {
             error_code: "GRANT_REQUIRED",
-            remediation: Some(
+            remediation: Some(Cow::Borrowed(
                 "Save a grant with `alan host grant save <id> <dir>` and pass `grants`.",
-            ),
+            )),
         };
     }
-    if message.contains("does not match RPC session target") {
+    if message.contains("does not match RPC session target")
+        || message.contains("limited to the bound target")
+    {
         return StructuredError {
             error_code: "TARGET_MISMATCH",
-            remediation: Some(
+            remediation: Some(Cow::Borrowed(
                 "Omit `target`, match the session target, or open a separate `alan rpc --attach --target <path>` session.",
-            ),
+            )),
         };
     }
     if message.contains("unknown `instance_id`") {
         return StructuredError {
             error_code: "UNKNOWN_INSTANCE",
-            remediation: Some("Call `alan_start` first and pass the returned `instance_id`."),
+            remediation: Some(Cow::Borrowed(
+                "Call `alan_start` first and pass the returned `instance_id`.",
+            )),
         };
     }
     if message.contains("another wait is active") {
         return StructuredError {
             error_code: "WAIT_CONFLICT",
-            remediation: Some(
+            remediation: Some(Cow::Borrowed(
                 "Wait for the in-flight `alan_wait` call on this target to finish before retrying.",
-            ),
+            )),
         };
     }
     if message.contains("unsupported command")
@@ -220,23 +272,36 @@ pub(crate) fn classify_control_error(message: &str) -> StructuredError {
     {
         return StructuredError {
             error_code: "UNKNOWN_COMMAND",
-            remediation: Some(
+            remediation: Some(Cow::Borrowed(
                 "Check supported commands/tools via `tools/list` or the `alan-external-control` skill.",
-            ),
+            )),
         };
     }
-    if message.contains("NoAccess") || message.contains("permission denied") {
+    if message.contains("NoAccess")
+        || message.contains("no access")
+        || message.contains("permission denied")
+    {
+        let scoped =
+            extract_agent_target(message).or_else(|| target.and_then(extract_agent_target));
+        let remediation = match scoped {
+            Some(agent) => Cow::Owned(format!(
+                "Inspect `{agent}/machine/ctl` writability; request control grant from the instance owner."
+            )),
+            None => Cow::Borrowed(
+                "Inspect `<target>/machine/ctl` writability; request control grant from the instance owner.",
+            ),
+        };
         return StructuredError {
             error_code: "PERMISSION_DENIED",
-            remediation: Some(
-                "Inspect `/agent/root/machine/ctl` writability; request control grant from the instance owner.",
-            ),
+            remediation: Some(remediation),
         };
     }
-    if message.contains("NotFound") {
+    if message.contains("NotFound") || message.contains("not found") {
         return StructuredError {
             error_code: "NOT_FOUND",
-            remediation: Some("Inspect available paths with `ns_ls` or `alan_inspect`."),
+            remediation: Some(Cow::Borrowed(
+                "Inspect available paths with `ns_ls` or `alan_inspect`.",
+            )),
         };
     }
     if message.contains("invalid ")
@@ -253,9 +318,9 @@ pub(crate) fn classify_control_error(message: &str) -> StructuredError {
     {
         return StructuredError {
             error_code: "INVALID_ARGUMENT",
-            remediation: Some(
+            remediation: Some(Cow::Borrowed(
                 "Check required fields and value formats against the tool/command schema.",
-            ),
+            )),
         };
     }
     StructuredError {
@@ -280,7 +345,7 @@ pub(crate) struct RpcResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) remediation: Option<&'static str>,
+    pub(crate) remediation: Option<Cow<'static, str>>,
 }
 
 impl RpcResponse {
@@ -302,7 +367,7 @@ impl RpcResponse {
         command: impl Into<String>,
         error_code: &'static str,
         message: impl Into<String>,
-        remediation: Option<&'static str>,
+        remediation: Option<impl Into<Cow<'static, str>>>,
     ) -> Self {
         Self {
             id,
@@ -312,7 +377,7 @@ impl RpcResponse {
             data: None,
             error_code: Some(error_code),
             error: Some(message.into()),
-            remediation,
+            remediation: remediation.map(Into::into),
         }
     }
 
@@ -321,8 +386,17 @@ impl RpcResponse {
         command: impl Into<String>,
         message: impl Into<String>,
     ) -> Self {
+        Self::err_for_target(id, command, message, None)
+    }
+
+    pub(crate) fn err_for_target(
+        id: Option<Value>,
+        command: impl Into<String>,
+        message: impl Into<String>,
+        target: Option<&str>,
+    ) -> Self {
         let message = message.into();
-        let classified = classify_control_error(&message);
+        let classified = classify_control_error_for_target(&message, target);
         Self::err_with_code(
             id,
             command,
@@ -855,5 +929,55 @@ mod tests {
         }
         assert_eq!(rpc_types, stream_schema::CANONICAL_CORE_EVENT_TYPES);
         assert_eq!(ns_types, stream_schema::CANONICAL_CORE_EVENT_TYPES);
+    }
+
+    #[test]
+    fn permission_denied_remediation_targets_scoped_agent_and_never_hardcodes_root() {
+        assert_eq!(
+            extract_agent_target("open `/agent/27/machine/request` failed: NoAccess").as_deref(),
+            Some("/agent/27")
+        );
+        assert_eq!(
+            extract_agent_target("/agent/root/machine/ctl").as_deref(),
+            Some("/agent/root")
+        );
+        assert_eq!(extract_agent_target("/agent/history/ctl"), None);
+        assert_eq!(extract_agent_target("/mnt/grants/agent/27"), None);
+
+        let from_msg = classify_control_error_for_target(
+            "open `/agent/27/machine/request` failed: NoAccess",
+            Some("/agent/root"),
+        );
+        assert_eq!(from_msg.error_code, "PERMISSION_DENIED");
+        assert_eq!(
+            from_msg.remediation.as_deref(),
+            Some(
+                "Inspect `/agent/27/machine/ctl` writability; request control grant from the instance owner."
+            )
+        );
+
+        let from_target = classify_control_error_for_target("no access", Some("/agent/9"));
+        assert_eq!(from_target.error_code, "PERMISSION_DENIED");
+        assert_eq!(
+            from_target.remediation.as_deref(),
+            Some(
+                "Inspect `/agent/9/machine/ctl` writability; request control grant from the instance owner."
+            )
+        );
+
+        let without_target = classify_control_error("NoAccess");
+        assert_eq!(without_target.error_code, "PERMISSION_DENIED");
+        assert_eq!(
+            without_target.remediation.as_deref(),
+            Some(
+                "Inspect `<target>/machine/ctl` writability; request control grant from the instance owner."
+            )
+        );
+
+        let bound_target = classify_control_error("progress is limited to the bound target");
+        assert_eq!(bound_target.error_code, "TARGET_MISMATCH");
+
+        let lower_not_found = classify_control_error("not found");
+        assert_eq!(lower_not_found.error_code, "NOT_FOUND");
     }
 }

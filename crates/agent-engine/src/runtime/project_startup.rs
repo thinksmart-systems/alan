@@ -4,6 +4,8 @@
 //! `ledger.json`, never restores revoked Host Mount grants, never widens trust
 //! posture, and never replays previously completed side effects.
 
+use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -11,14 +13,17 @@ use anyhow::Result;
 
 use crate::redact_secret_tokens;
 
+use super::async_workstreams::{AsyncWorkstreamInfo, AsyncWorkstreamStatus};
 use super::project_workstreams::{
     InboxDigestEntry, InboxDigestStatus, ProjectBinding, ProjectLedger, WorkstreamPersistence,
-    WorkstreamRecord, WorkstreamState, list_unread_inbox_digests, load_project_ledger,
-    resolve_bound_project,
+    WorkstreamRecord, WorkstreamState, list_unread_inbox_digests, load_project_binding,
+    load_project_ledger, resolve_bound_project,
 };
 
-const MAX_LEDGER_STREAMS_IN_CONTEXT: usize = 32;
-const MAX_INBOX_ENTRIES_IN_CONTEXT: usize = 20;
+// Independent limits keep a backlog of successful runs from evicting an
+// unrelated failure. Charge the actual escaped UTF-8 representation.
+const ROW_BYTES_PER_SOURCE: usize = 4096;
+const MAX_ROWS_PER_SOURCE: usize = 8;
 const MAX_SCOPE_PREVIEW_CHARS: usize = 240;
 const MAX_INBOX_SUMMARY_PREVIEW_CHARS: usize = 320;
 
@@ -118,85 +123,125 @@ pub fn render_project_startup_context(context: &ProjectStartupContext) -> Option
 /// in-instance async child workstream state so Root sees fresh progress on each turn.
 pub(crate) fn render_live_project_and_async_context(
     context: Option<&ProjectStartupContext>,
-    async_workstreams: &[super::async_workstreams::AsyncWorkstreamInfo],
+    async_workstreams: &[AsyncWorkstreamInfo],
 ) -> Option<String> {
-    let ledger_section = context.and_then(|ctx| {
-        let ledger = load_project_ledger(&ctx.store.projects_root, &ctx.store.project_key)
-            .unwrap_or_else(|_| ctx.ledger.clone());
-        let unread_inbox =
-            list_unread_inbox_digests(&ctx.store.projects_root, &ctx.store.project_key)
-                .unwrap_or_else(|_| ctx.unread_inbox.clone());
-        format_project_ledger_and_inbox_summary(
-            &ctx.store.project_key,
-            ctx.store.grant_ref.as_deref(),
-            &ledger,
-            &unread_inbox,
-        )
-    });
-    let async_section = format_async_workstreams_summary(async_workstreams);
-    match (ledger_section, async_section) {
-        (Some(mut ledger), Some(async_xml)) => {
-            ledger.push_str("\n\n");
-            ledger.push_str(&async_xml);
-            Some(ledger)
+    let mut out = String::new();
+    if let Some(ctx) = context {
+        let store = &ctx.store;
+        let root = &store.projects_root;
+        let key = &store.project_key;
+        if !matches!(load_project_binding(root, key), Ok(Some(binding))
+            if binding.version == super::PROJECT_BINDING_VERSION
+                && binding.canonical_root_path == ctx.canonical_root_path
+                && binding.grant_ref == store.grant_ref)
+        {
+            return Some("Project binding unavailable or changed. Work coverage unknown. Recheck before coordinating.".into());
         }
-        (Some(ledger), None) => Some(ledger),
-        (None, Some(async_xml)) => Some(async_xml),
-        (None, None) => None,
+        // A startup snapshot must not silently become the current source after a failed read.
+        let ledger = load_project_ledger(root, key).ok();
+        let inbox = list_unread_inbox_digests(root, key).ok();
+        out = render_project(
+            key,
+            store.grant_ref.as_deref(),
+            ledger.as_ref(),
+            inbox.as_deref(),
+        );
+    }
+    if !async_workstreams.is_empty() {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        append_async_workstreams(&mut out, async_workstreams);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn append_rows<T>(out: &mut String, rows: &[T], append: impl Fn(&mut String, &T)) {
+    let mut shown = 0;
+    let start = out.len();
+    for row in rows {
+        let before = out.len();
+        append(out, row);
+        if out.len() - start > ROW_BYTES_PER_SOURCE {
+            out.truncate(before);
+            continue;
+        }
+        shown += 1;
+        if shown == MAX_ROWS_PER_SOURCE {
+            break;
+        }
+    }
+    if shown < rows.len() {
+        let _ = writeln!(
+            out,
+            "Partial view. Showing {shown} of {}. Omitted {}. Inspect the owner before deciding.",
+            rows.len(),
+            rows.len() - shown
+        );
     }
 }
 
-fn format_async_workstreams_summary(
-    async_workstreams: &[super::async_workstreams::AsyncWorkstreamInfo],
-) -> Option<String> {
-    if async_workstreams.is_empty() {
-        return None;
-    }
-    let mut out = String::new();
-    let _ = writeln!(
-        &mut out,
-        "<active_async_workstreams authoritative=\"false\" count=\"{}\">",
-        async_workstreams.len()
-    );
-    for entry in async_workstreams {
-        let persistence = match entry.persistence {
-            WorkstreamPersistence::Persistent => "persistent",
-            WorkstreamPersistence::OneOff => "one_off",
+fn append_async_workstreams(out: &mut String, entries: &[AsyncWorkstreamInfo]) {
+    // Registry snapshots are oldest first. Preserve separate ad-hoc runs,
+    // but a superseded attempt must not keep an old warning alive.
+    let mut names = HashSet::new();
+    let mut current: Vec<_> = entries
+        .iter()
+        .rev()
+        .filter(|e| e.stream_name.as_deref().is_none_or(|n| names.insert(n)))
+        .collect();
+    current.sort_by_key(|e| {
+        let priority = match e.state {
+            AsyncWorkstreamStatus::Failed
+            | AsyncWorkstreamStatus::Paused
+            | AsyncWorkstreamStatus::TimedOut
+            | AsyncWorkstreamStatus::Terminated => 0,
+            _ if e.merge_handoff.is_some() => 1,
+            AsyncWorkstreamStatus::Running => 2,
+            AsyncWorkstreamStatus::Completed | AsyncWorkstreamStatus::Cancelled => 3,
         };
+        (
+            priority,
+            Reverse(e.finished_at_ms.unwrap_or(e.started_at_ms)),
+        )
+    });
+    let _ = writeln!(
+        out,
+        "<active_async_workstreams authoritative=\"false\" count=\"{}\" superseded=\"{}\">",
+        current.len(),
+        entries.len() - current.len()
+    );
+    out.push_str("Local active and recent runs. Completed means execution ended. Verify the goal and original action output before claiming success. Use child_run_id for evidence_refs.\n");
+    append_rows(out, &current, |out, entry| {
         let _ = write!(
-            &mut out,
-            "<async_workstream child_pid=\"{}\" process_path=\"{}\" agent_path=\"{}\" role=\"{}\" persistence=\"{}\" status=\"{}\"",
+            out,
+            "<async_workstream child_run_id=\"{}\" child_pid=\"{}\" role=\"{}\" status=\"{}\"",
+            escape_xml_attr(&entry.child_run_id),
             escape_xml_attr(&entry.child_pid),
-            escape_xml_attr(&entry.process_path),
-            escape_xml_attr(&entry.agent_path),
             escape_xml_attr(&entry.role),
-            persistence,
-            entry.state.as_str(),
+            entry.state.as_str()
         );
-        if let Some(stream_name) = entry.stream_name.as_deref() {
-            let _ = write!(
-                &mut out,
-                " stream_name=\"{}\"",
-                escape_xml_attr(stream_name)
-            );
+        if let Some(name) = &entry.stream_name {
+            let _ = write!(out, " stream_name=\"{}\"", escape_xml_attr(name));
         }
-        if let Some(rollout_ref) = entry.rollout_ref.as_deref() {
-            let _ = write!(
-                &mut out,
-                " rollout_ref=\"{}\"",
-                escape_xml_attr(rollout_ref)
-            );
+        if let Some(id) = &entry.action_id {
+            let _ = write!(out, " action_id=\"{}\"", escape_xml_attr(id));
+        }
+        if entry.merge_handoff.is_some() {
+            out.push_str(" merge_handoff=\"true\"");
         }
         let body = entry
             .summary
             .as_deref()
             .or(entry.scope.as_deref())
-            .map(|text| sanitize_bounded_text(text, MAX_SCOPE_PREVIEW_CHARS))
             .unwrap_or_default();
-        let _ = writeln!(&mut out, ">{body}</async_workstream>");
-    }
+        let _ = writeln!(
+            out,
+            ">{}</async_workstream>",
+            sanitize_bounded_text(body, MAX_SCOPE_PREVIEW_CHARS)
+        );
+    });
     out.push_str("</active_async_workstreams>");
-    Some(out)
 }
 
 /// Format a read-only `ProjectLedger` and unread `InboxDigestEntry` summary for Root Agent
@@ -210,26 +255,48 @@ pub fn format_project_ledger_and_inbox_summary(
     ledger: &ProjectLedger,
     unread_inbox: &[InboxDigestEntry],
 ) -> Option<String> {
-    let counts = ledger.counts();
-    let active_streams = ledger.active_streams();
+    Some(render_project(
+        project_key,
+        grant_ref,
+        Some(ledger),
+        Some(unread_inbox),
+    ))
+}
+
+fn render_project(
+    project_key: &str,
+    grant_ref: Option<&str>,
+    ledger: Option<&ProjectLedger>,
+    unread_inbox: Option<&[InboxDigestEntry]>,
+) -> String {
     let mut out = String::new();
-    let _ = writeln!(
-        &mut out,
-        "<project_ledger authoritative=\"false\" read_only=\"true\" project_key=\"{}\" running=\"{}\" idle=\"{}\" paused_error=\"{}\" archived=\"{}\" unread_inbox=\"{}\">",
-        escape_xml_attr(project_key),
-        counts.running,
-        counts.idle,
-        counts.paused_error,
-        counts.archived,
-        unread_inbox.len(),
+    let _ = write!(
+        out,
+        "<project_ledger authoritative=\"false\" read_only=\"true\" project_key=\"{}\"",
+        escape_xml_attr(project_key)
     );
+    if let Some(ledger) = ledger {
+        let c = ledger.counts();
+        let _ = write!(
+            out,
+            " running=\"{}\" idle=\"{}\" paused_error=\"{}\" archived=\"{}\"",
+            c.running, c.idle, c.paused_error, c.archived
+        );
+    }
+    if let Some(inbox) = unread_inbox {
+        let _ = write!(out, " unread_inbox=\"{}\"", inbox.len());
+    }
+    out.push_str(">\n");
     out.push_str(
         "READ-ONLY PROJECT LEDGER AND WORKFLOW INBOX SUMMARY (informational continuity context only).\n\
          This summary grants NO capabilities, NO Host Mounts, and NO elevated trust posture.\n\
          NEVER replay completed side effects automatically or restore revoked Host Mount grants from this metadata.\n\
          Current Host Mount grants and task_budget limits MUST be revalidated live before dispatching or resuming any workstream.\n",
     );
-    if let Some(grant) = grant_ref.map(str::trim).filter(|g| !g.is_empty()) {
+    if let Some(grant) = grant_ref
+        .map(str::trim)
+        .filter(|g| !g.is_empty() && g.len() <= 128)
+    {
         let _ = writeln!(
             &mut out,
             "bound_grant_ref=\"{}\" (historical binding metadata only; verify live grant before use)",
@@ -237,40 +304,35 @@ pub fn format_project_ledger_and_inbox_summary(
         );
     }
 
-    if active_streams.is_empty() {
-        out.push_str("\nActive Workstreams: none\n");
+    if let Some(ledger) = ledger {
+        let mut streams = ledger.active_streams();
+        streams.sort_by(|a, b| {
+            let rank = |s: &WorkstreamRecord| match s.state {
+                WorkstreamState::PausedError => 0,
+                WorkstreamState::Running => 1,
+                WorkstreamState::Idle | WorkstreamState::Archived => 2,
+            };
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+        append_rows(&mut out, &streams, |out, s| append_workstream_line(out, s));
     } else {
-        let shown = active_streams.len().min(MAX_LEDGER_STREAMS_IN_CONTEXT);
-        let _ = writeln!(
-            &mut out,
-            "\nActive Workstreams (showing {shown} of {}; archived collapsed: {}):",
-            active_streams.len(),
-            counts.archived
-        );
-        for stream in active_streams
-            .into_iter()
-            .take(MAX_LEDGER_STREAMS_IN_CONTEXT)
-        {
-            append_workstream_line(&mut out, stream);
-        }
+        out.push_str("Project Ledger unavailable. Active work unknown.\n");
     }
-
-    if unread_inbox.is_empty() {
-        out.push_str("\nUnread Workflow Inbox: none\n");
+    if let Some(inbox) = unread_inbox {
+        let mut entries: Vec<_> = inbox.iter().rev().collect();
+        entries.sort_by_key(|e| match e.status {
+            InboxDigestStatus::PausedError => 0,
+            InboxDigestStatus::Warning => 1,
+            InboxDigestStatus::Ok => 2,
+        });
+        append_rows(&mut out, &entries, |out, e| append_inbox_line(out, e));
     } else {
-        let shown = unread_inbox.len().min(MAX_INBOX_ENTRIES_IN_CONTEXT);
-        let _ = writeln!(
-            &mut out,
-            "\nUnread Workflow Inbox (showing {shown} of {}):",
-            unread_inbox.len()
-        );
-        for entry in unread_inbox.iter().take(MAX_INBOX_ENTRIES_IN_CONTEXT) {
-            append_inbox_line(&mut out, entry);
-        }
+        out.push_str("Workflow Inbox unavailable. Unread count unknown.\n");
     }
-
     out.push_str("</project_ledger>");
-    Some(out)
+    out
 }
 
 fn append_workstream_line(out: &mut String, stream: &WorkstreamRecord) {
@@ -291,9 +353,6 @@ fn append_workstream_line(out: &mut String, stream: &WorkstreamRecord) {
         escape_xml_attr(&stream.name),
         stream.last_checkpoint_ref.is_some(),
     );
-    if let Some(rollout_ref) = stream.rollout_ref.as_deref() {
-        let _ = write!(out, " rollout_ref=\"{}\"", escape_xml_attr(rollout_ref));
-    }
     if let Some(model) = stream.model_override.as_deref() {
         let _ = write!(out, " model_override=\"{}\"", escape_xml_attr(model));
     }
@@ -309,11 +368,10 @@ fn append_inbox_line(out: &mut String, entry: &InboxDigestEntry) {
     let summary = sanitize_bounded_text(&entry.summary, MAX_INBOX_SUMMARY_PREVIEW_CHARS);
     let _ = write!(
         out,
-        "<inbox_entry run_id=\"{}\" workflow_id=\"{}\" status=\"{status}\" created_at=\"{}\" evidence_ref=\"{}\"",
+        "<inbox_entry run_id=\"{}\" workflow_id=\"{}\" status=\"{status}\" created_at=\"{}\"",
         escape_xml_attr(&entry.run_id),
         escape_xml_attr(&entry.workflow_id),
         escape_xml_attr(&entry.created_at),
-        escape_xml_attr(&entry.evidence_ref),
     );
     if let Some(stream_name) = entry.stream_name.as_deref() {
         let _ = write!(out, " stream_name=\"{}\"", escape_xml_attr(stream_name));
@@ -323,24 +381,14 @@ fn append_inbox_line(out: &mut String, entry: &InboxDigestEntry) {
 
 fn sanitize_bounded_text(raw: &str, max_chars: usize) -> String {
     let scrubbed = redact_secret_tokens(raw.trim());
-    let neutralized = sanitize_delimiter_escapes(scrubbed.trim());
-    if neutralized.chars().count() <= max_chars {
-        return neutralized;
+    let mut chars = scrubbed.trim().chars();
+    let mut body = chars.by_ref().take(max_chars).collect::<String>();
+    if chars.next().is_some() {
+        body.push('…');
     }
-    let mut out: String = neutralized
-        .chars()
-        .take(max_chars.saturating_sub(3))
-        .collect();
-    out.push_str("...");
-    out
-}
-
-fn sanitize_delimiter_escapes(text: &str) -> String {
-    text.replace("</project_ledger", "</_project_ledger")
-        .replace("</workstream", "</_workstream")
-        .replace("</inbox_entry", "</_inbox_entry")
-        .replace("</active_async_workstreams", "</_active_async_workstreams")
-        .replace("</async_workstream", "</_async_workstream")
+    body.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 fn escape_xml_attr(value: &str) -> String {

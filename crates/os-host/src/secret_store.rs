@@ -1,36 +1,32 @@
 //! Host credential-store adapter used while materializing callable connections.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use alan_agent_engine::runtime::tool_packages::{EphemeralSecretFile, validate_adc_json_payload};
 use alan_agent_engine::tools::ToolSecretResolver;
 use alan_agent_engine::{Config, LlmProvider};
 use alan_service_manager::{ConnectionsFile, CredentialKind, ResolvedConnectionProfile};
-use anyhow::Context;
-use serde::{Deserialize, Serialize};
 
-const SECRET_STORE_FILE_NAME: &str = "secrets.toml";
+use crate::credential_backend::{
+    CredentialBackend, CredentialBackendReport, CredentialState, select_credential_backend,
+    validate_safe_absolute_path,
+};
+
+pub(crate) const SECRET_STORE_FILE_NAME: &str = "secrets.toml";
 
 /// Short-lived `0600` ADC JSON file projected from Host Store for one confined Tool call.
 pub type EphemeralAdcFile = EphemeralSecretFile;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-struct SecretStoreFile {
-    #[serde(default)]
-    secrets: BTreeMap<String, String>,
-    // Retain explicit logout across legacy native-store fallback and process restarts.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    revoked: BTreeSet<String>,
-}
+type SecretStoreFile = CredentialState;
 
 /// Explicit Host credential-store binding. Connection Service receives only
 /// metadata and opaque references; secret bytes never enter its file tree.
 #[derive(Clone)]
 pub struct SecretStore {
     credentials_dir: PathBuf,
+    backend: Arc<dyn CredentialBackend>,
     resolved_secrets: BTreeMap<String, String>,
 }
 
@@ -39,6 +35,8 @@ impl std::fmt::Debug for SecretStore {
         formatter
             .debug_struct("SecretStore")
             .field("credentials_dir", &self.credentials_dir)
+            .field("backend", &self.backend.report().backend_id)
+            .field("trust_level", &self.backend.report().trust_level)
             .field("resolved_secret_count", &self.resolved_secrets.len())
             .finish()
     }
@@ -47,10 +45,45 @@ impl std::fmt::Debug for SecretStore {
 impl SecretStore {
     pub fn from_directory(credentials_dir: &Path) -> anyhow::Result<Self> {
         validate_safe_absolute_path("Host credential directory", credentials_dir)?;
+        let backend = select_credential_backend(credentials_dir)?;
         Ok(Self {
             credentials_dir: credentials_dir.to_path_buf(),
+            backend,
             resolved_secrets: BTreeMap::new(),
         })
+    }
+
+    /// Construct a [`SecretStore`] backed by an explicit [`CredentialBackend`] implementation.
+    pub fn with_backend(
+        credentials_dir: &Path,
+        backend: Arc<dyn CredentialBackend>,
+    ) -> anyhow::Result<Self> {
+        validate_safe_absolute_path("Host credential directory", credentials_dir)?;
+        Ok(Self {
+            credentials_dir: credentials_dir.to_path_buf(),
+            backend,
+            resolved_secrets: BTreeMap::new(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_backend_and_resolved_secret(
+        credentials_dir: &Path,
+        backend: Arc<dyn CredentialBackend>,
+        credential_id: &str,
+        secret: String,
+    ) -> anyhow::Result<Self> {
+        let mut store = Self::with_backend(credentials_dir, backend)?;
+        let credential_id = validated_identifier_component("credential id", credential_id)?;
+        store
+            .resolved_secrets
+            .insert(credential_id.to_string(), secret);
+        Ok(store)
+    }
+
+    /// Report the active [`CredentialBackend`] identity and security trust posture.
+    pub fn trust_report(&self) -> CredentialBackendReport {
+        self.backend.report()
     }
 
     pub fn with_resolved_secret(
@@ -182,7 +215,7 @@ impl SecretStore {
                 .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
-        let lock = options.open(self.credentials_dir.join("secrets.toml.lock"))?;
+        let lock = options.open(self.credentials_dir.join(self.backend.lock_file_name()))?;
         anyhow::ensure!(
             lock.metadata()?.is_file(),
             "secret store lock is not a regular file"
@@ -191,6 +224,7 @@ impl SecretStore {
         Ok(lock)
     }
 
+    #[cfg(test)]
     fn secret_file_path(&self) -> anyhow::Result<PathBuf> {
         let path = self.credentials_dir.join(SECRET_STORE_FILE_NAME);
         validate_safe_absolute_path("secret store path", &path)?;
@@ -198,38 +232,11 @@ impl SecretStore {
     }
 
     fn read_secret_file(&self) -> anyhow::Result<SecretStoreFile> {
-        let path = self.secret_file_path()?;
-        match std::fs::read_to_string(&path) {
-            Ok(content) => toml::from_str(&content)
-                .with_context(|| format!("failed to parse secret store {}", path.display())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Ok(SecretStoreFile::default())
-            }
-            Err(error) => Err(error)
-                .with_context(|| format!("failed to read secret store {}", path.display())),
-        }
+        self.backend.read_state()
     }
 
     fn write_secret_file(&self, secret_file: &SecretStoreFile) -> anyhow::Result<()> {
-        let path = self.secret_file_path()?;
-        if secret_file.secrets.is_empty() && secret_file.revoked.is_empty() {
-            match std::fs::remove_file(&path) {
-                Ok(()) => std::fs::File::open(&self.credentials_dir)?.sync_all()?,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error).context("failed to remove secret store"),
-            }
-            return Ok(());
-        }
-        let rendered = toml::to_string_pretty(secret_file)
-            .context("failed to encode secret store while saving")?;
-        let mut staged = tempfile::NamedTempFile::new_in(&self.credentials_dir)?;
-        staged.write_all(rendered.as_bytes())?;
-        staged.as_file().sync_all()?;
-        staged
-            .persist(&path)
-            .context("failed to replace secret store")?;
-        std::fs::File::open(&self.credentials_dir)?.sync_all()?;
-        Ok(())
+        self.backend.write_state(secret_file)
     }
 }
 
@@ -324,24 +331,6 @@ fn validated_identifier_component<'a>(label: &str, value: &'a str) -> anyhow::Re
         anyhow::bail!("invalid {label} `{value}`");
     }
     Ok(trimmed)
-}
-
-fn validate_safe_absolute_path(label: &str, path: &Path) -> anyhow::Result<()> {
-    if !path.is_absolute() {
-        anyhow::bail!("{label} must be absolute: {}", path.display());
-    }
-    if path.components().any(|component| {
-        matches!(
-            component,
-            std::path::Component::CurDir | std::path::Component::ParentDir
-        )
-    }) {
-        anyhow::bail!(
-            "{label} must not contain relative components: {}",
-            path.display()
-        );
-    }
-    Ok(())
 }
 
 #[cfg(test)]

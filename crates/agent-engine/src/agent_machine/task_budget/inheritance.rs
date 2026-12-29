@@ -1,9 +1,10 @@
 //! Process-bound access to an existing Machine ledger, never a new task manager.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, ensure};
+use sha2::{Digest, Sha256};
 
 use super::{Admission, AtomicUsize, Exhausted, InheritedExhaustion, Ordering, Phase, TaskBudget};
 
@@ -21,6 +22,40 @@ impl Drop for DescendantLease {
     }
 }
 
+type WorkerSlots = Arc<Mutex<Vec<Option<[u8; 32]>>>>;
+
+/// Only the trusted Root may mint coordinator authority when admitting an
+/// asynchronous Workstream. Neither a role label nor telemetry grants it.
+#[derive(Clone, Debug, Default)]
+enum Delegation {
+    #[default]
+    Ordinary,
+    Coordinator {
+        stream: String,
+        objective: Option<String>,
+        // One slot per launch attempt for this Process. Consumed slots stay
+        // spent, even when a Worker fails or an inherited budget is extended.
+        workers: WorkerSlots,
+    },
+    Worker,
+}
+
+/// Hold until the Host has consumed the grant. Rejection, cancellation or
+/// reconnecting to a live child releases any unused authority and objective.
+pub(crate) struct AsyncWorkstreamLease {
+    pub(crate) id: String,
+    pending: Arc<Mutex<HashMap<String, Delegation>>>,
+}
+
+impl Drop for AsyncWorkstreamLease {
+    fn drop(&mut self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
+}
+
 /// Trusted runtime binding carried by Agent Runtime Service across Process launch.
 /// Agent arguments and configuration cannot select or replace the parent ledger.
 #[derive(Clone, Debug, Default)]
@@ -28,12 +63,21 @@ pub struct TaskBudgetBinding {
     current: Arc<Mutex<Option<TaskBudget>>>,
     parent: Option<TaskBudget>,
     process_stop: super::CancellationToken,
-    authorized_workstreams: Arc<Mutex<HashSet<String>>>,
+    authorized_workstreams: Arc<Mutex<HashMap<String, Delegation>>>,
+    delegation: Delegation,
 }
 
 impl TaskBudgetBinding {
     /// Capture the current parent task; subsequent parent tasks cannot replace it.
     pub fn child(&self) -> Result<Self> {
+        ensure!(
+            matches!(self.delegation, Delegation::Ordinary),
+            "coordinators and Workers may not launch ordinary children"
+        );
+        self.inherited_child(Delegation::Ordinary)
+    }
+
+    fn inherited_child(&self, delegation: Delegation) -> Result<Self> {
         ensure!(
             !self.process_stop.is_cancelled(),
             "parent Agent Process has exited"
@@ -45,17 +89,24 @@ impl TaskBudgetBinding {
             .clone()
             .context("parent Agent Process has no admitted task budget")?;
         Ok(Self {
-            current: Default::default(),
+            delegation,
             parent: Some(parent),
             process_stop: self.process_stop.child_token(),
-            authorized_workstreams: Default::default(),
+            ..Self::default()
         })
     }
 
     /// Mint a single-use in-memory lease authorizing a Root-dispatched async
     /// child workstream to run beyond Root's immediate dispatch turn while
     /// staying bound to the parent Process lifetime (`process_stop`).
-    pub(crate) async fn authorize_async_workstream(&self) -> Result<Option<String>> {
+    pub(crate) async fn authorize_async_workstream(
+        &self,
+        coordinator: Option<(&str, Option<String>)>,
+    ) -> Result<Option<AsyncWorkstreamLease>> {
+        ensure!(
+            matches!(self.delegation, Delegation::Ordinary),
+            "only Root can launch a Workstream"
+        );
         ensure!(
             !self.process_stop.is_cancelled(),
             "parent Agent Process has exited"
@@ -66,6 +117,10 @@ impl TaskBudgetBinding {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let Some(budget) = current else {
+            ensure!(
+                coordinator.is_none(),
+                "coordination requires an admitted task budget"
+            );
             return Ok(None);
         };
         let snapshot = budget.snapshot().await;
@@ -74,11 +129,21 @@ impl TaskBudgetBinding {
             "parent Agent Process task budget is not active"
         );
         let lease_id = uuid::Uuid::new_v4().to_string();
+        let delegation = coordinator.map_or(Delegation::Ordinary, |(name, objective)| {
+            Delegation::Coordinator {
+                stream: name.to_owned(),
+                objective,
+                workers: Default::default(),
+            }
+        });
         self.authorized_workstreams
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(lease_id.clone());
-        Ok(Some(lease_id))
+            .insert(lease_id.clone(), delegation);
+        Ok(Some(AsyncWorkstreamLease {
+            id: lease_id,
+            pending: self.authorized_workstreams.clone(),
+        }))
     }
 
     /// Consume a single-use async workstream lease minted by the trusted Root runtime.
@@ -87,21 +152,65 @@ impl TaskBudgetBinding {
             !self.process_stop.is_cancelled(),
             "parent Agent Process has exited"
         );
-        let removed = self
+        let delegation = self
             .authorized_workstreams
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(lease_id);
-        ensure!(
-            removed,
-            "child Agent Process async workstream lease is invalid or already consumed"
-        );
+            .remove(lease_id)
+            .context("child Agent Process async workstream lease is invalid or already consumed")?;
         Ok(Self {
-            current: Default::default(),
-            parent: None,
             process_stop: self.process_stop.child_token(),
-            authorized_workstreams: Default::default(),
+            delegation,
+            ..Self::default()
         })
+    }
+
+    /// The Workstream that can delegate a bounded foreground verification.
+    pub fn coordinator(&self) -> Option<&str> {
+        match &self.delegation {
+            Delegation::Coordinator { stream, .. } => Some(stream),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn owner_objective(&self) -> Option<&str> {
+        match &self.delegation {
+            Delegation::Coordinator { objective, .. } => objective.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// A terminal delegation level. No further Agent launch is permitted.
+    pub fn is_worker(&self) -> bool {
+        matches!(self.delegation, Delegation::Worker)
+    }
+
+    /// Bind a Worker to the exact exec document after tool and mount narrowing.
+    /// The document includes the namespace generation, descriptors and parent link.
+    pub(crate) fn authorize_worker(&self, exec: &[u8]) -> Result<()> {
+        ensure!(!self.is_worker(), "Workers cannot delegate");
+        if let Delegation::Coordinator { workers, .. } = &self.delegation {
+            let mut slots = workers.lock().unwrap_or_else(|e| e.into_inner());
+            ensure!(slots.len() < 4, "Workstream Worker limit reached");
+            slots.push(Some(Sha256::digest(exec).into()));
+        }
+        Ok(())
+    }
+
+    /// Atomically consume the matching launch. A hand-written clone that edits
+    /// even one mount or detaches from its parent has no matching admission.
+    pub fn child_for_worker(&self, exec: &[u8]) -> Result<Self> {
+        let Delegation::Coordinator { workers, .. } = &self.delegation else {
+            return Err(anyhow!("Worker needs an authorized coordinator"));
+        };
+        let digest: [u8; 32] = Sha256::digest(exec).into();
+        let mut slots = workers.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = slots
+            .iter_mut()
+            .find(|s| **s == Some(digest))
+            .context("Worker launch not authorized or already consumed")?;
+        *slot = None;
+        self.inherited_child(Delegation::Worker)
     }
 
     /// Notify the trusted host's Process-exit guard; captured work cannot outlive it.

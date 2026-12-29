@@ -95,8 +95,8 @@ fn format_request_copy(request: &PendingRequest) -> (String, Option<String>, Opt
     (headline, scope, retained_raw)
 }
 
-/// Named child Workstream label when the request originates from a sibling/child
-/// agent with a meaningful name (omits generic "Subagent"/"Process" placeholders).
+/// Prefer the launch binding to a model-supplied title. Two independent sessions
+/// on the same Host can have identical titles and request IDs.
 pub(crate) fn child_workstream_name(store: Store, attention: &Attention) -> (bool, Option<String>) {
     store
         .with_focused(|inst| {
@@ -104,14 +104,7 @@ pub(crate) fn child_workstream_name(store: Store, attention: &Attention) -> (boo
             if !is_child {
                 return (false, None);
             }
-            let name = inst
-                .snap
-                .processes
-                .iter()
-                .find(|p| p.agent_path == attention.agent)
-                .map(|p| p.title.trim())
-                .filter(|t| !t.is_empty() && !matches!(*t, "Subagent" | "Process" | "Agent"))
-                .map(|t| preview(t, 32));
+            let name = store.root_peer_label(inst, &attention.agent);
             (true, name)
         })
         .unwrap_or((false, None))
@@ -136,7 +129,7 @@ pub(crate) fn render_inline(
     } else {
         "Needs your answer"
     };
-    let mut eyebrow = row()
+    let eyebrow = row()
         .gap(px(6.0))
         .items_center()
         .child(status_dot(6.0, ink::wait))
@@ -145,11 +138,15 @@ pub(crate) fn render_inline(
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(ink::wait),
         );
-    if let Some(name) = child_name {
-        eyebrow = eyebrow.child(small(format!("·  {name}")).text_color(ink::muted));
+    let mut head = column().gap(px(3.0)).child(eyebrow);
+    if is_child {
+        let owner = child_name.map_or_else(
+            || attention.agent.clone(),
+            |n| format!("{n} · {}", attention.agent),
+        );
+        head = head.child(small(owner).text_color(ink::muted));
     }
-
-    let mut head = column().gap(px(3.0)).child(eyebrow).child(title(headline));
+    head = head.child(title(headline));
     if let Some(scope) = &scope {
         head = head.child(body(scope.clone()).text_color(ink::muted));
     }
@@ -288,6 +285,14 @@ pub(crate) fn render_inline(
     tactile::reveal(section, 0.0, 6.0, None, tactile::CARD_MS, true)
 }
 
+// A queued press can run after the card closed or its binding was retired.
+fn answer_selected(store: Store, attention: &Attention, answer: &str) -> bool {
+    store
+        .yield_selection
+        .with_untracked(|shown| shown.as_ref() == Some(attention))
+        && store.respond(attention, answer)
+}
+
 /// Denies a pending confirmation using its exact wire choice and, when a
 /// non-empty steering note is provided, sends it directly to `(attention.key, attention.agent)`
 /// with empty mounts/chips so unrelated composer drafts and attachments stay untouched.
@@ -297,7 +302,7 @@ pub(crate) fn deny_with_steering(
     reject_choice: &str,
     note: &str,
 ) {
-    let responded = store.respond(attention, reject_choice);
+    let responded = answer_selected(store, attention, reject_choice);
     let trimmed = note.trim();
     if trimmed.is_empty() {
         return;
@@ -447,7 +452,7 @@ pub(crate) fn answers(store: Store, attention: &Attention) -> View {
                         });
                         return;
                     }
-                    store.respond(&attention, &option);
+                    answer_selected(store, &attention, &option);
                 },
             ));
         }
@@ -535,7 +540,7 @@ pub(crate) fn answers(store: Store, attention: &Attention) -> View {
         for (wire, label) in request.quick_answers() {
             let attention = attention.clone();
             choices = choices.child(button(label, Tone::Plain, move || {
-                store.respond(&attention, &wire);
+                answer_selected(store, &attention, &wire);
             }));
         }
         let submit = attention.clone();
@@ -547,7 +552,7 @@ pub(crate) fn answers(store: Store, attention: &Attention) -> View {
                 .value(move || store.answer_draft.get())
                 .on_submit(move |v: &str| {
                     if !v.trim().is_empty() {
-                        store.respond(&submit, v);
+                        answer_selected(store, &submit, v);
                     }
                 });
             if let Some(p) = answer_parts {
@@ -574,7 +579,7 @@ pub(crate) fn answers(store: Store, attention: &Attention) -> View {
             .child(button("Answer", Tone::Primary, move || {
                 let answer = store.answer_draft.get_untracked();
                 if !answer.trim().is_empty() {
-                    store.respond(&send, &answer);
+                    answer_selected(store, &send, &answer);
                 }
             }));
         return column().gap(px(6.)).child(choices).child(reply);
@@ -675,6 +680,7 @@ mod tests {
             store
                 .instances
                 .update(|list| list[0].snap.requests.push(root_att.request.clone()));
+            store.select_yield(&root_att);
             deny_with_steering(store, &root_att, "reject", "  Use git clean -n instead  ");
 
             assert!(matches!(
@@ -699,21 +705,34 @@ mod tests {
             );
 
             // (b) Child denial + steering note while focused on Root delivers directly to child.
-            let child_att = Attention {
-                key: "boot-1".into(),
-                agent: "/agent/12".into(),
-                instance_label: "alan".into(),
-                source: "/agent/12/requests/r5".into(),
-                request: PendingRequest::from_files("r5", "confirmation", "Edit file", "{}"),
-            };
             store.instances.update(|list| {
-                list[0].snap.peers.push(crate::client::Peer {
-                    path: child_att.agent.clone(),
-                    requests: vec![child_att.request.clone()],
+                let snap = &mut list[0].snap;
+                snap.root_known = true;
+                snap.observed = Some(std::time::Instant::now());
+                snap.peers_observed = snap.observed;
+                snap.processes.push(crate::model::ProcessNode {
+                    pid: 12,
+                    parent_pid: Some(8),
+                    agent_path: "/agent/12".into(),
+                    status: "running".into(),
+                    title: "Edit file".into(),
+                });
+                let mut request =
+                    PendingRequest::from_files("r5", "confirmation", "Edit file", "{}");
+                request.review = Some("review".into());
+                snap.peers.push(crate::client::Peer {
+                    path: "/agent/12".into(),
+                    requests: vec![request],
                     requests_complete: true,
                     ..Default::default()
                 })
             });
+            let child_att = store
+                .inline_attention()
+                .into_iter()
+                .find(|a| a.agent == "/agent/12")
+                .unwrap();
+            store.select_yield(&child_att);
             deny_with_steering(store, &child_att, "reject", "Keep the diff smaller");
 
             assert!(matches!(

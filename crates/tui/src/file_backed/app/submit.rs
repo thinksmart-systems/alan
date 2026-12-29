@@ -29,15 +29,23 @@ impl FileBackedApp {
         }
     }
 
+    pub(in crate::file_backed) fn can_steer_turn(&self) -> bool {
+        self.activity.version == alan_agent_protocol::UI_SURFACE_VERSION
+            && self.activity.state == UiActivityState::Running
+    }
+
     pub(in crate::file_backed) fn handle_submit(&mut self) -> Option<FileBackedAction> {
-        self.submit_with_mode(alan_agent_protocol::InputMode::FollowUp)
+        self.submit_with_mode(alan_agent_protocol::InputMode::for_send(
+            self.input_intent,
+            self.can_steer_turn(),
+        ))
     }
 
     pub(in crate::file_backed) fn submit_with_mode(
         &mut self,
         mode: alan_agent_protocol::InputMode,
     ) -> Option<FileBackedAction> {
-        if self.model_submit_command() {
+        if self.pending_yield.is_none() && self.model_submit_command() {
             let text = self.composer.text().trim().to_owned();
             self.composer.set_text("");
             self.composer.remember(&text);
@@ -98,10 +106,6 @@ impl FileBackedApp {
         self.notice = None;
         self.completion = None;
         if self.input_intent == InputIntent::Agent && looks_like_slash_command(text.trim()) {
-            if mode == alan_agent_protocol::InputMode::Steer {
-                self.notice = Some("Slash commands cannot be sent as live steer messages.".into());
-                return None;
-            }
             let trimmed = text.trim();
             self.composer.set_text("");
             self.composer.remember(trimmed);
@@ -293,15 +297,16 @@ impl FileBackedApp {
         self.completion = None;
     }
 
-    #[cfg(test)]
     pub(in crate::file_backed) fn enter_submits_agent_task(&self) -> bool {
-        if self.form.is_some() || self.pending_yield.is_some() || self.completion.is_some() {
+        if self.input_intent == InputIntent::Command
+            || self.form.is_some()
+            || self.pending_yield.is_some()
+            || self.completion.is_some()
+        {
             return false;
         }
         let text = self.composer.text().trim();
-        let has_agent_attachments =
-            self.input_intent != InputIntent::Command && !self.pending_attachments.is_empty();
-        (!text.is_empty() || has_agent_attachments)
+        (!text.is_empty() || !self.pending_attachments.is_empty())
             && (self.input_intent != InputIntent::Agent || !looks_like_slash_command(text))
     }
 }

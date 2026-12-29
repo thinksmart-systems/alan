@@ -9,7 +9,7 @@ test:
     #!/usr/bin/env bash
     set -euo pipefail
     if command -v cargo-nextest >/dev/null 2>&1; then
-        node scripts/build_artifacts.mjs run -- cargo nextest run --locked --workspace
+        node scripts/build_artifacts.mjs run -- cargo nextest run --locked --workspace --no-tests=fail
     else
         node scripts/build_artifacts.mjs run -- cargo test --locked --workspace
     fi
@@ -183,6 +183,10 @@ build:
 install:
     ./scripts/install-cli.sh
 
+# Install the local development CLI to ~/.local/bin/alan-dev without touching installed alan
+install-dev *args:
+    ./scripts/install-dev-cli.sh {{args}}
+
 # Validate the standalone CLI installer and archive contract
 standalone-distribution-test:
     ./scripts/test-standalone-cli-distribution.sh
@@ -237,6 +241,10 @@ harness-autonomy-ci:
 # Offline product E2E and behavior checks using a fresh native GUI and Host (macOS)
 product-gate:
     node scripts/harness/product_gate.mjs
+
+# Deterministic Golden User Journeys (J1-J6) E2E gate (supports `--journey J1,J2` and `--dry-run`)
+e2e *args:
+    node scripts/run-golden-e2e.mjs {{args}}
 
 # Exact-SHA real-model J1-J6 Eval Scorecard (opt-in; pass --dry-run or --runner for offline checks)
 eval *args:

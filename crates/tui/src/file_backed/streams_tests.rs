@@ -576,3 +576,29 @@ async fn focus_and_root_switch_over_agent_pids_preserves_coherent_scrollback_wit
     watchers.stop().await;
     jobs.abort_all();
 }
+
+#[test]
+fn old_terminal_receipts_cannot_clear_a_retried_stream_or_emit_a_new_dispatch() {
+    let mut app = FileBackedApp::new("/agent/root".to_string());
+    for (id, status, pid) in [
+        ("a1", "running", 77),
+        ("a2", "running", 78),
+        ("a1", "failed", 77),
+    ] {
+        app.observe_workstream_action(&ActionSnapshot::test_subagent(id, status, "audit", pid));
+    }
+    assert_eq!(app.streams.live_pid_for("audit"), Some(78));
+    let mut old = ActionSnapshot::test_subagent("replayed", "terminated", "audit", 77);
+    old.status = "pending".to_owned();
+    let before = app.transcript.len();
+    app.observe_workstream_action(&old);
+    assert_eq!(app.transcript.len(), before);
+    assert_eq!(app.streams.live_pid_for("audit"), Some(78));
+    app.observe_workstream_action(&ActionSnapshot::test_subagent(
+        "a2",
+        "timed_out",
+        "audit",
+        78,
+    ));
+    assert_eq!(app.streams.live_pid_for("audit"), None);
+}

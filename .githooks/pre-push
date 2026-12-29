@@ -1,6 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+REMOTE_NAME="${1:-}"
+
+# Capture standard git pre-push stdin (<local ref> <local sha> <remote ref> <remote sha>)
+# before running any git subprocesses or unsetting git env vars.
+push_lines=()
+if [[ ! -t 0 ]]; then
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        push_lines+=("$line")
+    done
+fi
+
 ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
 
@@ -8,7 +20,180 @@ cd "$ROOT"
 # and push-time -c overrides. Let Git identify all repository-local variables.
 git_local_vars="$(git rev-parse --local-env-vars)"
 while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
     unset "$name"
 done <<< "$git_local_vars"
 
+diff_tmp="$(mktemp)"
+cleanup() {
+    rm -f "$diff_tmp"
+}
+trap cleanup EXIT
+
+is_docs_or_openspec_path() {
+    local p="$1"
+    while [[ "$p" == ./* ]]; do
+        p="${p#./}"
+    done
+    # Fail closed on any code, Cargo, script, hook, workflow, app, packaging,
+    # deploy, formal, or executable harness fixture/threshold path.
+    case "$p" in
+        crates/* | apps/* | services/* | fuzz/* | scripts/* | packaging/* | deploy/* | \
+        .github/* | .githooks/* | .cargo/* | .config/* | formal/* | ast-grep/* | \
+        docs/harness/scenarios/* | docs/harness/self_eval/*.env)
+            return 1
+            ;;
+        *.rs | Cargo.toml | */Cargo.toml | Cargo.lock | */Cargo.lock | \
+        justfile | */justfile | *.sh | *.bash | *.zsh | *.mjs | *.cjs | \
+        *.js | *.ts | *.tsx | *.py | *.qnt | *.swift | *.c | *.h | *.m | *.mm)
+            return 1
+            ;;
+    esac
+    case "$p" in
+        openspec/* | docs/* | *.md)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+resolve_default_base() {
+    local ref
+    if [[ -n "$REMOTE_NAME" && "$REMOTE_NAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        ref="refs/remotes/$REMOTE_NAME/main^{commit}"
+        if git rev-parse --verify --quiet "$ref" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    if git rev-parse --verify --quiet "origin/main^{commit}" 2>/dev/null; then
+        return 0
+    fi
+    if [[ -n "$REMOTE_NAME" && "$REMOTE_NAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        ref="refs/remotes/$REMOTE_NAME/HEAD^{commit}"
+        if git rev-parse --verify --quiet "$ref" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+saw_stdin_lines=0
+has_non_delete_update=0
+force_full=0
+full_reason=""
+changed_count=0
+
+inspect_diff_range() {
+    local base_sha="$1"
+    local head_sha="$2"
+    local file
+    if ! git diff --name-only -z --no-renames "$base_sha" "$head_sha" >"$diff_tmp" 2>/dev/null; then
+        force_full=1
+        full_reason="could not diff $base_sha..$head_sha"
+        return 0
+    fi
+    while IFS= read -r -d '' file; do
+        changed_count=$((changed_count + 1))
+        if ! is_docs_or_openspec_path "$file"; then
+            force_full=1
+            full_reason="non-docs/OpenSpec file changed: $file"
+            break
+        fi
+    done <"$diff_tmp"
+}
+
+if ((${#push_lines[@]} > 0)); then
+    saw_stdin_lines=1
+    for line in "${push_lines[@]}"; do
+        read -r _local_ref local_sha _remote_ref remote_sha _extra <<< "$line"
+        if [[ -z "${local_sha:-}" || -z "${remote_sha:-}" ]]; then
+            force_full=1
+            full_reason="malformed pre-push stdin line"
+            break
+        fi
+        # Standard git delete-ref push: local sha is all zeros.
+        if [[ "$local_sha" =~ ^0+$ ]]; then
+            continue
+        fi
+        has_non_delete_update=1
+        if ! git cat-file -e "${local_sha}^{commit}" 2>/dev/null; then
+            force_full=1
+            full_reason="local object is not a commit: $local_sha"
+            break
+        fi
+        if [[ "$remote_sha" =~ ^0+$ ]]; then
+            base_sha="$(resolve_default_base || true)"
+            if [[ -z "$base_sha" ]]; then
+                force_full=1
+                full_reason="initial or new-ref push without remote main base"
+                break
+            fi
+            merge_base="$(git merge-base "$base_sha" "$local_sha" 2>/dev/null || true)"
+            if [[ -z "$merge_base" ]]; then
+                force_full=1
+                full_reason="no common ancestor with remote base"
+                break
+            fi
+            inspect_diff_range "$merge_base" "$local_sha"
+        else
+            if ! git cat-file -e "${remote_sha}^{commit}" 2>/dev/null; then
+                force_full=1
+                full_reason="unknown remote commit: $remote_sha"
+                break
+            fi
+            if git merge-base --is-ancestor "$remote_sha" "$local_sha" 2>/dev/null; then
+                inspect_diff_range "$remote_sha" "$local_sha"
+            else
+                merge_base="$(git merge-base "$remote_sha" "$local_sha" 2>/dev/null || true)"
+                if [[ -z "$merge_base" ]]; then
+                    force_full=1
+                    full_reason="non-fast-forward push with no common ancestor"
+                    break
+                fi
+                inspect_diff_range "$merge_base" "$local_sha"
+                if [[ "$force_full" == 0 ]]; then
+                    inspect_diff_range "$remote_sha" "$local_sha"
+                fi
+            fi
+        fi
+        if [[ "$force_full" == 1 ]]; then
+            break
+        fi
+    done
+else
+    # Fallback when invoked without stdin: compare origin/main...HEAD.
+    base_sha="$(resolve_default_base || true)"
+    if [[ -z "$base_sha" ]]; then
+        force_full=1
+        full_reason="no pre-push stdin and no origin/main fallback base"
+    else
+        merge_base="$(git merge-base "$base_sha" HEAD 2>/dev/null || true)"
+        if [[ -z "$merge_base" ]]; then
+            force_full=1
+            full_reason="no common ancestor between origin/main and HEAD"
+        else
+            inspect_diff_range "$merge_base" HEAD
+        fi
+    fi
+fi
+
+if [[ "$saw_stdin_lines" == 1 && "$has_non_delete_update" == 0 ]]; then
+    printf 'pre-push: delete-only push; skipping quality gate.\n'
+    exit 0
+fi
+
+if [[ "$force_full" == 0 && "$changed_count" -gt 0 ]]; then
+    printf 'pre-push: docs/OpenSpec-only push (%d file(s)); running fast gate (just fast-check + just openspec-check).\n' \
+        "$changed_count"
+    just fast-check
+    just openspec-check
+    exit 0
+fi
+
+if [[ -z "$full_reason" ]]; then
+    full_reason="no changed files detected in push range (fail-closed)"
+fi
+printf 'pre-push: running full quality gate (%s).\n' "$full_reason"
 "$ROOT/scripts/check-quality.sh"

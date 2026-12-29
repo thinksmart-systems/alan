@@ -204,8 +204,14 @@ impl Desktop {
             if snap.child_issue.is_some() {
                 return "unavailable".into();
             }
+            if !crate::activity::fresh(snap.observed) {
+                return "unknown".into();
+            }
             if !snap.requests.is_empty() {
                 return "needs you".into();
+            }
+            if !snap.requests_complete && snap.activity == crate::model::Activity::Idle {
+                return "unknown".into();
             }
             return snap.activity.label().into();
         }
@@ -224,6 +230,59 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cached_frame_survives_rapid_return_without_reauthorizing_its_decision() {
+        let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        h.with_agent(move |_| {
+            let mut i =
+                crate::agent_bridge::tests::mock_live_instance("host", "/agent/8", "/agent/8");
+            i.snap.observed = Some(std::time::Instant::now());
+            i.snap.requests_complete = true;
+            i.snap
+                .requests
+                .push(crate::model::PendingRequest::from_files(
+                    "same", "approval", "Run?", "{}",
+                ));
+            let mut snap = i.snap.clone();
+            let a = Target::Agent("host".into(), "/agent/8".into());
+            store.instances.set(vec![i]);
+            store.sync_feeds(vec![a.clone()]);
+            let mut rx = store.record_intents();
+            let shown = store.attention().remove(0);
+            store.instances.update(|instances| {
+                let i = &mut instances[0];
+                let previous = i.focus_epoch;
+                i.select_agent("/agent/9".into());
+                i.select_agent("/agent/8".into());
+                i.apply_snapshot(snap.clone(), previous);
+            });
+            assert!(store.desktop.frames.with(|m| m[&a].snap.is_some()));
+            assert!(store.attention().is_empty());
+            assert!(!store.respond(&shown, "approve"));
+            assert!(rx.try_recv().is_err());
+            store.instances.update(|instances| {
+                let i = &mut instances[0];
+                i.apply_snapshot(snap.clone(), i.focus_epoch);
+            });
+            assert!(store.respond(&shown, "approve"));
+            assert!(matches!(rx.try_recv(), Ok(Intent::Respond { .. })));
+            let status = || store.desktop.inactive_status(store, &a);
+            assert_eq!(status(), "needs you");
+            store.desktop.frames.update(|frames| {
+                let old = frames.get_mut(&a).unwrap().snap.as_mut().unwrap();
+                Arc::make_mut(old).observed =
+                    Some(std::time::Instant::now() - crate::worker::HEARTBEAT * 4);
+            });
+            assert_eq!(status(), "unknown");
+            snap.observed = Some(std::time::Instant::now());
+            snap.requests.clear();
+            snap.requests_complete = false;
+            snap.activity = crate::model::Activity::Idle;
+            store.record_frame("host", None, &snap);
+            assert_eq!(status(), "unknown");
+        });
+    }
+
     #[test]
     fn first_tape_commit_retires_only_the_covered_bytes_in_either_order() {
         let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));

@@ -6,7 +6,7 @@
 shipped ephemeral microVM execution (`ExecutionArena` over `apple/container` on
 macOS Apple Silicon and Linux KVM) with `VirtioFS` and `aP` over `vsock`.
 Phase A (`add-workstation-personal-root`) established the `Workstation Host`
-Personal Root read model, Two-Layer Secret Guard, JIT RO Leases, and V0
+read policy for the Root Agent, Two-Layer Secret Guard, JIT RO Leases, and V0
 `context_tainted` egress gating on the local Host-native backend. Phase B
 reuses that same virtualization substrate to deliver a persistent, single-Mac
 Mode B Workstation and adds Alan's highest-leverage computer-use FileServer:

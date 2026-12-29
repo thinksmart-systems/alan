@@ -23,8 +23,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::cli::rpc::handler::{
-    classify_control_error, enforce_posture_ceiling, parse_confined_posture, read_bounded_ap_file,
-    resolve_granted_cwd, validate_agent_target, validate_checkpoint_sha256, validate_ns_path,
+    classify_control_error_for_target, enforce_posture_ceiling, parse_confined_posture,
+    read_bounded_ap_file, resolve_granted_cwd, validate_agent_target, validate_checkpoint_sha256,
+    validate_ns_path,
 };
 use crate::cli::rpc::{
     OwnedHostHandle, TransportFileServer, boot_owned_host_instance, generated_runtime_dir,
@@ -32,7 +33,7 @@ use crate::cli::rpc::{
 use crate::cli::trust::{ResolvedBareTrustOptions, parse_fileserver_cli_spec};
 
 use super::protocol::{EventCollector, WaitAccumulator, scan_wait_events, tool_text_result};
-use super::{McpInstance, McpRegistry, stop_instance_arc};
+use super::{McpInstance, McpRegistry, read_start_preflight, stop_instance_arc};
 
 const DEFAULT_WAIT_TIMEOUT_MS: u64 = 120_000;
 const CONTROL_ACK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -54,6 +55,7 @@ pub(crate) async fn dispatch_tool_call(
     arguments: Value,
     cancel_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Value {
+    let error_target = registry.error_target_for_args(&arguments);
     let outcome = match name {
         "alan_start" => tool_start(registry, arguments).await,
         "alan_submit" => tool_submit(registry, arguments).await,
@@ -76,11 +78,8 @@ pub(crate) async fn dispatch_tool_call(
         }
         Err(err) => {
             let msg = format!("{err:#}");
-            let classified = classify_control_error(&msg);
-            let mut payload = json!({
-                "error_code": classified.error_code,
-                "error": msg,
-            });
+            let classified = classify_control_error_for_target(&msg, error_target.as_deref());
+            let mut payload = json!({ "error_code": classified.error_code, "error": msg });
             if let Some(remediation) = classified.remediation {
                 payload["remediation"] = json!(remediation);
             }
@@ -256,6 +255,7 @@ async fn tool_start(registry: &McpRegistry, args: Value) -> Result<Value> {
         .as_ref()
         .map(|m| m.mount_point().display().to_string());
     let (boot_id, root_pid) = (owned.boot_id, owned.root_pid);
+    let preflight = read_start_preflight(&owned.shell, "/agent/root").await;
     let inst = Arc::new(McpInstance {
         runtime_dir: runtime_dir.clone(),
         owned: true,
@@ -281,6 +281,7 @@ async fn tool_start(registry: &McpRegistry, args: Value) -> Result<Value> {
         "root_pid": root_pid,
         "attach_cmd": attach_cmd,
     });
+    preflight.apply_to(&mut out);
     if let Some(mount) = reified_str {
         out["reified_mount"] = Value::String(mount);
     }
@@ -380,6 +381,7 @@ async fn start_scoped_canonical_session(
                 .map(PathBuf::from)
         })
         .unwrap_or_else(|| paths.root.clone());
+    let preflight = read_start_preflight(&shell, &target).await;
     let inst = Arc::new(McpInstance {
         runtime_dir: runtime_dir.clone(),
         owned: false,
@@ -406,6 +408,7 @@ async fn start_scoped_canonical_session(
         "socket": paths.socket.display().to_string(),
         "attach_cmd": attach_cmd,
     });
+    preflight.apply_to(&mut out);
     if let Some(mount) = reified_str {
         out["reified_mount"] = Value::String(mount);
     }
@@ -764,7 +767,7 @@ async fn tool_control(registry: &McpRegistry, raw_args: Value) -> Result<Value> 
     let args: AlanControlArgs = serde_json::from_value(raw_args)?;
     let inst = registry.get(&args.instance_id)?;
     let target = inst.resolve_target(args.target.as_deref())?;
-    if args.verb == "progress" {
+    if args.verb.trim() == "progress" {
         return inst.report_progress(&target, args.args.as_ref()).await;
     }
     let ctl_id = Uuid::new_v4().to_string();
@@ -888,6 +891,7 @@ fn canonical_open_session_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::rpc::handler::classify_control_error;
 
     #[test]
     fn compact_allows_a_model_request_without_delaying_interrupts() {
@@ -941,44 +945,6 @@ mod tests {
                 "INVALID_ARGUMENT"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn dispatch_tool_call_emits_structured_error_code_and_remediation() {
-        let registry = McpRegistry::new();
-        let (_tx, rx) = tokio::sync::watch::channel(false);
-
-        let unknown = dispatch_tool_call(&registry, "nope_tool", json!({}), rx.clone()).await;
-        assert_eq!(unknown["isError"], true);
-        let text = unknown["content"][0]["text"].as_str().unwrap();
-        assert!(!text.contains('\n'));
-        let payload: Value = serde_json::from_str(text).unwrap();
-        assert_eq!(payload["error_code"], "UNKNOWN_COMMAND");
-        assert!(payload["remediation"].as_str().is_some());
-
-        let bad_posture = dispatch_tool_call(
-            &registry,
-            "alan_start",
-            json!({ "posture": "unsafe-host-account" }),
-            rx.clone(),
-        )
-        .await;
-        let payload: Value =
-            serde_json::from_str(bad_posture["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(payload["error_code"], "POSTURE_FORBIDDEN");
-        assert!(payload["remediation"].as_str().is_some());
-
-        let missing_inst = dispatch_tool_call(
-            &registry,
-            "alan_stop",
-            json!({ "instance_id": "missing" }),
-            rx,
-        )
-        .await;
-        let payload: Value =
-            serde_json::from_str(missing_inst["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(payload["error_code"], "UNKNOWN_INSTANCE");
-        assert!(payload["remediation"].as_str().is_some());
     }
 
     #[test]

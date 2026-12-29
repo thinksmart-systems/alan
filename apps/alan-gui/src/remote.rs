@@ -888,6 +888,7 @@ impl Store {
                     candidate: candidate.clone(),
                     agent: None,
                     focus_epoch: 0,
+                    snapshot_epoch: 0,
                     link: Link::Attaching,
                     snap: crate::client::Snapshot::default(),
                     live: String::new(),

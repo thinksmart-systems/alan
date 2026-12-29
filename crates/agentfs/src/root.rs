@@ -526,7 +526,7 @@ impl AgentRootFs {
         let mut names = read_listing(backing, [].as_slice()).await?;
         let proc_names = read_listing(self.proc.clone(), &[pid.to_string()]).await?;
         for name in proc_names {
-            if !names.iter().any(|existing| existing == &name) {
+            if is_proc_overlay_name(&name) && !names.iter().any(|existing| existing == &name) {
                 names.push(name);
             }
         }

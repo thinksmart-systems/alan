@@ -256,10 +256,10 @@ impl Desktop {
 
 pub(crate) fn install(store: Store) {
     feeds::install(store);
-    on_key("alt+[", move |_| store.step(-1));
-    on_key("alt+]", move |_| store.step(1));
-    on_key("mod+n", move |_| store.new_view());
-    on_key("mod+shift+n", move |_| store.new_unbound_view());
+    store.workbench_key("alt+[", move || store.step(-1));
+    store.workbench_key("alt+]", move || store.step(1));
+    store.workbench_key("mod+n", move || store.new_view());
+    store.workbench_key("mod+shift+n", move || store.new_unbound_view());
 
     on_key("mod+shift+b", move |_| {
         if !store.desktop_shortcuts_blocked() {

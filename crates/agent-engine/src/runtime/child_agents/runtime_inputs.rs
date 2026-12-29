@@ -1,4 +1,5 @@
 use crate::{
+    agent_machine::task_budget::AsyncWorkstreamLease,
     runtime::{
         child_runs::ChildRunRegistry,
         transition::{NamespaceChildLaunch, NamespaceToolExecution},
@@ -33,7 +34,7 @@ pub(crate) struct ChildLaunchRuntime {
     pub(super) parent_process_path: String,
     pub(super) capability_view: Option<ResolvedCapabilityView>,
     pub(super) task_context: ChildTaskContext,
-    pub(super) async_workstream_lease: Option<String>,
+    pub(super) async_workstream_lease: Option<AsyncWorkstreamLease>,
     pub(super) workstream_name: Option<String>,
 }
 
@@ -58,7 +59,10 @@ impl ChildLaunchRuntime {
         }
     }
 
-    pub(crate) fn with_async_workstream_lease(mut self, lease: Option<String>) -> Self {
+    pub(crate) fn with_async_workstream_lease(
+        mut self,
+        lease: Option<AsyncWorkstreamLease>,
+    ) -> Self {
         self.async_workstream_lease = lease;
         self
     }

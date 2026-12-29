@@ -67,18 +67,29 @@ async fn turn_tool_definitions(
     include_service_activation: bool,
     include_package_control: bool,
     tool_execution: &NamespaceToolExecution,
+    binding: &crate::TaskBudgetBinding,
 ) -> anyhow::Result<Vec<crate::llm::ToolDefinition>> {
     let tool_packages = tool_execution.discover_packages().await?;
     let mut tools = tool_packages
         .iter()
         .map(|package| package.model_definition())
         .collect::<Vec<_>>();
+    if binding.is_worker() {
+        // A leaf receives only the physical read tools selected at launch,
+        // plus a local plan. New Root capabilities stay closed by default.
+        tools.push(crate::runtime::interaction_tools::update_plan_tool_definition());
+        return Ok(tools);
+    }
+    let coordinator = binding.coordinator().is_some();
     tools.extend(virtual_tool_definitions(
-        include_runtime_delegated_tool,
-        include_subagent_spawn,
+        include_runtime_delegated_tool && !coordinator,
+        include_subagent_spawn && !coordinator,
         include_service_activation,
         include_package_control,
     ));
+    if coordinator {
+        tools.push(crate::runtime::subagent_tool::worker_tool_definition());
+    }
     Ok(tools)
 }
 
@@ -264,6 +275,7 @@ where
         include_service_activation,
         include_package_control,
         &tool_execution,
+        &state.environment.task_budget_binding,
     )
     .await?;
     let tool_names = tools

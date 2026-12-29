@@ -9,7 +9,7 @@ use std::time::SystemTime;
 
 use alan_agent_engine::LlmProvider;
 use alan_auth::{AuthStorage, AuthStore};
-use alan_os_host::{HostStorePaths, SecretStore, SystemStorePaths};
+use alan_os_host::{CredentialBackendReport, HostStorePaths, SecretStore, SystemStorePaths};
 use alan_service_manager::{
     ConnectionProfile, ConnectionsFile, CredentialKind, sanitize_identifier,
 };
@@ -65,6 +65,7 @@ pub struct EnvironmentDiagnostics {
     pub system_store: StorePathStatus,
     pub host_store: StorePathStatus,
     pub credentials_dir: StorePathStatus,
+    pub credential_backend: Option<CredentialBackendReport>,
     pub managed_auth_path: String,
     pub managed_auth_exists: bool,
     pub sandbox_backend: String,
@@ -228,10 +229,14 @@ fn inspect_environment(
         .credentials
         .parent()
         .unwrap_or(host_store.credentials.as_path());
+    let credential_backend = SecretStore::from_directory(&host_store.credentials)
+        .ok()
+        .map(|store| store.trust_report());
     EnvironmentDiagnostics {
         system_store: inspect_store_path(&system_store.root),
         host_store: inspect_store_path(host_root),
         credentials_dir: inspect_store_path(&host_store.credentials),
+        credential_backend,
         managed_auth_path: host_store.managed_auth.display().to_string(),
         managed_auth_exists: host_store.managed_auth.is_file(),
         sandbox_backend,
@@ -490,6 +495,16 @@ pub fn format_human_report(report: &DoctorReport) -> String {
         report.environment.host_store.path,
         store_flags(&report.environment.host_store)
     ));
+    if let Some(backend) = report.environment.credential_backend.as_ref() {
+        out.push_str(&format!(
+            "  credentials:  {} ({})\n",
+            backend.backend_id,
+            backend.trust_level.as_str()
+        ));
+        if !backend.encrypted_at_rest {
+            out.push_str(&format!("                {}\n", backend.disclosure));
+        }
+    }
     out.push_str(&format!(
         "  sandbox:      {}\n",
         report.environment.sandbox_backend
@@ -792,6 +807,15 @@ mod tests {
         );
         assert!(!json.contains(secret_sentinel), "json output leaked secret");
         assert!(human.contains("Alan Doctor"));
+        assert!(human.contains("credentials:  host_toml (host_private_plaintext)"));
+        assert!(human.contains("Lower-trust"));
+        assert!(
+            report
+                .environment
+                .credential_backend
+                .as_ref()
+                .is_some_and(|b| b.backend_id == "host_toml" && !b.encrypted_at_rest)
+        );
         assert!(human.contains("openai-main"));
         assert!(human.contains("openrouter-missing"));
         assert!(human.contains("openai-backup"));

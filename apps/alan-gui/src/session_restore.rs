@@ -236,6 +236,7 @@ impl Store {
             dir: project_dir,
             posture: ws_posture,
             project_key,
+            .. // The Host pins the launch grant in session_scope.
         } in scoped
         {
             if self.is_ephemeral_scoped_agent(&boot, &agent_path) {

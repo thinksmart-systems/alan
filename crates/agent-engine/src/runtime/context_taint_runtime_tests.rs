@@ -809,6 +809,7 @@ async fn async_workstream_upward_taint_propagates_and_stays_cleared_after_reset(
     let (child_agent_files, child_process_files) = synthetic_child_files("9");
     let kind = PreparedSubagent {
         request: SubagentSpawnRequest {
+            coordinator: false,
             role: "browser-researcher".to_string(),
             task: "Inspect browser tab".to_string(),
             model: None,

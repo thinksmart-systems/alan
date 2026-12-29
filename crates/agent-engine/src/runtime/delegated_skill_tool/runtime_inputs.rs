@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use crate::{
     TaskBudgetBinding,
-    agent_machine::AgentMachine,
+    agent_machine::{AgentMachine, task_budget::AsyncWorkstreamLease},
     runtime::{
         async_workstreams::AsyncWorkstreamRegistry,
         child_agents::{ChildLaunchRuntime, project_child_task_context},
@@ -37,7 +37,6 @@ pub(crate) struct DelegatedChildRuntimeInputs {
     async_workstreams: AsyncWorkstreamRegistry,
     write_isolation_queue: SharedWriteQueueRegistry,
     workspace_isolation: Option<Arc<dyn WorkspaceIsolationPort>>,
-    task_budget_binding: TaskBudgetBinding,
     parent_process_path: String,
     workstream_store: Option<ProjectWorkstreamStoreRef>,
     rollouts_dir: Option<PathBuf>,
@@ -97,13 +96,8 @@ impl<'a> DelegatedSkillRuntime<'a> {
         &self.child_runtime_inputs.async_workstreams
     }
 
-    pub(in crate::runtime) async fn authorize_async_workstream(
-        &self,
-    ) -> anyhow::Result<Option<String>> {
-        self.child_runtime_inputs
-            .task_budget_binding
-            .authorize_async_workstream()
-            .await
+    pub(in crate::runtime) fn budget_binding(&self) -> &TaskBudgetBinding {
+        &self.child_runtime_inputs.child_launch.budget
     }
 
     pub(in crate::runtime) fn tool_execution(&self) -> &NamespaceToolExecution {
@@ -143,7 +137,7 @@ impl<'a> DelegatedSkillRuntime<'a> {
     pub(in crate::runtime) fn child_launch_runtime_with_lease(
         &self,
         spec: &SpawnSpec,
-        async_workstream_lease: Option<String>,
+        async_workstream_lease: Option<AsyncWorkstreamLease>,
         workstream_name: Option<String>,
     ) -> ChildLaunchRuntime {
         let (plan_explanation, plan_items) = match self.machine.plan_snapshot() {
@@ -184,7 +178,6 @@ impl DelegatedChildRuntimeInputs {
             async_workstreams: AsyncWorkstreamRegistry::new(),
             write_isolation_queue: SharedWriteQueueRegistry::new(),
             workspace_isolation: None,
-            task_budget_binding: TaskBudgetBinding::default(),
             parent_process_path,
             workstream_store: None,
             rollouts_dir: None,
@@ -230,11 +223,12 @@ impl DelegatedChildRuntimeInputs {
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn with_task_budget_binding(
         mut self,
         task_budget_binding: TaskBudgetBinding,
     ) -> Self {
-        self.task_budget_binding = task_budget_binding;
+        self.child_launch.budget = task_budget_binding;
         self
     }
 

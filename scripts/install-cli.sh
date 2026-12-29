@@ -37,7 +37,29 @@ fi
 
 acquire_install_lock
 manifest="$INSTALL_DIR/.alan-cli-manifest"
-names=(alan alan-os-host alan-dev alan-os-host-dev)
+dev_provenance="$INSTALL_DIR/.alan-dev-provenance.json"
+is_managed_dev_binary() {
+    [[ ! -e "$manifest-dev" && ! -L "$manifest-dev" ]] || return 1
+    [[ -f "$dev_provenance" && ! -L "$dev_provenance" ]] || return 1
+    [[ -f "$INSTALL_DIR/alan-dev" && ! -L "$INSTALL_DIR/alan-dev" ]] || return 1
+    local expected
+    expected="$(node -e '
+const fs = require("node:fs");
+try {
+  const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+  if (data && data.schema_version === 1 && data.binary === "alan-dev" &&
+      typeof data.sha256 === "string" && /^[0-9a-f]{64}$/.test(data.sha256)) {
+    process.stdout.write(data.sha256);
+  }
+} catch {}
+' -- "$dev_provenance")"
+    [[ -n "$expected" && "$(sha256 "$INSTALL_DIR/alan-dev")" == "$expected" ]]
+}
+if is_managed_dev_binary; then
+    names=(alan alan-os-host alan-os-host-dev)
+else
+    names=(alan alan-os-host alan-dev alan-os-host-dev)
+fi
 digests=()
 for name in "${names[@]}"; do
     expected=""

@@ -85,13 +85,13 @@ for that context lifecycle. While tainted, internal workstation work SHALL run
 freely, while external side-effecting egress and `/mnt/term` mutations SHALL
 require single-action human Yield approval without clearing taint.
 
-#### Scenario: Untrusted subagent summary taints Personal Root and gates external egress
-- **WHEN** a Sandboxed Workstream fetches an untrusted external issue or web page and returns a summary to `Personal` Root, and `Personal` Root then attempts to send an external message or publish a remote comment
-- **THEN** `Personal` Root's context is marked `context_tainted=true` upon ingesting the tainted output
+#### Scenario: Untrusted subagent summary taints the Root Agent and gates external egress
+- **WHEN** a Sandboxed Workstream fetches an untrusted external issue or web page and returns a summary to the Root Agent, and the Root Agent then attempts to send an external message or publish a remote comment
+- **THEN** the Root Agent's context is marked `context_tainted=true` upon ingesting the tainted output
 - **AND** the external egress action pauses with a human Yield naming the taint provenance rather than auto-executing
 
 #### Scenario: Tainted context keeps internal workstation work frictionless
-- **WHEN** `Personal` Root has `context_tainted=true` and reads `/mnt/workstation`, writes Personal notes, or dispatches a Sandboxed Workstream to run local offline checks
+- **WHEN** the Root Agent has `context_tainted=true` and reads `/mnt/workstation`, writes Personal notes, or dispatches a Sandboxed Workstream to run local offline checks
 - **THEN** those internal workstation actions proceed without extra taint prompts
 
 #### Scenario: Single-action approval does not clear taint for later egress

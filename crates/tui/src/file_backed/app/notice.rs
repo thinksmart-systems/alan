@@ -117,6 +117,12 @@ pub(in crate::file_backed) fn calm_runtime_message(raw: &str) -> Option<&'static
 /// Rewrite low-level protocol/provider errors into clear, actionable guidance.
 pub(in crate::file_backed) fn humanize_protocol_message(raw: &str) -> String {
     let trimmed = raw.trim();
+    if matches!(
+        trimmed,
+        alan_agent_protocol::STEER_AFTER_TURN | alan_agent_protocol::STEER_WITHOUT_TURN
+    ) {
+        return "Message missed the active turn. Review and send again if needed.".into();
+    }
     let lower = trimmed.to_ascii_lowercase();
     if lower.contains("stream_error:authentication")
         || (lower.contains("stream_error") && lower.contains("auth"))

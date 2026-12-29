@@ -101,7 +101,7 @@ pub(crate) fn tool_definitions() -> Value {
         "tools": [
             {
                 "name": "alan_start",
-                "description": "Bind or create a scoped Agent Process inside the canonical Alan host (fail-closed with HOST_NOT_RUNNING when offline unless mcp-serve was launched with --isolated). Attachments start read-only until granted under ADR-0071. A cwd alone grants no access.",
+                "description": "Bind or create a scoped Agent Process inside the canonical Alan host (fail-closed with HOST_NOT_RUNNING when offline unless mcp-serve was launched with --isolated). Returns delegation_state, mount_count, and non-secret active grants. Attachments start read-only until granted under ADR-0071. A cwd alone grants no access.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -177,7 +177,7 @@ pub(crate) fn tool_definitions() -> Value {
             },
             {
                 "name": "alan_control",
-                "description": "Send a machine/ctl control verb to the target Agent Process (interrupt, compact, rollback, rollback_if_current CAS, queue controls, or model/cwd/posture updates within boot ceiling).",
+                "description": "Send a machine/ctl control verb to the target Agent Process (progress, interrupt, compact, rollback, rollback_if_current CAS, queue controls, or model/cwd/posture updates within boot ceiling).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

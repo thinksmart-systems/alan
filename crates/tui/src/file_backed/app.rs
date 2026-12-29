@@ -733,12 +733,19 @@ impl FileBackedApp {
                 Some(FileBackedAction::OpenExternalEditor)
             }
             KeyEvent {
+                code: KeyCode::Tab,
+                modifiers: KeyModifiers::NONE,
+                ..
+            } if self.can_steer_turn() && self.enter_submits_agent_task() => {
+                self.submit_with_mode(alan_agent_protocol::InputMode::FollowUp)
+            }
+            KeyEvent {
                 code: KeyCode::Char('s'),
                 modifiers,
                 ..
-            } if !pending_input
-                && modifiers.contains(KeyModifiers::CONTROL)
-                && !modifiers.contains(KeyModifiers::ALT) =>
+            } if modifiers.contains(KeyModifiers::CONTROL)
+                && !modifiers.contains(KeyModifiers::ALT)
+                && self.enter_submits_agent_task() =>
             {
                 self.submit_with_mode(alan_agent_protocol::InputMode::Steer)
             }

@@ -4,7 +4,7 @@
 - [x] 1.2 Ship cross-distro Linux Layer 1 Secret Guard exclusions, custom `XDG_*` / `$XDG_RUNTIME_DIR/alan` coverage, and `snap` discovery skip (merged in PR #1647).
 - [x] 1.3 Land cross-platform `SecureInputState`, `HidIdleSample`/`HidIdleSource`, `CompanionPlatformKind`, platform-neutral `SystemRevocationEvent::detail()`, and `UnavailableDesktopPlatform` `Unverifiable` fail-closed fix (Slice 2, merged in PR #1651).
 - [x] 1.4 Implement `apps/alan-gui/src/companion/platform_linux/` (`LinuxCompanionDriver`, pure-Rust `DirectWaylandDriver`, `LayerShellOverlay` via `zwlr-layer-shell-v1` + `memfd` SHM, and headless unit tests) (Slice 3).
-- [ ] 1.5 Introduce `CredentialBackend` trait with envelope-encrypted `secrets.enc` / `systemd-creds` support and explicit trust-level reporting.
+- [x] 1.5 Introduce `CredentialBackend` trait with envelope-encrypted `secrets.enc` / `systemd-creds` support and explicit trust-level reporting.
 
 ## 2. Immutable Dual-SKU Base & `/mnt/sys/*` (Step 2)
 

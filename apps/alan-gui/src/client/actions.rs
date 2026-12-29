@@ -17,6 +17,7 @@ pub struct OpenedSession {
     pub pid: u64,
     pub agent_path: String,
     pub project_key: Option<String>,
+    pub project_grant_ref: Option<String>,
     pub grants: Vec<OpenedSessionGrant>,
 }
 
@@ -38,6 +39,7 @@ struct OpenedSessionDto {
     pid: u64,
     agent_path: String,
     project_key: Option<String>,
+    project_grant_ref: Option<String>,
     #[serde(default)]
     grants: Vec<OpenedProjectMountDto>,
 }
@@ -301,6 +303,7 @@ pub(crate) fn launch_session_sync(
         pid: session.pid,
         agent_path,
         project_key: session.project_key,
+        project_grant_ref: session.project_grant_ref,
         grants,
     })
 }

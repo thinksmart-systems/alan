@@ -52,6 +52,7 @@ KEEP_STAGE=0
 NEW_DIGEST=""
 NEW_SYMLINK_TARGET=""
 RETIREMENT_STARTED=0
+MANAGED_DEV_BINARY=0
 
 info() {
     printf '%s\n' "$*"
@@ -1030,18 +1031,161 @@ lookup_expected_digest() {
     printf '%s' "$_le_expected"
 }
 
+parse_dev_provenance_sha256() {
+    _pd_file="$1"
+    awk '
+    function skip_ws() {
+        while (pos <= len) {
+            c = substr(buf, pos, 1)
+            if (c == " " || c == "\t" || c == "\n" || c == "\r") pos++
+            else break
+        }
+    }
+    function parse_string(    out, ch, esc) {
+        if (substr(buf, pos, 1) != "\"") { err = "expected string"; return "" }
+        pos++
+        out = ""
+        while (pos <= len) {
+            ch = substr(buf, pos, 1)
+            if (ch == "\"") { pos++; return out }
+            if (ch == "\\") {
+                pos++
+                esc = substr(buf, pos, 1)
+                if (esc == "\"" || esc == "\\" || esc == "/") out = out esc
+                else if (esc == "n") out = out "\n"
+                else if (esc == "r") out = out "\r"
+                else if (esc == "t") out = out "\t"
+                else if (esc == "b") out = out "\b"
+                else if (esc == "f") out = out "\f"
+                else if (esc == "u" && substr(buf, pos + 1, 4) ~ /^[0-9a-fA-F]{4}$/) {
+                    out = out "\\" substr(buf, pos, 5)
+                    pos += 4
+                } else { err = "unsupported escape"; return "" }
+                pos++
+            } else {
+                out = out ch
+                pos++
+            }
+        }
+        err = "unterminated string"
+        return ""
+    }
+    function parse_bare(    start, ch, value) {
+        start = pos
+        while (pos <= len) {
+            ch = substr(buf, pos, 1)
+            if (ch == "," || ch == "}" || ch == "]" || ch == " " || ch == "\t" || ch == "\n" || ch == "\r") break
+            pos++
+        }
+        value = substr(buf, start, pos - start)
+        if (value !~ /^(null|true|false|-?(0|[1-9][0-9]*)([.][0-9]+)?([eE][+-]?[0-9]+)?)$/) err = "invalid literal"
+        return value
+    }
+    function parse_value(path,    ch, key, subp, idx) {
+        if (err != "") return
+        skip_ws()
+        if (pos > len) { err = "unexpected EOF"; return }
+        ch = substr(buf, pos, 1)
+        if (ch == "{") {
+            pos++
+            skip_ws()
+            if (substr(buf, pos, 1) == "}") { pos++; return }
+            while (pos <= len) {
+                skip_ws()
+                key = parse_string()
+                if (err != "") return
+                skip_ws()
+                if (substr(buf, pos, 1) != ":") { err = "expected :"; return }
+                pos++
+                if (key ~ /[.\[\][:cntrl:]]/ || key == "") { err = "invalid key"; return }
+                subp = (path == "" ? key : path "." key)
+                if (subp in seen) { err = "duplicate key"; return }
+                seen[subp] = 1
+                parse_value(subp)
+                if (err != "") return
+                skip_ws()
+                ch = substr(buf, pos, 1)
+                if (ch == ",") pos++
+                else if (ch == "}") { pos++; return }
+                else { err = "expected , or }"; return }
+            }
+        } else if (ch == "[") {
+            pos++
+            skip_ws()
+            if (substr(buf, pos, 1) == "]") { pos++; return }
+            idx = 0
+            while (pos <= len) {
+                parse_value(path "[" idx "]")
+                if (err != "") return
+                idx++
+                skip_ws()
+                ch = substr(buf, pos, 1)
+                if (ch == ",") pos++
+                else if (ch == "]") { pos++; return }
+                else { err = "expected , or ]"; return }
+            }
+        } else if (ch == "\"") {
+            kv[path] = parse_string()
+            if (kv[path] ~ /[[:cntrl:]]/) err = "control char"
+        } else {
+            kv[path] = parse_bare()
+            literal[path] = 1
+        }
+    }
+    BEGIN { buf = "" }
+    { buf = buf $0 "\n" }
+    END {
+        len = length(buf)
+        pos = 1
+        err = ""
+        parse_value("")
+        skip_ws()
+        if (pos <= len && !err) err = "trailing data"
+        if (err != "") exit 1
+        if (literal["schema_version"] && kv["schema_version"] == "1" \
+            && !literal["binary"] && kv["binary"] == "alan-dev" \
+            && !literal["sha256"] && kv["sha256"] ~ /^[0-9a-fA-F]{64}$/) {
+            print tolower(kv["sha256"])
+            exit 0
+        }
+        exit 1
+    }
+    ' "$_pd_file"
+}
+
+is_managed_dev_binary() {
+    [ ! -e "$INSTALL_DIR/.alan-cli-manifest-dev" ] && [ ! -L "$INSTALL_DIR/.alan-cli-manifest-dev" ] || return 1
+    [ -f "$INSTALL_DIR/.alan-dev-provenance.json" ] && [ ! -L "$INSTALL_DIR/.alan-dev-provenance.json" ] || return 1
+    [ -f "$INSTALL_DIR/alan-dev" ] && [ ! -L "$INSTALL_DIR/alan-dev" ] || return 1
+    _md_expected="$(parse_dev_provenance_sha256 "$INSTALL_DIR/.alan-dev-provenance.json" 2>/dev/null || true)"
+    [ -n "$_md_expected" ] && is_sha256_hex "$_md_expected" || return 1
+    [ "$(sha256_file "$INSTALL_DIR/alan-dev")" = "$(printf '%s' "$_md_expected" | tr 'A-F' 'a-f')" ]
+}
+
 preflight_all_install_paths() {
     _pf_alan_expected="$(lookup_expected_digest alan)"
     preflight_owned_path "$INSTALL_DIR/alan" "$_pf_alan_expected" "$FORCE" 1
 
+    MANAGED_DEV_BINARY=0
+    if is_managed_dev_binary; then
+        MANAGED_DEV_BINARY=1
+    fi
+
     for _pf_legacy in alan-os-host alan-dev alan-os-host-dev; do
+        if [ "$_pf_legacy" = "alan-dev" ] && [ "$MANAGED_DEV_BINARY" = "1" ]; then
+            continue
+        fi
         _pf_legacy_expected="$(lookup_expected_digest "$_pf_legacy")"
         preflight_owned_path "$INSTALL_DIR/$_pf_legacy" "$_pf_legacy_expected" 0 0
     done
 
     DIGEST_ALAN="$_pf_alan_expected"
     DIGEST_LEGACY_HOST="$(lookup_expected_digest alan-os-host)"
-    DIGEST_LEGACY_DEV="$(lookup_expected_digest alan-dev)"
+    if [ "$MANAGED_DEV_BINARY" = "1" ]; then
+        DIGEST_LEGACY_DEV=""
+    else
+        DIGEST_LEGACY_DEV="$(lookup_expected_digest alan-dev)"
+    fi
     DIGEST_LEGACY_DEV_HOST="$(lookup_expected_digest alan-os-host-dev)"
 }
 
@@ -1406,7 +1550,11 @@ main() {
     if ! (
         preflight_owned_path "$INSTALL_DIR/alan" "$DIGEST_ALAN" "$FORCE" 1
         preflight_owned_path "$INSTALL_DIR/alan-os-host" "$DIGEST_LEGACY_HOST" 0 0
-        preflight_owned_path "$INSTALL_DIR/alan-dev" "$DIGEST_LEGACY_DEV" 0 0
+        if [ "$MANAGED_DEV_BINARY" = "1" ]; then
+            is_managed_dev_binary || fail "managed alan-dev changed before retiring existing binaries"
+        else
+            preflight_owned_path "$INSTALL_DIR/alan-dev" "$DIGEST_LEGACY_DEV" 0 0
+        fi
         preflight_owned_path "$INSTALL_DIR/alan-os-host-dev" "$DIGEST_LEGACY_DEV_HOST" 0 0
     ); then
         rollback
@@ -1415,6 +1563,9 @@ main() {
 
     RETIREMENT_STARTED=1
     for _retire_name in alan alan-os-host alan-dev alan-os-host-dev; do
+        if [ "$_retire_name" = "alan-dev" ] && [ "$MANAGED_DEV_BINARY" = "1" ]; then
+            continue
+        fi
         _retire_path="$INSTALL_DIR/$_retire_name"
         if [ -e "$_retire_path" ] || [ -L "$_retire_path" ]; then
             mv "$_retire_path" "$STAGE_DIR/old/$_retire_name" \

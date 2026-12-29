@@ -24,7 +24,7 @@ pub enum PairRoleArg {
     /// Biometric-gated owner mobile device (`alan-ios`).
     #[value(name = "owner-mobile", alias = "owner_mobile")]
     OwnerMobile,
-    /// Primary-Mac Owner Companion permitted to project `/mnt/term` into `Personal` Root.
+    /// Primary-Mac Owner Companion permitted to project `/mnt/term` into the Root Agent's namespace.
     #[value(name = "owner-companion", alias = "owner_companion")]
     OwnerCompanion,
 }

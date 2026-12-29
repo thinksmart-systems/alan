@@ -142,6 +142,7 @@ fn project_attention_expands_read_only_and_drops_previous_project_details() {
                 let path = format!("/agent/{pid}");
                 store.scoped_workstreams.with(|s| {
                     s.push(crate::state::ScopedWorkstream {
+                        project_grant_ref: None,
                         boot: "boot".into(),
                         agent: path.clone(),
                         dir: project(name).canonical_root_path,
