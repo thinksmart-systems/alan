@@ -564,15 +564,15 @@ async fn ota_update_controller_detects_newer_version_and_opens_itms_services_url
         Some("Pairing with host…")
     );
     let _connecting_cta = crate::sheets::pairing_actions_section(
-        "",
-        &TransportState::Connecting,
+        (false, true),
         &(Arc::new(|_| {}) as ActionCallback),
     );
-    let _offline_cta = crate::sheets::pairing_actions_section(
+    let _offline_cta = crate::sheets::host_connection_section(
         "officelab",
         &TransportState::Offline {
             reason: "timed out".to_string(),
         },
+        None,
         &(Arc::new(|_| {}) as ActionCallback),
     );
     qr_ctrl.finish_pairing_failure(&anyhow::anyhow!("one-time secret already used"));

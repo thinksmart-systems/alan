@@ -826,6 +826,7 @@ pub fn AlanIosApp() -> impl IntoElement {
                 ActiveSheet::HostSettings => {
                     let cb = Arc::clone(&sheet_cb);
                     let close = Arc::clone(&sheet_close);
+                    let conn_cb = Arc::clone(&cb);
                     let conn_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
                     let conn_slot = each(
                         move || {
@@ -836,7 +837,12 @@ pub fn AlanIosApp() -> impl IntoElement {
                         |(r, _)| *r,
                         move |entry, _| {
                             let (_, (host_label, transport, _, banner, _)) = entry.get();
-                            host_connection_section(&host_label, &transport, banner.as_deref())
+                            host_connection_section(
+                                &host_label,
+                                &transport,
+                                banner.as_deref(),
+                                &conn_cb,
+                            )
                         },
                     );
                     let ota_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -872,8 +878,8 @@ pub fn AlanIosApp() -> impl IntoElement {
                         },
                         |(r, _)| *r,
                         move |entry, _| {
-                            let (_, (host_label, transport)) = entry.get();
-                            pairing_actions_section(&host_label, &transport, &pairing_cb)
+                            let (_, state) = entry.get();
+                            pairing_actions_section(state, &pairing_cb)
                         },
                     );
                     let manual_cb = Arc::clone(&cb);

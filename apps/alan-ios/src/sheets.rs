@@ -140,6 +140,7 @@ pub fn host_connection_section(
     host_label: &str,
     transport_state: &TransportState,
     status_banner: Option<&str>,
+    on_action: &ActionCallback,
 ) -> View {
     let is_paired = !host_label.is_empty();
     let host_name = if is_paired {
@@ -221,9 +222,9 @@ pub fn host_connection_section(
                     )
                     .child(
                         text(transport_detail)
-                            .text_size(px(13.0))
-                            .text_color(ThemePalette::TEXT_SECONDARY)
-                            .truncate(),
+                            .text_size(px(14.0))
+                            .line_height(LineHeight::Multiple(1.3))
+                            .text_color(ThemePalette::TEXT_SECONDARY),
                     ),
             )
             .child(
@@ -258,6 +259,28 @@ pub fn host_connection_section(
         );
     }
 
+    if is_paired
+        && matches!(
+            transport_state,
+            TransportState::Offline { .. } | TransportState::Suspended { .. }
+        )
+    {
+        let reconnect = Arc::clone(on_action);
+        content = content.child(inset_divider()).child(
+            pill_button(
+                "Reconnect",
+                None,
+                ThemePalette::SURFACE_GROUPED_CARD,
+                ThemePalette::ACTION_PRIMARY,
+                move || {
+                    haptic(Haptic::Selection);
+                    reconnect(UiAction::Refresh);
+                },
+            )
+            .w_full()
+            .min_h(px(50.0)),
+        );
+    }
     grouped_section("MACHINE", content)
 }
 
@@ -507,38 +530,17 @@ impl MobileUiState {
             .map(|w| (w.activity, w.delegation))
     }
 
-    /// A new peer's handshake has no label yet. Keep the active peer's
-    /// connection independent so its workstreams remain usable.
-    pub(crate) fn pairing_action_state(&self) -> (String, TransportState) {
-        if self.pairing_in_progress {
-            (String::new(), TransportState::Connecting)
-        } else {
-            (self.host_label.clone(), self.transport_state.clone())
-        }
+    /// Reconnecting an existing peer must not move or disable pairing a new one.
+    pub(crate) fn pairing_action_state(&self) -> (bool, bool) {
+        (!self.host_label.is_empty(), self.pairing_in_progress)
     }
 }
 
-/// Reactive pairing / reconnect primary actions inside Settings & Hosts Sheet.
-/// Disables taps while `TransportState::Connecting` so users never double-scan.
 pub fn pairing_actions_section(
-    host_label: &str,
-    transport_state: &TransportState,
+    (is_paired, pairing): (bool, bool),
     on_action: &ActionCallback,
 ) -> View {
-    let is_paired = !host_label.is_empty();
-    let is_connecting = matches!(transport_state, TransportState::Connecting);
-    let is_offline = is_paired
-        && matches!(
-            transport_state,
-            TransportState::Offline { .. } | TransportState::Suspended { .. }
-        );
-
-    if is_connecting {
-        let label = if is_paired {
-            format!("Connecting to {host_label}…")
-        } else {
-            "Pairing…".to_string()
-        };
+    if pairing {
         return hstack()
             .w_full()
             .min_h(px(50.0))
@@ -549,7 +551,7 @@ pub fn pairing_actions_section(
             .border_curve(BorderCurve::Continuous)
             .bg(ThemePalette::ACCENT_BLUE_TINT)
             .child(
-                text(label)
+                text("Pairing…")
                     .text_size(px(15.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(ThemePalette::ACCENT_BLUE)
@@ -563,49 +565,40 @@ pub fn pairing_actions_section(
     } else {
         "Scan QR Code"
     };
-    let scan_btn = pill_button(
+    pill_button(
         scan_label,
         Some(icons::QR_CODE),
-        if is_offline {
-            ThemePalette::SURFACE_GROUPED_CARD
-        } else {
-            ThemePalette::ACTION_PRIMARY
-        },
-        if is_offline {
-            ThemePalette::ACCENT_BLUE
-        } else {
-            ThemePalette::TEXT_ON_ACCENT
-        },
+        ThemePalette::ACTION_PRIMARY,
+        ThemePalette::TEXT_ON_ACCENT,
         move || {
             haptic(Haptic::Impact(HapticImpact::Light));
             qr_cb(UiAction::PairViaQr);
         },
     )
     .w_full()
-    .min_h(px(50.0));
+    .min_h(px(50.0))
+}
 
-    if is_offline {
-        let reconnect_cb = Arc::clone(on_action);
-        let reconnect_btn = pill_button(
-            format!("Reconnect to {host_label}"),
-            None,
-            ThemePalette::ACTION_PRIMARY,
-            ThemePalette::TEXT_ON_ACCENT,
-            move || {
-                haptic(Haptic::Impact(HapticImpact::Medium));
-                reconnect_cb(UiAction::Refresh);
-            },
-        )
+pub(crate) fn settings_body(
+    connection: impl IntoElement,
+    pairing: impl IntoElement,
+    manual: impl IntoElement,
+    update: impl IntoElement,
+    insets: SafeAreaInsets,
+    close: Arc<dyn Fn() + Send + Sync>,
+) -> View {
+    let add = vstack().w_full().gap(px(10.0)).child(pairing).child(manual);
+    vstack()
         .w_full()
-        .min_h(px(50.0));
-        return vstack()
-            .w_full()
-            .gap(px(10.0))
-            .child(reconnect_btn)
-            .child(scan_btn);
-    }
-
-    scan_btn
+        .gap(px(22.0))
+        .pt(px(22.0))
+        .pb(px(insets.bottom + 28.0))
+        .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT))
+        .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT))
+        .child(sheet_header("Settings", None, move || close()))
+        .child(add)
+        .child(connection)
+        .child(update)
 }
 
 /// Native iOS Settings & Hosts Sheet (`Medium`/`Large` detents, grabber) accepting
@@ -625,23 +618,14 @@ pub fn host_settings_sheet_with_slots(
     let close_cancel = Arc::clone(&on_close);
     let close_btn = Arc::clone(&on_close);
 
-    let pairing_group = vstack()
-        .w_full()
-        .gap(px(10.0))
-        .child(pairing_slot)
-        .child(manual_token_slot);
-
-    let body = vstack()
-        .w_full()
-        .gap(px(22.0))
-        .pt(px(22.0))
-        .pb(px(insets.bottom + 28.0))
-        .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT))
-        .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT))
-        .child(sheet_header("Settings", None, move || close_btn()))
-        .child(connection_slot)
-        .child(pairing_group)
-        .child(update_slot);
+    let body = settings_body(
+        connection_slot,
+        pairing_slot,
+        manual_token_slot,
+        update_slot,
+        insets,
+        close_btn,
+    );
 
     modal()
         .presentation(ModalPresentation::PageSheet)
@@ -670,9 +654,9 @@ pub fn host_settings_sheet(
         &state.host_label,
         &state.transport_state,
         state.status_banner.as_deref(),
+        on_action,
     );
-    let (label, transport) = state.pairing_action_state();
-    let pairing = pairing_actions_section(&label, &transport, on_action);
+    let pairing = pairing_actions_section(state.pairing_action_state(), on_action);
     let token_snapshot = state.pairing_token_draft.clone();
     let manual = manual_token_section(
         false,

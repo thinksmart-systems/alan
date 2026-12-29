@@ -934,3 +934,18 @@ fn truncate_preview(text: &str, max_bytes: usize) -> String {
 #[cfg(test)]
 #[path = "ap_model_snapshot_tests.rs"]
 mod snapshot_tests;
+
+impl WorkstreamSummary {
+    /// Show the same identity on Home, in machine summaries and in control receipts.
+    pub(crate) fn display_title(&self, peers: &[Self]) -> String {
+        if self.title_source != TitleSource::Root
+            && peers
+                .iter()
+                .any(|other| other.pid != self.pid && other.title == self.title)
+        {
+            format!("#{} · {}", self.pid, self.title)
+        } else {
+            self.title.clone()
+        }
+    }
+}

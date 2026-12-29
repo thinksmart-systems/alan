@@ -484,7 +484,7 @@ pub(crate) fn home_list_view(
                     )
                 };
 
-                let title = crate::machines::row_title(ws, workstreams);
+                let title = ws.display_title(workstreams);
                 let mut label = vstack().flex_1().gap(px(3.0)).child(
                     text(title)
                         .text_size(px(17.0))

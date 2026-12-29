@@ -246,3 +246,76 @@ fn live_detail_shows_delegated_progress_and_drops_it_while_reconnecting() {
     assert!(!live.contains("Ask Alan"), "{live}");
     assert!(!labels(TransportState::Connecting).contains("Codex"));
 }
+
+#[test]
+fn pairing_targets_remain_in_place_when_a_machine_reconnects() {
+    use crate::{
+        sheets::*,
+        views::{ActionCallback, MobileUiState},
+    };
+    let reason = "Host did not respond in time. Make sure the machine is awake.";
+    let mut positions = Vec::new();
+    for transport_state in [
+        TransportState::Connected {
+            transport_path: "direct".into(),
+        },
+        TransportState::Connecting,
+        TransportState::Offline {
+            reason: reason.into(),
+        },
+    ] {
+        let offline = matches!(transport_state, TransportState::Offline { .. });
+        let state = MobileUiState {
+            transport_state,
+            host_label: "Morris Mac".into(),
+            ..Default::default()
+        };
+        let mut harness = AgentCoreHarness::mount(move || {
+            let shown = signal(false);
+            on_host_event("settings", move |_| shown.set(true));
+            when(
+                move || shown.get(),
+                move || {
+                    let cb: ActionCallback = Arc::new(|_| {});
+                    settings_body(
+                        host_connection_section(
+                            &state.host_label,
+                            &state.transport_state,
+                            None,
+                            &cb,
+                        ),
+                        pairing_actions_section(state.pairing_action_state(), &cb),
+                        manual_token_section(
+                            false,
+                            String::new(),
+                            Arc::new(String::new),
+                            Arc::new(|| {}),
+                            &cb,
+                        ),
+                        view(),
+                        effective_safe_area_insets(EdgeInsets::default(), true),
+                        Arc::new(|| {}),
+                    )
+                },
+            )
+        });
+        let core = harness.core_mut();
+        core.set_viewport(size(px(WIDTH), px(HEIGHT)));
+        core.host_event("settings", &serde_json::Value::Null);
+        let mut labels = std::collections::BTreeMap::new();
+        for item in core.commit().unwrap().items {
+            if let MountItem::Text { id, text, .. } = item {
+                labels.insert(text.text.to_string(), core.measure(id).unwrap());
+            }
+        }
+        assert_eq!(labels.contains_key("Reconnect"), offline);
+        if offline {
+            assert!(labels[reason].frame.size.height.0 > 28.);
+        }
+        positions.push(
+            ["Scan Code to Add Machine", "Enter Pairing Code"].map(|label| labels[label].page.y.0),
+        );
+    }
+    assert_eq!(positions[0], positions[1]);
+    assert_eq!(positions[1], positions[2]);
+}
