@@ -163,7 +163,11 @@ test('isIgnoredBetaPath and extractBetaCommitSha handle ignored paths and target
   assert.equal(isIgnoredBetaPath('.github/workflows/codeql.yml'), true);
 
   assert.equal(isIgnoredBetaPath('crates/alan/src/main.rs'), false);
+  assert.equal(isIgnoredBetaPath('crates/agent-engine/prompts/system.md'), false);
+  assert.equal(isIgnoredBetaPath('crates/agent-engine/src/runtime/guardian_policy.md'), false);
   assert.equal(isIgnoredBetaPath('apps/alan-gui/src/main.rs'), false);
+  assert.equal(isIgnoredBetaPath('apps/alan-gui/README.md'), false);
+  assert.equal(isIgnoredBetaPath('.agents/skills/alan-external-control/SKILL.md'), false);
   assert.equal(isIgnoredBetaPath('scripts/run-eval-scorecard.mjs'), false);
   assert.equal(isIgnoredBetaPath('.github/workflows/release-beta.yml'), false);
 
@@ -238,7 +242,25 @@ test('scheduled beta debounce skips same SHA and ignored-only commits, builds el
   assert.match(outText, /^should_build=false$/m);
   assert.match(outText, /^reason=only_ignored_paths$/m);
 
-  // 4. Eligible Rust commit lands -> schedule builds!
+  // 4. Compiled prompt markdown under crates/ triggers scheduled beta build!
+  const promptSha = commitFile(
+    repo,
+    'crates/agent-engine/prompts/system.md',
+    '# updated compiled system prompt\n',
+    'update compiled prompt',
+  );
+  const compiledMd = inspectRepoBetaDebounce({
+    repoRoot: repo,
+    eventName: 'schedule',
+    headRef: 'HEAD',
+    betaLatestPath,
+  });
+  assert.equal(compiledMd.should_build, true);
+  assert.equal(compiledMd.reason, 'eligible_changes');
+  assert.deepEqual(compiledMd.eligible_files, ['crates/agent-engine/prompts/system.md']);
+
+  // Advance beta manifest to promptSha, then land an eligible Rust commit -> builds!
+  fs.writeFileSync(betaLatestPath, JSON.stringify({ target_sha: promptSha, version: '0.1.15-beta.2' }));
   commitFile(repo, 'crates/alan/src/main.rs', 'fn main() { println!("v2"); }\n', 'real code change');
   const eligible = inspectRepoBetaDebounce({
     repoRoot: repo,

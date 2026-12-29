@@ -355,7 +355,14 @@ export function verifyBinaryExactSha({
       encoding: 'utf8',
       timeout: 10_000,
     });
-    if (!probe.error && probe.status === 0) {
+    if (probe.error) {
+      errors.push(`Binary --version probe failed to execute: ${probe.error.message}`);
+    } else if (probe.status !== 0) {
+      const detail = `${probe.stderr ?? ''}\n${probe.stdout ?? ''}`.trim().slice(0, 200);
+      errors.push(
+        `Binary --version probe exited with ${probe.signal ? `signal ${probe.signal}` : `status ${probe.status}`}${detail ? `: ${detail}` : ''}`,
+      );
+    } else {
       const out = `${probe.stdout ?? ''}\n${probe.stderr ?? ''}`;
       const commitMatch =
         /\bcommit[:=\s]+([0-9a-f]{7,40})\b/i.exec(out) ||

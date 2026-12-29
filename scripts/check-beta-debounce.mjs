@@ -8,6 +8,12 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 
+export const BETA_COMPILED_PREFIXES = [
+  'crates/',
+  'apps/alan-gui/',
+  '.agents/skills/',
+];
+
 export const BETA_IGNORED_PREFIXES = [
   'docs/',
   'openspec/',
@@ -57,6 +63,7 @@ export function normalizeRepoPath(rawPath) {
 export function isIgnoredBetaPath(filePath) {
   const normalized = normalizeRepoPath(filePath);
   if (!normalized) return true;
+  if (BETA_COMPILED_PREFIXES.some((prefix) => normalized.startsWith(prefix))) return false;
   if (normalized.endsWith('.md')) return true;
   if (BETA_IGNORED_EXACT_PATHS.has(normalized)) return true;
   return BETA_IGNORED_PREFIXES.some((prefix) => normalized.startsWith(prefix));

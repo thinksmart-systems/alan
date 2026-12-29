@@ -53,7 +53,18 @@ function writeCandidateBinary(dir, { sha = SHA_A, version = BETA_VER, commitLine
   return { binPath, binSha };
 }
 
-function runCli(args, env = process.env) {
+const CLEAN_ENV = Object.fromEntries(
+  Object.entries(process.env).filter(
+    ([key]) =>
+      !key.startsWith('ALAN_EVAL_') &&
+      key !== 'CANDIDATE_SHA' &&
+      key !== 'OPENROUTER_API_KEY' &&
+      key !== 'OPENAI_API_KEY' &&
+      key !== 'ANTHROPIC_API_KEY',
+  ),
+);
+
+function runCli(args, env = CLEAN_ENV) {
   return spawnSync(process.execPath, [SCORECARD_CLI, ...args], {
     cwd: REPO_ROOT,
     env,
@@ -148,6 +159,38 @@ test('verifyBinaryExactSha binds binary digest, sibling manifest, and --version 
   });
   assert.equal(tampered.ok, false);
   assert.ok(tampered.errors.some((e) => e.includes('binary_sha256 mismatch')));
+
+  // Non-executable binary fails closed unless skipVersionProbe is explicitly enabled
+  const dirNoExec = makeTempDir(t);
+  const { binPath: noExecBin, binSha: noExecSha } = writeCandidateBinary(dirNoExec);
+  fs.chmodSync(noExecBin, 0o644);
+  const noExecFail = verifyBinaryExactSha({
+    binaryPath: noExecBin,
+    candidateSha: SHA_A,
+    betaVersion: BETA_VER,
+    expectedBinarySha256: noExecSha,
+  });
+  assert.equal(noExecFail.ok, false);
+  assert.ok(noExecFail.errors.some((e) => e.includes('--version probe failed to execute')));
+  const noExecSkipped = verifyBinaryExactSha({
+    binaryPath: noExecBin,
+    candidateSha: SHA_A,
+    betaVersion: BETA_VER,
+    expectedBinarySha256: noExecSha,
+    skipVersionProbe: true,
+  });
+  assert.equal(noExecSkipped.ok, true, noExecSkipped.errors.join('; '));
+
+  // Crashing --version probe (non-zero exit) fails closed
+  const dirCrash = makeTempDir(t);
+  const crashBin = path.join(dirCrash, 'alan');
+  fs.writeFileSync(crashBin, '#!/bin/sh\necho "broken" >&2\nexit 1\n', { mode: 0o755 });
+  const crashProbe = verifyBinaryExactSha({
+    binaryPath: crashBin,
+    candidateSha: SHA_A,
+  });
+  assert.equal(crashProbe.ok, false);
+  assert.ok(crashProbe.errors.some((e) => e.includes('--version probe exited with status 1')));
 });
 
 test('hard redlines (J2 confinement, secret leak, data corruption, hang, crash, CI red) have zero tolerance', () => {
