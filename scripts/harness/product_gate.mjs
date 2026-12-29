@@ -14,6 +14,8 @@ export const JOURNEYS = [
   "desktop::launch::tests::scoped_launch_keeps_one_tile_until_tape_takes_over",
   "desktop::desktop_tests::background_work_does_not_pause_an_idle_user_queue",
   "state::tests::late_child_completion_cannot_settle_or_notify_another_boot",
+  "desktop::point::tests::select_with_the_real_controls_then_refresh_without_changing_the_attachment",
+  "desktop::point::tests::changing_destination_after_attachment_preserves_the_draft_and_blocks_delivery",
   "submissions::tests::deferred_runtime_actions_do_not_require_queue_intervention",
 ];
 export function build(dir, dest, cwd, args, invoke = run) {
@@ -49,7 +51,15 @@ function launch(cli, tests, root) {
         if (data.tools?.length) {
           this.turns++;
           if (fs.existsSync(lab.home + "/resume-started")) this.unexpected++;
-          assert(JSON.stringify(data.messages).includes("launch-probe"));
+          const content = JSON.stringify(data.messages);
+          assert(content.includes("launch-probe"));
+          if (this.turns === 2) {
+            assert(content.includes("narrowing this"));
+            assert(content.includes("Frozen view"));
+            assert(content.includes("between") && content.includes("width_pt"));
+          } else {
+            assert(!content.includes("Frozen view"));
+          }
         }
         return frame(data, phase, reply(data.tools?.length ? "reply-received" : '{"writes":[]}'));
       }

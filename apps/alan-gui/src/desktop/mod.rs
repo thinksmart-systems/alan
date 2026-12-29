@@ -12,6 +12,7 @@ mod menu;
 mod mini;
 mod monitor;
 mod namespace;
+pub(crate) mod point;
 mod recovery_layout;
 #[cfg(test)]
 mod restore_tests;
@@ -50,6 +51,7 @@ pub(crate) struct Desktop {
     reveal: Signal<u64>,
     pub delegation: Signal<bool>,
     monitor_rules: Signal<island::order::Book>,
+    pub(crate) point: Signal<Option<point::Picker>>,
     monitor_order: Signal<Option<island::OrderInspection>>,
     pub monitor_detail: Signal<Option<(String, String)>>,
     monitor_return: Signal<Option<monitor::ReturnTo>>,
@@ -143,6 +145,7 @@ impl Desktop {
             scroll_x: signal(0.),
             reveal: signal(0),
             delegation: signal(false),
+            point: signal(None),
             monitor_order: signal(None),
             monitor_rules: signal(island::order::Book::load()),
             monitor_detail: signal(None),
@@ -773,7 +776,8 @@ impl Store {
         }
     }
     pub(crate) fn desktop_shortcuts_blocked(&self) -> bool {
-        self.confirm_quit.get_untracked()
+        self.desktop.point.with_untracked(Option::is_some)
+            || self.confirm_quit.get_untracked()
             || self.confirm_action.with_untracked(Option::is_some)
             || self.open_prompt.with_untracked(Option::is_some)
             || self.desktop.delegation.get_untracked()
@@ -782,15 +786,6 @@ impl Store {
             || self.mount_picker_open.get_untracked()
             || self.palette_open.get_untracked()
             || self.yield_inspect_open.get_untracked()
-    }
-    fn active_target(&self) -> Option<Target> {
-        let m = scope::ScopeMatcher::for_store(*self);
-        self.desktop.board.with(|b| {
-            b.active
-                .and_then(|id| b.tile(id))
-                .filter(|t| !b.overview && !t.hidden && m.matches(&t.target))
-                .map(|t| t.target.clone())
-        })
     }
     fn toggle_width(&self, id: Id) {
         let d = self.desktop;

@@ -25,9 +25,16 @@ impl Store {
         }
         let scope = crate::canvas::live_scope_key(*self);
         let raw_body = self.draft.get_untracked();
-        let body = self
+        let body = match self
             .composer_chips
-            .with_untracked(|c| c.compose_payload(&scope, &raw_body));
+            .with_untracked(|c| c.reviewed_payload(*self, &scope, &raw_body))
+        {
+            Ok(body) => body,
+            Err(message) => {
+                self.toast.set(Some((message, false)));
+                return;
+            }
+        };
         match evaluate_draft_submit(&body) {
             DraftSubmitGate::IgnoreEmpty => return,
             DraftSubmitGate::Reject(msg) => {

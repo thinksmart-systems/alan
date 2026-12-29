@@ -1,35 +1,9 @@
 //! A self-contained, read-only reference. No resolver, ambient access or model call.
 use super::*;
 use crate::desktop::agents_monitor::digest;
-use crate::state::Link;
+pub(super) use crate::desktop::point::Destination;
+use crate::desktop::point::destination;
 use serde_json::{Value, json};
-
-#[derive(Clone, PartialEq)]
-pub(super) struct Destination {
-    boot: String,
-    agent: String,
-    label: String,
-    epoch: u64,
-}
-
-fn destination(store: Store) -> Option<Destination> {
-    store.with_focused(|i| {
-        (i.link == Link::Live
-            && i.snap_current()
-            && i.snap.child_issue.is_none()
-            && !i
-                .snap
-                .processes
-                .iter()
-                .any(|p| p.agent_path == i.snap.agent && p.status == "exited"))
-        .then(|| Destination {
-            boot: i.key().to_owned(),
-            agent: i.agent_path(),
-            label: i.label(),
-            epoch: i.focus_epoch,
-        })
-    })?
-}
 
 pub(super) fn preview(store: Store, page: Signal<Page>) {
     if let Some(target) = destination(store) {
@@ -112,24 +86,21 @@ pub(super) fn review(
             return;
         }
         let scope = crate::canvas::live_scope_key(store);
-        let mut added = false;
+        let mut added = Ok(false);
         store.composer_chips.update(|c| {
-            added = c.add_named_reference(
+            added = c.add_observation(
                 &scope,
                 payload.clone(),
                 format!("Monitor · {}", &id[..8]),
                 tip.clone(),
+                crate::desktop::point::Recipient::Live(target.clone()),
             )
         });
-        store.toast.set(Some((
-            if added {
-                "Selection attached to draft"
-            } else {
-                "Selection already attached"
-            }
-            .into(),
-            false,
-        )));
+        store.toast.set(Some(match added {
+            Ok(true) => ("Selection attached to draft".into(), true),
+            Ok(false) => ("Selection already attached".into(), false),
+            Err(msg) => (msg, false),
+        }));
         page.set(Page::Summary);
     };
     column()

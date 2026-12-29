@@ -519,10 +519,8 @@ fn tile(store: Store, id: Id, drag: Stored<Option<super::layout::Resize>>) -> Vi
         content = content.child(super::island::monitor_content(store, id));
     } else if let Target::Blank(_) = target(store, id) {
         content = content.child(super::blank::render(store, id));
-    } else if let Target::RestoringSlot(slot_id) = target(store, id) {
-        content = content.child(crate::session_restore::render_restoring_tile(
-            store, slot_id,
-        ));
+    } else if let Target::RestoringSlot(slot) = target(store, id) {
+        content = content.child(crate::session_restore::render_restoring_tile(store, slot));
     } else if let Target::Diff(key) = target(store, id) {
         content = content.child(crate::changes_view::render(store, id, key));
     } else if let Target::Namespace(key) = target(store, id) {
@@ -950,6 +948,7 @@ pub(crate) fn render(store: Store) -> View {
             )
             .agent_presence_target(ids::PALETTE_OPEN),
         )
+        .child(super::point::trigger(store))
         .child(axis)
         .child(each(
             move || {
@@ -979,6 +978,7 @@ pub(crate) fn render(store: Store) -> View {
         .bg(move || d.frame())
         .child(workspace)
         .child(dock)
+        .child(super::point::panel(store))
         .child(when(
             move || store.toast.get().is_some() || store.viewport_notice.get().is_some(),
             move || {

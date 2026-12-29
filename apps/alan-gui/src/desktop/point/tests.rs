@@ -1,0 +1,209 @@
+use super::*;
+use crate::desktop::tests::press_text;
+use nsh_ui_sdk::AgentCoreHarness;
+
+#[test]
+fn unregistered_siblings_use_layout_even_without_a_semantic_label() {
+    let mut b = Board::default();
+    b.viewport = 1200.;
+    let left = b.open(Target::Monitor, false);
+    let right = b.open(Target::Settings, false);
+    let capture = choices(&b, 0., |_| true, |_| "Duplicate".into());
+    assert_eq!(capture.len(), 3);
+    assert_ne!(capture[0].payload, capture[2].payload);
+    assert!(
+        capture[1]
+            .payload
+            .contains(&format!("\"between\":[{left},{right}]"))
+    );
+    assert!(!capture[1].payload.contains("Duplicate"));
+    assert!(capture[1].title.ends_with("6.0 pt"));
+    assert_eq!(
+        choices(&b, 0., |t| t.id != left, |_| "New kind".into()).len(),
+        1
+    );
+    b.viewport = 850.;
+    assert!(
+        choices(&b, 0., |_| true, |_| String::new())[1]
+            .title
+            .ends_with("4.0 pt")
+    );
+    assert!(capture[1].title.ends_with("6.0 pt"));
+}
+
+fn mounted() -> (AgentCoreHarness, Store) {
+    AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        store
+            .instances
+            .set(vec![crate::agent_bridge::tests::mock_live_instance(
+                "one", "/agent/2", "/agent/2",
+            )]);
+        store.focus.set(Some("one".into()));
+        store.desktop.board.update(|b| {
+            b.viewport = 1200.;
+            b.open(Target::Monitor, false);
+            b.open(Target::Settings, false);
+        });
+        store.draft.set("Why here?".into());
+        let show = signal(false);
+        on_host_event("reveal", move |_| show.set(true));
+        (
+            view()
+                .child(when(move || show.get(), move || trigger(store)))
+                .child(panel(store)),
+            store,
+        )
+    })
+}
+
+#[test]
+fn select_with_the_real_controls_then_refresh_without_changing_the_attachment() {
+    let (mut h, store) = mounted();
+    let mut intents = h.with_agent(move |_| store.record_intents());
+    h.core_mut().host_event("reveal", &serde_json::Value::Null);
+    press_text(&mut h, "Reference", 0, 1);
+    press_text(&mut h, "Attach", 0, 1);
+    h.with_agent(move |_| {
+        assert!(store.desktop.point.get().is_none());
+        store.desktop.board.set(Board::default());
+        let text = store
+            .composer_chips
+            .with(|c| c.compose_payload(&canvas::live_scope_key(store), &store.draft.get()));
+        assert!(text.starts_with("Why here? Frozen view"), "{text}");
+        assert!(text.contains("Agents Monitor"));
+        assert!(!text.contains("Settings"));
+    });
+    assert!(intents.try_recv().is_err());
+}
+
+#[test]
+fn escape_and_replaced_recipient_cannot_send_or_attach() {
+    let (mut h, store) = mounted();
+    h.with_agent(move |_| {
+        open(store);
+        assert!(store.desktop.point.get().is_some());
+        crate::handle_escape(store);
+        assert!(store.desktop.point.get().is_none());
+        open(store);
+        store.instances.update(|list| list[0].focus_epoch += 1);
+        attach(store, 0);
+        assert!(
+            !store
+                .composer_chips
+                .with(|c| c.has_any(&canvas::live_scope_key(store)))
+        );
+        assert_eq!(store.draft.get(), "Why here?");
+    });
+}
+
+#[test]
+fn changing_destination_after_attachment_preserves_the_draft_and_blocks_delivery() {
+    let (mut h, store) = mounted();
+    let mut intents = h.with_agent(move |_| store.record_intents());
+    h.with_agent(move |_| {
+        open(store);
+        attach(store, 1);
+        let scope = canvas::live_scope_key(store);
+        store.instances.update(|list| list[0].focus_epoch += 1);
+        store.submit(false);
+        assert_eq!(store.draft.get(), "Why here?");
+        store.composer_chips.with(|c| {
+            assert!(c.has_any(&scope));
+            assert_eq!(c.reviewed_payload(store, &scope, "!pwd").unwrap(), "!pwd");
+            assert_eq!(
+                c.reviewed_payload(store, &scope, " /help").unwrap(),
+                " /help"
+            );
+            assert!(
+                c.reviewed_payload(store, &scope, "What about here?")
+                    .is_err()
+            );
+        });
+    });
+    assert!(intents.try_recv().is_err());
+}
+
+#[test]
+fn multiple_references_have_one_shared_budget_and_a_pinned_blank_environment() {
+    let (mut h, store) = mounted();
+    h.with_agent(move |_| {
+        let mut id = 0;
+        store.desktop.board.update(|b| {
+            id = b.open(
+                Target::Blank(super::super::layout::Environment::Home(None)),
+                true,
+            )
+        });
+        let scope = canvas::draft_scope_key(id);
+        open(store);
+        attach(store, 0);
+        let to = Recipient::current(store).unwrap();
+        store.composer_chips.update(|c| {
+            assert_eq!(c.references(&scope).len(), 1);
+            assert!(
+                c.add_observation(&scope, "x".repeat(16384), "extra".into(), String::new(), to)
+                    .is_err()
+            );
+            assert!(
+                c.reviewed_payload(store, &scope, "Explain")
+                    .unwrap()
+                    .contains("Frozen view")
+            );
+        });
+        store.desktop.board.update(|b| {
+            b.open(Target::Settings, false);
+        });
+        assert!(
+            store
+                .composer_chips
+                .with(|c| c.reviewed_payload(store, &scope, "Explain"))
+                .is_err()
+        );
+    });
+}
+
+// Carry a real GUI submission through the disposable Host, provider and history restore.
+pub(in crate::desktop) fn reference_probe() -> String {
+    let (mut h, store) = mounted();
+    let mut intents = h.with_agent(move |_| store.record_intents());
+    h.with_agent(move |_| {
+        open(store);
+        attach(store, 1);
+        store
+            .draft
+            .set("launch-probe: Would narrowing this reveal who changed it yesterday?".into());
+        store.submit(false);
+    });
+    let crate::worker::Intent::Submit { body, .. } = intents.try_recv().unwrap() else {
+        panic!("expected live submission")
+    };
+    assert!(body.contains("Frozen view"));
+    assert!(!body.contains("Settings"));
+    body
+}
+
+#[test]
+fn equal_measurements_reveal_different_inputs_without_attributing_history() {
+    let mut board = Board::default();
+    board.open(Target::Monitor, false);
+    board.open(Target::Settings, false);
+    for (viewport, compact, explicit) in [
+        (850., false, None),
+        (851., true, None),
+        (851., false, Some(4)),
+    ] {
+        board.viewport = viewport;
+        board.look.compact = compact;
+        board.look.gap = explicit;
+        let snapshot = choices(&board, 0., |_| true, |_| "private title".into());
+        let reference = &snapshot[1].payload;
+        let data: serde_json::Value =
+            serde_json::from_str(reference.lines().nth(1).unwrap()).unwrap();
+        assert_eq!(data["width_pt"].as_f64(), Some(4.));
+        assert_eq!(data["subject"]["compact"], compact);
+        assert_eq!(data["subject"]["configured_gap_pt"], json!(explicit));
+        assert_eq!(data["subject"]["scope"], "Board");
+        assert!(!reference.contains("private title"));
+    }
+}

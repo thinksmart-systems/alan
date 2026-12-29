@@ -237,7 +237,7 @@ impl Store {
             .unwrap_or_default();
         let body = self
             .composer_chips
-            .with_untracked(|c| c.compose_payload(&scope, &raw_body));
+            .with_untracked(|c| c.reviewed_payload(*self, &scope, &raw_body))?;
         if body.trim().is_empty() {
             return Err("Enter a question or command".into());
         }
