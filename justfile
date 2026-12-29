@@ -9,7 +9,7 @@ test:
     #!/usr/bin/env bash
     set -euo pipefail
     if command -v cargo-nextest >/dev/null 2>&1; then
-        node scripts/build_artifacts.mjs run -- cargo nextest run --locked --workspace
+        node scripts/build_artifacts.mjs run -- cargo nextest run --locked --workspace --no-tests=fail
     else
         node scripts/build_artifacts.mjs run -- cargo test --locked --workspace
     fi
@@ -182,6 +182,10 @@ build:
 # Install the standalone foreground CLI locally
 install:
     ./scripts/install-cli.sh
+
+# Install the local development CLI to ~/.local/bin/alan-dev without touching installed alan
+install-dev *args:
+    ./scripts/install-dev-cli.sh {{args}}
 
 # Validate the standalone CLI installer and archive contract
 standalone-distribution-test:
