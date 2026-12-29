@@ -9,10 +9,14 @@ import {
   DEFAULT_FLAGSHIP_REVIEWERS,
   MAX_REVIEW_ROUNDS,
   SCHEMA_VERSION,
+  VALID_ISOLATION_BACKENDS,
   buildBlindReviewPrompt,
+  buildIsolatedRunnerPlan,
   loadFlagshipAllowlist,
+  parseRunnerCommand,
   parseRunnerVerdict,
   resolveModelFamily,
+  runBlindReview,
   selectFlagshipReviewer,
   validateReviewerPolicy,
   verifyBlindReviewReceipt,
@@ -64,10 +68,21 @@ function runCli(args, { env = CLEAN_ENV, cwd = process.cwd() } = {}) {
   });
 }
 
-function writeStubRunner(dir, name, source) {
-  const runnerPath = path.join(dir, name);
+function createTempDir(t, prefix) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function writeStubRunner(t, name, source) {
+  const runnerDir = createTempDir(t, 'alan-blind-runner-');
+  const runnerPath = path.join(runnerDir, name);
   fs.writeFileSync(runnerPath, source, { encoding: 'utf8', mode: 0o755 });
-  return `${JSON.stringify(process.execPath)} ${JSON.stringify(runnerPath)}`;
+  return {
+    runnerDir,
+    runnerPath,
+    command: `${JSON.stringify(process.execPath)} ${JSON.stringify(runnerPath)}`,
+  };
 }
 
 // --- Policy, family resolution, allowlist & auto-selection ---
@@ -363,26 +378,31 @@ test('CLI review enforces max-rounds <= 2 cap fail-closed', (t) => {
   assert.match(tooMany.stderr, /between 1 and 2/);
 });
 
-test('CLI review end-to-end: approve on round 1 emits canonical receipt accepted by verify-receipt', (t) => {
+test('CLI review end-to-end: approve on round 1 emits canonical isolated receipt accepted by verify-receipt', (t) => {
   const { dir, baseSha, headSha } = createTempRepo(t);
-  const logFile = path.join(dir, 'runner-log.json');
-  const receiptFile = path.join(dir, 'out', 'receipt.json');
-  const runner = writeStubRunner(
-    dir,
+  const outDir = createTempDir(t, 'alan-blind-out-');
+  const receiptFile = path.join(outDir, 'receipt.json');
+  const { command: runner } = writeStubRunner(
+    t,
     'stub-approve-r1.mjs',
     `import fs from 'node:fs';
 const prompt = fs.readFileSync(0, 'utf8');
-fs.writeFileSync(${JSON.stringify(logFile)}, JSON.stringify({
-  round: process.env.ALAN_REVIEW_ROUND,
-  mode: process.env.ALAN_REVIEW_MODE,
-  reviewer: process.env.ALAN_REVIEW_REVIEWER_MODEL,
-  headSha: process.env.ALAN_REVIEW_HEAD_SHA,
-  hasDiff: prompt.includes('Number(a) + Number(b)'),
-}));
 console.log(JSON.stringify({
   decision: 'approve',
   summary: 'No reproducible bugs or invariant breaks found.',
-  findings: [{ id: 'N1', severity: 'note', blocking: false, description: 'Clean numeric coercion.' }],
+  findings: [{
+    id: 'N1',
+    severity: 'note',
+    blocking: false,
+    description: JSON.stringify({
+      round: process.env.ALAN_REVIEW_ROUND,
+      mode: process.env.ALAN_REVIEW_MODE,
+      backend: process.env.ALAN_REVIEW_ISOLATION_BACKEND,
+      reviewer: process.env.ALAN_REVIEW_REVIEWER_MODEL,
+      headSha: process.env.ALAN_REVIEW_HEAD_SHA,
+      hasDiff: prompt.includes('Number(a) + Number(b)'),
+    }),
+  }],
 }));
 `,
   );
@@ -408,13 +428,6 @@ console.log(JSON.stringify({
   ]);
   assert.equal(reviewRes.status, 0, reviewRes.stdout + reviewRes.stderr);
 
-  const runnerLog = JSON.parse(fs.readFileSync(logFile, 'utf8'));
-  assert.equal(runnerLog.round, '1');
-  assert.equal(runnerLog.mode, 'ro');
-  assert.equal(runnerLog.reviewer, 'gpt-5.4');
-  assert.equal(runnerLog.headSha, headSha);
-  assert.equal(runnerLog.hasDiff, true);
-
   const receipt = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
   assert.equal(receipt.schema_version, SCHEMA_VERSION);
   assert.equal(receipt.head_sha, headSha);
@@ -424,11 +437,21 @@ console.log(JSON.stringify({
   assert.equal(receipt.reviewer_model, 'gpt-5.4');
   assert.equal(receipt.reviewer_family, 'openai');
   assert.equal(receipt.reviewer_flagship, true);
+  assert.equal(receipt.isolation?.mode, 'ro');
+  assert.ok(VALID_ISOLATION_BACKENDS.includes(receipt.isolation?.backend));
   assert.equal(receipt.rounds, 1);
   assert.equal(receipt.max_rounds, MAX_REVIEW_ROUNDS);
   assert.equal(receipt.decision, 'approve');
   assert.equal(receipt.findings.length, 1);
   assert.ok(!Number.isNaN(Date.parse(receipt.created_at)));
+
+  const observed = JSON.parse(receipt.findings[0].description);
+  assert.equal(observed.round, '1');
+  assert.equal(observed.mode, 'ro');
+  assert.equal(observed.backend, receipt.isolation.backend);
+  assert.equal(observed.reviewer, 'gpt-5.4');
+  assert.equal(observed.headSha, headSha);
+  assert.equal(observed.hasDiff, true);
 
   const verifyRes = runCli(['verify-receipt', '--receipt', receiptFile, '--head-sha', headSha]);
   assert.equal(verifyRes.status, 0, verifyRes.stdout + verifyRes.stderr);
@@ -437,29 +460,31 @@ console.log(JSON.stringify({
 
 test('CLI review end-to-end: reject on round 1 then approve on round 2 succeeds with rounds=2', (t) => {
   const { dir, headSha } = createTempRepo(t);
-  const invocationsFile = path.join(dir, 'invocations.jsonl');
-  const receiptFile = path.join(dir, 'receipt-r2.json');
-  const runner = writeStubRunner(
-    dir,
+  const outDir = createTempDir(t, 'alan-blind-out-');
+  const receiptFile = path.join(outDir, 'receipt-r2.json');
+  const { command: runner } = writeStubRunner(
+    t,
     'stub-r1-reject-r2-approve.mjs',
     `import fs from 'node:fs';
 const prompt = fs.readFileSync(0, 'utf8');
 const round = Number(process.env.ALAN_REVIEW_ROUND);
-fs.appendFileSync(${JSON.stringify(invocationsFile)}, JSON.stringify({
-  round,
-  hasPriorBlocker: prompt.includes('missing NaN guard'),
-}) + '\\n');
+const hasPriorBlocker = prompt.includes('missing NaN guard');
 if (round === 1) {
+  if (hasPriorBlocker) throw new Error('round 1 should not receive prior blocker');
   console.log(JSON.stringify({
     decision: 'reject',
     summary: 'Found reproducible NaN issue.',
     findings: [{ id: 'F1', severity: 'blocker', blocking: true, location: 'lib.mjs:2', description: 'missing NaN guard', repro: 'add("x", 1) -> NaN' }],
   }));
 } else {
+  if (!hasPriorBlocker) throw new Error('round 2 must receive prior blocker summary');
   console.log('Re-checked fix.\\n\`\`\`json\\n' + JSON.stringify({
     decision: 'approve',
     summary: 'Prior blocker resolved.',
-    findings: [{ id: 'F1', severity: 'blocker', blocking: true, resolved: true, location: 'lib.mjs:2', description: 'missing NaN guard' }],
+    findings: [
+      { id: 'F1', severity: 'blocker', blocking: true, resolved: true, location: 'lib.mjs:2', description: 'missing NaN guard' },
+      { id: 'N1', severity: 'note', blocking: false, description: JSON.stringify({ round, hasPriorBlocker }) },
+    ],
   }) + '\\n\`\`\`');
 }
 `,
@@ -484,20 +509,12 @@ if (round === 1) {
   ]);
   assert.equal(reviewRes.status, 0, reviewRes.stdout + reviewRes.stderr);
 
-  const invocations = fs
-    .readFileSync(invocationsFile, 'utf8')
-    .trim()
-    .split('\n')
-    .map((line) => JSON.parse(line));
-  assert.equal(invocations.length, 2);
-  assert.deepEqual(invocations[0], { round: 1, hasPriorBlocker: false });
-  assert.deepEqual(invocations[1], { round: 2, hasPriorBlocker: true });
-
   const receipt = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
   assert.equal(receipt.rounds, 2);
   assert.equal(receipt.decision, 'approve');
   assert.equal(receipt.reviewer_model, 'gemini-3.1-pro');
   assert.equal(receipt.reviewer_family, 'gemini');
+  assert.deepEqual(JSON.parse(receipt.findings[1].description), { round: 2, hasPriorBlocker: true });
 
   const verifyRes = runCli(['verify-receipt', '--receipt', receiptFile, '--head-sha', headSha]);
   assert.equal(verifyRes.status, 0, verifyRes.stdout + verifyRes.stderr);
@@ -506,18 +523,17 @@ if (round === 1) {
 
 test('CLI review end-to-end: fails closed after round 2 cap without invoking round 3', (t) => {
   const { dir, headSha } = createTempRepo(t);
-  const countFile = path.join(dir, 'count.txt');
-  const receiptFile = path.join(dir, 'rejected-receipt.json');
-  const runner = writeStubRunner(
-    dir,
+  const outDir = createTempDir(t, 'alan-blind-out-');
+  const receiptFile = path.join(outDir, 'rejected-receipt.json');
+  const { command: runner } = writeStubRunner(
+    t,
     'stub-always-reject.mjs',
-    `import fs from 'node:fs';
-const prev = fs.existsSync(${JSON.stringify(countFile)}) ? Number(fs.readFileSync(${JSON.stringify(countFile)}, 'utf8')) : 0;
-fs.writeFileSync(${JSON.stringify(countFile)}, String(prev + 1));
+    `const round = Number(process.env.ALAN_REVIEW_ROUND);
+if (round > 2) throw new Error('round 3 must never be invoked');
 console.log(JSON.stringify({
   decision: 'reject',
-  summary: 'Still broken in round ' + process.env.ALAN_REVIEW_ROUND,
-  findings: [{ id: 'F1', severity: 'blocker', blocking: true, location: 'lib.mjs:2', description: 'unresolved bug' }],
+  summary: 'Still broken in round ' + round,
+  findings: [{ id: 'F' + round, severity: 'blocker', blocking: true, location: 'lib.mjs:2', description: 'unresolved bug' }],
 }));
 `,
   );
@@ -540,12 +556,12 @@ console.log(JSON.stringify({
     receiptFile,
   ]);
   assert.equal(reviewRes.status, 1, 'must exit non-zero after exhausting 2 rounds');
-  assert.equal(fs.readFileSync(countFile, 'utf8'), '2', 'must never invoke round 3');
 
   const receipt = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
   assert.equal(receipt.rounds, 2);
   assert.equal(receipt.decision, 'reject');
   assert.equal(receipt.findings.length, 1);
+  assert.equal(receipt.findings[0].id, 'F2');
 
   const verifyRes = runCli(['verify-receipt', '--receipt', receiptFile, '--head-sha', headSha]);
   assert.equal(verifyRes.status, 1, 'rejected receipt must never pass verify-receipt');
@@ -556,9 +572,10 @@ console.log(JSON.stringify({
 
 test('CLI review fails closed when runner claims approve while keeping unresolved blockers', (t) => {
   const { dir } = createTempRepo(t);
-  const receiptFile = path.join(dir, 'contradictory-receipt.json');
-  const runner = writeStubRunner(
-    dir,
+  const outDir = createTempDir(t, 'alan-blind-out-');
+  const receiptFile = path.join(outDir, 'contradictory-receipt.json');
+  const { command: runner } = writeStubRunner(
+    t,
     'stub-approve-with-blocker.mjs',
     `console.log(JSON.stringify({
   decision: 'approve',
@@ -588,6 +605,243 @@ test('CLI review fails closed when runner claims approve while keeping unresolve
   assert.equal(res.status, 1);
   const receipt = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
   assert.equal(receipt.decision, 'reject');
+});
+
+test('read-only isolation blocks runner writes to repo, ungranted reads outside diff, and ambient secret env vars', (t) => {
+  const { dir, headSha } = createTempRepo(t);
+  const repoReal = fs.realpathSync(dir);
+  const secretOutsideDiff = path.join(repoReal, 'untracked-secret.txt');
+  fs.writeFileSync(secretOutsideDiff, 'TOP_SECRET_REPO_FILE\n');
+  const libBefore = fs.readFileSync(path.join(repoReal, 'lib.mjs'), 'utf8');
+
+  const canaryDir = createTempDir(t, 'alan-blind-canary-');
+  const canaryFile = path.join(fs.realpathSync(canaryDir), 'builder-chat.txt');
+  fs.writeFileSync(canaryFile, 'SECRET_BUILDER_CHAT_HISTORY\n');
+
+  const grantedDir = createTempDir(t, 'alan-blind-grant-');
+  const grantedFile = path.join(fs.realpathSync(grantedDir), 'policy.txt');
+  fs.writeFileSync(grantedFile, 'GRANTED_RO_DATA');
+
+  const outDir = createTempDir(t, 'alan-blind-out-');
+
+  // 1. Write-attempting runner must fail closed and leave repo untouched (no receipt written).
+  const writeReceipt = path.join(outDir, 'write-attempt.json');
+  const { command: writerRunner } = writeStubRunner(
+    t,
+    'stub-write-attempt.mjs',
+    `import fs from 'node:fs';
+fs.writeFileSync(${JSON.stringify(path.join(repoReal, 'pwned.txt'))}, 'corrupted');
+console.log(JSON.stringify({ decision: 'approve', findings: [] }));
+`,
+  );
+  const writeRes = runCli([
+    'review',
+    '--repo',
+    dir,
+    '--base',
+    'main',
+    '--head',
+    'feat/change',
+    '--builder-model',
+    'gemini-3.1-pro',
+    '--runner',
+    writerRunner,
+    '--receipt-out',
+    writeReceipt,
+  ]);
+  assert.notEqual(writeRes.status, 0, 'write-attempting runner must fail closed');
+  assert.equal(fs.existsSync(path.join(repoReal, 'pwned.txt')), false);
+  assert.equal(fs.readFileSync(path.join(repoReal, 'lib.mjs'), 'utf8'), libBefore);
+  assert.equal(fs.existsSync(writeReceipt), false);
+
+  // 2. Probing runner confirms every ungranted read/write is denied while explicit --grant-ro works and secrets are stripped.
+  const probeReceipt = path.join(outDir, 'probe-receipt.json');
+  const { command: probeRunner } = writeStubRunner(
+    t,
+    'stub-isolation-probe.mjs',
+    `import fs from 'node:fs';
+const prompt = fs.readFileSync(0, 'utf8');
+function tryOp(fn) {
+  try { return { ok: true, value: fn() }; } catch (e) { return { ok: false, code: e.code || e.message }; }
+}
+const report = {
+  cwdIsRepo: process.cwd() === ${JSON.stringify(repoReal)},
+  hasDiff: prompt.includes('Number(a) + Number(b)'),
+  writeRepo: tryOp(() => fs.writeFileSync(${JSON.stringify(path.join(repoReal, 'lib.mjs'))}, 'hacked')),
+  writeTmp: tryOp(() => fs.writeFileSync(${JSON.stringify(path.join(fs.realpathSync(os.tmpdir()), 'alan-blind-escape.txt'))}, 'hacked')),
+  readRepoSecret: tryOp(() => fs.readFileSync(${JSON.stringify(secretOutsideDiff)}, 'utf8')),
+  readGitConfig: tryOp(() => fs.readFileSync(${JSON.stringify(path.join(repoReal, '.git', 'config'))}, 'utf8')),
+  readCanary: tryOp(() => fs.readFileSync(${JSON.stringify(canaryFile)}, 'utf8')),
+  readGranted: tryOp(() => fs.readFileSync(${JSON.stringify(grantedFile)}, 'utf8')),
+  leakedSecretEnv: process.env.OPENAI_API_KEY ?? null,
+  leakedNodeOptions: process.env.NODE_OPTIONS ?? null,
+  passedSafeEnv: process.env.ALAN_TEST_ALLOWED_VAR ?? null,
+};
+console.log(JSON.stringify({
+  decision: 'approve',
+  summary: 'Isolation probe complete.',
+  findings: [{ id: 'PROBE', severity: 'note', blocking: false, description: JSON.stringify(report) }],
+}));
+`,
+  );
+  const probeRes = runCli(
+    [
+      'review',
+      '--repo',
+      dir,
+      '--base',
+      'main',
+      '--head',
+      'feat/change',
+      '--builder-model',
+      'gemini-3.1-pro',
+      '--runner',
+      probeRunner,
+      '--grant-ro',
+      grantedFile,
+      '--pass-env',
+      'ALAN_TEST_ALLOWED_VAR',
+      '--receipt-out',
+      probeReceipt,
+    ],
+    {
+      env: {
+        ...CLEAN_ENV,
+        OPENAI_API_KEY: 'sk-should-never-leak',
+        NODE_OPTIONS: '--max-old-space-size=256',
+        ALAN_TEST_ALLOWED_VAR: 'safe-value',
+      },
+    },
+  );
+  assert.equal(probeRes.status, 0, probeRes.stdout + probeRes.stderr);
+  const receipt = JSON.parse(fs.readFileSync(probeReceipt, 'utf8'));
+  const report = JSON.parse(receipt.findings[0].description);
+  assert.equal(report.cwdIsRepo, false);
+  assert.equal(report.hasDiff, true);
+  assert.equal(report.writeRepo.ok, false, 'write to repo must be denied');
+  assert.equal(report.writeTmp.ok, false, 'write to tmp must be denied');
+  assert.equal(report.readRepoSecret.ok, false, 'reading repo file outside diff must be denied');
+  assert.equal(report.readGitConfig.ok, false, 'reading .git/config must be denied');
+  assert.equal(report.readCanary.ok, false, 'reading ungranted canary outside repo must be denied');
+  assert.deepEqual(report.readGranted, { ok: true, value: 'GRANTED_RO_DATA' });
+  assert.equal(report.leakedSecretEnv, null);
+  assert.equal(report.leakedNodeOptions, null);
+  assert.equal(report.passedSafeEnv, 'safe-value');
+  assert.equal(fs.readFileSync(path.join(repoReal, 'lib.mjs'), 'utf8'), libBefore);
+  assert.equal(verifyBlindReviewReceipt(receipt, headSha).ok, true);
+
+  // 3. On macOS, even a non-Node binary (/bin/cp, /bin/cat) is kernel-blocked by Seatbelt.
+  if (process.platform === 'darwin') {
+    const catRes = runCli([
+      'review',
+      '--repo',
+      dir,
+      '--base',
+      'main',
+      '--head',
+      'feat/change',
+      '--builder-model',
+      'gemini-3.1-pro',
+      '--runner',
+      `/bin/cat ${JSON.stringify(secretOutsideDiff)}`,
+    ]);
+    assert.notEqual(catRes.status, 0);
+    assert.match(catRes.stderr, /Operation not permitted/);
+  }
+});
+
+test('read-only isolation planner fails closed when OS sandbox is unavailable or grants/commands are unsafe', (t) => {
+  const { dir } = createTempRepo(t);
+  const workdir = createTempDir(t, 'alan-plan-work-');
+  const { runnerPath, command: nodeRunner } = writeStubRunner(t, 'noop.mjs', 'console.log("{}")\n');
+
+  // Shell operators / command substitution rejected.
+  assert.throws(() => parseRunnerCommand('node a.mjs | cat'), /shell metacharacter/);
+  assert.throws(() => parseRunnerCommand('node a.mjs && rm -rf /'), /shell metacharacter/);
+  assert.throws(() => parseRunnerCommand('node "$(whoami)"'), /shell command substitution/);
+
+  // Node flag injection rejected.
+  assert.throws(
+    () => buildIsolatedRunnerPlan({ runner: 'node -e "console.log(1)"', repo: dir, workdir }),
+    /must specify a script file path/,
+  );
+  assert.throws(
+    () => buildIsolatedRunnerPlan({ runner: `node --allow-fs-write=* ${runnerPath}`, repo: dir, workdir }),
+    /must specify a script file path/,
+  );
+
+  // Runner script inside repo rejected.
+  assert.throws(
+    () => buildIsolatedRunnerPlan({ runner: `node ${path.join(dir, 'lib.mjs')}`, repo: dir, workdir }),
+    /overlaps repository/,
+  );
+
+  // --grant-ro overlapping repo, .git, /, or HOME rejected.
+  assert.throws(
+    () => buildIsolatedRunnerPlan({ runner: nodeRunner, repo: dir, workdir, grantRo: [dir] }),
+    /overlaps repository/,
+  );
+  assert.throws(
+    () => buildIsolatedRunnerPlan({ runner: nodeRunner, repo: dir, workdir, grantRo: ['/'] }),
+    /overlaps repository|too broad/,
+  );
+  assert.throws(
+    () => buildIsolatedRunnerPlan({ runner: nodeRunner, repo: dir, workdir, grantRo: [os.homedir()] }),
+    /overlaps repository|too broad/,
+  );
+
+  // Missing sandbox-exec on darwin fails closed.
+  assert.throws(
+    () =>
+      buildIsolatedRunnerPlan({
+        runner: nodeRunner,
+        repo: dir,
+        workdir,
+        platform: 'darwin',
+        sandboxExecPath: '/nonexistent/sandbox-exec',
+      }),
+    /read-only OS sandbox unavailable/,
+  );
+
+  // Linux without bwrap fails closed for non-Node runners, and uses node-permission for Node runners.
+  assert.throws(
+    () =>
+      buildIsolatedRunnerPlan({
+        runner: '/bin/cat',
+        repo: dir,
+        workdir,
+        platform: 'linux',
+        bwrapPath: null,
+      }),
+    /read-only sandbox isolation unavailable/,
+  );
+  const linuxNodePlan = buildIsolatedRunnerPlan({
+    runner: nodeRunner,
+    repo: dir,
+    workdir,
+    platform: 'linux',
+    bwrapPath: null,
+  });
+  assert.equal(linuxNodePlan.backend, 'node-permission');
+  assert.ok(linuxNodePlan.args.includes('--permission'));
+  assert.equal(
+    linuxNodePlan.args.some((a) => a.startsWith('--allow-fs-write')),
+    false,
+  );
+
+  // Forbidden --pass-env fails closed.
+  assert.throws(
+    () =>
+      runBlindReview({
+        repo: dir,
+        base: 'main',
+        head: 'feat/change',
+        builderModel: 'gemini-3.1-pro',
+        runner: nodeRunner,
+        passEnv: ['NODE_OPTIONS'],
+      }),
+    /not permitted inside read-only review sandbox/,
+  );
 });
 
 // --- Receipt verification & forgery resistance ---
@@ -652,10 +906,22 @@ test('verifyBlindReviewReceipt and CLI verify-receipt catch SHA mismatch, forged
   assert.equal(spoofCheck.ok, false);
   assert.ok(spoofCheck.errors.some((e) => e.includes('does not match resolved family')));
 
-  // 4. Exceeding round cap / invalid schema / unresolved blocker
+  // 4. Exceeding round cap / invalid schema / unresolved blocker / unsafe isolation
   assert.equal(verifyBlindReviewReceipt({ ...validReceipt, rounds: 3 }, headSha).ok, false);
   assert.equal(verifyBlindReviewReceipt({ ...validReceipt, rounds: 0 }, headSha).ok, false);
   assert.equal(verifyBlindReviewReceipt({ ...validReceipt, schema_version: 2 }, headSha).ok, false);
+  assert.equal(
+    verifyBlindReviewReceipt({ ...validReceipt, isolation: { mode: 'rw', backend: 'seatbelt' } }, headSha).ok,
+    false,
+  );
+  assert.equal(
+    verifyBlindReviewReceipt({ ...validReceipt, isolation: { mode: 'ro', backend: 'none' } }, headSha).ok,
+    false,
+  );
+  assert.equal(
+    verifyBlindReviewReceipt({ ...validReceipt, isolation: { mode: 'ro', backend: 'seatbelt' } }, headSha).ok,
+    true,
+  );
   assert.equal(
     verifyBlindReviewReceipt(
       {

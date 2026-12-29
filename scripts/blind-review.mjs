@@ -2,6 +2,7 @@
 // Local flagship heterogeneous blind review policy, prompt builder, receipt
 // verifier, and bounded CLI runner (Phase 1.1).
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -10,6 +11,7 @@ import { parseArgs } from 'node:util';
 
 export const SCHEMA_VERSION = 1;
 export const MAX_REVIEW_ROUNDS = 2;
+export const VALID_ISOLATION_BACKENDS = Object.freeze(['seatbelt', 'bwrap', 'node-permission']);
 
 const journey = (id, name, entrypoint, contract) => Object.freeze({ id, name, entrypoint, contract });
 export const GOLDEN_JOURNEYS = Object.freeze({
@@ -385,6 +387,17 @@ export function verifyBlindReviewReceipt(receipt, expectedHeadSha, { allowlist }
   if (receipt.created_at !== undefined && (typeof receipt.created_at !== 'string' || Number.isNaN(Date.parse(receipt.created_at)))) {
     errors.push(`receipt created_at must be a valid ISO timestamp (got ${JSON.stringify(receipt.created_at)})`);
   }
+  if (receipt.isolation !== undefined) {
+    if (
+      !isPlainObject(receipt.isolation) ||
+      receipt.isolation.mode !== 'ro' ||
+      !VALID_ISOLATION_BACKENDS.includes(receipt.isolation.backend)
+    ) {
+      errors.push(
+        `receipt isolation must declare mode "ro" and an enforced backend (${VALID_ISOLATION_BACKENDS.join('|')})`,
+      );
+    }
+  }
 
   return { ok: errors.length === 0, errors, receipt: errors.length === 0 ? receipt : null };
 }
@@ -618,15 +631,445 @@ function writeJsonAtomic(filePath, data) {
   fs.renameSync(tempPath, resolved);
 }
 
-function invokeRunner({ runner, prompt, env, cwd }) {
-  const result = spawnSync('/bin/sh', ['-c', runner], {
-    cwd, env, input: prompt, encoding: 'utf8', maxBuffer: 64 * 1024 ** 2,
-  });
-  if (result.error) throw result.error;
-  if (result.status !== 0) {
-    throw new Error(`blind review runner failed (exit ${result.status}): ${(result.stderr || result.stdout || `exit code ${result.status}`).trim()}`);
+const FORBIDDEN_PASS_ENV_RE = /^(?:NODE_OPTIONS|NODE_EXTRA_CA_CERTS|GIT_|LD_|DYLD_|HOME|TMPDIR|TEMP|TMP|PWD|PATH|ALAN_REVIEW_|BASH_ENV|ENV|SHELLOPTS)$/i;
+const SHELL_OPERATOR_TOKENS = new Set(['|', '||', '&', '&&', ';', '>', '>>', '<', '<<', '2>', '2>&1', '&>']);
+
+function isSubpath(parent, child) {
+  const rel = path.relative(parent, child);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function pathsOverlap(a, b) {
+  return isSubpath(a, b) || isSubpath(b, a);
+}
+
+function assertCleanPath(p, label) {
+  if (typeof p !== 'string' || !p.trim() || /[\0\r\n]/.test(p)) {
+    throw new Error(`${label} contains invalid path characters`);
   }
-  return result.stdout;
+}
+
+export function parseRunnerCommand(command) {
+  if (typeof command !== 'string' || !command.trim()) {
+    throw new Error('runner command must be a non-empty string');
+  }
+  if (/[\0\r\n]/.test(command)) {
+    throw new Error('runner command must not contain newlines or NUL bytes');
+  }
+  const tokens = [];
+  let current = '';
+  let quote = null;
+  let hasToken = false;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else current += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') quote = null;
+      else if (ch === '\\' && i + 1 < command.length && ['"', '\\', '$', '`'].includes(command[i + 1])) {
+        current += command[++i];
+      } else if (ch === '`' || (ch === '$' && command[i + 1] === '(')) {
+        throw new Error('runner command must not use shell command substitution; pass direct executable and args');
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(current);
+        current = '';
+        hasToken = false;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < command.length) {
+      current += command[++i];
+      hasToken = true;
+      continue;
+    }
+    if (['|', '&', ';', '<', '>', '`'].includes(ch) || (ch === '$' && command[i + 1] === '(')) {
+      throw new Error(`runner command must not contain shell metacharacter "${ch}"; pass direct executable and args`);
+    }
+    current += ch;
+    hasToken = true;
+  }
+  if (quote) throw new Error('runner command has an unterminated quote');
+  if (hasToken) tokens.push(current);
+  if (!tokens.length) throw new Error('runner command must specify an executable');
+  if (tokens.some((tok) => SHELL_OPERATOR_TOKENS.has(tok))) {
+    throw new Error('runner command must not contain shell operators');
+  }
+  return tokens;
+}
+
+function resolveExecutablePath(exe, cwd, realNode) {
+  assertCleanPath(exe, 'runner executable');
+  if (exe === 'node') return realNode;
+  const candidates = [];
+  if (exe.includes('/') || path.isAbsolute(exe)) {
+    candidates.push(path.resolve(cwd, exe));
+  } else {
+    for (const dir of (process.env.PATH || '').split(path.delimiter).filter(Boolean)) {
+      candidates.push(path.join(dir, exe));
+    }
+  }
+  for (const candidate of candidates) {
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      const real = fs.realpathSync(candidate);
+      if (fs.statSync(real).isFile()) return real;
+    } catch {
+      // try next candidate
+    }
+  }
+  throw new Error(`runner executable "${exe}" not found or not executable`);
+}
+
+function resolveRepoIsolationRoots(repo) {
+  const repoReal = fs.realpathSync(path.resolve(repo));
+  let gitCommonReal = repoReal;
+  try {
+    const rawCommon = runGit(repo, ['rev-parse', '--git-common-dir']).trim();
+    if (rawCommon) gitCommonReal = fs.realpathSync(path.resolve(repoReal, rawCommon));
+  } catch {
+    // non-git or already covered by repoReal
+  }
+  return { repoReal, gitCommonReal };
+}
+
+function assertNotExposingForbiddenRoots(realTarget, label, { repoReal, gitCommonReal, homeReal }) {
+  assertCleanPath(realTarget, label);
+  if (pathsOverlap(realTarget, repoReal) || pathsOverlap(realTarget, gitCommonReal)) {
+    throw new Error(`blind review isolation violation: ${label} (${realTarget}) overlaps repository or .git`);
+  }
+  if (realTarget === '/' || (homeReal && realTarget === homeReal)) {
+    throw new Error(`blind review isolation violation: ${label} (${realTarget}) is too broad`);
+  }
+}
+
+function normalizeGrantRoPaths(grantRo, cwd, roots) {
+  const list = Array.isArray(grantRo) ? grantRo : grantRo ? [grantRo] : [];
+  const resolved = [];
+  const seen = new Set();
+  for (const raw of list) {
+    assertCleanPath(raw, '--grant-ro');
+    const abs = path.resolve(cwd, raw.trim());
+    let real;
+    try {
+      real = fs.realpathSync(abs);
+    } catch (error) {
+      throw new Error(`--grant-ro path "${raw}" does not exist: ${error.message}`);
+    }
+    assertNotExposingForbiddenRoots(real, '--grant-ro', roots);
+    if (!seen.has(real)) {
+      seen.add(real);
+      resolved.push(real);
+    }
+  }
+  return resolved;
+}
+
+let cachedBwrapPath;
+function detectWorkingBwrap() {
+  if (cachedBwrapPath !== undefined) return cachedBwrapPath;
+  for (const dir of (process.env.PATH || '/usr/bin:/bin').split(path.delimiter).filter(Boolean)) {
+    const candidate = path.join(dir, 'bwrap');
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      const probe = spawnSync(candidate, ['--ro-bind', '/', '/', '--', '/bin/true'], {
+        stdio: 'ignore',
+        timeout: 5000,
+      });
+      if (!probe.error && probe.status === 0) {
+        cachedBwrapPath = fs.realpathSync(candidate);
+        return cachedBwrapPath;
+      }
+    } catch {
+      // continue searching
+    }
+  }
+  cachedBwrapPath = null;
+  return null;
+}
+
+function safeRuntimePrefix(realExe, roots) {
+  if (path.basename(path.dirname(realExe)) !== 'bin') return null;
+  const prefix = path.dirname(path.dirname(realExe));
+  const blocked = new Set(['/', '/usr', '/bin', '/sbin', '/opt', '/var', '/tmp', '/private/tmp', '/private/var', roots.homeReal, roots.tmpReal]);
+  if (!prefix || blocked.has(prefix)) return null;
+  if (pathsOverlap(prefix, roots.repoReal) || pathsOverlap(prefix, roots.gitCommonReal)) return null;
+  if (roots.tmpReal && pathsOverlap(prefix, roots.tmpReal)) return null;
+  if (roots.homeReal && isSubpath(prefix, roots.homeReal)) return null;
+  return prefix;
+}
+
+function buildSeatbeltProfile({ workdir, realExe, runtimePrefix, scriptPath, grantRoPaths, allowNetwork, roots }) {
+  const readRules = [
+    '(literal "/")',
+    '(subpath "/usr")',
+    '(subpath "/bin")',
+    '(subpath "/System")',
+    '(subpath "/Library/Frameworks")',
+    '(subpath "/Library/Keychains")',
+    '(subpath "/private/etc")',
+    '(subpath "/etc")',
+    '(subpath "/opt/homebrew")',
+    '(literal "/dev/urandom")',
+    '(literal "/dev/random")',
+    '(literal "/dev/null")',
+    `(subpath ${JSON.stringify(workdir)})`,
+    `(literal ${JSON.stringify(realExe)})`,
+  ];
+  if (runtimePrefix) readRules.push(`(subpath ${JSON.stringify(runtimePrefix)})`);
+  if (scriptPath) readRules.push(`(literal ${JSON.stringify(scriptPath)})`);
+  for (const grant of grantRoPaths) {
+    const stat = fs.statSync(grant);
+    readRules.push(stat.isDirectory() ? `(subpath ${JSON.stringify(grant)})` : `(literal ${JSON.stringify(grant)})`);
+  }
+  const lines = [
+    '(version 1)',
+    '(deny default)',
+    '(allow process-exec process-fork sysctl-read file-read-metadata file-map-executable)',
+    '(allow signal (target self))',
+    `(allow file-read* ${readRules.join(' ')})`,
+    '(allow file-write* (literal "/dev/null"))',
+  ];
+  if (allowNetwork) {
+    lines.push(
+      '(allow network-outbound)',
+      '(allow mach-lookup (global-name "com.apple.SystemConfiguration.configd") (global-name "com.apple.TrustEvaluationAgent") (global-name "com.apple.SecurityServer") (global-name "com.apple.networkd") (global-name "com.apple.mDNSResponder"))',
+    );
+  }
+  // Last-match-wins hard deny on repository and .git common dir.
+  lines.push(`(deny file-read* file-write* (subpath ${JSON.stringify(roots.repoReal)}))`);
+  if (roots.gitCommonReal !== roots.repoReal) {
+    lines.push(`(deny file-read* file-write* (subpath ${JSON.stringify(roots.gitCommonReal)}))`);
+  }
+  return lines.join('\n');
+}
+
+function buildBwrapArgs({ workdir, realExe, runtimePrefix, scriptPath, grantRoPaths, allowNetwork, innerCommand, innerArgs }) {
+  const args = ['--die-with-parent', '--unshare-pid'];
+  if (!allowNetwork) args.push('--unshare-net');
+  for (const sysDir of ['/usr', '/lib', '/lib64', '/bin', '/sbin', '/etc']) {
+    let lstat;
+    try {
+      lstat = fs.lstatSync(sysDir);
+    } catch {
+      continue;
+    }
+    if (lstat.isSymbolicLink()) {
+      args.push('--symlink', fs.readlinkSync(sysDir), sysDir);
+    } else {
+      args.push('--ro-bind', sysDir, sysDir);
+    }
+  }
+  args.push('--proc', '/proc', '--dev', '/dev');
+  const bound = [];
+  for (const p of [runtimePrefix, realExe, scriptPath, ...grantRoPaths].filter(Boolean)) {
+    if (bound.some((existing) => isSubpath(existing, p))) continue;
+    bound.push(p);
+    args.push('--ro-bind', p, p);
+  }
+  args.push('--ro-bind', workdir, workdir, '--chdir', workdir, '--', innerCommand, ...innerArgs);
+  return args;
+}
+
+export function buildIsolatedRunnerPlan({
+  runner,
+  repo,
+  workdir,
+  grantRo = [],
+  allowNetwork = false,
+  cwd = process.cwd(),
+  platform = process.platform,
+  sandboxExecPath = '/usr/bin/sandbox-exec',
+  bwrapPath,
+} = {}) {
+  const tokens = parseRunnerCommand(runner);
+  const realNode = fs.realpathSync(process.execPath);
+  const homeReal = (() => {
+    try {
+      return fs.realpathSync(os.homedir());
+    } catch {
+      return null;
+    }
+  })();
+  const tmpReal = (() => {
+    try {
+      return fs.realpathSync(os.tmpdir());
+    } catch {
+      return null;
+    }
+  })();
+  const roots = { ...resolveRepoIsolationRoots(repo), homeReal, tmpReal };
+  const grantRoPaths = normalizeGrantRoPaths(grantRo, cwd, roots);
+  const realExe = resolveExecutablePath(tokens[0], cwd, realNode);
+  assertNotExposingForbiddenRoots(realExe, 'runner executable', roots);
+
+  const isNodeRunner = realExe === realNode;
+  let scriptPath = null;
+  let innerCommand = realExe;
+  let innerArgs = tokens.slice(1);
+
+  if (isNodeRunner) {
+    if (!tokens[1] || tokens[1].startsWith('-')) {
+      throw new Error(
+        'Node blind review runner must specify a script file path (flags such as -e/--require/--allow-fs-write are forbidden)',
+      );
+    }
+    const resolvedScript = path.resolve(cwd, tokens[1]);
+    try {
+      scriptPath = fs.realpathSync(resolvedScript);
+    } catch (error) {
+      throw new Error(`Node runner script "${tokens[1]}" not found: ${error.message}`);
+    }
+    if (!fs.statSync(scriptPath).isFile()) {
+      throw new Error(`Node runner script "${tokens[1]}" must be a regular file`);
+    }
+    assertNotExposingForbiddenRoots(scriptPath, 'runner script', roots);
+    const readGrants = [scriptPath, ...grantRoPaths];
+    innerArgs = ['--permission', ...readGrants.map((p) => `--allow-fs-read=${p}`), scriptPath, ...tokens.slice(2)];
+  }
+
+  const runtimePrefix = safeRuntimePrefix(realExe, roots);
+
+  if (platform === 'darwin') {
+    let hasSeatbelt = false;
+    try {
+      fs.accessSync(sandboxExecPath, fs.constants.X_OK);
+      hasSeatbelt = true;
+    } catch {
+      hasSeatbelt = false;
+    }
+    if (!hasSeatbelt) {
+      throw new Error(
+        `read-only OS sandbox unavailable: ${sandboxExecPath} is missing or not executable (fail-closed)`,
+      );
+    }
+    const policy = buildSeatbeltProfile({
+      workdir,
+      realExe,
+      runtimePrefix,
+      scriptPath,
+      grantRoPaths,
+      allowNetwork,
+      roots,
+    });
+    return {
+      backend: 'seatbelt',
+      command: sandboxExecPath,
+      args: ['-p', policy, innerCommand, ...innerArgs],
+      grantRoPaths,
+    };
+  }
+
+  if (platform === 'linux') {
+    const resolvedBwrap = bwrapPath !== undefined ? bwrapPath : detectWorkingBwrap();
+    if (resolvedBwrap) {
+      return {
+        backend: 'bwrap',
+        command: resolvedBwrap,
+        args: buildBwrapArgs({
+          workdir,
+          realExe,
+          runtimePrefix,
+          scriptPath,
+          grantRoPaths,
+          allowNetwork,
+          innerCommand,
+          innerArgs,
+        }),
+        grantRoPaths,
+      };
+    }
+    if (isNodeRunner) {
+      return {
+        backend: 'node-permission',
+        command: innerCommand,
+        args: innerArgs,
+        grantRoPaths,
+      };
+    }
+  }
+
+  throw new Error(
+    `read-only sandbox isolation unavailable for runner "${tokens[0]}" on ${platform}: requires /usr/bin/sandbox-exec (macOS), functional bwrap (Linux), or a Node.js script runner under --permission (fail-closed)`,
+  );
+}
+
+function buildSanitizedRunnerEnv({ workdir, reviewVars, passEnv = [] }) {
+  const env = {
+    PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
+    HOME: workdir,
+    TMPDIR: workdir,
+    OPENSSL_CONF: '/dev/null',
+    LANG: process.env.LANG || 'C.UTF-8',
+    LC_ALL: process.env.LC_ALL || 'C.UTF-8',
+    NO_COLOR: '1',
+    ...reviewVars,
+  };
+  const allowNames = Array.isArray(passEnv) ? passEnv : passEnv ? [passEnv] : [];
+  for (const rawName of allowNames) {
+    const name = String(rawName).trim();
+    if (!name) continue;
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || FORBIDDEN_PASS_ENV_RE.test(name)) {
+      throw new Error(`--pass-env "${name}" is not permitted inside read-only review sandbox`);
+    }
+    if (process.env[name] !== undefined) env[name] = process.env[name];
+  }
+  return env;
+}
+
+function invokeIsolatedRunner({ runner, repo, prompt, reviewVars, grantRo, allowNetwork, passEnv, cwd, isolationOptions }) {
+  const workdir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'alan-blind-review-ro-')));
+  try {
+    fs.chmodSync(workdir, 0o500);
+    const plan = buildIsolatedRunnerPlan({
+      runner,
+      repo,
+      workdir,
+      grantRo,
+      allowNetwork,
+      cwd,
+      ...isolationOptions,
+    });
+    const env = buildSanitizedRunnerEnv({
+      workdir,
+      reviewVars: { ...reviewVars, ALAN_REVIEW_ISOLATION_BACKEND: plan.backend },
+      passEnv,
+    });
+    const result = spawnSync(plan.command, plan.args, {
+      cwd: workdir,
+      env,
+      input: prompt,
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 ** 2,
+    });
+    if (result.error) throw result.error;
+    if (result.status !== 0) {
+      throw new Error(
+        `blind review runner failed under ${plan.backend} sandbox (exit ${result.status}): ${(result.stderr || result.stdout || `exit code ${result.status}`).trim()}`,
+      );
+    }
+    return { stdout: result.stdout, backend: plan.backend };
+  } finally {
+    try {
+      fs.chmodSync(workdir, 0o700);
+    } catch {
+      // best effort
+    }
+    fs.rmSync(workdir, { recursive: true, force: true });
+  }
 }
 
 export function runBlindReview({
@@ -642,8 +1085,12 @@ export function runBlindReview({
   runner,
   receiptOut,
   allowlist,
+  grantRo = [],
+  allowNetwork = false,
+  passEnv = [],
   dryRun = false,
   cwd = process.cwd(),
+  isolationOptions = {},
 } = {}) {
   if (!base || typeof base !== 'string') throw new Error('--base <ref> is required');
   if (!head || typeof head !== 'string') throw new Error('--head <ref> is required');
@@ -698,6 +1145,7 @@ export function runBlindReview({
   let previousFindings = [];
   let finalVerdict = null;
   let completedRounds = 0;
+  let isolationBackend = null;
 
   for (let round = 1; round <= maxRounds; round++) {
     completedRounds = round;
@@ -712,12 +1160,16 @@ export function runBlindReview({
     const prompt = buildBlindReviewPrompt({
       diff, goal: effectiveGoal, designPrinciples, journeys: journeyIds, round, maxRounds, previousFindings,
     });
-    const rawOutput = invokeRunner({
+    const runResult = invokeIsolatedRunner({
       runner: effectiveRunner,
+      repo,
       prompt,
       cwd,
-      env: {
-        ...process.env,
+      grantRo,
+      allowNetwork,
+      passEnv,
+      isolationOptions,
+      reviewVars: {
         ALAN_REVIEW_MODE: 'ro',
         ALAN_REVIEW_ROUND: String(round),
         ALAN_REVIEW_MAX_ROUNDS: String(maxRounds),
@@ -730,7 +1182,8 @@ export function runBlindReview({
         ALAN_REVIEW_JOURNEYS: journeyIds.join(','),
       },
     });
-    const verdict = parseRunnerVerdict(rawOutput);
+    isolationBackend = runResult.backend;
+    const verdict = parseRunnerVerdict(runResult.stdout);
     const unresolved = findUnresolvedBlockers(verdict.findings);
     if (verdict.decision === 'approve' && unresolved.length === 0) {
       finalVerdict = verdict;
@@ -754,6 +1207,7 @@ export function runBlindReview({
     reviewer_model: policy.reviewer_model,
     reviewer_family: policy.reviewer_family,
     reviewer_flagship: policy.reviewer_flagship,
+    isolation: { mode: 'ro', backend: isolationBackend },
     rounds: completedRounds,
     max_rounds: maxRounds,
     decision: approved ? 'approve' : 'reject',
@@ -786,6 +1240,7 @@ function printHelp() {
     '  review         --base <ref> --head <ref> --builder-model <id>',
     '                 [--reviewer-model <id>] [--goal <text>] [--journeys J1,J2]',
     '                 [--design-principles <text>] [--max-rounds 2] [--runner <cmd>]',
+    '                 [--grant-ro <path>] [--pass-env <VAR>] [--allow-network]',
     '                 [--receipt-out <path>] [--repo <path>] [--allowlist <path>] [--dry-run]',
   ].join('\n'));
 }
@@ -858,6 +1313,8 @@ function main(argv = process.argv.slice(2)) {
         'reviewer-model': { type: 'string' }, goal: { type: 'string' },
         'design-principles': { type: 'string', multiple: true }, journeys: { type: 'string' },
         'max-rounds': { type: 'string' }, runner: { type: 'string' }, 'receipt-out': { type: 'string' },
+        'grant-ro': { type: 'string', multiple: true }, 'pass-env': { type: 'string', multiple: true },
+        'allow-network': { type: 'boolean' },
         repo: { type: 'string' }, allowlist: { type: 'string' }, 'dry-run': { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
       },
@@ -870,6 +1327,7 @@ function main(argv = process.argv.slice(2)) {
       builderModel: values['builder-model'], reviewerModel: values['reviewer-model'],
       goal: values.goal, designPrinciples: values['design-principles'], journeys: values.journeys,
       maxRounds, runner: values.runner, receiptOut: values['receipt-out'],
+      grantRo: values['grant-ro'], allowNetwork: Boolean(values['allow-network']), passEnv: values['pass-env'],
       allowlist, dryRun: Boolean(values['dry-run']),
     });
     if (result.dry_run) return console.log(JSON.stringify(result, null, 2));
