@@ -610,7 +610,7 @@ fn extract_markdown_section<'a>(content: &'a str, heading: &str) -> Option<&'a s
     Some(section_tail[..next_section_offset].trim())
 }
 
-fn split_frontmatter(content: &str) -> Result<(&str, &str)> {
+pub(super) fn split_frontmatter(content: &str) -> Result<(&str, &str)> {
     let trimmed = content.trim_start();
     let remainder = trimmed
         .strip_prefix("---\n")

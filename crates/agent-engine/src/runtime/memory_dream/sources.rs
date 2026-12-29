@@ -10,7 +10,7 @@ use anyhow::Result;
 use super::{DEFAULT_QUIET_ROLLOUT_THRESHOLD, DreamState};
 use crate::rollout::{RolloutItem, RolloutRecorder, memory_store_id};
 
-fn candidate(path: &Path, store_id: &str) -> Option<crate::rollout::AgentMachineMeta> {
+pub(super) fn read_header(path: &Path) -> Option<crate::rollout::AgentMachineMeta> {
     if !path.symlink_metadata().ok()?.is_file() {
         return None;
     }
@@ -23,6 +23,11 @@ fn candidate(path: &Path, store_id: &str) -> Option<crate::rollout::AgentMachine
     let RolloutItem::AgentMachineMeta(meta) = serde_json::from_str(&header).ok()? else {
         return None;
     };
+    Some(meta)
+}
+
+fn candidate(path: &Path, store_id: &str) -> Option<crate::rollout::AgentMachineMeta> {
+    let meta = read_header(path)?;
     (meta.memory_store_id.as_deref() == Some(store_id) && !meta.rollout_id.is_empty())
         .then_some(meta)
 }

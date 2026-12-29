@@ -513,3 +513,331 @@ async fn send_prompt(shell: &alan_shell::Shell, agent: &str, prompt: &str) -> Re
     })
     .await?
 }
+
+#[tokio::test]
+async fn memory_audit_checks_original_host_recordings_without_touching_memory() -> Result<()> {
+    use std::fs;
+
+    let temp = tempfile::tempdir_in("/tmp")?;
+    let home = temp.path().join("home");
+    let a = temp.path().join("first");
+    let b = temp.path().join("second");
+    fs::create_dir_all(home.join("runtime"))?;
+    fs::create_dir_all(&a)?;
+    fs::create_dir_all(&b)?;
+    let system = system_for(&home)?;
+    let projects = system.memory_stores()?.join("project");
+    let recordings = system.agent_runtime()?.rollouts;
+    let listener = model(&home, &a).await?;
+    let mut keys = vec![];
+    let mut sources = vec![];
+    for (dir, reader) in [(&a, "review"), (&b, "foreign")] {
+        let binding: Value =
+            serde_json::from_str(&alan(&home, dir, &["project", "bind", "--json"]).await?)?;
+        let key = binding["project_key"].as_str().context("missing binding")?;
+        keys.push(key.to_owned());
+        let task = alan(&home, dir, &["--isolated", "-p", ROOT_TASK]);
+        run(&listener, reader, true, "root finished", task).await?;
+        // Each invocation leaves one writable Root recording. Children may have
+        // read access but must never be assumed to own that store.
+        let mut new = vec![];
+        for entry in fs::read_dir(&recordings)? {
+            let path = entry?.path();
+            if path.extension().is_none_or(|ext| ext != "jsonl") {
+                continue;
+            }
+            let text = fs::read_to_string(&path)?;
+            let header: Value =
+                serde_json::from_str(text.lines().next().context("empty recording")?)?;
+            if header["memory_store_id"].is_string() {
+                let id = header["rollout_id"]
+                    .as_str()
+                    .context("missing id")?
+                    .to_owned();
+                if !sources.contains(&id) {
+                    new.push(id);
+                }
+            }
+        }
+        ensure!(
+            new.len() == 1,
+            "expected one writable recording for {reader}, found {}",
+            new.len()
+        );
+        sources.extend(new);
+    }
+
+    let domain = format!("project:{}", keys[0]);
+    let target = projects.join(&keys[0]);
+    let topic = target.join("topics/team/mixed.md");
+    fs::create_dir_all(topic.parent().context("topics")?)?;
+    let missing = uuid::Uuid::new_v4();
+    let text = format!(
+        "---\nsource_rollouts: [{}, \"rollout://{}\", {}, \"../../foreign-path\"]\n---\n{DECISION}\n",
+        sources[0], sources[1], missing,
+    );
+    fs::write(&topic, &text)?;
+    // Simulate an old cross-store handoff with actual Host output. The quoted
+    // second header and its ID in the body must not count as a second citation.
+    let latest = target.join("handoffs/LATEST.md");
+    let original = fs::read_to_string(&latest)?;
+    let other = fs::read_to_string(projects.join(&keys[1]).join("handoffs/LATEST.md"))?;
+    fs::write(&latest, format!("{other}\n{original}"))?;
+    fs::write(target.join("episodic/misleading.md"), &other)?;
+    let state = target.join(".dream-state.json");
+    let history = json!({"processed_rollout_ids": [&sources[1], missing]}).to_string();
+    fs::write(&state, &history)?;
+    let before = snapshot_store(&projects)?;
+    let rollouts_before = snapshot_store(&recordings)?;
+    // The explicitly selected domain is independent of the invoking cwd.
+    let output = alan(
+        &home,
+        &b,
+        &["memory", "audit", "--domain", &domain, "--json"],
+    )
+    .await?;
+    let human = alan(&home, &b, &["memory", "audit", "--domain", &domain]).await?;
+    for private in [
+        DECISION,
+        &keys[1],
+        &sources[1],
+        "foreign-path",
+        "System Store",
+        "second/",
+    ] {
+        ensure!(
+            !output.contains(private) && !human.contains(private),
+            "audit leaked private data"
+        );
+    }
+    let report: Value = serde_json::from_str(&output)?;
+    assert_eq!(report["domain"], domain);
+    assert_eq!(report["store_exists"], true);
+    let entries = report["findings"].as_array().context("missing findings")?;
+    let mixed: Vec<_> = entries
+        .iter()
+        .filter(|row| row["relative_path"] == "topics/team/mixed.md")
+        .collect();
+    assert_eq!(mixed.len(), 4, "{output}");
+    assert_eq!(mixed[0]["classification"], "same_store");
+    assert_eq!(mixed[1]["classification"], "foreign_store");
+    assert_eq!(mixed[1]["source_index"], 2);
+    assert_eq!(mixed[2]["reason"], "recording_unavailable");
+    assert_eq!(mixed[3]["reason"], "invalid_reference");
+    assert!(human.contains("topics/team/mixed.md#2  foreign_store"));
+    let handoffs: Vec<_> = entries
+        .iter()
+        .filter(|r| r["relative_path"] == "handoffs/LATEST.md")
+        .collect();
+    assert_eq!(handoffs.len(), 1, "{output}");
+    assert_eq!(handoffs[0]["classification"], "foreign_store");
+    assert!(
+        entries.iter().any(|r| r["relative_path"]
+            .as_str()
+            .is_some_and(|p| p.starts_with("episodic/"))
+            && r["classification"] == "same_store"),
+        "{output}"
+    );
+    assert!(entries.iter().any(
+        |r| r["relative_path"] == "episodic/misleading.md" && r["classification"] == "unknown"
+    ));
+    assert!(entries.iter().any(|r| r["reason"] == "daily_log"
+        && r["classification"] == "unknown"
+        && r.get("source_index").is_none()));
+    assert!(
+        entries
+            .iter()
+            .any(|row| row["relative_path"] == "memory-proposals.json"
+                && row["reason"] == "unscoped_recording"),
+        "{output}"
+    );
+    assert_eq!(report["citations"]["foreign_store"], 2);
+    assert_eq!(
+        report["dream_history"],
+        json!({"same_store":0,"foreign_store":1,"unknown":1})
+    );
+
+    let absent: Value = serde_json::from_str(
+        &alan(
+            &home,
+            &a,
+            &["memory", "audit", "--domain", "project:missing", "--json"],
+        )
+        .await?,
+    )?;
+    assert_eq!(absent["store_exists"], false);
+    assert!(!projects.join("missing").exists());
+    assert_eq!(snapshot_store(&projects)?, before);
+    assert_eq!(snapshot_store(&recordings)?, rollouts_before);
+    Ok(())
+}
+
+fn snapshot_store(
+    root: &Path,
+) -> Result<std::collections::BTreeMap<std::path::PathBuf, (std::time::SystemTime, u64)>> {
+    let mut all = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(root)? {
+        let path = entry?.path();
+        let meta = path.symlink_metadata()?;
+        if meta.is_dir() {
+            all.extend(snapshot_store(&path)?);
+        }
+        all.insert(path, (meta.modified()?, meta.len()));
+    }
+    Ok(all)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn memory_audit_does_not_infer_missing_or_ambiguous_ownership() -> Result<()> {
+    use std::{fs, os::unix::fs::symlink};
+    use uuid::Uuid;
+
+    let temp = tempfile::tempdir_in("/tmp")?;
+    let home = temp.path();
+    fs::create_dir_all(home.join("runtime"))?;
+    let system = system_for(home)?;
+    let domain = "project:one";
+    let stores = system.memory_stores()?;
+    let target = stores.join("project/one");
+    let topics = target.join("topics");
+    let rollouts = system.agent_runtime()?.rollouts;
+    fs::create_dir_all(&topics)?;
+    fs::create_dir_all(&rollouts)?;
+
+    let header = |id: Uuid, store: Option<&str>| {
+        json!({
+            "type":"agent_machine_meta", "rollout_id":id, "process_path":"/agent/root",
+            "started_at":"2026-12-01T00:00:00Z", "cwd":"/unrelated/private/project",
+            "model":"fake", "memory_store_id":store,
+        })
+    };
+    let [legacy, duplicate, invalid, busy, linked, corrupt, foreign] =
+        std::array::from_fn(|_| Uuid::new_v4());
+    let other = "a".repeat(64);
+    fs::write(
+        rollouts.join("legacy.jsonl"),
+        format!(
+            "{}\n{}\n",
+            header(legacy, None),
+            header(legacy, Some(&other))
+        ),
+    )?;
+    fs::write(
+        rollouts.join("one.jsonl"),
+        header(duplicate, Some(&other)).to_string(),
+    )?;
+    fs::write(
+        rollouts.join("two.jsonl"),
+        header(duplicate, None).to_string(),
+    )?;
+    fs::write(
+        rollouts.join("invalid.jsonl"),
+        header(invalid, Some("bad")).to_string(),
+    )?;
+    let live = rollouts.join("live.jsonl");
+    fs::write(&live, header(busy, Some(&other)).to_string())?;
+    let lock = fs::File::open(live)?;
+    lock.try_lock()?;
+    let external = home.join("external.jsonl");
+    fs::write(&external, header(linked, Some(&other)).to_string())?;
+    symlink(&external, rollouts.join("linked.jsonl"))?;
+    fs::write(
+        rollouts.join(format!("{corrupt}.jsonl")),
+        format!("corrupt\n{}", header(corrupt, Some(&other))),
+    )?;
+    fs::write(
+        rollouts.join("finished.jsonl"),
+        header(foreign, Some(&other)).to_string(),
+    )?;
+
+    let sources = [legacy, duplicate, invalid, busy, linked, corrupt, foreign];
+    fs::write(
+        topics.join("project-summary-active.json"),
+        json!({
+            "source_rollouts":sources, "revision_history":[{"source_rollouts":[foreign]}]
+        })
+        .to_string(),
+    )?;
+    fs::write(
+        topics.join("project-summary-deleted.json"),
+        json!({
+            "deleted":true, "source_rollouts":[foreign]
+        })
+        .to_string(),
+    )?;
+    fs::write(
+        topics.join("uncited.md"),
+        format!("Only a body mention of rollout://{foreign}"),
+    )?;
+    symlink(&external, topics.join("external.md"))?;
+    // Traversal must ignore linked subtrees, including cycles below nested topics.
+    fs::create_dir(topics.join("team"))?;
+    symlink(&target, topics.join("team/cycle"))?;
+    let reflections = target.join("proposals/reflections");
+    fs::create_dir_all(&reflections)?;
+    fs::write(
+        reflections.join("one.json"),
+        json!({"evidence_rollouts": [legacy]}).to_string(),
+    )?;
+    let args = ["memory", "audit", "--domain", domain, "--json"];
+    let report: Value = serde_json::from_str(&alan(home, home, &args).await?)?;
+    let rows = report["findings"].as_array().context("missing findings")?;
+    assert_eq!(report["total"], 9, "{report}");
+    assert_eq!(
+        report["citations"],
+        json!({"same_store":0,"foreign_store":1,"unknown":8})
+    );
+    assert_eq!(rows[0]["relative_path"], "proposals/reflections/one.json");
+    let reasons: Vec<_> = rows.iter().map(|row| row["reason"].as_str()).collect();
+    assert_eq!(
+        reasons,
+        [
+            "unscoped_recording",
+            "unscoped_recording",
+            "ambiguous_recording",
+            "invalid_store_id",
+            "recording_unavailable",
+            "recording_unavailable",
+            "recording_unavailable",
+            "different_store_id",
+            "no_citation",
+        ]
+        .map(Some)
+    );
+    let page: Value = serde_json::from_str(
+        &alan(
+            home,
+            home,
+            &[
+                "memory", "audit", "--domain", domain, "--json", "--limit", "1", "--offset", "7",
+            ],
+        )
+        .await?,
+    )?;
+    assert_eq!(page["total"], report["total"]);
+    assert_eq!(page["citations"], report["citations"]);
+    assert_eq!(page["findings"], json!([rows[7]]));
+    ensure!(!report.to_string().contains("private/project"));
+    symlink(&target, stores.join("project/linked"))?;
+    for invalid_domain in ["project:linked", "all", "project:../one"] {
+        let result = command(home, home)
+            .args(["memory", "audit", "--domain", invalid_domain, "--json"])
+            .output()
+            .await?;
+        ensure!(
+            !result.status.success(),
+            "accepted unsafe domain {invalid_domain}"
+        );
+    }
+    Ok(())
+}
+
+fn system_for(home: &Path) -> Result<alan_os_host::SystemStorePaths> {
+    let data = home.join(if cfg!(target_os = "macos") {
+        "Library/Application Support"
+    } else {
+        "data"
+    });
+    alan_os_host::SystemStorePaths::from_data_dir(&data)
+}
