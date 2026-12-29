@@ -1039,3 +1039,55 @@ test('CLI review uses merge-base diff for diverged main and fails closed when ba
   ]);
   assert.notEqual(unrelated.status, 0, 'must fail closed when base and head have no common merge-base');
 });
+
+test('just blind-review preserves multiword argument boundaries (goal, runner, spaced paths)', (t) => {
+  const repoRoot = fileURLToPath(new URL('../', import.meta.url));
+  const justProbe = spawnSync('just', ['--version'], { env: CLEAN_ENV, encoding: 'utf8' });
+  if (justProbe.error || justProbe.status !== 0) {
+    t.skip('just CLI not installed in environment');
+    return;
+  }
+  const { dir, headSha } = createTempRepo(t);
+  const spacedDir = path.join(createTempDir(t, 'alan-blind-just-'), 'dir with spaces');
+  fs.mkdirSync(spacedDir, { recursive: true });
+  const stubPath = path.join(spacedDir, 'stub runner.mjs');
+  fs.writeFileSync(
+    stubPath,
+    `import fs from 'node:fs';
+const prompt = fs.readFileSync(0, 'utf8');
+if (!prompt.includes('Preserve multiword goal text')) throw new Error('missing multiword goal');
+console.log(JSON.stringify({ decision: 'approve', summary: 'ok', findings: [] }));
+`,
+    { encoding: 'utf8', mode: 0o755 },
+  );
+  const outDir = createTempDir(t, 'alan-blind-just-out-');
+  const receiptFile = path.join(outDir, 'receipt with space.json');
+  const runnerCmd = `${JSON.stringify(process.execPath)} ${JSON.stringify(stubPath)}`;
+
+  const res = spawnSync(
+    'just',
+    [
+      'blind-review',
+      'review',
+      '--repo',
+      dir,
+      '--base',
+      'main',
+      '--head',
+      'feat/change',
+      '--builder-model',
+      'gemini-3.1-pro',
+      '--goal',
+      'Preserve multiword goal text',
+      '--runner',
+      runnerCmd,
+      '--receipt-out',
+      receiptFile,
+    ],
+    { cwd: repoRoot, env: CLEAN_ENV, encoding: 'utf8' },
+  );
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const receipt = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
+  assert.equal(receipt.decision, 'approve');
+  assert.equal(receipt.head_sha, headSha);
+});
