@@ -134,7 +134,8 @@ test('daily-eval-promote.yml enforces no-op short-circuit, green cross-OS push C
   assert.match(text, /\.workflow_run\.head_branch == "main"/);
   assert.match(text, /unzip -j -q -o "\$work\/receipt\.zip" eval-receipt\.json/);
   assert.match(text, /node scripts\/run-eval-scorecard\.mjs verify-receipt/);
-  // Exact-SHA signed beta download + SHA-256 verification + live provider config wiring
+  // Exact-SHA signed beta download + full git history for fixture extraction + live provider config wiring
+  assert.match(text, /ref:\s*\$\{\{\s*needs\.prepare\.outputs\.candidate_sha\s*\}\}\n\s+fetch-depth:\s*0/);
   assert.match(text, /actual_sha="\$\(shasum -a 256/);
   assert.match(text, /ALAN_EVAL_API_URL:\s*\$\{\{\s*vars\.ALAN_EVAL_API_URL\s*\}\}/);
   assert.match(text, /ALAN_EVAL_MODEL:\s*\$\{\{\s*vars\.ALAN_EVAL_MODEL\s*\}\}/);

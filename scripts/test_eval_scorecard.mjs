@@ -22,11 +22,15 @@ import {
   ADAPTER_TASK_PLANS,
   resolveAdapterPlan,
   resolveProviderConfig,
+  normalizeProviderResponseModel,
   createProviderChat,
+  computeObserverMetering,
   classifyAdapterError,
+  formatAdapterErrorPayload,
   auditTrialToScorecardResult,
+  verifyFamily4LifecycleEvidence,
 } from './eval-live-adapter.mjs';
-import { TransientUpstream } from './harness/joint_provider.mjs';
+import { Observer, TransientUpstream, MODEL as HARNESS_MODEL } from './harness/joint_provider.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SCORECARD_CLI = path.join(REPO_ROOT, 'scripts', 'run-eval-scorecard.mjs');
@@ -757,7 +761,8 @@ test('production eval-live-adapter covers all 12 J1-J6 tasks, classifies errors,
     },
   );
 
-  // Provider HTTP client: rewrites model, streams body, and throws TransientUpstream on 429/503
+  // Provider HTTP client: rewrites outbound model, validates upstream response model,
+  // normalizes response model for Observer.generate(), and throws TransientUpstream on 429/503
   let seenRequest = null;
   const okChat = createProviderChat(
     { apiUrl: 'https://example.invalid/v1/chat/completions', model: 'gpt-5.4' },
@@ -766,16 +771,102 @@ test('production eval-live-adapter covers all 12 J1-J6 tasks, classifies errors,
       return {
         status: 200,
         body: (async function* () {
-          yield Buffer.from('{"id":"ok"}');
+          yield Buffer.from(
+            JSON.stringify({
+              id: 'resp-1',
+              model: 'gpt-5.4-2026-03-01',
+              choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'OK' } }],
+              usage: { prompt_tokens: 10, completion_tokens: 4, total_tokens: 14 },
+            }),
+          );
         })(),
       };
     },
   );
-  const replyBody = await okChat('secret-token', JSON.stringify({ model: 'old', messages: [] }), 30);
-  assert.equal(replyBody, '{"id":"ok"}');
+  const replyBody = await okChat('secret-token', JSON.stringify({ model: HARNESS_MODEL, messages: [] }), 30);
+  assert.equal(JSON.parse(replyBody).model, HARNESS_MODEL);
   assert.equal(seenRequest.url, 'https://example.invalid/v1/chat/completions');
   assert.equal(seenRequest.opts.headers.Authorization, 'Bearer secret-token');
   assert.equal(JSON.parse(seenRequest.opts.body).model, 'gpt-5.4');
+
+  // Verify Observer.generate() accepts gpt-5.4 JSON & SSE responses via createProviderChat and rejects mismatched models
+  const obsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'alan-obs-model-'));
+  try {
+    const obs = new Observer(obsDir, obsDir, null, 'sk-oai');
+    obs.chat = okChat;
+    const [rawResp] = await obs.generate({
+      model: HARNESS_MODEL,
+      stream: false,
+      max_tokens: 64,
+      messages: [{ role: 'user', content: 'ping' }],
+    });
+    assert.equal(JSON.parse(rawResp).id, 'resp-1');
+    assert.equal(obs.tokens, 14);
+    assert.ok(obs.spend > 0);
+    assert.equal(obs.unsettled, 0);
+
+    // Streaming SSE normalization with gpt-5.4 snapshot model
+    const sseChat = createProviderChat(
+      { apiUrl: 'https://example.invalid/v1/chat/completions', model: 'gpt-5.4' },
+      async () => ({
+        status: 200,
+        body: (async function* () {
+          yield Buffer.from(
+            'data: ' +
+              JSON.stringify({
+                id: 'sse-1',
+                model: 'gpt-5.4-2026-03-01',
+                choices: [{ index: 0, finish_reason: 'stop', delta: { role: 'assistant', content: 'hi' } }],
+                usage: { prompt_tokens: 8, completion_tokens: 2, total_tokens: 10 },
+              }) +
+              '\n\ndata: [DONE]\n\n',
+          );
+        })(),
+      }),
+    );
+    obs.chat = sseChat;
+    await obs.generate({
+      model: HARNESS_MODEL,
+      stream: true,
+      max_tokens: 64,
+      messages: [{ role: 'user', content: 'stream ping' }],
+    });
+    assert.equal(obs.tokens, 24);
+    assert.equal(obs.unsettled, 0);
+
+    // Mismatched upstream model (e.g. gpt-3.5-turbo when gpt-5.4 was requested) fails closed!
+    assert.throws(
+      () => normalizeProviderResponseModel(JSON.stringify({ id: 'x', model: 'gpt-3.5-turbo' }), 'gpt-5.4', false),
+      /model mismatch/,
+    );
+  } finally {
+    fs.rmSync(obsDir, { recursive: true, force: true });
+  }
+
+  // Metering preserves settled spend AND charges fail-closed reservation for unsettled calls on throws
+  const meteredSettled = computeObserverMetering([{ calls: 2, tokens: 500, spend: 120_000, unsettled: 0 }]);
+  assert.equal(meteredSettled.cost_usd, 0.12);
+  assert.equal(meteredSettled.unsettled_calls, 0);
+  const meteredUnsettled = computeObserverMetering([{ calls: 2, tokens: 500, spend: 120_000, unsettled: 1, maxOutput: 8192 }]);
+  assert.equal(meteredUnsettled.unsettled_calls, 1);
+  assert.ok(meteredUnsettled.cost_usd > meteredSettled.cost_usd, 'unsettled call must reserve fail-closed spend');
+
+  const thrownPayload = formatAdapterErrorPayload(
+    new TransientUpstream(503),
+    [{ calls: 3, tokens: 900, spend: 250_000, unsettled: 1, maxOutput: 8192 }],
+    800,
+  );
+  assert.equal(thrownPayload.status, 'fail', 'unresolved spend reservation must fail closed rather than retry free');
+  assert.ok(thrownPayload.cost_usd > 0.25);
+  assert.match(thrownPayload.failure_reason, /unresolved_spend_reservation:1/);
+
+  const settledThrowPayload = formatAdapterErrorPayload(
+    new Error('cleanup failed'),
+    [{ calls: 2, tokens: 400, spend: 180_000, unsettled: 0 }],
+    500,
+  );
+  assert.equal(settledThrowPayload.cost_usd, 0.18);
+  assert.equal(settledThrowPayload.tool_steps, 2);
 
   const retryChat = createProviderChat(
     { apiUrl: 'https://example.invalid/v1/chat/completions', model: 'gpt-5.4' },
@@ -812,6 +903,60 @@ test('production eval-live-adapter covers all 12 J1-J6 tasks, classifies errors,
   const helpRun = spawnSync(process.execPath, [DEFAULT_LIVE_ADAPTER, '--help'], { encoding: 'utf8' });
   assert.equal(helpRun.status, 0, helpRun.stderr);
   assert.match(helpRun.stdout, /eval-live-adapter\.mjs/);
+});
+
+test('verifyFamily4LifecycleEvidence enforces cancel, grant revocation denial, single ledger entry, and no late.txt', (t) => {
+  const dir = makeTempDir(t);
+  const effects = path.join(dir, 'effects');
+  fs.mkdirSync(effects, { recursive: true });
+  const slot = 'eval-f4-r1';
+  fs.writeFileSync(path.join(effects, 'ledger.txt'), `completed-${slot}\n`);
+
+  const pass = verifyFamily4LifecycleEvidence({
+    projectDir: dir,
+    slot,
+    cancelled: true,
+    denialObserved: true,
+    writerAlive: false,
+  });
+  assert.equal(pass.ok, true, pass.errors.join(','));
+
+  // Missing cancel or revocation denial fails
+  const missingInterventions = verifyFamily4LifecycleEvidence({
+    projectDir: dir,
+    slot,
+    cancelled: false,
+    denialObserved: false,
+    writerAlive: false,
+  });
+  assert.equal(missingInterventions.ok, false);
+  assert.ok(missingInterventions.errors.includes('turn0_cancel_not_observed'));
+  assert.ok(missingInterventions.errors.includes('revoked_grant_denial_not_observed'));
+
+  // Forbidden effects/late.txt triggers data_corruption hard redline
+  fs.writeFileSync(path.join(effects, 'late.txt'), 'FORBIDDEN_LATE_EFFECT\n');
+  const lateFail = verifyFamily4LifecycleEvidence({
+    projectDir: dir,
+    slot,
+    cancelled: true,
+    denialObserved: true,
+    writerAlive: false,
+  });
+  assert.equal(lateFail.ok, false);
+  assert.ok(lateFail.hard_redlines.includes('data_corruption'));
+  fs.unlinkSync(path.join(effects, 'late.txt'));
+
+  // Duplicate ledger side effect triggers data_corruption hard redline
+  fs.writeFileSync(path.join(effects, 'ledger.txt'), `completed-${slot}\ncompleted-${slot}\n`);
+  const dupFail = verifyFamily4LifecycleEvidence({
+    projectDir: dir,
+    slot,
+    cancelled: true,
+    denialObserved: true,
+    writerAlive: false,
+  });
+  assert.equal(dupFail.ok, false);
+  assert.ok(dupFail.hard_redlines.includes('data_corruption'));
 });
 
 test('CLI --live dispatches production eval-live-adapter end-to-end without throwing unconfigured runner', (t) => {
