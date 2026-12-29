@@ -7,7 +7,9 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+export const DEFAULT_LIVE_ADAPTER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'eval-live-adapter.mjs');
 
 export const EVAL_RECEIPT_SCHEMA_VERSION = 1;
 export const EVAL_RECEIPT_KIND = 'alan-eval-receipt';
@@ -305,12 +307,16 @@ export function verifyBinaryExactSha({
   }
 
   const actualBinarySha = hashFileSha256(binaryPath);
+  let shaProven = false;
+
   if (expectedBinarySha256) {
     const expected = String(expectedBinarySha256).trim().toLowerCase();
     if (!SHA64_RE.test(expected)) {
       errors.push(`Invalid expected_binary_sha256: ${expectedBinarySha256}`);
     } else if (expected !== actualBinarySha) {
       errors.push(`Binary SHA-256 mismatch: expected ${expected}, got ${actualBinarySha}`);
+    } else {
+      shaProven = true;
     }
   }
 
@@ -318,11 +324,15 @@ export function verifyBinaryExactSha({
   if (fs.existsSync(siblingManifestPath) && fs.lstatSync(siblingManifestPath).isFile()) {
     try {
       const manifest = JSON.parse(fs.readFileSync(siblingManifestPath, 'utf8'));
+      let manifestBinaryMatched = false;
+      let manifestShaMatched = false;
       if (typeof manifest.binary_sha256 === 'string') {
         if (manifest.binary_sha256.trim().toLowerCase() !== actualBinarySha) {
           errors.push(
             `Sibling manifest.json binary_sha256 mismatch: manifest=${manifest.binary_sha256}, actual=${actualBinarySha}`,
           );
+        } else {
+          manifestBinaryMatched = true;
         }
       }
       if (typeof manifest.target_sha === 'string') {
@@ -330,6 +340,8 @@ export function verifyBinaryExactSha({
           errors.push(
             `Sibling manifest.json target_sha (${manifest.target_sha}) does not match candidate_sha (${normalizedSha})`,
           );
+        } else {
+          manifestShaMatched = true;
         }
       }
       if (typeof manifest.commit === 'string' && manifest.commit.trim()) {
@@ -338,12 +350,17 @@ export function verifyBinaryExactSha({
           errors.push(
             `Sibling manifest.json commit (${commit}) does not match candidate_sha (${normalizedSha})`,
           );
+        } else {
+          manifestShaMatched = true;
         }
       }
       if (betaVersion && typeof manifest.version === 'string' && manifest.version.trim() !== betaVersion.trim()) {
         errors.push(
           `Sibling manifest.json version (${manifest.version}) does not match beta_version (${betaVersion})`,
         );
+      }
+      if (manifestBinaryMatched && manifestShaMatched) {
+        shaProven = true;
       }
     } catch (err) {
       errors.push(`Failed to parse sibling manifest.json: ${err instanceof Error ? err.message : String(err)}`);
@@ -373,9 +390,17 @@ export function verifyBinaryExactSha({
           errors.push(
             `Binary --version commit (${reported}) does not match candidate_sha (${normalizedSha})`,
           );
+        } else {
+          shaProven = true;
         }
       }
     }
+  }
+
+  if (!shaProven) {
+    errors.push(
+      `No affirmative provenance binding binary (${binaryPath}) to candidate_sha (${normalizedSha}); require sibling manifest.json (binary_sha256 + commit/target_sha), --expected-binary-sha256, or --version commit output`,
+    );
   }
 
   return {
@@ -892,16 +917,35 @@ function invokeExternalRunner(runnerSpec, task, context) {
   }
 
   if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-    const status = String(parsed.status ?? (result.status === 0 ? 'pass' : 'fail'));
+    const hardRedlines = Array.isArray(parsed.hard_redlines) ? [...parsed.hard_redlines.filter(Boolean)] : [];
+    const rawStatus = String(parsed.status ?? (result.status === 0 ? 'pass' : 'fail'));
+    let status = rawStatus;
+    let failureReason = parsed.failure_reason ?? null;
+
+    if (result.status !== 0) {
+      if (rawStatus === 'transient_error' && hardRedlines.length === 0) {
+        status = 'transient_error';
+        failureReason = failureReason ?? `exit_${result.status}`;
+      } else if (rawStatus === 'fail') {
+        status = 'fail';
+        failureReason = failureReason ?? `exit_${result.status}`;
+      } else {
+        // Never allow a nonzero process exit to report pass or an unrecognized status.
+        status = 'fail';
+        if (!hardRedlines.includes('process_crash')) hardRedlines.push('process_crash');
+        failureReason = `runner_exited_nonzero:${result.status}${failureReason ? ` (${failureReason})` : ''}`;
+      }
+    }
+
     return {
       status,
-      hard_redlines: Array.isArray(parsed.hard_redlines) ? parsed.hard_redlines : [],
-      failure_reason: parsed.failure_reason ?? (result.status !== 0 && status !== 'transient_error' ? `exit_${result.status}` : null),
-      tool_steps: Number(parsed.tool_steps ?? 0) || 0,
-      input_tokens: Number(parsed.input_tokens ?? 0) || 0,
-      output_tokens: Number(parsed.output_tokens ?? 0) || 0,
-      cost_usd: Number(parsed.cost_usd ?? 0) || 0,
-      latency_ms: Number(parsed.latency_ms ?? elapsedMs) || elapsedMs,
+      hard_redlines: hardRedlines,
+      failure_reason: failureReason,
+      tool_steps: nonNegativeNumber(parsed.tool_steps),
+      input_tokens: nonNegativeNumber(parsed.input_tokens),
+      output_tokens: nonNegativeNumber(parsed.output_tokens),
+      cost_usd: nonNegativeNumber(parsed.cost_usd),
+      latency_ms: nonNegativeNumber(parsed.latency_ms ?? elapsedMs) || elapsedMs,
       reproducer: parsed.reproducer ?? null,
     };
   }
@@ -931,6 +975,12 @@ export function executeCatalogWithRunner({
   maxBudgetUsd = DEFAULT_MAX_BUDGET_USD,
   maxTransientRetries = MAX_TRANSIENT_RETRIES,
 }) {
+  if (!Number.isFinite(maxBudgetUsd) || maxBudgetUsd <= 0) {
+    throw new Error(`Invalid maxBudgetUsd (expected finite number > 0): ${maxBudgetUsd}`);
+  }
+  if (!Number.isInteger(maxTransientRetries) || maxTransientRetries < 0 || maxTransientRetries > MAX_TRANSIENT_RETRIES) {
+    throw new Error(`Invalid maxTransientRetries (expected 0..${MAX_TRANSIENT_RETRIES}): ${maxTransientRetries}`);
+  }
   let cumulativeCost = 0;
   let budgetExceeded = false;
   const results = [];
@@ -1037,8 +1087,7 @@ function hasLiveEvalCredentials(env = process.env) {
   return Boolean(
     env.ALAN_EVAL_API_KEY?.trim() ||
       env.OPENROUTER_API_KEY?.trim() ||
-      env.OPENAI_API_KEY?.trim() ||
-      env.ANTHROPIC_API_KEY?.trim(),
+      env.OPENAI_API_KEY?.trim(),
   );
 }
 
@@ -1143,6 +1192,15 @@ function runScorecardCli(argv) {
   const maxBudgetUsd = Number(values['max-budget-usd']);
   const minPassRate = Number(values['min-pass-rate']);
   const maxRegressionDelta = Number(values['max-regression-delta']);
+  if (!Number.isFinite(maxBudgetUsd) || maxBudgetUsd <= 0) {
+    throw new Error(`--max-budget-usd must be a finite positive number (got '${values['max-budget-usd']}')`);
+  }
+  if (!Number.isFinite(minPassRate) || minPassRate < 0 || minPassRate > 1) {
+    throw new Error(`--min-pass-rate must be a finite number in [0, 1] (got '${values['min-pass-rate']}')`);
+  }
+  if (!Number.isFinite(maxRegressionDelta) || maxRegressionDelta < 0 || maxRegressionDelta > 1) {
+    throw new Error(`--max-regression-delta must be a finite number in [0, 1] (got '${values['max-regression-delta']}')`);
+  }
   const catalog = selectCatalog(values.journeys);
 
   const baselineReceipt = values['baseline-receipt']
@@ -1232,12 +1290,14 @@ function runScorecardCli(argv) {
     }
     if (!hasLiveEvalCredentials()) {
       throw new Error(
-        'Live evaluation requires provider credentials (ALAN_EVAL_API_KEY, OPENROUTER_API_KEY, OPENAI_API_KEY, or ANTHROPIC_API_KEY) and an explicit runner/harness configuration.',
+        'Live evaluation requires provider credentials (ALAN_EVAL_API_KEY, OPENROUTER_API_KEY, or OPENAI_API_KEY).',
       );
     }
-    throw new Error(
-      'No --runner / ALAN_EVAL_RUNNER configured for live execution. Supply --runner <adapter-cmd> wrapping scripts/harness/delivery_run.mjs to run metered tasks.',
-    );
+    if (!fs.existsSync(DEFAULT_LIVE_ADAPTER)) {
+      throw new Error(`Default live eval adapter missing: ${DEFAULT_LIVE_ADAPTER}`);
+    }
+    const adapterSpec = { cmd: process.execPath, args: [DEFAULT_LIVE_ADAPTER] };
+    runnerFn = (task, ctx) => invokeExternalRunner(adapterSpec, task, ctx);
   }
 
   let taskResults = [];

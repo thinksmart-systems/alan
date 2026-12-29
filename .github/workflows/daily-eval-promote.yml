@@ -273,6 +273,8 @@ jobs:
           ALAN_EVAL_API_KEY: ${{ secrets.ALAN_EVAL_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ALAN_EVAL_API_URL: ${{ vars.ALAN_EVAL_API_URL }}
+          ALAN_EVAL_MODEL: ${{ vars.ALAN_EVAL_MODEL }}
           ALAN_EVAL_RUNNER: ${{ vars.ALAN_EVAL_RUNNER }}
         run: |
           set -euo pipefail

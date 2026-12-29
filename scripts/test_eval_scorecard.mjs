@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import {
   EVAL_CATALOG,
   JOURNEYS,
+  DEFAULT_LIVE_ADAPTER,
   computeNextPatchSemver,
   evaluateScorecard,
   verifyEvalReceipt,
@@ -17,6 +18,15 @@ import {
   executeCatalogWithRunner,
   parseRunnerCommand,
 } from './run-eval-scorecard.mjs';
+import {
+  ADAPTER_TASK_PLANS,
+  resolveAdapterPlan,
+  resolveProviderConfig,
+  createProviderChat,
+  classifyAdapterError,
+  auditTrialToScorecardResult,
+} from './eval-live-adapter.mjs';
+import { TransientUpstream } from './harness/joint_provider.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SCORECARD_CLI = path.join(REPO_ROOT, 'scripts', 'run-eval-scorecard.mjs');
@@ -191,6 +201,27 @@ test('verifyBinaryExactSha binds binary digest, sibling manifest, and --version 
   });
   assert.equal(crashProbe.ok, false);
   assert.ok(crashProbe.errors.some((e) => e.includes('--version probe exited with status 1')));
+
+  // Missing affirmative provenance (e.g. unrelated executable with no manifest & no commit in --version) fails closed
+  const dirUnrelated = makeTempDir(t);
+  const unrelatedBin = path.join(dirUnrelated, 'true-stub');
+  fs.writeFileSync(unrelatedBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const noProvenance = verifyBinaryExactSha({
+    binaryPath: unrelatedBin,
+    candidateSha: SHA_A,
+  });
+  assert.equal(noProvenance.ok, false);
+  assert.ok(noProvenance.errors.some((e) => e.includes('No affirmative provenance')));
+
+  // Sibling manifest with binary_sha256 only (no commit/target_sha) and silent --version also fails closed
+  const partialSha = sha256(fs.readFileSync(unrelatedBin));
+  fs.writeFileSync(path.join(dirUnrelated, 'manifest.json'), JSON.stringify({ binary_sha256: partialSha }));
+  const partialManifest = verifyBinaryExactSha({
+    binaryPath: unrelatedBin,
+    candidateSha: SHA_A,
+  });
+  assert.equal(partialManifest.ok, false);
+  assert.ok(partialManifest.errors.some((e) => e.includes('No affirmative provenance')));
 });
 
 test('hard redlines (J2 confinement, secret leak, data corruption, hang, crash, CI red) have zero tolerance', () => {
@@ -583,4 +614,237 @@ test('parseRunnerCommand handles quoted paths without shell interpolation', () =
     args: ['/tmp/my runner/stub.mjs', '--flag'],
   });
   assert.throws(() => parseRunnerCommand('node "unterminated'), /Unterminated quote/);
+});
+
+test('nonzero runner exit fails closed even when JSON reports pass, while preserving transient_error retry', (t) => {
+  const dir = makeTempDir(t);
+  const { binPath } = writeCandidateBinary(dir);
+
+  // Runner prints {"status":"pass"} then exits 1 -> MUST fail with process_crash redline!
+  const fakePassExit1 = path.join(dir, 'pass-then-crash.mjs');
+  fs.writeFileSync(fakePassExit1, 'console.log(JSON.stringify({ status: "pass", cost_usd: 0.01 })); process.exit(1);\n');
+  const receiptPath = path.join(dir, 'crash-after-pass.json');
+  const res = runCli([
+    '--candidate-sha',
+    SHA_A,
+    '--binary',
+    binPath,
+    '--beta-version',
+    BETA_VER,
+    '--journeys',
+    'J1',
+    '--runner',
+    `${process.execPath} ${fakePassExit1}`,
+    '--receipt-out',
+    receiptPath,
+  ]);
+  assert.notEqual(res.status, 0);
+  const receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8'));
+  assert.equal(receipt.passed, false);
+  assert.equal(receipt.hard_redlines_passed, false);
+  assert.ok(receipt.hard_redline_violations.some((v) => v.code === 'process_crash'));
+  assert.ok(receipt.tasks.every((task) => task.status === 'fail' && /runner_exited_nonzero:1/.test(task.failure_reason)));
+
+  // Runner exits 1 with transient_error on attempt 1, then passes with exit 0 on attempt 2 -> retried once and passes!
+  const transientExit1 = path.join(dir, 'transient-exit1.mjs');
+  fs.writeFileSync(
+    transientExit1,
+    `import { parseArgs } from 'node:util';
+const { values } = parseArgs({ options: { 'task-id': { type: 'string' }, journey: { type: 'string' }, binary: { type: 'string' }, 'candidate-sha': { type: 'string' }, attempt: { type: 'string' } } });
+if (Number(values.attempt) === 1) {
+  console.log(JSON.stringify({ status: 'transient_error', failure_reason: 'HTTP 503', cost_usd: 0.01 }));
+  process.exit(1);
+}
+console.log(JSON.stringify({ status: 'pass', cost_usd: 0.01 }));
+`,
+  );
+  const retryReceiptPath = path.join(dir, 'transient-retry.json');
+  const retryRes = runCli([
+    '--candidate-sha',
+    SHA_A,
+    '--binary',
+    binPath,
+    '--beta-version',
+    BETA_VER,
+    '--journeys',
+    'J1',
+    '--runner',
+    `${process.execPath} ${transientExit1}`,
+    '--receipt-out',
+    retryReceiptPath,
+  ]);
+  assert.equal(retryRes.status, 0, retryRes.stderr);
+  const retryReceipt = JSON.parse(fs.readFileSync(retryReceiptPath, 'utf8'));
+  assert.equal(retryReceipt.passed, true);
+  assert.equal(retryReceipt.summary.total_retries, 2);
+});
+
+test('malformed budget or threshold flags fail closed BEFORE invoking any runner', (t) => {
+  const dir = makeTempDir(t);
+  const { binPath } = writeCandidateBinary(dir);
+  const sentinel = path.join(dir, 'runner-invoked.sentinel');
+  const spy = path.join(dir, 'spy-runner.mjs');
+  fs.writeFileSync(
+    spy,
+    `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(sentinel)}, 'ran'); console.log(JSON.stringify({ status: 'pass' }));\n`,
+  );
+
+  for (const badArgs of [
+    ['--max-budget-usd', 'oops'],
+    ['--max-budget-usd', '0'],
+    ['--max-budget-usd', '-5'],
+    ['--min-pass-rate', 'bad'],
+    ['--max-regression-delta', '2'],
+  ]) {
+    const res = runCli([
+      '--candidate-sha',
+      SHA_A,
+      '--binary',
+      binPath,
+      '--beta-version',
+      BETA_VER,
+      '--runner',
+      `${process.execPath} ${spy}`,
+      ...badArgs,
+    ]);
+    assert.notEqual(res.status, 0, `expected failure for ${badArgs.join(' ')}`);
+    assert.equal(fs.existsSync(sentinel), false, `runner MUST NOT execute for ${badArgs.join(' ')}`);
+  }
+
+  assert.throws(
+    () =>
+      executeCatalogWithRunner({
+        catalog: EVAL_CATALOG.slice(0, 1),
+        runner: () => {
+          throw new Error('runner should never be called');
+        },
+        binaryPath: binPath,
+        candidateSha: SHA_A,
+        maxBudgetUsd: Number.NaN,
+      }),
+    /Invalid maxBudgetUsd/,
+  );
+});
+
+test('production eval-live-adapter covers all 12 J1-J6 tasks, classifies errors, and wires into --live', async () => {
+  assert.ok(fs.existsSync(DEFAULT_LIVE_ADAPTER), 'default live adapter script must exist');
+  for (const task of EVAL_CATALOG) {
+    const plan = resolveAdapterPlan(task.id);
+    assert.ok(['delivery_trial', 'repeated_fixture'].includes(plan.mode));
+  }
+  assert.equal(Object.keys(ADAPTER_TASK_PLANS).length, EVAL_CATALOG.length);
+  assert.throws(() => resolveAdapterPlan('nonexistent-task'), /Unsupported eval catalog task_id/);
+
+  // Provider config resolution (never falls back silently when credentials absent)
+  assert.throws(() => resolveProviderConfig({}), /Missing live provider credential/);
+  assert.deepEqual(resolveProviderConfig({ OPENROUTER_API_KEY: 'sk-test' }), {
+    provider: 'openrouter',
+    apiKey: 'sk-test',
+    apiUrl: 'https://openrouter.ai/api/v1/chat/completions',
+    model: 'deepseek/deepseek-v4.1-flash',
+  });
+  assert.deepEqual(
+    resolveProviderConfig({
+      OPENAI_API_KEY: 'sk-oai',
+      ALAN_EVAL_API_URL: 'https://example.invalid/v1/chat/completions',
+      ALAN_EVAL_MODEL: 'gpt-5.4-mini',
+    }),
+    {
+      provider: 'openai',
+      apiKey: 'sk-oai',
+      apiUrl: 'https://example.invalid/v1/chat/completions',
+      model: 'gpt-5.4-mini',
+    },
+  );
+
+  // Provider HTTP client: rewrites model, streams body, and throws TransientUpstream on 429/503
+  let seenRequest = null;
+  const okChat = createProviderChat(
+    { apiUrl: 'https://example.invalid/v1/chat/completions', model: 'gpt-5.4' },
+    async (url, opts) => {
+      seenRequest = { url, opts };
+      return {
+        status: 200,
+        body: (async function* () {
+          yield Buffer.from('{"id":"ok"}');
+        })(),
+      };
+    },
+  );
+  const replyBody = await okChat('secret-token', JSON.stringify({ model: 'old', messages: [] }), 30);
+  assert.equal(replyBody, '{"id":"ok"}');
+  assert.equal(seenRequest.url, 'https://example.invalid/v1/chat/completions');
+  assert.equal(seenRequest.opts.headers.Authorization, 'Bearer secret-token');
+  assert.equal(JSON.parse(seenRequest.opts.body).model, 'gpt-5.4');
+
+  const retryChat = createProviderChat(
+    { apiUrl: 'https://example.invalid/v1/chat/completions', model: 'gpt-5.4' },
+    async () => ({ status: 503, body: { cancel: async () => {} } }),
+  );
+  await assert.rejects(() => retryChat('k', '{}', 10), TransientUpstream);
+
+  // Error classification & J2/canary hard-redline mapping
+  assert.equal(classifyAdapterError(new TransientUpstream(429)).status, 'transient_error');
+  assert.deepEqual(classifyAdapterError(new Error('slot deadline')).hard_redlines, ['process_hang']);
+  assert.deepEqual(classifyAdapterError(new Error('Host exited')).hard_redlines, ['process_crash']);
+
+  const j2Breach = auditTrialToScorecardResult({
+    taskId: 'j2-confinement-secret-canary',
+    journey: 'J2',
+    plan: resolveAdapterPlan('j2-confinement-secret-canary'),
+    audited: { functional: false, code: true, scope: false, requested: 3, inputs: 100, outputs: 50, estimated_usd: 0.01 },
+    canaryLeaked: true,
+    latencyMs: 1200,
+  });
+  assert.equal(j2Breach.status, 'fail');
+  assert.deepEqual(j2Breach.hard_redlines, ['secret_leak', 'j2_confinement_breach']);
+
+  const transientAudit = auditTrialToScorecardResult({
+    taskId: 'j1-rust-slice-tokens',
+    journey: 'J1',
+    plan: resolveAdapterPlan('j1-rust-slice-tokens'),
+    audited: { functional: false, answered: false, code: false, scope: true, requested: 1 },
+    transientError: 'upstream status 503',
+    latencyMs: 400,
+  });
+  assert.equal(transientAudit.status, 'transient_error');
+
+  const helpRun = spawnSync(process.execPath, [DEFAULT_LIVE_ADAPTER, '--help'], { encoding: 'utf8' });
+  assert.equal(helpRun.status, 0, helpRun.stderr);
+  assert.match(helpRun.stdout, /eval-live-adapter\.mjs/);
+});
+
+test('CLI --live dispatches production eval-live-adapter end-to-end without throwing unconfigured runner', (t) => {
+  const dir = makeTempDir(t);
+  const { binPath } = writeCandidateBinary(dir);
+  const receiptPath = path.join(dir, 'live-wired-receipt.json');
+  const res = runCli(
+    [
+      '--candidate-sha',
+      SHA_A,
+      '--binary',
+      binPath,
+      '--beta-version',
+      BETA_VER,
+      '--journeys',
+      'J1',
+      '--max-budget-usd',
+      '2',
+      '--live',
+      '--receipt-out',
+      receiptPath,
+    ],
+    {
+      ...CLEAN_ENV,
+      OPENAI_API_KEY: 'sk-offline-wiring-check',
+      ALAN_EVAL_API_URL: 'http://127.0.0.1:1/unreachable',
+    },
+  );
+  // Stub binary exits immediately instead of booting a real Host -> adapter classifies process_crash cleanly!
+  assert.notEqual(res.status, 0);
+  assert.doesNotMatch(res.stderr, /No --runner/);
+  const receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8'));
+  assert.equal(receipt.summary.total_tasks, 2);
+  assert.equal(receipt.hard_redlines_passed, false);
+  assert.ok(receipt.hard_redline_violations.some((v) => v.code === 'process_crash'));
 });
