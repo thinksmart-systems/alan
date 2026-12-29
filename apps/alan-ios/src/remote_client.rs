@@ -296,7 +296,7 @@ pub struct RemoteAttachment {
     pub entry_pid: u64,
     pub transport_path: String,
     pub shell: Shell,
-    disconnect_hook: Option<Box<dyn FnOnce() + Send>>,
+    disconnect_hook: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
 impl RemoteAttachment {
@@ -307,7 +307,7 @@ impl RemoteAttachment {
         entry_pid: u64,
         transport_path: String,
         shell: Shell,
-        disconnect_hook: Option<Box<dyn FnOnce() + Send>>,
+        disconnect_hook: Option<Box<dyn FnOnce() + Send + Sync>>,
     ) -> Self {
         Self {
             peer_id,
@@ -369,6 +369,9 @@ pub trait RemoteNamespaceConnector: Send + Sync {
 /// Pure-Rust Iroh QUIC `aP` connector matching M2 (`crates/os-host/src/remote_iroh/`).
 #[derive(Clone, Debug)]
 pub struct IrohApConnector {
+    // Only live connections pin the endpoint. Never register the same phone
+    // twice at its relay, or close a sibling's transport on a single failure.
+    endpoint: Arc<tokio::sync::Mutex<std::sync::Weak<Endpoint>>>,
     pub timeout: Duration,
     pub use_default_relay: bool,
     /// Optional app-configured registration secret for `POST /v1/register` on the
@@ -379,6 +382,7 @@ pub struct IrohApConnector {
 impl Default for IrohApConnector {
     fn default() -> Self {
         Self {
+            endpoint: Default::default(),
             timeout: DEFAULT_CONNECT_TIMEOUT,
             use_default_relay: true,
             wake_register_secret: None,
@@ -501,6 +505,7 @@ impl RemoteNamespaceConnector for IrohApConnector {
         let secret_key = SecretKey::from_bytes(&device_key_seed);
         let dest_addr = token.to_endpoint_addr()?;
         let (endpoint, conn) = connect_with_relay_fallback(
+            &self.endpoint,
             secret_key,
             dest_addr,
             ALPN_PAIR_V1,
@@ -556,7 +561,7 @@ impl RemoteNamespaceConnector for IrohApConnector {
         })
         .await;
 
-        endpoint.close().await;
+        conn.close(VarInt::from_u32(0), b"pair_complete");
         match result {
             Ok(inner) => inner,
             Err(_) => anyhow::bail!("pairing timed out after {}s", self.timeout.as_secs()),
@@ -572,6 +577,7 @@ impl RemoteNamespaceConnector for IrohApConnector {
         let secret_key = SecretKey::from_bytes(&device_key_seed);
         let dest_addr = host.to_endpoint_addr()?;
         let (endpoint, conn) = connect_with_relay_fallback(
+            &self.endpoint,
             secret_key,
             dest_addr,
             ALPN_AP_V1,
@@ -618,14 +624,10 @@ impl RemoteNamespaceConnector for IrohApConnector {
             #[cfg(target_os = "ios")]
             tokio::spawn(register_wake_on_attach(conn.clone()));
             let conn_close = conn.clone();
-            let ep_close = endpoint.clone();
-            let hook: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let keep_alive = endpoint;
+            let hook: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
                 conn_close.close(VarInt::from_u32(0), b"ios_background_suspend");
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        ep_close.close().await;
-                    });
-                }
+                drop(keep_alive);
             });
 
             Ok::<_, anyhow::Error>(RemoteAttachment::new(
@@ -641,12 +643,8 @@ impl RemoteNamespaceConnector for IrohApConnector {
 
         match connect_result {
             Ok(Ok(attached)) => Ok(attached),
-            Ok(Err(err)) => {
-                endpoint.close().await;
-                Err(err)
-            }
+            Ok(Err(err)) => Err(err),
             Err(_) => {
-                endpoint.close().await;
                 anyhow::bail!(
                     "remote host `{}` timed out after {}s",
                     host.host_label,
@@ -775,12 +773,8 @@ fn checked_lease_pid(
         .context("parse lease entry_pid")
 }
 
-async fn build_client_endpoint(
-    secret_key: SecretKey,
-    use_default_relay: bool,
-    disable_ip_transports: bool,
-) -> Result<Endpoint> {
-    let (mut builder, relay_mode) = if use_default_relay {
+async fn build_client_endpoint(secret_key: SecretKey, use_default_relay: bool) -> Result<Endpoint> {
+    let (builder, relay_mode) = if use_default_relay {
         (Endpoint::builder(presets::N0), RelayMode::Default)
     } else {
         (
@@ -791,9 +785,6 @@ async fn build_client_endpoint(
             RelayMode::Disabled,
         )
     };
-    if disable_ip_transports && use_default_relay {
-        builder = builder.clear_ip_transports();
-    }
     builder
         .secret_key(secret_key)
         .relay_mode(relay_mode)
@@ -813,13 +804,14 @@ fn relay_only_endpoint_addr(addr: &EndpointAddr) -> Option<EndpointAddr> {
 }
 
 async fn connect_with_relay_fallback(
+    pool: &tokio::sync::Mutex<std::sync::Weak<Endpoint>>,
     secret_key: SecretKey,
     dest_addr: EndpointAddr,
     alpn: &[u8],
     use_default_relay: bool,
     peer_label: &str,
     timeout: Duration,
-) -> Result<(Endpoint, Connection)> {
+) -> Result<(Arc<Endpoint>, Connection)> {
     let relay_addr = if use_default_relay {
         relay_only_endpoint_addr(&dest_addr)
     } else {
@@ -834,24 +826,30 @@ async fn connect_with_relay_fallback(
         timeout
     };
 
-    let primary_ep = build_client_endpoint(secret_key.clone(), use_default_relay, false).await?;
+    let primary_ep = {
+        let mut slot = pool.lock().await;
+        if let Some(ep) = slot.upgrade() {
+            ensure!(ep.id() == secret_key.public(), "different device identity");
+            ep
+        } else {
+            let ep = Arc::new(build_client_endpoint(secret_key, use_default_relay).await?);
+            *slot = Arc::downgrade(&ep);
+            ep
+        }
+    };
     let started = tokio::time::Instant::now();
     match tokio::time::timeout(primary_timeout, primary_ep.connect(dest_addr, alpn)).await {
         Ok(Ok(conn)) => return Ok((primary_ep, conn)),
         Ok(Err(err)) if !can_fallback => {
-            primary_ep.close().await;
             return Err(err).with_context(|| format!("connect to `{peer_label}`"));
         }
         Err(_) if !can_fallback => {
-            primary_ep.close().await;
             anyhow::bail!(
                 "connecting to `{peer_label}` timed out after {}s",
                 timeout.as_secs()
             );
         }
-        Ok(Err(_)) | Err(_) => {
-            primary_ep.close().await;
-        }
+        Ok(Err(_)) | Err(_) => {}
     }
 
     let remaining = timeout.saturating_sub(started.elapsed());
@@ -864,15 +862,12 @@ async fn connect_with_relay_fallback(
     let Some(relay_dest) = relay_addr else {
         anyhow::bail!("no relay URL available for `{peer_label}`");
     };
-    let relay_ep = build_client_endpoint(secret_key, use_default_relay, true).await?;
-    match tokio::time::timeout(remaining, relay_ep.connect(relay_dest, alpn)).await {
-        Ok(Ok(conn)) => Ok((relay_ep, conn)),
-        Ok(Err(err)) => {
-            relay_ep.close().await;
-            Err(err).with_context(|| format!("relay connect to `{peer_label}`"))
-        }
+    // Restrict only this retry's destination hints. A relay-only endpoint
+    // would also disable direct routes for machines added after this retry.
+    match tokio::time::timeout(remaining, primary_ep.connect(relay_dest, alpn)).await {
+        Ok(Ok(conn)) => Ok((primary_ep, conn)),
+        Ok(Err(err)) => Err(err).with_context(|| format!("relay connect to `{peer_label}`")),
         Err(_) => {
-            relay_ep.close().await;
             anyhow::bail!(
                 "relay connect to `{peer_label}` timed out after {}s",
                 timeout.as_secs()
