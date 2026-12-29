@@ -433,6 +433,10 @@ async fn independent_sessions_use_their_bound_project_on_one_live_host() -> Resu
                     }
                     let session = client.open_session(open).await?;
                     assert_eq!(session.boot_id.to_string(), ready["boot_id"]);
+                    assert_eq!(
+                        serde_json::to_value(&session)?["project_key"].as_str(),
+                        expected.map(|_| keys[1].as_str())
+                    );
                     if matches!(via, Mounted) {
                         original = Some(fingerprint(&session.agent_path).await?);
                     }
@@ -477,6 +481,10 @@ async fn independent_sessions_use_their_bound_project_on_one_live_host() -> Resu
         keys[1]
     );
     let fresh = client.open_session(mount_b(false)).await?;
+    assert_eq!(
+        serde_json::to_value(&fresh)?["project_key"],
+        rebound["project_key"]
+    );
     assert_ne!(
         fingerprint(&fresh.agent_path).await?,
         original.context("missing previous history")?

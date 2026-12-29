@@ -159,6 +159,9 @@ pub struct OpenedSession {
     pub boot_id: Uuid,
     pub pid: u64,
     pub agent_path: String,
+    /// Durable binding selected at open. A later binding at the same path is a different project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_key: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grants: Vec<HostProjectMount>,
 }
@@ -360,6 +363,7 @@ async fn open_session_inner(
         && !request.external_trigger
         && !canonical_mounts.is_empty();
     if scoped {
+        let project_key = project_key.clone();
         let product_store = defaults.store.clone().filter(|_| durable);
         let prepared = grants.clone();
         let mounts = host_mount.clone();
@@ -435,6 +439,7 @@ async fn open_session_inner(
         boot_id,
         pid: session.pid.as_u64(),
         agent_path: session.agent_path,
+        project_key,
         grants,
     })
 }

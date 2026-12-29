@@ -7,10 +7,11 @@ The Host SHALL select the exact bound project for a durable local session using 
 #### Scenario: Local project switch
 - **WHEN** a Host bound to A opens independent sessions for A, B and A
 - **THEN** each process reads only its selected memory and Root stays on A
+- **AND** the open response carries the selected project key so clients can distinguish a later binding at the same path
 
 #### Scenario: No durable local selection
 - **WHEN** the session is ephemeral, externally triggered or has no verified project
-- **THEN** it receives private volatile memory without durable backing
+- **THEN** it receives private volatile memory without durable backing or a project key in its open response
 
 #### Scenario: Automation attaches to a scoped process
 - **WHEN** a client attaches as automation to an independent PID
