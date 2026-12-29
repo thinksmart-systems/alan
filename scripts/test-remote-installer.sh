@@ -719,4 +719,54 @@ HOME="$RECEIPT_HOME" XDG_DATA_HOME="" "$INSTALLER" \
     --no-modify-path >/dev/null
 [[ "$(cat "$SYM_VICTIM")" == "preserve-me" ]] || fail "install.sh followed install-receipt.json symlink"
 
-printf 'Remote installer checks passed (20 scenarios).\n'
+# 21. Provenance-managed alan-dev coexists with remote stable & beta installs (pure POSIX, no node/jq/python)
+DEV_COEXIST_BIN="$TEST_ROOT/dev-coexist-bin"
+DEV_COEXIST_SRC="$TEST_ROOT/dev-coexist-src"
+mkdir -p "$DEV_COEXIST_BIN" "$DEV_COEXIST_SRC"
+cat >"$DEV_COEXIST_SRC/alan-dev-fake" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "--version" ]; then
+    printf 'alan 0.10.0-dev+local\n'
+    exit 0
+fi
+printf 'alan-dev local\n'
+EOF
+chmod 0755 "$DEV_COEXIST_SRC/alan-dev-fake"
+"$SCRIPT_DIR/install-dev-cli.sh" --binary "$DEV_COEXIST_SRC/alan-dev-fake" --bin-dir "$DEV_COEXIST_BIN" >/dev/null
+cp "$DEV_COEXIST_BIN/alan-dev" "$TEST_ROOT/dev-coexist-before"
+cp "$DEV_COEXIST_BIN/.alan-dev-provenance.json" "$TEST_ROOT/dev-coexist-prov-before"
+
+rm -f "$TRAP_FILE"
+PATH="$POSIX_TOOLS" "$INSTALLER" \
+    --manifest-url "$BASE_URL/latest.json" \
+    --install-dir "$DEV_COEXIST_BIN" \
+    --no-modify-path >/dev/null
+[[ ! -e "$TRAP_FILE" ]] || fail "stable install with managed alan-dev invoked a third-party runtime"
+[[ "$("$DEV_COEXIST_BIN/alan" --version)" == "alan 0.1.0" ]] || fail "stable install alongside alan-dev failed"
+cmp -s "$TEST_ROOT/dev-coexist-before" "$DEV_COEXIST_BIN/alan-dev" \
+    || fail "stable install altered managed alan-dev"
+cmp -s "$TEST_ROOT/dev-coexist-prov-before" "$DEV_COEXIST_BIN/.alan-dev-provenance.json" \
+    || fail "stable install altered .alan-dev-provenance.json"
+
+rm -f "$TRAP_FILE"
+PATH="$POSIX_TOOLS" "$INSTALLER" \
+    --channel beta \
+    --manifest-url "$BASE_URL/beta.json" \
+    --install-dir "$DEV_COEXIST_BIN" \
+    --no-modify-path >/dev/null
+[[ ! -e "$TRAP_FILE" ]] || fail "beta install with managed alan-dev invoked a third-party runtime"
+cmp -s "$TEST_ROOT/dev-coexist-before" "$DEV_COEXIST_BIN/alan-dev" \
+    || fail "beta install altered managed alan-dev"
+
+# Tampered alan-dev (sha256 mismatch vs .alan-dev-provenance.json) must fail closed
+printf '# tampered\n' >>"$DEV_COEXIST_BIN/alan-dev"
+if PATH="$POSIX_TOOLS" "$INSTALLER" \
+    --manifest-url "$BASE_URL/latest.json" \
+    --install-dir "$DEV_COEXIST_BIN" \
+    --no-modify-path >"$TEST_ROOT/dev-tamper.out" 2>"$TEST_ROOT/dev-tamper.err"; then
+    fail "remote installer accepted tampered alan-dev"
+fi
+grep -Fq "unowned file at $DEV_COEXIST_BIN/alan-dev" "$TEST_ROOT/dev-tamper.err" \
+    || fail "remote installer did not report tampered alan-dev conflict: $(cat "$TEST_ROOT/dev-tamper.err")"
+
+printf 'Remote installer checks passed (21 scenarios).\n'
