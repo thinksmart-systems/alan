@@ -27,7 +27,7 @@ fn is_non_empty_ephemeral(inst: &Instance, has_live_output: bool) -> bool {
         || !inst.writes.is_empty()
         || !inst.snap.messages.is_empty()
         || !inst.snap.actions.is_empty()
-        || inst.snap.peers.iter().any(|p| !p.messages.is_empty())
+        || inst.snap.siblings().any(|p| !p.messages.is_empty())
 }
 
 fn has_non_empty_ephemeral_scoped(store: Store, inst: &Instance, has_live_output: bool) -> bool {
@@ -63,7 +63,7 @@ fn has_non_empty_ephemeral_scoped(store: Store, inst: &Instance, has_live_output
                 || !inst.snap.actions.is_empty()
         } else {
             // Fail closed if the peer has not been observed yet or has retained messages.
-            match inst.snap.peers.iter().find(|p| p.path == agent_path) {
+            match inst.snap.siblings().find(|p| p.path == agent_path) {
                 Some(peer) => !peer.messages.is_empty(),
                 None => true,
             }
@@ -139,8 +139,7 @@ pub fn idle_blockers(store: Store) -> Vec<String> {
             }
             active_delegations += inst
                 .snap
-                .peers
-                .iter()
+                .siblings()
                 .filter(|p| matches!(p.delegation, Some(("takeover", _))))
                 .count();
             let is_remote = inst.candidate.status.owner_kind == "remote_proxy"

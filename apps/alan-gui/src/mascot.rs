@@ -48,8 +48,7 @@ pub(crate) fn mood_for_phase(phase: AgentPhase, instance: &Instance, has_live: b
                 .filter(|a| a.running_in_current_turn())
                 .count();
             let running_peers = snap
-                .peers
-                .iter()
+                .siblings()
                 .filter(|p| p.activity == Activity::Running)
                 .count();
             if running_tools >= 2 || running_peers >= 1 {

@@ -306,7 +306,11 @@ impl Store {
 
     pub fn focus_agent(&self, key: &str, agent: String) {
         let mut next_epoch = None;
-        self.edit(key, |i| next_epoch = i.select_agent(agent.clone()));
+        self.edit(key, |i| {
+            next_epoch = i
+                .select_agent(agent.clone())
+                .map(|epoch| (epoch, i.link == Link::Attaching));
+        });
         let expected_project = self
             .matched_project_for_instance(key)
             .map(|p| p.project_key);
@@ -327,9 +331,10 @@ impl Store {
             agent.clone(),
         ));
         self.reveal_bound_agent();
-        if let Some(epoch) = next_epoch {
+        if let Some((epoch, awaiting_attach)) = next_epoch {
             self.clear_live_for(key, Some(0));
             self.send(Intent::FocusAgent {
+                awaiting_attach,
                 key: key.to_string(),
                 agent,
                 epoch,
@@ -751,11 +756,10 @@ impl Store {
             Update::Peers {
                 key,
                 epoch,
-                agent,
                 peers,
                 observed,
             } => self.edit(&key, |i| {
-                if i.focus_epoch == epoch && i.agent_path() == agent && i.link == Link::Live {
+                if i.focus_epoch == epoch && i.link == Link::Live {
                     i.snap.peers_observed = observed;
                     if observed.is_some() {
                         i.snap.peers = peers;

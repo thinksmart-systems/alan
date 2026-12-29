@@ -172,25 +172,26 @@ async fn missing_child_receipt_stream_preserves_input_before_write() {
     })
     .unwrap();
     tx.send(Intent::FocusAgent {
+        awaiting_attach: false,
         key: "first".into(),
         agent: "/agent/8".into(),
         epoch: 1,
     })
     .unwrap();
-    let mut target = Some("/agent/7".to_string());
+    drop(tx);
     let result = refresh_loop(
         "first",
         &session,
         "/agent/7",
         &mut 0,
-        &mut target,
+        false,
         &mut tokio::task::JoinSet::new(),
         &mut feeds::Feeds::default(),
         &mut commands,
         &updates,
     )
     .await;
-    assert!(matches!(result, Follow::AgentChanged));
+    assert!(matches!(result, Follow::Lost(_)));
     let mut withheld = false;
     while let Ok(update) = rx.try_recv() {
         if let Update::SubmitFailed { body, .. } = update {
@@ -238,32 +239,46 @@ async fn missing_child_tape_does_not_disconnect_a_live_sibling() {
     })
     .unwrap();
     tx.send(Intent::FocusAgent {
+        awaiting_attach: false,
         key: "first".into(),
         agent: "/agent/7".into(),
         epoch: 1,
     })
     .unwrap();
     let mut epoch = 0;
-    let mut target = Some(child.to_string());
+    drop(tx);
     let result = refresh_loop(
         "first",
         &session,
         child,
         &mut epoch,
-        &mut target,
+        false,
         &mut tokio::task::JoinSet::new(),
         &mut feeds::Feeds::default(),
         &mut commands,
         &updates,
     )
     .await;
-    assert!(matches!(result, Follow::AgentChanged));
-    assert_eq!(target.as_deref(), Some("/agent/7"));
+    assert!(matches!(result, Follow::Lost(_)));
+    assert_eq!(epoch, 1);
+    let mut relevant =
+        std::iter::from_fn(|| rx.try_recv().ok()).filter(|u| !matches!(u, Update::Peers { .. }));
     assert!(
-        matches!(rx.try_recv(),Ok(Update::Snapshot{snap,..}) if snap.child_issue==Some(ChildIssue::Exited))
+        matches!(relevant.next(), Some(Update::Snapshot{snap,..}) if snap.child_issue==Some(ChildIssue::Exited))
     );
     assert!(
-        matches!(rx.try_recv(),Ok(Update::SubmitFailed{agent,body,..}) if agent==child && body=="keep me")
+        matches!(relevant.next(), Some(Update::SubmitFailed{agent,body,..}) if agent==child && body=="keep me")
+    );
+    let updates: Vec<_> = relevant.collect();
+    assert!(
+        updates
+            .iter()
+            .any(|u| matches!(u,Update::Snapshot{epoch:1,snap,..} if snap.agent=="/agent/7"))
+    );
+    assert!(
+        !updates
+            .iter()
+            .any(|u| matches!(u, Update::Live { .. } | Update::Attaching { .. }))
     );
     assert!(
         session
@@ -876,14 +891,13 @@ async fn control_interrupt_is_not_blocked_by_in_flight_quartermaster_op_and_disc
     let loop_session = session.clone();
     let loop_task = tokio::spawn(async move {
         let mut epoch = 0;
-        let mut target = None;
         let mut observers = tokio::task::JoinSet::new();
         let outcome = refresh_loop(
             "first",
             &loop_session,
             "/agent/7",
             &mut epoch,
-            &mut target,
+            true,
             &mut observers,
             &mut feeds::Feeds::default(),
             &mut commands,

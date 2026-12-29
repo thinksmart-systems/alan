@@ -136,7 +136,7 @@ impl Instance {
             || !snap.census_complete
             || !fresh(snap.observed)
             || !fresh(snap.peers_observed)
-            || snap.processes.len() != snap.peers.len() + 1
+            || snap.processes.len() != snap.siblings().count() + 1
             || !snap.processes.iter().all(|p| {
                 p.agent_path == snap.agent
                     || snap.peers.iter().any(|peer| peer.path == p.agent_path)
@@ -147,7 +147,7 @@ impl Instance {
             !snap.requests.is_empty(),
             snap.requests_complete,
         );
-        for peer in &snap.peers {
+        for peer in snap.siblings() {
             work.observe(
                 peer.activity,
                 &peer.queue,

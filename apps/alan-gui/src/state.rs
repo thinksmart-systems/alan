@@ -108,8 +108,7 @@ impl Instance {
             return None;
         }
         self.focus_epoch += 1;
-        self.snap.observed = None;
-        self.snap.peers_observed = None;
+        // Keyboard focus cannot invalidate evidence owned by this Host.
         self.agent = Some(agent);
         self.live.clear();
         self.output_watermark = 0;
@@ -156,14 +155,7 @@ impl Instance {
                 self.output_watermark.max(snap.output_offset)
             };
         }
-        if !agent_changed {
-            snap.peers = std::mem::take(&mut self.snap.peers);
-            snap.peers_observed = self.snap.peers_observed;
-            if snap.census_complete {
-                snap.peers
-                    .retain(|peer| snap.processes.iter().any(|p| p.agent_path == peer.path));
-            }
-        }
+        snap.retain_host_details(&mut self.snap);
         crate::submissions::reconcile(&mut self.writes, &snap);
         self.snap = snap;
         cleared_live

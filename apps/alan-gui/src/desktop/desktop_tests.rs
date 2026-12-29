@@ -370,3 +370,67 @@ fn refocusing_a_read_tile_never_returns_to_connecting() {
         assert_eq!(surface::topic(store, &target), "Root request");
     });
 }
+
+#[test]
+fn monitor_does_not_lose_foreground_or_peer_status_during_focus_transfer() {
+    use crate::{
+        agent_bridge::tests::mock_live_instance,
+        client::Peer,
+        model::{Activity, ProcessNode},
+    };
+    use agents_monitor::{AgentState, project_agents};
+    let mut i = mock_live_instance("host", "/agent/8", "/agent/8");
+    let now = std::time::Instant::now();
+    i.snap.observed = Some(now);
+    i.snap.peers_observed = Some(now);
+    i.snap.census_complete = true;
+    i.snap.requests_complete = true;
+    i.snap.activity = Activity::Running;
+    for pid in [8, 9, 10] {
+        let path = format!("/agent/{pid}");
+        i.snap.processes.push(ProcessNode {
+            pid,
+            agent_path: path.clone(),
+            parent_pid: None,
+            title: path.clone(),
+            status: "running".into(),
+        });
+        i.snap.peers.push(Peer {
+            path,
+            activity: Activity::Running,
+            requests_complete: true,
+            requests: vec![],
+            messages: vec![],
+            queue: Default::default(),
+            delegation: None,
+            external_progress: None,
+            continuity: None,
+        });
+    }
+    let check = |i: &Instance| {
+        let entries = project_agents(std::slice::from_ref(i));
+        assert_eq!(entries.len(), 3);
+        assert!(entries.iter().all(|e| e.state == AgentState::Running));
+    };
+    check(&i);
+    let epoch = i.select_agent("/agent/9".into()).unwrap();
+    check(&i);
+    assert!(!i.snap_current());
+    let mut next = i.snap.clone();
+    next.agent = "/agent/9".into();
+    next.peers.clear();
+    next.peers_observed = None;
+    i.apply_snapshot(next, epoch);
+    check(&i);
+    assert_eq!(i.snap.peers_observed, Some(now));
+    assert_eq!(i.snap.siblings().count(), 2);
+    i.snap.peers_observed = Some(now - std::time::Duration::from_secs(60));
+    i.select_agent("/agent/8".into());
+    assert_eq!(
+        project_agents(&[i])
+            .iter()
+            .filter(|e| e.state == AgentState::Unknown)
+            .count(),
+        2
+    );
+}

@@ -8,19 +8,32 @@ pub(super) struct Route {
     pub ticket: Option<u64>,
 }
 
+type Observation = Option<(u64, Result<Snapshot, String>)>;
+
 struct Stream {
+    selected: watch::Receiver<Observation>,
+    dirty: std::sync::Arc<Notify>,
     route: watch::Sender<Route>,
     _guard: AbortOnDrop,
 }
 
 #[derive(Default)]
 pub(super) struct Feeds {
+    census: Option<(watch::Sender<u64>, AbortOnDrop)>,
     open: HashMap<String, u64>,
     streams: HashMap<String, Stream>,
     pub dirty: std::sync::Arc<Notify>,
 }
 
 impl Feeds {
+    pub(super) fn selected(&self, agent: &str) -> watch::Receiver<Observation> {
+        self.streams[agent].selected.clone()
+    }
+
+    pub(super) fn refresh(&self, agent: &str) {
+        self.streams[agent].dirty.notify_one();
+    }
+
     pub(super) fn select(
         &mut self,
         session: &Session,
@@ -29,6 +42,13 @@ impl Feeds {
         updates: &mpsc::UnboundedSender<Update>,
         open: Option<Vec<(String, u64)>>,
     ) {
+        // Selection updates the delivery epoch, never the membership of a scan.
+        let (current, _) = self.census.get_or_insert_with(|| {
+            let (tx, rx) = watch::channel(epoch);
+            let task = tokio::spawn(census(session.clone(), rx, updates.clone()));
+            (tx, AbortOnDrop(vec![task]))
+        });
+        current.send_if_modified(|e| std::mem::replace(e, epoch) != epoch);
         if let Some(open) = open {
             self.open = open
                 .into_iter()
@@ -57,12 +77,33 @@ impl Feeds {
                     }
                 });
             } else {
-                self.streams.insert(
-                    path.into(),
-                    start(session, path, route, updates, self.dirty.clone()),
-                );
+                self.streams
+                    .insert(path.into(), start(session, path, route, updates));
             }
         }
+    }
+}
+
+async fn census(
+    session: Session,
+    epoch: watch::Receiver<u64>,
+    updates: mpsc::UnboundedSender<Update>,
+) {
+    loop {
+        let start = std::time::Instant::now();
+        let (peers, complete) = session.process_details().await.unwrap_or_default();
+        if updates
+            .send(Update::Peers {
+                key: session.boot_id.clone(),
+                epoch: *epoch.borrow(),
+                peers,
+                observed: complete.then_some(start),
+            })
+            .is_err()
+        {
+            break;
+        }
+        tokio::time::sleep(HEARTBEAT).await;
     }
 }
 
@@ -71,7 +112,6 @@ fn start(
     agent: &str,
     route: Route,
     updates: &mpsc::UnboundedSender<Update>,
-    active: std::sync::Arc<Notify>,
 ) -> Stream {
     let (tx, rx) = watch::channel(route);
     let dirty = std::sync::Arc::new(Notify::new());
@@ -90,15 +130,18 @@ fn start(
         session.boot_id.clone(),
         updates.clone(),
     )));
+    let (selected_tx, selected) = watch::channel(None);
     tasks.push(tokio::spawn(observe(
         session.clone(),
         agent.into(),
         rx,
-        dirty,
-        active,
+        dirty.clone(),
+        selected_tx,
         updates.clone(),
     )));
     Stream {
+        selected,
+        dirty,
         route: tx,
         _guard: AbortOnDrop(tasks),
     }
@@ -109,48 +152,58 @@ async fn observe(
     agent: String,
     mut route: watch::Receiver<Route>,
     dirty: std::sync::Arc<Notify>,
-    active: std::sync::Arc<Notify>,
+    selected: watch::Sender<Observation>,
     updates: mpsc::UnboundedSender<Update>,
 ) {
-    let mut initial = true;
+    // The cursor, invalidations, heartbeat and file reads all outlive selection.
+    // A freshly selected writer waits for its own epoch. It never executes on
+    // a cached tile frame or waits for a debounce intended for file events.
+    let mut cursor = None;
+    let mut rollback = None;
     loop {
-        if !initial {
-            tokio::select! {
-                _=dirty.notified()=>{},
-                _=tokio::time::sleep(HEARTBEAT)=>{},
-                event=route.changed()=>{if event.is_err(){break;}},
-            }
-        }
-        initial = false;
         let before = *route.borrow_and_update();
-        if before.epoch.is_some() {
-            active.notify_one();
-            continue;
-        }
-        let Some(ticket) = before.ticket else {
-            continue;
-        };
-        tokio::time::sleep(COALESCE).await;
-        if route.has_changed().unwrap_or(true) {
-            continue;
-        }
         let start = std::time::Instant::now();
-        let Ok(mut snap) = session.snapshot(&agent).await else {
-            continue;
+        let result = match session.snapshot(&agent).await {
+            Ok(mut snap) => {
+                rollback = rollback_hint(&session, &agent, &mut cursor)
+                    .await
+                    .or(rollback);
+                snap.rollback_event = rollback;
+                snap.observed = Some(start);
+                Ok(snap)
+            }
+            Err(e) => Err(format!("{e:#}")),
         };
-        if route.has_changed().unwrap_or(true) {
-            continue;
-        }
-        snap.observed = Some(start);
-        if updates
-            .send(Update::TileSnapshot {
-                key: session.boot_id.clone(),
-                ticket,
-                snap: Box::new(snap),
-            })
-            .is_err()
+        let now = *route.borrow();
+        if let Some(epoch) = before.epoch
+            && now.epoch == Some(epoch)
+        {
+            if selected.send(Some((epoch, result))).is_err() {
+                break;
+            }
+        } else if let Some(ticket) = before.ticket
+            && now.ticket == Some(ticket)
+            && let Ok(snap) = result
+            && updates
+                .send(Update::TileSnapshot {
+                    key: session.boot_id.clone(),
+                    ticket,
+                    snap: Box::new(snap),
+                })
+                .is_err()
         {
             break;
+        }
+        loop {
+            tokio::select! {
+                _=dirty.notified()=>{tokio::time::sleep(COALESCE).await;break;},
+                _=tokio::time::sleep(HEARTBEAT)=>break,
+                changed=route.changed()=>{
+                    if changed.is_err(){return;}
+                    let next=*route.borrow_and_update();
+                    if next.epoch.is_some() || next.ticket!=before.ticket {break;}
+                }
+            }
         }
     }
 }
@@ -183,8 +236,11 @@ mod tests {
             &tx,
             Some(vec![(root.into(), 2), (child.into(), 3), (root.into(), 2)]),
         );
+        let scan = feeds.census.as_ref().unwrap().1.0[0].id();
         let channel = feeds.streams[root].route.clone();
         let other = feeds.streams[child].route.clone();
+        let reader = feeds.selected(root);
+        let child_reader = feeds.selected(child);
         for epoch in 2..=20 {
             feeds.select(
                 &session,
@@ -194,6 +250,9 @@ mod tests {
                 None,
             );
             assert_eq!(feeds.streams.len(), 2);
+            assert!(reader.same_channel(&feeds.selected(root)));
+            assert!(child_reader.same_channel(&feeds.selected(child)));
+            assert_eq!(scan, feeds.census.as_ref().unwrap().1.0[0].id());
             assert!(channel.same_channel(&feeds.streams[root].route));
             assert!(other.same_channel(&feeds.streams[child].route));
         }

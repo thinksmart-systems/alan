@@ -80,7 +80,7 @@ fn product_scoped_history() -> anyhow::Result<()> {
     // Compare the fresh scoped Agent and Root from the same live Host census.
     let mut monitor = inst.clone();
     monitor.project_name = None;
-    monitor.snap.peers = rt.block_on(session.peers(&current.agent_path))?.0;
+    monitor.snap.peers = rt.block_on(session.process_details())?.0;
     monitor.snap.peers_observed = Some(std::time::Instant::now());
     let mut paths = [root.as_str(), current.agent_path.as_str()];
     paths.sort();

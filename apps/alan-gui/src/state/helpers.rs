@@ -8,7 +8,7 @@ pub fn collect_attention(list: &[Instance]) -> Vec<Attention> {
     {
         let start = out.len();
         for (path, requests) in std::iter::once((&instance.snap.agent, &instance.snap.requests))
-            .chain(instance.snap.peers.iter().map(|p| (&p.path, &p.requests)))
+            .chain(instance.snap.siblings().map(|p| (&p.path, &p.requests)))
         {
             let agent = path.clone();
             for request in requests {

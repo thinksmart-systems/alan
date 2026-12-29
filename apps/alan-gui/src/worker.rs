@@ -50,6 +50,8 @@ pub enum Intent {
         open: Vec<(String, u64)>,
     },
     FocusAgent {
+        // The initial Live update may be in flight for an older selection.
+        awaiting_attach: bool,
         key: Key,
         agent: String,
         epoch: u64,
@@ -136,7 +138,6 @@ pub enum Update {
     Peers {
         key: Key,
         epoch: u64,
-        agent: String,
         peers: Vec<crate::client::Peer>,
         observed: Option<std::time::Instant>,
     },
@@ -373,7 +374,6 @@ async fn supervise(
     // A view change must not orphan receipts for already sent child
     // inputs. Detaching the owning boot cancels its parked readers.
     let mut observers = tokio::task::JoinSet::new();
-    let mut target_agent: Option<String> = None;
     let mut feeds = feeds::Feeds::default();
     let _host = AbortOnDrop(vec![
         tokio::spawn(hint_tail(
@@ -399,24 +399,26 @@ async fn supervise(
                 return;
             }
         };
-        if target_agent.as_deref() == Some(root_agent.as_str()) {
-            target_agent = None;
-        }
-        let active = target_agent.clone().unwrap_or(root_agent);
-        let reason = match follow(
+        let active = root_agent;
+        let _ = updates.send(Update::Live {
+            key: key.clone(),
+            agent: active.clone(),
+            epoch,
+        });
+        let reason = match refresh_loop(
             &key,
             &session,
             &active,
             &mut epoch,
-            &mut target_agent,
-            &mut feeds,
+            true,
             &mut observers,
+            &mut feeds,
             commands,
             updates,
         )
         .await
         {
-            Follow::AgentChanged => continue,
+            Follow::RootChanged => continue,
             Follow::Lost(reason) => reason,
         };
         let _ = updates.send(Update::Lost { key, reason });
@@ -425,7 +427,7 @@ async fn supervise(
 }
 
 enum Follow {
-    AgentChanged,
+    RootChanged,
     Lost(String),
 }
 
@@ -437,56 +439,6 @@ impl Drop for AbortOnDrop {
             handle.abort();
         }
     }
-}
-
-#[allow(clippy::too_many_arguments, reason = "explicit loop state")]
-async fn follow(
-    key: &str,
-    session: &Session,
-    agent: &str,
-    epoch: &mut u64,
-    next_agent: &mut Option<String>,
-    feeds: &mut feeds::Feeds,
-    observers: &mut tokio::task::JoinSet<()>,
-    commands: &mut mpsc::UnboundedReceiver<Intent>,
-    updates: &mpsc::UnboundedSender<Update>,
-) -> Follow {
-    let cur_epoch = *epoch;
-    let _ = updates.send(Update::Live {
-        key: key.to_string(),
-        agent: agent.to_string(),
-        epoch: cur_epoch,
-    });
-    feeds.select(session, agent, cur_epoch, updates, None);
-    let mut tails = Vec::new();
-    let background = session.clone();
-    let tx = updates.clone();
-    let boot = key.to_owned();
-    let path = agent.to_owned();
-    tails.push(tokio::spawn(async move {
-        loop {
-            let start = std::time::Instant::now();
-            let (peers, complete) = background.peers(&path).await.unwrap_or_default();
-            if tx
-                .send(Update::Peers {
-                    key: boot.clone(),
-                    epoch: cur_epoch,
-                    agent: path.clone(),
-                    peers,
-                    observed: complete.then_some(start),
-                })
-                .is_err()
-            {
-                break;
-            }
-            tokio::time::sleep(HEARTBEAT).await;
-        }
-    }));
-    let _tail_guard = AbortOnDrop(tails);
-    refresh_loop(
-        key, session, agent, epoch, next_agent, observers, feeds, commands, updates,
-    )
-    .await
 }
 
 /// A warning can replace the rollback snapshot in the same transition.
@@ -540,7 +492,7 @@ async fn refresh_loop(
     session: &Session,
     agent: &str,
     epoch: &mut u64,
-    next_agent: &mut Option<String>,
+    mut follows_root: bool,
     observers: &mut tokio::task::JoinSet<()>,
     feeds: &mut feeds::Feeds,
     commands: &mut mpsc::UnboundedReceiver<Intent>,
@@ -548,52 +500,51 @@ async fn refresh_loop(
 ) -> Follow {
     let signal = feeds.dirty.clone();
     let dirty = &signal;
+    feeds.select(session, agent, *epoch, updates, None);
+    let mut selected = feeds.selected(agent);
     let mut last: Option<Snapshot> = None;
-    let mut cursor = None;
-    let mut published = std::time::Instant::now();
+    let mut current = agent.to_owned();
     loop {
+        let agent = current.as_str();
         while observers.try_join_next().is_some() {}
-        // Every wakeup (hint, heartbeat or own write) ends in one bounded re-read.
-        tokio::time::sleep(COALESCE).await;
-        if next_agent.is_none() {
+        if follows_root {
             match session.root_agent().await {
-                Ok(current) if current != agent => return Follow::AgentChanged,
+                Ok(current) if current != agent => return Follow::RootChanged,
                 Ok(_) => {}
                 Err(err) => return Follow::Lost(format!("{err:#}")),
             }
         }
-        let start = std::time::Instant::now();
-        let mut snapshot = match session.snapshot(agent).await {
-            Ok(snapshot) => snapshot,
-            Err(err) => return Follow::Lost(format!("{err:#}")),
-        };
-        snapshot.rollback_event = rollback_hint(session, agent, &mut cursor)
-            .await
-            .or_else(|| last.as_ref().and_then(|s| s.rollback_event));
-        if last.as_ref() != Some(&snapshot) || published.elapsed() >= HEARTBEAT {
-            last = Some(snapshot.clone());
-            published = start;
-            snapshot.observed = Some(start);
-            let _ = updates.send(Update::Snapshot {
-                key: key.to_string(),
-                epoch: *epoch,
-                snap: Box::new(snapshot),
-            });
-        }
         tokio::select! {
-            _ = dirty.notified() => {}
-            _ = tokio::time::sleep(HEARTBEAT) => {}
-            command = commands.recv() => {
+            _ = dirty.notified() => feeds.refresh(agent),
+            change=selected.changed()=>{
+                if change.is_err(){return Follow::Lost("Agent reader closed".into());}
+                let Some((read_epoch,result))=selected.borrow_and_update().clone() else {continue};
+                if read_epoch!=*epoch {continue;}
+                let snap=match result {
+                    Ok(snap)=>snap,
+                    Err(reason)=>return Follow::Lost(reason),
+                };
+                let _=updates.send(Update::Snapshot{key:key.into(),epoch:*epoch,snap:Box::new(snap.clone())});
+                last=Some(snap);
+            }
+            command = commands.recv(), if last.is_some() => {
                 let Some(command) = command else {
                     return Follow::Lost("detached".into());
                 };
                 while observers.try_join_next().is_some() {}
                 match command {
                     Intent::ObserveAgents{open,..}=>feeds.select(session,agent,*epoch,updates,Some(open)),
-                    Intent::FocusAgent { agent: target, epoch: next_epoch, .. } => {
+                    Intent::FocusAgent { agent: target, epoch: next_epoch, awaiting_attach, .. } => {
+                        // Only move the write cursor. Keep the Host, its readers and receipt
+                        // observers intact. No command may use the previous process's evidence.
+                        follows_root = last.take().is_some_and(|s| s.root_agent == target);
                         *epoch = next_epoch;
-                        *next_agent = Some(target);
-                        return Follow::AgentChanged;
+                        current = target;
+                        feeds.select(session, &current, *epoch, updates, None);
+                        selected = feeds.selected(&current);
+                        if awaiting_attach {
+                            let _ = updates.send(Update::Live {key:key.into(),agent:current.clone(),epoch:*epoch});
+                        }
                     }
                     Intent::ReferenceTargets { path, agent, reply, .. } => {
                         let Some(snap) = &last else {continue};
@@ -650,7 +601,7 @@ async fn refresh_loop(
                         reject_write(other,updates);
                     }
                     other => {
-                        let Ok(observer) = crate::submissions::observe_receipt(session,agent,next_agent.is_some(),&other).await else {
+                        let Ok(observer) = crate::submissions::observe_receipt(session,agent,!follows_root,&other).await else {
                             reject_write(other,updates);
                             continue;
                         };
@@ -666,6 +617,7 @@ async fn refresh_loop(
                             _ => None,
                         };
                         let _ = updates.send(update);
+                        feeds.refresh(agent);
                         if let Some((agent,tail,partial,id)) = watch {
                             let tx = updates.clone();
                             let key = key.to_owned();
