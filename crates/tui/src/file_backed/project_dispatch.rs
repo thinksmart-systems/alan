@@ -33,7 +33,10 @@ pub(super) fn dispatch_with_pending_submissions(
     if blocked
         && let FileBackedEvent::Terminal(crossterm::event::Event::Key(key)) = &event
         && key.code == crossterm::event::KeyCode::Enter
-        && (app.project_selection.is_some() || app.composer.text().trim().starts_with("/project"))
+        && (app.project_selection.is_some()
+            || (app.pending_yield.is_none()
+                && app.input_intent == alan_agent_protocol::InputIntent::Agent
+                && app.composer.text().split_whitespace().next() == Some("/project")))
     {
         app.notice = Some("project selection blocked by admitted or queued input".into());
         return None;

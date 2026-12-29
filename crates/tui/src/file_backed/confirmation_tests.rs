@@ -135,7 +135,12 @@ fn confirmation_selector_renders_pre_execution_command_and_diff_cleanly() {
 #[test]
 fn confirmation_keys_swallow_printable_and_support_navigation_digits_and_in_flight() {
     let mut app = FileBackedApp::new("/agent/root".into());
+    app.activity = UiActivitySnapshot::running(10);
     app.set_pending_yield(bash_confirmation());
+    assert!(
+        app.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL))
+            .is_none()
+    );
 
     // Printable non-digit keys must not leak into composer.
     for ch in ['x', 'a', ' '] {
@@ -429,7 +434,7 @@ fn queued_preview_single_primary_state_and_context_footer() {
     assert!(wide.contains("  ↳ Queued: queued input"), "{wide}");
     assert!(wide.contains("  +1 more queued"), "{wide}");
     assert!(
-        wide.contains("Enter queue · ^S steer · ^T status"),
+        wide.contains("Enter send · Tab queue · ^T status"),
         "{wide}"
     );
 
@@ -463,7 +468,7 @@ fn queued_preview_single_primary_state_and_context_footer() {
         .insert(("/agent/1".into(), "a1".into()), (1, true));
     let idle = render_lines(&app, 100, 10).join("\n");
     assert!(idle.contains("^O details · ^T status"), "{idle}");
-    assert!(!idle.contains("Enter queue"), "{idle}");
+    assert!(!idle.contains("Tab queue"), "{idle}");
 }
 
 #[test]

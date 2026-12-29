@@ -12,9 +12,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use alan_agent_protocol::{
-    DiffHunk, DiffLine, ReasoningEffort, ToolResultPresentation, UiActivitySnapshot,
-    UiActivityState, UiEvent, UiInputStatus, UiModelBinding, UiModelCatalog, UiModelChoice,
-    UiModelControlSource, UiModelSnapshot, UiQueueSnapshot, UserInputRecord,
+    DiffHunk, DiffLine, InputMode, ReasoningEffort, ToolResultPresentation, UiActivitySnapshot,
+    UiEvent, UiInputStatus, UiModelBinding, UiModelCatalog, UiModelChoice, UiModelControlSource,
+    UiModelSnapshot, UiQueueSnapshot, UserInputRecord,
 };
 use alan_agentfs::{AgentFs, AgentRootFs};
 use alan_ap::reference::MemFs;
@@ -188,6 +188,7 @@ fn spawn_in_pty(
         "--nocapture",
     ])
     .env(CHILD_MODE_ENV, mode)
+    .env_remove("NO_COLOR")
     .stdin(Stdio::null())
     .stdout(Stdio::null())
     .stderr(Stdio::null());
@@ -482,7 +483,7 @@ async fn run_child(log_dir: PathBuf) -> Result<()> {
         };
         let mut buf: Vec<u8> = Vec::new();
         let mut rev = 1u64;
-        let mut active_sub: Option<String> = None;
+        let mut active = Vec::new();
         while let Ok(bytes) = tail.read(4096).await {
             if bytes.is_empty() {
                 break;
@@ -505,11 +506,9 @@ async fn run_child(log_dir: PathBuf) -> Result<()> {
                 let Ok(Some(record)) = UserInputRecord::decode_payload(&payload) else {
                     continue;
                 };
-                let body = record.body.trim().to_string();
-                let sub_id = record.submission_id.clone();
-
-                match body.as_str() {
-                    "bash-escalate" => {
+                let sub_id = record.submission_id;
+                match (record.body.trim(), record.mode) {
+                    ("bash-escalate", _) => {
                         rev += 1;
                         write_ui_state(
                             &io_shell,
@@ -571,7 +570,7 @@ async fn run_child(log_dir: PathBuf) -> Result<()> {
                         )
                         .await;
                     }
-                    "diff-escalate" => {
+                    ("diff-escalate", _) => {
                         rev += 1;
                         write_ui_state(
                             &io_shell,
@@ -645,8 +644,9 @@ async fn run_child(log_dir: PathBuf) -> Result<()> {
                         )
                         .await;
                     }
-                    "start-running" => {
-                        active_sub = Some(sub_id.clone());
+                    ("start-running", InputMode::FollowUp)
+                    | ("change direction", InputMode::Steer) => {
+                        active.push(sub_id);
                         rev += 1;
                         write_ui_state(
                             &io_shell,
@@ -655,13 +655,13 @@ async fn run_child(log_dir: PathBuf) -> Result<()> {
                             UiQueueSnapshot {
                                 known: true,
                                 revision: rev,
-                                active_submission_ids: vec![sub_id],
+                                active_submission_ids: active.clone(),
                                 ..Default::default()
                             },
                         )
                         .await;
                     }
-                    "bash-overflow" => {
+                    ("bash-overflow", _) => {
                         let options = serde_json::json!({
                             "title": "Escalate tool call `bash`",
                             "options": ["approve", "allow_session", "reject"],
@@ -688,22 +688,16 @@ async fn run_child(log_dir: PathBuf) -> Result<()> {
                         )
                         .await;
                     }
-                    "follow up build check" => {
+                    ("follow up build check", InputMode::FollowUp) => {
                         rev += 1;
-                        let active = active_sub.clone().into_iter().collect();
                         write_ui_state(
                             &io_shell,
                             &io_owner,
-                            UiActivitySnapshot {
-                                version: 1,
-                                state: UiActivityState::Running,
-                                started_at_ms: Some(12_000),
-                                waiting_submission_ids: Vec::new(),
-                            },
+                            UiActivitySnapshot::running(12_000),
                             UiQueueSnapshot {
                                 known: true,
                                 revision: rev,
-                                active_submission_ids: active,
+                                active_submission_ids: active.clone(),
                                 pending_submission_ids: vec![
                                     sub_id,
                                     "ext-1".into(),
@@ -838,12 +832,18 @@ fn pty_e2e_confirmation_selector_reject_note_and_queued_preview() -> Result<()> 
         let diff_resp = wait_for_json_file(&log_dir.join("diff.json"), Duration::from_secs(3))?;
         assert_eq!(diff_resp["choice"], "allow_session");
 
-        // 3. Running turn footer + queued preview above composer + no `Input active` / `· input queued`.
+        // Wait for each admission to clear the draft before typing the next message.
         write_master(&master_write, b"start-running\r")?;
         screen.wait_for("running footer", Duration::from_secs(4), |s| {
-            s.contains("Working ·") && s.contains("Enter queue · ^S steer · ^T status")
+            s.contains("Working ·")
+                && s.contains("Enter send · Tab queue · ^T status")
+                && s.lines().any(|line| line.trim() == ":")
         })?;
-        write_master(&master_write, b"follow up build check\r")?;
+        write_master(&master_write, b"change direction\r")?;
+        screen.wait_for("active guidance", Duration::from_secs(4), |s| {
+            s.contains(": change direction") && s.lines().any(|line| line.trim() == ":")
+        })?;
+        write_master(&master_write, b"follow up build check\t")?;
         let queued_screen =
             screen.wait_for("queued preview rows", Duration::from_secs(5), |s| {
                 s.contains("· 3 queued")
@@ -917,9 +917,9 @@ fn pty_e2e_dumb_terminal_confirmation_and_queue_preview() -> Result<()> {
 
         write_master(&master_write, b"start-running\r")?;
         screen.wait_for("dumb running", Duration::from_secs(4), |s| {
-            s.contains("Enter queue")
+            s.contains("Tab queue") && s.lines().any(|line| line.trim() == ":")
         })?;
-        write_master(&master_write, b"follow up build check\r")?;
+        write_master(&master_write, b"follow up build check\t")?;
         let dumb_queued = screen.wait_for("dumb queued preview", Duration::from_secs(5), |s| {
             s.contains("> Queued: follow up build check")
         })?;

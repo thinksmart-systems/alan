@@ -58,6 +58,22 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio_util::sync::CancellationToken;
 
+// The local clock starts before the real socket handshake and first fid open.
+// Exercise both transports beyond the original deadline, allowing for scheduling.
+const IDLE_WINDOW: Duration = Duration::from_secs(1);
+
+async fn refresh_past_initial_deadline(handle: &alan_service_manager::CompanionExportHandle) {
+    let start = tokio::time::Instant::now();
+    while start.elapsed() <= IDLE_WINDOW {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            handle.touch_activity().await.unwrap(),
+            "presence must extend the client and Host deadlines (elapsed {:?})",
+            start.elapsed()
+        );
+    }
+}
+
 #[tokio::test]
 async fn local_unix_companion_two_tier_activation_non_inheritance_and_hard_revocation() {
     let runtime = tempfile::tempdir_in("/tmp").unwrap();
@@ -325,7 +341,7 @@ async fn local_unix_companion_two_tier_activation_non_inheritance_and_hard_revoc
         &nsh,
         &[],
         CompanionTermConfig::tier1_read_only()
-            .with_idle_timeout(Duration::from_millis(200))
+            .with_idle_timeout(IDLE_WINDOW)
             .with_initial_selection(CompanionSelectionSnapshot::new(
                 Some("sliding-window".to_string()),
                 None,
@@ -338,14 +354,7 @@ async fn local_unix_companion_two_tier_activation_non_inheritance_and_hard_revoc
         .await
         .unwrap();
     open_term_fid(&fid_fs, Fid::new(25), &["selection"], OpenMode::Read).await;
-    for _ in 0..3 {
-        tokio::time::sleep(Duration::from_millis(90)).await;
-        assert!(
-            handle_idle.touch_activity().await.unwrap(),
-            "human-presence touch_activity must extend both client and Host idle deadlines"
-        );
-    }
-    // 270ms > 200ms initial idle_timeout: still mounted and open fid still readable!
+    refresh_past_initial_deadline(&handle_idle).await;
     assert!(
         !fid_fs.read(Fid::new(25), 0, 256).await.unwrap().is_empty(),
         "/mnt/term must stay alive while touch_activity refreshes human presence"
@@ -628,20 +637,12 @@ async fn iroh_quic_owner_companion_projection_m4_isolation_and_revocation() {
         &platform,
         &nsh,
         &["com.apple.Notes"],
-        CompanionTermConfig::tier2_interactive().with_idle_timeout(Duration::from_millis(220)),
+        CompanionTermConfig::tier2_interactive().with_idle_timeout(IDLE_WINDOW),
     );
     let t2_handle = comp_attached.export_companion_term(t2_fs).await.unwrap();
     drop(t1_handle);
 
-    // Authenticated human-presence `touch_activity()` over Iroh QUIC keeps `/mnt/term` alive
-    // past the initial 220ms idle timeout.
-    for _ in 0..3 {
-        tokio::time::sleep(Duration::from_millis(95)).await;
-        assert!(
-            t2_handle.touch_activity().await.unwrap(),
-            "Iroh OwnerCompanion touch_activity must extend Host sliding idle deadline"
-        );
-    }
+    refresh_past_initial_deadline(&t2_handle).await;
 
     root_shell
         .write(

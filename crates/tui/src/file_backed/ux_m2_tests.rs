@@ -404,6 +404,53 @@ fn action_modal_collapses_raw_json_until_d_toggles_and_scrolls() {
 }
 
 #[test]
+fn enter_guides_only_running_agent_work_and_tab_defers_to_completion() {
+    use alan_agent_protocol::InputIntent;
+    let enter = key(KeyCode::Enter, KeyModifiers::NONE);
+    let tab = key(KeyCode::Tab, KeyModifiers::NONE);
+    let mut app = ready_app();
+    app.insert_input_text("run checks");
+    assert!(app.handle_key(tab).is_none());
+    for (activity, expected) in [
+        (UiActivitySnapshot::idle(), InputMode::FollowUp),
+        (UiActivitySnapshot::paused(Some(1)), InputMode::FollowUp),
+        (UiActivitySnapshot::running(1), InputMode::Steer),
+    ] {
+        app.activity = activity;
+        let Some(FileBackedAction::Submit(input)) = app.handle_key(enter) else {
+            panic!("expected agent input");
+        };
+        assert_eq!(input.mode, expected);
+    }
+    assert!(matches!(
+        app.handle_key(tab),
+        Some(FileBackedAction::Submit(input)) if input.mode == InputMode::FollowUp
+    ));
+    app.accept_input();
+    assert!(app.handle_key(tab).is_none());
+    app.insert_input_text("!echo ready");
+    assert!(app.handle_key(tab).is_none());
+    assert!(matches!(
+        app.handle_key(enter),
+        Some(FileBackedAction::Submit(input))
+            if input.mode == InputMode::FollowUp && input.intent == InputIntent::Command
+    ));
+    app.accept_input();
+    app.insert_input_text("/hel");
+    app.refresh_completion();
+    assert!(
+        app.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL))
+            .is_none()
+    );
+    assert!(app.completion.is_some());
+    assert!(app.handle_key(tab).is_none());
+    assert_eq!(app.composer.text().trim(), "/help");
+    assert!(app.handle_key(tab).is_none());
+    assert!(app.handle_key(enter).is_none());
+    assert!(app.notice.as_deref().unwrap().contains("Commands:"));
+}
+
+#[test]
 fn ctrl_s_steers_running_turn_and_empty_cancel_auto_continues() {
     let mut app = ready_app();
     app.activity = UiActivitySnapshot::running(10);

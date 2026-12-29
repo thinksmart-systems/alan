@@ -54,6 +54,16 @@ pub enum InputMode {
     NextTurn,
 }
 
+impl InputMode {
+    /// Select the default for an interactive message addressed to the observed turn.
+    pub fn for_send(intent: InputIntent, running: bool) -> Self {
+        match (running, intent) {
+            (true, InputIntent::Agent | InputIntent::ForceAgent) => Self::Steer,
+            _ => Self::FollowUp,
+        }
+    }
+}
+
 /// Status for a plan item in transport-level progress updates.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -271,6 +281,20 @@ mod tests {
         StructuredInputQuestion,
     };
     use serde_json::json;
+
+    #[test]
+    fn ordinary_send_guides_running_work_but_never_injects_a_command() {
+        for intent in [InputIntent::Agent, InputIntent::ForceAgent] {
+            assert_eq!(InputMode::for_send(intent, true), InputMode::Steer);
+            assert_eq!(InputMode::for_send(intent, false), InputMode::FollowUp);
+        }
+        for running in [true, false] {
+            assert_eq!(
+                InputMode::for_send(InputIntent::Command, running),
+                InputMode::FollowUp
+            );
+        }
+    }
 
     #[test]
     fn test_op_serialization_compact_with_options() {

@@ -427,10 +427,10 @@ fn force_agent_prefix_supports_image_only_submit_steer_preview_and_backspace() {
     assert_eq!(follow.parts.len(), 1);
     follow.validate().unwrap();
 
-    // Ctrl+S Steer also succeeds with ForceAgent image-only attachment.
+    // Enter steers running work even with a ForceAgent image-only attachment.
     app.activity = UiActivitySnapshot::running(10);
     let Some(FileBackedAction::Submit(steer)) =
-        app.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL))
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
     else {
         panic!("expected ForceAgent Steer submit");
     };

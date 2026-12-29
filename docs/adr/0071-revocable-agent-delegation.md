@@ -15,24 +15,36 @@ Neither observation nor an interrupt transfers authority.
 
 ## Decision
 
+- A user can address Alan directly or through an external client such as
+  Codex or Antigravity. The external client acts on the user's behalf.
+  Alan coordinates its own Agent Processes. Publishing progress from a
+  client conveys no ability to steer work running inside that client.
+- The workstation's Root Agent is the usual destination. A user can also
+  address a selected Workstream's live Agent. A message stays with its
+  destination even when another client changes focus. Never deliver it to
+  both the Root and the worker.
+- Interactive Send guides a running turn by default. Queue explicitly
+  requests a later turn. Idle Send starts work. Commands, decisions and
+  Stop keep their own semantics. A late or unconfirmed message must not
+  become a second submission. Machine clients keep explicit mode selection.
 - The user retains original authority. The Host may delegate bounded operation
   of one Process reference (boot and PID) to at most one live automation
   attachment at a time. Existing grants, posture and isolation still apply.
   Other authorized clients may observe. Never follow later GUI focus.
 - Bind delegated access to the authorized connection and its descriptors.
   Recheck authority where effects commit, including buffered input and request
-  responses on clunk. Revocation invalidates old writes even after hand-back.
+  responses on clunk. Revocation invalidates old writes even after reauthorization.
   Keep engine output leases and parent/child supervision independent.
-- Opening a view, offering guidance, answering a question and interrupting a
-  turn do not require taking over. Taking over revokes delegated mutation,
-  allows active work to finish and pauses pending ordinary inputs. Show the
-  existing queue for explicit continue or discard before dispatching more.
-  Keep interrupt available. Completed effects stand.
-- Hand-back explicitly grants access again to the verified original attachment,
-  within its current scope. A note may point to existing evidence. Never submit
-  a turn, resume queued work or replay effects implicitly. A disconnected
-  delegate needs a fresh explicit grant. Closing a window does not hand back
-  or change Host ownership. Owner exit still ends its instance.
+- Reading, sending, answering and stopping leave the client's authorization
+  unchanged. Keep access management separate from everyday interaction.
+  The existing `takeover` operation revokes client writes and pauses pending
+  ordinary inputs. Active work can finish. The owner decides whether to
+  continue or discard the queue. Completed effects stand.
+- Explicitly restoring access (`handback`) reauthorizes only the original
+  verified connection within its current scope. It never resumes queued
+  work or replays effects. A disconnected delegate needs a fresh grant.
+  Closing a view leaves authorization and Host ownership unchanged.
+  Owner exit still ends its instance.
 - In-scope task questions can go to a delegate. Expanding grants, raising
   trust or answering a human-only request requires the owning authority.
   A same-UID check, display label, UI focus or confirmation token alone cannot
@@ -47,3 +59,5 @@ Enforce access in existing Host and AgentFS paths. Keep scheduling with the
 Agent Machine and facts in its queue, actions, requests and Tape. Expose the
 same decision through CLI, MCP and GUI. No controller registry, lease renewal
 service, second queue, aP identity field or persistent hand-back record.
+Browser login, desktop emergency stops and companion revocation retain
+their own safety rules.
