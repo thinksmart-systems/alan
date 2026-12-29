@@ -363,7 +363,8 @@ fn only_a_matching_live_agent_replaces_its_card_and_recovers_unsent_text() {
         before.open_agents_monitor();
         before.close_monitor();
         let (mut snapshot, _) = before.build_session_snapshot();
-        assert_eq!(snapshot.layout.monitor, Some((264, true)));
+        // Remember the actual automatic width (20% of this 1280 pt desk).
+        assert_eq!(snapshot.layout.monitor, Some((256, true)));
         assert_eq!(snapshot.slots[0].draft_text, "still unsent");
         // Saved order: Agent, its Diff, Monitor, next workspace.
         snapshot.layout.monitor_index = Some(2);

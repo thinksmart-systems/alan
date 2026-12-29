@@ -137,6 +137,10 @@ impl Board {
                     from.map_or(self.tiles.len(), |p| p + 1)
                 };
                 let width = from.filter(|_| target != Target::Monitor).map(|p| {
+                    // Give back only the automatic first-screen gutters. A dragged
+                    // or restored source keeps its width even when the pair overflows.
+                    let original = self.preferred(&self.tiles[p].target, None);
+                    self.tiles[p].width.get_or_insert(original);
                     let mut spare = self.pair_budget() - self.width(&self.tiles[p]);
                     // A third column is optional. Never take space away from a
                     // readable pair just to fit a sliver of the monitor.
@@ -151,8 +155,6 @@ impl Board {
                             spare = rest;
                         }
                     }
-                    let original = self.preferred(&self.tiles[p].target, None);
-                    self.tiles[p].width.get_or_insert(original);
                     self.preferred(&target, Some(spare))
                 });
                 let model = self
@@ -234,7 +236,7 @@ impl Board {
     fn preferred(&self, target: &Target, spare: Option<f32>) -> f32 {
         const FILE_MIN: f32 = 512.;
         let (min, ideal) = match target {
-            Target::Monitor => return 264.,
+            Target::Monitor => return (self.viewport * 0.2).round().clamp(244., 320.),
             Target::Namespace(_) => (FILE_MIN, 680.),
             Target::Diff(_) => (720., 880.),
             Target::Settings | Target::Quartermaster | Target::Memory => (800., 960.),
@@ -249,13 +251,39 @@ impl Board {
         };
         spare.unwrap_or(ideal).clamp(min, ideal)
     }
+    fn automatic_width(&self, t: &Tile) -> f32 {
+        // No speculative Files column on a fresh desk. Keep the reading
+        // measure inside the tile, independent of the space around it.
+        if matches!(
+            t.target,
+            Target::Blank(_) | Target::Agent(..) | Target::Project(_)
+        ) {
+            let usable = self.viewport - 2. * self.gap();
+            match self.tiles.as_slice() {
+                [_] => return usable,
+                [a, b] => {
+                    let other = if a.id == t.id { b } else { a };
+                    if other.target == Target::Monitor {
+                        let remaining = self.pair_budget() - self.width(other);
+                        return if other.hidden || remaining < 672. {
+                            usable
+                        } else {
+                            remaining
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.preferred(&t.target, None)
+    }
     pub fn width(&self, t: &Tile) -> f32 {
         let max = (self.viewport - 2. * self.gap()).max(1.);
         if t.restore_left.is_some() {
             return max;
         }
         t.target
-            .limit_width(t.width.unwrap_or_else(|| self.preferred(&t.target, None)))
+            .limit_width(t.width.unwrap_or_else(|| self.automatic_width(t)))
             .max(t.tag_widths.iter().sum::<f32>())
             .min(max)
     }
@@ -406,6 +434,33 @@ mod tests {
         Target::Agent(key.into(), "/agent/42".into())
     }
     #[test]
+    fn first_screen_uses_the_available_width_until_a_reference_opens() {
+        let mut b = Board::default();
+        let root = b.open(agent("a"), false);
+        assert_eq!(b.width(b.tile(root).unwrap()), 1268.);
+        let m = b.open(Target::Monitor, false);
+        for (viewport, monitor, work) in [
+            (808., 244., 800.),
+            (933., 244., 921.),
+            (934., 244., 672.),
+            (960., 244., 698.),
+            (1280., 256., 1006.),
+            (1440., 288., 1134.),
+            (1728., 320., 1390.),
+        ] {
+            b.viewport = viewport;
+            assert_eq!(b.width(b.tile(m).unwrap()), monitor);
+            assert_eq!(b.width(b.tile(root).unwrap()), work);
+            let x = b.reveal(root, 0.);
+            assert_eq!(b.start(root) + work + b.gap(), x + viewport);
+            assert_eq!(x > 0., viewport < 934.);
+        }
+        b.resize(root, -42.);
+        let chosen = b.width(b.tile(root).unwrap());
+        b.open_from(Some(root), Target::Namespace("a".into()), false);
+        assert_eq!(b.width(b.tile(root).unwrap()), chosen);
+    }
+    #[test]
     fn first_group_uses_the_monitor_only_when_a_readable_file_fits() {
         for (viewport, chat, file) in [
             (808., 672., 512.),
@@ -413,7 +468,7 @@ mod tests {
             (1268., 738., 512.),
             (1428., 806., 604.),
             (1500., 806., 676.),
-            (1716., 806., 622.),
+            (1716., 806., 566.),
         ] {
             let mut b = Board {
                 viewport,
@@ -424,11 +479,12 @@ mod tests {
             assert_eq!(b.open(Target::Monitor, true), monitor);
             let f = b.open_from(Some(root), Target::Namespace("a".into()), false);
             assert_eq!(b.tiles[0].id, monitor);
-            assert_eq!(b.width(b.tile(monitor).unwrap()), 264.);
+            let initial = (viewport * 0.2).round().clamp(244., 320.);
+            assert_eq!(b.width(b.tile(monitor).unwrap()), initial);
             assert_eq!(b.width(b.tile(root).unwrap()), chat);
             assert_eq!(b.width(b.tile(f).unwrap()), file);
             assert_eq!(b.reveal(root, 0.) > 0., viewport == 808.);
-            b.resize(monitor, 268.);
+            b.resize(monitor, 532. - initial);
             assert_eq!(b.width(b.tile(monitor).unwrap()), 532.);
             assert_eq!(b.width(b.tile(f).unwrap()), file);
         }
@@ -467,7 +523,7 @@ mod tests {
                 ..Default::default()
             };
             let a = b.open(agent("one"), false);
-            assert_eq!(b.start(a), (b.viewport - chat) / 2.);
+            assert_eq!(b.start(a), b.gap());
             let f = b.open(Target::Namespace("one".into()), false);
             let offset = b.reveal(f, 0.);
             assert_eq!(offset, (chat + file - b.pair_budget()).max(0.));
@@ -555,7 +611,7 @@ mod tests {
             ..Default::default()
         };
         let a = b.open(agent("one"), false);
-        b.resize(a, -48.);
+        b.resize(a, -389.);
         assert_eq!(b.start(a), 395.);
         b.toggle_fill(a, 0., |_| true);
         assert_eq!(b.width(b.tile(a).unwrap()), 1488.);
