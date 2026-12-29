@@ -52,13 +52,173 @@ function runGit(repoRoot, args, { optional = false } = {}) {
   throw new Error(`git ${args.join(' ')} failed (exit ${result.status}): ${detail}`);
 }
 
-export function isProductionRustPath(rawPath) {
+function parseTomlStringArray(sectionText, key) {
+  const re = new RegExp(`^[ \\t]*${key}\\s*=\\s*\\[([\\s\\S]*?)\\]`, 'm');
+  const match = re.exec(sectionText);
+  if (!match) return [];
+  const body = match[1].replace(/#[^\n]*/g, '');
+  const items = [];
+  for (const m of body.matchAll(/"([^"]+)"|'([^']+)'/g)) {
+    const raw = (m[1] ?? m[2] ?? '').replaceAll('\\', '/').replace(/^(?:\.\/)+/, '').replace(/\/+$/, '');
+    if (raw) items.push(raw);
+  }
+  return items;
+}
+
+export function parseWorkspaceMembersFromToml(tomlText) {
+  const lines = String(tomlText ?? '').split(/\r?\n/);
+  const sectionLines = [];
+  let inWorkspace = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^\[{1,2}[A-Za-z0-9_."' -]+\]{1,2}(?:\s*#.*)?$/.test(trimmed)) {
+      if (inWorkspace) break;
+      if (/^\[workspace\](?:\s*#.*)?$/.test(trimmed)) {
+        inWorkspace = true;
+      }
+      continue;
+    }
+    if (inWorkspace) sectionLines.push(line);
+  }
+  const section = sectionLines.join('\n');
+  return {
+    members: parseTomlStringArray(section, 'members'),
+    exclude: parseTomlStringArray(section, 'exclude'),
+  };
+}
+
+function expandWorkspaceMemberPattern(repoRoot, pattern, excludeSet) {
+  if (!pattern.includes('*')) return excludeSet.has(pattern) ? [] : [pattern];
+  // Support common trailing `/*` Cargo workspace globs without external deps.
+  if (pattern.endsWith('/*') && !pattern.slice(0, -2).includes('*')) {
+    const parent = pattern.slice(0, -2);
+    const parentAbs = path.join(repoRoot, parent);
+    if (!fs.existsSync(parentAbs) || !fs.statSync(parentAbs).isDirectory()) return [];
+    const results = [];
+    for (const entry of fs.readdirSync(parentAbs, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const rel = `${parent}/${entry.name}`;
+      if (excludeSet.has(rel)) continue;
+      if (fs.existsSync(path.join(repoRoot, rel, 'Cargo.toml'))) results.push(rel);
+    }
+    return results;
+  }
+  return [];
+}
+
+function findStandaloneAppCrates(repoRoot, workspaceSet) {
+  const appsDir = path.join(repoRoot, 'apps');
+  if (!fs.existsSync(appsDir) || !fs.statSync(appsDir).isDirectory()) return [];
+  const crates = [];
+  function walk(relDir) {
+    const abs = path.join(repoRoot, relDir);
+    if (fs.existsSync(path.join(abs, 'Cargo.toml')) && !workspaceSet.has(relDir)) {
+      crates.push(relDir);
+      return;
+    }
+    for (const entry of fs.readdirSync(abs, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      if (['target', 'node_modules', '.git', 'src', 'tests'].includes(entry.name)) continue;
+      walk(`${relDir}/${entry.name}`);
+    }
+  }
+  for (const entry of fs.readdirSync(appsDir, { withFileTypes: true })) {
+    if (entry.isDirectory()) walk(`apps/${entry.name}`);
+  }
+  return crates.sort();
+}
+
+export function discoverCrateRoots(repoRoot) {
+  const rootCargo = path.join(repoRoot, 'Cargo.toml');
+  const workspaceMembers = new Set();
+  if (fs.existsSync(rootCargo)) {
+    const { members, exclude } = parseWorkspaceMembersFromToml(fs.readFileSync(rootCargo, 'utf8'));
+    const excludeSet = new Set(exclude);
+    for (const member of members) {
+      for (const expanded of expandWorkspaceMemberPattern(repoRoot, member, excludeSet)) {
+        workspaceMembers.add(expanded);
+      }
+    }
+  }
+  const standaloneApps = findStandaloneAppCrates(repoRoot, workspaceMembers);
+  const all = [...new Set([...workspaceMembers, ...standaloneApps])].sort();
+  return {
+    workspace_members: [...workspaceMembers].sort(),
+    standalone_apps: standaloneApps,
+    all_crate_roots: all,
+  };
+}
+
+export function isProductionRustPath(rawPath, crateRoots = null) {
   const normalized = String(rawPath).replaceAll('\\', '/').replace(/^(?:\.\/)+/, '');
-  if (!/^(?:crates|apps)\/[^/]+\/src\/.+\.rs$/.test(normalized)) return false;
+  if (!normalized.endsWith('.rs')) return false;
   if (/(?:^|\/)tests\//.test(normalized)) return false;
   if (/(?:^|\/)tests\.rs$/.test(normalized)) return false;
   if (/_tests?\.rs$/.test(normalized)) return false;
-  return true;
+
+  if (Array.isArray(crateRoots) && crateRoots.length > 0) {
+    return crateRoots.some((root) => {
+      const cleanRoot = String(root).replaceAll('\\', '/').replace(/^(?:\.\/)+/, '').replace(/\/+$/, '');
+      return cleanRoot.length > 0 && normalized.startsWith(`${cleanRoot}/src/`);
+    });
+  }
+
+  return /^(?:crates|apps)\/(?:[^/]+\/)+src\/.+\.rs$/.test(normalized);
+}
+
+export function verifyCheckoutMatchesHead(repoRoot, expectedHeadSha) {
+  const checkedOutHead = runGit(
+    repoRoot,
+    ['rev-parse', '--verify', '--end-of-options', 'HEAD^{commit}'],
+    { optional: true },
+  )?.trim();
+  if (!checkedOutHead) {
+    return {
+      ok: false,
+      status: 'failed_checkout_mismatch',
+      checked_out_head: null,
+      dirty_entries: [],
+      reason: 'could not resolve checked-out HEAD commit in repository',
+    };
+  }
+  if (checkedOutHead !== expectedHeadSha) {
+    return {
+      ok: false,
+      status: 'failed_checkout_mismatch',
+      checked_out_head: checkedOutHead,
+      dirty_entries: [],
+      reason: `checked-out HEAD (${checkedOutHead}) does not match requested --head (${expectedHeadSha}); check out the target commit before running mutation tests`,
+    };
+  }
+
+  const statusOut = runGit(repoRoot, [
+    'status',
+    '--porcelain=v1',
+    '--untracked-files=normal',
+  ]);
+  const dirtyEntries = statusOut
+    .split('\n')
+    .map((line) => line.trimEnd())
+    .filter(Boolean);
+  if (dirtyEntries.length > 0) {
+    const preview = dirtyEntries.slice(0, 10).join(', ');
+    const suffix = dirtyEntries.length > 10 ? ` (+${dirtyEntries.length - 10} more)` : '';
+    return {
+      ok: false,
+      status: 'failed_dirty_checkout',
+      checked_out_head: checkedOutHead,
+      dirty_entries: dirtyEntries.slice(0, 50),
+      reason: `working tree has ${dirtyEntries.length} uncommitted or untracked change(s) (${preview}${suffix}); mutation testing requires a clean checkout matching ${expectedHeadSha}`,
+    };
+  }
+
+  return {
+    ok: true,
+    status: 'clean',
+    checked_out_head: checkedOutHead,
+    dirty_entries: [],
+    reason: null,
+  };
 }
 
 export function resolveBaseAndHead(repoRoot, { base = null, head = 'HEAD' } = {}) {
@@ -111,21 +271,30 @@ export function resolveBaseAndHead(repoRoot, { base = null, head = 'HEAD' } = {}
 export function listChangedProductionRustFiles(repoRoot, mergeBase, headSha) {
   const raw = runGit(repoRoot, ['diff', '-z', '--name-only', '--no-renames', mergeBase, headSha]);
   const allChanged = raw.split('\0').filter(Boolean);
-  const prod = [...new Set(allChanged.filter(isProductionRustPath))].sort();
+  const { all_crate_roots } = discoverCrateRoots(repoRoot);
+  const crateRoots = all_crate_roots.length > 0 ? all_crate_roots : null;
+  const prod = [...new Set(allChanged.filter((file) => isProductionRustPath(file, crateRoots)))].sort();
   return { all_changed_count: allChanged.length, production_rust_files: prod };
 }
 
 export function groupFilesByManifest(repoRoot, prodFiles) {
+  const { standalone_apps } = discoverCrateRoots(repoRoot);
+  const sortedStandalone = [...standalone_apps].sort((a, b) => b.length - a.length);
   const groups = new Map();
   for (const file of prodFiles) {
-    const appMatch = /^(apps\/[^/]+)\//.exec(file);
+    const normalized = String(file).replaceAll('\\', '/').replace(/^(?:\.\/)+/, '');
     let manifestDir = '.';
-    if (appMatch) {
-      const candidate = path.join(repoRoot, appMatch[1], 'Cargo.toml');
-      if (fs.existsSync(candidate)) manifestDir = appMatch[1];
+    const matchedApp = sortedStandalone.find((appDir) => normalized.startsWith(`${appDir}/`));
+    if (matchedApp) {
+      manifestDir = matchedApp;
+    } else {
+      const appMatch = /^(apps\/[^/]+)\//.exec(normalized);
+      if (appMatch && fs.existsSync(path.join(repoRoot, appMatch[1], 'Cargo.toml'))) {
+        manifestDir = appMatch[1];
+      }
     }
     if (!groups.has(manifestDir)) groups.set(manifestDir, []);
-    groups.get(manifestDir).push(file);
+    groups.get(manifestDir).push(normalized);
   }
   return [...groups.entries()]
     .sort(([a], [b]) => a.localeCompare(b))
@@ -431,7 +600,9 @@ export function evaluateMutantOutcomes({
     return { passed: false, status, reasons };
   }
 
-  if (exitCode !== 0) {
+  const allowedTimeoutExit =
+    exitCode === 3 && counts.timeout > 0 && counts.timeout <= maxTimeouts;
+  if (exitCode !== 0 && !allowedTimeoutExit) {
     const exitMeaning = EXIT_CODE_MEANINGS[exitCode] ?? `exit_${exitCode}`;
     const statusMap = {
       2: 'failed_missed_mutants',
@@ -460,18 +631,40 @@ export function runDiffMutants(options = {}) {
     base: options.base ?? null,
     head: options.head ?? 'HEAD',
   });
-  const { all_changed_count, production_rust_files } = listChangedProductionRustFiles(
-    repoRoot,
-    refs.merge_base,
-    refs.head_sha,
-  );
-
   const policy = {
     maxTimeouts: options.maxTimeouts ?? 0,
     maxUnviable: options.maxUnviable ?? null,
     allowAllUnviable: options.allowAllUnviable ?? false,
     minMutants: options.minMutants ?? 0,
   };
+
+  const checkout = verifyCheckoutMatchesHead(repoRoot, refs.head_sha);
+  if (!checkout.ok) {
+    const receipt = {
+      schema_version: 1,
+      gate: 'diff-mutants',
+      status: checkout.status,
+      passed: false,
+      ...refs,
+      checked_out_head: checkout.checked_out_head,
+      dirty_entries: checkout.dirty_entries,
+      all_changed_files_count: 0,
+      production_rust_files: [],
+      manifest_runs: [],
+      mutants: { total: 0, caught: 0, missed: 0, timeout: 0, unviable: 0 },
+      missed_details: [],
+      reasons: [checkout.reason],
+      policy,
+    };
+    writeReceipt(options.receiptOut, receipt);
+    return receipt;
+  }
+
+  const { all_changed_count, production_rust_files } = listChangedProductionRustFiles(
+    repoRoot,
+    refs.merge_base,
+    refs.head_sha,
+  );
 
   if (production_rust_files.length === 0) {
     const receipt = {
