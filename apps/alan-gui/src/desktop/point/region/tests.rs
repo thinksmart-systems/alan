@@ -136,6 +136,92 @@ fn unfamiliar_drawing_with_identical_buttons_can_be_boxed_without_activation() {
 }
 
 #[test]
+fn picker_consumes_workbench_shortcuts_until_escape() {
+    use crate::worker::{Control, Intent};
+    use nsh_core::{PayloadValue, ROOT_ID, keymap::Keystroke};
+
+    let (mut h, store) = AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        // Expose the actual keymap after the harness consumes its first commit.
+        let ready = signal(false);
+        on_host_event("install", move |_| ready.set(true));
+        let root = when(
+            move || ready.get(),
+            move || {
+                crate::shell_controls::shortcuts(store);
+                crate::desktop::install(store);
+                view()
+            },
+        );
+        (root, store)
+    });
+    let core = h.core_mut();
+    core.set_environment(nsh_core::element::Environment {
+        os: nsh_core::platform::Os::MacOs,
+        ..Default::default()
+    });
+    core.host_event("install", &json!(null));
+    let keys = core
+        .commit()
+        .unwrap()
+        .items
+        .into_iter()
+        .rev()
+        .find_map(|item| match item {
+            MountItem::Keymap(keys) => Some(keys),
+            _ => None,
+        })
+        .unwrap();
+    let mut intents = h.with_agent(move |_| {
+        store
+            .instances
+            .set(vec![crate::agent_bridge::tests::mock_live_instance(
+                "one", "/agent/2", "/agent/2",
+            )]);
+        store.select_instance("one");
+        store.desktop.board.update(|b| b.viewport = 800.);
+        store.record_intents()
+    });
+    let fire = |h: &mut AgentCoreHarness, key: &str| {
+        let stroke = Keystroke::parse_with(key, true).unwrap();
+        let id = keys.find(stroke, true, false).fired().unwrap();
+        let payload = EventPayload::Value(PayloadValue::Number(id as f64));
+        assert!(
+            h.core_mut()
+                .component_event(ROOT_ID, EventKind::KeyCommand, &payload)
+        );
+    };
+    for pointing in [false, true] {
+        let active = h.with_agent(move |_| {
+            open(store);
+            if pointing {
+                begin(store);
+            }
+            store.desktop.active_id().unwrap()
+        });
+        for key in ["mod+k", "mod+n", "mod+."] {
+            fire(&mut h, key);
+        }
+        h.with_agent(move |_| {
+            assert_eq!(store.desktop.point.get().unwrap().pointing, pointing);
+            assert_eq!(store.desktop.active_id(), Some(active));
+            assert!(!store.palette_open.get());
+        });
+        fire(&mut h, "escape");
+        h.with_agent(move |_| assert!(store.desktop.point.get().is_none()));
+        assert!(intents.try_recv().is_err());
+    }
+    fire(&mut h, "mod+.");
+    assert!(matches!(
+        intents.try_recv(),
+        Ok(Intent::Control {
+            operation: Control::Interrupt,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn moving_a_view_or_replacing_a_recipient_requires_a_new_selection() {
     let (mut h, store) = AgentCoreHarness::mount_with(|| {
         let store = Store::new();
