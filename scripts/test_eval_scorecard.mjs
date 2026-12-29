@@ -35,6 +35,7 @@ import {
   isVerifiedRolloutResume,
   verifyFamily4LifecycleEvidence,
   seedBlindReviewSource,
+  resolveIsolatedToolchainPath,
 } from './eval-live-adapter.mjs';
 import * as deliveryReview from './harness/delivery_review.mjs';
 import { Observer, TransientUpstream, MODEL as HARNESS_MODEL } from './harness/joint_provider.mjs';
@@ -1220,6 +1221,40 @@ test('j6-blind-independent-review seeds delivery_review.prepare() and grades via
   assert.equal(fixed.after, true);
   assert.equal(fixed.scoped, true);
   assert.equal(fixed.accepted, true);
+});
+
+test('resolveIsolatedToolchainPath resolves direct Rust toolchain binaries that run cargo under an empty isolated HOME', (t) => {
+  const emptyHome = makeTempDir(t);
+  const toolchainPath = resolveIsolatedToolchainPath();
+  const res = spawnSync('cargo', ['--version'], {
+    env: {
+      HOME: emptyHome,
+      XDG_DATA_HOME: path.join(emptyHome, 'xdg'),
+      TMPDIR: emptyHome,
+      PATH: toolchainPath,
+      LANG: 'en_US.UTF-8',
+    },
+    encoding: 'utf8',
+  });
+  assert.equal(res.status, 0, `cargo --version must succeed under isolated HOME without RUSTUP_HOME: ${res.stderr}`);
+  assert.match(res.stdout, /^cargo \d+\.\d+/);
+
+  // Fails closed when rustup exists and reports a toolchain error; only falls back when rustup is ENOENT.
+  assert.throws(
+    () =>
+      resolveIsolatedToolchainPath(() => {
+        throw new Error('error: no default is configured');
+      }),
+    /Failed to resolve Rust toolchain via rustup/,
+  );
+  assert.equal(
+    resolveIsolatedToolchainPath(() => {
+      const err = new Error('spawnSync rustup ENOENT');
+      err.code = 'ENOENT';
+      throw err;
+    }, '/usr/bin:/bin'),
+    '/usr/bin:/bin',
+  );
 });
 
 test('CLI --live dispatches production eval-live-adapter end-to-end without throwing unconfigured runner', (t) => {

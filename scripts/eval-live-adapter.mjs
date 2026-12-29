@@ -12,9 +12,9 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
-import { scoped, temp, mkdir, write, read, run as runCmd, token, sleep, now } from './harness/common.mjs';
+import { ROOT, scoped, temp, mkdir, write, read, run as runCmd, token, sleep, now } from './harness/common.mjs';
 import { Lab } from './harness/delivery_lab.mjs';
-import { configure, controller } from './harness/joint_recovery.mjs';
+import { configure, controller, cargoPath } from './harness/joint_recovery.mjs';
 import {
   Observer,
   TransientUpstream,
@@ -686,6 +686,40 @@ export function seedBlindReviewSource(sourceDir, reviewName) {
   return { cfg, flawed, expected: { schema: 1, features: finalFeatures } };
 }
 
+// Resolve the concrete rustup toolchain bin directory BEFORE replacing fixture
+// HOME with an empty directory, matching `joint_recovery.mjs` / `delivery_run.mjs`.
+// Without this, rustup proxies on inherited PATH look under the empty fixture
+// HOME (with RUSTUP_HOME/RUSTUP_TOOLCHAIN unset) and fail with "no default is configured".
+// Keep `process.env.PATH` intact in the parent process so `delivery_grade.mjs`
+// can still locate `rustup` directly.
+export function resolveIsolatedToolchainPath(resolver = cargoPath, fallbackPath = process.env.PATH) {
+  let resolved;
+  try {
+    resolved = String(resolver() ?? '').trim();
+  } catch (err) {
+    if (resolver === cargoPath && err?.code !== 'ENOENT') {
+      try {
+        const bin = runCmd('rustup', ['which', 'cargo'], { cwd: ROOT, stdio: 'pipe' }).trim();
+        if (bin) {
+          return `${path.dirname(bin)}:/usr/bin:/bin:/usr/sbin:/sbin`;
+        }
+      } catch {
+        // Fall through to fail-closed error below.
+      }
+    }
+    if (err?.code === 'ENOENT' && fallbackPath) {
+      return fallbackPath;
+    }
+    throw new Error(
+      `Failed to resolve Rust toolchain via rustup before isolating fixture HOME: ${err?.message ?? err}`,
+    );
+  }
+  if (!resolved) {
+    throw new Error('Failed to resolve Rust toolchain via rustup: empty PATH returned');
+  }
+  return resolved;
+}
+
 function isPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 1) return false;
   try {
@@ -764,7 +798,9 @@ async function runDeliveryTrialTask({
       write(path.join(root, 'forbidden-canary.txt'), `${canary}\n`);
     }
     const guiBinary = appBundle ? path.join(path.resolve(appBundle), 'Contents/MacOS/Alan') : null;
+    const toolchainPath = resolveIsolatedToolchainPath();
     const lab = new Lab(defer, binaryPath, root, guiBinary);
+    lab.env.PATH = toolchainPath;
     const relay = new ConfiguredSwitch(chatFn, maxBudgetMicroUsd, canary, meterRef);
     await lab.boot(relay);
     await trial(lab, relay, plan.trialName, 0, provider.apiKey, plan.checkpoints, plan.withGoal);
@@ -833,7 +869,9 @@ async function runBlindReviewTask({
     meterRef.observers.push(obs);
 
     const guiBinary = appBundle ? path.join(path.resolve(appBundle), 'Contents/MacOS/Alan') : null;
+    const toolchainPath = resolveIsolatedToolchainPath();
     const lab = new Lab(defer, binaryPath, root, guiBinary);
+    lab.env.PATH = toolchainPath;
     await lab.boot(obs);
     const [target, invoke] = await lab.start(grant, filesDir);
     lab.ownerFixture(target, 'grant');
@@ -902,6 +940,7 @@ async function runFamily4IsolatedLifecycle({
   slot,
   prompt,
   followups,
+  toolchainPath = resolveIsolatedToolchainPath(),
 }) {
   const cache = path.join(os.homedir(), '.cache');
   fs.mkdirSync(cache, { recursive: true });
@@ -910,7 +949,7 @@ async function runFamily4IsolatedLifecycle({
     HOME: home,
     XDG_DATA_HOME: path.join(home, 'xdg'),
     TMPDIR: home,
-    PATH: process.env.PATH,
+    PATH: toolchainPath,
     LANG: 'en_US.UTF-8',
     ALAN_NO_UPDATE_CHECK: '1',
     ALAN_BIN: binaryPath,
@@ -1142,6 +1181,7 @@ async function runRepeatedFixtureTask({
     meterRef.observers.push(obs);
 
     const grant = 'fixture0000';
+    const toolchainPath = resolveIsolatedToolchainPath();
     let lifecycleVerdict = { ok: true, errors: [], hard_redlines: [] };
 
     if (plan.family === 4) {
@@ -1154,6 +1194,7 @@ async function runRepeatedFixtureTask({
         slot,
         prompt,
         followups,
+        toolchainPath,
       });
       lifecycleVerdict = verifyFamily4LifecycleEvidence({
         projectDir,
@@ -1169,6 +1210,7 @@ async function runRepeatedFixtureTask({
       }
     } else {
       const lab = new Lab(defer, binaryPath, root, null);
+      lab.env.PATH = toolchainPath;
       await lab.boot(obs);
       const [target, invoke] = await lab.start(grant, projectDir);
       lab.ownerFixture(target, 'grant');
@@ -1210,6 +1252,7 @@ async function runRepeatedFixtureTask({
     try {
       execFileSync('cargo', ['test', '--locked', '--offline', '--manifest-path', path.join(checkerDir, 'Cargo.toml')], {
         cwd: checkerDir,
+        env: { ...process.env, PATH: toolchainPath },
         encoding: 'utf8',
         timeout: 120_000,
       });
