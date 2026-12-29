@@ -441,9 +441,7 @@ impl AgentMachine {
         }
 
         for effect in &effect_records {
-            machine
-                .effect_index
-                .insert(effect.idempotency_key.clone(), effect.clone());
+            machine.effect_index.insert(effect.clone(), true);
         }
         if let Some(max_effect_turn) = effect_records
             .iter()

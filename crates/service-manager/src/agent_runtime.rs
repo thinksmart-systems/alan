@@ -752,6 +752,7 @@ impl AgentRuntimeService {
         if let Some(goal) = launch.template.goal.take() {
             goal.bind(&agent, &self.host_mount, pid);
         }
+        let effects = startup.effect_reader();
         let recovered_unknown = startup.recovered_unknown_effects;
         agent
             .bind_continuity(move || {
@@ -760,7 +761,7 @@ impl AgentRuntimeService {
                     "boot_id": boot, "pid": pid.as_u64(), "recording": recording,
                     "mounts": active.map(|a| a.0), "namespace_generation": active.map(|a| a.1),
                     "recovered": replay, "recovered_unknown": recovered_unknown,
-                    "backend": backend, "scope": scope
+                    "backend": backend, "scope": scope, "effects": effects()
                 })
             })
             .await;
