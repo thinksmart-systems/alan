@@ -1,11 +1,5 @@
-//! Floating iOS 26 Liquid Glass top chrome for the Two-Layer Apple HIG shell:
-//! - **Level 1 (Home)**: 3 crisp elements in 1 row below top safe area:
-//!   canonical desktop `Alan` wordmark (`Go Medium` vector path) · Floating Liquid Glass
-//!   Host Switcher Pill (`laptop` + live dot + host + `⌄`) · Right Liquid Glass Pill
-//!   (single circular Settings gear when unpaired, or paired `[Filter | Settings]` capsule
-//!   once paired, with amber OTA dot when an update is available).
-//! - **Level 2 (Workstream Detail)**: `< Alan` Liquid Glass back pill · title/subtitle · `···` Actions button.
-
+//! Navigation chrome. Home shows the active machine and one entry to Settings.
+//! Detail keeps the source machine visible when two agents share a name.
 use std::sync::Arc;
 
 use nsh_core::GlassEffect;
@@ -50,19 +44,14 @@ pub fn detail_top_clearance(insets: SafeAreaInsets) -> f32 {
     insets.top + TOP_CHROME_HEIGHT_PT + 16.0
 }
 
-/// Level 1 Home floating Liquid Glass top bar (3 crisp elements in 1 row below top safe area):
-/// - Left: canonical desktop `Alan` wordmark (`Go Medium, 22pt, tracking -1.1pt`).
-/// - Center-left: Floating Liquid Glass Host Switcher Pill (`laptop` + live dot + host name + `⌄`).
-/// - Right: Circular Settings gear pill when unpaired, or paired `[Filter | Settings]` Liquid Glass
-///   capsule once paired (with solid blue active badge when `needs_you_filter` is on and subtle
-///   amber dot when an OTA update is available).
+/// Home header with an inline machine identity and a single settings button.
 #[allow(
     clippy::too_many_arguments,
     reason = "pure top chrome projection taking host/transport/update/filter state, insets, scroll ref, and callbacks"
 )]
 pub fn home_top_chrome(
     host_label: &str,
-    transport_state: &TransportState,
+    transport_state: Option<&TransportState>,
     update_status: &UpdateStatus,
     needs_you_filter: bool,
     insets: SafeAreaInsets,
@@ -72,71 +61,36 @@ pub fn home_top_chrome(
 ) -> View {
     let has_ota_update = matches!(update_status, UpdateStatus::Available { .. });
     let is_paired = !host_label.is_empty();
-    let dot_color = status_dot_color(transport_state);
-    let host_title = if is_paired {
-        host_label.to_string()
-    } else {
-        "Pair Mac".to_string()
-    };
-    let open_host_sheet = Arc::clone(&on_open_settings);
-
-    // 1. Canonical desktop Alan wordmark (Go Medium, 22pt, tracking -1.1pt) on the left.
-    let brand_mark = hstack()
-        .min_h(px(HIG_MIN_TAP_TARGET_PT))
-        .pr(px(2.0))
-        .child(icons::alan_wordmark(21.0, ThemePalette::TEXT_PRIMARY));
-
-    // 2. Center-left Floating Liquid Glass Host Switcher Pill (laptop + dot + host + ⌄).
-    let host_pill = hstack()
-        .min_w(px(HIG_MIN_TAP_TARGET_PT))
-        .min_h(px(HIG_MIN_TAP_TARGET_PT))
-        .px(px(13.0))
-        .gap(px(7.0))
-        .rounded(px(PILL_RADIUS_PT))
-        .border_curve(BorderCurve::Continuous)
-        .bg(ThemePalette::glass_chrome_tint())
-        .backdrop_blur(px(24.0))
-        .glass_effect(GlassEffect::Regular.interactive())
-        .cursor_pointer()
-        .on_press(move || {
-            haptic(Haptic::Selection);
-            open_host_sheet();
-        })
-        .child(icons::symbol_svg(
-            icons::LAPTOP,
-            15.0,
-            ThemePalette::TEXT_SECONDARY,
-        ))
-        .child(
-            view()
-                .w(px(7.0))
-                .h(px(7.0))
-                .rounded(px(PILL_RADIUS_PT))
-                .bg(dot_color),
-        )
-        .child(
-            text(host_title)
-                .text_size(px(14.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .letter_spacing(px(-0.2))
-                .text_color(ThemePalette::TEXT_PRIMARY)
-                .truncate(),
-        )
-        .child(icons::symbol_svg(
-            icons::CHEVRON_DOWN,
-            13.0,
-            ThemePalette::TEXT_TERTIARY,
-        ));
-
-    // 3. Right Liquid Glass control: single circular Settings gear when unpaired, or
-    // paired [Filter | Settings] capsule once paired so Filter always acts on real workstreams.
+    let mut left_group = hstack()
+        .flex_1()
+        .min_w(px(0.))
+        .gap(px(10.))
+        .child(icons::alan_wordmark(21., ThemePalette::TEXT_PRIMARY));
+    if is_paired {
+        if let Some(transport) = transport_state {
+            left_group = left_group.child(
+                view()
+                    .w(px(8.))
+                    .h(px(8.))
+                    .rounded(px(PILL_RADIUS_PT))
+                    .bg(status_dot_color(transport)),
+            );
+        }
+        left_group = left_group.child(
+            text(host_label.to_owned())
+                .flex_1()
+                .min_w(px(0.))
+                .truncate()
+                .text_size(px(15.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ThemePalette::TEXT_SECONDARY),
+        );
+    }
     let mut gear_btn = hstack()
+        .role(AccessibilityRole::Button)
+        .label("Settings")
         .relative()
-        .w(px(if is_paired {
-            40.0
-        } else {
-            HIG_MIN_TAP_TARGET_PT
-        }))
+        .w(px(HIG_MIN_TAP_TARGET_PT))
         .h(px(HIG_MIN_TAP_TARGET_PT))
         .justify_center()
         .rounded(px(PILL_RADIUS_PT))
@@ -176,10 +130,16 @@ pub fn home_top_chrome(
             .rounded(px(PILL_RADIUS_PT))
             .child(icons::symbol_svg(icons::FILTER, 16.0, filter_icon_color));
         if needs_you_filter {
-            filter_badge = filter_badge.bg(ThemePalette::ACCENT_BLUE);
+            filter_badge = filter_badge.bg(ThemePalette::ACTION_PRIMARY);
         }
         let filter_btn = hstack()
-            .w(px(40.0))
+            .w(px(HIG_MIN_TAP_TARGET_PT))
+            .role(AccessibilityRole::Button)
+            .label(if needs_you_filter {
+                "Show all workstreams"
+            } else {
+                "Show only work that needs you"
+            })
             .h(px(HIG_MIN_TAP_TARGET_PT))
             .justify_center()
             .rounded(px(PILL_RADIUS_PT))
@@ -193,7 +153,7 @@ pub fn home_top_chrome(
         hstack()
             .min_h(px(HIG_MIN_TAP_TARGET_PT))
             .px(px(4.0))
-            .gap(px(2.0))
+            .gap(px(HIG_CONTROL_GAP_PT))
             .rounded(px(PILL_RADIUS_PT))
             .border_curve(BorderCurve::Continuous)
             .bg(ThemePalette::glass_chrome_tint())
@@ -213,14 +173,6 @@ pub fn home_top_chrome(
             .glass_effect(GlassEffect::Regular.interactive())
             .child(gear_btn)
     };
-
-    let left_group = hstack()
-        .flex_1()
-        .min_w(px(0.0))
-        .gap(px(10.0))
-        .pointer_events(PointerEvents::BoxNone)
-        .child(brand_mark)
-        .child(host_pill);
 
     let mut row = hstack()
         .w_full()
@@ -248,7 +200,7 @@ pub fn home_top_chrome(
 
 /// Level 2 Workstream Detail push navigation bar:
 /// - Left: `< Alan` Liquid Glass back pill.
-/// - Center: Workstream title + mono `host · /agent/<pid>` subtitle.
+/// - Center: Workstream title and machine name.
 /// - Right: `···` circular Liquid Glass button opening the Actions sheet (`Takeover` / `Hand Back`, `Interrupt`).
 pub fn detail_top_chrome(
     title: &str,
@@ -294,7 +246,7 @@ pub fn detail_top_chrome(
         .px(px(6.0))
         .child(
             text(title.to_string())
-                .text_size(px(15.0))
+                .text_size(px(17.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .letter_spacing(px(-0.25))
                 .text_color(ThemePalette::TEXT_PRIMARY)
@@ -302,13 +254,14 @@ pub fn detail_top_chrome(
         )
         .child(
             text(subtitle.to_string())
-                .text_size(px(11.0))
-                .font_family("Menlo")
+                .text_size(px(13.0))
                 .text_color(ThemePalette::TEXT_SECONDARY)
                 .truncate(),
         );
 
     let actions_btn = hstack()
+        .role(AccessibilityRole::Button)
+        .label("Workstream actions")
         .w(px(HIG_MIN_TAP_TARGET_PT))
         .h(px(HIG_MIN_TAP_TARGET_PT))
         .justify_center()

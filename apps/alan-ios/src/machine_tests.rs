@@ -84,7 +84,10 @@ fn token(peer: &str) -> UiAction {
     ))
 }
 fn both(s: &MobileUiState) -> bool {
-    s.machines.len() == 2 && s.machines.iter().all(|m| m.status == "Online")
+    s.machines.len() == 2
+        && s.machines
+            .iter()
+            .all(|m| m.status == crate::machines::MachineStatus::Online)
 }
 fn wake(peer: &str) -> UiAction {
     UiAction::WakeNotification(
@@ -245,9 +248,9 @@ async fn background_hides_live_rows_foreground_reattaches_both_and_a_stalled_pee
     );
     phone
         .until(|s| {
-            s.machines
-                .iter()
-                .all(|m| m.status == "Standby" && m.progress.is_empty())
+            s.machines.iter().all(|m| {
+                m.status == crate::machines::MachineStatus::Standby && m.progress.is_empty()
+            })
         })
         .await;
     (phone.tx)(
@@ -268,7 +271,7 @@ async fn background_hides_live_rows_foreground_reattaches_both_and_a_stalled_pee
         .until(|s| {
             s.machines.len() == 3
                 && s.machines[0].peer == hosts.0.peer_id
-                && s.machines[0].status == "Online"
+                && s.machines[0].status == crate::machines::MachineStatus::Online
         })
         .await;
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
@@ -320,4 +323,55 @@ async fn broken_storage_never_replaces_existing_selection_or_overwrites_bad_data
         hosts.0.peer_id
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn lost_pair_response_requires_a_fresh_code() {
+    for reason in [
+        "read PairResponse",
+        "parse PairResponse",
+        "pairing timed out after 30s",
+    ] {
+        let message = crate::controller::humanize_pairing_error(&anyhow::anyhow!(reason));
+        assert!(message.contains("new code"));
+        assert!(!message.contains(reason));
+    }
+}
+
+#[tokio::test]
+async fn same_verb_from_an_old_menu_cannot_take_over_a_new_delegation() {
+    let fixture = InMemoryRemoteFixture::new(&id()).await;
+    let mut controller = AlanIosController::new(
+        Arc::new(HostStubPlatform::default()),
+        fixture.clone(),
+        "Test",
+        None,
+    );
+    controller.set_paired_host(paired_host_for(&fixture.peer_id));
+    controller.connect_or_reattach().await.unwrap();
+    let ctl = "/agent/200/machine/ctl";
+    let before = fixture.shell().cat(ctl).await.unwrap();
+    let state = controller
+        .handle_action(UiAction::ChangeDelegation {
+            agent_path: "/agent/200".into(),
+            control: crate::ap_model::DelegationControl {
+                action: "takeover",
+                revision: 41,
+            },
+        })
+        .await;
+    assert_eq!(
+        state
+            .snapshot
+            .workstreams
+            .iter()
+            .find(|w| w.pid == 200)
+            .unwrap()
+            .delegation
+            .unwrap()
+            .revision,
+        42
+    );
+    assert!(state.status_banner.unwrap().contains("Control changed"));
+    assert_eq!(fixture.shell().cat(ctl).await.unwrap(), before);
 }

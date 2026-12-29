@@ -1,18 +1,49 @@
 use super::Worker;
 use crate::{
-    ap_model::WorkstreamActivity,
+    ap_model::{TitleSource, WorkstreamActivity, WorkstreamSummary},
     controller::UiAction,
     remote_client::TransportState,
     views::{ActionCallback, MobileUiState, ThemePalette, hstack, vstack},
 };
-use nsh_core::prelude::*;
+use nsh_core::{LineHeight, prelude::*};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MachineStatus {
+    Online,
+    Connecting,
+    Standby,
+    Offline,
+}
+
+impl MachineStatus {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Online => "Online",
+            Self::Connecting => "Connecting",
+            Self::Standby => "Standby",
+            Self::Offline => "Offline",
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MachineRow {
     pub(crate) peer: String,
     pub(crate) label: String,
-    pub(crate) status: &'static str,
+    pub(crate) status: MachineStatus,
     pub(crate) progress: Vec<(bool, String)>,
+}
+
+pub(crate) fn row_title(ws: &WorkstreamSummary, peers: &[WorkstreamSummary]) -> String {
+    if ws.title_source != TitleSource::Root
+        && peers
+            .iter()
+            .any(|other| other.pid != ws.pid && other.title == ws.title)
+    {
+        format!("#{} · {}", ws.pid, ws.title)
+    } else {
+        ws.title.clone()
+    }
 }
 
 impl MachineRow {
@@ -31,13 +62,13 @@ impl MachineRow {
             );
         }
         let status = match state.transport_state {
-            TransportState::Connected { .. } => "Online",
-            TransportState::Connecting => "Connecting",
-            TransportState::Suspended { .. } => "Standby",
-            _ => "Offline",
+            TransportState::Connected { .. } => MachineStatus::Online,
+            TransportState::Connecting => MachineStatus::Connecting,
+            TransportState::Suspended { .. } => MachineStatus::Standby,
+            _ => MachineStatus::Offline,
         };
         let mut progress = Vec::new();
-        if matches!(state.transport_state, TransportState::Connected { .. }) {
+        if status == MachineStatus::Online {
             for ws in &state.snapshot.workstreams {
                 let needs = ws.pending_yield_count > 0;
                 let summary = if let Some(text) = &ws.external_progress {
@@ -59,7 +90,10 @@ impl MachineRow {
                 };
                 progress.push((
                     needs,
-                    format!("{cue}#{} · {} · {}", ws.pid, summary, ws.title),
+                    format!(
+                        "{cue}{} · {summary}",
+                        row_title(ws, &state.snapshot.workstreams)
+                    ),
                 ));
             }
         }
@@ -83,16 +117,12 @@ pub(crate) fn rows(
     if machines.is_empty() {
         return list;
     }
-    let mut group = vstack().w_full().gap(px(5.));
+    let mut group = vstack().w_full().gap(px(8.));
     for (i, row) in machines.iter().enumerate() {
         let peer = row.peer.clone();
         let select = send.clone();
         let active = i == 0;
-        let tint = if active {
-            ThemePalette::ACCENT_BLUE
-        } else {
-            ThemePalette::TEXT_PRIMARY
-        };
+
         let mut card = vstack()
             .w_full()
             .min_h(px(48.))
@@ -103,7 +133,7 @@ pub(crate) fn rows(
             .bg(if active {
                 ThemePalette::ACCENT_BLUE_TINT
             } else {
-                ThemePalette::SURFACE_GROUPED_CARD
+                ThemePalette::SURFACE_CARD
             })
             .child(
                 hstack()
@@ -111,44 +141,59 @@ pub(crate) fn rows(
                     .gap(px(8.))
                     .items_center()
                     .child(
-                        text(if active {
-                            format!("✓  {}", row.label)
-                        } else {
-                            row.label.clone()
-                        })
-                        .flex_1()
-                        .truncate()
-                        .text_size(px(15.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(tint),
+                        text(row.label.clone())
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(17.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ThemePalette::TEXT_PRIMARY),
                     )
-                    .child(text(row.status).text_size(px(13.)).text_color(
-                        if row.status == "Online" {
+                    .child(text(row.status.label()).text_size(px(14.)).text_color(
+                        if row.status == MachineStatus::Online {
                             ThemePalette::STATUS_LIVE
                         } else {
                             ThemePalette::TEXT_SECONDARY
                         },
-                    )),
+                    ))
+                    .child(if active {
+                        text("✓")
+                            .text_color(ThemePalette::ACCENT_BLUE)
+                            .text_size(px(17.))
+                            .into_element()
+                    } else {
+                        crate::theme::icons::symbol_svg(
+                            crate::theme::icons::CHEVRON_RIGHT,
+                            15.,
+                            ThemePalette::TEXT_SECONDARY,
+                        )
+                        .into_element()
+                    }),
             );
-        for (needs, line) in &row.progress {
-            if !filter || *needs {
-                card = card.child(
-                    text(line.clone())
-                        .text_size(px(13.))
-                        .text_color(if *needs {
-                            ThemePalette::STATUS_AMBER
-                        } else {
-                            ThemePalette::TEXT_SECONDARY
-                        })
-                        .truncate(),
-                );
-            }
-        }
+        // The selected workstation already has a full, interactive list below.
         if !active {
-            card = card.cursor_pointer().on_press(move || {
-                haptic(Haptic::Selection);
-                select(UiAction::SelectMachine(peer.clone()));
-            });
+            for (needs, line) in &row.progress {
+                if !filter || *needs {
+                    card = card.child(
+                        text(line.clone())
+                            .text_size(px(15.))
+                            .text_color(if *needs {
+                                ThemePalette::STATUS_AMBER
+                            } else {
+                                ThemePalette::TEXT_SECONDARY
+                            })
+                            .line_height(LineHeight::Multiple(1.32)),
+                    );
+                }
+            }
+            card = card
+                .role(AccessibilityRole::Button)
+                .hint("Switch to this machine")
+                .cursor_pointer()
+                .on_press(move || {
+                    haptic(Haptic::Selection);
+                    select(UiAction::SelectMachine(peer.clone()));
+                });
         }
         group = group.child(card);
     }

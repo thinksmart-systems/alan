@@ -26,7 +26,7 @@ fn render(
     no_model: bool,
     tape: Vec<TapeEntry>,
 ) -> Vec<(String, Measurement)> {
-    render_with_observation(transport, no_model, tape, None)
+    render_with_observation(transport, no_model, tape, None, None)
 }
 
 fn render_with_observation(
@@ -34,6 +34,7 @@ fn render_with_observation(
     no_model: bool,
     tape: Vec<TapeEntry>,
     observation: Option<alan_agent_protocol::continuity::Observation>,
+    external_progress: Option<String>,
 ) -> Vec<(String, Measurement)> {
     let live = matches!(transport, TransportState::Connected { .. });
     let ws = WorkstreamSummary {
@@ -43,7 +44,7 @@ fn render_with_observation(
         title_source: crate::ap_model::TitleSource::Root,
         no_model,
         activity: WorkstreamActivity::Idle,
-        external_progress: None,
+        external_progress,
         delegation: None,
         continuity: observation.map(|obs| (obs, Some(vec![]))),
         pending_yield_count: 0,
@@ -192,7 +193,7 @@ fn narrow_detail_shows_four_answers_and_retires_live_evidence_offline() {
     )
     .unwrap();
     let copy = |transport| {
-        render_with_observation(transport, false, vec![], Some(observation.clone()))
+        render_with_observation(transport, false, vec![], Some(observation.clone()), None)
             .into_iter()
             .map(|(s, _)| s)
             .collect::<Vec<_>>()
@@ -220,4 +221,28 @@ fn narrow_detail_shows_four_answers_and_retires_live_evidence_offline() {
             assert!(!offline.contains(stale), "{offline}");
         }
     }
+}
+
+#[test]
+fn live_detail_shows_delegated_progress_and_drops_it_while_reconnecting() {
+    let labels = |transport| {
+        render_with_observation(
+            transport,
+            false,
+            vec![],
+            None,
+            Some("Codex · 双机进度同步验证".into()),
+        )
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect::<Vec<_>>()
+        .join(" ")
+    };
+    let live = labels(connected());
+    assert!(
+        live.contains("External · Codex · 双机进度同步验证"),
+        "{live}"
+    );
+    assert!(!live.contains("Ask Alan"), "{live}");
+    assert!(!labels(TransportState::Connecting).contains("Codex"));
 }

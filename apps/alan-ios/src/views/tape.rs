@@ -81,12 +81,29 @@ pub(crate) fn detail_with_evidence(
         .pl(px(insets.left + HIG_HORIZONTAL_MARGIN_PT + 4.0))
         .pr(px(insets.right + HIG_HORIZONTAL_MARGIN_PT + 4.0));
 
+    // Delegated progress belongs to the active controller, separate from
+    // Alan's turn activity and verified work receipts.
+    let progress = ws.external_progress.as_deref().filter(|_| live);
+    if let Some(progress) = progress {
+        stream = stream.child(
+            text(format!("External · {progress}"))
+                .text_size(px(15.0))
+                .line_height(LineHeight::Multiple(1.36))
+                .text_color(ThemePalette::TEXT_PRIMARY),
+        );
+    }
+
     if let Some((observation, ids)) = &ws.continuity {
         let requests = ids
             .as_ref()
             .map(|ids| ids.iter().map(String::as_str).collect::<Vec<_>>());
         let lines = observation.summary(live, requests.as_deref());
-        let mut details = vstack().w_full().gap(px(6.0));
+        let mut details = vstack()
+            .w_full()
+            .gap(px(6.))
+            .p(px(11.))
+            .rounded(px(16.))
+            .bg(ThemePalette::SURFACE_CARD);
         for (line, label) in
             lines
                 .into_iter()
@@ -99,8 +116,8 @@ pub(crate) fn detail_with_evidence(
             };
             details = details.child(
                 text(copy)
-                    .text_size(px(14.))
-                    .line_height(LineHeight::Multiple(1.36))
+                    .text_size(px(15.))
+                    .line_height(LineHeight::Multiple(1.32))
                     .text_color(ThemePalette::TEXT_SECONDARY),
             );
         }
@@ -125,9 +142,8 @@ pub(crate) fn detail_with_evidence(
     // A recovered task may have receipts before this device has read a
     // single message. Avoid inviting the operator to start a second task.
     if tape.is_empty()
-        && ws.continuity.is_some()
+        && (progress.is_some() || (ws.continuity.is_some() && !ws.no_model))
         && active_status.is_none()
-        && !ws.no_model
         && blocking_yield.is_none()
     {
         return stream;

@@ -344,15 +344,25 @@ impl AlanIosController {
                 }
                 res
             }
-            UiAction::TakeoverWorkstream { agent_path } => {
-                let res = self.takeover_workstream(&agent_path).await;
-                if res.is_ok() {
-                    let _ = self.refresh().await;
+            UiAction::ChangeDelegation {
+                agent_path,
+                control,
+            } => {
+                let current = self
+                    .snapshot
+                    .workstreams
+                    .iter()
+                    .find(|w| w.agent_path == agent_path)
+                    .and_then(|w| w.delegation);
+                if !self.is_connected() || current != Some(control) {
+                    self.last_status = Some("Control changed. Reopen Actions to check.".into());
+                    return self.ui_state();
                 }
-                res
-            }
-            UiAction::HandbackWorkstream { agent_path } => {
-                let res = self.handback_workstream(&agent_path).await;
+                let res = match control.action {
+                    "takeover" => self.takeover_workstream(&agent_path).await,
+                    "handback" => self.handback_workstream(&agent_path).await,
+                    _ => Err(anyhow!("This action is unavailable.")),
+                };
                 if res.is_ok() {
                     let _ = self.refresh().await;
                 }

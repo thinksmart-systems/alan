@@ -74,38 +74,38 @@ impl ThemePalette {
     /// Primary label ink (`#000000` / `#FFFFFF`).
     pub const TEXT_PRIMARY: AdaptiveColor = AdaptiveColor::rgb(0x000000, 0xFFFFFF);
 
-    /// Secondary muted ink (`#6E6E73` / `#98989D`).
-    pub const TEXT_SECONDARY: AdaptiveColor = AdaptiveColor::rgb(0x6E6E73, 0x98989D);
+    /// Secondary muted ink (`#56565C` / `#B9B9C0`).
+    pub const TEXT_SECONDARY: AdaptiveColor = AdaptiveColor::rgb(0x56565C, 0xB9B9C0);
 
-    /// Tertiary faint metadata / section header ink (`#8E8E93` / `#636366`).
-    pub const TEXT_TERTIARY: AdaptiveColor = AdaptiveColor::rgb(0x8E8E93, 0x636366);
+    /// Tertiary faint metadata / section header ink (`#64646A` / `#AAAAAF`).
+    pub const TEXT_TERTIARY: AdaptiveColor = AdaptiveColor::rgb(0x64646A, 0xAAAAAF);
 
     /// High-contrast label rendered over primary action buttons.
     pub const TEXT_ON_ACCENT: AdaptiveColor = AdaptiveColor::rgb(0xFFFFFF, 0xFFFFFF);
 
-    /// Native iOS System Blue accent (`#007AFF` light / `#0A84FF` dark).
-    pub const ACCENT_BLUE: AdaptiveColor = AdaptiveColor::rgb(0x007AFF, 0x0A84FF);
+    /// High-contrast link ink (`#005ABC` light / `#78B8FF` dark).
+    pub const ACCENT_BLUE: AdaptiveColor = AdaptiveColor::rgb(0x005ABC, 0x78B8FF);
 
-    /// Primary saturated action fill (`#007AFF` light / `#0A84FF` dark).
-    pub const ACTION_PRIMARY: AdaptiveColor = AdaptiveColor::rgb(0x007AFF, 0x0A84FF);
+    /// Action fill with white foreground in both appearances.
+    pub const ACTION_PRIMARY: AdaptiveColor = AdaptiveColor::rgb(0x0060CB, 0x0064D2);
 
     /// Soft accent wash for active filter / secondary highlights.
     pub const ACCENT_BLUE_TINT: AdaptiveColor = AdaptiveColor::rgb(0xE5F1FF, 0x0D2A4A);
 
-    /// Running / Connected / Diff-add green (`#248A3D` / `#30D158`).
-    pub const STATUS_LIVE: AdaptiveColor = AdaptiveColor::rgb(0x248A3D, 0x30D158);
+    /// Running / Connected / Diff-add green (`#146C34` / `#30D158`).
+    pub const STATUS_LIVE: AdaptiveColor = AdaptiveColor::rgb(0x146C34, 0x30D158);
 
     /// Soft green wash for diff additions and live badges.
     pub const STATUS_LIVE_TINT: AdaptiveColor = AdaptiveColor::rgb(0xE8F8ED, 0x11331B);
 
-    /// Attention / Needs You / OTA Update amber (`#D97706` / `#FF9F0A`).
-    pub const STATUS_AMBER: AdaptiveColor = AdaptiveColor::rgb(0xD97706, 0xFF9F0A);
+    /// Attention / Needs You / OTA Update amber (`#934800` / `#FF9F0A`).
+    pub const STATUS_AMBER: AdaptiveColor = AdaptiveColor::rgb(0x934800, 0xFF9F0A);
 
     /// Soft amber wash.
     pub const STATUS_AMBER_TINT: AdaptiveColor = AdaptiveColor::rgb(0xFFF3E0, 0x3A2508);
 
-    /// Destructive / Interrupt / Diff-del red (`#D70015` / `#FF453A`).
-    pub const STATUS_DANGER: AdaptiveColor = AdaptiveColor::rgb(0xD70015, 0xFF453A);
+    /// Destructive / Interrupt / Diff-del red (`#BD001A` / `#FF7B73`).
+    pub const STATUS_DANGER: AdaptiveColor = AdaptiveColor::rgb(0xBD001A, 0xFF7B73);
 
     /// Soft red wash for diff deletions and destructive pills.
     pub const STATUS_DANGER_TINT: AdaptiveColor = AdaptiveColor::rgb(0xFFE5E7, 0x3B1519);

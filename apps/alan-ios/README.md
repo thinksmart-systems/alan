@@ -4,6 +4,21 @@ Pure-Rust native `nsh` iOS HITE companion for Alan Anywhere (`aP` over Iroh QUIC
 
 ## Continue work from another device
 
+Open Settings and choose **Scan Code to Add Machine** or **Enter Pairing Code** from
+each workstation. Upgrading preserves the current pairing. While Alan is in
+the foreground, Home shows status and live Agent progress for each saved
+machine. Tap a machine to select it. The checkmark identifies the destination
+for new tasks, history and approvals. Drafts stay with their own machine.
+
+Home summarizes other machines while the selected machine shows interactive
+Workstreams. Open a Workstream to see current external progress and controls.
+Pair each machine individually. There is no account-wide discovery.
+
+Returning from the background reconnects each machine independently. A
+notification opens the matching saved workstation. **Forget This Machine**
+removes only the selection from this phone. Revoke access on the workstation
+if you also want to remove its authorization.
+
 Use **To** on Home to choose Alan or a named live Workstream. The number
 distinguishes live Workstreams with the same name. If another device replaces
 the Root while you are writing, choose the destination again before sending.
