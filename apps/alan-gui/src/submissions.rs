@@ -555,9 +555,13 @@ fn recall_to_draft(store: Store, preview: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    if store.draft.with_untracked(|d| !d.trim().is_empty()) {
+    let scope = untracked(|| crate::canvas::live_scope_key(store));
+    if store.draft.with_untracked(|d| !d.trim().is_empty())
+        || !store.mount_chips.with_untracked(Vec::is_empty)
+        || store.composer_chips.with_untracked(|c| c.has_any(&scope))
+    {
         store.toast.set(Some((
-            "Clear the composer first to recall a queued prompt.".into(),
+            "Clear the draft and attachments before recalling a queued prompt.".into(),
             false,
         )));
         return false;
@@ -813,6 +817,18 @@ mod tests {
             // Never clobbers a non-empty draft.
             assert!(!recall_to_draft(store, "Other prompt"));
             assert_eq!(store.draft.get_untracked(), "Add unit tests");
+            store.draft.set(String::new());
+            let scope = crate::canvas::live_scope_key(store);
+            store.composer_chips.update(|c| {
+                c.add_reference(&scope, "@/mnt/draft".into(), String::new());
+            });
+            assert!(!recall_to_draft(store, "Unrelated request"));
+            assert!(store.composer_chips.with(|c| c.has_any(&scope)));
+            store.composer_chips.update(|c| c.remove_scope(&scope));
+            store.add_mount_chip("/tmp/example".into(), false);
+            assert!(!recall_to_draft(store, "Unrelated request"));
+            assert!(store.draft.get().is_empty());
+            assert_eq!(store.mount_chips.with(Vec::len), 1);
         });
     }
 
