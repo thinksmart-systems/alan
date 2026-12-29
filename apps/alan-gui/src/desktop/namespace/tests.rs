@@ -107,9 +107,15 @@ fn product_scoped_history() -> anyhow::Result<()> {
             t.mounts
                 .insert((key.clone(), original.clone()), vec![saved.id]);
         });
-        store
-            .scoped_workstreams
-            .with(|v| v.push((key.clone(), original, dir, "governed".into())));
+        store.scoped_workstreams.with(|v| {
+            v.push(crate::state::ScopedWorkstream {
+                boot: key.clone(),
+                agent: original,
+                dir,
+                posture: "governed".into(),
+                project_key: current.project_key,
+            })
+        });
         store.desktop.pages.update(|pages| {
             pages.insert(
                 key.clone(),
@@ -132,7 +138,7 @@ fn product_scoped_history() -> anyhow::Result<()> {
         let paths = h.with_agent(move |_| {
             store
                 .scoped_workstreams
-                .with(|list| list.iter().map(|row| row.1.clone()).collect::<Vec<_>>())
+                .with(|list| list.iter().map(|row| row.agent.clone()).collect::<Vec<_>>())
         });
         if paths.len() > 1 {
             assert_eq!(paths.len(), 2);

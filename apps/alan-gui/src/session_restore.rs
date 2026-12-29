@@ -230,7 +230,14 @@ impl Store {
 
         // Snapshot non-ephemeral scoped Workstreams opened inside the shared canonical host.
         let scoped = self.scoped_workstreams.with(|list| list.clone());
-        for (boot, agent_path, project_dir, ws_posture) in scoped {
+        for crate::state::ScopedWorkstream {
+            boot,
+            agent: agent_path,
+            dir: project_dir,
+            posture: ws_posture,
+            project_key,
+        } in scoped
+        {
             if self.is_ephemeral_scoped_agent(&boot, &agent_path) {
                 continue;
             }
@@ -241,10 +248,6 @@ impl Store {
             if focused_boot.as_deref() == Some(boot.as_str()) && inst.agent_path() == agent_path {
                 focused_slot = Some(slot_id.clone());
             }
-            let project_key = projects
-                .iter()
-                .find(|p| same_dir(&p.canonical_root_path, &project_dir))
-                .map(|p| p.project_key.clone());
             let work = inst.work();
             let (draft_text, stage_tab) =
                 self.draft_and_stage_for_agent(&boot, &agent_path, false, &active_stage);

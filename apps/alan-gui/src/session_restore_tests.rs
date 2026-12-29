@@ -350,9 +350,15 @@ fn only_a_matching_live_agent_replaces_its_card_and_recovers_unsent_text() {
         before.instances.set(vec![live]);
         let dir = std::env::temp_dir();
         let path = "/agent/7";
-        before
-            .scoped_workstreams
-            .with(|s| s.push(("same".into(), path.into(), dir, "governed".into())));
+        before.scoped_workstreams.with(|s| {
+            s.push(crate::state::ScopedWorkstream {
+                boot: "same".into(),
+                agent: path.into(),
+                dir,
+                posture: "governed".into(),
+                project_key: None,
+            })
+        });
         before.open_tile(Target::Agent("same".into(), path.into()), false);
     });
     harness.with_agent(move |_| {

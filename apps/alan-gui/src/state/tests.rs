@@ -616,10 +616,10 @@ fn focus_agent_syncs_instance_and_project_selection() {
     ];
 
     let instances = vec![inst_a, inst_b, inst_adhoc];
-    let matched_b = matched_project_for_instance_in(&instances, &projects, "bbbbbbbb-1")
+    let matched_b = matched_project_for_instance_in(&instances, &projects, &[], "bbbbbbbb-1")
         .map(|p| p.project_key.as_str());
     assert_eq!(matched_b, Some("proj-b"));
-    assert!(matched_project_for_instance_in(&instances, &projects, "cccccccc-1").is_none());
+    assert!(matched_project_for_instance_in(&instances, &projects, &[], "cccccccc-1").is_none());
 
     // Switching across instances A -> B must synchronize selection and inbox.
     assert!(should_sync_instance_for_focus(
@@ -710,10 +710,8 @@ fn rebinding_known_project_preserves_streams_and_counts() {
         canonical_root_path: PathBuf::from("/tmp/proj-1"),
         grant_ref: Some("grant-a".into()),
         counts: ProjectCountsDto {
-            running: 0,
             idle: 1,
-            paused_error: 0,
-            archived: 0,
+            ..Default::default()
         },
         active_non_archived: 1,
         unread_inbox_count: 3,
@@ -728,7 +726,9 @@ fn rebinding_known_project_preserves_streams_and_counts() {
             updated_at: String::new(),
         }],
     };
-    let mut list = vec![existing];
+    let mut replaced = existing.clone();
+    replaced.project_key = "old-key".into();
+    let mut list = vec![replaced, existing];
     let rebound = ProjectRecordDto {
         project_key: "proj-1".into(),
         canonical_root_path: PathBuf::from("/tmp/proj-1"),

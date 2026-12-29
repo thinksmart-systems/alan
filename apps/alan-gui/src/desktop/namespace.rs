@@ -372,8 +372,8 @@ impl Store {
         let scope = history.session_scope.as_ref()?;
         let dir = self.scoped_workstreams.with(|list| {
             list.iter()
-                .find(|(boot, path, _, _)| boot == key && path == &inst.snap.agent)
-                .map(|item| item.2.clone())
+                .find(|s| s.boot == key && s.agent == inst.snap.agent)
+                .map(|s| s.dir.clone())
         })?;
         self.desktop.pages.with(|pages| {
             let PageContent::History(catalog) = &pages.get(key)?.content else {

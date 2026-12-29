@@ -669,12 +669,13 @@ fn canonical_host_focused_project_child_never_reclassifies_personal_root() {
         canon.agent = Some("/agent/42".into());
         store.instances.set(vec![canon]);
         store.scoped_workstreams.with(|list| {
-            list.push((
-                "boot-canon".into(),
-                "/agent/42".into(),
-                proj_dir.clone(),
-                "governed".into(),
-            ));
+            list.push(crate::state::ScopedWorkstream {
+                boot: "boot-canon".into(),
+                agent: "/agent/42".into(),
+                dir: proj_dir.clone(),
+                posture: "governed".into(),
+                project_key: Some("proj-cadio".into()),
+            });
         });
 
         let root_tile = Target::Agent("boot-canon".into(), "/agent/root".into());
@@ -916,18 +917,20 @@ fn host_filtered_project_workstream_lookup_never_crosses_hosts() {
         });
         // Older Host-Native workstream followed by a newer Local VM workstream for the same project.
         store.scoped_workstreams.with(|list| {
-            list.push((
-                "boot-canon".into(),
-                "/agent/10".into(),
-                proj_dir.clone(),
-                "governed".into(),
-            ));
-            list.push((
-                "boot-vm".into(),
-                "/agent/20".into(),
-                proj_dir.clone(),
-                "governed".into(),
-            ));
+            list.push(crate::state::ScopedWorkstream {
+                boot: "boot-canon".into(),
+                agent: "/agent/10".into(),
+                dir: proj_dir.clone(),
+                posture: "governed".into(),
+                project_key: Some("proj-alan".into()),
+            });
+            list.push(crate::state::ScopedWorkstream {
+                boot: "boot-vm".into(),
+                agent: "/agent/20".into(),
+                dir: proj_dir.clone(),
+                posture: "governed".into(),
+                project_key: Some("proj-alan".into()),
+            });
         });
 
         assert_eq!(
@@ -951,7 +954,7 @@ fn host_filtered_project_workstream_lookup_never_crosses_hosts() {
         // When only a VM workstream exists, Host-Native recovery must return None rather than
         // reopening the VM workstream and resetting scope.
         store.scoped_workstreams.with(|list| {
-            list.retain(|(b, _, _, _)| b != "boot-canon");
+            list.retain(|s| s.boot != "boot-canon");
         });
         assert_eq!(
             scope::find_live_scoped_agent_for_project(

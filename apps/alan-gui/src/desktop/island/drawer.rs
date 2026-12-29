@@ -14,6 +14,8 @@ use crate::{
 };
 use nsh_core::prelude::*;
 
+mod project;
+
 type ColorFn = fn() -> Hsla;
 
 const CORE_FILTERS: [MonitorFilter; 4] = [
@@ -508,6 +510,7 @@ pub(crate) fn monitor_content(store: Store, id: u64) -> View {
                 column()
                     .gap(px(0.))
                     .p(px(4.))
+                    .child(project::panel(store, all_entries))
                     .child(when(move || all_entries.with(Vec::is_empty), empty_all))
                     .child(when(
                         move || !all_entries.with(Vec::is_empty) && visible.with(Vec::is_empty),

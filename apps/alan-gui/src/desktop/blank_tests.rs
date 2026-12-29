@@ -197,18 +197,20 @@ fn new_view_from_scoped_project_stays_pinned_after_switching_agents() {
         let inst = mock_live_instance("canonical", "/agent/1", "/agent/2");
         store.instances.set(vec![inst]);
         store.scoped_workstreams.with(|list| {
-            list.push((
-                "canonical".into(),
-                "/agent/2".into(),
-                std::path::PathBuf::from("/tmp/alpha"),
-                "governed".into(),
-            ));
-            list.push((
-                "canonical".into(),
-                "/agent/3".into(),
-                std::path::PathBuf::from("/tmp/beta"),
-                "governed".into(),
-            ));
+            list.push(crate::state::ScopedWorkstream {
+                boot: "canonical".into(),
+                agent: "/agent/2".into(),
+                dir: std::path::PathBuf::from("/tmp/alpha"),
+                posture: "governed".into(),
+                project_key: Some("proj-a".into()),
+            });
+            list.push(crate::state::ScopedWorkstream {
+                boot: "canonical".into(),
+                agent: "/agent/3".into(),
+                dir: std::path::PathBuf::from("/tmp/beta"),
+                posture: "governed".into(),
+                project_key: Some("proj-b".into()),
+            });
         });
         store.open_tile(Target::Agent("canonical".into(), "/agent/2".into()), true);
         store.new_view();
@@ -618,18 +620,20 @@ fn browse_active_from_project_scoped_draft_focuses_project_agent_and_preserves_s
             .into();
         store.instances.set(vec![canon]);
         store.scoped_workstreams.with(|list| {
-            list.push((
-                "canonical".into(),
-                "/agent/2".into(),
-                std::path::PathBuf::from("/tmp/alpha"),
-                "governed".into(),
-            ));
-            list.push((
-                "canonical".into(),
-                "/agent/3".into(),
-                std::path::PathBuf::from("/tmp/beta"),
-                "governed".into(),
-            ));
+            list.push(crate::state::ScopedWorkstream {
+                boot: "canonical".into(),
+                agent: "/agent/2".into(),
+                dir: std::path::PathBuf::from("/tmp/alpha"),
+                posture: "governed".into(),
+                project_key: Some("proj-a".into()),
+            });
+            list.push(crate::state::ScopedWorkstream {
+                boot: "canonical".into(),
+                agent: "/agent/3".into(),
+                dir: std::path::PathBuf::from("/tmp/beta"),
+                posture: "governed".into(),
+                project_key: Some("proj-b".into()),
+            });
         });
 
         let scope_a = crate::desktop::scope::NamespaceScope::Domain {
@@ -790,24 +794,27 @@ fn find_live_scoped_agent_skips_lost_instances_and_exited_agents() {
 
         // Older live workstream followed by an exited agent and a Link::Lost instance.
         store.scoped_workstreams.with(|list| {
-            list.push((
-                "boot-live".into(),
-                "/agent/2".into(),
-                proj_dir.clone(),
-                "governed".into(),
-            ));
-            list.push((
-                "boot-live".into(),
-                "/agent/3".into(),
-                proj_dir.clone(),
-                "governed".into(),
-            ));
-            list.push((
-                "boot-lost".into(),
-                "/agent/4".into(),
-                proj_dir.clone(),
-                "governed".into(),
-            ));
+            list.push(crate::state::ScopedWorkstream {
+                boot: "boot-live".into(),
+                agent: "/agent/2".into(),
+                dir: proj_dir.clone(),
+                posture: "governed".into(),
+                project_key: Some("proj-a".into()),
+            });
+            list.push(crate::state::ScopedWorkstream {
+                boot: "boot-live".into(),
+                agent: "/agent/3".into(),
+                dir: proj_dir.clone(),
+                posture: "governed".into(),
+                project_key: Some("proj-a".into()),
+            });
+            list.push(crate::state::ScopedWorkstream {
+                boot: "boot-lost".into(),
+                agent: "/agent/4".into(),
+                dir: proj_dir.clone(),
+                posture: "governed".into(),
+                project_key: Some("proj-a".into()),
+            });
         });
 
         assert_eq!(
@@ -948,12 +955,13 @@ fn attaching_new_host_for_scoped_project_preserves_project_scope() {
         assert_eq!(store.desktop.scope.get_untracked(), project_scope);
 
         store.scoped_workstreams.with(|list| {
-            list.push((
-                "boot-fresh".into(),
-                "/agent/2".into(),
-                project_dir.clone(),
-                "smart".into(),
-            ));
+            list.push(crate::state::ScopedWorkstream {
+                boot: "boot-fresh".into(),
+                agent: "/agent/2".into(),
+                dir: project_dir.clone(),
+                posture: "smart".into(),
+                project_key: Some("proj-attach".into()),
+            });
         });
         store.focus_agent("boot-fresh", "/agent/2".into());
         assert_eq!(store.desktop.scope.get_untracked(), project_scope);

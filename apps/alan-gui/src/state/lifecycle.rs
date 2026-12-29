@@ -351,14 +351,20 @@ impl Store {
                         store.scoped_workstreams.with(|list| {
                             if !list
                                 .iter()
-                                .any(|(b, a, _, _)| b == &boot_id && a == &agent_path)
+                                .any(|s| s.boot == boot_id && s.agent == agent_path)
                             {
-                                list.push((
-                                    boot_id.clone(),
-                                    agent_path.clone(),
-                                    project_dir.clone(),
-                                    posture.to_wire().to_string(),
-                                ));
+                                list.push(ScopedWorkstream {
+                                    boot: boot_id.clone(),
+                                    agent: agent_path.clone(),
+                                    dir: project_dir.clone(),
+                                    posture: posture.to_wire().to_string(),
+                                    // Ephemeral views keep their explicit UI placement only.
+                                    project_key: if mode == LaunchMode::Ephemeral {
+                                        draft_key
+                                    } else {
+                                        opened.project_key
+                                    },
+                                });
                             }
                         });
                     }
@@ -647,37 +653,24 @@ impl Store {
         {
             return Some(p);
         }
-        let dir = self
-            .with_focused(|i| {
-                i.project_dir.clone().or_else(|| {
-                    let boot = i.key().to_string();
-                    let agent = i.agent_path();
-                    self.scoped_workstreams.with(|list| {
-                        list.iter()
-                            .find(|(b, a, _, _)| b == &boot && a == &agent)
-                            .map(|(_, _, dir, _)| dir.clone())
-                    })
-                })
-            })
-            .flatten()?;
-        self.projects.with(|list| {
-            list.iter()
-                .find(|p| same_dir(&p.canonical_root_path, &dir))
-                .cloned()
-        })
+        self.project_for_instance(&self.focus.get()?)
     }
 
     fn scoped_workstream_for_dir(&self, dir: &Path) -> Option<(Key, String)> {
+        let key = self.projects.with(|projects| {
+            projects
+                .iter()
+                .find(|p| same_dir(&p.canonical_root_path, dir))
+                .map(|p| p.project_key.clone())
+        })?;
         let live_boots: Vec<Key> = self
             .instances
             .with(|list| list.iter().map(|i| i.key().to_string()).collect());
         self.scoped_workstreams.with(|list| {
             list.iter()
                 .rev()
-                .find(|(boot, _, ws_dir, _)| {
-                    live_boots.iter().any(|b| b == boot) && same_dir(ws_dir, dir)
-                })
-                .map(|(boot, agent, _, _)| (boot.clone(), agent.clone()))
+                .find(|s| live_boots.contains(&s.boot) && s.belongs_to(&key, dir))
+                .map(|s| (s.boot.clone(), s.agent.clone()))
         })
     }
 
@@ -748,16 +741,20 @@ impl Store {
     }
 
     pub(crate) fn project_key_for_scoped_agent(&self, boot: &str, agent: &str) -> Option<String> {
-        let ws_dir = self.scoped_workstreams.with(|list| {
-            list.iter()
-                .find(|(b, a, _, _)| b == boot && a == agent)
-                .map(|(_, _, dir, _)| dir.clone())
-        })?;
-        self.projects.with_untracked(|projects| {
-            projects
-                .iter()
-                .find(|p| same_dir(&p.canonical_root_path, &ws_dir))
-                .map(|p| p.project_key.clone())
+        self.scoped_workstreams.with(|list| {
+            let s = list.iter().find(|s| s.boot == boot && s.agent == agent)?;
+            self.projects
+                .with_untracked(|projects| s.project(projects).map(|p| p.project_key.clone()))
+        })
+    }
+
+    fn project_for_instance(&self, key: &str) -> Option<ProjectRecordDto> {
+        self.instances.with(|list| {
+            self.projects.with(|projects| {
+                self.scoped_workstreams.with(|scoped| {
+                    matched_project_for_instance_in(list, projects, scoped, key).cloned()
+                })
+            })
         })
     }
 
@@ -765,28 +762,7 @@ impl Store {
         &self,
         key: &str,
     ) -> Option<crate::cli_bridge::ProjectRecordDto> {
-        let direct = self.instances.with_untracked(|list| {
-            self.projects.with_untracked(|projects| {
-                matched_project_for_instance_in(list, projects, key).cloned()
-            })
-        });
-        if direct.is_some() {
-            return direct;
-        }
-        let focused_agent = self
-            .instances
-            .with_untracked(|list| list.iter().find(|i| i.key() == key).map(|i| i.agent_path()))?;
-        let ws_dir = self.scoped_workstreams.with(|list| {
-            list.iter()
-                .find(|(b, a, _, _)| b == key && a == &focused_agent)
-                .map(|(_, _, dir, _)| dir.clone())
-        })?;
-        self.projects.with_untracked(|projects| {
-            projects
-                .iter()
-                .find(|p| same_dir(&p.canonical_root_path, &ws_dir))
-                .cloned()
-        })
+        untracked(|| self.project_for_instance(key))
     }
 
     pub fn select_instance(&self, key: &str) {

@@ -408,7 +408,7 @@ pub struct Store {
     pub(crate) remote_proxies: Stored<HashMap<Key, crate::remote::RemoteProxy>>,
     pub(crate) companion_runtime: Stored<crate::companion::CompanionRuntimeHandles>,
     pub(crate) workstation_runtime: Stored<crate::workstation::WorkstationRuntimeHandles>,
-    pub(crate) scoped_workstreams: Stored<Vec<(Key, String, PathBuf, String)>>,
+    pub(crate) scoped_workstreams: Stored<Vec<ScopedWorkstream>>,
     pub(crate) ephemeral_scoped_agents: Stored<Vec<(Key, String)>>,
     pub(crate) reified_mounts: Stored<HashMap<Key, ReifiedMount>>,
     // Only the callback owning this launch can promote its prompts to a boot.
@@ -870,6 +870,7 @@ mod actions;
 mod canonical;
 mod helpers;
 mod lifecycle;
+pub(crate) use helpers::ScopedWorkstream;
 use helpers::*;
 pub use helpers::{collect_attention, compact_path, preview, primary_instance_for_dir, same_dir};
 
