@@ -154,13 +154,33 @@ impl Observation {
         }
     }
 
-    /// A positive signal survives missing queue data. A negative requires coverage.
-    pub fn needs_verification(&self) -> Option<bool> {
-        if self.runtime.recovered_unknown || self.unresolved > 0 {
-            Some(true)
-        } else {
-            self.uncertain.map(|n| n > 0)
+    /// Agent-relative evidence for independent kinds of uncertainty, plus coverage.
+    /// The last action can be unrelated. A complete live index supersedes the
+    /// recovery flag, which was sampled only once at startup.
+    pub fn verification_sources(&self, max_age: std::time::Duration) -> (Vec<&'static str>, bool) {
+        let mut sources = Vec::new();
+        if self.unresolved > 0 {
+            sources.push("actions");
         }
+        if self.uncertain.is_some_and(|n| n > 0) {
+            sources.push("machine/ui/queue");
+        }
+        let effects = self.effects(max_age);
+        if effects.map_or(self.runtime.recovered_unknown, |index| {
+            index
+                .operations()
+                .iter()
+                .any(|op| op.outcome == Outcome::Unknown)
+        }) {
+            sources.push("machine/ui/continuity");
+        }
+        (sources, effects.is_some() && self.uncertain.is_some())
+    }
+
+    /// Verdict at observation time. Live surfaces must additionally check freshness.
+    pub fn needs_verification(&self) -> Option<bool> {
+        let (sources, covered) = self.verification_sources(std::time::Duration::MAX);
+        (covered || !sources.is_empty()).then_some(!sources.is_empty())
     }
 
     /// Reconcile independent request reads. A truncated or stale list cannot prove zero.
@@ -245,12 +265,15 @@ impl Observation {
         } else {
             "Past actions only. Current artifacts unverified."
         };
-        let results = if r.recovered_unknown {
+        let (sources, covered) = self.verification_sources(std::time::Duration::MAX);
+        let results = if r.recovered_unknown && sources.contains(&"machine/ui/continuity") {
             format!(
                 "{verdict} Recovery found unconfirmed outcomes. Check external receipts before retrying."
             )
-        } else if self.needs_verification() == Some(true) {
+        } else if !sources.is_empty() {
             format!("{verdict} Unconfirmed outcomes. Inspect receipts before retrying.")
+        } else if !covered && self.uncertain.is_some() {
+            format!("{verdict} Tool outcome evidence incomplete.")
         } else {
             verdict.to_owned()
         };
@@ -357,7 +380,7 @@ mod tests {
         let bytes = serde_json::to_vec(&doc).unwrap();
         let obs = Observation::parse(&bytes, "yesterday", "/agent/7").unwrap();
         assert!(obs.summary(true, None)[4].contains("incomplete"));
-        assert_eq!(obs.needs_verification(), Some(false));
+        assert_eq!(obs.needs_verification(), None);
         assert!(obs.summary(true, Some(&[]))[4].contains("No pending"));
         assert!(obs.summary(true, Some(&[]))[3].contains("new check"));
         assert!(obs.summary(true, None)[0].contains("scope unavailable"));
@@ -368,6 +391,17 @@ mod tests {
         assert!(replay.summary(true, None)[3].contains("Recovery found"));
         assert_eq!(replay.needs_verification(), Some(true));
         assert!(!obs.same_source(&replay));
+        let mut settled = replay;
+        settled.runtime.effects = Effects::complete(3, vec![]);
+        assert_eq!(settled.needs_verification(), Some(false));
+        assert!(!settled.summary(true, None)[3].contains("Recovery found"));
+        assert_eq!(
+            settled.verification_sources(std::time::Duration::from_secs(12)),
+            (vec!["machine/ui/continuity"], false)
+        );
+        settled.uncertain = Some(1);
+        let results = &settled.summary(true, None)[3];
+        assert!(results.contains("Unconfirmed") && !results.contains("Recovery found"));
     }
 
     #[test]

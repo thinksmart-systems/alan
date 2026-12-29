@@ -89,6 +89,8 @@ fn build_alan_args_with_prompt(
     let prompt = prompt_override.unwrap_or(manifest.prompt.as_str());
     let mut args = vec!["-p".to_string(), prompt.to_string()];
     if manifest.cron_stream.is_none() {
+        // A one-shot run must never attach to (or occupy) the user's canonical Host.
+        args.push("--isolated".to_string());
         args.push("--ephemeral".to_string());
     } else if let Some(rollout) = resume_rollout_ref.map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--resume".to_string());

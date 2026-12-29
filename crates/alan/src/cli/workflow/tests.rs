@@ -284,7 +284,7 @@ printf '{{"type":"turn_finished","status":"completed","answer":"Found 2 notes; s
     assert_eq!(plan["trust"], "governed");
     assert_eq!(plan["mounts"], serde_json::json!(["notes-grant"]));
 
-    // Real run invokes `-p <prompt> --ephemeral --json --grant notes-grant` and ALAN_CONFIG_PATH
+    // Real run invokes `-p <prompt> --isolated --ephemeral --json --grant notes-grant` and ALAN_CONFIG_PATH
     let (run_out, run_err) = run_with_store(
         &store,
         WorkflowArgs {
@@ -308,6 +308,7 @@ printf '{{"type":"turn_finished","status":"completed","answer":"Found 2 notes; s
         vec![
             "-p",
             "Digest personal notes",
+            "--isolated",
             "--ephemeral",
             "--json",
             "--grant",
