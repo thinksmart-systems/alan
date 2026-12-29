@@ -4,7 +4,23 @@
 //! Pure mapping and idle-delta helpers compile cross-platform for unit testing; live `zbus`
 //! D-Bus subscriptions compile strictly under `#[cfg(target_os = "linux")]`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::super::{HidIdleSample, HidIdleSource, SystemRevocationEvent};
+
+/// Handle termination of the `logind` watcher loop: always mark `armed = false`, and when the
+/// watcher exited unexpectedly (e.g. system D-Bus disconnect rather than intentional teardown),
+/// emit a fail-closed [`SystemRevocationEvent::MonitorLost`] revocation immediately.
+pub(super) fn handle_watcher_exit(
+    stopped_intentionally: bool,
+    armed: &AtomicBool,
+    on_event: &dyn Fn(SystemRevocationEvent),
+) {
+    armed.store(false, Ordering::Release);
+    if !stopped_intentionally {
+        on_event(SystemRevocationEvent::MonitorLost);
+    }
+}
 
 /// Map a `systemd-logind` signal or boolean property transition to a hard revocation trigger.
 ///
@@ -48,6 +64,7 @@ pub(super) fn compute_logind_idle_sample(
 mod live {
     use std::future::poll_fn;
     use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, mpsc};
     use std::thread::JoinHandle;
     use std::time::Duration;
@@ -56,13 +73,15 @@ mod live {
     use zbus::export::futures_core::Stream;
     use zbus::{Connection, OwnedObjectPath, Proxy};
 
-    use super::{compute_logind_idle_sample, map_logind_signal};
+    use super::super::LinuxRevocationGuard;
+    use super::{compute_logind_idle_sample, handle_watcher_exit, map_logind_signal};
     use crate::companion::{HidIdleSample, SystemRevocationEvent};
 
     const LOGIND_DEST: &str = "org.freedesktop.login1";
     const LOGIND_MANAGER_PATH: &str = "/org/freedesktop/login1";
     const LOGIND_MANAGER_IFACE: &str = "org.freedesktop.login1.Manager";
     const LOGIND_SESSION_IFACE: &str = "org.freedesktop.login1.Session";
+    const INIT_TIMEOUT: Duration = Duration::from_millis(500);
 
     async fn next_item<S: Stream>(mut stream: Pin<&mut S>) -> Option<S::Item> {
         poll_fn(|cx| stream.as_mut().poll_next(cx)).await
@@ -156,13 +175,16 @@ mod live {
         }
     }
 
-    /// Install a `systemd-logind` D-Bus watcher that fires `on_event` on lock, sleep, or
-    /// session resignation. Returns `None` fail-closed when the system bus or session is absent.
+    /// Install a `systemd-logind` D-Bus watcher that fires `on_event` on lock, sleep, session
+    /// resignation, or unexpected D-Bus disconnect. Initialization is strictly bounded and
+    /// cancellable so GUI startup never stalls on a slow system bus.
     pub(crate) fn install_logind_revocation_monitor(
         on_event: Arc<dyn Fn(SystemRevocationEvent) + Send + Sync>,
-    ) -> Option<Box<dyn Send + Sync>> {
+    ) -> Option<LinuxRevocationGuard> {
         let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let armed = Arc::new(AtomicBool::new(false));
+        let armed_worker = Arc::clone(&armed);
         let thread = std::thread::Builder::new()
             .name("alan-logind-revocation".into())
             .spawn(move || {
@@ -173,15 +195,23 @@ mod live {
                     let _ = ready_tx.send(false);
                     return;
                 };
-                rt.block_on(run_logind_watcher(on_event, ready_tx, stop_rx));
+                rt.block_on(run_logind_watcher(
+                    on_event,
+                    armed_worker,
+                    ready_tx,
+                    stop_rx,
+                ));
             })
             .ok()?;
 
-        match ready_rx.recv_timeout(Duration::from_millis(500)) {
-            Ok(true) => Some(Box::new(LogindRevocationGuard {
-                stop_tx: Some(stop_tx),
-                thread: Some(thread),
-            })),
+        match ready_rx.recv_timeout(INIT_TIMEOUT + Duration::from_millis(100)) {
+            Ok(true) => Some(LinuxRevocationGuard::new(
+                armed,
+                Box::new(LogindRevocationGuard {
+                    stop_tx: Some(stop_tx),
+                    thread: Some(thread),
+                }),
+            )),
             _ => {
                 let _ = stop_tx.send(());
                 let _ = thread.join();
@@ -190,52 +220,81 @@ mod live {
         }
     }
 
-    async fn run_logind_watcher(
-        on_event: Arc<dyn Fn(SystemRevocationEvent) + Send + Sync>,
-        ready_tx: mpsc::SyncSender<bool>,
-        mut stop_rx: oneshot::Receiver<()>,
-    ) {
-        let Ok(conn) = Connection::system().await else {
-            let _ = ready_tx.send(false);
-            return;
-        };
-        let Ok(manager) = Proxy::new(
-            &conn,
+    async fn connect_logind_proxies() -> Option<(Connection, Proxy<'static>, Proxy<'static>)> {
+        let conn = Connection::system().await.ok()?;
+        let manager = Proxy::new_owned(
+            conn.clone(),
             LOGIND_DEST,
             LOGIND_MANAGER_PATH,
             LOGIND_MANAGER_IFACE,
         )
         .await
+        .ok()?;
+        let session_path = resolve_session_path(&conn).await?;
+        let session = Proxy::new_owned(
+            conn.clone(),
+            LOGIND_DEST,
+            session_path,
+            LOGIND_SESSION_IFACE,
+        )
+        .await
+        .ok()?;
+        Some((conn, manager, session))
+    }
+
+    async fn run_logind_watcher(
+        on_event: Arc<dyn Fn(SystemRevocationEvent) + Send + Sync>,
+        armed: Arc<AtomicBool>,
+        ready_tx: mpsc::SyncSender<bool>,
+        mut stop_rx: oneshot::Receiver<()>,
+    ) {
+        let setup = tokio::select! {
+            _ = &mut stop_rx => {
+                let _ = ready_tx.send(false);
+                return;
+            }
+            res = tokio::time::timeout(INIT_TIMEOUT, async {
+                let (conn, manager, session) = connect_logind_proxies().await?;
+                let sleep_stream = manager.receive_signal("PrepareForSleep").await.ok()?;
+                let lock_stream = session.receive_signal("Lock").await.ok()?;
+                let locked_hint_stream = session.receive_property_changed::<bool>("LockedHint").await;
+                let active_stream = session.receive_property_changed::<bool>("Active").await;
+                Some((
+                    conn,
+                    manager,
+                    session,
+                    sleep_stream,
+                    lock_stream,
+                    locked_hint_stream,
+                    active_stream,
+                ))
+            }) => res,
+        };
+        let Ok(Some((
+            _conn,
+            _manager,
+            _session,
+            sleep_stream,
+            lock_stream,
+            locked_hint_stream,
+            active_stream,
+        ))) = setup
         else {
             let _ = ready_tx.send(false);
             return;
         };
-        let Ok(sleep_stream) = manager.receive_signal("PrepareForSleep").await else {
-            let _ = ready_tx.send(false);
-            return;
-        };
-        let Some(session_path) = resolve_session_path(&conn).await else {
-            let _ = ready_tx.send(false);
-            return;
-        };
-        let Ok(session) = Proxy::new(&conn, LOGIND_DEST, session_path, LOGIND_SESSION_IFACE).await
-        else {
-            let _ = ready_tx.send(false);
-            return;
-        };
-        let Ok(lock_stream) = session.receive_signal("Lock").await else {
-            let _ = ready_tx.send(false);
-            return;
-        };
-        let locked_hint_stream = session.receive_property_changed::<bool>("LockedHint").await;
-        let active_stream = session.receive_property_changed::<bool>("Active").await;
         tokio::pin!(sleep_stream, lock_stream, locked_hint_stream, active_stream);
 
+        armed.store(true, Ordering::Release);
         let _ = ready_tx.send(true);
 
+        let mut stopped_intentionally = false;
         loop {
             tokio::select! {
-                _ = &mut stop_rx => break,
+                _ = &mut stop_rx => {
+                    stopped_intentionally = true;
+                    break;
+                }
                 msg = next_item(sleep_stream.as_mut()) => {
                     let Some(msg) = msg else { break };
                     let active = msg.body().deserialize::<bool>().ok();
@@ -269,6 +328,7 @@ mod live {
                 }
             }
         }
+        handle_watcher_exit(stopped_intentionally, &armed, &*on_event);
     }
 }
 
@@ -322,5 +382,34 @@ mod tests {
             .unwrap_or_else(|| unreachable!("valid idle delta"));
         assert_eq!(sample.source, HidIdleSource::LogindHint);
         assert!((sample.idle_secs - 4.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn unexpected_watcher_exit_disarms_guard_and_emits_fail_closed_revocation() {
+        use std::sync::Mutex;
+
+        let armed = AtomicBool::new(true);
+        let events = Mutex::new(Vec::new());
+        handle_watcher_exit(false, &armed, &|ev| {
+            if let Ok(mut list) = events.lock() {
+                list.push(ev);
+            }
+        });
+        assert!(!armed.load(Ordering::Acquire));
+        assert_eq!(
+            events.lock().map(|g| g.clone()).unwrap_or_default(),
+            vec![SystemRevocationEvent::MonitorLost]
+        );
+
+        // Intentional shutdown clears armed status without firing a spurious revocation.
+        let armed2 = AtomicBool::new(true);
+        let events2 = Mutex::new(Vec::new());
+        handle_watcher_exit(true, &armed2, &|ev| {
+            if let Ok(mut list) = events2.lock() {
+                list.push(ev);
+            }
+        });
+        assert!(!armed2.load(Ordering::Acquire));
+        assert!(events2.lock().map(|g| g.is_empty()).unwrap_or(false));
     }
 }

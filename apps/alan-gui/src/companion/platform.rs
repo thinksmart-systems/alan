@@ -180,6 +180,7 @@ pub enum SystemRevocationEvent {
     SystemWillSleep,
     DisplayAsleep,
     SessionResigned,
+    MonitorLost,
 }
 
 impl SystemRevocationEvent {
@@ -189,6 +190,7 @@ impl SystemRevocationEvent {
             Self::SystemWillSleep => "system entering sleep",
             Self::DisplayAsleep => "display went to sleep",
             Self::SessionResigned => "user session resigned",
+            Self::MonitorLost => "lock/sleep revocation monitor disconnected",
         }
     }
 }
@@ -511,26 +513,35 @@ pub fn read_selection_snapshot(
 /// Owned subscription guard for OS screen-lock and sleep revocation notifications.
 /// Unregisters observers unconditionally on drop.
 pub struct SystemRevocationGuard {
+    #[cfg(not(target_os = "linux"))]
     armed: bool,
     #[cfg(target_os = "macos")]
     _inner: Option<macos::MacOsLockMonitor>,
     #[cfg(target_os = "linux")]
-    _linux: Option<Box<dyn Send + Sync>>,
+    linux: Option<platform_linux::LinuxRevocationGuard>,
 }
 
 impl SystemRevocationGuard {
     pub fn inactive() -> Self {
         Self {
+            #[cfg(not(target_os = "linux"))]
             armed: false,
             #[cfg(target_os = "macos")]
             _inner: None,
             #[cfg(target_os = "linux")]
-            _linux: None,
+            linux: None,
         }
     }
 
     pub fn is_armed(&self) -> bool {
-        self.armed
+        #[cfg(target_os = "linux")]
+        {
+            return self.linux.as_ref().is_some_and(|g| g.is_armed());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.armed
+        }
     }
 }
 
@@ -554,10 +565,7 @@ pub fn install_system_revocation_monitor(
     #[cfg(target_os = "linux")]
     {
         match platform_linux::select_driver().install_revocation_monitor(on_event) {
-            Some(guard) => SystemRevocationGuard {
-                armed: true,
-                _linux: Some(guard),
-            },
+            Some(guard) => SystemRevocationGuard { linux: Some(guard) },
             None => SystemRevocationGuard::inactive(),
         }
     }
@@ -735,6 +743,7 @@ mod tests {
             SystemRevocationEvent::SystemWillSleep,
             SystemRevocationEvent::DisplayAsleep,
             SystemRevocationEvent::SessionResigned,
+            SystemRevocationEvent::MonitorLost,
         ] {
             assert!(!event.detail().contains("macOS"));
         }

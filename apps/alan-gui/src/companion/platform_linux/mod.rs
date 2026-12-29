@@ -13,11 +13,32 @@ mod overlay_shm;
 use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{
     CompanionTccStatus, HidIdleSample, OverlayAckCallback, OverlayRenderSpec, PlatformAppSummary,
     SecureInputState, SelectionPayload, SystemRevocationEvent,
 };
+
+/// Owned Linux revocation watcher guard whose live `is_armed()` flag flips to `false` if the
+/// underlying D-Bus/aP subscription ever terminates unexpectedly.
+pub(crate) struct LinuxRevocationGuard {
+    armed: Arc<AtomicBool>,
+    _inner: Box<dyn Send + Sync>,
+}
+
+impl LinuxRevocationGuard {
+    pub(crate) fn new(armed: Arc<AtomicBool>, inner: Box<dyn Send + Sync>) -> Self {
+        Self {
+            armed,
+            _inner: inner,
+        }
+    }
+
+    pub(crate) fn is_armed(&self) -> bool {
+        self.armed.load(Ordering::Acquire)
+    }
+}
 
 /// Owned Linux click-through presence overlay surface controller (`zwlr-layer-shell-v1` or
 /// `/mnt/sys/security/ctl` native compositor overlay).
@@ -54,7 +75,7 @@ pub(crate) trait LinuxCompanionDriver: Send + Sync {
     fn install_revocation_monitor(
         &self,
         on_event: Arc<dyn Fn(SystemRevocationEvent) + Send + Sync>,
-    ) -> Option<Box<dyn Send + Sync>>;
+    ) -> Option<LinuxRevocationGuard>;
 
     /// Create a click-through presence overlay controller if supported by this Linux session.
     fn create_overlay_controller(&self) -> Option<Box<dyn LinuxCompanionOverlay>>;
@@ -91,7 +112,7 @@ impl LinuxCompanionDriver for UnavailableLinuxDriver {
     fn install_revocation_monitor(
         &self,
         _on_event: Arc<dyn Fn(SystemRevocationEvent) + Send + Sync>,
-    ) -> Option<Box<dyn Send + Sync>> {
+    ) -> Option<LinuxRevocationGuard> {
         None
     }
 
@@ -143,7 +164,7 @@ impl LinuxCompanionDriver for DirectLinuxDriver {
     fn install_revocation_monitor(
         &self,
         on_event: Arc<dyn Fn(SystemRevocationEvent) + Send + Sync>,
-    ) -> Option<Box<dyn Send + Sync>> {
+    ) -> Option<LinuxRevocationGuard> {
         logind::install_logind_revocation_monitor(on_event)
     }
 
@@ -259,9 +280,12 @@ mod tests {
         fn install_revocation_monitor(
             &self,
             on_event: Arc<dyn Fn(SystemRevocationEvent) + Send + Sync>,
-        ) -> Option<Box<dyn Send + Sync>> {
+        ) -> Option<LinuxRevocationGuard> {
             on_event(SystemRevocationEvent::ScreenLocked);
-            Some(Box::new(()))
+            Some(LinuxRevocationGuard::new(
+                Arc::new(AtomicBool::new(true)),
+                Box::new(()),
+            ))
         }
 
         fn create_overlay_controller(&self) -> Option<Box<dyn LinuxCompanionOverlay>> {
@@ -324,7 +348,7 @@ mod tests {
                 list.push(ev);
             }
         }));
-        assert!(guard.is_some());
+        assert!(guard.as_ref().is_some_and(LinuxRevocationGuard::is_armed));
         assert_eq!(
             events.lock().map(|g| g.clone()).unwrap_or_default(),
             vec![SystemRevocationEvent::ScreenLocked]
@@ -457,10 +481,12 @@ mod tests {
                     .with_untracked(|c| c.last_revocation.is_none())
             );
 
-            // Re-enable while Off, then deliver lock/sleep SystemRevocation events.
+            // Re-enable while Off, then deliver lock/sleep/monitor-lost SystemRevocation events.
+            store.companion.update(|c| c.screen_lock_guard_armed = true);
             for event in [
                 SystemRevocationEvent::ScreenLocked,
                 SystemRevocationEvent::SystemWillSleep,
+                SystemRevocationEvent::MonitorLost,
             ] {
                 store.set_allow_unverified_wayland_session(true);
                 assert!(
@@ -475,6 +501,11 @@ mod tests {
                         .with_untracked(|c| c.allow_unverified_wayland_session)
                 );
             }
+            assert!(
+                !store
+                    .companion
+                    .with_untracked(|c| c.screen_lock_guard_armed)
+            );
         });
     }
 }

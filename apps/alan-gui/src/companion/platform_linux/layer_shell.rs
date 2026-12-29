@@ -13,6 +13,7 @@ use std::thread::JoinHandle;
 
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_buffer::WlBuffer;
+use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_region::WlRegion;
 use wayland_client::protocol::wl_registry;
@@ -90,11 +91,14 @@ struct LayerState {
     active_frame: Option<ActiveFrame>,
     configured_size: Option<(u32, u32)>,
     current_spec: OverlayRenderSpec,
+    frame_seq: u64,
+    pending_frame_cb: Option<(u64, WlCallback)>,
     pending_ack: Option<OverlayAckCallback>,
 }
 
 impl LayerState {
     fn teardown_surface(&mut self, displayed_ack: bool) {
+        self.pending_frame_cb = None;
         self.active_frame = None;
         if let Some(ls) = self.layer_surface.take() {
             ls.destroy();
@@ -161,6 +165,12 @@ impl LayerState {
         };
         let pool = self.shm.create_pool(file.as_fd(), byte_len, qh, ());
         let buffer = pool.create_buffer(0, w_i32, h_i32, stride_i32, Format::Argb8888, qh, ());
+        // Request a compositor `wl_surface.frame` callback before committing so `pending_ack`
+        // only resolves `displayed: true` once the compositor actually presents this frame.
+        self.frame_seq = self.frame_seq.saturating_add(1);
+        let seq = self.frame_seq;
+        let frame_cb = wl_surface.frame(qh, seq);
+        self.pending_frame_cb = Some((seq, frame_cb));
         wl_surface.attach(Some(&buffer), 0, 0);
         wl_surface.damage(0, 0, w_i32, h_i32);
         wl_surface.commit();
@@ -170,6 +180,32 @@ impl LayerState {
             _file: file,
         });
         true
+    }
+}
+
+impl Dispatch<WlCallback, u64> for LayerState {
+    fn event(
+        state: &mut Self,
+        _: &WlCallback,
+        event: wl_callback::Event,
+        cb_seq: &u64,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_callback::Event::Done { .. })
+            && state
+                .pending_frame_cb
+                .as_ref()
+                .is_some_and(|(seq, _)| seq == cb_seq)
+        {
+            state.pending_frame_cb = None;
+            if let Some(cb) = state.pending_ack.take() {
+                let displayed = state.current_spec.visible
+                    && state.current_spec.click_through
+                    && !state.current_spec.suspended_for_secure_input;
+                cb(displayed, None);
+            }
+        }
     }
 }
 
@@ -199,7 +235,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for LayerState {
         surface: &ZwlrLayerSurfaceV1,
         event: zwlr_layer_surface_v1::Event,
         _: &(),
-        _: &Connection,
+        conn: &Connection,
         qh: &QueueHandle<Self>,
     ) {
         match event {
@@ -212,12 +248,12 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for LayerState {
                 let w = if width == 0 { 1280 } else { width };
                 let h = if height == 0 { 720 } else { height };
                 state.configured_size = Some((w, h));
-                let ok = state.commit_frame(w, h, qh);
-                if let Some(cb) = state.pending_ack.take() {
-                    let displayed = ok
-                        && state.current_spec.visible
-                        && !state.current_spec.suspended_for_secure_input;
-                    cb(displayed, None);
+                if !state.commit_frame(w, h, qh) {
+                    if let Some(cb) = state.pending_ack.take() {
+                        cb(false, None);
+                    }
+                } else {
+                    let _ = conn.flush();
                 }
             }
             zwlr_layer_surface_v1::Event::Closed => {
@@ -391,6 +427,8 @@ fn run_overlay_loop(
         active_frame: None,
         configured_size: None,
         current_spec: OverlayRenderSpec::default(),
+        frame_seq: 0,
+        pending_frame_cb: None,
         pending_ack: None,
     };
 
@@ -402,6 +440,7 @@ fn run_overlay_loop(
                     if let Some(prev) = state.pending_ack.take() {
                         prev(false, None);
                     }
+                    state.pending_frame_cb = None;
                     state.current_spec = spec;
                     if !state.current_spec.visible
                         || !state.current_spec.click_through
@@ -414,11 +453,11 @@ fn run_overlay_loop(
                     } else {
                         state.pending_ack = on_ack;
                         state.ensure_surface(&qh);
-                        if let Some((w, h)) = state.configured_size {
-                            let ok = state.commit_frame(w, h, &qh);
-                            if let Some(cb) = state.pending_ack.take() {
-                                cb(ok, None);
-                            }
+                        if let Some((w, h)) = state.configured_size
+                            && !state.commit_frame(w, h, &qh)
+                            && let Some(cb) = state.pending_ack.take()
+                        {
+                            cb(false, None);
                         }
                     }
                 }
