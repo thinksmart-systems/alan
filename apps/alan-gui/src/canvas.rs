@@ -30,6 +30,27 @@ use crate::{tactile, tape_view};
 
 const READING: f32 = 776.0;
 
+fn run_local_slash_command(store: Store, raw_cmd: &str) -> bool {
+    match local_slash_command(raw_cmd) {
+        None => return false,
+        Some(LocalSlash::Complete(prefix)) => {
+            store.draft.set(prefix.into());
+            return true;
+        }
+        Some(LocalSlash::Run(action)) => action(&store),
+        Some(LocalSlash::Project(key)) => store.select_project(key),
+        Some(LocalSlash::SetPosture(p)) => {
+            store.default_posture.set(p);
+            store.persist_prefs();
+            store
+                .toast
+                .set(Some((format!("New chats: {}", p.label()), true)));
+        }
+    }
+    store.draft.set(String::new());
+    true
+}
+
 fn submit_composer_or_slash(store: Store, steer: bool) {
     if !store.composer_in_view(None) {
         return;
@@ -44,7 +65,10 @@ fn submit_composer_or_slash(store: Store, steer: bool) {
     if run_local_slash_command(store, &draft) {
         return;
     }
-    store.submit(steer);
+    // Pin receipt tracking to the same routing choice as the wire payload.
+    let (intent, _) = alan_agent_protocol::parse_input_prefix(draft.trim_start());
+    let mode = alan_agent_protocol::InputMode::for_send(intent, steer);
+    store.submit(mode == alan_agent_protocol::InputMode::Steer);
 }
 
 /// Registers Composer, Mount Chip, and Stage Editor semantic controls.
@@ -166,7 +190,7 @@ pub(crate) fn register_canvas_controls(store: Store) {
         ),
         (
             ids::COMPOSER_STEER,
-            "Steer Agent",
+            "Send now",
             true,
             "Steer active Alan agent with prompt?",
         ),

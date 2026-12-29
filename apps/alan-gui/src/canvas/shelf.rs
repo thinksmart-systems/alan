@@ -377,13 +377,10 @@ pub(super) fn render(store: Store) -> impl IntoElement {
     let has_agents = move || summary.with(Option::is_some);
     let has_plan = move || !steps.with(Vec::is_empty);
     let has_diff = move || diff.with(Option::is_some);
-    let delegation = move || crate::desktop::delegation::control_item(store).is_some();
     let queue = move || crate::submissions::has_shelf_queue(store);
     let brief = move || store.has_due_memory_brief(&store.active_memory_domain());
     let extra = computed(move || {
-        if delegation() {
-            Some("Control")
-        } else if store.parked_count() > 0 {
+        if store.parked_count() > 0 {
             Some(if store.missed_steer_preview().is_some() {
                 "Missed steer"
             } else {
@@ -621,9 +618,6 @@ pub(super) fn render(store: Store) -> impl IntoElement {
                             Panel::Plan => plan_section(steps),
                             Panel::More => column()
                                 .py(px(5.))
-                                .child(when(delegation, move || {
-                                    crate::desktop::delegation::control_row(store)
-                                }))
                                 .child(when(queue, move || {
                                     crate::submissions::queue_shelf_section(store)
                                 }))

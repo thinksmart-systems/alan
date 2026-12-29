@@ -57,7 +57,7 @@ impl MonitorFilter {
                 AgentState::NeedsYou | AgentState::WaitingPermission
             ),
             Self::External => entry.source == AgentSource::External,
-            // An external client may retain control between turns.
+            // An external client may stay connected between turns.
             Self::Running => entry.state == AgentState::Running,
         }
     }
@@ -98,8 +98,8 @@ impl AgentState {
             Self::NeedsYou => "Needs You",
             Self::WaitingPermission => "Waiting for permission",
             Self::Running => "Running",
-            Self::ExternalActive => "External control",
-            Self::Held => "Held",
+            Self::ExternalActive => "Client connected",
+            Self::Held => "Client read-only",
             Self::Paused => "Paused",
             Self::Idle => "Idle",
             Self::Unknown => "Unknown",
@@ -248,7 +248,7 @@ impl MonitorSummary {
             parts.push(format!("{} external", self.external));
         }
         if self.held_or_paused > 0 {
-            parts.push(format!("{} held/paused", self.held_or_paused));
+            parts.push(format!("{} read-only or paused", self.held_or_paused));
         }
         format!("Agents Monitor · {}", parts.join(" · "))
     }
@@ -528,7 +528,7 @@ fn build_preview(
         return format!("Needs you: {}", preview(&req.title, 76));
     }
     if matches!(delegation, Some(("grant", _))) {
-        return "External agent requests control".into();
+        return "External client requests write access".into();
     }
     if let Some(action) = actions.iter().rev().find(|a| a.in_current_turn) {
         let label = if action.title.trim().is_empty() {
@@ -569,9 +569,10 @@ pub(crate) fn apply_delegation(store: Store, key: &str, agent: &str, verb: &'sta
             operation,
         });
     } else {
-        store
-            .toast
-            .set(Some(("Agent changed. Check control again.".into(), false)));
+        store.toast.set(Some((
+            "Agent changed. Check client access again.".into(),
+            false,
+        )));
     }
 }
 
@@ -980,7 +981,7 @@ mod tests {
         assert_eq!(held.state, AgentState::Held);
         assert!(
             held.state_evidence()
-                .contains("Control · handback · revision 6")
+                .contains("Client access · read-only · revision 6")
         );
     }
 

@@ -161,11 +161,11 @@ pub fn render(store: Store) -> View {
     };
 
     let mut enter = segmented_bar();
-    for (label, steer) in [("Follow up", false), ("Steer", true)] {
-        let selected = move || store.steer_on_return.get() == steer;
+    for (label, queue) in [("Send now", false), ("Queue", true)] {
+        let selected = move || store.queue_on_return.get() == queue;
         enter = enter.child(
             segment(label, selected, move || {
-                store.steer_on_return.set(steer);
+                store.queue_on_return.set(queue);
                 store.persist_prefs();
             })
             .accessible(true)
@@ -183,15 +183,15 @@ pub fn render(store: Store) -> View {
         .child(setting_row(
             "Return while running",
             move || {
-                if store.steer_on_return.get() {
+                if store.queue_on_return.get() {
                     format!(
-                        "{}  Follow up     {}  New line",
+                        "{}  Send now     {}  New line",
                         chrome.mod_return(),
                         chrome.shift_return()
                     )
                 } else {
                     format!(
-                        "{}  Steer     {}  New line",
+                        "{}  Queue     {}  New line",
                         chrome.mod_return(),
                         chrome.shift_return()
                     )

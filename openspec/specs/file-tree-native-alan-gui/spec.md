@@ -46,8 +46,8 @@ attach to the live canonical instance as a non-owning client when already
 running, instead of spawning a separate `alan host serve` child per project.
 All Workstreams created inside the canonical instance—including those delegated
 by external `alan mcp-serve` or `alan rpc` clients—SHALL appear live in
-`Alan.app` with their delegation state, human-only Yield prompts, and ADR-0071
-Takeover and Hand-back controls.
+`Alan.app` with their origin, human-only Yield prompts and separate external
+client access management under ADR-0071.
 
 #### Scenario: Opening multiple projects reuses the single canonical host
 - **WHEN** a user opens two different projects in `Alan.app`
@@ -57,7 +57,7 @@ Takeover and Hand-back controls.
 #### Scenario: Externally delegated Workstream is immediately supervisable in Alan.app
 - **WHEN** an external agent starts a task via `alan mcp-serve` against the canonical instance
 - **THEN** the Workstream appears live in `Alan.app` with its external delegation badge and real-time activity
-- **AND** the user can approve human-only Yields or invoke Takeover and Hand-back directly from `Alan.app`
+- **AND** the user can guide the Agent or answer a human-only Yield without changing the external client’s authorization
 
 ### Requirement: Standalone desktop package builds offline outside CLI workspace
 The `apps/alan-gui/` Rust package SHALL build and verify offline against the package’s pinned `nsh` macOS crates without adding GUI dependencies to Alan's root `Cargo.toml`, `Cargo.lock`, or `crates/`.
@@ -157,12 +157,13 @@ The desktop SHALL keep new chat in the Alan menu and on the keyboard. It SHALL l
 ### Requirement: Work with an externally operated Process
 Alan Dev SHALL discover live Hosts without reading private task data before
 attachment and show children of an attached Host. The user SHALL be able to
-guide, take over and hand back the same Agent using the existing queue.
+guide the same Agent without changing the authorized client’s access.
+Chat and Quick Open SHALL omit control transfers.
 
-#### Scenario: Control an attached Agent from Agents Monitor
-- **WHEN** the user selects Take Over or Hand Back in Agents Monitor
-- **THEN** target the displayed boot, Process and delegation revision using the same authority checks as Chat
-- **AND** a stale selection cannot transfer control of another Agent or resume queued input
+#### Scenario: Manage external client access in Agents Monitor
+- **WHEN** the user explicitly allows or revokes writes under External client access
+- **THEN** target the displayed boot, Process and delegation revision under the owner’s authority
+- **AND** a stale selection cannot change authorization for another Agent and restoring access never resumes queued input
 
 #### Scenario: Review another window
 - **WHEN** a request from A needs a decision while the user drafts in B
@@ -181,7 +182,7 @@ Alan replies and ordinary prompts SHALL use regular body typography, including
 during streaming. Shell commands SHALL retain monospace styling.
 
 #### Scenario: Guidance between two external submissions
-- **WHEN** an external agent submits work, the desktop user adds guidance and a queued external input runs after hand-back
+- **WHEN** an external agent submits work, the desktop user adds guidance and a queued external input runs after the turn
 - **THEN** both external prompts carry a visible External agent label, the user's guidance is right-aligned and Alan replies flow as left-aligned Markdown without a repeated byline
 - **AND** this distinction survives reattachment and restoration without inferring authorship from text or current control
 
