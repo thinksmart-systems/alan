@@ -238,6 +238,10 @@ harness-autonomy-ci:
 product-gate:
     node scripts/harness/product_gate.mjs
 
+# Deterministic Golden User Journeys (J1-J6) E2E gate (supports `--journey J1,J2` and `--dry-run`)
+e2e *args:
+    node scripts/run-golden-e2e.mjs {{args}}
+
 # Run self-eval profile regression in local mode
 self-eval:
     bash scripts/harness/run_self_eval_suite.sh --mode local
