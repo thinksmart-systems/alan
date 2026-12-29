@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use alan_service_manager::sysfs::{
     AlanSysCompositorService, NiriCompositorBackend, NiriCompositorConfig, SysMountPolicy,
@@ -80,8 +81,13 @@ pub async fn run(args: FileserverSysCompositorArgs) -> Result<()> {
             niri_socket,
         }));
         let _ = backend.refresh_from_niri().await;
-        let service = AlanSysCompositorService::bind(socket_dir, backend, policy)?;
+        let service = AlanSysCompositorService::bind(socket_dir, Arc::clone(&backend), policy)?;
+        let (observer_stop_tx, observer_stop_rx) = tokio::sync::watch::channel(false);
+        let observer_task =
+            backend.spawn_event_observer(observer_stop_rx, Duration::from_millis(500));
         wait_for_termination().await;
+        let _ = observer_stop_tx.send(true);
+        let _ = observer_task.await;
         service.shutdown().await;
         Ok(())
     }

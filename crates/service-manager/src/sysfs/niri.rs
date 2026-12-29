@@ -7,7 +7,7 @@
 //! `virtual_seat_supported = false`.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,9 +16,10 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 #[cfg(unix)]
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::BufReader;
+#[cfg(unix)]
+use tokio::net::UnixListener;
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
@@ -26,14 +27,14 @@ use super::compositor::{
     ClipboardControlCommand, CompositorDomainServers, DisplayControlCommand, InputControlCommand,
     SecurityControlCommand, SysCompositorBackend, WinControlCommand,
 };
+use super::niri_ipc::{niri_ipc_request, parse_niri_window_id, run_niri_event_stream};
+pub use super::niri_ipc::{parse_niri_outputs_reply, parse_niri_windows_reply};
 use super::{
     ClipboardStatus, DisplayOutputMeta, DisplayStatus, InputStatus, LockState, OverlayRuntimeState,
     PrivacyShieldMode, SecureInputState, SecurityStatus, SysDomain, SysEventLog, SysIdleSource,
-    SysMountPolicy, WinStatus, WindowMeta, WindowRect,
+    SysMountPolicy, WinStatus, WindowMeta,
 };
 
-const NIRI_IPC_TIMEOUT: Duration = Duration::from_secs(2);
-const NIRI_MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const NIRI_SECURE_INPUT_REASON: &str = "generic_wayland_no_text_input_attestation";
 
 /// Configuration for [`NiriCompositorBackend`].
@@ -258,6 +259,44 @@ impl NiriCompositorBackend {
                 .emit("focus_changed", json!({ "window_id": focused }));
         }
         Ok(())
+    }
+
+    /// Spawn a lifecycle-managed background observer that keeps `/mnt/sys/{win,display}/events`
+    /// synchronized with external `niri` changes independently of client snapshot reads.
+    ///
+    /// Subscribes to `niri`'s `"EventStream"` IPC when available and falls back to bounded
+    /// periodic refreshes (`poll_interval`) if the compositor disconnects or rejects streaming.
+    pub fn spawn_event_observer(
+        self: &Arc<Self>,
+        mut shutdown_rx: watch::Receiver<bool>,
+        poll_interval: Duration,
+    ) -> JoinHandle<()> {
+        let backend = Arc::clone(self);
+        tokio::spawn(async move {
+            let interval = poll_interval.max(Duration::from_millis(50));
+            loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                let Some(sock) = backend.niri_socket.clone() else {
+                    if shutdown_rx.changed().await.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                };
+                if !run_niri_event_stream(&backend, &sock, &mut shutdown_rx).await {
+                    let _ = backend.refresh_from_niri().await;
+                    tokio::select! {
+                        changed = shutdown_rx.changed() => {
+                            if changed.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(interval) => {}
+                    }
+                }
+            }
+        })
     }
 
     async fn send_niri_action(&self, action: Value) -> Result<(), ErrorCode> {
@@ -522,28 +561,11 @@ impl SysCompositorBackend for NiriCompositorBackend {
 
     async fn clipboard_ctl(&self, command: ClipboardControlCommand) -> Result<(), ErrorCode> {
         match command {
-            ClipboardControlCommand::Clear => {
-                let change_count = {
-                    let mut st = self.state.lock().await;
-                    st.clipboard_change_count = st.clipboard_change_count.saturating_add(1);
-                    st.clip_gen = st.clip_gen.saturating_add(1);
-                    st.clipboard_sensitive = false;
-                    st.clipboard_text = None;
-                    st.clipboard_primary = None;
-                    st.clipboard_source_app = None;
-                    st.clipboard_change_count
-                };
-                self.clip_events.emit(
-                    "clipboard_changed",
-                    json!({
-                        "change_count": change_count,
-                        "sensitive_hint": false,
-                    }),
-                );
-                Ok(())
+            // Mutating or clearing the live Wayland clipboard requires a Wayland data-control
+            // seat adapter or `alan-comp`; do not claim success for in-memory-only changes.
+            ClipboardControlCommand::Clear | ClipboardControlCommand::SetText(_) => {
+                Err(ErrorCode::Unsupported)
             }
-            // Writing to the live Wayland clipboard requires a seat connection or `alan-comp`.
-            ClipboardControlCommand::SetText(_) => Err(ErrorCode::Unsupported),
         }
     }
 
@@ -586,6 +608,11 @@ impl SysCompositorBackend for NiriCompositorBackend {
     async fn display_ctl(&self, command: DisplayControlCommand) -> Result<(), ErrorCode> {
         match command {
             DisplayControlCommand::Dpms { output, on } => {
+                // `niri`'s `PowerOnMonitors`/`PowerOffMonitors` IPC action is session-global;
+                // reject per-output DPMS rather than toggling every monitor.
+                if output != "all" {
+                    return Err(ErrorCode::Unsupported);
+                }
                 let action = if on {
                     json!({ "PowerOnMonitors": {} })
                 } else {
@@ -594,15 +621,13 @@ impl SysCompositorBackend for NiriCompositorBackend {
                 self.send_niri_action(action).await?;
                 {
                     let mut st = self.state.lock().await;
-                    for (name, meta) in &mut st.outputs {
-                        if output == "all" || name == &output {
-                            meta.dpms_on = on;
-                        }
+                    for meta in st.outputs.values_mut() {
+                        meta.dpms_on = on;
                     }
                     st.display_gen = st.display_gen.saturating_add(1);
                 }
                 self.display_events
-                    .emit("dpms_changed", json!({ "output": output, "dpms_on": on }));
+                    .emit("dpms_changed", json!({ "output": "all", "dpms_on": on }));
                 Ok(())
             }
             DisplayControlCommand::SetScale { output, scale } => {
@@ -635,189 +660,6 @@ impl SysCompositorBackend for NiriCompositorBackend {
             DisplayControlCommand::SetBrightness { .. } => Err(ErrorCode::Unsupported),
         }
     }
-}
-
-fn parse_niri_window_id(id: &str) -> Result<u64, ErrorCode> {
-    let raw = id.strip_prefix("w-").unwrap_or(id);
-    raw.parse::<u64>().map_err(|_| ErrorCode::BadRequest)
-}
-
-#[cfg(unix)]
-async fn niri_ipc_request(socket_path: &Path, request_json: &str) -> Result<Value, ErrorCode> {
-    let fut = async {
-        let mut stream = UnixStream::connect(socket_path)
-            .await
-            .map_err(|_| ErrorCode::Io)?;
-        let mut line = String::with_capacity(request_json.len() + 1);
-        line.push_str(request_json);
-        line.push('\n');
-        stream
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|_| ErrorCode::Io)?;
-        stream.shutdown().await.map_err(|_| ErrorCode::Io)?;
-
-        let mut reader = BufReader::new(stream.take((NIRI_MAX_RESPONSE_BYTES + 1) as u64));
-        let mut response = Vec::new();
-        reader
-            .read_until(b'\n', &mut response)
-            .await
-            .map_err(|_| ErrorCode::Io)?;
-        if response.len() > NIRI_MAX_RESPONSE_BYTES {
-            return Err(ErrorCode::Io);
-        }
-        serde_json::from_slice::<Value>(&response).map_err(|_| ErrorCode::Io)
-    };
-    tokio::time::timeout(NIRI_IPC_TIMEOUT, fut)
-        .await
-        .map_err(|_| ErrorCode::Io)?
-}
-
-#[cfg(not(unix))]
-async fn niri_ipc_request(_socket_path: &Path, _request_json: &str) -> Result<Value, ErrorCode> {
-    Err(ErrorCode::Unsupported)
-}
-
-/// Parse a `niri` IPC `"Windows"` reply (`{"Ok":{"Windows":[...]}}`) into canonical [`WindowMeta`].
-pub fn parse_niri_windows_reply(reply: &Value) -> Result<Vec<WindowMeta>, ErrorCode> {
-    let arr = reply
-        .get("Ok")
-        .and_then(|ok| ok.get("Windows"))
-        .and_then(Value::as_array)
-        .ok_or(ErrorCode::Io)?;
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        let Some(raw_id) = item.get("id").and_then(Value::as_u64) else {
-            continue;
-        };
-        let app_id = item
-            .get("app_id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let title = item
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let pid = item
-            .get("pid")
-            .and_then(Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok());
-        let focused = item
-            .get("is_focused")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let column_index = item
-            .get("layout")
-            .and_then(|l| l.get("pos_in_scrolling_layout"))
-            .and_then(Value::as_array)
-            .and_then(|pos| pos.first())
-            .and_then(Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok());
-        let window_size = item
-            .get("layout")
-            .and_then(|l| l.get("window_size"))
-            .and_then(Value::as_array);
-        let width = window_size
-            .and_then(|s| s.first())
-            .and_then(Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(0);
-        let height = window_size
-            .and_then(|s| s.get(1))
-            .and_then(Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(0);
-        out.push(WindowMeta {
-            id: format!("w-{raw_id}"),
-            app_id,
-            title,
-            pid,
-            cgroup: None,
-            alan_process: None,
-            output: item
-                .get("output")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
-            column_index,
-            rect: WindowRect {
-                x: 0,
-                y: 0,
-                width,
-                height,
-            },
-            focused,
-            privacy_shield: PrivacyShieldMode::Normal,
-        });
-    }
-    Ok(out)
-}
-
-/// Parse a `niri` IPC `"Outputs"` reply (`{"Ok":{"Outputs":{...}}}`) into [`DisplayOutputMeta`].
-pub fn parse_niri_outputs_reply(reply: &Value) -> Result<Vec<DisplayOutputMeta>, ErrorCode> {
-    let map = reply
-        .get("Ok")
-        .and_then(|ok| ok.get("Outputs"))
-        .and_then(Value::as_object)
-        .ok_or(ErrorCode::Io)?;
-    let mut out = Vec::with_capacity(map.len());
-    for (name, val) in map {
-        let logical = val.get("logical");
-        let modes = val.get("modes").and_then(Value::as_array);
-        let current_idx = val
-            .get("current_mode")
-            .and_then(Value::as_u64)
-            .and_then(|v| usize::try_from(v).ok());
-        let current_mode = current_idx.and_then(|idx| modes.and_then(|m| m.get(idx)));
-        let width = current_mode
-            .and_then(|m| m.get("width"))
-            .and_then(Value::as_u64)
-            .or_else(|| logical.and_then(|l| l.get("width")).and_then(Value::as_u64))
-            .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(0);
-        let height = current_mode
-            .and_then(|m| m.get("height"))
-            .and_then(Value::as_u64)
-            .or_else(|| {
-                logical
-                    .and_then(|l| l.get("height"))
-                    .and_then(Value::as_u64)
-            })
-            .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(0);
-        let refresh_mhz = current_mode
-            .and_then(|m| m.get("refresh_rate"))
-            .and_then(Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(60_000);
-        let logical_x = logical
-            .and_then(|l| l.get("x"))
-            .and_then(Value::as_i64)
-            .and_then(|v| i32::try_from(v).ok())
-            .unwrap_or(0);
-        let logical_y = logical
-            .and_then(|l| l.get("y"))
-            .and_then(Value::as_i64)
-            .and_then(|v| i32::try_from(v).ok())
-            .unwrap_or(0);
-        let scale = logical
-            .and_then(|l| l.get("scale"))
-            .and_then(Value::as_f64)
-            .map_or(1.0, |v| v as f32);
-        out.push(DisplayOutputMeta {
-            name: name.clone(),
-            width,
-            height,
-            refresh_mhz,
-            logical_x,
-            logical_y,
-            scale,
-            dpms_on: logical.is_some(),
-            brightness_percent: None,
-        });
-    }
-    Ok(out)
 }
 
 /// Live Unix-socket `aP` service exporting all 5 compositor domains (`sys-win.sock`,

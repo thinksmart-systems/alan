@@ -13,6 +13,7 @@
 pub mod compositor;
 pub mod display;
 pub mod niri;
+mod niri_ipc;
 pub mod server;
 #[cfg(test)]
 mod tests;

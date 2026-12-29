@@ -656,6 +656,137 @@ async fn niri_ipc_unix_socket_and_ap_wire_export_roundtrip_end_to_end() {
     assert_eq!(ev2.data["sensitive_hint"], true);
     let _ = clip_client.clunk(ev_fid).await;
 
+    // `niri` clipboard `clear` and per-output `dpms` must report `Unsupported` truthfully,
+    // while session-global `dpms all off` forwards `PowerOffMonitors`.
+    assert_eq!(
+        ap_write_ctl(&clip_client, &["ctl"], "clear").await,
+        Err(ErrorCode::Unsupported)
+    );
+    let disp_stream = UnixStream::connect(service.socket_path(SysDomain::Display))
+        .await
+        .unwrap_or_else(|e| panic!("connect sys-display: {e}"));
+    let (dr, dw) = disp_stream.into_split();
+    let disp_client = ImportedFileServer::new(BufReader::new(dr), dw);
+    assert_eq!(
+        ap_write_ctl(&disp_client, &["ctl"], "dpms eDP-1 off").await,
+        Err(ErrorCode::Unsupported)
+    );
+    assert_eq!(
+        ap_write_ctl(&disp_client, &["ctl"], "dpms all off").await,
+        Ok(())
+    );
+    assert!(
+        seen_actions
+            .lock()
+            .await
+            .iter()
+            .any(|a| a.contains("PowerOffMonitors"))
+    );
+
+    service.shutdown().await;
+    niri_task.abort();
+}
+
+#[tokio::test]
+async fn niri_event_observer_emits_window_events_without_snapshot_reads() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let niri_sock = dir.path().join("niri-obs.sock");
+    let sys_dir = dir.path().join("sys-obs");
+    let window_count = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+    let count_srv = Arc::clone(&window_count);
+
+    let listener = UnixListener::bind(&niri_sock).unwrap_or_else(|e| panic!("bind niri mock: {e}"));
+    let niri_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let count_ref = Arc::clone(&count_srv);
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let trimmed = line.trim();
+                let reply = if trimmed == "\"Windows\"" {
+                    let mut wins = vec![json!({
+                        "id": 1,
+                        "app_id": "ghostty",
+                        "title": "term-1",
+                        "is_focused": true,
+                        "layout": { "window_size": [800, 600] }
+                    })];
+                    if count_ref.load(std::sync::atomic::Ordering::Acquire) >= 2 {
+                        wins.push(json!({
+                            "id": 2,
+                            "app_id": "cadio",
+                            "title": "Cadio",
+                            "is_focused": false,
+                            "layout": { "window_size": [1000, 700] }
+                        }));
+                    }
+                    json!({ "Ok": { "Windows": wins } })
+                } else if trimmed == "\"Outputs\"" {
+                    json!({ "Ok": { "Outputs": {} } })
+                } else {
+                    json!({ "Err": "EventStream unsupported in mock" })
+                };
+                let mut bytes = serde_json::to_vec(&reply).unwrap_or_default();
+                bytes.push(b'\n');
+                let _ = w.write_all(&bytes).await;
+            });
+        }
+    });
+
+    let backend = Arc::new(NiriCompositorBackend::new(NiriCompositorConfig {
+        niri_socket: Some(niri_sock),
+    }));
+    let _ = backend.refresh_from_niri().await;
+    let service =
+        AlanSysCompositorService::bind(sys_dir, Arc::clone(&backend), SysMountPolicy::read_only())
+            .unwrap_or_else(|e| panic!("bind sys compositor: {e}"));
+
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let observer = backend.spawn_event_observer(stop_rx, Duration::from_millis(60));
+
+    let win_stream = UnixStream::connect(service.socket_path(SysDomain::Win))
+        .await
+        .unwrap_or_else(|e| panic!("connect sys-win: {e}"));
+    let (r, w) = win_stream.into_split();
+    let win_client = ImportedFileServer::new(BufReader::new(r), w);
+
+    let ev_fid = Fid::fresh();
+    win_client
+        .walk(Fid::ROOT, ev_fid, &["events".to_string()])
+        .await
+        .unwrap_or_else(|e| panic!("walk win events: {e:?}"));
+    win_client
+        .open(ev_fid, OpenMode::Read)
+        .await
+        .unwrap_or_else(|e| panic!("open win events: {e:?}"));
+    let initial_len = win_client
+        .stat(ev_fid)
+        .await
+        .unwrap_or_else(|e| panic!("stat win events: {e:?}"))
+        .length;
+
+    // External window appears with ZERO client snapshot reads -> background observer emits it.
+    window_count.store(2, std::sync::atomic::Ordering::Release);
+    let chunk = tokio::time::timeout(
+        Duration::from_secs(2),
+        win_client.read(ev_fid, initial_len, 4096),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("timeout waiting for background window_opened event"))
+    .unwrap_or_else(|e| panic!("read win events: {e:?}"));
+    let text = String::from_utf8(chunk).unwrap_or_default();
+    assert!(
+        text.contains("window_opened") && text.contains("w-2"),
+        "got: {text}"
+    );
+
+    let _ = win_client.clunk(ev_fid).await;
+    let _ = stop_tx.send(true);
+    let _ = observer.await;
     service.shutdown().await;
     niri_task.abort();
 }
