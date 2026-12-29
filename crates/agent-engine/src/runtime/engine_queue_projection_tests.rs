@@ -282,3 +282,113 @@ async fn accepted_queue_lifecycle_is_serialized_and_not_activity() {
     assert!(!drained.deferred && drained.revision > deferred.revision);
     machine.input_recorder().unwrap().close().await.unwrap();
 }
+
+/// A delegate can finish writing before the engine gets its next timeslice.
+/// Reproduce that schedule without relying on the speed of the CLI or a sleep.
+#[tokio::test]
+async fn handback_before_engine_poll_preserves_pause_through_first_admission() {
+    use alan_agent_protocol::{InputIntent, UiQueueSnapshot, UserInputRecord};
+    use alan_agentfs::{AgentActorView, AgentFs, AgentRootFs};
+    use alan_shell::Shell;
+
+    let temp = TempDir::new().unwrap();
+    let procfs = Arc::new(alan_kernel::ProcFs::new());
+    let root = Arc::new(AgentRootFs::new_with_process_events(
+        procfs.clone(),
+        procfs.clone(),
+    ));
+    let mut ns = alan_kernel::Namespace::new();
+    ns.mount(
+        "/proc",
+        InProcessTransport::new(procfs),
+        alan_kernel::Access::ReadWrite,
+    );
+    ns.mount(
+        "/agent",
+        InProcessTransport::new(root.clone()),
+        alan_kernel::Access::ReadWrite,
+    );
+    let transport = InProcessTransport::new(Arc::new(alan_kernel::MountFs::new(ns)));
+    let pid = Shell::new(transport.clone()).spawn(
+        r#"{"executable":"/bin/alan-agent","args":[],"namespace":{"generation":0,"mounts":[]}}"#,
+    ).await.unwrap();
+    root.bind_process(pid.clone(), Arc::new(AgentFs::new()))
+        .await;
+    root.set_root_process(pid.clone()).await;
+    let path = format!("/agent/{pid}");
+    let machine = AgentMachine::new_with_recorder_in_dir(&path, "test", temp.path())
+        .await
+        .unwrap();
+    let owner = Shell::new(InProcessTransport::new(
+        root.actor_view(AgentActorView::Client),
+    ));
+    let (writer, _connection) = root.automation_view("root", false).await.unwrap();
+    let delegate = Shell::new(InProcessTransport::new(writer));
+    let env = NamespaceRuntimeEnvironment::new(transport, path, "default");
+    let files = env.agent_files();
+    let queue = machine.input_queue();
+    crate::runtime::queue_publication::initialize(&queue, files.clone())
+        .await
+        .unwrap();
+    let mut queues = RuntimeSubmissionQueues::new(queue.clone());
+    queues.recorder = machine.input_recorder();
+    let read = || async {
+        serde_json::from_slice::<UiQueueSnapshot>(
+            &owner.cat("/root/machine/ui/queue").await.unwrap(),
+        )
+        .unwrap()
+    };
+    for verb in ["grant", "takeover", "handback"] {
+        let grant =
+            String::from_utf8(owner.cat("/root/machine/delegation").await.unwrap()).unwrap();
+        let revision = grant.split_whitespace().nth(1).unwrap();
+        owner
+            .write("/root/machine/ctl", format!("{verb} {revision}").as_bytes())
+            .await
+            .unwrap();
+    }
+    let record = UserInputRecord::new(InputIntent::ForceAgent, InputMode::FollowUp, "held");
+    delegate
+        .write("/root/io/input", &record.encode_payload().unwrap())
+        .await
+        .unwrap();
+
+    // Delivery is complete, but the queue has no authoritative receipt yet.
+    assert_eq!(read().await, UiQueueSnapshot::default());
+    let mut batch = files
+        .read_ready_runtime_submissions()
+        .await
+        .unwrap()
+        .into_iter();
+    let pause = batch.next().unwrap().unwrap();
+    assert!(matches!(pause.op, Op::PauseQueue));
+    assert!(queues.handle_control(&pause, &files, None).await);
+    crate::runtime::queue_publication::publish(&queue)
+        .await
+        .unwrap();
+    assert_eq!(read().await, UiQueueSnapshot::default());
+    let input = batch.next().unwrap().unwrap();
+    assert!(batch.next().is_none());
+    assert_eq!(input.id, record.submission_id);
+    queues.admit_input(&input).await.unwrap();
+    queues.push_outer_submission(input);
+    let paused = read().await;
+    assert!(paused.is_valid() && paused.known && paused.paused);
+    assert_eq!(
+        paused.pending_submission_ids.as_slice(),
+        std::slice::from_ref(&record.submission_id)
+    );
+    assert!(paused.active_submission_ids.is_empty());
+    assert!(queues.pop_outer().is_none());
+
+    owner
+        .write("/root/machine/ctl", b"queue-v1 continue")
+        .await
+        .unwrap();
+    let resume = files.read_next_runtime_submission().await.unwrap().unwrap();
+    assert!(queues.handle_control(&resume, &files, None).await);
+    assert!(
+        matches!(queues.pop_outer(), Some(QueuedRuntimeItem::Submission(s)) if s.id == record.submission_id)
+    );
+    assert!(queues.pop_outer().is_none());
+}
