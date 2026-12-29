@@ -546,6 +546,35 @@ async fn independent_history_recovers_only_the_selected_project_in_a_new_process
         serde_json::from_slice(&shell.cat(path).await.unwrap()).unwrap()
     };
     let root = read("/agent/history/catalog").await["current_rollout_id"].clone();
+    // A one-shot CLI selects a project without granting a Host mount.
+    // Its "/" cwd must never make its recording a Root history candidate.
+    let root_recordings = || {
+        std::fs::read_dir(base.join("rollouts"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().is_file())
+            .map(|e| e.file_name())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = root_recordings();
+    let one_shot = client
+        .open_session_at(
+            OpenSessionRequest {
+                ephemeral_rollout: Some(false),
+                ..Default::default()
+            },
+            Some(base.to_path_buf()),
+        )
+        .await
+        .unwrap();
+    assert!(one_shot.grants.is_empty());
+    client.close_session(one_shot.pid).await.unwrap();
+    assert_eq!(root_recordings(), before);
+    assert!(
+        std::fs::read_dir(base.join("rollouts/sessions/unmounted"))
+            .unwrap()
+            .any(|entry| entry.unwrap().path().is_file())
+    );
     let a = client.open_session(open("a")).await.unwrap();
     let b = client.open_session(open("b")).await.unwrap();
     let receipt = read(&format!("{}/machine/ui/recovery", a.agent_path)).await;

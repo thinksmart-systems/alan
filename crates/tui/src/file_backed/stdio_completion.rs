@@ -240,7 +240,7 @@ mod tests {
             .await
             .unwrap();
         let task = StdioTaskWaitContext::new("same text").unwrap();
-        for expected in [None, Some(attachment.root_agent_pid + 1)] {
+        for expected in [None, Some(attachment.root_agent_pid.unwrap() + 1)] {
             assert!(
                 super::super::write_agent_input(&shell, "/agent/root", expected, &task.record)
                     .await

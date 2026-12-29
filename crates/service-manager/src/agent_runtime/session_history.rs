@@ -50,7 +50,8 @@ impl ProjectLaunch {
             .and_then(|id| mounts.grant_record(id))
             .context("project grant unavailable")?;
         let scope = HistoryProjectScope::from_cwd(Some(&first.namespace_path))
-            .bound(&format!("session-v1:{key}"))
+            // v1 recorded mounts alone and could contain another project's memory.
+            .bound(&format!("session-v2:{key}"))
             .with_label(Some(first.label));
         // Publish under the bound scope from the very first recorder write.
         // The shared Root scanner must never see a session as a legacy "/" rollout,

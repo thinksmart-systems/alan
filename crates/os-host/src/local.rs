@@ -8,7 +8,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use alan_agent_engine::AgentProcessConfig;
 use alan_ap::{ImportedFileServer, InProcessTransport, export_file_server};
 use alan_kernel::MountFs;
 use anyhow::{Context, Result, ensure};
@@ -70,6 +69,10 @@ enum LocalRequest {
     },
     MountProject(project_mount::ProjectMountRequest),
     OpenSession(sessions::OpenSessionRequest),
+    OpenProjectSession {
+        directory: PathBuf,
+        request: sessions::OpenSessionRequest,
+    },
     ResumeSession(sessions::ResumeSessionRequest),
     LookupResume(sessions::ResumeSessionRequest),
     CloseSession {
@@ -194,7 +197,7 @@ pub struct AlanOsHost {
     listener: UnixListener,
     singleton: SingletonLock,
     service_manager: ServiceManager,
-    base_process_config: AgentProcessConfig,
+    session_defaults: crate::boot::SessionDefaults,
     cow_runtime: Option<crate::CowHostRuntime>,
     reified_mounts: Option<crate::ReifiedMountManager>,
     remote_server: Option<Arc<crate::remote_iroh::IrohRemoteServer>>,
@@ -210,7 +213,7 @@ impl AlanOsHost {
         remove_stale_owned_file(&paths.status)?;
 
         let owner_kind = config.owner_kind();
-        let base_process_config = config.base_process_config();
+        let session_defaults = config.session_defaults();
         let (service_manager, cow_runtime, reified_mounts) =
             config.boot_service_manager_with_cow().await?;
         let listener = UnixListener::bind(&paths.socket)
@@ -224,7 +227,7 @@ impl AlanOsHost {
             boot_id: service_manager.boot_id(),
             pid: std::process::id(),
             owner_kind,
-            root_trust_posture: Some(base_process_config.trust_posture.as_str().to_string()),
+            root_trust_posture: Some(session_defaults.process.trust_posture.as_str().to_string()),
             readiness: HostReadiness::Ready,
             socket: paths.socket.clone(),
         };
@@ -236,7 +239,7 @@ impl AlanOsHost {
             listener,
             singleton,
             service_manager,
-            base_process_config,
+            session_defaults,
             cow_runtime,
             reified_mounts,
             remote_server: None,
@@ -312,7 +315,7 @@ impl AlanOsHost {
         tokio::pin!(shutdown);
         let mut connections = JoinSet::new();
         let service_manager = Arc::new(self.service_manager);
-        let base_process_config = Arc::new(self.base_process_config);
+        let session_defaults = Arc::new(self.session_defaults);
         let resumes = Arc::new(tokio::sync::Mutex::new(
             sessions::ResumeOperations::default(),
         ));
@@ -342,7 +345,7 @@ impl AlanOsHost {
                         continue;
                     }
                     let service_manager = service_manager.clone();
-                    let base_process_config = base_process_config.clone();
+                    let session_defaults = session_defaults.clone();
                     let local_entry = service_manager.local_entry();
                     let host_mount = service_manager.host_mount();
                     let connection = service_manager.connection();
@@ -448,15 +451,20 @@ impl AlanOsHost {
                                 write_local_response(&mut write, response).await
                             }
                             LocalRequest::ResumeSession(request) => {
-                                let response = resumes.lock().await.handle(&service_manager, &base_process_config, boot_id, request).await;
+                                let response = resumes.lock().await.handle(&service_manager, &session_defaults, boot_id, request).await;
+                                write_local_response(&mut write, response).await
+                            }
+                            LocalRequest::OpenProjectSession { directory, request } => {
+                                let response = sessions::handle_open_session(&service_manager, &session_defaults, boot_id, request, Some(directory)).await;
                                 write_local_response(&mut write, response).await
                             }
                             LocalRequest::OpenSession(request) => {
                                 let response = sessions::handle_open_session(
                                     &service_manager,
-                                    &base_process_config,
+                                    &session_defaults,
                                     boot_id,
                                     request,
+                                    None,
                                 )
                                 .await;
                                 write_local_response(&mut write, response).await
@@ -505,7 +513,7 @@ impl AlanOsHost {
                             LocalRequest::RootTrustPosture => {
                                 let posture = service_manager
                                     .root_trust_posture()
-                                    .unwrap_or(base_process_config.trust_posture);
+                                    .unwrap_or(session_defaults.process.trust_posture);
                                 write_local_response(
                                     &mut write,
                                     LocalResponse {

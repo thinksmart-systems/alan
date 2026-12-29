@@ -79,13 +79,12 @@ pub(super) async fn submit_stdio_task(
     task: &StdioTaskWaitContext,
     attachment: &StdioTailAttachment,
 ) -> Result<()> {
-    write_agent_input(
-        shell,
-        "/agent/root",
-        Some(attachment.root_agent_pid),
-        &task.record,
-    )
-    .await
+    let target = if attachment.root_agent_pid.is_some() {
+        "/agent/root"
+    } else {
+        &attachment.agent_process_path
+    };
+    write_agent_input(shell, target, attachment.root_agent_pid, &task.record).await
 }
 
 pub(super) async fn wait_for_stdio_answer_after_submit(

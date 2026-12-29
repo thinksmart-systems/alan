@@ -552,15 +552,15 @@ async fn run_bare_client_session(
                     response_schema,
                 } => {
                     let target_agent = if owned_boot_id.is_none() {
+                        let request = alan_os_host::OpenSessionRequest {
+                            trust_posture: Some(trust_posture),
+                            ephemeral_rollout: Some(ephemeral),
+                            external_trigger: external_trigger_env(),
+                            ..Default::default()
+                        };
+                        let directory = candidate_cwd.as_deref().map(std::path::absolute).transpose()?;
                         let session = alan_os_host::HostCommandPlane::new(paths.clone())
-                            .open_session(alan_os_host::OpenSessionRequest {
-                                cwd: None,
-                                trust_posture: Some(trust_posture),
-                                llm_connection: None,
-                                ephemeral_rollout: Some(ephemeral),
-                                host_mounts: Vec::new(),
-                                external_trigger: external_trigger_env(),
-                            })
+                            .open_session_at(request, directory)
                             .await?;
                         scoped_session_pid = Some(session.pid);
                         session.agent_path

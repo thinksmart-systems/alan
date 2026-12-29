@@ -39,10 +39,22 @@ pub struct SessionLaunchOptions {
     pub ephemeral_rollout: Option<bool>,
     /// Mark this session as externally or event-triggered (refuses zero-prompt JIT Read-Only Leases).
     pub external_trigger: bool,
+    memory: Option<(InProcessTransport, Option<std::path::PathBuf>)>,
     pub(super) project: Option<super::session_history::ProjectLaunch>,
 }
 
 impl SessionLaunchOptions {
+    /// Replace the session's /memory and its prompt / Dream backing together.
+    /// A private volatile mount deliberately has no host backing.
+    pub fn with_session_memory(
+        mut self,
+        mount: InProcessTransport,
+        backing: Option<std::path::PathBuf>,
+    ) -> Self {
+        self.memory = Some((mount, backing));
+        self
+    }
+
     /// Install Host-approved mounts before Machine startup. A selection is
     /// the observed project fingerprint and the exact inactive rollout ID.
     pub fn with_session_project(
@@ -120,7 +132,7 @@ impl RootAgentTemplate {
     ) -> Result<Self> {
         let mut template = self.clone();
         ensure!(
-            !reset_root || options.project.is_none(),
+            !reset_root || (options.project.is_none() && options.memory.is_none()),
             "independent project cannot reset Root"
         );
         template.project = options.project.clone();
@@ -138,7 +150,7 @@ impl RootAgentTemplate {
             if process.store_bindings.is_none() {
                 process.store_bindings = self.process.store_bindings.clone();
             }
-            if process.memory_store_backing.is_none() {
+            if process.memory_store_backing.is_none() && options.memory.is_none() {
                 process.memory_store_backing = self.process.memory_store_backing.clone();
             }
             if process.goals_dir.is_none() {
@@ -188,7 +200,7 @@ impl AgentRuntimeService {
         unit: &BootUnit,
         template: &RootAgentTemplate,
         parent_for_host_mounts: Option<Pid>,
-        external_trigger: bool,
+        options: &SessionLaunchOptions,
     ) -> Result<(Pid, InProcessTransport)> {
         ensure!(
             unit.executable == AGENT_EXECUTABLE,
@@ -206,6 +218,23 @@ impl AgentRuntimeService {
         )?;
         let namespace = project_boot_unit_namespace(&source.snapshot(), unit)?;
         let live_namespace = LiveNamespace::new(namespace);
+        if let Some((mount, backing)) = &options.memory {
+            live_namespace.replace_mount(
+                alan_agent_engine::MEMORY_STORE_MOUNT,
+                mount.clone(),
+                alan_kernel::Access::ReadWrite,
+            );
+            template.process.memory_store_bound = true;
+            template.process.memory_store_backing = backing.clone();
+            // Mounted sessions are partitioned by ProjectLaunch before the
+            // first recorder write. An unmounted "/" session has no such
+            // grant and must stay out of Root's legacy cwd-based discovery.
+            if template.project.is_none()
+                && let Some(stores) = template.process.store_bindings.as_mut()
+            {
+                stores.rollouts = stores.rollouts.join("sessions").join("unmounted");
+            }
+        }
         let procfs = self.procfs.clone().with_runner(self.process_runner());
         let spawner = procfs.for_live_spawner(
             Some(parent_pid),
@@ -236,7 +265,7 @@ impl AgentRuntimeService {
                     stop: stop_rx,
                     is_primary_root: false,
                     parent_for_host_mounts,
-                    external_trigger,
+                    external_trigger: options.external_trigger,
                 },
             );
         let descriptors = unit

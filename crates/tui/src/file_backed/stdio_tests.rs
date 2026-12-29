@@ -126,13 +126,26 @@ pub(super) async fn live_root_agent() -> (alan_shell::Shell, Arc<AgentRootFs>, L
     (shell, agent_root, live_namespace, pid)
 }
 
+pub(super) async fn bind_independent_session(
+    shell: &alan_shell::Shell,
+    agents: &AgentRootFs,
+) -> String {
+    let pid = shell.spawn(EXEC_SPEC).await.unwrap();
+    let session = Arc::new(AgentFs::new());
+    session
+        .bind_continuity(|| serde_json::json!({"recording":"session-rollout"}))
+        .await;
+    agents.bind_process(pid.clone(), session).await;
+    pid
+}
+
 fn stdio_attachment(
     pid: &str,
     tape_tail: alan_shell::Tail,
     ui_tail: alan_shell::Tail,
 ) -> StdioTailAttachment {
     StdioTailAttachment {
-        root_agent_pid: pid.parse().unwrap(),
+        root_agent_pid: Some(pid.parse().unwrap()),
         agent_process_path: format!("/agent/{pid}"),
         tape_tail,
         ui_tail,
@@ -813,7 +826,7 @@ async fn one_shot_waits_without_timeout_but_fails_when_its_tail_closes() {
             .unwrap_err()
     };
     assert!(error.to_string().contains("outcome is unknown"));
-    assert_eq!(attachment.root_agent_pid, pid.parse::<u64>().unwrap());
+    assert_eq!(attachment.root_agent_pid, Some(pid.parse::<u64>().unwrap()));
     input.close().await.unwrap();
     close_stdio_tails(attachment.tape_tail, attachment.ui_tail)
         .await
@@ -855,7 +868,7 @@ async fn one_shot_fails_on_missing_or_changed_root_without_replacing_tails() {
         .unwrap()
         .unwrap_err();
         assert!(error.to_string().contains("outcome is unknown"));
-        assert_eq!(attachment.root_agent_pid, pid.parse::<u64>().unwrap());
+        assert_eq!(attachment.root_agent_pid, Some(pid.parse::<u64>().unwrap()));
         close_stdio_tails(attachment.tape_tail, attachment.ui_tail)
             .await
             .unwrap();

@@ -38,14 +38,9 @@ async fn frozen_ordinary_inputs_keep_source_and_identity_through_both_clients() 
                     let Some(FileBackedAction::Submit(record)) = app.handle_submit() else {
                         panic!("ordinary input was not admitted: {}", case["id"]);
                     };
-                    write_agent_input(
-                        &shell,
-                        "/agent/root",
-                        Some(attachment.root_agent_pid),
-                        &record,
-                    )
-                    .await
-                    .unwrap();
+                    write_agent_input(&shell, "/agent/root", attachment.root_agent_pid, &record)
+                        .await
+                        .unwrap();
                     record
                 } else {
                     let task = StdioTaskWaitContext::new(&original).unwrap();
