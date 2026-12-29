@@ -289,23 +289,36 @@ fn next_nonzero_serial(prev: isize) -> isize {
     if next == 0 { 1 } else { next }
 }
 
-fn create_nonblocking_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+fn create_clipboard_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [-1i32; 2];
     // SAFETY: `fds` is a valid 2-element `i32` array; `pipe2` initializes both descriptors
-    // with `O_CLOEXEC | O_NONBLOCK` on success (`rc == 0`).
-    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+    // with `O_CLOEXEC` on success (`rc == 0`). Keep the write end blocking so clipboard owners
+    // writing > pipe-buffer payloads never hit spurious `EAGAIN`, and set `O_NONBLOCK` only
+    // on our read end below.
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
     if rc != 0 {
         return Err(std::io::Error::last_os_error());
     }
     // SAFETY: Both descriptors were freshly created by `pipe2` above and are uniquely owned.
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+    let (read_fd, write_fd) =
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    // SAFETY: `read_fd` is a valid open descriptor owned by this function.
+    let flags = unsafe { libc::fcntl(read_fd.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `read_fd` is a valid open descriptor and `flags | O_NONBLOCK` preserves existing flags.
+    if unsafe { libc::fcntl(read_fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((read_fd, write_fd))
 }
 
 fn request_offer_pipe(slot: Option<&(ExtDataControlOfferV1, String)>) -> OfferPipe {
     let Some((offer, mime)) = slot else {
         return OfferPipe::Absent;
     };
-    let Ok((read_fd, write_fd)) = create_nonblocking_pipe() else {
+    let Ok((read_fd, write_fd)) = create_clipboard_pipe() else {
         return OfferPipe::Failed;
     };
     offer.receive(mime.clone(), write_fd.as_fd());
