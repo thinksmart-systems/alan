@@ -136,7 +136,6 @@ pub enum Update {
     Peers {
         key: Key,
         epoch: u64,
-        agent: String,
         peers: Vec<crate::client::Peer>,
         observed: Option<std::time::Instant>,
     },
@@ -458,31 +457,6 @@ async fn follow(
         epoch: cur_epoch,
     });
     feeds.select(session, agent, cur_epoch, updates, None);
-    let mut tails = Vec::new();
-    let background = session.clone();
-    let tx = updates.clone();
-    let boot = key.to_owned();
-    let path = agent.to_owned();
-    tails.push(tokio::spawn(async move {
-        loop {
-            let start = std::time::Instant::now();
-            let (peers, complete) = background.peers(&path).await.unwrap_or_default();
-            if tx
-                .send(Update::Peers {
-                    key: boot.clone(),
-                    epoch: cur_epoch,
-                    agent: path.clone(),
-                    peers,
-                    observed: complete.then_some(start),
-                })
-                .is_err()
-            {
-                break;
-            }
-            tokio::time::sleep(HEARTBEAT).await;
-        }
-    }));
-    let _tail_guard = AbortOnDrop(tails);
     refresh_loop(
         key, session, agent, epoch, next_agent, observers, feeds, commands, updates,
     )

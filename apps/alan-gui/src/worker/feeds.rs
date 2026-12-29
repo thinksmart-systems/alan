@@ -15,6 +15,7 @@ struct Stream {
 
 #[derive(Default)]
 pub(super) struct Feeds {
+    census: Option<(watch::Sender<u64>, AbortOnDrop)>,
     open: HashMap<String, u64>,
     streams: HashMap<String, Stream>,
     pub dirty: std::sync::Arc<Notify>,
@@ -29,6 +30,13 @@ impl Feeds {
         updates: &mpsc::UnboundedSender<Update>,
         open: Option<Vec<(String, u64)>>,
     ) {
+        // Selection updates the delivery epoch, never the membership of a scan.
+        let (current, _) = self.census.get_or_insert_with(|| {
+            let (tx, rx) = watch::channel(epoch);
+            let task = tokio::spawn(census(session.clone(), rx, updates.clone()));
+            (tx, AbortOnDrop(vec![task]))
+        });
+        current.send_if_modified(|e| std::mem::replace(e, epoch) != epoch);
         if let Some(open) = open {
             self.open = open
                 .into_iter()
@@ -63,6 +71,29 @@ impl Feeds {
                 );
             }
         }
+    }
+}
+
+async fn census(
+    session: Session,
+    epoch: watch::Receiver<u64>,
+    updates: mpsc::UnboundedSender<Update>,
+) {
+    loop {
+        let start = std::time::Instant::now();
+        let (peers, complete) = session.process_details().await.unwrap_or_default();
+        if updates
+            .send(Update::Peers {
+                key: session.boot_id.clone(),
+                epoch: *epoch.borrow(),
+                peers,
+                observed: complete.then_some(start),
+            })
+            .is_err()
+        {
+            break;
+        }
+        tokio::time::sleep(HEARTBEAT).await;
     }
 }
 
@@ -183,6 +214,7 @@ mod tests {
             &tx,
             Some(vec![(root.into(), 2), (child.into(), 3), (root.into(), 2)]),
         );
+        let scan = feeds.census.as_ref().unwrap().1.0[0].id();
         let channel = feeds.streams[root].route.clone();
         let other = feeds.streams[child].route.clone();
         for epoch in 2..=20 {
@@ -194,6 +226,7 @@ mod tests {
                 None,
             );
             assert_eq!(feeds.streams.len(), 2);
+            assert_eq!(scan, feeds.census.as_ref().unwrap().1.0[0].id());
             assert!(channel.same_channel(&feeds.streams[root].route));
             assert!(other.same_channel(&feeds.streams[child].route));
         }

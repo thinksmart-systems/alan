@@ -751,11 +751,10 @@ impl Store {
             Update::Peers {
                 key,
                 epoch,
-                agent,
                 peers,
                 observed,
             } => self.edit(&key, |i| {
-                if i.focus_epoch == epoch && i.agent_path() == agent && i.link == Link::Live {
+                if i.focus_epoch == epoch && i.link == Link::Live {
                     i.snap.peers_observed = observed;
                     if observed.is_some() {
                         i.snap.peers = peers;

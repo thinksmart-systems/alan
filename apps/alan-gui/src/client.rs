@@ -296,17 +296,14 @@ impl Session {
         })
     }
 
-    // Sibling reads run on the attachment heartbeat, never in the command loop.
-    pub(crate) async fn peers(&self, agent: &str) -> Result<(Vec<Peer>, bool)> {
+    // This Host census includes the selected process so its coverage never
+    // depends on where the keyboard was when the read started.
+    pub(crate) async fn process_details(&self) -> Result<(Vec<Peer>, bool)> {
         let sh = &self.shell;
         let root = self.root_agent().await?;
         let (processes, coverage) = self.processes(&root).await;
         let mut peers = Vec::new();
-        for p in processes
-            .iter()
-            .take(PROCESS_DETAIL_LIMIT)
-            .filter(|p| p.agent_path != agent)
-        {
+        for p in processes.iter().take(PROCESS_DETAIL_LIMIT) {
             let path = &p.agent_path;
             let WorkState {
                 activity,
@@ -915,6 +912,7 @@ pub struct Snapshot {
     pub completed: Vec<crate::work::Completion>,
     pub work: Vec<crate::work::Choice>,
     pub child_issue: Option<ChildIssue>,
+    /// Host-wide summaries. Use siblings() when also counting the primary snapshot.
     pub peers: Vec<Peer>,
     /// A successful Agent listing can exceed the per-process detail budget.
     pub census_listed: bool,
@@ -958,6 +956,25 @@ pub struct Snapshot {
     pub llm_summary: Vec<String>,
     pub pool_statuses: Vec<PoolLiveStatus>,
     pub llm_events: Vec<RoutingEvent>,
+}
+
+impl Snapshot {
+    // A focused read never supersedes the independently sampled Host roster.
+    pub(crate) fn retain_host_details(&mut self, previous: &mut Self) {
+        self.peers = std::mem::take(&mut previous.peers);
+        self.peers_observed = previous.peers_observed;
+        if self.census_complete {
+            self.peers.retain(|peer| {
+                self.processes
+                    .iter()
+                    .any(|p| p.agent_path == peer.path && p.status != "exited")
+            });
+        }
+    }
+
+    pub(crate) fn siblings(&self) -> impl Iterator<Item = &Peer> {
+        self.peers.iter().filter(|peer| peer.path != self.agent)
+    }
 }
 
 #[cfg(test)]

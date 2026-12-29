@@ -344,8 +344,7 @@ pub(crate) fn running_children(inst: &Instance) -> usize {
         return 0;
     }
     inst.snap
-        .peers
-        .iter()
+        .siblings()
         .filter(|p| {
             p.activity == Activity::Running
                 && parent_agent(inst, &p.path).is_some_and(|(parent, _)| parent == inst.snap.agent)
@@ -354,11 +353,11 @@ pub(crate) fn running_children(inst: &Instance) -> usize {
 }
 
 fn build_entry(inst: &Instance, agent_path: &str, proc_title: &str) -> AgentEntry {
-    let is_focused_snap = inst.snap_current() && inst.snap.agent == agent_path;
-    let peer = if is_focused_snap {
+    let from_snapshot = inst.snap.agent == agent_path;
+    let peer = if from_snapshot {
         None
     } else {
-        inst.snap.peers.iter().find(|p| p.path == agent_path)
+        inst.snap.siblings().find(|p| p.path == agent_path)
     };
     let is_root = inst.snap.root_known && agent_path == inst.snap.root_agent;
     let parent = (!is_root).then(|| parent_agent(inst, agent_path)).flatten();
@@ -388,7 +387,7 @@ fn build_entry(inst: &Instance, agent_path: &str, proc_title: &str) -> AgentEntr
         format!("#{pid}")
     };
 
-    let delegation = if is_focused_snap {
+    let delegation = if from_snapshot {
         inst.snap.delegation
     } else {
         peer.and_then(|p| p.delegation)
@@ -402,38 +401,38 @@ fn build_entry(inst: &Instance, agent_path: &str, proc_title: &str) -> AgentEntr
         AgentSource::Managed
     };
 
-    let (activity, queue, requests, requests_complete, fresh, messages, actions) =
-        if is_focused_snap {
-            (
-                inst.snap.activity,
-                Some(&inst.snap.queue),
-                inst.snap.requests.as_slice(),
-                inst.snap.requests_complete,
-                crate::activity::fresh(inst.snap.observed) && inst.snap.child_issue.is_none(),
-                inst.snap.messages.as_slice(),
-                inst.snap.actions.as_slice(),
-            )
-        } else if let Some(p) = peer {
-            (
-                p.activity,
-                Some(&p.queue),
-                p.requests.as_slice(),
-                p.requests_complete,
-                crate::activity::fresh(inst.snap.peers_observed),
-                p.messages.as_slice(),
-                &[][..],
-            )
-        } else {
-            (
-                Activity::Unknown,
-                None,
-                &[][..],
-                false,
-                false,
-                &[][..],
-                &[][..],
-            )
-        };
+    let (activity, queue, requests, requests_complete, fresh, messages, actions) = if from_snapshot
+    {
+        (
+            inst.snap.activity,
+            Some(&inst.snap.queue),
+            inst.snap.requests.as_slice(),
+            inst.snap.requests_complete,
+            crate::activity::fresh(inst.snap.observed) && inst.snap.child_issue.is_none(),
+            inst.snap.messages.as_slice(),
+            inst.snap.actions.as_slice(),
+        )
+    } else if let Some(p) = peer {
+        (
+            p.activity,
+            Some(&p.queue),
+            p.requests.as_slice(),
+            p.requests_complete,
+            crate::activity::fresh(inst.snap.peers_observed),
+            p.messages.as_slice(),
+            &[][..],
+        )
+    } else {
+        (
+            Activity::Unknown,
+            None,
+            &[][..],
+            false,
+            false,
+            &[][..],
+            &[][..],
+        )
+    };
 
     let (state, reason) = evidence::classify_state(
         activity,
@@ -447,7 +446,7 @@ fn build_entry(inst: &Instance, agent_path: &str, proc_title: &str) -> AgentEntr
     let paused_queue_count = queue
         .filter(|q| q.paused)
         .map_or(0, |q| q.pending_submission_ids.len());
-    let progress = if is_focused_snap {
+    let progress = if from_snapshot {
         inst.snap.external_progress.as_deref()
     } else {
         peer.and_then(|p| p.external_progress.as_deref())
@@ -487,7 +486,7 @@ fn build_entry(inst: &Instance, agent_path: &str, proc_title: &str) -> AgentEntr
         source,
         state,
         evidence: evidence::Evidence {
-            observation: if is_focused_snap {
+            observation: if from_snapshot {
                 if inst.snap.child_issue.is_some() {
                     "Focused · child unavailable"
                 } else if inst.snap.observed.is_none() {
@@ -558,8 +557,7 @@ pub(crate) fn apply_delegation(store: Store, key: &str, agent: &str, verb: &'sta
                 && i.snap_current()
                 && ((i.snap.agent == agent && i.snap.delegation == Some((verb, rev)))
                     || i.snap
-                        .peers
-                        .iter()
+                        .siblings()
                         .any(|p| p.path == agent && p.delegation == Some((verb, rev))))
         })
     });
