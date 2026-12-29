@@ -853,3 +853,14 @@ Alan SHALL preserve unfinished Tool requests across budget waits, distinguish da
 - **WHEN** a user explicitly selects an authorized directory while the only pending decision is the current task budget wait
 - **THEN** the selection takes effect without approving the extension or dispatching any work
 - **AND** running work and unrelated pending approvals still block directory changes
+
+### Requirement: Read bounded Machine effect evidence
+
+The continuity observation SHALL identify a complete set of latest tracked Tool effects for that Machine when available. Each operation has an opaque ID and recorded outcome at a common revision. Coverage refers only to this Machine index.
+
+#### Scenario: Observation during execution or recovery
+
+- **WHEN** the client reads continuity for the matching boot and Agent
+- **THEN** applied, failed and explicitly unknown outcomes remain distinct and replayed records supersede earlier records for the same delivery
+- **AND** live unfinished checkpoints, unavailable data, malformed records and overflow cannot produce a complete set
+- **AND** the projection excludes arguments, fingerprints, idempotency keys and results

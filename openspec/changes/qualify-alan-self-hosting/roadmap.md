@@ -19,14 +19,15 @@ which evidence is stale and who must decide. Those answers supply inputs
 for inspection. External client support remains valuable even when Alan
 can do the development itself.
 
-## Next · Make one behavior changeable
+## Next · Carry a change into a second use
 
 [Inspect is verified for Monitor ordering](../archive/2026-12-29-inspect-monitor-order/verification.md).
 [Inspect 1.5](../archive/2026-12-29-inspect-monitor-definition/verification.md) follows that result to the compiled Rust rule, observed state and an explicitly chosen draft.
-The [two-row experiment](design.md#one-result-two-rows) exposes an evidence
-gap. Pending requests cannot establish the outcome of an external operation.
-**Modify** is next. Before trying a personal order based on unknown outcomes,
-obtain the operation identity, revision and coverage from its owner.
+[Modify](../archive/2026-12-29-modify-monitor-order/verification.md) verifies
+a local Monitor choice on tracked Tool outcomes. Keep that scope explicit.
+Before repeating its controls across tiles, [test pointing at existing work](design.md#let-me-point-before-i-know-the-question).
+Let the Agent investigate a question the UI author did not anticipate.
+Compose still needs a second real consumer of a behavior.
 Each milestone requires the preceding proof and its own approved delivery
 scope. Keep failed attempts.
 
