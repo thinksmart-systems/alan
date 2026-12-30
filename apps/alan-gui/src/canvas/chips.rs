@@ -150,7 +150,7 @@ impl ComposerChips {
                     && serde_json::from_str::<serde_json::Value>(json).is_ok_and(|v| v.is_object())
             })
         {
-            return Err("Invalid or oversized frozen reference. Select again.".into());
+            return Err("This selection can’t be added. Try a smaller one.".into());
         }
         if self.scopes.get(scope).is_some_and(|entry| {
             entry
@@ -187,7 +187,7 @@ impl ComposerChips {
                         .is_none_or(|to| !to.valid(store, scope))
             })
         {
-            return Err("Recipient changed or unavailable. Draft preserved. Review the attachments before sending.".into());
+            return Err("Recipient changed or unavailable. Your message hasn’t been sent. Review the attachments before sending.".into());
         }
         Ok(self.compose_payload(scope, text))
     }

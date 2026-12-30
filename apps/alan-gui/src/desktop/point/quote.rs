@@ -36,26 +36,28 @@ pub(in crate::desktop) fn area(store: Store, id: Id, content: View) -> View {
                 excerpt(id, event.start, &event.text)
             });
         })
-        .selection_menu(vec![MenuItem::new("Show Alan…").on_select(move || {
-            let Some(choice) = pending.replace(None) else {
-                store.toast.set(Some((
-                    "Select a shorter passage and try again.".into(),
-                    false,
-                )));
-                return;
-            };
-            if store.desktop_shortcuts_blocked() {
-                return;
-            }
-            let mut options = vec![choice];
-            if let Some(parent) = visible_choices(store)
-                .into_iter()
-                .find(|c| c.tile == Some(id))
-            {
-                options.push(parent);
-            }
-            review(store, options);
-        })])
+        .selection_menu(vec![MenuItem::new("Add selection to message…").on_select(
+            move || {
+                let Some(choice) = pending.replace(None) else {
+                    store.toast.set(Some((
+                        "Select a shorter passage and try again.".into(),
+                        false,
+                    )));
+                    return;
+                };
+                if store.desktop_shortcuts_blocked() {
+                    return;
+                }
+                let mut options = vec![choice];
+                if let Some(parent) = visible_choices(store)
+                    .into_iter()
+                    .find(|c| c.tile == Some(id))
+                {
+                    options.push(parent);
+                }
+                review(store, options);
+            },
+        )])
 }
 
 #[cfg(test)]

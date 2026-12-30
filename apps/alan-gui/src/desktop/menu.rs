@@ -101,7 +101,7 @@ pub(crate) fn menu(store: Store, name: &'static str) -> View {
             }))
             .child(divider_h())
             .child(item(
-                "Show Alan…",
+                "Select a window or area…",
                 chrome.shift_mod_key("R"),
                 super::point::open,
             ))

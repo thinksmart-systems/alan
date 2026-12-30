@@ -79,7 +79,7 @@ pub(super) fn review(
                 .with_untracked(|t| crate::canvas::is_composer_command(t))
         {
             store.toast.set(Some((
-                "Comparison, destination or draft changed. Review again in a chat.".into(),
+                "The comparison or message changed. Review it again.".into(),
                 false,
             )));
             page.set(Page::Summary);
@@ -97,7 +97,7 @@ pub(super) fn review(
             )
         });
         store.toast.set(Some(match added {
-            Ok(true) => ("Selection attached to draft".into(), true),
+            Ok(true) => ("Added to your message".into(), true),
             Ok(false) => ("Selection already attached".into(), false),
             Err(msg) => (msg, false),
         }));
@@ -106,13 +106,13 @@ pub(super) fn review(
     column()
         .gap(px(6.))
         .min_w(px(0.))
-        .child(small(format!("Draft for {recipient}")).selectable(true))
+        .child(small(format!("Chat · {recipient}")).selectable(true))
         .child(pair)
         .child(caption(
             "Sending later shares selected facts and Rust source with this Agent and its model.",
         ))
         .child(button_sized(
-            "Attach to draft",
+            "Add to message",
             Tone::Plain,
             BtnSize::Xs,
             attach,

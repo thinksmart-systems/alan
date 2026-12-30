@@ -362,10 +362,10 @@ pub(super) fn inspect_order(instances: Vec<Instance>, reason: &str, expected: [&
     let ask = find_press(&mut h, "Ask Alan", 0);
     assert_eq!(rendered(&mut h), before);
     ask(&mut h);
-    let press = find_press(&mut h, "Attach to draft", 0);
+    let press = find_press(&mut h, "Add to message", 0);
     let preview = rendered(&mut h);
     assert!(preview.contains(&format!("boot {original}")));
-    assert!(preview.contains("Attach to draft"));
+    assert!(preview.contains("Add to message"));
     assert!(intents.try_recv().is_err());
     press(&mut h);
     let attached = format!("agent:{original}:{agent}");
@@ -541,7 +541,7 @@ fn inspect_reference_pins_destination_and_the_original_inputs_until_send() {
     press(&mut h, "Why?");
     press(&mut h, "Pick");
     press(&mut h, "Ask Alan");
-    let attach = find_press(&mut h, "Attach to draft", 0);
+    let attach = find_press(&mut h, "Add to message", 0);
     h.with_agent(move |_| store.focus.set(Some("second".into())));
     attach(&mut h);
     let retry = find_press(&mut h, "Ask Alan", 0);
@@ -557,7 +557,7 @@ fn inspect_reference_pins_destination_and_the_original_inputs_until_send() {
             .update(|rows| rows[1].project_name = Some("Changed".into()));
     });
     retry(&mut h);
-    press(&mut h, "Attach to draft");
+    press(&mut h, "Add to message");
     h.with_agent(move |_| assert!(store.exit_monitor()));
     assert!(intents.try_recv().is_err());
     h.with_agent(move |_| store.submit(false));
@@ -640,7 +640,7 @@ fn inspect_one_row_attaches_only_that_selection_without_a_comparison() {
         (show_monitor(store), (store, store.record_intents()))
     });
     h.core_mut().host_event("inspect", &serde_json::Value::Null);
-    for label in ["Why?", "Ask Alan", "Attach to draft"] {
+    for label in ["Why?", "Ask Alan", "Add to message"] {
         super::tests::press_text(&mut h, label, 0, 1);
     }
     h.with_agent(move |_| {

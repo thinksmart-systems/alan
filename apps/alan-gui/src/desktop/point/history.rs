@@ -41,9 +41,7 @@ pub(crate) fn reuse(store: Store, text: &str) -> Option<View> {
                 review(store, choices.clone());
             }
         })
-        .tooltip(super::super::hint(
-            "Review a copy for this draft. No live lookup.",
-        )),
+        .tooltip(super::super::hint("Use the saved copy in your message.")),
     )
 }
 
@@ -90,7 +88,7 @@ mod tests {
         let mut intents = harness.with_agent(move |_| store.record_intents());
         harness.core_mut().host_event("show", &json!(null));
         press_text(&mut harness, "Reuse selection…", 0, 1);
-        let attach = crate::desktop::product_gate::find_press(&mut harness, "Add to draft", 0);
+        let attach = crate::desktop::product_gate::find_press(&mut harness, "Add to message", 0);
         harness.with_agent(move |_| {
             assert!(
                 !store

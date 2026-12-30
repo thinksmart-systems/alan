@@ -43,7 +43,7 @@ pub(super) fn begin(store: Store) {
     if picker.choices.is_empty() || Recipient::current(store).as_ref() != Some(&picker.recipient) {
         signal.set(None);
         store.toast.set(Some((
-            "Select a visible desktop and draft again.".into(),
+            "Return to your chat and select the area again.".into(),
             false,
         )));
         return;
@@ -263,7 +263,7 @@ fn layer(store: Store) -> impl IntoElement {
             let keys = input()
                 .auto_focus(true)
                 .flex_1()
-                .placeholder("Point or drag · or enter x,y or x,y,x,y in pt")
+                .placeholder("Click a point, drag a box, or enter x,y or x,y,x,y")
                 .accessible(true)
                 .label("Choose coordinates from the top left of the desktop")
                 .on_key_press(move |key: &str| {

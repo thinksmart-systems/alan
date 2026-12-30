@@ -65,8 +65,12 @@ fn select_with_the_real_controls_then_refresh_without_changing_the_attachment() 
     let (mut h, store) = mounted();
     let mut intents = h.with_agent(move |_| store.record_intents());
     h.core_mut().host_event("reveal", &serde_json::Value::Null);
-    press_text(&mut h, "Show Alan…", 0, 1);
-    press_text(&mut h, "Add to draft", 0, 1);
+    press_text(&mut h, "Select a window or area…", 0, 1);
+    h.with_agent(move |_| {
+        let recipient = store.desktop.point.get().unwrap().recipient;
+        assert_eq!(recipient.message_preview(store).1, "“Why here?”");
+    });
+    press_text(&mut h, "Add to message", 0, 1);
     h.with_agent(move |_| {
         assert!(store.desktop.point.get().is_none());
         store.desktop.board.set(Board::default());
@@ -79,6 +83,7 @@ fn select_with_the_real_controls_then_refresh_without_changing_the_attachment() 
         );
         assert!(text.contains("Agents Monitor"));
         assert!(!text.contains("Settings"));
+        assert_eq!(text.matches("Why here?").count(), 1);
     });
     assert!(intents.try_recv().is_err());
 }
@@ -150,6 +155,28 @@ fn a_first_command_cannot_discard_unsent_attachments() {
             assert_eq!(store.desktop.blank_text.get()[&id], command);
             assert!(store.composer_chips.with(|c| c.has_any(&scope)));
         }
+    });
+}
+
+#[test]
+fn new_chat_previews_only_its_own_message() {
+    let (mut h, store) = mounted();
+    h.with_agent(move |_| {
+        let mut id = 0;
+        store
+            .desktop
+            .board
+            .update(|b| id = b.open(Target::Blank(Environment::Home(None)), true));
+        let recipient = Recipient::current(store).unwrap();
+        let (title, help) = recipient.message_preview(store);
+        assert!(title.contains("Next message"));
+        assert!(!help.contains("Why here?"));
+        store
+            .desktop
+            .blank_text
+            .set([(id, "Look here".into())].into());
+        assert_eq!(recipient.message_preview(store).1, "“Look here”");
+        assert_eq!(store.draft.get(), "Why here?");
     });
 }
 
@@ -343,7 +370,7 @@ pub(in crate::desktop) fn quote_probe(passage: String, question: &str) -> String
         EventKind::Menu,
         &EventPayload::Map(vec![("id", Value::Number(action as f64))])
     ));
-    let confirm = crate::desktop::product_gate::find_press(&mut h, "Add to draft", 0);
+    let confirm = crate::desktop::product_gate::find_press(&mut h, "Add to message", 0);
     let quoted = passage.clone();
     h.with_agent(move |_| {
         let picker = store.desktop.point.get().unwrap();

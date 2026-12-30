@@ -61,7 +61,7 @@ impl Recipient {
                 *text = text.replace(marker, "");
             } else if crate::canvas::is_composer_command(text) || !self.valid(store, scope) {
                 store.toast.set(Some((
-                    "Return to the original draft to insert this selection.".into(),
+                    "Return to the original chat to insert this selection.".into(),
                     false,
                 )));
             } else {

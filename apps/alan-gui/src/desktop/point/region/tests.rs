@@ -81,7 +81,7 @@ fn unfamiliar_drawing_with_identical_buttons_can_be_boxed_without_activation() {
     let mut intents = h.with_agent(move |_| store.record_intents());
     let fire = installed_keys(&mut h);
     fire(&mut h, "mod+shift+r");
-    press_text(&mut h, "Point or drag…", 0, 1);
+    press_text(&mut h, "Select an area…", 0, 1);
     let c = h.core_mut();
     let id = c
         .commit()
@@ -134,7 +134,7 @@ fn unfamiliar_drawing_with_identical_buttons_can_be_boxed_without_activation() {
             &EventPayload::Touch(Box::new(event)),
         );
     }
-    let attach = crate::desktop::product_gate::find_press(&mut h, "Add to draft", 0);
+    let attach = crate::desktop::product_gate::find_press(&mut h, "Add to message", 0);
     #[cfg(target_os = "macos")]
     {
         let eligible = h.with_agent(move |_| {
