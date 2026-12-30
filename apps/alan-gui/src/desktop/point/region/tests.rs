@@ -134,7 +134,7 @@ fn unfamiliar_drawing_with_identical_buttons_can_be_boxed_without_activation() {
             &EventPayload::Touch(Box::new(event)),
         );
     }
-    let attach = crate::desktop::product_gate::find_press(&mut h, "Attach", 0);
+    let attach = crate::desktop::product_gate::find_press(&mut h, "Add to draft", 0);
     #[cfg(target_os = "macos")]
     {
         let eligible = h.with_agent(move |_| {

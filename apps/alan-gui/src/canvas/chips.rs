@@ -158,7 +158,7 @@ impl ComposerChips {
                 .iter()
                 .any(|r| r.frozen() && r.recipient.as_ref() != Some(&recipient))
         }) {
-            return Err("Recipient changed. Review existing references before adding more.".into());
+            return Err("Recipient changed. Review the attached items before adding more.".into());
         }
         if !self.add_named_reference(scope, payload, label, preview, Some(recipient)) {
             return Ok(false);
@@ -167,7 +167,7 @@ impl ComposerChips {
             && entry.frozen().len() > 16 * 1024
         {
             entry.references.pop();
-            return Err("References exceed 16 KiB. Remove a reference or choose less text.".into());
+            return Err("Attachments exceed 16 KiB. Remove an item or choose less text.".into());
         }
         Ok(true)
     }
@@ -187,7 +187,7 @@ impl ComposerChips {
                         .is_none_or(|to| !to.valid(store, scope))
             })
         {
-            return Err("Recipient changed or unavailable. Draft preserved. Review references again before sending.".into());
+            return Err("Recipient changed or unavailable. Draft preserved. Review the attachments before sending.".into());
         }
         Ok(self.compose_payload(scope, text))
     }

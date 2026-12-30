@@ -65,8 +65,8 @@ fn select_with_the_real_controls_then_refresh_without_changing_the_attachment() 
     let (mut h, store) = mounted();
     let mut intents = h.with_agent(move |_| store.record_intents());
     h.core_mut().host_event("reveal", &serde_json::Value::Null);
-    press_text(&mut h, "Reference…", 0, 1);
-    press_text(&mut h, "Attach", 0, 1);
+    press_text(&mut h, "Show Alan…", 0, 1);
+    press_text(&mut h, "Add to draft", 0, 1);
     h.with_agent(move |_| {
         assert!(store.desktop.point.get().is_none());
         store.desktop.board.set(Board::default());
@@ -343,7 +343,7 @@ pub(in crate::desktop) fn quote_probe(passage: String, question: &str) -> String
         EventKind::Menu,
         &EventPayload::Map(vec![("id", Value::Number(action as f64))])
     ));
-    let confirm = crate::desktop::product_gate::find_press(&mut h, "Attach", 0);
+    let confirm = crate::desktop::product_gate::find_press(&mut h, "Add to draft", 0);
     let quoted = passage.clone();
     h.with_agent(move |_| {
         let picker = store.desktop.point.get().unwrap();

@@ -234,7 +234,7 @@ fn review(store: Store, choices: Vec<Choice>) {
     if choices.is_empty() {
         store
             .toast
-            .set(Some(("No visible layout to reference.".into(), false)));
+            .set(Some(("Open a view to show Alan.".into(), false)));
         return;
     }
     d.point.set(Some(Picker {
@@ -302,10 +302,9 @@ fn attach_reviewed(store: Store, index: usize, note: &str) {
         ),
     };
     if crate::canvas::is_composer_command(&raw) {
-        store.toast.set(Some((
-            "Use a chat draft to attach a reference.".into(),
-            false,
-        )));
+        store
+            .toast
+            .set(Some(("Open a chat draft first.".into(), false)));
         d.point.set(None);
         return;
     }
@@ -324,7 +323,7 @@ fn attach_reviewed(store: Store, index: usize, note: &str) {
         d.point.set(None);
     }
     let message = match attached {
-        Ok(true) => ("View attached to draft".into(), true),
+        Ok(true) => ("Added to draft".into(), true),
         Ok(false) => ("Already attached".into(), false),
         Err(message) => (message, false),
     };
@@ -446,7 +445,7 @@ fn panel_for(store: Store, owner: nsh_core::element::ElementRef) -> impl IntoEle
             };
             let field = input()
                 .auto_focus(true)
-                .placeholder("Find a reference · ↑ ↓ to choose · Enter to attach · Esc")
+                .placeholder("Find a view · ↑ ↓ to choose · Enter to add · Esc to cancel")
                 .on_change(move |query: &str| {
                     let q = query.trim().to_lowercase();
                     selected.set(
@@ -457,7 +456,7 @@ fn panel_for(store: Store, owner: nsh_core::element::ElementRef) -> impl IntoEle
                     );
                 })
                 .accessible(true)
-                .label("Choose a reference with up and down arrows")
+                .label("Choose what to show Alan with the up and down arrows")
                 .on_key_press(move |key: &str| {
                     if let Some(i) =
                         crate::palette::move_highlight_index(selected.get_untracked(), count, key)
@@ -477,8 +476,8 @@ fn panel_for(store: Store, owner: nsh_core::element::ElementRef) -> impl IntoEle
                 .max_h_full()
                 .gap(px(7.))
                 .p(px(14.))
-                .child(body("Reference visible work"))
-                .child(caption(format!("Frozen selection · To {recipient}")))
+                .child(body("Show Alan"))
+                .child(caption(format!("Copy to draft · {recipient}")))
                 .child(map)
                 .child(field)
                 .child(scroll().max_h(px(112.)).child(items))
@@ -494,7 +493,7 @@ fn panel_for(store: Store, owner: nsh_core::element::ElementRef) -> impl IntoEle
                             .value(move || note.get())
                             .placeholder("Geometry only · optionally describe what you see")
                             .accessible(true)
-                            .label("Describe this region for the Agent")
+                            .label("Describe this area for Alan")
                             .on_change(move |v: &str| note.set(v.to_owned()))
                     },
                 ))
@@ -510,7 +509,7 @@ fn panel_for(store: Store, owner: nsh_core::element::ElementRef) -> impl IntoEle
                         region::begin(store)
                     }))
                     .child(button("Cancel", Tone::Plain, move || picker.set(None)))
-                    .child(button("Attach", Tone::Primary, move || {
+                    .child(button("Add to draft", Tone::Primary, move || {
                         attach_reviewed(store, selected.get_untracked(), &note.get_untracked())
                     })),
             );

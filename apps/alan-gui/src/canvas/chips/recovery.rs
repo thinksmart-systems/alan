@@ -44,7 +44,7 @@ impl ScopeChips {
                 reference: reference.clone(),
                 recipient: None,
                 detached: true,
-                display_label: "Recovered reference".into(),
+                display_label: "Recovered selection".into(),
                 preview: reference,
             });
         }
@@ -187,7 +187,7 @@ impl Store {
                         .with_untracked(|c| c.references(&scope) == batch)
                 {
                     store.toast.set(Some((
-                        "Destination or references changed. Review again.".into(),
+                        "Destination or attachments changed. Review again.".into(),
                         false,
                     )));
                     return;
