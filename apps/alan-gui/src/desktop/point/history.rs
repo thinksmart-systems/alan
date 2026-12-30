@@ -3,7 +3,7 @@
 use super::*;
 use alan_agent_protocol::FROZEN_REFERENCES_HEADER;
 
-fn recorded(text: &str) -> Option<Vec<Choice>> {
+fn evidence(text: &str) -> Option<Vec<serde_json::Value>> {
     let (_, rest) = text.rsplit_once(FROZEN_REFERENCES_HEADER)?;
     let line = rest.lines().next()?;
     if line.len() + FROZEN_REFERENCES_HEADER.len() > 16 * 1024 {
@@ -13,7 +13,11 @@ fn recorded(text: &str) -> Option<Vec<Choice>> {
     if items.is_empty() {
         return None;
     }
-    items
+    Some(items)
+}
+
+fn recorded(text: &str) -> Option<Vec<Choice>> {
+    evidence(text)?
         .into_iter()
         .enumerate()
         .map(|(i, item)| {
@@ -31,6 +35,10 @@ fn recorded(text: &str) -> Option<Vec<Choice>> {
             })
         })
         .collect()
+}
+
+pub(crate) fn contains(text: &str, document: &serde_json::Value) -> bool {
+    evidence(text).is_some_and(|items| items.iter().any(|item| item.get("data") == Some(document)))
 }
 
 pub(crate) fn reuse(store: Store, text: &str) -> Option<View> {

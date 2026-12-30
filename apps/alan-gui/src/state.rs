@@ -697,6 +697,7 @@ impl Store {
 
     pub(crate) fn close_palette(&self) {
         self.desktop.editing_method.set(false);
+        self.desktop.method_from.set(None);
         self.palette_open.set(false);
         self.palette_query.set(String::new());
         if self.choosing_boot.get_untracked().is_some() {

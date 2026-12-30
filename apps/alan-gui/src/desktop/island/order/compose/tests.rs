@@ -287,3 +287,140 @@ fn personal_methods_preview_in_place_follow_or_pin_and_undo_after_reopen() {
     assert!(!std::fs::read_to_string(&path).unwrap().contains("Alpha"));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn personal_methods_keep_search_matches_when_reviewing_an_answer() {
+    let dir = std::env::temp_dir().join(format!("alan-search-reply-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("methods.json");
+    let mut lib = crate::method::uses::Library::default();
+    let program = serde_json::json!({"run":"size","definitions":{"size":{"input":"list","output":"int","body":"count"}}});
+    lib.bind(
+        personal::SEARCH,
+        serde_json::from_value(program).unwrap(),
+        false,
+    )
+    .unwrap();
+    let book = Book::open(Some(path.clone())).methods(Some(lib)).unwrap();
+    let (mut h, (s, panel)) = AgentCoreHarness::mount_with(move || {
+        let s = Store::new();
+        s.desktop.monitor_rules.set(book);
+        let mut unrelated = work("Beta", "notes", "unknown");
+        unrelated.snap.continuity = None;
+        s.instances
+            .set(vec![work("Alpha", "release", "failed"), unrelated]);
+        s.focus.set(Some("Alpha".into()));
+        s.palette_open.set(true);
+        s.palette_query.set("release".into());
+        let panel = element_ref();
+        (palette::render(s).element_ref(&panel), (s, panel))
+    });
+    let click = |h: &mut AgentCoreHarness, label: &str| {
+        h.core_mut().remount();
+        press_text(h, label, 0, 1);
+    };
+    h.core_mut().host_event("inspect", &serde_json::Value::Null);
+    click(&mut h, "size · Following");
+    click(&mut h, "Ask Alan…");
+    click(&mut h, "Include search values…");
+    click(&mut h, "Add to message");
+    h.with_agent(move |_|{
+        let payload=s.composer_chips.with(|c|c.compose_payload(&crate::canvas::live_scope_key(s),"Any matches?"));
+        assert!(payload.contains("Alpha")&&!payload.contains("Beta"));
+        let input=serde_json::json!({"kind":"message","role":"user","content":payload,"submission_id":"a"});
+        let proposed=serde_json::json!({"run":"any","definitions":{"any":{"input":"list","output":"bool","body":{"gt":["count",{"value":0}]}}}});
+        let reply=serde_json::json!({"kind":"message","role":"assistant","content":proposed.to_string(),"submission_id":"a","final_response":true});
+        let tape=crate::model::parse_tape(format!("{input}\n{reply}").as_bytes(),2);
+        s.instances.update(|l|l[0].snap.messages=tape);
+        s.palette_open.set(true);
+        palette::run(s,&Command::PersonalMethods);
+        assert!(s.palette_query.get().is_empty());
+    });
+    click(&mut h, "Try in Quick Open");
+    let text = crate::desktop::product_gate::panel_text(&mut h, panel);
+    assert!(
+        text.contains("1 → true") && text.contains("Search · release"),
+        "{text}"
+    );
+    click(&mut h, "Apply changes");
+    assert_eq!(
+        Book::open(Some(path))
+            .rules
+            .library
+            .resolve(personal::SEARCH)
+            .unwrap()
+            .run,
+        "any"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn personal_methods_accept_only_the_matching_final_reply_and_recheck_before_apply() {
+    let dir = std::env::temp_dir().join(format!("alan-reply-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("methods.json");
+    let book = Book::open(Some(path.clone()));
+    let (mut h, store) = AgentCoreHarness::mount_with(move || {
+        let s = Store::new();
+        s.desktop.monitor_rules.set(book);
+        s.instances.set(vec![
+            work("A", "one", "failed"),
+            work("B", "two", "unknown"),
+        ]);
+        s.focus.set(Some("A".into()));
+        s.palette_open.set(true);
+        (palette::render(s), s)
+    });
+    let open = |h: &mut AgentCoreHarness| {
+        h.with_agent(move |_| {
+            store.palette_open.set(true);
+            palette::run(store, &Command::PersonalMethods)
+        })
+    };
+    let click = |h: &mut AgentCoreHarness, text: &str| {
+        h.core_mut().remount();
+        press_text(h, text, 0, 1);
+    };
+    h.core_mut().host_event("inspect", &serde_json::Value::Null);
+    open(&mut h);
+    click(&mut h, "Ask Alan…");
+    click(&mut h, "Include Monitor values…");
+    click(&mut h, "Add to message");
+    h.with_agent(move |_|{
+        let payload=store.composer_chips.with(|c|c.compose_payload(&crate::canvas::live_scope_key(store),"Change it"));
+        assert!(payload.contains("\"values\":[") && !payload.contains("private-"));
+        let program=serde_json::json!({"run":"waiting","definitions":{"waiting":{"input":"list","output":"int","body":"count"}}});
+        let input=serde_json::json!({"kind":"message","role":"user","content":payload,"submission_id":"a"});
+        let reply=|id:&str,done|serde_json::json!({"kind":"message","role":"assistant","content":program.to_string(),"submission_id":id,"final_response":done});
+        for (id,done,expected) in [("b",true,false),("a",false,false),("a",true,true)] {
+            let tape=crate::model::parse_tape(format!("{input}\n{}",reply(id,done)).as_bytes(),2);
+            store.instances.update(|list|list[0].snap.messages=tape.clone());
+            assert_eq!(personal::review_action(store,&tape[1]).is_some(),expected);
+        }
+    });
+    open(&mut h);
+    click(&mut h, "Try in Monitor");
+    h.core_mut().remount();
+    let apply = crate::desktop::product_gate::find_press(&mut h, "Apply changes", 0);
+    h.with_agent(move |_| store.focus.set(Some("B".into())));
+    apply(&mut h);
+    assert!(!path.exists());
+    h.with_agent(move |_| {
+        store.close_palette();
+        store.focus.set(Some("A".into()))
+    });
+    open(&mut h);
+    click(&mut h, "Try in Monitor");
+    click(&mut h, "Apply changes");
+    assert_eq!(
+        Book::open(Some(path))
+            .rules
+            .library
+            .resolve(personal::MONITOR)
+            .unwrap()
+            .run,
+        "waiting"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
