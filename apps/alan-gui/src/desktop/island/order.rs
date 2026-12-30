@@ -12,6 +12,8 @@ use nsh_core::prelude::*;
 
 mod book;
 mod modify;
+use crate::method;
+pub(crate) mod compose;
 mod reference;
 use crate::desktop::agents_monitor::ordering::promote;
 pub(crate) use book::Book;
@@ -321,4 +323,46 @@ pub(super) fn panel(store: Store, rows: Memo<Vec<AgentEntry>>) -> View {
                 .child(actions),
         )
     }))
+}
+
+/// Both consumers resolve this same definition against their own observations.
+/// The evaluator digest and this closed parameter identify the complete method.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+enum Rule {
+    Original,
+    UnknownFirst,
+}
+
+impl Rule {
+    fn from_active(enabled: bool) -> Self {
+        if enabled {
+            Self::UnknownFirst
+        } else {
+            Self::Original
+        }
+    }
+
+    fn key(self, unknown: bool) -> std::cmp::Reverse<bool> {
+        std::cmp::Reverse(promote(self == Self::UnknownFirst, unknown))
+    }
+
+    fn evaluate(self, fact: Option<Fact>) -> Option<std::cmp::Reverse<bool>> {
+        fact.map(|value| self.key(value.unknown))
+    }
+}
+
+/// The source owns the underlying effects. Consumers need only this observation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Fact {
+    revision: u64,
+    unknown: bool,
+}
+
+impl Fact {
+    fn capture(entry: &AgentEntry) -> Option<Self> {
+        Some(Self {
+            revision: entry.effects.as_ref()?.revision(),
+            unknown: entry.unknown(),
+        })
+    }
 }

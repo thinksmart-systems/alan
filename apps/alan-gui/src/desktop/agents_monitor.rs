@@ -353,7 +353,7 @@ pub(crate) fn running_children(inst: &Instance) -> usize {
         .count()
 }
 
-fn build_entry(inst: &Instance, agent_path: &str, proc_title: &str) -> AgentEntry {
+pub(super) fn build_entry(inst: &Instance, agent_path: &str, proc_title: &str) -> AgentEntry {
     let from_snapshot = inst.snap.agent == agent_path;
     let peer = if from_snapshot {
         None

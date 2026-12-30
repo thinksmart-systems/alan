@@ -1,0 +1,204 @@
+use super::*;
+use crate::{desktop::tests::press_text, state::Instance, work::ProjectRoot};
+use nsh_ui_sdk::AgentCoreHarness;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+fn work(key: &str, title: &str, outcome: &str) -> Instance {
+    let path = "/agent/2";
+    let mut i = crate::agent_bridge::tests::mock_live_instance(key, path, "/agent/1");
+    i.project_name = Some(key.into());
+    let root = ProjectRoot {
+        boot_id: key.into(),
+        root_pid: 1,
+        project_key: key.into(),
+        root_rollout_id: None,
+    };
+    let s = &mut i.snap;
+    s.project_root = Some(root.clone());
+    s.work.push(Choice {
+        root,
+        name: title.into(),
+        title: title.into(),
+        persistent: Some(true),
+        destination: Destination::Focus {
+            path: path.into(),
+            run: format!("private-{key}"),
+        },
+    });
+    s.census_complete = true;
+    s.observed = Some(Instant::now());
+    s.requests_complete = true;
+    let data = serde_json::json!({"version":1,"runtime":{"boot_id":key,"pid":2,"backend":"local","recovered":false,
+        "effects":{"revision":2,"count":1,"operations":[{"id":"ef-00000000-0000-4000-8000-000000000001","outcome":outcome}]}},
+        "completed":0,"failed":0,"unresolved":0,"has_work":false,"pending":[],"observed_at":SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()});
+    s.continuity =
+        alan_agent_protocol::continuity::Observation::parse(data.to_string().as_bytes(), key, path);
+    i
+}
+
+fn order(store: Store) -> Vec<String> {
+    quick_matches(store)
+        .iter()
+        .filter_map(live)
+        .map(|w| w.root.boot_id.clone())
+        .collect()
+}
+
+#[test]
+fn compose_live_work_without_changing_decisions_or_replaying_access() {
+    let dir = std::env::temp_dir().join(format!("alan-compose-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("local.json");
+    let book = Book::open(Some(path.clone()));
+    let (mut h, (store, mut intents)) = AgentCoreHarness::mount_with(move || {
+        let store = Store::new();
+        store.desktop.monitor_rules.set(book);
+        store.instances.set(vec![
+            work("Alpha", "release audit", "failed"),
+            work("Beta", "release build", "unknown"),
+            work("Other", "notes", "unknown"),
+        ]);
+        store.focus.set(Some("Alpha".into()));
+        store.draft.set("keep this".into());
+        store.palette_open.set(true);
+        store.palette_query.set("release".into());
+        (palette::render(store), (store, store.record_intents()))
+    });
+    let press = |h: &mut AgentCoreHarness, label: &str| {
+        h.core_mut().remount();
+        press_text(h, label, 0, 1);
+    };
+    let check = |h: &mut AgentCoreHarness, first: &'static str| {
+        h.with_agent(move |_| {
+            let found = order(store);
+            assert_eq!(found.len(), 2);
+            assert_eq!(found[0], first);
+            assert_eq!(store.focus.get().as_deref(), Some("Alpha"));
+            assert_eq!(store.draft.get(), "keep this");
+        })
+    };
+    let accept = |h: &mut AgentCoreHarness, value| {
+        h.with_agent(move |_| {
+            let base = store.desktop.monitor_rules.get();
+            modify::persist(store, &base, Change::Save(value), None);
+            let saved = store.desktop.monitor_rules.get();
+            modify::persist(store, &saved, Change::Use(value), None);
+            let monitor = modify::entries(store);
+            assert_eq!(monitor.len(), 3);
+            assert_eq!(
+                monitor[0].instance_key,
+                if value { "Beta" } else { "Alpha" }
+            );
+        })
+    };
+    h.core_mut().host_event("inspect", &serde_json::Value::Null);
+    check(&mut h, "Alpha");
+    for label in ["Work order…", "Follow Monitor", "Apply order"] {
+        press(&mut h, label);
+    }
+    accept(&mut h, true);
+    check(&mut h, "Beta");
+    for label in ["Work order…", "Pin revision", "Apply order"] {
+        press(&mut h, label);
+    }
+    accept(&mut h, false);
+    check(&mut h, "Beta");
+    for label in ["Work order…", "Fork", "Use original order"] {
+        press(&mut h, label);
+    }
+    check(&mut h, "Beta");
+    press(&mut h, "Apply order");
+    accept(&mut h, true);
+    let reopened = Book::open(Some(path.clone()));
+    assert_eq!(
+        reopened.rules.quick,
+        Binding::Fork {
+            origin: Rule::UnknownFirst,
+            current: Rule::Original
+        }
+    );
+    h.with_agent(move |_| store.desktop.monitor_rules.set(reopened));
+    check(&mut h, "Alpha");
+    press(&mut h, "Undo link");
+    check(&mut h, "Beta");
+    press(&mut h, "Work order…");
+    press(&mut h, "Unlink");
+    h.with_agent(move |_| {
+        store.instances.update(|v| v[1].snap.continuity = None);
+        assert_eq!(order(store), ["Alpha", "Beta"]);
+        assert!(
+            quick_matches(store)
+                .iter()
+                .all(|i| !i.hint.contains("Unknown Tool"))
+        );
+    });
+    press(&mut h, "Cancel");
+    let json = std::fs::read_to_string(path).unwrap();
+    for private in ["private", "Alpha", "release", "ef-"] {
+        assert!(!json.contains(private));
+    }
+    assert!(intents.try_recv().is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn partial_hits_cannot_move_exact_hits_decisions_or_saved_work_and_missing_access_never_promotes() {
+    let (mut h, store) = AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    h.with_agent(move |_| {
+        let mut list = vec![
+            work("Exact", "release", "failed"),
+            work("A", "release one", "failed"),
+            work("B", "release two", "unknown"),
+            work("Unrelated", "note", "unknown"),
+        ];
+        list[3].snap.continuity = None;
+        let mut saved = list[1].snap.work[0].clone();
+        saved.destination = Destination::Inspect("No access".into());
+        list[1].snap.work.push(saved);
+        store.instances.set(list);
+        store.palette_query.set("release".into());
+        let selection = Binding::Pin(Rule::UnknownFirst);
+        let unavailable = Frame::capture(store, true);
+        assert_eq!(unavailable.project(selection).0, unavailable.matches);
+        let path =
+            std::env::temp_dir().join(format!("alan-order-readonly-{}.json", std::process::id()));
+        store.desktop.monitor_rules.set(Book::open(Some(path)));
+        let mut frame = Frame::capture(store, true);
+        // A decision in the result sequence must never share a rank with work.
+        frame.matches.insert(
+            0,
+            Item {
+                label: "release".into(),
+                hint: String::new(),
+                command: Command::Decision("A".into(), "/agent/2".into(), "1".into()),
+            },
+        );
+        let (after, coverage) = frame.project(selection);
+        assert_eq!(coverage, "Tracked Tool outcomes");
+        for (i, old) in frame.matches.iter().enumerate() {
+            if live(old).is_none_or(|w| w.name == "release") {
+                assert_eq!(after[i].command, old.command);
+            }
+        }
+        let keys = after
+            .iter()
+            .filter_map(live)
+            .map(|w| w.root.boot_id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(keys, ["Exact", "B", "A"]);
+        let original = store.instances.get();
+        for deny in 0..4 {
+            let mut next = original.clone();
+            let snap = &mut next[2].snap;
+            match deny {
+                0 => snap.continuity = None,
+                1 => snap.project_root = None,
+                2 => snap.census_complete = false,
+                _ => snap.work.push(snap.work[0].clone()),
+            }
+            store.instances.set(next);
+            let blocked = Frame::capture(store, true);
+            assert_eq!(blocked.project(selection).0, blocked.matches);
+        }
+    });
+}

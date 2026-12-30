@@ -90,8 +90,7 @@ pub(crate) fn register_palette_controls(store: Store) {
                     },
                 )
                 .items_fn(move || {
-                    let query = untracked(|| store.palette_query.try_get()).unwrap_or_default();
-                    untracked(|| filter(items(store), &query))
+                    untracked(|| crate::desktop::island::quick_matches(store))
                         .into_iter()
                         .filter(|item| guarded_control_for_command(&item.command).is_none())
                         .map(|item| AgentItem::new(format!("{:?}", item.command), item.label))
