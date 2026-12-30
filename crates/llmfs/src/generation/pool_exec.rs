@@ -82,9 +82,16 @@ fn rank_quotas(states: &mut [CandidateState], quotas: Vec<Option<AccountQuotaSna
                 .currency()
                 .zip(quota.balance.amount())
                 .filter(|(_, amount)| amount.is_finite())
-                .map(|(currency, amount)| (currency.to_ascii_uppercase(), amount));
+                .map(|(currency, amount)| (currency.to_ascii_uppercase(), amount))
+                .or_else(|| {
+                    quota.balances.iter().find_map(|breakdown| {
+                        let remaining = breakdown.remaining.filter(|amount| amount.is_finite())?;
+                        let currency = breakdown.currency.trim();
+                        (!currency.is_empty()).then(|| (currency.to_ascii_uppercase(), remaining))
+                    })
+                });
             for window in quota.windows {
-                if matches!(window.unit, QuotaUnit::Unspecified | QuotaUnit::Currency) {
+                if matches!(window.unit, QuotaUnit::Unspecified) {
                     continue;
                 }
                 if let Some(remaining) = window

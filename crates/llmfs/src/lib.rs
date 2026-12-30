@@ -45,6 +45,8 @@ mod generation;
 mod pools;
 mod projection;
 mod provider_catalog;
+mod quota;
+pub use quota::{AccountUsageDelta, QuotaChanges};
 mod request_wire;
 mod resolve;
 pub use resolve::{decode_model_id, encode_model_id};
@@ -321,11 +323,38 @@ impl LlmFs {
     /// fid state. Registry replacement cannot change or abort this binding.
     pub fn connection_snapshot(&self, name: impl Into<String>) -> Self {
         let name = name.into();
-        let snapshot = Self::new();
+        let mut snapshot = Self::new();
+        let account = (self.shared.account(&name).is_some()
+            || self.shared.is_snapshot_account(&name))
+        .then(|| name.clone());
+        snapshot.shared = Arc::new(self.shared.connection_usage_snapshot(account));
         if self.connection_visible(&name)
             && let Some(connection) = self.shared.legacy(&name)
         {
             snapshot.shared.insert_legacy(name.clone(), connection);
+        }
+        snapshot.connection_view(name)
+    }
+
+    /// Build an isolated single-connection snapshot backed by an explicit
+    /// model-specific provider while preserving live account identity and
+    /// shared quota/usage synchronization with `self`.
+    pub fn connection_snapshot_with_provider(
+        &self,
+        name: impl Into<String>,
+        profile: ConnectionProfile,
+        provider: Box<dyn LlmProvider>,
+        models: Option<Vec<ProviderModel>>,
+    ) -> Self {
+        let name = name.into();
+        let account = (self.shared.account(&name).is_some()
+            || self.shared.is_snapshot_account(&name))
+        .then(|| name.clone());
+        let mut snapshot = Self::new();
+        snapshot.shared = Arc::new(self.shared.connection_usage_snapshot(account));
+        snapshot.register_connection_profile(&name, profile, provider);
+        if let Some(models) = models {
+            snapshot.set_connection_models(&name, models);
         }
         snapshot.connection_view(name)
     }

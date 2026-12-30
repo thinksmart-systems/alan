@@ -317,10 +317,13 @@ pub(super) async fn discover_catalog_with_timeout(
                 &connections,
                 profile_id,
             );
-            let client =
-                registry
-                    .factory
-                    .create(&registry.base_config, Some(profile_id), &hydrated)?;
+            let sink = project::make_quota_sink(&registry.llmfs, profile_id);
+            let client = registry.factory.create_with_quota_sink(
+                &registry.base_config,
+                Some(profile_id),
+                &hydrated,
+                Some(sink),
+            )?;
             let account_identity = registry.published_accounts.get(profile_id).cloned();
             if provider_kind == LlmProvider::Chatgpt {
                 let account = account_identity

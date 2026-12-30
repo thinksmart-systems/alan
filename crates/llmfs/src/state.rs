@@ -11,6 +11,7 @@ use crate::accounts::Account;
 use crate::connection::Connection;
 use crate::events::{EventKind, EventLog, EventRecord};
 use crate::pools::Pool;
+use crate::quota::QuotaSync;
 use crate::routing::{AffinityTable, Candidate, CooldownTable};
 
 /// Long-lived routing state shared by the tree and every Generation.
@@ -19,9 +20,13 @@ pub(crate) struct Shared {
     pools: StdMutex<BTreeMap<String, Arc<Pool>>>,
     /// Deprecated `connections/<name>` callables, kept until Slice 4.
     legacy: StdMutex<BTreeMap<String, Arc<Connection>>>,
+    /// Optional account identity preserved on single-connection snapshots so
+    /// settled usage still routes back to the live account's ledger.
+    snapshot_account: Option<String>,
     pub(crate) cooldowns: Arc<CooldownTable>,
     pub(crate) affinity: Arc<AffinityTable>,
     pub(crate) events: Arc<EventLog>,
+    pub(crate) quota_sync: Arc<QuotaSync>,
     pub(crate) commands: StdMutex<Option<tokio::sync::mpsc::Sender<crate::RuntimeCommand>>>,
 }
 
@@ -31,9 +36,11 @@ impl Shared {
             accounts: StdMutex::new(BTreeMap::new()),
             pools: StdMutex::new(BTreeMap::new()),
             legacy: StdMutex::new(BTreeMap::new()),
+            snapshot_account: None,
             cooldowns: Arc::new(CooldownTable::new()),
             affinity: Arc::new(AffinityTable::new()),
             events: Arc::new(EventLog::new()),
+            quota_sync: Arc::new(QuotaSync::new()),
             commands: StdMutex::new(None),
         }
     }
@@ -43,8 +50,21 @@ impl Shared {
             cooldowns: self.cooldowns.clone(),
             affinity: self.affinity.clone(),
             events: self.events.clone(),
+            quota_sync: self.quota_sync.clone(),
             ..Self::new()
         }
+    }
+
+    pub(crate) fn connection_usage_snapshot(&self, account: Option<String>) -> Self {
+        Self {
+            snapshot_account: account,
+            quota_sync: self.quota_sync.clone(),
+            ..Self::new()
+        }
+    }
+
+    pub(crate) fn is_snapshot_account(&self, name: &str) -> bool {
+        self.snapshot_account.as_deref() == Some(name)
     }
 
     pub(crate) fn legacy(&self, name: &str) -> Option<Arc<Connection>> {

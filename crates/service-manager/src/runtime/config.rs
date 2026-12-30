@@ -83,12 +83,30 @@ pub trait LlmClientFactory: std::fmt::Debug + Send + Sync {
         Ok(None)
     }
 
+    /// Resolve an optional read-only Admin billing credential by opaque ID at
+    /// the Host secret-store boundary.
+    fn billing_credential(&self, _credential_id: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     fn create(
         &self,
         base_config: &alan_agent_engine::Config,
         selected_profile: Option<&str>,
         connections: &ConnectionsFile,
     ) -> Result<LlmClient>;
+
+    /// Create a callable client with an optional passive quota signal sink.
+    /// Defaults to [`Self::create`] for factories that do not wire passive sinks.
+    fn create_with_quota_sink(
+        &self,
+        base_config: &alan_agent_engine::Config,
+        selected_profile: Option<&str>,
+        connections: &ConnectionsFile,
+        _quota_sink: Option<alan_llm::quota::QuotaSignalSink>,
+    ) -> Result<LlmClient> {
+        self.create(base_config, selected_profile, connections)
+    }
 }
 
 #[derive(Debug)]

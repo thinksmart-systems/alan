@@ -39,6 +39,7 @@ pub(crate) const ROLES_FILE: &str = "roles.toml";
 pub(crate) const RUNTIME_DIR: &str = "runtime";
 pub(crate) const QUOTAS_FILE: &str = "quotas.json";
 pub(crate) const COOLDOWNS_FILE: &str = "cooldowns.json";
+pub(crate) const USAGE_LEDGER_FILE: &str = "usage_ledger.json";
 const AFFINITY_FILE: &str = "affinity.json";
 
 /// Canonical runtime role names bound onto `/mnt/llm/<role>`.
@@ -305,6 +306,10 @@ impl ConnectionStore {
         &self.root
     }
 
+    pub(super) fn metadata_path(&self) -> &Path {
+        &self.metadata_path
+    }
+
     fn accounts_dir(&self) -> PathBuf {
         self.root.join(ACCOUNTS_DIR)
     }
@@ -327,6 +332,10 @@ impl ConnectionStore {
 
     pub(crate) fn cooldowns_path(&self) -> PathBuf {
         self.runtime_dir().join(COOLDOWNS_FILE)
+    }
+
+    pub(crate) fn usage_ledger_path(&self) -> PathBuf {
+        self.runtime_dir().join(USAGE_LEDGER_FILE)
     }
 
     fn affinity_path(&self) -> PathBuf {
@@ -403,6 +412,10 @@ impl ConnectionStore {
         }
         stage_runtime_file::<QuotaRecords>(&existing.quotas_path(), &stage.quotas_path())?;
         stage_runtime_file::<StoredCooldowns>(&existing.cooldowns_path(), &stage.cooldowns_path())?;
+        stage_runtime_file::<super::usage_ledger::UsageLedgerDoc>(
+            &existing.usage_ledger_path(),
+            &stage.usage_ledger_path(),
+        )?;
         stage_runtime_file::<CooldownClears>(
             &existing.cooldown_clears_path(),
             &stage.cooldown_clears_path(),
@@ -613,7 +626,7 @@ impl ConnectionStore {
         self.reconcile_quotas(BTreeMap::from([(account.to_string(), snapshot)]))
     }
 
-    fn reconcile_quotas(&self, updates: QuotaRecords) -> Result<()> {
+    pub(super) fn reconcile_quotas(&self, updates: QuotaRecords) -> Result<()> {
         if updates.is_empty() {
             return Ok(());
         }
@@ -834,7 +847,7 @@ fn write_toml<T: Serialize + for<'de> Deserialize<'de> + PartialEq>(
     write_atomic(path, rendered.as_bytes())
 }
 
-fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub(super) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let rendered = serde_json::to_string_pretty(value).context("encode json")?;
     write_atomic(path, rendered.as_bytes())
 }
@@ -852,7 +865,7 @@ fn is_active(account: &str, cooldown: &StoredCooldown, clears: &CooldownClears, 
             .is_none_or(|&cleared_at| cooldown.recorded_at > Some(cleared_at))
 }
 
-fn read_runtime_json<T: Default + for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
+pub(super) fn read_runtime_json<T: Default + for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
     let Some(content) = read_optional(path)? else {
         return Ok(T::default());
     };
@@ -922,6 +935,12 @@ pub(crate) fn validate_keys(connections: &ConnectionsFile) -> Result<()> {
                 .profiles
                 .values()
                 .filter_map(|profile| profile.credential_id.as_ref()),
+        )
+        .chain(
+            connections
+                .profiles
+                .values()
+                .filter_map(|profile| profile.settings.get("billing_credential_id")),
         )
     {
         super::validate_id(id)?;

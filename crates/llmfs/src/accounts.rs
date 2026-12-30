@@ -9,8 +9,11 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use alan_llm::quota::AccountQuotaSnapshot;
-use alan_llm::routing::{ProtocolDriver, ProviderPreset};
+use alan_llm::quota::{
+    AccountQuotaMeta, AccountQuotaSnapshot, LocalUsageSummary, QuotaAvailability, QuotaSource,
+    unix_timestamp,
+};
+use alan_llm::routing::{ProtocolDriver, ProviderPreset, console_url_for};
 
 use crate::generation::Connection;
 use crate::render_json_doc;
@@ -128,6 +131,218 @@ impl Account {
         quota.snapshot = snapshot;
         quota.version = quota.version.wrapping_add(1);
         self.info_version.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn merge_passive(
+        &self,
+        preset: ProviderPreset,
+        console_url: Option<&str>,
+        passive: &AccountQuotaSnapshot,
+        healthy_2xx: bool,
+    ) -> (Option<QuotaAvailability>, QuotaAvailability) {
+        let mut quota = self
+            .quota
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prev = quota.snapshot.as_ref().map(|snap| snap.availability);
+        let target = quota.snapshot.get_or_insert_with(|| {
+            let mut base = AccountQuotaSnapshot::unknown(preset);
+            base.captured_at_unix = passive.captured_at_unix;
+            if let Some(url) = console_url {
+                base.meta = Some(AccountQuotaMeta {
+                    console_url: Some(url.to_string()),
+                    ..AccountQuotaMeta::default()
+                });
+            }
+            base
+        });
+        target.merge_passive(passive);
+        if self.preset.is_none()
+            && let Some(meta) = target.meta.as_mut()
+        {
+            meta.console_url = console_url.map(str::to_string);
+        }
+        if passive.has_reported_data()
+            && passive
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.detail_code.as_ref())
+                .is_none()
+            && let Some(meta) = target.meta.as_mut()
+            && meta
+                .detail_code
+                .as_deref()
+                .is_some_and(crate::quota::is_placeholder_detail_code)
+        {
+            meta.detail_code = None;
+        }
+        if healthy_2xx
+            && target.source != Some(QuotaSource::ActiveApi)
+            && let Some(meta) = target.meta.as_mut()
+        {
+            if meta.is_available == Some(false) {
+                meta.is_available = None;
+            }
+            if meta
+                .detail_code
+                .as_deref()
+                .is_some_and(|code| !crate::quota::is_placeholder_detail_code(code))
+            {
+                meta.detail_code = None;
+            }
+        }
+        if target.meta.as_ref().is_some_and(AccountQuotaMeta::is_empty) {
+            target.meta = None;
+        }
+        let next = target.availability;
+        quota.version = quota.version.wrapping_add(1);
+        self.info_version.fetch_add(1, Ordering::Relaxed);
+        (prev, next)
+    }
+
+    pub(crate) fn merge_active(
+        &self,
+        fresh: AccountQuotaSnapshot,
+    ) -> (Option<QuotaAvailability>, QuotaAvailability) {
+        let mut quota = self
+            .quota
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prev = quota.snapshot.as_ref().map(|snap| snap.availability);
+        let now = unix_timestamp();
+        if let Some(existing) = quota.snapshot.as_mut() {
+            let captured_at = existing.captured_at_unix;
+            let fresh_is_unsupported = fresh.source == Some(QuotaSource::Unsupported);
+            let fresh_detail_is_placeholder = fresh
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.detail_code.as_deref())
+                .is_none_or(crate::quota::is_placeholder_detail_code);
+            let preserved_passive_balance = (fresh_is_unsupported
+                && matches!(fresh.balance, alan_llm::quota::BalanceInfo::Unknown)
+                && existing.source == Some(QuotaSource::PassiveHeaders)
+                && existing.balance.is_reported())
+            .then(|| existing.balance.clone());
+            let preserved_passive_detail = (fresh_is_unsupported && fresh_detail_is_placeholder)
+                .then(|| {
+                    existing
+                        .meta
+                        .as_ref()
+                        .and_then(|meta| meta.detail_code.as_ref())
+                        .filter(|code| !crate::quota::is_placeholder_detail_code(code))
+                        .cloned()
+                })
+                .flatten();
+            let preserved_passive_unavailable = (fresh_is_unsupported
+                && fresh
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.is_available)
+                    .is_none())
+            .then(|| {
+                existing
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.is_available)
+                    .filter(|available| !*available)
+            })
+            .flatten();
+
+            existing
+                .windows
+                .retain(|window| crate::quota::is_passive_window_fresh(window, captured_at, now));
+            existing.merge_active(fresh);
+
+            if let Some(balance) = preserved_passive_balance {
+                existing.balance = balance;
+                existing.source = Some(QuotaSource::PassiveHeaders);
+                existing.availability = QuotaAvailability::Reported;
+            }
+            if preserved_passive_detail.is_some() || preserved_passive_unavailable.is_some() {
+                let meta = existing.meta.get_or_insert_with(AccountQuotaMeta::default);
+                if let Some(code) = preserved_passive_detail {
+                    meta.detail_code = Some(code);
+                }
+                if let Some(false) = preserved_passive_unavailable {
+                    meta.is_available = Some(false);
+                }
+            }
+            if existing.source == Some(QuotaSource::PassiveHeaders)
+                && let Some(meta) = existing.meta.as_mut()
+                && meta
+                    .detail_code
+                    .as_deref()
+                    .is_some_and(crate::quota::is_placeholder_detail_code)
+            {
+                meta.detail_code = None;
+            }
+            if existing
+                .meta
+                .as_ref()
+                .is_some_and(AccountQuotaMeta::is_empty)
+            {
+                existing.meta = None;
+            }
+        } else {
+            let mut fresh = fresh;
+            if fresh.source == Some(QuotaSource::ActiveApi)
+                && fresh.active_captured_at_unix.is_none()
+            {
+                fresh.active_captured_at_unix = Some(fresh.captured_at_unix);
+            }
+            quota.snapshot = Some(fresh);
+        }
+        let next = quota
+            .snapshot
+            .as_ref()
+            .map_or(QuotaAvailability::Unknown, |snap| snap.availability);
+        quota.version = quota.version.wrapping_add(1);
+        self.info_version.fetch_add(1, Ordering::Relaxed);
+        (prev, next)
+    }
+
+    pub(crate) fn set_local_usage(&self, summary: Option<LocalUsageSummary>) -> bool {
+        let mut quota = self
+            .quota
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match summary {
+            Some(summary) => {
+                if let Some(existing) = quota.snapshot.as_mut() {
+                    if existing.local_usage.as_ref() == Some(&summary) {
+                        return false;
+                    }
+                    existing.local_usage = Some(summary);
+                } else {
+                    let preset = self.preset.unwrap_or(ProviderPreset::OpenAi);
+                    let driver = self.driver.unwrap_or_else(|| preset.preferred_driver());
+                    let mut snapshot = AccountQuotaSnapshot::unknown(preset);
+                    snapshot.captured_at_unix = summary.updated_at_unix;
+                    if let Some(url) =
+                        console_url_for(self.preset, driver, self.base_url.as_deref())
+                    {
+                        snapshot.meta = Some(AccountQuotaMeta {
+                            console_url: Some(url.to_string()),
+                            ..AccountQuotaMeta::default()
+                        });
+                    }
+                    snapshot.local_usage = Some(summary);
+                    quota.snapshot = Some(snapshot);
+                }
+            }
+            None => {
+                let Some(existing) = quota.snapshot.as_mut() else {
+                    return false;
+                };
+                if existing.local_usage.is_none() {
+                    return false;
+                }
+                existing.local_usage = None;
+            }
+        }
+        quota.version = quota.version.wrapping_add(1);
+        self.info_version.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     pub(crate) fn quota(&self) -> Option<AccountQuotaSnapshot> {

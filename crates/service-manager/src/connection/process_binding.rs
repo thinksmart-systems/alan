@@ -727,10 +727,13 @@ impl ConnectionService {
             registry.llmfs.connection_snapshot(profile_id)
         } else {
             let effective_provider = connections.profiles[profile_id].provider;
-            let client =
-                registry
-                    .factory
-                    .create(&registry.base_config, Some(profile_id), &connections)?;
+            let sink = super::project::make_quota_sink(&registry.llmfs, profile_id);
+            let client = registry.factory.create_with_quota_sink(
+                &registry.base_config,
+                Some(profile_id),
+                &connections,
+                Some(sink),
+            )?;
             ensure!(
                 client.account_identity()
                     == registry
@@ -739,12 +742,15 @@ impl ConnectionService {
                         .map(String::as_str),
                 "provider account changed since callable publication"
             );
-            let llmfs = alan_llmfs::LlmFs::new();
             let settings = crate::connection_profile::normalize_profile_settings(
                 effective_provider,
                 &connections.profiles[profile_id].settings,
             );
-            llmfs.register_connection_profile(
+            let models = published_catalog
+                .as_ref()
+                .map(|published| published.models.clone())
+                .or_else(|| registry.llmfs.connection_models(profile_id));
+            registry.llmfs.connection_snapshot_with_provider(
                 profile_id,
                 alan_llmfs::ConnectionProfile::new(
                     effective_provider.as_str(),
@@ -752,13 +758,8 @@ impl ConnectionService {
                     original.credential_id.clone().unwrap_or_default(),
                 ),
                 Box::new(ConnectionLlmProvider { client }),
-            );
-            if let Some(published) = published_catalog.as_ref() {
-                llmfs.set_connection_models(profile_id, published.models.clone());
-            } else if let Some(live) = registry.llmfs.connection_models(profile_id) {
-                llmfs.set_connection_models(profile_id, live);
-            }
-            llmfs.connection_snapshot(profile_id)
+                models,
+            )
         };
         // Only non-secret metadata names the exact restore revision.
         if let Some(account) = registry.published_accounts.get(profile_id) {

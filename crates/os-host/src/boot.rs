@@ -8,19 +8,26 @@ use alan_agent_engine::{
 };
 use alan_ap::InProcessTransport;
 use alan_kernel::{Access, Credentials, Namespace};
-use alan_llm::{GenerationRequest, GenerationResponse, LlmProvider, StreamChunk};
-use alan_service_manager::{
-    ConnectionsFile, LlmClientFactory, ProcessLaunchContext, ServiceManager, ServiceManagerConfig,
-};
-use anyhow::{Context, Result, bail};
+#[cfg(test)]
+use alan_llm::GenerationRequest;
+#[cfg(test)]
+use alan_service_manager::{ConnectionsFile, LlmClientFactory};
+use alan_service_manager::{ProcessLaunchContext, ServiceManager, ServiceManagerConfig};
+use anyhow::{Context, Result};
 
+#[path = "boot/llm_factory.rs"]
+mod llm_factory;
 #[path = "boot/local_memory.rs"]
 mod local_memory;
 #[path = "boot/workstation.rs"]
 mod workstation;
 
+pub(crate) use llm_factory::ProductLlmClientFactory;
+
+use crate::SecretStore;
+#[cfg(test)]
+use crate::apply_profile_to_config;
 use crate::paths::{HostStorePaths, SystemStorePaths};
-use crate::{SecretStore, apply_profile_to_config};
 
 pub(crate) struct SessionDefaults {
     pub process: AgentProcessConfig,
@@ -44,259 +51,6 @@ pub struct HostBootConfig {
     saved_grant_store_path: Option<std::path::PathBuf>,
     cow_runtime: Option<crate::CowHostRuntime>,
     reified_mounts: Option<crate::ReifiedMountManager>,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct ProductLlmClientFactory {
-    credentials_dir: std::path::PathBuf,
-    managed_auth: Option<std::path::PathBuf>,
-    _installation_access: Option<Arc<crate::installation::InstallationAccess>>,
-}
-
-impl ProductLlmClientFactory {
-    pub(crate) fn new(
-        credentials_dir: std::path::PathBuf,
-        managed_auth: Option<std::path::PathBuf>,
-    ) -> Self {
-        Self {
-            credentials_dir,
-            managed_auth,
-            _installation_access: None,
-        }
-    }
-}
-
-struct UnconfiguredLlmProvider;
-
-#[async_trait::async_trait]
-impl LlmProvider for UnconfiguredLlmProvider {
-    async fn generate(&mut self, _request: GenerationRequest) -> Result<GenerationResponse> {
-        bail!("no Connection Service profile selected")
-    }
-
-    async fn chat(&mut self, _system: Option<&str>, _user: &str) -> Result<String> {
-        bail!("no Connection Service profile selected")
-    }
-
-    async fn generate_stream(
-        &mut self,
-        _request: GenerationRequest,
-    ) -> Result<tokio::sync::mpsc::Receiver<StreamChunk>> {
-        bail!("no Connection Service profile selected")
-    }
-
-    fn provider_name(&self) -> &'static str {
-        "unconfigured"
-    }
-}
-
-impl ProductLlmClientFactory {
-    pub(crate) fn resolve(
-        &self,
-        base_config: &Config,
-        selected_profile: Option<&str>,
-        connections: &ConnectionsFile,
-    ) -> Result<LlmClient> {
-        let Some(selected_profile) = selected_profile else {
-            return Ok(LlmClient::new(UnconfiguredLlmProvider));
-        };
-        let mut core_config = base_config.clone();
-        let secret_store = SecretStore::from_directory(&self.credentials_dir)?;
-        let resolved = apply_profile_to_config(
-            connections,
-            Some(selected_profile),
-            &secret_store,
-            &mut core_config,
-        )?;
-        let mut config = core_config.to_provider_config()?;
-        config.chatgpt_auth_storage_path = self.managed_auth.clone();
-        if resolved.credential_kind != alan_service_manager::CredentialKind::SecretString {
-            config.credential_id = resolved.credential_id;
-        }
-        LlmClient::from_config(config).context("failed to create Root Agent LLM connection")
-    }
-}
-
-impl LlmClientFactory for ProductLlmClientFactory {
-    fn managed_auth_path(&self) -> Option<std::path::PathBuf> {
-        self.managed_auth.clone()
-    }
-
-    fn quota_credential(
-        &self,
-        profile: &str,
-        connections: &ConnectionsFile,
-    ) -> Result<Option<String>> {
-        let resolved = connections.resolve_profile(Some(profile))?;
-        if resolved.credential_kind == alan_service_manager::CredentialKind::SecretString
-            && let Some(id) = resolved.credential_id
-        {
-            return SecretStore::from_directory(&self.credentials_dir)?.load(&id);
-        }
-        Ok(None)
-    }
-
-    fn create(
-        &self,
-        base_config: &Config,
-        selected_profile: Option<&str>,
-        connections: &ConnectionsFile,
-    ) -> Result<LlmClient> {
-        let client = self.resolve(base_config, selected_profile, connections)?;
-        let Some(profile_id) = selected_profile else {
-            return Ok(client);
-        };
-        let resolved = connections.resolve_profile(Some(profile_id))?;
-        if resolved.credential_kind != alan_service_manager::CredentialKind::SecretString {
-            return Ok(client);
-        }
-        let credential_id = resolved.credential_id;
-        let initial_secret = match credential_id.as_deref() {
-            Some(id) => SecretStore::from_directory(&self.credentials_dir)?.load(id)?,
-            None => None,
-        };
-        let provider_name = client.provider_name();
-        let generation = client.supports_generation();
-        let evaluation = client.supports_choice_evaluation();
-        Ok(LlmClient::new(LiveSecretProvider {
-            factory: self.clone(),
-            base_config: base_config.clone(),
-            profile_id: profile_id.to_string(),
-            credential_id,
-            connections: connections.clone(),
-            provider_name,
-            generation,
-            evaluation,
-            decisions: client.supports_decisions(),
-            calibration: client.decision_calibration(),
-            cached: Some(CachedSecretClient {
-                secret: initial_secret,
-                client,
-            }),
-        }))
-    }
-}
-
-struct CachedSecretClient {
-    secret: Option<String>,
-    client: LlmClient,
-}
-
-// Keep Process profile settings fixed while checking the owning Host credential store at
-// each request boundary. Reuse the built `LlmClient` (and its underlying HTTP client/pool)
-// across requests while the resolved secret is unchanged; invalidate immediately on rotation
-// or revocation. In-flight requests retain their original authorization.
-struct LiveSecretProvider {
-    factory: ProductLlmClientFactory,
-    base_config: Config,
-    profile_id: String,
-    credential_id: Option<String>,
-    connections: ConnectionsFile,
-    provider_name: &'static str,
-    generation: bool,
-    evaluation: bool,
-    decisions: bool,
-    calibration: Option<alan_llm::CalibrationKind>,
-    cached: Option<CachedSecretClient>,
-}
-
-impl LiveSecretProvider {
-    fn client_mut(&mut self) -> Result<&mut LlmClient> {
-        let current_secret = match self.credential_id.as_deref() {
-            Some(id) => SecretStore::from_directory(&self.factory.credentials_dir)?.load(id)?,
-            None => None,
-        };
-        let cache_hit = self
-            .cached
-            .as_ref()
-            .is_some_and(|cached| cached.secret == current_secret);
-        if !cache_hit {
-            self.cached = None;
-            let client = self.factory.resolve(
-                &self.base_config,
-                Some(&self.profile_id),
-                &self.connections,
-            )?;
-            self.cached = Some(CachedSecretClient {
-                secret: current_secret,
-                client,
-            });
-        }
-        Ok(&mut self
-            .cached
-            .as_mut()
-            .context("cached LLM client initialized")?
-            .client)
-    }
-}
-
-#[async_trait::async_trait]
-impl LlmProvider for LiveSecretProvider {
-    fn supports_generation(&self) -> bool {
-        self.generation
-    }
-    fn supports_choice_evaluation(&self) -> bool {
-        self.evaluation
-    }
-    fn supports_decisions(&self) -> bool {
-        self.decisions
-    }
-    fn decision_calibration(&self) -> Option<alan_llm::CalibrationKind> {
-        self.calibration
-    }
-    async fn decide(
-        &mut self,
-        request: alan_llm::DecisionRequest,
-    ) -> Result<alan_llm::DecisionResponse> {
-        self.client_mut()?.decide(request).await
-    }
-    async fn evaluate_choice(
-        &mut self,
-        request: alan_llm::ChoiceEvaluationRequest,
-    ) -> Result<alan_llm::ChoiceEvaluationResponse> {
-        self.client_mut()?.evaluate_choice(request).await
-    }
-
-    async fn generate(&mut self, request: GenerationRequest) -> Result<GenerationResponse> {
-        self.client_mut()?.generate(request).await
-    }
-
-    async fn chat(&mut self, system: Option<&str>, user: &str) -> Result<String> {
-        self.client_mut()?.chat(system, user).await
-    }
-
-    async fn generate_stream(
-        &mut self,
-        request: GenerationRequest,
-    ) -> Result<tokio::sync::mpsc::Receiver<StreamChunk>> {
-        self.client_mut()?.generate_stream(request).await
-    }
-
-    fn provider_name(&self) -> &'static str {
-        self.provider_name
-    }
-
-    fn account_identity(&self) -> Option<&str> {
-        self.cached
-            .as_ref()
-            .and_then(|cached| cached.client.account_identity())
-    }
-
-    async fn model_catalog(&self) -> Result<Option<Vec<alan_llm::ProviderModel>>> {
-        let current_secret = match self.credential_id.as_deref() {
-            Some(id) => SecretStore::from_directory(&self.factory.credentials_dir)?.load(id)?,
-            None => None,
-        };
-        if let Some(cached) = self.cached.as_ref()
-            && cached.secret == current_secret
-        {
-            return cached.client.model_catalog().await;
-        }
-        let client =
-            self.factory
-                .resolve(&self.base_config, Some(&self.profile_id), &self.connections)?;
-        client.model_catalog().await
-    }
 }
 
 impl HostBootConfig {

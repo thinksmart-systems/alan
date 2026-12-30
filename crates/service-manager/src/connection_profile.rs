@@ -50,40 +50,14 @@ impl ConnectionStoreBindings {
         store.write_roles(&roles)
     }
 
-    /// Remove an account after deleting its unshared Host credential.
-    /// A failed deletion leaves the directory metadata available for retry.
+    /// Remove an account after deleting its unshared Host credentials (including any
+    /// unshared optional billing credential). A failed deletion leaves metadata intact.
     pub fn remove_account(
         &self,
         id: &str,
-        delete_credential: impl FnOnce(&str, &ConnectionCredential) -> anyhow::Result<()>,
+        delete_credential: impl FnMut(&str, &ConnectionCredential) -> anyhow::Result<()>,
     ) -> anyhow::Result<bool> {
-        let store = crate::connection::store::ConnectionStore::root_for(&self.metadata_path)?;
-        let _lock = lock_metadata(&self.metadata_path)?;
-        let previous = store.load_aggregate_locked()?;
-        let mut next = previous.clone();
-        let account = next
-            .profiles
-            .remove(id)
-            .with_context(|| format!("Unknown account `{id}`"))?;
-        if next.default_profile.as_deref() == Some(id) {
-            next.default_profile = None;
-        }
-        let mut removed_credential = false;
-        if let Some(credential_id) = account.credential_id.as_deref()
-            && !next
-                .profiles
-                .values()
-                .any(|profile| profile.credential_id.as_deref() == Some(credential_id))
-        {
-            let credential = next
-                .credentials
-                .remove(credential_id)
-                .context("account credential metadata is missing")?;
-            delete_credential(credential_id, &credential)?;
-            removed_credential = true;
-        }
-        store.save_aggregate(&next, &previous, false)?;
-        Ok(removed_credential)
+        crate::connection::billing::remove_account_impl(self, id, delete_credential)
     }
 
     /// Edit durable pool affinity as one locked read-modify-write.
@@ -785,6 +759,17 @@ pub fn validate_profile_settings(
             "unsupported auth_mode `{auth_mode}` (expected `none` or `api_key`)"
         );
     }
+    if let Some(billing_id) =
+        settings.get(crate::connection::billing::BILLING_CREDENTIAL_ID_SETTING)
+    {
+        let trimmed = billing_id.trim();
+        anyhow::ensure!(
+            !trimmed.is_empty()
+                && trimmed.len() <= 128
+                && sanitize_identifier(trimmed).as_deref() == Some(trimmed),
+            "invalid billing_credential_id"
+        );
+    }
     for key in descriptor.required_settings {
         let value = settings
             .get(*key)
@@ -808,7 +793,7 @@ pub fn validate_profile_settings(
         if !allowed_keys.contains(key.as_str())
             && !matches!(
                 key.as_str(),
-                "preset" | "driver" | "custom_headers" | "auth_mode"
+                "preset" | "driver" | "custom_headers" | "auth_mode" | "billing_credential_id"
             )
         {
             anyhow::bail!(

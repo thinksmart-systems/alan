@@ -258,7 +258,32 @@ impl Generation {
         }
         *s = to;
         self.version.fetch_add(1, Ordering::Relaxed);
+        drop(s);
+        if to.is_terminal() {
+            self.report_settled_usage(to);
+        }
         true
+    }
+
+    fn report_settled_usage(&self, status: GenStatus) {
+        if status == GenStatus::Rejected {
+            return;
+        }
+        let account = self
+            .provenance()
+            .map(|provenance| provenance.actual_account)
+            .or_else(|| self.account.clone());
+        let Some(account) = account.filter(|name| !name.is_empty()) else {
+            return;
+        };
+        if self.shared.account(&account).is_none() && !self.shared.is_snapshot_account(&account) {
+            return;
+        }
+        if let Some(usage) = self.token_usage() {
+            self.shared.quota_sync.record_usage(&account, &usage);
+        } else if status == GenStatus::Done {
+            self.shared.quota_sync.mark_turn_completed(&account);
+        }
     }
 
     /// Claim the single initial transition out of `Open`.

@@ -542,15 +542,17 @@ impl ConnectionService {
                 model,
                 published.as_ref(),
             );
-            if let Ok(client) =
-                registry
-                    .factory
-                    .create(&registry.base_config, Some(profile_id), &routed)
-                && client.account_identity()
-                    == registry
-                        .published_accounts
-                        .get(profile_id)
-                        .map(String::as_str)
+            let sink = project::make_quota_sink(&registry.llmfs, profile_id);
+            if let Ok(client) = registry.factory.create_with_quota_sink(
+                &registry.base_config,
+                Some(profile_id),
+                &routed,
+                Some(sink),
+            ) && client.account_identity()
+                == registry
+                    .published_accounts
+                    .get(profile_id)
+                    .map(String::as_str)
             {
                 let live_models = registry.llmfs.connection_models(profile_id);
                 project::project_models(
