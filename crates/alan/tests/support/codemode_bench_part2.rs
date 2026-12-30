@@ -40,8 +40,12 @@ pub async fn s06_import_graph_hub_service_map(
         }));
     "#;
     let mut b = BaselineRunner::new(ctx);
+    // Wave 1: independent discovery across /mnt/project/src and /mnt/catalog.
     b.next_wave();
     let files = b.glob_paths("**/*.rs", "/mnt/project/src").await;
+    let cat = b.list_names("/mnt/catalog").await;
+    assert!(cat.iter().any(|n| n == "services.json"));
+    // Wave 2: read all discovered Rust sources and services.json in parallel.
     b.next_wave();
     let mut fan_in: BTreeMap<String, usize> = BTreeMap::new();
     let mut mod_svc: BTreeMap<String, String> = BTreeMap::new();
@@ -67,10 +71,6 @@ pub async fn s06_import_graph_hub_service_map(
     let mut hubs: Vec<(String, usize)> = fan_in.into_iter().collect();
     hubs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     hubs.truncate(3);
-    b.next_wave();
-    let cat = b.list_names("/mnt/catalog").await;
-    assert!(cat.iter().any(|n| n == "services.json"));
-    b.next_wave();
     let svc_doc = b.read_json("/mnt/catalog/services.json").await;
     let svc_map: BTreeMap<&str, &str> = svc_doc["services"]
         .as_array()
@@ -146,16 +146,20 @@ pub async fn s07_branch_merge_readiness_gates(
         }
     }
     open.sort_by(|a, b| a["branch"].as_str().cmp(&b["branch"].as_str()));
+    // Wave 3: fetch each open branch's diff.json and rollout_ref in parallel (both known from meta.json).
     b.next_wave();
     let mut diffs = Vec::new();
+    let mut rollouts = Vec::new();
     for m in &open {
         let br = m["branch"].as_str().expect("br");
         diffs.push(b.read_json(&format!("/mnt/branch/{br}/diff.json")).await);
+        rollouts.push(b.read_json(m["rollout_ref"].as_str().expect("ref")).await);
     }
+    // Wave 4: inspect all diff-touched source files in parallel and evaluate merge gates.
     b.next_wave();
-    let mut no_blocker = Vec::new();
+    let mut ready = Vec::new();
     let mut blocked = Vec::new();
-    for (m, d) in open.iter().zip(&diffs) {
+    for ((m, d), r) in open.iter().zip(&diffs).zip(&rollouts) {
         let mut has_blocker = false;
         for f in d["files"].as_array().expect("files") {
             let text = b.read_text(f.as_str().expect("f")).await;
@@ -165,15 +169,7 @@ pub async fn s07_branch_merge_readiness_gates(
         }
         if has_blocker {
             blocked.push(json!({ "branch": m["branch"], "reason": "blocker_todo" }));
-        } else {
-            no_blocker.push(m.clone());
-        }
-    }
-    b.next_wave();
-    let mut ready = Vec::new();
-    for m in no_blocker {
-        let r = b.read_json(m["rollout_ref"].as_str().expect("ref")).await;
-        if r["tests_passed"].as_bool() == Some(true) {
+        } else if r["tests_passed"].as_bool() == Some(true) {
             ready.push(Value::String(m["branch"].as_str().expect("br").to_string()));
         } else {
             blocked.push(json!({ "branch": m["branch"], "reason": "tests_failed" }));
@@ -214,10 +210,13 @@ pub async fn s08_security_todo_incident_join(ctx: &ToolContext, cm: &CodemodeToo
         }).sort((a, b) => a.ticket.localeCompare(b.ticket));
     "#;
     let mut b = BaselineRunner::new(ctx);
+    // Wave 1: independent grep for security TODOs and directory listing of incidents.
     b.next_wave();
     let hits = b
         .grep_matches(r"TODO\(security\)", "/mnt/project/src")
         .await;
+    let inc_files = b.list_names("/mnt/workstation/incidents").await;
+    // Wave 2: read matched source files and all incident JSON files in parallel.
     b.next_wave();
     let mut first_fns = Vec::new();
     for h in &hits {
@@ -233,9 +232,6 @@ pub async fn s08_security_todo_incident_join(ctx: &ToolContext, cm: &CodemodeToo
             .unwrap_or_default();
         first_fns.push(fn_name);
     }
-    b.next_wave();
-    let inc_files = b.list_names("/mnt/workstation/incidents").await;
-    b.next_wave();
     let mut by_ticket: BTreeMap<String, Value> = BTreeMap::new();
     for f in inc_files {
         let inc = b
@@ -302,8 +298,21 @@ pub async fn s09_fileserver_mount_coverage_audit(
         }));
     "#;
     let mut b = BaselineRunner::new(ctx);
+    // Wave 1: independent reads/listings across catalog summary, installed packages, and /mnt.
     b.next_wave();
     let summary = b.read_json("/mnt/catalog/summary.json").await;
+    let installed: BTreeSet<String> = b
+        .list_names("/mnt/package/installed")
+        .await
+        .into_iter()
+        .collect();
+    let live_mounts: BTreeSet<String> = b
+        .list_names("/mnt")
+        .await
+        .into_iter()
+        .map(|n| format!("/mnt/{n}"))
+        .collect();
+    // Wave 2: read catalog fileservers_doc and packages_doc in parallel.
     b.next_wave();
     let fs_doc = b
         .read_json(summary["fileservers_doc"].as_str().expect("fs"))
@@ -317,12 +326,6 @@ pub async fn s09_fileserver_mount_coverage_audit(
         .iter()
         .map(|f| f["id"].as_str().expect("id").to_string())
         .collect();
-    b.next_wave();
-    let installed: BTreeSet<String> = b
-        .list_names("/mnt/package/installed")
-        .await
-        .into_iter()
-        .collect();
     let mut fs_ids: Vec<String> = pkg_doc["packages"]
         .as_array()
         .expect("pkgs")
@@ -332,6 +335,7 @@ pub async fn s09_fileserver_mount_coverage_audit(
         .filter(|id| installed.contains(id))
         .collect();
     fs_ids.sort();
+    // Wave 3: read manifests for matched installed fileserver packages in parallel.
     b.next_wave();
     let mut manifests = Vec::new();
     for id in &fs_ids {
@@ -340,13 +344,6 @@ pub async fn s09_fileserver_mount_coverage_audit(
                 .await,
         );
     }
-    b.next_wave();
-    let live_mounts: BTreeSet<String> = b
-        .list_names("/mnt")
-        .await
-        .into_iter()
-        .map(|n| format!("/mnt/{n}"))
-        .collect();
     let out: Vec<Value> = manifests
         .into_iter()
         .map(|m| {
@@ -409,12 +406,16 @@ pub async fn s10_release_readiness_scorecard(ctx: &ToolContext, cm: &CodemodeToo
         };
     "#;
     let mut b = BaselineRunner::new(ctx);
+    // Wave 1: independent root status, roadmap, and package lock reads.
     b.next_wave();
     let ws_status = b.read_json("/mnt/workstation/status.json").await;
+    let roadmap = b.read_text("/mnt/workstation/notes/roadmap.md").await;
+    let lock = b.read_json("/mnt/package/lock.json").await;
     let rel_branch = ws_status["release_branch"].as_str().expect("rel");
     let active_proj = ws_status["active_project"].as_str().expect("proj");
     let met_idx = ws_status["metrics_index"].as_str().expect("met");
     let cat_idx = ws_status["catalog_index"].as_str().expect("cat");
+    // Wave 2: branch metadata, project Cargo.toml, metrics index, and catalog index.
     b.next_wave();
     let br_meta = b
         .read_json(&format!("/mnt/branch/{rel_branch}/meta.json"))
@@ -422,6 +423,7 @@ pub async fn s10_release_readiness_scorecard(ctx: &ToolContext, cm: &CodemodeToo
     let cargo = b.read_text(&format!("{active_proj}/Cargo.toml")).await;
     let met_sum = b.read_json(met_idx).await;
     let cat_sum = b.read_json(cat_idx).await;
+    // Wave 3: branch diff, rollouts directory listing, and workstreams document.
     b.next_wave();
     let diff = b
         .read_json(&format!(
@@ -434,6 +436,7 @@ pub async fn s10_release_readiness_scorecard(ctx: &ToolContext, cm: &CodemodeToo
     let ws_doc = b
         .read_json(cat_sum["workstreams_doc"].as_str().expect("wsdoc"))
         .await;
+    // Wave 4: rollout JSONs and diff-touched source files in parallel.
     b.next_wave();
     let mut passed = 0usize;
     for name in &rollout_names {
@@ -449,9 +452,6 @@ pub async fn s10_release_readiness_scorecard(ctx: &ToolContext, cm: &CodemodeToo
             touched_clean = false;
         }
     }
-    b.next_wave();
-    let roadmap = b.read_text("/mnt/workstation/notes/roadmap.md").await;
-    let lock = b.read_json("/mnt/package/lock.json").await;
     let checked = roadmap.lines().filter(|l| l.starts_with("- [x]")).count();
     let open_ws = ws_doc["workstreams"]
         .as_array()

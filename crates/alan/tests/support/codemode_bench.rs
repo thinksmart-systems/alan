@@ -72,12 +72,19 @@ impl<'a> BaselineRunner<'a> {
     }
 
     async fn call(&mut self, tool: &dyn Tool, args: Value) -> Value {
+        let request_bytes = serde_json::to_vec(&json!({
+            "name": tool.name(),
+            "arguments": &args,
+        }))
+        .expect("serialize request")
+        .len();
         let result = tool
             .execute(args, self.ctx)
             .await
             .expect("baseline tool call succeeded");
         self.calls += 1;
-        self.tape_bytes += serde_json::to_vec(&result).expect("serialize result").len();
+        let response_bytes = serde_json::to_vec(&result).expect("serialize result").len();
+        self.tape_bytes += request_bytes + response_bytes;
         result
     }
 
@@ -176,8 +183,15 @@ pub(super) async fn eval_scenario(
     let (baseline_answer, baseline_turns, baseline_calls, baseline_tape_bytes) = baseline;
 
     let started = Instant::now();
+    let codemode_args = json!({ "code": js_code });
+    let codemode_request_bytes = serde_json::to_vec(&json!({
+        "name": codemode.name(),
+        "arguments": &codemode_args,
+    }))
+    .expect("encode codemode request")
+    .len();
     let envelope = codemode
-        .execute(json!({ "code": js_code }), ctx)
+        .execute(codemode_args, ctx)
         .await
         .expect("codemode tool execute");
     let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -186,9 +200,10 @@ pub(super) async fn eval_scenario(
         envelope["success"], true,
         "scenario `{id}` codemode failed: {envelope}"
     );
-    let codemode_tape_bytes = serde_json::to_vec(&envelope)
+    let codemode_response_bytes = serde_json::to_vec(&envelope)
         .expect("encode envelope")
         .len();
+    let codemode_tape_bytes = codemode_request_bytes + codemode_response_bytes;
     let treatment_answer = envelope["value"].clone();
     let parity_ok = treatment_answer == baseline_answer;
     assert_eq!(
@@ -330,18 +345,21 @@ async fn s01_catalog_repo_manifest_audit(ctx: &ToolContext, cm: &CodemodeTool) -
     let repos_doc = b.read_json("/mnt/catalog/repos.json").await;
     let repos = repos_doc["repos"].as_array().expect("repos").clone();
     b.next_wave();
+    let mut statuses = Vec::new();
     for r in &repos {
         let _ = b
             .list_names(r["mount_path"].as_str().expect("mount_path"))
             .await;
+        statuses.push(
+            b.read_json(r["status_path"].as_str().expect("status_path"))
+                .await,
+        );
     }
     b.next_wave();
     let mut out = Vec::new();
-    for r in &repos {
+    for (r, st) in repos.iter().zip(statuses) {
         let mount = r["mount_path"].as_str().expect("mount_path");
-        let status_path = r["status_path"].as_str().expect("status_path");
         let cargo = b.read_text(&format!("{mount}/Cargo.toml")).await;
-        let st = b.read_json(status_path).await;
         out.push(json!({
             "repo": r["name"].as_str().expect("name"),
             "edition": extract_toml_str(&cargo, "edition").unwrap_or_default(),
@@ -557,6 +575,7 @@ async fn s04_metrics_rollout_error_correlation(
     let mut b = BaselineRunner::new(ctx);
     b.next_wave();
     let summary = b.read_json("/mnt/metrics/summary.json").await;
+    let ws_doc = b.read_json("/mnt/catalog/workstreams.json").await;
     let dir = summary["rollouts_dir"].as_str().expect("rollouts_dir");
     b.next_wave();
     let names = b.list_names(dir).await;
@@ -580,8 +599,6 @@ async fn s04_metrics_rollout_error_correlation(
     for r in &failed {
         incs.push(b.read_json(r["incident_ref"].as_str().expect("ref")).await);
     }
-    b.next_wave();
-    let ws_doc = b.read_json("/mnt/catalog/workstreams.json").await;
     let ws_map: BTreeMap<&str, &str> = ws_doc["workstreams"]
         .as_array()
         .expect("ws")

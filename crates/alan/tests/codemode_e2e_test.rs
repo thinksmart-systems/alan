@@ -465,15 +465,15 @@ async fn codemode_ab_benchmark_over_multi_tree_ap_namespace() {
         "all 10 benchmark scenarios must achieve exact answer parity"
     );
     assert!(
-        report.turn_reduction_pct >= 75.0,
-        "expected overall turn reduction >= 75%, got {:.1}% ({} -> {})",
+        report.turn_reduction_pct >= 70.0,
+        "expected overall turn reduction >= 70% against optimal parallel waves, got {:.1}% ({} -> {})",
         report.turn_reduction_pct,
         report.total_baseline_turns,
         report.total_codemode_turns
     );
     assert!(
         report.byte_reduction_pct >= 65.0,
-        "expected overall Tape byte reduction >= 65%, got {:.1}% ({} -> {})",
+        "expected overall request+response Tape byte reduction >= 65%, got {:.1}% ({} -> {})",
         report.byte_reduction_pct,
         report.total_baseline_bytes,
         report.total_codemode_bytes
