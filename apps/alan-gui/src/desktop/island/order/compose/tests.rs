@@ -447,15 +447,29 @@ fn rust_methods_survive_restart_hold_their_revision_and_revoke_all_dependent_use
             "combined":{"input":"list","output":"int","body":{"pipe":[{"call":"keep"},{"call":"step"}]}}
         },"examples":[{"run":"step","input":0,"want":0}],"run":"combined"})).unwrap();
         assert!(!p.definitions.contains_key("keep"));
-        library.prepare(&mut p, false);
+        library.hydrate(&mut p);
         p.build().unwrap();
-        assert!(p.retains(&helper));
-        p.check().unwrap();
+        library.check_candidate(&p).unwrap();
+        assert!(!p.retains(&helper));
         p
     };
     let first = author(2, &lib);
-    lib.bind(personal::MONITOR, first.clone(), false).unwrap();
-    lib.bind(personal::SEARCH, first, true).unwrap();
+    lib.bind(personal::MONITOR, first, false).unwrap();
+    let full = lib.resolve(personal::MONITOR).unwrap();
+    assert!(full.retains(&helper));
+    lib.bind(personal::SEARCH, full, true).unwrap();
+    let mut copy: Program = serde_json::from_value(json!({
+        "run":"step","definitions":{"step":{"input":"int","output":"int",
+        "body":{"rust":"fn apply(_: &str)->String{1.to_string()}"}}},
+        "examples":[{"run":"step","input":0,"want":1}]
+    }))
+    .unwrap();
+    copy.build().unwrap();
+    lib.check_candidate(&copy).unwrap();
+    let mut trial = lib.clone();
+    assert_eq!(trial.bind("other", copy.clone(), false), Err("example"));
+    trial.bind("other", copy.clone(), true).unwrap();
+    assert_eq!(trial.resolve("other").unwrap(), copy);
     let old = open().methods(Some(lib.clone())).unwrap();
     assert_eq!(old, open());
     assert!(serde_json::to_vec(&old.rules.library).unwrap().len() > 128 * 1024);

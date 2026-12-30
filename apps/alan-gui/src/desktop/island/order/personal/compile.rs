@@ -28,15 +28,14 @@ pub(super) fn controls(
         if busy.get() {
             return view().child(caption("Building Rust and checking examples…"));
         }
-        // Reuse named dependencies and retained examples from this editor's
-        // base. Binding rechecks the same context before adoption.
-        current.rules.library.prepare(&mut program, false);
+        // Never add shared definitions or examples to the candidate itself.
+        current.rules.library.hydrate(&mut program);
         if let Some((s, p)) = built.get()
             && s == text
         {
             program = p;
         }
-        if let Ok(catalog) = program.check() {
+        if let Ok(catalog) = current.rules.library.check_candidate(&program) {
             let details = catalog
                 .iter()
                 .filter_map(|(n, v)| {
@@ -51,6 +50,7 @@ pub(super) fn controls(
                     .child(mono_small(details).selectable(true)),
             );
         }
+        let context = current.clone();
         view().child(button_sized(
             "Build Rust and check examples",
             Tone::Plain,
@@ -62,12 +62,13 @@ pub(super) fn controls(
                 busy.set(true);
                 message.set(String::new());
                 let mut p = program.clone();
+                let lib = context.rules.library.clone();
                 let original = text.clone();
                 editor.run(|| {
                     drop(spawn(async move {
                         let result = blocking(move || {
                             p.build()?;
-                            p.check().map_err(str::to_owned)?;
+                            lib.check_candidate(&p).map_err(str::to_owned)?;
                             Ok::<_, String>(p)
                         })
                         .await;

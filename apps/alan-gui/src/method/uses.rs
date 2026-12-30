@@ -87,7 +87,16 @@ impl Library {
         self.links.remove(site);
         self.compact();
     }
-    pub fn prepare(&self, p: &mut Program, pin: bool) {
+    // Before a destination is chosen, a build may be valid as a standalone
+    // copy or as a shared edit. Only bind checks the selected context.
+    pub fn check_candidate(&self, p: &Program) -> Result<BTreeMap<String, Value>, &'static str> {
+        p.check().or_else(|_| {
+            let mut shared = p.clone();
+            self.prepare(&mut shared, false);
+            shared.check()
+        })
+    }
+    fn prepare(&self, p: &mut Program, pin: bool) {
         if !pin && let Some(base) = &self.source {
             p.extend_from(base);
         }
