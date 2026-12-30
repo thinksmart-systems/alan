@@ -530,3 +530,117 @@ fn expired_passive_windows_are_filtered_and_chatgpt_workplace_code_is_critical()
         "{detail}"
     );
 }
+
+#[test]
+fn expanded_account_detail_scrolls_to_reveal_trailing_rows_on_short_terminals() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let render = |app: &FileBackedApp, width: u16, height: u16| -> String {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| super::super::routing_flow::draw(frame, app))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let now = super::super::quota_view::unix_now();
+    let overview = super::RoutingOverview {
+        accounts: vec![super::RoutingAccount {
+            id: "openrouter-main".into(),
+            provider: "openrouter".into(),
+            model: Some("anthropic/claude-sonnet-4".into()),
+            models: vec!["anthropic/claude-sonnet-4".into()],
+            calibrated: false,
+            has_billing_key: true,
+            quota: Some(json!({
+                "preset": "openrouter",
+                "captured_at_unix": now - 60,
+                "availability": "reported",
+                "source": "active_api",
+                "balance": {"kind": "reported", "amount": 42.5, "currency": "USD"},
+                "balances": [
+                    {"scope": "account", "currency": "USD", "remaining": 42.5, "limit": 100.0, "used": 57.5},
+                    {"scope": "api_key", "currency": "USD", "remaining": 15.0, "limit": 20.0, "used": 5.0}
+                ],
+                "windows": [
+                    {"id": "5h", "label": "5-hour rolling", "unit": "percent", "limit": 100.0, "used": 35.0, "remaining": 65.0, "window_secs": 18000, "resets_at_unix": now + 3600},
+                    {"id": "7d", "label": "7-day rolling", "unit": "percent", "limit": 100.0, "used": 20.0, "remaining": 80.0, "window_secs": 604800, "resets_at_unix": now + 86400}
+                ],
+                "reported_spend": {"currency": "USD", "daily": 1.25, "weekly": 8.40, "monthly": 24.10},
+                "meta": {
+                    "plan": "pro",
+                    "console_url": "https://openrouter.ai/settings/credits"
+                },
+                "local_usage": {
+                    "updated_at_unix": now,
+                    "today": {"requests": 12, "input_tokens": 48000, "output_tokens": 9200, "cached_tokens": 0, "known_cost_usd": 0.14},
+                    "last_7d": {"requests": 94, "input_tokens": 390000, "output_tokens": 71000, "cached_tokens": 0},
+                    "last_30d": {"requests": 310, "input_tokens": 1250000, "output_tokens": 230000, "cached_tokens": 0}
+                }
+            })),
+            cooldown: Some(json!({"active": false})),
+        }],
+        ..Default::default()
+    };
+
+    let mut app = FileBackedApp::new("/agent/1".into());
+    app.routing_flow.available = true;
+    app.handle_command("/routing");
+    assert!(app.routing_flow.apply(
+        1,
+        Ok(super::RoutingResult {
+            overview,
+            notice: None,
+        }),
+    ));
+    // Open the Account detail page.
+    app.routing_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+    let top_screen = render(&app, 80, 10);
+    assert!(
+        top_screen.contains("details 1-"),
+        "overflowing details must show scroll range indicator:\n{top_screen}"
+    );
+    assert!(
+        !top_screen.contains("https://openrouter.ai/settings/credits"),
+        "console URL should initially be below the fold on 10-row terminal:\n{top_screen}"
+    );
+
+    // Scroll down with PageDown/j until trailing console & cooldown rows are visible.
+    for _ in 0..4 {
+        app.routing_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        let _ = render(&app, 80, 10);
+    }
+    let bottom_screen = render(&app, 80, 10);
+    assert!(
+        bottom_screen.contains("https://openrouter.ai/settings/credits"),
+        "scrolling down must reveal console URL:\n{bottom_screen}"
+    );
+    assert!(
+        bottom_screen.contains("Cooldown"),
+        "scrolling down must reveal trailing cooldown row:\n{bottom_screen}"
+    );
+
+    // Scroll back up to the top with PageUp.
+    for _ in 0..4 {
+        app.routing_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        let _ = render(&app, 80, 10);
+    }
+    let top_again = render(&app, 80, 10);
+    assert!(
+        top_again.contains("details 1-"),
+        "scrolling back up must return to top:\n{top_again}"
+    );
+}

@@ -44,14 +44,9 @@ pub async fn run_account_set_billing_key(account_id: &str, api_key_stdin: bool) 
     };
     anyhow::ensure!(!key.trim().is_empty(), "Billing API key must not be empty.");
 
-    let had_existing = profile.billing_credential_id().is_some();
-    let billing_id = match profile.billing_credential_id() {
-        Some(existing) => validated_profile_id(existing)?,
-        None => default_billing_credential_id(&account_id)?,
-    };
-
     let host = HostStorePaths::detect()?;
     let secrets = SecretStore::from_directory(&host.credentials)?;
+    let billing_id = allocate_unused_billing_credential_id(&account_id, &connections, &secrets)?;
     secrets
         .save(&billing_id, key.trim())
         .map_err(|_| anyhow::anyhow!("failed to store billing key in Host SecretStore"))?;
@@ -63,9 +58,7 @@ pub async fn run_account_set_billing_key(account_id: &str, api_key_stdin: bool) 
     {
         Ok(orphaned) => orphaned,
         Err(error) => {
-            if !had_existing {
-                let _ = secrets.delete(&billing_id);
-            }
+            let _ = secrets.delete(&billing_id);
             return Err(error).with_context(|| {
                 format!(
                     "persist billing_credential_id for {}",
@@ -74,7 +67,9 @@ pub async fn run_account_set_billing_key(account_id: &str, api_key_stdin: bool) 
             });
         }
     };
-    if let Some(old_id) = orphaned {
+    if let Some(old_id) = orphaned
+        && !connections.credentials.contains_key(&old_id)
+    {
         let _ = secrets.delete(&old_id);
     }
 
@@ -88,6 +83,42 @@ pub async fn run_account_set_billing_key(account_id: &str, api_key_stdin: bool) 
         display_identifier(&account_id)
     );
     Ok(())
+}
+
+fn allocate_unused_billing_credential_id(
+    account_id: &str,
+    connections: &alan_service_manager::ConnectionsFile,
+    secrets: &SecretStore,
+) -> Result<String> {
+    let base = default_billing_credential_id(account_id)?;
+    let is_taken = |candidate: &str| -> Result<bool> {
+        if connections.credentials.contains_key(candidate)
+            || connections.profiles.values().any(|profile| {
+                profile.credential_id.as_deref() == Some(candidate)
+                    || profile.billing_credential_id() == Some(candidate)
+            })
+        {
+            return Ok(true);
+        }
+        secrets
+            .load(candidate)
+            .map(|entry| entry.is_some())
+            .map_err(|_| anyhow::anyhow!("inspect Host SecretStore for billing key collision"))
+    };
+
+    if !is_taken(&base)? {
+        return Ok(base);
+    }
+    for suffix in 2u32..=10_000 {
+        let candidate = format!("{base}-{suffix}");
+        if validated_profile_id(&candidate).is_ok() && !is_taken(&candidate)? {
+            return Ok(candidate);
+        }
+    }
+    anyhow::bail!(
+        "could not allocate an unused billing credential id for {}",
+        display_identifier(account_id)
+    )
 }
 
 /// Execute `alan account clear-billing-key <account>`.

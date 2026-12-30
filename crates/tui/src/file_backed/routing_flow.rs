@@ -1,5 +1,6 @@
 //! Host-adapted provider routing controls and the interactive /routing modal.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -156,6 +157,8 @@ pub(super) struct RoutingFlowState {
     bg_generation: u64,
     bg_request: Option<RoutingControl>,
     bg_refreshing: bool,
+    detail_scroll: usize,
+    detail_max_scroll: Cell<Option<usize>>,
     feedback: Option<(String, bool)>,
 }
 
@@ -175,9 +178,32 @@ impl RoutingFlowState {
         self.bg_refreshing = false;
     }
 
+    fn reset_detail_scroll(&mut self) {
+        self.detail_scroll = 0;
+        self.detail_max_scroll.set(None);
+    }
+
+    fn scroll_details(&mut self, delta: isize) {
+        let bound = self.detail_max_scroll.get();
+        let current = match bound {
+            Some(max) => self.detail_scroll.min(max),
+            None => self.detail_scroll,
+        };
+        let next = if delta >= 0 {
+            current.saturating_add(delta.unsigned_abs())
+        } else {
+            current.saturating_sub(delta.unsigned_abs())
+        };
+        self.detail_scroll = match bound {
+            Some(max) => next.min(max),
+            None => next,
+        };
+    }
+
     fn back(&mut self) {
         self.pages.pop();
         self.feedback = None;
+        self.reset_detail_scroll();
         if self.pages.is_empty() {
             self.auto_swr_pending = false;
             self.bg_generation += 1;
@@ -440,6 +466,7 @@ impl RoutingFlowState {
             let section = section.cycle(matches!(key.code, KeyCode::BackTab | KeyCode::Left));
             self.pages[0] = (Page::Section(section), 0);
             self.feedback = None;
+            self.reset_detail_scroll();
             return;
         }
 
@@ -457,11 +484,18 @@ impl RoutingFlowState {
                     };
                 }
             }
+            KeyCode::PageDown => self.scroll_details(5),
+            KeyCode::PageUp => self.scroll_details(-5),
+            KeyCode::Char('j') if key.modifiers.is_empty() => self.scroll_details(1),
+            KeyCode::Char('k') if key.modifiers.is_empty() => self.scroll_details(-1),
             KeyCode::Enter => {
                 if let Some(entry) = entries.into_iter().nth(index) {
                     self.feedback = None;
                     match entry.action {
-                        EntryAction::Open(page) => self.pages.push((page, 0)),
+                        EntryAction::Open(page) => {
+                            self.reset_detail_scroll();
+                            self.pages.push((page, 0));
+                        }
                         EntryAction::Request(control) => self.begin(control),
                         EntryAction::Back => self.back(),
                     }
@@ -598,6 +632,7 @@ impl FileBackedApp {
         self.completion = None;
         self.routing_flow.overview = None;
         self.routing_flow.auto_swr_pending = name == "quota";
+        self.routing_flow.reset_detail_scroll();
         self.routing_flow.pages = vec![(Page::Section(section), 0)];
         self.routing_flow.begin(RoutingControl::Overview);
     }
@@ -721,7 +756,7 @@ pub(super) fn draw_inline_frame(
     })
 }
 
-fn draw(frame: &mut Frame<'_>, app: &FileBackedApp) {
+pub(super) fn draw(frame: &mut Frame<'_>, app: &FileBackedApp) {
     let flow = &app.routing_flow;
     let Some((page, selected)) = flow.pages.last() else {
         return;
@@ -738,7 +773,7 @@ fn draw(frame: &mut Frame<'_>, app: &FileBackedApp) {
         ),
         Page::Account(id) => (
             format!("Routing  /  Accounts  /  {}", safe(id)),
-            detail_hint,
+            "↑↓ action  ·  PgUp/PgDn/j/k scroll  ·  r refresh  ·  Enter select  ·  Esc back",
         ),
         Page::Role(role) => (
             format!("Routing  /  Roles  /  {}", role.as_str()),
@@ -807,11 +842,32 @@ fn draw(frame: &mut Frame<'_>, app: &FileBackedApp) {
         } else {
             flow.entries(page)
         };
-        let top = details
-            .len()
-            .min(room.saturating_sub(usize::from(!entries.is_empty())));
-        lines.extend(details.into_iter().take(top));
-        menu_lines(entries, *selected, width, room.saturating_sub(top), theme)
+        let max_top = room.saturating_sub(usize::from(!entries.is_empty()));
+        let total = details.len();
+        if total > max_top && max_top >= 2 {
+            let visible = max_top - 1;
+            let max_scroll = total.saturating_sub(visible);
+            flow.detail_max_scroll.set(Some(max_scroll));
+            let offset = flow.detail_scroll.min(max_scroll);
+            let end = (offset + visible).min(total);
+            lines.extend(details.into_iter().skip(offset).take(visible));
+            let range = format!("details {}-{end}/{total} (PgUp/PgDn or j/k)", offset + 1);
+            lines.push(Line::styled(range, theme.muted_style()));
+            menu_lines(
+                entries,
+                *selected,
+                width,
+                room.saturating_sub(max_top),
+                theme,
+            )
+        } else {
+            let max_scroll = total.saturating_sub(max_top);
+            flow.detail_max_scroll.set(Some(max_scroll));
+            let offset = flow.detail_scroll.min(max_scroll);
+            let top = total.min(max_top);
+            lines.extend(details.into_iter().skip(offset).take(top));
+            menu_lines(entries, *selected, width, room.saturating_sub(top), theme)
+        }
     };
     lines.extend(body);
     frame.render_widget(Paragraph::new(lines), area);

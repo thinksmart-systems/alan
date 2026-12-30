@@ -381,3 +381,74 @@ fn billing_key_set_clear_origin_guard_and_remove_cleanup_protect_secrets() {
     assert_eq!(secrets.load("openai-official").unwrap(), None);
     assert_eq!(secrets.load("billing-openai-official").unwrap(), None);
 }
+
+#[test]
+fn set_billing_key_avoids_colliding_with_existing_inference_credential_and_rotates_atomically() {
+    let (_temp, home, xdg, connections) = fixture();
+    let data = detected_data_dir(&home, &xdg);
+    let host = alan_os_host::HostStorePaths::from_data_dir(&data).unwrap();
+    let secrets = alan_os_host::SecretStore::from_directory(&host.credentials).unwrap();
+
+    // Existing inference account whose credential_id is `billing-work`, plus account `work`.
+    ok(
+        &home,
+        &xdg,
+        &["account", "add", "openai", "--account", "billing-work"],
+    );
+    ok(
+        &home,
+        &xdg,
+        &["account", "add", "openai", "--account", "work"],
+    );
+    secrets
+        .save("billing-work", "sk-inference-keep-me")
+        .unwrap();
+    secrets.save("work", "sk-work-inference").unwrap();
+
+    // Setting a billing key on `work` must NOT overwrite `billing-work`!
+    let set_out = alan_with_stdin(
+        &home,
+        &xdg,
+        &["account", "set-billing-key", "work", "--api-key-stdin"],
+        "sk-admin-first-key\n",
+    );
+    assert!(
+        set_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&set_out.stderr)
+    );
+    assert_eq!(
+        secrets.load("billing-work").unwrap().as_deref(),
+        Some("sk-inference-keep-me"),
+        "existing inference credential named `billing-work` must never be overwritten"
+    );
+    assert_eq!(
+        secrets.load("billing-work-2").unwrap().as_deref(),
+        Some("sk-admin-first-key")
+    );
+    let work_toml = std::fs::read_to_string(connections.join("accounts/work.toml")).unwrap();
+    assert!(work_toml.contains("billing_credential_id = \"billing-work-2\""));
+
+    // Rotating the billing key allocates a fresh ID, swaps metadata, cleans up old billing secret,
+    // and keeps the colliding inference credential intact.
+    let rotate_out = alan_with_stdin(
+        &home,
+        &xdg,
+        &["account", "set-billing-key", "work", "--api-key-stdin"],
+        "sk-admin-rotated-key\n",
+    );
+    assert!(
+        rotate_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&rotate_out.stderr)
+    );
+    assert_eq!(
+        secrets.load("billing-work").unwrap().as_deref(),
+        Some("sk-inference-keep-me")
+    );
+    assert_eq!(secrets.load("billing-work-2").unwrap(), None);
+    assert_eq!(
+        secrets.load("billing-work-3").unwrap().as_deref(),
+        Some("sk-admin-rotated-key")
+    );
+}
