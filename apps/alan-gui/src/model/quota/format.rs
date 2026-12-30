@@ -159,6 +159,9 @@ pub fn format_quota_brief(quota: &Value, now_unix: i64) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(title_case_plan);
+    let is_available = meta
+        .and_then(|m| m.get("is_available"))
+        .and_then(Value::as_bool);
     let detail_code = meta
         .and_then(|m| m.get("detail_code"))
         .and_then(Value::as_str)
@@ -297,7 +300,7 @@ pub fn format_quota_brief(quota: &Value, now_unix: i64) -> Option<String> {
             && is_limit_error_code(code)
         {
             parts.push("Limit reached".to_string());
-        } else if availability == "unavailable" {
+        } else if is_available == Some(false) || availability == "unavailable" {
             parts.push("Quota unavailable".to_string());
         } else if plan.is_none()
             && (source == Some("unsupported")

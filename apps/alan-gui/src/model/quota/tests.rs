@@ -701,6 +701,113 @@ fn merge_live_and_cached_preserves_fresher_active_balance_while_retaining_newer_
     assert_eq!(fail_card.availability, "unavailable");
     assert!(fail_card.balances.is_empty());
     assert_eq!(fail_card.tone, QuotaTone::Alert);
+
+    // After a newer active CLI refresh (is_available = true), a later passive refusal
+    // recorded on the live Host snapshot must survive the merge so Inspector surfaces
+    // the refusal rather than keeping stale `is_available = true`.
+    let live_with_refusal = json!({
+        "preset": "openrouter",
+        "source": "active_api",
+        "availability": "reported",
+        "captured_at_unix": NOW - 2,
+        "active_captured_at_unix": NOW - 300,
+        "balance": { "kind": "reported", "amount": 50.0, "currency": "USD" },
+        "windows": [],
+        "meta": {
+            "is_available": false,
+            "detail_code": "rate_limited"
+        }
+    });
+    let cached_available = json!({
+        "preset": "openrouter",
+        "source": "active_api",
+        "availability": "reported",
+        "captured_at_unix": NOW - 10,
+        "active_captured_at_unix": NOW - 10,
+        "balance": { "kind": "reported", "amount": 41.20, "currency": "USD" },
+        "balances": [
+            { "scope": "account", "currency": "USD", "remaining": 41.20, "limit": 100.0, "used": 58.80 }
+        ],
+        "windows": [],
+        "meta": {
+            "is_available": true,
+            "detail_code": "key_scope_only"
+        }
+    });
+    let merged_refusal = merge_live_and_cached_quota(&live_with_refusal, &cached_available, NOW);
+    let refusal_card = QuotaCardModel::from_parts(
+        "openrouter-main".into(),
+        &merged_refusal,
+        &Value::Null,
+        None,
+        false,
+        false,
+        NOW,
+    );
+    assert_eq!(refusal_card.balances[0].primary_value, "$41.20 left");
+    assert_eq!(refusal_card.tone, QuotaTone::Alert);
+    assert_eq!(
+        refusal_card.detail_note.as_deref(),
+        Some("Upstream rate limit reached.")
+    );
+
+    // Passive 402 refusal (is_available = false without detail_code) must also surface
+    // over a cached neutral capability note such as `key_scope_only`.
+    let live_402 = json!({
+        "preset": "openrouter",
+        "source": "active_api",
+        "availability": "reported",
+        "captured_at_unix": NOW - 2,
+        "active_captured_at_unix": NOW - 300,
+        "balance": { "kind": "reported", "amount": 50.0, "currency": "USD" },
+        "windows": [],
+        "meta": {
+            "is_available": false,
+            "detail_code": "key_scope_only"
+        }
+    });
+    let merged_402 = merge_live_and_cached_quota(&live_402, &cached_available, NOW);
+    let card_402 = QuotaCardModel::from_parts(
+        "openrouter-main".into(),
+        &merged_402,
+        &Value::Null,
+        None,
+        false,
+        false,
+        NOW,
+    );
+    assert_eq!(card_402.tone, QuotaTone::Alert);
+    assert_eq!(
+        card_402.detail_note.as_deref(),
+        Some("Account balance unavailable for requests.")
+    );
+
+    // An older live refusal must NOT overwrite a newer cached active probe that recovered.
+    let older_live_refusal = json!({
+        "preset": "openrouter",
+        "source": "active_api",
+        "availability": "reported",
+        "captured_at_unix": NOW - 30,
+        "active_captured_at_unix": NOW - 300,
+        "balance": { "kind": "reported", "amount": 0.0, "currency": "USD" },
+        "windows": [],
+        "meta": {
+            "is_available": false,
+            "detail_code": "credit_exhausted"
+        }
+    });
+    let merged_recovered = merge_live_and_cached_quota(&older_live_refusal, &cached_available, NOW);
+    let recovered_card = QuotaCardModel::from_parts(
+        "openrouter-main".into(),
+        &merged_recovered,
+        &Value::Null,
+        None,
+        false,
+        false,
+        NOW,
+    );
+    assert_eq!(recovered_card.tone, QuotaTone::Neutral);
+    assert_eq!(merged_recovered["meta"]["is_available"], Value::Bool(true));
 }
 
 #[test]

@@ -625,17 +625,21 @@ fn build_detail_note(
     has_billing_key: bool,
     has_upstream_data: bool,
 ) -> (Option<String>, QuotaTone) {
-    if let Some(code) = detail_code
-        && let Some((msg, tone)) =
-            detail_code_explanation(code, supports_billing_key, has_billing_key)
+    let code_explanation = detail_code
+        .and_then(|code| detail_code_explanation(code, supports_billing_key, has_billing_key));
+    if let Some((msg, tone)) = &code_explanation
+        && *tone != QuotaTone::Neutral
     {
-        return (Some(msg), tone);
+        return (Some(msg.clone()), *tone);
     }
     if is_available == Some(false) {
         return (
             Some("Account balance unavailable for requests.".into()),
             QuotaTone::Alert,
         );
+    }
+    if let Some((msg, tone)) = code_explanation {
+        return (Some(msg), tone);
     }
     if availability == "unavailable" {
         return (
@@ -693,9 +697,21 @@ fn raw_captured_at(body: &Value) -> Option<i64> {
         .filter(|&ts| ts > 0)
 }
 
+fn is_active_capability_detail_code(code: &str) -> bool {
+    matches!(
+        code.trim(),
+        "key_scope_only"
+            | "no_provider_api"
+            | "passive_headers_only"
+            | "public_free_tier"
+            | "billing_scope_unavailable"
+    )
+}
+
 /// Merge a live `/mnt/llm` quota snapshot with a cached CLI-refreshed snapshot
 /// by comparing active capture timestamps for active fields while retaining
-/// newer non-expired passive response-header windows and fresher local usage.
+/// newer non-expired passive response-header windows, passive refusal metadata,
+/// and fresher local usage.
 pub(crate) fn merge_live_and_cached_quota(live: &Value, cached: &Value, now_unix: i64) -> Value {
     let Some(live_body) = unwrap_quota_body(live) else {
         return cached.clone();
@@ -706,8 +722,8 @@ pub(crate) fn merge_live_and_cached_quota(live: &Value, cached: &Value, now_unix
 
     let live_active = effective_active_captured_at(live_body);
     let cached_active = effective_active_captured_at(cached_body);
-    let live_ts = raw_captured_at(live_body);
-    let cached_ts = raw_captured_at(cached_body);
+    let live_ts = raw_captured_at(live_body).max(live_active);
+    let cached_ts = raw_captured_at(cached_body).max(cached_active);
 
     let cached_wins_active = match (cached_active, live_active) {
         (Some(c), Some(l)) => c > l || (c == l && cached_ts > live_ts),
@@ -716,10 +732,22 @@ pub(crate) fn merge_live_and_cached_quota(live: &Value, cached: &Value, now_unix
         (None, None) => cached_ts > live_ts,
     };
 
-    let (mut merged, other, base_ts, other_ts) = if cached_wins_active {
-        (cached_body.clone(), live_body, cached_ts, live_ts)
+    let (mut merged, other, base_ts, other_ts, other_active) = if cached_wins_active {
+        (
+            cached_body.clone(),
+            live_body,
+            cached_ts,
+            live_ts,
+            live_active,
+        )
     } else {
-        (live_body.clone(), cached_body, live_ts, cached_ts)
+        (
+            live_body.clone(),
+            cached_body,
+            live_ts,
+            cached_ts,
+            cached_active,
+        )
     };
 
     if let Some(base_obj) = merged.as_object_mut() {
@@ -734,7 +762,8 @@ pub(crate) fn merge_live_and_cached_quota(live: &Value, cached: &Value, now_unix
                     .and_then(Value::as_i64)
                     .is_none_or(|ts| ts > now_unix)
         });
-        let other_is_newer_passive = other_ts > base_ts;
+        let other_is_newer_passive = other_ts > base_ts
+            || (other_ts.is_some() && other_ts == base_ts && other_active < other_ts);
         let mut added_passive_metric = false;
         if let Some(other_windows) = other.get("windows").and_then(Value::as_array) {
             for incoming in other_windows {
@@ -792,6 +821,19 @@ pub(crate) fn merge_live_and_cached_quota(live: &Value, cached: &Value, now_unix
                     && let Some(val) = other_meta.get(key)
                 {
                     meta.insert(key.into(), val.clone());
+                }
+            }
+            if other_is_newer_passive {
+                if other_meta.get("is_available") == Some(&Value::Bool(false)) {
+                    meta.insert("is_available".into(), Value::Bool(false));
+                }
+                if let Some(code) = other_meta
+                    .get("detail_code")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty() && !is_active_capability_detail_code(c))
+                {
+                    meta.insert("detail_code".into(), Value::String(code.to_string()));
                 }
             }
             if !meta.is_empty() {
