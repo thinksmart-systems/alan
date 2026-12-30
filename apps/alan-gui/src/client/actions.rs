@@ -363,7 +363,7 @@ impl Session {
             .await
             .unwrap_or_default();
         let total = ids.len();
-        ids.drain(..total.saturating_sub(MAX_ACTIONS));
+        ids.drain(..total.saturating_sub(LIVE_RECEIPTS));
         let mut out = Vec::with_capacity(ids.len());
         for (id, _) in ids {
             let base = format!("{agent}/actions/{id}");

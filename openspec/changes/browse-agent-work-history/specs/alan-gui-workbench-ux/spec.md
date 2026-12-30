@@ -14,3 +14,14 @@ The desktop SHALL link committed Chat messages to the corresponding unfiltered T
 #### Scenario: Reader returns
 - **WHEN** the reader inspects another Agent and returns
 - **THEN** the initial Agent retains its Tape selection, filter and reading position separately from Chat
+
+### Requirement: Retained history beyond live previews
+The desktop SHALL make earlier retained Tape records, messages and action receipts browsable and searchable through the same scoped Session independently of live preview budgets. It SHALL distinguish a captured range from new work, absent matches and unavailable sources.
+
+#### Scenario: A reader follows work beyond the live window
+- **WHEN** a reader opens history after more than 200 messages, 200 frames and 40 receipts
+- **THEN** bounded pages can reach the first retained message and receipt without retargeting the composer or materializing the full transcript in the view
+
+#### Scenario: Find an older result
+- **WHEN** the reader searches for text outside the visible range
+- **THEN** records from earlier ranges can match and carry a source offset or receipt ID, and a previously pinned excerpt is preserved for explicit comparison

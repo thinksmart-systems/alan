@@ -21,7 +21,7 @@ use tokio::net::UnixStream;
 
 use crate::discovery::{Candidate, inspect_live, socket_path};
 use crate::model::{
-    ActionReceipt, Activity, BranchInfo, Budget, FsEntry, FsPreview, MAX_ACTIONS, MAX_MESSAGES,
+    ActionReceipt, Activity, BranchInfo, Budget, FsEntry, FsPreview, LIVE_RECEIPTS, LIVE_RECORDS,
     Message, MountedGrantRef, PendingRequest, PlanStep, PoolLiveStatus, ProcessNode, RouteEdge,
     RoutingEvent, RuntimeNotice, TapeFrame, TurnTelemetry, Usage, build_turn_telemetry,
     grant_record_matches, parse_branch_record, parse_budget, parse_llm_events, parse_notice,
@@ -176,8 +176,8 @@ impl Session {
         let routes = self.routes().await;
         let branches = self.branches().await;
         let (llm_summary, pool_statuses, llm_events) = self.llm_routing().await;
-        let (mut messages, tape_inputs) = crate::model::tape_with_ids(&tape, MAX_MESSAGES);
-        let tape_frames = parse_tape_frames(&tape, MAX_MESSAGES);
+        let (mut messages, tape_inputs) = crate::model::tape_with_ids(&tape, LIVE_RECORDS);
+        let tape_frames = parse_tape_frames(&tape, LIVE_RECORDS);
         let (mut actions, action_count) = self.actions(agent, &mut completed, &mut messages).await;
         tag_current_turn_actions(&mut actions, &tape, &events);
         let (requests, requests_complete) = self.pending_requests(agent).await;
@@ -654,7 +654,7 @@ impl Session {
     }
 
     /// Directory entries like `a0, a1 …` sorted numerically.
-    async fn numbered(&self, dir: &str, prefix: char) -> Option<Vec<(String, u64)>> {
+    pub(crate) async fn numbered(&self, dir: &str, prefix: char) -> Option<Vec<(String, u64)>> {
         let mut ids: Vec<(String, u64)> = self
             .shell
             .ls(dir)

@@ -875,6 +875,7 @@ mod tests;
 #[cfg(test)]
 mod async_scan_tests {
     use super::*;
+    use nsh_ui_sdk::AgentCoreHarness;
     use std::sync::{Arc, Barrier};
 
     fn fake_candidate(boot_id: &str) -> Candidate {
@@ -894,8 +895,7 @@ mod async_scan_tests {
 
     #[test]
     fn late_host_attach_preserves_focus_and_reuses_the_same_connection() {
-        let (mut harness, store) =
-            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        let (mut harness, store) = AgentCoreHarness::mount_with(|| (view(), Store::new()));
         harness.with_agent(move |_| {
             store.attach_live_host(false, || Err(crate::discovery::Rejection::Missing));
             assert!(store.instances.with_untracked(Vec::is_empty));
@@ -903,11 +903,17 @@ mod async_scan_tests {
             store.open_tile(crate::desktop::Target::Namespace("active".into()), false);
             store.draft.set("unsent".into());
             let original = store.desktop.active_id().unwrap();
-            let mut candidate = fake_candidate("late");
-            candidate.runtime_dir = crate::discovery::canonical_runtime_dir().unwrap();
+            let (mut bridge, mut intents) = Bridge::recording();
+            bridge.inspect_canonical = || {
+                let mut candidate = fake_candidate("late");
+                candidate.runtime_dir = crate::discovery::canonical_runtime_dir().unwrap();
+                Ok(candidate)
+            };
+            store.bridge.replace(Some(bridge));
             store.open_agents_monitor();
-            store.attach_live_host(false, || Ok(candidate));
+            assert!(matches!(intents.try_recv(), Ok(Intent::Attach { .. })));
             store.open_agents_monitor();
+            assert!(intents.try_recv().is_err());
             assert!(store.desktop.monitor_open());
             store.close_monitor();
             assert!(!store.desktop.monitor_open());
@@ -924,8 +930,7 @@ mod async_scan_tests {
     fn async_scan_updates_candidates_and_discards_stale_generations() {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
         let _guard = rt.enter();
-        let (mut harness, store) =
-            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        let (mut harness, store) = AgentCoreHarness::mount_with(|| (view(), Store::new()));
         let release_stale = Arc::new(Barrier::new(2));
         let stale_barrier = Arc::clone(&release_stale);
 
@@ -980,8 +985,7 @@ mod async_scan_tests {
 
     #[test]
     fn composer_typing_guard_expires_after_one_second() {
-        let (mut harness, store) =
-            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        let (mut harness, store) = AgentCoreHarness::mount_with(|| (view(), Store::new()));
         harness.with_agent(move |_| {
             assert!(!store.composer_typing_guarded());
             store.mark_composer_typing();

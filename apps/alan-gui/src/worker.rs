@@ -62,6 +62,7 @@ pub enum Intent {
         operation: Control,
     },
     InspectTape {
+        request: crate::desktop::records::Request,
         key: Key,
         path: String,
         reply: tokio::sync::oneshot::Sender<crate::desktop::records::ResultPage>,
@@ -205,6 +206,8 @@ pub enum Update {
 }
 
 pub struct Bridge {
+    // A recording bridge must never discover or attach the developer's Host.
+    pub(crate) inspect_canonical: fn() -> Result<Candidate, crate::discovery::Rejection>,
     intents: mpsc::UnboundedSender<Intent>,
 }
 
@@ -212,7 +215,13 @@ impl Bridge {
     #[cfg(test)]
     pub(crate) fn recording() -> (Self, mpsc::UnboundedReceiver<Intent>) {
         let (intents, rx) = mpsc::unbounded_channel();
-        (Self { intents }, rx)
+        (
+            Self {
+                intents,
+                inspect_canonical: || Err(crate::discovery::Rejection::Missing),
+            },
+            rx,
+        )
     }
     /// Start the worker thread; updates arrive on the returned receiver.
     pub fn start() -> (Self, mpsc::UnboundedReceiver<Update>) {
@@ -230,7 +239,13 @@ impl Bridge {
         {
             tracing::error!(error = %err, "failed to spawn worker thread");
         }
-        (Self { intents: intent_tx }, update_rx)
+        (
+            Self {
+                intents: intent_tx,
+                inspect_canonical: crate::discovery::inspect_canonical,
+            },
+            update_rx,
+        )
     }
     pub fn send(&self, intent: Intent) {
         let _ = self.try_send(intent);
@@ -573,10 +588,10 @@ async fn refresh_loop(
                             let _ = reply.send(agents);
                         });
                     }
-                    Intent::InspectTape { path, reply, .. } => {
+                    Intent::InspectTape { request, path, reply, .. } => {
                         let session=session.clone();
                         observers.spawn(async move {
-                            let _=reply.send(crate::desktop::records::read(&session,&path).await);
+                            let _=reply.send(crate::desktop::records::read(&session,&path,request).await);
                         });
                     }
                     Intent::Namespace { path, reply, .. } => {

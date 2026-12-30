@@ -4,10 +4,9 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-/// Upper bound on transcript messages kept per instance (tail of the Tape).
-pub const MAX_MESSAGES: usize = 200;
-/// Upper bound on Action receipts kept per instance.
-pub const MAX_ACTIONS: usize = 40;
+/// Live viewport budgets. Retained history is paged from the same AgentFS files.
+pub const LIVE_RECORDS: usize = 200;
+pub const LIVE_RECEIPTS: usize = 40;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Role {
@@ -226,6 +225,20 @@ pub fn tag_current_turn_actions(
     }
 }
 
+fn tail<T>(iter: impl Iterator<Item = T>, limit: usize) -> Vec<T> {
+    let mut rows = std::collections::VecDeque::new();
+    for row in iter {
+        if limit == 0 {
+            continue;
+        }
+        if rows.len() == limit {
+            rows.pop_front();
+        }
+        rows.push_back(row);
+    }
+    rows.into()
+}
+
 /// Tail of the Tape's JSONL messages, ignoring other record kinds.
 pub fn parse_tape(bytes: &[u8], limit: usize) -> Vec<Message> {
     tape_with_ids(bytes, limit).0
@@ -234,7 +247,7 @@ pub fn parse_tape(bytes: &[u8], limit: usize) -> Vec<Message> {
 pub(crate) fn tape_with_ids(bytes: &[u8], limit: usize) -> (Vec<Message>, Vec<String>) {
     let mut ids = Vec::new();
     let text = String::from_utf8_lossy(bytes);
-    let mut messages: Vec<Message> = text
+    let messages = text
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .enumerate()
@@ -263,10 +276,8 @@ pub(crate) fn tape_with_ids(bytes: &[u8], limit: usize) -> (Vec<Message>, Vec<St
                 role,
                 text: content.to_owned(),
             })
-        })
-        .collect();
-    messages.drain(..messages.len().saturating_sub(limit));
-    (messages, ids)
+        });
+    (tail(messages, limit), ids)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -309,7 +320,7 @@ pub struct TapeFrame {
 pub fn parse_tape_frames(bytes: &[u8], limit: usize) -> Vec<TapeFrame> {
     let text = String::from_utf8_lossy(bytes);
     let mut inputs = 0;
-    let mut frames: Vec<TapeFrame> = text
+    let frames = text
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .enumerate()
@@ -385,11 +396,8 @@ pub fn parse_tape_frames(bytes: &[u8], limit: usize) -> Vec<TapeFrame> {
                 is_command,
                 rollback_turns: None,
             }
-        })
-        .collect();
-    if frames.len() > limit {
-        frames.drain(..frames.len() - limit);
-    }
+        });
+    let mut frames = tail(frames, limit);
     // Compute turns required to roll back to each checkpoint (after) or input (inclusive).
     let mut input_turns_after = 0usize;
     let mut removed = 0usize;
