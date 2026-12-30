@@ -33,7 +33,7 @@ fn background_process_reveal_reuses_the_tile_and_refuses_a_stale_choice() {
         i.snap.processes.push(child.clone());
         other.snap.processes.push(child);
         store.instances.set(vec![i, other]);
-        store.open_agent("first".into(), "/agent/8".into(), false);
+        store.open_agent("first".into(), "/agent/8".into());
         let find = |boot: &str| {
             items(store)
                 .into_iter()

@@ -5,6 +5,7 @@ Changing keyboard focus replaces an already live conversation with a short peer 
 ## What Changes
 
 - Share each Host attachment and keep an event and output subscription per open Agent identity, including offscreen tiles.
+- Reopen the existing editor for a Host and Agent, including when Root resolves to a concrete process.
 - Retain each tile's reading surface, draft and stream. Separate presentation from the single active input and control owner.
 - Share the new conversation layout across draft and live empty tiles. Keep session-specific actions explicit.
 

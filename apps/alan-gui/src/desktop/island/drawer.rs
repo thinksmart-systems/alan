@@ -611,6 +611,7 @@ mod tests {
             agent_path: "/agent/1".into(),
             path_badge: "root".into(),
             title: "Root".into(),
+            named: false,
             source,
             state,
             evidence: Default::default(),

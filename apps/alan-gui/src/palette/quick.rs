@@ -41,8 +41,9 @@ impl Command {
             }
             Namespace(_) | OpenMountPicker | ToggleMountFinder => (5, "Files & namespace"),
             Attach(_) | CopyAttach | Scan => (6, "Hosts & terminals"),
-            AnotherView | Stage(_) | Diff(_) | ToggleDesktop | AgentsMonitor | Quartermaster
-            | Memory => (7, "View"),
+            Stage(_) | Diff(_) | ToggleDesktop | AgentsMonitor | Quartermaster | Memory => {
+                (7, "View")
+            }
             Models | Accounts | Pools | OpenSettings | CheckUpdates | SetTheme(_) | Stop => {
                 (8, "System")
             }
@@ -247,7 +248,7 @@ fn quick_open_starts_with_other_work_and_keeps_headers_out_of_keyboard_order() {
         store
             .instances
             .set(vec![mock_live_instance("a", "/agent/8", "/agent/8")]);
-        store.open_agent("a".into(), "/agent/8".into(), false);
+        store.open_agent("a".into(), "/agent/8".into());
         store.new_view();
         store.quick("");
         let found = items(store);

@@ -130,7 +130,6 @@ pub enum Command {
     NewView,
     NewAgent,
     Independent,
-    AnotherView,
 
     ToggleDesktop,
     AgentsMonitor,
@@ -331,11 +330,6 @@ pub fn items(store: Store) -> Vec<Item> {
             label: "Start independent instance".into(),
             hint: crate::host_runner::Posture::Governed.label().into(),
             command: Command::Independent,
-        });
-        desktop.push(Item {
-            label: "Another view of this Agent".into(),
-            hint: pid,
-            command: Command::AnotherView,
         });
     }
     out.append(&mut desktop);
@@ -570,11 +564,6 @@ pub(crate) fn run(store: Store, command: &Command) {
         Command::Independent => store.independent(None),
         Command::NewView => store.new_view(),
         Command::NewAgent => store.delegate(),
-        Command::AnotherView => {
-            if let Some(i) = store.focused() {
-                store.open_agent(i.key().into(), i.agent_path(), true);
-            }
-        }
         Command::ToggleDesktop => store.toggle_desktop(),
         Command::AgentsMonitor => store.open_agents_monitor(),
         Command::Quartermaster => store.open_quartermaster(),

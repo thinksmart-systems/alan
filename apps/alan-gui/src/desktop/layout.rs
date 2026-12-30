@@ -120,7 +120,10 @@ impl Board {
         let id = self
             .tiles
             .iter()
-            .find(|t| (!another || target == Target::Monitor) && t.target == target)
+            .find(|t| {
+                (!another || matches!(target, Target::Monitor | Target::Agent(..)))
+                    && t.target == target
+            })
             .map(|t| t.id)
             .unwrap_or_else(|| {
                 self.serial += 1;
@@ -157,18 +160,13 @@ impl Board {
                     }
                     self.preferred(&target, Some(spare))
                 });
-                let model = self
-                    .tiles
-                    .iter()
-                    .find(|t| matches!(target, Target::Agent(..)) && t.target == target)
-                    .and_then(|t| t.model.clone());
                 self.tiles.insert(
                     index,
                     Tile {
                         id,
                         target,
                         diff_file: None,
-                        model,
+                        model: None,
                         hidden: false,
                         starting: false,
                         recovery_copy: false,
@@ -183,6 +181,36 @@ impl Board {
             });
         self.select(id);
         id
+    }
+    // A launching draft, project or Root alias can resolve after Monitor
+    // already opened this process. Keep the selected editor and its geometry.
+    pub(super) fn coalesce_agent(&mut self, target: &Target) {
+        if !matches!(target, Target::Agent(..)) {
+            return;
+        }
+        let Some(keep) = self
+            .tiles
+            .iter()
+            .filter(|t| &t.target == target)
+            .max_by_key(|t| (Some(t.id) == self.active, !t.hidden))
+            .map(|t| t.id)
+        else {
+            return;
+        };
+        let mut preview = None;
+        let mut model = None;
+        self.tiles.retain_mut(|t| {
+            if &t.target != target || t.id == keep {
+                return true;
+            }
+            preview = preview.take().or_else(|| t.launch_preview.take());
+            model = model.take().or_else(|| t.model.take());
+            false
+        });
+        if let Some(t) = self.tiles.iter_mut().find(|t| t.id == keep) {
+            t.launch_preview = t.launch_preview.take().or(preview);
+            t.model = t.model.take().or(model);
+        }
     }
     pub fn select(&mut self, id: Id) {
         if let Some(tile) = self.tiles.iter_mut().find(|t| t.id == id) {
@@ -577,12 +605,37 @@ mod tests {
         };
         b.tiles[1].model = Some(choice.clone());
         let copy = b.open(agent("two"), true);
+        assert_eq!(copy, second);
         assert_eq!(b.tile(copy).unwrap().model, Some(choice));
         assert!(b.tile(first).unwrap().model.is_none());
         b.dismiss(copy, true);
-        assert_eq!(b.active, Some(second));
-        assert_eq!(b.tiles.len(), 2);
+        assert_eq!(b.active, Some(first));
+        assert_eq!(b.tiles.len(), 1);
     }
+    #[test]
+    fn resolving_a_launch_or_root_alias_keeps_the_active_tile_and_model() {
+        let mut board = Board::default();
+        let pid = agent("a");
+        let first = board.open(pid.clone(), false);
+        let other = board.open(agent("b"), false);
+        let alias = board.open(Target::Project("work".into()), false);
+        board.select(first);
+        let tile = board.tiles.iter_mut().find(|t| t.id == alias).unwrap();
+        tile.target = pid.clone();
+        tile.launch_preview = Some("starting".into());
+        tile.model = Some(crate::submissions::Selection {
+            target: "pools/dev".into(),
+            effort: None,
+        });
+        board.coalesce_agent(&pid);
+        assert_eq!(board.active, Some(first));
+        assert!(board.tile(alias).is_none());
+        assert!(board.tile(other).is_some());
+        let kept = board.tile(first).unwrap();
+        assert!(kept.model.is_some());
+        assert_eq!(kept.launch_preview.as_deref(), Some("starting"));
+    }
+
     #[test]
     fn map_tracks_resizing_reorder_and_viewport_clamping() {
         let mut b = Board::default();

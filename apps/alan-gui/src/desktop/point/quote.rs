@@ -25,7 +25,7 @@ fn excerpt(id: Id, start: Option<u32>, text: &str) -> Option<Choice> {
 }
 
 pub(in crate::desktop) fn area(store: Store, id: Id, content: View) -> View {
-    // This state is local to the mounted copy, including duplicate views.
+    // Selection is local to this mounted tile.
     let pending = stored(None::<Choice>);
     content
         .selectable(true)

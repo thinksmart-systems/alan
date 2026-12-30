@@ -11,7 +11,9 @@ use nsh_ui_sdk::{ButtonParts, DisclosureParts, StatusParts, use_part};
 
 fn request_source(store: Store, att: &Attention) -> String {
     let name = store.instances.with(|list| {
-        crate::desktop::agents_monitor::project_agents(list)
+        store
+            .desktop
+            .agent_rows(list)
             .into_iter()
             .find(|e| e.instance_key == att.key && e.agent_path == att.agent)
             .map(|e| {

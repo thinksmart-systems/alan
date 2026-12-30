@@ -15,6 +15,33 @@ pub(super) struct Frame {
     pub offset: u64,
 }
 
+pub(super) fn input_title(messages: &[crate::model::Message]) -> Option<String> {
+    use crate::model::Role;
+    messages
+        .iter()
+        .find(|m| matches!(m.role, Role::User | Role::Command))
+        .map(|m| crate::state::preview(&m.text, 52).replace('\n', " "))
+}
+
+impl Desktop {
+    // The peer summary only carries the tail. It cannot name an open
+    // conversation from the first message of that moving window.
+    pub(super) fn agent_rows(self, instances: &[Instance]) -> Vec<agents_monitor::AgentEntry> {
+        let mut rows = agents_monitor::project_agents(instances);
+        self.frames.with(|frames| {
+            for row in rows.iter_mut().filter(|r| !r.named) {
+                let target = Target::Agent(row.instance_key.clone(), row.agent_path.clone());
+                if let Some(snap) = frames.get(&target).and_then(|f| f.snap.as_deref())
+                    && let Some(topic) = input_title(&snap.messages)
+                {
+                    row.title = topic;
+                }
+            }
+        });
+        rows
+    }
+}
+
 fn open(store: Store) -> Vec<Target> {
     store.desktop.board.with(|b| {
         store.instances.with(|instances| {
@@ -230,6 +257,56 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn monitor_title_uses_the_open_agent_frame_while_peer_evidence_advances() {
+        let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        h.with_agent(move |_| {
+            let mut i =
+                crate::agent_bridge::tests::mock_live_instance("host", "/agent/8", "/agent/8");
+            let path = "/agent/9";
+            let target = Target::Agent("host".into(), path.into());
+            let messages = |s| {
+                crate::model::parse_tape(
+                    serde_json::json!({"kind":"message","role":"user","content":s})
+                        .to_string()
+                        .as_bytes(),
+                    100,
+                )
+            };
+            i.snap.processes.push(crate::model::ProcessNode {
+                pid: 9,
+                agent_path: path.into(),
+                parent_pid: None,
+                title: "Agent".into(),
+                status: "running".into(),
+            });
+            i.snap.peers.push(crate::client::Peer {
+                path: path.into(),
+                messages: messages("later task"),
+                ..Default::default()
+            });
+            store.sync_feeds(vec![target]);
+            let snap = Snapshot {
+                agent: path.into(),
+                messages: messages("original task"),
+                ..Default::default()
+            };
+            store.record_frame("host", None, &snap);
+            let title = |inst: &Instance| {
+                store
+                    .desktop
+                    .agent_rows(std::slice::from_ref(inst))
+                    .into_iter()
+                    .find(|r| r.agent_path == path)
+                    .unwrap()
+                    .title
+            };
+            assert_eq!(title(&i), "original task");
+            i.snap.processes[0].title = "Review".into();
+            assert_eq!(title(&i), "Review");
+        });
+    }
+
     #[test]
     fn cached_frame_survives_rapid_return_without_reauthorizing_its_decision() {
         let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));

@@ -110,13 +110,8 @@ impl Desktop {
     }
     pub(crate) fn set_tile_model(&self, id: Id, model: Option<crate::submissions::Selection>) {
         self.board.update(|b| {
-            let Some(target) = b.tile(id).map(|t| t.target.clone()) else {
-                return;
-            };
-            for t in &mut b.tiles {
-                if t.id == id || (matches!(target, Target::Agent(..)) && t.target == target) {
-                    t.model = model.clone();
-                }
+            if let Some(t) = b.tiles.iter_mut().find(|t| t.id == id) {
+                t.model = model;
             }
         })
     }
@@ -254,6 +249,7 @@ impl Desktop {
                         tile.target = target.clone();
                     }
                 }
+                b.coalesce_agent(target);
             });
         }
     }
@@ -703,7 +699,20 @@ impl Store {
         let source = self.desktop.board.with_untracked(|b| b.active);
         self.open_tile_from(source, target, another);
     }
-    fn open_tile_from(&self, source: Option<Id>, target: Target, another: bool) {
+    fn open_tile_from(&self, source: Option<Id>, mut target: Target, another: bool) {
+        if let Target::Agent(key, path) = &mut target
+            && path == "/agent/root"
+            && let Some(root) = self
+                .instances
+                .with_untracked(|list| {
+                    list.iter()
+                        .find(|i| i.key() == key)
+                        .map(|i| i.snap.root_agent.clone())
+                })
+                .filter(|root| !root.is_empty())
+        {
+            *path = root;
+        }
         self.ensure_target_in_scope(&target);
         let m = scope::ScopeMatcher::for_store_untracked(*self);
         self.desktop.board.update(|b| {
@@ -918,15 +927,15 @@ impl Store {
     }
     pub(crate) fn reveal_process(&self, key: &str, path: &str) {
         if let Some(path) = self.live_agent(key, path) {
-            self.open_agent(key.to_owned(), path, false);
+            self.open_agent(key.to_owned(), path);
         } else {
             self.toast
                 .set(Some(("Agent no longer available".into(), false)));
         }
     }
 
-    pub(crate) fn open_agent(&self, key: String, path: String, another: bool) {
-        self.open_tile(Target::Agent(key, path), another);
+    pub(crate) fn open_agent(&self, key: String, path: String) {
+        self.open_tile(Target::Agent(key, path), false);
     }
     pub(crate) fn close_settings(&self) {
         self.settings_open.set(false);

@@ -1,7 +1,7 @@
 //! Try the same key on the frozen Monitor list and the user's examples.
 use super::book::{Change, Example};
 use super::*;
-use crate::desktop::agents_monitor::{AgentState, project_agents};
+use crate::desktop::agents_monitor::AgentState;
 use crate::state::Link;
 use alan_agent_protocol::continuity::Effects;
 
@@ -47,7 +47,7 @@ pub(super) fn capture(rows: &[AgentEntry]) -> Vec<Input> {
 pub(in crate::desktop) fn entries(store: Store) -> Vec<AgentEntry> {
     let active = store.desktop.monitor_rules.with(|b| b.rules.active);
     store.instances.with(|list| {
-        let mut rows = project_agents(list);
+        let mut rows = store.desktop.agent_rows(list);
         if rows.len() > LIMIT
             || list.iter().filter(|i| i.link == Link::Live).any(|i| {
                 !i.snap_current()

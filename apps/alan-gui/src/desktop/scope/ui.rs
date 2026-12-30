@@ -126,7 +126,7 @@ pub(crate) fn select_scope(
             } = &next
                 && let Some((boot, agent)) = find_live_scoped_agent_for_project(store, host, key)
             {
-                store.open_agent(boot, agent, false);
+                store.open_agent(boot, agent);
             } else if let Some(boot) = preferred_boot_for_scope(store, &next)
                 && let Some(agent) = store.instances.with_untracked(|list| {
                     list.iter()

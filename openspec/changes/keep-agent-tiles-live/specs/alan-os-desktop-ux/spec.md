@@ -7,7 +7,7 @@ Every open Agent tile SHALL retain its own observed conversation, streaming text
 #### Scenario: Concurrent observation
 
 - **WHEN** two open tiles refer to different Agents on one live Host and the reader alternates between them
-- **THEN** their subscriptions survive, including while outside the viewport, and an additional view of the same Agent shares its subscription
+- **THEN** their subscriptions survive, including while outside the viewport, and opening the same Agent again reveals its existing editable tile
 - **AND** closing the last background view releases its observers and late observations cannot populate another view
 
 #### Scenario: Input remains scoped
@@ -19,3 +19,9 @@ Every open Agent tile SHALL retain its own observed conversation, streaming text
 
 - **WHEN** the user alternates between an empty session and a new draft
 - **THEN** the layout of the empty conversation and composer remains consistent and draft-only actions do not change the session identity
+
+#### Scenario: A launch resolves to an existing editor
+
+- **WHEN** a draft, restored view or Root alias resolves to a process that already has an editable tile on that Host
+- **THEN** the desktop retains one editable tile for that process and preserves the active tile and its unsent work
+- **AND** a read-only Tape or an Agent on another Host with the same process number remains independent

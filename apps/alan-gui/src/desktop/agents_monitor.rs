@@ -5,7 +5,7 @@
 //! zero second queue.
 
 use crate::{
-    model::{ActionReceipt, Activity, Message, PendingRequest, Role},
+    model::{ActionReceipt, Activity, Message, PendingRequest},
     state::{Instance, Link, Store, preview},
     worker::{Control, Intent},
 };
@@ -119,6 +119,7 @@ pub(crate) struct AgentEntry {
     pub parent: Option<(String, String)>,
     pub stream: Option<(&'static str, String, String)>,
     pub title: String,
+    pub(super) named: bool,
     pub source: AgentSource,
     pub state: AgentState,
     pub(super) evidence: evidence::Evidence,
@@ -473,15 +474,11 @@ fn build_entry(inst: &Instance, agent_path: &str, proc_title: &str) -> AgentEntr
         path_badge,
         parent,
         stream,
-        // Match the conversation tile when a process has no user-facing name.
-        title: if unnamed(proc_title)
-            && let Some(input) = messages
-                .iter()
-                .find(|m| matches!(m.role, Role::User | Role::Command))
-        {
-            preview(&input.text, 52)
+        named: !unnamed(proc_title),
+        title: if unnamed(proc_title) {
+            super::feeds::input_title(messages).unwrap_or_else(|| proc_title.to_owned())
         } else {
-            proc_title.to_string()
+            proc_title.to_owned()
         },
         source,
         state,
@@ -583,7 +580,7 @@ mod tests {
         agent_bridge::tests::mock_live_instance,
         client::Peer,
         desktop::delegation::parse_control,
-        model::{PendingRequest, ProcessNode},
+        model::{PendingRequest, ProcessNode, Role},
     };
 
     fn make_instance(boot: &str, label: &str, managed: bool) -> Instance {

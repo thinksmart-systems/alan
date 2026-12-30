@@ -414,7 +414,7 @@ fn channel_b_filters_snapshot_query_observe_and_denies_privileged_mutations() {
             crate::agent_bridge::tests::mock_live_instance("boot", "/agent/7", "/agent/7");
         instance.snap.branches.push(crate::model::parse_branch_record("candidate",br#"{"status":"selected","diff_summary":"1 file(s) changed (+0 ~1 -0): M src/main.rs"}"#));
         store.instances.set(vec![instance]);
-        store.open_agent("boot".into(), "/agent/7".into(), false);
+        store.open_agent("boot".into(), "/agent/7".into());
         let invalid = apply_ap_viewport_hint(registry, ids::VIEWPORT_DIFF_FILE, json!("other.rs"));
         assert_eq!(invalid.result.unwrap()["ok"], false);
         assert_eq!(store.active_diff(), None);
@@ -439,11 +439,11 @@ fn channel_b_filters_snapshot_query_observe_and_denies_privileged_mutations() {
                 "other", "/agent/7", "/agent/7",
             ))
         });
-        store.open_agent("other".into(), "/agent/7".into(), false);
+        store.open_agent("other".into(), "/agent/7".into());
         store.show_diff();
         assert_ne!(store.active_diff(), Some(first));
         assert_eq!(store.focus_view()["file"], json!(null));
-        store.open_agent("boot".into(), "/agent/7".into(), false);
+        store.open_agent("boot".into(), "/agent/7".into());
         assert_eq!(store.draft.get(), "keep me");
         store.show_diff();
         assert_eq!(store.active_diff(), Some(first));
@@ -659,7 +659,7 @@ fn neither_socket_can_rollback_the_owners_tape() {
             instances.push(inst);
         }
         store.instances.set(instances);
-        store.open_agent("original".into(), "/agent/7".into(), false);
+        store.open_agent("original".into(), "/agent/7".into());
 
         let client_thread = thread::spawn(move || {
             let mut ctl =
@@ -706,7 +706,7 @@ fn neither_socket_can_rollback_the_owners_tape() {
                 let resp = dispatch_for_channel(registry, env.channel, &env.request);
                 if env.request.id == "deny".into() {
                     assert_eq!(store.viewport_tape_frame.get_untracked(), Some(1));
-                    store.open_agent("other".into(), "/agent/7".into(), false);
+                    store.open_agent("other".into(), "/agent/7".into());
                 }
                 let _ = env.reply_tx.send(resp);
             } else {
@@ -726,11 +726,11 @@ fn namespace_reveal_uses_only_loaded_tiles_and_off_page_controls_remain_trusted(
     with_core_bridge(|registry, store| {
         let inst = crate::agent_bridge::tests::mock_live_instance("boot", "/agent/7", "/agent/7");
         store.instances.set(vec![inst]);
-        store.open_agent("boot".into(), "/agent/7".into(), false);
+        store.open_agent("boot".into(), "/agent/7".into());
         store.browse_active("/mnt/work");
         let target = store.focus_view();
         assert_eq!(target["kind"], "namespace");
-        store.open_agent("boot".into(), "/agent/7".into(), false);
+        store.open_agent("boot".into(), "/agent/7".into());
         let hint = |value| {
             apply_ap_viewport_hint(registry, ids::VIEWPORT_NAMESPACE, value)
                 .result

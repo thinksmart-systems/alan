@@ -519,7 +519,7 @@ fn only_the_launch_boot_and_original_root_can_consume_input() {
                 epoch: 0,
             })
         };
-        store.open_agent("wanted".into(), "/agent/root".into(), false);
+        store.open_agent("wanted".into(), "/agent/root".into());
         store.new_unbound_view();
         let foreground = store.focus_view();
         bind();

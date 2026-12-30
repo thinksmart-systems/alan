@@ -2,7 +2,6 @@ use super::{Target, instance, layout::Id, namespace};
 use crate::{
     agent_bridge::ids,
     components::*,
-    model::Role,
     state::{StageTab, Store, preview},
 };
 use nsh_core::{
@@ -116,10 +115,7 @@ fn agent_messages(store: Store, target: &Target) -> Vec<crate::model::Message> {
 }
 pub(super) fn topic(store: Store, t: &Target) -> String {
     match t {
-        Target::Agent(k, p) => agent_messages(store, t)
-            .into_iter()
-            .find(|m| matches!(m.role, Role::User | Role::Command))
-            .map(|m| preview(&m.text, 52).replace('\n', " "))
+        Target::Agent(k, p) => super::feeds::input_title(&agent_messages(store, t))
             .or_else(|| store.agent_project_label(k, p))
             .unwrap_or_else(|| "Alan Agent".into()),
         Target::Namespace(_) => "Files".into(),
@@ -171,23 +167,14 @@ pub(super) fn active(store: Store, id: Id) -> bool {
 /// Stays true when focus moves to a non-Agent tile (Settings, Diff, Namespace,
 /// Welcome) so opening utility tiles never alters or unmounts the chat view.
 pub(super) fn owns_canvas(store: Store, id: Id) -> bool {
-    if active(store, id) {
-        return true;
-    }
     let t = target(store, id);
-    let m = super::scope::ScopeMatcher::for_store(store);
     matches!(t, Target::Agent(..) | Target::Project(_))
-        && store.desktop.owner.with(|o| *o == t)
-        && store.desktop.board.with(|b| {
-            let active_same = b
-                .active
-                .and_then(|aid| b.tile(aid))
-                .is_some_and(|at| at.target == t);
-            !active_same
-                && b.visible_where(|tile| m.matches(&tile.target))
-                    .find(|tile| tile.target == t)
-                    .is_some_and(|first| first.id == id)
-        })
+        && store.desktop.owner.with(|owner| *owner == t)
+        && store
+            .desktop
+            .board
+            .with(|b| b.tile(id).is_some_and(|t| !t.hidden))
+        && super::scope::ScopeMatcher::for_store(store).matches(&t)
 }
 
 impl Store {

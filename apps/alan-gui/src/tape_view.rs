@@ -839,7 +839,7 @@ mod tests {
             );
             let scope = tape_scope(&i);
             store.instances.set(vec![i]);
-            store.open_agent("boot-a".into(), "/agent/7".into(), false);
+            store.open_agent("boot-a".into(), "/agent/7".into());
             store.stage_tab.set(StageTab::Tape);
             for n in 1..4 {
                 assert!(edit_command(store, &scope, n).is_err());
@@ -883,7 +883,7 @@ mod tests {
             frames[0].index = 4;
             instance.snap.tape_frames = frames;
             store.instances.set(vec![instance]);
-            store.open_agent("boot".into(), "/agent/7".into(), false);
+            store.open_agent("boot".into(), "/agent/7".into());
             for value in [-1, 3] {
                 let invalid = crate::control_ipc::apply_ap_viewport_hint(
                     registry,
