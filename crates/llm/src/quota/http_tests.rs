@@ -592,6 +592,10 @@ async fn custom_endpoint_host_matching_and_admin_cost_probes_work() {
     );
 
     let now = unix_timestamp();
+    let today_utc_start = now - now.rem_euclid(86_400);
+    let tomorrow_utc_start = today_utc_start + 86_400;
+    let yesterday_utc_start = today_utc_start - 86_400;
+    let expected_ending_at = super::format_rfc3339_utc(tomorrow_utc_start);
     let redirect_target_hits = Arc::new(Mutex::new(0usize));
     let redirect_hits_clone = redirect_target_hits.clone();
     let app = Router::new()
@@ -622,8 +626,8 @@ async fn custom_endpoint_host_matching_and_admin_cost_probes_work() {
                 );
                 axum::Json(json!({
                     "data": [{
-                        "start_time": now - 3600,
-                        "end_time": now + 3600,
+                        "start_time": today_utc_start,
+                        "end_time": tomorrow_utc_start,
                         "results": [{"amount": {"value": 3.75, "currency": "usd"}}]
                     }]
                 }))
@@ -631,30 +635,59 @@ async fn custom_endpoint_host_matching_and_admin_cost_probes_work() {
         )
         .route(
             "/v1/organizations/cost_report",
-            get(move |headers: HeaderMap, RawQuery(query): RawQuery| async move {
-                assert_eq!(
-                    headers.get("x-api-key").and_then(|v| v.to_str().ok()),
-                    Some("sk-ant-admin")
-                );
-                assert_eq!(
-                    headers
-                        .get("anthropic-version")
-                        .and_then(|v| v.to_str().ok()),
-                    Some("2023-06-01")
-                );
-                assert!(
-                    query
-                        .as_deref()
-                        .is_some_and(|q| q.contains("limit=31") && q.contains("bucket_width=1d")),
-                    "expected limit=31 & bucket_width=1d in query: {query:?}"
-                );
-                axum::Json(json!({
-                    "data": [{
-                        "starting_at": super::format_rfc3339_utc(now - 3600),
-                        "ending_at": super::format_rfc3339_utc(now + 3600),
-                        "results": [{"currency": "USD", "amount": "425.00"}]
-                    }]
-                }))
+            get(move |headers: HeaderMap, RawQuery(query): RawQuery| {
+                let expected_ending_at = expected_ending_at.clone();
+                async move {
+                    assert_eq!(
+                        headers.get("x-api-key").and_then(|v| v.to_str().ok()),
+                        Some("sk-ant-admin")
+                    );
+                    assert_eq!(
+                        headers
+                            .get("anthropic-version")
+                            .and_then(|v| v.to_str().ok()),
+                        Some("2023-06-01")
+                    );
+                    let parsed_url = reqwest::Url::parse(&format!(
+                        "http://localhost/?{}",
+                        query.as_deref().unwrap_or("")
+                    ))
+                    .expect("valid query string");
+                    let parsed_query: std::collections::HashMap<String, String> = parsed_url
+                        .query_pairs()
+                        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                        .collect();
+                    assert_eq!(parsed_query.get("limit").map(String::as_str), Some("31"));
+                    assert_eq!(
+                        parsed_query.get("bucket_width").map(String::as_str),
+                        Some("1d")
+                    );
+                    assert!(
+                        parsed_query
+                            .get("starting_at")
+                            .is_some_and(|ts| ts.ends_with("T00:00:00Z")),
+                        "expected UTC-midnight starting_at: {parsed_query:?}"
+                    );
+                    assert_eq!(
+                        parsed_query.get("ending_at").map(String::as_str),
+                        Some(expected_ending_at.as_str()),
+                        "expected next UTC midnight ending_at so today's bucket is included"
+                    );
+                    axum::Json(json!({
+                        "data": [
+                            {
+                                "starting_at": super::format_rfc3339_utc(yesterday_utc_start),
+                                "ending_at": super::format_rfc3339_utc(today_utc_start),
+                                "results": [{"currency": "USD", "amount": "150.00"}]
+                            },
+                            {
+                                "starting_at": super::format_rfc3339_utc(today_utc_start),
+                                "ending_at": super::format_rfc3339_utc(tomorrow_utc_start),
+                                "results": [{"currency": "USD", "amount": "425.00"}]
+                            }
+                        ]
+                    }))
+                }
             }),
         )
         .route(
@@ -749,6 +782,7 @@ async fn custom_endpoint_host_matching_and_admin_cost_probes_work() {
         .await
         .expect("anthropic admin spend");
     assert_eq!(anthropic_spend.daily, Some(4.25));
-    assert_eq!(anthropic_spend.total, Some(4.25));
+    assert_eq!(anthropic_spend.weekly, Some(5.75));
+    assert_eq!(anthropic_spend.total, Some(5.75));
     handle.abort();
 }

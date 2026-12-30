@@ -29,7 +29,8 @@ use crate::routing::{PresetQuotaStrategy, ProviderPreset};
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const COMMANDCODE_CREDITS_PATH: &str = "/alpha/billing/credits";
 const OPENCODE_BILLING_STATUS_PATH: &str = "/console/api/billing/status";
-const ADMIN_COSTS_LOOKBACK_SECS: i64 = 30 * 86_400;
+const SECS_PER_DAY: i64 = 86_400;
+const ADMIN_COSTS_LOOKBACK_DAYS: i64 = 29;
 
 /// Bearer token plus optional provider-scoped headers for a quota probe.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -700,7 +701,8 @@ pub(crate) async fn probe_openai_admin_costs_with_url(
     }
     let client = default_probe_client()?;
     let now_unix = unix_timestamp();
-    let start_time = now_unix.saturating_sub(ADMIN_COSTS_LOOKBACK_SECS);
+    let today_utc_start = now_unix - now_unix.rem_euclid(SECS_PER_DAY);
+    let start_time = today_utc_start.saturating_sub(ADMIN_COSTS_LOOKBACK_DAYS * SECS_PER_DAY);
 
     let response = client
         .get(url)
@@ -751,8 +753,13 @@ pub(crate) async fn probe_anthropic_admin_costs_with_url(
     }
     let client = default_probe_client()?;
     let now_unix = unix_timestamp();
-    let starting_at = format_rfc3339_utc(now_unix.saturating_sub(ADMIN_COSTS_LOOKBACK_SECS));
-    let ending_at = format_rfc3339_utc(now_unix);
+    // Align to UTC-midnight bucket boundaries with `ending_at` at tomorrow's UTC
+    // midnight so Anthropic's exclusive `ending_at` filter includes today's 1d bucket.
+    let today_utc_start = now_unix - now_unix.rem_euclid(SECS_PER_DAY);
+    let starting_at = format_rfc3339_utc(
+        today_utc_start.saturating_sub(ADMIN_COSTS_LOOKBACK_DAYS * SECS_PER_DAY),
+    );
+    let ending_at = format_rfc3339_utc(today_utc_start.saturating_add(SECS_PER_DAY));
 
     let response = client
         .get(url)

@@ -673,6 +673,14 @@ fn parse_cost_buckets(
             }
         }
     }
+    if !daily_seen {
+        for &(start, end, cost) in &buckets {
+            if start <= anchor_now && end > day_cutoff && end <= anchor_now {
+                daily_sum += cost;
+                daily_seen = true;
+            }
+        }
+    }
 
     Some(ReportedSpend {
         currency: currency.unwrap_or_else(|| "USD".to_string()),

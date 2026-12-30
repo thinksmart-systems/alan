@@ -721,6 +721,77 @@ fn cost_report_rejects_unrecognized_results_and_preserves_explicit_empty_buckets
 }
 
 #[test]
+fn cost_report_midday_utc_buckets_aggregate_daily_honestly() {
+    use super::parse_anthropic_cost_report_at;
+
+    // 2026-01-16T12:00:00Z (midday between UTC midnights)
+    let midday = super::parse_timestamp_str("2026-01-16T12:00:00Z").expect("midday ts");
+
+    // Case 1: response includes today's UTC-aligned bucket plus yesterday's bucket.
+    let with_today = parse_anthropic_cost_report_at(
+        &json!({
+            "data": [
+                {
+                    "starting_at": "2026-01-15T00:00:00Z",
+                    "ending_at": "2026-01-16T00:00:00Z",
+                    "results": [{"currency": "USD", "amount": "300.00"}]
+                },
+                {
+                    "starting_at": "2026-01-16T00:00:00Z",
+                    "ending_at": "2026-01-17T00:00:00Z",
+                    "results": [{"currency": "USD", "amount": "425.00"}]
+                }
+            ]
+        }),
+        midday,
+    )
+    .expect("with today bucket");
+    assert_eq!(with_today.daily, Some(4.25));
+    assert_eq!(with_today.weekly, Some(7.25));
+    assert_eq!(with_today.total, Some(7.25));
+
+    // Case 2: response contains only completed UTC buckets ending at today's midnight.
+    let completed_only = parse_anthropic_cost_report_at(
+        &json!({
+            "data": [
+                {
+                    "starting_at": "2026-01-14T00:00:00Z",
+                    "ending_at": "2026-01-15T00:00:00Z",
+                    "results": [{"currency": "USD", "amount": "200.00"}]
+                },
+                {
+                    "starting_at": "2026-01-15T00:00:00Z",
+                    "ending_at": "2026-01-16T00:00:00Z",
+                    "results": [{"currency": "USD", "amount": "300.00"}]
+                }
+            ]
+        }),
+        midday,
+    )
+    .expect("completed only buckets");
+    assert_eq!(completed_only.daily, Some(3.0));
+    assert_eq!(completed_only.weekly, Some(5.0));
+    assert_eq!(completed_only.total, Some(5.0));
+
+    // Case 3: stale bucket ended >24h ago must not report daily spend.
+    let stale_only = parse_anthropic_cost_report_at(
+        &json!({
+            "data": [
+                {
+                    "starting_at": "2026-01-13T00:00:00Z",
+                    "ending_at": "2026-01-14T00:00:00Z",
+                    "results": [{"currency": "USD", "amount": "150.00"}]
+                }
+            ]
+        }),
+        midday,
+    )
+    .expect("stale bucket");
+    assert_eq!(stale_only.daily, None);
+    assert_eq!(stale_only.weekly, Some(1.5));
+}
+
+#[test]
 fn merge_passive_clears_reported_availability_when_last_passive_window_expires() {
     use super::QuotaSource;
 
