@@ -23,7 +23,13 @@ pub(super) fn receipt(store: Store, scope: String, a: ActionReceipt) -> View {
         detail.push('\n');
         detail.push_str(cmd);
     }
+    let handoff = if a.child_run.is_some() {
+        handoffs::receipt(store, &scope, &a.id)
+    } else {
+        view()
+    };
     row()
+        .flex_wrap()
         .pl(px(28.))
         .gap(px(8.))
         .py(px(2.))
@@ -35,6 +41,7 @@ pub(super) fn receipt(store: Store, scope: String, a: ActionReceipt) -> View {
                 .truncate()
                 .tooltip(crate::desktop::hint(move || detail.clone())),
         )
+        .child(handoff)
         .child(caption(a.status.clone()).text_color(if a.failed() {
             ink::danger
         } else {

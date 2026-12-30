@@ -15,6 +15,7 @@ use crate::components::*;
 use crate::model::{TapeFrame, TapeKind, content_hash, turns_to_rollback_to_frame};
 use crate::state::{StageTab, Store, TapeFilter};
 use crate::tactile;
+mod handoffs;
 mod navigation;
 mod receipts;
 pub(crate) use navigation::{Navigation, Reading, action_link, linked_message};
@@ -281,10 +282,12 @@ pub fn render(store: Store) -> View {
         filter_bar = p.bind_list(filter_bar);
     }
 
+    let work_open = signal(false);
     let controls = row()
         .gap(px(10.0))
         .flex_wrap().child(history_button(store))
         .child(filter_bar)
+        .child(handoffs::toggle(store,work_open))
         .child(view().flex_1())
         .child(when(move || can_undo.get(), {
             let id_undo = rollback_confirm_id.clone();
@@ -578,6 +581,7 @@ pub fn render(store: Store) -> View {
         .min_h(px(0.0))
         .child(reading(controls.py(px(6.))))
         .child(reading(preview_banner))
+        .child(reading(handoffs::panel(store, work_open)))
         .child(
             crate::canvas::reading_scroll(
                 tape_scroll,

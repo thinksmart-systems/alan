@@ -25,3 +25,14 @@ The desktop SHALL make earlier retained Tape records, messages and action receip
 #### Scenario: Find an older result
 - **WHEN** the reader searches for text outside the visible range
 - **THEN** records from earlier ranges can match and carry a source offset or receipt ID, and a previously pinned excerpt is preserved for explicit comparison
+
+### Requirement: Follow work across executions
+The Tape SHALL show explicitly attributed project dispatches separately from scheduled run summaries and current liveness. The desktop SHALL validate an assignment against the Root action and child run before linking it to a Chat input. It SHALL reuse the existing Workstream eligibility checks for continuation.
+
+#### Scenario: A later execution uses the same title
+- **WHEN** multiple dispatches share a stream, role or Process number
+- **THEN** each run preserves its own run identifier and only a verified current child can be opened as live
+
+#### Scenario: Review without sending
+- **WHEN** a reader checks a previous result or eligible checkpoint
+- **THEN** the recorded source and continuation choices remain distinct, and a new task requires explicit submission against a current eligible revision
