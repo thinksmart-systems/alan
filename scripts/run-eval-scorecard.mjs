@@ -105,7 +105,7 @@ export const EVAL_CATALOG = Object.freeze([
     journey: 'J4',
     title: 'Concurrent multi-turn scoped delivery with fault injection isolation',
     harness_file: 'scripts/harness/delivery_run.mjs',
-    harness_task_id: 'multi0-1',
+    harness_task_id: 'multi0-1+multi1-1',
     e2e_target: 'crates/alan/tests/golden_j4_concurrent_workstreams_e2e.rs',
     timeout_seconds: 360,
     max_cost_usd: 1.5,
