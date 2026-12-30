@@ -617,3 +617,205 @@ fn discover_workstation_repositories_ignores_markers_in_strict_allowlist_ancesto
     );
     assert_eq!(hints[0].markers, vec!["cargo", "git"]);
 }
+
+#[tokio::test]
+async fn direct_allowlisted_repo_coexists_with_equal_root_rw_project_grant() {
+    let (_temp, home) = create_test_home();
+    let repo = home.join("Projects/my-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("lib.rs"), "pub fn direct() {}\n").unwrap();
+
+    let resolved = resolve_workstation_read_root(
+        &WorkstationConfig::allowlisted(["Projects/my-repo"]).read_root,
+        Some(&home),
+        &[],
+    )
+    .unwrap()
+    .unwrap();
+    let ws_export = export_workstation_read_root(&resolved).unwrap();
+
+    let service = HostMountService::new(Arc::new(NativeHostMountExportAdapter));
+    let ns = LiveNamespace::new(Namespace::new());
+    service.register_process(Pid::new(1), ns.clone());
+    service
+        .project_workstation_read_root(Pid::new(1), ws_export)
+        .unwrap();
+
+    // Request and approve an explicit RW grant for the exact same directory `$HOME/Projects/my-repo`.
+    let req_transport = InProcessTransport::new(service.file_server_for_process(1));
+    req_transport
+        .call(Request::Walk {
+            fid: Fid::ROOT,
+            newfid: Fid::new(1),
+            names: vec!["requests".into(), "clone".into()],
+        })
+        .await
+        .unwrap();
+    req_transport
+        .call(Request::Open {
+            fid: Fid::new(1),
+            mode: OpenMode::ReadWrite,
+        })
+        .await
+        .unwrap();
+    let alan_ap::Response::Read { data } = req_transport
+        .call(Request::Read {
+            fid: Fid::new(1),
+            offset: 0,
+            count: 128,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected request id");
+    };
+    let req_id = String::from_utf8(data).unwrap();
+    let body = serde_json::to_vec(&serde_json::json!({
+        "namespace_path": "/mnt/project",
+        "access": HostMountAccess::ReadWrite,
+        "reason": "explicit rw grant matching direct allowlisted subpath",
+    }))
+    .unwrap();
+    req_transport
+        .call(Request::Write {
+            fid: Fid::new(1),
+            offset: 0,
+            data: body,
+        })
+        .await
+        .unwrap();
+    req_transport
+        .call(Request::Clunk { fid: Fid::new(1) })
+        .await
+        .unwrap();
+    approve_host_mount(&service, &req_id, &repo, "test", "test").unwrap();
+
+    let binding = service
+        .reconcile(
+            1,
+            ToolExecutionBinding::awaiting_host_projection(
+                PathBuf::from("/mnt/project"),
+                PathBuf::from("/tmp/alan-equal-root-scratch"),
+            ),
+        )
+        .unwrap();
+    let adapter = binding.adapter().unwrap();
+
+    // 1. `/mnt/project` shell is RW while `/mnt/workstation/Projects/my-repo` shell stays RO.
+    let (proj_cwd, proj_shell) = adapter
+        .shell_execution_at(Path::new("/"), Path::new("/mnt/project"))
+        .unwrap();
+    assert_eq!(proj_cwd, repo);
+    assert!(proj_shell.is_readable(&repo.join("lib.rs")));
+    assert!(proj_shell.is_writable(&repo.join("lib.rs")));
+
+    let (ws_cwd, ws_shell) = adapter
+        .shell_execution_at(
+            Path::new("/"),
+            Path::new("/mnt/workstation/Projects/my-repo"),
+        )
+        .unwrap();
+    assert_eq!(ws_cwd, repo);
+    assert!(ws_shell.is_readable(&repo.join("lib.rs")));
+    assert!(!ws_shell.is_writable(&repo.join("lib.rs")));
+
+    // 2. `/mnt/workstation/Projects/my-repo` stays strictly ReadOnly over aP.
+    let ns_transport =
+        InProcessTransport::new(Arc::new(alan_kernel::MountFs::from_live_namespace(ns)));
+    ns_transport
+        .call(Request::Walk {
+            fid: Fid::ROOT,
+            newfid: Fid::new(2),
+            names: vec![
+                "mnt".into(),
+                "workstation".into(),
+                "Projects".into(),
+                "my-repo".into(),
+                "lib.rs".into(),
+            ],
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        ns_transport
+            .call(Request::Open {
+                fid: Fid::new(2),
+                mode: OpenMode::Write,
+            })
+            .await,
+        Err(ErrorCode::NoAccess)
+    );
+    ns_transport
+        .call(Request::Open {
+            fid: Fid::new(2),
+            mode: OpenMode::Read,
+        })
+        .await
+        .unwrap();
+    ns_transport
+        .call(Request::Clunk { fid: Fid::new(2) })
+        .await
+        .unwrap();
+
+    // 3. Explicit `/mnt/project` deterministically wins tie-breaks over `/mnt/workstation/...`.
+    assert_eq!(
+        adapter.visible_path(&repo.join("lib.rs")),
+        PathBuf::from("/mnt/project/lib.rs")
+    );
+    assert_eq!(
+        adapter.project_text(&format!("at {}", repo.join("lib.rs").display())),
+        "at /mnt/project/lib.rs"
+    );
+    assert_eq!(
+        adapter.resolve_directory(Path::new("/"), &repo).unwrap(),
+        PathBuf::from("/mnt/project")
+    );
+
+    // 4. Non-workstation RO/RW overlaps on the exact same root still fail closed.
+    req_transport
+        .call(Request::Walk {
+            fid: Fid::ROOT,
+            newfid: Fid::new(3),
+            names: vec!["requests".into(), "clone".into()],
+        })
+        .await
+        .unwrap();
+    req_transport
+        .call(Request::Open {
+            fid: Fid::new(3),
+            mode: OpenMode::ReadWrite,
+        })
+        .await
+        .unwrap();
+    let alan_ap::Response::Read { data } = req_transport
+        .call(Request::Read {
+            fid: Fid::new(3),
+            offset: 0,
+            count: 128,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected request id");
+    };
+    let ro_req_id = String::from_utf8(data).unwrap();
+    let ro_body = serde_json::to_vec(&serde_json::json!({
+        "namespace_path": "/mnt/ro-alias",
+        "access": HostMountAccess::ReadOnly,
+        "reason": "non-workstation ro overlap must fail",
+    }))
+    .unwrap();
+    req_transport
+        .call(Request::Write {
+            fid: Fid::new(3),
+            offset: 0,
+            data: ro_body,
+        })
+        .await
+        .unwrap();
+    req_transport
+        .call(Request::Clunk { fid: Fid::new(3) })
+        .await
+        .unwrap();
+    assert!(approve_host_mount(&service, &ro_req_id, &repo, "test", "test").is_err());
+}

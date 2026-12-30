@@ -23,7 +23,12 @@ pub(super) fn longest_host_mount<'a>(
     mounts
         .iter()
         .filter(|mount| path.starts_with(&mount.host_path))
-        .max_by_key(|mount| mount.host_path.components().count())
+        .max_by_key(|mount| {
+            (
+                mount.host_path.components().count(),
+                !mount.workstation_read_root,
+            )
+        })
 }
 
 pub(super) fn sandbox_host_mounts(mounts: &[NativeToolMount]) -> Vec<SandboxHostMount> {
@@ -66,11 +71,10 @@ pub(super) fn validate_native_tool_mounts(mounts: &[NativeToolMount]) -> Result<
                 } else {
                     (right, left)
                 };
-                let allowed_nested_under_workstation = ro.workstation_read_root
-                    && rw.host_path != ro.host_path
-                    && rw.host_path.starts_with(&ro.host_path);
+                let allowed_under_workstation =
+                    ro.workstation_read_root && rw.host_path.starts_with(&ro.host_path);
                 anyhow::ensure!(
-                    allowed_nested_under_workstation
+                    allowed_under_workstation
                         || !(left.host_path.starts_with(&right.host_path)
                             || right.host_path.starts_with(&left.host_path)),
                     "read-only and read-write Host Mount projections overlap native backing"

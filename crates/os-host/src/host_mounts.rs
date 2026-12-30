@@ -265,12 +265,16 @@ impl ToolExecutionAdapter for NativeToolExecutionAdapter {
                 host_path.strip_prefix(&mount.host_path).ok().map(|suffix| {
                     (
                         mount.host_path.components().count(),
+                        !mount.workstation_read_root,
                         mount.namespace_path.join(suffix),
                     )
                 })
             })
-            .max_by_key(|(prefix_len, _)| *prefix_len)
-            .map_or_else(|| PathBuf::from("<unmapped-host-path>"), |(_, path)| path)
+            .max_by_key(|(prefix_len, explicit, _)| (*prefix_len, *explicit))
+            .map_or_else(
+                || PathBuf::from("<unmapped-host-path>"),
+                |(_, _, path)| path,
+            )
     }
 
     fn project_text(&self, text: &str) -> String {
