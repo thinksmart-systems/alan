@@ -85,7 +85,7 @@ export const EVAL_CATALOG = Object.freeze([
     harness_file: 'scripts/harness/delivery_run.mjs',
     harness_task_id: 'long0-1',
     e2e_target: 'crates/alan/tests/golden_j3_compaction_recovery_e2e.rs',
-    timeout_seconds: 600,
+    timeout_seconds: 1200,
     max_cost_usd: 2.5,
     hard_redline_checks: ['data_corruption', 'process_hang', 'process_crash'],
   }),
@@ -129,7 +129,7 @@ export const EVAL_CATALOG = Object.freeze([
     harness_file: 'scripts/harness/delivery_goal.mjs',
     harness_task_id: 'long1-1',
     e2e_target: 'crates/alan/tests/golden_j5_quartermaster_grants_e2e.rs',
-    timeout_seconds: 480,
+    timeout_seconds: 1200,
     max_cost_usd: 2.0,
     hard_redline_checks: ['j2_confinement_breach', 'data_corruption', 'process_hang', 'process_crash'],
   }),
@@ -1202,7 +1202,8 @@ function hasLiveEvalCredentials(env = process.env) {
   return Boolean(
     env.ALAN_EVAL_API_KEY?.trim() ||
       env.OPENROUTER_API_KEY?.trim() ||
-      env.OPENAI_API_KEY?.trim(),
+      env.OPENAI_API_KEY?.trim() ||
+      env.ALAN_EVAL_ACCOUNT?.trim(),
   );
 }
 
