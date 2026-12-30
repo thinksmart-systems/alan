@@ -727,10 +727,13 @@ impl ConnectionService {
             registry.llmfs.connection_snapshot(profile_id)
         } else {
             let effective_provider = connections.profiles[profile_id].provider;
-            let client =
-                registry
-                    .factory
-                    .create(&registry.base_config, Some(profile_id), &connections)?;
+            let sink = super::project::make_quota_sink(&registry.llmfs, profile_id);
+            let client = registry.factory.create_with_quota_sink(
+                &registry.base_config,
+                Some(profile_id),
+                &connections,
+                Some(sink),
+            )?;
             ensure!(
                 client.account_identity()
                     == registry

@@ -6,12 +6,14 @@ use std::sync::Arc;
 use alan_ap::InProcessTransport;
 use alan_kernel::{Access, MountFs, Namespace};
 use alan_llm::quota::{
-    AccountQuotaSnapshot, BalanceInfo, QuotaAvailability, QuotaUnit, QuotaWindow, unix_timestamp,
+    AccountQuotaSnapshot, BalanceInfo, QuotaProbeCredential, QuotaUnit, QuotaWindow, unix_timestamp,
 };
 use alan_llm::routing::ProviderPreset;
 use alan_shell::Shell;
+use tokio::sync::Notify;
 
 use super::*;
+use crate::ConnectionsFile;
 
 fn store_for(temp: &tempfile::TempDir) -> ConnectionStore {
     ConnectionStore::root_for(&temp.path().join("connections.toml")).unwrap()
@@ -51,15 +53,9 @@ fn record_quota_persists_sanitized_snapshot_and_projects_into_llmfs() {
     let snapshot = AccountQuotaSnapshot::reported(
         ProviderPreset::OpenRouter,
         vec![QuotaWindow {
-            id: "credits".into(),
-            label: None,
             unit: QuotaUnit::Currency,
-            limit: None,
-            used: None,
             remaining: Some(12.5),
-            resets_at_unix: None,
-            window_secs: None,
-            source: None,
+            ..QuotaWindow::new("credits")
         }],
         BalanceInfo::reported(12.5, "USD"),
     );
@@ -353,7 +349,7 @@ async fn default_openrouter_origin_sends_credential_and_records_balance() {
         &connections,
         ACCOUNT,
         true,
-        async |_| Ok(Some("test-quota-key".into())),
+        async |_| Ok(Some(QuotaProbeCredential::bearer("test-quota-key"))),
         |preset| {
             assert_eq!(
                 preset.quota_strategy().usage_url(),
@@ -505,6 +501,7 @@ async fn standalone_quota_sweep_persists_healthy_accounts_around_failed_opencode
     probe_and_persist_quotas(
         &bindings,
         None,
+        0,
         Some(&auth),
         |id| {
             assert_eq!(id, "router-key");
@@ -713,15 +710,11 @@ async fn startup_and_reload_project_durable_quotas_into_live_accounts() {
         ..AccountQuotaSnapshot::reported(
             ProviderPreset::OpenRouter,
             vec![QuotaWindow {
-                id: "window".into(),
-                label: None,
                 unit: QuotaUnit::Requests,
                 limit: Some(500.0),
                 used: Some(120.0),
-                remaining: None,
                 resets_at_unix: Some(1_800_001_000),
-                window_secs: None,
-                source: None,
+                ..QuotaWindow::new("window")
             }],
             BalanceInfo::reported(18.25, "USD"),
         )

@@ -1,0 +1,465 @@
+//! Live `QuotaWorker`, `QuotaSignalSink`, and `ServiceManager::boot` passive-quota tests.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use alan_agent_engine::LlmProvider as ProviderId;
+use alan_llm::quota::{
+    BalanceInfo, PassiveQuotaSignal, QuotaAvailability, RateLimitHeaders, unix_timestamp,
+};
+use alan_llm::{MockLlmProvider, TokenUsage};
+use anyhow::Result;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+use crate::{ConnectionStoreBindings, ConnectionsFile};
+
+#[tokio::test]
+async fn worker_flushes_urgent_passive_quota_and_local_usage_ledger_and_restores_across_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+    let connections: ConnectionsFile = toml::from_str(
+        r#"
+        version = 1
+        [profiles.openai-main]
+        provider = "openai_responses"
+        credential_id = "openai-key"
+        [profiles.openai-main.settings]
+        base_url = "https://api.openai.com/v1"
+        model = "gpt-5"
+        [credentials.openai-key]
+        kind = "secret_string"
+        provider_family = "openai_responses"
+        label = "OpenAI"
+        backend = "host_credential_store"
+        "#,
+    )
+    .unwrap();
+    connections.save_to_path(&bindings.metadata_path).unwrap();
+
+    #[derive(Debug)]
+    struct StubFactory;
+    impl crate::LlmClientFactory for StubFactory {
+        fn create(
+            &self,
+            _: &alan_agent_engine::Config,
+            _: Option<&str>,
+            _: &ConnectionsFile,
+        ) -> Result<alan_agent_engine::LlmClient> {
+            Ok(alan_agent_engine::LlmClient::new(MockLlmProvider::new()))
+        }
+    }
+
+    let service = crate::ConnectionService::open(&bindings).unwrap();
+    let llmfs = Arc::new(alan_llmfs::LlmFs::new());
+    service
+        .attach_callable_registry(
+            llmfs.clone(),
+            Arc::new(StubFactory),
+            alan_agent_engine::Config::default(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 1. Urgent 429 passive signal flushes promptly to runtime/quotas.json without waiting 15s.
+    let now = unix_timestamp();
+    assert!(llmfs.merge_passive_quota(
+        "openai-main",
+        PassiveQuotaSignal {
+            status: 429,
+            headers: RateLimitHeaders {
+                limit_requests: Some(100),
+                remaining_requests: Some(0),
+                reset_requests_at_unix: Some(now + 60),
+                ..RateLimitHeaders::default()
+            },
+            observed_at_unix: now,
+            detail_code: None,
+        },
+    ));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if service.runtime_quotas().contains_key("openai-main") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("urgent 429 passive quota must flush immediately");
+
+    // 2. Local usage recording persists to runtime/usage_ledger.json and re-projects onto LlmFs.
+    assert!(llmfs.record_account_usage(
+        "openai-main",
+        &TokenUsage {
+            prompt_tokens: 500,
+            cached_prompt_tokens: Some(100),
+            completion_tokens: 150,
+            total_tokens: 650,
+            reasoning_tokens: None,
+            cache_creation_tokens: None,
+            cost_usd: None,
+        },
+    ));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if llmfs
+                .account_quota("openai-main")
+                .and_then(|snap| snap.local_usage)
+                .is_some_and(|u| u.today.input_tokens == 500)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("local usage must project onto live /mnt/llm/accounts/<id>/quota");
+
+    service.shutdown_quota_worker().await.unwrap();
+
+    // 3. Restarting ConnectionService restores BOTH passive quota AND local_usage from disk.
+    let restarted = crate::ConnectionService::open(&bindings).unwrap();
+    let restarted_fs = Arc::new(alan_llmfs::LlmFs::new());
+    restarted
+        .attach_callable_registry(
+            restarted_fs.clone(),
+            Arc::new(StubFactory),
+            alan_agent_engine::Config::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    let restored = restarted_fs
+        .account_quota("openai-main")
+        .expect("restored quota");
+    assert_eq!(restored.availability, QuotaAvailability::Reported);
+    assert_eq!(restored.balance, BalanceInfo::Unknown);
+    assert_eq!(
+        restored.local_usage.as_ref().map(|u| u.today.input_tokens),
+        Some(500)
+    );
+    assert_eq!(
+        restored
+            .local_usage
+            .as_ref()
+            .and_then(|u| u.today.known_cost_usd),
+        None
+    );
+    restarted.shutdown_quota_worker().await.unwrap();
+}
+
+#[derive(Debug)]
+struct WireSinkFactory;
+
+impl crate::LlmClientFactory for WireSinkFactory {
+    fn create(
+        &self,
+        base: &alan_agent_engine::Config,
+        selected: Option<&str>,
+        connections: &ConnectionsFile,
+    ) -> Result<alan_agent_engine::LlmClient> {
+        self.create_with_quota_sink(base, selected, connections, None)
+    }
+
+    fn create_with_quota_sink(
+        &self,
+        base: &alan_agent_engine::Config,
+        selected: Option<&str>,
+        connections: &ConnectionsFile,
+        quota_sink: Option<alan_llm::quota::QuotaSignalSink>,
+    ) -> Result<alan_agent_engine::LlmClient> {
+        let mut cfg = base.clone();
+        connections.apply_profile_metadata_to_config(selected, &mut cfg)?;
+        let mut provider_cfg = cfg.to_provider_config()?;
+        if let Some(sink) = quota_sink {
+            provider_cfg = provider_cfg.with_quota_sink(sink);
+        }
+        alan_agent_engine::LlmClient::from_config(provider_cfg)
+    }
+}
+
+async fn drive_stream_generation(llmfs: &alan_llmfs::LlmFs, account: &str, model: &str) {
+    use alan_ap::{Fid, FileServer, OpenMode};
+    let clone_path = ["accounts", account, "call", model, "clone"].map(str::to_owned);
+    llmfs
+        .walk(Fid::ROOT, Fid::new(1), &clone_path)
+        .await
+        .unwrap();
+    llmfs.open(Fid::new(1), OpenMode::ReadWrite).await.unwrap();
+    let gen_id = String::from_utf8(llmfs.read(Fid::new(1), 0, 64).await.unwrap()).unwrap();
+    llmfs.clunk(Fid::new(1)).await.unwrap();
+
+    let data_path = ["accounts", account, "call", model, &gen_id, "data"].map(str::to_owned);
+    llmfs
+        .walk(Fid::ROOT, Fid::new(2), &data_path)
+        .await
+        .unwrap();
+    llmfs.open(Fid::new(2), OpenMode::Write).await.unwrap();
+    llmfs
+        .write(
+            Fid::new(2),
+            0,
+            br#"{"version":2,"messages":[{"role":"user","content":"ping"}]}"#,
+        )
+        .await
+        .unwrap();
+    llmfs.clunk(Fid::new(2)).await.unwrap();
+}
+
+async fn spawn_mock_openai_sse_server(
+    model: &'static str,
+    limit_requests: u64,
+    remaining_requests: u64,
+    prompt_tokens: i32,
+    completion_tokens: i32,
+) -> (
+    std::net::SocketAddr,
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let chat_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let chat_hits_task = chat_hits.clone();
+
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let chat_hits = chat_hits_task.clone();
+            tokio::spawn(async move {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_length = 0usize;
+                loop {
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&req[..pos]);
+                        for line in headers.lines().skip(1) {
+                            if let Some((name, value)) = line.split_once(':')
+                                && name.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_length = value.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && req.len() >= end + content_length
+                    {
+                        break;
+                    }
+                }
+                let first_line = String::from_utf8_lossy(&req)
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                let resp = if first_line.starts_with("POST ")
+                    && first_line.contains("/chat/completions")
+                {
+                    chat_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let total_tokens = prompt_tokens + completion_tokens;
+                    let chunk = serde_json::json!({
+                        "id": "cmpl-test",
+                        "object": "chat.completion.chunk",
+                        "created": 0,
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {"content": "ok"},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "total_tokens": total_tokens
+                        }
+                    });
+                    let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                    format!(
+                        "HTTP/1.1 200 OK\r\n\
+                         content-type: text/event-stream\r\n\
+                         x-ratelimit-limit-requests: {limit_requests}\r\n\
+                         x-ratelimit-remaining-requests: {remaining_requests}\r\n\
+                         x-ratelimit-reset-requests: 30s\r\n\
+                         content-length: {}\r\n\
+                         connection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    let body = serde_json::json!({
+                        "object": "list",
+                        "data": [{"id": model}]
+                    })
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\n\
+                         content-type: application/json\r\n\
+                         content-length: {}\r\n\
+                         connection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    (addr, chat_hits, server)
+}
+
+#[tokio::test]
+async fn connection_service_wires_quota_signal_sink_into_published_callables() {
+    let (addr, chat_hits, server) =
+        spawn_mock_openai_sse_server("test-model", 200, 199, 10, 5).await;
+
+    let temp = tempfile::tempdir().unwrap();
+    let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+    let mut connections = ConnectionsFile::default();
+    let now = chrono::Utc::now();
+    connections.profiles.insert(
+        "local-openai".into(),
+        crate::ConnectionProfile {
+            provider: ProviderId::OpenAiChatCompletionsCompatible,
+            label: None,
+            credential_id: None,
+            created_at: now,
+            updated_at: now,
+            source: "managed".into(),
+            settings: BTreeMap::from([
+                ("base_url".into(), format!("http://{addr}/v1")),
+                ("model".into(), "test-model".into()),
+                ("auth_mode".into(), "none".into()),
+            ]),
+        },
+    );
+    connections.save_to_path(&bindings.metadata_path).unwrap();
+
+    let service = crate::ConnectionService::open(&bindings).unwrap();
+    let llmfs = Arc::new(alan_llmfs::LlmFs::new());
+    service
+        .attach_callable_registry(
+            llmfs.clone(),
+            Arc::new(WireSinkFactory),
+            alan_agent_engine::Config::default(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    drive_stream_generation(&llmfs, "local-openai", "test-model").await;
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(snap) = llmfs.account_quota("local-openai")
+                && snap
+                    .windows
+                    .iter()
+                    .any(|w| w.id == "requests" && w.remaining == Some(199.0))
+                && snap
+                    .local_usage
+                    .as_ref()
+                    .is_some_and(|u| u.today.input_tokens == 10 && u.today.output_tokens == 5)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("live HTTP call must populate BOTH passive headers AND local_usage on /mnt/llm");
+
+    assert_eq!(chat_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    server.abort();
+    service.shutdown_quota_worker().await.unwrap();
+
+    let persisted = service.runtime_quotas();
+    assert_eq!(persisted["local-openai"]["availability"], "reported");
+    assert_eq!(persisted["local-openai"]["windows"][0]["remaining"], 199.0);
+}
+
+#[tokio::test]
+async fn service_manager_boot_wires_quota_sink_into_bootstrapped_default_client() {
+    let (addr, chat_hits, server) =
+        spawn_mock_openai_sse_server("boot-model", 500, 497, 12, 4).await;
+
+    let temp = tempfile::tempdir().unwrap();
+    let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+    let now = chrono::Utc::now();
+    let mut connections = ConnectionsFile {
+        default_profile: Some("boot-acct".into()),
+        ..ConnectionsFile::default()
+    };
+    connections.profiles.insert(
+        "boot-acct".into(),
+        crate::ConnectionProfile {
+            provider: ProviderId::OpenAiChatCompletionsCompatible,
+            label: None,
+            credential_id: None,
+            created_at: now,
+            updated_at: now,
+            source: "managed".into(),
+            settings: BTreeMap::from([
+                ("base_url".into(), format!("http://{addr}/v1")),
+                ("model".into(), "boot-model".into()),
+                ("auth_mode".into(), "none".into()),
+            ]),
+        },
+    );
+    connections.save_to_path(&bindings.metadata_path).unwrap();
+
+    let mut cfg = crate::ServiceManagerConfig::ephemeral(
+        alan_agent_engine::AgentProcessConfig::default(),
+        crate::ProcessLaunchContext::root(),
+        alan_agent_engine::LlmClient::new(MockLlmProvider::new()),
+        alan_agent_engine::ToolRegistry::new(),
+    );
+    cfg.connection_store = Some(bindings);
+    cfg.llm_factory = Arc::new(WireSinkFactory);
+
+    let manager = crate::ServiceManager::boot(cfg).await.unwrap();
+    let llmfs = manager
+        .connection()
+        .shared_llmfs()
+        .await
+        .expect("llmfs attached");
+
+    drive_stream_generation(&llmfs, "boot-acct", "boot-model").await;
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(snap) = llmfs.account_quota("boot-acct")
+                && snap
+                    .windows
+                    .iter()
+                    .any(|w| w.id == "requests" && w.remaining == Some(497.0))
+                && snap
+                    .local_usage
+                    .as_ref()
+                    .is_some_and(|u| u.today.input_tokens == 12 && u.today.output_tokens == 4)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("bootstrapped default client must emit passive quota headers and local_usage");
+
+    assert_eq!(chat_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    server.abort();
+    manager.shutdown().await.unwrap();
+}

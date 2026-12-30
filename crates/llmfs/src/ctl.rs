@@ -7,6 +7,9 @@
 
 use alan_ap::ErrorCode;
 
+/// Default SWR staleness window in seconds when omitted on `refresh-*-stale` ctl commands.
+pub(crate) const DEFAULT_STALE_SECS: u64 = 120;
+
 /// A command written to `/mnt/llm/ctl`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RootCommand {
@@ -14,12 +17,15 @@ pub(crate) enum RootCommand {
     Reload,
     /// Refresh every account's quota snapshot.
     RefreshAllQuotas,
+    /// Refresh every stale account's quota snapshot (`stale_secs` TTL).
+    RefreshStaleQuotas(u64),
 }
 
 /// A command written to `accounts/<account>/ctl`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AccountCommand {
     RefreshQuota,
+    RefreshQuotaIfStale(u64),
     ClearCooldown,
     Disable,
     Enable,
@@ -40,22 +46,44 @@ fn normalize(data: &[u8]) -> Result<&str, ErrorCode> {
 
 /// Parse a `/mnt/llm/ctl` command.
 pub(crate) fn parse_root(data: &[u8]) -> Result<RootCommand, ErrorCode> {
-    match normalize(data)? {
+    let text = normalize(data)?;
+    match text {
         "reload" => Ok(RootCommand::Reload),
         "refresh-all-quotas" => Ok(RootCommand::RefreshAllQuotas),
-        _ => Err(ErrorCode::BadRequest),
+        "refresh-stale-quotas" => Ok(RootCommand::RefreshStaleQuotas(DEFAULT_STALE_SECS)),
+        _ => {
+            if let Some(rest) = text.strip_prefix("refresh-stale-quotas ") {
+                return parse_stale_secs(rest).map(RootCommand::RefreshStaleQuotas);
+            }
+            Err(ErrorCode::BadRequest)
+        }
     }
 }
 
 /// Parse an `accounts/<account>/ctl` command.
 pub(crate) fn parse_account(data: &[u8]) -> Result<AccountCommand, ErrorCode> {
-    match normalize(data)? {
+    let text = normalize(data)?;
+    match text {
         "refresh-quota" => Ok(AccountCommand::RefreshQuota),
+        "refresh-quota-if-stale" => Ok(AccountCommand::RefreshQuotaIfStale(DEFAULT_STALE_SECS)),
         "clear-cooldown" => Ok(AccountCommand::ClearCooldown),
         "disable" => Ok(AccountCommand::Disable),
         "enable" => Ok(AccountCommand::Enable),
-        _ => Err(ErrorCode::BadRequest),
+        _ => {
+            if let Some(rest) = text.strip_prefix("refresh-quota-if-stale ") {
+                return parse_stale_secs(rest).map(AccountCommand::RefreshQuotaIfStale);
+            }
+            Err(ErrorCode::BadRequest)
+        }
     }
+}
+
+fn parse_stale_secs(raw: &str) -> Result<u64, ErrorCode> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+        return Err(ErrorCode::BadRequest);
+    }
+    trimmed.parse::<u64>().map_err(|_| ErrorCode::BadRequest)
 }
 
 /// Parse a `pools/<pool>/ctl` command.
@@ -78,11 +106,15 @@ pub(crate) fn parse_pool(data: &[u8]) -> Result<PoolCommand, ErrorCode> {
 }
 
 /// Work submitted by the administrative LLM tree to the Connection Service.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeCommand {
     Reload,
     RefreshAllQuotas,
     RefreshQuota(String),
+    RefreshStaleQuotas {
+        account: Option<String>,
+        stale_secs: u64,
+    },
 }
 
 #[cfg(test)]
@@ -96,6 +128,26 @@ mod tests {
             parse_root(b"refresh-all-quotas"),
             Ok(RootCommand::RefreshAllQuotas)
         );
+        assert_eq!(
+            parse_root(b"refresh-stale-quotas\n"),
+            Ok(RootCommand::RefreshStaleQuotas(DEFAULT_STALE_SECS))
+        );
+        assert_eq!(
+            parse_root(b"refresh-stale-quotas 45\n"),
+            Ok(RootCommand::RefreshStaleQuotas(45))
+        );
+        assert_eq!(
+            parse_root(b"refresh-stale-quotas 0"),
+            Ok(RootCommand::RefreshStaleQuotas(0))
+        );
+        assert_eq!(
+            parse_root(b"refresh-stale-quotas bad"),
+            Err(ErrorCode::BadRequest)
+        );
+        assert_eq!(
+            parse_root(b"refresh-stale-quotas 10 20"),
+            Err(ErrorCode::BadRequest)
+        );
         assert_eq!(parse_root(b"bogus"), Err(ErrorCode::BadRequest));
     }
 
@@ -104,6 +156,18 @@ mod tests {
         assert_eq!(
             parse_account(b"refresh-quota\n"),
             Ok(AccountCommand::RefreshQuota)
+        );
+        assert_eq!(
+            parse_account(b"refresh-quota-if-stale"),
+            Ok(AccountCommand::RefreshQuotaIfStale(DEFAULT_STALE_SECS))
+        );
+        assert_eq!(
+            parse_account(b"refresh-quota-if-stale 90\n"),
+            Ok(AccountCommand::RefreshQuotaIfStale(90))
+        );
+        assert_eq!(
+            parse_account(b"refresh-quota-if-stale nope"),
+            Err(ErrorCode::BadRequest)
         );
         assert_eq!(
             parse_account(b"clear-cooldown"),

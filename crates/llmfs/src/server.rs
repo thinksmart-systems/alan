@@ -415,6 +415,15 @@ impl LlmFs {
                     .events
                     .emit(EventRecord::new(EventKind::Quota).reason("refresh-all-quotas"));
             }
+            RootCommand::RefreshStaleQuotas(stale_secs) => {
+                self.enqueue(RuntimeCommand::RefreshStaleQuotas {
+                    account: None,
+                    stale_secs,
+                })?;
+                self.shared
+                    .events
+                    .emit(EventRecord::new(EventKind::Quota).reason("refresh-stale-quotas"));
+            }
         }
         Ok(())
     }
@@ -432,6 +441,17 @@ impl LlmFs {
                     EventRecord::new(EventKind::Quota)
                         .account(account)
                         .reason("refresh-quota"),
+                );
+            }
+            AccountCommand::RefreshQuotaIfStale(stale_secs) => {
+                self.enqueue(RuntimeCommand::RefreshStaleQuotas {
+                    account: Some(account.to_string()),
+                    stale_secs,
+                })?;
+                self.shared.events.emit(
+                    EventRecord::new(EventKind::Quota)
+                        .account(account)
+                        .reason("refresh-quota-if-stale"),
                 );
             }
             AccountCommand::ClearCooldown => {

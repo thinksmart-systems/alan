@@ -15,6 +15,7 @@ use alan_llm::{GenerationRequest, GenerationResponse, LlmProvider, StreamChunk};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod billing;
 pub(crate) mod catalog;
 pub(crate) mod catalog_cache;
 pub(crate) mod flat;
@@ -23,8 +24,11 @@ pub(crate) mod process_binding;
 pub(crate) mod project;
 pub mod provider_packages;
 pub(crate) mod quota;
+pub(crate) mod quota_probe;
+pub(crate) mod quota_worker;
 pub(crate) mod roles;
 pub(crate) mod store;
+pub(crate) mod usage_ledger;
 
 use catalog::{CatalogSlot, ModelCatalogPublication, build_published_catalog};
 
@@ -188,7 +192,7 @@ pub struct ConnectionService {
     package_service: Arc<Mutex<Option<Arc<crate::PackageService>>>>,
     catalog_cache_lock: Arc<Mutex<()>>,
     closed: Arc<AtomicBool>,
-    quota_worker: Mutex<Option<quota::QuotaWorker>>,
+    quota_worker: Mutex<Option<quota_worker::QuotaWorker>>,
     temporary_store: Option<crate::temporary_store::TemporaryStore>,
 }
 

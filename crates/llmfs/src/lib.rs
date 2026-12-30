@@ -45,6 +45,8 @@ mod generation;
 mod pools;
 mod projection;
 mod provider_catalog;
+mod quota;
+pub use quota::{AccountUsageDelta, QuotaChanges};
 mod request_wire;
 mod resolve;
 pub use resolve::{decode_model_id, encode_model_id};
@@ -321,7 +323,9 @@ impl LlmFs {
     /// fid state. Registry replacement cannot change or abort this binding.
     pub fn connection_snapshot(&self, name: impl Into<String>) -> Self {
         let name = name.into();
-        let snapshot = Self::new();
+        let mut snapshot = Self::new();
+        let account = self.shared.account(&name).map(|_| name.clone());
+        snapshot.shared = Arc::new(self.shared.connection_usage_snapshot(account));
         if self.connection_visible(&name)
             && let Some(connection) = self.shared.legacy(&name)
         {

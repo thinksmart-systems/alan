@@ -94,6 +94,22 @@ pub(crate) fn driver_for_provider(provider: ProviderId) -> ProtocolDriver {
     }
 }
 
+/// Build a non-owning passive quota signal sink targeting `account_id` in `llmfs`.
+///
+/// Uses a `Weak<LlmFs>` so provider callables never create a reference cycle with `LlmFs`.
+pub(crate) fn make_quota_sink(
+    llmfs: &Arc<alan_llmfs::LlmFs>,
+    account_id: &str,
+) -> alan_llm::quota::QuotaSignalSink {
+    let weak = Arc::downgrade(llmfs);
+    let account = account_id.to_string();
+    Arc::new(move |signal| {
+        if let Some(llmfs) = weak.upgrade() {
+            llmfs.merge_passive_quota(&account, signal);
+        }
+    })
+}
+
 pub(super) fn project_models<'a>(
     registry: &CallableRegistry,
     connections: &ConnectionsFile,
@@ -111,11 +127,13 @@ pub(super) fn project_models<'a>(
             model,
             published,
         );
-        if let Ok(client) =
-            registry
-                .factory
-                .create(&registry.base_config, Some(profile_id), &routed)
-        {
+        let sink = make_quota_sink(&registry.llmfs, profile_id);
+        if let Ok(client) = registry.factory.create_with_quota_sink(
+            &registry.base_config,
+            Some(profile_id),
+            &routed,
+            Some(sink),
+        ) {
             registry.llmfs.add_account_model(
                 profile_id,
                 model,
@@ -262,23 +280,26 @@ impl ConnectionService {
                     active_model,
                     cached_for_driver.as_ref(),
                 );
+                let sink = make_quota_sink(&registry.llmfs, &profile_id);
                 let client = match registry.bootstrap.take() {
                     Some((name, client)) if name == profile_id => client,
                     Some(bootstrap) => {
                         registry.bootstrap = Some(bootstrap);
-                        match registry.factory.create(
+                        match registry.factory.create_with_quota_sink(
                             &registry.base_config,
                             Some(&profile_id),
                             &routed_initial,
+                            Some(sink),
                         ) {
                             Ok(client) => client,
                             Err(_) => continue,
                         }
                     }
-                    None => match registry.factory.create(
+                    None => match registry.factory.create_with_quota_sink(
                         &registry.base_config,
                         Some(&profile_id),
                         &routed_initial,
+                        Some(sink),
                     ) {
                         Ok(client) => client,
                         Err(_) => continue,

@@ -209,10 +209,14 @@ impl ServiceManager {
         config
             .tools
             .set_config(Arc::new(config.process.agent_config.core_config.clone()));
-        let bootstrap = match config.llm_factory.create(
+        let llmfs = Arc::new(alan_llmfs::LlmFs::new());
+        let bootstrap_sink = selected_profile
+            .map(|profile| crate::connection::project::make_quota_sink(&llmfs, profile));
+        let bootstrap = match config.llm_factory.create_with_quota_sink(
             &connection_base_config,
             selected_profile,
             &connections,
+            bootstrap_sink,
         ) {
             Ok(client)
                 if selected_profile.is_some() || client.provider_name() != "unconfigured" =>
@@ -255,6 +259,7 @@ impl ServiceManager {
         let assembled = assemble_environment(AssembleInputs {
             boot_id,
             manifest,
+            llmfs,
             connection_service,
             package_service,
             llm_connection,
@@ -508,6 +513,7 @@ impl Drop for ServiceManager {
 struct AssembleInputs {
     boot_id: Uuid,
     manifest: BootManifest,
+    llmfs: Arc<alan_llmfs::LlmFs>,
     connection_service: Arc<ConnectionService>,
     package_service: Arc<PackageService>,
     llm_connection: String,
@@ -538,6 +544,7 @@ async fn assemble_environment(inputs: AssembleInputs) -> Result<SupervisorEnviro
     let AssembleInputs {
         boot_id,
         manifest,
+        llmfs,
         connection_service,
         package_service,
         llm_connection,
@@ -563,7 +570,6 @@ async fn assemble_environment(inputs: AssembleInputs) -> Result<SupervisorEnviro
         workstation_read_root,
         local_memory_fs,
     } = inputs;
-    let llmfs = Arc::new(alan_llmfs::LlmFs::new());
     connection_service.attach_package_service(package_service.clone());
     connection_service
         .attach_callable_registry(

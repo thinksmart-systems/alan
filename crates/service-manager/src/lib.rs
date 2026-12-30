@@ -59,13 +59,16 @@ pub use companion_term::{
     MAX_COMPANION_IDLE_TIMEOUT, MIN_COMPANION_IDLE_TIMEOUT, OwnerCompanionManager,
     is_prohibited_companion_app, spawn_companion_export, validate_companion_path,
 };
+pub use connection::billing::{BILLING_CREDENTIAL_ID_SETTING, default_billing_credential_id};
 pub use connection::quota::{
     probe_and_persist_account_quotas, probe_and_persist_account_quotas_with_managed_auth,
+    probe_and_persist_stale_account_quotas,
 };
 pub use connection::store::{
     AffinityDoc, ConnectionStoreInspection, CooldownRecord, PoolAffinityDoc, PoolCandidate,
     PoolFile, RoleTarget, RolesFile,
 };
+pub use connection::usage_ledger::{AccountUsageLedger, UsageDayBucket, UsageLedgerDoc};
 pub use connection::{
     ConnectionService, NativeConnectionAction, NativeConnectionRequest, NativeConnectionResponse,
     catalog_cache::cached_models_for_connections, provider_packages,
