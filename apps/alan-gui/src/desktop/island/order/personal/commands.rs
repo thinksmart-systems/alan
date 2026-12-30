@@ -37,15 +37,7 @@ pub(super) fn scope<'a>(lib: &'a Library, site: &str) -> Option<Option<&'a str>>
 
 pub(super) fn rows(store: Store, lib: &Library, site: &str) -> Option<Vec<Sample>> {
     let project = scope(lib, site)?;
-    let mut rows = modify::baseline(store);
-    if let Some(key) = project {
-        rows.retain(|row| {
-            row.stream
-                .as_ref()
-                .is_some_and(|(_, project, _)| project == key)
-        });
-    }
-    samples(&rows)
+    samples(&modify::scoped_baseline(store, project))
 }
 
 pub(super) fn inputs(rows: &[Sample]) -> String {

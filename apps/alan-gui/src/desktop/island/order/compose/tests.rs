@@ -567,7 +567,10 @@ fn personal_methods_commands_reopen_the_exact_project_and_undo_scope_changes() {
         press_text(h, label, 0, 1);
     };
     h.core_mut().host_event("inspect", &serde_json::Value::Null);
-    h.with_agent(move |_| palette::run(s, &Command::PersonalMethods));
+    h.with_agent(move |_| {
+        s.instances.update(|l| l[1].snap.census_complete = false);
+        palette::run(s, &Command::PersonalMethods);
+    });
     click(&mut h, "Try command · Alpha");
     click(&mut h, "Apply changes");
     let reopen = |h: &mut AgentCoreHarness| {
@@ -590,6 +593,30 @@ fn personal_methods_commands_reopen_the_exact_project_and_undo_scope_changes() {
         local.contains("Alpha") && !local.contains("Beta") && local.contains("[false]"),
         "{local}"
     );
+    click(&mut h, "Edit method…");
+    click(&mut h, "Try command · all projects");
+    assert!(panel_text(&mut h, panel).contains("Need live work"));
+    click(&mut h, "Close");
+    h.with_agent(move |_| {
+        s.instances.update(|l| {
+            l[1].snap.census_complete = true;
+            l[1].snap.observed = None;
+        });
+        s.focus.set(Some("Beta".into()));
+    });
+    assert_eq!(reopen(&mut h), local);
+    click(&mut h, "Close");
+    h.with_agent(move |_| s.instances.update(|l| l[0].snap.census_complete = false));
+    assert!(reopen(&mut h).contains("unavailable"));
+    click(&mut h, "Close");
+    h.with_agent(move |_| {
+        s.instances.set(vec![
+            work("Alpha", "audit", "failed"),
+            work("Beta", "build", "unknown"),
+        ]);
+        s.focus.set(Some("Alpha".into()));
+    });
+    assert_eq!(reopen(&mut h), local);
     click(&mut h, "Edit method…");
     click(&mut h, "Try command · all projects");
     click(&mut h, "Apply changes");

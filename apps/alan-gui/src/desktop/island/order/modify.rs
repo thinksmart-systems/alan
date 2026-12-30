@@ -53,9 +53,13 @@ pub(in crate::desktop) fn entries(store: Store) -> Vec<AgentEntry> {
 }
 
 pub(super) fn baseline(store: Store) -> Vec<AgentEntry> {
+    scoped_baseline(store, None)
+}
+
+pub(super) fn scoped_baseline(store: Store, project: Option<&str>) -> Vec<AgentEntry> {
     let active = store.desktop.monitor_rules.with(|b| b.rules.active);
     store.instances.with(|list| {
-        let mut rows = observations(store, list);
+        let mut rows = observations(store, list, project);
         let rule = Rule::from_active(active);
         if active
             && let Some(plan) =
@@ -70,21 +74,35 @@ pub(super) fn baseline(store: Store) -> Vec<AgentEntry> {
     })
 }
 
-fn observations(store: Store, list: &[crate::state::Instance]) -> Vec<AgentEntry> {
+fn observations(
+    store: Store,
+    list: &[crate::state::Instance],
+    project: Option<&str>,
+) -> Vec<AgentEntry> {
     let mut rows = store.desktop.agent_rows(list);
-    if rows.len() > LIMIT
-        || list
-            .iter()
-            .filter(|i| i.link == Link::Live)
-            .any(|i| !available(i))
-    {
+    if let Some(key) = project {
+        rows.retain(|row| {
+            row.stream
+                .as_ref()
+                .is_some_and(|(_, project, _)| project == key)
+        });
+    }
+    // A stale snapshot can lose every stream. Include its project owner
+    // in the completeness check even when it contributed no visible row.
+    let owners = list.iter().filter(|i| {
+        i.link == Link::Live
+            && project.is_none_or(|key| {
+                i.snap
+                    .project_root
+                    .as_ref()
+                    .is_some_and(|root| root.project_key == key)
+            })
+    });
+    if rows.len() > LIMIT || owners.clone().any(|i| !available(i)) {
         return rows;
     }
     for row in &mut rows {
-        if let Some(inst) = list
-            .iter()
-            .find(|i| i.link == Link::Live && i.key() == row.instance_key)
-        {
+        if let Some(inst) = owners.clone().find(|i| i.key() == row.instance_key) {
             observe(row, inst);
         }
     }
