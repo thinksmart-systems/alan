@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use alan_ap::InProcessTransport;
 use alan_kernel::{Access, MountFs, Namespace};
-use alan_llm::quota::{AccountQuotaSnapshot, BalanceInfo, QuotaUnit, QuotaWindow, unix_timestamp};
+use alan_llm::quota::{
+    AccountQuotaSnapshot, BalanceInfo, QuotaAvailability, QuotaUnit, QuotaWindow, unix_timestamp,
+};
 use alan_llm::routing::ProviderPreset;
 use alan_shell::Shell;
 
@@ -50,11 +52,14 @@ fn record_quota_persists_sanitized_snapshot_and_projects_into_llmfs() {
         ProviderPreset::OpenRouter,
         vec![QuotaWindow {
             id: "credits".into(),
+            label: None,
             unit: QuotaUnit::Currency,
             limit: None,
             used: None,
             remaining: Some(12.5),
             resets_at_unix: None,
+            window_secs: None,
+            source: None,
         }],
         BalanceInfo::reported(12.5, "USD"),
     );
@@ -709,11 +714,14 @@ async fn startup_and_reload_project_durable_quotas_into_live_accounts() {
             ProviderPreset::OpenRouter,
             vec![QuotaWindow {
                 id: "window".into(),
+                label: None,
                 unit: QuotaUnit::Requests,
                 limit: Some(500.0),
                 used: Some(120.0),
                 remaining: None,
                 resets_at_unix: Some(1_800_001_000),
+                window_secs: None,
+                source: None,
             }],
             BalanceInfo::reported(18.25, "USD"),
         )

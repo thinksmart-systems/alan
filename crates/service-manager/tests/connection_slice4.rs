@@ -138,11 +138,14 @@ async fn quota_refresh_persists_and_survives_a_restart() {
         ProviderPreset::OpenRouter,
         vec![QuotaWindow {
             id: "credits".to_string(),
+            label: None,
             unit: QuotaUnit::Currency,
             limit: None,
             used: None,
             remaining: Some(12.5),
             resets_at_unix: None,
+            window_secs: None,
+            source: None,
         }],
         BalanceInfo::reported(12.5, "USD"),
     );
