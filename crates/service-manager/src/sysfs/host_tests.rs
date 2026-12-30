@@ -25,9 +25,8 @@ use super::host::{
 #[cfg(unix)]
 use super::host_linux::AlanSysHostService;
 use super::host_linux::{
-    LinuxHostBackend, LinuxHostConfig, extract_nm_profile_identity_from_strings,
-    map_nm_connectivity, map_upower_device_state, parse_nm_ssid_bytes, parse_upower_snapshot,
-    parse_wpctl_get_volume, parse_wpctl_status,
+    extract_nm_profile_identity_from_strings, map_nm_connectivity, map_upower_device_state,
+    parse_nm_ssid_bytes, parse_upower_snapshot, parse_wpctl_get_volume, parse_wpctl_status,
 };
 use super::tests::{ap_read_all, ap_write_ctl};
 use super::{SysDomain, SysEvent, SysEventLog, SysMountPolicy};
@@ -956,6 +955,8 @@ fn upower_snapshot_maps_laptop_battery_low_battery_and_ac_only_desktop() {
 #[cfg(not(target_os = "linux"))]
 #[tokio::test]
 async fn non_linux_host_backend_fails_closed_with_unsupported() {
+    use super::host_linux::{LinuxHostBackend, LinuxHostConfig};
+
     let backend = Arc::new(LinuxHostBackend::new(LinuxHostConfig::default()));
     assert_eq!(backend.refresh_all().await, Err(ErrorCode::Unsupported));
     assert_eq!(
