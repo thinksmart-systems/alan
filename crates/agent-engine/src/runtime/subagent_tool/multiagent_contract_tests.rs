@@ -3,6 +3,9 @@
 //! - Gap 2: Split Gate and fresh-context read-only `verifier` contract
 //! - Gap 3: Per-instance concurrency soft caps and rate-limit backoff
 
+mod coordinator;
+mod evidence;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -507,6 +510,8 @@ async fn goal_ref_projects_objective_only_and_rejects_stale_or_cross_grant() {
         assert!(task.contains("Keep preferences.json root keys strictly limited to display."));
         assert!(!task.contains("json_equals"));
     }
+
+    coordinator::verify_worker_projection(&mut harness, &valid_call).await;
 
     #[cfg(unix)]
     {

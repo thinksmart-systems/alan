@@ -256,6 +256,15 @@ mod host_behaviour_tests {
             }))
             .await
             .unwrap();
+        // Submission only enqueues the turn. Start measuring the paused state
+        // once the Host has actually published the request.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while pending_request(&shell).await.is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the yield publishes a request");
         (alan_kernel::Pid::new(1), controller, root, shell)
     }
 
@@ -316,10 +325,7 @@ mod host_behaviour_tests {
         let temp = TempDir::new().unwrap();
         let (pid, controller, root, shell) = paused_runtime(&temp).await;
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            let request = loop {
-                if let Some(id) = pending_request(&shell).await { break id; }
-                tokio::task::yield_now().await;
-            };
+            let request = pending_request(&shell).await.expect("the request is still pending");
             let follow_up = Submission::new(Op::Input {
                 parts: vec![ContentPart::text("check docs only")],
                 mode: InputMode::FollowUp,

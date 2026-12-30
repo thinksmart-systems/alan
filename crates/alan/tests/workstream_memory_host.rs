@@ -14,6 +14,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
 
+#[path = "workstream_memory_host/coordination.rs"]
+mod coordination;
+
 const DECISION: &str = "Publish sapphire releases on Monday";
 const READ_PATH: &str = "/memory/project-memory.md";
 const ROOT_TASK: &str = "Delegate release calendar review";
@@ -105,13 +108,17 @@ fn respond(request: &Value, name: &str, allowed: bool) -> Result<Value> {
     Ok(tool("inspect", "read_file", json!({"path": READ_PATH})))
 }
 
-async fn serve(
+async fn prepare_reply(
     socket: TcpStream,
-    name: &str,
-    allowed: bool,
+    respond: impl FnOnce(&Value) -> Result<Value>,
     requests: &mut Vec<Value>,
-) -> Result<()> {
+) -> Result<Option<(TcpStream, String)>> {
     let mut reader = BufReader::new(socket);
+    // A cancelled client may close a spare connection before sending HTTP.
+    // Once any byte arrives, truncated headers and bodies remain failures.
+    if reader.fill_buf().await?.is_empty() {
+        return Ok(None);
+    }
     let mut len = 0;
     loop {
         let mut line = String::new();
@@ -135,7 +142,7 @@ async fn serve(
         )
     } else {
         let req: Value = serde_json::from_slice(&buf)?;
-        let delta = respond(&req, name, allowed)?;
+        let delta = respond(&req)?;
         requests.push(req);
         let finish = if delta["tool_calls"].is_array() {
             "tool_calls"
@@ -150,10 +157,41 @@ async fn serve(
         )
     };
     let reply = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    reader.into_inner().write_all(reply.as_bytes()).await?;
+    // Start the stream before a test can park its body. Withholding HTTP
+    // headers would block setup of every other request on this connection.
+    let mut socket = reader.into_inner();
+    socket.write_all(reply.as_bytes()).await?;
+    Ok(Some((socket, body)))
+}
+
+#[tokio::test]
+async fn model_counts_requests_not_connections_and_rejects_partial_input() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut requests = vec![];
+    for input in [
+        "",
+        "POST / HTTP/1.1\r\n",
+        "POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\n{",
+    ] {
+        let mut client = TcpStream::connect(listener.local_addr()?).await?;
+        client.write_all(input.as_bytes()).await?;
+        client.shutdown().await?;
+        let reply = prepare_reply(
+            listener.accept().await?.0,
+            |_| unreachable!(),
+            &mut requests,
+        )
+        .await;
+        if input.is_empty() {
+            assert!(reply?.is_none());
+        } else {
+            assert!(reply.is_err());
+        }
+        assert!(requests.is_empty());
+    }
     Ok(())
 }
 
@@ -173,7 +211,9 @@ async fn run(
                 break;
             }
             socket = listener.accept() => {
-                serve(socket?.0, reader, allowed, &mut requests).await?;
+                if let Some((mut socket, reply)) = prepare_reply(socket?.0, |req| respond(req, reader, allowed), &mut requests).await? {
+                    socket.write_all(reply.as_bytes()).await?;
+                }
             }
         }
     }
@@ -295,6 +335,27 @@ async fn only_authorized_workstreams_retain_project_memory_across_restarts() -> 
     Ok(())
 }
 
+async fn start_host(
+    home: &Path,
+    project: &Path,
+) -> Result<(tokio::process::Child, HostEndpointPaths, Value)> {
+    let mut host = command(home, project)
+        .args(["host", "serve", "--no-auto-mount"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut lines = BufReader::new(host.stdout.take().context("missing host output")?).lines();
+    let line = tokio::time::timeout(Duration::from_secs(30), lines.next_line())
+        .await??
+        .context("missing host ready")?;
+    let ready: Value = serde_json::from_str(&line)?;
+    assert_eq!(ready["type"], "instance_ready");
+    let runtime = Path::new(ready["runtime_dir"].as_str().context("runtime")?);
+    ensure!(runtime.canonicalize()?.starts_with(home.canonicalize()?));
+    let paths = HostEndpointPaths::from_endpoint_dir(runtime)?;
+    Ok((host, paths, ready))
+}
+
 #[tokio::test]
 async fn independent_sessions_use_their_bound_project_on_one_live_host() -> Result<()> {
     let temp = tempfile::tempdir_in("/tmp")?;
@@ -341,20 +402,7 @@ async fn independent_sessions_use_their_bound_project_on_one_live_host() -> Resu
     )
     .await?;
     let listener = model(&home, &a).await?;
-    let mut host = command(&home, &a)
-        .args(["host", "serve", "--no-auto-mount"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let mut lines = BufReader::new(host.stdout.take().context("missing host output")?).lines();
-    let line = tokio::time::timeout(Duration::from_secs(30), lines.next_line())
-        .await??
-        .context("missing host ready")?;
-    let ready: Value = serde_json::from_str(&line)?;
-    assert_eq!(ready["type"], "instance_ready");
-    let runtime = Path::new(ready["runtime_dir"].as_str().context("runtime")?);
-    ensure!(runtime.canonicalize()?.starts_with(home.canonicalize()?));
-    let paths = HostEndpointPaths::from_endpoint_dir(runtime)?;
+    let (mut host, paths, ready) = start_host(&home, &a).await?;
     let client = HostCommandPlane::new(paths.clone());
     let shell = alan_shell::Shell::new(LocalAttachment::new(paths.clone()).connect().await?.root);
     let catalog: Value = serde_json::from_slice(&shell.cat("/mnt/work/catalog").await?)?;
@@ -420,7 +468,7 @@ async fn independent_sessions_use_their_bound_project_on_one_live_host() -> Resu
             match via {
                 Cli => alan(&home, dir, &["-p", &prompt]).await,
                 Json => alan(&home, dir, &["--json", "-p", &prompt]).await,
-                Root => send_prompt(&shell, "/agent/root", &prompt).await,
+                Root => send_prompt(&shell, "/agent/root", &prompt, "reader finished").await,
                 Mounted | Temporary | External | Nested => {
                     let mut open = mount_b(matches!(via, Temporary));
                     open.external_trigger = matches!(via, External);
@@ -440,7 +488,9 @@ async fn independent_sessions_use_their_bound_project_on_one_live_host() -> Resu
                     if matches!(via, Mounted) {
                         original = Some(fingerprint(&session.agent_path).await?);
                     }
-                    let output = send_prompt(&shell, &session.agent_path, &prompt).await?;
+                    let output =
+                        send_prompt(&shell, &session.agent_path, &prompt, "reader finished")
+                            .await?;
                     client.close_session(session.pid).await?;
                     Ok(output)
                 }
@@ -470,6 +520,25 @@ async fn independent_sessions_use_their_bound_project_on_one_live_host() -> Resu
         }
         assert_eq!(paths.read_status()?.boot_id.to_string(), ready["boot_id"]);
     }
+    // A new saved grant can replace the original binding in place. Keep
+    // project memory, but never reuse a decision or resume fingerprint.
+    let changed: Value = serde_json::from_str(
+        &alan(
+            &home,
+            &b,
+            &["project", "bind", "--grant", "outer", "--json"],
+        )
+        .await?,
+    )?;
+    assert_eq!(changed["project_key"], keys[1]);
+    let replacement = client.open_session(mount_b(false)).await?;
+    assert_eq!(replacement.project_key.as_ref(), Some(&keys[1]));
+    assert_eq!(replacement.project_grant_ref.as_deref(), Some("outer"));
+    assert_ne!(
+        fingerprint(&replacement.agent_path).await?,
+        *original.as_ref().unwrap()
+    );
+    client.close_session(replacement.pid).await?;
     // Rebinding the exact same directory must not restore the old project's history.
     alan(&home, &b, &["project", "unbind"]).await?;
     let rebound: Value =
@@ -499,14 +568,19 @@ async fn independent_sessions_use_their_bound_project_on_one_live_host() -> Resu
     Ok(())
 }
 
-async fn send_prompt(shell: &alan_shell::Shell, agent: &str, prompt: &str) -> Result<String> {
+async fn send_prompt(
+    shell: &alan_shell::Shell,
+    agent: &str,
+    prompt: &str,
+    expected: &str,
+) -> Result<String> {
     let mut output = shell.tail(&format!("{agent}/io/output")).await?;
     shell
         .write(&format!("{agent}/io/input"), prompt.as_bytes())
         .await?;
     let mut contents = String::new();
     tokio::time::timeout(Duration::from_secs(15), async {
-        while !contents.contains("reader finished") {
+        while !contents.contains(expected) {
             contents.push_str(&String::from_utf8(output.read(4096).await?)?);
         }
         Ok::<_, anyhow::Error>(contents)
