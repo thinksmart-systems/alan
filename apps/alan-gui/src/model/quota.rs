@@ -677,7 +677,10 @@ fn effective_active_captured_at(body: &Value) -> Option<i64> {
         .and_then(Value::as_i64)
         .filter(|&ts| ts > 0)
         .or_else(|| {
-            (body.get("source").and_then(Value::as_str) == Some("active_api"))
+            let is_active_outcome = body.get("source").and_then(Value::as_str)
+                == Some("active_api")
+                || body.get("availability").and_then(Value::as_str) == Some("unavailable");
+            is_active_outcome
                 .then(|| body.get("captured_at_unix").and_then(Value::as_i64))
                 .flatten()
                 .filter(|&ts| ts > 0)

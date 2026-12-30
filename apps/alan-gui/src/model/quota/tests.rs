@@ -678,6 +678,29 @@ fn merge_live_and_cached_preserves_fresher_active_balance_while_retaining_newer_
         "newer live passive window must survive active-timestamp merge: {:?}",
         card.windows
     );
+
+    // A newer failed CLI probe (`availability = "unavailable"`, no `source`) must supersede
+    // an older successful live active snapshot rather than silently keeping the stale balance.
+    let newer_failure = json!({
+        "preset": "openrouter",
+        "availability": "unavailable",
+        "captured_at_unix": NOW - 5,
+        "balance": { "kind": "unknown" },
+        "windows": []
+    });
+    let merged_fail = merge_live_and_cached_quota(&live, &newer_failure, NOW);
+    let fail_card = QuotaCardModel::from_parts(
+        "openrouter-main".into(),
+        &merged_fail,
+        &Value::Null,
+        None,
+        false,
+        false,
+        NOW,
+    );
+    assert_eq!(fail_card.availability, "unavailable");
+    assert!(fail_card.balances.is_empty());
+    assert_eq!(fail_card.tone, QuotaTone::Alert);
 }
 
 #[test]
