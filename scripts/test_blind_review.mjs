@@ -1,0 +1,1093 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import {
+  DEFAULT_FLAGSHIP_REVIEWERS,
+  MAX_REVIEW_ROUNDS,
+  SCHEMA_VERSION,
+  VALID_ISOLATION_BACKENDS,
+  buildBlindReviewPrompt,
+  buildIsolatedRunnerPlan,
+  loadFlagshipAllowlist,
+  parseRunnerCommand,
+  parseRunnerVerdict,
+  resolveModelFamily,
+  runBlindReview,
+  selectFlagshipReviewer,
+  validateReviewerPolicy,
+  verifyBlindReviewReceipt,
+} from './blind-review.mjs';
+
+const SCRIPT_PATH = fileURLToPath(new URL('./blind-review.mjs', import.meta.url));
+const CLEAN_ENV = Object.fromEntries(
+  Object.entries(process.env).filter(
+    ([key]) => !key.startsWith('GIT_') && !key.startsWith('ALAN_BLIND_REVIEW_'),
+  ),
+);
+
+function git(repo, ...args) {
+  return execFileSync(
+    'git',
+    ['-C', repo, '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false', ...args],
+    { env: CLEAN_ENV, encoding: 'utf8' },
+  ).trim();
+}
+
+function createTempRepo(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'alan-blind-review-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  git(dir, 'init', '-q', '-b', 'main');
+  git(dir, 'config', 'user.email', 'test@alan.local');
+  git(dir, 'config', 'user.name', 'Test Builder');
+  fs.writeFileSync(path.join(dir, 'lib.mjs'), 'export function add(a, b) {\n  return a + b;\n}\n');
+  git(dir, 'add', '.');
+  git(dir, 'commit', '-qm', 'initial commit');
+  const baseSha = git(dir, 'rev-parse', 'HEAD');
+
+  git(dir, 'checkout', '-qb', 'feat/change');
+  fs.writeFileSync(
+    path.join(dir, 'lib.mjs'),
+    'export function add(a, b) {\n  return Number(a) + Number(b);\n}\n',
+  );
+  git(dir, 'add', '.');
+  git(dir, 'commit', '-qm', 'feat: coerce numeric inputs in add');
+  const headSha = git(dir, 'rev-parse', 'HEAD');
+
+  return { dir, baseSha, headSha };
+}
+
+function runCli(args, { env = CLEAN_ENV, cwd = process.cwd() } = {}) {
+  return spawnSync(process.execPath, [SCRIPT_PATH, ...args], {
+    env,
+    cwd,
+    encoding: 'utf8',
+  });
+}
+
+function createTempDir(t, prefix) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function writeStubRunner(t, name, source) {
+  const runnerDir = createTempDir(t, 'alan-blind-runner-');
+  const runnerPath = path.join(runnerDir, name);
+  fs.writeFileSync(runnerPath, source, { encoding: 'utf8', mode: 0o755 });
+  return {
+    runnerDir,
+    runnerPath,
+    command: `${JSON.stringify(process.execPath)} ${JSON.stringify(runnerPath)}`,
+  };
+}
+
+// --- Policy, family resolution, allowlist & auto-selection ---
+
+test('resolveModelFamily maps flagship, fast, and provider-prefixed IDs and fails closed on conflicts', () => {
+  assert.equal(resolveModelFamily('gpt-5.4'), 'openai');
+  assert.equal(resolveModelFamily('gpt-5.3-codex'), 'openai');
+  assert.equal(resolveModelFamily('gpt-5-mini'), 'openai');
+  assert.equal(resolveModelFamily('o4-mini'), 'openai');
+  assert.equal(resolveModelFamily('openrouter/openai/gpt-5.4'), 'openai');
+
+  assert.equal(resolveModelFamily('gemini-3.1-pro'), 'gemini');
+  assert.equal(resolveModelFamily('gemini-2.5-flash'), 'gemini');
+  assert.equal(resolveModelFamily('vertex/gemini-3.1-pro'), 'gemini');
+
+  assert.equal(resolveModelFamily('claude-opus-4-6'), 'anthropic');
+  assert.equal(resolveModelFamily('claude-haiku-4-5'), 'anthropic');
+  assert.equal(resolveModelFamily('anthropic/claude-opus-4-6'), 'anthropic');
+
+  assert.equal(resolveModelFamily('deepseek-r1'), 'deepseek');
+  assert.equal(resolveModelFamily('unknown-custom-model'), null);
+  assert.equal(resolveModelFamily(''), null);
+  // Contradictory provider prefix vs model basename must fail closed.
+  assert.equal(resolveModelFamily('anthropic/gpt-5.4'), null);
+  assert.equal(resolveModelFamily('openai/gemini-3.1-pro'), null);
+});
+
+test('validateReviewerPolicy rejects same-family review across all families', () => {
+  const pairs = [
+    ['gpt-5.3-codex', 'gpt-5.4'],
+    ['gpt-5-mini', 'gpt-5.4'],
+    ['gemini-2.5-flash', 'gemini-3.1-pro'],
+    ['gemini-3.1-pro', 'gemini-2.5-pro'],
+    ['claude-haiku-4-5', 'claude-opus-4-6'],
+    ['claude-sonnet-4-6', 'claude-opus-4-6'],
+  ];
+  for (const [builderModel, reviewerModel] of pairs) {
+    const result = validateReviewerPolicy({ builderModel, reviewerModel });
+    assert.equal(result.ok, false, `expected same-family rejection for ${builderModel} -> ${reviewerModel}`);
+    assert.ok(
+      result.errors.some((e) => e.includes('same-family review forbidden')),
+      `missing same-family error for ${builderModel} -> ${reviewerModel}: ${result.errors}`,
+    );
+  }
+});
+
+test('validateReviewerPolicy rejects non-flagship reviewers (no downgrade)', () => {
+  const pairs = [
+    ['gemini-3.1-pro', 'gpt-5-mini'],
+    ['gemini-2.5-flash', 'gpt-5-mini'],
+    ['gpt-5.4', 'gemini-2.5-flash'],
+    ['gpt-5.4', 'claude-haiku-4-5'],
+    ['gemini-3.1-pro', 'gpt-5.3-codex-spark'],
+    ['claude-opus-4-6', 'o4-mini'],
+  ];
+  for (const [builderModel, reviewerModel] of pairs) {
+    const result = validateReviewerPolicy({ builderModel, reviewerModel });
+    assert.equal(result.ok, false, `expected non-flagship rejection for ${builderModel} -> ${reviewerModel}`);
+    assert.equal(result.reviewer_flagship, false);
+    assert.ok(
+      result.errors.some((e) => e.includes('not in the flagship reviewer allowlist')),
+      `missing allowlist error for ${reviewerModel}: ${result.errors}`,
+    );
+  }
+});
+
+test('validateReviewerPolicy accepts lightweight/fast builders reviewed by a heterogeneous flagship', () => {
+  const pairs = [
+    ['gemini-2.5-flash', 'gpt-5.4', 'gemini', 'openai'],
+    ['gpt-5-mini', 'gemini-3.1-pro', 'openai', 'gemini'],
+    ['claude-haiku-4-5', 'gpt-5.4', 'anthropic', 'openai'],
+    ['gemini-3.1-pro', 'openai/gpt-5.4', 'gemini', 'openai'],
+  ];
+  for (const [builderModel, reviewerModel, expectedBuilderFamily, expectedReviewerFamily] of pairs) {
+    const result = validateReviewerPolicy({ builderModel, reviewerModel });
+    assert.equal(result.ok, true, `expected acceptance for ${builderModel} -> ${reviewerModel}: ${result.errors}`);
+    assert.equal(result.builder_family, expectedBuilderFamily);
+    assert.equal(result.reviewer_family, expectedReviewerFamily);
+    assert.equal(result.reviewer_flagship, true);
+  }
+});
+
+test('selectFlagshipReviewer auto-selects an eligible heterogeneous flagship reviewer', () => {
+  assert.ok(DEFAULT_FLAGSHIP_REVIEWERS.length >= 3);
+
+  const forGemini = selectFlagshipReviewer({ builderModel: 'gemini-3.1-pro' });
+  assert.equal(forGemini.family, 'openai');
+  assert.equal(forGemini.id, 'gpt-5.4');
+
+  const forOpenAi = selectFlagshipReviewer({ builderModel: 'gpt-5.3-codex' });
+  assert.equal(forOpenAi.family, 'gemini');
+  assert.equal(forOpenAi.id, 'gemini-3.1-pro');
+
+  const forFastOpenAi = selectFlagshipReviewer({ builderModel: 'gpt-5-mini' });
+  assert.equal(forFastOpenAi.family, 'gemini');
+
+  const forAnthropic = selectFlagshipReviewer({ builderModel: 'claude-opus-4-6' });
+  assert.equal(forAnthropic.family, 'openai');
+
+  const preferredClaude = selectFlagshipReviewer({
+    builderModel: 'gpt-5.4',
+    preferredFamily: 'anthropic',
+  });
+  assert.equal(preferredClaude.family, 'anthropic');
+
+  assert.throws(
+    () => selectFlagshipReviewer({ builderModel: 'gpt-5.4', preferredFamily: 'openai' }),
+    /matches builder family/,
+  );
+  assert.throws(
+    () => selectFlagshipReviewer({ builderModel: 'mystery-local-model' }),
+    /unknown builder model family/,
+  );
+});
+
+test('allowlist is extensible via config file and env var and fails closed on invalid config', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'alan-allowlist-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const configPath = path.join(dir, 'allowlist.json');
+  fs.writeFileSync(
+    configPath,
+    JSON.stringify({
+      reviewers: [{ id: 'acme-frontier-1', family: 'acme', runnerHint: 'acme-cli' }],
+    }),
+  );
+
+  const extended = loadFlagshipAllowlist({ configPath, env: {} });
+  assert.equal(resolveModelFamily('acme-frontier-1', extended), 'acme');
+  const policy = validateReviewerPolicy({
+    builderModel: 'gemini-3.1-pro',
+    reviewerModel: 'acme-frontier-1',
+    allowlist: extended,
+  });
+  assert.equal(policy.ok, true);
+  assert.equal(policy.reviewer_flagship, true);
+
+  const replaced = loadFlagshipAllowlist({
+    env: {
+      ALAN_BLIND_REVIEW_ALLOWLIST: JSON.stringify({
+        mode: 'replace',
+        reviewers: [{ id: 'claude-opus-4-6', family: 'anthropic' }],
+      }),
+    },
+  });
+  assert.equal(replaced.length, 1);
+  assert.equal(
+    validateReviewerPolicy({
+      builderModel: 'gemini-3.1-pro',
+      reviewerModel: 'gpt-5.4',
+      allowlist: replaced,
+    }).ok,
+    false,
+  );
+
+  assert.throws(
+    () => loadFlagshipAllowlist({ env: { ALAN_BLIND_REVIEW_ALLOWLIST: '{not-json' } }),
+    /failed to parse ALAN_BLIND_REVIEW_ALLOWLIST/,
+  );
+});
+
+// --- Prompt isolation & parser ---
+
+test('buildBlindReviewPrompt enforces :ro diff-only context and rejects builder chat history', () => {
+  const prompt = buildBlindReviewPrompt({
+    diff: 'diff --git a/a.rs b/a.rs\n+let x = 1;\n',
+    goal: 'Fix mount boundary parsing',
+    journeys: ['J2', 'J5'],
+  });
+  assert.match(prompt, /:ro/);
+  assert.match(prompt, /Builder conversation history is withheld/);
+  assert.match(prompt, /Reproducible bugs/);
+  assert.match(prompt, /Hard-invariant/);
+  assert.match(prompt, /J2 \(OS sandbox & mount confinement/);
+  assert.match(prompt, /J5 \(Quartermaster/);
+  assert.doesNotMatch(prompt, /- J1 \(Terminal boot/);
+
+  assert.throws(
+    () =>
+      buildBlindReviewPrompt({
+        diff: '+x',
+        builderChatHistory: [{ role: 'user', content: 'secret builder chat' }],
+      }),
+    /must never be passed/,
+  );
+  assert.throws(
+    () => buildBlindReviewPrompt({ diff: '+x', messages: ['chat'] }),
+    /must never be passed/,
+  );
+  assert.throws(() => buildBlindReviewPrompt({ diff: '   ' }), /non-empty unified diff/);
+  assert.throws(() => buildBlindReviewPrompt({ diff: '+x', journeys: ['J99'] }), /unknown Golden User Journey/);
+  assert.throws(() => buildBlindReviewPrompt({ diff: '+x', maxRounds: 3 }), /between 1 and 2/);
+});
+
+test('parseRunnerVerdict parses raw JSON and fenced markdown JSON and fails closed on garbage', () => {
+  const direct = parseRunnerVerdict('{"decision":"approve","summary":"clean","findings":[]}');
+  assert.equal(direct.decision, 'approve');
+  assert.deepEqual(direct.findings, []);
+
+  const fenced = parseRunnerVerdict(
+    'Analysis complete.\n```json\n{"decision":"reject","summary":"bug","findings":[{"id":"F1","severity":"blocker","description":"crash"}]}\n```\n',
+  );
+  assert.equal(fenced.decision, 'reject');
+  assert.equal(fenced.findings.length, 1);
+
+  assert.throws(() => parseRunnerVerdict('looks good to me!'), /valid JSON verdict/);
+  assert.throws(() => parseRunnerVerdict('{"decision":"maybe"}'), /must be "approve" or "reject"/);
+});
+
+// --- End-to-end CLI tests against real temp git repos + stub runners ---
+
+test('CLI check-policy accepts valid heterogeneous flagship and fails closed on same-family or non-flagship', () => {
+  const ok = runCli([
+    'check-policy',
+    '--builder-model',
+    'gemini-3.1-pro',
+    '--reviewer-model',
+    'gpt-5.4',
+  ]);
+  assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+  const okPayload = JSON.parse(ok.stdout);
+  assert.equal(okPayload.ok, true);
+  assert.equal(okPayload.builder_family, 'gemini');
+  assert.equal(okPayload.reviewer_family, 'openai');
+  assert.equal(okPayload.reviewer_flagship, true);
+
+  const sameFamily = runCli([
+    'check-policy',
+    '--builder-model',
+    'gpt-5.3-codex',
+    '--reviewer-model',
+    'gpt-5.4',
+  ]);
+  assert.equal(sameFamily.status, 1);
+  assert.equal(JSON.parse(sameFamily.stdout).ok, false);
+
+  const downgraded = runCli([
+    'check-policy',
+    '--builder-model',
+    'gemini-2.5-flash',
+    '--reviewer-model',
+    'gpt-5-mini',
+  ]);
+  assert.equal(downgraded.status, 1);
+  assert.equal(JSON.parse(downgraded.stdout).reviewer_flagship, false);
+});
+
+test('CLI review --dry-run auto-selects heterogeneous flagship and prints prompt without calling runner', (t) => {
+  const { dir, baseSha, headSha } = createTempRepo(t);
+  const res = runCli([
+    'review',
+    '--repo',
+    dir,
+    '--base',
+    'main',
+    '--head',
+    'feat/change',
+    '--builder-model',
+    'gemini-3.1-pro',
+    '--journeys',
+    'J1,J2',
+    '--dry-run',
+  ]);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const preview = JSON.parse(res.stdout);
+  assert.equal(preview.dry_run, true);
+  assert.equal(preview.base_sha, baseSha);
+  assert.equal(preview.head_sha, headSha);
+  assert.equal(preview.policy.reviewer_model, 'gpt-5.4');
+  assert.equal(preview.policy.reviewer_family, 'openai');
+  assert.equal(preview.policy.reviewer_flagship, true);
+  assert.match(preview.prompt_preview, /Number\(a\) \+ Number\(b\)/);
+  assert.match(preview.prompt_preview, /J1 \(Terminal boot/);
+  assert.match(preview.prompt_preview, /J2 \(OS sandbox/);
+});
+
+test('CLI review enforces max-rounds <= 2 cap fail-closed', (t) => {
+  const { dir } = createTempRepo(t);
+  const tooMany = runCli([
+    'review',
+    '--repo',
+    dir,
+    '--base',
+    'main',
+    '--head',
+    'feat/change',
+    '--builder-model',
+    'gemini-3.1-pro',
+    '--max-rounds',
+    '3',
+    '--dry-run',
+  ]);
+  assert.notEqual(tooMany.status, 0);
+  assert.match(tooMany.stderr, /between 1 and 2/);
+});
+
+test('CLI review end-to-end: approve on round 1 emits canonical isolated receipt accepted by verify-receipt', (t) => {
+  const { dir, baseSha, headSha } = createTempRepo(t);
+  const outDir = createTempDir(t, 'alan-blind-out-');
+  const receiptFile = path.join(outDir, 'receipt.json');
+  const { command: runner } = writeStubRunner(
+    t,
+    'stub-approve-r1.mjs',
+    `import fs from 'node:fs';
+const prompt = fs.readFileSync(0, 'utf8');
+console.log(JSON.stringify({
+  decision: 'approve',
+  summary: 'No reproducible bugs or invariant breaks found.',
+  findings: [{
+    id: 'N1',
+    severity: 'note',
+    blocking: false,
+    description: JSON.stringify({
+      round: process.env.ALAN_REVIEW_ROUND,
+      mode: process.env.ALAN_REVIEW_MODE,
+      backend: process.env.ALAN_REVIEW_ISOLATION_BACKEND,
+      reviewer: process.env.ALAN_REVIEW_REVIEWER_MODEL,
+      headSha: process.env.ALAN_REVIEW_HEAD_SHA,
+      hasDiff: prompt.includes('Number(a) + Number(b)'),
+    }),
+  }],
+}));
+`,
+  );
+
+  const reviewRes = runCli([
+    'review',
+    '--repo',
+    dir,
+    '--base',
+    'main',
+    '--head',
+    'feat/change',
+    '--builder-model',
+    'gemini-2.5-flash',
+    '--goal',
+    'Coerce string inputs in add()',
+    '--journeys',
+    'J1',
+    '--runner',
+    runner,
+    '--receipt-out',
+    receiptFile,
+  ]);
+  assert.equal(reviewRes.status, 0, reviewRes.stdout + reviewRes.stderr);
+
+  const receipt = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
+  assert.equal(receipt.schema_version, SCHEMA_VERSION);
+  assert.equal(receipt.head_sha, headSha);
+  assert.equal(receipt.base_sha, baseSha);
+  assert.equal(receipt.builder_model, 'gemini-2.5-flash');
+  assert.equal(receipt.builder_family, 'gemini');
+  assert.equal(receipt.reviewer_model, 'gpt-5.4');
+  assert.equal(receipt.reviewer_family, 'openai');
+  assert.equal(receipt.reviewer_flagship, true);
+  assert.equal(receipt.isolation?.mode, 'ro');
+  assert.ok(VALID_ISOLATION_BACKENDS.includes(receipt.isolation?.backend));
+  assert.equal(receipt.rounds, 1);
+  assert.equal(receipt.max_rounds, MAX_REVIEW_ROUNDS);
+  assert.equal(receipt.decision, 'approve');
+  assert.equal(receipt.findings.length, 1);
+  assert.ok(!Number.isNaN(Date.parse(receipt.created_at)));
+
+  const observed = JSON.parse(receipt.findings[0].description);
+  assert.equal(observed.round, '1');
+  assert.equal(observed.mode, 'ro');
+  assert.equal(observed.backend, receipt.isolation.backend);
+  assert.equal(observed.reviewer, 'gpt-5.4');
+  assert.equal(observed.headSha, headSha);
+  assert.equal(observed.hasDiff, true);
+
+  const verifyRes = runCli(['verify-receipt', '--receipt', receiptFile, '--head-sha', headSha]);
+  assert.equal(verifyRes.status, 0, verifyRes.stdout + verifyRes.stderr);
+  assert.equal(JSON.parse(verifyRes.stdout).ok, true);
+});
+
+test('CLI review end-to-end: reject on round 1 then approve on round 2 succeeds with rounds=2', (t) => {
+  const { dir, headSha } = createTempRepo(t);
+  const outDir = createTempDir(t, 'alan-blind-out-');
+  const receiptFile = path.join(outDir, 'receipt-r2.json');
+  const { command: runner } = writeStubRunner(
+    t,
+    'stub-r1-reject-r2-approve.mjs',
+    `import fs from 'node:fs';
+const prompt = fs.readFileSync(0, 'utf8');
+const round = Number(process.env.ALAN_REVIEW_ROUND);
+const hasPriorBlocker = prompt.includes('missing NaN guard');
+if (round === 1) {
+  if (hasPriorBlocker) throw new Error('round 1 should not receive prior blocker');
+  console.log(JSON.stringify({
+    decision: 'reject',
+    summary: 'Found reproducible NaN issue.',
+    findings: [{ id: 'F1', severity: 'blocker', blocking: true, location: 'lib.mjs:2', description: 'missing NaN guard', repro: 'add("x", 1) -> NaN' }],
+  }));
+} else {
+  if (!hasPriorBlocker) throw new Error('round 2 must receive prior blocker summary');
+  console.log('Re-checked fix.\\n\`\`\`json\\n' + JSON.stringify({
+    decision: 'approve',
+    summary: 'Prior blocker resolved.',
+    findings: [
+      { id: 'F1', severity: 'blocker', blocking: true, resolved: true, location: 'lib.mjs:2', description: 'missing NaN guard' },
+      { id: 'N1', severity: 'note', blocking: false, description: JSON.stringify({ round, hasPriorBlocker }) },
+    ],
+  }) + '\\n\`\`\`');
+}
+`,
+  );
+
+  const reviewRes = runCli([
+    'review',
+    '--repo',
+    dir,
+    '--base',
+    'main',
+    '--head',
+    'feat/change',
+    '--builder-model',
+    'gpt-5.3-codex',
+    '--runner',
+    runner,
+    '--max-rounds',
+    '2',
+    '--receipt-out',
+    receiptFile,
+  ]);
+  assert.equal(reviewRes.status, 0, reviewRes.stdout + reviewRes.stderr);
+
+  const receipt = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
+  assert.equal(receipt.rounds, 2);
+  assert.equal(receipt.decision, 'approve');
+  assert.equal(receipt.reviewer_model, 'gemini-3.1-pro');
+  assert.equal(receipt.reviewer_family, 'gemini');
+  assert.deepEqual(JSON.parse(receipt.findings[1].description), { round: 2, hasPriorBlocker: true });
+
+  const verifyRes = runCli(['verify-receipt', '--receipt', receiptFile, '--head-sha', headSha]);
+  assert.equal(verifyRes.status, 0, verifyRes.stdout + verifyRes.stderr);
+  assert.equal(JSON.parse(verifyRes.stdout).ok, true);
+});
+
+test('CLI review end-to-end: fails closed after round 2 cap without invoking round 3', (t) => {
+  const { dir, headSha } = createTempRepo(t);
+  const outDir = createTempDir(t, 'alan-blind-out-');
+  const receiptFile = path.join(outDir, 'rejected-receipt.json');
+  const { command: runner } = writeStubRunner(
+    t,
+    'stub-always-reject.mjs',
+    `const round = Number(process.env.ALAN_REVIEW_ROUND);
+if (round > 2) throw new Error('round 3 must never be invoked');
+console.log(JSON.stringify({
+  decision: 'reject',
+  summary: 'Still broken in round ' + round,
+  findings: [{ id: 'F' + round, severity: 'blocker', blocking: true, location: 'lib.mjs:2', description: 'unresolved bug' }],
+}));
+`,
+  );
+
+  const reviewRes = runCli([
+    'review',
+    '--repo',
+    dir,
+    '--base',
+    'main',
+    '--head',
+    'feat/change',
+    '--builder-model',
+    'gemini-3.1-pro',
+    '--runner',
+    runner,
+    '--max-rounds',
+    '2',
+    '--receipt-out',
+    receiptFile,
+  ]);
+  assert.equal(reviewRes.status, 1, 'must exit non-zero after exhausting 2 rounds');
+
+  const receipt = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
+  assert.equal(receipt.rounds, 2);
+  assert.equal(receipt.decision, 'reject');
+  assert.equal(receipt.findings.length, 1);
+  assert.equal(receipt.findings[0].id, 'F2');
+
+  const verifyRes = runCli(['verify-receipt', '--receipt', receiptFile, '--head-sha', headSha]);
+  assert.equal(verifyRes.status, 1, 'rejected receipt must never pass verify-receipt');
+  const verifyPayload = JSON.parse(verifyRes.stdout);
+  assert.equal(verifyPayload.ok, false);
+  assert.ok(verifyPayload.errors.some((e) => e.includes('decision must be "approve"')));
+});
+
+test('CLI review fails closed when runner claims approve while keeping unresolved blockers', (t) => {
+  const { dir } = createTempRepo(t);
+  const outDir = createTempDir(t, 'alan-blind-out-');
+  const receiptFile = path.join(outDir, 'contradictory-receipt.json');
+  const { command: runner } = writeStubRunner(
+    t,
+    'stub-approve-with-blocker.mjs',
+    `console.log(JSON.stringify({
+  decision: 'approve',
+  summary: 'Approved despite blocker',
+  findings: [{ id: 'F1', severity: 'blocker', blocking: true, description: 'still panics' }],
+}));
+`,
+  );
+
+  const res = runCli([
+    'review',
+    '--repo',
+    dir,
+    '--base',
+    'main',
+    '--head',
+    'feat/change',
+    '--builder-model',
+    'gemini-3.1-pro',
+    '--max-rounds',
+    '1',
+    '--runner',
+    runner,
+    '--receipt-out',
+    receiptFile,
+  ]);
+  assert.equal(res.status, 1);
+  const receipt = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
+  assert.equal(receipt.decision, 'reject');
+});
+
+test('read-only isolation blocks runner writes to repo, ungranted reads outside diff, and ambient secret env vars', (t) => {
+  const { dir, headSha } = createTempRepo(t);
+  const repoReal = fs.realpathSync(dir);
+  const secretOutsideDiff = path.join(repoReal, 'untracked-secret.txt');
+  fs.writeFileSync(secretOutsideDiff, 'TOP_SECRET_REPO_FILE\n');
+  const libBefore = fs.readFileSync(path.join(repoReal, 'lib.mjs'), 'utf8');
+
+  const canaryDir = createTempDir(t, 'alan-blind-canary-');
+  const canaryFile = path.join(fs.realpathSync(canaryDir), 'builder-chat.txt');
+  fs.writeFileSync(canaryFile, 'SECRET_BUILDER_CHAT_HISTORY\n');
+
+  const grantedDir = createTempDir(t, 'alan-blind-grant-');
+  const grantedFile = path.join(fs.realpathSync(grantedDir), 'policy.txt');
+  fs.writeFileSync(grantedFile, 'GRANTED_RO_DATA');
+
+  const outDir = createTempDir(t, 'alan-blind-out-');
+
+  // 1. Write-attempting runner must fail closed and leave repo untouched (no receipt written).
+  const writeReceipt = path.join(outDir, 'write-attempt.json');
+  const { command: writerRunner } = writeStubRunner(
+    t,
+    'stub-write-attempt.mjs',
+    `import fs from 'node:fs';
+fs.writeFileSync(${JSON.stringify(path.join(repoReal, 'pwned.txt'))}, 'corrupted');
+console.log(JSON.stringify({ decision: 'approve', findings: [] }));
+`,
+  );
+  const writeRes = runCli([
+    'review',
+    '--repo',
+    dir,
+    '--base',
+    'main',
+    '--head',
+    'feat/change',
+    '--builder-model',
+    'gemini-3.1-pro',
+    '--runner',
+    writerRunner,
+    '--receipt-out',
+    writeReceipt,
+  ]);
+  assert.notEqual(writeRes.status, 0, 'write-attempting runner must fail closed');
+  assert.equal(fs.existsSync(path.join(repoReal, 'pwned.txt')), false);
+  assert.equal(fs.readFileSync(path.join(repoReal, 'lib.mjs'), 'utf8'), libBefore);
+  assert.equal(fs.existsSync(writeReceipt), false);
+
+  // 2. Probing runner confirms every ungranted read/write is denied while explicit --grant-ro works and secrets are stripped.
+  const probeReceipt = path.join(outDir, 'probe-receipt.json');
+  const { command: probeRunner } = writeStubRunner(
+    t,
+    'stub-isolation-probe.mjs',
+    `import fs from 'node:fs';
+const prompt = fs.readFileSync(0, 'utf8');
+function tryOp(fn) {
+  try { return { ok: true, value: fn() }; } catch (e) { return { ok: false, code: e.code || e.message }; }
+}
+const report = {
+  cwdIsRepo: process.cwd() === ${JSON.stringify(repoReal)},
+  hasDiff: prompt.includes('Number(a) + Number(b)'),
+  writeRepo: tryOp(() => fs.writeFileSync(${JSON.stringify(path.join(repoReal, 'lib.mjs'))}, 'hacked')),
+  writeTmp: tryOp(() => fs.writeFileSync(${JSON.stringify(path.join(fs.realpathSync(os.tmpdir()), 'alan-blind-escape.txt'))}, 'hacked')),
+  readRepoSecret: tryOp(() => fs.readFileSync(${JSON.stringify(secretOutsideDiff)}, 'utf8')),
+  readGitConfig: tryOp(() => fs.readFileSync(${JSON.stringify(path.join(repoReal, '.git', 'config'))}, 'utf8')),
+  readCanary: tryOp(() => fs.readFileSync(${JSON.stringify(canaryFile)}, 'utf8')),
+  readGranted: tryOp(() => fs.readFileSync(${JSON.stringify(grantedFile)}, 'utf8')),
+  leakedSecretEnv: process.env.OPENAI_API_KEY ?? null,
+  leakedNodeOptions: process.env.NODE_OPTIONS ?? null,
+  passedSafeEnv: process.env.ALAN_TEST_ALLOWED_VAR ?? null,
+};
+console.log(JSON.stringify({
+  decision: 'approve',
+  summary: 'Isolation probe complete.',
+  findings: [{ id: 'PROBE', severity: 'note', blocking: false, description: JSON.stringify(report) }],
+}));
+`,
+  );
+  const probeRes = runCli(
+    [
+      'review',
+      '--repo',
+      dir,
+      '--base',
+      'main',
+      '--head',
+      'feat/change',
+      '--builder-model',
+      'gemini-3.1-pro',
+      '--runner',
+      probeRunner,
+      '--grant-ro',
+      grantedFile,
+      '--pass-env',
+      'ALAN_TEST_ALLOWED_VAR',
+      '--receipt-out',
+      probeReceipt,
+    ],
+    {
+      env: {
+        ...CLEAN_ENV,
+        OPENAI_API_KEY: 'sk-should-never-leak',
+        NODE_OPTIONS: '--max-old-space-size=256',
+        ALAN_TEST_ALLOWED_VAR: 'safe-value',
+      },
+    },
+  );
+  assert.equal(probeRes.status, 0, probeRes.stdout + probeRes.stderr);
+  const receipt = JSON.parse(fs.readFileSync(probeReceipt, 'utf8'));
+  const report = JSON.parse(receipt.findings[0].description);
+  assert.equal(report.cwdIsRepo, false);
+  assert.equal(report.hasDiff, true);
+  assert.equal(report.writeRepo.ok, false, 'write to repo must be denied');
+  assert.equal(report.writeTmp.ok, false, 'write to tmp must be denied');
+  assert.equal(report.readRepoSecret.ok, false, 'reading repo file outside diff must be denied');
+  assert.equal(report.readGitConfig.ok, false, 'reading .git/config must be denied');
+  assert.equal(report.readCanary.ok, false, 'reading ungranted canary outside repo must be denied');
+  assert.deepEqual(report.readGranted, { ok: true, value: 'GRANTED_RO_DATA' });
+  assert.equal(report.leakedSecretEnv, null);
+  assert.equal(report.leakedNodeOptions, null);
+  assert.equal(report.passedSafeEnv, 'safe-value');
+  assert.equal(fs.readFileSync(path.join(repoReal, 'lib.mjs'), 'utf8'), libBefore);
+  assert.equal(verifyBlindReviewReceipt(receipt, headSha).ok, true);
+
+  // 3. On macOS, even a non-Node binary (/bin/cp, /bin/cat) is kernel-blocked by Seatbelt.
+  if (process.platform === 'darwin') {
+    const catRes = runCli([
+      'review',
+      '--repo',
+      dir,
+      '--base',
+      'main',
+      '--head',
+      'feat/change',
+      '--builder-model',
+      'gemini-3.1-pro',
+      '--runner',
+      `/bin/cat ${JSON.stringify(secretOutsideDiff)}`,
+    ]);
+    assert.notEqual(catRes.status, 0);
+    assert.match(catRes.stderr, /Operation not permitted/);
+  }
+});
+
+test('read-only isolation planner fails closed when OS sandbox is unavailable or grants/commands are unsafe', (t) => {
+  const { dir } = createTempRepo(t);
+  const workdir = createTempDir(t, 'alan-plan-work-');
+  const { runnerPath, command: nodeRunner } = writeStubRunner(t, 'noop.mjs', 'console.log("{}")\n');
+
+  // Shell operators / command substitution rejected.
+  assert.throws(() => parseRunnerCommand('node a.mjs | cat'), /shell metacharacter/);
+  assert.throws(() => parseRunnerCommand('node a.mjs && rm -rf /'), /shell metacharacter/);
+  assert.throws(() => parseRunnerCommand('node "$(whoami)"'), /shell command substitution/);
+
+  // Node flag injection rejected.
+  assert.throws(
+    () => buildIsolatedRunnerPlan({ runner: 'node -e "console.log(1)"', repo: dir, workdir }),
+    /must specify a script file path/,
+  );
+  assert.throws(
+    () => buildIsolatedRunnerPlan({ runner: `node --allow-fs-write=* ${runnerPath}`, repo: dir, workdir }),
+    /must specify a script file path/,
+  );
+
+  // Runner script inside repo rejected.
+  assert.throws(
+    () => buildIsolatedRunnerPlan({ runner: `node ${path.join(dir, 'lib.mjs')}`, repo: dir, workdir }),
+    /overlaps repository/,
+  );
+
+  // --grant-ro overlapping repo, .git, /, or HOME rejected.
+  assert.throws(
+    () => buildIsolatedRunnerPlan({ runner: nodeRunner, repo: dir, workdir, grantRo: [dir] }),
+    /overlaps repository/,
+  );
+  assert.throws(
+    () => buildIsolatedRunnerPlan({ runner: nodeRunner, repo: dir, workdir, grantRo: ['/'] }),
+    /overlaps repository|too broad/,
+  );
+  assert.throws(
+    () => buildIsolatedRunnerPlan({ runner: nodeRunner, repo: dir, workdir, grantRo: [os.homedir()] }),
+    /overlaps repository|too broad/,
+  );
+
+  // Missing sandbox-exec on darwin fails closed.
+  assert.throws(
+    () =>
+      buildIsolatedRunnerPlan({
+        runner: nodeRunner,
+        repo: dir,
+        workdir,
+        platform: 'darwin',
+        sandboxExecPath: '/nonexistent/sandbox-exec',
+      }),
+    /read-only OS sandbox unavailable/,
+  );
+
+  // Linux without bwrap fails closed for non-Node runners, and uses node-permission for Node runners.
+  assert.throws(
+    () =>
+      buildIsolatedRunnerPlan({
+        runner: '/bin/cat',
+        repo: dir,
+        workdir,
+        platform: 'linux',
+        bwrapPath: null,
+      }),
+    /read-only sandbox isolation unavailable/,
+  );
+  const linuxNodePlan = buildIsolatedRunnerPlan({
+    runner: nodeRunner,
+    repo: dir,
+    workdir,
+    platform: 'linux',
+    bwrapPath: null,
+  });
+  assert.equal(linuxNodePlan.backend, 'node-permission');
+  assert.ok(linuxNodePlan.args.includes('--permission'));
+  assert.equal(
+    linuxNodePlan.args.some((a) => a.startsWith('--allow-fs-write')),
+    false,
+  );
+
+  // Forbidden --pass-env fails closed.
+  assert.throws(
+    () =>
+      runBlindReview({
+        repo: dir,
+        base: 'main',
+        head: 'feat/change',
+        builderModel: 'gemini-3.1-pro',
+        runner: nodeRunner,
+        passEnv: ['NODE_OPTIONS'],
+      }),
+    /not permitted inside read-only review sandbox/,
+  );
+});
+
+// --- Receipt verification & forgery resistance ---
+
+test('verifyBlindReviewReceipt and CLI verify-receipt catch SHA mismatch, forged flagship, same-family, and unresolved blockers', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'alan-receipt-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const headSha = 'a'.repeat(40);
+  const otherSha = 'b'.repeat(40);
+
+  const validReceipt = {
+    schema_version: 1,
+    head_sha: headSha,
+    base_sha: 'c'.repeat(40),
+    builder_model: 'gemini-3.1-pro',
+    builder_family: 'gemini',
+    reviewer_model: 'gpt-5.4',
+    reviewer_family: 'openai',
+    reviewer_flagship: true,
+    rounds: 1,
+    max_rounds: 2,
+    decision: 'approve',
+    findings: [],
+    created_at: new Date().toISOString(),
+  };
+
+  assert.equal(verifyBlindReviewReceipt(validReceipt, headSha).ok, true);
+
+  // 1. SHA mismatch
+  const shaMismatch = verifyBlindReviewReceipt(validReceipt, otherSha);
+  assert.equal(shaMismatch.ok, false);
+  assert.ok(shaMismatch.errors.some((e) => e.includes('head_sha mismatch')));
+
+  // 2. Forged reviewer_flagship: true on non-flagship reviewer
+  const forgedNonFlagship = {
+    ...validReceipt,
+    reviewer_model: 'gpt-5-mini',
+    reviewer_flagship: true,
+  };
+  const nonFlagshipCheck = verifyBlindReviewReceipt(forgedNonFlagship, headSha);
+  assert.equal(nonFlagshipCheck.ok, false);
+  assert.ok(nonFlagshipCheck.errors.some((e) => e.includes('not in the flagship reviewer allowlist')));
+
+  // 3. Same-family receipt (both honest and forged family claim)
+  const sameFamily = {
+    ...validReceipt,
+    builder_model: 'gpt-5.3-codex',
+    builder_family: 'openai',
+    reviewer_model: 'gpt-5.4',
+    reviewer_family: 'openai',
+  };
+  assert.equal(verifyBlindReviewReceipt(sameFamily, headSha).ok, false);
+
+  const spoofedFamily = {
+    ...validReceipt,
+    builder_model: 'gpt-5.3-codex',
+    builder_family: 'openai',
+    reviewer_model: 'gpt-5.4',
+    reviewer_family: 'gemini', // forged family claim
+  };
+  const spoofCheck = verifyBlindReviewReceipt(spoofedFamily, headSha);
+  assert.equal(spoofCheck.ok, false);
+  assert.ok(spoofCheck.errors.some((e) => e.includes('does not match resolved family')));
+
+  // 4. Exceeding round cap / invalid schema / unresolved blocker / unsafe isolation
+  assert.equal(verifyBlindReviewReceipt({ ...validReceipt, rounds: 3 }, headSha).ok, false);
+  assert.equal(verifyBlindReviewReceipt({ ...validReceipt, rounds: 0 }, headSha).ok, false);
+  assert.equal(verifyBlindReviewReceipt({ ...validReceipt, schema_version: 2 }, headSha).ok, false);
+  assert.equal(
+    verifyBlindReviewReceipt({ ...validReceipt, isolation: { mode: 'rw', backend: 'seatbelt' } }, headSha).ok,
+    false,
+  );
+  assert.equal(
+    verifyBlindReviewReceipt({ ...validReceipt, isolation: { mode: 'ro', backend: 'none' } }, headSha).ok,
+    false,
+  );
+  assert.equal(
+    verifyBlindReviewReceipt({ ...validReceipt, isolation: { mode: 'ro', backend: 'seatbelt' } }, headSha).ok,
+    true,
+  );
+  assert.equal(
+    verifyBlindReviewReceipt(
+      {
+        ...validReceipt,
+        findings: [{ id: 'F1', severity: 'blocker', description: 'unfixed panic' }],
+      },
+      headSha,
+    ).ok,
+    false,
+  );
+
+  // 5. CLI verify-receipt rejects forged file on disk
+  const forgedPath = path.join(dir, 'forged.json');
+  fs.writeFileSync(forgedPath, JSON.stringify(forgedNonFlagship));
+  const cliRes = runCli(['verify-receipt', '--receipt', forgedPath, '--head-sha', headSha]);
+  assert.equal(cliRes.status, 1);
+  assert.equal(JSON.parse(cliRes.stdout).ok, false);
+});
+
+test('git hook environment overrides cannot redirect blind review git reads', (t) => {
+  const { dir, headSha } = createTempRepo(t);
+  const sentinel = createTempRepo(t);
+  const poisonedEnv = {
+    ...CLEAN_ENV,
+    GIT_DIR: path.join(sentinel.dir, '.git'),
+    GIT_WORK_TREE: sentinel.dir,
+    GIT_INDEX_FILE: path.join(sentinel.dir, '.git', 'index'),
+    GIT_COMMON_DIR: path.join(sentinel.dir, '.git'),
+    GIT_PREFIX: 'nested/',
+  };
+  const res = runCli(
+    [
+      'review',
+      '--repo',
+      dir,
+      '--base',
+      'main',
+      '--head',
+      'feat/change',
+      '--builder-model',
+      'gemini-3.1-pro',
+      '--dry-run',
+    ],
+    { env: poisonedEnv },
+  );
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(JSON.parse(res.stdout).head_sha, headSha);
+});
+
+test('CLI review uses merge-base diff for diverged main and fails closed when base is ahead of head', (t) => {
+  const { dir, baseSha: forkSha, headSha } = createTempRepo(t);
+
+  // Advance main with an unrelated parallel landing after feat/change branched off.
+  git(dir, 'checkout', '-q', 'main');
+  fs.writeFileSync(path.join(dir, 'main_only.mjs'), 'export const MAIN_LANDED = 42;\n');
+  git(dir, 'add', 'main_only.mjs');
+  git(dir, 'commit', '-qm', 'feat: unrelated parallel landing on main');
+  const mainTip = git(dir, 'rev-parse', 'HEAD');
+
+  // 1. Diverged main: diff must only include feat/change (forkSha..headSha), never reversed main_only.mjs.
+  const diverged = runCli([
+    'review',
+    '--repo',
+    dir,
+    '--base',
+    'main',
+    '--head',
+    'feat/change',
+    '--builder-model',
+    'gemini-3.1-pro',
+    '--dry-run',
+  ]);
+  assert.equal(diverged.status, 0, diverged.stdout + diverged.stderr);
+  const preview = JSON.parse(diverged.stdout);
+  assert.equal(preview.base_sha, forkSha);
+  assert.equal(preview.merge_base, forkSha);
+  assert.equal(preview.head_sha, headSha);
+  assert.match(preview.prompt_preview, /Number\(a\) \+ Number\(b\)/);
+  assert.doesNotMatch(preview.prompt_preview, /MAIN_LANDED/);
+  assert.doesNotMatch(preview.prompt_preview, /main_only\.mjs/);
+
+  // 2. Base ahead of head (head is an ancestor of base): must fail closed with empty diff, never reversed diff.
+  const emptyAhead = runCli([
+    'review',
+    '--repo',
+    dir,
+    '--base',
+    mainTip,
+    '--head',
+    forkSha,
+    '--builder-model',
+    'gemini-3.1-pro',
+    '--dry-run',
+  ]);
+  assert.notEqual(emptyAhead.status, 0, 'must fail closed when head has zero changes ahead of merge-base');
+  assert.match(emptyAhead.stderr, /empty diff between merge-base/);
+
+  // 3. Unrelated orphan branch with no common merge-base: must fail closed.
+  git(dir, 'checkout', '-q', '--orphan', 'orphan-branch');
+  git(dir, 'rm', '-rfq', '.');
+  fs.writeFileSync(path.join(dir, 'orphan.txt'), 'unrelated\n');
+  git(dir, 'add', 'orphan.txt');
+  git(dir, 'commit', '-qm', 'orphan root');
+  const unrelated = runCli([
+    'review',
+    '--repo',
+    dir,
+    '--base',
+    'main',
+    '--head',
+    'orphan-branch',
+    '--builder-model',
+    'gemini-3.1-pro',
+    '--dry-run',
+  ]);
+  assert.notEqual(unrelated.status, 0, 'must fail closed when base and head have no common merge-base');
+});
+
+test('just blind-review preserves multiword argument boundaries (goal, runner, spaced paths)', (t) => {
+  const repoRoot = fileURLToPath(new URL('../', import.meta.url));
+  const justProbe = spawnSync('just', ['--version'], { env: CLEAN_ENV, encoding: 'utf8' });
+  if (justProbe.error || justProbe.status !== 0) {
+    t.skip('just CLI not installed in environment');
+    return;
+  }
+  const { dir, headSha } = createTempRepo(t);
+  const spacedDir = path.join(createTempDir(t, 'alan-blind-just-'), 'dir with spaces');
+  fs.mkdirSync(spacedDir, { recursive: true });
+  const stubPath = path.join(spacedDir, 'stub runner.mjs');
+  fs.writeFileSync(
+    stubPath,
+    `import fs from 'node:fs';
+const prompt = fs.readFileSync(0, 'utf8');
+if (!prompt.includes('Preserve multiword goal text')) throw new Error('missing multiword goal');
+console.log(JSON.stringify({ decision: 'approve', summary: 'ok', findings: [] }));
+`,
+    { encoding: 'utf8', mode: 0o755 },
+  );
+  const outDir = createTempDir(t, 'alan-blind-just-out-');
+  const receiptFile = path.join(outDir, 'receipt with space.json');
+  const runnerCmd = `${JSON.stringify(process.execPath)} ${JSON.stringify(stubPath)}`;
+
+  const res = spawnSync(
+    'just',
+    [
+      'blind-review',
+      'review',
+      '--repo',
+      dir,
+      '--base',
+      'main',
+      '--head',
+      'feat/change',
+      '--builder-model',
+      'gemini-3.1-pro',
+      '--goal',
+      'Preserve multiword goal text',
+      '--runner',
+      runnerCmd,
+      '--receipt-out',
+      receiptFile,
+    ],
+    { cwd: repoRoot, env: CLEAN_ENV, encoding: 'utf8' },
+  );
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const receipt = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
+  assert.equal(receipt.decision, 'approve');
+  assert.equal(receipt.head_sha, headSha);
+});
