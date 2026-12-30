@@ -253,23 +253,32 @@ fn fit_truncated_json_string(source: &str, max_json_bytes: usize) -> String {
     }
 }
 
-/// Bound a list of log lines to `max_log_bytes` cumulative UTF-8 bytes.
+/// Minimum serialized JSON array overhead per log entry (`""` plus separator `,`).
+pub(crate) const LOG_ENTRY_OVERHEAD_BYTES: usize = 3;
+
+/// Hard entry-count ceiling on collected `alan.log(...)` records per execution.
+pub(crate) const MAX_LOG_ENTRIES: usize = 256;
+
+/// Bound a list of log lines to `max_log_bytes` cumulative budget (including per-entry overhead)
+/// and `MAX_LOG_ENTRIES`.
 pub(crate) fn bound_logs(logs: Vec<String>, max_log_bytes: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut used = 0usize;
     for line in logs {
-        if used >= max_log_bytes {
+        if out.len() >= MAX_LOG_ENTRIES {
             break;
         }
-        let remaining = max_log_bytes - used;
-        if line.len() <= remaining {
-            used += line.len();
+        let remaining = max_log_bytes.saturating_sub(used);
+        if remaining < LOG_ENTRY_OVERHEAD_BYTES {
+            break;
+        }
+        let max_content = remaining - LOG_ENTRY_OVERHEAD_BYTES;
+        if line.len() <= max_content {
+            used = used.saturating_add(line.len() + LOG_ENTRY_OVERHEAD_BYTES);
             out.push(line);
         } else {
-            let clipped = truncate_utf8_to_bytes(&line, remaining).to_string();
-            if !clipped.is_empty() {
-                out.push(clipped);
-            }
+            let clipped = truncate_utf8_to_bytes(&line, max_content).to_string();
+            out.push(clipped);
             break;
         }
     }
@@ -325,5 +334,14 @@ mod tests {
         let (bounded_obj, truncated_obj) = bound_value_for_output(obj, 1024);
         assert!(truncated_obj);
         assert!(serde_json::to_vec(&bounded_obj).expect("encode").len() <= 1024);
+    }
+
+    #[test]
+    fn bound_logs_charges_empty_entries_and_enforces_entry_cap() {
+        let bounded_small = bound_logs(vec![String::new(); 100], 30);
+        assert_eq!(bounded_small.len(), 30 / LOG_ENTRY_OVERHEAD_BYTES);
+
+        let bounded_large = bound_logs(vec![String::new(); 10_000], 8_192);
+        assert_eq!(bounded_large.len(), MAX_LOG_ENTRIES);
     }
 }

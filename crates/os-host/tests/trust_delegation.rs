@@ -463,3 +463,94 @@ async fn production_grep_zero_match_on_untrusted_mount_dynamically_taints_egress
     }
     app.shutdown().await.expect("shutdown EmbeddedAlan");
 }
+
+#[cfg(all(unix, feature = "codemode"))]
+#[tokio::test]
+async fn alan_os_host_binary_dispatches_codemode_worker_mode() {
+    use serde_json::json;
+    use std::path::PathBuf;
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::process::Command;
+
+    let raw_bin = PathBuf::from(env!("CARGO_BIN_EXE_alan-os-host"));
+    let host_bin = std::fs::canonicalize(&raw_bin).unwrap_or(raw_bin);
+
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let profile = alan_agent_engine::tools::codemode_worker_seatbelt_profile(&host_bin);
+        let mut c = Command::new("/usr/bin/sandbox-exec");
+        c.arg("-p")
+            .arg(profile)
+            .arg(&host_bin)
+            .arg(alan_tools::codemode::WORKER_SUBCOMMAND_ARG);
+        c
+    };
+    #[cfg(not(target_os = "macos"))]
+    let mut cmd = {
+        let mut c = Command::new(&host_bin);
+        c.arg(alan_tools::codemode::WORKER_SUBCOMMAND_ARG);
+        #[cfg(target_os = "linux")]
+        if alan_agent_engine::tools::codemode_confinement_available() {
+            c.arg("--confined");
+        }
+        c
+    };
+
+    cmd.env_clear()
+        .current_dir("/")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .expect("spawn confined alan-os-host __codemode-worker");
+    let mut stdin = child.stdin.take().expect("worker stdin");
+    let stdout = child.stdout.take().expect("worker stdout");
+
+    let init = json!({
+        "type": "init",
+        "code": "return { host: 'alan-os-host', cwd: alan.ns.cwd(), ok: true };",
+        "cwd": "/mnt/project",
+        "limits": {
+            "memory_bytes": 33_554_432usize,
+            "stack_bytes": 1_048_576usize,
+            "cpu_ms": 5_000u64,
+            "max_log_bytes": 8_192usize,
+            "max_output_bytes": 16_384usize,
+            "max_frame_bytes": 4_194_304usize,
+        }
+    });
+    let mut frame = serde_json::to_vec(&init).expect("encode init frame");
+    frame.push(b'\n');
+    stdin.write_all(&frame).await.expect("write init frame");
+    stdin.flush().await.expect("flush init frame");
+
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let bytes = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
+        .await
+        .expect("timed out waiting for Finished frame")
+        .expect("read Finished frame");
+    assert!(bytes > 0, "worker closed stdout before sending Finished");
+
+    let finished: serde_json::Value = serde_json::from_str(&line).expect("parse Finished JSON");
+    assert_eq!(finished["type"], "finished", "{finished}");
+    assert_eq!(finished["ok"], true, "{finished}");
+    assert_eq!(
+        finished["value"],
+        json!({ "host": "alan-os-host", "cwd": "/mnt/project", "ok": true })
+    );
+
+    drop(stdin);
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("timed out waiting for worker exit")
+        .expect("wait for worker");
+    assert!(
+        status.success(),
+        "confined alan-os-host __codemode-worker exited with {status}"
+    );
+}

@@ -21,8 +21,9 @@ use tokio::task::LocalSet;
 
 use super::limits::{CodemodeErrorCode, CodemodeLimits};
 use super::protocol::{
-    FrameReadError, HostToWorker, NsOp, NsResponsePayload, WorkerLimits, WorkerToHost, bound_logs,
-    bound_value_for_output, read_bounded_line, truncate_utf8_to_bytes, write_frame,
+    FrameReadError, HostToWorker, LOG_ENTRY_OVERHEAD_BYTES, MAX_LOG_ENTRIES, NsOp,
+    NsResponsePayload, WorkerLimits, WorkerToHost, bound_logs, bound_value_for_output,
+    read_bounded_line, truncate_utf8_to_bytes, write_frame,
 };
 use super::sandbox::{WORKER_CONFINED_ARG, WORKER_SUBCOMMAND_ARG};
 
@@ -226,19 +227,24 @@ impl LogBuffer {
     }
 
     fn push(&mut self, line: String) {
-        if self.bytes >= self.max_bytes {
+        if self.lines.len() >= MAX_LOG_ENTRIES {
             return;
         }
-        let remaining = self.max_bytes - self.bytes;
-        if line.len() <= remaining {
-            self.bytes += line.len();
+        let remaining = self.max_bytes.saturating_sub(self.bytes);
+        if remaining < LOG_ENTRY_OVERHEAD_BYTES {
+            self.bytes = self.max_bytes;
+            return;
+        }
+        let max_content = remaining - LOG_ENTRY_OVERHEAD_BYTES;
+        if line.len() <= max_content {
+            self.bytes = self
+                .bytes
+                .saturating_add(line.len() + LOG_ENTRY_OVERHEAD_BYTES);
             self.lines.push(line);
         } else {
-            let clipped = truncate_utf8_to_bytes(&line, remaining).to_string();
-            if !clipped.is_empty() {
-                self.bytes += clipped.len();
-                self.lines.push(clipped);
-            }
+            let clipped = truncate_utf8_to_bytes(&line, max_content).to_string();
+            self.bytes = self.max_bytes;
+            self.lines.push(clipped);
         }
     }
 

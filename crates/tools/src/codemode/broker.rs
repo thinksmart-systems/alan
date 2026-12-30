@@ -21,8 +21,8 @@ use crate::namespace_fs::NamespaceFs;
 use super::limits::{CodemodeErrorCode, CodemodeLimits};
 use super::ops::execute_ns_op;
 use super::protocol::{
-    FrameReadError, HostToWorker, NsOp, NsResponsePayload, ProtocolError, WorkerToHost, bound_logs,
-    bound_value_for_output, read_bounded_line, write_frame,
+    FrameReadError, FrameWriteError, HostToWorker, NsOp, NsResponsePayload, ProtocolError,
+    WorkerToHost, bound_logs, bound_value_for_output, read_bounded_line, write_frame,
 };
 use super::sandbox::{SpawnError, WorkerLaunch, spawn_confined_worker};
 
@@ -160,11 +160,30 @@ pub(super) async fn run_codemode(
     let (tx_worker, mut rx_worker) = mpsc::channel::<HostToWorker>(64);
     let writer_handle = tokio::spawn(async move {
         while let Some(frame) = rx_worker.recv().await {
-            if write_frame(&mut child_stdin, &frame, max_frame_bytes)
-                .await
-                .is_err()
-            {
-                break;
+            match write_frame(&mut child_stdin, &frame, max_frame_bytes).await {
+                Ok(()) => {}
+                Err(FrameWriteError::TooLarge { actual, limit }) => {
+                    if let HostToWorker::NsResponse { id, .. } = frame {
+                        let fallback = HostToWorker::NsResponse {
+                            id,
+                            result: NsResponsePayload::Error(ProtocolError {
+                                error_code: CodemodeErrorCode::ReadLimit,
+                                message: format!(
+                                    "namespace response ({actual} bytes serialized) exceeded {limit} byte frame limit"
+                                ),
+                            }),
+                        };
+                        if write_frame(&mut child_stdin, &fallback, max_frame_bytes)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                Err(FrameWriteError::Serialize(_) | FrameWriteError::Io(_)) => break,
             }
         }
     });
@@ -240,11 +259,9 @@ pub(super) async fn run_codemode(
                                     let task_shared = shared.clone();
                                     let task_tx = tx_worker.clone();
                                     join_set.spawn(async move {
-                                        let payload =
-                                            dispatch_ns_request(&task_shared, op, args).await;
-                                        let _ = task_tx
-                                            .send(HostToWorker::NsResponse { id, result: payload })
-                                            .await;
+                                        let response =
+                                            dispatch_ns_request(&task_shared, id, op, args).await;
+                                        let _ = task_tx.send(response).await;
                                     });
                                 }
                                 Ok(WorkerToHost::Finished {
@@ -398,12 +415,25 @@ pub(super) async fn run_codemode(
     Ok(envelope)
 }
 
-async fn dispatch_ns_request(shared: &BrokerShared, op: NsOp, args: Value) -> NsResponsePayload {
+async fn dispatch_ns_request(
+    shared: &BrokerShared,
+    id: u64,
+    op: NsOp,
+    args: Value,
+) -> HostToWorker {
+    let err_frame = |error_code: CodemodeErrorCode, message: String| HostToWorker::NsResponse {
+        id,
+        result: NsResponsePayload::Error(ProtocolError {
+            error_code,
+            message,
+        }),
+    };
+
     if shared.cancel.is_cancelled() {
-        return NsResponsePayload::Error(ProtocolError {
-            error_code: CodemodeErrorCode::Cancelled,
-            message: "codemode execution cancelled".to_string(),
-        });
+        return err_frame(
+            CodemodeErrorCode::Cancelled,
+            "codemode execution cancelled".to_string(),
+        );
     }
 
     let call_reserved = shared
@@ -413,26 +443,26 @@ async fn dispatch_ns_request(shared: &BrokerShared, op: NsOp, args: Value) -> Ns
         });
     if call_reserved.is_err() {
         shared.rejected_limit_calls.fetch_add(1, Ordering::Relaxed);
-        return NsResponsePayload::Error(ProtocolError {
-            error_code: CodemodeErrorCode::CallLimit,
-            message: format!("aP call limit ({}) exceeded", shared.limits.max_calls),
-        });
+        return err_frame(
+            CodemodeErrorCode::CallLimit,
+            format!("aP call limit ({}) exceeded", shared.limits.max_calls),
+        );
     }
 
     let permit = tokio::select! {
         () = shared.cancel.cancelled() => {
-            return NsResponsePayload::Error(ProtocolError {
-                error_code: CodemodeErrorCode::Cancelled,
-                message: "codemode execution cancelled".to_string(),
-            });
+            return err_frame(
+                CodemodeErrorCode::Cancelled,
+                "codemode execution cancelled".to_string(),
+            );
         }
         acquired = shared.semaphore.clone().acquire_owned() => match acquired {
             Ok(permit) => permit,
             Err(_) => {
-                return NsResponsePayload::Error(ProtocolError {
-                    error_code: CodemodeErrorCode::Cancelled,
-                    message: "broker concurrency gate closed".to_string(),
-                });
+                return err_frame(
+                    CodemodeErrorCode::Cancelled,
+                    "broker concurrency gate closed".to_string(),
+                );
             }
         }
     };
@@ -447,7 +477,24 @@ async fn dispatch_ns_request(shared: &BrokerShared, op: NsOp, args: Value) -> Ns
     drop(permit);
 
     match result {
-        Ok(val) => NsResponsePayload::Ok(val),
+        Ok(val) => {
+            let response = HostToWorker::NsResponse {
+                id,
+                result: NsResponsePayload::Ok(val),
+            };
+            let serialized_len = serde_json::to_vec(&response).map_or(usize::MAX, |v| v.len());
+            if serialized_len > shared.limits.max_frame_bytes {
+                shared.rejected_limit_calls.fetch_add(1, Ordering::Relaxed);
+                return err_frame(
+                    CodemodeErrorCode::ReadLimit,
+                    format!(
+                        "namespace response ({serialized_len} bytes serialized) exceeded {} byte frame limit",
+                        shared.limits.max_frame_bytes
+                    ),
+                );
+            }
+            response
+        }
         Err(err) => {
             if matches!(
                 err.error_code,
@@ -455,7 +502,10 @@ async fn dispatch_ns_request(shared: &BrokerShared, op: NsOp, args: Value) -> Ns
             ) {
                 shared.rejected_limit_calls.fetch_add(1, Ordering::Relaxed);
             }
-            NsResponsePayload::Error(err)
+            HostToWorker::NsResponse {
+                id,
+                result: NsResponsePayload::Error(err),
+            }
         }
     }
 }

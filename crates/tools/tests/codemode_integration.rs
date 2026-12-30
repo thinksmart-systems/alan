@@ -277,6 +277,7 @@ fn test_context() -> (ToolContext, Arc<AtomicBool>) {
                 "/mnt/project/slice.txt",
                 Node::File(b"0123456789abcdefghij".to_vec()),
             ),
+            ("/mnt/project/tabs.txt", Node::File(vec![b'\t'; 40_000])),
             (
                 "/mnt/catalog/tools.json",
                 Node::File(br#"["read_file","codemode"]"#.to_vec()),
@@ -680,6 +681,73 @@ async fn timeout_memory_call_read_and_cancellation_limits_are_enforced() {
         cancelled["error_code"],
         CodemodeErrorCode::Cancelled.as_str(),
         "{cancelled}"
+    );
+
+    // Oversized serialized broker response (e.g. 40 KiB of tabs -> ~80 KiB JSON-escaped > 64 KiB
+    // max_frame_bytes) must return a structured ReadLimit error without closing the worker pipe.
+    let frame_limited = worker_tool().with_limits(CodemodeLimits {
+        max_frame_bytes: 64 * 1024,
+        ..CodemodeLimits::default()
+    });
+    let recovered = frame_limited
+        .execute(
+            json!({
+                "code": r#"
+                    let caughtCode = null;
+                    try {
+                        await alan.ns.read("tabs.txt");
+                    } catch (err) {
+                        caughtCode = err.code ?? err.message;
+                    }
+                    const statAfter = await alan.ns.stat("config.json");
+                    return { caughtCode, statKind: statAfter.kind };
+                "#
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(recovered["success"], true, "{recovered}");
+    assert_eq!(
+        recovered["value"]["caughtCode"],
+        CodemodeErrorCode::ReadLimit.as_str()
+    );
+    assert_eq!(recovered["value"]["statKind"], "file");
+
+    let uncaught_frame = frame_limited
+        .execute(
+            json!({"code": "return await alan.ns.read('tabs.txt');"}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(uncaught_frame["success"], false, "{uncaught_frame}");
+    assert_eq!(
+        uncaught_frame["error_code"],
+        CodemodeErrorCode::ReadLimit.as_str(),
+        "{uncaught_frame}"
+    );
+
+    // Empty log flood must be charged against the logging budget and capped in entry count.
+    let log_limited = worker_tool().with_limits(CodemodeLimits {
+        max_log_bytes: 60,
+        ..CodemodeLimits::default()
+    });
+    let empty_logs = log_limited
+        .execute(
+            json!({
+                "code": "for (let i = 0; i < 10000; i++) alan.log(''); return true;"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_logs["success"], true, "{empty_logs}");
+    let logs = empty_logs["logs"].as_array().expect("logs array");
+    assert!(
+        logs.len() <= 20,
+        "empty log entries must be charged against max_log_bytes=60, got {} entries",
+        logs.len()
     );
 }
 
