@@ -471,7 +471,13 @@ jobs:
       - name: Publish GitHub Release
         if: inputs.should_publish
         env:
-          GH_TOKEN: ${{ github.token }}
+          # Moving a tag across commits that modified `.github/workflows/*` requires
+          # `workflows: write` (GitHub forbids granting `workflows: write` to default
+          # `GITHUB_TOKEN`, and `gh release edit --target` ignores `target_commitish`
+          # when tag `beta` already exists). Prefer optional `RELEASE_PUBLISH_TOKEN`
+          # (`Contents: write` + `Workflows: write`), falling back to `github.token`.
+          GH_TOKEN: ${{ secrets.RELEASE_PUBLISH_TOKEN || github.token }}
+          HAS_RELEASE_PUBLISH_TOKEN: ${{ secrets.RELEASE_PUBLISH_TOKEN != '' }}
           TAG: ${{ inputs.tag }}
           VERSION: ${{ inputs.version }}
           CHANNEL: ${{ inputs.channel }}
@@ -541,8 +547,49 @@ jobs:
           }
 
           update_beta_tag() {
-            git tag -f beta "$TARGET_SHA"
-            git push origin refs/tags/beta --force
+            # GitHub's Update Release API ignores `target_commitish` when tag `beta`
+            # already exists, so advance `refs/tags/beta` explicitly via Git Refs API
+            # using `$GH_TOKEN` (avoiding `actions/checkout` git-config token clashes).
+            local ref_probe ref_err current_type current_sha api_err err_file
+            err_file="$(mktemp)"
+            if ref_probe="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/beta" 2>"$err_file")"; then
+              rm -f "$err_file"
+              current_type="$(jq -r '.object.type // ""' <<< "$ref_probe")"
+              current_sha="$(jq -r '.object.sha // ""' <<< "$ref_probe")"
+              if [ "$current_type" = "commit" ] && [ "$current_sha" = "$TARGET_SHA" ]; then
+                echo "Rolling beta tag already points to $TARGET_SHA"
+                return 0
+              fi
+              if ! api_err="$(gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/beta" -f sha="$TARGET_SHA" -F force=true 2>&1)"; then
+                if grep -Eiq 'workflows? permission|create or update workflow' <<< "$api_err"; then
+                  if [ "${HAS_RELEASE_PUBLISH_TOKEN:-false}" = "true" ]; then
+                    echo "error: GitHub rejected advancing tag 'beta' to $TARGET_SHA because RELEASE_PUBLISH_TOKEN lacks 'Workflows: Read and write' (and 'Contents: Read and write') permission on $GITHUB_REPOSITORY." >&2
+                  else
+                    echo "error: GitHub rejected advancing tag 'beta' to $TARGET_SHA across commits touching .github/workflows/* using default GITHUB_TOKEN (which cannot hold 'workflows: write'). Configure repository secret RELEASE_PUBLISH_TOKEN (Contents: Read and write + Workflows: Read and write) and re-run Release Beta." >&2
+                  fi
+                fi
+                printf 'Failed to update refs/tags/beta to %s:\n%s\n' "$TARGET_SHA" "$api_err" >&2
+                return 1
+              fi
+              return 0
+            fi
+            ref_err="$(cat "$err_file")"
+            rm -f "$err_file"
+            if ! grep -Fq '(HTTP 404)' <<< "${ref_err}${ref_probe}"; then
+              printf 'Failed to inspect refs/tags/beta:\n%s\n%s\n' "$ref_err" "$ref_probe" >&2
+              return 1
+            fi
+            if ! api_err="$(gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/beta" -f sha="$TARGET_SHA" 2>&1)"; then
+              if grep -Eiq 'workflows? permission|create or update workflow' <<< "$api_err"; then
+                if [ "${HAS_RELEASE_PUBLISH_TOKEN:-false}" = "true" ]; then
+                  echo "error: GitHub rejected creating tag 'beta' at $TARGET_SHA because RELEASE_PUBLISH_TOKEN lacks 'Workflows: Read and write' (and 'Contents: Read and write') permission on $GITHUB_REPOSITORY." >&2
+                else
+                  echo "error: GitHub rejected creating tag 'beta' at $TARGET_SHA across commits touching .github/workflows/* using default GITHUB_TOKEN (which cannot hold 'workflows: write'). Configure repository secret RELEASE_PUBLISH_TOKEN (Contents: Read and write + Workflows: Read and write) and re-run Release Beta." >&2
+                fi
+              fi
+              printf 'Failed to create refs/tags/beta at %s:\n%s\n' "$TARGET_SHA" "$api_err" >&2
+              return 1
+            fi
           }
 
           if [ "$CHANNEL" = "beta" ]; then
