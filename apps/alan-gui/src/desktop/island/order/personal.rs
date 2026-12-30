@@ -6,6 +6,8 @@ use crate::method::{
 };
 use nsh_core::element::input;
 use serde_json::json;
+mod request;
+pub(crate) use request::{Request, review_action};
 pub(super) const MONITOR: &str = "Monitor";
 pub(super) const SEARCH: &str = "Quick Open";
 type Evaluation = Option<Result<(Vec<Sample>, Output), &'static str>>;
@@ -63,7 +65,23 @@ fn describe(output: &Output) -> String {
     }
 }
 
-pub(super) fn label(lib: &Library, site: &str, result: Evaluation) -> View {
+#[derive(Clone, PartialEq)]
+pub(crate) struct Origin {
+    site: &'static str,
+    query: String,
+}
+
+impl Origin {
+    fn rows(&self, store: Store) -> Option<Vec<Sample>> {
+        if self.site == SEARCH {
+            compose::Frame::at(store, true, self.query.clone()).input()
+        } else {
+            samples(&modify::baseline(store))
+        }
+    }
+}
+
+pub(super) fn label(store: Store, lib: &Library, site: &'static str, result: Evaluation) -> View {
     let Some(p) = lib.resolve(site) else {
         return view();
     };
@@ -71,11 +89,32 @@ pub(super) fn label(lib: &Library, site: &str, result: Evaluation) -> View {
         Some(Ok((_, v))) => describe(&v),
         _ => "Unavailable · original order kept".into(),
     };
-    view().px(px(12.)).py(px(4.)).child(
-        scroll()
-            .max_h(px(74.))
-            .child(small(format!("{} · {} · {value}", p.run, lib.status(site))).selectable(true)),
-    )
+    let origin = Origin {
+        site,
+        query: if site == SEARCH {
+            store.palette_query.get()
+        } else {
+            String::new()
+        },
+    };
+    row()
+        .px(px(12.))
+        .py(px(4.))
+        .gap(px(4.))
+        .child(
+            button_sized(
+                format!("{} · {}", p.run, lib.status(site)),
+                Tone::Quiet,
+                BtnSize::Xs,
+                move || {
+                    store.desktop.method_from.set(Some(origin.clone()));
+                    store.palette_open.set(true);
+                    crate::palette::run(store, &crate::palette::Command::PersonalMethods);
+                },
+            )
+            .tooltip(hint("Inspect this result and its method.")),
+        )
+        .child(scroll().max_h(px(74.)).child(small(value).selectable(true)))
 }
 
 pub(super) fn inspection(store: Store) -> Option<View> {
@@ -193,13 +232,55 @@ const START: &str = r#"{"definitions":{"check":{"input":"record","output":"bool"
 pub(crate) fn editor(store: Store) -> View {
     let base = std::rc::Rc::new(store.desktop.monitor_rules.get_untracked());
     let old = &base.rules.library;
+    let origin = store.desktop.method_from.get_untracked();
+    let answer = origin
+        .is_none()
+        .then(|| untracked(|| request::answer(store)))
+        .flatten();
+    let bound = origin.as_ref().and_then(|from| old.resolve(from.site));
     let source = signal(
-        old.source
+        answer
             .as_ref()
-            .map(|p| json!(p).to_string())
+            .map(|a| a.1.clone())
+            .or_else(|| bound.as_ref().map(|p| json!(p).to_string()))
+            .or_else(|| old.source.as_ref().map(|p| json!(p).to_string()))
             .unwrap_or_else(|| START.into()),
     );
     let message = signal(String::new());
+    let answer = std::rc::Rc::new(answer);
+    let mut info = view();
+    if let (Some(from), Some(p)) = (&origin, &bound) {
+        let data = untracked(|| from.rows(store))
+            .map(|rows| rows.into_iter().map(|s| s.value).collect::<Vec<_>>());
+        let rev = p.revision().unwrap_or_default();
+        info = scroll().max_h(px(85.)).child(
+            mono_small(format!(
+                "{} · {} · {} · {}\n{}",
+                from.site,
+                old.status(from.site),
+                p.run,
+                rev,
+                json!(data)
+            ))
+            .selectable(true),
+        );
+    }
+    if answer.is_some() {
+        info = row()
+            .gap(px(6.))
+            .child(caption(
+                "Alan’s suggestion · compare it with your work before applying.",
+            ))
+            .child(button_sized(
+                "Discard",
+                Tone::Plain,
+                BtnSize::Xs,
+                move || {
+                    store.desktop.method_request.set(None);
+                    store.close_palette();
+                },
+            ));
+    }
     let review = signal(None::<Review>);
     let mut buttons = column().gap(px(6.));
     if let Some(p) = &old.source {
@@ -298,29 +379,31 @@ pub(crate) fn editor(store: Store) -> View {
     column().p(px(16.)).gap(px(9.))
         .child(row().items_center().child(small("Personal methods")).child(view().flex_1()).child(
             button_sized("Close",Tone::Plain,BtnSize::Xs,move ||store.close_palette())))
-        .child(caption("Paste a method from Alan or edit the source. A test puts matches first. A list method shows a result."))
+        .child(caption("Edit a method or ask Alan to change it. A test puts matches first. A list method shows a result."))
         .child(input().w_full().text_size(px(ts::SMALL)).value(move ||source.get())
             .on_change(move |v:&str|{source.set(v.into());review.set(None);message.set(String::new());}))
         .child(caption("Preview first. Applying updates shared methods by name. A copy stays fixed. Quick Open previews all live work, then uses each search’s matches. This device only."))
-        .child(share(store,source)).child(buttons)
+        .child(info).child(share(store,source,origin.unwrap_or(Origin{site:MONITOR,query:String::new()}))).child(buttons)
         .child(dynamic(move ||caption(message.get())))
         .child(dynamic(move ||{
             let Some(r)=review.get()else{return view()};
+            let expected=answer.clone();
             let mut diff=column();
             for (_,_,description) in &r.comparisons{diff=diff.child(mono_small(description.clone()).selectable(true));}
             column().gap(px(8.)).child(scroll().max_h(px(210.)).child(diff))
                 .child(button_sized("Apply changes",Tone::Plain,BtnSize::Sm,move ||{
                     let fresh=untracked(||compare(store,r.base.clone(),r.next.clone()));
-                    if review.with_untracked(|v|v.as_ref()!=Some(&r))||fresh.as_ref()!=Ok(&r)||!save(store,&r.base,Some(r.next.clone())){
+                    if (expected.is_some() && untracked(||request::answer(store))!= *expected) || review.with_untracked(|v|v.as_ref()!=Some(&r))||fresh.as_ref()!=Ok(&r)||!save(store,&r.base,Some(r.next.clone())){
                         review.set(None);message.set("Work or settings changed. Compare again.".into());
                     }
                 }))
         }))
 }
-// Only an explicitly reviewed document leaves the editor. Never include the live inputs.
-fn share(store: Store, source: Signal<String>) -> View {
+// The user chooses whether to include a preview of projected values.
+fn share(store: Store, source: Signal<String>, origin: Origin) -> View {
     use crate::desktop::point::{Recipient, destination};
     let shown = signal(false);
+    let include = signal(false);
     view().child(dynamic(move || {
         if !shown.get() {
             return view().child(button_sized(
@@ -334,17 +417,44 @@ fn share(store: Store, source: Signal<String>) -> View {
             return view().child(caption("Select a live Agent to ask about a method."));
         };
         let text = source.get();
-        let document = json!({"source":text,"manual":crate::methods::discover()});
-        let payload =
-            format!("Personal method (source and examples only, no live access)\n{document}");
+        let use_values = include.get();
+        let toggle = button_sized(
+            if use_values {
+                "Remove work values"
+            } else {
+                if origin.site == MONITOR {
+                    "Include Monitor values…"
+                } else {
+                    "Include search values…"
+                }
+            },
+            Tone::Plain,
+            BtnSize::Xs,
+            move || include.set(!use_values),
+        );
+        let values = if use_values {
+            let Some(rows) = origin.rows(store) else {
+                return column()
+                    .child(toggle)
+                    .child(caption("Need recent evidence for every row"));
+            };
+            Some(rows)
+        } else {
+            None
+        };
+        let request = Request::new(store, target.clone(), &text, values, origin.clone());
+        let payload = request.payload();
         if payload.len() > 16384 {
-            return view().child(caption("Source too large to attach"));
+            return column()
+                .child(toggle)
+                .child(caption("Too large. Remove values or shorten the source."));
         }
         let recipient = format!("{} · {} · {}", target.label, target.agent, target.boot);
         column()
             .gap(px(5.))
+            .child(toggle)
             .child(caption(format!(
-                "Chat · {recipient} · sending shares this source and its examples"
+                "Chat · {recipient} · sending shares everything shown below"
             )))
             .child(caption(
                 "In your message, ask Alan for a change and a counterexample. Nothing is sent yet.",
@@ -359,7 +469,8 @@ fn share(store: Store, source: Signal<String>) -> View {
                 Tone::Plain,
                 BtnSize::Xs,
                 move || {
-                    if untracked(|| destination(store)).as_ref() != Some(&target)
+                    if !untracked(|| request.current(store))
+                        || include.get_untracked() != use_values
                         || source.get_untracked() != text
                         || store
                             .draft
@@ -378,12 +489,20 @@ fn share(store: Store, source: Signal<String>) -> View {
                             &scope,
                             payload.clone(),
                             "Personal method".into(),
-                            "Source and examples".into(),
+                            if use_values {
+                                "Source, examples and work values"
+                            } else {
+                                "Source and examples"
+                            }
+                            .into(),
                             Recipient::Live(target.clone()),
                         )
                     });
                     match added {
-                        Ok(_) => store.close_palette(),
+                        Ok(_) => {
+                            store.desktop.method_request.set(Some(request.clone()));
+                            store.close_palette()
+                        }
                         Err(msg) => store.toast.set(Some((msg, false))),
                     }
                 },

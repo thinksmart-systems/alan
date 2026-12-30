@@ -154,6 +154,7 @@ pub(in crate::desktop::island) fn binding(store: Store, rows: Memo<Vec<AgentEntr
         let rules = &book.rules;
         if rules.library.resolve(personal::MONITOR).is_some() {
             return personal::label(
+                store,
                 &rules.library,
                 personal::MONITOR,
                 personal::monitor(store, &baseline(store)),

@@ -81,12 +81,25 @@ without a rebuild. Keep first failures. Separate synthetic property checks,
 mounted desktop use and real model performance. Pointing at a new tile
 alone does not supply typed facts or a way to change its implementation.
 
-## Next · 4 · Extend a real behavior in Rust
+## Now · 4 · Extend a real behavior in Rust
 
-Choose a condition the current evaluator cannot express. Keep the previous
-implementation running while Alan builds a bounded candidate and compares
-the two on retained examples. Verify rejection, confinement, lease lifetime
-and revocation in the actual caller before attempting self-hosting.
+[Delivery plan](../extend-personal-methods/tasks.md). Keep the installed
+Alan running throughout. Start from a result that the existing language
+cannot produce, such as the total of an arbitrary list of counts.
+
+1. **P0 · Return to the work.** Follow the binding to source and inputs.
+   Share only a reviewed snapshot with a chosen Agent. Receive a candidate
+   on the same task, compare, reject or apply, then undo. Reject stale data.
+2. **P0 · Extend a definition.** Build a separately bounded Rust revision.
+   Retain source, build identity, examples and the previous working revision.
+   Exercise ordinary calls, confinement, failure, pin lifetime and revocation.
+3. **P0 · Prove Alan can do it twice.** Freeze the host before choosing two
+   unfamiliar tasks. Alan writes the Rust and tests and uses each result
+   in another composition. Keep hidden inputs and scoring outside the
+   author's reach. Record retries and any external intervention.
+4. **P1 · Use it tomorrow.** Find saved methods as commands in Quick Open.
+   Run them on personal or project work, inspect results, reopen the source
+   and recover the previous choice without a method-specific view.
 
 | Milestone | User outcome | Exit evidence |
 | --- | --- | --- |

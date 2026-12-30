@@ -33,6 +33,16 @@ fn recorded(text: &str) -> Option<Vec<Choice>> {
         .collect()
 }
 
+pub(crate) fn contains(text: &str, document: &serde_json::Value) -> bool {
+    recorded(text).is_some_and(|items| {
+        items.iter().any(|item| {
+            item.payload
+                .split_once('\n')
+                .is_some_and(|(_, json)| json == document.to_string())
+        })
+    })
+}
+
 pub(crate) fn reuse(store: Store, text: &str) -> Option<View> {
     let choices = recorded(text)?;
     Some(

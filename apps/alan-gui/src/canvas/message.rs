@@ -302,7 +302,13 @@ fn request(text: String, command: bool, source: Option<InputOrigin>) -> View {
 
 pub(crate) fn message_row(message: Message, owner: Option<Store>) -> View {
     if message.role == Role::Assistant {
-        return reply(move || message.text.clone(), false);
+        let review = owner.and_then(|s| crate::desktop::island::review_action(s, &message));
+        let content = reply(move || message.text.clone(), false);
+        return if let Some(action) = review {
+            column().gap(px(4.)).child(content).child(action)
+        } else {
+            content
+        };
     }
     let command = message.role == Role::Command;
     let text = if command && message.submission_id.is_some() {
