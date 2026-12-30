@@ -87,11 +87,14 @@ impl Library {
         self.links.remove(site);
         self.compact();
     }
-    pub fn bind(&mut self, site: &str, mut p: Program, pin: bool) -> Result<(), &'static str> {
+    pub fn prepare(&self, p: &mut Program, pin: bool) {
         if !pin && let Some(base) = &self.source {
             p.extend_from(base);
         }
-        self.hydrate(&mut p);
+        self.hydrate(p);
+    }
+    pub fn bind(&mut self, site: &str, mut p: Program, pin: bool) -> Result<(), &'static str> {
+        self.prepare(&mut p, pin);
         p.check()?;
         let mut next = self.clone();
         next.builds.append(&mut p.builds);

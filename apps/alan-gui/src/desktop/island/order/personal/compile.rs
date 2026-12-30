@@ -28,7 +28,9 @@ pub(super) fn controls(
         if busy.get() {
             return view().child(caption("Building Rust and checking examples…"));
         }
-        current.rules.library.hydrate(&mut program);
+        // Reuse named dependencies and retained examples from this editor's
+        // base. Binding rechecks the same context before adoption.
+        current.rules.library.prepare(&mut program, false);
         if let Some((s, p)) = built.get()
             && s == text
         {

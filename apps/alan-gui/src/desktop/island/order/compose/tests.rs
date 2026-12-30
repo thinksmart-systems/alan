@@ -434,24 +434,33 @@ fn rust_methods_survive_restart_hold_their_revision_and_revoke_all_dependent_use
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("methods.json");
     let open = move || Book::open(Some(path.clone()));
-    let author = |k| {
+    let mut lib = open().rules.library;
+    let helper: Program = serde_json::from_value(json!({
+        "run":"keep","definitions":{"keep":{"input":"list","output":"int","body":"count"}},
+        "examples":[{"run":"keep","input":[],"want":0}]
+    }))
+    .unwrap();
+    lib.bind(personal::MONITOR, helper.clone(), false).unwrap();
+    let author = |k, library: &crate::method::uses::Library| {
         let mut p:Program=serde_json::from_value(json!({"definitions":{
-            "keep":{"input":"list","output":"int","body":"count"},
             "step":{"input":"int","output":"int","body":{"rust":format!("#[unsafe(no_mangle)] pub static DATA:[u8;102400]=[1;102400]; fn apply(s:&str)->String{{(s.parse::<i64>().unwrap()*{k}).to_string()}}")}},
             "combined":{"input":"list","output":"int","body":{"pipe":[{"call":"keep"},{"call":"step"}]}}
         },"examples":[{"run":"step","input":0,"want":0}],"run":"combined"})).unwrap();
+        assert!(!p.definitions.contains_key("keep"));
+        library.prepare(&mut p, false);
         p.build().unwrap();
+        assert!(p.retains(&helper));
+        p.check().unwrap();
         p
     };
-    let first = author(2);
-    let mut lib = open().rules.library;
+    let first = author(2, &lib);
     lib.bind(personal::MONITOR, first.clone(), false).unwrap();
     lib.bind(personal::SEARCH, first, true).unwrap();
     let old = open().methods(Some(lib.clone())).unwrap();
     assert_eq!(old, open());
     assert!(serde_json::to_vec(&old.rules.library).unwrap().len() > 128 * 1024);
     let old_program = old.rules.library.resolve(personal::MONITOR).unwrap();
-    lib.bind(personal::MONITOR, author(3), false).unwrap();
+    lib.bind(personal::MONITOR, author(3, &lib), false).unwrap();
     let next = old.methods(Some(lib.clone())).unwrap();
     assert_eq!(open(), next);
     assert!(serde_json::to_vec(&next.rules).unwrap().len() > 256 * 1024);
