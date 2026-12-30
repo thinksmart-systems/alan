@@ -95,15 +95,27 @@ else
 fi
 
 target_path="$install_dir/alan-dev"
+libexec_dir="$install_dir/.alan-dev-libexec"
+libexec_bin="$libexec_dir/alan"
 provenance_path="$install_dir/.alan-dev-provenance.json"
 legacy_dev_manifest="$install_dir/.alan-cli-manifest-dev"
 
-if [[ -d "$target_path" || -L "$target_path" ]]; then
-    fail "refusing to overwrite non-regular path at $target_path"
-fi
-if [[ -d "$provenance_path" || -L "$provenance_path" ]]; then
-    fail "refusing to overwrite non-regular provenance path at $provenance_path"
-fi
+validate_target_paths() {
+    if [[ -d "$target_path" || -L "$target_path" ]]; then
+        fail "refusing to overwrite non-regular path at $target_path"
+    fi
+    if [[ -L "$libexec_dir" || ( -e "$libexec_dir" && ! -d "$libexec_dir" ) ]]; then
+        fail "refusing to use non-directory libexec path at $libexec_dir"
+    fi
+    if [[ -d "$libexec_bin" || -L "$libexec_bin" ]]; then
+        fail "refusing to overwrite non-regular path at $libexec_bin"
+    fi
+    if [[ -d "$provenance_path" || -L "$provenance_path" ]]; then
+        fail "refusing to overwrite non-regular provenance path at $provenance_path"
+    fi
+}
+
+validate_target_paths
 
 resolve_cargo_target_dir() {
     if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
@@ -226,6 +238,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Re-validate target paths under the install lock before mutating anything.
+validate_target_paths
+
 retire_legacy_dev_manifest=0
 if [[ -e "$legacy_dev_manifest" || -L "$legacy_dev_manifest" ]]; then
     [[ -f "$legacy_dev_manifest" && ! -L "$legacy_dev_manifest" ]] \
@@ -252,24 +267,74 @@ fi
 
 stage_dir="$(mktemp -d "$install_dir/.alan-dev-stage.XXXXXX")"
 
-staged_bin="$stage_dir/alan-dev"
+staged_libexec_dir="$stage_dir/.alan-dev-libexec"
+staged_bin="$staged_libexec_dir/alan"
+staged_wrapper="$stage_dir/alan-dev"
 staged_prov="$stage_dir/.alan-dev-provenance.json"
 
+mkdir -p "$staged_libexec_dir"
+chmod 0755 "$staged_libexec_dir"
 cp "$source_bin" "$staged_bin"
 chmod 0755 "$staged_bin"
 
-if ! version_output="$("$staged_bin" --version 2>&1)"; then
+# Invoke the hidden sibling `alan` binary so argv[0] and current_exe() both end in
+# `alan` (passing installation.rs's retired-name check and fileserver resolution)
+# without touching ~/.local/bin/alan or user stores.
+cat >"$staged_wrapper" <<'EOF'
+#!/bin/sh
+set -eu
+self=$0
+case "$self" in
+    */*) ;;
+    *) self=$(command -v -- "$self") ;;
+esac
+case "$self" in
+    /*) ;;
+    *) self=./$self ;;
+esac
+hops=0
+while [ -L "$self" ] && [ "$hops" -lt 40 ]; do
+    link=$(readlink "$self")
+    case "$link" in
+        /*) self=$link ;;
+        *) self=$(dirname -- "$self")/$link ;;
+    esac
+    hops=$((hops + 1))
+done
+if [ -L "$self" ]; then
+    printf 'error: too many symlink levels resolving %s\n' "$0" >&2
+    exit 1
+fi
+dir=$(CDPATH='' cd -- "$(dirname -- "$self")" && pwd -P)
+target="$dir/.alan-dev-libexec/alan"
+if [ ! -f "$target" ] || [ -L "$target" ] || [ ! -x "$target" ]; then
+    printf 'error: alan-dev backing binary is missing or invalid: %s\n' "$target" >&2
+    exit 1
+fi
+exec "$target" ${1+"$@"}
+EOF
+chmod 0755 "$staged_wrapper"
+
+if ! version_output="$("$staged_wrapper" --version 2>&1)"; then
     fail "staged alan-dev failed --version smoke check: $version_output"
 fi
 version_line="$(printf '%s\n' "$version_output" | awk 'NF { print; exit }')"
 [[ -n "$version_line" ]] || fail "staged alan-dev produced empty --version output"
 
-digest="$(sha256_file "$staged_bin")"
+if ! about_output="$(NO_COLOR=1 "$staged_wrapper" about 2>&1)"; then
+    fail "staged alan-dev failed subcommand smoke check (about): $about_output"
+fi
+[[ -n "$(printf '%s\n' "$about_output" | awk 'NF { print; exit }')" ]] \
+    || fail "staged alan-dev produced empty subcommand output (about)"
+
+wrapper_digest="$(sha256_file "$staged_wrapper")"
+binary_digest="$(sha256_file "$staged_bin")"
 git_commit="$(git -C "$PROJECT_ROOT" rev-parse --short=12 HEAD 2>/dev/null || printf 'unknown')"
 installed_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 ALAN_DEV_PROV_VERSION="$version_line" \
-ALAN_DEV_PROV_SHA256="$digest" \
+ALAN_DEV_PROV_SHA256="$wrapper_digest" \
+ALAN_DEV_PROV_BINARY_SHA256="$binary_digest" \
 ALAN_DEV_PROV_SOURCE="$source_bin" \
 ALAN_DEV_PROV_COMMIT="$git_commit" \
 ALAN_DEV_PROV_TIME="$installed_at" \
@@ -280,6 +345,8 @@ const payload = {
   binary: "alan-dev",
   version: process.env.ALAN_DEV_PROV_VERSION,
   sha256: process.env.ALAN_DEV_PROV_SHA256,
+  binary_path: ".alan-dev-libexec/alan",
+  binary_sha256: process.env.ALAN_DEV_PROV_BINARY_SHA256,
   source: process.env.ALAN_DEV_PROV_SOURCE,
   git_commit: process.env.ALAN_DEV_PROV_COMMIT,
   installed_at: process.env.ALAN_DEV_PROV_TIME,
@@ -287,15 +354,20 @@ const payload = {
 fs.writeFileSync(process.argv[1], JSON.stringify(payload, null, 2) + "\n", "utf8");
 ' -- "$staged_prov"
 
-# Atomic same-directory rename into place; never touches alan or user stores.
-mv -f "$staged_bin" "$target_path"
+# Publish backing binary first, then atomically swap the wrapper and provenance into place;
+# never touches alan or user stores.
+mkdir -p "$libexec_dir"
+chmod 0755 "$libexec_dir"
+mv -f "$staged_bin" "$libexec_bin"
+mv -f "$staged_wrapper" "$target_path"
 mv -f "$staged_prov" "$provenance_path"
 if [[ "$retire_legacy_dev_manifest" == 1 ]]; then
     rm -f "$legacy_dev_manifest"
 fi
 
-# Post-install smoke check on the published binary.
-"$target_path" --version >/dev/null || fail "installed binary failed post-install --version check: $target_path"
+# Post-install smoke checks on the published wrapper + backing binary.
+"$target_path" --version >/dev/null || fail "installed alan-dev failed post-install --version check: $target_path"
+NO_COLOR=1 "$target_path" about >/dev/null || fail "installed alan-dev failed post-install subcommand check (about): $target_path"
 
 printf 'Installed alan-dev (%s, sha256=%s) to %s. Installed alan and user stores were left untouched.\n' \
-    "$version_line" "${digest:0:12}" "$target_path"
+    "$version_line" "${binary_digest:0:12}" "$target_path"
