@@ -9,7 +9,8 @@ use crate::runtime::transition::NamespaceAgentFiles;
 
 pub(crate) struct QueuePublisher {
     files: NamespaceAgentFiles,
-    last: tokio::sync::Mutex<UiQueueSnapshot>,
+    // Revision zero is a published unknown queue. Only None means no write succeeded yet.
+    last: tokio::sync::Mutex<Option<UiQueueSnapshot>>,
 }
 
 impl std::fmt::Debug for QueuePublisher {
@@ -22,7 +23,7 @@ impl QueuePublisher {
     pub(crate) fn new(files: NamespaceAgentFiles) -> Self {
         Self {
             files,
-            last: tokio::sync::Mutex::new(UiQueueSnapshot::default()),
+            last: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -100,18 +101,18 @@ impl QueuePublisher {
                 }
             }
         };
-        next.revision = last.revision;
-        if next == *last && last.revision > 0 {
+        next.revision = last.as_ref().map_or(0, |snapshot| snapshot.revision);
+        if last.as_ref() == Some(&next) {
             return Ok(());
         }
         if next.known {
-            next.revision = last
+            next.revision = next
                 .revision
                 .checked_add(1)
                 .ok_or_else(|| anyhow::anyhow!("queue revision exhausted"))?;
         }
         self.files.write_ui_queue_snapshot(&next).await?;
-        *last = next;
+        *last = Some(next);
         Ok(())
     }
 }
