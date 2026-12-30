@@ -3,8 +3,10 @@
 The harness runs repeatable end-to-end and evaluation checks over Alan's real
 compiled binaries, OS sandbox, compaction/recovery boundaries, multi-stream
 isolation, Quartermaster mounts, and companion GUI. Normative requirements live
-in the OpenSpec `runtime-harness-contract` capability and
-`openspec/changes/add-local-merge-queue-and-journey-eval/design.md`.
+in the OpenSpec `runtime-harness-contract` and `repository-quality-gate`
+capabilities (`openspec/specs/runtime-harness-contract/spec.md`,
+`openspec/specs/repository-quality-gate/spec.md`) and the archived design record
+`openspec/changes/archive/2026-12-30-add-local-merge-queue-and-journey-eval/design.md`.
 
 Use Node.js 24 for the `.mjs` runners. Deterministic gates run with local mock
 providers unless an evaluation command explicitly opts into a live provider.
