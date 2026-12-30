@@ -620,3 +620,125 @@ fn maps_real_crates_llm_window_ids_and_enforces_exact_billing_origin() {
         );
     }
 }
+
+#[test]
+fn merge_live_and_cached_preserves_fresher_active_balance_while_retaining_newer_passive_windows() {
+    // Live Host snapshot has an older active balance ($50) whose captured_at_unix was
+    // advanced by fresh passive headers (NOW - 2).
+    let live = json!({
+        "preset": "openrouter",
+        "source": "active_api",
+        "availability": "reported",
+        "captured_at_unix": NOW - 2,
+        "active_captured_at_unix": NOW - 300,
+        "balance": { "kind": "reported", "amount": 50.0, "currency": "USD" },
+        "balances": [
+            { "scope": "account", "currency": "USD", "remaining": 50.0, "limit": 100.0, "used": 50.0 }
+        ],
+        "windows": [
+            {
+                "id": "requests",
+                "unit": "requests",
+                "limit": 500.0,
+                "remaining": 480.0,
+                "resets_at_unix": NOW + 60,
+                "source": "passive_headers"
+            }
+        ]
+    });
+    // Cached CLI refresh captured a newer active balance ($41.20) at NOW - 10 without
+    // the later passive header observation.
+    let cached = json!({
+        "preset": "openrouter",
+        "source": "active_api",
+        "availability": "reported",
+        "captured_at_unix": NOW - 10,
+        "active_captured_at_unix": NOW - 10,
+        "balance": { "kind": "reported", "amount": 41.20, "currency": "USD" },
+        "balances": [
+            { "scope": "account", "currency": "USD", "remaining": 41.20, "limit": 100.0, "used": 58.80 }
+        ],
+        "windows": []
+    });
+
+    let merged = merge_live_and_cached_quota(&live, &cached, NOW);
+    let card = QuotaCardModel::from_parts(
+        "openrouter-main".into(),
+        &merged,
+        &Value::Null,
+        None,
+        false,
+        false,
+        NOW,
+    );
+    assert_eq!(card.balances[0].primary_value, "$41.20 left");
+    assert_eq!(card.short_freshness.as_deref(), Some("10s ago"));
+    assert!(
+        card.windows.iter().any(|w| w.id == "requests"),
+        "newer live passive window must survive active-timestamp merge: {:?}",
+        card.windows
+    );
+}
+
+#[test]
+fn compact_window_selection_and_brief_promote_exhausted_third_window() {
+    let opencode = json!({
+        "id": "opencode_go-main",
+        "provider": "openai_chat_completions_compatible",
+        "preset": "opencode_go",
+        "quota": {
+            "preset": "opencode_go",
+            "captured_at_unix": NOW - 15,
+            "availability": "reported",
+            "source": "active_api",
+            "balance": { "kind": "none" },
+            "windows": [
+                {
+                    "id": "rolling",
+                    "label": "5h rolling",
+                    "unit": "percent",
+                    "limit": 100.0,
+                    "used": 10.0,
+                    "remaining": 90.0,
+                    "resets_at_unix": NOW + 3600,
+                    "source": "active_api"
+                },
+                {
+                    "id": "weekly",
+                    "label": "Weekly",
+                    "unit": "percent",
+                    "limit": 100.0,
+                    "used": 20.0,
+                    "remaining": 80.0,
+                    "resets_at_unix": NOW + 86400,
+                    "source": "active_api"
+                },
+                {
+                    "id": "monthly",
+                    "label": "Monthly",
+                    "unit": "percent",
+                    "limit": 100.0,
+                    "used": 100.0,
+                    "remaining": 0.0,
+                    "resets_at_unix": NOW + 604800,
+                    "source": "active_api"
+                }
+            ]
+        }
+    });
+
+    let card = QuotaCardModel::from_account_json(&opencode, NOW);
+    let compact = select_compact_windows(&card.windows, 2);
+    assert_eq!(compact.len(), 2);
+    assert_eq!(
+        compact[0].id, "monthly",
+        "exhausted 3rd window must be promoted first in compact Inspector view"
+    );
+    assert_eq!(compact[0].tone, QuotaTone::Alert);
+
+    let brief = format_quota_brief(&opencode["quota"], NOW).expect("brief");
+    assert!(
+        brief.contains("0% left"),
+        "exhausted 3rd window must surface in compact account brief: {brief}"
+    );
+}

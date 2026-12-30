@@ -9,7 +9,8 @@
 use super::*;
 use crate::client::Snapshot;
 use crate::model::{
-    PaceStatus, QuotaCardModel, QuotaTone, resolve_active_account, validate_https_console_url,
+    PaceStatus, QuotaCardModel, QuotaTone, merge_live_and_cached_quota, resolve_active_account,
+    select_compact_windows, validate_https_console_url,
 };
 
 fn tone_fg(tone: QuotaTone) -> fn() -> Hsla {
@@ -411,13 +412,6 @@ pub(crate) struct InspectorQuotaView {
     pub card: QuotaCardModel,
 }
 
-fn quota_captured_at(quota: &Value) -> Option<i64> {
-    let body = quota.get("quota").unwrap_or(quota);
-    body.get("captured_at_unix")
-        .and_then(Value::as_i64)
-        .filter(|&ts| ts > 0)
-}
-
 fn resolve_pool_candidate_from_overview(
     routing: Option<&RoutingOverview>,
     pool_id: &str,
@@ -496,52 +490,37 @@ pub(crate) fn resolve_inspector_quota(
             .find(|a| a["id"].as_str() == Some(account_id.as_str()))
     });
 
-    let live_ts = live.and_then(|l| quota_captured_at(&l.quota));
-    let cached_ts = cached_account.and_then(|a| quota_captured_at(&a["quota"]));
-
-    let prefer_cached = match (live, cached_account) {
-        (None, Some(_)) => true,
-        (Some(_), Some(_)) => match (cached_ts, live_ts) {
-            (Some(c), Some(l)) => c > l,
-            (Some(_), None) => true,
-            _ => false,
-        },
-        _ => false,
-    };
-
-    let card = if prefer_cached {
-        let acc = cached_account?;
-        QuotaCardModel::from_account_json(acc, now_unix)
-    } else if let Some(live_q) = live {
-        let cached_console = cached_account
-            .and_then(|a| {
-                a["quota"]["meta"]["console_url"]
-                    .as_str()
-                    .or_else(|| a["console_url"].as_str())
-            })
-            .and_then(validate_https_console_url);
-        let cooldown = live_q
-            .cooldown
-            .as_ref()
-            .or_else(|| cached_account.map(|a| &a["cooldown"]))
-            .unwrap_or(&Value::Null);
-        let has_billing = cached_account
-            .and_then(|a| a["has_billing_key"].as_bool())
-            .unwrap_or(false);
-        let supports_billing = cached_account
-            .and_then(|a| a["supports_billing_key"].as_bool())
-            .unwrap_or(false);
-        QuotaCardModel::from_parts(
+    let card = match (live, cached_account) {
+        (Some(live_q), Some(acc)) => {
+            let merged_quota = merge_live_and_cached_quota(&live_q.quota, &acc["quota"], now_unix);
+            let cached_console = acc["quota"]["meta"]["console_url"]
+                .as_str()
+                .or_else(|| acc["console_url"].as_str())
+                .and_then(validate_https_console_url);
+            let cooldown = live_q.cooldown.as_ref().unwrap_or(&acc["cooldown"]);
+            let has_billing = acc["has_billing_key"].as_bool().unwrap_or(false);
+            let supports_billing = acc["supports_billing_key"].as_bool().unwrap_or(false);
+            QuotaCardModel::from_parts(
+                account_id.clone(),
+                &merged_quota,
+                cooldown,
+                cached_console.as_deref(),
+                has_billing,
+                supports_billing,
+                now_unix,
+            )
+        }
+        (None, Some(acc)) => QuotaCardModel::from_account_json(acc, now_unix),
+        (Some(live_q), None) => QuotaCardModel::from_parts(
             account_id.clone(),
             &live_q.quota,
-            cooldown,
-            cached_console.as_deref(),
-            has_billing,
-            supports_billing,
+            live_q.cooldown.as_ref().unwrap_or(&Value::Null),
+            None,
+            false,
+            false,
             now_unix,
-        )
-    } else {
-        QuotaCardModel::from_parts(
+        ),
+        (None, None) => QuotaCardModel::from_parts(
             account_id.clone(),
             &Value::Null,
             &Value::Null,
@@ -549,7 +528,7 @@ pub(crate) fn resolve_inspector_quota(
             false,
             false,
             now_unix,
-        )
+        ),
     };
 
     Some(InspectorQuotaView {
@@ -636,7 +615,7 @@ pub(super) fn render_inspector_active_quota(
         );
     }
 
-    for win in card.windows.iter().take(2) {
+    for win in select_compact_windows(&card.windows, 2) {
         col = col.child(render_window_row(win));
     }
 

@@ -230,25 +230,50 @@ pub fn format_quota_brief(quota: &Value, now_unix: i64) -> Option<String> {
         parts.insert(0, plan_label.clone());
     }
 
-    let mut shown_windows = 0usize;
-    let mut showed_reset = false;
-    for w in body
+    let mut candidate_windows: Vec<(usize, u8, f64, Option<i64>, String)> = Vec::new();
+    for (idx, w) in body
         .get("windows")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
+        .enumerate()
     {
-        if shown_windows >= 2 {
-            break;
-        }
         let is_passive = w.get("source").and_then(Value::as_str) == Some("passive_headers");
         let resets_at = w.get("resets_at_unix").and_then(Value::as_i64);
         if is_passive && resets_at.is_some_and(|ts| ts <= now_unix) {
             continue;
         }
-        let Some(mut text) = format_window_brief(w) else {
+        let Some(text) = format_window_brief(w) else {
             continue;
         };
+        let remaining_frac = window_remaining_fraction(w);
+        let severity = if remaining_frac.is_some_and(|f| f <= 0.05)
+            || opt_f64(w, "remaining").is_some_and(|r| r <= 0.0)
+        {
+            2u8
+        } else if remaining_frac.is_some_and(|f| f <= 0.25) {
+            1u8
+        } else {
+            0u8
+        };
+        candidate_windows.push((
+            idx,
+            severity,
+            remaining_frac.unwrap_or(f64::INFINITY),
+            resets_at,
+            text,
+        ));
+    }
+    if candidate_windows.len() > 2 {
+        candidate_windows.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.2.total_cmp(&b.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        candidate_windows.truncate(2);
+    }
+    let mut showed_reset = false;
+    for (_, _, _, resets_at, mut text) in candidate_windows {
         if !showed_reset
             && let Some(ts) = resets_at
             && let Some(rel) = format_relative_reset(ts, now_unix, true)
@@ -257,7 +282,6 @@ pub fn format_quota_brief(quota: &Value, now_unix: i64) -> Option<String> {
             showed_reset = true;
         }
         parts.push(text);
-        shown_windows += 1;
         has_upstream_metric = true;
     }
 
@@ -532,6 +556,19 @@ pub(super) fn window_remaining(window: &Value) -> Option<f64> {
         let used = opt_f64(window, "used")?;
         Some((limit - used).max(0.0))
     })
+}
+
+fn window_remaining_fraction(window: &Value) -> Option<f64> {
+    let rem = window_remaining(window)?;
+    let unit = window
+        .get("unit")
+        .and_then(Value::as_str)
+        .unwrap_or("unspecified");
+    if unit == "percent" {
+        return Some((rem / 100.0).clamp(0.0, 1.0));
+    }
+    let limit = opt_f64(window, "limit").filter(|&l| l > 0.0)?;
+    Some((rem / limit).clamp(0.0, 1.0))
 }
 
 fn format_window_brief(window: &Value) -> Option<String> {

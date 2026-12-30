@@ -174,10 +174,20 @@ impl QuotaCardModel {
         let raw_source = body.and_then(|b| b.get("source")).and_then(Value::as_str);
         let source_label = raw_source.and_then(source_display_label);
 
-        let captured_at = body
-            .and_then(|b| b.get("captured_at_unix"))
-            .and_then(Value::as_i64)
-            .filter(|&ts| ts > 0);
+        let captured_at = if raw_source == Some("active_api") {
+            body.and_then(|b| b.get("active_captured_at_unix"))
+                .and_then(Value::as_i64)
+                .filter(|&ts| ts > 0)
+                .or_else(|| {
+                    body.and_then(|b| b.get("captured_at_unix"))
+                        .and_then(Value::as_i64)
+                        .filter(|&ts| ts > 0)
+                })
+        } else {
+            body.and_then(|b| b.get("captured_at_unix"))
+                .and_then(Value::as_i64)
+                .filter(|&ts| ts > 0)
+        };
         let freshness = captured_at.and_then(|ts| format_freshness(ts, now_unix));
         let short_freshness = captured_at.and_then(|ts| format_short_freshness(ts, now_unix));
         let is_stale = captured_at.is_none_or(|ts| {
@@ -660,6 +670,154 @@ fn matches_exact_https_origin(raw: &str, expected_host: &str) -> bool {
         return false;
     }
     authority.eq_ignore_ascii_case(expected_host)
+}
+
+fn effective_active_captured_at(body: &Value) -> Option<i64> {
+    body.get("active_captured_at_unix")
+        .and_then(Value::as_i64)
+        .filter(|&ts| ts > 0)
+        .or_else(|| {
+            (body.get("source").and_then(Value::as_str) == Some("active_api"))
+                .then(|| body.get("captured_at_unix").and_then(Value::as_i64))
+                .flatten()
+                .filter(|&ts| ts > 0)
+        })
+}
+
+fn raw_captured_at(body: &Value) -> Option<i64> {
+    body.get("captured_at_unix")
+        .and_then(Value::as_i64)
+        .filter(|&ts| ts > 0)
+}
+
+/// Merge a live `/mnt/llm` quota snapshot with a cached CLI-refreshed snapshot
+/// by comparing active capture timestamps for active fields while retaining
+/// newer non-expired passive response-header windows and fresher local usage.
+pub(crate) fn merge_live_and_cached_quota(live: &Value, cached: &Value, now_unix: i64) -> Value {
+    let Some(live_body) = unwrap_quota_body(live) else {
+        return cached.clone();
+    };
+    let Some(cached_body) = unwrap_quota_body(cached) else {
+        return live.clone();
+    };
+
+    let live_active = effective_active_captured_at(live_body);
+    let cached_active = effective_active_captured_at(cached_body);
+    let live_ts = raw_captured_at(live_body);
+    let cached_ts = raw_captured_at(cached_body);
+
+    let cached_wins_active = match (cached_active, live_active) {
+        (Some(c), Some(l)) => c > l || (c == l && cached_ts > live_ts),
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => cached_ts > live_ts,
+    };
+
+    let (mut merged, other, base_ts, other_ts) = if cached_wins_active {
+        (cached_body.clone(), live_body, cached_ts, live_ts)
+    } else {
+        (live_body.clone(), cached_body, live_ts, cached_ts)
+    };
+
+    if let Some(base_obj) = merged.as_object_mut() {
+        let mut windows = base_obj
+            .get("windows")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        windows.retain(|w| {
+            w.get("source").and_then(Value::as_str) != Some("passive_headers")
+                || w.get("resets_at_unix")
+                    .and_then(Value::as_i64)
+                    .is_none_or(|ts| ts > now_unix)
+        });
+        let other_is_newer_passive = other_ts > base_ts;
+        let mut added_passive_metric = false;
+        if let Some(other_windows) = other.get("windows").and_then(Value::as_array) {
+            for incoming in other_windows {
+                if incoming.get("source").and_then(Value::as_str) != Some("passive_headers") {
+                    continue;
+                }
+                if incoming
+                    .get("resets_at_unix")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|ts| ts <= now_unix)
+                {
+                    continue;
+                }
+                let incoming_id = incoming.get("id").and_then(Value::as_str);
+                if let Some(existing) = windows.iter_mut().find(|w| {
+                    w.get("source").and_then(Value::as_str) == Some("passive_headers")
+                        && w.get("id").and_then(Value::as_str) == incoming_id
+                }) {
+                    if other_is_newer_passive {
+                        *existing = incoming.clone();
+                        added_passive_metric = true;
+                    }
+                } else {
+                    windows.push(incoming.clone());
+                    added_passive_metric = true;
+                }
+            }
+        }
+        base_obj.insert("windows".into(), Value::Array(windows));
+        if added_passive_metric
+            && base_obj.get("availability").and_then(Value::as_str) == Some("unknown")
+        {
+            base_obj.insert("availability".into(), Value::String("reported".into()));
+        }
+
+        if let Some(other_local) = other.get("local_usage") {
+            let base_local_ts = base_obj
+                .get("local_usage")
+                .and_then(|v| v.get("updated_at_unix"))
+                .and_then(Value::as_i64);
+            let other_local_ts = other_local.get("updated_at_unix").and_then(Value::as_i64);
+            if base_local_ts.is_none() || other_local_ts > base_local_ts {
+                base_obj.insert("local_usage".into(), other_local.clone());
+            }
+        }
+
+        if let Some(other_meta) = other.get("meta").and_then(Value::as_object) {
+            let mut meta = base_obj
+                .get("meta")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            for key in ["console_url", "plan"] {
+                if !meta.contains_key(key)
+                    && let Some(val) = other_meta.get(key)
+                {
+                    meta.insert(key.into(), val.clone());
+                }
+            }
+            if !meta.is_empty() {
+                base_obj.insert("meta".into(), Value::Object(meta));
+            }
+        }
+    }
+
+    merged
+}
+
+/// Select up to `limit` quota windows for compact views, prioritizing exhausted
+/// or highest-severity/tightest windows before truncating.
+pub(crate) fn select_compact_windows(windows: &[WindowRow], limit: usize) -> Vec<&WindowRow> {
+    if windows.len() <= limit {
+        return windows.iter().collect();
+    }
+    let mut ranked: Vec<(usize, &WindowRow)> = windows.iter().enumerate().collect();
+    ranked.sort_by(|(idx_a, a), (idx_b, b)| {
+        b.tone
+            .cmp(&a.tone)
+            .then_with(|| {
+                let rem_a = a.remaining_pct.unwrap_or(f32::INFINITY);
+                let rem_b = b.remaining_pct.unwrap_or(f32::INFINITY);
+                rem_a.total_cmp(&rem_b)
+            })
+            .then_with(|| idx_a.cmp(idx_b))
+    });
+    ranked.into_iter().take(limit).map(|(_, w)| w).collect()
 }
 
 fn infer_supports_billing_key(
