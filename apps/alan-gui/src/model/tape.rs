@@ -20,7 +20,8 @@ pub enum Role {
 pub struct Message {
     pub frame: Option<usize>,
     pub source: Option<alan_agent_protocol::InputOrigin>,
-    pub command_id: Option<String>,
+    /// Input or final model response only. Intermediate text is display-only.
+    pub submission_id: Option<String>,
     pub output: Option<(String, i32, String)>,
     pub role: Role,
     pub text: String,
@@ -256,8 +257,8 @@ pub(crate) fn tape_with_ids(bytes: &[u8], limit: usize) -> (Vec<Message>, Vec<St
             Some(Message {
                 frame: Some(idx + 1),
                 source: serde::Deserialize::deserialize(&v).ok(),
-                command_id: submission
-                    .filter(|_| role == Role::Command)
+                submission_id: submission
+                    .filter(|_| role != Role::Assistant || v["final_response"] == true)
                     .map(str::to_owned),
                 output: None,
                 role,

@@ -77,6 +77,9 @@ impl crate::client::Session {
     }
 }
 
+/// GUI-local reference to a reviewed reply (boot, Agent, input). No transcript copy.
+pub(crate) type ReplyKey = (crate::worker::Key, String, String);
+
 #[derive(Clone, PartialEq)]
 pub(crate) struct ChildReceipt {
     pub boot: String,
@@ -97,6 +100,17 @@ impl ChildReceipt {
 }
 
 impl Store {
+    pub(crate) fn completed_input(&self, (boot, agent, id): &ReplyKey) -> bool {
+        self.receipts.with(|rs| {
+            rs.iter().any(|r| {
+                &r.boot == boot
+                    && &r.agent == agent
+                    && &r.id == id
+                    && r.status == UiInputStatus::Completed
+            })
+        })
+    }
+
     pub(crate) fn child_results(&self, boot: &str, agent: &str) -> Vec<String> {
         self.receipts.with(|items| {
             items
@@ -176,6 +190,19 @@ pub(crate) async fn observe_receipt(
         } if child || *steer => {
             anyhow::ensure!(key == &session.boot_id && agent == focused, "Agent changed");
             return Ok(Some((agent.clone(), observe(session, agent).await?, false)));
+        }
+        // A peer may have been launched elsewhere. Pin its completion before
+        // answering. An unavailable preview must not block the reviewed write.
+        Intent::Respond {
+            key,
+            agent,
+            follow: Some(_),
+            ..
+        } if key == &session.boot_id => {
+            return Ok(observe(session, agent)
+                .await
+                .ok()
+                .map(|t| (agent.clone(), t, false)));
         }
         Intent::SubmitScoped { key, agent, .. } => {
             anyhow::ensure!(key == &session.boot_id, "Host changed");

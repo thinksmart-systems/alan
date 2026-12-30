@@ -305,7 +305,7 @@ pub(crate) fn message_row(message: Message, owner: Option<Store>) -> View {
         return reply(move || message.text.clone(), false);
     }
     let command = message.role == Role::Command;
-    let text = if command && message.command_id.is_some() {
+    let text = if command && message.submission_id.is_some() {
         format!("!{}", message.text)
     } else {
         message.text

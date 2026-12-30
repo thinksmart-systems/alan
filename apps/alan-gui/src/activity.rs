@@ -258,6 +258,51 @@ impl Store {
         None
     }
 
+    // Monitor covers all sessions. Only explain missing bindings for durable
+    // sessions launched here, without disclosing another process's prompt.
+    pub(crate) fn unverified_project_pending(&self) -> bool {
+        self.with_focused(|i| {
+            i.focused_root()
+                && fresh(i.snap.peers_observed)
+                && i.snap.siblings().any(|p| {
+                    !p.requests.is_empty()
+                        && !self.is_ephemeral_scoped_agent(i.key(), &p.path)
+                        && self.scoped_workstreams.with(|list| {
+                            list.iter().any(|s| {
+                                s.boot == i.key()
+                                    && s.agent == p.path
+                                    && self.projects.with(|ps| s.project(ps).is_none())
+                            })
+                        })
+                })
+        })
+        .unwrap_or(false)
+    }
+
+    /// A successful write acknowledges delivery only. Show the project's reply
+    /// only once the original input has settled and Tape identifies its author.
+    pub(crate) fn root_replies(&self) -> Vec<(crate::submissions::ReplyKey, String)> {
+        self.with_focused(|i| {
+            self.answered.with(|ids| {
+                ids.iter()
+                    .filter_map(|id @ (key, agent, input)| {
+                        if i.key() != key || !self.completed_input(id) {
+                            return None;
+                        }
+                        let label = self.root_peer_label(i, agent)?;
+                        let peer = i.snap.siblings().find(|p| &p.path == agent)?;
+                        let reply = peer.settled_reply(input)?;
+                        Some((
+                            id.clone(),
+                            format!("{label} · {agent}  {}", crate::state::preview(reply, 180)),
+                        ))
+                    })
+                    .collect()
+            })
+        })
+        .unwrap_or_default()
+    }
+
     /// Pending decisions surfaced inline in the focused Conversation shelf.
     ///
     /// When focused on Root, aggregates both Root and live child Workstream
@@ -530,7 +575,7 @@ mod tests {
         i.snap.messages.push(Message {
             frame: None,
             source: None,
-            command_id: None,
+            submission_id: None,
             output: None,
             role: Role::Assistant,
             text: "Done".into(),
@@ -727,6 +772,62 @@ mod tests {
             assert!(intents.try_recv().is_err());
             assert!(store.inline_attention().is_empty());
             assert_eq!(store.attention().len(), 3, "Monitor remains available");
+            assert!(store.unverified_project_pending());
+        });
+    }
+
+    #[test]
+    fn root_reply_requires_the_same_live_agent_and_settled_input() {
+        let (mut h, store) =
+            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (nsh_core::prelude::view(), Store::new()));
+        h.with_agent(move |_| {
+            store.focus.set(Some("boot".into()));
+            let mut i = root_with_waiting_children("boot");
+            let p = &mut i.snap.peers[0];
+            p.requests.clear();
+            p.activity = Activity::Idle;
+            p.queue.known = true;
+            p.queue.revision = 2;
+            let message = |finality: &str| crate::model::parse_tape(
+                format!(r#"{{"kind":"message","role":"assistant","submission_id":"turn","content":"ok"{finality}}}"#).as_bytes(), 1);
+            p.messages = message(r#","final_response":true"#);
+            store.instances.set(vec![i.clone()]);
+            store.answered.set(vec![("boot".into(), "/agent/12".into(), "turn".into())]);
+            use alan_agent_protocol::UiInputStatus::{Cancelled, Completed, Failed};
+            assert!(store.root_replies().is_empty());
+            for status in [Failed, Cancelled, Completed] {
+                store.apply_batch(vec![crate::worker::Update::InputEnded {
+                    key: "boot".into(), agent: "/agent/12".into(), id: "turn".into(), status, missed_steer: None,
+                }]);
+                assert_eq!(!store.root_replies().is_empty(), status == Completed);
+            }
+            // Even a successful tool-driven end may leave only intermediate text.
+            i.snap.peers[0].messages = message("");
+            store.instances.set(vec![i.clone()]);
+            assert!(store.root_replies().is_empty());
+            i.snap.peers[0].messages = message(r#","final_response":true"#);
+            store.instances.set(vec![i.clone()]);
+            for (boot, path, input, count) in [
+                ("prior", "/agent/12", "turn", 0),
+                ("boot", "/agent/13", "turn", 0),
+                ("boot", "/agent/12", "other", 0),
+                ("boot", "/agent/12", "turn", 1),
+            ] {
+                store
+                    .answered
+                    .set(vec![(boot.into(), path.into(), input.into())]);
+                assert_eq!(store.root_replies().len(), count);
+            }
+            i.snap.peers[0]
+                .queue
+                .uncertain_submission_ids
+                .push("turn".into());
+            store.instances.set(vec![i.clone()]);
+            assert!(store.root_replies().is_empty());
+            i.snap.peers[0].queue.uncertain_submission_ids.clear();
+            i.snap.peers_observed = None;
+            store.instances.set(vec![i]);
+            assert!(store.root_replies().is_empty());
         });
     }
 

@@ -305,13 +305,15 @@ impl Session {
         let mut peers = Vec::new();
         for p in processes.iter().take(PROCESS_DETAIL_LIMIT) {
             let path = &p.agent_path;
+            // A decision must not inherit the previous turn's active id.
+            // The Host rechecks this request's review token when we answer.
+            let (requests, requests_complete) = self.pending_requests(path).await;
             let WorkState {
                 activity,
                 queue,
                 delegation,
                 external_progress,
             } = self.work_state(path).await;
-            let (requests, requests_complete) = self.pending_requests(path).await;
 
             let tape = format!("{path}/machine/tape");
             let messages = match sh.stat(&tape).await {

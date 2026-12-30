@@ -94,7 +94,7 @@ export class Lab {
       );
     }
   }
-  async boot(obs, { durable = false } = {}) {
+  async boot(obs, { durable = false, separateStore = false } = {}) {
     const port = await serve(this.defer, obs, obs.route?.bind(obs));
     configure(this.cli.bind(this), port, obs.secret);
     const launch = (cmd, args, label, gui) => {
@@ -109,9 +109,16 @@ export class Lab {
     };
     const args = ["host", "serve", "--no-auto-mount"];
     if (!durable) args.push("--ephemeral");
+    if (separateStore) args.push("--state-dir", this.home + "/app-state");
     const host = launch(this.binary, args, "host", false);
     this.boot_id = await until(() => {
       assert(host.exitCode === null && !host.signalCode, "Host exited");
+      if (separateStore) {
+        const ready = JSON.parse(fs.readFileSync(this.root + "/host.log", "utf8").split("\n")[0]);
+        assert(ready.type === "instance_ready" && ready.pid === host.pid);
+        this.env.ALAN_INSTANCE_RUNTIME_DIR = this.runtime = ready.runtime_dir;
+        return ready.boot_id;
+      }
       const status = json(this.runtime + "/host.json");
       return status.pid === host.pid && status.boot_id;
     });
@@ -165,11 +172,18 @@ export class Lab {
   }
 }
 
-export async function waitForPausedInput(readQueue, submissionId) {
-  // alan_submit confirms the input write. A fresh queue stays unknown until
-  // the engine publishes its first durable admission, even when paused.
+export async function waitForPausedInput(readQueue, submissionId, initial) {
+  // The input write can race both hand-back and admission. Only skip the
+  // observed empty baseline and its immediate pause, never a later disposition.
   const q = await until(() => {
     const snapshot = readQueue();
+    if (initial?.known && initial.revision > 0 && !initial.paused &&
+        !initial.deferred && !initial.pending_submission_ids.length &&
+        !initial.active_submission_ids.length && !initial.uncertain_submission_ids.length &&
+        snapshot.revision === initial.revision + Number(snapshot.paused)) {
+      assert.deepEqual(snapshot, { ...initial, paused: snapshot.paused, revision: snapshot.revision });
+      return false;
+    }
     if (snapshot.known === true) return snapshot;
     assert.deepEqual(snapshot, {
       version: 1, revision: 0, known: false, paused: false, deferred: false,
@@ -225,10 +239,11 @@ export function smoke(binary, dir, gui, { checkProgress = false } = {}) {
       }
       await lab.monitor("held", (m) => m.held_or_paused >= 1);
       assert((await invoke("submit", { prompt: "blocked" })).isError);
+      const initial = JSON.parse(queue());
       lab.ownerFixture(target, "handback");
       const s = await invoke("submit", { prompt: "verify scoped project", intent: "force_agent" });
       assert(!s.isError && s.submission_id, "hand-back submission failed");
-      await waitForPausedInput(() => JSON.parse(queue()), s.submission_id);
+      await waitForPausedInput(() => JSON.parse(queue()), s.submission_id, initial);
       lab.cli("ns", "write", target + "/machine/ctl", { input: "queue-v1 continue" });
       const v = await lab.wait(invoke, s.submission_id);
       await obs.drain();

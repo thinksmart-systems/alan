@@ -92,6 +92,13 @@ test("hand-back waits for the first admission receipt after input delivery", asy
   await waitForPausedInput(() => snapshots.shift(), "s");
   assert.equal(snapshots.length, 0);
 });
+test("a fresh durable queue can publish an empty pause before admission", async () => {
+  const initial = { ...paused, paused: false, pending_submission_ids: [] };
+  const held = { ...initial, paused: true, revision: 2 };
+  const snapshots = [initial, held, { ...paused, revision: 3 }];
+  await waitForPausedInput(() => snapshots.shift(), "s", initial);
+  await assert.rejects(waitForPausedInput(() => ({ ...held, revision: 3 }), "s", initial), assert.AssertionError);
+});
 test("hand-back cannot retry past a conflicting disposition", async () => {
   for (const change of [
     { known: false },
