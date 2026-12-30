@@ -829,3 +829,135 @@ fn client_access_is_separate_from_a_pending_approval() {
     assert!(intents.try_recv().is_err());
     h.with_agent(move |_| assert_eq!(store.attention().len(), 1));
 }
+
+#[test]
+fn inspect_duplicate_chat_inputs_and_return_without_submitting() {
+    let (mut h, (store, mut intents)) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        let mut i = crate::agent_bridge::tests::mock_live_instance("A", "/agent/8", "/agent/8");
+        let raw = br#"{"kind":"message","role":"user","content":"same"}
+{"kind":"message","role":"assistant","content":"first"}
+{"kind":"message","role":"user","content":"same"}
+{"kind":"message","role":"assistant","content":"second"}"#;
+        i.snap.tape_frames = crate::model::parse_tape_frames(raw, 20);
+        i.snap.messages = crate::model::parse_tape(raw, 20);
+        store.instances.set(vec![i]);
+        store.open_agent("A".into(), "/agent/8".into());
+        store.draft.set("half written".into());
+        let show = signal(false);
+        on_host_event("read", move |_| show.set(true));
+        let body = when(
+            move || show.get(),
+            move || crate::canvas::render(store, signal(None)),
+        );
+        (
+            view().w(px(720.)).h(px(600.)).child(body),
+            (store, store.record_intents()),
+        )
+    });
+    h.core_mut().host_event("read", &serde_json::Value::Null);
+    let follow = find_press(&mut h, "#3", 0);
+    follow(&mut h);
+    let back = find_press(&mut h, "Show in Chat ↗", 0);
+    h.with_agent(move |_| {
+        assert_eq!(store.stage_tab.get(), StageTab::Tape);
+        assert_eq!(store.viewport_tape_frame.get(), Some(3));
+        assert_eq!(store.reading.jump.get(), None);
+    });
+    back(&mut h);
+    h.core_mut().commit();
+    h.with_agent(move |_| {
+        assert_eq!(store.stage_tab.get(), StageTab::Conversation);
+        assert_eq!(store.reading.jump.get(), None);
+        assert_eq!(store.draft.get(), "half written");
+    });
+    assert!(intents.try_recv().is_err());
+}
+
+#[test]
+fn work_panel_tracks_late_receipts_and_retired_children_without_reopening() {
+    use crate::model::{ActionReceipt, ProcessNode, parse_tape, parse_tape_frames};
+    let (mut h, (store, panel)) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        let mut i = crate::agent_bridge::tests::mock_live_instance("A", "/agent/8", "/agent/8");
+        i.snap.project_root = Some(crate::work::ProjectRoot {
+            boot_id: "A".into(),
+            root_pid: 8,
+            root_rollout_id: None,
+            project_key: "project".into(),
+        });
+        i.snap.dispatches = serde_json::from_value(serde_json::json!([{
+            "root_pid":8,"child_pid":9,"child_run_id":"run","running":true,
+            "role":"review","stream_name":"checks","action_id":"a1"
+        }]))
+        .unwrap();
+        i.snap.processes.push(ProcessNode {
+            pid: 9,
+            parent_pid: Some(8),
+            agent_path: "/agent/9".into(),
+            title: "review".into(),
+            status: "running".into(),
+        });
+        let raw = br#"{"kind":"message","role":"user","content":"check this"}"#;
+        i.snap.tape_frames = parse_tape_frames(raw, 20);
+        i.snap.messages = parse_tape(raw, 20);
+        store.instances.set(vec![i]);
+        store.open_agent("A".into(), "/agent/8".into());
+        let panel = element_ref();
+        let show = signal(false);
+        on_host_event("read", move |_| show.set(true));
+        let body = when(move || show.get(), move || crate::tape_view::render(store));
+        (
+            view()
+                .w(px(720.))
+                .h(px(600.))
+                .element_ref(&panel)
+                .child(body),
+            (store, panel),
+        )
+    });
+    h.core_mut().host_event("read", &serde_json::Value::Null);
+    find_press(&mut h, "Workstreams", 0)(&mut h);
+    let initial = panel_text(&mut h, panel);
+    assert!(initial.contains("Tape · #9"));
+    assert!(!initial.contains("Assignment #"));
+    h.with_agent(move |_| {
+        store.instances.update(|v| {
+            let mut receipt = ActionReceipt::from_files(
+                "a1",
+                "agent",
+                "completed",
+                r#"{"background":true,"child_run_id":"run","child_pid":"9"}"#,
+            );
+            receipt.input_number = Some(1);
+            v[0].snap.actions.push(receipt);
+        })
+    });
+    let linked = panel_text(&mut h, panel);
+    assert!(linked.contains("Assignment #1"));
+    assert_eq!(linked.matches("Tape · #9").count(), 2);
+    // The receipt can also arrive before the catalog. Keep the receipt row mounted.
+    let runs = h.with_agent(move |_| {
+        let runs = store
+            .instances
+            .with_untracked(|v| v[0].snap.dispatches.clone());
+        store.instances.update(|v| {
+            v[0].snap.dispatches.clear();
+            v[0].snap.actions[0].title = "Updated result".into();
+        });
+        runs
+    });
+    let waiting = panel_text(&mut h, panel);
+    assert!(waiting.contains("Updated result") && !waiting.contains("Tape · #9"));
+    h.with_agent(move |_| store.instances.update(|v| v[0].snap.dispatches = runs));
+    assert_eq!(panel_text(&mut h, panel).matches("Tape · #9").count(), 2);
+    h.with_agent(move |_| {
+        store.instances.update(|v| {
+            v[0].snap.processes.clear();
+            v[0].snap.actions.clear();
+        })
+    });
+    let retired = panel_text(&mut h, panel);
+    assert!(retired.contains("Run run"));
+    assert!(!retired.contains("Tape · #9") && !retired.contains("Assignment #"));
+}

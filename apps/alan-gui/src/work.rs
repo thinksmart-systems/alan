@@ -21,7 +21,7 @@ struct Catalog {
     version: u32,
     #[serde(flatten)]
     root: ProjectRoot,
-    active: Vec<Child>,
+    active: Vec<Dispatch>,
     #[serde(default)]
     recent: Vec<serde_json::Value>,
     #[serde(default)]
@@ -30,15 +30,8 @@ struct Catalog {
     leases: serde_json::Value,
 }
 
-#[derive(Deserialize)]
-struct Child {
-    stream_name: Option<String>,
-    root_pid: u64,
-    child_pid: u64,
-    child_run_id: String,
-    running: Option<bool>,
-    role: String,
-}
+mod dispatch;
+pub use dispatch::Dispatch;
 
 // The catalog assigns agent-<uuid> when the user only supplied a role.
 // Keep explicit stream names, including names that merely start with agent-.

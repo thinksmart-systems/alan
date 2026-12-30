@@ -5,8 +5,8 @@
 - [ ] Validate duplicate messages, restored inputs, long ranges and native navigation.
 
 ## 2. Related work
-- [ ] Open explicit Monitor and delegation sources beside Chat. Preserve draft and source.
-- [ ] Compare frozen evidence and review before quoting.
+- [x] Open explicit Monitor and delegation sources beside Chat. Preserve draft and source.
+- [x] Compare frozen evidence and review before quoting.
 
 ## 3. Retained work
 - [x] Browse and find earlier records, messages and receipts without unbounded live views.

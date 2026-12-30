@@ -7,7 +7,7 @@ use crate::{
 };
 use alan_agent_protocol::ResumeWorkRequest;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Choice {
     pub root: ProjectRoot,
     pub name: String,
@@ -16,7 +16,7 @@ pub struct Choice {
     pub persistent: Option<bool>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Destination {
     Focus { path: String, run: String },
     Resume(String),
@@ -186,7 +186,7 @@ impl Session {
         req: &ResumeWorkRequest,
     ) -> anyhow::Result<crate::submissions::InputWrite> {
         let root = self.root_agent().await?;
-        let (_, _, choices) = self.project_work(&root, &mut []).await;
+        let (_, _, choices, _) = self.project_work(&root, &mut []).await;
         anyhow::ensure!(
             choices.iter().any(|c| c.matches_continuation(req)),
             "Work changed. Select the current checkpoint."

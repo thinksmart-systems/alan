@@ -29,6 +29,7 @@ pub struct Message {
 /// One Action receipt (`actions/<id>`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ActionReceipt {
+    pub child_run: Option<(u64, String)>,
     pub id: String,
     pub name: String,
     pub status: String,
@@ -118,6 +119,11 @@ impl ActionReceipt {
         let diff_stats = parsed.as_ref().and_then(parse_action_diff_stats);
         Self {
             id: id.to_string(),
+            child_run: parsed.as_ref().and_then(|v| {
+                let pid = v["child_pid"].as_str()?.parse().ok()?;
+                let run = v["child_run_id"].as_str()?.trim();
+                (v["background"] == true && !run.is_empty()).then(|| (pid, run.to_owned()))
+            }),
             name: trimmed_name,
             status: status.to_string(),
             title,

@@ -238,7 +238,7 @@ pub struct ProjectStreamsDto {
     pub streams: Vec<WorkstreamDto>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize)]
 pub struct InboxDigestDto {
     pub run_id: String,
     pub workflow_id: String,

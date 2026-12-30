@@ -108,7 +108,12 @@ impl Session {
         &self,
         root: &str,
         nodes: &mut [ProcessNode],
-    ) -> (Option<ProjectRoot>, Vec<Completion>, Vec<super::Choice>) {
+    ) -> (
+        Option<ProjectRoot>,
+        Vec<Completion>,
+        Vec<super::Choice>,
+        Vec<super::Dispatch>,
+    ) {
         let bytes = self
             .shell
             .cat("/mnt/work/catalog")
@@ -119,7 +124,8 @@ impl Session {
         };
         let completed = catalog.completed();
         let choices = catalog.choices(nodes);
-        (Some(catalog.root), completed, choices)
+        let runs = catalog.dispatches();
+        (Some(catalog.root), completed, choices, runs)
     }
 
     pub(crate) async fn keep(
@@ -134,7 +140,7 @@ impl Session {
                 && root == format!("/agent/{}", req.root_pid),
             "Root changed"
         );
-        let (project, items, _) = self.project_work(&root, &mut []).await;
+        let (project, items, _, _) = self.project_work(&root, &mut []).await;
         anyhow::ensure!(
             project.is_some_and(|p| p.project_key == req.project_key)
                 && items.iter().any(|c| c.kept_as.is_none()

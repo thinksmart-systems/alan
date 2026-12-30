@@ -21,6 +21,7 @@ fn groups_adjacent_read_only_actions_into_action_summary() {
         status: status.into(),
         title: name.into(),
         command: None,
+        child_run: None,
         diff_stats: None,
         input_number: Some(1),
         in_current_turn: true,

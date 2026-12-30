@@ -165,7 +165,8 @@ impl Session {
                     .iter()
                     .any(|p| p.agent_path == agent && p.parent_pid == Some(rp))
             });
-        let (project_root, mut completed, work) = if root_known && belongs_to_root_tree {
+        let (project_root, mut completed, work, dispatches) = if root_known && belongs_to_root_tree
+        {
             self.project_work(&root_agent, &mut processes).await
         } else {
             Default::default()
@@ -211,6 +212,7 @@ impl Session {
         );
         Ok(Snapshot {
             project_root,
+            dispatches,
             completed,
             work,
             root_known,
@@ -911,6 +913,7 @@ pub struct Snapshot {
     pub continuity: Option<alan_agent_protocol::continuity::Observation>,
     pub delegation: Option<(&'static str, u64)>,
     pub project_root: Option<crate::work::ProjectRoot>,
+    pub dispatches: Vec<crate::work::Dispatch>,
     pub completed: Vec<crate::work::Completion>,
     pub work: Vec<crate::work::Choice>,
     pub child_issue: Option<ChildIssue>,
