@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use super::canonical_host_path;
 use super::secret_guard::{ensure_host_path_not_layer1_excluded, native_export_workstation};
+use super::workstation_allowlist::validate_and_normalize_allowed_subpaths;
 
 const MAX_DISCOVERY_DEPTH: usize = 4;
 const MAX_DIRS_VISITED: usize = 2_048;
@@ -68,6 +69,13 @@ pub struct WorkstationReadRootConfig {
     /// absolute path). When omitted, defaults to `$HOME`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<PathBuf>,
+    /// Optional allowlist of clean relative subdirectories beneath the resolved read root (e.g.
+    /// `["Projects", "Documents", "Notes"]`). When non-empty, only these subtrees are visible
+    /// under `/mnt/workstation` and projected into native Tool sandboxes; all other siblings
+    /// fail closed as Layer 1 exclusions. When empty, the entire resolved read root (subject to
+    /// the Two-Layer Secret Guard) is readable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_subpaths: Vec<PathBuf>,
     /// Additional Layer 1 read-denylist paths (relative to the resolved read root or absolute)
     /// appended on top of the non-removable Two-Layer Secret Guard exclusions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -83,6 +91,7 @@ impl Default for WorkstationReadRootConfig {
         Self {
             enabled: true,
             path: None,
+            allowed_subpaths: Vec::new(),
             extra_denylist: Vec::new(),
         }
     }
@@ -95,6 +104,7 @@ impl WorkstationConfig {
             read_root: WorkstationReadRootConfig {
                 enabled: false,
                 path: None,
+                allowed_subpaths: Vec::new(),
                 extra_denylist: Vec::new(),
             },
         }
@@ -106,6 +116,24 @@ impl WorkstationConfig {
             read_root: WorkstationReadRootConfig {
                 enabled: true,
                 path: Some(path.into()),
+                allowed_subpaths: Vec::new(),
+                extra_denylist: Vec::new(),
+            },
+        }
+    }
+
+    /// Return a Workstation config allowing only the specified clean relative subpaths beneath
+    /// the default `$HOME` Workstation Read Root (e.g. `["Projects", "Documents", "Notes"]`).
+    pub fn allowlisted<I, P>(subpaths: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
+        Self {
+            read_root: WorkstationReadRootConfig {
+                enabled: true,
+                path: None,
+                allowed_subpaths: subpaths.into_iter().map(Into::into).collect(),
                 extra_denylist: Vec::new(),
             },
         }
@@ -174,6 +202,7 @@ impl WorkstationConfig {
 pub(crate) struct ResolvedWorkstationReadRoot {
     pub(crate) host_path: PathBuf,
     pub(crate) denylist: Vec<PathBuf>,
+    pub(crate) allowed_subpaths: Vec<Vec<String>>,
     pub(crate) is_default_home_root: bool,
 }
 
@@ -246,10 +275,14 @@ pub(crate) fn resolve_workstation_read_root(
     }
     ensure_host_path_not_layer1_excluded(&canonical, &denylist)?;
 
+    let allowed_subpaths =
+        validate_and_normalize_allowed_subpaths(&config.allowed_subpaths, &canonical, &denylist)?;
+
     Ok(Some(ResolvedWorkstationReadRoot {
         host_path: canonical,
         denylist,
-        is_default_home_root: !explicit_path,
+        is_default_home_root: !explicit_path && allowed_subpaths.is_empty(),
+        allowed_subpaths,
     }))
 }
 
@@ -263,6 +296,7 @@ pub(crate) fn export_workstation_read_root(
         &resolved.host_path,
         &resolved.denylist,
         resolved.is_default_home_root,
+        &resolved.allowed_subpaths,
     )
 }
 
@@ -305,6 +339,11 @@ pub(crate) fn discover_repositories_under_root(
             let Some(name) = file_name.to_str() else {
                 continue;
             };
+            let mut child_rel = rel.clone();
+            child_rel.push(name.to_string());
+            if is_layer1_excluded(&child_rel) {
+                continue;
+            }
             if let Some(marker) = repo_marker_for_entry(name) {
                 markers.insert(marker.to_string());
                 continue;
@@ -316,11 +355,6 @@ pub(crate) fn discover_repositories_under_root(
                 continue;
             }
             if should_skip_discovery_dir(name) {
-                continue;
-            }
-            let mut child_rel = rel.clone();
-            child_rel.push(name.to_string());
-            if is_layer1_excluded(&child_rel) {
                 continue;
             }
             if child_rel.len() <= MAX_DISCOVERY_DEPTH {
@@ -454,6 +488,7 @@ mod tests {
             read_root: WorkstationReadRootConfig {
                 enabled: true,
                 path: Some(PathBuf::from("~/Developer")),
+                allowed_subpaths: Vec::new(),
                 extra_denylist: vec![PathBuf::from("private-notes")],
             },
         };
@@ -491,6 +526,7 @@ mod tests {
             let cfg = WorkstationReadRootConfig {
                 enabled: true,
                 path: Some(forbidden.clone()),
+                allowed_subpaths: Vec::new(),
                 extra_denylist: Vec::new(),
             };
             assert!(
@@ -504,6 +540,7 @@ mod tests {
             &WorkstationReadRootConfig {
                 enabled: true,
                 path: Some(PathBuf::from("~/Developer")),
+                allowed_subpaths: Vec::new(),
                 extra_denylist: vec![PathBuf::from("secret-sub")],
             },
             Some(home),

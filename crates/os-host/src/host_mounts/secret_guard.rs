@@ -76,11 +76,14 @@ pub(crate) fn native_export(
     native_export_checked(namespace_path, host_path, access, None)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ExportRole {
     Standard,
     StagedWorkspace,
-    WorkstationReadRoot { is_default_home: bool },
+    WorkstationReadRoot {
+        is_default_home: bool,
+        allowed_subpaths: Vec<Vec<String>>,
+    },
 }
 
 pub(super) fn native_export_checked(
@@ -133,12 +136,13 @@ pub(crate) fn native_export_workspace(
 }
 
 /// Export the read-only Workstation Read Root (`/mnt/workstation`) under the full Two-Layer
-/// Secret Guard plus any configured extra Layer 1 denylist entries.
+/// Secret Guard plus any configured extra Layer 1 denylist entries and optional allowlist.
 pub(super) fn native_export_workstation(
     namespace_path: &str,
     host_path: &Path,
     denylist: &[PathBuf],
     is_default_home_root: bool,
+    allowed_subpaths: &[Vec<String>],
 ) -> Result<Arc<dyn HostMountExport>> {
     native_export_with_denylist(
         namespace_path,
@@ -148,6 +152,7 @@ pub(super) fn native_export_workstation(
         denylist,
         ExportRole::WorkstationReadRoot {
             is_default_home: is_default_home_root,
+            allowed_subpaths: allowed_subpaths.to_vec(),
         },
     )
 }
@@ -161,10 +166,14 @@ pub(super) fn native_export_with_denylist(
     role: ExportRole,
 ) -> Result<Arc<dyn HostMountExport>> {
     let staged_workspace = matches!(role, ExportRole::StagedWorkspace);
-    let (workstation_read_root, workstation_is_default_home) = match role {
-        ExportRole::WorkstationReadRoot { is_default_home } => (true, is_default_home),
-        ExportRole::Standard | ExportRole::StagedWorkspace => (false, false),
-    };
+    let (workstation_read_root, workstation_is_default_home, workstation_allowed_subpaths) =
+        match role {
+            ExportRole::WorkstationReadRoot {
+                is_default_home,
+                allowed_subpaths,
+            } => (true, is_default_home, allowed_subpaths),
+            ExportRole::Standard | ExportRole::StagedWorkspace => (false, false, Vec::new()),
+        };
     if !staged_workspace {
         ensure_host_path_not_layer1_excluded(host_path, denylist)?;
     }
@@ -173,7 +182,8 @@ pub(super) fn native_export_with_denylist(
         HostMountAccess::ReadWrite => HostDirAccess::ReadWrite,
     };
     let host_path = canonical_host_path(host_path)?;
-    let policy = HostDirPolicy::for_host_mount(&host_path, denylist, PROTECTED_SUBPATHS);
+    let policy = HostDirPolicy::for_host_mount(&host_path, denylist, PROTECTED_SUBPATHS)
+        .with_read_allowed_subpaths(workstation_allowed_subpaths.clone());
     let tree = Arc::new(
         HostDirFs::new(&host_path, access_mode)
             .map(|fs| fs.with_policy(policy))
@@ -202,6 +212,7 @@ pub(super) fn native_export_with_denylist(
         staged_workspace,
         workstation_read_root,
         workstation_is_default_home,
+        workstation_allowed_subpaths,
         extra_read_denylist,
     }))
 }
@@ -378,6 +389,7 @@ mod tests {
                 &denylist,
                 ExportRole::WorkstationReadRoot {
                     is_default_home: true,
+                    allowed_subpaths: Vec::new(),
                 },
             )
             .is_ok()
@@ -420,6 +432,7 @@ mod tests {
             &denylist,
             ExportRole::WorkstationReadRoot {
                 is_default_home: true,
+                allowed_subpaths: Vec::new(),
             },
         )
         .unwrap();

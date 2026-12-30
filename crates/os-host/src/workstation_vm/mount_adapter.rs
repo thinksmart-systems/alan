@@ -18,7 +18,7 @@ use alan_service_manager::{
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::host_mounts::{
-    NativeHostMountExportAdapter, native_export_host_path, native_export_is_staged_workspace,
+    NativeHostMountExportAdapter, native_export_is_staged_workspace, native_export_sandbox_mounts,
 };
 
 /// Host Mount export backing a Local VM Workstation's `/mnt/personal` (RW) or optional
@@ -190,17 +190,21 @@ impl HostMountExportAdapter for WorkstationHostMountExportAdapter {
                     tree: ws_export.tree.clone(),
                 });
             } else {
-                if let Some(host_path) = native_export_host_path(projection.export().as_ref()) {
-                    if native_export_is_staged_workspace(projection.export().as_ref())
-                        && !exempt_roots.iter().any(|r| r == &host_path)
-                    {
-                        exempt_roots.push(host_path.clone());
+                if let Some((sandbox_mounts, native_denylist)) =
+                    native_export_sandbox_mounts(projection)?
+                {
+                    let is_staged = native_export_is_staged_workspace(projection.export().as_ref());
+                    for mount in sandbox_mounts {
+                        if is_staged && !exempt_roots.iter().any(|r| r == &mount.host_path) {
+                            exempt_roots.push(mount.host_path.clone());
+                        }
+                        combined_sandbox_mounts.push(mount);
                     }
-                    combined_sandbox_mounts.push(SandboxHostMount {
-                        namespace_path: projection.namespace_path.clone(),
-                        host_path,
-                        access: reified_access(projection.access),
-                    });
+                    for denied in native_denylist {
+                        if !extra_read_denylist.iter().any(|e| e == &denied) {
+                            extra_read_denylist.push(denied);
+                        }
+                    }
                 }
                 native_projections.push(projection.clone());
             }

@@ -342,7 +342,11 @@ pub(crate) fn authorize_open_read_layer2(
             Ok((handle, Some(permit)))
         }
         PathClass::Layer2Secret | PathClass::Normal | PathClass::ProtectedSubpath => {
-            Ok((fs.existing_handle(rel)?, None))
+            let handle = fs.existing_handle(rel)?;
+            if fs.policy.is_strict_allowlist_ancestor(rel) && !handle.metadata.is_dir() {
+                return Err(ErrorCode::NoAccess);
+            }
+            Ok((handle, None))
         }
     }
 }
@@ -363,7 +367,12 @@ pub(crate) fn authorize_read_layer2(
                 .ok_or(ErrorCode::SecretRedacted)?;
             permit.bounded_read_count(metadata.len(), offset, count)
         }
-        PathClass::Layer2Secret | PathClass::Normal | PathClass::ProtectedSubpath => Ok(count),
+        PathClass::Layer2Secret | PathClass::Normal | PathClass::ProtectedSubpath => {
+            if policy.is_strict_allowlist_ancestor(rel) && !metadata.is_dir() {
+                return Err(ErrorCode::NoAccess);
+            }
+            Ok(count)
+        }
     }
 }
 

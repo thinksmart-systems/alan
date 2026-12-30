@@ -46,6 +46,7 @@ struct ReadDenyRule {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostDirPolicy {
     read_denied_subpaths: Vec<ReadDenyRule>,
+    read_allowed_subpaths: Vec<Vec<String>>,
     write_protected_components: Vec<String>,
     root_write_protected: bool,
     redact_secret_filenames: bool,
@@ -126,10 +127,40 @@ impl HostDirPolicy {
         );
         Self {
             read_denied_subpaths,
+            read_allowed_subpaths: Vec::new(),
             write_protected_components: protected,
             root_write_protected,
             redact_secret_filenames: true,
         }
+    }
+
+    /// Restrict reads, directory listings, and traversal to `subpaths` beneath the mount root.
+    ///
+    /// When `subpaths` is non-empty:
+    /// - The mount root (`[]`) and strict ancestor prefixes of any allowed subpath remain
+    ///   traversable/listable (`readdir` shows only allowed entries and strict ancestor prefixes).
+    /// - Paths matching or descending from an allowed subpath evaluate normal precedence
+    ///   (`Layer1Excluded` > `Layer2Secret` > `ProtectedSubpath` > `Normal`), keeping Layer 1
+    ///   exclusions and Layer 2 filename redaction enforced inside allowlisted subtrees.
+    /// - Any path outside `subpaths` classifies as [`PathClass::Layer1Excluded`] (hidden from
+    ///   `readdir`, `NoAccess` on `walk`/`open`/`read`/`stat`, non-escalatable).
+    ///
+    /// When `subpaths` is empty, no allowlist restriction is applied.
+    pub fn with_read_allowed_subpaths(mut self, subpaths: Vec<Vec<String>>) -> Self {
+        self.read_allowed_subpaths.clear();
+        for subpath in subpaths {
+            if subpath.is_empty() {
+                continue;
+            }
+            if !self
+                .read_allowed_subpaths
+                .iter()
+                .any(|existing| components_eq(existing, &subpath))
+            {
+                self.read_allowed_subpaths.push(subpath);
+            }
+        }
+        self
     }
 
     /// Classify a mount-relative path into its single authoritative [`PathClass`].
@@ -141,6 +172,7 @@ impl HostDirPolicy {
             .read_denied_subpaths
             .iter()
             .any(|rule| subpath_matches_rule(rule, rel))
+            || !self.path_permitted_by_allowlist(rel)
         {
             return PathClass::Layer1Excluded;
         }
@@ -167,6 +199,7 @@ impl HostDirPolicy {
             .read_denied_subpaths
             .iter()
             .any(|rule| child_matches_rule(rule, parent_rel, child_name))
+            || !self.child_permitted_by_allowlist(parent_rel, child_name)
         {
             return PathClass::Layer1Excluded;
         }
@@ -184,6 +217,42 @@ impl HostDirPolicy {
             return PathClass::ProtectedSubpath;
         }
         PathClass::Normal
+    }
+
+    /// Whether `rel` is a strict ancestor prefix of an entry in `read_allowed_subpaths`
+    /// and is not itself covered by any entry in `read_allowed_subpaths`.
+    pub(crate) fn is_strict_allowlist_ancestor(&self, rel: &[String]) -> bool {
+        if self.read_allowed_subpaths.is_empty() || rel.is_empty() {
+            return false;
+        }
+        let covered = self
+            .read_allowed_subpaths
+            .iter()
+            .any(|allowed| subpath_covered_by_allowed(allowed, rel));
+        if covered {
+            return false;
+        }
+        self.read_allowed_subpaths
+            .iter()
+            .any(|allowed| subpath_is_strict_ancestor(allowed, rel))
+    }
+
+    fn path_permitted_by_allowlist(&self, rel: &[String]) -> bool {
+        if self.read_allowed_subpaths.is_empty() || rel.is_empty() {
+            return true;
+        }
+        self.read_allowed_subpaths
+            .iter()
+            .any(|allowed| subpath_allowed_or_ancestor(allowed, rel))
+    }
+
+    fn child_permitted_by_allowlist(&self, parent_rel: &[String], child_name: &str) -> bool {
+        if self.read_allowed_subpaths.is_empty() {
+            return true;
+        }
+        self.read_allowed_subpaths
+            .iter()
+            .any(|allowed| child_allowed_or_ancestor(allowed, parent_rel, child_name))
     }
 
     /// Whether `rel` falls under any Layer 1 read-denied subpath.
@@ -388,6 +457,56 @@ pub fn path_matches_layer1_deny_entry(path: &Path, deny: &Path, wildcard_tail: b
     })
 }
 
+fn components_eq(left: &[String], right: &[String]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right.iter())
+            .all(|(lhs, rhs)| component_matches(lhs, rhs))
+}
+
+fn subpath_covered_by_allowed(allowed: &[String], rel: &[String]) -> bool {
+    !allowed.is_empty()
+        && rel.len() >= allowed.len()
+        && allowed
+            .iter()
+            .zip(rel.iter())
+            .all(|(expected, actual)| component_matches(expected, actual))
+}
+
+fn subpath_is_strict_ancestor(allowed: &[String], rel: &[String]) -> bool {
+    !allowed.is_empty()
+        && rel.len() < allowed.len()
+        && rel
+            .iter()
+            .zip(allowed.iter())
+            .all(|(actual, expected)| component_matches(expected, actual))
+}
+
+fn subpath_allowed_or_ancestor(allowed: &[String], rel: &[String]) -> bool {
+    if allowed.is_empty() {
+        return false;
+    }
+    let common_len = allowed.len().min(rel.len());
+    (0..common_len).all(|idx| component_matches(&allowed[idx], &rel[idx]))
+}
+
+fn child_allowed_or_ancestor(allowed: &[String], parent_rel: &[String], child_name: &str) -> bool {
+    if allowed.is_empty() {
+        return false;
+    }
+    let total_len = parent_rel.len() + 1;
+    let common_len = allowed.len().min(total_len);
+    (0..common_len).all(|idx| {
+        let candidate = if idx < parent_rel.len() {
+            parent_rel[idx].as_str()
+        } else {
+            child_name
+        };
+        component_matches(&allowed[idx], candidate)
+    })
+}
+
 fn subpath_matches_rule(rule: &ReadDenyRule, rel: &[String]) -> bool {
     if rel.len() < rule.prefix.len() {
         return false;
@@ -515,6 +634,10 @@ fn strip_prefix_components_with_wildcard(
         None
     }
 }
+
+#[cfg(test)]
+#[path = "policy_tests.rs"]
+mod policy_tests;
 
 #[cfg(test)]
 mod mutant_tests {

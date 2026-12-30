@@ -76,6 +76,7 @@ pub(crate) fn materialize_clone(
     }
     let staging_meta = fs::symlink_metadata(staging_parent)?;
     let same_device = host_meta.dev() == staging_meta.dev();
+    let both_btrfs = !same_device && both_on_linux_btrfs(source, staging_parent);
 
     // A copied linked-worktree .git file would point at another tree's index.
     let force_cross_volume = fallback_policy == CloneFallbackPolicy::ForceCrossVolumeFallback
@@ -85,7 +86,7 @@ pub(crate) fn materialize_clone(
                 .symlink_metadata()
                 .is_ok_and(|m| m.is_dir()));
 
-    if same_device && !force_cross_volume {
+    if should_attempt_native_cow(same_device, both_btrfs, force_cross_volume) {
         match native_cow_clone(source, &tree_path)? {
             NativeCloneOutcome::Cloned => {
                 return Ok(MaterializedClone {
@@ -142,7 +143,10 @@ pub(crate) fn materialize_clone(
         fs::create_dir_all(&sibling_ws_dir)?;
         let sibling_tree = sibling_ws_dir.join("tree");
         let parent_meta = fs::symlink_metadata(&sibling_ws_dir)?;
-        if parent_meta.dev() == host_meta.dev()
+        let sibling_same_device = parent_meta.dev() == host_meta.dev();
+        let sibling_both_btrfs =
+            !sibling_same_device && both_on_linux_btrfs(source, &sibling_ws_dir);
+        if (sibling_same_device || sibling_both_btrfs)
             && let NativeCloneOutcome::Cloned = native_cow_clone(source, &sibling_tree)?
         {
             return Ok(MaterializedClone {
@@ -221,6 +225,60 @@ fn create_git_worktree(
         )));
     }
     Ok(())
+}
+
+/// Decide whether to attempt native OS CoW cloning (`clonefile` / `FICLONE`).
+///
+/// On Linux Btrfs, separate subvolumes (such as `@`, `@home`, and `@var-lib-alan`) expose
+/// distinct anonymous `st_dev` IDs even when backed by the same Btrfs filesystem. When both
+/// paths reside on Btrfs, attempt `FICLONE` and let the kernel return `EXDEV` if they belong
+/// to different filesystems, while always honoring `force_cross_volume`.
+const fn should_attempt_native_cow(
+    same_device: bool,
+    both_btrfs: bool,
+    force_cross_volume: bool,
+) -> bool {
+    !force_cross_volume && (same_device || both_btrfs)
+}
+
+fn both_on_linux_btrfs(source: &Path, target_parent: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        is_btrfs_path(source) && is_btrfs_path(target_parent)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (source, target_parent);
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+const BTRFS_SUPER_MAGIC: u64 = 0x9123_683e;
+
+#[cfg(target_os = "linux")]
+fn is_btrfs_path(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(path_c) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `path_c` is a live NUL-terminated C string and `stat` points to
+    // writable storage sized for `libc::statfs`. Success is checked before reading.
+    let rc = unsafe { libc::statfs(path_c.as_ptr(), stat.as_mut_ptr()) };
+    if rc != 0 {
+        return false;
+    }
+    // SAFETY: `statfs` returned 0, initializing every field of `stat`.
+    let stat = unsafe { stat.assume_init() };
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "libc::statfs.f_type varies in signedness and width across Linux targets"
+    )]
+    let magic = (stat.f_type as u64) & 0xffff_ffff;
+    magic == BTRFS_SUPER_MAGIC
 }
 
 #[cfg(target_os = "macos")]
@@ -430,4 +488,26 @@ fn copy_input(source: &Path, tree: &Path, root: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_attempt_native_cow_handles_same_device_btrfs_and_forced_fallback() {
+        assert!(should_attempt_native_cow(true, false, false));
+        assert!(should_attempt_native_cow(false, true, false));
+        assert!(should_attempt_native_cow(true, true, false));
+        assert!(!should_attempt_native_cow(false, false, false));
+        assert!(!should_attempt_native_cow(true, false, true));
+        assert!(!should_attempt_native_cow(false, true, true));
+        assert!(!should_attempt_native_cow(true, true, true));
+    }
+
+    #[test]
+    fn both_on_linux_btrfs_fails_closed_for_missing_paths() {
+        let missing = Path::new("/nonexistent-alan-btrfs-probe-path");
+        assert!(!both_on_linux_btrfs(missing, missing));
+    }
 }

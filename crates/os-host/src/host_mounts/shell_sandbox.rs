@@ -23,7 +23,12 @@ pub(super) fn longest_host_mount<'a>(
     mounts
         .iter()
         .filter(|mount| path.starts_with(&mount.host_path))
-        .max_by_key(|mount| mount.host_path.components().count())
+        .max_by_key(|mount| {
+            (
+                mount.host_path.components().count(),
+                !mount.workstation_read_root,
+            )
+        })
 }
 
 pub(super) fn sandbox_host_mounts(mounts: &[NativeToolMount]) -> Vec<SandboxHostMount> {
@@ -40,9 +45,13 @@ pub(super) fn sandbox_host_mounts(mounts: &[NativeToolMount]) -> Vec<SandboxHost
         .collect()
 }
 
-pub(super) fn sandbox_spec_for_mounts(mounts: &[NativeToolMount]) -> SandboxSpec {
+pub(super) fn sandbox_spec_for_mounts(
+    mounts: &[NativeToolMount],
+    extra_read_denylist: &[PathBuf],
+) -> SandboxSpec {
     let mut spec = SandboxSpec::from_host_mounts(&sandbox_host_mounts(mounts));
     append_extra_read_denylist(&mut spec, mounts);
+    append_extra_denylist_paths(&mut spec, extra_read_denylist);
     spec
 }
 
@@ -62,11 +71,10 @@ pub(super) fn validate_native_tool_mounts(mounts: &[NativeToolMount]) -> Result<
                 } else {
                     (right, left)
                 };
-                let allowed_nested_under_workstation = ro.workstation_read_root
-                    && rw.host_path != ro.host_path
-                    && rw.host_path.starts_with(&ro.host_path);
+                let allowed_under_workstation =
+                    ro.workstation_read_root && rw.host_path.starts_with(&ro.host_path);
                 anyhow::ensure!(
-                    allowed_nested_under_workstation
+                    allowed_under_workstation
                         || !(left.host_path.starts_with(&right.host_path)
                             || right.host_path.starts_with(&left.host_path)),
                     "read-only and read-write Host Mount projections overlap native backing"
@@ -79,10 +87,14 @@ pub(super) fn validate_native_tool_mounts(mounts: &[NativeToolMount]) -> Result<
 
 fn append_extra_read_denylist(spec: &mut SandboxSpec, mounts: &[NativeToolMount]) {
     for mount in mounts {
-        for entry in &mount.extra_read_denylist {
-            if !spec.read_denylist.iter().any(|existing| existing == entry) {
-                spec.read_denylist.push(entry.clone());
-            }
+        append_extra_denylist_paths(spec, &mount.extra_read_denylist);
+    }
+}
+
+fn append_extra_denylist_paths(spec: &mut SandboxSpec, paths: &[PathBuf]) {
+    for entry in paths {
+        if !spec.read_denylist.iter().any(|existing| existing == entry) {
+            spec.read_denylist.push(entry.clone());
         }
     }
 }
@@ -207,6 +219,7 @@ fn ensure_no_escaping_symlinks(root: &Path, namespace_path: &Path) -> Result<()>
 pub(super) fn build_shell_sandbox_for_mount(
     mounts: &[NativeToolMount],
     package_scripts: &[NativeToolMount],
+    extra_read_denylist: &[PathBuf],
     selected: &NativeToolMount,
 ) -> Sandbox {
     let sandbox_mounts = sandbox_host_mounts(mounts);
@@ -264,15 +277,53 @@ pub(super) fn build_shell_sandbox_for_mount(
         .collect();
     let mut spec = SandboxSpec::from_host_mounts(&shell_mounts);
     append_extra_read_denylist(&mut spec, mounts);
+    append_extra_denylist_paths(&mut spec, extra_read_denylist);
     Sandbox::from_spec(spec)
         .with_excluded_host_roots(excluded_roots)
         .with_package_script_roots(package_script_roots)
         .with_staged_workspace_roots(staged_workspace_roots)
 }
 
+pub(super) fn build_adapter_sandboxes(
+    mounts: &[NativeToolMount],
+    package_scripts: &[NativeToolMount],
+    extra_read_denylist: &[PathBuf],
+    requested_namespace_cwd: &Path,
+) -> Result<(Option<PathBuf>, Option<Sandbox>, Option<Sandbox>)> {
+    let at_namespace_root = requested_namespace_cwd == Path::new("/");
+    if mounts.is_empty() && at_namespace_root {
+        return Ok((None, None, None));
+    }
+    let selected = if at_namespace_root {
+        mounts
+            .iter()
+            .find(|mount| mount.access == HostMountAccess::ReadWrite)
+            .or_else(|| mounts.first())
+    } else {
+        longest_namespace_mount(mounts, requested_namespace_cwd)
+    }
+    .context("Tool cwd is outside live Host Mount authority; choose an explicit directory")?;
+    let cwd = requested_namespace_cwd
+        .strip_prefix(&selected.namespace_path)
+        .ok()
+        .map(|suffix| selected.host_path.join(suffix));
+    let sandbox_spec = sandbox_spec_for_mounts(mounts, extra_read_denylist);
+    let staged_workspace_roots = mounts
+        .iter()
+        .filter(|mount| mount.staged_workspace)
+        .map(|mount| mount.host_path.clone())
+        .collect::<Vec<_>>();
+    let sandbox =
+        Sandbox::from_spec(sandbox_spec).with_staged_workspace_roots(staged_workspace_roots);
+    let shell_sandbox =
+        build_shell_sandbox_for_mount(mounts, package_scripts, extra_read_denylist, selected);
+    Ok((cwd, Some(sandbox), Some(shell_sandbox)))
+}
+
 pub(super) fn resolve_shell_execution_for_directory(
     mounts: &[NativeToolMount],
     package_scripts: &[NativeToolMount],
+    extra_read_denylist: &[PathBuf],
     resolved_namespace_dir: &Path,
 ) -> Result<(PathBuf, Sandbox)> {
     anyhow::ensure!(
@@ -298,7 +349,7 @@ pub(super) fn resolve_shell_execution_for_directory(
     );
     Ok((
         host_dir,
-        build_shell_sandbox_for_mount(mounts, package_scripts, selected),
+        build_shell_sandbox_for_mount(mounts, package_scripts, extra_read_denylist, selected),
     ))
 }
 

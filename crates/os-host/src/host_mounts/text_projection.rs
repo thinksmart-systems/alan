@@ -7,6 +7,7 @@ pub(super) fn project_text(text: &str, mounts: &[NativeToolMount]) -> String {
         .map(|mount| {
             (
                 mount.host_path.to_string_lossy().into_owned(),
+                mount.workstation_read_root,
                 mount.namespace_path.to_string_lossy().into_owned(),
             )
         })
@@ -23,16 +24,28 @@ pub(super) fn project_text(text: &str, mounts: &[NativeToolMount]) -> String {
             )
         })
         .collect::<Vec<_>>();
-    for prefixes in [&mut mounted, &mut parents] {
-        prefixes.sort_by(|left, right| {
-            right
-                .0
-                .len()
-                .cmp(&left.0.len())
-                .then_with(|| left.0.cmp(&right.0))
-        });
-        prefixes.dedup_by(|left, right| left.0 == right.0);
-    }
+    mounted.sort_by(|left, right| {
+        right
+            .0
+            .len()
+            .cmp(&left.0.len())
+            .then_with(|| left.0.cmp(&right.0))
+            .then_with(|| left.1.cmp(&right.1))
+            .then_with(|| left.2.cmp(&right.2))
+    });
+    mounted.dedup_by(|left, right| left.0 == right.0);
+    parents.sort_by(|left, right| {
+        right
+            .0
+            .len()
+            .cmp(&left.0.len())
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    parents.dedup_by(|left, right| left.0 == right.0);
+    let mut mounted: Vec<(String, String)> = mounted
+        .into_iter()
+        .map(|(source, _, target)| (source, target))
+        .collect();
     mounted.extend(parents);
     let mut projected = String::with_capacity(text.len());
     let mut offset = 0;
@@ -201,5 +214,27 @@ mod tests {
             ),
             "\x1b[32m/mnt/project\x1b[0m file:///mnt/project/a"
         );
+    }
+
+    #[test]
+    fn prefers_explicit_mount_over_workstation_root_on_equal_host_path() {
+        let explicit = mount("/native/user/Projects/my-repo", "/mnt/project");
+        let workstation = NativeToolMount {
+            host_path: "/native/user/Projects/my-repo".into(),
+            namespace_path: "/mnt/workstation/Projects/my-repo".into(),
+            access: HostMountAccess::ReadOnly,
+            staged_workspace: false,
+            workstation_read_root: true,
+            extra_read_denylist: Vec::new(),
+        };
+        for mounts in [
+            [workstation.clone(), explicit.clone()],
+            [explicit, workstation],
+        ] {
+            assert_eq!(
+                project_text("at /native/user/Projects/my-repo/lib.rs", &mounts),
+                "at /mnt/project/lib.rs"
+            );
+        }
     }
 }

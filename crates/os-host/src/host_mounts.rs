@@ -15,11 +15,14 @@ mod shell_sandbox;
 mod text_projection;
 #[path = "host_mounts/workstation.rs"]
 pub mod workstation;
+#[path = "host_mounts/workstation_allowlist.rs"]
+mod workstation_allowlist;
 
 pub use secret_guard::approve_secret_read_override;
 pub(crate) use secret_guard::{
     ensure_host_path_not_layer1_excluded, native_export, native_export_workspace,
 };
+pub(crate) use workstation_allowlist::native_export_sandbox_mounts;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -48,6 +51,7 @@ struct NativeHostMountExport {
     staged_workspace: bool,
     workstation_read_root: bool,
     workstation_is_default_home: bool,
+    workstation_allowed_subpaths: Vec<Vec<String>>,
     extra_read_denylist: Vec<PathBuf>,
 }
 
@@ -112,7 +116,7 @@ impl HostMountExport for NativeHostMountExport {
         }
         workstation::discover_repositories_under_root(
             &self.host_path,
-            self.workstation_is_default_home,
+            self.workstation_is_default_home || !self.workstation_allowed_subpaths.is_empty(),
             |rel| self.tree.is_layer1_excluded(rel),
         )
     }
@@ -145,10 +149,11 @@ struct NativeToolExecutionAdapter {
     mounts: Vec<NativeToolMount>,
     package_script_mounts: Vec<NativeToolMount>,
     projection_mounts: Vec<NativeToolMount>,
+    extra_read_denylist: Vec<PathBuf>,
     namespace_cwd: PathBuf,
     cwd: Option<PathBuf>,
-    sandbox: Sandbox,
-    shell_sandbox: Sandbox,
+    sandbox: Option<Sandbox>,
+    shell_sandbox: Option<Sandbox>,
 }
 
 impl NativeToolExecutionAdapter {
@@ -261,12 +266,16 @@ impl ToolExecutionAdapter for NativeToolExecutionAdapter {
                 host_path.strip_prefix(&mount.host_path).ok().map(|suffix| {
                     (
                         mount.host_path.components().count(),
+                        !mount.workstation_read_root,
                         mount.namespace_path.join(suffix),
                     )
                 })
             })
-            .max_by_key(|(prefix_len, _)| *prefix_len)
-            .map_or_else(|| PathBuf::from("<unmapped-host-path>"), |(_, path)| path)
+            .max_by_key(|(prefix_len, explicit, _)| (*prefix_len, *explicit))
+            .map_or_else(
+                || PathBuf::from("<unmapped-host-path>"),
+                |(_, _, path)| path,
+            )
     }
 
     fn project_text(&self, text: &str) -> String {
@@ -274,11 +283,15 @@ impl ToolExecutionAdapter for NativeToolExecutionAdapter {
     }
 
     fn sandbox(&self) -> Result<Sandbox> {
-        Ok(self.sandbox.clone())
+        self.sandbox
+            .clone()
+            .context("no live Host Mount directories are available for sandbox execution")
     }
 
     fn shell_sandbox(&self) -> Result<Sandbox> {
-        Ok(self.shell_sandbox.clone())
+        self.shell_sandbox
+            .clone()
+            .context("no live Host Mount directories are available for shell sandbox execution")
     }
 
     fn shell_execution_at(&self, namespace_cwd: &Path, path: &Path) -> Result<(PathBuf, Sandbox)> {
@@ -286,6 +299,7 @@ impl ToolExecutionAdapter for NativeToolExecutionAdapter {
         shell_sandbox::resolve_shell_execution_for_directory(
             &self.mounts,
             &self.package_script_mounts,
+            &self.extra_read_denylist,
             &resolved_ns,
         )
     }
@@ -306,35 +320,8 @@ impl HostMountExportAdapter for NativeHostMountExportAdapter {
         package_scripts: &[PackageScriptProjection],
         requested_namespace_cwd: &Path,
     ) -> Result<Arc<dyn ToolExecutionAdapter>> {
-        let mounts = projections
-            .iter()
-            .map(|projection| {
-                let export = projection
-                    .export()
-                    .as_any()
-                    .downcast_ref::<NativeHostMountExport>()
-                    .context("Host Mount export was not produced by the native Host adapter")?;
-                anyhow::ensure!(
-                    export.maximum_access == HostMountAccess::ReadWrite
-                        || projection.access == HostMountAccess::ReadOnly,
-                    "Host Mount Tool authority cannot amplify export access"
-                );
-                // Sandbox construction must not move authority to a retargeted root.
-                anyhow::ensure!(
-                    export.root_is_current(),
-                    "Host Mount backing changed or is unavailable at {}",
-                    projection.namespace_path.display()
-                );
-                Ok(NativeToolMount {
-                    namespace_path: projection.namespace_path.clone(),
-                    host_path: export.host_path.clone(),
-                    access: projection.access,
-                    staged_workspace: export.staged_workspace,
-                    workstation_read_root: export.workstation_read_root,
-                    extra_read_denylist: export.extra_read_denylist.clone(),
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let (mounts, extra_read_denylist) =
+            workstation_allowlist::collect_native_tool_mounts(projections)?;
         shell_sandbox::validate_native_tool_mounts(&mounts)?;
         let mut requested_namespace_cwd =
             normalize_tool_namespace_path(requested_namespace_cwd.to_path_buf())?;
@@ -350,41 +337,24 @@ impl HostMountExportAdapter for NativeHostMountExportAdapter {
                     .context("selected Host Mount owns native cwd")?,
             );
         }
-        let at_namespace_root = requested_namespace_cwd == Path::new("/");
-        let selected = if at_namespace_root {
-            mounts
-                .iter()
-                .find(|mount| mount.access == HostMountAccess::ReadWrite)
-                .or_else(|| mounts.first())
-        } else {
-            longest_namespace_mount(&mounts, &requested_namespace_cwd)
-        }
-        .context("Tool cwd is outside live Host Mount authority; choose an explicit directory")?;
-        let namespace_cwd = requested_namespace_cwd;
-        let cwd = namespace_cwd
-            .strip_prefix(&selected.namespace_path)
-            .ok()
-            .map(|suffix| selected.host_path.join(suffix));
         let package_script_mounts =
             shell_sandbox::validate_package_script_projections(package_scripts)?;
         let mut projection_mounts = mounts.clone();
         projection_mounts.extend(package_script_mounts.iter().cloned());
-        let sandbox_spec = shell_sandbox::sandbox_spec_for_mounts(&mounts);
-        let staged_workspace_roots = mounts
-            .iter()
-            .filter(|mount| mount.staged_workspace)
-            .map(|mount| mount.host_path.clone())
-            .collect::<Vec<_>>();
-        let shell_sandbox =
-            shell_sandbox::build_shell_sandbox_for_mount(&mounts, &package_script_mounts, selected);
+        let (cwd, sandbox, shell_sandbox) = shell_sandbox::build_adapter_sandboxes(
+            &mounts,
+            &package_script_mounts,
+            &extra_read_denylist,
+            &requested_namespace_cwd,
+        )?;
         Ok(Arc::new(NativeToolExecutionAdapter {
             mounts,
             package_script_mounts,
             projection_mounts,
-            namespace_cwd,
+            extra_read_denylist,
+            namespace_cwd: requested_namespace_cwd,
             cwd,
-            sandbox: Sandbox::from_spec(sandbox_spec)
-                .with_staged_workspace_roots(staged_workspace_roots),
+            sandbox,
             shell_sandbox,
         }))
     }
@@ -431,7 +401,7 @@ pub(crate) fn native_export_host_path(export: &dyn HostMountExport) -> Option<Pa
     export
         .as_any()
         .downcast_ref::<NativeHostMountExport>()
-        .filter(|native| native.root_is_current())
+        .filter(|native| native.workstation_allowed_subpaths.is_empty() && native.root_is_current())
         .map(|native| native.host_path.clone())
 }
 
