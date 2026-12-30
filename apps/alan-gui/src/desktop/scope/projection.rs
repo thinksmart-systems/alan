@@ -325,7 +325,9 @@ fn classify_target_pure(snap: &ScopeSnapshot, target: &Target) -> Option<(HostSc
         | Target::Welcome
         | Target::Home
         | Target::RestoringSlot(_) => None,
-        Target::Agent(boot, agent) => Some(classify_boot_domain_pure(snap, boot, Some(agent))),
+        Target::Agent(boot, agent) | Target::Record(boot, agent) => {
+            Some(classify_boot_domain_pure(snap, boot, Some(agent)))
+        }
         Target::Namespace(boot) | Target::Diff(boot) => {
             Some(classify_boot_domain_pure(snap, boot, None))
         }

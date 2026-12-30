@@ -86,7 +86,7 @@ fn tag_project(store: Store, id: Id) -> String {
 }
 fn path(store: Store, target: &Target) -> String {
     match target {
-        Target::Agent(_, p) => p.clone(),
+        Target::Agent(_, p) | Target::Record(_, p) => p.clone(),
         Target::Diff(_) => "/mnt/branch".into(),
         Target::Quartermaster => crate::quartermaster::PACKAGE_MOUNT_PATH.into(),
         Target::Memory => crate::memory::MEMORY_MOUNT_PATH.into(),
@@ -120,6 +120,7 @@ pub(super) fn topic(store: Store, t: &Target) -> String {
             .unwrap_or_else(|| "Alan Agent".into()),
         Target::Namespace(_) => "Files".into(),
         Target::Diff(_) => "Diff".into(),
+        Target::Record(_, p) => format!("Tape · {p}"),
         Target::Project(_) => "Project".into(),
         Target::Blank(_) => "Draft".into(),
         Target::RestoringSlot(_) => "Session recovery".into(),
@@ -138,13 +139,10 @@ pub(super) fn description(store: Store, t: &Target) -> String {
         .filter(|i| i.project_name.is_some())
         .map(|i| i.candidate.short_id())
         .unwrap_or_default();
-    let mut label = format!(
-        "{}   ·   {}   {}   {}",
-        topic(store, t),
-        project(store, t),
-        path(store, t),
-        boot
-    );
+    let title = topic(store, t);
+    let project = project(store, t);
+    let path = path(store, t);
+    let mut label = format!("{title}   ·   {project}   {path}   {boot}");
     if matches!(t, Target::Agent(..)) {
         let status = store.desktop.frame_status(store, t);
         if !status.is_empty() {
@@ -244,6 +242,7 @@ pub(super) fn tag_button(label: impl Into<SharedString>, click: impl Fn() + 'sta
 fn tag(store: Store, id: Id) -> View {
     let d = store.desktop;
     let initial = target(store, id);
+    let monitor = initial == Target::Monitor;
     let blank = matches!(initial, Target::Blank(_));
     let ns = matches!(initial, Target::Namespace(_));
     let standalone = matches!(
@@ -255,7 +254,7 @@ fn tag(store: Store, id: Id) -> View {
             | Target::Memory
             | Target::Welcome
     );
-    let diff = matches!(initial, Target::Diff(_));
+    let diff = matches!(initial, Target::Diff(_) | Target::Record(..));
     let is_agent_like = !blank && !ns && !standalone && !diff;
 
     // Measure the two intrinsic groups without the flexible space between them.
@@ -297,7 +296,10 @@ fn tag(store: Store, id: Id) -> View {
                         Target::Settings => include_str!("../../assets/iconmcp/settings.path"),
                         Target::Quartermaster => include_str!("../../assets/iconmcp/box.path"),
                         Target::Memory => include_str!("../../assets/iconmcp/memory-drawers.path"),
-                        Target::Namespace(_) | Target::Diff(_) => {
+                        Target::Namespace(_) | Target::Record(..) => {
+                            include_str!("../../assets/iconmcp/history.path")
+                        }
+                        Target::Diff(_) => {
                             include_str!("../../assets/iconmcp/file-code.path")
                         }
                         _ => include_str!("../../assets/iconmcp/message.path"),
@@ -414,11 +416,7 @@ fn tag(store: Store, id: Id) -> View {
     let chrome = crate::platform_chrome::PlatformChrome::current();
     let bar = group(1).gap(px(1.)).pl(px(7.)).pr(px(4.));
     let trailing = bar
-        .child(super::monitor::controls(
-            store,
-            id,
-            initial == Target::Monitor,
-        ))
+        .child(super::monitor::controls(store, id, monitor))
         .child(
             tag_button(
                 chrome.hint_with_shortcut("Toggle full width", &chrome.shift_mod_key("F")),
@@ -508,6 +506,8 @@ fn tile(store: Store, id: Id, drag: Stored<Option<super::layout::Resize>>) -> Vi
         content = content.child(super::blank::render(store, id));
     } else if let Target::RestoringSlot(slot) = target(store, id) {
         content = content.child(crate::session_restore::render_restoring_tile(store, slot));
+    } else if let Target::Record(boot, path) = target(store, id) {
+        content = content.child(super::records::render(store, id, boot, path));
     } else if let Target::Diff(key) = target(store, id) {
         content = content.child(crate::changes_view::render(store, id, key));
     } else if let Target::Namespace(key) = target(store, id) {

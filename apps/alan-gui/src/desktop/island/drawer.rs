@@ -180,6 +180,14 @@ fn agent_detail(store: Store, entry: AgentEntry) -> impl IntoElement {
     if let Some((path, _)) = &entry.parent {
         nav = nav.child(visit("Go to parent ↗", "alan.monitor.parent", path.clone()));
     }
+    let key = entry.instance_key.clone();
+    let path = entry.agent_path.clone();
+    nav = nav.child(
+        button_sized("View Tape ↗", Tone::Plain, BtnSize::Xs, move || {
+            store.inspect_tape(&key, &path)
+        })
+        .test_id("alan.monitor.tape"),
+    );
     body = body.child(nav);
     if let Some((parent, name)) = &entry.parent {
         body = body.child(small(format!("Subagent of {name} · {parent}")));
