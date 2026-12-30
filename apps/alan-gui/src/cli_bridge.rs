@@ -127,6 +127,65 @@ pub fn load_routing_sync() -> Result<RoutingOverview> {
     })
 }
 
+/// Builds CLI arguments for live or stale-aware account quota probing.
+pub fn build_quota_refresh_args(account: Option<&str>, stale_secs: Option<u64>) -> Vec<String> {
+    let mut args = vec!["account".to_string(), "quota".to_string()];
+    if let Some(id) = account.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push(id.to_string());
+    }
+    args.push("--refresh".to_string());
+    if let Some(secs) = stale_secs {
+        args.push("--stale-secs".to_string());
+        args.push(secs.to_string());
+    }
+    args
+}
+
+/// Probes upstream account quotas (forcing live refresh when `stale_secs` is
+/// `None`, or SWR refreshing stale/missing accounts when `Some(secs)`), then
+/// reloads the updated [`RoutingOverview`].
+pub fn refresh_quotas_sync(
+    account: Option<&str>,
+    stale_secs: Option<u64>,
+) -> Result<RoutingOverview> {
+    let args = build_quota_refresh_args(account, stale_secs);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let _ = run_alan_sync(&refs)?;
+    load_routing_sync()
+}
+
+/// Builds CLI arguments for stdin-piped read-only Admin billing key submission.
+/// Secrets are never placed in argv.
+pub fn build_set_billing_key_args(account: &str) -> Vec<String> {
+    vec![
+        "account".to_string(),
+        "set-billing-key".to_string(),
+        account.trim().to_string(),
+        "--api-key-stdin".to_string(),
+    ]
+}
+
+/// Stores an optional read-only OpenAI/Anthropic Admin billing key via child
+/// process stdin (never argv) and reloads [`RoutingOverview`].
+pub fn set_billing_key_sync(account: &str, secret: &str) -> Result<RoutingOverview> {
+    let trimmed = secret.trim();
+    anyhow::ensure!(
+        !trimmed.is_empty() && !trimmed.contains(['\r', '\n']),
+        "billing key must be a single non-empty line"
+    );
+    let args = build_set_billing_key_args(account);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let _ = run_alan_sync_with_stdin(&refs, trimmed)?;
+    load_routing_sync()
+}
+
+/// Clears an optional read-only Admin billing key from Host SecretStore and
+/// reloads [`RoutingOverview`].
+pub fn clear_billing_key_sync(account: &str) -> Result<RoutingOverview> {
+    let _ = run_alan_sync(&["account", "clear-billing-key", account.trim()])?;
+    load_routing_sync()
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct ProjectCountsDto {
     #[serde(default)]
@@ -526,5 +585,33 @@ mod tests {
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         );
+    }
+
+    #[test]
+    fn quota_refresh_and_billing_key_args_match_cli_contract_without_secrets_in_argv() {
+        assert_eq!(
+            build_quota_refresh_args(None, Some(120)),
+            vec!["account", "quota", "--refresh", "--stale-secs", "120"]
+        );
+        assert_eq!(
+            build_quota_refresh_args(None, None),
+            vec!["account", "quota", "--refresh"]
+        );
+        assert_eq!(
+            build_quota_refresh_args(Some("openrouter-main"), None),
+            vec!["account", "quota", "openrouter-main", "--refresh"]
+        );
+        let billing_args = build_set_billing_key_args("openai-main");
+        assert_eq!(
+            billing_args,
+            vec![
+                "account",
+                "set-billing-key",
+                "openai-main",
+                "--api-key-stdin"
+            ]
+        );
+        assert!(set_billing_key_sync("openai-main", "   ").is_err());
+        assert!(set_billing_key_sync("openai-main", "sk-line1\nsk-line2").is_err());
     }
 }

@@ -280,9 +280,79 @@ pub struct PoolLiveStatus {
     pub strategy: String,
     pub pin: Option<String>,
     pub sticky: Option<String>,
+    pub primary_account: Option<String>,
     pub eligible: usize,
     pub total: usize,
     pub cooling: Vec<CandidateCooldown>,
+}
+
+/// Live quota and cooldown snapshot for the focused session's active account
+/// (or active routing pool candidate), read directly from `/mnt/llm/accounts/<id>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveAccountQuota {
+    pub account_id: String,
+    pub pool: Option<String>,
+    pub quota: Value,
+    pub cooldown: Option<Value>,
+}
+
+/// Resolve the active account ID (and optional pool name) from live model
+/// bindings, pool statuses, and last generation provenance.
+pub fn resolve_active_account(
+    activity: super::Activity,
+    active_model: Option<&UiModelBinding>,
+    next_model: Option<&UiModelBinding>,
+    last_generation: Option<&UiGenerationProvenance>,
+    pool_statuses: &[PoolLiveStatus],
+) -> Option<(String, Option<String>)> {
+    let binding = if activity == super::Activity::Running {
+        active_model.or(next_model)
+    } else {
+        next_model.or(active_model)
+    };
+    if let Some(binding) = binding {
+        if binding.provider == "pool" {
+            let pool_id = binding.profile.trim().trim_start_matches("pools/");
+            if !pool_id.is_empty() {
+                let status = pool_statuses
+                    .iter()
+                    .find(|p| p.pool == pool_id || p.pool == binding.profile);
+                let candidate = status
+                    .and_then(|p| {
+                        p.pin
+                            .as_deref()
+                            .or(p.sticky.as_deref())
+                            .or(p.primary_account.as_deref())
+                    })
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        last_generation
+                            .filter(|g| {
+                                g.requested_pool
+                                    .as_deref()
+                                    .map(|p| p.trim_start_matches("pools/"))
+                                    == Some(pool_id)
+                            })
+                            .map(|g| g.actual_account.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                    });
+                return candidate.map(|acc| (acc.trim().to_string(), Some(pool_id.to_string())));
+            }
+        } else if !binding.profile.trim().is_empty() {
+            return Some((binding.profile.trim().to_string(), None));
+        }
+    }
+    last_generation
+        .filter(|g| !g.actual_account.trim().is_empty())
+        .map(|g| {
+            let pool = g
+                .requested_pool
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|p| p.trim_start_matches("pools/").to_string());
+            (g.actual_account.trim().to_string(), pool)
+        })
 }
 
 pub fn parse_llm_events(bytes: &[u8], limit: usize) -> Vec<RoutingEvent> {
@@ -337,7 +407,15 @@ pub fn parse_pool_status(bytes: &[u8]) -> Option<PoolLiveStatus> {
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let eligible = v.get("order").and_then(Value::as_array).map_or(0, Vec::len);
+    let order = v.get("order").and_then(Value::as_array);
+    let eligible = order.map_or(0, Vec::len);
+    let primary_account = order
+        .and_then(|items| items.first())
+        .and_then(|first| first.get("account"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let mut cooling = Vec::new();
     for c in candidates {
         if c.get("cooling").and_then(Value::as_bool) != Some(true) {
@@ -363,6 +441,7 @@ pub fn parse_pool_status(bytes: &[u8]) -> Option<PoolLiveStatus> {
         strategy,
         pin: str_opt("pin"),
         sticky: str_opt("sticky"),
+        primary_account,
         eligible,
         total: candidates.len(),
         cooling,
@@ -423,40 +502,6 @@ pub fn human_reason(raw: &str) -> String {
     }
 }
 
-pub fn format_quota_brief(quota: &Value) -> Option<String> {
-    let body = quota.get("quota").unwrap_or(quota);
-    if let Some(bal) = body.get("balance")
-        && bal.get("kind").and_then(Value::as_str) == Some("reported")
-        && let Some(amount) = bal.get("amount").and_then(Value::as_f64)
-        && amount.is_finite()
-    {
-        let currency = bal.get("currency").and_then(Value::as_str).unwrap_or("");
-        return Some(match currency {
-            "USD" => format!("${amount:.2}"),
-            "" => format!("{amount:.2}"),
-            c => format!("{amount:.2} {c}"),
-        });
-    }
-    for w in body
-        .get("windows")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let rem = w.get("remaining").and_then(Value::as_f64).or_else(|| {
-            Some(w.get("limit").and_then(Value::as_f64)? - w.get("used").and_then(Value::as_f64)?)
-        });
-        if let Some(rem) = rem.filter(|n| n.is_finite()) {
-            let id = w.get("id").and_then(Value::as_str).unwrap_or("?");
-            return Some(match w.get("unit").and_then(Value::as_str) {
-                Some("percent") => format!("{id} {rem:.0}%"),
-                _ => format!("{id} {rem:.0}"),
-            });
-        }
-    }
-    None
-}
-
 pub fn format_cooldown_brief(cooldown: &Value, now_unix: i64) -> Option<String> {
     if cooldown.is_null() {
         return None;
@@ -512,14 +557,16 @@ mod tests {
         assert_eq!(status.eligible, 1);
         assert_eq!(status.total, 2);
         assert_eq!(status.sticky.as_deref(), Some("p2"));
+        assert_eq!(status.primary_account.as_deref(), Some("p2"));
         assert_eq!(status.cooling.len(), 1);
         assert_eq!(status.cooling[0].remaining_secs, 42);
 
         assert_eq!(
-            format_quota_brief(
-                &json!({"balance":{"kind":"reported","amount":51.242,"currency":"USD"}})
+            crate::model::format_quota_brief(
+                &json!({"balance":{"kind":"reported","amount":51.242,"currency":"USD"}}),
+                100
             ),
-            Some("$51.24".into())
+            Some("$51.24 left".into())
         );
         assert_eq!(
             format_cooldown_brief(&json!({"kind":"rate_limited","until_unix":150}), 100),

@@ -45,6 +45,7 @@ mod settings;
 mod shell_controls;
 pub mod state;
 mod store_cli;
+mod store_quota;
 pub mod submissions;
 pub mod tactile;
 mod tape_view;

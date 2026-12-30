@@ -69,6 +69,7 @@ pub(super) fn agent_tile(store: Store, id: Id, content: View) -> View {
     reader.waking_projects = store.waking_projects;
     reader.remote = store.remote;
     reader.routing = store.routing;
+    reader.quota_refresh = store.quota_refresh;
     reader.queue_on_return = store.queue_on_return;
     reader.default_posture = store.default_posture;
     reader.cli_busy = store.cli_busy;

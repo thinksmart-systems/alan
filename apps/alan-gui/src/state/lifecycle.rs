@@ -813,6 +813,8 @@ impl Store {
             && let Some(p) = self.focused_project()
         {
             self.refresh_project_inbox(p.canonical_root_path);
+        } else if tab == StageTab::Usage {
+            self.refresh_quotas_if_stale(crate::model::QUOTA_SWR_STALE_SECS);
         }
     }
 

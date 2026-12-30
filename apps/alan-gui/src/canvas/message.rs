@@ -565,7 +565,7 @@ pub(super) fn usage_footer(store: Store) -> View {
                 .tooltip(crate::desktop::hint(move || {
                     usage.with(|u| u.as_ref().map(usage_tooltip).unwrap_or_default())
                 }))
-                .on_press(move || store.stage_tab.set(StageTab::Usage))
+                .on_press(move || store.open_stage_tab(StageTab::Usage))
                 .child(when(has_context, move || {
                     row()
                         .gap(px(5.))

@@ -4,6 +4,8 @@ pub(super) fn render(store: Store) -> View {
     let detail = signal(None::<String>);
     let catalogs = signal(Vec::<UiProfileModelCatalog>::new());
     let status = signal(String::new());
+    let billing_open = signal(false);
+    let billing_draft = signal(String::new());
     let custom = CustomEndpointForm::new(store.custom_endpoint_form_open);
     column().child(dynamic(move || {
         if custom.open.get() {
@@ -81,6 +83,8 @@ pub(super) fn render(store: Store) -> View {
                     Tone::Quiet,
                     move || {
                         status.set(String::new());
+                        billing_draft.set(String::new());
+                        billing_open.set(false);
                         detail.set(None)
                     },
                 )))
@@ -90,7 +94,12 @@ pub(super) fn render(store: Store) -> View {
                         .child(display(account_name(&id))),
                 )
                 .child(small(id.clone()))
-                .child(hairline().mt(px(12.)));
+                .child(quota_card::render_detail_card(
+                    store,
+                    a,
+                    billing_open,
+                    billing_draft,
+                ));
             let live = a["provider"].as_str() != Some("typesafe");
             let mut head = row().child(group_label("Models")).child(view().flex_1());
             if live && a["credential"] != "unset" {
@@ -166,51 +175,101 @@ pub(super) fn render(store: Store) -> View {
             for a in &r.accounts {
                 let Some(id) = a["id"].as_str() else { continue };
                 let title = account_name(id);
-                let mut desc = String::from(if a["credential"] == "unset" {
-                    "Sign-in needed"
+                let card = crate::model::QuotaCardModel::from_account_json(a, now_unix);
+                let unset = a["credential"] == "unset";
+                let plan_badge = card.plan;
+                let desc = if unset {
+                    "Sign-in needed".to_string()
+                } else if let Some(brief) = card.brief.clone() {
+                    match &plan_badge {
+                        Some(plan) => brief
+                            .strip_prefix(&format!("{plan} · "))
+                            .map(str::to_string)
+                            .unwrap_or_else(|| {
+                                if brief == *plan {
+                                    "Connected".to_string()
+                                } else {
+                                    brief
+                                }
+                            }),
+                        None => brief,
+                    }
                 } else if a["provider"] == "typesafe" {
-                    "System 1 only"
+                    "System 1 only".to_string()
                 } else {
-                    "Connected"
-                });
-                if let Some(quota) = crate::model::format_quota_brief(&a["quota"]) {
-                    desc.push_str(" · ");
-                    desc.push_str(&quota);
-                }
-                let cooling = crate::model::format_cooldown_brief(&a["cooldown"], now_unix);
+                    "Connected".to_string()
+                };
+                let desc_tone = if unset {
+                    crate::model::QuotaTone::Neutral
+                } else {
+                    card.tone
+                };
+                let cooling = card.cooldown_text;
+                let freshness = card.short_freshness;
+                let is_default = a["is_default"] == true;
                 let key = id.to_owned();
+                let mut title_line = row()
+                    .gap(px(6.0))
+                    .child(body(title.clone()).font_weight(FontWeight::MEDIUM));
+                if let Some(plan) = plan_badge {
+                    title_line = title_line.child(tag(plan));
+                }
+                if is_default {
+                    title_line = title_line.child(tag("Default"));
+                }
+                match desc_tone {
+                    crate::model::QuotaTone::Warn => {
+                        title_line = title_line.child(status_dot(6.0, ink::wait));
+                    }
+                    crate::model::QuotaTone::Alert => {
+                        title_line = title_line.child(status_dot(6.0, ink::danger));
+                    }
+                    crate::model::QuotaTone::Neutral => {}
+                }
+                let mut row_view = row()
+                    .py(px(8.))
+                    .px(px(4.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(ink::hover()))
+                    .child(symbol(&title))
+                    .child(
+                        column()
+                            .gap(px(1.))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(title_line)
+                            .child(
+                                small(desc)
+                                    .text_color(quota_card::tone_muted_fg(desc_tone))
+                                    .truncate(),
+                            )
+                            .child(when(
+                                {
+                                    let has_cd = cooling.is_some();
+                                    move || has_cd
+                                },
+                                {
+                                    let cd = cooling.unwrap_or_default();
+                                    move || caption(cd.clone()).text_color(ink::wait)
+                                },
+                            )),
+                    );
+                if let Some(fresh) = freshness {
+                    row_view = row_view.child(caption(fresh));
+                }
                 list = list
                     .child(
-                        row()
-                            .py(px(8.))
-                            .px(px(4.))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(ink::hover()))
-                            .child(symbol(&title))
-                            .child(
-                                column()
-                                    .gap(px(0.))
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .child(body(title).font_weight(FontWeight::MEDIUM))
-                                    .child(small(desc).truncate())
-                                    .child(when(
-                                        {
-                                            let has_cd = cooling.is_some();
-                                            move || has_cd
-                                        },
-                                        {
-                                            let cd = cooling.unwrap_or_default();
-                                            move || caption(cd.clone()).text_color(ink::wait)
-                                        },
-                                    )),
-                            )
+                        row_view
                             .child(symbol_sized(
                                 include_str!("../../../assets/iconmcp/chevron-right.path"),
                                 14.,
                                 ink::muted,
                             ))
-                            .on_press(move || detail.set(Some(key.clone()))),
+                            .on_press(move || {
+                                billing_draft.set(String::new());
+                                billing_open.set(false);
+                                detail.set(Some(key.clone()))
+                            }),
                     )
                     .child(hairline());
             }
@@ -250,9 +309,25 @@ pub(super) fn render(store: Store) -> View {
                     custom.toggle()
                 }))
                 .child(view().flex_1())
-                .child(button("Refresh", Tone::Quiet, move || {
-                    store.refresh_routing()
-                })),
+                .child(when(
+                    move || {
+                        store.quota_refresh.swr_in_flight.get()
+                            && !store.quota_refresh.refreshing.get()
+                    },
+                    || caption("Updating quotas…"),
+                ))
+                .child(leading_icon_button(
+                    include_str!("../../../assets/iconmcp/refresh.path"),
+                    move || {
+                        if store.quota_refresh.refreshing.get() {
+                            "Refreshing…"
+                        } else {
+                            "Refresh"
+                        }
+                    },
+                    Tone::Quiet,
+                    move || store.force_refresh_quotas(None),
+                )),
         )
     }))
 }
