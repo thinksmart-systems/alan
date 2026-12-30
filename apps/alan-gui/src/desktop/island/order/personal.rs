@@ -159,6 +159,7 @@ struct Review {
 }
 
 fn compare(store: Store, base: Book, next: Library, query: &str) -> Result<Review, &'static str> {
+    book::check_size(&next)?;
     let mut comparisons = vec![];
     for site in [MONITOR, SEARCH] {
         let old = base.rules.library.resolve(site);

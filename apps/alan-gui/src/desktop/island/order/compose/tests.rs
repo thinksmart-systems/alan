@@ -437,7 +437,7 @@ fn rust_methods_survive_restart_hold_their_revision_and_revoke_all_dependent_use
     let author = |k| {
         let mut p:Program=serde_json::from_value(json!({"definitions":{
             "keep":{"input":"list","output":"int","body":"count"},
-            "step":{"input":"int","output":"int","body":{"rust":format!("fn apply(s:&str)->String{{(s.parse::<i64>().unwrap()*{k}).to_string()}}")}},
+            "step":{"input":"int","output":"int","body":{"rust":format!("#[unsafe(no_mangle)] pub static DATA:[u8;102400]=[1;102400]; fn apply(s:&str)->String{{(s.parse::<i64>().unwrap()*{k}).to_string()}}")}},
             "combined":{"input":"list","output":"int","body":{"pipe":[{"call":"keep"},{"call":"step"}]}}
         },"examples":[{"run":"step","input":0,"want":0}],"run":"combined"})).unwrap();
         p.build().unwrap();
@@ -449,9 +449,12 @@ fn rust_methods_survive_restart_hold_their_revision_and_revoke_all_dependent_use
     lib.bind(personal::SEARCH, first, true).unwrap();
     let old = open().methods(Some(lib.clone())).unwrap();
     assert_eq!(old, open());
+    assert!(serde_json::to_vec(&old.rules.library).unwrap().len() > 128 * 1024);
     let old_program = old.rules.library.resolve(personal::MONITOR).unwrap();
     lib.bind(personal::MONITOR, author(3), false).unwrap();
     let next = old.methods(Some(lib.clone())).unwrap();
+    assert_eq!(open(), next);
+    assert!(serde_json::to_vec(&next.rules).unwrap().len() > 256 * 1024);
     let (mut h, s) = AgentCoreHarness::mount_with(|| (view(), Store::new()));
     h.with_agent(move |_| {
         s.desktop.monitor_rules.set(open());
