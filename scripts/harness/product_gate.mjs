@@ -31,6 +31,7 @@ export const ALL_STAGES = [
 
 export const JOURNEYS = [
   "desktop::island::order::compose::tests::compose_live_work_without_changing_decisions_or_replaying_access",
+  "desktop::island::order::compose::tests::personal_methods_preview_in_place_follow_or_pin_and_undo_after_reopen",
   "canvas::tests::journeys::product_journey_preserves_order_and_scope_at_every_commit",
   "desktop::launch::tests::scoped_launch_keeps_one_tile_until_tape_takes_over",
   "desktop::desktop_tests::background_work_does_not_pause_an_idle_user_queue",

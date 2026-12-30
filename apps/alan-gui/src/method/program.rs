@@ -241,6 +241,21 @@ impl Program {
         Ok(())
     }
 
+    // Pasting a new entry can refer to existing methods by name. Keep the
+    // rest of the library and its regression examples, then check the union.
+    pub(super) fn extend_from(&mut self, base: &Self) {
+        for (name, def) in &base.definitions {
+            self.definitions
+                .entry(name.clone())
+                .or_insert_with(|| def.clone());
+        }
+        for e in &base.examples {
+            if !self.examples.contains(e) {
+                self.examples.push(e.clone());
+            }
+        }
+    }
+
     pub fn retains(&self, base: &Self) -> bool {
         base.examples.iter().all(|e| self.examples.contains(e))
     }

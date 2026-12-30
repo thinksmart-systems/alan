@@ -25,6 +25,7 @@ enum Request {
 pub(crate) fn discover() -> Value {
     json!({
         "language":"alan-method/1", "effect":"pure", "max_bytes":LIMIT,
+        "authoring":"Return only the program object, with top-level keys definitions, run and examples. Omit the surrounding API manual and any wrapper.",
         "requests":["inspect(program)", "evaluate(program,input)",
             "propose(program,input,base,if_revision) compares the whole base revision and returns a portable candidate. No writes."],
         "program":{"definitions":{"name":{"input":"record","output":"bool","body":{"field":"ready"}}},

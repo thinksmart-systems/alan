@@ -166,6 +166,11 @@ pub struct Item {
 }
 
 pub fn items(store: Store) -> Vec<Item> {
+    items_with_work(store, !store.palette_query.get().trim().is_empty())
+}
+
+/// A preview may enumerate the live work corpus before the next search.
+pub(crate) fn items_with_work(store: Store, include_work: bool) -> Vec<Item> {
     if let Some(dir) = store.choosing_boot.get() {
         return store.instances.with(|list| {
             list.iter()
@@ -267,10 +272,7 @@ pub fn items(store: Store) -> Vec<Item> {
     }
     store.instances.with(|list| {
         for i in list.iter().filter(|i| i.link == crate::state::Link::Live) {
-            if !store.palette_query.get().trim().is_empty()
-                && i.snap_current()
-                && crate::activity::fresh(i.snap.observed)
-            {
+            if include_work && i.snap_current() && crate::activity::fresh(i.snap.observed) {
                 for work in &i.snap.work {
                     use crate::work::Destination;
                     let action = match &work.destination {

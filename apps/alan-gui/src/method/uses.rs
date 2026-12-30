@@ -38,22 +38,24 @@ impl Library {
     pub fn detach(&mut self, site: &str) {
         self.links.remove(site);
     }
-    pub fn bind(&mut self, site: &str, p: Program, pin: bool) -> Result<(), &'static str> {
+    pub fn bind(&mut self, site: &str, mut p: Program, pin: bool) -> Result<(), &'static str> {
+        if !pin && let Some(base) = &self.source {
+            p.extend_from(base);
+        }
         p.check()?;
+        let mut next = self.clone();
         let link = if pin {
             Link::Pin(p)
         } else {
-            if self.source.as_ref().is_some_and(|s| !p.retains(s)) {
-                return Err("Keep the saved examples");
-            }
             let name = p.run.clone();
-            self.source = Some(p);
+            next.source = Some(p);
             Link::Follow(name)
         };
-        self.links.insert(site.into(), link);
-        for site in self.sites() {
-            self.resolve(site).ok_or("Missing method")?.check()?;
+        next.links.insert(site.into(), link);
+        for site in next.sites() {
+            next.resolve(site).ok_or("Missing method")?.check()?;
         }
+        *self = next;
         Ok(())
     }
     pub fn status(&self, site: &str) -> &'static str {
@@ -164,4 +166,20 @@ fn unfamiliar_values_can_feed_a_second_binding_and_a_fork_without_a_new_consumer
     assert_eq!(output("meter"), Output::Report(json!(1)));
     assert_eq!(output("archive"), Output::Report(json!(2)));
     assert_eq!(output("scope"), Output::Priority(vec![true, false, false]));
+    let extra = |expected| {
+        serde_json::from_value::<Program>(json!({
+            "run":"empty","definitions":{"empty":{"input":"list","output":"bool",
+              "body":{"eq":[{"call":"population"},{"value":0}]}}},
+            "examples":[{"run":"empty","input":[],"want":expected}]
+        }))
+        .unwrap()
+    };
+    lib.bind("new", extra(true), false).unwrap();
+    let prior = lib.clone();
+    assert!(lib.bind("new", extra(false), false).is_err());
+    assert_eq!(lib, prior);
+    assert_eq!(
+        project(&lib.resolve("new").unwrap(), &rows).unwrap(),
+        Output::Report(json!(false))
+    );
 }

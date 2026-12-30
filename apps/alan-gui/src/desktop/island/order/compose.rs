@@ -39,7 +39,9 @@ pub(super) struct Frame {
 impl Frame {
     pub(super) fn capture(store: Store, reviewing: bool) -> Self {
         let query = store.palette_query.get();
-        let matches = palette::filter(palette::items(store), &query);
+        let preview = store.desktop.editing_method.get();
+        let items = palette::items_with_work(store, preview || !query.trim().is_empty());
+        let matches = palette::filter(items, &query);
         let book = store.desktop.monitor_rules.get();
         let mut samples = vec![];
         let facts = store.instances.with(|list| {
@@ -187,6 +189,9 @@ pub(crate) fn quick_open(store: Store) -> (Memo<Vec<Item>>, View) {
         let frame = data.get();
         let book = &frame.book;
         if book.rules.library.resolve(personal::SEARCH).is_some() {
+            if !frame.matches.iter().any(|item| live(item).is_some()) {
+                return view();
+            }
             return personal::label(
                 &book.rules.library,
                 personal::SEARCH,

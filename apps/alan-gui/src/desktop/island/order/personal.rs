@@ -139,6 +139,22 @@ fn compare(store: Store, base: Book, next: Library) -> Result<Review, &'static s
             next.status(site),
             describe(&output)
         );
+        if next.status(site) == "Following" {
+            for (name, def) in &program.definitions {
+                let saved = base
+                    .rules
+                    .library
+                    .source
+                    .as_ref()
+                    .and_then(|p| p.definitions.get(name));
+                if saved != Some(def) {
+                    diff.push_str(&format!(
+                        "\n{} {name}",
+                        if saved.is_some() { "Update" } else { "Add" }
+                    ));
+                }
+            }
+        }
         if let Output::Priority(keys) = output {
             for (i, (row, key)) in rows.iter().zip(keys).enumerate() {
                 diff.push_str(&format!("\n{} · {} → {key}", i + 1, row.value));
@@ -275,7 +291,7 @@ pub(crate) fn editor(store: Store) -> View {
         .child(caption("Paste a method from Alan or edit the source. A test puts matches first. A list method shows a result."))
         .child(input().w_full().text_size(px(ts::SMALL)).value(move ||source.get())
             .on_change(move |v:&str|{source.set(v.into());review.set(None);message.set(String::new());}))
-        .child(caption("Try here updates the shared definitions. A copy stays fixed. Only this device changes."))
+        .child(caption("Try here adds or updates methods by name. A copy stays fixed. Quick Open previews all live work, then uses each search’s matches. This device only."))
         .child(share(store,source)).child(buttons)
         .child(dynamic(move ||caption(message.get())))
         .child(dynamic(move ||{
@@ -295,29 +311,72 @@ pub(crate) fn editor(store: Store) -> View {
 fn share(store: Store, source: Signal<String>) -> View {
     use crate::desktop::point::{Recipient, destination};
     let shown = signal(false);
-    view().child(dynamic(move ||{
-        if !shown.get(){
-            return view().child(button_sized("Ask Alan…",Tone::Plain,BtnSize::Xs,move ||shown.set(true)));
+    view().child(dynamic(move || {
+        if !shown.get() {
+            return view().child(button_sized(
+                "Ask Alan…",
+                Tone::Plain,
+                BtnSize::Xs,
+                move || shown.set(true),
+            ));
         }
-        let Some(target)=destination(store) else{return view().child(caption("Select a live Agent to ask about a method."))};
-        let text=source.get();
-        let payload=format!("Personal method source and examples (data only). Return one compact program JSON object for review. Check a counterexample. No live access.\n{}\n{text}",crate::methods::discover());
-        if payload.len()>16384{return view().child(caption("Source too large to attach"))}
-        let recipient=format!("{} · {} · {}",target.label,target.agent,target.boot);
-        column().gap(px(5.)).child(caption(format!("Chat · {recipient} · sending shares this source and its examples")))
-            .child(scroll().max_h(px(110.)).child(mono_small(payload.clone()).selectable(true)))
-            .child(button_sized("Add to message",Tone::Plain,BtnSize::Xs,move ||{
-                if untracked(||destination(store)).as_ref()!=Some(&target) || source.get_untracked()!=text
-                    || store.draft.with_untracked(|s|crate::canvas::is_composer_command(s)){
-                    store.toast.set(Some(("Message or source changed. Review again.".into(),false)));return
-                }
-                let scope=crate::canvas::live_scope_key(store);
-                let mut added=Ok(false);
-                store.composer_chips.update(|chips|added=chips.add_observation(&scope,payload.clone(),"Personal method".into(), "Source and examples".into(),Recipient::Live(target.clone())));
-                match added{
-                    Ok(_)=>store.close_palette(),
-                    Err(msg)=>store.toast.set(Some((msg,false))),
-                }
-            }))
+        let Some(target) = destination(store) else {
+            return view().child(caption("Select a live Agent to ask about a method."));
+        };
+        let text = source.get();
+        let document = json!({"source":text,"manual":crate::methods::discover()});
+        let payload =
+            format!("Personal method (source and examples only, no live access)\n{document}");
+        if payload.len() > 16384 {
+            return view().child(caption("Source too large to attach"));
+        }
+        let recipient = format!("{} · {} · {}", target.label, target.agent, target.boot);
+        column()
+            .gap(px(5.))
+            .child(caption(format!(
+                "Chat · {recipient} · sending shares this source and its examples"
+            )))
+            .child(caption(
+                "In your message, ask Alan for a change and a counterexample. Nothing is sent yet.",
+            ))
+            .child(
+                scroll()
+                    .max_h(px(110.))
+                    .child(mono_small(payload.clone()).selectable(true)),
+            )
+            .child(button_sized(
+                "Add to message",
+                Tone::Plain,
+                BtnSize::Xs,
+                move || {
+                    if untracked(|| destination(store)).as_ref() != Some(&target)
+                        || source.get_untracked() != text
+                        || store
+                            .draft
+                            .with_untracked(|s| crate::canvas::is_composer_command(s))
+                    {
+                        store.toast.set(Some((
+                            "Message or source changed. Review again.".into(),
+                            false,
+                        )));
+                        return;
+                    }
+                    let scope = crate::canvas::live_scope_key(store);
+                    let mut added = Ok(false);
+                    store.composer_chips.update(|chips| {
+                        added = chips.add_observation(
+                            &scope,
+                            payload.clone(),
+                            "Personal method".into(),
+                            "Source and examples".into(),
+                            Recipient::Live(target.clone()),
+                        )
+                    });
+                    match added {
+                        Ok(_) => store.close_palette(),
+                        Err(msg) => store.toast.set(Some((msg, false))),
+                    }
+                },
+            ))
     }))
 }

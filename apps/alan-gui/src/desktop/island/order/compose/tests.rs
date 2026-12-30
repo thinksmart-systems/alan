@@ -234,6 +234,17 @@ fn personal_methods_preview_in_place_follow_or_pin_and_undo_after_reopen() {
         press_text(h, title, n, 1);
     };
     open(&mut h);
+    click(&mut h, "Ask Alan…", 0);
+    click(&mut h, "Add to message", 0);
+    h.with_agent(move |_| {
+        let payload = store.composer_chips.with(|chips| {
+            chips.compose_payload(&crate::canvas::live_scope_key(store), &store.draft.get())
+        });
+        assert!(payload.starts_with("keep me\n\nFrozen references v1"));
+        assert!(payload.contains("alan-method/1") && payload.contains("unknown"));
+        assert!(!payload.contains("Alpha") && !payload.contains("private-"));
+    });
+    open(&mut h);
     click(&mut h, "Try here", 0);
     h.core_mut().remount();
     let apply = crate::desktop::product_gate::find_press(&mut h, "Apply changes", 0);
@@ -261,13 +272,18 @@ fn personal_methods_preview_in_place_follow_or_pin_and_undo_after_reopen() {
     assert_eq!(book.rules.library.status("Quick Open"), "Pinned");
     h.with_agent(move |_| {
         store.desktop.monitor_rules.set(book);
+        assert!(order(store).is_empty());
+        store.palette_query.set("release".into());
         assert_eq!(order(store), ["Beta", "Alpha"]);
         assert_eq!(store.draft.get(), "keep me");
         assert!(intents.try_recv().is_err());
     });
     open(&mut h);
     click(&mut h, "Undo last change", 0);
-    h.with_agent(move |_| assert_eq!(order(store), ["Alpha", "Beta"]));
+    h.with_agent(move |_| {
+        store.palette_query.set("release".into());
+        assert_eq!(order(store), ["Alpha", "Beta"])
+    });
     assert!(!std::fs::read_to_string(&path).unwrap().contains("Alpha"));
     std::fs::remove_dir_all(dir).unwrap();
 }
