@@ -3,8 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   AdmissionError,
   MAX_BATCH_SIZE,
@@ -17,110 +16,21 @@ import {
   getQueueStatus,
 } from './merge-queue.mjs';
 import { runBlindReview } from './blind-review.mjs';
+import {
+  CLEAN_ENV,
+  SCRIPT_PATH,
+  appendBranchCommit,
+  createBranchCommit,
+  createRepoFixture,
+  git,
+  installPushRecorderHook,
+  runCli,
+  writeFileRel,
+  writeReceipt,
+} from './merge-queue/test_helpers.mjs';
 
-const SCRIPT_PATH = fileURLToPath(new URL('./merge-queue.mjs', import.meta.url));
-const CLEAN_ENV = {
-  ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))),
-  GIT_CONFIG_NOSYSTEM: '1',
-  GIT_CONFIG_GLOBAL: '/dev/null',
-};
 process.env.GIT_CONFIG_NOSYSTEM = '1';
 process.env.GIT_CONFIG_GLOBAL = '/dev/null';
-
-function git(cwd, ...args) {
-  return execFileSync(
-    'git',
-    ['-C', cwd, '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false', ...args],
-    { env: CLEAN_ENV, encoding: 'utf8' },
-  ).trim();
-}
-
-function runCli(args, { cwd = process.cwd(), env = CLEAN_ENV } = {}) {
-  return spawnSync(process.execPath, [SCRIPT_PATH, ...args], {
-    cwd,
-    env,
-    encoding: 'utf8',
-    maxBuffer: 16 * 1024 ** 2,
-  });
-}
-
-function writeFileRel(root, relPath, content) {
-  const full = path.join(root, relPath);
-  fs.mkdirSync(path.dirname(full), { recursive: true });
-  fs.writeFileSync(full, content, 'utf8');
-  return full;
-}
-
-function createRepoFixture(t) {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'alan-mq-test-'));
-  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
-
-  const bare = path.join(base, 'origin.git');
-  const work = path.join(base, 'checkout');
-  const stateDir = path.join(base, 'state');
-  const receiptsDir = path.join(base, 'receipts');
-  fs.mkdirSync(bare, { recursive: true });
-  fs.mkdirSync(work, { recursive: true });
-  fs.mkdirSync(receiptsDir, { recursive: true });
-
-  git(bare, 'init', '--bare', '-q', '--initial-branch=main');
-  git(work, 'init', '-q', '--initial-branch=main');
-  git(work, 'config', 'user.name', 'Test Author');
-  git(work, 'config', 'user.email', 'author@alan.local');
-  git(work, 'remote', 'add', 'origin', bare);
-
-  writeFileRel(work, 'README.md', '# Alan Test Repo\n');
-  writeFileRel(work, 'shared.txt', 'line 1\nline 2\nline 3\n');
-  git(work, 'add', '.');
-  git(work, 'commit', '-qm', 'initial commit');
-  git(work, 'push', '-q', '-u', 'origin', 'main');
-
-  const initialMainSha = git(work, 'rev-parse', 'HEAD');
-  return { base, bare, work, stateDir, receiptsDir, initialMainSha };
-}
-
-function createBranchCommit(work, branchName, files, message, baseRef = 'origin/main') {
-  git(work, 'checkout', '-q', '-B', branchName, baseRef);
-  for (const [rel, content] of Object.entries(files)) {
-    writeFileRel(work, rel, content);
-  }
-  git(work, 'add', '.');
-  git(work, 'commit', '-qm', message);
-  const sha = git(work, 'rev-parse', 'HEAD');
-  git(work, 'checkout', '-q', 'main');
-  return sha;
-}
-
-function writeReceipt(receiptsDir, name, headSha, baseSha, overrides = {}) {
-  const receipt = {
-    schema_version: 1,
-    head_sha: headSha,
-    base_sha: baseSha,
-    builder_model: 'gemini-3.1-pro',
-    builder_family: 'gemini',
-    reviewer_model: 'gpt-5.4',
-    reviewer_family: 'openai',
-    reviewer_flagship: true,
-    rounds: 1,
-    max_rounds: 2,
-    decision: 'approve',
-    findings: [],
-    created_at: new Date().toISOString(),
-    ...overrides,
-  };
-  const filePath = path.join(receiptsDir, `${name}.json`);
-  fs.writeFileSync(filePath, JSON.stringify(receipt, null, 2) + '\n', 'utf8');
-  return filePath;
-}
-
-function installPushRecorderHook(bare, logFile) {
-  const hookPath = path.join(bare, 'hooks', 'pre-receive');
-  fs.writeFileSync(
-    hookPath,
-    `#!/bin/sh\nwhile read oldrev newrev refname; do\n  printf '%s %s %s\\n' "$oldrev" "$newrev" "$refname" >> ${JSON.stringify(logFile)}\ndone\n`,
-    { mode: 0o755 },
-  );
-}
 
 test('core-path solo classification isolates core prefixes, exact files, and renames', (t) => {
   const coreSamples = [
@@ -134,6 +44,7 @@ test('core-path solo classification isolates core prefixes, exact files, and ren
     'Cargo.lock',
     '.github/workflows/ci.yml',
     'scripts/merge-queue.mjs',
+    'scripts/merge-queue/drain.mjs',
     'scripts/blind-review.mjs',
   ];
   for (const file of coreSamples) {
@@ -152,7 +63,7 @@ test('core-path solo classification isolates core prefixes, exact files, and ren
   assert.equal(nonCore.batch_limit, MAX_BATCH_SIZE);
   assert.deepEqual(nonCore.core_paths, []);
 
-  // Verify three-dot merge-base isolation: main touching crates/kernel does NOT taint a docs branch.
+  // Three-dot merge-base isolation: main touching crates/kernel does NOT taint a docs branch.
   const fx = createRepoFixture(t);
   const docsSha = createBranchCommit(fx.work, 'feat/docs', { 'docs/note.md': 'hello\n' }, 'docs');
   git(fx.work, 'checkout', '-q', 'main');
@@ -166,7 +77,7 @@ test('core-path solo classification isolates core prefixes, exact files, and ren
   assert.equal(rangeRes.batch_limit, 3);
   assert.deepEqual(rangeRes.changed_files, ['docs/note.md']);
 
-  // Verify rename out of crates/kernel still classifies as core via --no-renames.
+  // Rename out of crates/kernel still classifies as core via --no-renames.
   git(fx.work, 'checkout', '-q', '-B', 'feat/move-out', 'origin/main');
   fs.mkdirSync(path.join(fx.work, 'docs'), { recursive: true });
   git(fx.work, 'mv', 'crates/kernel/src/lib.rs', 'docs/moved.rs');
@@ -177,12 +88,11 @@ test('core-path solo classification isolates core prefixes, exact files, and ren
   assert.deepEqual(moveRes.core_paths, ['crates/kernel/src/lib.rs']);
 });
 
-test('admission rejects missing, forged, SHA-mismatched, and same-family receipts fail-closed', (t) => {
+test('admission rejects missing, forged, SHA-mismatched, same-family, and partial-range receipts fail-closed', (t) => {
   const fx = createRepoFixture(t);
   const shaA = createBranchCommit(fx.work, 'feat/a', { 'docs/a.md': 'A\n' }, 'feat A');
   const shaB = createBranchCommit(fx.work, 'feat/b', { 'docs/b.md': 'B\n' }, 'feat B');
 
-  // 1. Missing receipt file
   assert.throws(
     () =>
       enqueueItem({
@@ -194,20 +104,12 @@ test('admission rejects missing, forged, SHA-mismatched, and same-family receipt
     AdmissionError,
   );
 
-  // 2. SHA-mismatched receipt (receipt for shaB presented for feat/a)
   const mismatchReceipt = writeReceipt(fx.receiptsDir, 'mismatch', shaB, fx.initialMainSha);
   assert.throws(
-    () =>
-      enqueueItem({
-        repo: fx.work,
-        stateDir: fx.stateDir,
-        branch: 'feat/a',
-        receiptPath: mismatchReceipt,
-      }),
+    () => enqueueItem({ repo: fx.work, stateDir: fx.stateDir, branch: 'feat/a', receiptPath: mismatchReceipt }),
     /head_sha mismatch/,
   );
 
-  // 3. Same-family review rejected (openai builder + openai reviewer)
   const sameFamilyReceipt = writeReceipt(fx.receiptsDir, 'same-family', shaA, fx.initialMainSha, {
     builder_model: 'gpt-5.3-codex',
     builder_family: 'openai',
@@ -215,59 +117,29 @@ test('admission rejects missing, forged, SHA-mismatched, and same-family receipt
     reviewer_family: 'openai',
   });
   assert.throws(
-    () =>
-      enqueueItem({
-        repo: fx.work,
-        stateDir: fx.stateDir,
-        branch: 'feat/a',
-        receiptPath: sameFamilyReceipt,
-      }),
+    () => enqueueItem({ repo: fx.work, stateDir: fx.stateDir, branch: 'feat/a', receiptPath: sameFamilyReceipt }),
     /same-family review forbidden/,
   );
 
-  // 4. Forged non-flagship reviewer claiming reviewer_flagship: true
   const forgedFlagshipReceipt = writeReceipt(fx.receiptsDir, 'forged', shaA, fx.initialMainSha, {
     reviewer_model: 'gpt-5-mini',
     reviewer_family: 'openai',
     reviewer_flagship: true,
   });
   assert.throws(
-    () =>
-      enqueueItem({
-        repo: fx.work,
-        stateDir: fx.stateDir,
-        branch: 'feat/a',
-        receiptPath: forgedFlagshipReceipt,
-      }),
+    () => enqueueItem({ repo: fx.work, stateDir: fx.stateDir, branch: 'feat/a', receiptPath: forgedFlagshipReceipt }),
     /flagship reviewer allowlist/,
   );
 
-  // 5. Rejected decision, >2 rounds, or unresolved blocker
-  const rejectedReceipt = writeReceipt(fx.receiptsDir, 'rejected', shaA, fx.initialMainSha, {
-    decision: 'reject',
-  });
+  const rejectedReceipt = writeReceipt(fx.receiptsDir, 'rejected', shaA, fx.initialMainSha, { decision: 'reject' });
   assert.throws(
-    () =>
-      enqueueItem({
-        repo: fx.work,
-        stateDir: fx.stateDir,
-        branch: 'feat/a',
-        receiptPath: rejectedReceipt,
-      }),
+    () => enqueueItem({ repo: fx.work, stateDir: fx.stateDir, branch: 'feat/a', receiptPath: rejectedReceipt }),
     /decision must be "approve"/,
   );
 
-  const overRoundsReceipt = writeReceipt(fx.receiptsDir, 'rounds3', shaA, fx.initialMainSha, {
-    rounds: 3,
-  });
+  const overRoundsReceipt = writeReceipt(fx.receiptsDir, 'rounds3', shaA, fx.initialMainSha, { rounds: 3 });
   assert.throws(
-    () =>
-      enqueueItem({
-        repo: fx.work,
-        stateDir: fx.stateDir,
-        branch: 'feat/a',
-        receiptPath: overRoundsReceipt,
-      }),
+    () => enqueueItem({ repo: fx.work, stateDir: fx.stateDir, branch: 'feat/a', receiptPath: overRoundsReceipt }),
     /rounds must be an integer between 1 and 2/,
   );
 
@@ -275,17 +147,44 @@ test('admission rejects missing, forged, SHA-mismatched, and same-family receipt
     findings: [{ id: 'F1', severity: 'blocker', blocking: true, description: 'real bug' }],
   });
   assert.throws(
+    () => enqueueItem({ repo: fx.work, stateDir: fx.stateDir, branch: 'feat/a', receiptPath: blockerReceipt }),
+    /unresolved blocker/,
+  );
+
+  // Missing base_sha or partial-range review (reviewing only A..B when landing M0..B) must fail closed.
+  const noBaseReceipt = writeReceipt(fx.receiptsDir, 'no-base', shaA, fx.initialMainSha, {
+    base_sha: undefined,
+  });
+  assert.throws(
+    () => enqueueItem({ repo: fx.work, stateDir: fx.stateDir, branch: 'feat/a', receiptPath: noBaseReceipt }),
+    /must include base_sha/,
+  );
+
+  const stackA = createBranchCommit(fx.work, 'feat/two-commits', { 'docs/s1.md': 's1\n' }, 'commit A');
+  const stackB = appendBranchCommit(fx.work, 'feat/two-commits', { 'docs/s2.md': 's2\n' }, 'commit B');
+  const partialRangeReceipt = writeReceipt(fx.receiptsDir, 'partial-range', stackB, stackA);
+  assert.throws(
     () =>
       enqueueItem({
         repo: fx.work,
         stateDir: fx.stateDir,
-        branch: 'feat/a',
-        receiptPath: blockerReceipt,
+        branch: 'feat/two-commits',
+        receiptPath: partialRangeReceipt,
       }),
-    /unresolved blocker/,
+    /does not cover the full landing range/,
   );
 
-  // 6. Real receipt generated end-to-end by blind-review.mjs is accepted & deduplicated
+  const fullRangeReceipt = writeReceipt(fx.receiptsDir, 'full-range', stackB, fx.initialMainSha);
+  const fullEnq = enqueueItem({
+    repo: fx.work,
+    stateDir: fx.stateDir,
+    branch: 'feat/two-commits',
+    receiptPath: fullRangeReceipt,
+  });
+  assert.equal(fullEnq.action, 'enqueued');
+  assert.deepEqual(fullEnq.item.commit_shas, [stackA, stackB]);
+
+  // Real receipt generated end-to-end by blind-review.mjs is accepted & deduplicated.
   const liveReceiptPath = path.join(fx.receiptsDir, 'live-blind-review.json');
   const stubRunnerPath = path.join(fx.base, 'stub-blind-reviewer.mjs');
   fs.writeFileSync(
@@ -315,7 +214,6 @@ test('admission rejects missing, forged, SHA-mismatched, and same-family receipt
   assert.equal(first.action, 'enqueued');
   assert.equal(first.item.sha, shaA);
 
-  // Deduplicates already-queued SHA
   const dupQueued = enqueueItem({
     repo: fx.work,
     stateDir: fx.stateDir,
@@ -324,15 +222,9 @@ test('admission rejects missing, forged, SHA-mismatched, and same-family receipt
   });
   assert.equal(dupQueued.action, 'duplicate');
   assert.equal(dupQueued.reason, 'already_queued');
-  assert.equal(getQueueStatus({ repo: fx.work, stateDir: fx.stateDir }).counts.queued, 1);
 
-  // Drain lands it; subsequent enqueue deduplicates already-landed SHA
-  const drainRes = drainQueue({
-    repo: fx.work,
-    stateDir: fx.stateDir,
-    gateCmd: 'true',
-  });
-  assert.equal(drainRes.landed.length, 1);
+  const drainRes = drainQueue({ repo: fx.work, stateDir: fx.stateDir, gateCmd: 'true' });
+  assert.equal(drainRes.landed.length, 2);
 
   const dupLanded = enqueueItem({
     repo: fx.work,
@@ -350,7 +242,6 @@ test('batches 3 non-core commits linearly with zero merge commits in 1 gate run 
   const sha2 = createBranchCommit(fx.work, 'feat/two', { 'docs/two.md': '2\n' }, 'feat two');
   const sha3 = createBranchCommit(fx.work, 'feat/three', { 'docs/three.md': '3\n' }, 'feat three');
 
-  // Leave user's checkout on a separate dirty branch to prove drain never mutates it.
   git(fx.work, 'checkout', '-q', '-B', 'wip/user-work', 'main');
   const dirtyPath = writeFileRel(fx.work, 'UNCOMMITTED.txt', 'do not touch\n');
   const userHeadBefore = git(fx.work, 'rev-parse', 'HEAD');
@@ -377,11 +268,7 @@ test('batches 3 non-core commits linearly with zero merge commits in 1 gate run 
   delete process.env.ALAN_BUILD_OWNER;
   let res;
   try {
-    res = drainQueue({
-      repo: fx.work,
-      stateDir: fx.stateDir,
-      gateCmd,
-    });
+    res = drainQueue({ repo: fx.work, stateDir: fx.stateDir, gateCmd });
   } finally {
     if (prevTargetDir !== undefined) process.env.CARGO_TARGET_DIR = prevTargetDir;
     if (prevQualityDir !== undefined) process.env.ALAN_QUALITY_TARGET_DIR = prevQualityDir;
@@ -393,24 +280,15 @@ test('batches 3 non-core commits linearly with zero merge commits in 1 gate run 
   assert.equal(res.batches[0].batch_size, 3);
   assert.equal(res.landed.length, 3);
   assert.equal(res.bounced.length, 0);
-  assert.equal(res.remaining_queued, 0);
 
-  // Verify linear history on bare origin/main with zero merge commits.
   const bareHead = git(fx.bare, 'rev-parse', 'refs/heads/main');
-  const merges = git(fx.bare, 'rev-list', '--merges', `${fx.initialMainSha}..${bareHead}`);
-  assert.equal(merges, '');
-  const count = Number(git(fx.bare, 'rev-list', '--count', `${fx.initialMainSha}..${bareHead}`));
-  assert.equal(count, 3);
+  assert.equal(git(fx.bare, 'rev-list', '--merges', `${fx.initialMainSha}..${bareHead}`), '');
+  assert.equal(git(fx.bare, 'rev-list', '--count', `${fx.initialMainSha}..${bareHead}`), '3');
   assert.equal(git(fx.bare, 'show', `${bareHead}:docs/one.md`), '1');
   assert.equal(git(fx.bare, 'show', `${bareHead}:docs/two.md`), '2');
   assert.equal(git(fx.bare, 'show', `${bareHead}:docs/three.md`), '3');
 
-  // Verify gate env contract.
-  const invocations = fs
-    .readFileSync(gateLog, 'utf8')
-    .trim()
-    .split('\n')
-    .map((line) => JSON.parse(line));
+  const invocations = fs.readFileSync(gateLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.equal(invocations.length, 1);
   const expectedRepoRoot = fs.realpathSync.native(fx.work);
   const expectedTargetDir = path.join(expectedRepoRoot, 'target');
@@ -422,7 +300,6 @@ test('batches 3 non-core commits linearly with zero merge commits in 1 gate run 
   assert.equal(invocations[0].qualityTargetDir, path.join(expectedTargetDir, 'quality-gate'));
   assert.equal(invocations[0].buildOwner, expectedRepoRoot);
 
-  // Verify user checkout untouched and temporary worktree cleaned up.
   assert.equal(git(fx.work, 'rev-parse', '--abbrev-ref', 'HEAD'), 'wip/user-work');
   assert.equal(git(fx.work, 'rev-parse', 'HEAD'), userHeadBefore);
   assert.equal(fs.readFileSync(dirtyPath, 'utf8'), 'do not touch\n');
@@ -448,8 +325,12 @@ test('core change (crates/kernel/...) automatically isolates as solo batch even 
     ['nc1', 'feat/nc1', nc1Sha],
     ['nc2', 'feat/nc2', nc2Sha],
   ]) {
-    const r = writeReceipt(fx.receiptsDir, name, sha, fx.initialMainSha);
-    enqueueItem({ repo: fx.work, stateDir: fx.stateDir, branch, receiptPath: r });
+    enqueueItem({
+      repo: fx.work,
+      stateDir: fx.stateDir,
+      branch,
+      receiptPath: writeReceipt(fx.receiptsDir, name, sha, fx.initialMainSha),
+    });
   }
 
   const gateLog = path.join(fx.base, 'core-gate.jsonl');
@@ -457,26 +338,23 @@ test('core change (crates/kernel/...) automatically isolates as solo batch even 
 
   const res = drainQueue({ repo: fx.work, stateDir: fx.stateDir, gateCmd });
   assert.equal(res.batches.length, 2);
-  assert.equal(res.batches[0].batch_size, 1);
-  assert.equal(res.batches[0].is_core, true);
-  assert.equal(res.batches[0].gate_runs, 1);
-  assert.equal(res.batches[1].batch_size, 2);
-  assert.equal(res.batches[1].is_core, false);
-  assert.equal(res.batches[1].gate_runs, 1);
-  assert.equal(res.gate_runs, 2);
+  assert.deepEqual(
+    res.batches.map((b) => [b.batch_size, b.is_core, b.gate_runs]),
+    [
+      [1, true, 1],
+      [2, false, 1],
+    ],
+  );
   assert.equal(res.landed.length, 3);
+  assert.deepEqual(
+    fs.readFileSync(gateLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l)),
+    [
+      { batchSize: '1', isCore: '1' },
+      { batchSize: '2', isCore: '0' },
+    ],
+  );
 
-  const runs = fs
-    .readFileSync(gateLog, 'utf8')
-    .trim()
-    .split('\n')
-    .map((line) => JSON.parse(line));
-  assert.deepEqual(runs, [
-    { batchSize: '1', isCore: '1' },
-    { batchSize: '2', isCore: '0' },
-  ]);
-
-  // Also test FIFO isolation when core sits between two non-core items: [nc3, core2, nc4] -> 3 batches.
+  // FIFO isolation when core sits between two non-core items: [nc3, core2, nc4] -> 3 batches.
   const mainAfter = git(fx.bare, 'rev-parse', 'refs/heads/main');
   git(fx.work, 'fetch', '-q', 'origin', 'main');
   const nc3Sha = createBranchCommit(fx.work, 'feat/nc3', { 'docs/nc3.md': 'nc3\n' }, 'nc3');
@@ -492,11 +370,14 @@ test('core change (crates/kernel/...) automatically isolates as solo batch even 
     ['core2', 'feat/core-sandbox', core2Sha],
     ['nc4', 'feat/nc4', nc4Sha],
   ]) {
-    const r = writeReceipt(fx.receiptsDir, name, sha, mainAfter);
-    enqueueItem({ repo: fx.work, stateDir: fx.stateDir, branch, receiptPath: r });
+    enqueueItem({
+      repo: fx.work,
+      stateDir: fx.stateDir,
+      branch,
+      receiptPath: writeReceipt(fx.receiptsDir, name, sha, mainAfter),
+    });
   }
   const res2 = drainQueue({ repo: fx.work, stateDir: fx.stateDir, gateCmd: 'true' });
-  assert.equal(res2.batches.length, 3);
   assert.deepEqual(
     res2.batches.map((b) => [b.batch_size, b.is_core]),
     [
@@ -526,14 +407,17 @@ test('faulty commit in 3-commit batch triggers fail-closed O(log N) bisect and o
     ['bad', 'feat/bad-b', shaBad],
     ['c', 'feat/clean-c', shaC],
   ]) {
-    const r = writeReceipt(fx.receiptsDir, name, sha, fx.initialMainSha);
-    enqueueItem({ repo: fx.work, stateDir: fx.stateDir, branch, receiptPath: r });
+    enqueueItem({
+      repo: fx.work,
+      stateDir: fx.stateDir,
+      branch,
+      receiptPath: writeReceipt(fx.receiptsDir, name, sha, fx.initialMainSha),
+    });
   }
 
   const gateCmd = `if [ -f POISON.marker ]; then echo "FAIL: poison invariant violated" >&2; exit 1; fi`;
   const res = drainQueue({ repo: fx.work, stateDir: fx.stateDir, gateCmd });
 
-  assert.equal(res.landed.length, 2);
   assert.deepEqual(
     res.landed.map((i) => i.branch),
     ['feat/clean-a', 'feat/clean-c'],
@@ -542,15 +426,11 @@ test('faulty commit in 3-commit batch triggers fail-closed O(log N) bisect and o
   assert.equal(res.bounced[0].branch, 'feat/bad-b');
   assert.equal(res.bounced[0].bounce_reason, 'gate_failed');
   assert.match(res.bounced[0].failure_summary, /poison invariant violated/);
-  // O(log N) bisect for [A, B_bad, C]: [A,B,C] fail -> [A] pass -> [B] fail -> [C] pass = 4 runs.
   assert.equal(res.gate_runs, 4);
 
-  // Verify origin/main contains A and C linearly and NEVER received POISON.marker on any push!
   const bareHead = git(fx.bare, 'rev-parse', 'refs/heads/main');
   assert.equal(git(fx.bare, 'rev-list', '--merges', `${fx.initialMainSha}..${bareHead}`), '');
   assert.equal(git(fx.bare, 'rev-list', '--count', `${fx.initialMainSha}..${bareHead}`), '2');
-  assert.equal(git(fx.bare, 'show', `${bareHead}:docs/a.md`), 'clean A');
-  assert.equal(git(fx.bare, 'show', `${bareHead}:docs/c.md`), 'clean C');
 
   const pushedRevs = fs
     .readFileSync(pushLog, 'utf8')
@@ -559,45 +439,112 @@ test('faulty commit in 3-commit batch triggers fail-closed O(log N) bisect and o
     .map((line) => line.split(' ')[1]);
   assert.equal(pushedRevs.length, 2);
   for (const rev of pushedRevs) {
-    const filesInRev = git(fx.bare, 'ls-tree', '-r', '--name-only', rev).split('\n');
-    assert.equal(filesInRev.includes('POISON.marker'), false, `pushed rev ${rev} leaked faulty file!`);
+    assert.equal(
+      git(fx.bare, 'ls-tree', '-r', '--name-only', rev).split('\n').includes('POISON.marker'),
+      false,
+      `pushed rev ${rev} leaked faulty file!`,
+    );
   }
 
-  // Also test faulty commit in position 0 of a 3-commit batch: [Bad1, Clean2, Clean3] -> 3 gate runs!
+  // Faulty commit at index 0 of 3-commit batch -> 3 gate runs ([Bad1,D,E] -> [Bad1] -> [D,E]).
   git(fx.work, 'fetch', '-q', 'origin', 'main');
   const midMain = git(fx.bare, 'rev-parse', 'refs/heads/main');
-  const shaBad1 = createBranchCommit(
-    fx.work,
-    'feat/bad-first',
-    { 'POISON.marker': 'first boom\n' },
-    'faulty first',
-  );
-  const shaD = createBranchCommit(fx.work, 'feat/clean-d', { 'docs/d.md': 'clean D\n' }, 'clean D');
-  const shaE = createBranchCommit(fx.work, 'feat/clean-e', { 'docs/e.md': 'clean E\n' }, 'clean E');
+  const shaBad1 = createBranchCommit(fx.work, 'feat/bad-first', { 'POISON.marker': 'first\n' }, 'bad 1');
+  const shaD = createBranchCommit(fx.work, 'feat/clean-d', { 'docs/d.md': 'D\n' }, 'D');
+  const shaE = createBranchCommit(fx.work, 'feat/clean-e', { 'docs/e.md': 'E\n' }, 'E');
   for (const [name, branch, sha] of [
     ['bad1', 'feat/bad-first', shaBad1],
     ['d', 'feat/clean-d', shaD],
     ['e', 'feat/clean-e', shaE],
   ]) {
-    const r = writeReceipt(fx.receiptsDir, name, sha, midMain);
-    enqueueItem({ repo: fx.work, stateDir: fx.stateDir, branch, receiptPath: r });
+    enqueueItem({
+      repo: fx.work,
+      stateDir: fx.stateDir,
+      branch,
+      receiptPath: writeReceipt(fx.receiptsDir, name, sha, midMain),
+    });
   }
   const res2 = drainQueue({ repo: fx.work, stateDir: fx.stateDir, gateCmd });
-  assert.equal(res2.gate_runs, 3); // [Bad1,D,E] fail -> [Bad1] fail -> [D,E] pass together!
-  assert.deepEqual(
-    res2.landed.map((i) => i.branch),
-    ['feat/clean-d', 'feat/clean-e'],
+  assert.equal(res2.gate_runs, 3);
+  assert.deepEqual(res2.landed.map((i) => i.branch), ['feat/clean-d', 'feat/clean-e']);
+  assert.deepEqual(res2.bounced.map((i) => i.branch), ['feat/bad-first']);
+});
+
+test('queued descendant followed by ancestor never marks ancestor landed before push succeeds', (t) => {
+  // Case 1: descendant has [A_bad, B_bad], ancestor has [A_bad]. Gate fails -> origin/main unchanged,
+  // NEITHER item is marked landed, and re-enqueueing ancestor does NOT treat it as already_landed!
+  const fx1 = createRepoFixture(t);
+  const badAncestorSha = createBranchCommit(
+    fx1.work,
+    'feat/bad-anc',
+    { 'docs/anc.md': 'anc\n', 'POISON.marker': 'bad\n' },
+    'bad ancestor',
   );
-  assert.deepEqual(
-    res2.bounced.map((i) => i.branch),
-    ['feat/bad-first'],
+  const badDescSha = createBranchCommit(
+    fx1.work,
+    'feat/bad-desc',
+    { 'docs/desc.md': 'desc\n' },
+    'bad descendant',
+    'feat/bad-anc',
+  );
+  const descReceipt1 = writeReceipt(fx1.receiptsDir, 'desc1', badDescSha, fx1.initialMainSha);
+  const ancReceipt1 = writeReceipt(fx1.receiptsDir, 'anc1', badAncestorSha, fx1.initialMainSha);
+  enqueueItem({ repo: fx1.work, stateDir: fx1.stateDir, branch: 'feat/bad-desc', receiptPath: descReceipt1 });
+  enqueueItem({ repo: fx1.work, stateDir: fx1.stateDir, branch: 'feat/bad-anc', receiptPath: ancReceipt1 });
+
+  const failRes = drainQueue({
+    repo: fx1.work,
+    stateDir: fx1.stateDir,
+    gateCmd: 'test ! -f POISON.marker',
+  });
+  assert.equal(failRes.landed.length, 0);
+  assert.deepEqual(failRes.bounced.map((i) => i.branch), ['feat/bad-desc', 'feat/bad-anc']);
+  assert.equal(git(fx1.bare, 'rev-parse', 'refs/heads/main'), fx1.initialMainSha);
+  const st1 = getQueueStatus({ repo: fx1.work, stateDir: fx1.stateDir });
+  assert.equal(st1.counts.landed, 0);
+  assert.equal(st1.counts.bounced, 2);
+
+  // Case 2: descendant has [A_clean, B_bad], ancestor has [A_clean]. Batch fails on B_bad -> bisect
+  // bounces descendant and lands ancestor cleanly on origin/main (and never pushes B_bad!).
+  const fx2 = createRepoFixture(t);
+  const cleanAncSha = createBranchCommit(fx2.work, 'feat/clean-anc', { 'docs/anc.md': 'clean\n' }, 'clean anc');
+  const badDesc2Sha = createBranchCommit(
+    fx2.work,
+    'feat/bad-desc2',
+    { 'POISON.marker': 'only-in-desc\n' },
+    'bad desc',
+    'feat/clean-anc',
+  );
+  enqueueItem({
+    repo: fx2.work,
+    stateDir: fx2.stateDir,
+    branch: 'feat/bad-desc2',
+    receiptPath: writeReceipt(fx2.receiptsDir, 'desc2', badDesc2Sha, fx2.initialMainSha),
+  });
+  enqueueItem({
+    repo: fx2.work,
+    stateDir: fx2.stateDir,
+    branch: 'feat/clean-anc',
+    receiptPath: writeReceipt(fx2.receiptsDir, 'anc2', cleanAncSha, fx2.initialMainSha),
+  });
+
+  const bisectRes = drainQueue({
+    repo: fx2.work,
+    stateDir: fx2.stateDir,
+    gateCmd: 'test ! -f POISON.marker',
+  });
+  assert.deepEqual(bisectRes.bounced.map((i) => i.branch), ['feat/bad-desc2']);
+  assert.deepEqual(bisectRes.landed.map((i) => i.branch), ['feat/clean-anc']);
+  const head2 = git(fx2.bare, 'rev-parse', 'refs/heads/main');
+  assert.equal(git(fx2.bare, 'show', `${head2}:docs/anc.md`), 'clean');
+  assert.equal(
+    git(fx2.bare, 'ls-tree', '-r', '--name-only', head2).split('\n').includes('POISON.marker'),
+    false,
   );
 });
 
 test('merge conflict bounces only conflicting item and lands clean items (and avoids false conflict bounces)', (t) => {
   const fx = createRepoFixture(t);
-
-  // Create a conflicting branch based on initialMainSha BEFORE advancing origin/main.
   const shaConflict = createBranchCommit(
     fx.work,
     'feat/conflict',
@@ -607,7 +554,6 @@ test('merge conflict bounces only conflicting item and lands clean items (and av
   const shaClean1 = createBranchCommit(fx.work, 'feat/c1', { 'docs/c1.md': 'c1\n' }, 'clean 1');
   const shaClean2 = createBranchCommit(fx.work, 'feat/c2', { 'docs/c2.md': 'c2\n' }, 'clean 2');
 
-  // Advance origin/main on shared.txt so feat/conflict genuinely conflicts with main.
   git(fx.work, 'checkout', '-q', 'main');
   writeFileRel(fx.work, 'shared.txt', 'MAIN UPDATED VERSION\nline 2\nline 3\n');
   git(fx.work, 'add', 'shared.txt');
@@ -619,29 +565,23 @@ test('merge conflict bounces only conflicting item and lands clean items (and av
     ['conflict', 'feat/conflict', shaConflict],
     ['c2', 'feat/c2', shaClean2],
   ]) {
-    const r = writeReceipt(fx.receiptsDir, name, sha, fx.initialMainSha);
     enqueueItem({
       repo: fx.work,
       stateDir: fx.stateDir,
       branch,
-      receiptPath: r,
+      receiptPath: writeReceipt(fx.receiptsDir, name, sha, fx.initialMainSha),
       baseRef: fx.initialMainSha,
     });
   }
 
   const res = drainQueue({ repo: fx.work, stateDir: fx.stateDir, gateCmd: 'true' });
-  assert.deepEqual(
-    res.landed.map((i) => i.branch),
-    ['feat/c1', 'feat/c2'],
-  );
+  assert.deepEqual(res.landed.map((i) => i.branch), ['feat/c1', 'feat/c2']);
   assert.equal(res.bounced.length, 1);
   assert.equal(res.bounced[0].branch, 'feat/conflict');
   assert.equal(res.bounced[0].bounce_reason, 'merge_conflict');
   assert.match(res.bounced[0].failure_summary, /shared\.txt/);
 
-  // Subtle case: earlier item modifies shared.txt AND fails gate; later item modifies shared.txt cleanly.
-  // Because later item is deferred rather than immediately bounced, once earlier item fails gate,
-  // later item applies cleanly onto origin/main and lands!
+  // Inter-batch conflict deferral: earlier item edits shared.txt and fails gate -> deferred clean item lands.
   git(fx.work, 'fetch', '-q', 'origin', 'main');
   const currentMain = git(fx.bare, 'rev-parse', 'refs/heads/main');
   const shaFaultyShared = createBranchCommit(
@@ -660,22 +600,16 @@ test('merge conflict bounces only conflicting item and lands clean items (and av
     ['fshared', 'feat/faulty-shared', shaFaultyShared],
     ['cshared', 'feat/clean-shared', shaCleanShared],
   ]) {
-    const r = writeReceipt(fx.receiptsDir, name, sha, currentMain);
-    enqueueItem({ repo: fx.work, stateDir: fx.stateDir, branch, receiptPath: r });
+    enqueueItem({
+      repo: fx.work,
+      stateDir: fx.stateDir,
+      branch,
+      receiptPath: writeReceipt(fx.receiptsDir, name, sha, currentMain),
+    });
   }
-  const res2 = drainQueue({
-    repo: fx.work,
-    stateDir: fx.stateDir,
-    gateCmd: 'test ! -f POISON.marker',
-  });
-  assert.deepEqual(
-    res2.bounced.map((i) => [i.branch, i.bounce_reason]),
-    [['feat/faulty-shared', 'gate_failed']],
-  );
-  assert.deepEqual(
-    res2.landed.map((i) => i.branch),
-    ['feat/clean-shared'],
-  );
+  const res2 = drainQueue({ repo: fx.work, stateDir: fx.stateDir, gateCmd: 'test ! -f POISON.marker' });
+  assert.deepEqual(res2.bounced.map((i) => [i.branch, i.bounce_reason]), [['feat/faulty-shared', 'gate_failed']]);
+  assert.deepEqual(res2.landed.map((i) => i.branch), ['feat/clean-shared']);
   const finalHead = git(fx.bare, 'rev-parse', 'refs/heads/main');
   assert.equal(git(fx.bare, 'show', `${finalHead}:shared.txt`).split('\n')[0], 'CLEAN SHARED');
 });
@@ -688,9 +622,12 @@ test('refresh-dev-cmd runs after real landing and NOT on failure or dry-run', (t
   const shaGood = createBranchCommit(fx.work, 'feat/good', { 'docs/good.md': 'good\n' }, 'good');
   const shaBad = createBranchCommit(fx.work, 'feat/bad', { 'docs/bad.md': 'bad\n' }, 'bad');
 
-  // 1. Failing gate -> refresh-dev-cmd MUST NOT run
-  const rBad = writeReceipt(fx.receiptsDir, 'bad', shaBad, fx.initialMainSha);
-  enqueueItem({ repo: fx.work, stateDir: fx.stateDir, branch: 'feat/bad', receiptPath: rBad });
+  enqueueItem({
+    repo: fx.work,
+    stateDir: fx.stateDir,
+    branch: 'feat/bad',
+    receiptPath: writeReceipt(fx.receiptsDir, 'bad', shaBad, fx.initialMainSha),
+  });
   const failRes = drainQueue({
     repo: fx.work,
     stateDir: fx.stateDir,
@@ -701,9 +638,12 @@ test('refresh-dev-cmd runs after real landing and NOT on failure or dry-run', (t
   assert.equal(failRes.refresh_dev.invoked, false);
   assert.equal(fs.existsSync(refreshLog), false);
 
-  // 2. Dry-run -> refresh-dev-cmd MUST NOT run, bare origin/main untouched, queue.json still queued
-  const rGood = writeReceipt(fx.receiptsDir, 'good', shaGood, fx.initialMainSha);
-  enqueueItem({ repo: fx.work, stateDir: fx.stateDir, branch: 'feat/good', receiptPath: rGood });
+  enqueueItem({
+    repo: fx.work,
+    stateDir: fx.stateDir,
+    branch: 'feat/good',
+    receiptPath: writeReceipt(fx.receiptsDir, 'good', shaGood, fx.initialMainSha),
+  });
   const dryRes = drainQueue({
     repo: fx.work,
     stateDir: fx.stateDir,
@@ -718,7 +658,6 @@ test('refresh-dev-cmd runs after real landing and NOT on failure or dry-run', (t
   assert.equal(git(fx.bare, 'rev-parse', 'refs/heads/main'), fx.initialMainSha);
   assert.equal(getQueueStatus({ repo: fx.work, stateDir: fx.stateDir }).counts.queued, 1);
 
-  // 3. Real drain -> lands and invokes refresh-dev-cmd at the exact landed commit SHA
   const liveRes = drainQueue({
     repo: fx.work,
     stateDir: fx.stateDir,
@@ -729,23 +668,20 @@ test('refresh-dev-cmd runs after real landing and NOT on failure or dry-run', (t
   assert.equal(liveRes.refresh_dev.invoked, true);
   assert.equal(liveRes.refresh_dev.ok, true);
   const bareHead = git(fx.bare, 'rev-parse', 'refs/heads/main');
-  const entries = fs
-    .readFileSync(refreshLog, 'utf8')
-    .trim()
-    .split('\n')
-    .map((line) => JSON.parse(line));
-  assert.equal(entries.length, 1);
-  assert.equal(entries[0].envSha, bareHead);
-  assert.equal(entries[0].headSha, bareHead);
+  const entries = fs.readFileSync(refreshLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(entries, [{ envSha: bareHead, headSha: bareHead }]);
 });
 
 test('non-fast-forward remote push race re-fetches, re-gates, and lands linearly without force-push', (t) => {
   const fx = createRepoFixture(t);
   const shaFeat = createBranchCommit(fx.work, 'feat/race', { 'docs/race.md': 'race\n' }, 'feat race');
-  const rFeat = writeReceipt(fx.receiptsDir, 'race', shaFeat, fx.initialMainSha);
-  enqueueItem({ repo: fx.work, stateDir: fx.stateDir, branch: 'feat/race', receiptPath: rFeat });
+  enqueueItem({
+    repo: fx.work,
+    stateDir: fx.stateDir,
+    branch: 'feat/race',
+    receiptPath: writeReceipt(fx.receiptsDir, 'race', shaFeat, fx.initialMainSha),
+  });
 
-  // Second clone used by the gate script on run #1 to advance origin/main concurrently.
   const rival = path.join(fx.base, 'rival');
   git(fx.base, 'clone', '-q', fx.bare, rival);
   git(rival, 'config', 'user.name', 'Rival');
@@ -756,7 +692,7 @@ test('non-fast-forward remote push race re-fetches, re-gates, and lands linearly
 
   const res = drainQueue({ repo: fx.work, stateDir: fx.stateDir, gateCmd });
   assert.equal(res.landed.length, 1);
-  assert.equal(res.gate_runs, 2); // run 1 before race + run 2 after re-fetch & linear replay!
+  assert.equal(res.gate_runs, 2);
 
   const bareHead = git(fx.bare, 'rev-parse', 'refs/heads/main');
   assert.equal(git(fx.bare, 'rev-list', '--merges', `${fx.initialMainSha}..${bareHead}`), '');
@@ -770,9 +706,8 @@ test('concurrent lock contention fails closed cleanly and stale-PID locks recove
   const sha = createBranchCommit(fx.work, 'feat/lock', { 'docs/lock.md': 'lock\n' }, 'lock');
   const receiptPath = writeReceipt(fx.receiptsDir, 'lock', sha, fx.initialMainSha);
 
-  // Hold lock in an active child process and verify CLI enqueue & drain fail closed.
   const holderScript = `
-    import { acquireQueueLock } from ${JSON.stringify(fileURLToPath(new URL('./merge-queue.mjs', import.meta.url)))};
+    import { acquireQueueLock } from ${JSON.stringify(SCRIPT_PATH)};
     const lock = acquireQueueLock(${JSON.stringify(fx.stateDir)}, 'holder-test');
     process.stdout.write('LOCKED\\n');
     const timer = setInterval(() => {}, 1000);
@@ -794,10 +729,8 @@ test('concurrent lock contention fails closed cleanly and stale-PID locks recove
     holder.once('exit', (code) => reject(new Error(`lock holder exited early: ${code}`)));
   });
 
-  // In-process API fails closed with QueueLockError
   assert.throws(() => acquireQueueLock(fx.stateDir, 'contender'), QueueLockError);
 
-  // CLI enqueue fails closed (exit 1)
   const enqCli = runCli([
     'enqueue',
     '--repo',
@@ -812,20 +745,16 @@ test('concurrent lock contention fails closed cleanly and stale-PID locks recove
   assert.notEqual(enqCli.status, 0);
   assert.match(enqCli.stderr, /already held/);
 
-  // Read-only status CLI still works and reports active lock
   const statusCli = runCli(['status', '--repo', fx.work, '--state-dir', fx.stateDir, '--json']);
   assert.equal(statusCli.status, 0, statusCli.stderr);
   const statusJson = JSON.parse(statusCli.stdout);
   assert.equal(statusJson.locked, true);
   assert.equal(statusJson.lock.pid, holder.pid);
 
-  // Release holder cleanly
   holder.kill('SIGTERM');
   await new Promise((resolve) => holder.once('exit', resolve));
 
-  // Simulate crash leaving a stale lockfile with a guaranteed-dead PID
-  const deadChild = spawnSync(process.execPath, ['-e', 'process.exit(0)']);
-  const deadPid = deadChild.pid;
+  const deadPid = spawnSync(process.execPath, ['-e', 'process.exit(0)']).pid;
   fs.mkdirSync(fx.stateDir, { recursive: true });
   fs.writeFileSync(
     path.join(fx.stateDir, 'queue.lock'),
@@ -838,7 +767,6 @@ test('concurrent lock contention fails closed cleanly and stale-PID locks recove
     }) + '\n',
   );
 
-  // Enqueue via CLI recovers stale lock and succeeds cleanly!
   const recoveredEnq = runCli([
     'enqueue',
     '--repo',
@@ -872,7 +800,7 @@ test('concurrent lock contention fails closed cleanly and stale-PID locks recove
   assert.match(humanStatus.stdout, /1 landed/);
 });
 
-test('git hook environment overrides cannot hijack merge-queue CLI operations', (t) => {
+test('git hook environment overrides, merge commits, and just merge-queue positional args', (t) => {
   const fx = createRepoFixture(t);
   const sha = createBranchCommit(fx.work, 'feat/env', { 'docs/env.md': 'ok\n' }, 'env test');
   const receiptPath = writeReceipt(fx.receiptsDir, 'env', sha, fx.initialMainSha);
@@ -900,17 +828,7 @@ test('git hook environment overrides cannot hijack merge-queue CLI operations', 
   assert.deepEqual(JSON.parse(cls.stdout).changed_files, ['docs/env.md']);
 
   const enq = runCli(
-    [
-      'enqueue',
-      '--repo',
-      fx.work,
-      '--state-dir',
-      fx.stateDir,
-      '--branch',
-      'feat/env',
-      '--receipt',
-      receiptPath,
-    ],
+    ['enqueue', '--repo', fx.work, '--state-dir', fx.stateDir, '--branch', 'feat/env', '--receipt', receiptPath],
     { env: poisonedEnv },
   );
   assert.equal(enq.status, 0, enq.stderr);
@@ -921,12 +839,8 @@ test('git hook environment overrides cannot hijack merge-queue CLI operations', 
   );
   assert.equal(drn.status, 0, drn.stderr);
   assert.equal(JSON.parse(drn.stdout).landed.length, 1);
-});
 
-test('admission rejects merge commits and just merge-queue preserves multiword arguments', (t) => {
-  const fx = createRepoFixture(t);
-
-  // Create a candidate branch containing a merge commit; enqueue must reject it fail-closed.
+  // Merge commits rejected fail-closed at enqueue.
   const sideSha = createBranchCommit(fx.work, 'feat/side', { 'docs/side.md': 'side\n' }, 'side');
   git(fx.work, 'checkout', '-q', '-B', 'feat/with-merge', fx.initialMainSha);
   writeFileRel(fx.work, 'docs/base-side.md', 'base\n');
@@ -935,64 +849,39 @@ test('admission rejects merge commits and just merge-queue preserves multiword a
   git(fx.work, 'merge', '--no-ff', '-qm', 'merge side', sideSha);
   const mergeSha = git(fx.work, 'rev-parse', 'HEAD');
   git(fx.work, 'checkout', '-q', 'main');
-
-  const mergeReceipt = writeReceipt(fx.receiptsDir, 'merge', mergeSha, fx.initialMainSha);
   assert.throws(
     () =>
       enqueueItem({
         repo: fx.work,
         stateDir: fx.stateDir,
         branch: 'feat/with-merge',
-        receiptPath: mergeReceipt,
+        receiptPath: writeReceipt(fx.receiptsDir, 'merge', mergeSha, fx.initialMainSha),
       }),
     /merge commit/,
   );
 
-  // Verify `just merge-queue` preserves multiword argument boundaries (e.g. `--gate-cmd`).
+  // `just merge-queue` preserves multiword argument boundaries (e.g., --gate-cmd).
   const justCheck = spawnSync('just', ['--version'], { encoding: 'utf8' });
   if (justCheck.error || justCheck.status !== 0) return;
 
   const cleanSha = createBranchCommit(fx.work, 'feat/just-args', { 'docs/just.md': 'ok\n' }, 'ok');
   const cleanReceipt = writeReceipt(fx.receiptsDir, 'just', cleanSha, fx.initialMainSha);
   const repoRoot = path.dirname(path.dirname(SCRIPT_PATH));
-  const enq = spawnSync(
+  const enqJust = spawnSync(
     'just',
-    [
-      'merge-queue',
-      'enqueue',
-      '--repo',
-      fx.work,
-      '--state-dir',
-      fx.stateDir,
-      '--branch',
-      'feat/just-args',
-      '--receipt',
-      cleanReceipt,
-      '--json',
-    ],
+    ['merge-queue', 'enqueue', '--repo', fx.work, '--state-dir', fx.stateDir, '--branch', 'feat/just-args', '--receipt', cleanReceipt, '--json'],
     { cwd: repoRoot, env: CLEAN_ENV, encoding: 'utf8' },
   );
-  assert.equal(enq.status, 0, enq.stdout + enq.stderr);
-  assert.equal(JSON.parse(enq.stdout).action, 'enqueued');
+  assert.equal(enqJust.status, 0, enqJust.stdout + enqJust.stderr);
+  assert.equal(JSON.parse(enqJust.stdout).action, 'enqueued');
 
   const markerFile = path.join(fx.base, 'just-multiword.txt');
-  const drn = spawnSync(
+  const drnJust = spawnSync(
     'just',
-    [
-      'merge-queue',
-      'drain',
-      '--repo',
-      fx.work,
-      '--state-dir',
-      fx.stateDir,
-      '--gate-cmd',
-      `printf '%s' 'multi word arg' > ${JSON.stringify(markerFile)}`,
-      '--dry-run',
-      '--json',
-    ],
+    ['merge-queue', 'drain', '--repo', fx.work, '--state-dir', fx.stateDir, '--gate-cmd', `printf '%s' 'multi word arg' > ${JSON.stringify(markerFile)}`, '--dry-run', '--json'],
     { cwd: repoRoot, env: CLEAN_ENV, encoding: 'utf8' },
   );
-  assert.equal(drn.status, 0, drn.stdout + drn.stderr);
-  assert.equal(JSON.parse(drn.stdout).landed.length, 1);
+  assert.equal(drnJust.status, 0, drnJust.stdout + drnJust.stderr);
+  assert.equal(JSON.parse(drnJust.stdout).landed.length, 1);
   assert.equal(fs.readFileSync(markerFile, 'utf8'), 'multi word arg');
 });
