@@ -60,3 +60,34 @@ just repo-worker-smoke             # Repo-coding package smoke loop
   boundaries explicit;
 - failures remain attributable to a concrete engine, policy, tool, persistence,
   or harness layer.
+
+## Extend a method on macOS
+
+With the toolchain in [the desktop guide](../../apps/alan-gui/README.md),
+build the GUI and run the following with paths to the two built binaries.
+The script requires a new package destination below an owned directory.
+
+```sh
+cargo test --locked --manifest-path apps/alan-gui/src/method/Cargo.toml
+scripts/build-personal-methods.sh "$scratch/personal-methods"
+node scripts/harness/extend_methods.mjs "$alan" "$gui" "$scratch/personal-methods"
+```
+
+The default is a scripted repair through a disposable Alan Host, real
+Quartermaster Tool, compiler and independent GUI verifier. It checks a rejected
+example, two successful inputs, teardown, a new caller and a read-only Goal.
+It makes no claim about model intelligence.
+
+For a separately authorized live trial, freeze those binaries and the package
+before choosing the problem. Append `--live commandcode-main` or
+`--live chatgpt-main` and pipe a private synthetic test document on stdin
+with `goal` (text), `input` (public example) and `cases` (at least four
+withheld objects with `input` and `want`). Keep it outside the author grant.
+The relay uses the selected account via the installed Host. Allow up to
+16 requests per trial. Only the prompt, public tool and author conversation
+go to the model. Keep failures as well as receipts and count a trial only
+when the tested source and independently rebuilt revision match.
+
+Pass `--proposal <new-file>` to retain the accepted synthetic reply for
+desktop replay. It is written exclusively after the independent Goal passes.
+Keep it outside the project and delete it when the replay finishes.

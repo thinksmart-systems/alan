@@ -1,5 +1,5 @@
 //! Stateless document exchange. The caller owns source, examples and acceptance.
-use crate::method::program::{Budget, LIMIT, Program};
+use super::program::{Budget, LIMIT, Program};
 use serde::Deserialize;
 use serde_json::{Value, json};
 

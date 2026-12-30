@@ -9,24 +9,42 @@ publish = false
 # dependency-light aP protocol, the aP-only Shell client and the shared wire
 # types; runtime, providers and Host internals stay out of the App.
 [workspace]
+members = ["src/method"]
 resolver = "3"
+
+[workspace.dependencies]
+wasmi = { version = "2.0.6", default-features = false, features = ["stable", "std", "validate", "deterministic", "portable-dispatch"] }
+tempfile = "3"
+base64 = "0.22"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+
+[profile.method]
+inherits = "release"
+opt-level = "s"
+strip = "symbols"
+lto = true
+codegen-units = 1
+panic = "abort"
 
 [dependencies]
 alan-ap = { path = "../../crates/ap" }
 alan-shell = { path = "../../crates/shell" }
 alan-agent-protocol = { path = "../../crates/agent-protocol" }
 anyhow = "1"
-wasmi = { version = "2.0.6", default-features = false, features = ["stable", "std", "validate", "deterministic", "portable-dispatch"] }
-tempfile = "3"
-base64 = "0.22"
+wasmi.workspace = true
+tempfile.workspace = true
+base64.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-libc = "0.2"
+libc.workspace = true
 nsh-core = "=0.11.0"
 nsh-base = "=0.11.0"
 nsh-ui-sdk = { git = "https://github.com/realmorrisliu/nsh-ui-sdk.git", rev = "71b9c7f9a8fb0da115f4a69170136d0d18e2087a", features = ["tracing"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.11"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 toml = "1"
 tokio = { version = "1.52", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
 tracing = "0.1"
