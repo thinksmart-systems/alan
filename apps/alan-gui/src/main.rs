@@ -100,6 +100,26 @@ const APP_BACKGROUND_ENV: &str = "ALAN_GUI_BACKGROUND";
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[allow(clippy::print_stderr, reason = "CLI usage error output")]
 fn main() -> std::process::ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("--methods") {
+        use std::io::{Read, Write};
+        let mut bytes = vec![];
+        if !std::env::args().skip(2).eq(["--json"])
+            || std::io::stdin()
+                .take(32769)
+                .read_to_end(&mut bytes)
+                .is_err()
+        {
+            bytes.clear();
+        }
+        let response = alan_gui::methods(&bytes);
+        return if writeln!(std::io::stdout().lock(), "{response}").is_ok()
+            && response.get("error_code").is_none()
+        {
+            std::process::ExitCode::SUCCESS
+        } else {
+            std::process::ExitCode::FAILURE
+        };
+    }
     init_tracing();
     if std::env::args().nth(1).as_deref() == Some("--setup-agents") {
         let flags: Vec<_> = std::env::args().skip(2).collect();

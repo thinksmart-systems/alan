@@ -1,0 +1,88 @@
+use serde_json::{Value, json};
+use std::{
+    io::Write,
+    process::{Command, Stdio},
+};
+
+fn ask(request: Value) -> Value {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_alan-gui"))
+        .args(["--methods", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(request.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.success(), reply.get("error_code").is_none());
+    reply
+}
+
+fn base() -> Value {
+    json!({"definitions":{
+        "high":{"input":"record","output":"bool","body":{"gt":[{"field":"n"},{"value":4}]}},
+        "kept":{"input":"list","output":"list","body":{"filter":{"call":"high"}}},
+        "report":{"input":"list","output":"list","body":{"pipe":[{"call":"kept"},{"group":{"field":"tag"}},
+            {"map":{"record":{"key":{"field":"key"},"size":{"pipe":[{"field":"items"},"count"]}}}}]}}
+    },"run":"report","examples":[{"run":"high","input":{"n":6},"want":true}]})
+}
+
+#[test]
+fn another_process_can_reuse_a_proposal_and_detect_a_change_three_calls_away() {
+    assert_eq!(ask(json!({"op":"discover"}))["effect"], "pure");
+    let p = base();
+    let before = ask(json!({"op":"inspect","program":p}));
+    let mut q = before["program"].clone();
+    q["definitions"]["high"]["body"]["gt"][1]["value"] = json!(2);
+    let input = json!([{"tag":"B","n":7},{"tag":"A","n":3},{"tag":"B","n":5}]);
+    let mut request =
+        json!({"op":"propose","base":p,"if_revision":before["revision"],"program":q,"input":input});
+    let reply = ask(request.clone());
+    assert_eq!(reply["before"], json!([{"key":"B","size":2}]));
+    assert_eq!(
+        reply["result"],
+        json!([{"key":"A","size":1},{"key":"B","size":2}])
+    );
+    let saved = &reply["proposal"];
+    let after = ask(json!({"op":"inspect","program":saved}));
+    assert_ne!(
+        before["catalog"]["report"]["revision"],
+        after["catalog"]["report"]["revision"]
+    );
+    assert_eq!(
+        ask(json!({"op":"evaluate","program":saved,"input":input}))["result"],
+        reply["result"]
+    );
+    request["if_revision"] = after["revision"].clone();
+    assert_eq!(ask(request)["error_code"], "stale");
+}
+
+#[test]
+fn reject_unknown_facts_bad_graphs_and_excess_work_without_partial_results() {
+    for (body, code) in [
+        (json!({"field":"absent"}), "missing_field"),
+        (json!({"call":"high"}), "cycle"),
+        (json!({"call":"absent"}), "missing_method"),
+        (json!("count"), "type"),
+        (json!({"value":false}), "example"),
+        (json!({"exec":"anything"}), "format"),
+    ] {
+        let mut program = base();
+        program["definitions"]["high"]["body"] = body;
+        let reply = ask(json!({"op":"evaluate","program":program,"input":[]}));
+        assert_eq!(reply["error_code"], code, "{reply}");
+        assert!(reply.get("result").is_none());
+    }
+    let mut p = base();
+    p["definitions"]["report"]["body"] =
+        json!({"pipe":vec![json!({"map":{"record":{"a":"it","b":"it"}}});18]});
+    assert_eq!(
+        ask(json!({"op":"evaluate","program":p,"input":[1]}))["error_code"],
+        "limit"
+    );
+}

@@ -1,5 +1,6 @@
 //! A consumer supplies eligible slots, equivalence classes and a typed key.
 //! The plan contains only indices. No labels, access handles or callbacks.
+pub(crate) mod program;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

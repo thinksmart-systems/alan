@@ -1,0 +1,104 @@
+//! Stateless document exchange. The caller owns source, examples and acceptance.
+use crate::method::program::{Budget, LIMIT, Program};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, tag = "op", rename_all = "snake_case")]
+enum Request {
+    Discover,
+    Inspect {
+        program: Program,
+    },
+    Evaluate {
+        program: Program,
+        input: Value,
+    },
+    Propose {
+        program: Program,
+        input: Value,
+        base: Program,
+        if_revision: String,
+    },
+}
+
+fn discover() -> Value {
+    json!({
+        "language":"alan-method/1", "effect":"pure", "max_bytes":LIMIT,
+        "requests":["inspect(program)", "evaluate(program,input)",
+            "propose(program,input,base,if_revision) compares the whole base revision and returns a portable candidate. No writes."],
+        "program":{"definitions":{"name":{"input":"record","output":"bool","body":{"field":"ready"}}},
+            "run":"name","examples":[{"run":"name","input":{"ready":true},"want":true}]},
+        "kinds":["bool","text","int","list","record"],
+        "expressions":["it","count (list length)",{"field":"key"},{"call":"name"},{"value":"literal JSON"},
+            {"pipe":["expr","then expr"]},{"record":{"key":"expr"}},{"all":["bool expr"]},{"not":"bool expr"},
+            {"eq":["expr","expr"]},{"gt":["expr","expr"]},{"map":"item expr"},{"filter":"item bool expr"},
+            {"sort":"scalar item key, stable ascending"},{"group":"scalar item key, returns sorted [{key,items}]"}],
+        "work":"list of records with unknown (bool), pending (int), state (text), project (text). Missing fields are errors. Use only supplied facts."
+    })
+}
+
+fn execute(bytes: &[u8]) -> Result<Value, &'static str> {
+    if bytes.len() > LIMIT {
+        return Err("limit");
+    }
+    let request: Request = serde_json::from_slice(bytes).map_err(|_| "format")?;
+    let mut budget = Budget::new();
+    let (program, input, prior) = match request {
+        Request::Discover => return Ok(discover()),
+        Request::Inspect { program } => {
+            return Ok(
+                json!({"catalog":program.check()?,"revision":program.revision()?,"program":program}),
+            );
+        }
+        Request::Evaluate { program, input } => (program, input, None),
+        Request::Propose {
+            program,
+            input,
+            base,
+            if_revision,
+        } => {
+            if base.revision()? != if_revision {
+                return Err("stale");
+            }
+            base.check()?;
+            if !program.retains(&base) {
+                return Err("example");
+            }
+            let before = base.evaluate(&input, &mut budget)?;
+            (program, input, Some((before, if_revision)))
+        }
+    };
+    program.check()?;
+    let result = program.evaluate(&input, &mut budget)?;
+    let mut reply = json!({"result":result,"revision":program.revision()?});
+    if let Some((before, revision)) = prior {
+        reply["before"] = before;
+        reply["base_revision"] = json!(revision);
+        reply["proposal"] = serde_json::to_value(program).map_err(|_| "format")?;
+    }
+    Ok(reply)
+}
+
+/// Read one bounded JSON request. No GUI initialization, private preferences or service calls.
+pub fn methods(bytes: &[u8]) -> Value {
+    match execute(bytes).and_then(|reply| {
+        if reply.to_string().len() > LIMIT {
+            Err("limit")
+        } else {
+            Ok(reply)
+        }
+    }) {
+        Ok(reply) => reply,
+        Err(code) => json!({"error_code":code,"message":match code{
+            "limit"=>"Request, graph, evaluation or output exceeds budget",
+            "cycle"=>"A method calls itself through its dependencies",
+            "missing_method"=>"Unknown method name",
+            "missing_field"=>"Required field unavailable",
+            "type"=>"Input or result has incompatible type",
+            "example"=>"Retain and satisfy the examples",
+            "stale"=>"Base revision changed",
+            _=>"Invalid method document"
+        },"remediation":"Inspect the base and its examples. Use discover for syntax and retry with a smaller explicit input."}),
+    }
+}
