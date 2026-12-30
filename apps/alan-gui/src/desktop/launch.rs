@@ -156,8 +156,9 @@ mod tests {
             }]);
             assert!(d.board.get().tile(id).unwrap().launch_preview.is_none());
             assert!(d.launch_preview(store, id).is_none());
-            store.open_agent("boot".into(), "/agent/9".into(), true);
-            assert_eq!(d.board.get().visible().count(), 2);
+            store.open_agent("boot".into(), "/agent/9".into());
+            assert_eq!(d.board.get().visible().count(), 1);
+            assert_eq!(d.board.get().active, Some(id));
         });
     }
 

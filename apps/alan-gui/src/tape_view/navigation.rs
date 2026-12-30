@@ -148,7 +148,7 @@ mod tests {
             i.snap.messages = crate::model::parse_tape(raw, 2);
             let key = tape_scope(&i);
             store.instances.set(vec![i]);
-            store.open_agent("boot".into(), "/agent/7".into(), false);
+            store.open_agent("boot".into(), "/agent/7".into());
             store.draft.set("still typing".into());
             store.tape_filter.set(TapeFilter::Tools);
             jump(store, "other|/agent/7", 3, StageTab::Tape);

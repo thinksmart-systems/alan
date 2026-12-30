@@ -336,10 +336,10 @@ fn refocusing_a_read_tile_never_returns_to_connecting() {
         );
         store.instances.set(vec![i]);
         let mut intents = store.record_intents();
-        store.open_agent("host".into(), "/agent/8".into(), false);
+        store.open_agent("host".into(), "/agent/8".into());
         let root = store.desktop.active_id().unwrap();
         store.sync_feeds(vec![Target::Agent("host".into(), "/agent/8".into())]);
-        store.open_agent("host".into(), "/agent/9".into(), false);
+        store.open_agent("host".into(), "/agent/9".into());
         let child = store.desktop.active_id().unwrap();
         assert_ne!(root, child);
         let snapshot = |agent: &str| {
@@ -525,6 +525,45 @@ fn running_composer_steers_by_return_and_primary_press_without_changing_client_a
                 .toast
                 .get()
                 .is_some_and(|(text, _)| text.starts_with("Draft kept."))
+        );
+    });
+}
+
+#[test]
+fn reopening_root_by_alias_returns_to_its_editor_even_from_a_child() {
+    let (mut harness, store) = AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        install(store);
+        (view(), store)
+    });
+    harness.with_agent(move |_| {
+        store
+            .instances
+            .set(vec![crate::agent_bridge::tests::mock_live_instance(
+                "boot", "/agent/8", "/agent/8",
+            )]);
+        store.select_instance("boot");
+    });
+    let root = harness.with_agent(move |_| {
+        let id = store.desktop.active_id().unwrap();
+        store.draft.set("root".into());
+        store.open_agent("boot".into(), "/agent/9".into());
+        id
+    });
+    harness.with_agent(move |_| {
+        store.draft.set("child".into());
+        store.open_agent("boot".into(), "/agent/root".into());
+    });
+    harness.with_agent(move |_| {
+        assert_eq!(store.desktop.active_id(), Some(root));
+        assert_eq!(store.draft.get(), "root");
+        assert_eq!(
+            store.desktop.board.with(|b| b
+                .tiles
+                .iter()
+                .filter(|t| matches!(t.target, Target::Agent(..)))
+                .count()),
+            2
         );
     });
 }

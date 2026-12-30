@@ -331,6 +331,7 @@ impl Store {
                     t.launch_preview = d.blank_text.with_untracked(|m| m.get(&id).cloned());
                     t.target = target.clone();
                     active = b.active == Some(id) && !b.overview;
+                    b.coalesce_agent(&target);
                     bound_target = Some(target);
                 }
             }
@@ -362,19 +363,54 @@ pub(super) fn rabbit() -> View {
 }
 
 pub(crate) fn empty_conversation() -> View {
+    welcome(small("Ask Alan, or type ! for a command."))
+}
+
+fn welcome(actions: impl IntoElement) -> View {
+    let size = signal((640f32, 540f32));
+    let title_size = move || (size.get().0 * 0.035).clamp(23., ts::HERO);
     column()
-        .pt(px(82.))
-        .items_center()
-        .gap(px(12.))
-        .child(rabbit().w(px(116.)).h(px(116.)))
+        .on_layout(move |bounds: &Bounds<Points>| {
+            let next = (bounds.size.width.0, bounds.size.height.0);
+            if next.0 > 0. && next.1 > 0. && size.get_untracked() != next {
+                size.set(next);
+            }
+        })
+        .flex_1()
+        .min_h(px(0.))
+        .overflow_hidden()
+        .gap(px(0.))
+        .child(view().flex_1().min_h(px(8.)))
         .child(
-            text("What are we working on?")
-                .text_color(ink::text)
-                .text_size(px(ts::DISPLAY))
-                .font_weight(FontWeight(590))
-                .letter_spacing(px(-0.7)),
+            column()
+                .items_center()
+                .flex_shrink_0()
+                .gap(px(0.))
+                .child(when(
+                    move || size.get().1 > 380.,
+                    move || rabbit().w(px(96.)).h(px(96.)),
+                ))
+                .child(when(
+                    move || size.get().1 > 300. && size.get().1 <= 380.,
+                    move || rabbit().w(px(76.)).h(px(76.)),
+                ))
+                .child(
+                    view()
+                        .mt(px(12.))
+                        .mb(move || px((size.get().1 * 0.024).min(22.)))
+                        .px(px(14.))
+                        .child(
+                            text("What are we working on?")
+                                .font_weight(FontWeight(590))
+                                .text_color(ink::text)
+                                .text_size(move || px(title_size()))
+                                .line_height(move || px(title_size() * 1.14))
+                                .letter_spacing(move || px(-0.035 * title_size())),
+                        ),
+                )
+                .child(actions),
         )
-        .child(small("Ask Alan, or type ! for a command."))
+        .child(view().flex_1().min_h(px(12.)))
 }
 
 fn draft_project_selector(
@@ -617,8 +653,6 @@ pub(super) fn render(store: Store, id: Id) -> View {
         }
     };
     let width = move || (store.scoped_width(id) - 2.).max(0.);
-    let height = signal(640f32);
-    let title_size = move || (width() * 0.035).clamp(23., ts::HERO);
     const PROMPT: &str = "Describe a task, or type ! for a command…";
     let editor = element_ref();
     let history_boot = move || match env() {
@@ -736,12 +770,6 @@ pub(super) fn render(store: Store, id: Id) -> View {
                 store.activate_at_pointer(id);
             }
         })
-        .on_layout(move |bounds: &Bounds<Points>| {
-            let h = bounds.size.height.0;
-            if h > 0. && (height.get_untracked() - h).abs() > 0.5 {
-                height.set(h);
-            }
-        })
         .child(if starting {
             column()
                 .flex_1()
@@ -754,42 +782,7 @@ pub(super) fn render(store: Store, id: Id) -> View {
                         .child(body(draft()).font_family(draft_font(&draft()))),
                 ))
         } else {
-            column()
-                .flex_1()
-                .min_h(px(0.))
-                .overflow_hidden()
-                .gap(px(0.))
-                .child(view().flex_1().min_h(px(8.)))
-                .child(
-                    column()
-                        .items_center()
-                        .flex_shrink_0()
-                        .gap(px(0.))
-                        .child(when(
-                            move || height.get() > 480.,
-                            move || rabbit().w(px(96.)).h(px(96.)),
-                        ))
-                        .child(when(
-                            move || height.get() > 400. && height.get() <= 480.,
-                            move || rabbit().w(px(76.)).h(px(76.)),
-                        ))
-                        .child(
-                            view()
-                                .mt(px(12.))
-                                .mb(move || px((height.get() * 0.024).min(22.)))
-                                .px(px(14.))
-                                .child(
-                                    text("What are we working on?")
-                                        .font_weight(FontWeight(590))
-                                        .text_color(ink::text)
-                                        .text_size(move || px(title_size()))
-                                        .line_height(move || px(title_size() * 1.14))
-                                        .letter_spacing(move || px(-0.035 * title_size())),
-                                ),
-                        )
-                        .child(actions),
-                )
-                .child(view().flex_1().min_h(px(12.)))
+            welcome(actions)
         })
         .child(
             column()

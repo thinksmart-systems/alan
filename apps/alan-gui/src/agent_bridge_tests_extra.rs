@@ -851,7 +851,7 @@ fn file_notice_hints_are_typed_visible_and_edge_triggered() {
     b.snap.rollback_event = Some(100);
     harness.with_agent(move |_| {
         store.instances.set(vec![a, b]);
-        store.open_agent("a".into(), "/agent/8".into(), false);
+        store.open_agent("a".into(), "/agent/8".into());
         store.draft.set("original".into());
     });
     harness.with_agent(move |_| {
@@ -878,7 +878,7 @@ fn file_notice_hints_are_typed_visible_and_edge_triggered() {
     });
     harness.with_agent(move |_| {
         assert!(store.viewport_notice.get().is_none());
-        store.open_agent("b".into(), "/agent/8".into(), false);
+        store.open_agent("b".into(), "/agent/8".into());
     });
     harness.with_agent(move |_| assert!(store.viewport_notice.get().is_none()));
 }

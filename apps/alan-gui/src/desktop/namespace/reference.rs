@@ -1,5 +1,5 @@
 use super::*;
-use crate::desktop::agents_monitor::{AgentEntry, project_agents};
+use crate::desktop::agents_monitor::AgentEntry;
 
 pub(super) fn destinations_for_key(
     store: Store,
@@ -30,7 +30,7 @@ pub(super) fn destinations_for_key(
             let Some(i) = list.iter().find(|i| i.key() == k) else {
                 return Vec::new();
             };
-            let mut entries = project_agents(std::slice::from_ref(i));
+            let mut entries = store.desktop.agent_rows(std::slice::from_ref(i));
             entries.retain(|e| paths.contains(&e.agent_path));
             entries.sort_by_key(|e| {
                 origin

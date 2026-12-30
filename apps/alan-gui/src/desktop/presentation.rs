@@ -1,4 +1,4 @@
-//! A second view of an Agent reads the same canvas without taking input ownership.
+//! Each Agent tile keeps its canvas while keyboard ownership changes.
 use super::surface::owns_canvas;
 use super::*;
 use crate::{canvas, client::Snapshot, components::*, state::Link};
@@ -178,7 +178,7 @@ pub(super) fn agent_tile(store: Store, id: Id, content: View) -> View {
                         if let Some(i) = store.focused()
                             && issue().is_some()
                         {
-                            store.open_agent(i.key().to_owned(), i.snap.root_agent, false);
+                            store.open_agent(i.key().to_owned(), i.snap.root_agent);
                         }
                     }))
             },
@@ -244,7 +244,7 @@ mod tests {
                 if n == 8 {
                     store.instances.set(vec![inst.clone()]);
                 }
-                store.open_agent("boot".into(), path, false);
+                store.open_agent("boot".into(), path);
                 store.apply_batch(vec![Update::Snapshot {
                     key: "boot".into(),
                     epoch: store.instances.get()[0].focus_epoch,
