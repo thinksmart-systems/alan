@@ -18,6 +18,7 @@ fn snapshot_captures_managed_durable_and_excludes_ephemeral_and_external() {
         durable.posture = "smart".into();
         durable.snap.history = Some(crate::session_snapshot::HistoryContinuity {
             session_scope: None,
+            source_rollout_id: None,
             current_rollout_id: Some("rollout-001".into()),
             ephemeral: false,
             grant_ids: vec!["grant-a".into(), "grant-revoked".into()],
@@ -53,6 +54,7 @@ fn snapshot_captures_managed_durable_and_excludes_ephemeral_and_external() {
         external.project_dir = Some(PathBuf::from("/tmp/repo-ext"));
         external.snap.history = Some(crate::session_snapshot::HistoryContinuity {
             session_scope: None,
+            source_rollout_id: None,
             current_rollout_id: Some("rollout-ext".into()),
             ephemeral: false,
             grant_ids: Vec::new(),

@@ -19,6 +19,7 @@ pub(crate) const SNAPSHOT_VERSION: u32 = 1;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct HistoryContinuity {
     pub session_scope: Option<String>,
+    pub source_rollout_id: Option<String>,
     pub current_rollout_id: Option<String>,
     pub ephemeral: bool,
     pub grant_ids: Vec<String>,
@@ -41,6 +42,7 @@ pub(crate) fn parse_history_catalog(bytes: &[u8]) -> Option<HistoryContinuity> {
         .filter(|s| !s.is_empty());
     Some(HistoryContinuity {
         session_scope: None,
+        source_rollout_id: None,
         current_rollout_id,
         ephemeral: parsed.ephemeral,
         grant_ids: Vec::new(),
@@ -103,6 +105,9 @@ pub(crate) async fn read_history_continuity(
             .matches(&session.boot_id, agent)
             .then_some(HistoryContinuity {
                 session_scope: Some(receipt.active_project_fingerprint),
+                source_rollout_id: receipt
+                    .source_rollout_id
+                    .filter(|id| !id.trim().is_empty() && id != &receipt.current_rollout_id),
                 current_rollout_id: Some(receipt.current_rollout_id),
                 ..Default::default()
             });
@@ -438,6 +443,7 @@ mod tests {
             parse_history_catalog(durable),
             Some(HistoryContinuity {
                 session_scope: None,
+                source_rollout_id: None,
                 current_rollout_id: Some("rollout-abc-123".into()),
                 ephemeral: false,
                 grant_ids: Vec::new(),
@@ -448,6 +454,7 @@ mod tests {
             parse_history_catalog(ephemeral),
             Some(HistoryContinuity {
                 session_scope: None,
+                source_rollout_id: None,
                 current_rollout_id: None,
                 ephemeral: true,
                 grant_ids: Vec::new(),

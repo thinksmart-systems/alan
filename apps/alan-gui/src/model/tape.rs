@@ -312,6 +312,8 @@ impl TapeKind {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TapeFrame {
+    pub submission_id: Option<String>,
+    pub related: Vec<String>,
     pub input_number: Option<usize>,
     pub index: usize,
     pub kind: TapeKind,
@@ -390,6 +392,18 @@ pub fn parse_tape_frames(bytes: &[u8], limit: usize) -> Vec<TapeFrame> {
                 .filter(|_| kind == TapeKind::Checkpoint)
                 .map(str::to_string);
             TapeFrame {
+                submission_id: v["submission_id"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned),
+                related: v["related_submission_ids"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .collect(),
                 input_number: (kind == TapeKind::Input).then(|| {
                     inputs += 1;
                     inputs

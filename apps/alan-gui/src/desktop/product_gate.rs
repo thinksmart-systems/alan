@@ -616,15 +616,25 @@ pub(super) fn find_press(
     label: &str,
     index: usize,
 ) -> impl Fn(&mut nsh_ui_sdk::AgentCoreHarness) + use<> {
+    let frame = h
+        .core_mut()
+        .commit()
+        .unwrap_or_else(|| panic!("no new frame for {label}"));
+    press_in(h, &frame.items, label, index)
+}
+
+pub(super) fn press_in(
+    h: &mut nsh_ui_sdk::AgentCoreHarness,
+    items: &[nsh_core::MountItem],
+    label: &str,
+    index: usize,
+) -> impl Fn(&mut nsh_ui_sdk::AgentCoreHarness) + use<> {
     use nsh_core::{EventKind, EventPayload, MountItem};
     let core = h.core_mut();
-    let id = core
-        .commit()
-        .unwrap_or_else(|| panic!("no new frame for {label}"))
-        .items
-        .into_iter()
+    let id = items
+        .iter()
         .filter_map(|item| match item {
-            MountItem::Text { id, text, .. } if text.text == label => Some(id),
+            MountItem::Text { id, text, .. } if text.text == label => Some(*id),
             _ => None,
         })
         .nth(index)
