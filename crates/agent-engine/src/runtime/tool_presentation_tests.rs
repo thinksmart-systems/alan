@@ -31,18 +31,6 @@ fn titles_format_from_args() {
     assert!(long_title.starts_with("Bash python3 -c … print("));
     assert!(long_title.ends_with('…'));
     assert!(tool_title("mcp_custom", &json!({})).is_none());
-    assert_eq!(
-        tool_title("codemode", &json!({"code": "const x = 1; return x;"})).as_deref(),
-        Some("Codemode")
-    );
-    assert!(
-        tool_presentation(
-            "codemode",
-            &json!({"code": "return 1;"}),
-            &json!({"success": true, "value": 1})
-        )
-        .is_none()
-    );
 }
 
 #[test]

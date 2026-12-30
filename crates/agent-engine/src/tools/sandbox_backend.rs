@@ -32,7 +32,7 @@ pub(crate) use landlock_rules::collect_reified_secret_masks;
 #[cfg(target_os = "linux")]
 pub(crate) use landlock_rules::plan_landlock_fs;
 pub use landlock_rules::{LandlockFsPlan, MAX_LAYER2_SCAN_ENTRIES, plan_landlock_fs_anchored};
-pub use seatbelt::{codemode_worker_seatbelt_profile, seatbelt_profile};
+pub use seatbelt::seatbelt_profile;
 pub(crate) use seatbelt::{
     read_denylist_excluding_writable_roots, seatbelt_host_mount_exclusions,
     seatbelt_layer2_secret_read_denies, seatbelt_profile_for_loopback_proxy, seatbelt_read_only,
@@ -942,44 +942,6 @@ fn landlock_supports_network() -> bool {
 #[cfg(not(target_os = "linux"))]
 fn landlock_supports_network() -> bool {
     false
-}
-
-/// Whether zero-authority OS confinement is available for `codemode` worker subprocesses.
-pub fn codemode_confinement_available() -> bool {
-    if cfg!(target_os = "macos") {
-        seatbelt_available()
-    } else if cfg!(target_os = "linux") {
-        landlock_available()
-    } else {
-        false
-    }
-}
-
-/// Apply a fail-closed zero-authority Landlock ruleset (zero filesystem rules, all TCP denied).
-#[cfg(target_os = "linux")]
-pub fn apply_codemode_worker_landlock() -> std::io::Result<()> {
-    use landlock::{
-        ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, Ruleset, RulesetAttr,
-        RulesetStatus,
-    };
-
-    let to_io = |err| std::io::Error::other(format!("codemode landlock enforcement failed: {err}"));
-    let status = Ruleset::default()
-        .set_compatibility(CompatLevel::BestEffort)
-        .handle_access(AccessFs::from_all(ABI::V5))
-        .map_err(to_io)?
-        .handle_access(AccessNet::from_all(ABI::V4))
-        .map_err(to_io)?
-        .create()
-        .map_err(to_io)?
-        .restrict_self()
-        .map_err(to_io)?;
-    if matches!(status.ruleset, RulesetStatus::NotEnforced) {
-        return Err(std::io::Error::other(
-            "codemode landlock enforcement failed: ruleset not enforced by kernel",
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

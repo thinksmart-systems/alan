@@ -54,7 +54,6 @@ pub fn tool_title(name: &str, args: &Value) -> Option<String> {
             Some(cmd) => format!("Bash {}", bash_title_summary(cmd)),
             None => "Bash".to_string(),
         }),
-        "codemode" => Some("Codemode".to_string()),
         "grep" => args
             .get("pattern")
             .and_then(Value::as_str)

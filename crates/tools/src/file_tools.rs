@@ -118,9 +118,11 @@ impl Tool for ReadFileTool {
                 });
             }
             let ns = NamespaceFs::new(transport);
+            let ctx = ctx.clone();
             return Box::pin(async move {
                 let ns_path = Path::new(&path);
                 let bytes = ns.read_file_bytes(&path, MAX_NAMESPACE_READ_BYTES).await?;
+                ctx.record_observed_read_path(&path);
                 if is_image(ns_path) {
                     return format_image_read(ns_path, &bytes, &path);
                 }
@@ -139,14 +141,17 @@ impl Tool for ReadFileTool {
             Err(err) => return Box::pin(async move { Err(err) }),
         };
         let visible_path = ctx.visible_path(&path).to_string_lossy().to_string();
+        let ctx = ctx.clone();
 
         Box::pin(async move {
             if is_image(&path) {
                 let content = sandbox.read(&path).await?;
+                ctx.record_observed_read_path(&visible_path);
                 return format_image_read(&path, &content, &visible_path);
             }
 
             let content = sandbox.read_string(&path).await?;
+            ctx.record_observed_read_path(&visible_path);
             Ok(format_text_read(&content, &visible_path, offset, limit))
         })
     }
