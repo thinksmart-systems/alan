@@ -117,12 +117,10 @@ impl Tool for ReadFileTool {
                     ))
                 });
             }
-            let ns = NamespaceFs::new(transport);
-            let ctx = ctx.clone();
+            let ns = NamespaceFs::with_observer(transport, ctx.clone());
             return Box::pin(async move {
                 let ns_path = Path::new(&path);
                 let bytes = ns.read_file_bytes(&path, MAX_NAMESPACE_READ_BYTES).await?;
-                ctx.record_observed_read_path(&path);
                 if is_image(ns_path) {
                     return format_image_read(ns_path, &bytes, &path);
                 }

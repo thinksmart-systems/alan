@@ -3,6 +3,7 @@
 use super::sandbox::Sandbox;
 use crate::config::Config;
 use anyhow::{Context, Result};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -201,24 +202,79 @@ impl ToolExecutionBinding {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ToolExecutionObservations {
     read_paths: Vec<String>,
+    seen_paths: HashSet<String>,
+    seen_untrusted_kinds: HashSet<crate::agent_machine::TaintSourceKind>,
+    seen_evidence_prefixes: HashSet<String>,
 }
 
 impl ToolExecutionObservations {
+    const MAX_GENERAL_OBSERVED_PATHS: usize = 512;
+    const MAX_OVERFLOW_EVIDENCE_PREFIXES: usize = 1024;
+
     /// Record one canonical `alan9` namespace path actually opened, listed, read, or matched.
+    ///
+    /// General paths are deduplicated and capped at 512 entries to keep memory bounded during
+    /// large local tree walks. Once the general cap is reached, taint-relevant observations
+    /// (untrusted external mounts and `/agent` / `/actions` child evidence prefixes) are still
+    /// preserved fail-closed so broad local traversals cannot evict taint provenance.
     pub fn record_read_path(&mut self, path: impl Into<String>) {
-        const MAX_OBSERVED_PATHS: usize = 512;
         let path = path.into();
-        if path.is_empty() || self.read_paths.contains(&path) {
+        if path.is_empty() {
             return;
         }
-        if self.read_paths.len() < MAX_OBSERVED_PATHS {
-            self.read_paths.push(path);
+        let untrusted = crate::policy::classify_untrusted_mount_path(&path);
+        let evidence_prefix = child_evidence_prefix(&path);
+
+        if self.read_paths.len() < Self::MAX_GENERAL_OBSERVED_PATHS {
+            if let Some((kind, _)) = &untrusted {
+                self.seen_untrusted_kinds.insert(*kind);
+            }
+            if let Some(prefix) = &evidence_prefix {
+                self.seen_evidence_prefixes.insert(prefix.clone());
+            }
+            if self.seen_paths.insert(path.clone()) {
+                self.read_paths.push(path);
+            }
+            return;
+        }
+
+        if let Some((kind, normalized)) = untrusted
+            && self.seen_untrusted_kinds.insert(kind)
+            && self.seen_paths.insert(normalized.clone())
+        {
+            self.read_paths.push(normalized);
+        }
+        if let Some(prefix) = evidence_prefix
+            && self.seen_evidence_prefixes.len() < Self::MAX_OVERFLOW_EVIDENCE_PREFIXES
+            && self.seen_evidence_prefixes.insert(prefix.clone())
+            && self.seen_paths.insert(prefix.clone())
+        {
+            self.read_paths.push(prefix);
         }
     }
 
     /// Return recorded canonical namespace paths in observation order.
     pub fn read_paths(&self) -> &[String] {
         &self.read_paths
+    }
+}
+
+fn child_evidence_prefix(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if !trimmed.starts_with('/') {
+        return None;
+    }
+    let segments: Vec<&str> = trimmed
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    match segments.as_slice() {
+        ["agent", pid, "actions", action_id, ..] => {
+            Some(format!("/agent/{pid}/actions/{action_id}"))
+        }
+        ["agent", pid, ..] => Some(format!("/agent/{pid}")),
+        ["actions", action_id, ..] => Some(format!("/actions/{action_id}")),
+        _ => None,
     }
 }
 
@@ -699,5 +755,33 @@ mod tests {
         assert_eq!(capped.read_paths().len(), 512);
         assert_eq!(capped.read_paths()[0], "/mnt/project/file-0.rs");
         assert_eq!(capped.read_paths()[511], "/mnt/project/file-511.rs");
+
+        // After the 512 general cap fills with trusted local paths, untrusted mount reads
+        // and child-agent evidence reads must still be preserved fail-closed.
+        capped.record_read_path("/mnt/github/org/repo/issues/42");
+        capped.record_read_path("/mnt/github/org/repo/issues/43");
+        capped.record_read_path("/mnt/mcp/server/doc.json");
+        capped.record_read_path("/agent/9/actions/a1/output");
+        capped.record_read_path("/agent/9/actions/a1/output");
+        assert!(
+            capped
+                .read_paths()
+                .iter()
+                .any(|p| p == "/mnt/github/org/repo/issues/42")
+        );
+        assert!(
+            capped
+                .read_paths()
+                .iter()
+                .any(|p| p == "/mnt/mcp/server/doc.json")
+        );
+        assert!(
+            capped
+                .read_paths()
+                .iter()
+                .any(|p| p == "/agent/9/actions/a1")
+        );
+        // Same untrusted mount kind is deduplicated to keep overflow storage bounded.
+        assert_eq!(capped.read_paths().len(), 515);
     }
 }

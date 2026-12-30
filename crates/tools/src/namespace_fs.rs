@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
 use crate::exploration_gitignore::GitignoreMatcher;
+use alan_agent_engine::tools::ToolContext;
 use alan_agent_engine::tools::alan_ap::{
     ErrorCode, Fid, FileKind, InProcessTransport, OpenMode, Qid, Request, Response, Stat,
 };
@@ -92,18 +93,38 @@ pub(crate) fn resolve_namespace_path(namespace_cwd: &Path, raw: Option<&str>) ->
 #[derive(Clone)]
 pub(crate) struct NamespaceFs {
     transport: InProcessTransport,
+    observer: Option<ToolContext>,
 }
 
 impl NamespaceFs {
     pub(crate) fn new(transport: InProcessTransport) -> Self {
-        Self { transport }
+        Self {
+            transport,
+            observer: None,
+        }
+    }
+
+    pub(crate) fn with_observer(transport: InProcessTransport, observer: ToolContext) -> Self {
+        Self {
+            transport,
+            observer: Some(observer),
+        }
+    }
+
+    fn observe_read(&self, path: &str) {
+        if let Some(observer) = &self.observer {
+            observer.record_observed_read_path(path);
+        }
     }
 
     /// Inspect a namespace path without opening it.
     pub(crate) async fn stat(&self, path: &str) -> Result<Stat> {
-        self.stat_raw(path)
+        let stat = self
+            .stat_raw(path)
             .await
-            .map_err(|err| anyhow!("Failed to stat '{path}': {err}"))
+            .map_err(|err| anyhow!("Failed to stat '{path}': {err}"))?;
+        self.observe_read(path);
+        Ok(stat)
     }
 
     /// Read a regular file (`FileKind::File`) up to `max_bytes`.
@@ -143,7 +164,10 @@ impl NamespaceFs {
         let read_res = self.read_bounded_opened(fid, max_bytes).await;
         self.clunk_quietly(fid).await;
         match read_res {
-            Ok(bytes) => Ok(bytes),
+            Ok(bytes) => {
+                self.observe_read(path);
+                Ok(bytes)
+            }
             Err(ReadBoundedError::TooLarge) => {
                 bail!("File '{path}' exceeds {} byte read limit", max_bytes)
             }
@@ -363,7 +387,10 @@ impl NamespaceFs {
                 visited += 1;
 
                 let stat = match self.stat_raw(&child_path).await {
-                    Ok(stat) => stat,
+                    Ok(stat) => {
+                        self.observe_read(&child_path);
+                        stat
+                    }
                     Err(ErrorCode::NotFound | ErrorCode::NoAccess | ErrorCode::Unsupported) => {
                         continue;
                     }
@@ -652,6 +679,7 @@ impl NamespaceFs {
             Err(ReadBoundedError::TooLarge) => return Err(ErrorCode::Io),
         };
         let text = String::from_utf8(bytes).map_err(|_| ErrorCode::Io)?;
+        self.observe_read(path);
         Ok(parse_dir_names(&text, max_entries))
     }
 
