@@ -245,7 +245,15 @@ jobs:
       - name: Tag and publish Stable GitHub Release
         if: ${{ !inputs.dry_run }}
         env:
+          # Creating tags on commits that modified `.github/workflows/*` may require
+          # `workflows: write`, which GitHub forbids on default `GITHUB_TOKEN`.
+          # Keep default `github.token` for release API calls and the initial tag ref
+          # attempt so routine promotions do not trigger downstream `push: tags: [v*]`
+          # workflows; fall back to optional `RELEASE_PUBLISH_TOKEN` (`Contents: write`
+          # + `Workflows: write`) only when GitHub rejects ref creation with a
+          # `workflows` permission error (and `release.yml` also skips promoted tags).
           GH_TOKEN: ${{ github.token }}
+          RELEASE_PUBLISH_TOKEN: ${{ secrets.RELEASE_PUBLISH_TOKEN }}
           VERSION: ${{ steps.promote.outputs.version }}
           TAG: ${{ steps.promote.outputs.tag }}
           TARGET_SHA: ${{ steps.promote.outputs.target_sha }}
@@ -324,10 +332,56 @@ jobs:
             echo "error: remote tag '${TAG}' appeared before publish; refusing to overwrite" >&2
             exit 1
           fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "$TAG" "$TARGET_SHA" -m "Alan ${TAG} (promoted from ${PROMOTED_FROM})"
-          git push origin "refs/tags/${TAG}"
+          create_stable_tag() {
+            local tag_date tag_obj_resp tag_obj_err tag_obj_sha ref_err err_file
+            tag_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            err_file="$(mktemp)"
+            if ! tag_obj_resp="$(
+              jq -n \
+                --arg tag "$TAG" \
+                --arg msg "Alan ${TAG} (promoted from ${PROMOTED_FROM})" \
+                --arg obj "$TARGET_SHA" \
+                --arg date "$tag_date" \
+                '{
+                  tag: $tag,
+                  message: $msg,
+                  object: $obj,
+                  type: "commit",
+                  tagger: {
+                    name: "github-actions[bot]",
+                    email: "41898282+github-actions[bot]@users.noreply.github.com",
+                    date: $date
+                  }
+                }' | gh api --method POST "repos/$GITHUB_REPOSITORY/git/tags" --input - 2>"$err_file"
+            )"; then
+              tag_obj_err="$(cat "$err_file")"
+              rm -f "$err_file"
+              printf 'Failed to create annotated tag object for %s:\n%s\n%s\n' "$TAG" "$tag_obj_err" "$tag_obj_resp" >&2
+              return 1
+            fi
+            rm -f "$err_file"
+            tag_obj_sha="$(jq -er '.sha' <<< "$tag_obj_resp")"
+            if ref_err="$(gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/${TAG}" -f sha="$tag_obj_sha" 2>&1)"; then
+              return 0
+            fi
+            if grep -Eiq 'workflows? permission|create or update workflow' <<< "$ref_err"; then
+              if [ -n "${RELEASE_PUBLISH_TOKEN:-}" ]; then
+                if ref_err="$(GH_TOKEN="$RELEASE_PUBLISH_TOKEN" gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/${TAG}" -f sha="$tag_obj_sha" 2>&1)"; then
+                  return 0
+                fi
+                if grep -Eiq 'workflows? permission|create or update workflow' <<< "$ref_err"; then
+                  echo "error: GitHub rejected creating tag '${TAG}' at $TARGET_SHA because RELEASE_PUBLISH_TOKEN lacks 'Workflows: Read and write' (and 'Contents: Read and write') permission on $GITHUB_REPOSITORY." >&2
+                fi
+                printf 'Failed to create refs/tags/%s using RELEASE_PUBLISH_TOKEN:\n%s\n' "$TAG" "$ref_err" >&2
+                return 1
+              fi
+              echo "error: GitHub rejected creating tag '${TAG}' at $TARGET_SHA across commits touching .github/workflows/* using default GITHUB_TOKEN (which cannot hold 'workflows: write'). Configure repository secret RELEASE_PUBLISH_TOKEN (Contents: Read and write + Workflows: Read and write) and re-run Promote Beta to Stable." >&2
+            fi
+            printf 'Failed to create refs/tags/%s:\n%s\n' "$TAG" "$ref_err" >&2
+            return 1
+          }
+
+          create_stable_tag
 
           gh release edit "$TAG" --draft=false --prerelease=false --latest --target "$TARGET_SHA"
 

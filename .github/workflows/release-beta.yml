@@ -127,6 +127,9 @@ jobs:
     needs: [prepare, product]
     if: ${{ success() && needs.prepare.outputs.should_build == 'true' }}
     uses: ./.github/workflows/_release-build.yml
+    # Inherits Apple signing/notarization secrets plus optional `RELEASE_PUBLISH_TOKEN`
+    # (`Contents: write` + `Workflows: write`) for advancing rolling tag `beta` across
+    # `.github/workflows/*` changes (falls back to `github.token` when unset).
     secrets: inherit
     with:
       version: ${{ needs.prepare.outputs.version }}

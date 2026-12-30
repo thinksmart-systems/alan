@@ -18,6 +18,7 @@ const DEBOUNCE_CLI = path.join(REPO_ROOT, 'scripts', 'check-beta-debounce.mjs');
 const SCORECARD_CLI = path.join(REPO_ROOT, 'scripts', 'run-eval-scorecard.mjs');
 
 const WORKFLOW_BETA = path.join(REPO_ROOT, '.github', 'workflows', 'release-beta.yml');
+const WORKFLOW_RELEASE = path.join(REPO_ROOT, '.github', 'workflows', 'release.yml');
 const WORKFLOW_PRODUCT_GATE = path.join(REPO_ROOT, '.github', 'workflows', '_product-gate.yml');
 const WORKFLOW_RELEASE_BUILD = path.join(REPO_ROOT, '.github', 'workflows', '_release-build.yml');
 const WORKFLOW_PROMOTE = path.join(REPO_ROOT, '.github', 'workflows', 'promote-stable.yml');
@@ -450,4 +451,320 @@ test('daily-eval -> promote-stable handoff verifies exact-SHA Eval Receipt and a
   const driftReport = JSON.parse(verifyDrift.stdout);
   assert.equal(driftReport.ok, false);
   assert.ok(driftReport.errors.some((e) => e.includes('does not match expected SHA')));
+});
+
+test('rolling beta and stable tag updates fall back to optional RELEASE_PUBLISH_TOKEN via Git Refs API and release.yml skips promoted tags', (t) => {
+  const build = assertValidWorkflowYaml(WORKFLOW_RELEASE_BUILD);
+  const beta = assertValidWorkflowYaml(WORKFLOW_BETA);
+  const promote = assertValidWorkflowYaml(WORKFLOW_PROMOTE);
+  const release = assertValidWorkflowYaml(WORKFLOW_RELEASE);
+
+  // Release workflows keep default `github.token` for normal release API calls and pass
+  // optional `RELEASE_PUBLISH_TOKEN` strictly for `workflows`-permission fallback on tag refs.
+  assert.match(beta, /uses:\s*\.\/\.github\/workflows\/_release-build\.yml[\s\S]*?secrets:\s*inherit/);
+  assert.match(build, /GH_TOKEN:\s*\$\{\{\s*github\.token\s*\}\}/);
+  assert.match(build, /RELEASE_PUBLISH_TOKEN:\s*\$\{\{\s*secrets\.RELEASE_PUBLISH_TOKEN\s*\}\}/);
+  assert.doesNotMatch(build, /git push origin refs\/tags\/beta/);
+  assert.match(promote, /GH_TOKEN:\s*\$\{\{\s*github\.token\s*\}\}/);
+  assert.match(promote, /RELEASE_PUBLISH_TOKEN:\s*\$\{\{\s*secrets\.RELEASE_PUBLISH_TOKEN\s*\}\}/);
+  assert.doesNotMatch(promote, /git push origin "refs\/tags\/\$\{TAG\}"/);
+
+  // Emergency rebuild workflow must skip promoted tags before `prepare stable` and `_release-build.yml`.
+  assert.match(release, /should_build:\s*\$\{\{\s*steps\.promotion_guard\.outputs\.should_build\s*\}\}/);
+  assert.match(release, /if:\s*steps\.promotion_guard\.outputs\.should_build == 'true'/);
+  assert.match(
+    release,
+    /release:\n\s+needs:\s*prepare\n\s+if:\s*\$\{\{\s*needs\.prepare\.outputs\.should_build == 'true'\s*\}\}\n\s+uses:\s*\.\/\.github\/workflows\/_release-build\.yml/,
+  );
+
+  // Extract and execute `update_beta_tag()` from `_release-build.yml` under mocked `gh` scenarios.
+  const updateBetaFn = build.match(/update_beta_tag\(\) \{[\s\S]*?\n          \}/)?.[0];
+  assert.ok(updateBetaFn, 'expected update_beta_tag() helper in _release-build.yml');
+  const runUpdateBeta = (env) => {
+    const logFile = path.join(makeTempDir(t, 'beta-tag-log-'), 'calls.log');
+    const res = spawnSync(
+      'bash',
+      [
+        '-euo',
+        'pipefail',
+        '-c',
+        `
+        gh() {
+          printf 'TOKEN=%s CALL:%s\\n' "\${GH_TOKEN:-}" "$*" >> "$CALL_LOG"
+          if [ "$1" = "api" ] && [ "$2" = "repos/$GITHUB_REPOSITORY/git/ref/tags/beta" ]; then
+            if [ -n "\${GET_STDERR:-}" ]; then printf '%s\\n' "$GET_STDERR" >&2; fi
+            printf '%s' "$GET_BODY"
+            return "$GET_RC"
+          fi
+          if [ "$1" = "api" ] && [ "$2" = "--method" ] && { [ "$3" = "PATCH" ] || [ "$3" = "POST" ]; }; then
+            if [ "\${GH_TOKEN:-}" = "pat-token" ]; then
+              printf '%s' "$PAT_MUTATE_BODY" >&2
+              return "$PAT_MUTATE_RC"
+            fi
+            printf '%s' "$MUTATE_BODY" >&2
+            return "$MUTATE_RC"
+          fi
+          return 99
+        }
+        ${updateBetaFn}
+        update_beta_tag
+        `,
+      ],
+      {
+        env: {
+          ...CLEAN_ENV,
+          CALL_LOG: logFile,
+          GITHUB_REPOSITORY: 'thinksmart-systems/alan',
+          TARGET_SHA: '2'.repeat(40),
+          GH_TOKEN: 'default-token',
+          RELEASE_PUBLISH_TOKEN: '',
+          GET_RC: '0',
+          GET_STDERR: 'warning: simulated gh stderr notice',
+          GET_BODY: JSON.stringify({ object: { type: 'commit', sha: '1'.repeat(40) } }),
+          MUTATE_RC: '0',
+          MUTATE_BODY: '{}',
+          PAT_MUTATE_RC: '0',
+          PAT_MUTATE_BODY: '{}',
+          ...env,
+        },
+        encoding: 'utf8',
+      },
+    );
+    return { ...res, calls: fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8') : '' };
+  };
+
+  // 1. Existing beta already at TARGET_SHA -> clean no-op without PATCH (even if gh emits stderr notices)
+  const alreadyCurrent = runUpdateBeta({
+    GET_BODY: JSON.stringify({ object: { type: 'commit', sha: '2'.repeat(40) } }),
+  });
+  assert.equal(alreadyCurrent.status, 0, alreadyCurrent.stderr);
+  assert.match(alreadyCurrent.stdout, /Rolling beta tag already points to/);
+  assert.doesNotMatch(alreadyCurrent.calls, /CALL:api --method PATCH/);
+
+  // 2. Existing beta at older SHA -> force-patches refs/tags/beta using default token first
+  const advanced = runUpdateBeta({ RELEASE_PUBLISH_TOKEN: 'pat-token' });
+  assert.equal(advanced.status, 0, advanced.stderr);
+  assert.match(
+    advanced.calls,
+    /TOKEN=default-token CALL:api --method PATCH repos\/thinksmart-systems\/alan\/git\/refs\/tags\/beta -f sha=2{40} -F force=true/,
+  );
+  assert.doesNotMatch(advanced.calls, /TOKEN=pat-token/);
+
+  // 3. Missing beta tag (HTTP 404) -> creates refs/tags/beta via POST
+  const created = runUpdateBeta({ GET_RC: '1', GET_STDERR: 'gh: Not Found (HTTP 404)', GET_BODY: '' });
+  assert.equal(created.status, 0, created.stderr);
+  assert.match(
+    created.calls,
+    /TOKEN=default-token CALL:api --method POST repos\/thinksmart-systems\/alan\/git\/refs -f ref=refs\/tags\/beta -f sha=2{40}/,
+  );
+
+  // 4. Lookup fails with HTTP 500 -> fails closed without attempting POST
+  const lookupErr = runUpdateBeta({ GET_RC: '1', GET_STDERR: 'gh: Internal Server Error (HTTP 500)', GET_BODY: '' });
+  assert.notEqual(lookupErr.status, 0);
+  assert.doesNotMatch(lookupErr.calls, /CALL:api --method POST/);
+
+  // 5. GitHub rejects default token with `workflows` permission -> retries with RELEASE_PUBLISH_TOKEN and succeeds
+  const wfFallbackOk = runUpdateBeta({
+    RELEASE_PUBLISH_TOKEN: 'pat-token',
+    MUTATE_RC: '1',
+    MUTATE_BODY:
+      'gh: refusing to allow a GitHub App to create or update workflow `.github/workflows/_release-build.yml` without `workflows` permission (HTTP 422)',
+  });
+  assert.equal(wfFallbackOk.status, 0, wfFallbackOk.stderr);
+  assert.match(wfFallbackOk.calls, /TOKEN=default-token CALL:api --method PATCH/);
+  assert.match(wfFallbackOk.calls, /TOKEN=pat-token CALL:api --method PATCH/);
+
+  // 6. GitHub rejects PATCH due to missing `workflows` permission with no secret -> actionable hint
+  const wfDeniedDefault = runUpdateBeta({
+    MUTATE_RC: '1',
+    MUTATE_BODY:
+      'gh: refusing to allow a GitHub App to create or update workflow `.github/workflows/_release-build.yml` without `workflows` permission (HTTP 422)',
+  });
+  assert.notEqual(wfDeniedDefault.status, 0);
+  assert.match(wfDeniedDefault.stderr, /Configure repository secret RELEASE_PUBLISH_TOKEN/);
+  assert.match(wfDeniedDefault.stderr, /Workflows: Read and write/);
+
+  // 7. RELEASE_PUBLISH_TOKEN fallback also lacks `workflows` permission -> actionable token hint
+  const wfDeniedSecret = runUpdateBeta({
+    RELEASE_PUBLISH_TOKEN: 'pat-token',
+    MUTATE_RC: '1',
+    MUTATE_BODY:
+      'gh: refusing to allow a GitHub App to create or update workflow `.github/workflows/_release-build.yml` without `workflows` permission (HTTP 422)',
+    PAT_MUTATE_RC: '1',
+    PAT_MUTATE_BODY:
+      'gh: refusing to allow a GitHub App to create or update workflow `.github/workflows/_release-build.yml` without `workflows` permission (HTTP 422)',
+  });
+  assert.notEqual(wfDeniedSecret.status, 0);
+  assert.match(wfDeniedSecret.stderr, /RELEASE_PUBLISH_TOKEN lacks 'Workflows: Read and write'/);
+
+  // Extract and execute `create_stable_tag()` from `promote-stable.yml` under mocked `gh`.
+  const createStableFn = promote.match(/create_stable_tag\(\) \{[\s\S]*?\n          \}/)?.[0];
+  assert.ok(createStableFn, 'expected create_stable_tag() helper in promote-stable.yml');
+  const runCreateStable = (env) => {
+    const dir = makeTempDir(t, 'stable-tag-log-');
+    const logFile = path.join(dir, 'calls.log');
+    const payloadFile = path.join(dir, 'tag-payload.json');
+    const res = spawnSync(
+      'bash',
+      [
+        '-euo',
+        'pipefail',
+        '-c',
+        `
+        gh() {
+          printf 'TOKEN=%s CALL:%s\\n' "\${GH_TOKEN:-}" "$*" >> "$CALL_LOG"
+          if [ "$1" = "api" ] && [ "$3" = "POST" ] && [ "$4" = "repos/$GITHUB_REPOSITORY/git/tags" ]; then
+            cat > "$TAG_PAYLOAD_FILE"
+            printf 'warning: simulated gh stderr notice\\n' >&2
+            printf '{"sha":"%s"}' "$TAG_OBJ_SHA"
+            return 0
+          fi
+          if [ "$1" = "api" ] && [ "$3" = "POST" ] && [ "$4" = "repos/$GITHUB_REPOSITORY/git/refs" ]; then
+            if [ "\${GH_TOKEN:-}" = "pat-token" ]; then
+              printf '%s' "$PAT_REF_BODY" >&2
+              return "$PAT_REF_RC"
+            fi
+            printf '%s' "$REF_BODY" >&2
+            return "$REF_RC"
+          fi
+          return 99
+        }
+        ${createStableFn}
+        create_stable_tag
+        `,
+      ],
+      {
+        env: {
+          ...CLEAN_ENV,
+          CALL_LOG: logFile,
+          TAG_PAYLOAD_FILE: payloadFile,
+          GITHUB_REPOSITORY: 'thinksmart-systems/alan',
+          GH_TOKEN: 'default-token',
+          RELEASE_PUBLISH_TOKEN: '',
+          TAG: 'v0.1.16',
+          TARGET_SHA: '3'.repeat(40),
+          PROMOTED_FROM: '0.1.16-beta.20261230.1',
+          TAG_OBJ_SHA: '4'.repeat(40),
+          REF_RC: '0',
+          REF_BODY: '{}',
+          PAT_REF_RC: '0',
+          PAT_REF_BODY: '{}',
+          ...env,
+        },
+        encoding: 'utf8',
+      },
+    );
+    return {
+      ...res,
+      calls: fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8') : '',
+      tagPayload: fs.existsSync(payloadFile) ? JSON.parse(fs.readFileSync(payloadFile, 'utf8')) : null,
+    };
+  };
+
+  // Routine promotion succeeds with default github.token (never touches RELEASE_PUBLISH_TOKEN)
+  const stableOk = runCreateStable({ RELEASE_PUBLISH_TOKEN: 'pat-token' });
+  assert.equal(stableOk.status, 0, stableOk.stderr);
+  assert.match(stableOk.calls, /TOKEN=default-token CALL:api --method POST repos\/thinksmart-systems\/alan\/git\/tags --input -/);
+  assert.match(
+    stableOk.calls,
+    /TOKEN=default-token CALL:api --method POST repos\/thinksmart-systems\/alan\/git\/refs -f ref=refs\/tags\/v0\.1\.16 -f sha=4{40}/,
+  );
+  assert.doesNotMatch(stableOk.calls, /TOKEN=pat-token/);
+  assert.equal(stableOk.tagPayload.tag, 'v0.1.16');
+  assert.equal(stableOk.tagPayload.object, '3'.repeat(40));
+  assert.equal(stableOk.tagPayload.type, 'commit');
+  assert.equal(stableOk.tagPayload.tagger.name, 'github-actions[bot]');
+
+  // Workflows-permission error falls back to RELEASE_PUBLISH_TOKEN for POST /git/refs
+  const stableFallbackOk = runCreateStable({
+    RELEASE_PUBLISH_TOKEN: 'pat-token',
+    REF_RC: '1',
+    REF_BODY: 'gh: refusing to allow a GitHub App to create or update workflow without `workflows` permission (HTTP 422)',
+  });
+  assert.equal(stableFallbackOk.status, 0, stableFallbackOk.stderr);
+  assert.match(stableFallbackOk.calls, /TOKEN=default-token CALL:api --method POST repos\/thinksmart-systems\/alan\/git\/refs/);
+  assert.match(stableFallbackOk.calls, /TOKEN=pat-token CALL:api --method POST repos\/thinksmart-systems\/alan\/git\/refs/);
+
+  // Non-workflow error (e.g. Reference already exists) fails closed without retrying PAT
+  const stableNonWfErr = runCreateStable({
+    RELEASE_PUBLISH_TOKEN: 'pat-token',
+    REF_RC: '1',
+    REF_BODY: 'gh: Reference already exists (HTTP 422)',
+  });
+  assert.notEqual(stableNonWfErr.status, 0);
+  assert.doesNotMatch(stableNonWfErr.calls, /TOKEN=pat-token/);
+
+  // Workflows-permission error without RELEASE_PUBLISH_TOKEN emits actionable remediation
+  const stableWfDenied = runCreateStable({
+    REF_RC: '1',
+    REF_BODY: 'gh: refusing to allow a GitHub App to create or update workflow without `workflows` permission (HTTP 422)',
+  });
+  assert.notEqual(stableWfDenied.status, 0);
+  assert.match(stableWfDenied.stderr, /Configure repository secret RELEASE_PUBLISH_TOKEN/);
+
+  // End-to-end producer -> consumer check: feed the exact tag payload from `create_stable_tag()`
+  // into a real git annotated tag and verify `release.yml`'s `inspect_tag_promotion_status()`
+  // classifies promoted tags as `promoted` and human/lightweight tags as `not_promoted`.
+  const inspectTagFn = release.match(/inspect_tag_promotion_status\(\) \{[\s\S]*?\n          \}/)?.[0];
+  assert.ok(inspectTagFn, 'expected inspect_tag_promotion_status() helper in release.yml');
+  const repo = initFixtureRepo(t);
+  const headSha = git(repo, 'rev-parse', 'HEAD');
+  const tagObjInput = [
+    `object ${headSha}`,
+    `type ${stableOk.tagPayload.type}`,
+    `tag ${stableOk.tagPayload.tag}`,
+    `tagger ${stableOk.tagPayload.tagger.name} <${stableOk.tagPayload.tagger.email}> 1798302069 +0000`,
+    '',
+    stableOk.tagPayload.message,
+    '',
+  ].join('\n');
+  const createdTagSha = execFileSync('git', ['-C', repo, 'mktag'], {
+    input: tagObjInput,
+    encoding: 'utf8',
+    env: { ...CLEAN_ENV, HOME: repo, GIT_CONFIG_NOSYSTEM: '1' },
+  }).trim();
+  git(repo, 'update-ref', `refs/tags/${stableOk.tagPayload.tag}`, createdTagSha);
+  git(repo, 'tag', '-a', 'v0.1.17', '-m', 'Release v0.1.17');
+  git(repo, 'tag', 'v0.1.18');
+  const botNonPromotedSha = execFileSync('git', ['-C', repo, 'mktag'], {
+    input: [
+      `object ${headSha}`,
+      'type commit',
+      'tag v0.1.19',
+      'tagger github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com> 1798302069 +0000',
+      '',
+      'Release v0.1.19',
+      '',
+    ].join('\n'),
+    encoding: 'utf8',
+    env: { ...CLEAN_ENV, HOME: repo, GIT_CONFIG_NOSYSTEM: '1' },
+  }).trim();
+  git(repo, 'update-ref', 'refs/tags/v0.1.19', botNonPromotedSha);
+
+  const runInspect = (tag) =>
+    spawnSync('bash', ['-euo', 'pipefail', '-c', `${inspectTagFn}\ninspect_tag_promotion_status "$1"`, '_', tag], {
+      cwd: repo,
+      env: { ...CLEAN_ENV, HOME: repo, GIT_CONFIG_NOSYSTEM: '1' },
+      encoding: 'utf8',
+    });
+
+  const promotedCheck = runInspect('v0.1.16');
+  assert.equal(promotedCheck.status, 0, promotedCheck.stderr);
+  assert.equal(promotedCheck.stdout.trim(), 'promoted');
+
+  const humanAnnotated = runInspect('v0.1.17');
+  assert.equal(humanAnnotated.status, 0, humanAnnotated.stderr);
+  assert.equal(humanAnnotated.stdout.trim(), 'not_promoted');
+
+  const lightweight = runInspect('v0.1.18');
+  assert.equal(lightweight.status, 0, lightweight.stderr);
+  assert.equal(lightweight.stdout.trim(), 'not_promoted');
+
+  const botNonPromoted = runInspect('v0.1.19');
+  assert.equal(botNonPromoted.status, 0, botNonPromoted.stderr);
+  assert.equal(botNonPromoted.stdout.trim(), 'not_promoted');
+
+  // Missing ref with no origin remote must fail closed (non-zero) instead of silently rebuilding.
+  const missingTag = runInspect('v0.1.99');
+  assert.notEqual(missingTag.status, 0);
 });
