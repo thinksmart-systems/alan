@@ -19,7 +19,7 @@ pub(super) struct Input {
     unknown: bool,
 }
 
-const LIMIT: usize = 128;
+pub(super) const LIMIT: usize = 128;
 
 pub(super) fn capture(rows: &[AgentEntry]) -> Vec<Input> {
     if rows.len() > LIMIT {
@@ -47,50 +47,72 @@ pub(super) fn capture(rows: &[AgentEntry]) -> Vec<Input> {
 pub(in crate::desktop) fn entries(store: Store) -> Vec<AgentEntry> {
     let active = store.desktop.monitor_rules.with(|b| b.rules.active);
     store.instances.with(|list| {
-        let mut rows = store.desktop.agent_rows(list);
-        if rows.len() > LIMIT
-            || list.iter().filter(|i| i.link == Link::Live).any(|i| {
-                !i.snap_current()
-                    || !i.snap.census_complete
-                    || i.snap.child_issue.is_some()
-                    || !crate::activity::fresh(i.snap.observed)
-            })
+        let mut rows = observations(store, list);
+        let rule = Rule::from_active(active);
+        if active
+            && let Some(plan) =
+                method::Plan::build(&rows, |_| Some(()), |row| rule.evaluate(Fact::capture(row)))
         {
-            return rows;
-        }
-        for row in &mut rows {
-            let Some(inst) = list
-                .iter()
-                .find(|i| i.link == Link::Live && i.key() == row.instance_key)
-            else {
-                continue;
-            };
-            let snap = &inst.snap;
-            let obs = if snap.agent == row.agent_path {
-                snap.continuity.as_ref()
-            } else if crate::activity::fresh(snap.peers_observed) {
-                snap.peers
-                    .iter()
-                    .find(|p| p.path == row.agent_path)
-                    .and_then(|p| p.continuity.as_ref())
-            } else {
-                None
-            };
-            row.effects = obs
-                .and_then(|o| o.effects(crate::worker::HEARTBEAT * 3))
-                .cloned();
-        }
-        if active && rows.iter().all(|row| row.effects.is_some()) {
+            plan.apply(&mut rows);
             for row in &mut rows {
-                row.personal = true
+                row.personal = true;
             }
-            rows.sort_by(|a, b| a.order_against(b).0);
         }
         rows
     })
 }
 
-fn persist(store: Store, base: &Book, change: Change, snapshot: Option<&OrderInspection>) {
+fn observations(store: Store, list: &[crate::state::Instance]) -> Vec<AgentEntry> {
+    let mut rows = store.desktop.agent_rows(list);
+    if rows.len() > LIMIT
+        || list
+            .iter()
+            .filter(|i| i.link == Link::Live)
+            .any(|i| !available(i))
+    {
+        return rows;
+    }
+    for row in &mut rows {
+        if let Some(inst) = list
+            .iter()
+            .find(|i| i.link == Link::Live && i.key() == row.instance_key)
+        {
+            observe(row, inst);
+        }
+    }
+    rows
+}
+
+pub(super) fn available(i: &crate::state::Instance) -> bool {
+    i.snap_current()
+        && i.snap.census_complete
+        && i.snap.child_issue.is_none()
+        && crate::activity::fresh(i.snap.observed)
+}
+
+pub(super) fn observe(row: &mut AgentEntry, inst: &crate::state::Instance) {
+    let snap = &inst.snap;
+    let obs = if snap.agent == row.agent_path {
+        snap.continuity.as_ref()
+    } else if crate::activity::fresh(snap.peers_observed) {
+        snap.peers
+            .iter()
+            .find(|p| p.path == row.agent_path)
+            .and_then(|p| p.continuity.as_ref())
+    } else {
+        None
+    };
+    row.effects = obs
+        .and_then(|o| o.effects(crate::worker::HEARTBEAT * 3))
+        .cloned();
+}
+
+pub(super) fn persist(
+    store: Store,
+    base: &Book,
+    change: Change,
+    snapshot: Option<&OrderInspection>,
+) {
     let book = store.desktop.monitor_rules;
     if !book.with_untracked(|b| b == base)
         || snapshot.is_some_and(|s| {
@@ -137,6 +159,11 @@ pub(in crate::desktop::island) fn binding(store: Store, rows: Memo<Vec<AgentEntr
         } else {
             "Built-in · missing evidence"
         };
+        let label = if rules.quick == method::Binding::Follow {
+            format!("{label} · Quick Open follows")
+        } else {
+            label.to_owned()
+        };
         row()
             .items_center()
             .gap(px(5.))
@@ -150,7 +177,7 @@ pub(in crate::desktop::island) fn binding(store: Store, rows: Memo<Vec<AgentEntr
     }))
 }
 
-fn name(personal: bool) -> &'static str {
+pub(super) fn name(personal: bool) -> &'static str {
     if personal {
         "Unknown first"
     } else {
@@ -184,12 +211,16 @@ impl OrderInspection {
             let personal = choice.get();
             let mut body = column()
                 .gap(px(6.))
-                .child(small("All rows · this device’s Monitor only"));
+                .child(small(if rules.quick == method::Binding::Follow {
+                    "This device · Quick Open follows accepted changes"
+                } else {
+                    "All rows · this device’s Monitor only"
+                }));
             if snapshot.frame.is_empty() || snapshot.frame.iter().any(|r| r.effects.is_none()) {
                 return body.child(caption("Built-in order kept. Need recent, complete Tool effects for every row and at most 128 rows."));
             }
             let mut order: Vec<_> = (0..snapshot.frame.len()).collect();
-            order.sort_by_key(|&i| !promote(personal, snapshot.frame[i].unknown));
+            order.sort_by_key(|&i| Rule::from_active(personal).key(snapshot.frame[i].unknown));
             let failures = rules.failures(personal);
             let current = rows.with(|r| snapshot.current(r));
             let control = |label: &'static str, change: Change| {

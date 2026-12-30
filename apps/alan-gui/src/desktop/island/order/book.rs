@@ -1,6 +1,6 @@
-//! Only the two unknown flags in built-in order and the user's desired winner
-//! survive a visit. Never serialize an AgentEntry or infer a preference.
-use super::{ORDER_REVISION, promote};
+//! Store rule parameters, binding choices and consented examples only.
+//! The evaluator digest covers pinned and forked choices too.
+use super::{ORDER_REVISION, Rule, method::Binding};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -17,8 +17,8 @@ pub(super) struct Example {
 
 impl Example {
     fn passes(self, personal: bool) -> bool {
-        let [a, b] = self.unknown.map(|u| promote(personal, u));
-        (!a && b) == self.reverse
+        let [a, b] = self.unknown.map(|u| Rule::from_active(personal).key(u));
+        (a > b) == self.reverse
     }
 }
 
@@ -30,6 +30,10 @@ pub(super) struct Rules {
     pub active: bool,
     pub prior: Option<bool>,
     pub saved: Option<bool>,
+    #[serde(default)]
+    pub quick: Binding<Rule>,
+    #[serde(default)]
+    pub previous_quick: Option<Binding<Rule>>,
     pub examples: Vec<Example>,
 }
 
@@ -41,6 +45,8 @@ impl Default for Rules {
             active: false,
             prior: None,
             saved: None,
+            quick: Binding::Off,
+            previous_quick: None,
             examples: vec![],
         }
     }
@@ -53,6 +59,8 @@ pub(super) enum Change {
     Save(bool),
     Use(bool),
     Undo,
+    Bind(Binding<Rule>),
+    UndoBinding,
 }
 
 impl Rules {
@@ -75,6 +83,11 @@ impl Rules {
                 self.prior = Some(self.active);
                 self.active = v;
             }
+            Change::Bind(binding) if binding != self.quick => {
+                self.previous_quick = Some(self.quick);
+                self.quick = binding;
+            }
+            Change::UndoBinding => self.quick = self.previous_quick.take()?,
             Change::Undo => self.active = self.prior.take()?,
             _ => return None,
         }
@@ -140,6 +153,9 @@ impl Book {
             return None;
         }
         let bytes = serde_json::to_vec(&next.rules).ok()?;
+        if bytes.len() > 4096 {
+            return None;
+        }
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?
