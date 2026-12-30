@@ -1,0 +1,69 @@
+// AlanOS default niri compositor configuration (ADR-0076, Step 2).
+// Continuous horizontal tiling layout with multi-process isolation between
+// niri (Layer 1 compositor), /mnt/sys/* FileServers (Layer 2), and alan-gui (Layer 3).
+
+input {
+    keyboard {
+        xkb {
+        }
+    }
+
+    touchpad {
+        tap
+        natural-scroll
+    }
+}
+
+layout {
+    gaps 12
+    center-focused-column "never"
+
+    preset-column-widths {
+        proportion 0.33333
+        proportion 0.5
+        proportion 0.66667
+    }
+
+    default-column-width {
+        proportion 0.5
+    }
+}
+
+environment {
+    XDG_CURRENT_DESKTOP "AlanOS:niri"
+    XDG_SESSION_TYPE "wayland"
+    GDK_BACKEND "wayland"
+}
+
+hotkey-overlay {
+    skip-at-startup
+}
+
+// Export compositor session environment to systemd --user and launch isolated
+// AlanOS FileServers and desktop shell units without coupling niri's lifecycle to alan-gui.
+spawn-at-startup "/usr/bin/bash" "-lc" "systemctl --user import-environment WAYLAND_DISPLAY NIRI_SOCKET XDG_CURRENT_DESKTOP XDG_SESSION_TYPE && (command -v dbus-update-activation-environment >/dev/null 2>&1 && dbus-update-activation-environment --systemd WAYLAND_DISPLAY NIRI_SOCKET XDG_CURRENT_DESKTOP XDG_SESSION_TYPE || true) && systemctl --user start --no-block alan-sys-compositor.service alan-sys-host.service alan-gui.service"
+
+binds {
+    // Launch an independent POSIX/VT terminal (alan-gui never embeds a PTY).
+    Mod+Return { spawn "foot"; }
+
+    // Continuous horizontal strip navigation.
+    Mod+Left  { focus-column-left; }
+    Mod+Right { focus-column-right; }
+    Mod+H     { focus-column-left; }
+    Mod+L     { focus-column-right; }
+    Mod+Up    { focus-window-up; }
+    Mod+Down  { focus-window-down; }
+    Mod+K     { focus-window-up; }
+    Mod+J     { focus-window-down; }
+
+    Mod+Ctrl+Left  { move-column-left; }
+    Mod+Ctrl+Right { move-column-right; }
+    Mod+R          { switch-preset-column-width; }
+    Mod+F          { maximize-column; }
+    Mod+Q          { close-window; }
+
+    // Restart alan-gui independently while preserving niri, terminals, and running Workstreams.
+    Mod+Shift+R { spawn "systemctl" "--user" "restart" "alan-gui.service"; }
+    Mod+Shift+E { quit; }
+}

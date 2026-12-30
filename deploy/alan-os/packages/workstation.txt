@@ -1,0 +1,35 @@
+# AlanOS shared base package manifest (SSOT for both fedora-bootc and Fedora Minimal / Asahi Minimal).
+# Installed for both `alan-os-workstation` (headless) and `alan-os-desktop` SKUs.
+
+# Storage, CoW snapshots (FICLONE), disk encryption, and TPM2 tooling
+btrfs-progs
+cryptsetup
+tpm2-tools
+tpm2-tss
+
+# ExecutionArena virtualization, rootless containers, and OS confinement
+libkrun
+qemu-kvm-core
+podman
+bubblewrap
+slirp4netns
+fuse-overlayfs
+shadow-utils
+
+# System-host domain backing services (/mnt/sys/{audio,net,power})
+NetworkManager
+upower
+power-profiles-daemon
+pipewire
+wireplumber
+dbus-broker
+
+# Core runtime, remote access, and verification utilities
+ca-certificates
+curl
+git
+jq
+openssh-server
+tar
+util-linux
+xz

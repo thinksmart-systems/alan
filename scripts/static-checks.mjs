@@ -11,6 +11,7 @@ const checks = [
   ['openspec-surface', 'bash', 'scripts/check-openspec-current-surfaces.sh'],
 ];
 const requiredScriptTests = [
+  'test_alan_os_deploy.mjs',
   'test_blind_review.mjs',
   'test_ci_workflow_guards.mjs',
   'test_install_dev.mjs',

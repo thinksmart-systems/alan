@@ -93,11 +93,11 @@ level.
   publishing it to a same-UID enumerable Secret Service collection
 
 ### Requirement: Immutable dual-SKU images separate OS updates from Quartermaster packages
-AlanOS SHALL build both `alan-os-workstation` (headless) and `alan-os-desktop`
-(compositor + `alan-gui`) from a shared immutable `bootc` base with Btrfs
-(`FICLONE`), KVM/`libkrun`, Landlock, and `LUKS2 + TPM2` disk protection. OS
-root updates SHALL remain separate from Quartermaster (`q`) capability packages
-and `.nshpkg` Live Apps.
+AlanOS SHALL build `alan-os-workstation` (headless) and `alan-os-desktop`
+(compositor + `alan-gui`) from one shared assembly pipeline reused across
+`fedora-bootc` (`--mode image`) and Fedora Minimal / M1 Pro Asahi hosts
+(`--mode host`), separating OS updates from Quartermaster (`q`) and `.nshpkg`
+packages.
 
 #### Scenario: Default AlanOS Workstation mount uses structural allowlisting
 - **WHEN** `alan-os-desktop` boots a fresh user profile with default settings
@@ -105,3 +105,35 @@ and `.nshpkg` Live Apps.
   (`~/Projects`, `~/Documents`, `~/Notes`) rather than all of `$HOME`
 - **AND** expanding `/mnt/workstation` to `$HOME` keeps the full Linux Layer 1
   Secret Guard exclusions active
+
+#### Scenario: Shared assembly reuses manifests and preserves Asahi boot stack without baking keys
+- **WHEN** `assemble-alan-os.sh` runs in `--mode image` from `Containerfile`
+  or in `--mode host` on Fedora Minimal / Apple Silicon M1 Pro Fedora Asahi
+  Minimal
+- **THEN** both paths consume the same `packages/{workstation,desktop}.txt`
+  manifests and `rootfs/` systemd units with zero duplication
+- **AND** `--mode image` never bakes a static `secrets.key` into container
+  layers
+- **AND** `--mode host` on Fedora Asahi preserves `asahi-*`, `m1n1`, and
+  `u-boot` kernel/bootloader packages untouched
+
+#### Scenario: Enrollment fails closed on missing required TPM2 and discloses No-TPM2 SessionEnvelope truthfully
+- **WHEN** `enroll-disk-and-creds.sh` runs with `--tpm2-mode required` on a
+  host lacking `/dev/tpmrm0`
+- **THEN** enrollment fails closed without downgrading from `HardwareSealed`
+- **WHEN** enrollment runs with `--tpm2-mode disabled` (or `auto` without
+  `/dev/tpmrm0`, such as Apple Silicon M1 Pro)
+- **THEN** it retains the LUKS2 passphrase plus mandatory `--recovery-key` slot,
+  generates a host-local `0600` `>=32`-byte key file, configures
+  `ALAN_CREDENTIAL_BACKEND=envelope` and
+  `ALAN_OS_TPM2_POSTURE=absent_session_envelope` (`SessionEnvelope`), never
+  fakes `HardwareSealed`, and never falls back to `org.freedesktop.secrets`
+
+#### Scenario: Optional 16K-page verification reports hardware capability truthfully
+- **WHEN** `verify-host.sh --check-16k-pages --json` inspects a host or staged
+  root
+- **THEN** it checks `PAGESIZE=16384`, GTK4/`memfd` SHM readiness, and
+  `alan-gui.service` restart isolation without killing the active session
+- **AND** the 16K-host `libkrun`/KVM probe emits `PASS`, `SKIP`, or
+  `UNSUPPORTED_16K_KVM` truthfully without claiming unverified 16K microVM
+  support

@@ -1,0 +1,168 @@
+# AlanOS Distribution & Host Assembly (`ADR-0076`)
+
+Single-source-of-truth deployment artifacts for **AlanOS Linux Edition** across
+two immutable `fedora-bootc` SKUs (`alan-os-workstation` and `alan-os-desktop`)
+and live Fedora Minimal / Apple Silicon M1 Pro Fedora Asahi Minimal hosts.
+
+## Single-Source Layout
+
+| Path | Role |
+| --- | --- |
+| `packages/workstation.txt` | Shared base RPM manifest (Btrfs, LUKS2/TPM2, `libkrun`, KVM, `podman`, `bubblewrap`, NetworkManager, UPower, PipeWire/WirePlumber) |
+| `packages/desktop.txt` | Desktop SKU overlay (`greetd`, `tuigreet`, `niri`, `gtk4`, `wl-clipboard`, portals, `foot`) |
+| `rootfs/usr/lib/systemd/system/alan-workstation.service` | Headless remote `alan host serve` service (`0700` dirs, optional `/etc/alan-os/credential.env`) |
+| `rootfs/usr/lib/systemd/user/alan-sys-compositor.service` | Compositor fault-domain FileServer (`alan __fileserver-sys-compositor --privileged-shell`) |
+| `rootfs/usr/lib/systemd/user/alan-sys-host.service` | System-host fault-domain FileServer (`alan __fileserver-sys-host --privileged-shell`) |
+| `rootfs/usr/lib/systemd/user/alan-gui.service` | Isolated desktop shell (`Restart=on-failure`; restarting `alan-gui` preserves `niri` & windows) |
+| `rootfs/etc/greetd/config.toml` & `rootfs/etc/alan-os/niri/config.kdl` | `greetd` + continuous horizontal tiling `niri` session exporting `WAYLAND_DISPLAY`/`NIRI_SOCKET` to `systemd --user` |
+| `rootfs/etc/alan-os/workstation-defaults.toml` | Allowlisted default `/mnt/workstation` roots (`~/Projects`, `~/Documents`, `~/Notes`; never full `$HOME`) |
+| `rootfs/usr/lib/tmpfiles.d/alan-os.conf` & `sysusers.d/alan-os.conf` | `0700` Host state directories and non-root `alan` system account |
+| `rootfs/usr/libexec/alan-os/enroll-disk-and-creds.sh` | Fail-closed LUKS2 + TPM2 (`HardwareSealed`) vs No-TPM2 (`SessionEnvelope`) enrollment helper |
+| `assemble-alan-os.sh` | Idempotent assembler executed verbatim by `Containerfile` (`--mode image`) and live hosts (`--mode host`) |
+| `Containerfile` | Multi-stage `fedora-bootc` image (`base` -> `alan-os-workstation` -> `alan-os-desktop`) |
+| `verify-host.sh` | Read-only host & staged-root verifier (`--json`, `--allow-no-tpm2`, `--check-16k-pages`) |
+
+OS updates (`bootc`) remain strictly separated from Quartermaster (`q`)
+capability packages and `.nshpkg` Live Apps.
+
+## 1. Dual-SKU `fedora-bootc` Build, Switch & Rollback
+
+Place prebuilt Linux `alan` (and `alan-gui` for desktop) binaries under
+`deploy/alan-os/bin/` (ignored by git) if bundling binaries into the image, then
+build either target from the `deploy/alan-os` build context:
+
+```bash
+# Headless workstation SKU
+podman build -f deploy/alan-os/Containerfile \
+  --target alan-os-workstation \
+  -t ghcr.io/thinksmart-systems/alan-os-workstation:latest \
+  deploy/alan-os
+
+# Desktop SKU (greetd + niri + alan-gui + /mnt/sys/*)
+podman build -f deploy/alan-os/Containerfile \
+  --target alan-os-desktop \
+  -t ghcr.io/thinksmart-systems/alan-os-desktop:latest \
+  deploy/alan-os
+```
+
+> **Security invariant:** `--mode image` never bakes a static `secrets.key` into
+> container layers. Host credentials are enrolled on first boot via
+> `/usr/libexec/alan-os/enroll-disk-and-creds.sh`.
+
+Switch an existing `bootc` machine between SKUs or roll back atomically:
+
+```bash
+sudo bootc switch ghcr.io/thinksmart-systems/alan-os-desktop:latest
+sudo systemctl reboot
+
+# Atomic A/B rollback to the previous deployment:
+sudo bootc rollback
+sudo systemctl reboot
+```
+
+## 2. Live Fedora Minimal & Apple Silicon M1 Pro (Fedora Asahi Minimal)
+
+The exact same `assemble-alan-os.sh` script turns an existing Fedora Minimal or
+Fedora Asahi Minimal (`aarch64`, 16K pages) installation into AlanOS without
+duplicating unit files or package manifests:
+
+```bash
+# Apple Silicon M1 Pro (Fedora Asahi Minimal, No-TPM2 SessionEnvelope)
+sudo deploy/alan-os/assemble-alan-os.sh \
+  --sku desktop \
+  --mode host \
+  --tpm2 disabled \
+  --local-alan-bin /path/to/alan \
+  --local-alan-gui-bin /path/to/alan-gui
+```
+
+In `--mode host`, `assemble-alan-os.sh` detects Apple Silicon Asahi systems
+(`asahi-*`, `/boot/efi/m1n1`, `/boot/dtb/apple`) and excludes
+`kernel*,asahi-*,m1n1*,uboot-*,u-boot*` from `dnf` so the Asahi kernel and
+bootloader stack remain untouched.
+
+## 3. TPM2 vs No-TPM2 Enrollment Posture
+
+Run `/usr/libexec/alan-os/enroll-disk-and-creds.sh` on the target host (pass
+`--dry-run` first to inspect the plan without modifying LUKS slots or files):
+
+### Hardware TPM2 Present (`HardwareSealed`)
+
+```bash
+sudo /usr/libexec/alan-os/enroll-disk-and-creds.sh \
+  --tpm2-mode required \
+  --luks-device /dev/nvme0n1p3
+```
+
+- Fails closed if `/dev/tpmrm0` is missing.
+- Enrolls a mandatory LUKS2 `--recovery-key` slot followed by
+  `--tpm2-device=auto --tpm2-pcrs=7`.
+- Writes `/etc/alan-os/credential.env` with:
+  - `ALAN_CREDENTIAL_BACKEND=systemd-creds`
+  - `ALAN_SYSTEMD_CREDS_KEY_MODE=tpm2`
+  - `ALAN_OS_TPM2_POSTURE=tpm2_hardware_sealed`
+- Creates no static `secrets.key`.
+- Confirm with `alan doctor --json`:
+  `backend_id="systemd_creds"`, `trust_level="hardware_sealed"`.
+
+### No-TPM2 Hardware (e.g. Apple Silicon M1 Pro / Asahi — `SessionEnvelope`)
+
+```bash
+# System-wide LUKS2 recovery slot + workstation host enrollment:
+sudo /usr/libexec/alan-os/enroll-disk-and-creds.sh \
+  --tpm2-mode disabled \
+  --luks-device /dev/nvme0n1p5
+
+# Per-user desktop session key (owned 0600 by your desktop UID; loaded via
+# EnvironmentFile=-%E/alan-os/credential.env in alan-gui.service):
+/usr/libexec/alan-os/enroll-disk-and-creds.sh \
+  --tpm2-mode disabled \
+  --credential-env "$HOME/.config/alan-os/credential.env" \
+  --key-file "$HOME/.config/alan-os/secrets.key"
+```
+
+- Keeps the LUKS2 passphrase slot and enrolls a mandatory `--recovery-key` slot.
+- Generates a host-local `0600` `>=32`-byte random key file (idempotently
+  preserving an existing valid key on re-runs; never baked into container images).
+- Writes `/etc/alan-os/credential.env` with:
+  - `ALAN_CREDENTIAL_BACKEND=envelope`
+  - `ALAN_CREDENTIAL_KEY_FILE=/var/lib/alan/credentials/secrets.key`
+  - `ALAN_OS_TPM2_POSTURE=absent_session_envelope`
+- **Never** fakes `HardwareSealed` and **never** falls back to shared
+  `org.freedesktop.secrets`.
+- Confirm with `alan doctor --json`:
+  `backend_id="secrets_enc"`, `trust_level="session_envelope"`,
+  `shared_with_same_uid_session=false`.
+
+## 4. Verification & Optional 16K-Page M1 Pro Checklist
+
+Run the read-only verifier after boot or assembly:
+
+```bash
+# Standard TPM2 workstation or desktop host
+/usr/libexec/alan-os/verify-host.sh --expect-sku desktop --json
+
+# Apple Silicon M1 Pro / Fedora Asahi Minimal (No-TPM2 + 16K-page probes)
+/usr/libexec/alan-os/verify-host.sh \
+  --expect-sku desktop \
+  --allow-no-tpm2 \
+  --check-16k-pages \
+  --json
+```
+
+Optional M1 Pro real-hardware checklist:
+
+1. **Page size**: confirm `pagesize_16k` reports `PASS` (`pagesize=16384`).
+2. **GTK4 / `memfd` SHM**: confirm `gtk4_memfd_shm_16k` reports `PASS` and
+   `alan-gui` renders without 4K-page SHM alignment errors.
+3. **Isolated shell restart**: open `foot` under `niri`, run
+   `systemctl --user restart alan-gui.service`, and verify `niri`, `foot`, and
+   active Workstreams remain alive (`alan_gui_restart_survival` reports `PASS`).
+4. **Truthful `libkrun` / KVM 16K posture**: inspect `libkrun_kvm_16k` — expect
+   `PASS` only when 16K-host KVM + `libkrun` is verified live, `SKIP` on 4K
+   hosts, or `UNSUPPORTED_16K_KVM` when falling back to rootless
+   `podman`/`bubblewrap` arenas.
+5. **Credential & `/mnt/workstation` boundaries**: confirm `alan doctor --json`
+   reports `session_envelope` (never `hardware_sealed` or
+   `shared_session_keyring`) and `/etc/alan-os/workstation-defaults.toml`
+   restricts default roots to `~/Projects`, `~/Documents`, and `~/Notes`.

@@ -1,0 +1,2 @@
+# Optional local prebuilt binaries copied before `podman build` (never commit).
+/bin/

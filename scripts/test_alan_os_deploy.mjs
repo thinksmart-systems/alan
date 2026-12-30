@@ -1,0 +1,710 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const deployDir = path.join(repoRoot, 'deploy', 'alan-os');
+const assembleScript = path.join(deployDir, 'assemble-alan-os.sh');
+const verifyScript = path.join(deployDir, 'verify-host.sh');
+const enrollScript = path.join(
+  deployDir,
+  'rootfs',
+  'usr',
+  'libexec',
+  'alan-os',
+  'enroll-disk-and-creds.sh',
+);
+const containerfilePath = path.join(deployDir, 'Containerfile');
+
+function readText(relPath) {
+  return fs.readFileSync(path.join(deployDir, relPath), 'utf8');
+}
+
+function parseManifest(relPath) {
+  return readText(relPath)
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith('#'));
+}
+
+function makeTmpDir(t, prefix) {
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function makeFakeBin(dir, name, body) {
+  const binPath = path.join(dir, name);
+  fs.writeFileSync(binPath, body, { mode: 0o755 });
+  return binPath;
+}
+
+function makeMockAlanDoctor(dir, name, { backendId, trustLevel, encrypted = true, shared = false }) {
+  const payload = JSON.stringify({
+    healthy: true,
+    environment: {
+      credential_backend: {
+        backend_id: backendId,
+        trust_level: trustLevel,
+        disclosure: 'mock disclosure',
+        encrypted_at_rest: encrypted,
+        shared_with_same_uid_session: shared,
+      },
+    },
+  });
+  return makeFakeBin(
+    dir,
+    name,
+    `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "doctor" && "\${2:-}" == "--json" ]]; then
+  printf '%s\\n' ${JSON.stringify(payload)}
+  exit 0
+fi
+printf 'mock alan: %s\\n' "$*"
+`,
+  );
+}
+
+function runBash(scriptPath, args, extraEnv = {}) {
+  return spawnSync('bash', [scriptPath, ...args], {
+    cwd: repoRoot,
+    env: { ...process.env, ...extraEnv },
+    encoding: 'utf8',
+  });
+}
+
+function findFilesNamed(rootDir, targetName) {
+  const hits = [];
+  function walk(dir) {
+    if (!fs.existsSync(dir)) return;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.name === targetName) hits.push(full);
+      if (entry.isDirectory() && !entry.isSymbolicLink()) walk(full);
+    }
+  }
+  walk(rootDir);
+  return hits;
+}
+
+test('all AlanOS bash scripts pass bash -n and have executable permissions', () => {
+  for (const script of [assembleScript, verifyScript, enrollScript]) {
+    const stat = fs.statSync(script);
+    assert.notEqual(stat.mode & 0o111, 0, `${script} must be executable`);
+    const content = fs.readFileSync(script, 'utf8');
+    assert.ok(content.startsWith('#!/usr/bin/env bash\n'), `${script} must use env bash shebang`);
+    assert.match(content, /^set -euo pipefail$/m, `${script} must enable set -euo pipefail`);
+
+    const syntax = spawnSync('bash', ['-n', script], { encoding: 'utf8' });
+    assert.equal(syntax.status, 0, `bash -n failed for ${script}:\n${syntax.stderr}`);
+  }
+});
+
+test('SSOT manifests, Containerfile stages, systemd units, niri config, and workstation defaults satisfy ADR-0076 invariants', () => {
+  const wsPkgs = parseManifest('packages/workstation.txt');
+  const desktopPkgs = parseManifest('packages/desktop.txt');
+
+  for (const required of [
+    'btrfs-progs',
+    'cryptsetup',
+    'libkrun',
+    'qemu-kvm-core',
+    'podman',
+    'bubblewrap',
+    'NetworkManager',
+    'upower',
+    'power-profiles-daemon',
+    'pipewire',
+    'wireplumber',
+  ]) {
+    assert.ok(wsPkgs.includes(required), `workstation.txt missing required package: ${required}`);
+  }
+
+  for (const required of ['greetd', 'niri', 'gtk4', 'wl-clipboard']) {
+    assert.ok(desktopPkgs.includes(required), `desktop.txt missing required package: ${required}`);
+  }
+
+  const wsSet = new Set(wsPkgs);
+  const overlap = desktopPkgs.filter((pkg) => wsSet.has(pkg));
+  assert.deepEqual(overlap, [], `desktop.txt must not duplicate workstation.txt packages: ${overlap.join(', ')}`);
+
+  // Containerfile must define base -> alan-os-workstation -> alan-os-desktop and reuse assemble-alan-os.sh --mode image
+  const containerfile = fs.readFileSync(containerfilePath, 'utf8');
+  assert.match(containerfile, /^FROM \$\{FEDORA_BOOTC_IMAGE\} AS base$/m);
+  assert.match(containerfile, /^FROM base AS alan-os-workstation$/m);
+  assert.match(containerfile, /^FROM alan-os-workstation AS alan-os-desktop$/m);
+  assert.match(containerfile, /assemble-alan-os\.sh[\s\S]*--sku workstation[\s\S]*--mode image/);
+  assert.match(containerfile, /assemble-alan-os\.sh[\s\S]*--sku desktop[\s\S]*--mode image/);
+  assert.match(containerfile, /test ! -e \/var\/lib\/alan\/credentials\/secrets\.key/);
+  assert.match(containerfile, /bootc container lint/);
+  // Zero duplicated units or package installs inside Containerfile
+  assert.doesNotMatch(containerfile, /\[Unit\]|\[Service\]|\bdnf\s+install\b/);
+
+  // Unit & config contracts
+  const wsService = readText('rootfs/usr/lib/systemd/system/alan-workstation.service');
+  assert.match(wsService, /ExecStart=\/usr\/bin\/alan host serve --remote --no-stdin-eof --no-auto-mount/);
+  assert.match(wsService, /EnvironmentFile=-\/etc\/alan-os\/credential\.env/);
+  assert.match(wsService, /RuntimeDirectoryMode=0700/);
+  assert.match(wsService, /StateDirectoryMode=0700/);
+
+  const compService = readText('rootfs/usr/lib/systemd/user/alan-sys-compositor.service');
+  assert.match(compService, /ExecStart=\/usr\/bin\/alan __fileserver-sys-compositor --privileged-shell/);
+
+  const hostService = readText('rootfs/usr/lib/systemd/user/alan-sys-host.service');
+  assert.match(hostService, /ExecStart=\/usr\/bin\/alan __fileserver-sys-host --privileged-shell/);
+
+  const guiService = readText('rootfs/usr/lib/systemd/user/alan-gui.service');
+  assert.match(guiService, /ExecStart=\/usr\/bin\/alan-gui/);
+  assert.match(guiService, /Restart=on-failure/);
+
+  const niriConfig = readText('rootfs/etc/alan-os/niri/config.kdl');
+  assert.match(niriConfig, /WAYLAND_DISPLAY/);
+  assert.match(niriConfig, /NIRI_SOCKET/);
+  assert.match(niriConfig, /systemctl --user import-environment/);
+  assert.match(niriConfig, /alan-sys-compositor\.service/);
+  assert.match(niriConfig, /alan-sys-host\.service/);
+  assert.match(niriConfig, /alan-gui\.service/);
+
+  const defaultsToml = readText('rootfs/etc/alan-os/workstation-defaults.toml');
+  assert.match(defaultsToml, /allow_full_home_by_default = false/);
+  assert.match(defaultsToml, /"~\/Projects"/);
+  assert.match(defaultsToml, /"~\/Documents"/);
+  assert.match(defaultsToml, /"~\/Notes"/);
+  assert.match(defaultsToml, /forbid_org_freedesktop_secrets_default = true/);
+  assert.doesNotMatch(defaultsToml, /"(\$HOME|\$\{HOME\}|~|\/home|~\/)"/);
+});
+
+test('staged --root --mode image across workstation/desktop x auto/required/disabled never bakes secrets.key', (t) => {
+  const tmp = makeTmpDir(t, 'alan-os-image-matrix-');
+  const binSrc = path.join(tmp, 'bins');
+  fs.mkdirSync(binSrc, { recursive: true });
+  const fakeAlan = makeFakeBin(binSrc, 'alan', '#!/usr/bin/env bash\necho alan\n');
+  const fakeGui = makeFakeBin(binSrc, 'alan-gui', '#!/usr/bin/env bash\necho alan-gui\n');
+
+  for (const sku of ['workstation', 'desktop']) {
+    for (const tpm2 of ['auto', 'required', 'disabled']) {
+      const stageRoot = path.join(tmp, `img-${sku}-${tpm2}`);
+      fs.mkdirSync(stageRoot, { recursive: true });
+
+      const args = [
+        '--sku',
+        sku,
+        '--mode',
+        'image',
+        '--tpm2',
+        tpm2,
+        '--root',
+        stageRoot,
+        '--skip-packages',
+        '--local-alan-bin',
+        fakeAlan,
+      ];
+      if (sku === 'desktop') args.push('--local-alan-gui-bin', fakeGui);
+
+      const res = runBash(assembleScript, args);
+      assert.equal(res.status, 0, `${sku}/${tpm2} image assembly failed:\n${res.stdout}\n${res.stderr}`);
+
+      // CRITICAL SECURITY INVARIANT: zero secrets.key anywhere inside image root
+      assert.deepEqual(
+        findFilesNamed(stageRoot, 'secrets.key'),
+        [],
+        `--mode image (${sku}/${tpm2}) must NEVER bake secrets.key`,
+      );
+
+      assert.equal(fs.existsSync(path.join(stageRoot, 'usr/bin/alan')), true);
+      assert.equal(fs.existsSync(path.join(stageRoot, 'etc/alan-os/workstation-defaults.toml')), true);
+      assert.equal(fs.existsSync(path.join(stageRoot, 'usr/lib/tmpfiles.d/alan-os.conf')), true);
+      assert.equal(fs.existsSync(path.join(stageRoot, 'usr/libexec/alan-os/enroll-disk-and-creds.sh')), true);
+      assert.equal(fs.existsSync(path.join(stageRoot, 'usr/libexec/alan-os/verify-host.sh')), true);
+
+      if (sku === 'workstation') {
+        assert.equal(
+          fs.lstatSync(path.join(stageRoot, 'etc/systemd/system/multi-user.target.wants/alan-workstation.service')).isSymbolicLink(),
+          true,
+        );
+        assert.equal(fs.existsSync(path.join(stageRoot, 'etc/greetd/config.toml')), false);
+        assert.equal(fs.existsSync(path.join(stageRoot, 'usr/bin/alan-gui')), false);
+      } else {
+        assert.equal(fs.existsSync(path.join(stageRoot, 'usr/bin/alan-gui')), true);
+        assert.equal(fs.existsSync(path.join(stageRoot, 'etc/greetd/config.toml')), true);
+        assert.equal(fs.existsSync(path.join(stageRoot, 'etc/alan-os/niri/config.kdl')), true);
+        assert.equal(
+          fs.lstatSync(path.join(stageRoot, 'etc/systemd/system/display-manager.service')).isSymbolicLink(),
+          true,
+        );
+        assert.equal(
+          fs.existsSync(path.join(stageRoot, 'etc/systemd/system/multi-user.target.wants/alan-workstation.service')),
+          false,
+        );
+        for (const unit of ['alan-sys-compositor.service', 'alan-sys-host.service', 'alan-gui.service']) {
+          assert.equal(
+            fs.lstatSync(path.join(stageRoot, 'etc/systemd/user/graphical-session.target.wants', unit)).isSymbolicLink(),
+            true,
+            `desktop image missing enabled user unit ${unit}`,
+          );
+        }
+      }
+
+      const credEnvPath = path.join(stageRoot, 'etc/alan-os/credential.env');
+      if (tpm2 === 'required') {
+        const credEnv = fs.readFileSync(credEnvPath, 'utf8');
+        assert.match(credEnv, /^ALAN_CREDENTIAL_BACKEND=systemd-creds$/m);
+        assert.match(credEnv, /^ALAN_SYSTEMD_CREDS_KEY_MODE=tpm2$/m);
+      } else {
+        assert.equal(fs.existsSync(credEnvPath), false);
+      }
+    }
+  }
+});
+
+test('staged --root --mode host enforces TPM2 fail-closed, No-TPM2 SessionEnvelope, idempotency, and Asahi preservation', (t) => {
+  const tmp = makeTmpDir(t, 'alan-os-host-matrix-');
+  const binSrc = path.join(tmp, 'bins');
+  fs.mkdirSync(binSrc, { recursive: true });
+  const fakeAlan = makeFakeBin(binSrc, 'alan', '#!/usr/bin/env bash\necho alan\n');
+  const fakeGui = makeFakeBin(binSrc, 'alan-gui', '#!/usr/bin/env bash\necho alan-gui\n');
+
+  for (const sku of ['workstation', 'desktop']) {
+    // 1. tpm2=required WITHOUT /dev/tpmrm0 MUST fail closed
+    const reqMissingRoot = path.join(tmp, `host-${sku}-req-missing`);
+    fs.mkdirSync(reqMissingRoot, { recursive: true });
+    const reqFail = runBash(assembleScript, [
+      '--sku',
+      sku,
+      '--mode',
+      'host',
+      '--tpm2',
+      'required',
+      '--root',
+      reqMissingRoot,
+      '--skip-packages',
+    ]);
+    assert.notEqual(reqFail.status, 0, `${sku} host tpm2=required without /dev/tpmrm0 must fail closed`);
+    assert.match(reqFail.stderr, /TPM2 is required/i);
+    assert.equal(fs.existsSync(path.join(reqMissingRoot, 'etc/alan-os/credential.env')), false);
+
+    // 2. tpm2=required WITH staged /dev/tpmrm0 -> HardwareSealed systemd-creds, no secrets.key
+    const reqPresentRoot = path.join(tmp, `host-${sku}-req-present`);
+    fs.mkdirSync(path.join(reqPresentRoot, 'dev'), { recursive: true });
+    fs.writeFileSync(path.join(reqPresentRoot, 'dev', 'tpmrm0'), '');
+    const reqPass = runBash(assembleScript, [
+      '--sku',
+      sku,
+      '--mode',
+      'host',
+      '--tpm2',
+      'required',
+      '--root',
+      reqPresentRoot,
+      '--skip-packages',
+      '--local-alan-bin',
+      fakeAlan,
+      ...(sku === 'desktop' ? ['--local-alan-gui-bin', fakeGui] : []),
+    ]);
+    assert.equal(reqPass.status, 0, reqPass.stdout + reqPass.stderr);
+    const reqCredEnv = fs.readFileSync(path.join(reqPresentRoot, 'etc/alan-os/credential.env'), 'utf8');
+    assert.match(reqCredEnv, /^ALAN_CREDENTIAL_BACKEND=systemd-creds$/m);
+    assert.match(reqCredEnv, /^ALAN_SYSTEMD_CREDS_KEY_MODE=tpm2$/m);
+    assert.match(reqCredEnv, /^ALAN_OS_TPM2_POSTURE=tpm2_hardware_sealed$/m);
+    assert.deepEqual(findFilesNamed(reqPresentRoot, 'secrets.key'), []);
+
+    // 3. tpm2=auto WITH staged /dev/tpmrm0 -> also selects HardwareSealed
+    const autoPresentRoot = path.join(tmp, `host-${sku}-auto-present`);
+    fs.mkdirSync(path.join(autoPresentRoot, 'dev'), { recursive: true });
+    fs.writeFileSync(path.join(autoPresentRoot, 'dev', 'tpmrm0'), '');
+    const autoPresentRes = runBash(assembleScript, [
+      '--sku',
+      sku,
+      '--mode',
+      'host',
+      '--tpm2',
+      'auto',
+      '--root',
+      autoPresentRoot,
+      '--skip-packages',
+    ]);
+    assert.equal(autoPresentRes.status, 0, autoPresentRes.stdout + autoPresentRes.stderr);
+    const autoPresentEnv = fs.readFileSync(path.join(autoPresentRoot, 'etc/alan-os/credential.env'), 'utf8');
+    assert.match(autoPresentEnv, /^ALAN_CREDENTIAL_BACKEND=systemd-creds$/m);
+    assert.match(autoPresentEnv, /^ALAN_SYSTEMD_CREDS_KEY_MODE=tpm2$/m);
+
+    // 4. tpm2=auto WITHOUT /dev/tpmrm0 and tpm2=disabled -> SessionEnvelope with 0600 >=32B keyfile
+    for (const mode of ['auto', 'disabled']) {
+      const noTpmRoot = path.join(tmp, `host-${sku}-${mode}-notpm`);
+      fs.mkdirSync(noTpmRoot, { recursive: true });
+      const res = runBash(assembleScript, [
+        '--sku',
+        sku,
+        '--mode',
+        'host',
+        '--tpm2',
+        mode,
+        '--root',
+        noTpmRoot,
+        '--skip-packages',
+        '--local-alan-bin',
+        fakeAlan,
+        ...(sku === 'desktop' ? ['--local-alan-gui-bin', fakeGui] : []),
+      ]);
+      assert.equal(res.status, 0, res.stdout + res.stderr);
+
+      const credEnv = fs.readFileSync(path.join(noTpmRoot, 'etc/alan-os/credential.env'), 'utf8');
+      assert.match(credEnv, /^ALAN_CREDENTIAL_BACKEND=envelope$/m);
+      assert.match(credEnv, /^ALAN_CREDENTIAL_KEY_FILE=\/var\/lib\/alan\/credentials\/secrets\.key$/m);
+      assert.match(credEnv, /^ALAN_OS_TPM2_POSTURE=absent_session_envelope$/m);
+      assert.doesNotMatch(credEnv, /^ALAN_SYSTEMD_CREDS_KEY_MODE=/m);
+      assert.doesNotMatch(credEnv, /hardware_sealed/i);
+
+      const keyPath = path.join(noTpmRoot, 'var/lib/alan/credentials/secrets.key');
+      const keyStat = fs.lstatSync(keyPath);
+      assert.equal(keyStat.isFile(), true);
+      assert.equal(keyStat.isSymbolicLink(), false);
+      assert.equal(keyStat.mode & 0o777, 0o600, 'secrets.key must be 0600');
+      assert.ok(keyStat.size >= 32, `secrets.key must be >= 32 bytes (got ${keyStat.size})`);
+
+      // Idempotency: re-running preserves existing key byte-for-byte
+      const firstKeyBytes = fs.readFileSync(keyPath);
+      const rerun = runBash(assembleScript, [
+        '--sku',
+        sku,
+        '--mode',
+        'host',
+        '--tpm2',
+        mode,
+        '--root',
+        noTpmRoot,
+        '--skip-packages',
+      ]);
+      assert.equal(rerun.status, 0, rerun.stdout + rerun.stderr);
+      assert.deepEqual(fs.readFileSync(keyPath), firstKeyBytes, 're-running host assembly must preserve existing secrets.key');
+    }
+  }
+
+  // 5. Apple Silicon Fedora Asahi preservation in --mode host
+  const asahiRoot = path.join(tmp, 'host-asahi');
+  fs.mkdirSync(path.join(asahiRoot, 'boot/efi/m1n1'), { recursive: true });
+  fs.mkdirSync(path.join(asahiRoot, 'boot/dtb/apple'), { recursive: true });
+  const m1n1File = path.join(asahiRoot, 'boot/efi/m1n1/boot.bin');
+  fs.writeFileSync(m1n1File, 'asahi-m1n1-sentinel');
+
+  // Dry-run without --skip-packages proves dnf excludes Asahi kernel/bootloader stack
+  const asahiDry = runBash(assembleScript, [
+    '--sku',
+    'desktop',
+    '--mode',
+    'host',
+    '--tpm2',
+    'disabled',
+    '--root',
+    asahiRoot,
+    '--dry-run',
+  ]);
+  assert.equal(asahiDry.status, 0, asahiDry.stdout + asahiDry.stderr);
+  assert.match(asahiDry.stdout, /asahi_preserved=true/);
+  assert.match(asahiDry.stdout, /--exclude=.*asahi-\\?\*.*m1n1\\?\*.*u-boot\\?\*/);
+
+  // Real staged run leaves m1n1 untouched and records ALAN_OS_ASAHI_PRESERVED=true
+  const asahiReal = runBash(assembleScript, [
+    '--sku',
+    'desktop',
+    '--mode',
+    'host',
+    '--tpm2',
+    'disabled',
+    '--root',
+    asahiRoot,
+    '--skip-packages',
+  ]);
+  assert.equal(asahiReal.status, 0, asahiReal.stdout + asahiReal.stderr);
+  assert.equal(fs.readFileSync(m1n1File, 'utf8'), 'asahi-m1n1-sentinel');
+  const assemblyEnv = fs.readFileSync(path.join(asahiRoot, 'etc/alan-os/assembly.env'), 'utf8');
+  assert.match(assemblyEnv, /^ALAN_OS_ASAHI_PRESERVED=true$/m);
+
+  // 6. Symlinked --local-alan-bin fails closed
+  const symBin = path.join(tmp, 'alan-symlink');
+  fs.symlinkSync(fakeAlan, symBin);
+  const symBinRes = runBash(assembleScript, [
+    '--sku',
+    'workstation',
+    '--mode',
+    'image',
+    '--root',
+    path.join(tmp, 'img-sym-bin'),
+    '--skip-packages',
+    '--local-alan-bin',
+    symBin,
+  ]);
+  assert.notEqual(symBinRes.status, 0, 'symlinked --local-alan-bin must fail closed');
+  assert.match(symBinRes.stderr, /must not be a symlink/);
+});
+
+test('enroll-disk-and-creds.sh --dry-run and fail-closed symlink/image-build guards work as specified', (t) => {
+  const tmp = makeTmpDir(t, 'alan-os-enroll-');
+
+  // 1. Dry-run with TPM2 present
+  const tpmRoot = path.join(tmp, 'tpm-present');
+  fs.mkdirSync(path.join(tpmRoot, 'dev'), { recursive: true });
+  fs.writeFileSync(path.join(tpmRoot, 'dev', 'tpmrm0'), '');
+  const dryTpm = runBash(enrollScript, [
+    '--tpm2-mode',
+    'auto',
+    '--luks-device',
+    '/dev/nvme0n1p3',
+    '--root',
+    tpmRoot,
+    '--dry-run',
+  ]);
+  assert.equal(dryTpm.status, 0, dryTpm.stdout + dryTpm.stderr);
+  assert.match(dryTpm.stdout, /systemd-cryptenroll --recovery-key \/dev\/nvme0n1p3/);
+  assert.match(dryTpm.stdout, /systemd-cryptenroll --tpm2-device=auto --tpm2-pcrs=7 \/dev\/nvme0n1p3/);
+  assert.match(dryTpm.stdout, /ALAN_CREDENTIAL_BACKEND=systemd-creds/);
+  assert.match(dryTpm.stdout, /ALAN_SYSTEMD_CREDS_KEY_MODE=tpm2/);
+  assert.match(dryTpm.stdout, /alan doctor --json/);
+  assert.equal(fs.existsSync(path.join(tpmRoot, 'etc/alan-os/credential.env')), false, '--dry-run must not write files');
+
+  // 2. Dry-run with No-TPM2 disabled
+  const noTpmRoot = path.join(tmp, 'no-tpm');
+  fs.mkdirSync(noTpmRoot, { recursive: true });
+  const dryNoTpm = runBash(enrollScript, [
+    '--tpm2-mode',
+    'disabled',
+    '--luks-device',
+    '/dev/nvme0n1p5',
+    '--root',
+    noTpmRoot,
+    '--dry-run',
+  ]);
+  assert.equal(dryNoTpm.status, 0, dryNoTpm.stdout + dryNoTpm.stderr);
+  assert.match(dryNoTpm.stdout, /systemd-cryptenroll --recovery-key \/dev\/nvme0n1p5/);
+  assert.doesNotMatch(dryNoTpm.stdout, /--tpm2-device=auto/);
+  assert.match(dryNoTpm.stdout, /ALAN_CREDENTIAL_BACKEND=envelope/);
+  assert.match(dryNoTpm.stdout, /ALAN_OS_TPM2_POSTURE=absent_session_envelope/);
+  assert.match(dryNoTpm.stdout, /alan doctor --json/);
+  assert.equal(fs.existsSync(path.join(noTpmRoot, 'var/lib/alan/credentials/secrets.key')), false);
+
+  // 3. Dry-run with required & missing TPM2 MUST STILL FAIL CLOSED
+  const dryReqFail = runBash(enrollScript, [
+    '--tpm2-mode',
+    'required',
+    '--root',
+    noTpmRoot,
+    '--dry-run',
+  ]);
+  assert.notEqual(dryReqFail.status, 0, '--tpm2-mode required must fail closed even under --dry-run');
+  assert.match(dryReqFail.stderr, /TPM2 mode is 'required'/);
+
+  // 4. Refuses key creation if ALAN_OS_IMAGE_BUILD=1
+  const imgGuard = runBash(
+    enrollScript,
+    ['--tpm2-mode', 'disabled', '--root', noTpmRoot],
+    { ALAN_OS_IMAGE_BUILD: '1' },
+  );
+  assert.notEqual(imgGuard.status, 0);
+  assert.match(imgGuard.stderr, /ALAN_OS_IMAGE_BUILD=1/);
+
+  // 5. Symlinked key file fails closed
+  const symRoot = path.join(tmp, 'sym-root');
+  fs.mkdirSync(path.join(symRoot, 'var/lib/alan/credentials'), { recursive: true });
+  const targetFile = path.join(tmp, 'outside.key');
+  fs.writeFileSync(targetFile, '0'.repeat(48), { mode: 0o600 });
+  fs.symlinkSync(targetFile, path.join(symRoot, 'var/lib/alan/credentials/secrets.key'));
+  const symRes = runBash(enrollScript, ['--tpm2-mode', 'disabled', '--root', symRoot]);
+  assert.notEqual(symRes.status, 0);
+  assert.match(symRes.stderr, /symlinked credential key file/);
+});
+
+test('verify-host.sh --json --check-16k-pages enforces TPM2, No-TPM2, socket perms, image key guard, and truthful 16K KVM probe', (t) => {
+  const tmp = makeTmpDir(t, 'alan-os-verify-');
+  const binSrc = path.join(tmp, 'bins');
+  fs.mkdirSync(binSrc, { recursive: true });
+
+  const mockEnvelopeAlan = makeMockAlanDoctor(binSrc, 'alan-envelope', {
+    backendId: 'secrets_enc',
+    trustLevel: 'session_envelope',
+  });
+  const mockTpmAlan = makeMockAlanDoctor(binSrc, 'alan-tpm', {
+    backendId: 'systemd_creds',
+    trustLevel: 'hardware_sealed',
+  });
+  const mockFakeHwAlan = makeMockAlanDoctor(binSrc, 'alan-fake-hw', {
+    backendId: 'secrets_enc',
+    trustLevel: 'hardware_sealed',
+  });
+  const fakeGui = makeFakeBin(binSrc, 'alan-gui', '#!/usr/bin/env bash\necho alan-gui\n');
+
+  // 1. Desktop No-TPM2 staged host (simulating 16K-page M1 Pro Fedora Asahi)
+  const desktopNoTpm = path.join(tmp, 'verify-desktop-notpm');
+  fs.mkdirSync(desktopNoTpm, { recursive: true });
+  const asm1 = runBash(assembleScript, [
+    '--sku',
+    'desktop',
+    '--mode',
+    'host',
+    '--tpm2',
+    'disabled',
+    '--root',
+    desktopNoTpm,
+    '--skip-packages',
+    '--local-alan-bin',
+    mockEnvelopeAlan,
+    '--local-alan-gui-bin',
+    fakeGui,
+  ]);
+  assert.equal(asm1.status, 0, asm1.stdout + asm1.stderr);
+
+  // Force ALAN_OS_PAGESIZE=16384 in assembly.env to deterministically verify 16K-page reporting on both 4K Linux CI and 16K macOS
+  const asmEnvPath = path.join(desktopNoTpm, 'etc/alan-os/assembly.env');
+  fs.writeFileSync(
+    asmEnvPath,
+    fs.readFileSync(asmEnvPath, 'utf8').replace(/^ALAN_OS_PAGESIZE=.*$/m, 'ALAN_OS_PAGESIZE=16384'),
+  );
+
+  // Create a private 0700 sysfs socket dir with a 0600 socket fixture
+  const sysfsDir = path.join(tmp, 'sysfs-private');
+  fs.mkdirSync(sysfsDir, { mode: 0o700 });
+  fs.chmodSync(sysfsDir, 0o700);
+  fs.writeFileSync(path.join(sysfsDir, 'sys-security.sock'), '', { mode: 0o600 });
+
+  // 1a. Without --allow-no-tpm2 -> MUST FAIL CLOSED
+  const failWithoutFlag = runBash(verifyScript, [
+    '--expect-sku',
+    'desktop',
+    '--root',
+    desktopNoTpm,
+    '--sysfs-dir',
+    sysfsDir,
+    '--json',
+  ]);
+  assert.notEqual(failWithoutFlag.status, 0, 'No-TPM2 host without --allow-no-tpm2 must fail closed');
+  const failJson = JSON.parse(failWithoutFlag.stdout);
+  assert.equal(failJson.overall, 'FAIL');
+  const credCheckFail = failJson.checks.find((c) => c.name === 'credential_and_tpm2_posture');
+  assert.equal(credCheckFail?.status, 'FAIL');
+
+  // 1b. With --allow-no-tpm2 --check-16k-pages -> PASS, and libkrun_kvm_16k reports UNSUPPORTED_16K_KVM truthfully
+  const pass16k = runBash(verifyScript, [
+    '--expect-sku',
+    'desktop',
+    '--allow-no-tpm2',
+    '--check-16k-pages',
+    '--root',
+    desktopNoTpm,
+    '--sysfs-dir',
+    sysfsDir,
+    '--json',
+  ]);
+  assert.equal(pass16k.status, 0, pass16k.stdout + pass16k.stderr);
+  const passJson = JSON.parse(pass16k.stdout);
+  assert.equal(passJson.overall, 'PASS');
+  assert.equal(passJson.pagesize, 16384);
+  const byName = Object.fromEntries(passJson.checks.map((c) => [c.name, c]));
+  assert.equal(byName.sku_units.status, 'PASS');
+  assert.equal(byName.no_baked_image_key.status, 'PASS');
+  assert.equal(byName.credential_and_tpm2_posture.status, 'PASS');
+  assert.match(byName.credential_and_tpm2_posture.detail, /doctor=verified\(secrets_enc\/session_envelope\)/);
+  assert.equal(byName.sysfs_socket_perms.status, 'PASS');
+  assert.equal(byName.pagesize_16k.status, 'PASS');
+  assert.equal(byName.alan_gui_restart_survival.status, 'PASS');
+  assert.equal(byName.libkrun_kvm_16k.status, 'UNSUPPORTED_16K_KVM');
+
+  // 1c. Doctor falsely reporting hardware_sealed on a No-TPM2 host -> MUST FAIL CLOSED
+  const fakeHwRes = runBash(verifyScript, [
+    '--expect-sku',
+    'desktop',
+    '--allow-no-tpm2',
+    '--root',
+    desktopNoTpm,
+    '--alan-bin',
+    mockFakeHwAlan,
+    '--json',
+  ]);
+  assert.notEqual(fakeHwRes.status, 0, 'No-TPM2 host claiming hardware_sealed via doctor must fail closed');
+  const fakeHwJson = JSON.parse(fakeHwRes.stdout);
+  assert.equal(
+    fakeHwJson.checks.find((c) => c.name === 'credential_and_tpm2_posture')?.status,
+    'FAIL',
+  );
+
+  // 1d. Broad sysfs socket dir perms (0755) -> MUST FAIL CLOSED
+  fs.chmodSync(sysfsDir, 0o755);
+  const badPermRes = runBash(verifyScript, [
+    '--expect-sku',
+    'desktop',
+    '--allow-no-tpm2',
+    '--root',
+    desktopNoTpm,
+    '--sysfs-dir',
+    sysfsDir,
+    '--json',
+  ]);
+  assert.notEqual(badPermRes.status, 0, '0755 sysfs dir must fail closed');
+  const badPermJson = JSON.parse(badPermRes.stdout);
+  assert.equal(badPermJson.checks.find((c) => c.name === 'sysfs_socket_perms')?.status, 'FAIL');
+
+  // 2. TPM2 workstation staged host (4K pages) passes WITHOUT --allow-no-tpm2 and reports libkrun_kvm_16k=SKIP
+  const wsTpm = path.join(tmp, 'verify-ws-tpm');
+  fs.mkdirSync(path.join(wsTpm, 'dev'), { recursive: true });
+  fs.writeFileSync(path.join(wsTpm, 'dev', 'tpmrm0'), '');
+  const asm2 = runBash(assembleScript, [
+    '--sku',
+    'workstation',
+    '--mode',
+    'host',
+    '--tpm2',
+    'required',
+    '--root',
+    wsTpm,
+    '--skip-packages',
+    '--local-alan-bin',
+    mockTpmAlan,
+  ]);
+  assert.equal(asm2.status, 0, asm2.stdout + asm2.stderr);
+  const wsAsmEnv = path.join(wsTpm, 'etc/alan-os/assembly.env');
+  fs.writeFileSync(
+    wsAsmEnv,
+    fs.readFileSync(wsAsmEnv, 'utf8').replace(/^ALAN_OS_PAGESIZE=.*$/m, 'ALAN_OS_PAGESIZE=4096'),
+  );
+  const wsVerify = runBash(verifyScript, [
+    '--expect-sku',
+    'workstation',
+    '--check-16k-pages',
+    '--root',
+    wsTpm,
+    '--json',
+  ]);
+  assert.equal(wsVerify.status, 0, wsVerify.stdout + wsVerify.stderr);
+  const wsJson = JSON.parse(wsVerify.stdout);
+  const wsChecks = Object.fromEntries(wsJson.checks.map((c) => [c.name, c]));
+  assert.equal(wsChecks.sku_units.status, 'PASS');
+  assert.equal(wsChecks.credential_and_tpm2_posture.status, 'PASS');
+  assert.match(wsChecks.credential_and_tpm2_posture.detail, /doctor=verified\(systemd_creds\/hardware_sealed\)/);
+  assert.equal(wsChecks.pagesize_16k.status, 'SKIP');
+  assert.equal(wsChecks.libkrun_kvm_16k.status, 'SKIP');
+
+  // 3. Staged image root with an illegally baked secrets.key -> MUST FAIL CLOSED
+  const badImageRoot = path.join(tmp, 'verify-bad-image');
+  fs.mkdirSync(badImageRoot, { recursive: true });
+  const asm3 = runBash(assembleScript, [
+    '--sku',
+    'workstation',
+    '--mode',
+    'image',
+    '--tpm2',
+    'auto',
+    '--root',
+    badImageRoot,
+    '--skip-packages',
+  ]);
+  assert.equal(asm3.status, 0, asm3.stdout + asm3.stderr);
+  fs.mkdirSync(path.join(badImageRoot, 'var/lib/alan/credentials'), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(badImageRoot, 'var/lib/alan/credentials/secrets.key'), '0'.repeat(48), { mode: 0o600 });
+  const badImgVerify = runBash(verifyScript, ['--expect-sku', 'workstation', '--root', badImageRoot, '--json']);
+  assert.notEqual(badImgVerify.status, 0, 'baked secrets.key in --mode image root must fail closed');
+  const badImgJson = JSON.parse(badImgVerify.stdout);
+  assert.equal(badImgJson.checks.find((c) => c.name === 'no_baked_image_key')?.status, 'FAIL');
+});

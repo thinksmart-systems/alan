@@ -1,0 +1,9 @@
+# AlanOS greetd display manager configuration (ADR-0076).
+# Launches niri with the AlanOS continuous horizontal tiling profile.
+
+[terminal]
+vt = 1
+
+[default_session]
+command = "tuigreet --time --remember --asterisks --cmd '/usr/bin/niri --config /etc/alan-os/niri/config.kdl'"
+user = "greeter"
