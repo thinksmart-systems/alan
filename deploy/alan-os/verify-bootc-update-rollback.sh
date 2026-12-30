@@ -275,12 +275,12 @@ read_bootc_status() {
   command -v jq >/dev/null 2>&1 || die "jq is required to parse 'bootc status --json'"
   local raw
   raw="$("$RESOLVED_BOOTC" status --json)"
-  BOOTED_IMAGE="$(printf '%s\n' "$raw" | jq -r '(.status.booted.image.image.image // .status.booted.image.image // "")')"
-  BOOTED_DIGEST="$(printf '%s\n' "$raw" | jq -r '(.status.booted.image.imageDigest // "")')"
-  STAGED_IMAGE="$(printf '%s\n' "$raw" | jq -r '(.status.staged.image.image.image // .status.staged.image.image // "")')"
-  STAGED_DIGEST="$(printf '%s\n' "$raw" | jq -r '(.status.staged.image.imageDigest // "")')"
-  ROLLBACK_IMAGE="$(printf '%s\n' "$raw" | jq -r '(.status.rollback.image.image.image // .status.rollback.image.image // "")')"
-  ROLLBACK_DIGEST="$(printf '%s\n' "$raw" | jq -r '(.status.rollback.image.imageDigest // "")')"
+  BOOTED_IMAGE="$(printf '%s\n' "$raw" | jq -r '(.status.booted.image.image | if type == "object" then (.image | if type == "string" then . else "" end) elif type == "string" then . else "" end)')"
+  BOOTED_DIGEST="$(printf '%s\n' "$raw" | jq -r '(.status.booted.image.imageDigest | if type == "string" then . else "" end)')"
+  STAGED_IMAGE="$(printf '%s\n' "$raw" | jq -r '(.status.staged.image.image | if type == "object" then (.image | if type == "string" then . else "" end) elif type == "string" then . else "" end)')"
+  STAGED_DIGEST="$(printf '%s\n' "$raw" | jq -r '(.status.staged.image.imageDigest | if type == "string" then . else "" end)')"
+  ROLLBACK_IMAGE="$(printf '%s\n' "$raw" | jq -r '(.status.rollback.image.image | if type == "object" then (.image | if type == "string" then . else "" end) elif type == "string" then . else "" end)')"
+  ROLLBACK_DIGEST="$(printf '%s\n' "$raw" | jq -r '(.status.rollback.image.imageDigest | if type == "string" then . else "" end)')"
   ROLLBACK_QUEUED="$(printf '%s\n' "$raw" | jq -r 'if .status.rollbackQueued == true then "true" else "false" end')"
   return 0
 }
@@ -294,7 +294,11 @@ write_state_file() {
   local state_dir
   state_dir="$(dirname "$STATE_FILE")"
   [[ ! -L "$state_dir" ]] || die "refusing to write state inside symlinked directory: ${state_dir}"
-  install -d -m 0755 "$state_dir"
+  if [[ -e "$state_dir" ]]; then
+    [[ -d "$state_dir" ]] || die "state parent path exists and is not a directory: ${state_dir}"
+  else
+    install -d -m 0700 "$state_dir"
+  fi
   local tmp_state
   tmp_state="$(
     umask 077
@@ -452,10 +456,10 @@ else
           record_check "bootc_rollback_stage" "FAIL" "bootc rollback command failed"
         else
           read_bootc_status || die "failed to re-read 'bootc status --json' after rollback"
-          if [[ "$ROLLBACK_QUEUED" == "true" || "$STAGED_DIGEST" == "$target_rb_digest" || "$ROLLBACK_DIGEST" == "$target_rb_digest" ]]; then
+          if [[ "$ROLLBACK_QUEUED" == "true" && "$ROLLBACK_DIGEST" == "$target_rb_digest" ]] || [[ "$STAGED_DIGEST" == "$target_rb_digest" ]]; then
             record_check "bootc_rollback_stage" "PASS" "rollback queued toward ${target_rb_digest} (rollbackQueued=${ROLLBACK_QUEUED}); ready for reboot"
           else
-            record_check "bootc_rollback_stage" "FAIL" "bootc rollback did not queue target rollback digest ${target_rb_digest}"
+            record_check "bootc_rollback_stage" "FAIL" "bootc rollback did not queue target rollback digest ${target_rb_digest} (rollbackQueued=${ROLLBACK_QUEUED}, staged=${STAGED_DIGEST:-none})"
           fi
         fi
       fi

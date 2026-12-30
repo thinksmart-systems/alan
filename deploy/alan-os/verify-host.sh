@@ -811,7 +811,7 @@ check_luks_device() {
       /^[[:space:]]*[0-9]+:[[:space:]]*/ || /^[^[:space:]]/ { in_tpm=0 }
       in_tpm && /tpm2-(hash-)?pcrs:/ {
         sub(/^[^:]*:[[:space:]]*/, "")
-        if ($0 ~ /(^|[,[:space:]])7([,[:space:]]|$)/) { found=1 }
+        if ($0 ~ /(^|[,+[:space:]])7([,+[:space:]]|$)/) { found=1 }
       }
       END { exit (found ? 0 : 1) }
     '; then

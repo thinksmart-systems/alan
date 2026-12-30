@@ -1584,7 +1584,18 @@ Tokens:
   0: systemd-recovery
 \tKeyslot: 1
   1: systemd-tpm2
-\ttpm2-hash-pcrs: 0
+\ttpm2-hash-pcrs: 0+17
+\tKeyslot: 2`,
+  );
+  const csMultiPcr7 = makeMockCryptsetup(
+    'cs-multi-pcr7',
+    `LUKS header information
+Version:        2
+Tokens:
+  0: systemd-recovery
+\tKeyslot: 1
+  1: systemd-tpm2
+\ttpm2-hash-pcrs: 0+7
 \tKeyslot: 2`,
   );
   const csLuks1 = makeMockCryptsetup(
@@ -1593,23 +1604,25 @@ Tokens:
 Version:        1`,
   );
 
-  // 1. TPM2-required host + LUKS2 with recovery + TPM2 PCR 7 -> PASS
-  const fullPass = runBash(verifyScript, [
-    '--expect-sku',
-    'workstation',
-    '--root',
-    tpmReqRoot,
-    '--luks-device',
-    fakeLuksFile,
-    '--cryptsetup-bin',
-    csFullTpm,
-    '--json',
-  ]);
-  assert.equal(fullPass.status, 0, fullPass.stdout + fullPass.stderr);
-  assert.equal(
-    JSON.parse(fullPass.stdout).checks.find((c) => c.name === 'luks2_enrollment')?.status,
-    'PASS',
-  );
+  // 1. TPM2-required host + LUKS2 with recovery + TPM2 PCR 7 (single & multi-PCR 0+7) -> PASS
+  for (const csBin of [csFullTpm, csMultiPcr7]) {
+    const fullPass = runBash(verifyScript, [
+      '--expect-sku',
+      'workstation',
+      '--root',
+      tpmReqRoot,
+      '--luks-device',
+      fakeLuksFile,
+      '--cryptsetup-bin',
+      csBin,
+      '--json',
+    ]);
+    assert.equal(fullPass.status, 0, fullPass.stdout + fullPass.stderr);
+    assert.equal(
+      JSON.parse(fullPass.stdout).checks.find((c) => c.name === 'luks2_enrollment')?.status,
+      'PASS',
+    );
+  }
 
   // 2. No-TPM2 host + recovery-only LUKS2 -> PASS with --allow-no-tpm2
   const noTpmPass = runBash(verifyScript, [
@@ -1711,7 +1724,10 @@ test('verify-bootc-update-rollback.sh supports --dry-run and verifies atomic swi
 
   // 3. Full mock bootc A/B lifecycle: stage-switch -> reboot -> verify-updated -> stage-rollback -> reboot -> verify-rolled-back
   const mockStatusFile = path.join(tmp, 'bootc-status.json');
-  const stateFile = path.join(tmp, 'bootc-verify.env');
+  const stateDir = path.join(tmp, 'sticky-state-dir');
+  fs.mkdirSync(stateDir);
+  fs.chmodSync(stateDir, 0o1777);
+  const stateFile = path.join(stateDir, 'bootc-verify.env');
   const digestV1 = 'sha256:1111111111111111111111111111111111111111111111111111111111111111';
   const digestV2 = 'sha256:2222222222222222222222222222222222222222222222222222222222222222';
   const imgV1 = '10.0.2.2:5000/alan-os-workstation:v1';
@@ -1751,6 +1767,9 @@ case "\${1:-}" in
       ${JSON.stringify(imgV1)} ${JSON.stringify(digestV1)} "$target" "$staged_dig" >${JSON.stringify(mockStatusFile)}
     ;;
   rollback)
+    if [[ "\${MOCK_NOOP_ROLLBACK:-0}" == "1" ]]; then
+      exit 0
+    fi
     printf '{"status":{"booted":{"image":{"image":{"image":"%s"},"imageDigest":"%s"}},"staged":null,"rollback":{"image":{"image":{"image":"%s"},"imageDigest":"%s"}},"rollbackQueued":true}}\\n' \
       ${JSON.stringify(imgV2)} ${JSON.stringify(digestV2)} ${JSON.stringify(imgV1)} ${JSON.stringify(digestV1)} >${JSON.stringify(mockStatusFile)}
     ;;
@@ -1810,6 +1829,11 @@ esac
   assert.equal(stageRes.status, 0, stageRes.stdout + stageRes.stderr);
   assert.equal(JSON.parse(stageRes.stdout).overall, 'PASS');
   assert.equal(fs.statSync(stateFile).mode & 0o7777, 0o600);
+  assert.equal(
+    fs.statSync(stateDir).mode & 0o7777,
+    0o1777,
+    'write_state_file must preserve existing directory permissions (e.g. /var/tmp 1777)',
+  );
 
   // 3c. Post-reboot verify-updated fails closed if still booted on v1
   writeMockStatus({ booted: { image: imgV1, digest: digestV1 } });
@@ -1848,6 +1872,31 @@ esac
   ]);
   assert.equal(updatedRes.status, 0, updatedRes.stdout + updatedRes.stderr);
   assert.equal(JSON.parse(updatedRes.stdout).overall, 'PASS');
+
+  // 3e-0. No-op rollback (rollbackQueued=false, staged=null) must FAIL CLOSED
+  const rbNoopRes = runBash(
+    verifyBootcScript,
+    [
+      '--mode',
+      'host',
+      '--phase',
+      'stage-rollback',
+      '--state-file',
+      stateFile,
+      '--bootc-bin',
+      mockBootc,
+      '--verify-host-bin',
+      mockVerifyHost,
+      '--skip-verify-host',
+      '--json',
+    ],
+    { MOCK_NOOP_ROLLBACK: '1' },
+  );
+  assert.notEqual(rbNoopRes.status, 0, 'no-op bootc rollback must fail closed');
+  assert.equal(
+    JSON.parse(rbNoopRes.stdout).checks.find((c) => c.name === 'bootc_rollback_stage')?.status,
+    'FAIL',
+  );
 
   // 3e. stage-rollback queues rollback toward v1
   const rbStageRes = runBash(verifyBootcScript, [
