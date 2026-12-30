@@ -25,7 +25,7 @@ use super::{
 
 // Static guidance only. User history stays in its original context, never
 // interpolated into these instructions or treated as renewed authorization.
-const CHECKPOINT_REVIEW: &str = "After compaction, reconcile the current request with the original scope and later corrections. A changed value does not change its destination. Before writing, check the exact target, parent and allowed changes. Before replying, compare the observed result with each requirement for this stage. Respect tool limits and the exact reply format. Never replay completed actions.";
+const CHECKPOINT_REVIEW: &str = "After compaction, reconcile the request with original scope and later corrections. A revised or deferred value keeps its allowed container. Before writing, verify the exact file, parent object/section (never put new keys at root when restricted to a nested container), and active value. Obey tool allowlists, verify stage requirements and exact reply format. Never replay done actions.";
 
 mod accepted_output;
 mod live_stream;
