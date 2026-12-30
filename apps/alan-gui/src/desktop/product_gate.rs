@@ -294,7 +294,7 @@ fn select_order(h: &mut nsh_ui_sdk::AgentCoreHarness, store: Store, positions: &
         let command = commands
             .iter()
             .find(|c| c.label == "Inspect monitor order")
-            .unwrap();
+            .unwrap_or_else(|| panic!("missing Inspect monitor order in Quick Open"));
         crate::palette::run(store, &command.command);
     });
     h.core_mut().remount();
