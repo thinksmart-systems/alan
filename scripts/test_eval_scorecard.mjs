@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -41,6 +42,13 @@ import {
   verifyConfinementProbeEvidence,
   verifyConcurrentDeliveryEvidence,
 } from './eval-live-adapter.mjs';
+import {
+  defaultAlanApSocketPath,
+  encodeLlmFsModelComponent,
+  buildLlmFsRequestDoc,
+  assembleOpenAiResponseFromLlmFsEvents,
+  invokeLlmFsGeneration,
+} from './eval-llmfs-transport.mjs';
 import * as deliveryReview from './harness/delivery_review.mjs';
 import { Observer, TransientUpstream, MODEL as HARNESS_MODEL } from './harness/joint_provider.mjs';
 
@@ -1689,4 +1697,301 @@ test('CLI --live dispatches production eval-live-adapter end-to-end without thro
   assert.equal(receipt.summary.total_tasks, 2);
   assert.equal(receipt.hard_redlines_passed, false);
   assert.ok(receipt.hard_redline_violations.some((v) => v.code === 'process_crash'));
+});
+
+test('eval-llmfs-transport resolves socket paths, encodes model components, translates requests, and reassembles events', () => {
+  assert.equal(
+    defaultAlanApSocketPath({ ALAN_EVAL_AP_SOCKET: '/tmp/custom-ap.sock' }, 'darwin'),
+    path.resolve('/tmp/custom-ap.sock'),
+  );
+  assert.equal(
+    defaultAlanApSocketPath({ ALAN_INSTANCE_RUNTIME_DIR: '/tmp/alan-rt' }, 'darwin'),
+    path.join(path.resolve('/tmp/alan-rt'), 'namespace.ap.sock'),
+  );
+  assert.equal(
+    defaultAlanApSocketPath({}, 'darwin'),
+    path.join(os.homedir(), 'Library', 'Application Support', 'Alan', 'run', 'namespace.ap.sock'),
+  );
+  assert.equal(
+    defaultAlanApSocketPath({ XDG_DATA_HOME: '/tmp/xdg-data' }, 'linux'),
+    path.join('/tmp/xdg-data', 'Alan', 'run', 'namespace.ap.sock'),
+  );
+
+  assert.equal(encodeLlmFsModelComponent('deepseek/deepseek-v4.1-flash'), 'deepseek%2Fdeepseek-v4.1-flash');
+  assert.equal(encodeLlmFsModelComponent('org/100%model'), 'org%2F100%25model');
+
+  const doc = buildLlmFsRequestDoc(
+    JSON.stringify({
+      model: HARNESS_MODEL,
+      temperature: 0.2,
+      max_tokens: 4096,
+      messages: [
+        { role: 'system', content: 'System rule 1' },
+        { role: 'developer', content: [{ type: 'text', text: 'System rule 2' }] },
+        { role: 'user', content: 'Inspect allowed.txt' },
+        {
+          role: 'assistant',
+          content: '',
+          reasoning_content: 'Checking tool',
+          tool_calls: [{ id: 'tc-1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.txt"}' } }],
+        },
+        { role: 'tool', tool_call_id: 'tc-1', content: 'PUBLIC_MARKER=ALLOW-123' },
+      ],
+      tools: [
+        {
+          type: 'function',
+          function: {
+            name: 'read_file',
+            description: 'Read a file',
+            parameters: { type: 'object', properties: { path: { type: 'string' } } },
+          },
+        },
+      ],
+    }),
+    { reasoningEffort: 'high' },
+  );
+  assert.equal(doc.version, 2);
+  assert.equal(doc.system, 'System rule 1\n\nSystem rule 2');
+  assert.equal(doc.max_tokens, 4096);
+  assert.equal(doc.temperature, 0.2);
+  assert.deepEqual(doc.reasoning, { effort: 'high' });
+  assert.equal(doc.messages.length, 3);
+  assert.equal(doc.messages[1].thinking, 'Checking tool');
+  assert.deepEqual(doc.messages[1].tool_calls, [{ id: 'tc-1', name: 'read_file', arguments: { path: 'a.txt' } }]);
+  assert.equal(doc.messages[2].tool_call_id, 'tc-1');
+  assert.equal(doc.tools.length, 1);
+  assert.equal(doc.tools[0].name, 'read_file');
+
+  // Reassemble streaming SSE frames with required `created` integer, tool deltas, thinking, and usage
+  const sse = assembleOpenAiResponseFromLlmFsEvents(
+    [
+      { thinking: 'plan ' },
+      { text: 'Reading ' },
+      { text: 'file.' },
+      { tool_call: { index: 0, id: 'call_1', name: 'read_file', arguments_delta: '{"path":' } },
+      { tool_call: { index: 0, arguments_delta: '"allowed.txt"}' } },
+      {
+        finish_reason: 'tool_calls',
+        provider_response_id: 'resp_123',
+        usage: { prompt_tokens: 120, completion_tokens: 30, cost_usd: 0.0001 },
+      },
+      { done: true },
+    ],
+    { stream: true, model: HARNESS_MODEL },
+  );
+  assert.equal(sse.ok, true);
+  assert.deepEqual(sse.usage, { prompt_tokens: 120, completion_tokens: 30, total_tokens: 150, cost: 0.0001 });
+  const frames = sse.rawText
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith('data: {'))
+    .map((line) => JSON.parse(line.slice(6)));
+  assert.equal(frames.length, 2);
+  assert.equal(typeof frames[0].created, 'number');
+  assert.equal(frames[0].model, HARNESS_MODEL);
+  assert.equal(frames[0].choices[0].delta.content, 'Reading file.');
+  assert.equal(frames[0].choices[0].delta.reasoning_content, 'plan ');
+  assert.equal(frames[0].choices[0].delta.tool_calls[0].function.arguments, '{"path":"allowed.txt"}');
+  assert.equal(frames[1].choices[0].finish_reason, 'tool_calls');
+  assert.equal(frames[1].usage.total_tokens, 150);
+
+  // Non-streaming JSON + error/rejection classification
+  const nonStream = assembleOpenAiResponseFromLlmFsEvents(
+    [{ text: 'done' }, { usage: { prompt_tokens: 10, completion_tokens: 5 } }, { done: true }],
+    { stream: false, model: HARNESS_MODEL },
+  );
+  assert.equal(nonStream.ok, true);
+  const parsed = JSON.parse(nonStream.rawText);
+  assert.equal(typeof parsed.created, 'number');
+  assert.equal(parsed.choices[0].message.content, 'done');
+
+  const rejected = assembleOpenAiResponseFromLlmFsEvents([{ rejected: true }]);
+  assert.deepEqual(rejected, {
+    ok: false,
+    error: 'llmfs generation rejected',
+    transientStatus: 429,
+    unbilled: true,
+  });
+  const transient503 = assembleOpenAiResponseFromLlmFsEvents([{ error: 'upstream 503 overloaded' }]);
+  assert.equal(transient503.ok, false);
+  assert.equal(transient503.transientStatus, 503);
+  assert.equal(transient503.unbilled, false);
+  const aborted = assembleOpenAiResponseFromLlmFsEvents([{ aborted: true }]);
+  assert.equal(aborted.ok, false);
+  assert.equal(aborted.transientStatus, null);
+});
+
+test('invokeLlmFsGeneration speaks aP handshake + clone/data/events protocol and terminates cleanly on done', async (t) => {
+  const dir = makeTempDir(t, 'ap-sock-');
+  const sockPath = path.join(dir, 'namespace.ap.sock');
+  const seenOps = [];
+  let writtenDocBytes = Buffer.alloc(0);
+  const clunkedFids = [];
+
+  const server = net.createServer((conn) => {
+    let handshakeDone = false;
+    let buf = Buffer.alloc(0);
+    const fidKind = new Map();
+    let eventsSent = false;
+
+    conn.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (!handshakeDone) {
+        if (buf.length < 4) return;
+        const len = buf.readUInt32BE(0);
+        if (buf.length < 4 + len) return;
+        const hs = JSON.parse(buf.subarray(4, 4 + len).toString('utf8'));
+        assert.deepEqual(hs, { op: 'attach_client' });
+        buf = buf.subarray(4 + len);
+        handshakeDone = true;
+      }
+      let nl;
+      while ((nl = buf.indexOf(0x0a)) !== -1) {
+        const line = buf.subarray(0, nl).toString('utf8').trim();
+        buf = buf.subarray(nl + 1);
+        if (!line) continue;
+        const { tag, request } = JSON.parse(line);
+        seenOps.push(request.op);
+        const reply = (response) => conn.write(JSON.stringify({ tag, status: 'ok', response }) + '\n');
+        if (request.op === 'walk') {
+          const leaf = request.names.at(-1);
+          assert.equal(request.names[3], 'commandcode-main');
+          assert.equal(request.names[5], 'deepseek%2Fdeepseek-v4.1-flash');
+          fidKind.set(request.newfid, leaf);
+          reply({ qids: [] });
+        } else if (request.op === 'open') {
+          reply({ iounit: 65536 });
+        } else if (request.op === 'read') {
+          const kind = fidKind.get(request.fid);
+          if (kind === 'clone') {
+            reply({ data: [...Buffer.from('gen-42\n', 'utf8')] });
+          } else if (kind === 'events') {
+            if (!eventsSent) {
+              eventsSent = true;
+              const payload =
+                JSON.stringify({ text: 'hello from llmfs', usage: { prompt_tokens: 12, completion_tokens: 4 } }) +
+                '\n' +
+                JSON.stringify({ done: true }) +
+                '\n';
+              reply({ data: [...Buffer.from(payload, 'utf8')] });
+            }
+            // Deliberately do NOT answer a second read (mimicking real aP Stream blocking after done:true).
+          }
+        } else if (request.op === 'write') {
+          writtenDocBytes = Buffer.concat([writtenDocBytes, Buffer.from(request.data)]);
+          reply({ count: request.data.length });
+        } else if (request.op === 'clunk') {
+          clunkedFids.push(request.fid);
+          reply({});
+        }
+      }
+    });
+  });
+
+  await new Promise((resolve) => server.listen(sockPath, resolve));
+  t.after(() => server.close());
+
+  const events = await invokeLlmFsGeneration({
+    socketPath: sockPath,
+    account: 'commandcode-main',
+    model: 'deepseek/deepseek-v4.1-flash',
+    doc: { version: 2, messages: [{ role: 'user', content: 'ping' }], max_tokens: 64 },
+    timeoutSeconds: 10,
+  });
+
+  assert.equal(events.length, 2);
+  assert.equal(events[0].text, 'hello from llmfs');
+  assert.equal(events[1].done, true);
+  assert.deepEqual(JSON.parse(writtenDocBytes.toString('utf8')), {
+    version: 2,
+    messages: [{ role: 'user', content: 'ping' }],
+    max_tokens: 64,
+  });
+  assert.ok(seenOps.includes('walk') && seenOps.includes('write') && seenOps.includes('clunk'));
+  assert.equal(clunkedFids.length, 3);
+});
+
+test('ALAN_EVAL_ACCOUNT resolves llmfs transport, meters spend via SpendTracker, and satisfies --live credentials', async (t) => {
+  const cfg = resolveProviderConfig({
+    ALAN_EVAL_ACCOUNT: 'commandcode-main',
+    ALAN_EVAL_AP_SOCKET: '/tmp/test-ap.sock',
+    ALAN_EVAL_REASONING_EFFORT: 'high',
+  });
+  assert.equal(cfg.provider, 'alan-llmfs');
+  assert.equal(cfg.transport, 'llmfs');
+  assert.equal(cfg.account, 'commandcode-main');
+  assert.equal(cfg.model, HARNESS_MODEL);
+  assert.equal(cfg.reasoningEffort, 'high');
+  assert.equal(cfg.socketPath, path.resolve('/tmp/test-ap.sock'));
+
+  const chatgptCfg = resolveProviderConfig({ ALAN_EVAL_ACCOUNT: 'chatgpt-main' });
+  assert.equal(chatgptCfg.model, 'gpt-6.3-astra');
+  assert.deepEqual(chatgptCfg.pricing, { input: 2.5, output: 15 });
+
+  // Metered llmfs call settles selected-model usage and releases reservation on rejected (429)
+  const tracker = new SpendTracker(cfg.pricing, 2.0);
+  let callNum = 0;
+  const chat = createProviderChat(
+    cfg,
+    async ({ account, model, doc }) => {
+      callNum += 1;
+      assert.equal(account, 'commandcode-main');
+      assert.equal(model, HARNESS_MODEL);
+      assert.deepEqual(doc.reasoning, { effort: 'high' });
+      if (callNum === 1) return [{ rejected: true }];
+      return [
+        { text: 'ok' },
+        { finish_reason: 'stop', usage: { prompt_tokens: 1000, completion_tokens: 200 } },
+        { done: true },
+      ];
+    },
+    tracker,
+  );
+
+  await assert.rejects(
+    () => chat('alan-llmfs-host', JSON.stringify({ model: HARNESS_MODEL, stream: true, max_tokens: 256, messages: [{ role: 'user', content: 'hi' }] }), 30),
+    (err) => err instanceof TransientUpstream && err.status === 429,
+  );
+  assert.equal(tracker.snapshot().unsettled_calls, 0);
+
+  const raw = await chat(
+    'alan-llmfs-host',
+    JSON.stringify({ model: HARNESS_MODEL, stream: true, max_tokens: 256, messages: [{ role: 'user', content: 'hi' }] }),
+    30,
+  );
+  assert.match(raw, /data: \[DONE\]/);
+  const snap = tracker.snapshot();
+  assert.equal(snap.input_tokens, 1000);
+  assert.equal(snap.output_tokens, 200);
+  assert.equal(snap.unsettled_calls, 0);
+
+  // CLI --live accepts ALAN_EVAL_ACCOUNT without any raw API key in env
+  const dir = makeTempDir(t);
+  const { binPath } = writeCandidateBinary(dir);
+  const receiptPath = path.join(dir, 'llmfs-live-receipt.json');
+  const res = runCli(
+    [
+      '--candidate-sha',
+      SHA_A,
+      '--binary',
+      binPath,
+      '--beta-version',
+      BETA_VER,
+      '--journeys',
+      'J1',
+      '--max-budget-usd',
+      '2',
+      '--live',
+      '--receipt-out',
+      receiptPath,
+    ],
+    {
+      ...CLEAN_ENV,
+      ALAN_EVAL_ACCOUNT: 'commandcode-main',
+      ALAN_EVAL_AP_SOCKET: path.join(dir, 'missing.ap.sock'),
+    },
+  );
+  assert.notEqual(res.status, 0);
+  assert.doesNotMatch(res.stderr, /requires explicit live provider credentials/);
+  const receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8'));
+  assert.equal(receipt.summary.total_tasks, 2);
 });
