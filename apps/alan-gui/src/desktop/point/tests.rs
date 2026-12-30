@@ -50,7 +50,10 @@ fn mounted() -> (AgentCoreHarness, Store) {
         on_host_event("reveal", move |_| show.set(true));
         (
             view()
-                .child(when(move || show.get(), move || trigger(store)))
+                .child(when(
+                    move || show.get(),
+                    move || crate::desktop::menu(store, "Alan"),
+                ))
                 .child(panel(store)),
             store,
         )
@@ -62,7 +65,7 @@ fn select_with_the_real_controls_then_refresh_without_changing_the_attachment() 
     let (mut h, store) = mounted();
     let mut intents = h.with_agent(move |_| store.record_intents());
     h.core_mut().host_event("reveal", &serde_json::Value::Null);
-    press_text(&mut h, "Reference", 0, 1);
+    press_text(&mut h, "Reference…", 0, 1);
     press_text(&mut h, "Attach", 0, 1);
     h.with_agent(move |_| {
         assert!(store.desktop.point.get().is_none());

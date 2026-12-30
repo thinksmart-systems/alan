@@ -853,7 +853,6 @@ pub(crate) fn render(store: Store) -> View {
             )
             .agent_presence_target(ids::PALETTE_OPEN),
         )
-        .child(super::point::trigger(store))
         .child(axis)
         .child(each(
             move || {

@@ -67,14 +67,20 @@ fn unfamiliar_drawing_with_identical_buttons_can_be_boxed_without_activation() {
             .child(approve())
             .child(approve())
             .child(view().absolute().child(text("Private overlay")));
-        let show = signal(false);
-        on_host_event("show", move |_| show.set(true));
-        let dock = row().child(when(move || show.get(), move || trigger(store)));
-        (desktop(store, content, dock), (store, presses))
+        let ready = signal(false);
+        on_host_event("install", move |_| ready.set(true));
+        let keys = when(
+            move || ready.get(),
+            move || {
+                crate::shell_controls::shortcuts(store);
+                view()
+            },
+        );
+        (desktop(store, content, row()).child(keys), (store, presses))
     });
     let mut intents = h.with_agent(move |_| store.record_intents());
-    h.core_mut().host_event("show", &json!(null));
-    press_text(&mut h, "Reference", 0, 1);
+    let fire = installed_keys(&mut h);
+    fire(&mut h, "mod+shift+r");
     press_text(&mut h, "Point or drag…", 0, 1);
     let c = h.core_mut();
     let id = c
@@ -270,7 +276,7 @@ fn picker_consumes_workbench_shortcuts_until_escape() {
             }
             store.desktop.active_id().unwrap()
         });
-        for key in ["mod+k", "mod+n", "mod+."] {
+        for key in ["mod+k", "mod+n", "mod+.", "mod+shift+r"] {
             fire(&mut h, key);
         }
         h.with_agent(move |_| {

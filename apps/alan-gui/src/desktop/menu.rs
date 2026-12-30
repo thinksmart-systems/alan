@@ -100,6 +100,11 @@ pub(crate) fn menu(store: Store, name: &'static str) -> View {
                 s.pick_project()
             }))
             .child(divider_h())
+            .child(item(
+                "Reference…",
+                chrome.shift_mod_key("R"),
+                super::point::open,
+            ))
             .child(item("Quick Open", chrome.mod_key("K"), |s| s.quick("")))
             .child(item("Agents Monitor", String::new(), |s| {
                 s.open_agents_monitor()

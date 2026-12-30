@@ -214,7 +214,7 @@ pub(crate) fn shield(store: Store, v: View) -> View {
         .accessibility_elements_hidden(blocked)
 }
 
-fn open(store: Store) {
+pub(crate) fn open(store: Store) {
     if store.desktop_shortcuts_blocked() {
         return;
     }
@@ -329,14 +329,6 @@ fn attach_reviewed(store: Store, index: usize, note: &str) {
         Err(message) => (message, false),
     };
     store.toast.set(Some(message));
-}
-
-pub(super) fn trigger(store: Store) -> View {
-    button("Reference", Tone::Quiet, move || open(store))
-        .accessible(true)
-        .role(AccessibilityRole::Button)
-        .label("Reference a visible view or gap")
-        .tooltip(super::hint("Reference a view or gap in your draft"))
 }
 
 // Mirror the clipped layout. Only the preview changes on a press. Even

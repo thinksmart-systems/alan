@@ -477,6 +477,7 @@ pub(crate) fn shortcuts(store: Store) {
             store.open_palette();
         }
     });
+    store.workbench_key("mod+shift+r", move || crate::desktop::point::open(store));
     store.workbench_key("mod+e", move || store.quick("Agent"));
     store.workbench_key("mod+shift+e", move || store.quick("Go to"));
     store.workbench_key("mod+shift+m", move || store.toggle_mount_picker());
