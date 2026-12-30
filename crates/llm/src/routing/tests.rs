@@ -150,16 +150,72 @@ fn quota_strategies_match_the_preset_table() {
         ProviderPreset::CommandCode.quota_strategy(),
         PresetQuotaStrategy::BestEffort { .. }
     ));
+    assert_eq!(
+        ProviderPreset::OpenCodeZen.quota_strategy(),
+        PresetQuotaStrategy::BestEffort {
+            usage_url: "https://opencode.ai/console/api/billing/status"
+        }
+    );
     for preset in [
         ProviderPreset::OpenAi,
         ProviderPreset::Chatgpt,
         ProviderPreset::VertexGemini,
         ProviderPreset::Typesafe,
-        ProviderPreset::OpenCodeZen,
     ] {
         assert_eq!(preset.quota_strategy(), PresetQuotaStrategy::Passive);
         assert!(!preset.quota_strategy().is_active());
     }
+}
+
+#[test]
+fn every_preset_and_anthropic_expose_official_console_urls() {
+    for preset in ProviderPreset::ALL {
+        let url = preset.console_url().expect("console URL");
+        assert!(
+            url.starts_with("https://"),
+            "{preset} console URL must use https: {url}"
+        );
+    }
+    assert_eq!(
+        super::anthropic_console_url(),
+        "https://console.anthropic.com/settings/billing"
+    );
+    assert_eq!(
+        super::console_url_for(None, ProtocolDriver::AnthropicMessages, None),
+        Some("https://console.anthropic.com/settings/billing")
+    );
+    assert_eq!(
+        super::console_url_for(
+            None,
+            ProtocolDriver::AnthropicMessages,
+            Some("https://api.anthropic.com")
+        ),
+        Some("https://console.anthropic.com/settings/billing")
+    );
+    assert_eq!(
+        super::console_url_for(
+            None,
+            ProtocolDriver::AnthropicMessages,
+            Some("https://third-party.example.com/anthropic")
+        ),
+        None
+    );
+    assert_eq!(
+        super::console_url_for(
+            None,
+            ProtocolDriver::OpenAiChat,
+            Some("https://api.moonshot.cn/v1")
+        ),
+        Some("https://platform.moonshot.cn/console/account")
+    );
+    assert_eq!(
+        super::console_url_for(
+            None,
+            ProtocolDriver::OpenAiChat,
+            Some("https://api.siliconflow.com/v1")
+        ),
+        Some("https://cloud.siliconflow.com/expensebill")
+    );
 }
 
 #[test]

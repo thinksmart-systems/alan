@@ -9,7 +9,10 @@ mod driver;
 mod preset;
 
 pub use driver::{ProtocolDriver, UnknownProtocolDriver};
-pub use preset::{PresetEndpoint, PresetQuotaStrategy, ProviderPreset, UnknownProviderPreset};
+pub use preset::{
+    ANTHROPIC_CONSOLE_URL, PresetEndpoint, PresetQuotaStrategy, ProviderPreset,
+    UnknownProviderPreset, anthropic_console_url, console_url_for,
+};
 
 #[cfg(test)]
 #[path = "tests.rs"]

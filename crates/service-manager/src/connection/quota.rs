@@ -14,10 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use alan_llm::ProviderFailureKind;
-use alan_llm::quota::{
-    AccountQuotaSnapshot, BalanceInfo, HttpQuotaProbe, QuotaAvailability, QuotaProbe, QuotaUnit,
-    QuotaWindow,
-};
+use alan_llm::quota::{AccountQuotaSnapshot, HttpQuotaProbe, QuotaProbe};
 use alan_llm::routing::{PresetQuotaStrategy, ProviderPreset};
 use alan_llmfs::RuntimeCommand;
 use anyhow::{Context, Result, ensure};
@@ -166,45 +163,7 @@ impl crate::connection::ConnectionService {
 }
 
 fn quota_snapshot_from_json(value: &serde_json::Value) -> Option<AccountQuotaSnapshot> {
-    let preset = ProviderPreset::from_name(value["preset"].as_str()?)?;
-    let captured_at_unix = value["captured_at_unix"].as_i64()?;
-    let availability = match value["availability"].as_str()? {
-        "reported" => QuotaAvailability::Reported,
-        "unknown" => QuotaAvailability::Unknown,
-        "unavailable" => QuotaAvailability::Unavailable,
-        _ => return None,
-    };
-    let windows = value["windows"]
-        .as_array()?
-        .iter()
-        .map(|window| {
-            Some(QuotaWindow {
-                id: window["id"].as_str()?.into(),
-                unit: QuotaUnit::from_name(window["unit"].as_str()?),
-                limit: window["limit"].as_f64(),
-                used: window["used"].as_f64(),
-                remaining: window["remaining"].as_f64(),
-                resets_at_unix: window["resets_at_unix"].as_i64(),
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let balance = &value["balance"];
-    let balance = match balance["kind"].as_str()? {
-        "none" => BalanceInfo::None,
-        "unknown" => BalanceInfo::Unknown,
-        "reported" => BalanceInfo::Reported {
-            amount: balance["amount"].as_f64()?,
-            currency: balance["currency"].as_str().map(str::to_owned),
-        },
-        _ => return None,
-    };
-    Some(AccountQuotaSnapshot {
-        preset,
-        captured_at_unix,
-        windows,
-        balance,
-        availability,
-    })
+    AccountQuotaSnapshot::from_json(value)
 }
 
 fn persist_records(

@@ -314,11 +314,26 @@ impl ProviderPreset {
             Self::CommandCode => PresetQuotaStrategy::BestEffort {
                 usage_url: "https://api.commandcode.ai/alpha/billing/credits",
             },
-            Self::OpenAi
-            | Self::Chatgpt
-            | Self::VertexGemini
-            | Self::Typesafe
-            | Self::OpenCodeZen => PresetQuotaStrategy::Passive,
+            Self::OpenCodeZen => PresetQuotaStrategy::BestEffort {
+                usage_url: "https://opencode.ai/console/api/billing/status",
+            },
+            Self::OpenAi | Self::Chatgpt | Self::VertexGemini | Self::Typesafe => {
+                PresetQuotaStrategy::Passive
+            }
+        }
+    }
+
+    /// Official billing/usage console URL for this preset.
+    pub const fn console_url(self) -> Option<&'static str> {
+        match self {
+            Self::OpenAi => Some("https://platform.openai.com/usage"),
+            Self::Chatgpt => Some("https://chatgpt.com/settings/usage"),
+            Self::VertexGemini => Some("https://console.cloud.google.com/billing"),
+            Self::OpenRouter => Some("https://openrouter.ai/settings/credits"),
+            Self::Typesafe => Some("https://console.typesafe.ai"),
+            Self::CommandCode => Some("https://commandcode.ai/billing"),
+            Self::OpenCodeGo | Self::OpenCodeZen => Some("https://opencode.ai/console"),
+            Self::DeepSeek => Some("https://platform.deepseek.com/usage"),
         }
     }
 
@@ -391,4 +406,48 @@ impl std::str::FromStr for ProviderPreset {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         Self::from_name(value).ok_or_else(|| UnknownProviderPreset(value.to_string()))
     }
+}
+
+/// Official billing console URL for direct Anthropic API accounts.
+pub const ANTHROPIC_CONSOLE_URL: &str = "https://console.anthropic.com/settings/billing";
+
+/// Official billing console URL for direct Anthropic API accounts.
+pub const fn anthropic_console_url() -> &'static str {
+    ANTHROPIC_CONSOLE_URL
+}
+
+/// Resolve an official billing/usage console URL for a preset, driver, or known custom host.
+pub fn console_url_for(
+    preset: Option<ProviderPreset>,
+    driver: ProtocolDriver,
+    base_url: Option<&str>,
+) -> Option<&'static str> {
+    if let Some(preset) = preset {
+        return preset.console_url();
+    }
+    let trimmed_base = base_url.map(str::trim).filter(|base| !base.is_empty());
+    if let Some(base) = trimmed_base {
+        let parsed = reqwest::Url::parse(base).ok()?;
+        let host = parsed.host_str()?;
+        if host.eq_ignore_ascii_case("api.anthropic.com") {
+            return Some(ANTHROPIC_CONSOLE_URL);
+        }
+        if host.eq_ignore_ascii_case("api.moonshot.cn") {
+            return Some("https://platform.moonshot.cn/console/account");
+        }
+        if host.eq_ignore_ascii_case("api.moonshot.ai") {
+            return Some("https://platform.moonshot.ai/console/account");
+        }
+        if host.eq_ignore_ascii_case("api.siliconflow.cn") {
+            return Some("https://cloud.siliconflow.cn/expensebill");
+        }
+        if host.eq_ignore_ascii_case("api.siliconflow.com") {
+            return Some("https://cloud.siliconflow.com/expensebill");
+        }
+        return None;
+    }
+    if driver == ProtocolDriver::AnthropicMessages {
+        return Some(ANTHROPIC_CONSOLE_URL);
+    }
+    None
 }
