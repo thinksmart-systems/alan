@@ -830,3 +830,64 @@ async fn hanging_quota_probe_does_not_block_passive_usage_persistence_or_shutdow
     .await
     .expect("aborted hanging probe future must be dropped on shutdown");
 }
+
+#[test]
+fn active_probe_completion_defers_pending_post_turn_refresh_by_min_interval() {
+    use super::{POST_TURN_MIN_INTERVAL_SECS, WorkerState};
+
+    let connections: ConnectionsFile = toml::from_str(
+        r#"
+        version = 1
+        [profiles.or-main]
+        provider = "openrouter"
+        credential_id = "or-key"
+        [profiles.or-main.settings]
+        base_url = "https://openrouter.ai/api/v1"
+        [credentials.or-key]
+        kind = "secret_string"
+        provider_family = "openrouter"
+        label = "OpenRouter"
+        backend = "host_credential_store"
+        "#,
+    )
+    .unwrap();
+    let llmfs = alan_llmfs::LlmFs::new();
+    let mut state = WorkerState::default();
+
+    // 1. Turn completes while an in-flight periodic probe has not returned yet -> 20s deadline.
+    let before = tokio::time::Instant::now();
+    state.schedule_post_turn("or-main", &connections, &llmfs);
+    let initial = state.pending_post_turn["or-main"];
+    assert!(
+        initial.saturating_duration_since(before) < Duration::from_secs(30),
+        "initial post-turn deadline should be ~20s"
+    );
+
+    // 2. Periodic probe returns before the 20s deadline -> pending deadline must move forward
+    //    to at least POST_TURN_MIN_INTERVAL_SECS (60s) and remaining_post_turn_wait_secs > 0.
+    let now = unix_timestamp();
+    let mut outcomes = BTreeMap::new();
+    outcomes.insert(
+        "or-main".into(),
+        (
+            QuotaAvailability::Reported,
+            Some(alan_llm::quota::QuotaSource::ActiveApi),
+        ),
+    );
+    state.apply_outcomes(outcomes, now);
+
+    let deferred = state.pending_post_turn["or-main"];
+    assert!(
+        deferred.saturating_duration_since(before)
+            >= Duration::from_secs(u64::try_from(POST_TURN_MIN_INTERVAL_SECS).unwrap() - 1),
+        "active probe completion must push pending post-turn deadline forward by min interval"
+    );
+    assert_eq!(
+        state.remaining_post_turn_wait_secs("or-main", &llmfs, now + 10),
+        u64::try_from(POST_TURN_MIN_INTERVAL_SECS - 10).unwrap()
+    );
+    assert_eq!(
+        state.remaining_post_turn_wait_secs("or-main", &llmfs, now + POST_TURN_MIN_INTERVAL_SECS),
+        0
+    );
+}

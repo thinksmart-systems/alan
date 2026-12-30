@@ -158,16 +158,53 @@ impl WorkerState {
                 QuotaAvailability::Reported => {
                     self.backoff.remove(&account);
                     if source == Some(QuotaSource::ActiveApi) {
-                        self.last_active_capture_unix.insert(account, now_unix);
+                        self.record_active_capture(&account, now_unix);
                     }
                 }
                 QuotaAvailability::Unknown => {
                     if source == Some(QuotaSource::ActiveApi) {
-                        self.last_active_capture_unix.insert(account, now_unix);
+                        self.record_active_capture(&account, now_unix);
                     }
                 }
             }
         }
+    }
+
+    fn record_active_capture(&mut self, account: &str, now_unix: i64) {
+        self.last_active_capture_unix
+            .insert(account.to_string(), now_unix);
+        if let Some(deadline) = self.pending_post_turn.get_mut(account) {
+            let min_deadline = tokio::time::Instant::now()
+                + Duration::from_secs(u64::try_from(POST_TURN_MIN_INTERVAL_SECS).unwrap_or(60));
+            if min_deadline > *deadline {
+                *deadline = min_deadline;
+            }
+        }
+    }
+
+    fn last_active_capture_for(&self, account: &str, llmfs: &alan_llmfs::LlmFs) -> Option<i64> {
+        let local = self.last_active_capture_unix.get(account).copied();
+        let live = llmfs
+            .account_quota(account)
+            .and_then(|snap| snap.effective_active_captured_at_unix());
+        local.into_iter().chain(live).max()
+    }
+
+    fn remaining_post_turn_wait_secs(
+        &self,
+        account: &str,
+        llmfs: &alan_llmfs::LlmFs,
+        now_unix: i64,
+    ) -> u64 {
+        let wait = self
+            .last_active_capture_for(account, llmfs)
+            .map(|ts| {
+                ts.saturating_add(POST_TURN_MIN_INTERVAL_SECS)
+                    .saturating_sub(now_unix)
+                    .max(0)
+            })
+            .unwrap_or(0);
+        u64::try_from(wait).unwrap_or(0)
     }
 
     fn next_post_turn_deadline(&self) -> Option<(String, tokio::time::Instant)> {
@@ -189,26 +226,8 @@ impl WorkerState {
         if !is_active_billing_profile(profile) {
             return;
         }
-        let now_unix = unix_now();
-        let last_active = self
-            .last_active_capture_unix
-            .get(account)
-            .copied()
-            .or_else(|| {
-                llmfs
-                    .account_quota(account)
-                    .and_then(|snap| snap.effective_active_captured_at_unix())
-            });
-        let min_wait_secs = last_active
-            .map(|ts| {
-                ts.saturating_add(POST_TURN_MIN_INTERVAL_SECS)
-                    .saturating_sub(now_unix)
-                    .max(0)
-            })
-            .unwrap_or(0);
-        let delay = POST_TURN_DEBOUNCE.max(Duration::from_secs(
-            u64::try_from(min_wait_secs).unwrap_or(0),
-        ));
+        let min_wait_secs = self.remaining_post_turn_wait_secs(account, llmfs, unix_now());
+        let delay = POST_TURN_DEBOUNCE.max(Duration::from_secs(min_wait_secs));
         let deadline = tokio::time::Instant::now() + delay;
         // Coalesce rapid turns while honoring the >= 60s gap since last active capture.
         self.pending_post_turn
@@ -327,16 +346,31 @@ impl crate::connection::ConnectionService {
                     _ = sleep_until_opt(post_turn_deadline) => {
                         if let Some((account, _)) = next_post_turn {
                             state.pending_post_turn.remove(&account);
-                            enqueue_refresh_job(
-                                &mut pending_jobs,
-                                RefreshJob::Probe {
-                                    requested: Some(account),
-                                    automatic: true,
-                                    stale_secs: None,
-                                    clear_backoff: false,
-                                    label: "Post-turn quota refresh",
-                                },
+                            let remaining = state.remaining_post_turn_wait_secs(
+                                &account,
+                                &llmfs,
+                                unix_now(),
                             );
+                            if remaining > 0 {
+                                state.pending_post_turn.insert(
+                                    account,
+                                    tokio::time::Instant::now() + Duration::from_secs(remaining),
+                                );
+                            } else {
+                                enqueue_refresh_job(
+                                    &mut pending_jobs,
+                                    RefreshJob::Probe {
+                                        requested: Some(account),
+                                        automatic: true,
+                                        stale_secs: Some(
+                                            u64::try_from(POST_TURN_MIN_INTERVAL_SECS)
+                                                .unwrap_or(60),
+                                        ),
+                                        clear_backoff: false,
+                                        label: "Post-turn quota refresh",
+                                    },
+                                );
+                            }
                         }
                     }
                     command = commands.recv() => {
