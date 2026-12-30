@@ -1,24 +1,10 @@
 name: Release Beta
 
 on:
-  push:
-    branches:
-      - main
-    paths-ignore:
-      - "docs/**"
-      - "openspec/**"
-      - "website/**"
-      - "apps/alan-ios/**"
-      - ".github/release-drafter.yml"
-      - ".github/workflows/website.yml"
-      - ".github/workflows/release-drafter.yml"
-      - ".github/workflows/codeql.yml"
-      - ".github/workflows/pr-labeler.yml"
-      - ".github/workflows/security.yml"
-      - ".github/workflows/miri.yml"
-      - ".github/workflows/fuzz-weekly.yml"
-      - ".github/workflows/mutation-weekly.yml"
-      - "**.md"
+  schedule:
+    # Debounced cadence: batch main commits every 3 hours instead of churning
+    # macOS runners and Apple notarization on every push.
+    - cron: "0 */3 * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -46,13 +32,20 @@ jobs:
     name: Compute Beta Version
     runs-on: ubuntu-latest
     outputs:
+      should_build: ${{ steps.debounce.outputs.should_build }}
+      skip_reason: ${{ steps.debounce.outputs.reason }}
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
       commit_sha: ${{ steps.meta.outputs.commit_sha }}
       target_sha: ${{ steps.meta.outputs.target_sha }}
-      should_publish: ${{ steps.meta.outputs.should_publish }}
-      should_sign_macos: ${{ steps.meta.outputs.should_sign_macos }}
+      should_publish: ${{ steps.debounce.outputs.should_build == 'true' && steps.meta.outputs.should_publish || 'false' }}
+      should_sign_macos: ${{ steps.debounce.outputs.should_build == 'true' && steps.meta.outputs.should_sign_macos || 'false' }}
     steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -60,8 +53,55 @@ jobs:
       - name: Refresh git tags
         run: git fetch --tags --force
 
+      - name: Check whether scheduled beta build has eligible commits
+        id: debounce
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          beta_latest="$RUNNER_TEMP/beta-latest.json"
+          rm -f "$beta_latest"
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            if probe="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/beta" 2>&1)"; then
+              gh release download beta --dir "$RUNNER_TEMP" --pattern latest.json --clobber
+              mv "$RUNNER_TEMP/latest.json" "$beta_latest"
+            elif ! grep -Fq '(HTTP 404)' <<< "$probe"; then
+              echo "error: failed to inspect existing beta release: $probe" >&2
+              exit 1
+            fi
+          fi
+          extra_args=()
+          if [ -s "$beta_latest" ]; then
+            extra_args+=(--beta-latest "$beta_latest")
+          fi
+          node scripts/check-beta-debounce.mjs \
+            --repo . \
+            --event "$EVENT_NAME" \
+            --head-ref "$GITHUB_SHA" \
+            --github-output "$GITHUB_OUTPUT" \
+            "${extra_args[@]}"
+
+      - name: Record scheduled no-op summary
+        if: ${{ steps.debounce.outputs.should_build != 'true' }}
+        env:
+          REASON: ${{ steps.debounce.outputs.reason }}
+          HEAD_SHA: ${{ steps.debounce.outputs.head_sha }}
+          PREV_SHA: ${{ steps.debounce.outputs.previous_beta_sha }}
+        run: |
+          {
+            echo "### Release Beta — Scheduled No-Op"
+            echo ""
+            echo "- **Reason**: \`${REASON}\`"
+            echo "- **HEAD SHA**: \`${HEAD_SHA}\`"
+            echo "- **Current Beta SHA**: \`${PREV_SHA}\`"
+            echo "- **Action**: Skipped \`product\` and \`release\` jobs (zero macOS/notarization quota used)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Resolve beta version and build metadata
         id: meta
+        if: ${{ steps.debounce.outputs.should_build == 'true' }}
         env:
           EVENT_NAME: ${{ github.event_name }}
           GITHUB_SHA: ${{ github.sha }}
@@ -72,12 +112,15 @@ jobs:
           cargo run --quiet --locked --manifest-path scripts/release-tools/Cargo.toml -- prepare beta
 
   product:
+    needs: [prepare]
+    if: ${{ needs.prepare.outputs.should_build == 'true' }}
     permissions:
       contents: read
     uses: ./.github/workflows/_product-gate.yml
 
   release:
     needs: [prepare, product]
+    if: ${{ success() && needs.prepare.outputs.should_build == 'true' }}
     uses: ./.github/workflows/_release-build.yml
     secrets: inherit
     with:

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Target Stable SemVer X.Y.Z without 'v' (defaults to Cargo.toml workspace.package.version on promoted commit)"
+        description: "Target Stable SemVer X.Y.Z without 'v' (defaults to Cargo.toml workspace.package.version or next auto-incremented patch on promoted commit)"
         type: string
         required: false
         default: ""
@@ -18,27 +18,79 @@ on:
         type: boolean
         required: true
         default: true
+      eval_receipt_artifact:
+        description: "Optional Eval Receipt artifact name to verify against beta/latest.json before promotion"
+        type: string
+        required: false
+        default: ""
+      eval_receipt_run_id:
+        description: "Optional workflow run ID hosting eval_receipt_artifact when invoked via workflow_dispatch"
+        type: string
+        required: false
+        default: ""
+      require_eval_receipt:
+        description: "Fail closed unless a passing exact-SHA Eval Receipt matches beta/latest.json"
+        type: boolean
+        required: false
+        default: false
+  workflow_call:
+    inputs:
+      version:
+        description: "Target Stable SemVer X.Y.Z without 'v'"
+        type: string
+        required: false
+        default: ""
+      source_beta_version:
+        description: "Source beta version from beta/latest.json"
+        type: string
+        required: false
+        default: ""
+      dry_run:
+        description: "Verify and repack Stable bundle without creating tag or publishing GitHub Release"
+        type: boolean
+        required: true
+      eval_receipt_artifact:
+        description: "Eval Receipt artifact name uploaded in the calling workflow run"
+        type: string
+        required: false
+        default: ""
+      eval_receipt_run_id:
+        description: "Optional workflow run ID hosting eval_receipt_artifact"
+        type: string
+        required: false
+        default: ""
+      require_eval_receipt:
+        description: "Fail closed unless a passing exact-SHA Eval Receipt matches beta/latest.json"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
-
-# Serialize promotion with _release-build.yml's publication job so rolling beta
-# --clobber uploads cannot race with this workflow's digest snapshot/download,
-# and retain `queue: max` so pending promotions are never discarded.
-concurrency:
-  group: release-publish
-  cancel-in-progress: false
-  queue: max
+  actions: read
 
 jobs:
   promote:
     name: Promote Beta to Stable (ubuntu-latest, zero rebuild)
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # Serialize promotion with _release-build.yml's publication job so rolling beta
+    # --clobber uploads cannot race with this workflow's digest snapshot/download,
+    # and retain `queue: max` so pending promotions are never discarded.
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+      queue: max
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+
+      - if: ${{ inputs.require_eval_receipt || inputs.eval_receipt_artifact != '' }}
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
 
       - name: Refresh main branch and tags
         run: git fetch --tags --force origin main
@@ -92,6 +144,46 @@ jobs:
             --pattern "Alan-${beta_ver}-aarch64-apple-darwin.zip.sha256"
           )
           gh release download beta --dir "$beta_dir" "${patterns[@]}"
+
+      - name: Download Eval Receipt artifact (current run)
+        if: ${{ inputs.eval_receipt_artifact != '' && inputs.eval_receipt_run_id == '' }}
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.eval_receipt_artifact }}
+          path: ${{ runner.temp }}/alan-promote/eval-receipt
+
+      - name: Download Eval Receipt artifact (external run)
+        if: ${{ inputs.eval_receipt_artifact != '' && inputs.eval_receipt_run_id != '' }}
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.eval_receipt_artifact }}
+          run-id: ${{ inputs.eval_receipt_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/alan-promote/eval-receipt
+
+      - name: Verify exact-SHA Eval Receipt
+        if: ${{ inputs.require_eval_receipt || inputs.eval_receipt_artifact != '' }}
+        env:
+          INPUT_EVAL_RECEIPT_ARTIFACT: ${{ inputs.eval_receipt_artifact }}
+          INPUT_REQUIRE_EVAL_RECEIPT: ${{ inputs.require_eval_receipt }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/alan-promote"
+          receipt="$work/eval-receipt/eval-receipt.json"
+          if [ -z "${INPUT_EVAL_RECEIPT_ARTIFACT:-}" ]; then
+            echo "error: require_eval_receipt=true requires eval_receipt_artifact" >&2
+            exit 1
+          fi
+          if [ ! -f "$receipt" ]; then
+            echo "error: missing eval-receipt.json inside artifact '${INPUT_EVAL_RECEIPT_ARTIFACT}'" >&2
+            exit 1
+          fi
+          beta_sha="$(jq -er '.target_sha' "$work/beta-assets/latest.json")"
+          beta_ver="$(jq -er '.version' "$work/beta-assets/latest.json")"
+          node scripts/run-eval-scorecard.mjs verify-receipt \
+            --receipt "$receipt" \
+            --expected-sha "$beta_sha" \
+            --expected-beta-version "$beta_ver"
 
       - name: Verify provenance and repack Stable release bundle
         id: promote

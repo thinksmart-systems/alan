@@ -329,17 +329,58 @@ fn check_version(
         "Beta commit {sha} is not an ancestor of {}",
         options.main_ref
     );
-    let version = workspace_version(&git_stdout(repo, &["show", &format!("{sha}:Cargo.toml")])?)?;
-    if let Some(expected) = &options.version {
-        ensure!(
-            expected.trim().is_empty() || expected.trim() == version,
-            "Requested version differs from Cargo.toml workspace.package.version"
-        );
-    }
+    let cargo_version =
+        workspace_version(&git_stdout(repo, &["show", &format!("{sha}:Cargo.toml")])?)?;
+    let beta_base = beta
+        .split('-')
+        .next()
+        .context("Missing beta base version")?;
+    let cargo_semver = semver::Version::parse(&cargo_version)?;
+    let beta_semver = semver::Version::parse(beta_base)?;
     ensure!(
-        beta.split('-').next() == Some(&version),
-        "Beta base differs from Cargo.toml workspace.package.version"
+        beta_semver.pre.is_empty() && beta_semver.build.is_empty(),
+        "Expected strict X.Y.Z beta base version"
     );
+    let version = if beta_base == cargo_version {
+        cargo_version.clone()
+    } else {
+        ensure!(
+            beta_semver.major == cargo_semver.major
+                && beta_semver.minor == cargo_semver.minor
+                && beta_semver.patch > cargo_semver.patch,
+            "Beta base differs from Cargo.toml workspace.package.version"
+        );
+        for prior_patch in cargo_semver.patch..beta_semver.patch {
+            let prior_tag = format!(
+                "refs/tags/v{}.{}.{}",
+                cargo_semver.major, cargo_semver.minor, prior_patch
+            );
+            let prior_local = git(repo, &["rev-parse", "-q", "--verify", &prior_tag])?;
+            ensure!(
+                matches!(prior_local.status.code(), Some(0 | 1)),
+                "Failed to check local tag {prior_tag}"
+            );
+            let exists_remote = !prior_local.status.success()
+                && options.check_remote_tags
+                && !git_stdout(repo, &["ls-remote", "--tags", "origin", &prior_tag])?
+                    .trim()
+                    .is_empty();
+            ensure!(
+                prior_local.status.success() || exists_remote,
+                "Beta base {beta_base} skips missing tag {prior_tag} (Cargo.toml workspace.package.version is {cargo_version})"
+            );
+        }
+        beta_base.to_owned()
+    };
+    if let Some(expected) = &options.version {
+        let expected = expected.trim();
+        if !expected.is_empty() {
+            ensure!(
+                expected == version,
+                "Requested version {expected} differs from resolved version {version} (Cargo.toml workspace.package.version is {cargo_version})"
+            );
+        }
+    }
     let tag = format!("refs/tags/v{version}");
     let lookup = git(repo, &["rev-parse", "-q", "--verify", &tag])?;
     ensure!(!lookup.status.success(), "{tag} already exists locally");
