@@ -109,6 +109,16 @@ fn ordinary_inspection_and_evaluation_never_compile_rust() {
 #[test]
 #[ignore = "needs rustup stable with wasm32-unknown-unknown and a real macOS sandbox"]
 fn confined_builds_compose_and_refuse_bad_candidates() {
+    // The host always supplies valid JSON. Exercise a malformed byte directly
+    // in the compiled guest to ensure it returns the sentinel without a trap.
+    let malformed = unit(
+        r#"fn apply(s:&str)->String{
+        let bad = [0xff_u8];
+        if invoke(bad.as_ptr(),1) != 0 { return String::new() }
+        (s.parse::<i64>().unwrap()+1).to_string()
+    }"#,
+    );
+    assert_eq!(ask(malformed)["result"], 12);
     let request = unit("fn apply(s:&str)->String{(s.parse::<i64>().unwrap()+1).to_string()}");
     let result = ask(request.clone());
     assert_eq!(result["result"], 12, "{result}");
