@@ -77,7 +77,7 @@ fn mk_msg(role: Role, text: &str) -> Message {
     Message {
         frame: None,
         source: None,
-        command_id: None,
+        submission_id: None,
         output: None,
         role,
         text: text.into(),

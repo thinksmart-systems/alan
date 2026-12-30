@@ -17,3 +17,6 @@
 - [x] Record reproducible local checks, product journeys, interruption and model-call observations, and remaining qualification gaps.
 
 See the [local evaluation](evaluation.md) for scenarios, measurements, fixes and limitations.
+
+## 7. Cold Root and project replies
+- [x] Verify initial durable queue evidence, same-title text decisions, in-place replies and missing project identity against the Host and native desktop.

@@ -365,6 +365,77 @@ pub(super) fn render(store: Store) -> impl IntoElement {
     if store.desktop.reading_tile.is_none() {
         effect(move || store.refresh_memory_brief(store.active_memory_domain()));
     }
+    let open = signal(None::<Panel>);
+    let replies = computed(move || store.root_replies());
+    column()
+        .gap(px(0.))
+        .child(when(
+            move || !replies.with(Vec::is_empty),
+            move || {
+                scroll().max_h(px(112.)).child(column().child(each(
+                    move || replies.get(),
+                    |(key, _)| key.clone(),
+                    move |item, _| {
+                        let key = item.get_untracked().0;
+                        row()
+                            .gap(px(6.))
+                            .px(px(10.))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .child(small(move || item.get().1)),
+                            )
+                            .child(button_sized(
+                                "Dismiss",
+                                Tone::Quiet,
+                                BtnSize::Xs,
+                                move || store.answered.update(|ids| ids.retain(|id| id != &key)),
+                            ))
+                    },
+                )))
+            },
+        ))
+        .child(when(
+            move || store.desktop.reading_tile.is_none() && store.unverified_project_pending(),
+            move || {
+                button_sized(
+                    "Project not verified · Review in Monitor",
+                    Tone::Quiet,
+                    BtnSize::Xs,
+                    move || store.open_agents_monitor(),
+                )
+            },
+        ))
+        // Keep the text editor in the native focus and accessibility tree.
+        .child(when(
+            move || open.get() == Some(Panel::Decision),
+            move || {
+                card().child(scroll().max_h(px(290.)).child(column().child(each(
+                    move || {
+                        store
+                            .current_inline_attention()
+                            .filter(|(_, _, a)| {
+                                store.yield_selection.with(|v| v.as_ref() == Some(a))
+                            })
+                            .into_iter()
+                            .collect::<Vec<_>>()
+                    },
+                    inline_attention_key,
+                    move |item, _| {
+                        let (_, _, att) = item.get_untracked();
+                        crate::decision::render_inline(store, att, move || {
+                            let (idx, total, _) = item.get();
+                            Some((idx, total))
+                        })
+                    },
+                ))))
+            },
+        ))
+        .child(strip(store, open))
+}
+
+fn strip(store: Store, open: Signal<Option<Panel>>) -> impl IntoElement {
     let steps = computed(move || {
         store
             .with_focused(|i| i.snap.plan.clone())
@@ -407,7 +478,7 @@ pub(super) fn render(store: Store) -> impl IntoElement {
         }
     });
     let more = move || extra.get().is_some();
-    let open = signal(None::<Panel>);
+
     if store.desktop.reading_tile.is_none()
         && let Some(stack) = use_layer_stack()
     {
@@ -608,30 +679,17 @@ pub(super) fn render(store: Store) -> impl IntoElement {
                         )
                 }))
                 .child(each(
-                    move || open.get().into_iter().collect::<Vec<_>>(),
+                    move || {
+                        open.get()
+                            .filter(|p| *p != Panel::Decision)
+                            .into_iter()
+                            .collect::<Vec<_>>()
+                    },
                     |p: &Panel| *p,
                     move |item, _| {
                         let panel = item.get();
                         let content = match panel {
-                            Panel::Decision => column().child(each(
-                                move || {
-                                    store
-                                        .current_inline_attention()
-                                        .filter(|(_, _, a)| {
-                                            store.yield_selection.with(|v| v.as_ref() == Some(a))
-                                        })
-                                        .into_iter()
-                                        .collect::<Vec<_>>()
-                                },
-                                inline_attention_key,
-                                move |item, _| {
-                                    let (_, _, att) = item.get_untracked();
-                                    crate::decision::render_inline(store, att, move || {
-                                        let (idx, total, _) = item.get();
-                                        Some((idx, total))
-                                    })
-                                },
-                            )),
+                            Panel::Decision => column(), // mounted in the editor below
                             Panel::Agents => agents_panel(store, agents, open),
                             Panel::Plan => plan_section(steps),
                             Panel::More => column()
@@ -645,7 +703,7 @@ pub(super) fn render(store: Store) -> impl IntoElement {
                         nsh_core::element::overlay()
                             .anchor(&anchor)
                             .placement(nsh_core::overlay::Placement::Top)
-                            .align(if matches!(panel, Panel::Decision | Panel::Agents) {
+                            .align(if panel == Panel::Agents {
                                 nsh_core::overlay::Align::Start
                             } else {
                                 nsh_core::overlay::Align::End
@@ -657,10 +715,7 @@ pub(super) fn render(store: Store) -> impl IntoElement {
                             .child(
                                 card()
                                     .w(move || {
-                                        px((store.window_width.get() - 32.).clamp(
-                                            280.,
-                                            if panel == Panel::Decision { 436. } else { 350. },
-                                        ))
+                                        px((store.window_width.get() - 32.).clamp(280., 350.))
                                     })
                                     .rounded(px(13.))
                                     .shadow(floating())

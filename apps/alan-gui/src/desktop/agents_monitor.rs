@@ -863,7 +863,7 @@ mod tests {
             text: text.into(),
             frame: None,
             source: None,
-            command_id: None,
+            submission_id: None,
             output: None,
         };
         inst.snap

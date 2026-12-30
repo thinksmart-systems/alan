@@ -347,7 +347,7 @@ fn idle_blockers_fail_closed_across_all_owner_backed_conditions() {
             l[0].snap.messages.push(Message {
                 frame: None,
                 source: None,
-                command_id: None,
+                submission_id: None,
                 output: None,
                 role: Role::User,
                 text: "ephemeral note".into(),

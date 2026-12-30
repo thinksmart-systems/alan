@@ -203,7 +203,10 @@ async fn accepted_queue_lifecycle_is_serialized_and_not_activity() {
     async fn read(shell: &alan_shell::Shell) -> alan_agent_protocol::UiQueueSnapshot {
         serde_json::from_slice(&shell.cat("/agent/1/machine/ui/queue").await.unwrap()).unwrap()
     }
-    assert!(!read(&shell).await.known);
+    let empty = read(&shell).await;
+    assert!(empty.is_valid() && empty.known && empty.revision == 1);
+    assert!(empty.pending_submission_ids.is_empty() && empty.active_submission_ids.is_empty());
+    assert!(empty.uncertain_submission_ids.is_empty());
     let first = Submission::new(Op::Turn {
         parts: vec![ContentPart::text("secret first")],
         context: None,
@@ -216,7 +219,7 @@ async fn accepted_queue_lifecycle_is_serialized_and_not_activity() {
     machine.admit_input(&second).await.unwrap();
     let admitted = read(&shell).await;
     assert!(admitted.known && admitted.is_valid());
-    assert_eq!(admitted.revision, 2);
+    assert_eq!(admitted.revision, empty.revision + 2);
     assert!(admitted.pending_submission_ids.contains(&first.id));
     assert!(admitted.pending_submission_ids.contains(&second.id));
     let mut queues = RuntimeSubmissionQueues::new(queue.clone());
@@ -385,8 +388,9 @@ async fn handback_before_engine_poll_preserves_pause_through_first_admission() {
         .await
         .unwrap();
 
-    // Delivery is complete, but the queue has no authoritative receipt yet.
-    assert_eq!(read().await, UiQueueSnapshot::default());
+    // Delivery is complete, but the Machine has yet to admit this input.
+    let empty = read().await;
+    assert!(empty.known && !empty.paused && empty.pending_submission_ids.is_empty());
     let mut batch = files
         .read_ready_runtime_submissions()
         .await
@@ -398,14 +402,17 @@ async fn handback_before_engine_poll_preserves_pause_through_first_admission() {
     crate::runtime::queue_publication::publish(&queue)
         .await
         .unwrap();
-    assert_eq!(read().await, UiQueueSnapshot::default());
+    let held = read().await;
+    assert!(
+        held.paused && held.revision > empty.revision && held.pending_submission_ids.is_empty()
+    );
     let input = batch.next().unwrap().unwrap();
     assert!(batch.next().is_none());
     assert_eq!(input.id, record.submission_id);
     queues.admit_input(&input).await.unwrap();
     queues.push_outer_submission(input);
     let paused = read().await;
-    assert!(paused.is_valid() && paused.known && paused.paused);
+    assert!(paused.is_valid() && paused.known && paused.paused && paused.revision > held.revision);
     assert_eq!(
         paused.pending_submission_ids.as_slice(),
         std::slice::from_ref(&record.submission_id)

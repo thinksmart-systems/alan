@@ -237,6 +237,13 @@ impl AgentMachine {
             RolloutRecorder::new_with_options(process_path, model, rollouts_dir, options).await?;
         let memory_record_id = recorder.rollout_id().to_string();
         let mut machine = Self::new();
+        // This rollout starts with zero admissions. Recovery copies only the
+        // recorder from here and derives its own queue from replayed events.
+        machine
+            .input_queue()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .queue_evidence_known = true;
         machine.recorder = Some(recorder);
         machine.memory_record_id = memory_record_id;
         Ok(machine)

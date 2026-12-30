@@ -207,7 +207,22 @@ impl Store {
         {
             return false;
         }
+        let follow = self
+            .with_focused(|i| {
+                if !selected || self.yield_inspect_open.get_untracked() || i.key() != attention.key
+                {
+                    return None;
+                }
+                self.root_peer_label(i, &attention.agent)?;
+                let peer = i.snap.siblings().find(|p| p.path == attention.agent)?;
+                let [id] = peer.queue.active_submission_ids.as_slice() else {
+                    return None;
+                };
+                (peer.queue.known && !id.is_empty()).then(|| id.clone())
+            })
+            .flatten();
         self.send(Intent::Respond {
+            follow,
             key: attention.key.clone(),
             agent: attention.agent.clone(),
             request_id: attention.request.id.clone(),
@@ -928,6 +943,18 @@ impl Store {
                         false,
                     )));
                 }
+            }
+            Update::Answered {
+                key,
+                agent,
+                submission,
+            } => {
+                self.answered.update(|ids| {
+                    ids.retain(|(k, a, _)| k != &key || a != &agent);
+                    ids.insert(0, (key, agent, submission));
+                    ids.truncate(8);
+                });
+                self.toast.set(Some(("Answer delivered".into(), true)));
             }
             Update::Receipt { message, ok, .. } => self.toast.set(Some((message, ok))),
             Update::SubmitFailed {

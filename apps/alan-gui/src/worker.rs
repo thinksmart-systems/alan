@@ -116,6 +116,7 @@ pub enum Intent {
         key: Key,
         agent: String,
         request_id: String,
+        follow: Option<String>,
         bytes: Vec<u8>,
     },
     RevokeHostGrant {
@@ -129,6 +130,11 @@ pub enum Intent {
 
 #[derive(Debug)]
 pub enum Update {
+    Answered {
+        key: Key,
+        agent: String,
+        submission: String,
+    },
     TileSnapshot {
         key: Key,
         ticket: u64,
@@ -639,6 +645,8 @@ async fn refresh_loop(
                         };
                         let update = execute(session, agent, other).await;
                         let watch = match (&update, observer) {
+                            (Update::Answered{agent,submission,..}, Some((target,tail,partial))) if agent==&target =>
+                                Some((target,tail,partial,submission.clone())),
                             (Update::InputWritten{write, ..}, Some((target,tail,partial))) if write.agent==target =>
                                 Some((target,tail,partial,write.id.clone())),
                             _ => None,
@@ -871,6 +879,7 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
             key,
             agent: target_agent,
             request_id,
+            follow,
             bytes,
         } => {
             if key != session.boot_id
@@ -885,10 +894,17 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
                 };
             }
             match session.respond(&target_agent, &request_id, &bytes).await {
-                Ok(()) => Update::Receipt {
-                    key,
-                    message: "Answer delivered".into(),
-                    ok: true,
+                Ok(()) => match follow {
+                    Some(submission) => Update::Answered {
+                        key,
+                        agent: target_agent,
+                        submission,
+                    },
+                    None => Update::Receipt {
+                        key,
+                        message: "Answer delivered".into(),
+                        ok: true,
+                    },
                 },
                 Err(err) => Update::Receipt {
                     key,

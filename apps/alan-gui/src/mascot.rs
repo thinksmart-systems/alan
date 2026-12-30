@@ -317,7 +317,7 @@ mod tests {
         inst.snap.messages.push(Message {
             frame: None,
             source: None,
-            command_id: None,
+            submission_id: None,
             output: None,
             role: Role::Assistant,
             text: "Done".into(),

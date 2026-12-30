@@ -81,12 +81,9 @@ impl Instance {
 
     pub fn pid_badge(&self) -> Option<String> {
         let path = self.agent_path();
-        if !self.snap.root_agent.is_empty() && path != self.snap.root_agent {
-            let pid = path.rsplit('/').next().unwrap_or(&path);
-            Some(format!("#{pid}"))
-        } else {
-            None
-        }
+        let pid = path.rsplit('/').next().unwrap_or(&path);
+        (!self.snap.root_agent.is_empty() && path != self.snap.root_agent)
+            .then(|| format!("#{pid}"))
     }
 
     /// Returning to A before B responds must not reactivate A's old controls.
@@ -316,6 +313,7 @@ pub struct Store {
     pub recent_mount_grants: Signal<Vec<String>>,
     pub saved_grants: Signal<Vec<SavedGrantDto>>,
     pub(crate) yield_selection: Signal<Option<Attention>>,
+    pub(crate) answered: Signal<Vec<crate::submissions::ReplyKey>>,
     pub yield_inspect_open: Signal<bool>,
     pub(crate) receipts: Signal<Vec<crate::submissions::ChildReceipt>>,
     pub toast: Signal<Option<(String, bool)>>,
@@ -440,6 +438,7 @@ impl Store {
             recent_mount_grants: signal(Vec::new()),
             saved_grants: signal(Vec::new()),
             yield_selection: signal(None),
+            answered: signal(Vec::new()),
             yield_inspect_open: signal(false),
             receipts: signal(Vec::new()),
             toast: signal(None),

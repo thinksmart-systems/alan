@@ -813,11 +813,11 @@ where
                     .context("write namespace assistant output")?;
             }
             writer
-                .append_record(
-                    "assistant",
+                .append_assistant_response(
                     &response.content,
                     state.machine.current_submission_id(),
                     state.machine.related_submission_ids(),
+                    tool_calls.is_empty(),
                 )
                 .await
                 .context("write namespace turn tape state")?;

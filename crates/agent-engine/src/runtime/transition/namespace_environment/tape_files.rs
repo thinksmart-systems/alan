@@ -22,6 +22,10 @@ struct TapeRecordV1<'a> {
     input_intent: Option<alan_agent_protocol::InputIntent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     submission_id: Option<&'a str>,
+    /// Tool-bearing turns can publish progress under the same submission.
+    /// This marks terminal model text, not successful input completion.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    final_response: bool,
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     related_submission_ids: &'a [String],
 }
@@ -56,6 +60,26 @@ impl NamespaceTapeWriter {
             related_submission_ids,
             None,
             None,
+            false,
+        )?;
+        self.append_bytes(&bytes).await
+    }
+
+    pub(crate) async fn append_assistant_response(
+        &self,
+        content: &str,
+        id: Option<&str>,
+        related: &[String],
+        final_response: bool,
+    ) -> Result<()> {
+        let bytes = tape_record_bytes(
+            "assistant",
+            content,
+            id,
+            related,
+            None,
+            None,
+            final_response,
         )?;
         self.append_bytes(&bytes).await
     }
@@ -79,7 +103,7 @@ impl NamespaceTapeWriter {
         intent: Option<alan_agent_protocol::InputIntent>,
         source: Option<alan_agent_protocol::InputOrigin>,
     ) -> Result<()> {
-        let bytes = tape_record_bytes("user", content, id, related, intent, source)?;
+        let bytes = tape_record_bytes("user", content, id, related, intent, source, false)?;
         self.append_bytes(&bytes).await
     }
 
@@ -148,6 +172,7 @@ pub(super) fn tape_record_bytes(
     related_submission_ids: &[String],
     input_intent: Option<alan_agent_protocol::InputIntent>,
     input_source: Option<alan_agent_protocol::InputOrigin>,
+    final_response: bool,
 ) -> Result<Vec<u8>> {
     let record = TapeRecordV1 {
         version: 1,
@@ -156,6 +181,7 @@ pub(super) fn tape_record_bytes(
         content,
         input_intent,
         input_source,
+        final_response,
         submission_id,
         related_submission_ids,
     };
@@ -193,7 +219,7 @@ impl super::NamespaceAgentFiles {
                     } => (*input_intent, *input_source),
                     _ => (None, None),
                 };
-                let bytes = tape_record_bytes(role, &content, None, &[], intent, source)?;
+                let bytes = tape_record_bytes(role, &content, None, &[], intent, source, false)?;
                 writer.append_bytes(&bytes).await?;
             }
         }

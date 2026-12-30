@@ -2,6 +2,25 @@ use super::*;
 use crate::host_runner::{LaunchMode, Posture};
 use crate::model::MountChip;
 
+impl Peer {
+    pub(crate) fn settled_reply(&self, id: &str) -> Option<&str> {
+        let last = self.messages.last()?;
+        let q = &self.queue;
+        (self.activity == Activity::Idle
+            && self.requests_complete
+            && self.requests.is_empty()
+            && q.known
+            && !q.paused
+            && !q.deferred
+            && q.active_submission_ids.is_empty()
+            && q.pending_submission_ids.is_empty()
+            && q.uncertain_submission_ids.is_empty()
+            && last.role == crate::model::Role::Assistant
+            && last.submission_id.as_deref() == Some(id))
+        .then_some(last.text.as_str())
+    }
+}
+
 /// One Host mount grant returned by `open_session`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenedSessionGrant {
@@ -381,12 +400,15 @@ impl Session {
                 completed.push(item.clone());
             }
             if matches!(status.trim(), "completed" | "failed" | "cancelled")
-                && messages.iter().any(|m| m.command_id.is_some())
+                && messages
+                    .iter()
+                    .any(|m| m.role == crate::model::Role::Command && m.submission_id.is_some())
                 && let Ok(value) = serde_json::from_str::<Value>(&result)
                 && let Some(call) = value["call_id"].as_str()
-                && let Some(index) = messages
-                    .iter()
-                    .position(|m| m.command_id.as_deref() == Some(call))
+                && let Some(index) = messages.iter().position(|m| {
+                    m.role == crate::model::Role::Command
+                        && m.submission_id.as_deref() == Some(call)
+                })
                 && let Some(code) = value["exit_code"]
                     .as_i64()
                     .and_then(|n| i32::try_from(n).ok())

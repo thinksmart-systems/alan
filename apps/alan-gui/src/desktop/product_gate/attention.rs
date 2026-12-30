@@ -47,8 +47,48 @@ fn wait<T: 'static>(
                 store.toast.get(),
                 store.focused_project().map(|p| p.display_name()),
                 store.attention().len(),
-                store.inbox_caption()
+                store.inbox_caption(),
+                store.focused().map(|i| (
+                    i.snap.agent,
+                    i.snap.root_agent,
+                    i.snap.queue.known,
+                    i.snap.peers.len()
+                )),
+                store.inline_attention().len(),
+                store.answered.get()
             ))
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn decision_trigger(h: &mut AgentCoreHarness) -> u32 {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let core = h.core_mut();
+        core.run_component_tasks();
+        if let Some(id) = core.commit().and_then(|frame| {
+            let mut cards = frame.items.into_iter().filter_map(|item| match item {
+                MountItem::ViewProps { id, props }
+                    if props.test_id.as_deref() == Some("alan.chat.decisions") =>
+                {
+                    Some(id)
+                }
+                _ => None,
+            });
+            let id = cards.next()?;
+            assert_eq!(
+                cards.next(),
+                None,
+                "only the input owner can review requests"
+            );
+            Some(id)
+        }) {
+            break id;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no proactive request in Root chat"
         );
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -59,7 +99,7 @@ fn wait<T: 'static>(
 fn project_decisions() -> anyhow::Result<()> {
     let home = std::path::PathBuf::from(std::env::var("ALAN_ATTENTION_FIXTURE")?);
     assert_eq!(std::env::var_os("HOME").as_deref(), Some(home.as_os_str()));
-    let runtime = home.join("Library/Application Support/Alan/run");
+    let runtime = crate::discovery::canonical_runtime_dir().unwrap();
     let host = crate::discovery::inspect_live(&runtime).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let boot = std::env::var("ALAN_FIXTURE_BOOT")?;
     assert_eq!(host.status.boot_id, boot);
@@ -67,11 +107,12 @@ fn project_decisions() -> anyhow::Result<()> {
     let _guard = rt.enter();
     let session = rt.block_on(crate::client::attach(&host))?;
     crate::attach_on_launch(runtime);
-    let (mut h, (store, screen)) = AgentCoreHarness::mount_with(|| {
+    let (mut h, (store, screen)) = AgentCoreHarness::mount_with(move || {
         let store = Store::new();
         crate::agent_bridge::install_agent_bridge(store);
         crate::desktop::install(store);
         store.start();
+        store.attach(host);
         on_host_event("inspect", move |_| store.open_agents_monitor());
         let screen = element_ref();
         (
@@ -80,6 +121,20 @@ fn project_decisions() -> anyhow::Result<()> {
         )
     });
 
+    let inline = std::env::var_os("ALAN_INLINE_FIXTURE").is_some();
+    let root = rt.block_on(session.root_agent())?;
+    let before = rt.block_on(session.snapshot(&root))?.tape_hash;
+    if inline {
+        wait(&mut h, store, "cold Root", |s| {
+            let i = s.focused()?;
+            (i.focused_root() && i.snap.peers_observed.is_some()).then_some(())
+        });
+        let cold = rt.block_on(session.snapshot(&root))?;
+        assert!(cold.queue.known && cold.queue.revision > 0 && cold.messages.is_empty());
+        assert_eq!(cold.continuity.unwrap().needs_verification(), Some(false));
+        let text = panel_text(&mut h, screen);
+        assert!(!text.contains("Status incomplete"), "{text}");
+    }
     let mut projects = Vec::new();
     for name in ["alpha", "beta"] {
         let path = home.join(name);
@@ -91,19 +146,29 @@ fn project_decisions() -> anyhow::Result<()> {
             })
         });
         let project = key.clone();
-        h.with_agent(move |_| store.select_project(&project));
+        h.with_agent(move |_| {
+            let command = crate::palette::Command::SelectProject(project);
+            assert!(
+                crate::palette::items(store)
+                    .iter()
+                    .any(|i| i.command == command)
+            );
+            crate::palette::run(store, &command)
+        });
         let selected = key.clone();
         wait(&mut h, store, "project editor", move |s| {
             (s.desktop.owner.get() == Target::Project(selected.clone())).then_some(())
         });
         h.with_agent(move |_| {
-            store.draft.set(format!("decision-for-{name}"));
+            let kind = if inline { "text" } else { "decision" };
+            store.draft.set(format!("{kind}-for-{name}"));
             store.submit(false);
         });
         let a = wait(&mut h, store, "pending decision", move |s| {
-            s.attention()
-                .into_iter()
-                .find(|a| a.request.title.contains(name))
+            s.attention().into_iter().find(|a| {
+                s.focused()
+                    .is_some_and(|i| i.snap_current() && i.snap.agent == a.agent)
+            })
         });
         assert_eq!(a.key, boot);
         let snap = rt.block_on(session.snapshot(&a.agent))?;
@@ -114,6 +179,104 @@ fn project_decisions() -> anyhow::Result<()> {
     assert_ne!(projects[0].1, projects[1].1);
     assert_ne!(projects[0].2.agent, projects[1].2.agent);
 
+    if inline {
+        let target = Target::Agent(boot, root.clone());
+        h.with_agent(move |_| store.open_tile(target, false));
+        if std::env::var("ALAN_INLINE_FIXTURE")? == "unbound" {
+            wait(&mut h, store, "unverified project notice", |s| {
+                (s.unverified_project_pending() && s.attention().len() == 2).then_some(())
+            });
+            h.with_agent(move |_| assert!(store.inline_attention().is_empty()));
+            let text = panel_text(&mut h, screen);
+            assert!(text.contains("Project not verified"), "{text}");
+            return Ok(());
+        }
+        let trigger = decision_trigger(&mut h);
+        let original = wait(&mut h, store, "both pending in Root", |s| {
+            (s.inline_attention().len() == 2).then(|| s.desktop.active_id().unwrap())
+        });
+        h.with_agent(move |_| store.draft.set("Unsent personal note".into()));
+        assert_eq!(projects[0].2.request.id, projects[1].2.request.id);
+        assert_eq!(projects[0].2.request.title, projects[1].2.request.title);
+        for remaining in [1, 0] {
+            let att = h.with_agent(move |_| store.current_inline_attention().unwrap().2);
+            let (name, _, _) = projects
+                .iter()
+                .find(|(_, _, a)| a.agent == att.agent)
+                .unwrap();
+            let answer = if *name == "alpha" { "Pine17" } else { "Lake26" };
+            let core = h.core_mut();
+            assert!(core.component_event(trigger, EventKind::Press, &EventPayload::None));
+            let mut editors =
+                core.commit()
+                    .unwrap()
+                    .items
+                    .into_iter()
+                    .filter_map(|item| match item {
+                        MountItem::Create { id, .. }
+                            if core.listens(id, EventKind::SubmitEditing) =>
+                        {
+                            Some(id)
+                        }
+                        _ => None,
+                    });
+            let editor = editors.next().expect("text answer editor");
+            assert!(editors.next().is_none());
+            let text = panel_text(&mut h, screen);
+            assert!(text.contains(&format!("{name} · {}", att.agent)), "{text}");
+            assert!(h.core_mut().component_event(
+                editor,
+                EventKind::SubmitEditing,
+                &EventPayload::Text {
+                    text: answer.into(),
+                    count: 1
+                }
+            ));
+            if std::env::var("ALAN_INLINE_FIXTURE")? == "no-final" {
+                // The question includes assistant text. An empty terminal response
+                // must not promote that progress to the project's final reply.
+                let path = att.agent.clone();
+                wait(&mut h, store, "settled without reply", move |s| {
+                    let i = s.focused()?;
+                    let peer = i.snap.siblings().find(|p| p.path == path)?;
+                    let last = peer.messages.last()?;
+                    (peer.activity == crate::model::Activity::Idle
+                        && peer.queue.known
+                        && peer.queue.active_submission_ids.is_empty()
+                        && peer.requests.is_empty()
+                        && last.text.starts_with("Preparing ")
+                        && s.receipts.with(|rs| rs.iter().any(|r| r.agent == path)))
+                    .then_some(())
+                });
+                let snap = rt.block_on(session.snapshot(&att.agent))?;
+                assert_eq!(
+                    snap.messages.last().unwrap().text,
+                    format!("Preparing {name}")
+                );
+                h.with_agent(move |_| assert!(store.root_replies().is_empty()));
+                assert!(!panel_text(&mut h, screen).contains("  Preparing "));
+                continue;
+            }
+            let expected = format!("{name} received {answer}");
+            let check = expected.clone();
+            wait(&mut h, store, "matching Root reply", move |s| {
+                assert_eq!(s.desktop.active_id(), Some(original));
+                assert_eq!(s.draft.get(), "Unsent personal note");
+                assert!(!s.desktop.monitor_open());
+                (s.inline_attention().len() == remaining
+                    && s.root_replies()
+                        .iter()
+                        .any(|(_, text)| text.contains(&check)))
+                .then_some(())
+            });
+            let text = panel_text(&mut h, screen);
+            assert!(text.contains(&expected), "{text}");
+            let snap = rt.block_on(session.snapshot(&att.agent))?;
+            assert!(snap.requests.is_empty() && snap.messages.last().unwrap().text == expected);
+        }
+        assert_eq!(before, rt.block_on(session.snapshot(&root))?.tape_hash);
+        return Ok(());
+    }
     // Leave both requests pending while reading one report. Switch to Beta, reject
     // its request, then return to Alpha and approve its original request.
     for (index, unread, answer) in [
@@ -252,7 +415,6 @@ fn project_decisions() -> anyhow::Result<()> {
     }
     // Independently started project Agents now ask the *same* question while
     // the user is composing an unrelated message in Personal.
-    let root = rt.block_on(session.root_agent())?;
     let target = Target::Agent(boot, root.clone());
     h.with_agent(move |_| {
         store.close_monitor();
@@ -274,35 +436,7 @@ fn project_decisions() -> anyhow::Result<()> {
             None,
         ))?;
     }
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let trigger = loop {
-        let core = h.core_mut();
-        core.run_component_tasks();
-        if let Some(id) = core.commit().and_then(|frame| {
-            let mut cards = frame.items.into_iter().filter_map(|item| match item {
-                MountItem::ViewProps { id, props }
-                    if props.test_id.as_deref() == Some("alan.chat.decisions") =>
-                {
-                    Some(id)
-                }
-                _ => None,
-            });
-            let id = cards.next()?;
-            assert_eq!(
-                cards.next(),
-                None,
-                "only the input owner can review requests"
-            );
-            Some(id)
-        }) {
-            break id;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "no proactive request in Root chat"
-        );
-        std::thread::sleep(Duration::from_millis(25));
-    };
+    let trigger = decision_trigger(&mut h);
     for (index, label) in [(1, "Allow once"), (0, "Reject")] {
         let (name, _, a) = &projects[index];
         let first = wait(&mut h, store, "Root pending requests", move |s| {
