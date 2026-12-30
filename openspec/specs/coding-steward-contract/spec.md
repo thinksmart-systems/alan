@@ -440,8 +440,8 @@ and worker regression tracking.
 
 Minimum executable surfaces:
 
-1. `bash scripts/harness/run_coding_steward_suite.sh`
-2. `bash scripts/harness/run_repo_worker_suite.sh`
+1. `just e2e` (deterministic `J1`–`J6` Golden User Journeys, plus `just test` for `alan-agent-engine` steward/worker unit suites)
+2. `just repo-worker-smoke` (`bash scripts/repo-worker/run_smoke.sh`)
 3. `cargo run -p alan -- skills eval crates/agent-engine/skills/repo-coding`
 
 Current external benchmark operator surfaces:

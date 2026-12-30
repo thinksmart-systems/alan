@@ -229,6 +229,13 @@ test('ci.yml preserves required check job names, matrix, and full-history checko
   assert.match(testJob, /^    name:\s*Test Suite\s*$/m);
   assert.match(testJob, /^        os:\s*\[ubuntu-latest\]\s*$/m);
 
+  const goldenE2e = jobs.get('golden-e2e');
+  assert.ok(goldenE2e, 'missing golden-e2e job');
+  assert.match(goldenE2e, /node scripts\/run-golden-e2e\.mjs/, 'golden-e2e must invoke scripts/run-golden-e2e.mjs');
+  assert.match(goldenE2e, /bash scripts\/repo-worker\/run_smoke\.sh --mode ci/, 'golden-e2e must retain repo-worker smoke check');
+  assert.equal(jobs.has('harness-autonomy'), false, 'retired harness-autonomy job must be removed');
+  assert.equal(jobs.has('self-eval'), false, 'retired self-eval job must be removed');
+
   for (const jobId of ['changes', 'quality']) {
     const body = jobs.get(jobId);
     assert.ok(body, `missing ${jobId} job`);
@@ -486,8 +493,7 @@ test('Repository Quality Gate jq expression enforces strict boolean change outpu
     quality: { result: 'skipped' },
     'rust-quality-macos': { result: 'skipped' },
     test: { result: 'success' },
-    'harness-autonomy': { result: 'skipped' },
-    'self-eval': { result: 'skipped' },
+    'golden-e2e': { result: 'skipped' },
     product: { result: 'skipped' },
     'alan-gui-linux': { result: 'skipped' },
     'apns-wake-bridge': { result: 'skipped' },
@@ -508,8 +514,7 @@ test('Repository Quality Gate jq expression enforces strict boolean change outpu
         {
           quality: { result: 'success' },
           'rust-quality-macos': { result: 'success' },
-          'harness-autonomy': { result: 'success' },
-          'self-eval': { result: 'success' },
+          'golden-e2e': { result: 'success' },
           product: { result: 'success' },
           openspec: { result: 'success' },
           build: { result: 'success' },
@@ -531,8 +536,23 @@ test('Repository Quality Gate jq expression enforces strict boolean change outpu
         {
           quality: { result: 'skipped' },
           'rust-quality-macos': { result: 'success' },
-          'harness-autonomy': { result: 'success' },
-          'self-eval': { result: 'success' },
+          'golden-e2e': { result: 'success' },
+          product: { result: 'success' },
+          openspec: { result: 'success' },
+          build: { result: 'success' },
+        },
+      ),
+    ).status,
+    0,
+  );
+  assert.notEqual(
+    evalGate(
+      makePayload(
+        { ...ALL_FALSE, rust: 'true' },
+        {
+          quality: { result: 'success' },
+          'rust-quality-macos': { result: 'success' },
+          'golden-e2e': { result: 'skipped' },
           product: { result: 'success' },
           openspec: { result: 'success' },
           build: { result: 'success' },

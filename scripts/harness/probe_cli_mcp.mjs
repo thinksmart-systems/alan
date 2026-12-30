@@ -222,20 +222,41 @@ async function check(home, port) {
     assert((await call("start", { ephemeral: true, cwd: repo })).isError);
     await cmd("host", "grant", "save", "sample", repo, "--access", "read-only");
     assert((await call("start", { ...start, cwd: home })).isError);
-    const owner = await call("start", start);
-    let key = { instance_id: owner.instance_id };
-    const uri = `alan://${owner.instance_id}/agent/root/namespace`;
+    let current = await call("start", start);
+    let key = { instance_id: current.instance_id };
+    const uri = `alan://${current.instance_id}/agent/root/namespace`;
     assert((await send("resources/list")).resources.some((r) => r.uri === uri));
     assert((await send("resources/read", { uri })).contents[0].text.includes("/mnt/grants/sample ro"));
     assert((await call("inspect", { ...key, path: "/mnt/grants/sample/sample.mjs" })).isError);
     const submit = async (prompt) =>
       (await call("submit", { ...key, intent: "command", prompt })).submission_id;
     async function action(sid) {
-      const v = await call("wait", { ...key, timeout_ms: 10000 });
-      assert.equal(v.submission_id, sid);
-      assert(v.actions.filter((a) => a.name === "bash").every((a) => a.call_id === sid));
+      let v = await call("wait", { ...key, timeout_ms: 10000 });
+      if (process.platform !== "darwin" && v.status === "yield") {
+        // Non-Seatbelt OS backends safely degrade opaque bash commands to human confirmation.
+        // Delegated MCP sessions cannot self-approve tool escalations; approve via Host `ns`.
+        assert.equal(v.pending_yields?.length, 1, JSON.stringify(v));
+        const [req] = v.pending_yields;
+        assert.equal(req.kind, "tool_escalation_confirmation", JSON.stringify(v));
+        assert(Array.isArray(req.options) && req.options.includes("approve"), JSON.stringify(v));
+        const selfApprove = await call("respond_yield", {
+          ...key,
+          request_id: req.request_id,
+          response: "approve",
+        });
+        assert.equal(selfApprove.isError, true, JSON.stringify(selfApprove));
+        assert.equal(selfApprove.error_code, "PERMISSION_DENIED", JSON.stringify(selfApprove));
+        await cmd("ns", "--runtime-dir", current.runtime_dir, "respond", req.request_id, "approve");
+        v = await call("wait", { ...key, timeout_ms: 10000 });
+      }
+      assert.equal(v.submission_id, sid, JSON.stringify(v));
+      assert(
+        v.actions.filter((a) => a.name === "bash").every((a) => a.call_id === sid),
+        JSON.stringify(v),
+      );
       const a = v.actions.find((a) => a.call_id === sid);
-      assert.equal(v.isError, a.status !== "completed");
+      assert(a, JSON.stringify(v));
+      assert.equal(v.isError, a.status !== "completed", JSON.stringify(v));
       return a;
     }
     const refused = await action(await submit("printf denied > blocked"));
@@ -244,13 +265,15 @@ async function check(home, port) {
     await cmd("host", "grant", "revoke", "sample");
     assert((await call("start", start)).isError);
     await cmd("host", "grant", "save", "sample", repo, "--access", "read-write");
-    key = { instance_id: (await call("start", start)).instance_id };
+    current = await call("start", start);
+    key = { instance_id: current.instance_id };
     const ok = await action(await submit("head -n 5 sample.mjs"));
     assert(ok.exit_code === 0 && !ok.presentation_truncated);
     const raw = await call("inspect", { ...key, path: ok.action_path + "/output" });
     assert.equal(JSON.parse(raw.content).stdout, source.split("\n").slice(0, 5).join("\n") + "\n");
     assert((await call("stop", key)).stopped);
-    key = { instance_id: (await call("start", start)).instance_id };
+    current = await call("start", start);
+    key = { instance_id: current.instance_id };
     const id1 = await submit("printf '%020000d' 7; exit 7"),
       id2 = await submit("printf done");
     const failed = await action(id1);

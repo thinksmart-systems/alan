@@ -41,7 +41,7 @@ Keep failed jobs and compare the job names with the scheduled set before quoting
 Use the installed binary and a synthetic saved grant. The following offline test uses a mock that always reports success. It checks that an incorrect artifact fails, a correct artifact passes, a different grant cannot use the reference and a superseded revision cannot acquire a fresh receipt.
 
 ```sh
-node scripts/harness/delivery_goal_smoke.mjs "$HOME/Applications/Alan Dev.app/Contents/Resources/bin/alan"
+node scripts/harness/delivery_lab.mjs --goal-smoke "$HOME/Applications/Alan Dev.app/Contents/Resources/bin/alan"
 ```
 
 An operator can run `alan goal create GRANT` with a JSON document on stdin. Use an existing saved grant and relative paths. For example, the following objective restricts the keys at the root and checks one nested value.

@@ -38,10 +38,8 @@ Run the local scaffold with:
 cargo run -p alan -- skills eval crates/agent-engine/skills/repo-coding --output-dir target/skills-eval/repo-coding/latest
 ```
 
-Cross-package harness scenarios remain under:
-
-- `docs/harness/scenarios/repo_worker/`
-- `docs/harness/scenarios/coding_steward/`
+Cross-package deterministic verification runs via `just e2e` (`J1`–`J6`),
+`just repo-worker-smoke`, and `cargo test --locked -p alan-agent-engine --lib`.
 
 ## External Benchmark Adapters
 

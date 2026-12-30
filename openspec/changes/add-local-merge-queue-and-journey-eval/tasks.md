@@ -10,9 +10,9 @@
 
 ## Phase 2: Golden User Journeys (`J1`–`J6`), Harness Consolidation & Shift-Left Gates
 
-- [ ] 2.1 Codify canonical `J1`–`J6` Golden User Journey specifications and assertions as the repository project-goals north star.
-- [ ] 2.2 Implement `just e2e` running deterministic `J1`–`J6` journeys end-to-end through real compiled binaries, real Unix PTY, real OS sandbox, real `q` mounts, and mock LLM providers, and wire `just e2e` into Layer B of the Merge Queue.
-- [ ] 2.3 Audit `scripts/harness/` against `J1`–`J6`; migrate journey-aligned coverage into `just e2e` or `just eval` and remove redundant or superseded harness scripts.
+- [x] 2.1 Codify canonical `J1`–`J6` Golden User Journey specifications and assertions as the repository project-goals north star.
+- [x] 2.2 Implement `just e2e` running deterministic `J1`–`J6` journeys end-to-end through real compiled binaries, real Unix PTY, real OS sandbox, real `q` mounts, and mock LLM providers, and wire `just e2e` into Layer B of the Merge Queue.
+- [x] 2.3 Audit `scripts/harness/` against `J1`–`J6`; migrate journey-aligned coverage into `just e2e` or `just eval` and remove redundant or superseded harness scripts.
 - [ ] 2.4 Wire diff-scoped mutation testing (`cargo-mutants --in-diff`) and core-solo interleaved ABBA performance/memory benchmarks into Layer B.
 
 ## Phase 3: Debounced Beta & Daily Eval-Gated Stable Promotion

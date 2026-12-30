@@ -235,14 +235,6 @@ live-providers:
 live-runtime-smoke:
     bash scripts/live-runtime-smoke.sh
 
-# Run autonomy harness scenarios (all)
-harness-autonomy:
-    bash scripts/harness/run_autonomy_suite.sh
-
-# Run only CI-blocking autonomy harness scenarios
-harness-autonomy-ci:
-    bash scripts/harness/run_autonomy_suite.sh --ci-blocking
-
 # Offline product E2E and behavior checks using a fresh native GUI and Host (macOS)
 product-gate:
     node scripts/harness/product_gate.mjs
@@ -255,37 +247,9 @@ e2e *args:
 eval *args:
     node scripts/run-eval-scorecard.mjs {{args}}
 
-# Run self-eval profile regression in local mode
-self-eval:
-    bash scripts/harness/run_self_eval_suite.sh --mode local
-
-# Run self-eval profile regression in CI gate mode
-self-eval-ci:
-    bash scripts/harness/run_self_eval_suite.sh --mode ci
-
-# Run self-eval profile regression in nightly mode
-self-eval-nightly:
-    bash scripts/harness/run_self_eval_suite.sh --mode nightly
-
 # Run repo-worker smoke loop
 repo-worker-smoke:
     bash scripts/repo-worker/run_smoke.sh --mode local
-
-# Run repo-worker harness scenarios (all)
-harness-repo-worker:
-    bash scripts/harness/run_repo_worker_suite.sh
-
-# Run only CI-blocking repo-worker harness scenarios
-harness-repo-worker-ci:
-    bash scripts/harness/run_repo_worker_suite.sh --ci-blocking
-
-# Run compaction harness scenarios (all)
-harness-compaction:
-    bash scripts/harness/run_compaction_suite.sh
-
-# Run only CI-blocking compaction harness scenarios
-harness-compaction-ci:
-    bash scripts/harness/run_compaction_suite.sh --ci-blocking
 
 # Coding agent verification loop (run after code changes; smoke_test runs inside `just test`)
 verify: quality test

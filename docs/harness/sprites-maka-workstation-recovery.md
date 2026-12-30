@@ -40,7 +40,7 @@ Fly 在 [SBD 复盘](https://fly.io/blog/sprites-block-device/)中记录了写�
 
 **外部动作生效了吗？** Maka 分别跟踪[业务结果](https://github.com/apache/maka/blob/f51cc04cd10defad3ab92ce19d41b3fe95ad3041/platform/event-log/src/applications/operations.rs#L1514-L1537)和[资源清理](https://github.com/apache/maka/blob/f51cc04cd10defad3ab92ce19d41b3fe95ad3041/platform/event-log/src/applications/operations.rs#L1692-L1708)，[结果未知时查原操作](https://github.com/apache/maka/blob/f51cc04cd10defad3ab92ce19d41b3fe95ad3041/plugins/agent/engine/src/reconcile.rs#L351-L429)。它的[故障注入测试](https://github.com/apache/maka/blob/f51cc04cd10defad3ab92ce19d41b3fe95ad3041/products/maka/cli/tests/journal_recovery.rs#L442-L521)让本地会话修改先提交，扣住回包，终止 Host，重启后查询两次原回执，确认没有新增提交。该用例无法保证第三方 API 只执行一次。
 
-Alan 已有 [MCP 持久化回执](../../crates/service-manager/src/mcpfs/invoke.rs#L367-L411)、[未知结果去重测试](../../crates/service-manager/src/mcpfs/invoke/tests.rs#L63-L100)和[丢失回包的真实 Host 验证脚本](../../scripts/harness/commit_gap.mjs#L133-L231)。最有价值的组合是对同一任务加入磁盘回滚和客户端重连。用模拟服务创建 PR，检验恢复后仍只有一条记录，读不到结果时保留「待核对」，不因本地文件倒退就重发。
+Alan 已有 [MCP 持久化回执](../../crates/service-manager/src/mcpfs/invoke.rs#L367-L411)、[未知结果去重测试](../../crates/service-manager/src/mcpfs/invoke/tests.rs#L63-L100)和[真实 Host 中断与恢复验证脚本](../../scripts/harness/joint_recovery.mjs)（以及 `crates/alan/tests/golden_j3_compaction_recovery_e2e.rs`）。最有价值的组合是对同一任务加入磁盘回滚和客户端重连。用模拟服务创建 PR，检验恢复后仍只有一条记录，读不到结果时保留「待核对」，不因本地文件倒退就重发。
 
 ## 另外四个可对照的产品场景
 

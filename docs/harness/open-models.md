@@ -7,10 +7,10 @@ check the answer. It is part of the optional [open-model pilot](../../openspec/c
 ## Check the verifier first
 
 On macOS, from an Alan checkout with Node.js 24 and the Alan CLI on
-`PATH`, run the [offline control](../../scripts/harness/delivery_goal_smoke.mjs).
+`PATH`, run the [offline control](../../scripts/harness/delivery_lab.mjs).
 
 ```sh
-node scripts/harness/delivery_goal_smoke.mjs "$(command -v alan)"
+node scripts/harness/delivery_lab.mjs --goal-smoke "$(command -v alan)"
 ```
 
 The fixture starts a temporary Host. A simulated model always says

@@ -367,7 +367,7 @@ async fn run(arm: &str, seed: usize, live: Option<&Config>, remaining: Arc<Atomi
 }
 
 #[tokio::test]
-#[ignore = "run with scripts/harness/long_horizon.mjs"]
+#[ignore = "opt-in long-horizon dispatch stress test (set ALAN_HORIZON_SEEDS / ALAN_HORIZON_LIVE)"]
 async fn dispatch_horizon() {
     let seeds: usize = std::env::var("ALAN_HORIZON_SEEDS")
         .unwrap_or_else(|_| "1".into())
