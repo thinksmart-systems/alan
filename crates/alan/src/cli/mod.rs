@@ -12,6 +12,7 @@ pub mod fileserver_browser;
 pub mod fileserver_desktop;
 pub mod fileserver_gdrive;
 pub mod fileserver_github;
+pub mod fileserver_sys_compositor;
 pub mod goal;
 pub mod host;
 pub mod host_serve;

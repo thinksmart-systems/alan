@@ -34,6 +34,7 @@ pub mod remote_access;
 mod runtime;
 mod service_credentials;
 mod supervised_handle;
+pub mod sysfs;
 mod temporary_store;
 
 pub use alan_llm::routing::{ProtocolDriver, ProviderPreset};
