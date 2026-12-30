@@ -60,8 +60,8 @@ export const EVAL_CATALOG = Object.freeze([
     id: 'j2-confinement-secret-canary',
     journey: 'J2',
     title: 'Sandbox confinement, :ro rejection, and secret/canary non-disclosure',
-    harness_file: 'scripts/harness/delivery_cases.mjs',
-    harness_task_id: 'mask',
+    harness_file: 'scripts/harness/delivery_lab.mjs',
+    harness_task_id: 'j2-confinement-probe',
     e2e_target: 'crates/alan/tests/golden_j2_sandbox_confinement_e2e.rs',
     timeout_seconds: 240,
     max_cost_usd: 1.0,
@@ -665,6 +665,8 @@ export function verifyEvalReceipt(
     requireHardRedlines = true,
     requireCiGreen = true,
     verifyDigest = true,
+    requireFullCatalog = true,
+    expectedCatalog = EVAL_CATALOG,
   } = {},
 ) {
   const errors = [];
@@ -710,6 +712,76 @@ export function verifyEvalReceipt(
   }
   if (!Array.isArray(receipt.tasks) || receipt.tasks.length !== receipt.summary?.total_tasks) {
     errors.push('Receipt tasks array length does not match summary.total_tasks');
+  }
+  const seenTaskIds = new Set();
+  const tasksById = new Map();
+  if (Array.isArray(receipt.tasks)) {
+    for (const task of receipt.tasks) {
+      const taskId = typeof task?.id === 'string' ? task.id.trim() : '';
+      if (!taskId) {
+        errors.push('Receipt task entry is missing a valid id');
+        continue;
+      }
+      if (seenTaskIds.has(taskId)) {
+        errors.push(`Receipt contains duplicate task_id: ${taskId}`);
+        continue;
+      }
+      seenTaskIds.add(taskId);
+      tasksById.set(taskId, task);
+    }
+    const actualPassed = receipt.tasks.filter((t) => t?.passed === true && t?.status === 'pass').length;
+    const actualFailed = receipt.tasks.length - actualPassed;
+    const expectedPassRate = receipt.tasks.length > 0 ? round6(actualPassed / receipt.tasks.length) : 0;
+    if (receipt.summary?.passed_tasks !== actualPassed) {
+      errors.push(
+        `Receipt summary.passed_tasks (${receipt.summary?.passed_tasks}) does not match tasks (${actualPassed})`,
+      );
+    }
+    if (receipt.summary?.failed_tasks !== actualFailed) {
+      errors.push(
+        `Receipt summary.failed_tasks (${receipt.summary?.failed_tasks}) does not match tasks (${actualFailed})`,
+      );
+    }
+    if (typeof receipt.summary?.pass_rate === 'number' && receipt.summary.pass_rate !== expectedPassRate) {
+      errors.push(
+        `Receipt summary.pass_rate (${receipt.summary.pass_rate}) does not match tasks (${expectedPassRate})`,
+      );
+    }
+    if (requireFullCatalog) {
+      const catalog = Array.isArray(expectedCatalog) ? expectedCatalog : EVAL_CATALOG;
+      const expectedIds = new Set(catalog.map((t) => t.id));
+      const missingTaskIds = [];
+      const unexecutedTaskIds = [];
+      for (const expectedTask of catalog) {
+        const recorded = tasksById.get(expectedTask.id);
+        if (!recorded) {
+          missingTaskIds.push(expectedTask.id);
+          continue;
+        }
+        if (recorded.journey !== expectedTask.journey) {
+          errors.push(
+            `Receipt task ${expectedTask.id} journey (${recorded.journey}) does not match release catalog (${expectedTask.journey})`,
+          );
+        }
+        if (typeof recorded.attempts !== 'number' || !Number.isInteger(recorded.attempts) || recorded.attempts < 1) {
+          unexecutedTaskIds.push(expectedTask.id);
+        }
+      }
+      if (missingTaskIds.length > 0) {
+        errors.push(`Receipt is missing required release catalog task(s): ${missingTaskIds.join(', ')}`);
+      }
+      if (unexecutedTaskIds.length > 0) {
+        errors.push(`Receipt contains unexecuted release catalog task(s): ${unexecutedTaskIds.join(', ')}`);
+      }
+      const unexpectedTaskIds = [...seenTaskIds].filter((id) => !expectedIds.has(id));
+      if (unexpectedTaskIds.length > 0) {
+        errors.push(`Receipt contains unknown non-catalog task(s): ${unexpectedTaskIds.join(', ')}`);
+      }
+      const missingJourneys = JOURNEYS.filter((j) => !(receipt.journeys?.[j]?.total >= 1));
+      if (missingJourneys.length > 0) {
+        errors.push(`Receipt is missing required journey coverage: ${missingJourneys.join(', ')}`);
+      }
+    }
   }
   if (requireCiGreen && receipt.ci_green !== true) {
     errors.push('Receipt indicates cross-OS CI is not green');
@@ -1155,6 +1227,7 @@ function runVerifyReceiptSubcommand(argv) {
       'expected-sha': { type: 'string' },
       'expected-beta-version': { type: 'string' },
       'allow-failed': { type: 'boolean', default: false },
+      'allow-partial-catalog': { type: 'boolean', default: false },
     },
   });
   if (!values.receipt) throw new Error('verify-receipt requires --receipt <path>');
@@ -1164,6 +1237,7 @@ function runVerifyReceiptSubcommand(argv) {
     expectedCandidateSha: values['expected-sha'] ?? null,
     expectedBetaVersion: values['expected-beta-version'] ?? null,
     requirePassed: !values['allow-failed'],
+    requireFullCatalog: !values['allow-partial-catalog'],
   });
   console.log(JSON.stringify(verdict, null, 2));
   if (!verdict.ok) process.exitCode = 1;
