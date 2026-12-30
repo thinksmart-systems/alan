@@ -253,6 +253,15 @@ fn fit_truncated_json_string(source: &str, max_json_bytes: usize) -> String {
     }
 }
 
+/// Bound a diagnostic error message so its serialized JSON string fits within `max_bytes`.
+pub(crate) fn bound_error_message(message: String, max_bytes: usize) -> String {
+    let cap = max_bytes.max(64);
+    if serde_json::to_vec(&message).is_ok_and(|v| v.len() <= cap) {
+        return message;
+    }
+    fit_truncated_json_string(&message, cap)
+}
+
 /// Minimum serialized JSON array overhead per log entry (`""` plus separator `,`).
 pub(crate) const LOG_ENTRY_OVERHEAD_BYTES: usize = 3;
 
@@ -343,5 +352,13 @@ mod tests {
 
         let bounded_large = bound_logs(vec![String::new(); 10_000], 8_192);
         assert_eq!(bounded_large.len(), MAX_LOG_ENTRIES);
+    }
+
+    #[test]
+    fn bound_error_message_truncates_oversized_diagnostics() {
+        let huge = "🔥".repeat(4_000);
+        let bounded = bound_error_message(huge, 1_024);
+        assert!(serde_json::to_vec(&bounded).expect("encode").len() <= 1_024);
+        assert!(bounded.ends_with("..."));
     }
 }

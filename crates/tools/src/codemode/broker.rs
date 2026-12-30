@@ -22,7 +22,8 @@ use super::limits::{CodemodeErrorCode, CodemodeLimits};
 use super::ops::execute_ns_op;
 use super::protocol::{
     FrameReadError, FrameWriteError, HostToWorker, NsOp, NsResponsePayload, ProtocolError,
-    WorkerToHost, bound_logs, bound_value_for_output, read_bounded_line, write_frame,
+    WorkerToHost, bound_error_message, bound_logs, bound_value_for_output, read_bounded_line,
+    write_frame,
 };
 use super::sandbox::{SpawnError, WorkerLaunch, spawn_confined_worker};
 
@@ -191,14 +192,16 @@ pub(super) async fn run_codemode(
     let broker_cancel = cancel.child_token();
     let _cancel_guard = CancelOnDrop(broker_cancel.clone());
 
+    let bytes_read = Arc::new(AtomicUsize::new(0));
     let shared = BrokerShared {
-        ns: NamespaceFs::with_observer(transport, ctx.clone()),
+        ns: NamespaceFs::with_observer(transport, ctx.clone())
+            .with_read_budget(Arc::clone(&bytes_read), limits.max_total_read_bytes),
         ctx: ctx.clone(),
         initial_cwd: initial_cwd.clone(),
         limits,
         semaphore: Arc::new(Semaphore::new(limits.max_concurrent_calls)),
         ap_calls: Arc::new(AtomicUsize::new(0)),
-        bytes_read: Arc::new(AtomicUsize::new(0)),
+        bytes_read,
         rejected_limit_calls: Arc::new(AtomicUsize::new(0)),
         cancel: broker_cancel.clone(),
     };
@@ -394,7 +397,10 @@ pub(super) async fn run_codemode(
             ..
         } => {
             let code = error_code.unwrap_or(CodemodeErrorCode::JsRuntimeError);
-            let msg = message.unwrap_or_else(|| code.as_str().to_string());
+            let msg = bound_error_message(
+                message.unwrap_or_else(|| code.as_str().to_string()),
+                limits.max_output_bytes,
+            );
             let bounded_logs = bound_logs(logs, limits.max_log_bytes);
             finalize_error_envelope(
                 ctx,
@@ -528,10 +534,11 @@ pub(super) fn finalize_error_envelope(
     ap_calls: usize,
     bytes_read: usize,
 ) -> Value {
+    let bounded_message = bound_error_message(message, CodemodeLimits::MAX_OUTPUT_BYTES_CEILING);
     let mut envelope = json!({
         "success": false,
         "error_code": error_code.as_str(),
-        "message": message,
+        "message": bounded_message,
         "logs": logs,
         "stats": {
             "elapsed_ms": start.elapsed().as_millis() as u64,

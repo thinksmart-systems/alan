@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 use crate::exploration_gitignore::{compile_glob_regex, normalize_slashes};
 use crate::exploration_tools::is_binary_file;
 use crate::namespace_fs::{
-    MAX_NAMESPACE_WALK_DEPTH, MAX_NAMESPACE_WALK_ENTRIES, NamespaceReadSliceError, file_kind_label,
-    resolve_namespace_path,
+    MAX_NAMESPACE_WALK_DEPTH, MAX_NAMESPACE_WALK_ENTRIES, NamespaceReadBudgetExceeded,
+    NamespaceReadSliceError, file_kind_label, resolve_namespace_path,
 };
 
 use super::broker::BrokerShared;
@@ -79,6 +79,19 @@ fn protocol_error_from_special_kind(path: &str, kind: FileKind) -> ProtocolError
         message: format!(
             "cannot open '{path}': {kind_label} nodes are not readable as regular files"
         ),
+    }
+}
+
+fn walk_error_to_protocol(err: anyhow::Error) -> ProtocolError {
+    if let Some(exceeded) = err.downcast_ref::<NamespaceReadBudgetExceeded>() {
+        return ProtocolError {
+            error_code: CodemodeErrorCode::ReadLimit,
+            message: exceeded.to_string(),
+        };
+    }
+    ProtocolError {
+        error_code: CodemodeErrorCode::PathDenied,
+        message: err.to_string(),
     }
 }
 
@@ -297,10 +310,7 @@ async fn handle_glob(
                 MAX_NAMESPACE_WALK_ENTRIES,
             )
             .await
-            .map_err(|err| ProtocolError {
-                error_code: CodemodeErrorCode::PathDenied,
-                message: err.to_string(),
-            })?;
+            .map_err(walk_error_to_protocol)?;
         let base = Path::new(&base_path);
         for file in files {
             let rel = Path::new(&file.path)
@@ -393,10 +403,7 @@ async fn handle_grep(
                     MAX_NAMESPACE_WALK_ENTRIES,
                 )
                 .await
-                .map_err(|err| ProtocolError {
-                    error_code: CodemodeErrorCode::PathDenied,
-                    message: err.to_string(),
-                })?;
+                .map_err(walk_error_to_protocol)?;
 
             for file in files {
                 if matches.len() >= max_matches {

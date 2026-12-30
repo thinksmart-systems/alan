@@ -266,6 +266,10 @@ fn test_context() -> (ToolContext, Arc<AtomicBool>) {
     let server = MockApServer::new(
         vec![
             (
+                "/mnt/project/.gitignore",
+                Node::File(b"*.ignored\n# gitignore rules counted toward read budget\n".to_vec()),
+            ),
+            (
                 "/mnt/project/config.json",
                 Node::File(br#"{"name":"alan","version":9}"#.to_vec()),
             ),
@@ -665,6 +669,43 @@ async fn timeout_memory_call_read_and_cancellation_limits_are_enforced() {
         "{over_read}"
     );
 
+    // Traversal `.gitignore` reads are charged to stats.bytes_read and enforce ReadLimit.
+    let glob_only = worker_tool()
+        .execute(
+            json!({"code": "return await alan.ns.glob('**/*.rs');"}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(glob_only["success"], true, "{glob_only}");
+    assert!(
+        glob_only["stats"]["bytes_read"].as_u64().unwrap_or(0) > 0,
+        "glob traversal must charge .gitignore reads into stats.bytes_read: {glob_only}"
+    );
+    let over_glob_ignore = read_limited
+        .execute(
+            json!({"code": "return await alan.ns.glob('**/*.rs');"}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(over_glob_ignore["success"], false, "{over_glob_ignore}");
+    assert_eq!(
+        over_glob_ignore["error_code"],
+        CodemodeErrorCode::ReadLimit.as_str(),
+        "{over_glob_ignore}"
+    );
+    let over_grep_ignore = read_limited
+        .execute(json!({"code": "return await alan.ns.grep('hello');"}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(over_grep_ignore["success"], false, "{over_grep_ignore}");
+    assert_eq!(
+        over_grep_ignore["error_code"],
+        CodemodeErrorCode::ReadLimit.as_str(),
+        "{over_grep_ignore}"
+    );
+
     // Explicit cancellation kills worker promptly
     let cancel = CancellationToken::new();
     let cancel_trigger = cancel.clone();
@@ -763,6 +804,28 @@ async fn timeout_memory_call_read_and_cancellation_limits_are_enforced() {
         uncaught_frame["error_code"],
         CodemodeErrorCode::ReadLimit.as_str(),
         "{uncaught_frame}"
+    );
+
+    // Oversized thrown JS exception must stay within output/frame limits instead of crashing worker.
+    let huge_throw = frame_limited
+        .execute(
+            json!({
+                "code": "throw new Error('E'.repeat(100000));",
+                "max_output_bytes": 1024
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(huge_throw["success"], false, "{huge_throw}");
+    assert_eq!(
+        huge_throw["error_code"],
+        CodemodeErrorCode::JsRuntimeError.as_str(),
+        "{huge_throw}"
+    );
+    assert!(
+        serde_json::to_vec(&huge_throw["message"]).unwrap().len() <= 1024,
+        "oversized exception message must be bounded to max_output_bytes: {huge_throw}"
     );
 
     // Empty log flood must be charged against the logging budget and capped in entry count.

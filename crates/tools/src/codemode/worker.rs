@@ -21,9 +21,9 @@ use tokio::task::LocalSet;
 
 use super::limits::{CodemodeErrorCode, CodemodeLimits};
 use super::protocol::{
-    FrameReadError, HostToWorker, LOG_ENTRY_OVERHEAD_BYTES, MAX_LOG_ENTRIES, NsOp,
-    NsResponsePayload, WorkerLimits, WorkerToHost, bound_logs, bound_value_for_output,
-    read_bounded_line, truncate_utf8_to_bytes, write_frame,
+    FrameReadError, FrameWriteError, HostToWorker, LOG_ENTRY_OVERHEAD_BYTES, MAX_LOG_ENTRIES, NsOp,
+    NsResponsePayload, WorkerLimits, WorkerToHost, bound_error_message, bound_logs,
+    bound_value_for_output, read_bounded_line, truncate_utf8_to_bytes, write_frame,
 };
 use super::sandbox::{WORKER_CONFINED_ARG, WORKER_SUBCOMMAND_ARG};
 
@@ -279,6 +279,7 @@ async fn run_worker_async() -> Result<()> {
                     CodemodeErrorCode::InvalidArgs,
                     format!("Init frame exceeded {limit} byte limit"),
                     Vec::new(),
+                    4_096,
                 );
                 let _ =
                     write_frame(&mut stdout, &msg, CodemodeLimits::DEFAULT_MAX_FRAME_BYTES).await;
@@ -294,6 +295,7 @@ async fn run_worker_async() -> Result<()> {
                 CodemodeErrorCode::InvalidArgs,
                 "Expected Init frame before NsResponse".to_string(),
                 Vec::new(),
+                4_096,
             );
             let _ = write_frame(&mut stdout, &msg, CodemodeLimits::DEFAULT_MAX_FRAME_BYTES).await;
             return Ok(());
@@ -303,6 +305,7 @@ async fn run_worker_async() -> Result<()> {
                 CodemodeErrorCode::InvalidArgs,
                 format!("Invalid Init frame: {err}"),
                 Vec::new(),
+                4_096,
             );
             let _ = write_frame(&mut stdout, &msg, CodemodeLimits::DEFAULT_MAX_FRAME_BYTES).await;
             return Ok(());
@@ -310,14 +313,25 @@ async fn run_worker_async() -> Result<()> {
     };
 
     let max_frame_bytes = limits.max_frame_bytes.max(64 * 1024);
+    let max_message_bytes = limits.max_output_bytes.min(max_frame_bytes / 4);
     let (tx_out, mut rx_out) = mpsc::channel::<WorkerToHost>(64);
     let writer_handle = tokio::task::spawn_local(async move {
         while let Some(frame) = rx_out.recv().await {
-            if write_frame(&mut stdout, &frame, max_frame_bytes)
-                .await
-                .is_err()
-            {
-                break;
+            match write_frame(&mut stdout, &frame, max_frame_bytes).await {
+                Ok(()) => {}
+                Err(FrameWriteError::TooLarge { .. }) => {
+                    if let WorkerToHost::Finished { error_code, .. } = frame {
+                        let fallback = finished_error(
+                            error_code.unwrap_or(CodemodeErrorCode::JsRuntimeError),
+                            "codemode result exceeded worker frame limit".to_string(),
+                            Vec::new(),
+                            512,
+                        );
+                        let _ = write_frame(&mut stdout, &fallback, max_frame_bytes).await;
+                    }
+                    break;
+                }
+                Err(FrameWriteError::Serialize(_) | FrameWriteError::Io(_)) => break,
             }
         }
     });
@@ -376,7 +390,7 @@ async fn run_worker_async() -> Result<()> {
         ScriptOutcome::Err {
             error_code,
             message,
-        } => finished_error(error_code, message, final_logs),
+        } => finished_error(error_code, message, final_logs, max_message_bytes),
     };
 
     let _ = tx_out.send(finished).await;
@@ -389,12 +403,13 @@ fn finished_error(
     error_code: CodemodeErrorCode,
     message: String,
     logs: Vec<String>,
+    max_message_bytes: usize,
 ) -> WorkerToHost {
     WorkerToHost::Finished {
         ok: false,
         value: Value::Null,
         error_code: Some(error_code),
-        message: Some(message),
+        message: Some(bound_error_message(message, max_message_bytes)),
         logs,
         truncated: false,
     }

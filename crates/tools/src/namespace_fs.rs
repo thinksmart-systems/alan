@@ -5,10 +5,13 @@
 //! Every operation inspects `Qid`/`Stat` before calling `Open` so `FileKind::Stream`
 //! and `FileKind::Clone` nodes are never opened, blocked on, or allocated.
 
+mod walk;
+
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
+#[cfg(feature = "codemode")]
+use std::sync::{Arc, atomic::AtomicUsize};
 
-use crate::exploration_gitignore::GitignoreMatcher;
 use alan_agent_engine::tools::ToolContext;
 use alan_agent_engine::tools::alan_ap::{
     ErrorCode, Fid, FileKind, InProcessTransport, OpenMode, Qid, Request, Response, Stat,
@@ -37,6 +40,20 @@ pub(crate) struct NamespaceWalkFile {
     pub size: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadStage {
+    Walk,
+    Stat,
+    Open,
+    Read,
+}
+
+enum ReadCoreError {
+    Protocol(ReadStage, ErrorCode),
+    SpecialFile(FileKind),
+    TooLarge { actual: Option<u64>, limit: usize },
+}
+
 #[cfg(feature = "codemode")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NamespaceReadSliceError {
@@ -44,6 +61,22 @@ pub(crate) enum NamespaceReadSliceError {
     SpecialFile(FileKind),
     TooLarge { limit: usize },
 }
+
+#[cfg(feature = "codemode")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NamespaceReadBudgetExceeded {
+    pub limit: usize,
+}
+
+#[cfg(feature = "codemode")]
+impl std::fmt::Display for NamespaceReadBudgetExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "cumulative read limit ({} bytes) exceeded", self.limit)
+    }
+}
+
+#[cfg(feature = "codemode")]
+impl std::error::Error for NamespaceReadBudgetExceeded {}
 
 enum ReadBoundedError {
     Protocol(ErrorCode),
@@ -102,6 +135,8 @@ pub(crate) fn resolve_namespace_path(namespace_cwd: &Path, raw: Option<&str>) ->
 pub(crate) struct NamespaceFs {
     transport: InProcessTransport,
     observer: Option<ToolContext>,
+    #[cfg(feature = "codemode")]
+    read_budget: Option<(Arc<AtomicUsize>, usize)>,
 }
 
 impl NamespaceFs {
@@ -109,6 +144,8 @@ impl NamespaceFs {
         Self {
             transport,
             observer: None,
+            #[cfg(feature = "codemode")]
+            read_budget: None,
         }
     }
 
@@ -116,7 +153,15 @@ impl NamespaceFs {
         Self {
             transport,
             observer: Some(observer),
+            #[cfg(feature = "codemode")]
+            read_budget: None,
         }
+    }
+
+    #[cfg(feature = "codemode")]
+    pub(crate) fn with_read_budget(mut self, bytes_read: Arc<AtomicUsize>, limit: usize) -> Self {
+        self.read_budget = Some((bytes_read, limit));
+        self
     }
 
     fn observe_read(&self, path: &str) {
@@ -143,42 +188,42 @@ impl NamespaceFs {
         Ok(stat)
     }
 
-    /// Read a byte slice of a regular file (`FileKind::File`) starting at `offset`.
-    /// Never opens directories, streams, or clone control files.
-    #[cfg(feature = "codemode")]
-    pub(crate) async fn read_file_slice(
+    async fn read_regular_file_core(
         &self,
         path: &str,
         offset: u64,
         max_bytes: usize,
         reject_if_exceeds: bool,
-    ) -> std::result::Result<Vec<u8>, NamespaceReadSliceError> {
+    ) -> std::result::Result<Vec<u8>, ReadCoreError> {
         let (fid, qid) = self
             .walk_to(path)
             .await
-            .map_err(NamespaceReadSliceError::Protocol)?;
+            .map_err(|err| ReadCoreError::Protocol(ReadStage::Walk, err))?;
         if qid.kind != FileKind::File {
             self.clunk_quietly(fid).await;
-            return Err(NamespaceReadSliceError::SpecialFile(qid.kind));
+            return Err(ReadCoreError::SpecialFile(qid.kind));
         }
         let stat = match self.stat_fid(fid).await {
             Ok(stat) => stat,
             Err(err) => {
                 self.clunk_quietly(fid).await;
-                return Err(NamespaceReadSliceError::Protocol(err));
+                return Err(ReadCoreError::Protocol(ReadStage::Stat, err));
             }
         };
         if stat.qid.kind != FileKind::File {
             self.clunk_quietly(fid).await;
-            return Err(NamespaceReadSliceError::SpecialFile(stat.qid.kind));
+            return Err(ReadCoreError::SpecialFile(stat.qid.kind));
         }
         if reject_if_exceeds && stat.length.saturating_sub(offset) > max_bytes as u64 {
             self.clunk_quietly(fid).await;
-            return Err(NamespaceReadSliceError::TooLarge { limit: max_bytes });
+            return Err(ReadCoreError::TooLarge {
+                actual: Some(stat.length),
+                limit: max_bytes,
+            });
         }
         if let Err(err) = self.open_fid(fid, OpenMode::Read).await {
             self.clunk_quietly(fid).await;
-            return Err(NamespaceReadSliceError::Protocol(err));
+            return Err(ReadCoreError::Protocol(ReadStage::Open, err));
         }
         let read_res = self
             .read_slice_opened(fid, offset, max_bytes, reject_if_exceeds)
@@ -189,59 +234,65 @@ impl NamespaceFs {
                 self.observe_read(path);
                 Ok(bytes)
             }
-            Err(ReadBoundedError::TooLarge) => {
-                Err(NamespaceReadSliceError::TooLarge { limit: max_bytes })
+            Err(ReadBoundedError::TooLarge) => Err(ReadCoreError::TooLarge {
+                actual: None,
+                limit: max_bytes,
+            }),
+            Err(ReadBoundedError::Protocol(err)) => {
+                Err(ReadCoreError::Protocol(ReadStage::Read, err))
             }
-            Err(ReadBoundedError::Protocol(err)) => Err(NamespaceReadSliceError::Protocol(err)),
         }
+    }
+
+    /// Read a byte slice of a regular file (`FileKind::File`) starting at `offset`.
+    /// Never opens directories, streams, or clone control files.
+    #[cfg(feature = "codemode")]
+    pub(crate) async fn read_file_slice(
+        &self,
+        path: &str,
+        offset: u64,
+        max_bytes: usize,
+        reject_if_exceeds: bool,
+    ) -> std::result::Result<Vec<u8>, NamespaceReadSliceError> {
+        self.read_regular_file_core(path, offset, max_bytes, reject_if_exceeds)
+            .await
+            .map_err(|err| match err {
+                ReadCoreError::Protocol(_, code) => NamespaceReadSliceError::Protocol(code),
+                ReadCoreError::SpecialFile(kind) => NamespaceReadSliceError::SpecialFile(kind),
+                ReadCoreError::TooLarge { limit, .. } => {
+                    NamespaceReadSliceError::TooLarge { limit }
+                }
+            })
     }
 
     /// Read a regular file (`FileKind::File`) up to `max_bytes`.
     /// Never opens directories, streams, or clone files.
     pub(crate) async fn read_file_bytes(&self, path: &str, max_bytes: usize) -> Result<Vec<u8>> {
-        let (fid, qid) = self
-            .walk_to(path)
+        self.read_regular_file_core(path, 0, max_bytes, true)
             .await
-            .map_err(|err| anyhow!("Failed to open '{path}': {err}"))?;
-        if let Err(err) = ensure_regular_file(path, qid.kind) {
-            self.clunk_quietly(fid).await;
-            return Err(err);
-        }
-        let stat = match self.stat_fid(fid).await {
-            Ok(stat) => stat,
-            Err(err) => {
-                self.clunk_quietly(fid).await;
-                return Err(anyhow!("Failed to stat '{path}': {err}"));
-            }
-        };
-        if let Err(err) = ensure_regular_file(path, stat.qid.kind) {
-            self.clunk_quietly(fid).await;
-            return Err(err);
-        }
-        if stat.length > max_bytes as u64 {
-            self.clunk_quietly(fid).await;
-            bail!(
-                "File '{path}' ({} bytes) exceeds {} byte read limit",
-                stat.length,
-                max_bytes
-            );
-        }
-        if let Err(err) = self.open_fid(fid, OpenMode::Read).await {
-            self.clunk_quietly(fid).await;
-            return Err(format_read_error(path, "open", err));
-        }
-        let read_res = self.read_bounded_opened(fid, max_bytes).await;
-        self.clunk_quietly(fid).await;
-        match read_res {
-            Ok(bytes) => {
-                self.observe_read(path);
-                Ok(bytes)
-            }
-            Err(ReadBoundedError::TooLarge) => {
-                bail!("File '{path}' exceeds {} byte read limit", max_bytes)
-            }
-            Err(ReadBoundedError::Protocol(err)) => Err(format_read_error(path, "read", err)),
-        }
+            .map_err(|err| match err {
+                ReadCoreError::Protocol(ReadStage::Walk, err) => {
+                    anyhow!("Failed to open '{path}': {err}")
+                }
+                ReadCoreError::Protocol(ReadStage::Stat, err) => {
+                    anyhow!("Failed to stat '{path}': {err}")
+                }
+                ReadCoreError::Protocol(ReadStage::Open, err) => {
+                    format_read_error(path, "open", err)
+                }
+                ReadCoreError::Protocol(ReadStage::Read, err) => {
+                    format_read_error(path, "read", err)
+                }
+                ReadCoreError::SpecialFile(kind) => special_file_error(path, kind),
+                ReadCoreError::TooLarge {
+                    actual: Some(actual),
+                    limit,
+                } => anyhow!("File '{path}' ({actual} bytes) exceeds {limit} byte read limit"),
+                ReadCoreError::TooLarge {
+                    actual: None,
+                    limit,
+                } => anyhow!("File '{path}' exceeds {limit} byte read limit"),
+            })
     }
 
     /// List immediate entries of a directory (`FileKind::Dir`) with types and sizes.
@@ -379,199 +430,6 @@ impl NamespaceFs {
             }
             Err(err) => Err(anyhow!("Failed to create '{path}': {err}")),
         }
-    }
-
-    /// Recursively collect regular files (`FileKind::File`) under directory `root`,
-    /// skipping `FileKind::Stream`, `FileKind::Clone`, and any path in `skip_prefixes`
-    /// without opening them, and applying scoped `.gitignore` rules when requested.
-    pub(crate) async fn walk_files(
-        &self,
-        root: &str,
-        include_hidden: bool,
-        respect_gitignore: bool,
-        skip_prefixes: &[&str],
-        max_depth: usize,
-        max_entries: usize,
-    ) -> Result<(Vec<NamespaceWalkFile>, bool)> {
-        self.walk_files_with_dir_limit(
-            root,
-            include_hidden,
-            respect_gitignore,
-            skip_prefixes,
-            max_depth,
-            max_entries,
-            MAX_NAMESPACE_DIR_ENTRIES,
-        )
-        .await
-    }
-
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Internal walk helper threads explicit traversal caps cleanly for unit tests"
-    )]
-    async fn walk_files_with_dir_limit(
-        &self,
-        root: &str,
-        include_hidden: bool,
-        respect_gitignore: bool,
-        skip_prefixes: &[&str],
-        max_depth: usize,
-        max_entries: usize,
-        max_dir_entries: usize,
-    ) -> Result<(Vec<NamespaceWalkFile>, bool)> {
-        let root_ignore = self.build_gitignore_matcher(root, respect_gitignore).await;
-        let mut files = Vec::new();
-        let mut truncated = false;
-        let mut visited = 0usize;
-        let mut stack = vec![(root.to_string(), 0usize, root_ignore)];
-
-        while let Some((dir_path, depth, ignore)) = stack.pop() {
-            let (names, dir_truncated) = match self
-                .read_dir_names_limited(&dir_path, max_dir_entries)
-                .await
-            {
-                Ok(res) => res,
-                Err(ErrorCode::NotFound | ErrorCode::NoAccess | ErrorCode::NotDirectory)
-                    if dir_path != root =>
-                {
-                    continue;
-                }
-                Err(_) if dir_path != root => {
-                    truncated = true;
-                    continue;
-                }
-                Err(err) => return Err(anyhow!("Failed to list directory '{dir_path}': {err}")),
-            };
-            if dir_truncated {
-                truncated = true;
-            }
-            let dir_ignore = if respect_gitignore
-                && dir_path != root
-                && names.iter().any(|name| name == ".gitignore")
-            {
-                match self
-                    .read_gitignore_text(&join_child(&dir_path, ".gitignore"))
-                    .await
-                {
-                    Some(content) => ignore.with_rules_for_dir(Path::new(&dir_path), &content),
-                    None => ignore,
-                }
-            } else {
-                ignore
-            };
-
-            let mut subdirs = Vec::new();
-            for name in names {
-                let child_path = join_child(&dir_path, &name);
-                if skip_prefixes.contains(&child_path.as_str()) {
-                    continue;
-                }
-                if visited >= max_entries {
-                    truncated = true;
-                    break;
-                }
-                visited += 1;
-
-                let stat = match self.stat_raw(&child_path).await {
-                    Ok(stat) => {
-                        self.observe_read(&child_path);
-                        stat
-                    }
-                    Err(ErrorCode::NotFound | ErrorCode::NoAccess | ErrorCode::Unsupported) => {
-                        continue;
-                    }
-                    Err(_) if dir_path != root => continue,
-                    Err(err) => return Err(anyhow!("Failed to stat '{child_path}': {err}")),
-                };
-
-                match stat.qid.kind {
-                    FileKind::Dir => {
-                        if !include_hidden && name.starts_with('.') {
-                            continue;
-                        }
-                        if dir_ignore.is_ignored(Path::new(&child_path), true) {
-                            continue;
-                        }
-                        if depth < max_depth {
-                            subdirs.push(child_path);
-                        } else {
-                            truncated = true;
-                        }
-                    }
-                    FileKind::File => {
-                        if dir_ignore.is_ignored(Path::new(&child_path), false) {
-                            continue;
-                        }
-                        files.push(NamespaceWalkFile {
-                            path: child_path,
-                            size: stat.length,
-                        });
-                    }
-                    FileKind::Stream | FileKind::Clone => {
-                        // Never open or traverse streams or clone control files.
-                    }
-                }
-            }
-            if truncated && visited >= max_entries {
-                break;
-            }
-            for subdir in subdirs.into_iter().rev() {
-                stack.push((subdir, depth + 1, dir_ignore.clone()));
-            }
-        }
-
-        Ok((files, truncated))
-    }
-
-    async fn build_gitignore_matcher(
-        &self,
-        root: &str,
-        respect_gitignore: bool,
-    ) -> GitignoreMatcher {
-        if !respect_gitignore {
-            return GitignoreMatcher::empty(false);
-        }
-
-        let mut ancestors = Vec::new();
-        let mut cursor = root.to_string();
-        loop {
-            let git_path = join_child(&cursor, ".git");
-            let git_stat = self.stat_raw(&git_path).await.ok();
-            let has_git_dir = git_stat
-                .as_ref()
-                .is_some_and(|stat| stat.qid.kind == FileKind::Dir);
-            let stop = git_stat.is_some();
-            ancestors.push((cursor.clone(), has_git_dir));
-            if stop || cursor == "/" {
-                break;
-            }
-            let components = split_path(&cursor);
-            cursor = join_components(&components[..components.len().saturating_sub(1)]);
-        }
-        ancestors.reverse();
-
-        let mut matcher = GitignoreMatcher::empty(true);
-        for (dir, has_git_dir) in ancestors {
-            if has_git_dir
-                && let Some(content) = self
-                    .read_gitignore_text(&join_child(&dir, ".git/info/exclude"))
-                    .await
-            {
-                matcher.push_rules(PathBuf::from(&dir), &content);
-            }
-            if let Some(content) = self
-                .read_gitignore_text(&join_child(&dir, ".gitignore"))
-                .await
-            {
-                matcher.push_rules(PathBuf::from(&dir), &content);
-            }
-        }
-        matcher
-    }
-
-    async fn read_gitignore_text(&self, path: &str) -> Option<String> {
-        let bytes = self.read_file_bytes(path, MAX_GITIGNORE_BYTES).await.ok()?;
-        String::from_utf8(bytes).ok()
     }
 
     async fn ensure_dir_chain(&self, parent_components: &[String]) -> Result<()> {
@@ -769,7 +627,6 @@ impl NamespaceFs {
         Ok(parse_dir_names(&text, max_entries))
     }
 
-    #[cfg(feature = "codemode")]
     async fn read_slice_opened(
         &self,
         fid: Fid,
@@ -814,25 +671,7 @@ impl NamespaceFs {
         fid: Fid,
         max_bytes: usize,
     ) -> std::result::Result<Vec<u8>, ReadBoundedError> {
-        let mut out = Vec::new();
-        let mut offset = 0u64;
-        loop {
-            let remaining = max_bytes.saturating_sub(out.len());
-            let want = remaining.saturating_add(1).min(IO_CHUNK_BYTES) as u32;
-            let chunk = self
-                .read_at(fid, offset, want)
-                .await
-                .map_err(ReadBoundedError::Protocol)?;
-            if chunk.is_empty() {
-                break;
-            }
-            if chunk.len() > remaining {
-                return Err(ReadBoundedError::TooLarge);
-            }
-            offset += chunk.len() as u64;
-            out.extend_from_slice(&chunk);
-        }
-        Ok(out)
+        self.read_slice_opened(fid, 0, max_bytes, true).await
     }
 
     async fn stat_raw(&self, path: &str) -> std::result::Result<Stat, ErrorCode> {
@@ -927,16 +766,25 @@ fn join_child(parent: &str, child: &str) -> String {
     }
 }
 
+fn special_file_error(path: &str, kind: FileKind) -> anyhow::Error {
+    match kind {
+        FileKind::File => anyhow!("Path '{path}' is not accessible as a regular file"),
+        FileKind::Dir => anyhow!("Path '{path}' is a directory, not a regular file"),
+        FileKind::Stream => {
+            anyhow!("Path '{path}' is a live stream and cannot be accessed as a regular file")
+        }
+        FileKind::Clone => {
+            anyhow!(
+                "Path '{path}' is a clone control file and cannot be accessed as a regular file"
+            )
+        }
+    }
+}
+
 fn ensure_regular_file(path: &str, kind: FileKind) -> Result<()> {
     match kind {
         FileKind::File => Ok(()),
-        FileKind::Dir => bail!("Path '{path}' is a directory, not a regular file"),
-        FileKind::Stream => {
-            bail!("Path '{path}' is a live stream and cannot be accessed as a regular file")
-        }
-        FileKind::Clone => {
-            bail!("Path '{path}' is a clone control file and cannot be accessed as a regular file")
-        }
+        other => Err(special_file_error(path, other)),
     }
 }
 
