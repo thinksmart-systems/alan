@@ -253,16 +253,18 @@ pub(crate) fn editor(store: Store) -> View {
         let data = untracked(|| from.rows(store))
             .map(|rows| rows.into_iter().map(|s| s.value).collect::<Vec<_>>());
         let rev = p.revision().unwrap_or_default();
-        info = scroll().max_h(px(85.)).child(
-            mono_small(format!(
-                "{} · {} · {} · {}\n{}",
-                from.site,
-                old.status(from.site),
-                p.run,
-                rev,
-                json!(data)
-            ))
-            .selectable(true),
+        info = view().child(
+            scroll().max_h(px(85.)).child(
+                mono_small(format!(
+                    "{} · {} · {} · {}\n{}",
+                    from.site,
+                    old.status(from.site),
+                    p.run,
+                    rev,
+                    json!(data)
+                ))
+                .selectable(true),
+            ),
         );
     }
     if answer.is_some() {
@@ -421,12 +423,10 @@ fn share(store: Store, source: Signal<String>, origin: Origin) -> View {
         let toggle = button_sized(
             if use_values {
                 "Remove work values"
+            } else if origin.site == MONITOR {
+                "Include Monitor values…"
             } else {
-                if origin.site == MONITOR {
-                    "Include Monitor values…"
-                } else {
-                    "Include search values…"
-                }
+                "Include search values…"
             },
             Tone::Plain,
             BtnSize::Xs,
