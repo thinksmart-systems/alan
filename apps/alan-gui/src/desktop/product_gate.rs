@@ -297,10 +297,9 @@ fn select_order(h: &mut nsh_ui_sdk::AgentCoreHarness, store: Store, positions: &
             .unwrap_or_else(|| panic!("missing Inspect monitor order in Quick Open"));
         crate::palette::run(store, &command.command);
     });
+    h.core_mut().remount();
     for position in positions {
-        // The first row may be retained when the second row is selected first.
-        h.core_mut().remount();
-        super::tests::press_text(h, &format!("#{position}"), 0, 1);
+        super::tests::press_text(h, &format!("Position {position}"), 0, 1);
     }
 }
 

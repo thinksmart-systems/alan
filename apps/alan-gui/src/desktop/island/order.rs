@@ -135,7 +135,7 @@ fn selector(store: Store, rows: Memo<Vec<AgentEntry>>, first: Option<OrderInspec
                     .role(AccessibilityRole::Button)
                     .label(label.clone())
                     .on_press(choose)
-                    .child(small(format!("#{}", index + 1)))
+                    .child(small(format!("Position {}", index + 1)))
                     .child(small(label).truncate()),
             );
         }
