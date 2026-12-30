@@ -14,11 +14,14 @@ and live Fedora Minimal / Apple Silicon M1 Pro Fedora Asahi Minimal hosts.
 | `rootfs/usr/lib/systemd/system/alan-workstation.service` | Headless remote `alan host serve` service (`0700` dirs, fail-closed `Requires=alan-os-enroll-creds.service` + `EnvironmentFile=/etc/alan-os/credential.env`) |
 | `rootfs/usr/lib/systemd/user/alan-sys-compositor.service` | Compositor fault-domain FileServer (`alan __fileserver-sys-compositor --privileged-shell`) |
 | `rootfs/usr/lib/systemd/user/alan-sys-host.service` | System-host fault-domain FileServer (`alan __fileserver-sys-host --privileged-shell`) |
-| `rootfs/usr/lib/systemd/user/alan-gui.service` | Isolated desktop shell (`Restart=on-failure`; restarting `alan-gui` preserves `niri` & windows) |
+| `rootfs/usr/lib/systemd/user/alan-host.service` | Independent canonical desktop `alan host serve` (supervises Workstreams separately from `alan-gui`; initializes `Host Store/workstation.toml`) |
+| `rootfs/usr/lib/systemd/user/alan-gui.service` | Isolated desktop shell (`Restart=on-failure`, waits for `/mnt/sys/*` sockets via `wait-for-sysfs-ready.sh`, attaches non-owning to `alan-host.service`) |
 | `rootfs/etc/greetd/config.toml` & `rootfs/etc/alan-os/niri/config.kdl` | `greetd` + continuous horizontal tiling `niri` session exporting `WAYLAND_DISPLAY`/`NIRI_SOCKET` to `systemd --user` |
-| `rootfs/etc/alan-os/workstation-defaults.toml` | Allowlisted default `/mnt/workstation` roots (`~/Projects`, `~/Documents`, `~/Notes`; never full `$HOME`) |
+| `rootfs/etc/alan-os/{workstation-defaults.toml,skel-workstation.toml}` | Reference `/mnt/workstation` policy + `/etc/skel/.local/share/Alan/Host Store/workstation.toml` narrowing runtime `read_root` to `~/Projects` (never `$HOME`) |
 | `rootfs/usr/lib/tmpfiles.d/alan-os.conf` & `sysusers.d/alan-os.conf` | `0700` Host state directories and non-root `alan` system account |
 | `rootfs/usr/libexec/alan-os/enroll-disk-and-creds.sh` | Fail-closed LUKS2 + TPM2 (`HardwareSealed`) vs No-TPM2 (`SessionEnvelope`) enrollment helper |
+| `rootfs/usr/libexec/alan-os/init-workstation-config.sh` | Idempotent `0600` `Host Store/workstation.toml` initializer (`~/Projects` desktop, `/var/lib/alan/workspace` workstation; pre-creates `~/Documents` and `~/Notes`) |
+| `rootfs/usr/libexec/alan-os/wait-for-sysfs-ready.sh` | Readiness poll for `sys-security.sock` + `sys-win.sock` before `alan-gui` probes `/mnt/sys/*` |
 | `assemble-alan-os.sh` | Idempotent assembler executed verbatim by `Containerfile` (`--mode image`) and live hosts (`--mode host`) |
 | `Containerfile` | Multi-stage `fedora-bootc` image (`base` -> `alan-os-workstation` -> `alan-os-desktop`) |
 | `verify-host.sh` | Read-only host & staged-root verifier (`--json`, `--allow-no-tpm2`, `--check-16k-pages`) |
@@ -174,5 +177,7 @@ Optional M1 Pro real-hardware checklist:
    `podman`/`bubblewrap` arenas.
 5. **Credential & `/mnt/workstation` boundaries**: confirm `alan doctor --json`
    reports `session_envelope` (never `hardware_sealed` or
-   `shared_session_keyring`) and `/etc/alan-os/workstation-defaults.toml`
-   restricts default roots to `~/Projects`, `~/Documents`, and `~/Notes`.
+   `shared_session_keyring`) and `${XDG_DATA_HOME:-$HOME/.local/share}/Alan/Host Store/workstation.toml`
+   narrows `[read_root]` to `~/Projects` (never `$HOME`; `~/Documents` and
+   `~/Notes` are pre-created for explicit Host Mount grants until multi-root
+   `workstation.toml` lands in OpenSpec task `2.3`).

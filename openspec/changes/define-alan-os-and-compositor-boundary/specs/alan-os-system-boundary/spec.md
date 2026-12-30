@@ -101,8 +101,11 @@ packages.
 
 #### Scenario: Default AlanOS Workstation mount uses structural allowlisting
 - **WHEN** `alan-os-desktop` boots a fresh user profile with default settings
-- **THEN** `/mnt/workstation` mounts only designated workspace directories
-  (`~/Projects`, `~/Documents`, `~/Notes`) rather than all of `$HOME`
+- **THEN** `Host Store/workstation.toml` narrows `/mnt/workstation` to an
+  allowlisted workspace directory (`~/Projects` under the current single-root
+  `crates/os-host` contract, with `~/Documents` and `~/Notes` pre-created for
+  explicit grants until multi-root `workstation.toml` lands in task 2.3)
+  rather than defaulting to all of `$HOME`
 - **AND** expanding `/mnt/workstation` to `$HOME` keeps the full Linux Layer 1
   Secret Guard exclusions active
 

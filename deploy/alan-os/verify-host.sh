@@ -239,6 +239,8 @@ check_sku_and_defaults() {
   local defaults_toml="${ROOT_DIR}/etc/alan-os/workstation-defaults.toml"
   local tmpfiles="${ROOT_DIR}/usr/lib/tmpfiles.d/alan-os.conf"
   local enroll="${ROOT_DIR}/usr/libexec/alan-os/enroll-disk-and-creds.sh"
+  local init_ws="${ROOT_DIR}/usr/libexec/alan-os/init-workstation-config.sh"
+  local wait_sysfs="${ROOT_DIR}/usr/libexec/alan-os/wait-for-sysfs-ready.sh"
 
   if [[ ! -f "$defaults_toml" ]]; then
     issues+=("missing workstation-defaults.toml")
@@ -254,6 +256,8 @@ check_sku_and_defaults() {
 
   [[ -f "$tmpfiles" ]] || issues+=("missing usr/lib/tmpfiles.d/alan-os.conf")
   [[ -x "$enroll" ]] || issues+=("missing executable usr/libexec/alan-os/enroll-disk-and-creds.sh")
+  [[ -x "$init_ws" ]] || issues+=("missing executable usr/libexec/alan-os/init-workstation-config.sh")
+  [[ -x "$wait_sysfs" ]] || issues+=("missing executable usr/libexec/alan-os/wait-for-sysfs-ready.sh")
 
   local enroll_unit="${ROOT_DIR}/usr/lib/systemd/system/alan-os-enroll-creds.service"
   if [[ ! -f "$enroll_unit" ]]; then
@@ -275,6 +279,7 @@ check_sku_and_defaults() {
         issues+=("missing alan-workstation.service")
       else
         grep -q 'host serve --remote --no-stdin-eof --no-auto-mount' "$ws_unit" || issues+=("alan-workstation.service missing remote serve flags")
+        grep -q 'init-workstation-config.sh --profile workstation' "$ws_unit" || issues+=("alan-workstation.service missing workstation.toml initializer")
         grep -q 'Requires=alan-os-enroll-creds.service' "$ws_unit" || issues+=("alan-workstation.service missing Requires=alan-os-enroll-creds.service")
         grep -q 'ConditionPathExists=/etc/alan-os/credential.env' "$ws_unit" || issues+=("alan-workstation.service missing ConditionPathExists=/etc/alan-os/credential.env")
         grep -q '^EnvironmentFile=/etc/alan-os/credential.env$' "$ws_unit" || issues+=("alan-workstation.service must require non-optional EnvironmentFile=/etc/alan-os/credential.env")
@@ -288,7 +293,9 @@ check_sku_and_defaults() {
       local niri_cfg="${ROOT_DIR}/etc/alan-os/niri/config.kdl"
       local comp_unit="${ROOT_DIR}/usr/lib/systemd/user/alan-sys-compositor.service"
       local host_unit="${ROOT_DIR}/usr/lib/systemd/user/alan-sys-host.service"
+      local alan_host_unit="${ROOT_DIR}/usr/lib/systemd/user/alan-host.service"
       local gui_unit="${ROOT_DIR}/usr/lib/systemd/user/alan-gui.service"
+      local skel_ws="${ROOT_DIR}/etc/skel/.local/share/Alan/Host Store/workstation.toml"
 
       [[ -f "$greetd" ]] || issues+=("missing etc/greetd/config.toml")
       if [[ ! -f "$niri_cfg" ]]; then
@@ -298,6 +305,7 @@ check_sku_and_defaults() {
         grep -q 'NIRI_SOCKET' "$niri_cfg" || issues+=("niri config missing NIRI_SOCKET export")
         grep -q 'alan-sys-compositor.service' "$niri_cfg" || issues+=("niri config missing alan-sys-compositor.service startup")
         grep -q 'alan-sys-host.service' "$niri_cfg" || issues+=("niri config missing alan-sys-host.service startup")
+        grep -q 'alan-host.service' "$niri_cfg" || issues+=("niri config missing alan-host.service startup")
         grep -q 'alan-gui.service' "$niri_cfg" || issues+=("niri config missing alan-gui.service startup")
       fi
 
@@ -313,17 +321,34 @@ check_sku_and_defaults() {
         grep -q '__fileserver-sys-host --privileged-shell' "$host_unit" || issues+=("alan-sys-host.service missing --privileged-shell exec")
       fi
 
+      if [[ ! -f "$alan_host_unit" ]]; then
+        issues+=("missing alan-host.service")
+      else
+        grep -q 'init-workstation-config.sh --profile desktop' "$alan_host_unit" || issues+=("alan-host.service missing desktop workstation.toml initializer")
+        grep -q 'ExecStart=/usr/bin/alan host serve --no-stdin-eof --no-auto-mount' "$alan_host_unit" || issues+=("alan-host.service missing canonical alan host serve exec")
+        grep -q '^EnvironmentFile=/etc/alan-os/credential.env$' "$alan_host_unit" || issues+=("alan-host.service must require non-optional EnvironmentFile=/etc/alan-os/credential.env")
+      fi
+
       if [[ ! -f "$gui_unit" ]]; then
         issues+=("missing alan-gui.service")
       else
         grep -q 'Restart=on-failure' "$gui_unit" || issues+=("alan-gui.service missing Restart=on-failure")
         grep -q 'ExecStart=/usr/bin/alan-gui' "$gui_unit" || issues+=("alan-gui.service missing /usr/bin/alan-gui")
+        grep -q 'ExecStartPre=/usr/libexec/alan-os/wait-for-sysfs-ready.sh' "$gui_unit" || issues+=("alan-gui.service missing wait-for-sysfs-ready.sh gate")
+        grep -q 'After=.*alan-host.service' "$gui_unit" || issues+=("alan-gui.service must order After= alan-host.service")
         grep -q '^EnvironmentFile=/etc/alan-os/credential.env$' "$gui_unit" || issues+=("alan-gui.service must require non-optional EnvironmentFile=/etc/alan-os/credential.env")
+      fi
+
+      if [[ ! -f "$skel_ws" || -L "$skel_ws" ]]; then
+        issues+=("missing /etc/skel/.local/share/Alan/Host Store/workstation.toml")
+      else
+        grep -q 'path = "~/Projects"' "$skel_ws" || issues+=("/etc/skel workstation.toml must narrow read_root to ~/Projects")
       fi
 
       [[ -L "${ROOT_DIR}/etc/systemd/system/display-manager.service" ]] || issues+=("greetd display-manager.service not enabled")
       [[ -L "${ROOT_DIR}/etc/systemd/user/graphical-session.target.wants/alan-sys-compositor.service" ]] || issues+=("alan-sys-compositor.service user unit not enabled")
       [[ -L "${ROOT_DIR}/etc/systemd/user/graphical-session.target.wants/alan-sys-host.service" ]] || issues+=("alan-sys-host.service user unit not enabled")
+      [[ -L "${ROOT_DIR}/etc/systemd/user/graphical-session.target.wants/alan-host.service" ]] || issues+=("alan-host.service user unit not enabled")
       [[ -L "${ROOT_DIR}/etc/systemd/user/graphical-session.target.wants/alan-gui.service" ]] || issues+=("alan-gui.service user unit not enabled")
       ;;
     *)
@@ -419,15 +444,28 @@ check_credential_posture() {
     return
   fi
 
+  local expect_tpm2=0
+  if [[ "$ASSEMBLY_TPM2_POLICY" == "required" ]]; then
+    expect_tpm2=1
+  elif [[ "$ASSEMBLY_TPM2_POLICY" == "disabled" ]]; then
+    expect_tpm2=0
+  elif [[ "$tpm_present" -eq 1 ]]; then
+    expect_tpm2=1
+  fi
+
   local staged_key_file=""
-  if [[ "$tpm_present" -eq 1 ]]; then
+  if [[ "$expect_tpm2" -eq 1 ]]; then
+    if [[ "$tpm_present" -ne 1 ]]; then
+      record_check "credential_and_tpm2_posture" "FAIL" "TPM2 policy is required, but TPM2 device (${tpm_path}) is absent"
+      return
+    fi
     if [[ "$backend" != "systemd-creds" && "$backend" != "systemd_creds" ]] || [[ "$key_mode" != "tpm2" ]]; then
-      record_check "credential_and_tpm2_posture" "FAIL" "TPM2 present but credential.env is not systemd-creds+tpm2 (backend=${backend:-unset}, key_mode=${key_mode:-unset})"
+      record_check "credential_and_tpm2_posture" "FAIL" "TPM2 expected (policy=${ASSEMBLY_TPM2_POLICY:-auto}) but credential.env is not systemd-creds+tpm2 (backend=${backend:-unset}, key_mode=${key_mode:-unset})"
       return
     fi
   else
     if [[ "$ALLOW_NO_TPM2" -ne 1 ]]; then
-      record_check "credential_and_tpm2_posture" "FAIL" "TPM2 device absent (${tpm_path}) and --allow-no-tpm2 was not specified"
+      record_check "credential_and_tpm2_posture" "FAIL" "No-TPM2 posture active (policy=${ASSEMBLY_TPM2_POLICY:-auto}, tpm2_present=${tpm_present}) and --allow-no-tpm2 was not specified"
       return
     fi
     if [[ "$backend" != "envelope" && "$backend" != "secrets_enc" ]]; then
@@ -526,7 +564,7 @@ check_credential_posture() {
       record_check "credential_and_tpm2_posture" "FAIL" "alan doctor reported unencrypted credential store (encrypted_at_rest=${doc_enc:-unset})"
       return
     fi
-    if [[ "$tpm_present" -eq 1 ]]; then
+    if [[ "$expect_tpm2" -eq 1 ]]; then
       if [[ "$doc_backend" != "systemd_creds" || "$doc_trust" != "hardware_sealed" ]]; then
         record_check "credential_and_tpm2_posture" "FAIL" "TPM2 host doctor mismatch: got backend=${doc_backend:-unset} trust=${doc_trust:-unset}, expected systemd_creds/hardware_sealed"
         return
@@ -544,10 +582,10 @@ check_credential_posture() {
     doctor_note="doctor=verified(${doc_backend}/${doc_trust})"
   fi
 
-  if [[ "$tpm_present" -eq 1 ]]; then
-    record_check "credential_and_tpm2_posture" "PASS" "tpm2_present=true backend=${backend} key_mode=${key_mode} ${doctor_note}"
+  if [[ "$expect_tpm2" -eq 1 ]]; then
+    record_check "credential_and_tpm2_posture" "PASS" "tpm2_present=true policy=${ASSEMBLY_TPM2_POLICY:-auto} backend=${backend} key_mode=${key_mode} ${doctor_note}"
   else
-    record_check "credential_and_tpm2_posture" "PASS" "tpm2_present=false posture=${posture} backend=${backend} ${doctor_note}"
+    record_check "credential_and_tpm2_posture" "PASS" "tpm2_present=$([[ "$tpm_present" -eq 1 ]] && echo true || echo false) policy=${ASSEMBLY_TPM2_POLICY:-auto} posture=${posture} backend=${backend} ${doctor_note}"
   fi
 }
 
@@ -738,22 +776,26 @@ check_16k_suite() {
     record_check "alan_gui_restart_survival" "SKIP" "not applicable to headless workstation SKU"
   else
     local gui_unit="${ROOT_DIR}/usr/lib/systemd/user/alan-gui.service"
+    local host_svc_unit="${ROOT_DIR}/usr/lib/systemd/user/alan-host.service"
     local niri_cfg="${ROOT_DIR}/etc/alan-os/niri/config.kdl"
     if [[ ! -f "$gui_unit" ]] || ! grep -q 'Restart=on-failure' "$gui_unit"; then
       record_check "alan_gui_restart_survival" "FAIL" "alan-gui.service missing or lacks Restart=on-failure isolation"
-    elif [[ ! -f "$niri_cfg" ]] || ! grep -q 'alan-gui.service' "$niri_cfg"; then
-      record_check "alan_gui_restart_survival" "FAIL" "niri config does not decouple alan-gui.service via systemd --user"
+    elif [[ ! -f "$host_svc_unit" ]] || ! grep -q 'ExecStart=/usr/bin/alan host serve --no-stdin-eof --no-auto-mount' "$host_svc_unit"; then
+      record_check "alan_gui_restart_survival" "FAIL" "independent alan-host.service missing (alan-gui restart would drop owned Host Workstreams)"
+    elif [[ ! -f "$niri_cfg" ]] || ! grep -q 'alan-gui.service' "$niri_cfg" || ! grep -q 'alan-host.service' "$niri_cfg"; then
+      record_check "alan_gui_restart_survival" "FAIL" "niri config does not decouple alan-host.service and alan-gui.service via systemd --user"
     elif [[ -z "$ROOT_DIR" && "$HOST_OS" == "Linux" ]] && command -v systemctl >/dev/null 2>&1 && systemctl --user is-active alan-gui.service >/dev/null 2>&1; then
-      local gui_pid niri_pid
+      local gui_pid niri_pid host_pid
       gui_pid="$(systemctl --user show -p MainPID --value alan-gui.service 2>/dev/null || echo 0)"
+      host_pid="$(systemctl --user show -p MainPID --value alan-host.service 2>/dev/null || echo 0)"
       niri_pid="$(pgrep -u "$(id -u)" -x niri 2>/dev/null | head -n 1 || true)"
-      if [[ -n "$niri_pid" && "$gui_pid" != "0" && "$niri_pid" != "$gui_pid" ]]; then
-        record_check "alan_gui_restart_survival" "PASS" "isolated processes verified (niri pid=${niri_pid}, alan-gui pid=${gui_pid}; safe to run: systemctl --user restart alan-gui.service)"
+      if [[ -n "$niri_pid" && "$gui_pid" != "0" && "$host_pid" != "0" && "$niri_pid" != "$gui_pid" && "$host_pid" != "$gui_pid" ]]; then
+        record_check "alan_gui_restart_survival" "PASS" "isolated processes verified (niri pid=${niri_pid}, alan-host pid=${host_pid}, alan-gui pid=${gui_pid}; safe to run: systemctl --user restart alan-gui.service)"
       else
-        record_check "alan_gui_restart_survival" "PASS" "unit isolation verified (Restart=on-failure; live niri/alan-gui PIDs pending active graphical session)"
+        record_check "alan_gui_restart_survival" "PASS" "unit isolation verified (Restart=on-failure + independent alan-host.service; live PIDs pending active graphical session)"
       fi
     else
-      record_check "alan_gui_restart_survival" "PASS" "unit isolation verified statically (Restart=on-failure, decoupled from niri via systemd --user)"
+      record_check "alan_gui_restart_survival" "PASS" "unit isolation verified statically (Restart=on-failure + independent alan-host.service, decoupled from niri via systemd --user)"
     fi
   fi
 

@@ -17,7 +17,6 @@ Environment=XDG_DATA_HOME=/var/lib/alan/data
 Environment=XDG_CONFIG_HOME=/var/lib/alan/config
 Environment=XDG_RUNTIME_DIR=/run/alan-workstation
 Environment=ALAN_BROWSERFS_HEADLESS=1
-Environment=ALAN_OS_WORKSTATION_DEFAULTS=/etc/alan-os/workstation-defaults.toml
 EnvironmentFile=/etc/alan-os/credential.env
 EnvironmentFile=-/etc/alan-os/workstation.env
 RuntimeDirectory=alan-workstation
@@ -25,6 +24,7 @@ RuntimeDirectoryMode=0700
 StateDirectory=alan
 StateDirectoryMode=0700
 ExecStartPre=/usr/bin/install -d -m 0700 /var/lib/alan/data /var/lib/alan/config /var/lib/alan/workspace /var/lib/alan/credentials
+ExecStartPre=/usr/libexec/alan-os/init-workstation-config.sh --profile workstation
 ExecStart=/usr/bin/alan host serve --remote --no-stdin-eof --no-auto-mount
 Restart=on-failure
 RestartSec=5

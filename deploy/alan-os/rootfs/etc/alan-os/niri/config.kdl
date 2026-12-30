@@ -40,8 +40,9 @@ hotkey-overlay {
 }
 
 // Export compositor session environment to systemd --user and launch isolated
-// AlanOS FileServers and desktop shell units without coupling niri's lifecycle to alan-gui.
-spawn-at-startup "/usr/bin/bash" "-lc" "systemctl --user import-environment WAYLAND_DISPLAY NIRI_SOCKET XDG_CURRENT_DESKTOP XDG_SESSION_TYPE && (command -v dbus-update-activation-environment >/dev/null 2>&1 && dbus-update-activation-environment --systemd WAYLAND_DISPLAY NIRI_SOCKET XDG_CURRENT_DESKTOP XDG_SESSION_TYPE || true) && systemctl --user start --no-block alan-sys-compositor.service alan-sys-host.service alan-gui.service"
+// AlanOS FileServers, canonical desktop Host, and desktop shell units without
+// coupling niri's or alan-host's lifecycle to alan-gui.
+spawn-at-startup "/usr/bin/bash" "-lc" "systemctl --user import-environment WAYLAND_DISPLAY NIRI_SOCKET XDG_CURRENT_DESKTOP XDG_SESSION_TYPE && (command -v dbus-update-activation-environment >/dev/null 2>&1 && dbus-update-activation-environment --systemd WAYLAND_DISPLAY NIRI_SOCKET XDG_CURRENT_DESKTOP XDG_SESSION_TYPE || true) && systemctl --user start --no-block alan-sys-compositor.service alan-sys-host.service alan-host.service alan-gui.service"
 
 binds {
     // Launch an independent POSIX/VT terminal (alan-gui never embeds a PTY).

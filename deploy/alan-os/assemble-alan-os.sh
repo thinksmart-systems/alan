@@ -245,11 +245,13 @@ else
   printf 'Skipping dnf package installation (--skip-packages; %d packages declared in manifests).\n' "${#PACKAGES[@]}"
 fi
 
-# 2. Install shared rootfs configuration, tmpfiles/sysusers, enrollment helper, and verifier.
+# 2. Install shared rootfs configuration, tmpfiles/sysusers, enrollment/config helpers, and verifier.
 install_file 0644 "${ROOTFS_DIR}/etc/alan-os/workstation-defaults.toml" "etc/alan-os/workstation-defaults.toml"
 install_file 0644 "${ROOTFS_DIR}/usr/lib/tmpfiles.d/alan-os.conf" "usr/lib/tmpfiles.d/alan-os.conf"
 install_file 0644 "${ROOTFS_DIR}/usr/lib/sysusers.d/alan-os.conf" "usr/lib/sysusers.d/alan-os.conf"
 install_file 0755 "${ROOTFS_DIR}/usr/libexec/alan-os/enroll-disk-and-creds.sh" "usr/libexec/alan-os/enroll-disk-and-creds.sh"
+install_file 0755 "${ROOTFS_DIR}/usr/libexec/alan-os/init-workstation-config.sh" "usr/libexec/alan-os/init-workstation-config.sh"
+install_file 0755 "${ROOTFS_DIR}/usr/libexec/alan-os/wait-for-sysfs-ready.sh" "usr/libexec/alan-os/wait-for-sysfs-ready.sh"
 install_file 0755 "${SCRIPT_DIR}/verify-host.sh" "usr/libexec/alan-os/verify-host.sh"
 
 # 3. Install shared first-boot enrollment unit + SKU-specific units, compositor config, and presets.
@@ -274,12 +276,34 @@ enable alan-workstation.service
 EOF
   fi
 else
-  # Desktop SKU: install greetd + niri + isolated user units; disable headless workstation default.
+  # Desktop SKU: install greetd + niri + isolated user units + /etc/skel workstation config;
+  # disable headless workstation default.
   install_file 0644 "${ROOTFS_DIR}/etc/greetd/config.toml" "etc/greetd/config.toml"
   install_file 0644 "${ROOTFS_DIR}/etc/alan-os/niri/config.kdl" "etc/alan-os/niri/config.kdl"
   install_file 0644 "${ROOTFS_DIR}/usr/lib/systemd/user/alan-sys-compositor.service" "usr/lib/systemd/user/alan-sys-compositor.service"
   install_file 0644 "${ROOTFS_DIR}/usr/lib/systemd/user/alan-sys-host.service" "usr/lib/systemd/user/alan-sys-host.service"
+  install_file 0644 "${ROOTFS_DIR}/usr/lib/systemd/user/alan-host.service" "usr/lib/systemd/user/alan-host.service"
   install_file 0644 "${ROOTFS_DIR}/usr/lib/systemd/user/alan-gui.service" "usr/lib/systemd/user/alan-gui.service"
+
+  # Pre-populate /etc/skel so newly created desktop accounts narrow /mnt/workstation to ~/Projects.
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    printf '[dry-run] install -d -m 0755 %s/etc/skel/{Projects,Documents,Notes}\n' "${ROOT_DIR}"
+    printf '[dry-run] install -m 0600 %s -> %s/etc/skel/.local/share/Alan/Host Store/workstation.toml\n' \
+      "${ROOTFS_DIR}/etc/alan-os/skel-workstation.toml" "${ROOT_DIR}"
+  else
+    install -d -m 0755 \
+      "${ROOT_DIR}/etc/skel/Projects" \
+      "${ROOT_DIR}/etc/skel/Documents" \
+      "${ROOT_DIR}/etc/skel/Notes"
+    install -d -m 0700 \
+      "${ROOT_DIR}/etc/skel/.local" \
+      "${ROOT_DIR}/etc/skel/.local/share" \
+      "${ROOT_DIR}/etc/skel/.local/share/Alan" \
+      "${ROOT_DIR}/etc/skel/.local/share/Alan/Host Store"
+    install -m 0600 \
+      "${ROOTFS_DIR}/etc/alan-os/skel-workstation.toml" \
+      "${ROOT_DIR}/etc/skel/.local/share/Alan/Host Store/workstation.toml"
+  fi
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
     printf '[dry-run] rm -f %s/etc/systemd/system/multi-user.target.wants/alan-workstation.service\n' "${ROOT_DIR}"
@@ -295,6 +319,8 @@ else
     "etc/systemd/user/graphical-session.target.wants/alan-sys-compositor.service"
   link_unit "/usr/lib/systemd/user/alan-sys-host.service" \
     "etc/systemd/user/graphical-session.target.wants/alan-sys-host.service"
+  link_unit "/usr/lib/systemd/user/alan-host.service" \
+    "etc/systemd/user/graphical-session.target.wants/alan-host.service"
   link_unit "/usr/lib/systemd/user/alan-gui.service" \
     "etc/systemd/user/graphical-session.target.wants/alan-gui.service"
 
@@ -313,6 +339,7 @@ enable pipewire.service
 enable wireplumber.service
 enable alan-sys-compositor.service
 enable alan-sys-host.service
+enable alan-host.service
 enable alan-gui.service
 EOF
   fi

@@ -1,0 +1,28 @@
+[Unit]
+Description=AlanOS Desktop Canonical Host (independent of alan-gui lifecycle)
+Documentation=https://github.com/thinksmart-systems/alan
+# Runs canonical `alan host serve` in its own systemd --user process so `alan-gui`
+# attaches as a non-owning client and restarting `alan-gui.service` preserves both
+# Wayland windows and active alan9 Workstreams.
+PartOf=graphical-session.target
+After=graphical-session.target alan-sys-compositor.service alan-sys-host.service
+Wants=alan-sys-compositor.service alan-sys-host.service
+
+[Service]
+Type=simple
+UMask=0077
+Environment=ALAN_SYSFS_DIR=%t/alan/sys
+EnvironmentFile=/etc/alan-os/credential.env
+EnvironmentFile=-%E/alan-os/credential.env
+ExecStartPre=/usr/libexec/alan-os/init-workstation-config.sh --profile desktop
+ExecStart=/usr/bin/alan host serve --no-stdin-eof --no-auto-mount
+Restart=on-failure
+RestartSec=2
+KillSignal=SIGTERM
+TimeoutStopSec=30
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=graphical-session.target

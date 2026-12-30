@@ -97,15 +97,25 @@ shell + standalone Wayland apps (Layer 3).
      NEVER faking `HardwareSealed` and NEVER falling back to shared
      `org.freedesktop.secrets`.
    - Cross-distro Layer 1 Secret Guard (shipped in PR #1647) paired with
-     allowlisted `/mnt/workstation` defaults (`~/Projects`, `~/Documents`,
-     `~/Notes`) in `/etc/alan-os/workstation-defaults.toml`.
+     narrowed `Host Store/workstation.toml` defaults materialized by
+     `/usr/libexec/alan-os/init-workstation-config.sh` and `/etc/skel`: current
+     `crates/os-host` enforces a single `[read_root]` (`path = "~/Projects"` on
+     desktop, `path = "/var/lib/alan/workspace"` on headless workstation —
+     never full `$HOME`), with `~/Documents` and `~/Notes` pre-created for
+     explicit grants until multi-root `workstation.toml` lands in task `2.3`.
 7. **Single-source assembly across `fedora-bootc` & Fedora Minimal / M1 Pro Asahi + 16K-page verification**:
    - `deploy/alan-os/assemble-alan-os.sh` consumes SSOT manifests
      (`packages/{workstation,desktop}.txt`) and `rootfs/` units verbatim in
      both `Containerfile` (`--mode image`) and live Fedora Minimal / Apple
      Silicon M1 Pro Fedora Asahi Minimal hosts (`--mode host`), preserving
      Asahi kernel and bootloader packages (`asahi-*`, `m1n1`, `u-boot`) and
-     enforcing zero baked `secrets.key` in `--mode image`.
+     enforcing zero baked `secrets.key` in `--mode image` (with first-boot
+     `alan-os-enroll-creds.service` gating startup fail-closed).
+   - Desktop sessions run canonical `alan host serve` in an independent
+     `alan-host.service` user unit and gate `alan-gui.service` on
+     `wait-for-sysfs-ready.sh`, so restarting `alan-gui` preserves `niri`,
+     open windows, and active Workstreams while avoiding startup-race fallback
+     caching in `alan-gui`.
    - `deploy/alan-os/verify-host.sh` provides read-only verification of SKU
      enablement, `/mnt/workstation` allowlists, TPM2 vs No-TPM2 posture
      (`alan doctor --json`), `/mnt/sys/*` socket permissions (`0700`/`0600`),

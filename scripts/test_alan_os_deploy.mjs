@@ -1,9 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -17,6 +18,22 @@ const enrollScript = path.join(
   'libexec',
   'alan-os',
   'enroll-disk-and-creds.sh',
+);
+const initWorkstationScript = path.join(
+  deployDir,
+  'rootfs',
+  'usr',
+  'libexec',
+  'alan-os',
+  'init-workstation-config.sh',
+);
+const waitSysfsScript = path.join(
+  deployDir,
+  'rootfs',
+  'usr',
+  'libexec',
+  'alan-os',
+  'wait-for-sysfs-ready.sh',
 );
 const containerfilePath = path.join(deployDir, 'Containerfile');
 
@@ -93,7 +110,13 @@ function findFilesNamed(rootDir, targetName) {
 }
 
 test('all AlanOS bash scripts pass bash -n and have executable permissions', () => {
-  for (const script of [assembleScript, verifyScript, enrollScript]) {
+  for (const script of [
+    assembleScript,
+    verifyScript,
+    enrollScript,
+    initWorkstationScript,
+    waitSysfsScript,
+  ]) {
     const stat = fs.statSync(script);
     assert.notEqual(stat.mode & 0o111, 0, `${script} must be executable`);
     const content = fs.readFileSync(script, 'utf8');
@@ -159,12 +182,14 @@ test('SSOT manifests, Containerfile stages, systemd units, niri config, and work
   assert.doesNotMatch(enrollUnit, /\$\{[^}]*:-/);
 
   const wsService = readText('rootfs/usr/lib/systemd/system/alan-workstation.service');
+  assert.match(wsService, /ExecStartPre=\/usr\/libexec\/alan-os\/init-workstation-config\.sh --profile workstation/);
   assert.match(wsService, /ExecStart=\/usr\/bin\/alan host serve --remote --no-stdin-eof --no-auto-mount/);
   assert.match(wsService, /Requires=alan-os-enroll-creds\.service/);
   assert.match(wsService, /ConditionPathExists=\/etc\/alan-os\/credential\.env/);
   assert.match(wsService, /^EnvironmentFile=\/etc\/alan-os\/credential\.env$/m);
   assert.match(wsService, /RuntimeDirectoryMode=0700/);
   assert.match(wsService, /StateDirectoryMode=0700/);
+  assert.doesNotMatch(wsService, /ALAN_OS_WORKSTATION_DEFAULTS/);
 
   const compService = readText('rootfs/usr/lib/systemd/user/alan-sys-compositor.service');
   assert.match(compService, /ExecStart=\/usr\/bin\/alan __fileserver-sys-compositor --privileged-shell/);
@@ -172,11 +197,22 @@ test('SSOT manifests, Containerfile stages, systemd units, niri config, and work
   const hostService = readText('rootfs/usr/lib/systemd/user/alan-sys-host.service');
   assert.match(hostService, /ExecStart=\/usr\/bin\/alan __fileserver-sys-host --privileged-shell/);
 
+  const alanHostService = readText('rootfs/usr/lib/systemd/user/alan-host.service');
+  assert.match(alanHostService, /ExecStartPre=\/usr\/libexec\/alan-os\/init-workstation-config\.sh --profile desktop/);
+  assert.match(alanHostService, /ExecStart=\/usr\/bin\/alan host serve --no-stdin-eof --no-auto-mount/);
+  assert.match(alanHostService, /^EnvironmentFile=\/etc\/alan-os\/credential\.env$/m);
+  assert.match(alanHostService, /^EnvironmentFile=-%E\/alan-os\/credential\.env$/m);
+  assert.match(alanHostService, /Restart=on-failure/);
+
   const guiService = readText('rootfs/usr/lib/systemd/user/alan-gui.service');
+  assert.match(guiService, /After=.*alan-host\.service/);
+  assert.match(guiService, /Wants=.*alan-host\.service/);
+  assert.match(guiService, /ExecStartPre=\/usr\/libexec\/alan-os\/wait-for-sysfs-ready\.sh/);
   assert.match(guiService, /ExecStart=\/usr\/bin\/alan-gui/);
   assert.match(guiService, /Restart=on-failure/);
   assert.match(guiService, /^EnvironmentFile=\/etc\/alan-os\/credential\.env$/m);
   assert.match(guiService, /^EnvironmentFile=-%E\/alan-os\/credential\.env$/m);
+  assert.doesNotMatch(guiService, /ALAN_OS_WORKSTATION_DEFAULTS/);
 
   const niriConfig = readText('rootfs/etc/alan-os/niri/config.kdl');
   assert.match(niriConfig, /WAYLAND_DISPLAY/);
@@ -184,6 +220,7 @@ test('SSOT manifests, Containerfile stages, systemd units, niri config, and work
   assert.match(niriConfig, /systemctl --user import-environment/);
   assert.match(niriConfig, /alan-sys-compositor\.service/);
   assert.match(niriConfig, /alan-sys-host\.service/);
+  assert.match(niriConfig, /alan-host\.service/);
   assert.match(niriConfig, /alan-gui\.service/);
 
   const defaultsToml = readText('rootfs/etc/alan-os/workstation-defaults.toml');
@@ -257,6 +294,8 @@ echo alan
         `${sku}/${tpm2} image must enable first-boot alan-os-enroll-creds.service`,
       );
       assert.equal(fs.existsSync(path.join(stageRoot, 'usr/libexec/alan-os/enroll-disk-and-creds.sh')), true);
+      assert.equal(fs.existsSync(path.join(stageRoot, 'usr/libexec/alan-os/init-workstation-config.sh')), true);
+      assert.equal(fs.existsSync(path.join(stageRoot, 'usr/libexec/alan-os/wait-for-sysfs-ready.sh')), true);
       assert.equal(fs.existsSync(path.join(stageRoot, 'usr/libexec/alan-os/verify-host.sh')), true);
 
       if (sku === 'workstation') {
@@ -278,12 +317,23 @@ echo alan
           fs.existsSync(path.join(stageRoot, 'etc/systemd/system/multi-user.target.wants/alan-workstation.service')),
           false,
         );
-        for (const unit of ['alan-sys-compositor.service', 'alan-sys-host.service', 'alan-gui.service']) {
+        for (const unit of [
+          'alan-sys-compositor.service',
+          'alan-sys-host.service',
+          'alan-host.service',
+          'alan-gui.service',
+        ]) {
           assert.equal(
             fs.lstatSync(path.join(stageRoot, 'etc/systemd/user/graphical-session.target.wants', unit)).isSymbolicLink(),
             true,
             `desktop image missing enabled user unit ${unit}`,
           );
+        }
+        const skelWs = path.join(stageRoot, 'etc/skel/.local/share/Alan/Host Store/workstation.toml');
+        assert.equal(fs.statSync(skelWs).mode & 0o7777, 0o600, '/etc/skel workstation.toml must be 0600');
+        assert.match(fs.readFileSync(skelWs, 'utf8'), /^\[read_root\]\nenabled = true\npath = "~\/Projects"$/m);
+        for (const dirName of ['Projects', 'Documents', 'Notes']) {
+          assert.equal(fs.statSync(path.join(stageRoot, 'etc/skel', dirName)).isDirectory(), true);
         }
       }
 
@@ -887,4 +937,193 @@ printf '{"healthy":true,"environment":{"credential_backend":{"backend_id":"secre
   assert.notEqual(badImgVerify.status, 0, 'baked secrets.key in --mode image root must fail closed');
   const badImgJson = JSON.parse(badImgVerify.stdout);
   assert.equal(badImgJson.checks.find((c) => c.name === 'no_baked_image_key')?.status, 'FAIL');
+
+  // 4. TPM2-equipped host explicitly configured with --tpm2 disabled honors SessionEnvelope with --allow-no-tpm2
+  const tpmDisabledRoot = path.join(tmp, 'verify-tpm-present-disabled');
+  fs.mkdirSync(path.join(tpmDisabledRoot, 'dev'), { recursive: true });
+  fs.writeFileSync(path.join(tpmDisabledRoot, 'dev', 'tpmrm0'), '');
+  const asm4 = runBash(assembleScript, [
+    '--sku',
+    'desktop',
+    '--mode',
+    'host',
+    '--tpm2',
+    'disabled',
+    '--root',
+    tpmDisabledRoot,
+    '--skip-packages',
+    '--local-alan-bin',
+    mockEnvelopeAlan,
+    '--local-alan-gui-bin',
+    fakeGui,
+  ]);
+  assert.equal(asm4.status, 0, asm4.stdout + asm4.stderr);
+
+  const disabledWithoutFlag = runBash(verifyScript, [
+    '--expect-sku',
+    'desktop',
+    '--root',
+    tpmDisabledRoot,
+    '--json',
+  ]);
+  assert.notEqual(
+    disabledWithoutFlag.status,
+    0,
+    '--tpm2 disabled on a TPM2-equipped host must fail without --allow-no-tpm2',
+  );
+
+  const disabledWithFlag = runBash(verifyScript, [
+    '--expect-sku',
+    'desktop',
+    '--allow-no-tpm2',
+    '--root',
+    tpmDisabledRoot,
+    '--json',
+  ]);
+  assert.equal(disabledWithFlag.status, 0, disabledWithFlag.stdout + disabledWithFlag.stderr);
+  const disabledJson = JSON.parse(disabledWithFlag.stdout);
+  const disabledCred = disabledJson.checks.find((c) => c.name === 'credential_and_tpm2_posture');
+  assert.equal(disabledCred?.status, 'PASS');
+  assert.match(disabledCred.detail, /policy=disabled/);
+  assert.match(disabledCred.detail, /doctor=verified\(secrets_enc\/session_envelope\)/);
+});
+
+test('init-workstation-config.sh writes strict 0600 Host Store/workstation.toml without overwriting or following symlinks', (t) => {
+  const tmp = makeTmpDir(t, 'alan-os-init-ws-');
+
+  // 1. Desktop profile creates ~/Projects, ~/Documents, ~/Notes and narrows read_root to ~/Projects
+  const desktopHome = path.join(tmp, 'desktop-home');
+  fs.mkdirSync(desktopHome, { recursive: true });
+  const deskRes = runBash(initWorkstationScript, [
+    '--profile',
+    'desktop',
+    '--home',
+    desktopHome,
+  ]);
+  assert.equal(deskRes.status, 0, deskRes.stdout + deskRes.stderr);
+  for (const sub of ['Projects', 'Documents', 'Notes']) {
+    assert.equal(fs.statSync(path.join(desktopHome, sub)).isDirectory(), true);
+  }
+  const deskTomlPath = path.join(desktopHome, '.local/share/Alan/Host Store/workstation.toml');
+  assert.equal(fs.statSync(deskTomlPath).mode & 0o7777, 0o600);
+  const deskLines = fs
+    .readFileSync(deskTomlPath, 'utf8')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith('#'));
+  assert.deepEqual(deskLines, ['[read_root]', 'enabled = true', 'path = "~/Projects"']);
+
+  // Idempotency: existing workstation.toml is never overwritten
+  const customToml = '[read_root]\nenabled = true\npath = "~/Documents"\n';
+  fs.writeFileSync(deskTomlPath, customToml, { mode: 0o600 });
+  const rerunDesk = runBash(initWorkstationScript, [
+    '--profile',
+    'desktop',
+    '--home',
+    desktopHome,
+  ]);
+  assert.equal(rerunDesk.status, 0, rerunDesk.stdout + rerunDesk.stderr);
+  assert.equal(fs.readFileSync(deskTomlPath, 'utf8'), customToml);
+
+  // 2. Workstation profile narrows read_root to <home>/workspace (never /var/lib/alan root)
+  const wsHome = path.join(tmp, 'ws-home');
+  const wsData = path.join(wsHome, 'data');
+  fs.mkdirSync(wsHome, { recursive: true });
+  const wsRes = runBash(initWorkstationScript, [
+    '--profile',
+    'workstation',
+    '--home',
+    wsHome,
+    '--xdg-data-home',
+    wsData,
+  ]);
+  assert.equal(wsRes.status, 0, wsRes.stdout + wsRes.stderr);
+  assert.equal(fs.statSync(path.join(wsHome, 'workspace')).mode & 0o7777, 0o700);
+  const wsTomlPath = path.join(wsData, 'Alan/Host Store/workstation.toml');
+  assert.equal(fs.statSync(wsTomlPath).mode & 0o7777, 0o600);
+  const wsLines = fs
+    .readFileSync(wsTomlPath, 'utf8')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith('#'));
+  assert.deepEqual(wsLines, [
+    '[read_root]',
+    'enabled = true',
+    `path = "${path.join(wsHome, 'workspace')}"`,
+  ]);
+
+  // 3. Symlinked workstation.toml fails closed
+  const symHome = path.join(tmp, 'sym-home');
+  const symStore = path.join(symHome, '.local/share/Alan/Host Store');
+  fs.mkdirSync(symStore, { recursive: true });
+  const outsideTarget = path.join(tmp, 'outside.toml');
+  fs.writeFileSync(outsideTarget, 'untouched\n');
+  fs.symlinkSync(outsideTarget, path.join(symStore, 'workstation.toml'));
+  const symFail = runBash(initWorkstationScript, [
+    '--profile',
+    'desktop',
+    '--home',
+    symHome,
+  ]);
+  assert.notEqual(symFail.status, 0, 'symlinked workstation.toml must fail closed');
+  assert.match(symFail.stderr, /symlinked workstation\.toml/);
+  assert.equal(fs.readFileSync(outsideTarget, 'utf8'), 'untouched\n');
+});
+
+test('wait-for-sysfs-ready.sh succeeds once compositor sockets bind and fails closed on timeout', async (t) => {
+  // Keep Unix socket path short (<104 bytes on macOS)
+  const sockDir = fs.mkdtempSync(path.join('/tmp', 'alan-sysfs-wait-'));
+  t.after(() => fs.rmSync(sockDir, { recursive: true, force: true }));
+
+  const listenUnix = (sockPath) =>
+    new Promise((resolve, reject) => {
+      const server = net.createServer();
+      server.once('error', reject);
+      server.listen(sockPath, () => resolve(server));
+    });
+
+  // 1. Timeout when sockets are missing
+  const missRes = runBash(waitSysfsScript, [
+    '--dir',
+    sockDir,
+    '--timeout-ms',
+    '150',
+    '--interval-ms',
+    '50',
+  ]);
+  assert.notEqual(missRes.status, 0, 'missing sockets must fail closed on timeout');
+  assert.match(missRes.stderr, /timed out/);
+
+  // 2. Partial readiness (only sys-security.sock) still times out
+  const secSock = path.join(sockDir, 'sys-security.sock');
+  const winSock = path.join(sockDir, 'sys-win.sock');
+  const secServer = await listenUnix(secSock);
+  t.after(() => secServer.close());
+
+  const partialRes = runBash(waitSysfsScript, [
+    '--dir',
+    sockDir,
+    '--timeout-ms',
+    '150',
+    '--interval-ms',
+    '50',
+  ]);
+  assert.notEqual(partialRes.status, 0, 'missing sys-win.sock must still time out');
+
+  // 3. Delayed bind of sys-win.sock wakes waiter and exits 0
+  const child = spawn('bash', [waitSysfsScript, '--dir', sockDir, '--timeout-ms', '2000', '--interval-ms', '50'], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+  });
+  let winServer = null;
+  const timer = setTimeout(async () => {
+    winServer = await listenUnix(winSock);
+  }, 150);
+  t.after(() => {
+    clearTimeout(timer);
+    if (winServer) winServer.close();
+  });
+
+  const code = await new Promise((resolve) => child.on('close', (rc) => resolve(rc)));
+  assert.equal(code, 0, 'wait-for-sysfs-ready.sh should exit 0 once both sockets bind');
 });
