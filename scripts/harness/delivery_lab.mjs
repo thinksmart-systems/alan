@@ -6,7 +6,7 @@ import os from "node:os";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import assert from "node:assert/strict";
-import { json, write, run, mkdir, temp, stop, scoped, until, now } from "./common.mjs";
+import { cli, json, write, run, mkdir, temp, stop, scoped, until, now } from "./common.mjs";
 import { Observer, frame, tool, reply, serve } from "./joint_provider.mjs";
 import { configure, controller } from "./joint_recovery.mjs";
 
@@ -245,4 +245,68 @@ export function smoke(binary, dir, gui, { checkProgress = false } = {}) {
     for (const [, invoke] of sessions) assert((await invoke("stop")).stopped);
     console.log("PASS");
   });
+}
+
+class ClaimGoalSuccess extends Offline {
+  checked = false;
+  simulate(data) {
+    if (data.tools?.length) {
+      const messages = JSON.stringify(data.messages);
+      assert(messages.includes("public objective") && !messages.includes("private-check"));
+      this.checked = true;
+    }
+    return frame(data, "offline", reply("Finished"));
+  }
+}
+
+export function goalSmoke(binary) {
+  return scoped(async (defer) => {
+    const d = temp(defer),
+      lab = new Lab(defer, binary, d),
+      fake = new ClaimGoalSuccess(d, d);
+    await lab.boot(fake);
+    const sessions = [];
+    for (const name of ["grantone", "granttwo"]) {
+      const files = d + "/" + name;
+      mkdir(files);
+      write(files + "/config.json", '{"wrong":1}');
+      const [target, call] = await lab.start(name, files);
+      lab.ownerFixture(target, "grant");
+      sessions.push(call);
+    }
+    const checks = [{ kind: "json_equals", pointer: "/private-check", value: 1 }];
+    const input = JSON.stringify({
+      objective: "public objective",
+      artifacts: [{ path: "config.json", checks }],
+    });
+    const { id, revision } = JSON.parse(lab.cli("goal", "create", "grantone", { input }));
+    const submit = (i = 0) =>
+      sessions[i]("submit", { intent: "force_agent", prompt: "Inspect objective", goal: { id, revision } });
+    assert((await submit(1)).isError);
+    async function turn() {
+      const s = await submit();
+      assert(!s.isError);
+      const result = await lab.wait(sessions[0], s.submission_id);
+      assert(result.turn_status === "completed" && fake.checked);
+      return result.artifact_check;
+    }
+    assert.equal((await turn()).accepted, false);
+    write(d + "/grantone/config.json", '{"private-check":1}');
+    assert.equal((await turn()).accepted, true);
+    assert(JSON.parse(lab.cli("goal", "show", id)).last_check.accepted);
+    const pending = await submit();
+    lab.cli("goal", "revise", id, "1", { input });
+    const verdict = (await lab.wait(sessions[0], pending.submission_id)).artifact_check;
+    assert(verdict.error_code === "GOAL_CHECK_UNAVAILABLE" && !verdict.accepted);
+    assert((await submit()).isError);
+    for (const session of sessions) assert((await session("stop")).stopped);
+  });
+}
+
+if (import.meta.main) {
+  process.umask(0o077);
+  const args = cli([], ["goal-smoke"], 1);
+  assert(args["goal-smoke"], "pass --goal-smoke <alan-binary>");
+  await goalSmoke(args._[0]);
+  console.log("PASS");
 }

@@ -304,15 +304,14 @@ for (const nested of [true, false]) {
   });
 }
 
-test('self-eval runs the current harness in a baseline with no build helper', () => {
+test('task build helper runs in a cloned baseline workspace with no scripts directory', () => {
   commit();
   const baseline = root + '/baseline';
   git('clone', '-q', '--shared', owner, baseline);
-  const harness = path.join(path.dirname(script), 'harness/lib.sh');
   const result = spawnSync(cli, [
     script, '--owner', owner, 'run', '--workspace', baseline,
     '--purpose', 'task', '--target-dir', out, '--evidence-dir', root + '/evidence', '--',
-    'bash', '-c', 'source "$1"; run_harness_command "$2" "pwd -P"', 'fixture', harness, baseline,
+    'bash', '-c', 'cd "$1" && pwd -P', 'fixture', baseline,
   ], { cwd: owner, encoding: 'utf8' });
   const log = fs.readFileSync(root + '/evidence/build.log', 'utf8');
   assert.equal(result.status, 0, result.stderr + log);

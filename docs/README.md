@@ -94,7 +94,6 @@ Use OpenSpec for all normative specifications and change plans:
 
 - [Check a local model's work and compare results across models](./harness/open-models.md)
 - [Harness Overview](./harness/README.md)
-- [Harness Self-Eval](./harness/self_eval/README.md)
 - [Harness KPI](./harness/metrics/kpi.md)
 
 ## Target Design Notes

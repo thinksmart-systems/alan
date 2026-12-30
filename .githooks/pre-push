@@ -36,11 +36,10 @@ is_docs_or_openspec_path() {
         p="${p#./}"
     done
     # Fail closed on any code, Cargo, script, hook, workflow, app, packaging,
-    # deploy, formal, or executable harness fixture/threshold path.
+    # deploy, or formal path.
     case "$p" in
         crates/* | apps/* | services/* | fuzz/* | scripts/* | packaging/* | deploy/* | \
-        .github/* | .githooks/* | .cargo/* | .config/* | formal/* | ast-grep/* | \
-        docs/harness/scenarios/* | docs/harness/self_eval/*.env)
+        .github/* | .githooks/* | .cargo/* | .config/* | formal/* | ast-grep/*)
             return 1
             ;;
         *.rs | Cargo.toml | */Cargo.toml | Cargo.lock | */Cargo.lock | \

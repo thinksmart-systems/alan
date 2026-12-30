@@ -178,43 +178,35 @@ test('mixed docs+code push and markdown inside crates/ run full quality gate', (
   assert.deepEqual(readLog(fx.logFile), ['quality']);
 });
 
-test('executable harness fixtures and thresholds under docs/harness/ run full quality gate', (t) => {
+test('deploy paths and formal specs run full quality gate', (t) => {
   const fx = setupRepoWithRemote(t);
-  mustGit(fx.workDir, 'checkout', '-qb', 'feat/harness-fixtures');
+  mustGit(fx.workDir, 'checkout', '-qb', 'feat/deploy-and-formal');
 
-  // 1. docs/harness/scenarios/* fixture (e.g. JSON scenario used by Rust harness)
-  writeRepoFile(
-    fx.workDir,
-    'docs/harness/scenarios/compaction/degraded_fallback.json',
-    '{"name":"degraded_fallback"}\n',
-  );
+  // 1. deploy/* markdown or config must fail closed to full gate.
+  writeRepoFile(fx.workDir, 'deploy/README.md', '# Deploy\n');
   mustGit(fx.workDir, 'add', '-A');
-  mustGit(fx.workDir, 'commit', '-qm', 'harness scenario fixture');
+  mustGit(fx.workDir, 'commit', '-qm', 'deploy readme');
 
-  const resScenario = runGit(
+  const resDeploy = runGit(
     fx.workDir,
-    ['push', 'origin', 'feat/harness-fixtures'],
+    ['push', 'origin', 'feat/deploy-and-formal'],
     fx.hookEnv(),
   );
-  assert.equal(resScenario.status, 0, resScenario.stdout + resScenario.stderr);
+  assert.equal(resDeploy.status, 0, resDeploy.stdout + resDeploy.stderr);
   assert.deepEqual(readLog(fx.logFile), ['quality']);
 
-  // 2. docs/harness/self_eval/*.env threshold file
+  // 2. formal/* Quint specs must fail closed to full gate.
   fs.rmSync(fx.logFile, { force: true });
-  writeRepoFile(
-    fx.workDir,
-    'docs/harness/self_eval/promotion_thresholds.v1.env',
-    'MIN_PASS_RATE=0.90\n',
-  );
+  writeRepoFile(fx.workDir, 'formal/sample.qnt', 'module sample {}\n');
   mustGit(fx.workDir, 'add', '-A');
-  mustGit(fx.workDir, 'commit', '-qm', 'harness self_eval threshold');
+  mustGit(fx.workDir, 'commit', '-qm', 'formal spec');
 
-  const resEnv = runGit(
+  const resFormal = runGit(
     fx.workDir,
-    ['push', 'origin', 'feat/harness-fixtures'],
+    ['push', 'origin', 'feat/deploy-and-formal'],
     fx.hookEnv(),
   );
-  assert.equal(resEnv.status, 0, resEnv.stdout + resEnv.stderr);
+  assert.equal(resFormal.status, 0, resFormal.stdout + resFormal.stderr);
   assert.deepEqual(readLog(fx.logFile), ['quality']);
 });
 

@@ -1,9 +1,0 @@
-{
-  "name": "alan-offline-tokenizer-calibration",
-  "private": true,
-  "type": "module",
-  "dependencies": {
-    "@huggingface/tokenizers": "0.3.0",
-    "js-tiktoken": "1.0.21"
-  }
-}

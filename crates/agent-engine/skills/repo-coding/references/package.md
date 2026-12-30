@@ -43,9 +43,9 @@ Rules:
 
 ## Quick Validation
 
-1. `bash scripts/repo-worker/run_smoke.sh`
-2. `bash scripts/harness/run_repo_worker_suite.sh --ci-blocking`
-3. `bash scripts/harness/run_coding_steward_suite.sh --ci-blocking`
+1. `bash scripts/repo-worker/run_smoke.sh` (or `just repo-worker-smoke`)
+2. `just e2e` (deterministic `J1`–`J6` Golden User Journeys)
+3. `cargo test --locked -p alan-agent-engine --lib` (coding steward & repo-worker contract tests)
 4. `cargo run -p alan -- skills eval crates/agent-engine/skills/repo-coding --output-dir target/skills-eval/repo-coding/latest`
 
 ## External Benchmarks

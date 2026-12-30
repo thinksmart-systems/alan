@@ -1,6 +1,0 @@
-{
-  "id": "self_eval/profile_regression",
-  "description": "Run identical autonomy checks on the v0.1.12 release source and the candidate commit.",
-  "baseline_commit": "5fa10f20e86fff235dbe15b9551c7e338f267206",
-  "report": "target/harness/self_eval/run.*/profile_regression_report.json"
-}
