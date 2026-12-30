@@ -252,7 +252,10 @@ install_file 0644 "${ROOTFS_DIR}/usr/lib/sysusers.d/alan-os.conf" "usr/lib/sysus
 install_file 0755 "${ROOTFS_DIR}/usr/libexec/alan-os/enroll-disk-and-creds.sh" "usr/libexec/alan-os/enroll-disk-and-creds.sh"
 install_file 0755 "${SCRIPT_DIR}/verify-host.sh" "usr/libexec/alan-os/verify-host.sh"
 
-# 3. Install SKU-specific units, compositor config, and systemd presets/wants.
+# 3. Install shared first-boot enrollment unit + SKU-specific units, compositor config, and presets.
+install_file 0644 "${ROOTFS_DIR}/usr/lib/systemd/system/alan-os-enroll-creds.service" "usr/lib/systemd/system/alan-os-enroll-creds.service"
+link_unit "/usr/lib/systemd/system/alan-os-enroll-creds.service" \
+  "etc/systemd/system/multi-user.target.wants/alan-os-enroll-creds.service"
 install_file 0644 "${ROOTFS_DIR}/usr/lib/systemd/system/alan-workstation.service" "usr/lib/systemd/system/alan-workstation.service"
 
 if [[ "$SKU" == "workstation" ]]; then
@@ -266,6 +269,7 @@ if [[ "$SKU" == "workstation" ]]; then
 enable NetworkManager.service
 enable upower.service
 enable power-profiles-daemon.service
+enable alan-os-enroll-creds.service
 enable alan-workstation.service
 EOF
   fi
@@ -300,6 +304,7 @@ else
 enable NetworkManager.service
 enable upower.service
 enable power-profiles-daemon.service
+enable alan-os-enroll-creds.service
 enable greetd.service
 disable alan-workstation.service
 EOF
@@ -346,32 +351,14 @@ fi
 
 # 6. Mode-specific state & credential boundary.
 #    CRITICAL SECURITY INVARIANT: --mode image MUST NEVER bake a static secrets.key!
+#    First-boot enrollment is enforced fail-closed by alan-os-enroll-creds.service
+#    reading ALAN_OS_TPM2_POLICY from /etc/alan-os/assembly.env before runtime services start.
 if [[ "$MODE" == "image" ]]; then
   export ALAN_OS_IMAGE_BUILD=1
-  if [[ "$TPM2_MODE" == "required" ]]; then
-    IMAGE_CRED_POLICY="$(cat <<'EOF'
-# Managed by deploy/alan-os/assemble-alan-os.sh (--mode image --tpm2 required)
-# Fail-closed TPM2 policy; no static key material is baked into this image.
-ALAN_CREDENTIAL_BACKEND=systemd-creds
-ALAN_SYSTEMD_CREDS_KEY_MODE=tpm2
-ALAN_OS_TPM2_POSTURE=tpm2_required_pending_enrollment
-EOF
-)"
-    if [[ "$DRY_RUN" -eq 1 ]]; then
-      printf '[dry-run] would write fail-closed TPM2 policy %s/etc/alan-os/credential.env (zero baked keys)\n' "${ROOT_DIR}"
-    else
-      printf '%s\n' "$IMAGE_CRED_POLICY" >"${ROOT_DIR}/etc/alan-os/credential.env"
-      chmod 0644 "${ROOT_DIR}/etc/alan-os/credential.env"
-    fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    printf '[dry-run] image mode (policy=%s): deferring /etc/alan-os/credential.env to first-boot alan-os-enroll-creds.service (zero baked keys)\n' "$TPM2_MODE"
   else
-    if [[ "$DRY_RUN" -eq 1 ]]; then
-      printf '[dry-run] image mode (%s): leaving credential enrollment for first-boot host execution (zero baked keys)\n' "$TPM2_MODE"
-    else
-      rm -f "${ROOT_DIR}/etc/alan-os/credential.env"
-    fi
-  fi
-
-  if [[ "$DRY_RUN" -eq 0 ]]; then
+    rm -f "${ROOT_DIR}/etc/alan-os/credential.env"
     if [[ -e "${ROOT_DIR}/var/lib/alan/credentials/secrets.key" || -e "${ROOT_DIR}/etc/alan-os/secrets.key" ]]; then
       die "security invariant violated: static secrets.key detected inside --mode image root"
     fi

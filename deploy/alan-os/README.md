@@ -10,7 +10,8 @@ and live Fedora Minimal / Apple Silicon M1 Pro Fedora Asahi Minimal hosts.
 | --- | --- |
 | `packages/workstation.txt` | Shared base RPM manifest (Btrfs, LUKS2/TPM2, `libkrun`, KVM, `podman`, `bubblewrap`, NetworkManager, UPower, PipeWire/WirePlumber) |
 | `packages/desktop.txt` | Desktop SKU overlay (`greetd`, `tuigreet`, `niri`, `gtk4`, `wl-clipboard`, portals, `foot`) |
-| `rootfs/usr/lib/systemd/system/alan-workstation.service` | Headless remote `alan host serve` service (`0700` dirs, optional `/etc/alan-os/credential.env`) |
+| `rootfs/usr/lib/systemd/system/alan-os-enroll-creds.service` | First-boot oneshot unit running `enroll-disk-and-creds.sh` before `alan-workstation.service` / `display-manager.service` |
+| `rootfs/usr/lib/systemd/system/alan-workstation.service` | Headless remote `alan host serve` service (`0700` dirs, fail-closed `Requires=alan-os-enroll-creds.service` + `EnvironmentFile=/etc/alan-os/credential.env`) |
 | `rootfs/usr/lib/systemd/user/alan-sys-compositor.service` | Compositor fault-domain FileServer (`alan __fileserver-sys-compositor --privileged-shell`) |
 | `rootfs/usr/lib/systemd/user/alan-sys-host.service` | System-host fault-domain FileServer (`alan __fileserver-sys-host --privileged-shell`) |
 | `rootfs/usr/lib/systemd/user/alan-gui.service` | Isolated desktop shell (`Restart=on-failure`; restarting `alan-gui` preserves `niri` & windows) |
@@ -46,8 +47,13 @@ podman build -f deploy/alan-os/Containerfile \
 ```
 
 > **Security invariant:** `--mode image` never bakes a static `secrets.key` into
-> container layers. Host credentials are enrolled on first boot via
-> `/usr/libexec/alan-os/enroll-disk-and-creds.sh`.
+> container layers. On first boot, `alan-os-enroll-creds.service` runs
+> `/usr/libexec/alan-os/enroll-disk-and-creds.sh` using `ALAN_OS_TPM2_POLICY`
+> from `/etc/alan-os/assembly.env` before `alan-workstation.service` or
+> `display-manager.service` starts; both `alan-workstation.service` and
+> `alan-gui.service` require a non-optional `/etc/alan-os/credential.env` so
+> failed enrollment refuses startup instead of falling back to plaintext
+> `secrets.toml`.
 
 Switch an existing `bootc` machine between SKUs or roll back atomically:
 

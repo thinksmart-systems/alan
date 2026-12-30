@@ -13,7 +13,7 @@ UMask=0077
 Environment=GDK_BACKEND=wayland
 Environment=ALAN_SYSFS_DIR=%t/alan/sys
 Environment=ALAN_OS_WORKSTATION_DEFAULTS=/etc/alan-os/workstation-defaults.toml
-EnvironmentFile=-/etc/alan-os/credential.env
+EnvironmentFile=/etc/alan-os/credential.env
 EnvironmentFile=-%E/alan-os/credential.env
 ExecStart=/usr/bin/alan-gui
 Restart=on-failure

@@ -146,9 +146,18 @@ test('SSOT manifests, Containerfile stages, systemd units, niri config, and work
   assert.doesNotMatch(containerfile, /\[Unit\]|\[Service\]|\bdnf\s+install\b/);
 
   // Unit & config contracts
+  const enrollUnit = readText('rootfs/usr/lib/systemd/system/alan-os-enroll-creds.service');
+  assert.match(enrollUnit, /ConditionPathExists=!\/etc\/alan-os\/credential\.env/);
+  assert.match(enrollUnit, /Before=alan-workstation\.service display-manager\.service/);
+  assert.match(enrollUnit, /After=local-fs\.target systemd-sysusers\.service systemd-tmpfiles-setup\.service/);
+  assert.match(enrollUnit, /EnvironmentFile=-\/etc\/alan-os\/assembly\.env/);
+  assert.match(enrollUnit, /enroll-disk-and-creds\.sh --tpm2-mode/);
+
   const wsService = readText('rootfs/usr/lib/systemd/system/alan-workstation.service');
   assert.match(wsService, /ExecStart=\/usr\/bin\/alan host serve --remote --no-stdin-eof --no-auto-mount/);
-  assert.match(wsService, /EnvironmentFile=-\/etc\/alan-os\/credential\.env/);
+  assert.match(wsService, /Requires=alan-os-enroll-creds\.service/);
+  assert.match(wsService, /ConditionPathExists=\/etc\/alan-os\/credential\.env/);
+  assert.match(wsService, /^EnvironmentFile=\/etc\/alan-os\/credential\.env$/m);
   assert.match(wsService, /RuntimeDirectoryMode=0700/);
   assert.match(wsService, /StateDirectoryMode=0700/);
 
@@ -161,6 +170,8 @@ test('SSOT manifests, Containerfile stages, systemd units, niri config, and work
   const guiService = readText('rootfs/usr/lib/systemd/user/alan-gui.service');
   assert.match(guiService, /ExecStart=\/usr\/bin\/alan-gui/);
   assert.match(guiService, /Restart=on-failure/);
+  assert.match(guiService, /^EnvironmentFile=\/etc\/alan-os\/credential\.env$/m);
+  assert.match(guiService, /^EnvironmentFile=-%E\/alan-os\/credential\.env$/m);
 
   const niriConfig = readText('rootfs/etc/alan-os/niri/config.kdl');
   assert.match(niriConfig, /WAYLAND_DISPLAY/);
@@ -183,7 +194,22 @@ test('staged --root --mode image across workstation/desktop x auto/required/disa
   const tmp = makeTmpDir(t, 'alan-os-image-matrix-');
   const binSrc = path.join(tmp, 'bins');
   fs.mkdirSync(binSrc, { recursive: true });
-  const fakeAlan = makeFakeBin(binSrc, 'alan', '#!/usr/bin/env bash\necho alan\n');
+  const fakeAlan = makeFakeBin(
+    binSrc,
+    'alan',
+    `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "doctor" && "\${2:-}" == "--json" ]]; then
+  if [[ "\${ALAN_CREDENTIAL_BACKEND:-}" == "systemd-creds" ]]; then
+    printf '{"healthy":true,"environment":{"credential_backend":{"backend_id":"systemd_creds","trust_level":"hardware_sealed","disclosure":"ok","encrypted_at_rest":true,"shared_with_same_uid_session":false}}}\\n'
+  else
+    printf '{"healthy":true,"environment":{"credential_backend":{"backend_id":"secrets_enc","trust_level":"session_envelope","disclosure":"ok","encrypted_at_rest":true,"shared_with_same_uid_session":false}}}\\n'
+  fi
+  exit 0
+fi
+echo alan
+`,
+  );
   const fakeGui = makeFakeBin(binSrc, 'alan-gui', '#!/usr/bin/env bash\necho alan-gui\n');
 
   for (const sku of ['workstation', 'desktop']) {
@@ -219,6 +245,12 @@ test('staged --root --mode image across workstation/desktop x auto/required/disa
       assert.equal(fs.existsSync(path.join(stageRoot, 'usr/bin/alan')), true);
       assert.equal(fs.existsSync(path.join(stageRoot, 'etc/alan-os/workstation-defaults.toml')), true);
       assert.equal(fs.existsSync(path.join(stageRoot, 'usr/lib/tmpfiles.d/alan-os.conf')), true);
+      assert.equal(fs.existsSync(path.join(stageRoot, 'usr/lib/systemd/system/alan-os-enroll-creds.service')), true);
+      assert.equal(
+        fs.lstatSync(path.join(stageRoot, 'etc/systemd/system/multi-user.target.wants/alan-os-enroll-creds.service')).isSymbolicLink(),
+        true,
+        `${sku}/${tpm2} image must enable first-boot alan-os-enroll-creds.service`,
+      );
       assert.equal(fs.existsSync(path.join(stageRoot, 'usr/libexec/alan-os/enroll-disk-and-creds.sh')), true);
       assert.equal(fs.existsSync(path.join(stageRoot, 'usr/libexec/alan-os/verify-host.sh')), true);
 
@@ -250,13 +282,48 @@ test('staged --root --mode image across workstation/desktop x auto/required/disa
         }
       }
 
+      // All --mode image builds defer credential.env to first-boot alan-os-enroll-creds.service
+      // using ALAN_OS_TPM2_POLICY recorded in assembly.env.
       const credEnvPath = path.join(stageRoot, 'etc/alan-os/credential.env');
+      assert.equal(fs.existsSync(credEnvPath), false, `${sku}/${tpm2} image must defer credential.env to first boot`);
+      const assemblyEnv = fs.readFileSync(path.join(stageRoot, 'etc/alan-os/assembly.env'), 'utf8');
+      assert.match(assemblyEnv, new RegExp(`^ALAN_OS_TPM2_POLICY=${tpm2}$`, 'm'));
+
+      // Simulate first-boot alan-os-enroll-creds.service execution on the staged image root.
+      const stagedEnroll = path.join(stageRoot, 'usr/libexec/alan-os/enroll-disk-and-creds.sh');
       if (tpm2 === 'required') {
-        const credEnv = fs.readFileSync(credEnvPath, 'utf8');
-        assert.match(credEnv, /^ALAN_CREDENTIAL_BACKEND=systemd-creds$/m);
-        assert.match(credEnv, /^ALAN_SYSTEMD_CREDS_KEY_MODE=tpm2$/m);
-      } else {
+        const noTpmBoot = runBash(stagedEnroll, ['--tpm2-mode', tpm2, '--root', stageRoot]);
+        assert.notEqual(noTpmBoot.status, 0, `${sku} required-TPM2 image first boot without /dev/tpmrm0 must fail closed`);
         assert.equal(fs.existsSync(credEnvPath), false);
+        fs.mkdirSync(path.join(stageRoot, 'dev'), { recursive: true });
+        fs.writeFileSync(path.join(stageRoot, 'dev', 'tpmrm0'), '');
+        const withTpmBoot = runBash(stagedEnroll, ['--tpm2-mode', tpm2, '--root', stageRoot]);
+        assert.equal(withTpmBoot.status, 0, withTpmBoot.stdout + withTpmBoot.stderr);
+        const enrolledEnv = fs.readFileSync(credEnvPath, 'utf8');
+        assert.match(enrolledEnv, /^ALAN_CREDENTIAL_BACKEND=systemd-creds$/m);
+        assert.match(enrolledEnv, /^ALAN_SYSTEMD_CREDS_KEY_MODE=tpm2$/m);
+      } else {
+        const firstBoot = runBash(stagedEnroll, ['--tpm2-mode', tpm2, '--root', stageRoot]);
+        assert.equal(firstBoot.status, 0, firstBoot.stdout + firstBoot.stderr);
+        const enrolledEnv = fs.readFileSync(credEnvPath, 'utf8');
+        assert.match(enrolledEnv, /^ALAN_CREDENTIAL_BACKEND=envelope$/m);
+        assert.match(enrolledEnv, /^ALAN_OS_TPM2_POSTURE=absent_session_envelope$/m);
+        const enrolledKey = path.join(stageRoot, 'var/lib/alan/credentials/secrets.key');
+        assert.equal(fs.statSync(enrolledKey).mode & 0o7777, 0o600);
+        // Post-first-boot image root passes verify-host.sh without false-failing no_baked_image_key
+        const postBootVerify = runBash(verifyScript, [
+          '--expect-sku',
+          sku,
+          '--allow-no-tpm2',
+          '--root',
+          stageRoot,
+          '--json',
+        ]);
+        assert.equal(postBootVerify.status, 0, postBootVerify.stdout + postBootVerify.stderr);
+        const postBootJson = JSON.parse(postBootVerify.stdout);
+        const postChecks = Object.fromEntries(postBootJson.checks.map((c) => [c.name, c]));
+        assert.equal(postChecks.no_baked_image_key.status, 'PASS');
+        assert.equal(postChecks.credential_and_tpm2_posture.status, 'PASS');
       }
     }
   }

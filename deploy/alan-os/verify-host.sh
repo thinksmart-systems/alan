@@ -255,6 +255,15 @@ check_sku_and_defaults() {
   [[ -f "$tmpfiles" ]] || issues+=("missing usr/lib/tmpfiles.d/alan-os.conf")
   [[ -x "$enroll" ]] || issues+=("missing executable usr/libexec/alan-os/enroll-disk-and-creds.sh")
 
+  local enroll_unit="${ROOT_DIR}/usr/lib/systemd/system/alan-os-enroll-creds.service"
+  if [[ ! -f "$enroll_unit" ]]; then
+    issues+=("missing alan-os-enroll-creds.service")
+  else
+    grep -q 'ConditionPathExists=!/etc/alan-os/credential.env' "$enroll_unit" || issues+=("alan-os-enroll-creds.service missing ConditionPathExists guard")
+    grep -q 'enroll-disk-and-creds.sh --tpm2-mode' "$enroll_unit" || issues+=("alan-os-enroll-creds.service missing enroll-disk-and-creds.sh exec")
+  fi
+  [[ -L "${ROOT_DIR}/etc/systemd/system/multi-user.target.wants/alan-os-enroll-creds.service" ]] || issues+=("alan-os-enroll-creds.service not enabled in multi-user.target.wants")
+
   if [[ -n "$EXPECT_SKU" && -n "$ASSEMBLY_SKU" && "$EXPECT_SKU" != "$ASSEMBLY_SKU" ]]; then
     issues+=("assembly.env sku=${ASSEMBLY_SKU} does not match --expect-sku ${EXPECT_SKU}")
   fi
@@ -266,7 +275,9 @@ check_sku_and_defaults() {
         issues+=("missing alan-workstation.service")
       else
         grep -q 'host serve --remote --no-stdin-eof --no-auto-mount' "$ws_unit" || issues+=("alan-workstation.service missing remote serve flags")
-        grep -q 'EnvironmentFile=-/etc/alan-os/credential.env' "$ws_unit" || issues+=("alan-workstation.service missing optional credential.env")
+        grep -q 'Requires=alan-os-enroll-creds.service' "$ws_unit" || issues+=("alan-workstation.service missing Requires=alan-os-enroll-creds.service")
+        grep -q 'ConditionPathExists=/etc/alan-os/credential.env' "$ws_unit" || issues+=("alan-workstation.service missing ConditionPathExists=/etc/alan-os/credential.env")
+        grep -q '^EnvironmentFile=/etc/alan-os/credential.env$' "$ws_unit" || issues+=("alan-workstation.service must require non-optional EnvironmentFile=/etc/alan-os/credential.env")
         grep -q 'RuntimeDirectoryMode=0700' "$ws_unit" || issues+=("alan-workstation.service missing RuntimeDirectoryMode=0700")
         grep -q 'StateDirectoryMode=0700' "$ws_unit" || issues+=("alan-workstation.service missing StateDirectoryMode=0700")
       fi
@@ -307,6 +318,7 @@ check_sku_and_defaults() {
       else
         grep -q 'Restart=on-failure' "$gui_unit" || issues+=("alan-gui.service missing Restart=on-failure")
         grep -q 'ExecStart=/usr/bin/alan-gui' "$gui_unit" || issues+=("alan-gui.service missing /usr/bin/alan-gui")
+        grep -q '^EnvironmentFile=/etc/alan-os/credential.env$' "$gui_unit" || issues+=("alan-gui.service must require non-optional EnvironmentFile=/etc/alan-os/credential.env")
       fi
 
       [[ -L "${ROOT_DIR}/etc/systemd/system/display-manager.service" ]] || issues+=("greetd display-manager.service not enabled")
@@ -333,11 +345,26 @@ check_sku_and_defaults() {
 # ---------------------------------------------------------------------------
 check_no_baked_image_key() {
   if [[ "$ASSEMBLY_MODE" == "image" ]]; then
-    if [[ -e "${ROOT_DIR}/var/lib/alan/credentials/secrets.key" || -e "${ROOT_DIR}/etc/alan-os/secrets.key" ]]; then
-      record_check "no_baked_image_key" "FAIL" "static secrets.key found in --mode image root"
+    local cred_env="${ROOT_DIR}/etc/alan-os/credential.env"
+    if [[ -e "${ROOT_DIR}/etc/alan-os/secrets.key" ]]; then
+      record_check "no_baked_image_key" "FAIL" "static /etc/alan-os/secrets.key found in --mode image root"
       return
     fi
-    record_check "no_baked_image_key" "PASS" "image root contains zero baked secrets.key files"
+    if [[ ! -f "$cred_env" ]]; then
+      if [[ -e "${ROOT_DIR}/var/lib/alan/credentials/secrets.key" ]]; then
+        record_check "no_baked_image_key" "FAIL" "static secrets.key found in unenrolled --mode image root"
+        return
+      fi
+      record_check "no_baked_image_key" "PASS" "unenrolled image root contains zero baked secrets.key files"
+      return
+    fi
+    local posture
+    posture="$(read_env_key "$cred_env" ALAN_OS_TPM2_POSTURE || true)"
+    if [[ "$posture" != "absent_session_envelope" && -e "${ROOT_DIR}/var/lib/alan/credentials/secrets.key" ]]; then
+      record_check "no_baked_image_key" "FAIL" "unexpected secrets.key present in image root with posture=${posture:-unset}"
+      return
+    fi
+    record_check "no_baked_image_key" "PASS" "image root enrolled via first-boot credential.env (posture=${posture:-unset}, zero /etc/alan-os/secrets.key)"
   else
     record_check "no_baked_image_key" "PASS" "host mode (${ASSEMBLY_MODE:-live}); image key guard not violated"
   fi
@@ -367,8 +394,12 @@ check_credential_posture() {
     if [[ -c "/dev/tpmrm0" ]]; then tpm_present=1; fi
   fi
 
-  if [[ "$ASSEMBLY_MODE" == "image" && ! -f "$cred_env" ]]; then
-    record_check "credential_and_tpm2_posture" "SKIP" "image root awaiting first-boot host enrollment (policy=${ASSEMBLY_TPM2_POLICY:-auto})"
+  if [[ -n "$ROOT_DIR" && "$ASSEMBLY_MODE" == "image" && ! -f "$cred_env" ]]; then
+    if [[ -L "${ROOT_DIR}/etc/systemd/system/multi-user.target.wants/alan-os-enroll-creds.service" ]]; then
+      record_check "credential_and_tpm2_posture" "SKIP" "staged image root defers credential.env to first-boot alan-os-enroll-creds.service (policy=${ASSEMBLY_TPM2_POLICY:-auto})"
+    else
+      record_check "credential_and_tpm2_posture" "FAIL" "staged image root lacks credential.env and alan-os-enroll-creds.service is not enabled"
+    fi
     return
   fi
 
@@ -395,10 +426,6 @@ check_credential_posture() {
       return
     fi
   else
-    if [[ "$ASSEMBLY_MODE" == "image" && "$ASSEMBLY_TPM2_POLICY" == "required" && "$backend" == "systemd-creds" && "$key_mode" == "tpm2" ]]; then
-      record_check "credential_and_tpm2_posture" "PASS" "image root enforces fail-closed TPM2 policy (systemd-creds + tpm2, zero baked keys)"
-      return
-    fi
     if [[ "$ALLOW_NO_TPM2" -ne 1 ]]; then
       record_check "credential_and_tpm2_posture" "FAIL" "TPM2 device absent (${tpm_path}) and --allow-no-tpm2 was not specified"
       return

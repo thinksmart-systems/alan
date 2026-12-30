@@ -288,6 +288,12 @@ fi
 # 2. For No-TPM2 SessionEnvelope, ensure a Host-private 0600 >=32-byte key file exists.
 KEY_DIR=""
 if [[ "$EFFECTIVE_POSTURE" == "absent_session_envelope" ]]; then
+  if [[ "$RUNTIME_KEY_FILE" == /var/lib/alan/* ]]; then
+    alan_state_dir="${ROOT_DIR}/var/lib/alan"
+    [[ ! -L "$alan_state_dir" ]] || die "refusing to use symlinked Alan state directory: ${alan_state_dir}"
+    install -d -m 0700 "$alan_state_dir"
+    chmod 0700 "$alan_state_dir"
+  fi
   KEY_DIR="$(dirname "$STAGED_KEY_FILE")"
   [[ ! -L "$KEY_DIR" ]] || die "refusing to use symlinked credential key directory: ${KEY_DIR}"
   install -d -m 0700 "$KEY_DIR"
@@ -316,7 +322,7 @@ if [[ "$EFFECTIVE_POSTURE" == "absent_session_envelope" ]]; then
     mv "$tmp_key" "$STAGED_KEY_FILE"
     trap - EXIT
     if [[ -z "$ROOT_DIR" && "$(id -u)" -eq 0 && "$RUNTIME_KEY_FILE" == /var/lib/alan/* ]] && id -u alan >/dev/null 2>&1; then
-      chown alan:alan "$KEY_DIR" "$STAGED_KEY_FILE"
+      chown alan:alan /var/lib/alan "$KEY_DIR" "$STAGED_KEY_FILE"
     fi
     printf 'Generated 0600 %s-byte SessionEnvelope key file: %s\n' "$gen_size" "$STAGED_KEY_FILE"
   fi

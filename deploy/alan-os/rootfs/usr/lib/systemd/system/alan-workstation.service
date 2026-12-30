@@ -1,8 +1,10 @@
 [Unit]
 Description=AlanOS Headless Workstation Host (alan9 remote aP)
 Documentation=https://github.com/thinksmart-systems/alan
-After=network-online.target local-fs.target
+After=network-online.target local-fs.target alan-os-enroll-creds.service
 Wants=network-online.target
+Requires=alan-os-enroll-creds.service
+ConditionPathExists=/etc/alan-os/credential.env
 
 [Service]
 Type=simple
@@ -16,7 +18,7 @@ Environment=XDG_CONFIG_HOME=/var/lib/alan/config
 Environment=XDG_RUNTIME_DIR=/run/alan-workstation
 Environment=ALAN_BROWSERFS_HEADLESS=1
 Environment=ALAN_OS_WORKSTATION_DEFAULTS=/etc/alan-os/workstation-defaults.toml
-EnvironmentFile=-/etc/alan-os/credential.env
+EnvironmentFile=/etc/alan-os/credential.env
 EnvironmentFile=-/etc/alan-os/workstation.env
 RuntimeDirectory=alan-workstation
 RuntimeDirectoryMode=0700
