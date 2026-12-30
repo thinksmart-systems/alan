@@ -395,7 +395,7 @@ fn enrich_account_quota_overlays_local_usage_chatgpt_plan_and_console_before_fir
     );
     assert!(
         cleared.get("local_usage").is_none(),
-        "expired ledger buckets must clear stale cached local_usage: {cleared}"
+        "expired ledger buckets must clear stale cached local_usage"
     );
 
     let serialized = enriched.to_string();

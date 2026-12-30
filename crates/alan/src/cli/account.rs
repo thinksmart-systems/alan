@@ -106,18 +106,17 @@ pub async fn run_account_list(json: bool) -> Result<()> {
         } else {
             format!(" | model={model}")
         };
-        let billing_part = if profile.billing_credential_id().is_some() {
-            " | billing_key=set"
-        } else {
-            ""
-        };
         println!(
             "{} | provider={}{} | credential={}{} | {}{}",
             display_identifier(id),
             profile.provider.as_str(),
             model_part,
             credential_state(profile),
-            billing_part,
+            if profile.billing_credential_id().is_some() {
+                " | billing_key=set"
+            } else {
+                ""
+            },
             quota_view::quota_list_fields_at(Some(&enriched_quota), now),
             if connections.default_profile.as_deref() == Some(id) {
                 " | default"
