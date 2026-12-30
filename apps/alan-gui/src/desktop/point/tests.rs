@@ -31,7 +31,7 @@ fn unregistered_siblings_use_layout_even_without_a_semantic_label() {
     assert!(capture[1].title.ends_with("6.0 pt"));
 }
 
-fn mounted() -> (AgentCoreHarness, Store) {
+fn mounted() -> (AgentCoreHarness, (Store, nsh_core::element::ElementRef)) {
     AgentCoreHarness::mount_with(|| {
         let store = Store::new();
         store
@@ -48,29 +48,31 @@ fn mounted() -> (AgentCoreHarness, Store) {
         store.draft.set("Why here?".into());
         let show = signal(false);
         on_host_event("reveal", move |_| show.set(true));
+        let screen = element_ref();
         (
             view()
+                .element_ref(&screen)
                 .child(when(
                     move || show.get(),
                     move || crate::desktop::menu(store, "Alan"),
                 ))
                 .child(panel(store)),
-            store,
+            (store, screen),
         )
     })
 }
 
 #[test]
 fn select_with_the_real_controls_then_refresh_without_changing_the_attachment() {
-    let (mut h, store) = mounted();
+    let (mut h, (store, screen)) = mounted();
     let mut intents = h.with_agent(move |_| store.record_intents());
     h.core_mut().host_event("reveal", &serde_json::Value::Null);
     press_text(&mut h, "Select a window or area…", 0, 1);
-    h.with_agent(move |_| {
-        let recipient = store.desktop.point.get().unwrap().recipient;
-        assert_eq!(recipient.message_preview(store).1, "“Why here?”");
-    });
-    press_text(&mut h, "Add to message", 0, 1);
+    let add = crate::desktop::product_gate::find_press(&mut h, "Add to message", 0);
+    let review = crate::desktop::product_gate::panel_text(&mut h, screen);
+    assert!(review.contains("“Why here?”"), "{review}");
+    assert!(review.contains("This won’t send your message."));
+    add(&mut h);
     h.with_agent(move |_| {
         assert!(store.desktop.point.get().is_none());
         store.desktop.board.set(Board::default());
@@ -90,7 +92,7 @@ fn select_with_the_real_controls_then_refresh_without_changing_the_attachment() 
 
 #[test]
 fn escape_and_replaced_recipient_cannot_send_or_attach() {
-    let (mut h, store) = mounted();
+    let (mut h, (store, _)) = mounted();
     h.with_agent(move |_| {
         open(store);
         assert!(store.desktop.point.get().is_some());
@@ -110,7 +112,7 @@ fn escape_and_replaced_recipient_cannot_send_or_attach() {
 
 #[test]
 fn changing_destination_after_attachment_preserves_the_draft_and_blocks_delivery() {
-    let (mut h, store) = mounted();
+    let (mut h, (store, _)) = mounted();
     let mut intents = h.with_agent(move |_| store.record_intents());
     h.with_agent(move |_| {
         open(store);
@@ -160,7 +162,7 @@ fn a_first_command_cannot_discard_unsent_attachments() {
 
 #[test]
 fn new_chat_previews_only_its_own_message() {
-    let (mut h, store) = mounted();
+    let (mut h, (store, _)) = mounted();
     h.with_agent(move |_| {
         let mut id = 0;
         store
@@ -194,7 +196,7 @@ fn review_distinguishes_destinations_on_the_same_draft() {
 
 #[test]
 fn multiple_references_have_one_shared_budget_and_a_pinned_blank_environment() {
-    let (mut h, store) = mounted();
+    let (mut h, (store, _)) = mounted();
     h.with_agent(move |_| {
         use crate::workstation::WorkstationPlacement::{LocalHostNative, LocalVm};
         store.workstation.update(|w| w.placement = LocalVm);
@@ -252,7 +254,7 @@ fn multiple_references_have_one_shared_budget_and_a_pinned_blank_environment() {
 
 // Carry a real GUI submission through the disposable Host, provider and history restore.
 pub(in crate::desktop) fn reference_probe() -> String {
-    let (mut h, store) = mounted();
+    let (mut h, (store, _)) = mounted();
     let mut intents = h.with_agent(move |_| store.record_intents());
     h.with_agent(move |_| {
         store
@@ -399,7 +401,7 @@ pub(in crate::desktop) fn quote_probe(passage: String, question: &str) -> String
 
 #[test]
 fn two_quoted_subjects_keep_distinct_inline_labels_and_one_copy_each() {
-    let (mut h, store) = mounted();
+    let (mut h, (store, _)) = mounted();
     h.with_agent(move |_| {
         let who = Recipient::current(store).unwrap();
         let scope = canvas::live_scope_key(store);
