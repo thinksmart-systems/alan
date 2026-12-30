@@ -40,6 +40,9 @@ tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "6", default-features = false, features = ["tokio", "proxy"] }
+
 [dev-dependencies]
 alan-agent-protocol.workspace = true
 jsonschema.workspace = true
