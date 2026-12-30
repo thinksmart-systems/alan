@@ -134,12 +134,13 @@ impl Library {
             _ => None,
         })
     }
-    pub fn command(&mut self, p: Program, project: Option<String>) -> Result<(), &'static str> {
+    pub fn command(&mut self, p: Program, project: Option<String>) -> Result<String, &'static str> {
         let name = p.run.clone();
         let site = format!("command/{name}");
         self.bind(&site, p, false)?;
-        self.links.insert(site, Link::Command { name, project });
-        Ok(())
+        self.links
+            .insert(site.clone(), Link::Command { name, project });
+        Ok(site)
     }
     pub fn status(&self, site: &str) -> &'static str {
         match self.links.get(site) {

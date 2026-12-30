@@ -290,9 +290,24 @@ fn personal_methods_preview_in_place_follow_or_pin_and_undo_after_reopen() {
 
 #[test]
 fn personal_methods_keep_search_matches_when_reviewing_an_answer() {
-    let dir = std::env::temp_dir().join(format!("alan-search-reply-{}", std::process::id()));
-    std::fs::create_dir(&dir).unwrap();
-    let path = dir.join("methods.json");
+    search_change(
+        serde_json::json!({"run":"any","definitions":{"any":{"input":"list","output":"bool","body":{"gt":["count",{"value":0}]}}}}),
+        "1 → true",
+    );
+}
+
+#[test]
+fn personal_methods_can_save_only_an_example_and_undo_without_requiring_unrelated_work() {
+    search_change(
+        serde_json::json!({"run":"size","definitions":{"size":{"input":"list","output":"int","body":"count"}},
+            "examples":[{"run":"size","input":[1,2],"want":2}]}),
+        "Examples changed",
+    );
+}
+
+fn search_change(proposed: serde_json::Value, expected: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("methods.json");
     let mut lib = crate::method::uses::Library::default();
     let program = serde_json::json!({"run":"size","definitions":{"size":{"input":"list","output":"int","body":"count"}}});
     lib.bind(
@@ -301,6 +316,10 @@ fn personal_methods_keep_search_matches_when_reviewing_an_answer() {
         false,
     )
     .unwrap();
+    let old = lib.resolve(personal::SEARCH).unwrap();
+    // Shares the library, but its project has no usable observations.
+    lib.command(old.clone(), Some("Beta".into())).unwrap();
+    let change: crate::method::program::Program = serde_json::from_value(proposed.clone()).unwrap();
     let book = Book::open(Some(path.clone())).methods(Some(lib)).unwrap();
     let (mut h, (s, panel)) = AgentCoreHarness::mount_with(move || {
         let s = Store::new();
@@ -328,7 +347,6 @@ fn personal_methods_keep_search_matches_when_reviewing_an_answer() {
         let payload=s.composer_chips.with(|c|c.compose_payload(&crate::canvas::live_scope_key(s),"Any matches?"));
         assert!(payload.contains("Alpha")&&!payload.contains("Beta"));
         let input=serde_json::json!({"kind":"message","role":"user","content":payload,"submission_id":"a"});
-        let proposed=serde_json::json!({"run":"any","definitions":{"any":{"input":"list","output":"bool","body":{"gt":["count",{"value":0}]}}}});
         let reply=serde_json::json!({"kind":"message","role":"assistant","content":proposed.to_string(),"submission_id":"a","final_response":true});
         let tape=crate::model::parse_tape(format!("{input}\n{reply}").as_bytes(),2);
         s.instances.update(|l|l[0].snap.messages=tape);
@@ -339,20 +357,29 @@ fn personal_methods_keep_search_matches_when_reviewing_an_answer() {
     click(&mut h, "Try in Quick Open");
     let text = crate::desktop::product_gate::panel_text(&mut h, panel);
     assert!(
-        text.contains("1 → true") && text.contains("Search · release"),
+        text.contains(expected) && text.contains("Search · release"),
         "{text}"
     );
-    click(&mut h, "Apply changes");
+    let reopen = || Book::open(Some(path.clone()));
     assert_eq!(
-        Book::open(Some(path))
-            .rules
-            .library
-            .resolve(personal::SEARCH)
-            .unwrap()
-            .run,
-        "any"
+        reopen().rules.library.resolve(personal::SEARCH).unwrap(),
+        old
     );
-    std::fs::remove_dir_all(dir).unwrap();
+    click(&mut h, "Apply changes");
+    let book = reopen();
+    let saved = book.rules.library.resolve(personal::SEARCH).unwrap();
+    assert_eq!(saved.run, change.run);
+    assert!(saved.retains(&change));
+    h.with_agent(move |_| {
+        s.desktop.monitor_rules.set(book);
+        s.palette_open.set(true);
+        palette::run(s, &Command::PersonalMethods);
+    });
+    click(&mut h, "Undo last change");
+    assert_eq!(
+        reopen().rules.library.resolve(personal::SEARCH).unwrap(),
+        old
+    );
 }
 
 #[test]

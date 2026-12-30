@@ -182,6 +182,7 @@ pub(super) fn inspection(store: Store) -> Option<View> {
 
 #[derive(Clone, PartialEq)]
 struct Review {
+    selected: String,
     query: String,
     base: Book,
     next: Library,
@@ -189,7 +190,13 @@ struct Review {
     comparisons: Vec<(String, Vec<Sample>, String)>,
 }
 
-fn compare(store: Store, base: Book, next: Library, query: &str) -> Result<Review, &'static str> {
+fn compare(
+    store: Store,
+    base: Book,
+    next: Library,
+    query: &str,
+    selected: &str,
+) -> Result<Review, &'static str> {
     book::check_size(&next)?;
     let mut comparisons = vec![];
     for site in [MONITOR, SEARCH]
@@ -200,11 +207,16 @@ fn compare(store: Store, base: Book, next: Library, query: &str) -> Result<Revie
         let new = next.resolve(site);
         let old_scope = commands::scope(&base.rules.library, site);
         let scope = commands::scope(&next, site);
-        if old.as_ref().map(Program::entry_revision).transpose()?
-            == new.as_ref().map(Program::entry_revision).transpose()?
-            && base.rules.library.status(site) == next.status(site)
-            && old_scope == scope
-        {
+        // Review the entire document at the edited binding. Other bindings
+        // share its examples and helpers but only need live evidence when
+        // their own executable dependency graph or binding changes.
+        let unchanged = if site == selected {
+            old == new
+        } else {
+            old.as_ref().map(Program::entry_revision).transpose()?
+                == new.as_ref().map(Program::entry_revision).transpose()?
+        };
+        if unchanged && base.rules.library.status(site) == next.status(site) && old_scope == scope {
             continue;
         }
         let Some(program) = new else { continue };
@@ -216,7 +228,9 @@ fn compare(store: Store, base: Book, next: Library, query: &str) -> Result<Revie
             compose::Frame::at(store, true, query.to_owned()).input()
         };
         let rows = input.ok_or("Need live work with recent, complete evidence")?;
-        let previous = old.and_then(|p| output(&p, &rows, scope.is_some()).ok());
+        let previous = old
+            .as_ref()
+            .and_then(|p| output(p, &rows, scope.is_some()).ok());
         let before = previous
             .as_ref()
             .map(describe)
@@ -228,6 +242,13 @@ fn compare(store: Store, base: Book, next: Library, query: &str) -> Result<Revie
             next.status(site),
             describe(&output)
         );
+        if site == selected
+            && old
+                .as_ref()
+                .is_some_and(|p| !p.retains(&program) || !program.retains(p))
+        {
+            diff.push_str("\nExamples changed");
+        }
         if site == SEARCH && !query.trim().is_empty() {
             diff.push_str(&format!("\nSearch · {query} · {} matches", rows.len()));
         }
@@ -272,6 +293,7 @@ fn compare(store: Store, base: Book, next: Library, query: &str) -> Result<Revie
         return Err("No change to the selected behavior");
     }
     Ok(Review {
+        selected: selected.into(),
         query: query.to_owned(),
         base,
         next,
@@ -452,7 +474,7 @@ fn edit(store: Store, base: std::rc::Rc<Book>, origin: Option<Origin>) -> View {
                         if lib == base.rules.library {
                             return Err("Already in use");
                         }
-                        compare(store, (*base).clone(), lib, &query)
+                        compare(store, (*base).clone(), lib, &query, site)
                     };
                     preview(untracked(trial), review, message);
                 },
@@ -504,7 +526,7 @@ fn edit(store: Store, base: std::rc::Rc<Book>, origin: Option<Origin>) -> View {
             for (_,_,description) in &r.comparisons{diff=diff.child(mono_small(description.clone()).selectable(true));}
             column().gap(px(8.)).child(scroll().max_h(px(210.)).child(diff))
                 .child(button_sized("Apply changes",Tone::Plain,BtnSize::Sm,move ||{
-                    let fresh=untracked(||compare(store,r.base.clone(),r.next.clone(),&r.query));
+                    let fresh=untracked(||compare(store,r.base.clone(),r.next.clone(),&r.query,&r.selected));
                     if (expected.is_some() && untracked(||request::answer(store))!= *expected) || review.with_untracked(|v|v.as_ref()!=Some(&r))||fresh.as_ref()!=Ok(&r)||!save(store,&r.base,Some(r.next.clone())){
                         review.set(None);message.set("Work or settings changed. Compare again.".into());
                     }

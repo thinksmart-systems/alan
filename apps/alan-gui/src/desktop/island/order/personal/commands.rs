@@ -142,11 +142,11 @@ pub(super) fn controls(
                 }
                 let p = candidate(source, built)?;
                 let mut lib = base.rules.library.clone();
-                lib.command(p, target.clone())?;
+                let site = lib.command(p, target.clone())?;
                 if lib == base.rules.library {
                     return Err("Already saved in Quick Open");
                 }
-                compare(store, (*base).clone(), lib, &query)
+                compare(store, (*base).clone(), lib, &query, &site)
             };
             preview(untracked(trial), review, message)
         }));
