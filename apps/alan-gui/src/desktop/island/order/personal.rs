@@ -79,8 +79,13 @@ pub(super) fn label(lib: &Library, site: &str, result: Evaluation) -> View {
 }
 
 pub(super) fn inspection(store: Store) -> Option<View> {
-    let book = store.desktop.monitor_rules.get();
+    // Changing bindings closes the panel. Subscribing its outer page to
+    // unrelated example edits would reset a built-in trial to the summary.
+    let book = store.desktop.monitor_rules.get_untracked();
     let program = book.rules.library.resolve(MONITOR)?;
+    if program.definitions.get(&program.run)?.input == crate::method::program::Kind::List {
+        return None;
+    }
     let rows = modify::baseline(store);
     let mut body = column()
         .gap(px(5.))
@@ -216,7 +221,7 @@ pub(crate) fn editor(store: Store) -> View {
         buttons = buttons.child(scroll().max_h(px(82.)).child(names));
     }
     for site in [MONITOR, SEARCH] {
-        let mut actions = row().items_center().gap(px(6.)).child(small(site));
+        let mut actions = row().items_center().gap(px(6.));
         if let Some(p) = old.resolve(site) {
             actions = actions
                 .child(caption(format!("{} · {}", old.status(site), p.run)))
@@ -226,34 +231,39 @@ pub(crate) fn editor(store: Store) -> View {
                     message.set(String::new());
                 }));
         }
-        for (pin, title) in [(false, "Try here"), (true, "Try a copy")] {
+        for (pin, title) in [(false, "Try"), (true, "Try a copy")] {
             let base = base.clone();
-            actions = actions.child(button_sized(title, Tone::Plain, BtnSize::Xs, move || {
-                let trial = || {
-                    let text = source.get_untracked();
-                    if text.len() > LIMIT {
-                        return Err("Document too large");
+            actions = actions.child(button_sized(
+                format!("{title} in {site}"),
+                Tone::Plain,
+                BtnSize::Xs,
+                move || {
+                    let trial = || {
+                        let text = source.get_untracked();
+                        if text.len() > LIMIT {
+                            return Err("Document too large");
+                        }
+                        let p: Program =
+                            serde_json::from_str(&text).map_err(|_| "Check the method document")?;
+                        let mut lib = base.rules.library.clone();
+                        lib.bind(site, p, pin)?;
+                        if lib == base.rules.library {
+                            return Err("Already in use");
+                        }
+                        compare(store, (*base).clone(), lib)
+                    };
+                    match untracked(trial) {
+                        Ok(r) => {
+                            review.set(Some(r));
+                            message.set(String::new());
+                        }
+                        Err(e) => {
+                            review.set(None);
+                            message.set(e.to_owned());
+                        }
                     }
-                    let p: Program =
-                        serde_json::from_str(&text).map_err(|_| "Check the method document")?;
-                    let mut lib = base.rules.library.clone();
-                    lib.bind(site, p, pin)?;
-                    if lib == base.rules.library {
-                        return Err("Already in use");
-                    }
-                    compare(store, (*base).clone(), lib)
-                };
-                match untracked(trial) {
-                    Ok(r) => {
-                        review.set(Some(r));
-                        message.set(String::new());
-                    }
-                    Err(e) => {
-                        review.set(None);
-                        message.set(e.to_owned());
-                    }
-                }
-            }));
+                },
+            ));
         }
         if old.resolve(site).is_some() {
             let base = base.clone();
@@ -291,7 +301,7 @@ pub(crate) fn editor(store: Store) -> View {
         .child(caption("Paste a method from Alan or edit the source. A test puts matches first. A list method shows a result."))
         .child(input().w_full().text_size(px(ts::SMALL)).value(move ||source.get())
             .on_change(move |v:&str|{source.set(v.into());review.set(None);message.set(String::new());}))
-        .child(caption("Try here adds or updates methods by name. A copy stays fixed. Quick Open previews all live work, then uses each search’s matches. This device only."))
+        .child(caption("Preview first. Applying updates shared methods by name. A copy stays fixed. Quick Open previews all live work, then uses each search’s matches. This device only."))
         .child(share(store,source)).child(buttons)
         .child(dynamic(move ||caption(message.get())))
         .child(dynamic(move ||{

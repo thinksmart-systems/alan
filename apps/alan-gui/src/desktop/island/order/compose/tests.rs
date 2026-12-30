@@ -245,7 +245,7 @@ fn personal_methods_preview_in_place_follow_or_pin_and_undo_after_reopen() {
         assert!(!payload.contains("Alpha") && !payload.contains("private-"));
     });
     open(&mut h);
-    click(&mut h, "Try here", 0);
+    click(&mut h, "Try in Monitor", 0);
     h.core_mut().remount();
     let apply = crate::desktop::product_gate::find_press(&mut h, "Apply changes", 0);
     h.with_agent(move |_| {
@@ -262,11 +262,11 @@ fn personal_methods_preview_in_place_follow_or_pin_and_undo_after_reopen() {
             .update(|list| list[1] = work("Beta", "release build", "unknown"))
     });
     open(&mut h);
-    click(&mut h, "Try here", 0);
+    click(&mut h, "Try in Monitor", 0);
     click(&mut h, "Apply changes", 0);
     h.with_agent(move |_| assert_eq!(modify::entries(store)[0].instance_key, "Beta"));
     open(&mut h);
-    click(&mut h, "Try a copy", 1);
+    click(&mut h, "Try a copy in Quick Open", 0);
     click(&mut h, "Apply changes", 0);
     let book = Book::open(Some(path.clone()));
     assert_eq!(book.rules.library.status("Quick Open"), "Pinned");
