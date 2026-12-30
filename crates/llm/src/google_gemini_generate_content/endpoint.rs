@@ -170,9 +170,19 @@ pub(super) struct Transport {
     pub(super) endpoint: Endpoint,
     pub(super) auth: AuthState,
     pub(super) custom_headers: Vec<(String, String)>,
+    pub(super) quota_sink: Option<crate::quota::QuotaSignalSink>,
 }
 
 impl Transport {
+    fn observe_response(&self, response: &reqwest::Response) {
+        crate::quota::emit_passive_quota_signal(
+            self.quota_sink.as_ref(),
+            response.status().as_u16(),
+            response.headers(),
+            None,
+        );
+    }
+
     fn apply_custom_headers(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         self.custom_headers
             .iter()
@@ -207,6 +217,7 @@ impl Transport {
         } else {
             response
         };
+        self.observe_response(&response);
         crate::ProviderFailure::check_response(&response)?;
         Ok(response)
     }
@@ -239,12 +250,14 @@ impl Transport {
                     .send()
                     .await
                     .context("Failed to send request to Vertex AI")?;
+                self.observe_response(&response);
                 ensure_success(response)
             }
             AuthState::Bearer(source) => {
                 let token = source.access_token().await?;
                 let response = self.send_bearer(&url, &token, request).await?;
                 if response.status() != reqwest::StatusCode::UNAUTHORIZED {
+                    self.observe_response(&response);
                     return ensure_success(response);
                 }
                 warn!("Vertex AI rejected the access token; refreshing once");
@@ -253,6 +266,7 @@ impl Transport {
                     .await
                     .map_err(|_| crate::ProviderFailure::from_response(&response))?;
                 let response = self.send_bearer(&url, &token, request).await?;
+                self.observe_response(&response);
                 ensure_success(response)
             }
         }
@@ -305,6 +319,7 @@ impl Transport {
                 }
             }
         };
+        self.observe_response(&response);
         crate::ProviderFailure::check_response(&response)?;
         Ok(response)
     }

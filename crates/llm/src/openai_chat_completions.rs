@@ -10,6 +10,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use tracing::{debug, instrument, warn};
 
+use crate::quota::{QuotaSignalSink, emit_passive_quota_signal};
 use crate::{
     CalibrationKind, DecisionRequest, DecisionResponse, GenerationRequest, GenerationResponse,
     LlmProvider, StreamChunk, TokenUsage, ToolCall as LlmToolCall,
@@ -18,6 +19,7 @@ use crate::{
 use crate::{MessageRole, ReasoningEffort};
 use async_trait::async_trait;
 
+mod catalog;
 mod input_projection;
 mod request_projection;
 mod streaming;
@@ -76,6 +78,8 @@ pub struct OpenAiChatCompletionsClient {
     reasoning_effort_map: Option<std::sync::Arc<ReasoningEffortMap>>,
     /// Opt-in uncalibrated structured-generation decision fallback.
     decision_fallback: bool,
+    /// Optional sink for passive rate-limit / quota-error signals.
+    quota_sink: Option<QuotaSignalSink>,
 }
 
 #[derive(Clone)]
@@ -118,7 +122,23 @@ impl OpenAiChatCompletionsClient {
             client_session_id: crate::session_affinity::new_session_id(),
             reasoning_effort_map: None,
             decision_fallback: false,
+            quota_sink: None,
         }
+    }
+
+    /// Attach a sink notified on passive rate-limit headers and quota errors.
+    pub fn with_quota_sink(mut self, sink: QuotaSignalSink) -> Self {
+        self.quota_sink = Some(sink);
+        self
+    }
+
+    pub(crate) fn observe_response(&self, response: &reqwest::Response) {
+        emit_passive_quota_signal(
+            self.quota_sink.as_ref(),
+            response.status().as_u16(),
+            response.headers(),
+            None,
+        );
     }
 
     /// Opt in to uncalibrated structured-generation decision fallback via
@@ -268,6 +288,7 @@ impl OpenAiChatCompletionsClient {
             client_session_id: self.client_session_id.clone(),
             reasoning_effort_map: self.reasoning_effort_map.clone(),
             decision_fallback: self.decision_fallback,
+            quota_sink: self.quota_sink.clone(),
         }
     }
 
@@ -303,6 +324,7 @@ impl OpenAiChatCompletionsClient {
             .await
             .context("Failed to send request to OpenAI API")?;
 
+        self.observe_response(&response);
         crate::ProviderFailure::check_response(&response)?;
 
         let result: OpenAiChatCompletionsResponse = response
@@ -335,6 +357,7 @@ impl OpenAiChatCompletionsClient {
             .await
             .context("Failed to send request to OpenAI Responses API")?;
 
+        self.observe_response(&response);
         crate::ProviderFailure::check_response(&response)?;
 
         response
@@ -363,6 +386,7 @@ impl OpenAiChatCompletionsClient {
             .await
             .context("Failed to retrieve OpenAI Responses API response")?;
 
+        self.observe_response(&response);
         crate::ProviderFailure::check_response(&response)?;
 
         response
@@ -392,6 +416,7 @@ impl OpenAiChatCompletionsClient {
             .await
             .context("Failed to send request to OpenAI Responses compact API")?;
 
+        self.observe_response(&response);
         crate::ProviderFailure::check_response(&response)?;
 
         response
@@ -428,6 +453,7 @@ impl OpenAiChatCompletionsClient {
             .await
             .context("Failed to send request to OpenAI Responses input token count API")?;
 
+        self.observe_response(&response);
         crate::ProviderFailure::check_response(&response)?;
 
         response
@@ -455,6 +481,7 @@ impl OpenAiChatCompletionsClient {
             .await
             .context("Failed to cancel OpenAI Responses API response")?;
 
+        self.observe_response(&response);
         crate::ProviderFailure::check_response(&response)?;
 
         response
@@ -857,120 +884,6 @@ impl LlmProvider for OpenAiChatCompletionsClient {
 }
 
 impl OpenAiChatCompletionsClient {
-    pub(crate) async fn fetch_compatible_model_catalog(
-        &self,
-        timeout: std::time::Duration,
-    ) -> Result<Option<Vec<crate::ProviderModel>>> {
-        if self.api_flavor != OpenAiChatCompletionsApiFlavor::Compatible {
-            return Ok(None);
-        }
-        #[derive(serde::Deserialize)]
-        struct Catalog {
-            data: Vec<Model>,
-        }
-
-        #[derive(serde::Deserialize)]
-        struct ModelLimit {
-            #[serde(default)]
-            context: Option<u32>,
-        }
-
-        #[derive(serde::Deserialize)]
-        struct Model {
-            id: String,
-            #[serde(default)]
-            context_window: Option<u32>,
-            #[serde(default)]
-            context_length: Option<u32>,
-            #[serde(default, rename = "contextLength")]
-            context_length_camel: Option<u32>,
-            #[serde(default)]
-            limit: Option<ModelLimit>,
-            #[serde(default)]
-            supported_endpoints: Option<Vec<String>>,
-        }
-
-        impl Model {
-            fn resolved_context_window(&self) -> u32 {
-                [
-                    self.context_window,
-                    self.context_length,
-                    self.context_length_camel,
-                    self.limit.as_ref().and_then(|limit| limit.context),
-                ]
-                .into_iter()
-                .flatten()
-                .find(|&tokens| tokens > 0)
-                .unwrap_or(0)
-            }
-
-            fn resolved_driver(&self) -> Option<Option<crate::routing::ProtocolDriver>> {
-                use crate::routing::ProtocolDriver;
-
-                let Some(endpoints) = self.supported_endpoints.as_deref() else {
-                    return Some(None);
-                };
-                if endpoints.is_empty() {
-                    return Some(None);
-                }
-                let has = |targets: &[&str]| {
-                    endpoints
-                        .iter()
-                        .any(|endpoint| targets.contains(&endpoint.trim()))
-                };
-                if has(&["/chat/completions", "chat/completions"]) {
-                    Some(Some(ProtocolDriver::OpenAiChat))
-                } else if has(&["/messages", "messages", "/v1/messages"]) {
-                    Some(Some(ProtocolDriver::AnthropicMessages))
-                } else if has(&["/responses", "responses", "/v1/responses"]) {
-                    Some(Some(ProtocolDriver::OpenAiResponses))
-                } else {
-                    None
-                }
-            }
-        }
-
-        let catalog = tokio::time::timeout(timeout, async {
-            let request = self
-                .authorize(
-                    self.client
-                        .get(format!("{}/models", self.base_url))
-                        .timeout(timeout),
-                )
-                .await?;
-            let response = request
-                .send()
-                .await
-                .context("Failed to send OpenAI-compatible model catalog request")?;
-            crate::ProviderFailure::check_response(&response)?;
-            response
-                .json::<Catalog>()
-                .await
-                .context("Invalid OpenAI-compatible model catalog")
-        })
-        .await
-        .context("OpenAI-compatible model catalog request timed out")??;
-        let models: Vec<_> = catalog
-            .data
-            .into_iter()
-            .filter_map(|model| {
-                if model.id.trim().is_empty() {
-                    return None;
-                }
-                let driver = model.resolved_driver()?;
-                let context_window_tokens = model.resolved_context_window();
-                Some(crate::ProviderModel {
-                    slug: model.id,
-                    context_window_tokens,
-                    supported_reasoning_efforts: Vec::new(),
-                    default_reasoning_effort: None,
-                    driver,
-                })
-            })
-            .collect();
-        Ok((!models.is_empty()).then_some(models))
-    }
-
     async fn generate_via_openai_chat_completions(
         &mut self,
         request: GenerationRequest,

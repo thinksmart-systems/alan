@@ -3,6 +3,7 @@
 
 mod decisions;
 
+use crate::quota::{QuotaSignalSink, emit_passive_quota_signal};
 use crate::{
     CalibrationKind, ChoiceEvaluationRequest, ChoiceEvaluationResponse, DecisionRequest,
     DecisionResponse, EvaluationSelection, LlmProvider, MalformedEvaluationResponse, TokenUsage,
@@ -21,6 +22,7 @@ pub struct TypesafeEvaluationClient {
     endpoint: String,
     key: String,
     model: String,
+    quota_sink: Option<QuotaSignalSink>,
 }
 
 impl TypesafeEvaluationClient {
@@ -51,7 +53,23 @@ impl TypesafeEvaluationClient {
             endpoint: "https://api.typesafe.ai/v1/systemone".into(),
             key,
             model,
+            quota_sink: None,
         })
+    }
+
+    /// Attach a sink notified on passive rate-limit headers and quota errors.
+    pub fn with_quota_sink(mut self, sink: QuotaSignalSink) -> Self {
+        self.quota_sink = Some(sink);
+        self
+    }
+
+    pub(super) fn observe_response(&self, response: &reqwest::Response) {
+        emit_passive_quota_signal(
+            self.quota_sink.as_ref(),
+            response.status().as_u16(),
+            response.headers(),
+            None,
+        );
     }
 }
 
@@ -250,6 +268,7 @@ impl LlmProvider for TypesafeEvaluationClient {
             .send()
             .await
             .map_err(|_| anyhow::anyhow!("TypeSafe evaluation transport failed"))?;
+        self.observe_response(&response);
         crate::ProviderFailure::check_response(&response)?;
         ensure!(
             response

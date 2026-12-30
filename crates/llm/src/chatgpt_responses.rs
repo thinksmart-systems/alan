@@ -7,6 +7,7 @@ use crate::openai_chat_completions::{
     OpenAiResponsesRequest, OpenAiResponsesResponse, build_responses_request_for_model,
     convert_openai_responses_output,
 };
+use crate::quota::{QuotaSignalSink, emit_passive_quota_signal};
 use crate::{
     CalibrationKind, ChatgptSubscriptionLimitError, ChatgptSubscriptionLimitKind, DecisionRequest,
     DecisionResponse, GenerationRequest, GenerationResponse, LlmProvider, StreamChunk,
@@ -35,6 +36,7 @@ pub struct ChatgptResponsesClient {
     expected_account_id: Option<String>,
     prompt_cache_key: String,
     decision_fallback: bool,
+    quota_sink: Option<QuotaSignalSink>,
 }
 
 impl ChatgptResponsesClient {
@@ -84,7 +86,14 @@ impl ChatgptResponsesClient {
             expected_account_id,
             prompt_cache_key: new_chatgpt_session_id(),
             decision_fallback: false,
+            quota_sink: None,
         })
+    }
+
+    /// Attach a sink notified on passive rate-limit/Codex headers and quota errors.
+    pub fn with_quota_sink(mut self, sink: QuotaSignalSink) -> Self {
+        self.quota_sink = Some(sink);
+        self
     }
 
     /// Opt in to uncalibrated structured-generation decision fallback via
@@ -250,7 +259,7 @@ impl ChatgptResponsesClient {
                 self.client.get(&url)
             })
             .await?;
-        check_chatgpt_response_status(response)
+        check_chatgpt_response_status(response, self.quota_sink.as_ref())
             .await?
             .json()
             .await
@@ -275,7 +284,7 @@ impl ChatgptResponsesClient {
                     .header(reqwest::header::ACCEPT, "text/event-stream")
             })
             .await?;
-        let response = check_chatgpt_response_status(response).await?;
+        let response = check_chatgpt_response_status(response, self.quota_sink.as_ref()).await?;
         streaming::consume_openai_responses_stream(response, tx).await
     }
 
@@ -290,7 +299,7 @@ impl ChatgptResponsesClient {
                 self.client.post(&url)
             })
             .await?;
-        check_chatgpt_response_status(response)
+        check_chatgpt_response_status(response, self.quota_sink.as_ref())
             .await?
             .json()
             .await
@@ -328,7 +337,7 @@ impl ChatgptResponsesClient {
         if stream {
             debug!("Started ChatGPT streaming Responses request");
         }
-        check_chatgpt_response_status(response).await
+        check_chatgpt_response_status(response, self.quota_sink.as_ref()).await
     }
 
     fn validate_request(&self, request: &OpenAiResponsesRequest) -> Result<()> {
@@ -479,11 +488,15 @@ impl LlmProvider for ChatgptResponsesClient {
     }
 }
 
-async fn check_chatgpt_response_status(response: reqwest::Response) -> Result<reqwest::Response> {
+async fn check_chatgpt_response_status(
+    response: reqwest::Response,
+    quota_sink: Option<&QuotaSignalSink>,
+) -> Result<reqwest::Response> {
     let status = response.status();
     if !status.is_success() {
         let mut failure = crate::ProviderFailure::from_response(&response);
         if status == reqwest::StatusCode::UNAUTHORIZED {
+            emit_passive_quota_signal(quota_sink, status.as_u16(), response.headers(), None);
             return Err(
                 anyhow::Error::new(ChatgptAuthError::UnauthorizedAfterRefresh(
                     "HTTP 401".into(),
@@ -491,6 +504,7 @@ async fn check_chatgpt_response_status(response: reqwest::Response) -> Result<re
                 .context(failure),
             );
         }
+        let captured_headers = quota_sink.map(|_| response.headers().clone());
         let body = response.text().await.unwrap_or_default();
         let limit =
             if body.contains("subscription_sharing_workplace_individual_usage_limit_exceeded") {
@@ -500,12 +514,24 @@ async fn check_chatgpt_response_status(response: reqwest::Response) -> Result<re
             } else {
                 None
             };
+        let detail_code = limit.as_ref().map(|kind| match kind {
+            ChatgptSubscriptionLimitKind::SharedUsageLimitExceeded => {
+                "subscription_sharing_usage_limit_exceeded".to_string()
+            }
+            ChatgptSubscriptionLimitKind::WorkplaceIndividualUsageLimitExceeded => {
+                "subscription_sharing_workplace_individual_usage_limit_exceeded".to_string()
+            }
+        });
+        if let Some(headers) = captured_headers.as_ref() {
+            emit_passive_quota_signal(quota_sink, status.as_u16(), headers, detail_code);
+        }
         if let Some(kind) = limit {
             failure.kind = crate::ProviderFailureKind::QuotaWindowExhausted;
             return Err(anyhow::Error::new(failure).context(ChatgptSubscriptionLimitError { kind }));
         }
         return Err(failure.into());
     }
+    emit_passive_quota_signal(quota_sink, status.as_u16(), response.headers(), None);
     Ok(response)
 }
 

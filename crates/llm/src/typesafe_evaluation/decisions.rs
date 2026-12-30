@@ -38,6 +38,7 @@ impl TypesafeEvaluationClient {
             .send()
             .await
             .map_err(|_| anyhow::anyhow!("TypeSafe decision transport failed"))?;
+        self.observe_response(&response);
         crate::ProviderFailure::check_response(&response)?;
         ensure!(
             response

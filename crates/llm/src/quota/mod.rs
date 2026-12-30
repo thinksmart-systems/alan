@@ -28,7 +28,11 @@ pub use parse::{
     parse_openrouter_credits_detail, parse_openrouter_key, parse_siliconflow_user_info,
     parse_siliconflow_user_info_with_currency,
 };
-pub use passive::{PassiveQuotaObservation, PassiveQuotaTracker, RateLimitHeaders};
+pub(crate) use passive::emit_passive_quota_signal;
+pub use passive::{
+    PassiveQuotaObservation, PassiveQuotaSignal, PassiveQuotaTracker, QuotaSignalSink,
+    RateLimitHeaders,
+};
 pub use probe::{
     HttpQuotaProbe, QuotaProbe, QuotaProbeCredential, probe_anthropic_admin_costs,
     probe_custom_endpoint_quota, probe_openai_admin_costs,
@@ -45,3 +49,13 @@ mod tests;
 #[cfg(test)]
 #[path = "http_tests.rs"]
 mod http_tests;
+
+#[cfg(test)]
+#[cfg(all(
+    feature = "provider-openai",
+    feature = "provider-anthropic-adapter",
+    feature = "provider-openrouter",
+    feature = "provider-vertex"
+))]
+#[path = "sink_http_tests.rs"]
+mod sink_http_tests;
