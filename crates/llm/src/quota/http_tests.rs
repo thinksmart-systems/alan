@@ -585,9 +585,8 @@ async fn custom_endpoint_host_matching_and_admin_cost_probes_work() {
         );
     }
 
-    let client = reqwest::Client::new();
     assert!(
-        probe_custom_endpoint_quota(&client, "https://api.example.com/v1", None)
+        probe_custom_endpoint_quota("https://api.example.com/v1", None)
             .await
             .is_none()
     );
@@ -681,26 +680,43 @@ async fn custom_endpoint_host_matching_and_admin_cost_probes_work() {
 
     // Non-official localhost base URL must be rejected by public admin cost probes without HTTP traffic.
     assert!(
-        probe_openai_admin_costs(&client, &format!("{base}/v1"), "sk-admin-openai")
+        probe_openai_admin_costs(&format!("{base}/v1"), "sk-admin-openai")
             .await
             .is_none()
     );
     assert!(
-        probe_anthropic_admin_costs(&client, &base, "sk-ant-admin")
+        probe_anthropic_admin_costs(&base, "sk-ant-admin")
             .await
             .is_none()
     );
 
-    // HttpQuotaProbe default client must not follow 30x redirects.
+    // HttpQuotaProbe and all custom/admin probe helpers must enforce Policy::none() on 30x redirects.
     let redirect_probe =
         HttpQuotaProbe::with_usage_url(ProviderPreset::DeepSeek, format!("{base}/redirect-me"));
     let redirect_snap = redirect_probe.probe(Some("secret-key")).await;
     assert_eq!(redirect_snap.availability, QuotaAvailability::Unavailable);
+    let redirect_url = reqwest::Url::parse(&format!("{base}/redirect-me")).unwrap();
+    let custom_redirect = probe_custom_endpoint_with_url(
+        redirect_url.clone(),
+        CustomEndpointKind::MoonshotAi,
+        Some(&QuotaProbeCredential::bearer("sk-moon")),
+    )
+    .await;
+    assert_eq!(custom_redirect.availability, QuotaAvailability::Unknown);
+    assert!(
+        probe_openai_admin_costs_with_url(redirect_url.clone(), "sk-admin-openai")
+            .await
+            .is_none()
+    );
+    assert!(
+        probe_anthropic_admin_costs_with_url(redirect_url, "sk-ant-admin")
+            .await
+            .is_none()
+    );
     assert_eq!(*redirect_target_hits.lock().unwrap(), 0);
 
     let moon_url = reqwest::Url::parse(&format!("{base}/v1/users/me/balance")).unwrap();
     let moon_snap = probe_custom_endpoint_with_url(
-        &client,
         moon_url,
         CustomEndpointKind::MoonshotAi,
         Some(&QuotaProbeCredential::bearer("sk-moon")),
@@ -712,7 +728,6 @@ async fn custom_endpoint_host_matching_and_admin_cost_probes_work() {
 
     let sf_url = reqwest::Url::parse(&format!("{base}/v1/user/info")).unwrap();
     let sf_snap = probe_custom_endpoint_with_url(
-        &client,
         sf_url,
         CustomEndpointKind::SiliconFlowCn,
         Some(&QuotaProbeCredential::bearer("sk-sf")),
@@ -722,7 +737,7 @@ async fn custom_endpoint_host_matching_and_admin_cost_probes_work() {
     assert_eq!(sf_snap.balance.currency(), Some("CNY"));
 
     let openai_url = reqwest::Url::parse(&format!("{base}/v1/organization/costs")).unwrap();
-    let openai_spend = probe_openai_admin_costs_with_url(&client, openai_url, "sk-admin-openai")
+    let openai_spend = probe_openai_admin_costs_with_url(openai_url, "sk-admin-openai")
         .await
         .expect("openai admin spend");
     assert_eq!(openai_spend.daily, Some(3.75));
@@ -730,10 +745,9 @@ async fn custom_endpoint_host_matching_and_admin_cost_probes_work() {
 
     let anthropic_url =
         reqwest::Url::parse(&format!("{base}/v1/organizations/cost_report")).unwrap();
-    let anthropic_spend =
-        probe_anthropic_admin_costs_with_url(&client, anthropic_url, "sk-ant-admin")
-            .await
-            .expect("anthropic admin spend");
+    let anthropic_spend = probe_anthropic_admin_costs_with_url(anthropic_url, "sk-ant-admin")
+        .await
+        .expect("anthropic admin spend");
     assert_eq!(anthropic_spend.daily, Some(4.25));
     assert_eq!(anthropic_spend.total, Some(4.25));
     handle.abort();

@@ -6,6 +6,7 @@
 //! secret is ever logged or projected.
 
 use std::fmt;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -97,7 +98,7 @@ pub trait QuotaProbe: Send + Sync {
 /// HTTP-backed [`QuotaProbe`] for active and best-effort presets.
 pub struct HttpQuotaProbe {
     preset: ProviderPreset,
-    client: reqwest::Client,
+    client: Option<reqwest::Client>,
     usage_url: Option<String>,
 }
 
@@ -112,9 +113,13 @@ impl HttpQuotaProbe {
     }
 
     /// Build a probe with an explicit HTTP client and canonical URL.
+    ///
+    /// Callers supplying a custom client should configure
+    /// `reqwest::redirect::Policy::none()` so credentials are never forwarded
+    /// across redirects.
     pub fn with_client(preset: ProviderPreset, client: reqwest::Client) -> Self {
         Self {
-            client,
+            client: Some(client),
             ..Self::for_preset(preset)
         }
     }
@@ -175,8 +180,10 @@ impl HttpQuotaProbe {
         url: &str,
         credential: Option<&QuotaProbeCredential>,
     ) -> FetchOutcome {
-        let request =
-            Self::apply_credential(self.client.get(url).timeout(PROBE_TIMEOUT), credential);
+        let Some(client) = self.client.as_ref() else {
+            return FetchOutcome::TransportError;
+        };
+        let request = Self::apply_credential(client.get(url).timeout(PROBE_TIMEOUT), credential);
         let response = match request.send().await {
             Ok(response) => response,
             Err(error) => {
@@ -422,8 +429,11 @@ impl HttpQuotaProbe {
         url: &str,
         credential: Option<&QuotaProbeCredential>,
     ) -> AccountQuotaSnapshot {
+        let Some(client) = self.client.as_ref() else {
+            return self.degraded();
+        };
         let mut request =
-            Self::apply_credential(self.client.get(url).timeout(PROBE_TIMEOUT), credential);
+            Self::apply_credential(client.get(url).timeout(PROBE_TIMEOUT), credential);
         if let Some(bearer) = credential.and_then(QuotaProbeCredential::trimmed_bearer)
             && let Some(org_id) = self.commandcode_org_id(url, bearer).await
         {
@@ -487,8 +497,8 @@ impl HttpQuotaProbe {
         identity_url.set_path("/alpha/whoami");
         identity_url.set_query(None);
         identity_url.set_fragment(None);
-        let identity = self
-            .client
+        let client = self.client.as_ref()?;
+        let identity = client
             .get(identity_url)
             .timeout(PROBE_TIMEOUT)
             .bearer_auth(key)
@@ -618,23 +628,25 @@ pub(crate) fn match_custom_endpoint(base_url: &str) -> Option<(CustomEndpointKin
 /// Best-effort quota probe for strictly matched well-known custom endpoints:
 /// `api.moonshot.cn`, `api.moonshot.ai`, `api.siliconflow.cn`, and `api.siliconflow.com`.
 ///
-/// Returns `None` for any non-matching host, non-HTTPS scheme, non-default port,
-/// or URL containing userinfo so credentials are never sent to unintended hosts.
+/// Always uses an internal no-redirect HTTP client (`Policy::none()`) and returns
+/// `None` for any non-matching host, non-HTTPS scheme, non-default port, or URL
+/// containing userinfo so credentials are never sent or redirected to unintended hosts.
 pub async fn probe_custom_endpoint_quota(
-    client: &reqwest::Client,
     base_url: &str,
     credential: Option<&QuotaProbeCredential>,
 ) -> Option<AccountQuotaSnapshot> {
     let (kind, probe_url) = match_custom_endpoint(base_url)?;
-    Some(probe_custom_endpoint_with_url(client, probe_url, kind, credential).await)
+    Some(probe_custom_endpoint_with_url(probe_url, kind, credential).await)
 }
 
 pub(crate) async fn probe_custom_endpoint_with_url(
-    client: &reqwest::Client,
     probe_url: reqwest::Url,
     kind: CustomEndpointKind,
     credential: Option<&QuotaProbeCredential>,
 ) -> AccountQuotaSnapshot {
+    let Some(client) = default_probe_client() else {
+        return AccountQuotaSnapshot::unknown(ProviderPreset::OpenAi);
+    };
     let request =
         HttpQuotaProbe::apply_credential(client.get(probe_url).timeout(PROBE_TIMEOUT), credential);
     let response = match request.send().await {
@@ -666,14 +678,12 @@ pub(crate) async fn probe_custom_endpoint_with_url(
 /// using an explicit OpenAI admin key.
 ///
 /// Strictly requires the official `https://api.openai.com` origin (HTTPS, default
-/// port, no userinfo) so high-privilege admin keys are never sent to arbitrary hosts.
-pub async fn probe_openai_admin_costs(
-    client: &reqwest::Client,
-    base_url: &str,
-    admin_key: &str,
-) -> Option<ReportedSpend> {
+/// port, no userinfo) and always uses an internal no-redirect HTTP client
+/// (`Policy::none()`) so high-privilege admin keys are never sent or redirected
+/// to arbitrary hosts.
+pub async fn probe_openai_admin_costs(base_url: &str, admin_key: &str) -> Option<ReportedSpend> {
     let url = match_openai_admin_origin(base_url)?;
-    probe_openai_admin_costs_with_url(client, url, admin_key).await
+    probe_openai_admin_costs_with_url(url, admin_key).await
 }
 
 pub(crate) fn match_openai_admin_origin(base_url: &str) -> Option<reqwest::Url> {
@@ -681,7 +691,6 @@ pub(crate) fn match_openai_admin_origin(base_url: &str) -> Option<reqwest::Url> 
 }
 
 pub(crate) async fn probe_openai_admin_costs_with_url(
-    client: &reqwest::Client,
     url: reqwest::Url,
     admin_key: &str,
 ) -> Option<ReportedSpend> {
@@ -689,6 +698,7 @@ pub(crate) async fn probe_openai_admin_costs_with_url(
     if admin_key.is_empty() {
         return None;
     }
+    let client = default_probe_client()?;
     let now_unix = unix_timestamp();
     let start_time = now_unix.saturating_sub(ADMIN_COSTS_LOOKBACK_SECS);
 
@@ -715,15 +725,12 @@ pub(crate) async fn probe_openai_admin_costs_with_url(
 /// (`GET /v1/organizations/cost_report`) using an explicit Anthropic admin key.
 ///
 /// Strictly requires the official `https://api.anthropic.com` origin (HTTPS,
-/// default port, no userinfo) so high-privilege admin keys are never sent to
-/// arbitrary hosts.
-pub async fn probe_anthropic_admin_costs(
-    client: &reqwest::Client,
-    base_url: &str,
-    admin_key: &str,
-) -> Option<ReportedSpend> {
+/// default port, no userinfo) and always uses an internal no-redirect HTTP client
+/// (`Policy::none()`) so high-privilege admin keys are never sent or redirected
+/// to arbitrary hosts.
+pub async fn probe_anthropic_admin_costs(base_url: &str, admin_key: &str) -> Option<ReportedSpend> {
     let url = match_anthropic_admin_origin(base_url)?;
-    probe_anthropic_admin_costs_with_url(client, url, admin_key).await
+    probe_anthropic_admin_costs_with_url(url, admin_key).await
 }
 
 pub(crate) fn match_anthropic_admin_origin(base_url: &str) -> Option<reqwest::Url> {
@@ -735,7 +742,6 @@ pub(crate) fn match_anthropic_admin_origin(base_url: &str) -> Option<reqwest::Ur
 }
 
 pub(crate) async fn probe_anthropic_admin_costs_with_url(
-    client: &reqwest::Client,
     url: reqwest::Url,
     admin_key: &str,
 ) -> Option<ReportedSpend> {
@@ -743,6 +749,7 @@ pub(crate) async fn probe_anthropic_admin_costs_with_url(
     if admin_key.is_empty() {
         return None;
     }
+    let client = default_probe_client()?;
     let now_unix = unix_timestamp();
     let starting_at = format_rfc3339_utc(now_unix.saturating_sub(ADMIN_COSTS_LOOKBACK_SECS));
     let ending_at = format_rfc3339_utc(now_unix);
@@ -768,11 +775,15 @@ pub(crate) async fn probe_anthropic_admin_costs_with_url(
     parse_anthropic_cost_report_at(&value, now_unix)
 }
 
-fn default_probe_client() -> reqwest::Client {
+static NO_REDIRECT_PROBE_CLIENT: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .ok()
+});
+
+fn default_probe_client() -> Option<reqwest::Client> {
+    NO_REDIRECT_PROBE_CLIENT.clone()
 }
 
 fn match_official_https_origin(

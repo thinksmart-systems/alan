@@ -598,12 +598,14 @@ fn parse_cost_buckets(
         };
 
         let mut bucket_usd = 0.0_f64;
+        let mut parsed_results = 0usize;
         for result in results {
             match flavor {
                 CostBucketFlavor::OpenAiDollars => {
                     if let Some(amount_obj) = result.get("amount") {
                         if let Some(val) = number_at(amount_obj, &["value"]) {
                             bucket_usd += val;
+                            parsed_results += 1;
                         }
                         if currency.is_none()
                             && let Some(curr) = string_at(amount_obj, &["currency"])
@@ -615,6 +617,7 @@ fn parse_cost_buckets(
                 CostBucketFlavor::AnthropicCents => {
                     if let Some(cents) = number_at(result, &["amount"]) {
                         bucket_usd += cents / 100.0;
+                        parsed_results += 1;
                     }
                     if currency.is_none()
                         && let Some(curr) = string_at(result, &["currency"])
@@ -624,7 +627,7 @@ fn parse_cost_buckets(
                 }
             }
         }
-        if bucket_usd.is_finite() {
+        if parsed_results == results.len() && bucket_usd.is_finite() {
             buckets.push((start, end, bucket_usd));
         }
     }

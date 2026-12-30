@@ -721,16 +721,22 @@ impl AccountQuotaSnapshot {
             }
         }
 
-        if !has_active_source && (self.has_reported_data() || passive.has_reported_data()) {
-            self.source = Some(QuotaSource::PassiveHeaders);
-        }
-
         if passive.captured_at_unix > self.captured_at_unix {
             self.captured_at_unix = passive.captured_at_unix;
         }
 
         if self.has_reported_data() {
             self.availability = QuotaAvailability::Reported;
+            if !has_active_source {
+                self.source = Some(QuotaSource::PassiveHeaders);
+            }
+        } else {
+            if self.availability == QuotaAvailability::Reported {
+                self.availability = QuotaAvailability::Unknown;
+            }
+            if self.source == Some(QuotaSource::PassiveHeaders) {
+                self.source = None;
+            }
         }
     }
 

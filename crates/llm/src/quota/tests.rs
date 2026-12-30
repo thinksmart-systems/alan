@@ -684,3 +684,69 @@ fn snapshot_merge_passive_merge_active_and_json_round_trip() {
     assert!(snapshot.windows.iter().any(|w| w.id == "tokens"));
     assert!(snapshot.local_usage.is_some());
 }
+
+#[test]
+fn cost_report_rejects_unrecognized_results_and_preserves_explicit_empty_buckets() {
+    use super::{parse_anthropic_cost_report_at, parse_openai_org_costs_at};
+
+    let now = 1_800_000_000_i64;
+    let openai_unrecognized = json!({
+        "data": [{
+            "start_time": now - 3_600,
+            "end_time": now,
+            "results": [{}]
+        }]
+    });
+    assert!(parse_openai_org_costs_at(&openai_unrecognized, now).is_none());
+
+    let anthropic_unrecognized = json!({
+        "data": [{
+            "starting_at": "2027-01-15T00:00:00Z",
+            "ending_at": "2027-01-16T00:00:00Z",
+            "results": [{"unexpected": "value"}]
+        }]
+    });
+    assert!(parse_anthropic_cost_report_at(&anthropic_unrecognized, now).is_none());
+
+    let openai_empty = json!({
+        "data": [{
+            "start_time": now - 3_600,
+            "end_time": now,
+            "results": []
+        }]
+    });
+    let empty_spend = parse_openai_org_costs_at(&openai_empty, now).expect("empty zero bucket");
+    assert_eq!(empty_spend.daily, Some(0.0));
+    assert_eq!(empty_spend.total, Some(0.0));
+}
+
+#[test]
+fn merge_passive_clears_reported_availability_when_last_passive_window_expires() {
+    use super::QuotaSource;
+
+    let mut expiring = QuotaWindow::new("requests");
+    expiring.unit = QuotaUnit::Requests;
+    expiring.limit = Some(60.0);
+    expiring.remaining = Some(12.0);
+    expiring.resets_at_unix = Some(1_000);
+    expiring.source = Some(QuotaSource::PassiveHeaders);
+
+    let mut snapshot = AccountQuotaSnapshot::reported(
+        ProviderPreset::OpenAi,
+        vec![expiring],
+        BalanceInfo::Unknown,
+    );
+    snapshot.captured_at_unix = 900;
+    snapshot.source = Some(QuotaSource::PassiveHeaders);
+    assert!(snapshot.is_reported());
+
+    let mut later_empty = AccountQuotaSnapshot::unknown(ProviderPreset::OpenAi);
+    later_empty.captured_at_unix = 1_500;
+    snapshot.merge_passive(&later_empty);
+
+    assert!(snapshot.windows.is_empty());
+    assert!(!snapshot.has_reported_data());
+    assert_eq!(snapshot.availability, QuotaAvailability::Unknown);
+    assert!(!snapshot.is_reported());
+    assert_eq!(snapshot.source, None);
+}
