@@ -55,6 +55,12 @@ impl ChatgptResponsesClient {
                     self.client.get(url.clone())
                 })
                 .await?;
+            crate::quota::emit_passive_quota_signal(
+                self.quota_sink.as_ref(),
+                response.status().as_u16(),
+                response.headers(),
+                None,
+            );
             // Do not include a provider response body or auth material in diagnostics.
             ensure!(
                 response.status().is_success(),

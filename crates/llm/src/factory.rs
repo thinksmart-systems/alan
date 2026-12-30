@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::net::IpAddr;
 use std::path::PathBuf;
 
@@ -15,13 +16,14 @@ use crate::GoogleGeminiGenerateContentClient;
 use crate::OpenAiChatCompletionsClient;
 #[cfg(feature = "provider-openrouter")]
 use crate::OpenRouterClient;
+use crate::quota::QuotaSignalSink;
 use crate::routing::{ProtocolDriver, ProviderPreset};
 use crate::{CalibrationKind, LlmProvider, openrouter};
 #[cfg(feature = "provider-openai")]
 use crate::{ChatgptResponsesClient, OpenAiResponsesClient};
 
 /// Configuration for creating an LLM provider
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ProviderConfig {
     pub provider_type: ProviderType,
     preset_driver: Option<(ProviderPreset, ProtocolDriver)>,
@@ -48,6 +50,35 @@ pub struct ProviderConfig {
     pub decision_fallback: bool,
     /// Permit unauthenticated requests (no API key) for local/custom OpenAI-compatible endpoints.
     pub allow_no_auth: bool,
+    /// Optional sink notified on passive rate-limit headers and quota errors.
+    pub quota_sink: Option<QuotaSignalSink>,
+}
+
+impl fmt::Debug for ProviderConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderConfig")
+            .field("provider_type", &self.provider_type)
+            .field("preset_driver", &self.preset_driver)
+            .field("credential_id", &self.credential_id)
+            .field("has_api_key", &self.api_key.is_some())
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("expected_account_id", &self.expected_account_id)
+            .field("chatgpt_auth_storage_path", &self.chatgpt_auth_storage_path)
+            .field("project_id", &self.project_id)
+            .field("location", &self.location)
+            .field("custom_headers", &self.custom_headers)
+            .field("session_id_header", &self.session_id_header)
+            .field("client_name", &self.client_name)
+            .field("user_agent", &self.user_agent)
+            .field("http_referer", &self.http_referer)
+            .field("x_title", &self.x_title)
+            .field("app_categories", &self.app_categories)
+            .field("decision_fallback", &self.decision_fallback)
+            .field("allow_no_auth", &self.allow_no_auth)
+            .field("has_quota_sink", &self.quota_sink.is_some())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,156 +94,83 @@ pub enum ProviderType {
 }
 
 impl ProviderConfig {
+    fn empty(provider_type: ProviderType, model: impl Into<String>) -> Self {
+        Self {
+            provider_type,
+            preset_driver: None,
+            credential_id: None,
+            api_key: None,
+            base_url: None,
+            model: model.into(),
+            expected_account_id: None,
+            chatgpt_auth_storage_path: None,
+            project_id: None,
+            location: None,
+            custom_headers: None,
+            session_id_header: None,
+            client_name: None,
+            user_agent: None,
+            http_referer: None,
+            x_title: None,
+            app_categories: None,
+            decision_fallback: false,
+            allow_no_auth: false,
+            quota_sink: None,
+        }
+    }
+
     /// Create a new provider config for the Google Gemini GenerateContent API (ADC).
     pub fn google_gemini_generate_content(
         project_id: impl Into<String>,
         model: impl Into<String>,
     ) -> Self {
         Self {
-            provider_type: ProviderType::GoogleGeminiGenerateContent,
-            api_key: None,
-            base_url: None,
-            model: model.into(),
-            expected_account_id: None,
-            preset_driver: None,
-            credential_id: None,
-            chatgpt_auth_storage_path: None,
             project_id: Some(project_id.into()),
             location: Some("global".to_string()),
-            custom_headers: None,
-            session_id_header: None,
-            client_name: None,
-            user_agent: None,
-            http_referer: None,
-            x_title: None,
-            app_categories: None,
-            decision_fallback: false,
-            allow_no_auth: false,
+            ..Self::empty(ProviderType::GoogleGeminiGenerateContent, model)
         }
     }
 
     /// Create a provider config for Google Cloud Vertex AI Express Mode (`x-goog-api-key`).
     pub fn google_gemini_express(api_key: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
-            provider_type: ProviderType::GoogleGeminiGenerateContent,
             api_key: Some(api_key.into()),
-            base_url: None,
-            model: model.into(),
-            expected_account_id: None,
-            preset_driver: None,
-            credential_id: None,
-            chatgpt_auth_storage_path: None,
-            project_id: None,
             location: Some("global".to_string()),
-            custom_headers: None,
-            session_id_header: None,
-            client_name: None,
-            user_agent: None,
-            http_referer: None,
-            x_title: None,
-            app_categories: None,
-            decision_fallback: false,
-            allow_no_auth: false,
+            ..Self::empty(ProviderType::GoogleGeminiGenerateContent, model)
         }
     }
 
     /// Create a finite-choice-only TypeSafe callable with Host-resolved credentials.
     pub fn typesafe_evaluation(api_key: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
-            provider_type: ProviderType::TypesafeEvaluation,
             api_key: Some(api_key.into()),
-            base_url: None,
-            model: model.into(),
-            expected_account_id: None,
-            preset_driver: None,
-            credential_id: None,
-            chatgpt_auth_storage_path: None,
-            project_id: None,
-            location: None,
-            custom_headers: None,
-            session_id_header: None,
-            client_name: None,
-            user_agent: None,
-            http_referer: None,
-            x_title: None,
-            app_categories: None,
-            decision_fallback: false,
-            allow_no_auth: false,
+            ..Self::empty(ProviderType::TypesafeEvaluation, model)
         }
     }
 
     /// Create a new provider config for the OpenAI Responses API.
     pub fn openai_responses(api_key: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
-            provider_type: ProviderType::OpenAiResponses,
             api_key: Some(api_key.into()),
             base_url: Some("https://api.openai.com/v1".to_string()),
-            model: model.into(),
-            expected_account_id: None,
-            preset_driver: None,
-            credential_id: None,
-            chatgpt_auth_storage_path: None,
-            project_id: None,
-            location: None,
-            custom_headers: None,
-            session_id_header: None,
-            client_name: None,
-            user_agent: None,
-            http_referer: None,
-            x_title: None,
-            app_categories: None,
-            decision_fallback: false,
-            allow_no_auth: false,
+            ..Self::empty(ProviderType::OpenAiResponses, model)
         }
     }
 
     /// Create a new provider config for the Sign in with ChatGPT Responses surface.
     pub fn chatgpt(model: impl Into<String>) -> Self {
         Self {
-            provider_type: ProviderType::ChatgptResponses,
-            api_key: None,
             base_url: Some("https://api.openai.com/v1".to_string()),
-            model: model.into(),
-            expected_account_id: None,
-            preset_driver: None,
-            credential_id: None,
-            chatgpt_auth_storage_path: None,
-            project_id: None,
-            location: None,
-            custom_headers: None,
-            session_id_header: None,
-            client_name: None,
-            user_agent: None,
-            http_referer: None,
-            x_title: None,
-            app_categories: None,
-            decision_fallback: false,
-            allow_no_auth: false,
+            ..Self::empty(ProviderType::ChatgptResponses, model)
         }
     }
 
     /// Create a new provider config for the OpenAI Chat Completions API.
     pub fn openai_chat_completions(api_key: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
-            provider_type: ProviderType::OpenAiChatCompletions,
             api_key: Some(api_key.into()),
             base_url: Some("https://api.openai.com/v1".to_string()),
-            model: model.into(),
-            expected_account_id: None,
-            preset_driver: None,
-            credential_id: None,
-            chatgpt_auth_storage_path: None,
-            project_id: None,
-            location: None,
-            custom_headers: None,
-            session_id_header: None,
-            client_name: None,
-            user_agent: None,
-            http_referer: None,
-            x_title: None,
-            app_categories: None,
-            decision_fallback: false,
-            allow_no_auth: false,
+            ..Self::empty(ProviderType::OpenAiChatCompletions, model)
         }
     }
 
@@ -222,25 +180,9 @@ impl ProviderConfig {
         model: impl Into<String>,
     ) -> Self {
         Self {
-            provider_type: ProviderType::OpenAiChatCompletionsCompatible,
             api_key: Some(api_key.into()),
             base_url: Some("https://api.openai.com/v1".to_string()),
-            model: model.into(),
-            expected_account_id: None,
-            preset_driver: None,
-            credential_id: None,
-            chatgpt_auth_storage_path: None,
-            project_id: None,
-            location: None,
-            custom_headers: None,
-            session_id_header: None,
-            client_name: None,
-            user_agent: None,
-            http_referer: None,
-            x_title: None,
-            app_categories: None,
-            decision_fallback: false,
-            allow_no_auth: false,
+            ..Self::empty(ProviderType::OpenAiChatCompletionsCompatible, model)
         }
     }
 
@@ -258,50 +200,18 @@ impl ProviderConfig {
     /// Create a new provider config for the Anthropic Messages API.
     pub fn anthropic_messages(api_key: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
-            provider_type: ProviderType::AnthropicMessages,
             api_key: Some(api_key.into()),
             base_url: Some("https://api.anthropic.com".to_string()),
-            model: model.into(),
-            expected_account_id: None,
-            preset_driver: None,
-            credential_id: None,
-            chatgpt_auth_storage_path: None,
-            project_id: None,
-            location: None,
-            custom_headers: None,
-            session_id_header: None,
-            client_name: None,
-            user_agent: None,
-            http_referer: None,
-            x_title: None,
-            app_categories: None,
-            decision_fallback: false,
-            allow_no_auth: false,
+            ..Self::empty(ProviderType::AnthropicMessages, model)
         }
     }
 
     /// Create a new provider config for OpenRouter's SDK-backed chat adapter.
     pub fn openrouter(api_key: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
-            provider_type: ProviderType::OpenRouter,
             api_key: Some(api_key.into()),
             base_url: Some(openrouter::OPENROUTER_BASE_URL.to_string()),
-            model: model.into(),
-            expected_account_id: None,
-            preset_driver: None,
-            credential_id: None,
-            chatgpt_auth_storage_path: None,
-            project_id: None,
-            location: None,
-            custom_headers: None,
-            session_id_header: None,
-            client_name: None,
-            user_agent: None,
-            http_referer: None,
-            x_title: None,
-            app_categories: None,
-            decision_fallback: false,
-            allow_no_auth: false,
+            ..Self::empty(ProviderType::OpenRouter, model)
         }
     }
 
@@ -389,6 +299,12 @@ impl ProviderConfig {
         self
     }
 
+    /// Attach a sink notified on passive rate-limit headers and quota errors.
+    pub fn with_quota_sink(mut self, sink: QuotaSignalSink) -> Self {
+        self.quota_sink = Some(sink);
+        self
+    }
+
     /// Enable or disable opt-in generation-based uncalibrated decision fallback.
     ///
     /// For generation-only adapters (`AnthropicMessages`, `ChatgptResponses`,
@@ -447,25 +363,11 @@ impl ProviderConfig {
             _ => preset.base_url(driver).map(ToString::to_string),
         };
         Ok(Self {
-            provider_type,
             api_key,
             base_url,
-            model: model.into(),
-            expected_account_id: None,
             preset_driver: Some((preset, driver)),
-            credential_id: None,
-            chatgpt_auth_storage_path: None,
-            project_id: None,
-            location: None,
-            custom_headers: None,
             session_id_header: preset.session_id_header().map(str::to_string),
-            client_name: None,
-            user_agent: None,
-            http_referer: None,
-            x_title: None,
-            app_categories: None,
-            decision_fallback: false,
-            allow_no_auth: false,
+            ..Self::empty(provider_type, model)
         })
     }
 
@@ -571,12 +473,16 @@ fn create_adapter(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
                     && config.custom_headers.as_ref().is_none_or(|h| h.is_empty()),
                 "TypeSafe does not accept endpoint or header overrides"
             );
-            Ok(Box::new(crate::TypesafeEvaluationClient::new(
+            let mut client = crate::TypesafeEvaluationClient::new(
                 config
                     .api_key
                     .ok_or_else(|| anyhow::anyhow!("TypeSafe credential unavailable"))?,
                 config.model,
-            )?))
+            )?;
+            if let Some(sink) = config.quota_sink {
+                client = client.with_quota_sink(sink);
+            }
+            Ok(Box::new(client))
         }
         ProviderType::GoogleGeminiGenerateContent => {
             #[cfg(feature = "provider-vertex")]
@@ -610,6 +516,9 @@ fn create_adapter(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
                     )?;
                     if let Some(headers) = config.custom_headers {
                         client = client.with_headers(headers);
+                    }
+                    if let Some(sink) = config.quota_sink {
+                        client = client.with_quota_sink(sink);
                     }
                     return Ok(Box::new(client));
                 }
@@ -655,6 +564,9 @@ fn create_adapter(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
                 if let Some(headers) = config.custom_headers {
                     client = client.with_headers(headers);
                 }
+                if let Some(sink) = config.quota_sink {
+                    client = client.with_quota_sink(sink);
+                }
                 Ok(Box::new(client))
             }
             #[cfg(not(feature = "provider-vertex"))]
@@ -671,7 +583,7 @@ fn create_adapter(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
                 let base_url = config
                     .base_url
                     .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
-                let client = ChatgptResponsesClient::with_credential_id(
+                let mut client = ChatgptResponsesClient::with_credential_id(
                     &base_url,
                     &config.model,
                     config.custom_headers.unwrap_or_default(),
@@ -680,6 +592,9 @@ fn create_adapter(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
                     config.credential_id,
                 )?
                 .with_decision_fallback(config.decision_fallback);
+                if let Some(sink) = config.quota_sink {
+                    client = client.with_quota_sink(sink);
+                }
                 Ok(Box::new(client))
             }
             #[cfg(not(feature = "provider-openai"))]
@@ -711,6 +626,9 @@ fn create_adapter(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
                 if let Some(headers) = config.custom_headers {
                     client = client.with_headers(headers);
                 }
+                if let Some(sink) = config.quota_sink {
+                    client = client.with_quota_sink(sink);
+                }
                 Ok(Box::new(client))
             }
             #[cfg(not(feature = "provider-openai"))]
@@ -737,6 +655,9 @@ fn create_adapter(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
                 );
                 if let Some(headers) = config.custom_headers {
                     client = client.with_headers(headers);
+                }
+                if let Some(sink) = config.quota_sink {
+                    client = client.with_quota_sink(sink);
                 }
                 Ok(Box::new(
                     client.with_decision_fallback(config.decision_fallback),
@@ -799,6 +720,9 @@ fn create_adapter(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
                 if let Some(header) = session_id_header {
                     client = client.with_session_id_header(header);
                 }
+                if let Some(sink) = config.quota_sink {
+                    client = client.with_quota_sink(sink);
+                }
 
                 Ok(Box::new(
                     client.with_decision_fallback(config.decision_fallback),
@@ -826,12 +750,12 @@ fn create_adapter(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
                     x_title: config.x_title,
                     app_categories: config.app_categories,
                 };
-                Ok(Box::new(OpenRouterClient::with_metadata(
-                    &api_key,
-                    &base_url,
-                    &config.model,
-                    metadata,
-                )?))
+                let mut client =
+                    OpenRouterClient::with_metadata(&api_key, &base_url, &config.model, metadata)?;
+                if let Some(sink) = config.quota_sink {
+                    client = client.with_quota_sink(sink);
+                }
+                Ok(Box::new(client))
             }
             #[cfg(not(feature = "provider-openrouter"))]
             {
@@ -869,6 +793,9 @@ fn create_adapter(config: ProviderConfig) -> Result<Box<dyn LlmProvider>> {
                 }
                 if config.decision_fallback {
                     client = client.with_decision_fallback(true);
+                }
+                if let Some(sink) = config.quota_sink {
+                    client = client.with_quota_sink(sink);
                 }
 
                 Ok(Box::new(client))

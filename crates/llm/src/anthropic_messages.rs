@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use tracing::debug;
 
 use crate::message::reject_retired_message_overrides;
+use crate::quota::{QuotaSignalSink, emit_passive_quota_signal};
 use crate::{
     CalibrationKind, DecisionRequest, DecisionResponse, GenerationRequest, GenerationResponse,
     LlmProvider, ReasoningEffort, SseEventParser, StreamChunk, TokenUsage, ToolCall as LlmToolCall,
@@ -39,6 +40,7 @@ pub struct AnthropicMessagesClient {
     session_id_header: Option<HeaderName>,
     client_session_id: String,
     decision_fallback: bool,
+    quota_sink: Option<QuotaSignalSink>,
 }
 
 impl AnthropicMessagesClient {
@@ -57,7 +59,14 @@ impl AnthropicMessagesClient {
             session_id_header: None,
             client_session_id: crate::session_affinity::new_session_id(),
             decision_fallback: false,
+            quota_sink: None,
         }
+    }
+
+    /// Attach a sink notified on passive Anthropic rate-limit headers and quota errors.
+    pub fn with_quota_sink(mut self, sink: QuotaSignalSink) -> Self {
+        self.quota_sink = Some(sink);
+        self
     }
 
     /// Opt in to uncalibrated structured-generation decision fallback via
@@ -159,6 +168,12 @@ impl AnthropicMessagesClient {
             .await
             .context("Failed to send request to the Anthropic Messages API")?;
 
+        emit_passive_quota_signal(
+            self.quota_sink.as_ref(),
+            response.status().as_u16(),
+            response.headers(),
+            None,
+        );
         crate::ProviderFailure::check_response(&response)?;
 
         let result: AnthropicMessagesResponse = response
@@ -220,6 +235,12 @@ impl AnthropicMessagesClient {
             .await
             .context("Failed to send streaming request to the Anthropic Messages API")?;
 
+        emit_passive_quota_signal(
+            self.quota_sink.as_ref(),
+            response.status().as_u16(),
+            response.headers(),
+            None,
+        );
         let response = crate::ProviderFailure::check_response_with_body(response).await?;
         Ok(response)
     }

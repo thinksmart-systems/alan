@@ -319,6 +319,43 @@ async fn cancellation_drops_silent_http_body_without_a_second_attempt() {
 }
 
 #[tokio::test]
+async fn typesafe_client_emits_passive_quota_signal_on_rate_limit_headers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new().route(
+        "/v1/systemone",
+        post(|| async {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "x-ratelimit-limit-requests",
+                axum::http::HeaderValue::from_static("100"),
+            );
+            headers.insert(
+                "x-ratelimit-remaining-requests",
+                axum::http::HeaderValue::from_static("99"),
+            );
+            (StatusCode::OK, headers, Json(response()))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let signals = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = signals.clone();
+    let mut client = TypesafeEvaluationClient::new("ts-secret".into(), "jev-1.13.0".into())
+        .unwrap()
+        .with_quota_sink(Arc::new(move |signal| {
+            captured.lock().unwrap().push(signal);
+        }));
+    client.endpoint = format!("http://{addr}/v1/systemone");
+    client.evaluate_choice(request()).await.unwrap();
+    let recorded = signals.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].status, 200);
+    assert_eq!(recorded[0].headers.limit_requests, Some(100));
+    assert_eq!(recorded[0].headers.remaining_requests, Some(99));
+    server.abort();
+}
+
+#[tokio::test]
 #[ignore = "requires explicitly supplied TYPESAFE_API_KEY; one live capability probe"]
 async fn live_typesafe_choice_probe() {
     let key = std::env::var("TYPESAFE_API_KEY").expect("TYPESAFE_API_KEY required");

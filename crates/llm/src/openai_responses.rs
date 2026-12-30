@@ -117,6 +117,12 @@ impl OpenAiResponsesClient {
         self
     }
 
+    /// Attach a sink notified on passive rate-limit headers and quota errors.
+    pub fn with_quota_sink(mut self, sink: crate::quota::QuotaSignalSink) -> Self {
+        self.inner = self.inner.with_quota_sink(sink);
+        self
+    }
+
     /// Override the default decision model used for native `POST /v1/decisions`
     /// requests when `DecisionRequest::model_override` is not supplied.
     pub fn with_decision_model(mut self, model: impl Into<String>) -> Self {

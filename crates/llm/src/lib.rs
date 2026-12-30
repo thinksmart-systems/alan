@@ -145,19 +145,20 @@ pub use evaluation::{
 mod typesafe_evaluation;
 pub use typesafe_evaluation::TypesafeEvaluationClient;
 
-/// Resolve a Host-managed OpenCode bearer token, returning `None` for a missing grant.
-pub async fn resolve_opencode_oauth_access_token(
+/// Resolve a Host-managed OpenCode bearer token and optional organization ID,
+/// returning `None` for a missing grant.
+pub async fn resolve_opencode_oauth_auth_parts(
     storage_path: Option<std::path::PathBuf>,
     credential_id: &str,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<Option<(String, Option<String>)>> {
     use alan_auth::opencode::{OpenCodeAuthConfig, OpenCodeAuthError, OpenCodeAuthManager};
 
     let manager = OpenCodeAuthManager::with_credential_id(
         OpenCodeAuthConfig::with_storage_path(storage_path),
         credential_id,
     )?;
-    match manager.access_token().await {
-        Ok(token) => Ok(Some(token)),
+    match manager.auth_header_parts().await {
+        Ok(parts) => Ok(Some(parts)),
         Err(error)
             if matches!(
                 error.downcast_ref::<OpenCodeAuthError>(),
@@ -168,4 +169,16 @@ pub async fn resolve_opencode_oauth_access_token(
         }
         Err(error) => Err(error),
     }
+}
+
+/// Resolve a Host-managed OpenCode bearer token, returning `None` for a missing grant.
+pub async fn resolve_opencode_oauth_access_token(
+    storage_path: Option<std::path::PathBuf>,
+    credential_id: &str,
+) -> anyhow::Result<Option<String>> {
+    Ok(
+        resolve_opencode_oauth_auth_parts(storage_path, credential_id)
+            .await?
+            .map(|(token, _)| token),
+    )
 }

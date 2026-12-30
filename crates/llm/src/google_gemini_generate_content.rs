@@ -57,6 +57,7 @@ impl GoogleGeminiGenerateContentClient {
                 auth: AuthState::ApiKey(Arc::from(key)),
                 endpoint: Endpoint::compatible(base_url, model)?,
                 custom_headers: Vec::new(),
+                quota_sink: None,
             },
         })
     }
@@ -142,6 +143,7 @@ impl GoogleGeminiGenerateContentClient {
                 endpoint,
                 auth: auth_state,
                 custom_headers: Vec::new(),
+                quota_sink: None,
             },
         })
     }
@@ -151,6 +153,12 @@ impl GoogleGeminiGenerateContentClient {
         self.transport
             .custom_headers
             .extend(crate::custom_headers::allowed_custom_headers(headers));
+        self
+    }
+
+    /// Attach a sink notified on passive rate-limit headers and quota errors.
+    pub fn with_quota_sink(mut self, sink: crate::quota::QuotaSignalSink) -> Self {
+        self.transport.quota_sink = Some(sink);
         self
     }
 

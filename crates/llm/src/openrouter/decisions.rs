@@ -27,7 +27,26 @@ impl OpenRouterClient {
             .decisions()
             .create(&sdk_request)
             .await
-            .map_err(map_openrouter_decisions_error)?;
+            .map_err(|error| {
+                if let OpenRouterError::Api(ref context) = error
+                    && let Some(sink) = self.quota_sink.as_ref()
+                {
+                    let status = context.status.as_u16();
+                    let retry_after_secs = context.retry_after.map(|delay| delay.as_secs());
+                    if matches!(status, 402 | 429) || retry_after_secs.is_some() {
+                        sink(crate::quota::PassiveQuotaSignal {
+                            status,
+                            headers: crate::quota::RateLimitHeaders {
+                                retry_after_secs,
+                                ..crate::quota::RateLimitHeaders::default()
+                            },
+                            observed_at_unix: crate::quota::unix_timestamp(),
+                            detail_code: None,
+                        });
+                    }
+                }
+                map_openrouter_decisions_error(error)
+            })?;
         decode_openrouter_decisions_response(&request, sdk_response)
     }
 

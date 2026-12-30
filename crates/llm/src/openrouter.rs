@@ -11,6 +11,7 @@ use openrouter_rs::{
 use serde_json::Value;
 use tokio::sync::mpsc;
 
+use crate::quota::{QuotaSignalSink, emit_passive_quota_signal};
 use crate::{
     CalibrationKind, DecisionRequest, DecisionResponse, GenerationRequest, GenerationResponse,
     LlmProvider, Message, MessageRole, ProviderModel, StreamChunk, ToolCall, ToolDefinition,
@@ -41,6 +42,7 @@ pub struct OpenRouterClient {
     base_url: String,
     metadata: OpenRouterClientMetadata,
     model: String,
+    quota_sink: Option<QuotaSignalSink>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -74,7 +76,23 @@ impl OpenRouterClient {
             base_url: base_url.trim_end_matches('/').to_string(),
             metadata,
             model: model.to_string(),
+            quota_sink: None,
         })
+    }
+
+    /// Attach a sink notified on passive rate-limit headers and quota errors.
+    pub fn with_quota_sink(mut self, sink: QuotaSignalSink) -> Self {
+        self.quota_sink = Some(sink);
+        self
+    }
+
+    pub(super) fn observe_response(&self, response: &reqwest::Response) {
+        emit_passive_quota_signal(
+            self.quota_sink.as_ref(),
+            response.status().as_u16(),
+            response.headers(),
+            None,
+        );
     }
 
     async fn generate_chat(&self, request: GenerationRequest) -> Result<GenerationResponse> {
@@ -85,6 +103,7 @@ impl OpenRouterClient {
             .send()
             .await
             .context("OpenRouter chat completion request failed")?;
+        self.observe_response(&response);
         crate::ProviderFailure::check_response(&response)?;
         let bytes = response
             .bytes()
@@ -108,6 +127,7 @@ impl OpenRouterClient {
             .send()
             .await
             .context("OpenRouter stream request failed")?;
+        self.observe_response(&response);
         let response = crate::ProviderFailure::check_response_with_body(response).await?;
 
         let (tx, rx) = mpsc::channel(100);

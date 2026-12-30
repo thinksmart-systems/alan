@@ -74,6 +74,7 @@ impl OpenRouterClient {
                 .send()
                 .await
                 .context("Cannot request OpenRouter model catalog")?;
+            self.observe_response(&response);
             // Do not include a provider response body or auth material in diagnostics.
             ensure!(
                 response.status().is_success(),

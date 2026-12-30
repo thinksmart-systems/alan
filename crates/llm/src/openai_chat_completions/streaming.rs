@@ -76,6 +76,7 @@ impl OpenAiChatCompletionsClient {
             .await
             .context("Failed to send streaming request to OpenAI API")?;
 
+        self.observe_response(&response);
         let response = crate::ProviderFailure::check_response_with_body(response).await?;
 
         Ok(response)
@@ -130,6 +131,7 @@ impl OpenAiChatCompletionsClient {
             .await
             .context("Failed to send streaming request to OpenAI Responses API")?;
 
+        self.observe_response(&response);
         let response = crate::ProviderFailure::check_response_with_body(response).await?;
 
         Ok(response)
@@ -166,6 +168,7 @@ impl OpenAiChatCompletionsClient {
             .await
             .context("Failed to retrieve OpenAI Responses API stream")?;
 
+        self.observe_response(&response);
         crate::ProviderFailure::check_response(&response)?;
 
         self.consume_openai_responses_stream_response(response, tx)

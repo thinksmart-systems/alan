@@ -821,3 +821,155 @@ fn merge_passive_clears_reported_availability_when_last_passive_window_expires()
     assert!(!snapshot.is_reported());
     assert_eq!(snapshot.source, None);
 }
+
+#[test]
+fn passive_headers_parse_openai_durations_codex_and_anthropic_headers() {
+    use super::{PassiveQuotaSignal, QuotaSource};
+
+    let mut openai_headers = HeaderMap::new();
+    openai_headers.insert("x-ratelimit-limit-requests", HeaderValue::from_static("60"));
+    openai_headers.insert(
+        "x-ratelimit-remaining-requests",
+        HeaderValue::from_static("59"),
+    );
+    openai_headers.insert(
+        "x-ratelimit-reset-requests",
+        HeaderValue::from_static("6m0s"),
+    );
+    openai_headers.insert(
+        "x-ratelimit-limit-tokens",
+        HeaderValue::from_static("100000"),
+    );
+    openai_headers.insert(
+        "x-ratelimit-remaining-tokens",
+        HeaderValue::from_static("95000"),
+    );
+    openai_headers.insert("x-ratelimit-reset-tokens", HeaderValue::from_static("12ms"));
+    let parsed_openai = RateLimitHeaders::from_headers_at(&openai_headers, 1_000);
+    assert_eq!(parsed_openai.reset_requests_at_unix, Some(1_360));
+    assert_eq!(parsed_openai.reset_tokens_at_unix, Some(1_001));
+    assert_eq!(
+        parsed_openai.windows()[0].source,
+        Some(QuotaSource::PassiveHeaders)
+    );
+
+    let mut codex_headers = HeaderMap::new();
+    codex_headers.insert(
+        "x-codex-primary-used-percent",
+        HeaderValue::from_static("35"),
+    );
+    codex_headers.insert(
+        "x-codex-primary-window-minutes",
+        HeaderValue::from_static("300"),
+    );
+    codex_headers.insert(
+        "x-codex-primary-reset-at",
+        HeaderValue::from_static("1800000000"),
+    );
+    codex_headers.insert(
+        "x-codex-secondary-used-percent",
+        HeaderValue::from_static("12.5"),
+    );
+    codex_headers.insert(
+        "x-codex-secondary-window-minutes",
+        HeaderValue::from_static("10080"),
+    );
+    codex_headers.insert(
+        "x-codex-credits-balance",
+        HeaderValue::from_static("$14.25"),
+    );
+    codex_headers.insert(
+        "x-codex-credits-unlimited",
+        HeaderValue::from_static("false"),
+    );
+    let parsed_codex = RateLimitHeaders::from_headers_at(&codex_headers, 1_000);
+    assert_eq!(parsed_codex.codex_credits_balance, Some(14.25));
+    assert_eq!(parsed_codex.balance(), BalanceInfo::reported(14.25, "USD"));
+    let codex_windows = parsed_codex.windows();
+    assert_eq!(codex_windows.len(), 2);
+    assert_eq!(codex_windows[0].id, "codex_primary");
+    assert_eq!(codex_windows[0].window_secs, Some(18_000));
+    assert_eq!(codex_windows[0].remaining, Some(65.0));
+    assert_eq!(codex_windows[1].id, "codex_secondary");
+    assert_eq!(codex_windows[1].window_secs, Some(604_800));
+    assert_eq!(codex_windows[1].remaining, Some(87.5));
+
+    let mut anthropic_headers = HeaderMap::new();
+    anthropic_headers.insert(
+        "anthropic-ratelimit-requests-limit",
+        HeaderValue::from_static("50"),
+    );
+    anthropic_headers.insert(
+        "anthropic-ratelimit-requests-remaining",
+        HeaderValue::from_static("48"),
+    );
+    anthropic_headers.insert(
+        "anthropic-ratelimit-requests-reset",
+        HeaderValue::from_static("2026-04-20T12:34:56Z"),
+    );
+    anthropic_headers.insert(
+        "anthropic-ratelimit-input-tokens-limit",
+        HeaderValue::from_static("40000"),
+    );
+    anthropic_headers.insert(
+        "anthropic-ratelimit-input-tokens-remaining",
+        HeaderValue::from_static("32000"),
+    );
+    anthropic_headers.insert(
+        "anthropic-ratelimit-output-tokens-limit",
+        HeaderValue::from_static("8000"),
+    );
+    anthropic_headers.insert(
+        "anthropic-ratelimit-output-tokens-remaining",
+        HeaderValue::from_static("7500"),
+    );
+    anthropic_headers.insert(
+        "anthropic-ratelimit-unified-5h-utilization",
+        HeaderValue::from_static("0.42"),
+    );
+    anthropic_headers.insert(
+        "anthropic-ratelimit-unified-5h-reset",
+        HeaderValue::from_static("1800000000"),
+    );
+    anthropic_headers.insert(
+        "anthropic-ratelimit-unified-5h-status",
+        HeaderValue::from_static("rejected"),
+    );
+    anthropic_headers.insert(
+        "anthropic-ratelimit-unified-7d-utilization",
+        HeaderValue::from_static("0.20"),
+    );
+    let parsed_anthropic = RateLimitHeaders::from_headers_at(&anthropic_headers, 1_000);
+    let windows = parsed_anthropic.windows();
+    assert_eq!(windows.len(), 5);
+    let unified_5h = windows
+        .iter()
+        .find(|w| w.id == "anthropic_5h")
+        .expect("5h window");
+    assert_eq!(unified_5h.unit, QuotaUnit::Percent);
+    assert_eq!(unified_5h.used, Some(42.0));
+    assert_eq!(unified_5h.remaining, Some(58.0));
+    assert_eq!(unified_5h.window_secs, Some(18_000));
+    assert_eq!(unified_5h.resets_at_unix, Some(1_800_000_000));
+
+    let signal = PassiveQuotaSignal {
+        status: 429,
+        headers: parsed_anthropic,
+        observed_at_unix: 1_500,
+        detail_code: None,
+    };
+    let snap = signal.to_snapshot(ProviderPreset::OpenAi);
+    assert_eq!(snap.availability, QuotaAvailability::Reported);
+    assert_eq!(snap.source, Some(QuotaSource::PassiveHeaders));
+    assert_eq!(snap.meta.as_ref().and_then(|m| m.is_available), Some(false));
+
+    let empty_signal = PassiveQuotaSignal {
+        status: 429,
+        headers: RateLimitHeaders::default(),
+        observed_at_unix: 1_600,
+        detail_code: None,
+    };
+    let empty_snap = empty_signal.to_snapshot(ProviderPreset::OpenAi);
+    assert_eq!(empty_snap.availability, QuotaAvailability::Unknown);
+    assert_eq!(empty_snap.source, None);
+}
