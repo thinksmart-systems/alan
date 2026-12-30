@@ -231,11 +231,29 @@ async function check(home, port) {
     const submit = async (prompt) =>
       (await call("submit", { ...key, intent: "command", prompt })).submission_id;
     async function action(sid) {
-      const v = await call("wait", { ...key, timeout_ms: 10000 });
-      assert.equal(v.submission_id, sid);
-      assert(v.actions.filter((a) => a.name === "bash").every((a) => a.call_id === sid));
+      let v = await call("wait", { ...key, timeout_ms: 10000 });
+      if (process.platform !== "darwin" && v.status === "yield") {
+        // Non-Seatbelt OS backends safely degrade opaque bash commands to human confirmation.
+        assert.equal(v.pending_yields?.length, 1, JSON.stringify(v));
+        const [req] = v.pending_yields;
+        assert.equal(req.kind, "tool_escalation_confirmation", JSON.stringify(v));
+        assert(Array.isArray(req.options) && req.options.includes("approve"), JSON.stringify(v));
+        const approved = await call("respond_yield", {
+          ...key,
+          request_id: req.request_id,
+          response: "approve",
+        });
+        assert(!approved.isError, JSON.stringify(approved));
+        v = await call("wait", { ...key, timeout_ms: 10000 });
+      }
+      assert.equal(v.submission_id, sid, JSON.stringify(v));
+      assert(
+        v.actions.filter((a) => a.name === "bash").every((a) => a.call_id === sid),
+        JSON.stringify(v),
+      );
       const a = v.actions.find((a) => a.call_id === sid);
-      assert.equal(v.isError, a.status !== "completed");
+      assert(a, JSON.stringify(v));
+      assert.equal(v.isError, a.status !== "completed", JSON.stringify(v));
       return a;
     }
     const refused = await action(await submit("printf denied > blocked"));
