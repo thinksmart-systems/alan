@@ -466,7 +466,12 @@ pub(super) fn render(store: Store) -> impl IntoElement {
                                 .unwrap_or_default()
                         })
                     })
-                    .test_id("alan.chat.decisions")
+                    // A harness dispatches directly, bypassing the reader's pointer mask.
+                    .test_id(if store.desktop.reading_tile.is_some() {
+                        "alan.chat.decisions.preview"
+                    } else {
+                        "alan.chat.decisions"
+                    })
                     .child(status_dot(6., ink::wait))
                     .child(
                         small(move || {
