@@ -132,6 +132,7 @@ pub enum Command {
 
     ToggleDesktop,
     AgentsMonitor,
+    InspectOrder,
     Quartermaster,
     Memory,
     OpenProject,
@@ -187,6 +188,11 @@ pub fn items(store: Store) -> Vec<Item> {
             label: "Agents monitor".into(),
             hint: "Live overview".into(),
             command: Command::AgentsMonitor,
+        },
+        Item {
+            label: "Inspect monitor order".into(),
+            hint: "Compare or change priority".into(),
+            command: Command::InspectOrder,
         },
         Item {
             label: "Quartermaster".into(),
@@ -565,6 +571,7 @@ pub(crate) fn run(store: Store, command: &Command) {
         Command::NewAgent => store.delegate(),
         Command::ToggleDesktop => store.toggle_desktop(),
         Command::AgentsMonitor => store.open_agents_monitor(),
+        Command::InspectOrder => store.inspect_monitor_order(),
         Command::Quartermaster => store.open_quartermaster(),
         Command::Memory => store.open_memory(),
         Command::OpenProject => {

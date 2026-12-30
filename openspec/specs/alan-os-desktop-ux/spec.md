@@ -357,7 +357,7 @@ The desktop SHALL let the user select visible views and interior spaces on a rea
 
 #### Scenario: Quote a passage from a previously unregistered tile
 
-- **WHEN** a user selects ordinary selectable text and chooses Reference in Alan from the native selection menu
+- **WHEN** a user selects ordinary selectable text and chooses Add selection to message… from the native selection menu
 - **THEN** the desktop previews just the selected text, its available UTF-16 start, tile and build context
 - **AND** the user can widen the selection to its visible containing tile without sending the excerpt
 - **AND** empty, unsettled or oversized selections cannot replace the reviewed text with a guess

@@ -68,6 +68,37 @@ impl Recipient {
             }
         }
     }
+    // Read the same editor for the local preview and attachment. The preview
+    // is never appended to a choice or to the model's selection data.
+    fn message(&self, store: Store) -> (String, String) {
+        match self {
+            Self::Live(_) => (canvas::live_scope_key(store), store.draft.get_untracked()),
+            Self::Draft(id, _) => (
+                canvas::draft_scope_key(*id),
+                store
+                    .desktop
+                    .blank_text
+                    .with_untracked(|m| m.get(id).cloned().unwrap_or_default()),
+            ),
+        }
+    }
+
+    fn message_preview(&self, store: Store) -> (String, String) {
+        let chat = match self {
+            Self::Live(d) => surface::topic(store, &Target::Agent(d.boot.clone(), d.agent.clone())),
+            Self::Draft(_, env) => format!("New chat · {}", super::blank::label(store, env)),
+        };
+        let text = crate::state::preview(&self.message(store).1, 68);
+        if text.is_empty() {
+            (
+                format!("Next message in {chat}"),
+                "You can type your message after adding this.".into(),
+            )
+        } else {
+            (format!("Message in {chat}"), format!("“{text}”"))
+        }
+    }
+
     pub(crate) fn label(&self) -> String {
         match self {
             Self::Live(d) => format!("{} · {} · {}", d.label, d.agent, d.boot),
@@ -80,7 +111,7 @@ impl Recipient {
                     Environment::Home(pin) => format!("Scratch · {}", placement(pin)),
                     Environment::Project(key, pin) => format!("Project {key} · {}", placement(pin)),
                 };
-                format!("New chat · draft {id} · {destination}")
+                format!("New chat · window {id} · {destination}")
             }
         }
     }
@@ -214,7 +245,7 @@ pub(crate) fn shield(store: Store, v: View) -> View {
         .accessibility_elements_hidden(blocked)
 }
 
-fn open(store: Store) {
+pub(crate) fn open(store: Store) {
     if store.desktop_shortcuts_blocked() {
         return;
     }
@@ -226,7 +257,7 @@ fn review(store: Store, choices: Vec<Choice>) {
     let d = store.desktop;
     let Some(recipient) = Recipient::current(store) else {
         store.toast.set(Some((
-            "Select a connected chat or new draft first.".into(),
+            "Open a chat or start a new one first.".into(),
             false,
         )));
         return;
@@ -234,7 +265,7 @@ fn review(store: Store, choices: Vec<Choice>) {
     if choices.is_empty() {
         store
             .toast
-            .set(Some(("No visible layout to reference.".into(), false)));
+            .set(Some(("Open a window to select something.".into(), false)));
         return;
     }
     d.point.set(Some(Picker {
@@ -290,20 +321,13 @@ fn attach_reviewed(store: Store, index: usize, note: &str) {
         d.point.set(None);
         store
             .toast
-            .set(Some(("Destination changed. Select again.".into(), false)));
+            .set(Some(("The chat changed. Select again.".into(), false)));
         return;
     }
-    let (scope, raw) = match picker.recipient {
-        Recipient::Live(_) => (canvas::live_scope_key(store), store.draft.get_untracked()),
-        Recipient::Draft(id, _) => (
-            canvas::draft_scope_key(id),
-            d.blank_text
-                .with_untracked(|m| m.get(&id).cloned().unwrap_or_default()),
-        ),
-    };
+    let (scope, raw) = picker.recipient.message(store);
     if crate::canvas::is_composer_command(&raw) {
         store.toast.set(Some((
-            "Use a chat draft to attach a reference.".into(),
+            "Finish the command before adding a selection.".into(),
             false,
         )));
         d.point.set(None);
@@ -324,19 +348,11 @@ fn attach_reviewed(store: Store, index: usize, note: &str) {
         d.point.set(None);
     }
     let message = match attached {
-        Ok(true) => ("View attached to draft".into(), true),
+        Ok(true) => ("Added to your message".into(), true),
         Ok(false) => ("Already attached".into(), false),
         Err(message) => (message, false),
     };
     store.toast.set(Some(message));
-}
-
-pub(super) fn trigger(store: Store) -> View {
-    button("Reference", Tone::Quiet, move || open(store))
-        .accessible(true)
-        .role(AccessibilityRole::Button)
-        .label("Reference a visible view or gap")
-        .tooltip(super::hint("Reference a view or gap in your draft"))
 }
 
 // Mirror the clipped layout. Only the preview changes on a press. Even
@@ -416,6 +432,7 @@ fn panel_for(store: Store, owner: nsh_core::element::ElementRef) -> impl IntoEle
                 .map(|c| c.title.to_lowercase())
                 .collect::<Vec<_>>();
             let recipient = snapshot.recipient.label();
+            let (chat, message) = snapshot.recipient.message_preview(store);
             let mut items = column().gap(px(4.));
             for (index, choice) in snapshot.choices.iter().enumerate() {
                 let title = choice.title.clone();
@@ -454,7 +471,7 @@ fn panel_for(store: Store, owner: nsh_core::element::ElementRef) -> impl IntoEle
             };
             let field = input()
                 .auto_focus(true)
-                .placeholder("Find a reference · ↑ ↓ to choose · Enter to attach · Esc")
+                .placeholder("Find a view · ↑ ↓ to choose · Enter to add · Esc to cancel")
                 .on_change(move |query: &str| {
                     let q = query.trim().to_lowercase();
                     selected.set(
@@ -465,7 +482,7 @@ fn panel_for(store: Store, owner: nsh_core::element::ElementRef) -> impl IntoEle
                     );
                 })
                 .accessible(true)
-                .label("Choose a reference with up and down arrows")
+                .label("Use the up and down arrows to choose an item")
                 .on_key_press(move |key: &str| {
                     if let Some(i) =
                         crate::palette::move_highlight_index(selected.get_untracked(), count, key)
@@ -485,8 +502,9 @@ fn panel_for(store: Store, owner: nsh_core::element::ElementRef) -> impl IntoEle
                 .max_h_full()
                 .gap(px(7.))
                 .p(px(14.))
-                .child(body("Reference visible work"))
-                .child(caption(format!("Frozen selection · To {recipient}")))
+                .child(body(chat).truncate())
+                .child(small(message).truncate())
+                .child(caption("This won’t send your message."))
                 .child(map)
                 .child(field)
                 .child(scroll().max_h(px(112.)).child(items))
@@ -498,27 +516,30 @@ fn panel_for(store: Store, owner: nsh_core::element::ElementRef) -> impl IntoEle
                 .child(when(
                     move || describe && selected.get() == 0,
                     move || {
-                        input()
+                        column().gap(px(4.))
+                            .child(small("This adds the location and size. No screenshot will be sent."))
+                            .child(input()
                             .value(move || note.get())
-                            .placeholder("Geometry only · optionally describe what you see")
+                            .placeholder("Describe what’s here (optional)")
                             .accessible(true)
-                            .label("Describe this region for the Agent")
-                            .on_change(move |v: &str| note.set(v.to_owned()))
+                            .label("Describe the selected area")
+                            .on_change(move |v: &str| note.set(v.to_owned())))
                     },
                 ))
                 .child(small(
-                    "Shared with this Agent and model on send · stays in chat history",
+                    "When you send, the agent and model receive the selection. It stays in this chat’s history.",
                 ))
-                .child(small("Automatic shared memory pauses for this chat."))
+                .child(small("Automatic updates to shared memory pause for this chat."))
+                .child(caption(recipient).selectable(true))
                 .child(mono_small(preview).selectable(true));
             let dialog = dialog.child(scroll().max_h(px(245.)).child(details)).child(
                 row()
                     .gap(px(8.))
-                    .child(button("Point or drag…", Tone::Quiet, move || {
+                    .child(button("Select an area…", Tone::Quiet, move || {
                         region::begin(store)
                     }))
                     .child(button("Cancel", Tone::Plain, move || picker.set(None)))
-                    .child(button("Attach", Tone::Primary, move || {
+                    .child(button("Add to message", Tone::Primary, move || {
                         attach_reviewed(store, selected.get_untracked(), &note.get_untracked())
                     })),
             );

@@ -36,7 +36,7 @@ pub(in crate::desktop) fn area(store: Store, id: Id, content: View) -> View {
                 excerpt(id, event.start, &event.text)
             });
         })
-        .selection_menu(vec![MenuItem::new("Reference in Alan…").on_select(
+        .selection_menu(vec![MenuItem::new("Add selection to message…").on_select(
             move || {
                 let Some(choice) = pending.replace(None) else {
                     store.toast.set(Some((

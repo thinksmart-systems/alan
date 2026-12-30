@@ -119,7 +119,7 @@ pub(super) fn persist(
             !store
                 .desktop
                 .monitor_order
-                .with_untracked(|v| v.as_ref() == Some(s))
+                .with_untracked(|v| v.as_ref().and_then(OrderPanel::inspection) == Some(s))
                 || !untracked(|| s.current(&entries(store)))
         })
     {

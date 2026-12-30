@@ -3,7 +3,6 @@ use crate::state::Store;
 use crate::{
     components::*,
     desktop::{
-        Desktop,
         agents_monitor::{AgentEntry, ORDER_PATH, ORDER_REVISION, ORDER_SOURCE},
         hint,
     },
@@ -53,80 +52,105 @@ impl OrderInspection {
                     .is_none_or(|b| position(rows, b).is_some_and(|j| i < j))
             })
     }
+}
 
-    pub(super) fn choosing(&self, rows: &[AgentEntry]) -> bool {
-        self.second.is_none() && self.current(rows)
-    }
+#[derive(Clone, PartialEq)]
+pub(crate) enum OrderPanel {
+    Select,
+    Review(Box<OrderInspection>),
+}
 
-    fn compare(&mut self, rows: &[AgentEntry], picked: usize) {
-        let Some(i) = position(rows, &self.first) else {
-            return;
-        };
-        if self.second.is_none() && i != picked {
-            self.frame = modify::capture(rows);
-            self.first = rows[i.min(picked)].clone();
-            self.second = Some(rows[i.max(picked)].clone());
+impl OrderPanel {
+    fn inspection(&self) -> Option<&OrderInspection> {
+        match self {
+            Self::Select => None,
+            Self::Review(snapshot) => Some(snapshot),
         }
     }
 }
 
-pub(super) fn pick(
-    d: Desktop,
-    rows: Memo<Vec<AgentEntry>>,
-    entry: &AgentEntry,
-    choosing: Memo<bool>,
-) -> View {
-    let detail = d.monitor_order;
-    let saved = entry.clone();
-    let label = format!(
-        "Inspect order of {} {}",
-        entry.instance_label, entry.agent_path
-    );
-    let button = button_sized(
-        move || {
-            if detail.with(Option::is_some) {
-                "Pick"
-            } else {
-                "Why?"
+impl Store {
+    pub(crate) fn inspect_monitor_order(&self) {
+        self.open_agents_monitor();
+        self.desktop.monitor_order.set(Some(OrderPanel::Select));
+    }
+}
+
+// Only the explicit command creates a selector. Ordinary Monitor rows retain
+// their existing navigation and never enter a second input mode.
+fn selector(store: Store, rows: Memo<Vec<AgentEntry>>, first: Option<OrderInspection>) -> View {
+    let detail = store.desktop.monitor_order;
+    view().child(dynamic(move || {
+        let entries = rows.get();
+        let mut options = column().gap(px(3.));
+        if let Some(saved) = &first
+            && (!saved.current(&entries) || entries.len() < 2)
+        {
+            return view();
+        }
+        let selected = first.as_ref().and_then(|s| position(&entries, &s.first));
+        for (index, entry) in entries.iter().enumerate() {
+            if selected == Some(index) {
+                continue;
             }
-        },
-        Tone::Quiet,
-        BtnSize::Xs,
-        move || {
-            rows.with_untracked(|live| {
-                let Some(index) = position(live, &saved) else {
-                    return;
-                };
-                detail.update(|saved| match saved {
-                    Some(pair) => pair.compare(live, index),
-                    None => {
-                        *saved = Some(OrderInspection {
-                            first: live[index].clone(),
-                            second: None,
-                            frame: modify::capture(live),
-                        })
-                    }
-                });
-            });
-        },
-    )
-    .accessible(true)
-    .role(AccessibilityRole::Button)
-    .label(label)
-    .tooltip(hint("Inspect this row or compare two Agents"));
-    let boot = entry.instance_key.clone();
-    let path = entry.agent_path.clone();
-    view().child(when(
-        move || {
-            choosing.get()
-                && detail.with(|saved| {
-                    saved.as_ref().is_none_or(|pair| {
-                        pair.first.instance_key != boot || pair.first.agent_path != path
+            let saved = entry.clone();
+            let label = format!(
+                "{} · {} · {}",
+                entry.display_title(),
+                entry.short_id,
+                entry.agent_path
+            );
+            let choose = move || {
+                rows.with_untracked(|live| {
+                    let Some(i) = position(live, &saved) else {
+                        return;
+                    };
+                    detail.update(|state| match state {
+                        Some(OrderPanel::Select) => {
+                            *state = Some(OrderPanel::Review(Box::new(OrderInspection {
+                                first: live[i].clone(),
+                                second: None,
+                                frame: modify::capture(live),
+                            })));
+                        }
+                        Some(OrderPanel::Review(pair))
+                            if pair.second.is_none()
+                                && pair.current(live)
+                                && let Some(j) = position(live, &pair.first)
+                                && i != j =>
+                        {
+                            pair.first = live[i.min(j)].clone();
+                            pair.second = Some(live[i.max(j)].clone());
+                        }
+                        _ => {}
                     })
                 })
-        },
-        move || button.clone(),
-    ))
+            };
+            options = options.child(
+                row()
+                    .items_center()
+                    .gap(px(5.))
+                    .cursor_pointer()
+                    .accessible(true)
+                    .role(AccessibilityRole::Button)
+                    .label(label.clone())
+                    .on_press(choose)
+                    .child(small(format!("Position {}", index + 1)))
+                    .child(small(label).truncate()),
+            );
+        }
+        let title = if entries.is_empty() {
+            "No Agents to inspect"
+        } else if first.is_some() {
+            "Compare with"
+        } else {
+            "Select an Agent to inspect"
+        };
+        column()
+            .gap(px(3.))
+            .child(caption(title))
+            .child(scroll().max_h(px(108.)).child(options))
+    }))
 }
 
 fn facts(row: &AgentEntry) -> View {
@@ -183,15 +207,26 @@ fn definition() -> View {
 pub(super) fn panel(store: Store, rows: Memo<Vec<AgentEntry>>) -> View {
     let detail = store.desktop.monitor_order;
     view().child(dynamic(move || {
-        let Some(snapshot) = detail.get() else {
+        let Some(panel) = detail.get() else {
             return view();
         };
+        let OrderPanel::Review(snapshot) = panel else {
+            return column()
+                .p(px(8.))
+                .gap(px(4.))
+                .child(selector(store, rows, None))
+                .child(button_sized(
+                    "Cancel",
+                    Tone::Plain,
+                    BtnSize::Xs,
+                    move || detail.set(None),
+                ));
+        };
+        let snapshot = *snapshot;
         let title = snapshot
             .second
             .as_ref()
-            .map_or("Order · pick to compare", |b| {
-                snapshot.first.order_against(b).1
-            });
+            .map_or("Monitor order", |b| snapshot.first.order_against(b).1);
         let page = signal(Page::Summary);
         let coverage = if snapshot.first.effects.is_none()
             || snapshot
@@ -209,6 +244,8 @@ pub(super) fn panel(store: Store, rows: Memo<Vec<AgentEntry>>) -> View {
         let mut summary = column().gap(px(5.)).child(facts(&snapshot.first));
         if let Some(second) = &snapshot.second {
             summary = summary.child(facts(second));
+        } else {
+            summary = summary.child(selector(store, rows, Some(snapshot.clone())));
         }
         let build = provenance();
         let summary = summary

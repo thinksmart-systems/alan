@@ -379,10 +379,9 @@ fn ask_pill_view(
                 .accessible(true)
                 .role(AccessibilityRole::Button)
                 .label(move || floating_ask_label(label_range().as_deref()))
-                .tooltip(crate::desktop::hint(chrome.hint_with_shortcut(
-                    "Add reference to the original draft",
-                    shortcut,
-                )))
+                .tooltip(crate::desktop::hint(
+                    chrome.hint_with_shortcut("Add path to original message", shortcut),
+                ))
                 .on_press(move || {
                     activate_files_tile(store, &ask_key);
                     picker.open.set(false);
@@ -545,10 +544,9 @@ fn status_footer_bar(
                         .accessible(true)
                         .role(AccessibilityRole::Button)
                         .label(move || floating_ask_label(label_range().as_deref()))
-                        .tooltip(crate::desktop::hint(chrome.hint_with_shortcut(
-                            "Add reference to the original draft",
-                            shortcut,
-                        )))
+                        .tooltip(crate::desktop::hint(
+                            chrome.hint_with_shortcut("Add path to original message", shortcut),
+                        ))
                         .on_press(move || {
                             activate_files_tile(store, &ask_key);
                             picker.open.set(false);
@@ -907,7 +905,7 @@ pub(super) fn error_with_lines(store: Store, key: String, seq: u64) -> View {
                 .gap(px(8.))
                 .child(body("Preview unavailable in this window"))
                 .child(small(
-                    "Ask Alan adds only the reported path and line to a draft. Access is checked again for the selected chat.",
+                    "Only the path and line number are added to your message. Access is checked again for the selected chat.",
                 ))
                 .child(
                     row()

@@ -56,7 +56,7 @@ pub(super) fn destinations_for_key(
             .px(px(10.))
             .py(px(7.))
             .gap(px(4.))
-            .child(group_label("Add reference to draft"))
+            .child(group_label("Choose a chat for this file path"))
             .child(
                 mono_small(move || {
                     store.desktop.pages.with(|m| {
@@ -99,7 +99,7 @@ pub(super) fn destinations_for_key(
                     } else {
                         e.title
                     };
-                    let item_label = format!("Add reference to {name}");
+                    let item_label = format!("Add file path to a message in {name}");
                     row_item()
                         .accessible(true)
                         .role(AccessibilityRole::Button)
@@ -137,7 +137,7 @@ pub(super) fn destinations_for_key(
             .child(body("+").w(px(12.)).text_color(ink::accent))
             .child(body("New conversation").text_color(ink::accent))
             .child(view().flex_1())
-            .child(small("Reference only").text_color(ink::muted)),
+            .child(small("Path only").text_color(ink::muted)),
     )
 }
 
@@ -201,7 +201,7 @@ impl Store {
         };
         if !instance(*self, key).is_some_and(|i| i.link == Link::Live) {
             self.toast
-                .set(Some(("Reconnect before adding a reference".into(), false)));
+                .set(Some(("Reconnect before adding a file path".into(), false)));
             return;
         }
         let Some(target) = target else {
@@ -243,7 +243,8 @@ impl Store {
             }
             if !eligible.contains(&agent) || store.live_agent(&key, &agent).is_none() {
                 store.toast.set(Some((
-                    "Can’t add reference · chat closed or file no longer mounted".into(),
+                    "Can’t add this path. The chat closed or the file is no longer available."
+                        .into(),
                     false,
                 )));
                 return;
@@ -263,7 +264,7 @@ impl Store {
         };
         if crate::canvas::is_composer_command(&draft) {
             self.toast.set(Some((
-                "Finish the command before adding a file reference".into(),
+                "Finish the command before adding a file path".into(),
                 false,
             )));
             return;

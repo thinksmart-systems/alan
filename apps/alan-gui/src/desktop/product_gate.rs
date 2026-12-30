@@ -287,6 +287,22 @@ fn project_attention_expands_read_only_and_drops_previous_project_details() {
     assert!(intents.try_recv().is_err());
 }
 
+fn select_order(h: &mut nsh_ui_sdk::AgentCoreHarness, store: Store, positions: &[usize]) {
+    h.with_agent(move |_| {
+        let commands =
+            crate::palette::filter(crate::palette::items(store), "inspect monitor order");
+        let command = commands
+            .iter()
+            .find(|c| c.label == "Inspect monitor order")
+            .unwrap_or_else(|| panic!("missing Inspect monitor order in Quick Open"));
+        crate::palette::run(store, &command.command);
+    });
+    h.core_mut().remount();
+    for position in positions {
+        super::tests::press_text(h, &format!("Position {position}"), 0, 1);
+    }
+}
+
 pub(super) fn inspect_order(instances: Vec<Instance>, reason: &str, expected: [&str; 2]) {
     let live = reason == "Agent path in text order";
     let original_label = instances[0].project_name.clone();
@@ -317,8 +333,9 @@ pub(super) fn inspect_order(instances: Vec<Instance>, reason: &str, expected: [&
             )
         });
     h.core_mut().host_event("inspect", &serde_json::Value::Null);
-    super::tests::press_text(&mut h, "Why?", 1, 1);
-    super::tests::press_text(&mut h, "Pick", 0, 1);
+    let normal = panel_text(&mut h, panel);
+    assert!(!normal.contains("Why?") && !normal.contains("Select an Agent to inspect"));
+    select_order(&mut h, store, &[2, 1]);
     let rendered = |h: &mut nsh_ui_sdk::AgentCoreHarness| panel_text(h, panel);
     let press = find_press(&mut h, "Definition", 0);
     let before = rendered(&mut h);
@@ -362,10 +379,10 @@ pub(super) fn inspect_order(instances: Vec<Instance>, reason: &str, expected: [&
     let ask = find_press(&mut h, "Ask Alan", 0);
     assert_eq!(rendered(&mut h), before);
     ask(&mut h);
-    let press = find_press(&mut h, "Attach to draft", 0);
+    let press = find_press(&mut h, "Add to message", 0);
     let preview = rendered(&mut h);
     assert!(preview.contains(&format!("boot {original}")));
-    assert!(preview.contains("Attach to draft"));
+    assert!(preview.contains("Add to message"));
     assert!(intents.try_recv().is_err());
     press(&mut h);
     let attached = format!("agent:{original}:{agent}");
@@ -538,10 +555,9 @@ fn inspect_reference_pins_destination_and_the_original_inputs_until_send() {
     h.core_mut().host_event("inspect", &serde_json::Value::Null);
     let press =
         |h: &mut nsh_ui_sdk::AgentCoreHarness, text| super::tests::press_text(h, text, 0, 1);
-    press(&mut h, "Why?");
-    press(&mut h, "Pick");
+    select_order(&mut h, store, &[1, 2]);
     press(&mut h, "Ask Alan");
-    let attach = find_press(&mut h, "Attach to draft", 0);
+    let attach = find_press(&mut h, "Add to message", 0);
     h.with_agent(move |_| store.focus.set(Some("second".into())));
     attach(&mut h);
     let retry = find_press(&mut h, "Ask Alan", 0);
@@ -557,7 +573,7 @@ fn inspect_reference_pins_destination_and_the_original_inputs_until_send() {
             .update(|rows| rows[1].project_name = Some("Changed".into()));
     });
     retry(&mut h);
-    press(&mut h, "Attach to draft");
+    press(&mut h, "Add to message");
     h.with_agent(move |_| assert!(store.exit_monitor()));
     assert!(intents.try_recv().is_err());
     h.with_agent(move |_| store.submit(false));
@@ -640,7 +656,8 @@ fn inspect_one_row_attaches_only_that_selection_without_a_comparison() {
         (show_monitor(store), (store, store.record_intents()))
     });
     h.core_mut().host_event("inspect", &serde_json::Value::Null);
-    for label in ["Why?", "Ask Alan", "Attach to draft"] {
+    select_order(&mut h, store, &[1]);
+    for label in ["Ask Alan", "Add to message"] {
         super::tests::press_text(&mut h, label, 0, 1);
     }
     h.with_agent(move |_| {
@@ -724,8 +741,7 @@ fn inspect_modify_trial_preserves_decisions_and_restores_the_local_order() {
         })
     };
     let start = Instant::now();
-    press(&mut h, "Why?");
-    press(&mut h, "Pick");
+    select_order(&mut h, store, &[1, 2]);
     press(&mut h, "Try order");
     let edit = find_press(&mut h, "Try built-in", 0);
     let first = start.elapsed();
