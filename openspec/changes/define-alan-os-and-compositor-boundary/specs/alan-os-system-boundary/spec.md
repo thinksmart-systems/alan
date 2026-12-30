@@ -101,13 +101,24 @@ packages.
 
 #### Scenario: Default AlanOS Workstation mount uses structural allowlisting
 - **WHEN** `alan-os-desktop` boots a fresh user profile with default settings
-- **THEN** `Host Store/workstation.toml` narrows `/mnt/workstation` to an
-  allowlisted workspace directory (`~/Projects` under the current single-root
-  `crates/os-host` contract, with `~/Documents` and `~/Notes` pre-created for
-  explicit grants until multi-root `workstation.toml` lands in task 2.3)
-  rather than defaulting to all of `$HOME`
+- **THEN** `Host Store/workstation.toml` sets
+  `allowed_subpaths = ["Projects", "Documents", "Notes"]` so `/mnt/workstation`
+  and OS sandbox tool mounts expose only `~/Projects`, `~/Documents`, and
+  `~/Notes` rather than all of `$HOME`
 - **AND** expanding `/mnt/workstation` to `$HOME` keeps the full Linux Layer 1
   Secret Guard exclusions active
+
+#### Scenario: OS substrate and atomic update/rollback verify end-to-end
+- **WHEN** AlanOS images are built from `Containerfile` and deployed onto Btrfs
+  storage via `bootc`
+- **THEN** `usr/lib/bootc/kargs.d/10-alan-os-security.toml` keeps Landlock ABI
+  v4+ active, `sysusers.d/alan-os.conf` grants `m alan kvm` alongside `libkrun`
+  and `libkrunfw`, `storage-layout.toml` defines shared-superblock Btrfs
+  subvolumes (`@`, `@home`, `@var-lib-alan`) for `FICLONE` and LUKS2 with a
+  mandatory `systemd-recovery` keyslot
+- **AND** `verify-bootc-update-rollback.sh` confirms atomic `bootc switch`
+  advances the booted OCI digest while preserving the rollback slot, and
+  `bootc rollback` restores the exact previous booted digest across reboots
 
 #### Scenario: Shared assembly reuses manifests and preserves Asahi boot stack without baking keys
 - **WHEN** `assemble-alan-os.sh` runs in `--mode image` from `Containerfile`

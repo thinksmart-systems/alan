@@ -1,0 +1,40 @@
+# Declarative AlanOS disk, Btrfs CoW, and LUKS2 encryption layout (ADR-0076).
+#
+# Single Btrfs volume with subvolumes `@`, `@home`, and `@var-lib-alan` shares one
+# filesystem superblock so zero-copy `FICLONE` reflinks succeed across user
+# projects and AlanOS CoW Workstream staging areas while preserving `compress=zstd:1`
+# and `noatime`.
+#
+# Disk encryption uses LUKS2 with a mandatory emergency recovery keyslot
+# (`systemd-cryptenroll --recovery-key`). Hosts with TPM2 add PCR 7 auto-unlock
+# (`--tpm2-device=auto --tpm2-pcrs=7`); No-TPM2 hosts (such as Apple Silicon M1 Pro
+# running Fedora Asahi Minimal) retain interactive LUKS2 passphrase + recovery slot.
+
+schema_version = 1
+
+[filesystem]
+filesystem = "btrfs"
+mount_options = ["compress=zstd:1", "noatime"]
+require_ficlone = true
+shared_superblock_subvolumes = true
+
+[[filesystem.subvolumes]]
+name = "@"
+mountpoint = "/"
+
+[[filesystem.subvolumes]]
+name = "@home"
+mountpoint = "/home"
+
+[[filesystem.subvolumes]]
+name = "@var-lib-alan"
+mountpoint = "/var/lib/alan"
+
+[encryption]
+format = "luks2"
+luks_version = 2
+cipher = "aes-xts-plain64"
+key_size_bits = 512
+require_recovery_keyslot = true
+tpm2_pcrs = [7]
+no_tpm2_fallback = "passphrase_plus_recovery_keyslot"

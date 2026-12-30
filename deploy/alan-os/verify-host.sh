@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Read-only AlanOS host and staged-rootfs verification harness (ADR-0076).
+# Read-only AlanOS host, container-image, and staged-rootfs verification harness (ADR-0076).
 #
 # Checks:
-#   - SKU unit files, enablement, and /mnt/workstation allowlist defaults
+#   - SKU unit files, enablement, and multi-root /mnt/workstation allowlist defaults
+#   - OS substrate configs (bootc Landlock kargs, sysusers kvm group, Btrfs/LUKS2 layout)
 #   - Zero baked static secrets.key in --mode image roots
 #   - TPM2 vs No-TPM2 credential posture (including `alan doctor --json` when runnable)
+#   - Optional LUKS2 header + recovery keyslot + TPM2 token check (`--luks-device`)
 #   - Btrfs FICLONE, /dev/kvm, and Landlock ABI v4+ (on live Linux hosts)
 #   - /mnt/sys/* socket and Host-private state directory permissions (0700/0600)
 #   - Optional 16K-page M1 Pro hardware checks (`--check-16k-pages`):
@@ -17,8 +19,13 @@ set -euo pipefail
 #   verify-host.sh \
 #     [--expect-sku workstation|desktop] \
 #     [--allow-no-tpm2] \
+#     [--allow-no-kvm] \
+#     [--image-check] \
 #     [--check-16k-pages] \
 #     [--root <dir>] \
+#     [--btrfs-probe-dir <dir>] \
+#     [--luks-device <path>] \
+#     [--cryptsetup-bin <path>] \
 #     [--alan-bin <path>] \
 #     [--sysfs-dir <dir>] \
 #     [--user-credential-env <path>] \
@@ -26,15 +33,20 @@ set -euo pipefail
 
 EXPECT_SKU=""
 ALLOW_NO_TPM2=0
+ALLOW_NO_KVM=0
+IMAGE_CHECK=0
 CHECK_16K_PAGES=0
 ROOT_DIR=""
+BTRFS_PROBE_DIR=""
+LUKS_DEVICE=""
+CRYPTSETUP_BIN=""
 ALAN_BIN=""
 SYSFS_DIR=""
 USER_CREDENTIAL_ENV=""
 JSON_OUT=0
 
 usage() {
-  sed -n '3,27p' "$0"
+  sed -n '3,32p' "$0"
 }
 
 die() {
@@ -164,12 +176,32 @@ while [[ $# -gt 0 ]]; do
       ALLOW_NO_TPM2=1
       shift
       ;;
+    --allow-no-kvm)
+      ALLOW_NO_KVM=1
+      shift
+      ;;
+    --image-check)
+      IMAGE_CHECK=1
+      shift
+      ;;
     --check-16k-pages)
       CHECK_16K_PAGES=1
       shift
       ;;
     --root)
       ROOT_DIR="${2:?missing value for --root}"
+      shift 2
+      ;;
+    --btrfs-probe-dir)
+      BTRFS_PROBE_DIR="${2:?missing value for --btrfs-probe-dir}"
+      shift 2
+      ;;
+    --luks-device)
+      LUKS_DEVICE="${2:?missing value for --luks-device}"
+      shift 2
+      ;;
+    --cryptsetup-bin)
+      CRYPTSETUP_BIN="${2:?missing value for --cryptsetup-bin}"
       shift 2
       ;;
     --alan-bin)
@@ -207,6 +239,17 @@ fi
 if [[ -n "$ROOT_DIR" ]]; then
   validate_abs_path "--root" "$ROOT_DIR"
   ROOT_DIR="${ROOT_DIR%/}"
+fi
+if [[ -n "$BTRFS_PROBE_DIR" ]]; then
+  validate_abs_path "--btrfs-probe-dir" "$BTRFS_PROBE_DIR"
+  BTRFS_PROBE_DIR="${BTRFS_PROBE_DIR%/}"
+  [[ -n "$BTRFS_PROBE_DIR" ]] || BTRFS_PROBE_DIR="/"
+fi
+if [[ -n "$LUKS_DEVICE" ]]; then
+  validate_abs_path "--luks-device" "$LUKS_DEVICE"
+fi
+if [[ -n "$CRYPTSETUP_BIN" ]]; then
+  validate_abs_path "--cryptsetup-bin" "$CRYPTSETUP_BIN"
 fi
 if [[ -n "$ALAN_BIN" ]]; then
   validate_abs_path "--alan-bin" "$ALAN_BIN"
@@ -251,6 +294,7 @@ check_sku_and_defaults() {
   local init_ws="${ROOT_DIR}/usr/libexec/alan-os/init-workstation-config.sh"
   local wait_sysfs="${ROOT_DIR}/usr/libexec/alan-os/wait-for-sysfs-ready.sh"
   local with_cred="${ROOT_DIR}/usr/libexec/alan-os/with-credential-env.sh"
+  local verify_bootc="${ROOT_DIR}/usr/libexec/alan-os/verify-bootc-update-rollback.sh"
   local profile_cred="${ROOT_DIR}/etc/profile.d/alan-os-credentials.sh"
 
   if [[ ! -f "$defaults_toml" ]]; then
@@ -259,6 +303,10 @@ check_sku_and_defaults() {
     grep -q '"~/Projects"' "$defaults_toml" || issues+=("workstation-defaults.toml missing ~/Projects")
     grep -q '"~/Documents"' "$defaults_toml" || issues+=("workstation-defaults.toml missing ~/Documents")
     grep -q '"~/Notes"' "$defaults_toml" || issues+=("workstation-defaults.toml missing ~/Notes")
+    grep -q 'runtime_desktop_allowed_subpaths' "$defaults_toml" || issues+=("workstation-defaults.toml missing runtime_desktop_allowed_subpaths")
+    grep -q '"Projects"' "$defaults_toml" || issues+=("workstation-defaults.toml missing Projects subpath")
+    grep -q '"Documents"' "$defaults_toml" || issues+=("workstation-defaults.toml missing Documents subpath")
+    grep -q '"Notes"' "$defaults_toml" || issues+=("workstation-defaults.toml missing Notes subpath")
     grep -q 'allow_full_home_by_default = false' "$defaults_toml" || issues+=("workstation-defaults.toml must set allow_full_home_by_default = false")
     if grep -Eq '"(\$HOME|\$\{HOME\}|~|~/)"' "$defaults_toml"; then
       issues+=("workstation-defaults.toml must never allowlist full \$HOME")
@@ -271,6 +319,7 @@ check_sku_and_defaults() {
   [[ -x "$init_ws" ]] || issues+=("missing executable usr/libexec/alan-os/init-workstation-config.sh")
   [[ -x "$wait_sysfs" ]] || issues+=("missing executable usr/libexec/alan-os/wait-for-sysfs-ready.sh")
   [[ -x "$with_cred" ]] || issues+=("missing executable usr/libexec/alan-os/with-credential-env.sh")
+  [[ -x "$verify_bootc" ]] || issues+=("missing executable usr/libexec/alan-os/verify-bootc-update-rollback.sh")
 
   local enroll_unit="${ROOT_DIR}/usr/lib/systemd/system/alan-os-enroll-creds.service"
   if [[ ! -f "$enroll_unit" ]]; then
@@ -360,7 +409,8 @@ check_sku_and_defaults() {
       if [[ ! -f "$skel_ws" || -L "$skel_ws" ]]; then
         issues+=("missing /etc/skel/.local/share/Alan/Host Store/workstation.toml")
       else
-        grep -q 'path = "~/Projects"' "$skel_ws" || issues+=("/etc/skel workstation.toml must narrow read_root to ~/Projects")
+        grep -q '^enabled = true$' "$skel_ws" || issues+=("/etc/skel workstation.toml must set enabled = true")
+        grep -q '^allowed_subpaths = \["Projects", "Documents", "Notes"\]$' "$skel_ws" || issues+=("/etc/skel workstation.toml must allowlist [\"Projects\", \"Documents\", \"Notes\"]")
       fi
 
       [[ -L "${ROOT_DIR}/etc/systemd/system/display-manager.service" ]] || issues+=("greetd display-manager.service not enabled")
@@ -380,6 +430,51 @@ check_sku_and_defaults() {
     local joined
     joined="$(IFS='; '; printf '%s' "${issues[*]}")"
     record_check "sku_units" "FAIL" "$joined"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# 1b. OS substrate configuration drop-ins (Landlock kargs, kvm sysuser, storage layout)
+# ---------------------------------------------------------------------------
+check_substrate_configs() {
+  local issues=()
+  local kargs_toml="${ROOT_DIR}/usr/lib/bootc/kargs.d/10-alan-os-security.toml"
+  local sysusers_conf="${ROOT_DIR}/usr/lib/sysusers.d/alan-os.conf"
+  local storage_toml="${ROOT_DIR}/etc/alan-os/storage-layout.toml"
+
+  if [[ ! -f "$kargs_toml" || -L "$kargs_toml" ]]; then
+    issues+=("missing usr/lib/bootc/kargs.d/10-alan-os-security.toml")
+  else
+    grep -Eq 'kargs[[:space:]]*=.*lsm=[^"]*landlock' "$kargs_toml" || issues+=("10-alan-os-security.toml missing Landlock lsm= kernel arg")
+  fi
+
+  if [[ ! -f "$sysusers_conf" || -L "$sysusers_conf" ]]; then
+    issues+=("missing usr/lib/sysusers.d/alan-os.conf")
+  else
+    grep -Eq '^u[[:space:]]+alan([[:space:]]|$)' "$sysusers_conf" || issues+=("sysusers.d/alan-os.conf missing alan user declaration")
+    grep -Eq '^m[[:space:]]+alan[[:space:]]+kvm([[:space:]]|$)' "$sysusers_conf" || issues+=("sysusers.d/alan-os.conf missing 'm alan kvm' membership")
+  fi
+
+  if [[ ! -f "$storage_toml" || -L "$storage_toml" ]]; then
+    issues+=("missing etc/alan-os/storage-layout.toml")
+  else
+    grep -q 'filesystem = "btrfs"' "$storage_toml" || issues+=("storage-layout.toml must declare filesystem = \"btrfs\"")
+    grep -q 'compress=zstd:1' "$storage_toml" || issues+=("storage-layout.toml missing compress=zstd:1 mount option")
+    grep -q 'noatime' "$storage_toml" || issues+=("storage-layout.toml missing noatime mount option")
+    grep -q 'name = "@"' "$storage_toml" || issues+=("storage-layout.toml missing @ subvolume")
+    grep -q 'name = "@home"' "$storage_toml" || issues+=("storage-layout.toml missing @home subvolume")
+    grep -q 'name = "@var-lib-alan"' "$storage_toml" || issues+=("storage-layout.toml missing @var-lib-alan subvolume")
+    grep -q 'luks_version = 2' "$storage_toml" || issues+=("storage-layout.toml must declare luks_version = 2")
+    grep -q 'require_recovery_keyslot = true' "$storage_toml" || issues+=("storage-layout.toml must declare require_recovery_keyslot = true")
+    grep -q 'tpm2_pcrs = \[7\]' "$storage_toml" || issues+=("storage-layout.toml must declare tpm2_pcrs = [7]")
+  fi
+
+  if (( ${#issues[@]} == 0 )); then
+    record_check "substrate_configs" "PASS" "Landlock bootc kargs, sysusers 'm alan kvm', and Btrfs/LUKS2 storage-layout.toml verified"
+  else
+    local joined
+    joined="$(IFS='; '; printf '%s' "${issues[*]}")"
+    record_check "substrate_configs" "FAIL" "$joined"
   fi
 }
 
@@ -435,6 +530,17 @@ check_credential_posture() {
     if [[ -c "$tpm_path" || -e "$tpm_path" ]]; then tpm_present=1; fi
   else
     if [[ -c "/dev/tpmrm0" ]]; then tpm_present=1; fi
+  fi
+
+  if [[ "$IMAGE_CHECK" -eq 1 ]]; then
+    if [[ -e "$cred_env" || -L "$cred_env" ]]; then
+      record_check "credential_and_tpm2_posture" "FAIL" "--image-check requires unenrolled image without baked ${cred_env}"
+    elif [[ -L "${ROOT_DIR}/etc/systemd/system/multi-user.target.wants/alan-os-enroll-creds.service" ]]; then
+      record_check "credential_and_tpm2_posture" "SKIP" "image check verified first-boot alan-os-enroll-creds.service is enabled with zero baked credential.env (policy=${ASSEMBLY_TPM2_POLICY:-auto})"
+    else
+      record_check "credential_and_tpm2_posture" "FAIL" "image check found alan-os-enroll-creds.service is not enabled"
+    fi
+    return
   fi
 
   if [[ -n "$ROOT_DIR" && "$ASSEMBLY_MODE" == "image" && ! -f "$cred_env" ]]; then
@@ -656,40 +762,164 @@ check_credential_posture() {
 }
 
 # ---------------------------------------------------------------------------
-# 4. Btrfs FICLONE, /dev/kvm, Landlock ABI v4+ (live Linux host probes)
+# 3b. Optional LUKS2 header, recovery keyslot, and TPM2 token verification
 # ---------------------------------------------------------------------------
-check_btrfs_ficlone() {
-  if [[ -n "$ROOT_DIR" || "$HOST_OS" != "Linux" ]]; then
-    record_check "btrfs_ficlone" "SKIP" "live Linux host probe skipped (os=${HOST_OS}, staged_root=${ROOT_DIR:-none})"
+check_luks_device() {
+  [[ -n "$LUKS_DEVICE" ]] || return 0
+
+  local cs_bin=""
+  if [[ -n "$CRYPTSETUP_BIN" ]]; then
+    if [[ ! -x "$CRYPTSETUP_BIN" || -L "$CRYPTSETUP_BIN" ]]; then
+      record_check "luks2_enrollment" "FAIL" "--cryptsetup-bin is not an executable non-symlink file: ${CRYPTSETUP_BIN}"
+      return
+    fi
+    cs_bin="$CRYPTSETUP_BIN"
+  elif command -v cryptsetup >/dev/null 2>&1; then
+    cs_bin="$(command -v cryptsetup)"
+  else
+    record_check "luks2_enrollment" "FAIL" "cryptsetup binary not found; cannot verify LUKS2 header on ${LUKS_DEVICE}"
     return
   fi
+
+  if [[ ! -b "$LUKS_DEVICE" && ( ! -f "$LUKS_DEVICE" || -L "$LUKS_DEVICE" ) ]]; then
+    record_check "luks2_enrollment" "FAIL" "LUKS2 target is neither a block device nor a regular non-symlink image file: ${LUKS_DEVICE}"
+    return
+  fi
+
+  local dump=""
+  if ! dump="$("$cs_bin" luksDump "$LUKS_DEVICE" 2>&1)"; then
+    record_check "luks2_enrollment" "FAIL" "cryptsetup luksDump failed on ${LUKS_DEVICE}: $(printf '%s' "$dump" | head -n 1)"
+    return
+  fi
+
+  if ! grep -Eq '^Version:[[:space:]]*2$' <<<"$dump"; then
+    record_check "luks2_enrollment" "FAIL" "${LUKS_DEVICE} is not a LUKS2 volume"
+    return
+  fi
+
+  if ! grep -Eq '^[[:space:]]*[0-9]+:[[:space:]]*systemd-recovery([[:space:]]|$)' <<<"$dump"; then
+    record_check "luks2_enrollment" "FAIL" "LUKS2 volume ${LUKS_DEVICE} is missing mandatory systemd-recovery keyslot token"
+    return
+  fi
+
+  local has_tpm2_token=0
+  local has_tpm2_pcr7=0
+  if grep -Eq '^[[:space:]]*[0-9]+:[[:space:]]*systemd-tpm2([[:space:]]|$)' <<<"$dump"; then
+    has_tpm2_token=1
+    if printf '%s\n' "$dump" | awk '
+      /^[[:space:]]*[0-9]+:[[:space:]]*systemd-tpm2([[:space:]]|$)/ { in_tpm=1; next }
+      /^[[:space:]]*[0-9]+:[[:space:]]*/ || /^[^[:space:]]/ { in_tpm=0 }
+      in_tpm && /tpm2-(hash-)?pcrs:/ {
+        sub(/^[^:]*:[[:space:]]*/, "")
+        if ($0 ~ /(^|[,[:space:]])7([,[:space:]]|$)/) { found=1 }
+      }
+      END { exit (found ? 0 : 1) }
+    '; then
+      has_tpm2_pcr7=1
+    fi
+  fi
+
+  local require_tpm2_token=1
+  if [[ "$ASSEMBLY_TPM2_POLICY" == "required" ]]; then
+    require_tpm2_token=1
+  elif [[ "$ALLOW_NO_TPM2" -eq 1 ]]; then
+    require_tpm2_token=0
+  fi
+
+  if [[ "$require_tpm2_token" -eq 1 ]]; then
+    if [[ "$has_tpm2_token" -ne 1 ]]; then
+      record_check "luks2_enrollment" "FAIL" "LUKS2 volume ${LUKS_DEVICE} has systemd-recovery but lacks systemd-tpm2 token (pass --allow-no-tpm2 on No-TPM2 hardware)"
+      return
+    fi
+    if [[ "$has_tpm2_pcr7" -ne 1 ]]; then
+      record_check "luks2_enrollment" "FAIL" "LUKS2 volume ${LUKS_DEVICE} systemd-tpm2 token is not bound to PCR 7"
+      return
+    fi
+    record_check "luks2_enrollment" "PASS" "LUKS2 verified on ${LUKS_DEVICE} (version=2, systemd-recovery=present, systemd-tpm2=present, pcr7=true)"
+  else
+    record_check "luks2_enrollment" "PASS" "LUKS2 verified on ${LUKS_DEVICE} (version=2, systemd-recovery=present, systemd-tpm2=$([[ "$has_tpm2_token" -eq 1 ]] && echo "present(pcr7=$([[ "$has_tpm2_pcr7" -eq 1 ]] && echo true || echo false))" || echo absent), allow_no_tpm2=true)"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# 4. Btrfs FICLONE, /dev/kvm, Landlock ABI v4+ (live Linux host probes)
+# ---------------------------------------------------------------------------
+detect_fstype() {
+  local path="$1"
   local fstype=""
   if command -v findmnt >/dev/null 2>&1; then
-    fstype="$(findmnt -n -o FSTYPE / 2>/dev/null || true)"
+    fstype="$(findmnt -n -o FSTYPE -T "$path" 2>/dev/null || true)"
   fi
   if [[ -z "$fstype" ]]; then
-    fstype="$(stat -f -c '%T' / 2>/dev/null || true)"
+    fstype="$(stat -f -c '%T' "$path" 2>/dev/null || true)"
   fi
+  printf '%s' "$fstype"
+}
+
+check_btrfs_ficlone() {
+  if [[ -n "$BTRFS_PROBE_DIR" ]]; then
+    if [[ "$HOST_OS" != "Linux" ]]; then
+      record_check "btrfs_ficlone" "SKIP" "live Linux Btrfs probe skipped (os=${HOST_OS}, probe_dir=${BTRFS_PROBE_DIR})"
+      return
+    fi
+    if [[ -L "$BTRFS_PROBE_DIR" || ! -d "$BTRFS_PROBE_DIR" ]]; then
+      record_check "btrfs_ficlone" "FAIL" "--btrfs-probe-dir is not a real directory: ${BTRFS_PROBE_DIR}"
+      return
+    fi
+    local fstype
+    fstype="$(detect_fstype "$BTRFS_PROBE_DIR")"
+    if [[ "$fstype" != "btrfs" ]]; then
+      record_check "btrfs_ficlone" "FAIL" "filesystem at ${BTRFS_PROBE_DIR} is '${fstype:-unknown}', expected btrfs for CoW FICLONE"
+      return
+    fi
+    local tmp_probe
+    tmp_probe="$(mktemp -d "${BTRFS_PROBE_DIR}/alan-ficlone-probe.XXXXXX")"
+    if printf 'alan-ficlone-check\n' >"${tmp_probe}/src" && cp --reflink=always "${tmp_probe}/src" "${tmp_probe}/dst" 2>/dev/null; then
+      rm -rf "$tmp_probe"
+      record_check "btrfs_ficlone" "PASS" "btrfs verified at ${BTRFS_PROBE_DIR} and cp --reflink=always (FICLONE) succeeded"
+    else
+      rm -rf "$tmp_probe"
+      record_check "btrfs_ficlone" "FAIL" "btrfs detected at ${BTRFS_PROBE_DIR} but FICLONE reflink probe failed"
+    fi
+    return
+  fi
+
+  if [[ "$IMAGE_CHECK" -eq 1 || -n "$ROOT_DIR" || "$HOST_OS" != "Linux" ]]; then
+    record_check "btrfs_ficlone" "SKIP" "live Linux host probe skipped (os=${HOST_OS}, staged_root=${ROOT_DIR:-none}, image_check=${IMAGE_CHECK})"
+    return
+  fi
+  local fstype
+  fstype="$(detect_fstype /)"
   if [[ "$fstype" != "btrfs" ]]; then
     record_check "btrfs_ficlone" "FAIL" "root filesystem is '${fstype:-unknown}', expected btrfs for CoW FICLONE"
     return
   fi
-  local probe_base="/var/tmp"
-  [[ -w "$probe_base" ]] || probe_base="${TMPDIR:-/tmp}"
+  local probe_base=""
+  local cand
+  for cand in /var/tmp "${TMPDIR:-/tmp}"; do
+    if [[ -d "$cand" && -w "$cand" && "$(detect_fstype "$cand")" == "btrfs" ]]; then
+      probe_base="$cand"
+      break
+    fi
+  done
+  if [[ -z "$probe_base" ]]; then
+    record_check "btrfs_ficlone" "FAIL" "btrfs root detected, but no writable btrfs scratch directory (/var/tmp) available for FICLONE probe"
+    return
+  fi
   local tmp_probe
   tmp_probe="$(mktemp -d "${probe_base}/alan-ficlone-probe.XXXXXX")"
   if printf 'alan-ficlone-check\n' >"${tmp_probe}/src" && cp --reflink=always "${tmp_probe}/src" "${tmp_probe}/dst" 2>/dev/null; then
     rm -rf "$tmp_probe"
-    record_check "btrfs_ficlone" "PASS" "btrfs root verified and cp --reflink=always (FICLONE) succeeded"
+    record_check "btrfs_ficlone" "PASS" "btrfs root verified and cp --reflink=always (FICLONE) succeeded in ${probe_base}"
   else
     rm -rf "$tmp_probe"
-    record_check "btrfs_ficlone" "FAIL" "btrfs root detected but FICLONE reflink probe failed"
+    record_check "btrfs_ficlone" "FAIL" "btrfs root detected but FICLONE reflink probe failed in ${probe_base}"
   fi
 }
 
 check_kvm_device() {
-  if [[ -n "$ROOT_DIR" || "$HOST_OS" != "Linux" ]]; then
-    record_check "kvm_device" "SKIP" "live Linux host probe skipped (os=${HOST_OS}, staged_root=${ROOT_DIR:-none})"
+  if [[ "$IMAGE_CHECK" -eq 1 || -n "$ROOT_DIR" || "$HOST_OS" != "Linux" ]]; then
+    record_check "kvm_device" "SKIP" "live Linux host probe skipped (os=${HOST_OS}, staged_root=${ROOT_DIR:-none}, image_check=${IMAGE_CHECK})"
     return
   fi
   if [[ -c /dev/kvm ]]; then
@@ -698,14 +928,16 @@ check_kvm_device() {
     else
       record_check "kvm_device" "PASS" "/dev/kvm present (requires kvm group membership for non-root VM launch)"
     fi
+  elif [[ "$ALLOW_NO_KVM" -eq 1 ]]; then
+    record_check "kvm_device" "SKIP" "/dev/kvm is absent (allowed via --allow-no-kvm for non-nested VM verification)"
   else
     record_check "kvm_device" "FAIL" "/dev/kvm is absent"
   fi
 }
 
 check_landlock_abi() {
-  if [[ -n "$ROOT_DIR" || "$HOST_OS" != "Linux" ]]; then
-    record_check "landlock_abi" "SKIP" "live Linux host probe skipped (os=${HOST_OS}, staged_root=${ROOT_DIR:-none})"
+  if [[ "$IMAGE_CHECK" -eq 1 || -n "$ROOT_DIR" || "$HOST_OS" != "Linux" ]]; then
+    record_check "landlock_abi" "SKIP" "live Linux host probe skipped (os=${HOST_OS}, staged_root=${ROOT_DIR:-none}, image_check=${IMAGE_CHECK})"
     return
   fi
   if [[ ! -r /sys/kernel/security/lsm ]] || ! grep -qw 'landlock' /sys/kernel/security/lsm; then
@@ -892,8 +1124,10 @@ check_16k_suite() {
 }
 
 check_sku_and_defaults
+check_substrate_configs
 check_no_baked_image_key
 check_credential_posture
+check_luks_device
 check_btrfs_ficlone
 check_kvm_device
 check_landlock_abi

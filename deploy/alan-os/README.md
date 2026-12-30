@@ -8,8 +8,10 @@ and live Fedora Minimal / Apple Silicon M1 Pro Fedora Asahi Minimal hosts.
 
 | Path | Role |
 | --- | --- |
-| `packages/workstation.txt` | Shared base RPM manifest (Btrfs, LUKS2/TPM2, `libkrun`, KVM, `podman`, `bubblewrap`, NetworkManager, UPower, PipeWire/WirePlumber) |
+| `packages/workstation.txt` | Shared base RPM manifest (Btrfs, LUKS2/TPM2, `libkrun` + `libkrunfw`, KVM, `podman`, `bubblewrap`, NetworkManager, UPower, PipeWire/WirePlumber) |
 | `packages/desktop.txt` | Desktop SKU overlay (`greetd`, `tuigreet`, `niri`, `gtk4`, `wl-clipboard`, portals, `foot`) |
+| `rootfs/usr/lib/bootc/kargs.d/10-alan-os-security.toml` | Immutable `bootc` kernel-args drop-in ensuring Landlock LSM (`lsm=landlock,lockdown,yama,integrity,selinux,bpf`) stays active across updates |
+| `rootfs/etc/alan-os/storage-layout.toml` & `bootc-image-builder.toml` | Declarative Btrfs (`compress=zstd:1,noatime`, `@`/`@home`/`@var-lib-alan` shared superblock for `FICLONE`) + LUKS2 (`--recovery-key` + TPM2 PCR 7) substrate & image-builder blueprint |
 | `rootfs/usr/lib/systemd/system/alan-os-enroll-creds.service` | First-boot oneshot unit running `enroll-disk-and-creds.sh` before `alan-workstation.service` / `display-manager.service` |
 | `rootfs/usr/lib/systemd/system/alan-workstation.service` | Headless remote `alan host serve` service (`0700` dirs, fail-closed `Requires=alan-os-enroll-creds.service` + `EnvironmentFile=/etc/alan-os/credential.env`) |
 | `rootfs/usr/lib/systemd/user/alan-sys-compositor.service` | Compositor fault-domain FileServer (`alan __fileserver-sys-compositor --privileged-shell`) |
@@ -17,15 +19,16 @@ and live Fedora Minimal / Apple Silicon M1 Pro Fedora Asahi Minimal hosts.
 | `rootfs/usr/lib/systemd/user/alan-host.service` | Independent canonical desktop `alan host serve` (supervises Workstreams separately from `alan-gui`; initializes `Host Store/workstation.toml`) |
 | `rootfs/usr/lib/systemd/user/alan-gui.service` | Isolated desktop shell (`Restart=on-failure`, waits for `/mnt/sys/*` sockets via `wait-for-sysfs-ready.sh`, attaches non-owning to `alan-host.service`) |
 | `rootfs/etc/greetd/config.toml` & `rootfs/etc/alan-os/niri/config.kdl` | `greetd` + continuous horizontal tiling `niri` session exporting `WAYLAND_DISPLAY`/`NIRI_SOCKET` to `systemd --user` |
-| `rootfs/etc/alan-os/{workstation-defaults.toml,skel-workstation.toml}` | Reference `/mnt/workstation` policy + `/etc/skel/.local/share/Alan/Host Store/workstation.toml` narrowing runtime `read_root` to `~/Projects` (never `$HOME`) |
-| `rootfs/usr/lib/tmpfiles.d/alan-os.conf` & `sysusers.d/alan-os.conf` | `0700` Host state directories and non-root `alan` system account |
-| `rootfs/usr/libexec/alan-os/enroll-disk-and-creds.sh` | Fail-closed LUKS2 + TPM2 (`HardwareSealed`) vs No-TPM2 (`SessionEnvelope`) enrollment helper |
-| `rootfs/usr/libexec/alan-os/init-workstation-config.sh` | Idempotent `0600` `Host Store/workstation.toml` initializer (`~/Projects` desktop, `/var/lib/alan/workspace` workstation; pre-creates `~/Documents` and `~/Notes`) |
+| `rootfs/etc/alan-os/{workstation-defaults.toml,skel-workstation.toml}` | Reference `/mnt/workstation` policy + `/etc/skel/.local/share/Alan/Host Store/workstation.toml` structurally allowlisting `["Projects", "Documents", "Notes"]` (never `$HOME`) |
+| `rootfs/usr/lib/tmpfiles.d/alan-os.conf` & `sysusers.d/alan-os.conf` | `0700` Host state directories and non-root `alan` system account (`m alan kvm` for `/dev/kvm`) |
+| `rootfs/usr/libexec/alan-os/enroll-disk-and-creds.sh` | Fail-closed LUKS2 + TPM2 (`HardwareSealed`) vs No-TPM2 (`SessionEnvelope`) enrollment helper (supports optional `--unlock-key-file` for non-interactive provisioning) |
+| `rootfs/usr/libexec/alan-os/init-workstation-config.sh` | Idempotent `0600` `Host Store/workstation.toml` initializer (`allowed_subpaths = ["Projects", "Documents", "Notes"]` desktop, `/var/lib/alan/workspace` workstation) |
 | `rootfs/usr/libexec/alan-os/wait-for-sysfs-ready.sh` | Readiness poll for `sys-security.sock` + `sys-win.sock` before `alan-gui` probes `/mnt/sys/*` |
 | `rootfs/usr/libexec/alan-os/with-credential-env.sh` & `etc/profile.d/alan-os-credentials.sh` | Safe non-`eval` credential env propagation into `niri`, `foot` terminals, and login shells (system `/etc/alan-os/credential.env` + per-user `~/.config/alan-os/credential.env`) |
 | `assemble-alan-os.sh` | Idempotent assembler executed verbatim by `Containerfile` (`--mode image`) and live hosts (`--mode host`) |
 | `Containerfile` | Multi-stage `fedora-bootc` image (`base` -> `alan-os-workstation` -> `alan-os-desktop`) |
-| `verify-host.sh` | Read-only host & staged-root verifier (`--json`, `--allow-no-tpm2`, `--check-16k-pages`) |
+| `verify-host.sh` | Read-only host, container-image, & staged-root verifier (`--json`, `--luks-device`, `--btrfs-probe-dir`, `--allow-no-tpm2`, `--check-16k-pages`) |
+| `verify-bootc-update-rollback.sh` | Controlled atomic `bootc` A/B update (`switch`/`upgrade`) and `rollback` verifier (`--phase`, `--state-file`, `--dry-run`, `--json`) |
 
 OS updates (`bootc`) remain strictly separated from Quartermaster (`q`)
 capability packages and `.nshpkg` Live Apps.
@@ -59,16 +62,55 @@ podman build -f deploy/alan-os/Containerfile \
 > failed enrollment refuses startup instead of falling back to plaintext
 > `secrets.toml`.
 
-Switch an existing `bootc` machine between SKUs or roll back atomically:
+Switch an existing `bootc` machine between SKUs, verify atomic A/B update &
+rollback, or build an installable Btrfs disk image using
+`bootc-image-builder.toml`:
 
 ```bash
-sudo bootc switch ghcr.io/thinksmart-systems/alan-os-desktop:latest
+# Dry-run the atomic switch plan without mutating host deployments:
+sudo /usr/libexec/alan-os/verify-bootc-update-rollback.sh \
+  --mode host \
+  --target-image ghcr.io/thinksmart-systems/alan-os-desktop:latest \
+  --dry-run --json
+
+# Stage atomic switch, reboot, verify updated digest + host health, then test rollback:
+sudo /usr/libexec/alan-os/verify-bootc-update-rollback.sh \
+  --mode host --phase stage-switch \
+  --target-image ghcr.io/thinksmart-systems/alan-os-desktop:latest \
+  --state-file /var/tmp/alan-os-bootc-verify.env --json
 sudo systemctl reboot
 
+# After reboot onto target image:
+sudo /usr/libexec/alan-os/verify-bootc-update-rollback.sh \
+  --mode host --phase verify-updated \
+  --state-file /var/tmp/alan-os-bootc-verify.env --expect-sku desktop --json
+
 # Atomic A/B rollback to the previous deployment:
-sudo bootc rollback
+sudo /usr/libexec/alan-os/verify-bootc-update-rollback.sh \
+  --mode host --phase stage-rollback \
+  --state-file /var/tmp/alan-os-bootc-verify.env --skip-verify-host --json
 sudo systemctl reboot
+
+# After rollback reboot:
+sudo /usr/libexec/alan-os/verify-bootc-update-rollback.sh \
+  --mode host --phase verify-rolled-back \
+  --state-file /var/tmp/alan-os-bootc-verify.env --json
 ```
+
+### OS Substrate Layout (`storage-layout.toml` & `10-alan-os-security.toml`)
+
+- **Btrfs CoW (`FICLONE`)**: single Btrfs volume mounted with
+  `compress=zstd:1,noatime` and subvolumes `@` (`/`), `@home` (`/home`), and
+  `@var-lib-alan` (`/var/lib/alan`) sharing one superblock so zero-copy
+  `FICLONE` reflinks work across user projects and Workstream CoW staging.
+- **KVM / `libkrun`**: `workstation.txt` installs both `libkrun` and
+  `libkrunfw`; `sysusers.d/alan-os.conf` adds `m alan kvm` so the non-root
+  `alan` service account can open `/dev/kvm`.
+- **Landlock ABI v4+**: `usr/lib/bootc/kargs.d/10-alan-os-security.toml` keeps
+  `lsm=landlock,lockdown,yama,integrity,selinux,bpf` active across updates.
+- **LUKS2 + Recovery Keyslot**: `verify-host.sh --luks-device /dev/<part>`
+  inspects real `cryptsetup luksDump` metadata for LUKS2 version, mandatory
+  `systemd-recovery` token, and `systemd-tpm2` (PCR 7) posture.
 
 ## 2. Live Fedora Minimal & Apple Silicon M1 Pro (Fedora Asahi Minimal)
 
@@ -153,11 +195,14 @@ sudo /usr/libexec/alan-os/enroll-disk-and-creds.sh \
 Run the read-only verifier after boot or assembly:
 
 ```bash
-# Standard TPM2 workstation or desktop host
-/usr/libexec/alan-os/verify-host.sh --expect-sku desktop --json
+# Standard TPM2 workstation or desktop host (optionally with --luks-device)
+sudo /usr/libexec/alan-os/verify-host.sh \
+  --expect-sku desktop \
+  --luks-device /dev/nvme0n1p3 \
+  --json
 
 # Apple Silicon M1 Pro / Fedora Asahi Minimal (No-TPM2 + 16K-page probes)
-/usr/libexec/alan-os/verify-host.sh \
+sudo /usr/libexec/alan-os/verify-host.sh \
   --expect-sku desktop \
   --allow-no-tpm2 \
   --check-16k-pages \
@@ -179,6 +224,5 @@ Optional M1 Pro real-hardware checklist:
 5. **Credential & `/mnt/workstation` boundaries**: confirm `alan doctor --json`
    reports `session_envelope` (never `hardware_sealed` or
    `shared_session_keyring`) and `${XDG_DATA_HOME:-$HOME/.local/share}/Alan/Host Store/workstation.toml`
-   narrows `[read_root]` to `~/Projects` (never `$HOME`; `~/Documents` and
-   `~/Notes` are pre-created for explicit Host Mount grants until multi-root
-   `workstation.toml` lands in OpenSpec task `2.3`).
+   sets `allowed_subpaths = ["Projects", "Documents", "Notes"]` (never exposing
+   full `$HOME` in `/mnt/workstation` or OS sandbox tool mounts).
