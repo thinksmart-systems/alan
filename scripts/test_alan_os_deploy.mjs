@@ -150,8 +150,13 @@ test('SSOT manifests, Containerfile stages, systemd units, niri config, and work
   assert.match(enrollUnit, /ConditionPathExists=!\/etc\/alan-os\/credential\.env/);
   assert.match(enrollUnit, /Before=alan-workstation\.service display-manager\.service/);
   assert.match(enrollUnit, /After=local-fs\.target systemd-sysusers\.service systemd-tmpfiles-setup\.service/);
-  assert.match(enrollUnit, /EnvironmentFile=-\/etc\/alan-os\/assembly\.env/);
-  assert.match(enrollUnit, /enroll-disk-and-creds\.sh --tpm2-mode/);
+  assert.match(enrollUnit, /^Environment=ALAN_OS_TPM2_POLICY=auto$/m);
+  assert.match(enrollUnit, /^EnvironmentFile=-\/etc\/alan-os\/assembly\.env$/m);
+  assert.match(
+    enrollUnit,
+    /^ExecStart=\/usr\/libexec\/alan-os\/enroll-disk-and-creds\.sh --tpm2-mode \$\{ALAN_OS_TPM2_POLICY\}$/m,
+  );
+  assert.doesNotMatch(enrollUnit, /\$\{[^}]*:-/);
 
   const wsService = readText('rootfs/usr/lib/systemd/system/alan-workstation.service');
   assert.match(wsService, /ExecStart=\/usr\/bin\/alan host serve --remote --no-stdin-eof --no-auto-mount/);
