@@ -45,8 +45,9 @@ hotkey-overlay {
 spawn-at-startup "/usr/bin/bash" "-lc" "systemctl --user import-environment WAYLAND_DISPLAY NIRI_SOCKET XDG_CURRENT_DESKTOP XDG_SESSION_TYPE && (command -v dbus-update-activation-environment >/dev/null 2>&1 && dbus-update-activation-environment --systemd WAYLAND_DISPLAY NIRI_SOCKET XDG_CURRENT_DESKTOP XDG_SESSION_TYPE || true) && systemctl --user start --no-block alan-sys-compositor.service alan-sys-host.service alan-host.service alan-gui.service"
 
 binds {
-    // Launch an independent POSIX/VT terminal (alan-gui never embeds a PTY).
-    Mod+Return { spawn "foot"; }
+    // Launch an independent POSIX/VT terminal inheriting enrolled AlanOS credential env
+    // (alan-gui never embeds a PTY).
+    Mod+Return { spawn "/usr/libexec/alan-os/with-credential-env.sh" "foot"; }
 
     // Continuous horizontal strip navigation.
     Mod+Left  { focus-column-left; }

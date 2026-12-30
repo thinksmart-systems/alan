@@ -22,6 +22,7 @@ and live Fedora Minimal / Apple Silicon M1 Pro Fedora Asahi Minimal hosts.
 | `rootfs/usr/libexec/alan-os/enroll-disk-and-creds.sh` | Fail-closed LUKS2 + TPM2 (`HardwareSealed`) vs No-TPM2 (`SessionEnvelope`) enrollment helper |
 | `rootfs/usr/libexec/alan-os/init-workstation-config.sh` | Idempotent `0600` `Host Store/workstation.toml` initializer (`~/Projects` desktop, `/var/lib/alan/workspace` workstation; pre-creates `~/Documents` and `~/Notes`) |
 | `rootfs/usr/libexec/alan-os/wait-for-sysfs-ready.sh` | Readiness poll for `sys-security.sock` + `sys-win.sock` before `alan-gui` probes `/mnt/sys/*` |
+| `rootfs/usr/libexec/alan-os/with-credential-env.sh` & `etc/profile.d/alan-os-credentials.sh` | Safe non-`eval` credential env propagation into `niri`, `foot` terminals, and login shells (system `/etc/alan-os/credential.env` + per-user `~/.config/alan-os/credential.env`) |
 | `assemble-alan-os.sh` | Idempotent assembler executed verbatim by `Containerfile` (`--mode image`) and live hosts (`--mode host`) |
 | `Containerfile` | Multi-stage `fedora-bootc` image (`base` -> `alan-os-workstation` -> `alan-os-desktop`) |
 | `verify-host.sh` | Read-only host & staged-root verifier (`--json`, `--allow-no-tpm2`, `--check-16k-pages`) |

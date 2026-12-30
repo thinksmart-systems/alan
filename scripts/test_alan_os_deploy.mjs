@@ -35,6 +35,21 @@ const waitSysfsScript = path.join(
   'alan-os',
   'wait-for-sysfs-ready.sh',
 );
+const withCredEnvScript = path.join(
+  deployDir,
+  'rootfs',
+  'usr',
+  'libexec',
+  'alan-os',
+  'with-credential-env.sh',
+);
+const profileCredScript = path.join(
+  deployDir,
+  'rootfs',
+  'etc',
+  'profile.d',
+  'alan-os-credentials.sh',
+);
 const containerfilePath = path.join(deployDir, 'Containerfile');
 
 function readText(relPath) {
@@ -116,6 +131,7 @@ test('all AlanOS bash scripts pass bash -n and have executable permissions', () 
     enrollScript,
     initWorkstationScript,
     waitSysfsScript,
+    withCredEnvScript,
   ]) {
     const stat = fs.statSync(script);
     assert.notEqual(stat.mode & 0o111, 0, `${script} must be executable`);
@@ -126,6 +142,8 @@ test('all AlanOS bash scripts pass bash -n and have executable permissions', () 
     const syntax = spawnSync('bash', ['-n', script], { encoding: 'utf8' });
     assert.equal(syntax.status, 0, `bash -n failed for ${script}:\n${syntax.stderr}`);
   }
+  const shSyntax = spawnSync('sh', ['-n', profileCredScript], { encoding: 'utf8' });
+  assert.equal(shSyntax.status, 0, `sh -n failed for ${profileCredScript}:\n${shSyntax.stderr}`);
 });
 
 test('SSOT manifests, Containerfile stages, systemd units, niri config, and workstation defaults satisfy ADR-0076 invariants', () => {
@@ -214,6 +232,9 @@ test('SSOT manifests, Containerfile stages, systemd units, niri config, and work
   assert.match(guiService, /^EnvironmentFile=-%E\/alan-os\/credential\.env$/m);
   assert.doesNotMatch(guiService, /ALAN_OS_WORKSTATION_DEFAULTS/);
 
+  const greetdConfig = readText('rootfs/etc/greetd/config.toml');
+  assert.match(greetdConfig, /with-credential-env\.sh \/usr\/bin\/niri --config \/etc\/alan-os\/niri\/config\.kdl/);
+
   const niriConfig = readText('rootfs/etc/alan-os/niri/config.kdl');
   assert.match(niriConfig, /WAYLAND_DISPLAY/);
   assert.match(niriConfig, /NIRI_SOCKET/);
@@ -222,6 +243,7 @@ test('SSOT manifests, Containerfile stages, systemd units, niri config, and work
   assert.match(niriConfig, /alan-sys-host\.service/);
   assert.match(niriConfig, /alan-host\.service/);
   assert.match(niriConfig, /alan-gui\.service/);
+  assert.match(niriConfig, /spawn "\/usr\/libexec\/alan-os\/with-credential-env\.sh" "foot"/);
 
   const defaultsToml = readText('rootfs/etc/alan-os/workstation-defaults.toml');
   assert.match(defaultsToml, /allow_full_home_by_default = false/);
@@ -296,6 +318,8 @@ echo alan
       assert.equal(fs.existsSync(path.join(stageRoot, 'usr/libexec/alan-os/enroll-disk-and-creds.sh')), true);
       assert.equal(fs.existsSync(path.join(stageRoot, 'usr/libexec/alan-os/init-workstation-config.sh')), true);
       assert.equal(fs.existsSync(path.join(stageRoot, 'usr/libexec/alan-os/wait-for-sysfs-ready.sh')), true);
+      assert.equal(fs.existsSync(path.join(stageRoot, 'usr/libexec/alan-os/with-credential-env.sh')), true);
+      assert.equal(fs.existsSync(path.join(stageRoot, 'etc/profile.d/alan-os-credentials.sh')), true);
       assert.equal(fs.existsSync(path.join(stageRoot, 'usr/libexec/alan-os/verify-host.sh')), true);
 
       if (sku === 'workstation') {
@@ -1126,4 +1150,132 @@ test('wait-for-sysfs-ready.sh succeeds once compositor sockets bind and fails cl
 
   const code = await new Promise((resolve) => child.on('close', (rc) => resolve(rc)));
   assert.equal(code, 0, 'wait-for-sysfs-ready.sh should exit 0 once both sockets bind');
+});
+
+test('with-credential-env.sh and /etc/profile.d/alan-os-credentials.sh propagate policy safely without shell execution', (t) => {
+  const tmp = makeTmpDir(t, 'alan-os-cred-env-');
+  const sysEnv = path.join(tmp, 'sys-credential.env');
+  const userConfigHome = path.join(tmp, 'user-config');
+  const userEnvDir = path.join(userConfigHome, 'alan-os');
+  const userEnv = path.join(userEnvDir, 'credential.env');
+  const pwnMarker = path.join(tmp, 'pwned');
+  fs.mkdirSync(userEnvDir, { recursive: true });
+
+  // System policy: TPM2 systemd-creds + non-allowlisted key + shell injection attempt
+  fs.writeFileSync(
+    sysEnv,
+    [
+      '# system credential env',
+      'ALAN_CREDENTIAL_BACKEND=systemd-creds',
+      'ALAN_SYSTEMD_CREDS_KEY_MODE=tpm2',
+      'ALAN_OS_TPM2_POSTURE=tpm2_hardware_sealed',
+      `UNRELATED_VAR=$(touch ${pwnMarker})`,
+      `touch ${pwnMarker}`,
+    ].join('\n') + '\n',
+  );
+
+  // 1. with-credential-env.sh loads system policy and passes command flags untouched
+  const sysOnlyRes = runBash(withCredEnvScript, [
+    '--system-env',
+    sysEnv,
+    '--user-env',
+    path.join(tmp, 'nonexistent-user.env'),
+    'bash',
+    '-c',
+    'printf "B=%s|K=%s|M=%s|P=%s|U=%s|ARG=%s\\n" "${ALAN_CREDENTIAL_BACKEND:-}" "${ALAN_CREDENTIAL_KEY_FILE:-}" "${ALAN_SYSTEMD_CREDS_KEY_MODE:-}" "${ALAN_OS_TPM2_POSTURE:-}" "${UNRELATED_VAR:-}" "$1"',
+    '--',
+    '--config-flag-preserved',
+  ]);
+  assert.equal(sysOnlyRes.status, 0, sysOnlyRes.stdout + sysOnlyRes.stderr);
+  assert.equal(
+    sysOnlyRes.stdout.trim(),
+    'B=systemd-creds|K=|M=tpm2|P=tpm2_hardware_sealed|U=|ARG=--config-flag-preserved',
+  );
+  assert.equal(fs.existsSync(pwnMarker), false, 'credential env must never execute shell commands');
+
+  // 2. Per-user override clears stale system ALAN_SYSTEMD_CREDS_KEY_MODE and applies envelope policy
+  fs.writeFileSync(
+    userEnv,
+    [
+      'ALAN_CREDENTIAL_BACKEND="envelope"',
+      `ALAN_CREDENTIAL_KEY_FILE='${tmp}/secrets.key'`,
+      'ALAN_OS_TPM2_POSTURE=absent_session_envelope',
+      `LD_PRELOAD=$(touch ${pwnMarker})`,
+    ].join('\n') + '\n',
+  );
+  const overrideRes = runBash(withCredEnvScript, [
+    '--system-env',
+    sysEnv,
+    '--user-env',
+    userEnv,
+    'bash',
+    '-c',
+    'printf "B=%s|K=%s|M=%s|P=%s|L=%s\\n" "${ALAN_CREDENTIAL_BACKEND:-}" "${ALAN_CREDENTIAL_KEY_FILE:-}" "${ALAN_SYSTEMD_CREDS_KEY_MODE:-}" "${ALAN_OS_TPM2_POSTURE:-}" "${LD_PRELOAD:-}"',
+  ]);
+  assert.equal(overrideRes.status, 0, overrideRes.stdout + overrideRes.stderr);
+  assert.equal(
+    overrideRes.stdout.trim(),
+    `B=envelope|K=${tmp}/secrets.key|M=|P=absent_session_envelope|L=`,
+  );
+  assert.equal(fs.existsSync(pwnMarker), false);
+
+  // 3. Symlinked credential env file fails closed in with-credential-env.sh
+  const symEnv = path.join(tmp, 'symlink.env');
+  fs.symlinkSync(sysEnv, symEnv);
+  const symRes = runBash(withCredEnvScript, ['--system-env', symEnv, 'true']);
+  assert.notEqual(symRes.status, 0, 'symlinked credential env must fail closed');
+  assert.match(symRes.stderr, /symlinked credential env/);
+
+  // 4. POSIX /etc/profile.d/alan-os-credentials.sh works under sh & bash, clears stale keys, skips symlinks, and never evals
+  for (const shellBin of ['sh', 'bash']) {
+    const profRes = spawnSync(
+      shellBin,
+      [
+        '-c',
+        `. "$1"; printf "B=%s|K=%s|M=%s|P=%s|L=%s\\n" "\${ALAN_CREDENTIAL_BACKEND:-}" "\${ALAN_CREDENTIAL_KEY_FILE:-}" "\${ALAN_SYSTEMD_CREDS_KEY_MODE:-}" "\${ALAN_OS_TPM2_POSTURE:-}" "\${LD_PRELOAD:-}"`,
+        '--',
+        profileCredScript,
+      ],
+      {
+        env: {
+          PATH: process.env.PATH,
+          HOME: tmp,
+          XDG_CONFIG_HOME: userConfigHome,
+          ALAN_CREDENTIAL_BACKEND: 'systemd-creds',
+          ALAN_SYSTEMD_CREDS_KEY_MODE: 'tpm2',
+        },
+        encoding: 'utf8',
+      },
+    );
+    assert.equal(profRes.status, 0, `${shellBin} profile.d failed:\n${profRes.stdout}\n${profRes.stderr}`);
+    assert.equal(
+      profRes.stdout.trim(),
+      `B=envelope|K=${tmp}/secrets.key|M=|P=absent_session_envelope|L=`,
+    );
+    assert.equal(fs.existsSync(pwnMarker), false);
+  }
+
+  // 5. /etc/profile.d/alan-os-credentials.sh skips symlinked user credential.env without killing login shell
+  const symUserCfg = path.join(tmp, 'sym-user-cfg');
+  fs.mkdirSync(path.join(symUserCfg, 'alan-os'), { recursive: true });
+  fs.symlinkSync(userEnv, path.join(symUserCfg, 'alan-os', 'credential.env'));
+  const profSymRes = spawnSync(
+    'sh',
+    [
+      '-c',
+      '. "$1"; printf "B=%s\\n" "${ALAN_CREDENTIAL_BACKEND:-}"',
+      '--',
+      profileCredScript,
+    ],
+    {
+      env: {
+        PATH: process.env.PATH,
+        HOME: tmp,
+        XDG_CONFIG_HOME: symUserCfg,
+      },
+      encoding: 'utf8',
+    },
+  );
+  assert.equal(profSymRes.status, 0, 'profile.d must not kill login shell on symlink');
+  assert.equal(profSymRes.stdout.trim(), 'B=');
 });

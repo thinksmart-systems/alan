@@ -241,6 +241,8 @@ check_sku_and_defaults() {
   local enroll="${ROOT_DIR}/usr/libexec/alan-os/enroll-disk-and-creds.sh"
   local init_ws="${ROOT_DIR}/usr/libexec/alan-os/init-workstation-config.sh"
   local wait_sysfs="${ROOT_DIR}/usr/libexec/alan-os/wait-for-sysfs-ready.sh"
+  local with_cred="${ROOT_DIR}/usr/libexec/alan-os/with-credential-env.sh"
+  local profile_cred="${ROOT_DIR}/etc/profile.d/alan-os-credentials.sh"
 
   if [[ ! -f "$defaults_toml" ]]; then
     issues+=("missing workstation-defaults.toml")
@@ -255,9 +257,11 @@ check_sku_and_defaults() {
   fi
 
   [[ -f "$tmpfiles" ]] || issues+=("missing usr/lib/tmpfiles.d/alan-os.conf")
+  [[ -f "$profile_cred" ]] || issues+=("missing etc/profile.d/alan-os-credentials.sh")
   [[ -x "$enroll" ]] || issues+=("missing executable usr/libexec/alan-os/enroll-disk-and-creds.sh")
   [[ -x "$init_ws" ]] || issues+=("missing executable usr/libexec/alan-os/init-workstation-config.sh")
   [[ -x "$wait_sysfs" ]] || issues+=("missing executable usr/libexec/alan-os/wait-for-sysfs-ready.sh")
+  [[ -x "$with_cred" ]] || issues+=("missing executable usr/libexec/alan-os/with-credential-env.sh")
 
   local enroll_unit="${ROOT_DIR}/usr/lib/systemd/system/alan-os-enroll-creds.service"
   if [[ ! -f "$enroll_unit" ]]; then
@@ -297,7 +301,11 @@ check_sku_and_defaults() {
       local gui_unit="${ROOT_DIR}/usr/lib/systemd/user/alan-gui.service"
       local skel_ws="${ROOT_DIR}/etc/skel/.local/share/Alan/Host Store/workstation.toml"
 
-      [[ -f "$greetd" ]] || issues+=("missing etc/greetd/config.toml")
+      if [[ ! -f "$greetd" ]]; then
+        issues+=("missing etc/greetd/config.toml")
+      else
+        grep -q 'with-credential-env.sh /usr/bin/niri' "$greetd" || issues+=("greetd config must wrap niri with with-credential-env.sh")
+      fi
       if [[ ! -f "$niri_cfg" ]]; then
         issues+=("missing etc/alan-os/niri/config.kdl")
       else
@@ -307,6 +315,7 @@ check_sku_and_defaults() {
         grep -q 'alan-sys-host.service' "$niri_cfg" || issues+=("niri config missing alan-sys-host.service startup")
         grep -q 'alan-host.service' "$niri_cfg" || issues+=("niri config missing alan-host.service startup")
         grep -q 'alan-gui.service' "$niri_cfg" || issues+=("niri config missing alan-gui.service startup")
+        grep -q 'with-credential-env.sh.*foot' "$niri_cfg" || issues+=("niri config must launch foot via with-credential-env.sh")
       fi
 
       if [[ ! -f "$comp_unit" ]]; then

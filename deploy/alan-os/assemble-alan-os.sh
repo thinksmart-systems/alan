@@ -247,11 +247,13 @@ fi
 
 # 2. Install shared rootfs configuration, tmpfiles/sysusers, enrollment/config helpers, and verifier.
 install_file 0644 "${ROOTFS_DIR}/etc/alan-os/workstation-defaults.toml" "etc/alan-os/workstation-defaults.toml"
+install_file 0644 "${ROOTFS_DIR}/etc/profile.d/alan-os-credentials.sh" "etc/profile.d/alan-os-credentials.sh"
 install_file 0644 "${ROOTFS_DIR}/usr/lib/tmpfiles.d/alan-os.conf" "usr/lib/tmpfiles.d/alan-os.conf"
 install_file 0644 "${ROOTFS_DIR}/usr/lib/sysusers.d/alan-os.conf" "usr/lib/sysusers.d/alan-os.conf"
 install_file 0755 "${ROOTFS_DIR}/usr/libexec/alan-os/enroll-disk-and-creds.sh" "usr/libexec/alan-os/enroll-disk-and-creds.sh"
 install_file 0755 "${ROOTFS_DIR}/usr/libexec/alan-os/init-workstation-config.sh" "usr/libexec/alan-os/init-workstation-config.sh"
 install_file 0755 "${ROOTFS_DIR}/usr/libexec/alan-os/wait-for-sysfs-ready.sh" "usr/libexec/alan-os/wait-for-sysfs-ready.sh"
+install_file 0755 "${ROOTFS_DIR}/usr/libexec/alan-os/with-credential-env.sh" "usr/libexec/alan-os/with-credential-env.sh"
 install_file 0755 "${SCRIPT_DIR}/verify-host.sh" "usr/libexec/alan-os/verify-host.sh"
 
 # 3. Install shared first-boot enrollment unit + SKU-specific units, compositor config, and presets.
