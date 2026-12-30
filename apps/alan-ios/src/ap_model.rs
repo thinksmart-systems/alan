@@ -14,8 +14,8 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use alan_agent_protocol::{
-    InputIntent, InputMode, InputSource, UI_SURFACE_VERSION, UiActivitySnapshot, UiActivityState,
-    UiModelSnapshot, UserInputRecord, parse_input_prefix,
+    InputSource, UI_SURFACE_VERSION, UiActivitySnapshot, UiActivityState, UiModelSnapshot,
+    UserInputRecord,
 };
 use alan_ap::ErrorCode;
 use alan_shell::Shell;
@@ -67,28 +67,24 @@ impl WorkstreamActivity {
     }
 }
 
-/// ADR-0071 delegation state parsed from `{agent}/machine/delegation`.
+/// External client write access on one Process. Changes are guarded by revision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct DelegationControl {
-    /// Action verb (`"takeover"`, `"handback"`, `"grant"`).
-    pub action: &'static str,
-    /// Monotonic revision guarding against stale delegation control writes.
-    pub revision: u64,
+pub enum ExternalAccess {
+    Allowed(u64),
+    Revoked(u64),
+    Waiting,
 }
 
-impl DelegationControl {
+impl ExternalAccess {
     pub fn parse(bytes: &[u8]) -> Option<Self> {
         let (status, rev) = std::str::from_utf8(bytes).ok()?.trim().split_once(' ')?;
-        let action = match status {
-            "active" => "takeover",
-            "waiting" => "grant",
-            "held" => "handback",
-            _ => return None,
-        };
-        Some(Self {
-            action,
-            revision: rev.parse().ok()?,
-        })
+        let revision = rev.parse().ok()?;
+        match status {
+            "active" => Some(Self::Allowed(revision)),
+            "held" => Some(Self::Revoked(revision)),
+            "waiting" => Some(Self::Waiting),
+            _ => None,
+        }
     }
 }
 
@@ -400,7 +396,7 @@ pub struct WorkstreamSummary {
     pub external_progress: Option<String>,
     /// True only for a confirmed absence of a model on this Process.
     pub no_model: bool,
-    pub delegation: Option<DelegationControl>,
+    pub delegation: Option<ExternalAccess>,
     pub pending_yield_count: usize,
     pub continuity: Option<(
         alan_agent_protocol::continuity::Observation,
@@ -673,11 +669,14 @@ impl MobileApClient {
                     })
                 },
             )?;
-            let delegation = DelegationControl::parse(delegation.as_bytes());
+            let delegation = ExternalAccess::parse(delegation.as_bytes());
             let activity = WorkstreamActivity::parse(&activity_bytes);
-            let external_progress = delegation
-                .filter(|d| d.action == "takeover")
-                .and_then(|d| UiActivitySnapshot::external_progress(&activity_bytes, d.revision));
+            let external_progress = match delegation {
+                Some(ExternalAccess::Allowed(rev)) => {
+                    UiActivitySnapshot::external_progress(&activity_bytes, rev)
+                }
+                _ => None,
+            };
             let pending_yield_count = agent_yields.len();
             let continuity = alan_agent_protocol::continuity::Observation::parse(
                 evidence.as_bytes(),
@@ -752,29 +751,11 @@ impl MobileApClient {
         }
     }
 
-    /// Send brief Guidance into a running Workstream via `InputMode::Steer`.
-    pub async fn send_guidance(&self, agent_path: &str, guidance: &str) -> Result<String> {
-        self.send_workstream_input(agent_path, guidance, InputMode::Steer)
-            .await
-    }
-
-    /// Send a user reply or steering message into a Workstream's `io/input` with an explicit [`InputMode`].
-    pub async fn send_workstream_input(
+    pub(crate) async fn write_input(
         &self,
-        agent_path: &str,
-        text: &str,
-        mode: InputMode,
+        agent: &str,
+        mut record: UserInputRecord,
     ) -> Result<String> {
-        let trimmed = text.trim();
-        ensure!(!trimmed.is_empty(), "guidance text cannot be empty");
-        self.write_input(
-            agent_path,
-            UserInputRecord::new(InputIntent::Agent, mode, trimmed),
-        )
-        .await
-    }
-
-    async fn write_input(&self, agent: &str, mut record: UserInputRecord) -> Result<String> {
         record.input_source = Some(InputSource::Desktop);
         let payload = record.encode_payload()?;
         let path = format!("{agent}/io/input");
@@ -801,41 +782,21 @@ impl MobileApClient {
             .map_err(|code| anyhow!("write {path}: {code:?}"))
     }
 
-    /// Exercise ADR-0071 Takeover on an externally delegated Workstream.
-    pub async fn takeover_workstream(&self, agent_path: &str, revision: u64) -> Result<()> {
-        let path = format!("{agent_path}/machine/ctl");
-        let cmd = format!("takeover {revision}");
-        self.shell
-            .write(&path, cmd.as_bytes())
-            .await
-            .map_err(|code| anyhow!("write {path}: {code:?}"))
-    }
-
-    /// Exercise ADR-0071 Hand Back on a held Workstream.
-    pub async fn handback_workstream(&self, agent_path: &str, revision: u64) -> Result<()> {
-        let path = format!("{agent_path}/machine/ctl");
-        let cmd = format!("handback {revision}");
-        self.shell
-            .write(&path, cmd.as_bytes())
-            .await
-            .map_err(|code| anyhow!("write {path}: {code:?}"))
-    }
-
-    /// Dispatch a voice or text Quick Capture task into an authorized Workstream's `io/input`.
-    pub async fn dispatch_quick_capture(
+    /// Keep the existing Host protocol private to explicit Settings actions.
+    pub(crate) async fn change_client_access(
         &self,
-        target: &CaptureTarget,
-        raw_text: &str,
-    ) -> Result<String> {
-        let trimmed = raw_text.trim();
-        ensure!(!trimmed.is_empty(), "capture input cannot be empty");
-        let (intent, body) = parse_input_prefix(trimmed);
-        ensure!(!body.trim().is_empty(), "capture body cannot be empty");
-        self.write_input(
-            &target.agent_path,
-            UserInputRecord::new(intent, InputMode::FollowUp, body.trim()),
-        )
-        .await
+        agent: &str,
+        expected: ExternalAccess,
+    ) -> Result<()> {
+        let cmd = match expected {
+            ExternalAccess::Allowed(rev) => format!("takeover {rev}"),
+            ExternalAccess::Revoked(rev) => format!("handback {rev}"),
+            ExternalAccess::Waiting => anyhow::bail!("Initial access requires the workstation."),
+        };
+        self.shell
+            .write(&format!("{agent}/machine/ctl"), cmd.as_bytes())
+            .await
+            .map_err(|_| anyhow!("Access change unconfirmed. Check the workstation."))
     }
 
     pub(crate) async fn resolve_root_agent(&self) -> Result<String> {

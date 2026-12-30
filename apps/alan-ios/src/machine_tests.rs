@@ -335,90 +335,103 @@ fn lost_pair_response_requires_a_fresh_code() {
     }
 }
 
-#[tokio::test]
-async fn same_verb_from_an_old_menu_cannot_take_over_a_new_delegation() {
-    let fixture = InMemoryRemoteFixture::new(&id()).await;
-    let mut controller = AlanIosController::new(
-        Arc::new(HostStubPlatform::default()),
-        fixture.clone(),
-        "Test",
-        None,
-    );
-    controller.set_paired_host(paired_host_for(&fixture.peer_id));
-    controller.connect_or_reattach().await.unwrap();
-    let ctl = "/agent/200/machine/ctl";
-    let before = fixture.shell().cat(ctl).await.unwrap();
-    let state = controller
-        .handle_action(UiAction::ChangeDelegation {
-            agent_path: "/agent/200".into(),
-            control: crate::ap_model::DelegationControl {
-                action: "takeover",
-                revision: 41,
+// Exercise the Settings button mounted for the live projection.
+fn client_action(state: MobileUiState, label: &str) -> UiAction {
+    use nsh_core::{EventKind, EventPayload, MountItem, prelude::*};
+    use nsh_ui_sdk::AgentCoreHarness;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut harness = AgentCoreHarness::mount(move || {
+        let show = signal(false);
+        on_host_event("settings", move |_| show.set(true));
+        let dispatch: crate::views::ActionCallback =
+            Arc::new(move |action| tx.send(action).unwrap());
+        when(
+            move || show.get(),
+            move || {
+                crate::sheets::access::connection(
+                    &state.host_label,
+                    &state.transport_state,
+                    None,
+                    state.client_access(),
+                    &dispatch,
+                )
             },
-        })
-        .await;
-    assert_eq!(
-        state
-            .snapshot
-            .workstreams
-            .iter()
-            .find(|w| w.pid == 200)
-            .unwrap()
-            .delegation
-            .unwrap()
-            .revision,
-        42
-    );
-    assert!(state.status_banner.unwrap().contains("Control changed"));
-    assert_eq!(fixture.shell().cat(ctl).await.unwrap(), before);
+        )
+    });
+    let core = harness.core_mut();
+    core.set_viewport(nsh_core::geometry::size(px(320.), px(640.)));
+    core.host_event("settings", &serde_json::Value::Null);
+    let mut labels = Vec::new();
+    for item in core.commit().unwrap().items {
+        match item {
+            MountItem::Text { text, .. } => labels.push(text.text.clone()),
+            MountItem::Create { id, .. } if core.listens(id, EventKind::Press) => {
+                core.component_event(id, EventKind::Press, &EventPayload::None);
+            }
+            _ => continue,
+        };
+    }
+    assert!(labels.iter().any(|text| text == label), "{labels:?}");
+    let mut actions = rx.try_iter();
+    let action = actions.next().unwrap();
+    assert!(actions.next().is_none());
+    action
 }
 
 #[tokio::test]
-async fn control_history_records_past_actions_and_receipts_name_the_workstream() {
-    let fixture = InMemoryRemoteFixture::new(&id()).await;
-    let mut controller = AlanIosController::new(
-        Arc::new(HostStubPlatform::default()),
-        fixture.clone(),
-        "Test",
-        None,
-    );
-    controller.set_paired_host(paired_host_for(&fixture.peer_id));
-    controller.connect_or_reattach().await.unwrap();
+async fn only_current_external_access_settings_can_change_permission_and_leave_receipts() {
+    use crate::ap_model::{ExternalAccess::*, TapeEntry};
+    let (mut c, shell) = attached().await;
     let path = "/agent/200";
-    controller.takeover_workstream(path).await.unwrap();
+    let control = "/agent/200/machine/ctl";
+    let change = |expected, boot| UiAction::ChangeClientAccess {
+        agent_path: path.into(),
+        expected,
+        boot,
+    };
+    for stale in [
+        change(Allowed(41), None),
+        change(Revoked(42), None),
+        change(Allowed(42), Some("previous".into())),
+    ] {
+        let state = c.handle_action(stale).await;
+        assert!(state.status_banner.unwrap().contains("Access changed"));
+        assert!(shell.cat(control).await.unwrap().is_empty());
+    }
+    let revoked = c
+        .handle_action(client_action(c.ui_state(), "Revoke Access"))
+        .await;
+    assert_eq!(shell.cat(control).await.unwrap(), b"takeover 42");
     assert_eq!(
-        controller.ui_state().status_banner.as_deref(),
-        Some("You took over Alan iOS M3")
+        revoked.status_banner.as_deref(),
+        Some("Revoked external access to Alan iOS M3")
     );
-    fixture
-        .shell()
+    shell
         .write("/agent/200/machine/delegation", b"held 43")
         .await
         .unwrap();
-    controller.refresh().await.unwrap();
-    controller.handback_workstream(path).await.unwrap();
+    c.refresh().await.unwrap();
+    let restored = c
+        .handle_action(client_action(c.ui_state(), "Restore Access"))
+        .await;
+    assert_eq!(shell.cat(control).await.unwrap(), b"handback 43");
     assert_eq!(
-        fixture.shell().cat("/agent/200/machine/ctl").await.unwrap(),
-        b"handback 43"
+        restored.status_banner.as_deref(),
+        Some("Restored external access to Alan iOS M3")
     );
-    let state = controller.ui_state();
-    assert_eq!(
-        state.status_banner.as_deref(),
-        Some("You handed back Alan iOS M3")
-    );
-    let receipts: Vec<_> = state.tape_by_agent[path]
+    let receipts: Vec<_> = restored.tape_by_agent[path]
         .iter()
         .filter_map(|entry| match entry {
-            crate::ap_model::TapeEntry::Steps { id, label, .. }
-                if id.starts_with("takeover-") || id.starts_with("handback-") =>
-            {
-                Some(label.as_str())
-            }
+            TapeEntry::Steps { id, label, .. } if id.starts_with("access-") => Some(label.as_str()),
             _ => None,
         })
         .collect();
     assert_eq!(
         receipts,
-        ["You took over Alan iOS M3", "You handed back Alan iOS M3"]
+        [
+            "Revoked external access to Alan iOS M3",
+            "Restored external access to Alan iOS M3"
+        ]
     );
+    assert!(shell.cat("/agent/200/io/input").await.unwrap().is_empty());
 }

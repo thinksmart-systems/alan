@@ -21,7 +21,7 @@ suspension.
 - Deliver three focused mobile HITE views:
   1. **Yield Triage Cards** (evidence, diff preview, approve/reject/structured
      response),
-  2. **Active Workstreams** (live status, brief guidance, interrupt/takeover),
+  2. **Active Workstreams** (live status, brief guidance, interrupt),
   3. **Quick Capture** (voice or text dispatch to the current workstation's
      Root Agent or a chosen live project Workstream).
 - Isolate iOS platform capabilities into a thin `platform_ios` module: APNs

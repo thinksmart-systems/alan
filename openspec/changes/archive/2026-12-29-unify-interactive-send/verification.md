@@ -16,3 +16,5 @@ behavior checks used test-owned processes and local scripted responses.
   ordered commands and a rejected late submission.
 - Desktop NSH input events cover Return, the primary button, Queue, command
   submission and revoking client writes while a decision is pending.
+- iOS tests decode Quick Capture and detail writes. They cover late input,
+  stale drafts, distinct hosts and a Settings action through AgentFS.

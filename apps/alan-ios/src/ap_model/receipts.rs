@@ -23,6 +23,7 @@ pub enum MessageStatus {
     NoModel,
     Cancelled,
     Failed,
+    MissedTurn,
     Unknown,
 }
 
@@ -56,6 +57,7 @@ impl MessageStatus {
                 "No model was available. Set up a model on the workstation, then send again."
             }
             Self::Cancelled => "Request cancelled.",
+            Self::MissedTurn => "Not delivered to the current turn. Review before sending again.",
             Self::Failed => "Request failed. Check the workstation for details.",
         }
     }
@@ -160,6 +162,18 @@ impl MobileApClient {
                             UiInputStatus::Cancelled => MessageStatus::Cancelled,
                             UiInputStatus::Failed if error.as_deref() == Some(NO_BINDING) => {
                                 MessageStatus::NoModel
+                            }
+                            UiInputStatus::Failed
+                                if submission_ids.len() == 1
+                                    && matches!(
+                                        error.as_deref(),
+                                        Some(
+                                            alan_agent_protocol::STEER_AFTER_TURN
+                                                | alan_agent_protocol::STEER_WITHOUT_TURN
+                                        )
+                                    ) =>
+                            {
+                                MessageStatus::MissedTurn
                             }
                             UiInputStatus::Failed => MessageStatus::Failed,
                         };

@@ -201,7 +201,7 @@ pub fn home_top_chrome(
 /// Level 2 Workstream Detail push navigation bar:
 /// - Left: `< Alan` Liquid Glass back pill.
 /// - Center: Workstream title and machine name.
-/// - Right: `···` circular Liquid Glass button opening the Actions sheet (`Takeover` / `Hand Back`, `Interrupt`).
+/// - Right: `···` opens recent messages, draft scheduling and interruption.
 pub fn detail_top_chrome(
     title: &str,
     subtitle: &str,

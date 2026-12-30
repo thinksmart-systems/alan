@@ -39,7 +39,7 @@ use crate::platform_ios::{AppLifecycleEvent, PlatformIos, default_paired_host_pa
 use crate::platform_ios::{default_device_key_path, load_or_create_persisted_device_key};
 use crate::remote_client::{IrohApConnector, TransportState};
 use crate::sheets::{
-    ActiveSheet, diff_evidence_sheet, host_connection_section, host_settings_sheet_with_slots,
+    ActiveSheet, diff_evidence_sheet, host_settings_sheet_with_slots,
     host_update_and_disconnect_section, manual_token_section, pairing_actions_section,
     workstream_actions_sheet,
 };
@@ -827,20 +827,22 @@ pub fn AlanIosApp() -> impl IntoElement {
                     let cb = Arc::clone(&sheet_cb);
                     let close = Arc::clone(&sheet_close);
                     let conn_cb = Arc::clone(&cb);
+                    let access = computed(move || ui_state.with(MobileUiState::client_access));
                     let conn_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
                     let conn_slot = each(
                         move || {
-                            let val = chrome_memo.get();
+                            let val = (chrome_memo.get(), access.get());
                             let r = conn_rev.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             vec![(r, val)]
                         },
                         |(r, _)| *r,
                         move |entry, _| {
-                            let (_, (host_label, transport, _, banner, _)) = entry.get();
-                            host_connection_section(
+                            let (_, ((host_label, transport, _, banner, _), access)) = entry.get();
+                            sheets::access::connection(
                                 &host_label,
                                 &transport,
                                 banner.as_deref(),
+                                access,
                                 &conn_cb,
                             )
                         },
@@ -945,7 +947,7 @@ pub fn AlanIosApp() -> impl IntoElement {
                     });
                     workstream_actions_sheet(
                         &ws,
-                        menu.is_some(),
+                        menu,
                         recent,
                         insets,
                         &sheet_cb,

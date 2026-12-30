@@ -71,6 +71,7 @@ impl InMemoryRemoteFixture {
             (31, 50, "identity", FileKind::File),
             (31, 48, "ui", FileKind::Dir),
             (48, 49, "activity", FileKind::File),
+            (48, 51, "events", FileKind::File),
             (31, 33, "ctl", FileKind::File),
             (31, 34, "delegation", FileKind::File),
             (30, 35, "io", FileKind::Dir),
@@ -457,7 +458,7 @@ async fn apns_wake_deep_link_routes_to_yield_card_and_loads_diff_over_ap() {
 }
 
 #[tokio::test]
-async fn workstream_guidance_interrupt_and_takeover_write_owner_contracts() {
+async fn guidance_preserves_external_access_and_interruption_stays_explicit() {
     let fixture = InMemoryRemoteFixture::new("host-node-4").await;
     let platform = Arc::new(HostStubPlatform::default());
     let mut ctrl = AlanIosController::new(
@@ -505,15 +506,10 @@ async fn workstream_guidance_interrupt_and_takeover_write_owner_contracts() {
     assert_eq!(idle_decoded.mode, InputMode::FollowUp);
     assert_eq!(idle_decoded.body, "Start next task");
 
-    // Takeover -> `takeover <rev>` in machine/ctl (matching AgentFS AgentRootView::write).
-    ctrl.takeover_workstream("/agent/200").await.unwrap();
-    let ctl_takeover = fixture.shell().cat("/agent/200/machine/ctl").await.unwrap();
-    assert_eq!(String::from_utf8(ctl_takeover).unwrap(), "takeover 42");
-
-    // Interrupt -> `interrupt` in machine/ctl.
+    let ctl = "/agent/200/machine/ctl";
+    assert!(fixture.shell().cat(ctl).await.unwrap().is_empty());
     ctrl.interrupt_workstream("/agent/200").await.unwrap();
-    let ctl_interrupt = fixture.shell().cat("/agent/200/machine/ctl").await.unwrap();
-    assert_eq!(String::from_utf8(ctl_interrupt).unwrap(), "interrupt");
+    assert_eq!(fixture.shell().cat(ctl).await.unwrap(), b"interrupt");
 }
 
 #[tokio::test]
@@ -556,7 +552,7 @@ async fn quick_capture_voice_and_text_dispatch_to_authorized_workstream_only() {
         .unwrap()
         .expect("UserInputRecord payload");
     assert_eq!(record.submission_id, sub_id);
-    assert_eq!(record.mode, InputMode::FollowUp);
+    assert_eq!(record.mode, InputMode::Steer);
     assert_eq!(record.body, "Run cargo clippy on alan-ios");
 
     // Unauthorized/non-existent Workstream target is rejected fail-closed.

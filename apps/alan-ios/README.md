@@ -14,6 +14,14 @@ Home summarizes other machines while the selected machine shows interactive
 Workstreams. Open a Workstream to see current external progress and controls.
 Pair each machine individually. There is no account-wide discovery.
 
+Send guides the running turn or starts one when idle. To queue a reply,
+choose **… → Queue Message** in a running Workstream. Missed messages stay
+visible without automatic retries. Only Home treats `!` as a direct command.
+
+Use **Settings → External Client Access** to revoke or restore an existing
+client’s write access. Revocation pauses queued work and allows the current
+turn to finish. Restoring access does not resume that queue.
+
 Returning from the background reconnects each machine independently. A
 notification opens the matching saved workstation. **Forget This Machine**
 removes only the selection from this phone. Revoke access on the workstation

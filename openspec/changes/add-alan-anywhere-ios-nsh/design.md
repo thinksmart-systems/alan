@@ -45,7 +45,7 @@ end-to-end) and adding a zero-account, content-free APNs wake bridge.
   1. **Inbox / Yields**: pending human-only approvals and structured questions
      with bounded diff/evidence previews and explicit Approve / Reject actions.
   2. **Workstreams**: live named work on the selected workstation, with
-     guidance, interrupt and takeover. Keep ad hoc executions under Agents
+     guidance and interrupt. Keep ad hoc executions under Agents
      when there is no evidence linking them to named work. Surface pending
      decisions from any of these sources in Needs You.
   3. **Quick Capture**: the bottom composer addresses the workstation's

@@ -313,7 +313,7 @@ pub fn spawn_controller_bridge(
                                     }
                                     // Show the local send before waiting for remote
                                     // receipts. Only the read can be preempted.
-                                    let sent = matches!(other, UiAction::SubmitCapture | UiAction::SteerWorkstream { .. });
+                                    let sent = other.is_submission();
                                     if sent && controller.is_connected() {
                                         let mut progress = controller.ui_state();
                                         progress.status_banner = Some("Sending…".into());

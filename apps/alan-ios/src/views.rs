@@ -86,6 +86,7 @@ pub struct MobileUiState {
     pub(crate) paired: Option<crate::remote_client::PairedHost>,
     pub(crate) machines: Vec<crate::machines::MachineRow>,
     pub(crate) selection: u64,
+    pub(crate) host_boot_id: Option<String>,
     pub route: MobileRoute,
     pub history: crate::controller::history::HistoryPanel,
     pub host_label: String,
@@ -597,7 +598,7 @@ pub fn home_quick_dispatch_dock(
         .glass_effect(GlassEffect::Regular.interactive())
         .child(
             input()
-                .placeholder("New task…")
+                .placeholder("Message…")
                 .value(draft_value)
                 .on_change(move |next: &str| {
                     draft_cb(UiAction::UpdateCaptureDraft(next.to_owned()));
@@ -612,7 +613,7 @@ pub fn home_quick_dispatch_dock(
                 .w(px(HIG_MIN_TAP_TARGET_PT))
                 .h(px(HIG_MIN_TAP_TARGET_PT))
                 .role(AccessibilityRole::Button)
-                .label("Send task")
+                .label("Send")
                 .justify_center()
                 .rounded(px(PILL_RADIUS_PT))
                 .border_curve(BorderCurve::Continuous)
@@ -928,6 +929,8 @@ pub fn workstream_detail_bottom_dock(
                 hstack()
                     .w(px(HIG_MIN_TAP_TARGET_PT))
                     .h(px(HIG_MIN_TAP_TARGET_PT))
+                    .role(AccessibilityRole::Button)
+                    .label("Send")
                     .justify_center()
                     .rounded(px(PILL_RADIUS_PT))
                     .border_curve(BorderCurve::Continuous)
