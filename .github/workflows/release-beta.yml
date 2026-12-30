@@ -2,9 +2,10 @@ name: Release Beta
 
 on:
   schedule:
-    # Debounced cadence: batch main commits every 3 hours instead of churning
-    # macOS runners and Apple notarization on every push.
-    - cron: "0 */3 * * *"
+    # Debounced hourly cadence: batch main commits every hour instead of churning
+    # macOS runners and Apple notarization on every push. Idle hours exit early
+    # on Ubuntu via `check-beta-debounce.mjs` with zero macOS quota spend.
+    - cron: "0 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -21,11 +22,15 @@ on:
 permissions:
   contents: write
 
-# Supersession is scoped to the product-gate and build jobs inside
-# `_product-gate.yml` and `_release-build.yml` (`cancel-in-progress: true` for
-# beta), while the final publication job serializes via `release-publish` with
-# `cancel-in-progress: false` and `queue: max` so an entered publish cannot be
-# interrupted mid-upload or race with `promote-stable.yml`.
+# Never cancel an in-flight Release Beta build or Apple notarization run.
+# Serialize beta runs under one non-cancelling workflow group so an hourly tick
+# waits cleanly (at most one pending run) and re-evaluates `check-beta-debounce.mjs`
+# against the freshly published `beta/latest.json` once the active run completes;
+# final publication also serializes via `release-publish` (`cancel-in-progress: false`,
+# `queue: max`) with `promote-stable.yml`.
+concurrency:
+  group: release-beta
+  cancel-in-progress: false
 
 jobs:
   prepare:

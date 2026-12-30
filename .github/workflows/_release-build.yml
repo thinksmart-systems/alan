@@ -46,11 +46,12 @@ jobs:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
-    # Supersede in-progress rolling beta builds per target so rapid main merges
-    # do not starve macOS runner quota, without cancelling an entered publish.
+    # Serialize release builds per channel and target without cancelling an
+    # already-running build or Apple notarization pass; publication serializes
+    # separately via `release-publish` with `cancel-in-progress: false` and `queue: max`.
     concurrency:
       group: release-build-${{ inputs.channel }}-${{ matrix.target }}
-      cancel-in-progress: ${{ inputs.channel == 'beta' }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:

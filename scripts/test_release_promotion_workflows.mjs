@@ -18,6 +18,8 @@ const DEBOUNCE_CLI = path.join(REPO_ROOT, 'scripts', 'check-beta-debounce.mjs');
 const SCORECARD_CLI = path.join(REPO_ROOT, 'scripts', 'run-eval-scorecard.mjs');
 
 const WORKFLOW_BETA = path.join(REPO_ROOT, '.github', 'workflows', 'release-beta.yml');
+const WORKFLOW_PRODUCT_GATE = path.join(REPO_ROOT, '.github', 'workflows', '_product-gate.yml');
+const WORKFLOW_RELEASE_BUILD = path.join(REPO_ROOT, '.github', 'workflows', '_release-build.yml');
 const WORKFLOW_PROMOTE = path.join(REPO_ROOT, '.github', 'workflows', 'promote-stable.yml');
 const WORKFLOW_DAILY = path.join(REPO_ROOT, '.github', 'workflows', 'daily-eval-promote.yml');
 const JUSTFILE = path.join(REPO_ROOT, 'justfile');
@@ -79,16 +81,37 @@ function assertValidWorkflowYaml(filePath) {
   return text;
 }
 
-test('release-beta.yml uses scheduled cadence + workflow_dispatch with early no-op guard skipping product & release', () => {
+test('release-beta.yml uses hourly non-cancelling scheduled cadence + workflow_dispatch with early no-op guard skipping product & release', () => {
   const text = assertValidWorkflowYaml(WORKFLOW_BETA);
+  const productGateText = assertValidWorkflowYaml(WORKFLOW_PRODUCT_GATE);
+  const releaseBuildText = assertValidWorkflowYaml(WORKFLOW_RELEASE_BUILD);
 
   // Must NOT trigger on push: main anymore (debounced instead of push-storm).
   assert.doesNotMatch(text, /^\s{2}push:\s*$/m);
   assert.match(text, /^\s{2}schedule:\s*$/m);
-  assert.match(text, /cron:\s*["']0 \*\/3 \* \* \*["']/);
+  assert.match(text, /cron:\s*["']0 \* \* \* \*["']/);
+  assert.doesNotMatch(text, /cron:\s*["']0 \*\/3 \* \* \*["']/);
   assert.match(text, /^\s{2}workflow_dispatch:\s*$/m);
   assert.match(text, /^\s{6}dry_run:\s*$/m);
   assert.match(text, /^\s{6}sign_macos:\s*$/m);
+
+  // Hourly beta runs and their reusable product-gate/build/publish jobs must NEVER cancel an in-flight run.
+  assert.match(text, /^concurrency:\n\s+group:\s*release-beta\n\s+cancel-in-progress:\s*false\s*$/m);
+  assert.doesNotMatch(text, /^\s*cancel-in-progress:\s*(?:true|\$\{\{)/m);
+  assert.match(
+    productGateText,
+    /^\s+concurrency:\n\s+group:[^\n]+release-beta-product-gate[^\n]*\n\s+cancel-in-progress:\s*false\s*$/m,
+  );
+  assert.doesNotMatch(productGateText, /^\s*cancel-in-progress:\s*(?:true|\$\{\{)/m);
+  assert.match(
+    releaseBuildText,
+    /^\s+concurrency:\n\s+group:\s*release-build-\$\{\{\s*inputs\.channel\s*\}\}-\$\{\{\s*matrix\.target\s*\}\}\n\s+cancel-in-progress:\s*false\s*$/m,
+  );
+  assert.match(
+    releaseBuildText,
+    /^\s+concurrency:\n\s+group:\s*release-publish\n\s+cancel-in-progress:\s*false\n\s+queue:\s*max\s*$/m,
+  );
+  assert.doesNotMatch(releaseBuildText, /^\s*cancel-in-progress:\s*(?:true|\$\{\{)/m);
 
   // Early no-op guard invokes check-beta-debounce.mjs and skips product + release when should_build != true.
   assert.match(text, /node scripts\/check-beta-debounce\.mjs/);
