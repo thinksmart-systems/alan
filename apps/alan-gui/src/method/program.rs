@@ -36,7 +36,27 @@ impl Kind {
 pub struct Definition {
     pub input: Kind,
     pub output: Kind,
-    body: Expr,
+    body: Body,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Body {
+    Function { rust_fn: String },
+    Legacy(Expr),
+}
+
+impl Body {
+    fn source(&self) -> Option<rust::Source<'_>> {
+        match self {
+            Self::Function { rust_fn } => Some(rust::Source {
+                code: rust_fn,
+                typed: true,
+            }),
+            Self::Legacy(Expr::Rust(code)) => Some(rust::Source { code, typed: false }),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,24 +248,22 @@ impl Program {
             return Err("format");
         }
         let mut deps = BTreeSet::new();
-        let build = if let Expr::Rust(source) = &def.body {
+        let build = if let Some(source) = def.body.source() {
             if !self.examples.iter().any(|e| e.run == name) {
                 return Err("rust_example");
             }
-            Some(
-                self.builds
-                    .get(&rust::id(source))
-                    .ok_or("unbuilt")?
-                    .receipt(),
-            )
+            Some(self.builds.get(&source.id()).ok_or("unbuilt")?.receipt())
         } else {
+            let Body::Legacy(expr) = &def.body else {
+                return Err("format");
+            };
             if self
-                .infer(&def.body, Some(def.input))?
+                .infer(expr, Some(def.input))?
                 .is_some_and(|ty| ty != def.output)
             {
                 return Err("type");
             }
-            def.body.references(&mut deps)?;
+            expr.references(&mut deps)?;
             None
         };
         path.push(name.into());
@@ -255,7 +273,13 @@ impl Program {
             hashes.insert(dep, catalog[dep]["revision"].clone());
         }
         let revision = if let Some(b) = &build {
-            digest(("rust-json/1", name, def, &hashes, b))?
+            digest((
+                def.body.source().ok_or("format")?.abi(),
+                name,
+                def,
+                &hashes,
+                b,
+            ))?
         } else {
             digest(("alan-method/1", name, def, &hashes))?
         };
@@ -293,7 +317,8 @@ impl Program {
             let known = self.definitions.keys().cloned().collect::<BTreeSet<_>>();
             self.definitions.retain(|_, d| {
                 let mut deps = BTreeSet::new();
-                d.body.references(&mut deps).is_ok() && deps.iter().all(|n| known.contains(*n))
+                matches!(&d.body, Body::Legacy(expr) if expr.references(&mut deps).is_ok())
+                    && deps.iter().all(|n| known.contains(*n))
             });
             if known.len() == self.definitions.len() {
                 break;
@@ -310,23 +335,24 @@ impl Program {
         true
     }
 
-    pub(crate) fn sources(&self) -> impl Iterator<Item = &str> {
-        self.definitions.values().filter_map(|d| match &d.body {
-            Expr::Rust(s) => Some(s.as_str()),
-            _ => None,
-        })
+    pub(crate) fn sources(&self) -> impl Iterator<Item = rust::Source<'_>> {
+        self.definitions.values().filter_map(|d| d.body.source())
     }
     pub(crate) fn build(&mut self) -> std::result::Result<(), String> {
         self.revision()?;
-        let sources = self.sources().map(str::to_owned).collect::<BTreeSet<_>>();
+        let sources = self
+            .definitions
+            .values()
+            .filter_map(|d| d.body.source())
+            .collect::<BTreeSet<_>>();
         if sources.len() > 4 {
             return Err("At most four distinct Rust sources".into());
         }
         for source in sources {
             if let std::collections::btree_map::Entry::Vacant(entry) =
-                self.builds.entry(rust::id(&source))
+                self.builds.entry(source.id())
             {
-                entry.insert(rust::Build::compile(&source)?);
+                entry.insert(rust::Build::compile(source)?);
             }
         }
         Ok(())
@@ -368,7 +394,25 @@ impl Program {
         if Kind::of(input)? != d.input {
             return Err("type");
         }
-        let output = self.eval(&d.body, input, depth, budget)?;
+        let output = if let Some(source) = d.body.source() {
+            if depth >= 32 {
+                return Err("limit");
+            }
+            budget.spend(input)?;
+            budget.1 = budget.1.checked_sub(1).ok_or("limit")?;
+            let value = self
+                .builds
+                .get(&source.id())
+                .ok_or("unbuilt")?
+                .eval(input, source.typed)?;
+            budget.spend(&value)?;
+            value
+        } else {
+            let Body::Legacy(expr) = &d.body else {
+                return Err("format");
+            };
+            self.eval(expr, input, depth, budget)?
+        };
         if Kind::of(&output)? != d.output {
             return Err("type");
         }
@@ -441,13 +485,7 @@ impl Program {
         budget.spend(input)?;
         let mut sub = |e: &Expr, x: &Value| self.eval(e, x, depth + 1, budget);
         let v = match expr {
-            Expr::Rust(source) => {
-                budget.1 = budget.1.checked_sub(1).ok_or("limit")?;
-                self.builds
-                    .get(&rust::id(source))
-                    .ok_or("unbuilt")?
-                    .eval(input)?
-            }
+            Expr::Rust(_) => return Err("rust_definition"),
             Expr::It => input.clone(),
             Expr::Count => json!(input.as_array().ok_or("type")?.len()),
             Expr::Field(field) => input.get(field).ok_or("missing_field")?.clone(),
