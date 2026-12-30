@@ -108,6 +108,7 @@ function offline(data, phase, [target, before, after], compact) {
 }
 
 export class Observer {
+  responseModel = MODEL;
   maxOutput = MAX_OUTPUT;
   limits = LIMITS;
   started = now();
@@ -229,7 +230,7 @@ export class Observer {
           .filter((s) => s.startsWith("data: {"))
           .map((s) => JSON.parse(s.slice(6)))
       : [JSON.parse(raw)];
-    assert.deepEqual(new Set(frames.map((f) => f.model).filter(Boolean)), new Set([MODEL]), "model mismatch");
+    assert.deepEqual(new Set(frames.map((f) => f.model).filter(Boolean)), new Set([this.responseModel]), "model mismatch");
     const usage = frames.findLast((f) => f.usage)?.usage ?? {};
     const { prompt_tokens: inputs, completion_tokens: outputs } = usage;
     assert(
@@ -256,6 +257,7 @@ export class Observer {
         .map((c) => c.function?.name)
         .filter(Boolean);
     const finish = choices.map((c) => c.finish_reason).filter(Boolean);
+    if (tools && !calls.length && finish.includes("stop")) this.onFinal?.(content);
     this.log("settled", {
       phase,
       call,
@@ -267,7 +269,7 @@ export class Observer {
       text: !!content,
       finish,
       cached: usage.prompt_cache_hit_tokens ?? usage.prompt_tokens_details?.cached_tokens ?? null,
-      model: MODEL,
+      model: this.responseModel,
     });
     if (tools && this.summary && messages.includes(this.summary)) this.post_compaction.add(phase);
     if (compact) {

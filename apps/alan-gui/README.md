@@ -104,6 +104,49 @@ Supported CLI launch flags:
 
 Recovery requires a running managed project and an attributed rollout. Legacy entries recorded only against the shared namespace root cannot be safely attributed. Additional mount grants are not forwarded. The source instance and global resume pointer remain unchanged.
 
+## Extend a personal method on macOS
+
+Choose **Personal methods…** in Quick Open or select a result's method name.
+**Ask Alan…** previews the exact copy before adding it to the selected chat.
+Including values is optional. Only a matching final answer can offer **Review
+method…**. Try the candidate on your work before applying. **Undo last
+change** restores the previous bindings. **Remove Rust methods…** also
+removes dependent copies and clears undo history.
+
+For a local trial use `alan-gui --methods --json` with one request on stdin.
+Start with `{"op":"discover"}`. The explicit `build` request compiles source
+with rustup stable and the installed `wasm32-unknown-unknown` target.
+A named Rust definition implements `fn apply(input: &str) -> String` over
+one compact JSON value in each direction. Supply a direct example.
+Execution has no imports. Each call gets fresh memory, at most 4 MiB and
+one million units of interpreter fuel. A single evaluation allows 64 calls.
+
+### Let an Agent test its own changes
+
+Build the optional Quartermaster package from the repository root. Use an
+unused output directory. The package refers to the operator's Rust toolchain.
+Install and select it only on the machine where it was built.
+
+```sh
+scripts/build-personal-methods.sh "$HOME/personal-methods"
+alan q install "$HOME/personal-methods"
+"$HOME/personal-methods/personal-method" --workshop "$HOME/method-trial"
+```
+
+The last command creates a new private directory. It listens for up to
+ten minutes or 16 distinct builds. Keep it running while you use an Agent
+with the `personal-methods` package and that directory as its writable
+project. The Agent can discover, build and test through `personal_method`.
+Grant only this disposable directory. It holds source, inputs and results.
+Stop the command, retire the grant and discard the directory after review.
+The command only processes bounded method documents. The tool's sandbox
+remains active. Each compiler process has its own file and process policy.
+
+The desktop rebuilds new code locally from the returned source. Workshop
+results confer no installation rights. A saved binding retains its admitted
+module across restarts. Compiling another revision does not alter a pin.
+The package build itself does not activate a service on the user's Host.
+
 ## Keyboard Shortcuts
 
 - `⌘N` — New blank view in the current environment. No Agent or Host starts on open.

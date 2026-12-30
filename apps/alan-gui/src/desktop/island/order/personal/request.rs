@@ -24,7 +24,7 @@ impl Request {
     ) -> Self {
         let generation = store.desktop.monitor_rules.with(|b| b.rules.generation);
         let mut document = json!({
-            "source": source, "generation": generation, "manual":crate::methods::discover(),
+            "source": source, "generation": generation, "manual":crate::method::requests::discover(),
             "request": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                 .map(|t|t.as_nanos().to_string()).unwrap_or_default(),
         });

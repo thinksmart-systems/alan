@@ -1,0 +1,12 @@
+schema_version = 2
+version = "0.1.0"
+description = "Test and extend personal methods locally. No installation, live reads or network."
+
+[[commands]]
+name = "personal_method"
+entrypoint = "personal-method"
+description = "Start with op discover. Evaluate a named method or build and test Rust on supplied data. Check a counterexample. Return the tested program for human review."
+capability = "write"
+arguments = "json_first_arg"
+timeout_secs = 60
+parameters = { type = "object", properties = { op = { type = "string", enum = ["discover", "inspect", "evaluate", "propose", "build"] }, program = { type = "object" }, input = {}, base = { type = "object" }, if_revision = { type = "string" } }, required = ["op"], additionalProperties = false }

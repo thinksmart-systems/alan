@@ -35,7 +35,15 @@ Evaluate on the smallest supplied input, then try a counterexample.
 Use `propose` with the inspected base, its `if_revision`, the new program
 and the same input. Keep the original examples. Return the portable proposal
 and the observed difference for review. No command installs it or reads live
-work. Do not embed private rows in examples without explicit consent.
+work. When the operator has activated the personal_method Tool in a
+[method workshop](../../../apps/alan-gui/README.md#let-an-agent-test-its-own-changes),
+use discover first. Only extend in Rust for a missing operation. Use build
+with a direct example and a separate ordinary caller. Keep the Rust small
+and shape inputs with existing expressions. Run build twice on the same
+complete program using the exact supplied input and a different counterexample.
+Repair failures and repeat both checks before returning just the tested
+program. A workshop error requires a fresh owner session. Never remove
+compiler isolation or trust a workspace receipt as acceptance. Do not embed private rows in examples without explicit consent.
 
 A nonzero exit carries one diagnostic. Fix syntax (`format`), reduce the
 request or computation (`limit`), check references (`cycle`, `missing_method`),
