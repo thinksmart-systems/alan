@@ -501,7 +501,7 @@ async fn worker_retains_usage_deltas_across_transient_ledger_write_failure() {
 
     drain_quota_sync(Some(&store), &llmfs, None, &mut state, false);
     assert_eq!(
-        state.pending_usage_deltas.len(),
+        state.pending_usage_batches.len(),
         1,
         "failed ledger persistence must retain settled deltas for retry"
     );
@@ -513,7 +513,7 @@ async fn worker_retains_usage_deltas_across_transient_ledger_write_failure() {
     // Clear the transient failure and flush again; retained deltas must land intact.
     std::fs::remove_dir(&ledger_path).unwrap();
     drain_quota_sync(Some(&store), &llmfs, None, &mut state, true);
-    assert!(state.pending_usage_deltas.is_empty());
+    assert!(state.pending_usage_batches.is_empty());
 
     let summary = store
         .usage_summary_for_account("retry-acct")
@@ -530,4 +530,124 @@ async fn worker_retains_usage_deltas_across_transient_ledger_write_failure() {
         live.local_usage.as_ref().map(|u| u.today.input_tokens),
         Some(320)
     );
+}
+
+#[test]
+fn usage_ledger_idempotent_batch_retry_never_double_counts_after_committed_write() {
+    use super::ConnectionStore;
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = ConnectionStore::root_for(&temp.path().join("connections.toml")).unwrap();
+    let now = super::unix_now();
+    let delta = alan_llmfs::AccountUsageDelta {
+        account: "idempotent-acct".into(),
+        observed_at_unix: now,
+        requests: 1,
+        input_tokens: 500,
+        output_tokens: 125,
+        cached_tokens: 50,
+        known_cost_usd: Some(0.04),
+    };
+
+    // First write commits batch-1.
+    let first = store
+        .record_usage_deltas_idempotent("batch-1", std::slice::from_ref(&delta))
+        .unwrap();
+    assert_eq!(first["idempotent-acct"].today.requests, 1);
+    assert_eq!(first["idempotent-acct"].today.input_tokens, 500);
+
+    // Replaying the same batch_id (e.g. after a post-rename sync_all failure) must NOT double-count.
+    let replayed = store
+        .record_usage_deltas_idempotent("batch-1", std::slice::from_ref(&delta))
+        .unwrap();
+    assert_eq!(replayed["idempotent-acct"].today.requests, 1);
+    assert_eq!(replayed["idempotent-acct"].today.input_tokens, 500);
+    assert_eq!(replayed["idempotent-acct"].today.known_cost_usd, Some(0.04));
+
+    // A new distinct batch_id still accumulates normally.
+    let next = store
+        .record_usage_deltas_idempotent("batch-2", std::slice::from_ref(&delta))
+        .unwrap();
+    assert_eq!(next["idempotent-acct"].today.requests, 2);
+    assert_eq!(next["idempotent-acct"].today.input_tokens, 1_000);
+}
+
+#[test]
+fn worker_reprojects_idle_accounts_local_usage_across_utc_midnight_and_30d_expiry() {
+    use super::{ConnectionStore, WorkerState, reproject_local_usage_rollover};
+    use alan_llm::routing::ProviderPreset;
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = ConnectionStore::root_for(&temp.path().join("connections.toml")).unwrap();
+    let llmfs = Arc::new(alan_llmfs::LlmFs::new());
+    for id in ["idle-recent", "idle-expired"] {
+        llmfs.register_account(
+            id,
+            Some(ProviderPreset::OpenAi),
+            None,
+            Some("https://api.openai.com/v1".into()),
+            Some(id.into()),
+            Vec::new(),
+        );
+    }
+
+    // Day 0 at 23:30 UTC (2026-06-15T23:30:00Z).
+    let day0 = 1_781_566_200_i64;
+    // Day 1 at 00:05 UTC (2026-06-16T00:05:00Z) — right after UTC midnight rollover.
+    let day1 = day0 + 35 * 60;
+    // 30 days before Day 1 (already outside [0..30) on Day 1).
+    let aged_out = day0 - 29 * 86_400;
+
+    let mut ledger = crate::connection::usage_ledger::UsageLedgerDoc::default();
+    ledger.record_entry_at("idle-recent", day0, 2, 1_000, 200, 0, Some(0.10), day0);
+    ledger.record_entry_at("idle-expired", aged_out, 3, 2_000, 300, 0, Some(0.20), day0);
+    std::fs::create_dir_all(store.usage_ledger_path().parent().unwrap()).unwrap();
+    std::fs::write(
+        store.usage_ledger_path(),
+        serde_json::to_vec_pretty(&ledger).unwrap(),
+    )
+    .unwrap();
+
+    // Seed initial Day 0 live summaries on LlmFs.
+    assert!(llmfs.update_account_local_usage(
+        "idle-recent",
+        ledger.summary_for_account("idle-recent", day0).unwrap()
+    ));
+    assert!(llmfs.update_account_local_usage(
+        "idle-expired",
+        ledger.summary_for_account("idle-expired", day0).unwrap()
+    ));
+
+    let mut state = WorkerState {
+        last_usage_utc_day: Some(day0.div_euclid(86_400)),
+        ..WorkerState::default()
+    };
+
+    // Roll over to Day 1 without any new LLM requests.
+    reproject_local_usage_rollover(Some(&store), &llmfs, &mut state, day1);
+    assert_eq!(state.last_usage_utc_day, Some(day1.div_euclid(86_400)));
+
+    let recent_live = llmfs.account_quota("idle-recent").unwrap();
+    let recent_usage = recent_live.local_usage.expect("recent still in 7d/30d");
+    assert_eq!(
+        recent_usage.today.requests, 0,
+        "yesterday's usage must drop out of `today` after UTC midnight"
+    );
+    assert_eq!(recent_usage.last_7d.requests, 2);
+    assert_eq!(recent_usage.last_30d.requests, 2);
+
+    let expired_live = llmfs.account_quota("idle-expired").unwrap();
+    assert_eq!(
+        expired_live.local_usage, None,
+        "30d-expired idle account must clear live local_usage on rollover"
+    );
+
+    // Persisted quotas.json must also reflect both updated/cleared summaries.
+    let persisted = store.read_quotas();
+    let persisted_recent =
+        alan_llm::quota::AccountQuotaSnapshot::from_json(&persisted["idle-recent"]).unwrap();
+    assert_eq!(persisted_recent.local_usage.unwrap().today.requests, 0);
+    let persisted_expired =
+        alan_llm::quota::AccountQuotaSnapshot::from_json(&persisted["idle-expired"]).unwrap();
+    assert_eq!(persisted_expired.local_usage, None);
 }

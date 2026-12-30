@@ -2,7 +2,7 @@
 //! debounced passive quota persistence, local usage ledger flushes,
 //! post-turn debounced active refreshes, and exponential `Unavailable` backoff.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,6 +17,7 @@ const QUOTA_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const PASSIVE_PERSIST_DEBOUNCE: Duration = Duration::from_secs(15);
 const POST_TURN_DEBOUNCE: Duration = Duration::from_secs(20);
 const POST_TURN_MIN_INTERVAL_SECS: i64 = 60;
+const SECS_PER_DAY: i64 = 86_400;
 
 /// Per-account exponential backoff state when automatic probes degrade to `Unavailable`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,12 +68,16 @@ impl Drop for QuotaWorker {
 #[derive(Default)]
 struct WorkerState {
     pending_cooldowns: alan_llmfs::CooldownChanges,
-    pending_usage_deltas: Vec<alan_llmfs::AccountUsageDelta>,
+    /// Immutable `(batch_id, deltas)` queue so retries after post-rename
+    /// durability errors (`sync_all`) are strictly idempotent and never drop
+    /// subsequently arrived deltas.
+    pending_usage_batches: VecDeque<(String, Vec<alan_llmfs::AccountUsageDelta>)>,
     pending_passive: BTreeMap<String, bool>,
     passive_flush_deadline: Option<tokio::time::Instant>,
     pending_post_turn: BTreeMap<String, tokio::time::Instant>,
     backoff: BTreeMap<String, ProbeBackoff>,
     last_active_capture_unix: BTreeMap<String, i64>,
+    last_usage_utc_day: Option<i64>,
 }
 
 impl WorkerState {
@@ -185,7 +190,10 @@ impl crate::connection::ConnectionService {
         let reloaded = refresh.clone();
 
         let task = tokio::spawn(async move {
-            let mut state = WorkerState::default();
+            let mut state = WorkerState {
+                last_usage_utc_day: Some(unix_now().div_euclid(SECS_PER_DAY)),
+                ..WorkerState::default()
+            };
             let mut interval = tokio::time::interval(QUOTA_REFRESH_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -279,14 +287,15 @@ impl crate::connection::ConnectionService {
                         }
                     }
                     _ = interval.tick() => {
-                        if !state.pending_usage_deltas.is_empty() {
+                        let now = unix_now();
+                        if !state.pending_usage_batches.is_empty() {
                             let _ = flush_usage_deltas(store.as_ref(), &llmfs, &mut state);
                         }
+                        reproject_local_usage_rollover(store.as_ref(), &llmfs, &mut state, now);
                         if !state.pending_passive.is_empty() {
                             flush_passive_quotas(store.as_ref(), &llmfs, &mut state.pending_passive);
                         }
                         let Some(svc) = service.upgrade() else { break };
-                        let now = unix_now();
                         let skip = state.active_backoff_accounts(now);
                         match svc
                             .refresh_quotas_with_policy(
@@ -430,27 +439,58 @@ fn flush_usage_deltas(
     llmfs: &alan_llmfs::LlmFs,
     state: &mut WorkerState,
 ) -> bool {
-    if state.pending_usage_deltas.is_empty() {
+    if state.pending_usage_batches.is_empty() {
         return false;
     }
     let Some(store) = store else {
-        state.pending_usage_deltas.clear();
+        state.pending_usage_batches.clear();
         return false;
     };
-    match store.record_usage_deltas(&state.pending_usage_deltas) {
-        Ok(summaries) => {
-            state.pending_usage_deltas.clear();
-            for (account, summary) in summaries {
-                let _ = llmfs.update_account_local_usage(&account, summary);
-                state.pending_passive.entry(account).or_insert(false);
+    while let Some((batch_id, deltas)) = state.pending_usage_batches.front() {
+        match store.record_usage_deltas_idempotent(batch_id, deltas) {
+            Ok(summaries) => {
+                state.pending_usage_batches.pop_front();
+                for (account, summary) in summaries {
+                    let _ = llmfs.update_account_local_usage(&account, summary);
+                    state.pending_passive.entry(account).or_insert(false);
+                }
             }
-            false
-        }
-        Err(error) => {
-            tracing::warn!(%error, "persist local usage ledger deltas");
-            true
+            Err(error) => {
+                tracing::warn!(%error, "persist local usage ledger deltas");
+                return true;
+            }
         }
     }
+    false
+}
+
+fn reproject_local_usage_rollover(
+    store: Option<&ConnectionStore>,
+    llmfs: &alan_llmfs::LlmFs,
+    state: &mut WorkerState,
+    now_unix: i64,
+) {
+    let utc_day = now_unix.div_euclid(SECS_PER_DAY);
+    if state.last_usage_utc_day == Some(utc_day) {
+        return;
+    }
+    let Some(store) = store else {
+        state.last_usage_utc_day = Some(utc_day);
+        return;
+    };
+    let Ok(ledger) = store.read_usage_ledger() else {
+        return;
+    };
+    for account in llmfs.account_names() {
+        let next = ledger.summary_for_account(&account, now_unix);
+        if llmfs.set_account_local_usage(&account, next) {
+            state.pending_passive.entry(account).or_insert(false);
+        }
+    }
+    if !state.pending_passive.is_empty() {
+        flush_passive_quotas(Some(store), llmfs, &mut state.pending_passive);
+    }
+    state.last_usage_utc_day = Some(utc_day);
 }
 
 fn drain_quota_sync(
@@ -462,10 +502,14 @@ fn drain_quota_sync(
 ) {
     let changes = llmfs.take_quota_changes();
 
-    // 1. Retain settled usage deltas in worker-owned pending state until
-    //    `runtime/usage_ledger.json` persistence succeeds, then re-project
-    //    updated `local_usage` onto `/mnt/llm/accounts/<id>/quota`.
-    state.pending_usage_deltas.extend(changes.usage_deltas);
+    // 1. Enqueue settled usage deltas under an immutable batch_id until
+    //    `runtime/usage_ledger.json` persistence succeeds idempotently, then
+    //    re-project updated `local_usage` onto `/mnt/llm/accounts/<id>/quota`.
+    if !changes.usage_deltas.is_empty() {
+        state
+            .pending_usage_batches
+            .push_back((uuid::Uuid::new_v4().to_string(), changes.usage_deltas));
+    }
     let usage_retry_needed = flush_usage_deltas(store, llmfs, state);
 
     // 2. Schedule post-turn debounced active refresh for eligible billing presets.

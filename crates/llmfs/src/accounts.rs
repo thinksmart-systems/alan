@@ -295,32 +295,48 @@ impl Account {
         (prev, next)
     }
 
-    pub(crate) fn update_local_usage(&self, summary: LocalUsageSummary) {
+    pub(crate) fn set_local_usage(&self, summary: Option<LocalUsageSummary>) -> bool {
         let mut quota = self
             .quota
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(existing) = quota.snapshot.as_mut() {
-            if existing.local_usage.as_ref() == Some(&summary) {
-                return;
+        match summary {
+            Some(summary) => {
+                if let Some(existing) = quota.snapshot.as_mut() {
+                    if existing.local_usage.as_ref() == Some(&summary) {
+                        return false;
+                    }
+                    existing.local_usage = Some(summary);
+                } else {
+                    let preset = self.preset.unwrap_or(ProviderPreset::OpenAi);
+                    let driver = self.driver.unwrap_or_else(|| preset.preferred_driver());
+                    let mut snapshot = AccountQuotaSnapshot::unknown(preset);
+                    snapshot.captured_at_unix = summary.updated_at_unix;
+                    if let Some(url) =
+                        console_url_for(self.preset, driver, self.base_url.as_deref())
+                    {
+                        snapshot.meta = Some(AccountQuotaMeta {
+                            console_url: Some(url.to_string()),
+                            ..AccountQuotaMeta::default()
+                        });
+                    }
+                    snapshot.local_usage = Some(summary);
+                    quota.snapshot = Some(snapshot);
+                }
             }
-            existing.local_usage = Some(summary);
-        } else {
-            let preset = self.preset.unwrap_or(ProviderPreset::OpenAi);
-            let driver = self.driver.unwrap_or_else(|| preset.preferred_driver());
-            let mut snapshot = AccountQuotaSnapshot::unknown(preset);
-            snapshot.captured_at_unix = summary.updated_at_unix;
-            if let Some(url) = console_url_for(self.preset, driver, self.base_url.as_deref()) {
-                snapshot.meta = Some(AccountQuotaMeta {
-                    console_url: Some(url.to_string()),
-                    ..AccountQuotaMeta::default()
-                });
+            None => {
+                let Some(existing) = quota.snapshot.as_mut() else {
+                    return false;
+                };
+                if existing.local_usage.is_none() {
+                    return false;
+                }
+                existing.local_usage = None;
             }
-            snapshot.local_usage = Some(summary);
-            quota.snapshot = Some(snapshot);
         }
         quota.version = quota.version.wrapping_add(1);
         self.info_version.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     pub(crate) fn quota(&self) -> Option<AccountQuotaSnapshot> {

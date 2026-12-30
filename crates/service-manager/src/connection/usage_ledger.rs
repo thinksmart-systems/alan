@@ -24,6 +24,8 @@ pub const USAGE_LEDGER_VERSION: u32 = 1;
 /// Rolling UTC calendar-day retention window for persisted daily buckets.
 pub const USAGE_LEDGER_RETENTION_DAYS: i64 = 30;
 
+const MAX_APPLIED_BATCH_IDS: usize = 64;
+
 /// Aggregated counters for one account on one UTC calendar date (`YYYY-MM-DD`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UsageDayBucket {
@@ -95,6 +97,10 @@ pub struct UsageLedgerDoc {
     /// Per-account daily rollups keyed by sanitized account id.
     #[serde(default)]
     pub accounts: BTreeMap<String, AccountUsageLedger>,
+    /// Bounded ring of recently applied batch IDs so retrying a write after a
+    /// post-rename durability error (`sync_all`) is strictly idempotent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub applied_batch_ids: Vec<String>,
 }
 
 impl Default for UsageLedgerDoc {
@@ -102,6 +108,7 @@ impl Default for UsageLedgerDoc {
         Self {
             version: USAGE_LEDGER_VERSION,
             accounts: BTreeMap::new(),
+            applied_batch_ids: Vec::new(),
         }
     }
 }
@@ -217,10 +224,16 @@ impl ConnectionStore {
         Ok(ledger.summary_for_account(account, unix_timestamp()))
     }
 
-    /// Persist a batch of usage deltas under the Connection Store metadata lock and
-    /// return updated [`LocalUsageSummary`] snapshots for all touched accounts.
-    pub(crate) fn record_usage_deltas(
+    /// Persist a batch of usage deltas idempotently under `batch_id` and the
+    /// Connection Store metadata lock, returning updated [`LocalUsageSummary`]
+    /// snapshots for all touched accounts.
+    ///
+    /// If `batch_id` is already recorded in `runtime/usage_ledger.json` (for
+    /// example after a post-rename `sync_all()` failure), the additive deltas
+    /// are not re-applied so retries never double-count.
+    pub(crate) fn record_usage_deltas_idempotent(
         &self,
+        batch_id: &str,
         deltas: &[AccountUsageDelta],
     ) -> Result<BTreeMap<String, LocalUsageSummary>> {
         if deltas.is_empty() {
@@ -235,19 +248,35 @@ impl ConnectionStore {
         let now = unix_timestamp();
         let mut touched = std::collections::BTreeSet::new();
         for delta in deltas {
-            ledger.record_entry_at(
-                &delta.account,
-                delta.observed_at_unix,
-                delta.requests,
-                delta.input_tokens,
-                delta.output_tokens,
-                delta.cached_tokens,
-                delta.known_cost_usd,
-                now,
-            );
             touched.insert(delta.account.clone());
         }
-        write_json(&path, &ledger)?;
+        let already_applied = !batch_id.is_empty()
+            && ledger
+                .applied_batch_ids
+                .iter()
+                .any(|existing| existing == batch_id);
+        if !already_applied {
+            for delta in deltas {
+                ledger.record_entry_at(
+                    &delta.account,
+                    delta.observed_at_unix,
+                    delta.requests,
+                    delta.input_tokens,
+                    delta.output_tokens,
+                    delta.cached_tokens,
+                    delta.known_cost_usd,
+                    now,
+                );
+            }
+            if !batch_id.is_empty() {
+                ledger.applied_batch_ids.push(batch_id.to_string());
+                if ledger.applied_batch_ids.len() > MAX_APPLIED_BATCH_IDS {
+                    let excess = ledger.applied_batch_ids.len() - MAX_APPLIED_BATCH_IDS;
+                    ledger.applied_batch_ids.drain(..excess);
+                }
+            }
+            write_json(&path, &ledger)?;
+        }
 
         let mut summaries = BTreeMap::new();
         for account in touched {

@@ -216,6 +216,11 @@ impl LlmFs {
         true
     }
 
+    /// Registered account names currently mounted under `/mnt/llm/accounts/`.
+    pub fn account_names(&self) -> Vec<String> {
+        self.shared.account_names()
+    }
+
     /// Refresh an account's projected `local_usage` summary without modifying
     /// upstream balances, windows, or `availability`.
     ///
@@ -224,8 +229,23 @@ impl LlmFs {
         let Some(entry) = self.shared.account(account) else {
             return false;
         };
-        entry.update_local_usage(summary);
+        let _ = entry.set_local_usage(Some(summary));
         true
+    }
+
+    /// Set or clear an account's projected `local_usage` summary (used on UTC
+    /// calendar rollover and 30-day bucket expiry).
+    ///
+    /// Returns `true` only when `account` exists and its `local_usage` changed.
+    pub fn set_account_local_usage(
+        &self,
+        account: &str,
+        summary: Option<LocalUsageSummary>,
+    ) -> bool {
+        let Some(entry) = self.shared.account(account) else {
+            return false;
+        };
+        entry.set_local_usage(summary)
     }
 
     /// Queue settled token/cost usage for `account` so `QuotaWorker` updates
