@@ -18,7 +18,7 @@ impl ScopeChips {
     // frames that round-trip byte for byte. No destination comes from text.
     fn detached(sent: &str, last_id: u64) -> Option<(String, Self)> {
         let (raw, json) = sent.rsplit_once(alan_agent_protocol::FROZEN_REFERENCES_HEADER)?;
-        if json.len() > 16 * 1024 || raw.trim_start().starts_with(['!', '/']) {
+        if json.len() > 16 * 1024 || crate::canvas::is_composer_command(raw) {
             return None;
         }
         let frame: Vec<serde_json::Value> = serde_json::from_str(json).ok()?;
@@ -87,7 +87,7 @@ impl Store {
 
     pub(crate) fn record_submission(&self, scope: &str, raw: String, sent: String) {
         let mut snapshot = None;
-        if !raw.trim_start().starts_with(['!', '/']) {
+        if !crate::canvas::is_composer_command(&raw) {
             self.composer_chips.update(|all| {
                 if let Some(chips) = all.exchange(scope, None)
                     && chips.references.iter().any(ReferenceChip::frozen)

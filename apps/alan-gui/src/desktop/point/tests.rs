@@ -115,13 +115,13 @@ fn changing_destination_after_attachment_preserves_the_draft_and_blocks_delivery
             assert!(c.has_any(&scope));
             assert_eq!(c.reviewed_payload(store, &scope, "!pwd").unwrap(), "!pwd");
             assert_eq!(
-                c.reviewed_payload(store, &scope, " /help").unwrap(),
-                " /help"
+                c.reviewed_payload(store, &scope, " /model").unwrap(),
+                " /model"
             );
-            assert!(
-                c.reviewed_payload(store, &scope, "What about here?")
-                    .is_err()
-            );
+            // Unrecognized slash forms go to the Agent just like path questions.
+            for message in [" /help", "/tmp/file", "What about here?"] {
+                assert!(c.reviewed_payload(store, &scope, message).is_err());
+            }
         });
     });
     assert!(intents.try_recv().is_err());

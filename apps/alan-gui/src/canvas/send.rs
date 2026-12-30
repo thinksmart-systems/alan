@@ -68,9 +68,7 @@ fn action(running: bool, draft: &str, has_chips: bool) -> Action {
         (false, "", false) => Action::Empty,
         (true, "", false) => Action::Stop,
         (false, _, _) => Action::Send,
-        (true, text, _) if text.starts_with('!') || local_slash_command(text).is_some() => {
-            Action::Command
-        }
+        (true, text, _) if is_composer_command(text) => Action::Command,
         (true, _, _) => Action::Steer,
     }
 }

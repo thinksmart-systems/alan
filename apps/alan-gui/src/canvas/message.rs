@@ -310,7 +310,16 @@ pub(crate) fn message_row(message: Message, owner: Option<Store>) -> View {
     } else {
         message.text
     };
+    let reuse = owner
+        .filter(|_| message.role == Role::User)
+        .and_then(|store| crate::desktop::point::history::reuse(store, &text));
     let mut turn = request(text, command, message.source);
+    if let Some(action) = reuse {
+        turn = column()
+            .gap(px(3.))
+            .child(turn)
+            .child(row().justify_end().child(action));
+    }
     if let Some((_, code, output)) = message.output {
         turn = column()
             .gap(px(8.))

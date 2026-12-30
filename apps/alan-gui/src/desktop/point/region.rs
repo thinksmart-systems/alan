@@ -48,6 +48,10 @@ pub(super) fn begin(store: Store) {
         )));
         return;
     }
+    #[cfg(target_os = "macos")]
+    {
+        picker.region = None;
+    }
     picker.pointing = true;
     signal.set(Some(picker));
 }
@@ -130,22 +134,36 @@ fn confirm(store: Store, size: Position, area: Area) {
         )));
         return;
     };
+    #[cfg(target_os = "macos")]
+    {
+        p.region = frozen.get(1).and_then(|parent| {
+            let tile = parent.tile?;
+            d.board.with_untracked(|b| {
+                b.tile(tile).map(|item| preview::Region {
+                    size,
+                    edges: area.bounds(),
+                    target: item.target.clone(),
+                })
+            })
+        });
+    }
     p.choices = frozen;
     p.pointing = false;
     d.point.set(Some(p));
 }
 
 pub(in crate::desktop) fn desktop(store: Store, workspace: View, dock: View) -> View {
+    let owner = element_ref();
     column()
         .flex_1()
         .min_w(px(0.))
         .gap(px(0.))
         .relative()
         .bg(move || store.desktop.frame())
-        .child(shield(store, workspace))
+        .child(shield(store, workspace.element_ref(&owner)))
         .child(shield(store, dock))
         .child(layer(store))
-        .child(super::panel(store))
+        .child(super::panel_for(store, owner))
 }
 
 fn layer(store: Store) -> impl IntoElement {
@@ -276,7 +294,12 @@ fn layer(store: Store) -> impl IntoElement {
                         .gap(px(8.))
                         .child(keys)
                         .child(caption(move || {
-                            format!("{:.0} × {:.0} pt", size.get()[0], size.get()[1])
+                            if let Some(area) = preview.get() {
+                                let [x, y, r, b] = area.bounds();
+                                format!("{x:.1}, {y:.1} · {:.1} × {:.1} pt", r - x, b - y)
+                            } else {
+                                format!("{:.0} × {:.0} pt", size.get()[0], size.get()[1])
+                            }
                         }))
                         .child(button("Cancel", Tone::Plain, move || picker.set(None))),
                 )

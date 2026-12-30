@@ -76,7 +76,7 @@ pub(super) fn review(
             || untracked(|| destination(store)).as_ref() != Some(&target)
             || store
                 .draft
-                .with_untracked(|t| t.trim_start().starts_with(['!', '/']))
+                .with_untracked(|t| crate::canvas::is_composer_command(t))
         {
             store.toast.set(Some((
                 "Comparison, destination or draft changed. Review again in a chat.".into(),
