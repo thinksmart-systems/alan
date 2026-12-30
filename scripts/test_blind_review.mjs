@@ -929,6 +929,7 @@ test('read-only isolation planner fails closed when OS sandbox is unavailable or
         builderModel: 'gemini-3.1-pro',
         runner: nodeRunner,
         passEnv: ['NODE_OPTIONS'],
+        env: CLEAN_ENV,
       }),
     /not permitted inside read-only review sandbox/,
   );
@@ -1520,6 +1521,22 @@ test('invokeLlmFsReview handles provider-native STOP and fails closed on truncat
     /finish_reason=length/,
   );
 
+  // Any other non-stop provider finish_reason (e.g., PROHIBITED_CONTENT) fails closed via allowlist.
+  await assert.rejects(
+    () =>
+      invokeLlmFsReview({
+        account: 'vertex-main',
+        reviewerModel: 'gemini-4-neon',
+        prompt: 'Review this diff',
+        socketPath: '/tmp/mock.sock',
+        invokeImpl: async () => [
+          { text: '{"decision":"approve","findings":[]}', finish_reason: 'PROHIBITED_CONTENT' },
+          { done: true },
+        ],
+      }),
+    /finish_reason=PROHIBITED_CONTENT/,
+  );
+
   // Unexpected tool_calls in tool-free mode fails closed.
   await assert.rejects(
     () =>
@@ -1686,6 +1703,39 @@ test('tool-free /mnt/llm review works end-to-end over real Unix aP socket (CLI a
   assert.equal(seenRequests.length, 2);
   assert.equal(verifyBlindReviewReceipt(r2.receipt, headSha).ok, true);
 
+  // 2b. Prefixed OpenRouter model preserves provider prefix on the wire (anthropic%2Fclaude-opus-4-6)
+  // while keeping canonical reviewer_model (claude-opus-4-6) in the receipt.
+  seenRequests.length = 0;
+  scenario = 'approve-r1';
+  const receipt3Path = path.join(outDir, 'llmfs-openrouter.json');
+  const r3 = await runCliAsync([
+    'review',
+    '--repo',
+    dir,
+    '--base',
+    'main',
+    '--head',
+    'feat/change',
+    '--builder-model',
+    'gpt-6.3-astra',
+    '--reviewer-model',
+    'anthropic/claude-opus-4-6',
+    '--account',
+    'openrouter-main',
+    '--ap-socket',
+    sockPath,
+    '--receipt-out',
+    receipt3Path,
+  ]);
+  assert.equal(r3.status, 0, r3.stdout + r3.stderr);
+  assert.equal(seenRequests.length, 1);
+  assert.equal(seenRequests[0].account, 'openrouter-main');
+  assert.equal(seenRequests[0].encodedModel, 'anthropic%2Fclaude-opus-4-6');
+  const receipt3 = JSON.parse(fs.readFileSync(receipt3Path, 'utf8'));
+  assert.equal(receipt3.reviewer_model, 'claude-opus-4-6');
+  assert.equal(receipt3.reviewer_family, 'anthropic');
+  assert.equal(verifyBlindReviewReceipt(receipt3, headSha).ok, true);
+
   // 3. Dry-run reports resolved llmfs metadata without connecting to socket.
   const dryRes = await runCliAsync([
     'review',
@@ -1710,7 +1760,28 @@ test('tool-free /mnt/llm review works end-to-end over real Unix aP socket (CLI a
   assert.equal(dryPayload.llmfs.model, 'gemini-4-neon');
   assert.equal(dryPayload.llmfs.reasoning_effort, 'medium');
 
-  // 4. Fail-closed guards: policy violation, conflicting flags, missing account, invalid effort, sync API call.
+  const dryOpenRouter = await runCliAsync([
+    'review',
+    '--repo',
+    dir,
+    '--base',
+    'main',
+    '--head',
+    'feat/change',
+    '--builder-model',
+    'gpt-6.3-astra',
+    '--reviewer-model',
+    'anthropic/claude-opus-4-6',
+    '--account',
+    'openrouter-main',
+    '--ap-socket',
+    '/tmp/nonexistent-dry-run.sock',
+    '--dry-run',
+  ]);
+  assert.equal(dryOpenRouter.status, 0, dryOpenRouter.stdout + dryOpenRouter.stderr);
+  assert.equal(JSON.parse(dryOpenRouter.stdout).llmfs.model, 'anthropic/claude-opus-4-6');
+
+  // 4. Fail-closed guards: policy violation, conflicting flags, subprocess-only flags, missing account, sync API call.
   const beforeCount = seenRequests.length;
   const sameFamily = await runCliAsync([
     'review',
@@ -1750,6 +1821,24 @@ test('tool-free /mnt/llm review works end-to-end over real Unix aP socket (CLI a
   assert.notEqual(conflict.status, 0);
   assert.match(conflict.stderr, /cannot combine --account/);
 
+  const allowNetConflict = await runCliAsync([
+    'review',
+    '--repo',
+    dir,
+    '--base',
+    'main',
+    '--head',
+    'feat/change',
+    '--builder-model',
+    'gpt-6.3-astra',
+    '--account',
+    'vertex-main',
+    '--allow-network',
+    '--dry-run',
+  ]);
+  assert.notEqual(allowNetConflict.status, 0);
+  assert.match(allowNetConflict.stderr, /--allow-network apply only to external subprocess runners/);
+
   const missingAcct = await runCliAsync([
     'review',
     '--repo',
@@ -1775,6 +1864,7 @@ test('tool-free /mnt/llm review works end-to-end over real Unix aP socket (CLI a
         builderModel: 'gpt-6.3-astra',
         account: 'vertex-main',
         apSocket: sockPath,
+        env: CLEAN_ENV,
       }),
     /runBlindReviewAsync/,
   );

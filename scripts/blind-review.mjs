@@ -1209,7 +1209,7 @@ export async function invokeLlmFsReview({
   ) {
     throw new Error('blind review llmfs returned unexpected tool_calls in strictly tool-free mode');
   }
-  if (finishReason === 'length' || finishReason === 'content_filter') {
+  if (finishReason !== 'stop') {
     throw new Error(`blind review llmfs generation incomplete (finish_reason=${finishReason}); refusing partial verdict`);
   }
   const content = choice?.message?.content;
@@ -1233,6 +1233,7 @@ function resolveReviewTransport({
   maxTokens = DEFAULT_LLMFS_MAX_TOKENS,
   grantRo = [],
   passEnv = [],
+  allowNetwork = false,
   reviewerModel,
   dryRun = false,
   env = process.env,
@@ -1262,8 +1263,10 @@ function resolveReviewTransport({
     const safeAccount = assertSafeApWalkComponent('account', resolvedAccount);
     const hasGrantRo = Array.isArray(grantRo) ? grantRo.length > 0 : Boolean(grantRo);
     const hasPassEnv = Array.isArray(passEnv) ? passEnv.length > 0 : Boolean(passEnv);
-    if (hasGrantRo || hasPassEnv) {
-      throw new Error('--grant-ro and --pass-env apply only to external subprocess runners, not tool-free llmfs');
+    if (hasGrantRo || hasPassEnv || allowNetwork) {
+      throw new Error(
+        '--grant-ro, --pass-env, and --allow-network apply only to external subprocess runners, not tool-free llmfs',
+      );
     }
     const rawEffort =
       reasoningEffort !== undefined && reasoningEffort !== null && String(reasoningEffort).trim() !== ''
@@ -1313,6 +1316,7 @@ function prepareBlindReview(options) {
     allowlist,
     grantRo = [],
     passEnv = [],
+    allowNetwork = false,
     dryRun = false,
     env = process.env,
   } = options;
@@ -1345,7 +1349,8 @@ function prepareBlindReview(options) {
     maxTokens,
     grantRo,
     passEnv,
-    reviewerModel: policy.reviewer_model,
+    allowNetwork,
+    reviewerModel: selectedReviewer,
     dryRun,
     env,
   });
@@ -1607,7 +1612,7 @@ export async function runBlindReviewAsync(options = {}) {
     });
     const runResult = await invokeLlmFsReview({
       account: prep.transport.account,
-      reviewerModel: prep.policy.reviewer_model,
+      reviewerModel: prep.transport.llmfsModel,
       prompt,
       socketPath: prep.transport.socketPath,
       reasoningEffort: prep.transport.reasoningEffort,
