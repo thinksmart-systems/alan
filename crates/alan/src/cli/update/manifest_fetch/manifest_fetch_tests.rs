@@ -28,6 +28,18 @@ fn valid_manifest_json() -> String {
     )
 }
 
+#[test]
+fn intel_requires_an_exact_historical_artifact() {
+    let intel = "x86_64-apple-darwin";
+    let current: ReleaseManifest = serde_json::from_str(&valid_manifest_json()).unwrap();
+    let err = validate_manifest(&current, intel, None, None).unwrap_err();
+    assert!(err.to_string().contains("no Intel Mac build"));
+    let historical: ReleaseManifest =
+        serde_json::from_str(&valid_manifest_json().replace(TEST_TARGET, intel)).unwrap();
+    validate_manifest(&historical, intel, None, None).unwrap();
+    assert!(validate_manifest(&historical, TEST_TARGET, None, None).is_err());
+}
+
 async fn spawn_sequence_server(
     responses: Vec<(u16, String)>,
 ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {

@@ -36,9 +36,16 @@ Supported release targets:
 | Target triple | Platform | Signing & verification |
 | --- | --- | --- |
 | `aarch64-apple-darwin` | macOS Apple Silicon | Developer ID signed & notarized (`codesign --verify`), SHA-256 |
-| `x86_64-apple-darwin` | macOS Intel | Developer ID signed & notarized (`codesign --verify`), SHA-256 |
 | `x86_64-unknown-linux-gnu` | Linux x86_64 (glibc) | SHA-256 verified |
 | `aarch64-unknown-linux-gnu` | Linux arm64 (glibc) | SHA-256 verified |
+
+New Beta and Stable releases ship the CLI and Host for these three targets.
+The macOS app requires Apple silicon. On Intel Macs, existing installs can stay
+in place. Older releases such as [v0.1.15](https://github.com/thinksmart-systems/alan/releases/tag/v0.1.15)
+retain the Intel CLI and Host. Use `--version v0.1.15` to install that CLI.
+An older Intel CLI reports a missing target when checking a newer manifest.
+On Apple silicon, rerun the installer to switch from a translated Intel CLI
+to the native build.
 
 Installer flags and environment variables:
 
@@ -99,7 +106,7 @@ ownership and locking contract:
 
 ## Apple Developer ID signing and release manifests (`latest.json` / `beta.json`)
 
-macOS release executables (`aarch64-apple-darwin` and `x86_64-apple-darwin`) are
+macOS release executables (`aarch64-apple-darwin`) are
 signed with Apple Developer ID Application (`codesign --options runtime --timestamp`)
 and notarized via `xcrun notarytool`. Because bare Mach-O executables do not
 support `xcrun stapler staple`, releases verify `codesign --verify --strict --verbose=2`

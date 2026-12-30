@@ -68,11 +68,11 @@ EOF
 
 TARGETS=(
     aarch64-apple-darwin
-    x86_64-apple-darwin
     x86_64-unknown-linux-gnu
     aarch64-unknown-linux-gnu
 )
 
+build_stub_tarball "0.1.0" x86_64-apple-darwin "$HTTP_ROOT/releases/download/v0.1.0"
 for target in "${TARGETS[@]}"; do
     build_stub_tarball "0.1.0" "$target" "$HTTP_ROOT/releases/download/v0.1.0"
     build_stub_tarball "0.2.0" "$target" "$HTTP_ROOT/releases/download/v0.2.0"
@@ -342,21 +342,27 @@ grep -Fq "WSL2" "$TEST_ROOT/os.err" || fail "MINGW error did not mention WSL2 cl
 
 cat >"$MOCK_BIN/uname" <<'EOF'
 #!/bin/sh
-if [ "${1:-}" = "-s" ]; then printf 'Darwin\n'; else printf 'x86_64\n'; fi
+if [ "${1:-}" = "-s" ]; then echo "${MOCK_OS:-Darwin}"; else echo "${MOCK_ARCH:-x86_64}"; fi
 EOF
 cat >"$MOCK_BIN/sysctl" <<'EOF'
 #!/bin/sh
-if [ "${2:-}" = "sysctl.proc_translated" ]; then printf '1\n'; else printf '0\n'; fi
+if [ "${2:-}" = "sysctl.proc_translated" ]; then echo "${MOCK_TRANSLATED:-0}"; fi
 EOF
 chmod +x "$MOCK_BIN/uname" "$MOCK_BIN/sysctl"
-PATH="$MOCK_BIN" HOME="$FRESH_HOME" "$INSTALLER" \
-    --manifest-url "$BASE_URL/latest.json" \
+MOCK_TRANSLATED=1 PATH="$MOCK_BIN" HOME="$FRESH_HOME" "$INSTALLER" \
+    --manifest-url "$BASE_URL/latest-0.2.0-minified.json" \
     --install-dir "$TEST_ROOT/rosetta-dry" \
     --dry-run >"$TEST_ROOT/rosetta.out" 2>"$TEST_ROOT/rosetta.err"
 grep -Fq "aarch64-apple-darwin" "$TEST_ROOT/rosetta.out" \
     || fail "Rosetta 2 translation did not select native aarch64-apple-darwin"
 grep -Fq "Rosetta 2" "$TEST_ROOT/rosetta.err" \
     || fail "Rosetta 2 note missing"
+for arch in x86_64 aarch64; do
+    MOCK_OS=Linux MOCK_ARCH="$arch" PATH="$MOCK_BIN" HOME="$FRESH_HOME" "$INSTALLER" \
+        --manifest-url "$BASE_URL/beta.json" --dry-run >"$TEST_ROOT/linux.out"
+    grep -Fq "alan-$BETA_VERSION-$arch-unknown-linux-gnu.tar.gz" "$TEST_ROOT/linux.out" \
+        || fail "Linux $arch did not select its own archive"
+done
 
 # 14. --channel / ALAN_CHANNEL validation & retired ALAN_INSTALL_CHANNEL
 for bad_chan in nightly dev foo; do
@@ -421,6 +427,27 @@ chmod +x "$BETA_MOCK_BIN/curl"
 
 BETA_BIN="$TEST_ROOT/beta-bin"
 CURL_LOG="$TEST_ROOT/curl.log"
+
+# Native Intel must stop after metadata, even for a non-dry run. Older tags still work.
+ln -sf "$BETA_MOCK_BIN/curl" "$MOCK_BIN/curl"
+INTEL_HOME="$TEST_ROOT/intel"
+for manifest in latest-0.2.0-minified.json beta.json; do
+    : >"$CURL_LOG"
+    if PATH="$MOCK_BIN" ALAN_TEST_CURL_LOG="$CURL_LOG" HOME="$INTEL_HOME" "$INSTALLER" \
+        --manifest-url "$BASE_URL/$manifest" --app-dir "$INTEL_HOME/apps" 2>"$TEST_ROOT/intel.err"; then
+        fail "Intel Mac accepted $manifest"
+    fi
+    grep -Fq "Intel Macs" "$TEST_ROOT/intel.err" || fail "missing Intel Mac guidance"
+    [[ "$(cat "$CURL_LOG")" == "$BASE_URL/$manifest" && ! -e "$INTEL_HOME/apps" \
+        && -z "$(ls -A "$INTEL_HOME/.local/bin")" ]] \
+        || fail "Intel Mac requested an artifact or modified the install destination"
+done
+: >"$CURL_LOG"
+PATH="$MOCK_BIN" ALAN_TEST_CURL_LOG="$CURL_LOG" HOME="$INTEL_HOME" ALAN_RELEASE_BASE_URL="$BASE_URL/releases/download" \
+    "$INSTALLER" --version 0.1.0 --no-modify-path >/dev/null
+grep -Fq "alan-0.1.0-x86_64-apple-darwin.tar.gz" "$CURL_LOG" || fail "wrong archive for legacy Intel Mac"
+[[ "$("$INTEL_HOME/.local/bin/alan" --version)" == "alan 0.1.0" ]] || fail "legacy Intel install failed"
+
 PATH="$BETA_MOCK_BIN" ALAN_TEST_CURL_LOG="$CURL_LOG" HOME="$FRESH_HOME" "$INSTALLER" \
     --channel beta \
     --install-dir "$BETA_BIN" \
@@ -737,7 +764,7 @@ cp "$DEV_COEXIST_BIN/alan-dev" "$TEST_ROOT/dev-coexist-before"
 cp "$DEV_COEXIST_BIN/.alan-dev-provenance.json" "$TEST_ROOT/dev-coexist-prov-before"
 
 rm -f "$TRAP_FILE"
-PATH="$POSIX_TOOLS" "$INSTALLER" \
+PATH="$POSIX_TOOLS" HOME="$FRESH_HOME" "$INSTALLER" \
     --manifest-url "$BASE_URL/latest.json" \
     --install-dir "$DEV_COEXIST_BIN" \
     --no-modify-path >/dev/null
@@ -749,7 +776,7 @@ cmp -s "$TEST_ROOT/dev-coexist-prov-before" "$DEV_COEXIST_BIN/.alan-dev-provenan
     || fail "stable install altered .alan-dev-provenance.json"
 
 rm -f "$TRAP_FILE"
-PATH="$POSIX_TOOLS" "$INSTALLER" \
+PATH="$POSIX_TOOLS" HOME="$FRESH_HOME" "$INSTALLER" \
     --channel beta \
     --manifest-url "$BASE_URL/beta.json" \
     --install-dir "$DEV_COEXIST_BIN" \
@@ -760,7 +787,7 @@ cmp -s "$TEST_ROOT/dev-coexist-before" "$DEV_COEXIST_BIN/alan-dev" \
 
 # Tampered alan-dev (sha256 mismatch vs .alan-dev-provenance.json) must fail closed
 printf '# tampered\n' >>"$DEV_COEXIST_BIN/alan-dev"
-if PATH="$POSIX_TOOLS" "$INSTALLER" \
+if PATH="$POSIX_TOOLS" HOME="$FRESH_HOME" "$INSTALLER" \
     --manifest-url "$BASE_URL/latest.json" \
     --install-dir "$DEV_COEXIST_BIN" \
     --no-modify-path >"$TEST_ROOT/dev-tamper.out" 2>"$TEST_ROOT/dev-tamper.err"; then

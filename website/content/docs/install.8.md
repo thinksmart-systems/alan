@@ -42,10 +42,14 @@ alan          # launch the foreground alan9 TUI
 
 ```text
 aarch64-apple-darwin       macOS Apple Silicon   Developer ID signed, notarized
-x86_64-apple-darwin        macOS Intel           Developer ID signed, notarized
 x86_64-unknown-linux-gnu   Linux x86_64 (glibc)  SHA-256 verified
 aarch64-unknown-linux-gnu  Linux arm64 (glibc)   SHA-256 verified
 ```
+
+New Beta and Stable builds for Mac require Apple silicon. Intel Macs can keep
+an existing installation or install the CLI from [v0.1.15](https://github.com/thinksmart-systems/alan/releases/tag/v0.1.15)
+with `--version v0.1.15`. That release also includes the Intel Host. If you run
+the Intel CLI under Rosetta, rerun the installer to get the native build.
 
 macOS executables are signed with `codesign --options runtime --timestamp` and
 notarized with `xcrun notarytool`. Bare Mach-O files cannot be stapled, so

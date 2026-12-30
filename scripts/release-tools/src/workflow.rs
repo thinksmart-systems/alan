@@ -7,6 +7,8 @@ use std::{
     process::Command,
 };
 
+const LEGACY_MAC: &str = "x86_64-apple-darwin";
+
 pub(super) fn prepare(channel: &str) -> Result<()> {
     let mut version = workspace_version(&fs::read_to_string("Cargo.toml")?)?;
     let sha = env::var("GITHUB_SHA")?;
@@ -100,6 +102,12 @@ pub(super) fn verify_payload(
     paths: &[PathBuf],
 ) -> Result<()> {
     let assets = promote::assets(&doc)?;
+    // A resumed Stable draft can retain older uploads. Rolling Beta intentionally
+    // keeps the previous version, including its historical Intel archives.
+    ensure!(
+        !promotion || !assets.keys().any(|name| name.contains(LEGACY_MAC)),
+        "Stable promotion contains retired Intel Mac assets"
+    );
     let mut expected = BTreeSet::from(["latest.json", "checksums.txt"]);
     let mut archives = 0;
     for path in paths {
@@ -107,6 +115,10 @@ pub(super) fn verify_payload(
             .file_name()
             .and_then(|p| p.to_str())
             .context("Invalid payload path")?;
+        ensure!(
+            !name.contains(LEGACY_MAC),
+            "Retired Intel Mac asset: {name}"
+        );
         ensure!(expected.insert(name), "Duplicate asset {name}");
         if name.ends_with(".zip") || name.ends_with(".tar.gz") {
             archives += 1;
@@ -121,7 +133,7 @@ pub(super) fn verify_payload(
         }
     }
     ensure!(
-        archives > 0 && (!promotion || archives == 9),
+        archives > 0 && (!promotion || archives == TARGETS.len() * 2 + 1),
         "Unexpected release archive count: {archives}"
     );
     if let Some(tag) = published_tag {
@@ -147,7 +159,8 @@ fn beta_version(name: &str) -> Option<semver::Version> {
             .strip_suffix(".tar.gz")?
     };
     let version = TARGETS
-        .iter()
+        .into_iter()
+        .chain([LEGACY_MAC])
         .find_map(|target| payload.strip_suffix(target)?.strip_suffix('-'))?;
     semver::Version::parse(version).ok()
 }

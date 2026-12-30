@@ -112,7 +112,13 @@ fn version_tag_commit_and_time_validation() {
         ),
         (
             STABLE,
-            vec!["--targets", MAC, "--signed-targets", INTEL],
+            vec!["--targets", MAC, "--signed-targets", LINUX],
+            "Unknown target",
+        ),
+        (BETA, vec!["--targets", INTEL], "Unknown target"),
+        (
+            STABLE,
+            vec!["--require-host-targets", INTEL],
             "Unknown target",
         ),
     ] {
@@ -163,17 +169,17 @@ fn signed_notarized_overrides_proof_conflicts_and_raw_codesign() {
     let tmp = tempdir().unwrap();
     let d = tmp.path();
     populate(d, STABLE);
-    let macs = format!("{MAC},{INTEL}");
+    package(d, "alan-host", STABLE, MAC);
     run(manifest(d, STABLE).args([
         "--signed-targets",
-        &macs,
+        MAC,
         "--notarized-targets",
-        &macs,
+        MAC,
         "--require-apple-notarized",
     ]));
     let doc = read(d.join("latest.json"));
     assert_eq!(doc["targets"][MAC]["signed"], true);
-    assert_eq!(doc["targets"][INTEL]["notarized"], true);
+    assert_eq!(doc["host_bundles"][MAC]["notarized"], true);
     assert_eq!(doc["targets"][LINUX]["signed"], false);
     proof(d, "", MAC);
     fs::write(
@@ -182,7 +188,7 @@ fn signed_notarized_overrides_proof_conflicts_and_raw_codesign() {
     )
     .unwrap();
     fs::write(
-        d.join(format!("signing-proof-{INTEL}.txt")),
+        d.join(format!("signing-proof-host-{MAC}.txt")),
         "Signature=adhoc\nsigned=false\n",
     )
     .unwrap();
@@ -190,14 +196,14 @@ fn signed_notarized_overrides_proof_conflicts_and_raw_codesign() {
     let doc = read(d.join("latest.json"));
     for field in ["signed", "notarized"] {
         assert_eq!(doc["targets"][MAC][field], true);
-        assert_eq!(doc["targets"][INTEL][field], false);
+        assert_eq!(doc["host_bundles"][MAC][field], false);
     }
     fails(
         manifest(d, STABLE).arg("--require-apple-notarized"),
         "must be signed and notarized",
     );
     fails(
-        manifest(d, STABLE).args(["--signed-targets", INTEL]),
+        manifest(d, STABLE).args(["--signed-targets", MAC]),
         "unsigned/ad-hoc",
     );
     fs::write(
@@ -274,9 +280,7 @@ fn app_bundle_checksums_and_required_proofs() {
     let tmp = tempdir().unwrap();
     let d = tmp.path();
     populate(d, BETA);
-    for t in [MAC, INTEL] {
-        proof(d, "", t);
-    }
+    proof(d, "", MAC);
     proof(d, "-app", MAC);
     let path = App {
         short: BETA,

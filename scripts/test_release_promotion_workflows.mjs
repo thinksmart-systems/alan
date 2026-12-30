@@ -81,6 +81,39 @@ function assertValidWorkflowYaml(filePath) {
   return text;
 }
 
+test('Beta and Stable publish the same three CLI and Host targets and one Apple silicon app', () => {
+  const build = assertValidWorkflowYaml(WORKFLOW_RELEASE_BUILD);
+  const promote = assertValidWorkflowYaml(WORKFLOW_PROMOTE);
+  const targets = ['aarch64-apple-darwin', 'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu'];
+  assert.deepEqual([...build.matchAll(/^\s+- target: (\S+)$/gm)].map(m => m[1]), targets);
+  assert.equal(build.match(/--require-host-targets (\S+)/)?.[1], targets.join(','));
+  assert.equal(build.match(/--require-app-targets (\S+)/)?.[1], targets[0]);
+  assert.deepEqual(promote.match(/for target in (.+); do/)?.[1].split(' '), targets);
+  assert.doesNotMatch(promote, /x86_64-apple-darwin/);
+  for (const workflow of [build, promote]) {
+    assert.match(workflow, /"\$\{#payload_assets\[@\]\}" -ne 20/);
+  }
+  for (const kind of ['', 'host-', 'app-']) {
+    assert.ok(promote.includes(`'signing-proof-${kind}${targets[0]}.txt'`));
+    assert.ok(promote.includes(`'notary-${kind}${targets[0]}.json'`));
+  }
+});
+
+test('emergency rebuild preserves tagged Intel releases while rolling Beta can advance', () => {
+  const build = fs.readFileSync(WORKFLOW_RELEASE_BUILD, 'utf8');
+  const guard = build.match(/release_can_update\(\) \{[\s\S]*?\n          \}/)[0];
+  const probe = (channel, response) => spawnSync('bash', ['-c', `
+    gh() { printf '%s' "$RESPONSE"; }
+    ${guard}
+    release_can_update example
+  `], { env: { ...CLEAN_ENV, CHANNEL: channel, RESPONSE: response } }).status;
+  const intel = JSON.stringify({ assets: [{ name: 'alan-host-0.1.15-x86_64-apple-darwin.tar.gz' }] });
+  assert.equal(probe('stable', intel), 2);
+  assert.equal(probe('stable', '{}'), 2);
+  assert.equal(probe('stable', intel.replace('apple-darwin', 'unknown-linux-gnu')), 0);
+  assert.equal(probe('beta', intel), 0);
+});
+
 test('release-beta.yml uses hourly non-cancelling scheduled cadence + workflow_dispatch with early no-op guard skipping product & release', () => {
   const text = assertValidWorkflowYaml(WORKFLOW_BETA);
   const productGateText = assertValidWorkflowYaml(WORKFLOW_PRODUCT_GATE);

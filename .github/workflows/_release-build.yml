@@ -59,9 +59,6 @@ jobs:
           - target: aarch64-apple-darwin
             os: macos-latest
             platform: macos
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            platform: macos
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             platform: linux
@@ -457,7 +454,7 @@ jobs:
             --channel "$CHANNEL" \
             --repo "$REPO" \
             --require-app-targets aarch64-apple-darwin \
-            --require-host-targets aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu \
+            --require-host-targets aarch64-apple-darwin,x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu \
             --verify-archives \
             "${extra_flags[@]}"
           (cd release-assets && sha256sum -c checksums.txt)
@@ -497,8 +494,9 @@ jobs:
             release-assets/latest.json
             release-assets/checksums.txt
           )
-          if [ "${#payload_assets[@]}" -eq 0 ] || [ ! -s "${manifest_assets[0]}" ] || [ ! -s "${manifest_assets[1]}" ]; then
-            echo "Missing release assets to publish" >&2
+          # Seven archives with sidecars, plus signing and notary records for three Mac builds.
+          if [ "${#payload_assets[@]}" -ne 20 ] || [ ! -s "${manifest_assets[0]}" ] || [ ! -s "${manifest_assets[1]}" ]; then
+            echo "Expected 20 payload files, latest.json and checksums.txt" >&2
             exit 1
           fi
 
@@ -520,9 +518,14 @@ jobs:
             cmp "${manifest_assets[1]}" "$readback_dir/checksums.txt"
           }
 
-          release_exists() {
+          release_can_update() {
             local response
             if response="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$1" 2>&1)"; then
+              # The emergency Stable rebuild must not replace a historical Intel manifest.
+              if [ "$CHANNEL" != beta ] && ! jq -e 'all(.assets[]; .name | contains("x86_64-apple-darwin") | not)' <<< "$response" >/dev/null; then
+                echo "Cannot safely replace $1. Use a new tag to preserve historical Intel Mac downloads." >&2
+                return 2
+              fi
               return 0
             fi
             if grep -Fq '(HTTP 404)' <<< "$response"; then
@@ -543,7 +546,7 @@ jobs:
           }
 
           if [ "$CHANNEL" = "beta" ]; then
-            if release_exists beta; then
+            if release_can_update beta; then
               gh release upload beta "${payload_assets[@]}" --clobber
               verify_payload beta
               update_beta_tag
@@ -575,7 +578,7 @@ jobs:
               prerelease_flags+=(--prerelease)
               edit_prerelease_flags=(--prerelease=true)
             fi
-            if release_exists "$TAG"; then
+            if release_can_update "$TAG"; then
               gh release upload "$TAG" "${payload_assets[@]}" --clobber
               verify_payload "$TAG"
               publish_manifest "$TAG"

@@ -90,7 +90,8 @@ fn semver_parsing_and_comparison_follow_semver2() {
 }
 
 #[test]
-fn target_triple_mapping_covers_supported_platforms_only() {
+fn target_mapping_keeps_historical_intel_distinct_from_current_targets() {
+    assert!(!semver::SUPPORTED_TARGETS.contains(&"x86_64-apple-darwin"));
     assert_eq!(
         target_triple_for("macos", "aarch64").unwrap(),
         "aarch64-apple-darwin"

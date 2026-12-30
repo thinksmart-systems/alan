@@ -293,7 +293,7 @@ detect_target() {
                 return 0
                 ;;
             *)
-                fail "unsupported ALAN_TARGET '$ALAN_TARGET' (supported: aarch64-apple-darwin, x86_64-apple-darwin, x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu)"
+                fail "unsupported ALAN_TARGET '$ALAN_TARGET' (supported: aarch64-apple-darwin, x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu)"
                 ;;
         esac
     fi
@@ -320,7 +320,7 @@ detect_target() {
                     fi
                     ;;
                 *)
-                    fail "unsupported macOS architecture '$_arch' (supported: aarch64-apple-darwin, x86_64-apple-darwin)"
+                    fail "unsupported macOS architecture '$_arch' (supported: aarch64-apple-darwin)"
                     ;;
             esac
             ;;
@@ -357,7 +357,7 @@ detect_target() {
             fail "native Windows shells ($_os) are not supported; run this installer inside WSL2 Linux instead."
             ;;
         *)
-            fail "unsupported OS '$_os' ($_arch); supported targets: aarch64-apple-darwin, x86_64-apple-darwin, x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu"
+            fail "unsupported OS '$_os' ($_arch); supported targets: aarch64-apple-darwin, x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu"
             ;;
     esac
 }
@@ -639,6 +639,16 @@ parse_checksum_for_asset() {
 }
 
 resolve_release_artifact() {
+    select_release "$@"
+    if [ -z "$ARCHIVE_URL" ]; then
+        [ "$TARGET" != "x86_64-apple-darwin" ] || fail "This release requires Apple silicon on macOS. For Intel Macs ($TARGET), use --version with an older Intel release."
+        fail "release manifest has no artifact for target $TARGET"
+    fi
+    is_sha256_hex "$ARCHIVE_SHA256" || fail "release manifest has invalid sha256 for target $TARGET"
+    [ "$FORCE_APP" != "1" ] || [ -n "$APP_URL" ] || fail "release manifest has no Alan.app artifact for target $TARGET"
+}
+
+select_release() {
     _rr_dl="$1"
     _rr_work="$2"
     _rr_target="$3"
@@ -648,8 +658,6 @@ resolve_release_artifact() {
         download_file "$_rr_dl" "$MANIFEST_URL" "$_rr_manifest_file" \
             || fail "failed to fetch release manifest from $MANIFEST_URL"
         load_manifest_vars "$_rr_manifest_file" "$_rr_target"
-        [ -n "$ARCHIVE_URL" ] || fail "release manifest at $MANIFEST_URL has no artifact for target $_rr_target"
-        is_sha256_hex "$ARCHIVE_SHA256" || fail "release manifest has invalid sha256 for target $_rr_target"
         RESOLVED_VERSION="${MANIFEST_VERSION:-$(normalize_version "${MANIFEST_TAG:-unknown}")}"
         return 0
     fi
@@ -663,8 +671,6 @@ resolve_release_artifact() {
         load_manifest_vars "$_rr_manifest_file" "$_rr_target"
         _m_ver="$(normalize_version "${MANIFEST_VERSION:-$MANIFEST_TAG}")"
         if [ "$_m_ver" = "$_req_ver" ] || [ "$MANIFEST_TAG" = "$_req_tag" ]; then
-            [ -n "$ARCHIVE_URL" ] || fail "release manifest at $MANIFEST_URL has no artifact for target $_rr_target"
-            is_sha256_hex "$ARCHIVE_SHA256" || fail "release manifest has invalid sha256 for target $_rr_target"
             RESOLVED_VERSION="$_req_ver"
             return 0
         fi
@@ -677,8 +683,6 @@ resolve_release_artifact() {
     _tagged_manifest="$_tagged_base/latest.json"
     if download_file "$_rr_dl" "$_tagged_manifest" "$_rr_manifest_file" 2>/dev/null; then
         load_manifest_vars "$_rr_manifest_file" "$_rr_target"
-        [ -n "$ARCHIVE_URL" ] || fail "release manifest at $_tagged_manifest has no artifact for target $_rr_target"
-        is_sha256_hex "$ARCHIVE_SHA256" || fail "release manifest at $_tagged_manifest has invalid sha256 for target $_rr_target"
         RESOLVED_VERSION="${MANIFEST_VERSION:-$_req_ver}"
         return 0
     fi
@@ -1475,9 +1479,6 @@ main() {
     if [ "$DRY_RUN" = "1" ]; then
         STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/alan-install-dryrun.XXXXXX")"
         resolve_release_artifact "$DOWNLOADER" "$STAGE_DIR" "$TARGET"
-        if [ "$FORCE_APP" = "1" ] && [ -z "$APP_URL" ]; then
-            fail "release manifest has no Alan.app artifact for target $TARGET"
-        fi
         preflight_all_install_paths
         info "[dry-run] Channel:       $CHANNEL"
         info "[dry-run] Target:        $TARGET"
@@ -1514,9 +1515,6 @@ main() {
     trap 'handle_signal 143' TERM
 
     resolve_release_artifact "$DOWNLOADER" "$STAGE_DIR/dl" "$TARGET"
-    if [ "$FORCE_APP" = "1" ] && [ -z "$APP_URL" ]; then
-        fail "release manifest has no Alan.app artifact for target $TARGET"
-    fi
 
     INSTALLED_APP_PATH=""
     if [ "$NO_APP" != "1" ] && [ -n "$APP_URL" ]; then

@@ -97,7 +97,7 @@ impl Beta {
 }
 
 #[test]
-fn promotes_four_cli_four_host_one_app_preserving_bytes_and_modes() {
+fn promotes_three_cli_three_host_one_app_preserving_bytes_and_modes() {
     let beta = Beta::new();
     run(beta.checked().args([
         "--version",
@@ -118,8 +118,8 @@ fn promotes_four_cli_four_host_one_app_preserving_bytes_and_modes() {
         assert_eq!(doc["target_sha"], beta.sha);
         assert_eq!(doc["commit"], &beta.sha[..7]);
         assert_eq!(doc["channel"], "stable");
-        assert_eq!(doc["targets"].as_object().unwrap().len(), 4);
-        assert_eq!(doc["host_bundles"].as_object().unwrap().len(), 4);
+        assert_eq!(doc["targets"].as_object().unwrap().len(), 3);
+        assert_eq!(doc["host_bundles"].as_object().unwrap().len(), 3);
         assert_eq!(doc["apps"].as_object().unwrap().len(), 1);
     }
     assert_eq!(latest["published_at"], TIMESTAMP);
@@ -176,7 +176,7 @@ fn promotes_four_cli_four_host_one_app_preserving_bytes_and_modes() {
         sha(b"cli bytes")
     );
     let sums = fs::read_to_string(stable.join("checksums.txt")).unwrap();
-    assert_eq!(sums.lines().count(), 9);
+    assert_eq!(sums.lines().count(), 7);
     for line in sums.lines() {
         let (expected, name) = line.split_once("  ").unwrap();
         assert_eq!(hash(&stable.join(name)), expected);
@@ -186,6 +186,44 @@ fn promotes_four_cli_four_host_one_app_preserving_bytes_and_modes() {
         .env("DRY_RUN", "true"));
     assert!(rendered.contains("dry-run") && rendered.contains(TAG) && rendered.contains(BETA));
     assert_eq!(rendered.matches("Alan.app").count(), 1);
+}
+
+#[test]
+fn four_target_beta_promotes_without_downloading_or_republishing_intel() {
+    let beta = Beta::new();
+    let latest = beta.assets.join("latest.json");
+    let checksums = beta.assets.join("checksums.txt");
+    let mut doc = read(&latest);
+    let mut sums = fs::read_to_string(&checksums).unwrap();
+    // The workflow only downloads the three supported targets from a legacy Beta.
+    for (section, prefix) in [("targets", "alan"), ("host_bundles", "alan-host")] {
+        let path = package(beta.root.path(), prefix, BETA, INTEL);
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let digest = hash(&path);
+        sums.push_str(&format!("{digest}  {name}\n"));
+        doc[section][INTEL] = json!({"asset":name,"sha256":digest,
+            "size":path.metadata().unwrap().len(),"signed":true,"notarized":true});
+    }
+    fs::write(&latest, doc.to_string()).unwrap();
+    fs::write(checksums, sums).unwrap();
+    beta.refresh();
+    fails(beta.checked().args(["--targets", INTEL]), "Unknown target");
+    run(&mut beta.checked());
+    assert_eq!(read(latest), doc);
+    let out = beta.stable();
+    let stable = read(out.join("latest.json"));
+    for section in ["targets", "host_bundles"] {
+        assert_eq!(stable[section].as_object().unwrap().len(), 3);
+        assert!(stable[section].get(INTEL).is_none());
+    }
+    assert!(
+        !fs::read_to_string(out.join("checksums.txt"))
+            .unwrap()
+            .contains(INTEL)
+    );
+    for asset in fs::read_dir(out).unwrap() {
+        assert!(!asset.unwrap().file_name().to_string_lossy().contains(INTEL));
+    }
 }
 
 #[test]
@@ -237,10 +275,22 @@ fn missing_notarization_gatekeeper_and_signing_proof_mismatches_refused() {
     let beta = Beta::new();
     for (name, before, after, msg) in [
         (
-            format!("notary-host-{INTEL}.json"),
+            format!("notary-host-{MAC}.json"),
             "Accepted",
             "Invalid",
             "expected 'Accepted'",
+        ),
+        (
+            format!("notary-{MAC}.json"),
+            "Accepted",
+            "Invalid",
+            "expected 'Accepted'",
+        ),
+        (
+            format!("signing-proof-host-{MAC}.txt"),
+            "sha256=",
+            "sha256=f",
+            "binary sha256",
         ),
         (
             format!("signing-proof-app-{MAC}.txt"),
