@@ -24,7 +24,7 @@
         v
 [GitHub Actions on push: main (Async Safety Net)]
         |  - Linux & cross-OS verification
-        |  - Scheduled/debounced release-beta.yml (every 2-4h when main moved + manual)
+        |  - Scheduled/debounced release-beta.yml (every 1h when main moved, non-cancelling + manual)
         v
 [Daily Eval Gate -> Auto-Promote Stable]
         |  - Pin latest CANDIDATE_SHA where cross-OS CI is green and beta exists
@@ -89,7 +89,7 @@ Existing scripts under `scripts/harness/` are audited against `J1`–`J6`: scrip
   - Audit `scripts/harness/` (50+ files): fold journey-aligned coverage into `just e2e` / `just eval` and remove redundant scripts.
   - Add diff-scoped `cargo-mutants --in-diff` and core-solo interleaved ABBA benchmark gates to Layer B.
 - **Phase 3 — Debounced Beta & Daily Eval-Gated Auto-Promote Stable**:
-  - Change `release-beta.yml` from every-push to scheduled (every 2–4 hours when `main` advanced) plus `workflow_dispatch`.
+  - Change `release-beta.yml` from every-push to a non-cancelling 1-hour scheduled cadence (when `main` advanced) plus `workflow_dispatch`.
   - Implement `just eval` Scorecard and Eval Receipt generation against exact-SHA signed `beta` binaries.
   - Add daily scheduled Eval workflow that short-circuits on no-op days, validates hard redlines and baseline thresholds, and auto-increments patch SemVer to invoke `promote-stable.yml`.
 - **Phase 4 — Self-Hosting & Cadio Replication**:

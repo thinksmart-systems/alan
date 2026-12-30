@@ -17,10 +17,10 @@
 
 ## Phase 3: Debounced Beta & Daily Eval-Gated Stable Promotion
 
-- [ ] 3.1 Update `.github/workflows/release-beta.yml` to run on a scheduled cadence (every 2–4 hours when `main` has new eligible commits) plus `workflow_dispatch`, eliminating push-storm build cancellation and Apple notarization churn.
-- [ ] 3.2 Implement `just eval` running the real-model `J1`–`J6` task suite against an exact-SHA signed `beta` binary, emitting a SHA-bound Eval Receipt JSON compared against the previous `stable` baseline (hard redlines + pass-rate/regression thresholds).
-- [ ] 3.3 Update `promote-stable.yml` and add a daily scheduled promotion workflow that short-circuits on no-op days, verifies cross-OS CI and the exact-SHA Eval Receipt, auto-increments patch SemVer, and publishes the immutable `stable` release.
-- [ ] 3.4 Establish the feedback loop turning any Layer C Eval failure or daily dogfooding bug into a new deterministic Layer B regression case.
+- [x] 3.1 Update `.github/workflows/release-beta.yml` to run on a non-cancelling 1-hour scheduled cadence (when `main` has new eligible commits) plus `workflow_dispatch`, eliminating push-storm build cancellation and Apple notarization churn.
+- [x] 3.2 Implement `just eval` running the real-model `J1`–`J6` task suite against an exact-SHA signed `beta` binary, emitting a SHA-bound Eval Receipt JSON compared against the previous `stable` baseline (hard redlines + pass-rate/regression thresholds).
+- [x] 3.3 Update `promote-stable.yml` and add a daily scheduled promotion workflow that short-circuits on no-op days, verifies cross-OS CI and the exact-SHA Eval Receipt, auto-increments patch SemVer, and publishes the immutable `stable` release.
+- [x] 3.4 Establish the feedback loop turning any Layer C Eval failure or daily dogfooding bug into a new deterministic Layer B regression case.
 
 ## Phase 4: Verification, Self-Hosting & Archive Readiness
 
