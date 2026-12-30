@@ -7,5 +7,5 @@
 
 ## 2. Verify and deliver
 
-- [ ] 2.1 Verify the real entry points, mounted desktop, local gates and independent review of each delivery.
-- [ ] 2.2 Record outcomes and limits, update the roadmap and archive after merge.
+- [x] 2.1 Verify the real entry points, mounted desktop, local gates and independent review of each delivery.
+- [x] 2.2 Record outcomes and limits, update the roadmap and archive after merge.

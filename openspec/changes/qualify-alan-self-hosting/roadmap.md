@@ -81,25 +81,32 @@ without a rebuild. Keep first failures. Separate synthetic property checks,
 mounted desktop use and real model performance. Pointing at a new tile
 alone does not supply typed facts or a way to change its implementation.
 
-## Now · 4 · Extend a real behavior in Rust
+## Verified · 4 · Extend a real behavior in Rust
 
-[Delivery plan](../extend-personal-methods/tasks.md). Keep the installed
-Alan running throughout. Start from a result that the existing language
-cannot produce, such as the total of an arbitrary list of counts.
+[Qualification and limits](../archive/2026-12-31-extend-personal-methods/verification.md).
+Open a result in Monitor or Quick Open, review what to send and ask the
+selected Agent for a change. The matching answer opens in the same
+comparison flow. Build explicitly and compare on the original work.
+The user chooses whether to apply, undo or revoke.
 
-1. **P0 · Return to the work.** Follow the binding to source and inputs.
-   Share only a reviewed snapshot with a chosen Agent. Receive a candidate
-   on the same task, compare, reject or apply, then undo. Reject stale data.
-2. **P0 · Extend a definition.** Build a separately bounded Rust revision.
-   Retain source, build identity, examples and the previous working revision.
-   Exercise ordinary calls, confinement, failure, pin lifetime and revocation.
-3. **P0 · Prove Alan can do it twice.** Freeze the host before choosing two
-   unfamiliar tasks. Alan writes the Rust and tests and uses each result
-   in another composition. Keep hidden inputs and scoring outside the
-   author's reach. Record retries and any external intervention.
-4. **P1 · Use it tomorrow.** Find saved methods as commands in Quick Open.
-   Run them on personal or project work, inspect results, reopen the source
-   and recover the previous choice without a method-specific view.
+In a temporary workshop Alan wrote and tested new pure Rust operations.
+An ordinary method called each operation. A separate verifier called that
+method again on hidden inputs after the author lost access. Five tasks
+eventually passed. One succeeded on the first attempt. Setup, retries
+and the separate desktop replays are part of the evidence. Automatic
+provisioning and unattended operation remain unverified.
+
+Save a command for one project or all visible work. Find it by name,
+inspect its result and open the definition again. This is a local command
+over a fresh snapshot, with no extra grants.
+
+## Next · 5 · Self-host
+
+Start with a limitation encountered while developing Alan inside Alan.
+Keep the current installation usable. Give the author an isolated checkout,
+retain independent checks and have the user decide on handover. Record
+every intervention. Only count the second generation if it can repeat the
+work from the first handover and the original remains recoverable.
 
 | Milestone | User outcome | Exit evidence |
 | --- | --- | --- |
