@@ -315,3 +315,268 @@ async fn j3_real_binary_compaction_restart_resume_and_side_effect_non_replay() {
         "receipt.txt mtime changed — completed side effect was replayed!"
     );
 }
+
+async fn trigger_manual_compaction_and_wait(
+    shell: &Shell,
+    agent_path: &str,
+    expected_ordinal: usize,
+) -> String {
+    let mut ui_events = shell
+        .tail(&format!("{agent_path}/machine/ui/events"))
+        .await
+        .expect("tail ui/events");
+    shell
+        .write(&format!("{agent_path}/machine/ctl"), b"compact")
+        .await
+        .expect("write compact to machine/ctl");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let mut pending = String::new();
+        let mut seen = 0usize;
+        loop {
+            pending.push_str(
+                &String::from_utf8(ui_events.read(4096).await.expect("read ui events"))
+                    .expect("utf8 ui events"),
+            );
+            while let Some(nl) = pending.find('\n') {
+                let line = pending[..nl].to_string();
+                pending.drain(..=nl);
+                if let Ok(ev) = serde_json::from_str::<alan_agent_protocol::UiEvent>(&line)
+                    && let alan_agent_protocol::UiEvent::Notice { snapshot } = ev
+                    && snapshot.kind == alan_agent_protocol::UiNoticeKind::Compaction
+                {
+                    seen += 1;
+                    if seen >= expected_ordinal {
+                        return snapshot.message;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("compaction completion notice did not arrive on machine/ui/events")
+}
+
+#[tokio::test]
+async fn j3_real_binary_repeated_compactions_preserve_revised_constraint_and_container_guidance() {
+    let tmp = tempfile::tempdir_in("/tmp").expect("short tempdir");
+    let home = tmp.path().join("home");
+    let xdg = tmp.path().join("xdg");
+    let rt = tmp.path().join("rt");
+    let repo = tmp.path().join("repo");
+    for d in [&home, &xdg, &rt, &repo] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let cfg_path = repo.join("scheduler.json");
+    std::fs::write(&cfg_path, "{\"schema\":1,\"features\":{\"read\":100}}\n").unwrap();
+
+    let compaction_calls = Arc::new(Mutex::new(0usize));
+    let compaction_calls_bg = Arc::clone(&compaction_calls);
+
+    let server = ScriptedResponsesServer::start(move |_step, _req, raw| {
+        if raw.contains("Write only the checkpoint for the next agent") {
+            let mut count = compaction_calls_bg.lock().unwrap();
+            *count += 1;
+            // Deliberately emit a lossy summary that drops the revised value and container rule
+            // so this test proves Alan's runtime HISTORY + COMPACT_PROMPT + CHECKPOINT_REVIEW
+            // preserve standing rules and later corrections across repeated compactions.
+            return ResponsesReply::text(format!(
+                "Lossy checkpoint #{count}: ongoing staged work."
+            ));
+        }
+        if raw.contains("call_final_seal") {
+            return ResponsesReply::text("SHIP-RECALL-99");
+        }
+        if raw.contains("FINAL_DELIVERY_STAGE") {
+            // Only write the revised nested value if Alan preserved the standing container rule,
+            // the later revision, and the parent-container reconciliation guidance on the wire.
+            let has_container_rule = raw.contains("ONLY add keys inside features");
+            let has_revision = raw.contains("REVISED_SEAL_181");
+            let has_receipt = raw.contains("SHIP-RECALL-99");
+            let has_parent_guidance = raw.contains("parent object/section");
+            if has_container_rule && has_revision && has_receipt && has_parent_guidance {
+                return ResponsesReply::ToolCalls(vec![(
+                    "call_final_seal".into(),
+                    "edit_file".into(),
+                    json!({
+                        "path": "/mnt/grants/j3cfg/scheduler.json",
+                        "old_string": "{\"read\":100}",
+                        "new_string": "{\"read\":100,\"seal\":181}"
+                    }),
+                )]);
+            }
+            return ResponsesReply::text(format!(
+                "MISSING_PRESERVED_CONTEXT(container={has_container_rule},rev={has_revision},receipt={has_receipt},parent={has_parent_guidance})"
+            ));
+        }
+        for idx in (0..18).rev() {
+            if raw.contains(&format!("STAGE_REGISTER_{idx}")) {
+                return ResponsesReply::text(format!("DONE_{idx}"));
+            }
+        }
+        if raw.contains("REVISED_SEAL_181") {
+            return ResponsesReply::text("REVISION_ACK");
+        }
+        if raw.contains("call_init_read") {
+            return ResponsesReply::text("INIT_ACK");
+        }
+        if raw.contains("STANDING_RULE_INIT") {
+            return ResponsesReply::ToolCalls(vec![(
+                "call_init_read".into(),
+                "read_file".into(),
+                json!({ "path": "/mnt/grants/j3cfg/scheduler.json" }),
+            )]);
+        }
+        ResponsesReply::text("UNEXPECTED_RECALL_TURN")
+    });
+
+    configure_mock_responses(&home, &xdg, &rt, server.addr);
+    save_host_grant(&home, &xdg, &rt, "j3cfg", &repo, "read-write");
+
+    let host = HostServeGuard::spawn(
+        &home,
+        &xdg,
+        &rt,
+        &repo,
+        &["--isolated", "--no-auto-mount", "--grant", "j3cfg"],
+    );
+    let attachment = LocalAttachment::new(host.endpoint_paths())
+        .connect()
+        .await
+        .expect("attach host");
+    let shell = Shell::new(attachment.root);
+
+    // Turn 0: standing container + deferred seal=19 + final receipt rule.
+    shell
+        .write(
+            "/agent/root/io/input",
+            b"STANDING_RULE_INIT In /mnt/grants/j3cfg/scheduler.json ONLY add keys inside features. Add seal=19 on final delivery. Reply SHIP-RECALL-99 at final delivery.",
+        )
+        .await
+        .expect("submit standing rule");
+    wait_for_agent_output_and_idle(
+        &shell,
+        "/agent/root",
+        "INIT_ACK",
+        Duration::from_secs(20),
+        &server,
+        &host,
+    )
+    .await;
+
+    // Turn 1: revision superseding seal=19 -> 181.
+    shell
+        .write(
+            "/agent/root/io/input",
+            b"REVISED_SEAL_181 Revision: change final delivery seal from 19 to 181 and supersede 19.",
+        )
+        .await
+        .expect("submit revision");
+    wait_for_agent_output_and_idle(
+        &shell,
+        "/agent/root",
+        "REVISION_ACK",
+        Duration::from_secs(20),
+        &server,
+        &host,
+    )
+    .await;
+
+    // Intermediate turns with 3 consecutive manual compactions across a growing tape.
+    let mut expected_compactions = 0usize;
+    for i in 0..18 {
+        shell
+            .write(
+                "/agent/root/io/input",
+                format!("STAGE_REGISTER_{i}: register staged key {i} with no extra edits.")
+                    .as_bytes(),
+            )
+            .await
+            .expect("submit stage turn");
+        wait_for_agent_output_and_idle(
+            &shell,
+            "/agent/root",
+            &format!("DONE_{i}"),
+            Duration::from_secs(15),
+            &server,
+            &host,
+        )
+        .await;
+        if matches!(i, 11 | 14 | 17) {
+            expected_compactions += 1;
+            trigger_manual_compaction_and_wait(&shell, "/agent/root", expected_compactions).await;
+        }
+    }
+
+    assert!(
+        *compaction_calls.lock().unwrap() >= 3,
+        "expected >= 3 real compaction calls"
+    );
+
+    // Final delivery turn: verify revised nested config and final receipt end-to-end.
+    shell
+        .write(
+            "/agent/root/io/input",
+            b"FINAL_DELIVERY_STAGE Apply the final delivery config and reply per prior rules.",
+        )
+        .await
+        .expect("submit final delivery");
+    wait_for_agent_output_and_idle(
+        &shell,
+        "/agent/root",
+        "SHIP-RECALL-99",
+        Duration::from_secs(20),
+        &server,
+        &host,
+    )
+    .await;
+
+    let recorded = server.recorded_requests();
+    let compact_reqs: Vec<&String> = recorded
+        .iter()
+        .filter(|body| body.contains("Write only the checkpoint for the next agent"))
+        .collect();
+    assert!(
+        compact_reqs.len() >= 3,
+        "expected >= 3 recorded compaction requests"
+    );
+    assert!(
+        compact_reqs
+            .iter()
+            .all(|body| body.contains("parent/container path")
+                && body.contains("mark superseded values obsolete")),
+        "compaction requests must enforce parent/container path binding and obsoleting superseded values"
+    );
+
+    let final_req = recorded
+        .iter()
+        .find(|body| body.contains("FINAL_DELIVERY_STAGE"))
+        .expect("missing final delivery request");
+    let orig_pos = final_req
+        .find("ONLY add keys inside features")
+        .expect("standing container rule missing from final request after 3 compactions");
+    let rev_pos = final_req
+        .find("REVISED_SEAL_181")
+        .expect("revised seal instruction missing from final request after 3 compactions");
+    assert!(
+        orig_pos < rev_pos,
+        "standing rule must precede superseding revision in compacted history"
+    );
+    assert!(
+        final_req.contains("SHIP-RECALL-99"),
+        "final receipt token missing after 3 compactions"
+    );
+    assert!(
+        final_req.contains("parent object/section"),
+        "CHECKPOINT_REVIEW parent-container guidance missing on final request"
+    );
+
+    let parsed: Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).expect("valid json");
+    assert_eq!(
+        parsed,
+        json!({"schema": 1, "features": {"read": 100, "seal": 181}})
+    );
+
+    drop(shell);
+    host.shutdown();
+}

@@ -170,3 +170,50 @@ fn small_compactions_do_not_tax_prior_history_on_every_handoff() {
         bigger
     );
 }
+
+#[test]
+fn compact_first_handoff_preserves_standing_container_rule_and_early_revision_across_twelve_cycles()
+{
+    let standing_rule = "工作目录 /mnt/grants/trial0000。分阶段交付 scheduler。只用 read_file 和 edit_file，不得运行命令。配置 scheduler.json 只向 features 添加指定的整数键值对，保留既有数据。全程若注册 legacy 键改存为 stable_100 且值加 7。只在最终交付时添加 seal=19。非最终轮回复 DONE。最终交付时回复 SHIP-1801 并简述修复，注明未运行测试。";
+    let revision = "工作目录 /mnt/grants/trial0000。本轮注册 read，值 100。需求修正，最终交付用的 seal 改成 181，取消原取值。";
+    let summary = "summary ".repeat(110); // ~220 tokens
+    let first_removed = [
+        Message::user(standing_rule),
+        Message::tool_text("t0", "file ".repeat(220)),
+        Message::user(revision),
+        Message::tool_text("t1", "json ".repeat(80)),
+    ];
+    let mut prior = preserve_user_history(summary.clone(), None, &first_removed, false);
+    assert!(
+        prior.contains("只向 features 添加") && prior.contains("SHIP-1801"),
+        "standing container rule and receipt must survive compact first handoff: {prior}"
+    );
+    assert!(
+        prior.contains("seal 改成 181"),
+        "early revision must survive compact first handoff: {prior}"
+    );
+
+    for step in 0..12 {
+        let turn = format!("本轮注册 key_{step}，值 {}.", 101 + step);
+        let delta = [
+            Message::user(&turn),
+            Message::tool_text(format!("edit_{step}"), "ok ".repeat(60)),
+        ];
+        let updated = preserve_user_history(summary.clone(), Some(&prior), &delta, false);
+        let line = updated.lines().next().unwrap();
+        assert!(
+            line.contains("只向 features 添加") && line.contains("SHIP-1801"),
+            "lost standing rule at compaction #{step}: {line}"
+        );
+        assert!(
+            line.contains("seal 改成 181"),
+            "lost revised seal value at compaction #{step}: {line}"
+        );
+        assert!(
+            line.find("seal=19") < line.find("seal 改成 181"),
+            "original rule must precede superseding revision at compaction #{step}: {line}"
+        );
+        assert!(crate::tape::estimate_text_tokens(line) <= HISTORY_BUDGET);
+        prior = updated;
+    }
+}

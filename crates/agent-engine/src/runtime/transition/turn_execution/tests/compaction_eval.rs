@@ -191,3 +191,63 @@ async fn split_turn_handoff_preserves_instruction_and_latest_correction() {
         );
     }
 }
+
+#[tokio::test]
+async fn compaction_prompt_and_checkpoint_review_enforce_container_binding_and_revision_precedence()
+{
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let mut state = create_test_state_with_provider(recorder(&requests));
+    state.core_config.memory.enabled = false;
+    state.runtime_config.compaction_preserve_kv_cache_prefix = false;
+    state.runtime_config.compaction_keep_last = 1;
+    state.runtime_config.compaction_trigger_messages = 1;
+    state.runtime_config.compaction_soft_trigger_ratio = 0.0;
+    state.runtime_config.compaction_hard_trigger_ratio = 0.0;
+
+    state.machine.add_user_message(
+        "Only add keys inside features in config.json. Add seal=19 on final delivery. Reply SHIP-900.",
+    );
+    state.machine.add_assistant_message("DONE", None);
+    state
+        .machine
+        .add_user_message("Revision: change final seal from 19 to 181; supersede 19.");
+    state.machine.add_assistant_message("DONE", None);
+
+    run_turn_with_cancel(
+        &mut state,
+        TurnRunKind::NewTurn,
+        Some(vec![ContentPart::text("Complete final delivery now.")]),
+        &mut |_: Event| async {},
+        &CancellationToken::new(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let calls = requests.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    let compact_sys = calls[0]
+        .system_prompt
+        .as_deref()
+        .expect("compaction system prompt");
+    assert!(
+        compact_sys.contains("parent/container path")
+            && compact_sys.contains("mark superseded values obsolete"),
+        "COMPACT_PROMPT must bind revised/deferred keys to container paths and obsolete old values: {compact_sys}"
+    );
+    let review_msg = calls[1]
+        .messages
+        .iter()
+        .find(|m| {
+            m.role == alan_llm::MessageRole::Context
+                && m.content.contains("After compaction, reconcile")
+        })
+        .expect("post-compaction CHECKPOINT_REVIEW context");
+    assert!(
+        review_msg.content.contains("parent object/section")
+            && review_msg.content.contains("nested container")
+            && review_msg.content.contains("tool allowlist"),
+        "CHECKPOINT_REVIEW must reinforce parent container placement and tool allowlists: {}",
+        review_msg.content
+    );
+}

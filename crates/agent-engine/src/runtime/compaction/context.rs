@@ -706,14 +706,15 @@ pub(super) fn preserve_user_history(
         .unwrap_or_default();
     // Repeated small compactions must not halve the same history allocation
     // every time. Keep the old allocation within the actual savings, then
-    // spend at most half the newly reclaimed space on additional whole turns.
+    // spend up to three-quarters of newly reclaimed space (strictly < saved)
+    // so standing rules and early revisions survive compact first handoffs.
     let saved = removed.saturating_sub(estimate_text_tokens(&summary));
     let carried = if prior.is_empty() {
         0
     } else {
         estimate_text_tokens(previous.lines().next().unwrap_or_default()).min(saved)
     };
-    let budget = HISTORY_BUDGET.min(carried + (saved - carried) / 2);
+    let budget = HISTORY_BUDGET.min(carried + (saved - carried) * 3 / 4);
     let mut left = budget.saturating_sub(estimate_text_tokens(HISTORY) + 4);
     // A retained assistant/tool suffix has lost its initiating user turn.
     // Give its opener first claim on space. Otherwise favor the standing rule.
@@ -743,17 +744,22 @@ pub(super) fn preserve_user_history(
     };
     let first = turns.next();
     let last = turns.next_back();
-    let (first, newest) = if split && last.is_some() {
+    let (first, revision, newest) = if split && last.is_some() {
         let newest = last.and_then(&mut take);
-        (first.and_then(&mut take), Some(newest))
+        let first = first.and_then(&mut take);
+        let revision = turns.next().and_then(&mut take);
+        (first, revision, Some(newest))
     } else {
-        (first.and_then(&mut take), last.map(&mut take))
+        // On a clean turn boundary, preserve the standing rule and its first
+        // follow-up revision together before spending remaining space on the
+        // newest evicted tail turn so a later filler turn cannot drop an early
+        // correction while leaving the superseded rule intact.
+        let first = first.and_then(&mut take);
+        let revision = turns.next().and_then(&mut take);
+        let newest = last.map(&mut take);
+        (first, revision, newest)
     };
     let newest = newest.map(|item| item.unwrap_or_else(|| "null".to_owned()));
-    // The first follow-up often revises a standing condition. Preserve it
-    // before spending the balance on the newest tail, in original order.
-    // Reserve the tail's last slot first so an older rule cannot displace it.
-    let revision = turns.next().and_then(&mut take);
     let mut recent: Vec<_> = turns.rev().filter_map(take).collect();
     recent.extend(revision);
     recent.extend(first);
