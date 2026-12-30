@@ -70,7 +70,10 @@ fn select_with_the_real_controls_then_refresh_without_changing_the_attachment() 
         let text = store
             .composer_chips
             .with(|c| c.compose_payload(&canvas::live_scope_key(store), &store.draft.get()));
-        assert!(text.starts_with("Why here? Frozen view"), "{text}");
+        assert!(
+            text.starts_with("Why here?\n\nFrozen references v1"),
+            "{text}"
+        );
         assert!(text.contains("Agents Monitor"));
         assert!(!text.contains("Settings"));
     });
@@ -125,16 +128,51 @@ fn changing_destination_after_attachment_preserves_the_draft_and_blocks_delivery
 }
 
 #[test]
+fn a_first_command_cannot_discard_unsent_attachments() {
+    let (mut harness, store) = AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    harness.with_agent(move |_| {
+        store.new_unbound_view();
+        let id = store.desktop.active_id().unwrap();
+        store.set_draft_project(id, "offline".into());
+        let scope = canvas::draft_scope_key(id);
+        let to = Recipient::current(store).unwrap();
+        store.composer_chips.update(|c| {
+            c.add_observation(&scope, "Quote\n{}".into(), "Q".into(), "Q".into(), to)
+                .unwrap();
+        });
+        for command in ["  !pwd", "/model"] {
+            store.desktop.blank_text.set([(id, command.into())].into());
+            assert!(store.ask_from_view(id).unwrap_err().contains("attachments"));
+            assert!(!store.desktop.board.get().tile(id).unwrap().starting);
+            assert_eq!(store.desktop.blank_text.get()[&id], command);
+            assert!(store.composer_chips.with(|c| c.has_any(&scope)));
+        }
+    });
+}
+
+#[test]
+fn review_distinguishes_destinations_on_the_same_draft() {
+    use crate::workstation::WorkstationPlacement::{LocalHostNative, LocalVm};
+    let label = |env| Recipient::Draft(7, env).label();
+    let project = |key: &str, pin| label(Environment::Project(key.into(), Some(pin)));
+    assert!(project("alpha", LocalVm).contains("alpha"));
+    assert_ne!(project("alpha", LocalVm), project("beta", LocalVm));
+    assert_ne!(project("alpha", LocalVm), project("alpha", LocalHostNative));
+    assert!(label(Environment::Boot("machine-a".into())).contains("machine-a"));
+    assert!(label(Environment::Home(Some(LocalVm))).contains("Local VM"));
+}
+
+#[test]
 fn multiple_references_have_one_shared_budget_and_a_pinned_blank_environment() {
     let (mut h, store) = mounted();
     h.with_agent(move |_| {
+        use crate::workstation::WorkstationPlacement::{LocalHostNative, LocalVm};
+        store.workstation.update(|w| w.placement = LocalVm);
         let mut id = 0;
-        store.desktop.board.update(|b| {
-            id = b.open(
-                Target::Blank(super::super::layout::Environment::Home(None)),
-                true,
-            )
-        });
+        store
+            .desktop
+            .board
+            .update(|b| id = b.open(Target::Blank(Environment::Home(None)), true));
         let scope = canvas::draft_scope_key(id);
         open(store);
         attach(store, 0);
@@ -151,6 +189,25 @@ fn multiple_references_have_one_shared_budget_and_a_pinned_blank_environment() {
                     .contains("Frozen view")
             );
         });
+        assert!(
+            Recipient::current(store)
+                .unwrap()
+                .label()
+                .contains("Local VM")
+        );
+        store.workstation.update(|w| w.placement = LocalHostNative);
+        let accepted = || {
+            store
+                .composer_chips
+                .with(|c| c.reviewed_payload(store, &scope, "Explain"))
+                .is_ok()
+        };
+        assert!(!accepted());
+        store.desktop.board.update(|b| {
+            b.tiles.iter_mut().find(|t| t.id == id).unwrap().target =
+                Target::Blank(Environment::Home(Some(LocalVm)));
+        });
+        assert!(accepted());
         store.desktop.board.update(|b| {
             b.open(Target::Settings, false);
         });
@@ -168,11 +225,11 @@ pub(in crate::desktop) fn reference_probe() -> String {
     let (mut h, store) = mounted();
     let mut intents = h.with_agent(move |_| store.record_intents());
     h.with_agent(move |_| {
-        open(store);
-        attach(store, 1);
         store
             .draft
             .set("launch-probe: Would narrowing this reveal who changed it yesterday?".into());
+        open(store);
+        attach(store, 1);
         store.submit(false);
     });
     let crate::worker::Intent::Submit { body, .. } = intents.try_recv().unwrap() else {
@@ -210,9 +267,16 @@ fn equal_measurements_reveal_different_inputs_without_attributing_history() {
 
 #[test]
 fn ordinary_unregistered_content_can_quote_an_exact_passage_without_pressing_the_sibling() {
+    let sent = quote_probe("this sentence".into(), "Change this.");
+    assert!(sent.contains("this sentence"));
+}
+
+pub(in crate::desktop) fn quote_probe(passage: String, question: &str) -> String {
+    let question = question.to_owned();
+    let visible = passage.clone();
     use nsh_core::desktop::MenuItem as Item;
     use nsh_core::{EventKind, EventPayload, MountItem, PayloadValue as Value, ROOT_ID};
-    let (mut h, (store, presses)) = AgentCoreHarness::mount_with(|| {
+    let (mut h, (store, presses)) = AgentCoreHarness::mount_with(move || {
         let store = Store::new();
         store
             .instances
@@ -236,7 +300,7 @@ fn ordinary_unregistered_content_can_quote_an_exact_passage_without_pressing_the
                 tile,
                 view()
                     .child(text("unrelated private line"))
-                    .child(text("this sentence").selectable(true))
+                    .child(text(visible.clone()).selectable(true))
                     .child(button("Approve", Tone::Danger, move || {
                         presses.update(|n| *n += 1)
                     })),
@@ -267,7 +331,7 @@ fn ordinary_unregistered_content_can_quote_an_exact_passage_without_pressing_the
         })
         .unwrap();
     let selection = EventPayload::Map(vec![
-        ("text", Value::Str("this sentence".into())),
+        ("text", Value::Str(passage.clone())),
         ("start", Value::Number(23.)),
     ]);
     assert!(c.component_event(id, EventKind::SelectionChange, &selection));
@@ -277,26 +341,30 @@ fn ordinary_unregistered_content_can_quote_an_exact_passage_without_pressing_the
         &EventPayload::Map(vec![("id", Value::Number(action as f64))])
     ));
     let confirm = crate::desktop::product_gate::find_press(&mut h, "Attach", 0);
+    let quoted = passage.clone();
     h.with_agent(move |_| {
         let picker = store.desktop.point.get().unwrap();
         assert_eq!(picker.choices.len(), 2);
-        assert!(picker.choices[0].payload.contains("this sentence"));
+        assert!(picker.choices[0].payload.contains(&quoted));
         assert!(picker.choices[1].title.contains("Settings"));
-        assert!(!picker.choices[1].payload.contains("this sentence"));
+        assert!(!picker.choices[1].payload.contains(&quoted));
+    });
+    let mut intents = h.with_agent(move |_| {
+        store.draft.set(question);
+        store.record_intents()
     });
     confirm(&mut h);
     h.with_agent(move |_| {
-        let scope = canvas::live_scope_key(store);
-        let sent = store.composer_chips.with(|chips| {
-            chips
-                .reviewed_payload(store, &scope, "Change this.")
-                .unwrap()
-        });
-        assert!(sent.contains("this sentence"));
-        assert!(!sent.contains("private"));
-        assert!(!sent.contains("Approve"));
+        store.submit(false);
         assert_eq!(presses.get(), 0);
     });
+    let crate::worker::Intent::Submit { body, .. } = intents.try_recv().unwrap() else {
+        panic!("expected a submitted quote")
+    };
+    assert_eq!(body.matches(&passage).count(), 1);
+    assert!(!body.contains("private"));
+    assert!(!body.contains("Approve"));
+    body
 }
 
 #[test]
@@ -319,8 +387,12 @@ fn two_quoted_subjects_keep_distinct_inline_labels_and_one_copy_each() {
         });
         assert!(body.starts_with("Compare 〔ref 2〕 to 〔ref 1〕"));
         assert_eq!(body.matches("Frozen view").count(), 2);
-        for n in [1, 2] {
-            assert!(body.contains(&format!("〔ref {n}〕 Frozen view")));
+        let evidence: Vec<serde_json::Value> =
+            serde_json::from_str(body.lines().last().unwrap()).unwrap();
+        assert_eq!(evidence.len(), 2);
+        for (n, item) in evidence.iter().enumerate() {
+            assert_eq!(item["marker"], format!("〔ref {}〕", n + 1));
+            assert_eq!(item["data"]["surface"], "desktop/strip");
         }
         who.mark(store, &scope, "〔ref 1〕", true);
         assert_eq!(store.draft.get(), "Compare 〔ref 2〕 to ");

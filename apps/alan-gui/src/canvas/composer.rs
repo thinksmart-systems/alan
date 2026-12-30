@@ -790,13 +790,7 @@ pub(crate) fn composer(store: Store) -> View {
                     }
                     let scope = chips::live_scope_key_untracked(store);
                     let cur = store.draft.get_untracked();
-                    let next = if key == "ArrowUp" {
-                        store.prompt_history.with(|h| h.step_up(&scope, &cur))
-                    } else if store.prompt_history.with(|h| h.is_browsing(&scope)) {
-                        store.prompt_history.with(|h| h.step_down(&scope))
-                    } else {
-                        None
-                    };
+                    let next = store.recall_prompt(&scope, &cur, key == "ArrowUp");
                     if let Some(val) = next {
                         store.draft.set(val);
                     }

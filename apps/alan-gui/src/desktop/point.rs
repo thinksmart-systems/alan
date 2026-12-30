@@ -1,9 +1,10 @@
 //! A frozen, inert strip. Selecting here never dispatches to the original view.
-use super::{Board, Id, Target, scope::ScopeMatcher, surface};
+use super::{Board, Id, Target, layout::Environment, scope::ScopeMatcher, surface};
 use crate::{
     canvas,
     components::*,
     state::{Link, Store},
+    workstation::WorkstationPlacement,
 };
 use nsh_core::{element::input, prelude::*};
 use nsh_ui_sdk::inspection::{Subject, inspect_strip};
@@ -39,15 +40,20 @@ pub(super) fn destination(store: Store) -> Option<Destination> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Recipient {
     Live(Destination),
-    Draft(Id, Target),
+    Draft(Id, Environment),
 }
 
 impl Recipient {
     pub(crate) fn current(store: Store) -> Option<Self> {
-        if let Some(t @ Target::Blank(_)) = store.active_target() {
+        if let Some(Target::Blank(mut env)) = store.active_target() {
+            // Launch resolves an unpinned draft against the current workstation.
+            // Review that actual destination even if the draft keeps its default.
+            if let Environment::Home(pin) | Environment::Project(_, pin) = &mut env {
+                pin.get_or_insert_with(|| store.workstation.with(|w| w.placement));
+            }
             return store.desktop.board.with(|b| {
                 let id = b.active?;
-                (!b.tile(id)?.starting).then_some(Self::Draft(id, t))
+                (!b.tile(id)?.starting).then_some(Self::Draft(id, env))
             });
         }
         destination(store).map(Self::Live)
@@ -65,7 +71,17 @@ impl Recipient {
     pub(crate) fn label(&self) -> String {
         match self {
             Self::Live(d) => format!("{} · {} · {}", d.label, d.agent, d.boot),
-            Self::Draft(id, _) => format!("New chat · local draft {id}"),
+            Self::Draft(id, env) => {
+                let placement = |pin: &Option<WorkstationPlacement>| {
+                    pin.map_or("default placement", WorkstationPlacement::short_label)
+                };
+                let destination = match env {
+                    Environment::Boot(key) => format!("Boot {key}"),
+                    Environment::Home(pin) => format!("Scratch · {}", placement(pin)),
+                    Environment::Project(key, pin) => format!("Project {key} · {}", placement(pin)),
+                };
+                format!("New chat · draft {id} · {destination}")
+            }
         }
     }
 }

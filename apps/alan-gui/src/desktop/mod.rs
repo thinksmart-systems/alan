@@ -40,6 +40,7 @@ struct Draft {
     stage: StageTab,
     tape: crate::tape_view::Reading,
     missed_steer: bool,
+    parked_chips: Option<crate::canvas::ScopeChips>,
 }
 
 #[derive(Clone, Copy)]
@@ -206,7 +207,7 @@ impl Desktop {
     }
 
     fn park(&self, target: Target, draft: Draft) {
-        if !draft.text.is_empty() || !draft.mounts.is_empty() {
+        if !draft.text.is_empty() || !draft.mounts.is_empty() || draft.parked_chips.is_some() {
             self.parked
                 .update(|m| m.entry(target).or_default().push_back(draft));
         }
@@ -533,43 +534,60 @@ impl Store {
 
     // Never append text to a command or combine mounts from independent submissions.
     pub(crate) fn restore_draft(&self, target: Target, body: String, mounts: Vec<MountChip>) {
+        let scope = crate::canvas::target_scope_key(&target);
+        let (text, parked_chips) = self.recover_observation(&scope, body);
         let draft = Draft {
-            text: body,
+            text,
             mounts,
+            parked_chips,
             ..Default::default()
         };
-        if self.desktop.owner.get_untracked() == target {
-            if self.draft.with_untracked(String::is_empty)
-                && self.mount_chips.with_untracked(Vec::is_empty)
-            {
-                self.draft.set(draft.text);
-                self.mount_chips.set(draft.mounts);
+        let active = self.desktop.owner.get_untracked() == target;
+        let occupied = self
+            .composer_chips
+            .with_untracked(|chips| chips.has_any(&scope))
+            || if active {
+                !self.draft.with_untracked(String::is_empty)
+                    || !self.mount_chips.with_untracked(Vec::is_empty)
             } else {
-                self.desktop.park(target, draft);
-            }
+                self.desktop.drafts.with_untracked(|m| {
+                    m.get(&target)
+                        .is_some_and(|d| !d.text.is_empty() || !d.mounts.is_empty())
+                })
+            };
+        if occupied {
+            self.desktop.park(target, draft);
+            return;
+        }
+        if let Some(chips) = draft.parked_chips {
+            self.composer_chips.update(|all| {
+                all.exchange(&scope, Some(chips));
+            });
+        }
+        if active {
+            self.draft.set(draft.text);
+            self.mount_chips.set(draft.mounts);
         } else {
             self.desktop.drafts.update(|m| {
-                let saved = m.entry(target.clone()).or_default();
-                if saved.text.is_empty() && saved.mounts.is_empty() {
-                    saved.text = draft.text;
-                    saved.mounts = draft.mounts;
-                } else {
-                    self.desktop.park(target, draft);
-                }
+                let saved = m.entry(target).or_default();
+                saved.text = draft.text;
+                saved.mounts = draft.mounts;
             });
         }
     }
 
     pub(crate) fn park_missed_steer(&self, key: String, agent: String, text: String) {
-        // Only restore editable text. A later submission chooses its own mounts.
+        // A later submission chooses its own mounts.
+        let target = Target::Agent(key, agent);
+        let (text, parked_chips) =
+            self.recover_observation(&crate::canvas::target_scope_key(&target), text);
         self.desktop.parked.update(|all| {
-            all.entry(Target::Agent(key, agent))
-                .or_default()
-                .push_front(Draft {
-                    text,
-                    missed_steer: true,
-                    ..Default::default()
-                });
+            all.entry(target).or_default().push_front(Draft {
+                text,
+                parked_chips,
+                missed_steer: true,
+                ..Default::default()
+            });
         });
     }
 
@@ -605,10 +623,15 @@ impl Store {
             }
         });
         if let Some(draft) = next {
+            let scope = crate::canvas::target_scope_key(&target);
+            let mut parked_chips = None;
+            self.composer_chips
+                .update(|c| parked_chips = c.exchange(&scope, draft.parked_chips));
             self.desktop.park(
                 target,
                 Draft {
                     text: self.draft.get_untracked(),
+                    parked_chips,
                     mounts: self.mount_chips.get_untracked(),
                     ..Default::default()
                 },
