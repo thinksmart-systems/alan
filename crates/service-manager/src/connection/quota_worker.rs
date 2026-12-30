@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-use alan_llm::quota::{HttpQuotaProbe, QuotaAvailability, QuotaSource};
+use alan_llm::quota::{HttpQuotaProbe, QuotaAvailability, QuotaProbe, QuotaSource};
+use alan_llm::routing::ProviderPreset;
 use alan_llmfs::RuntimeCommand;
 use tokio::sync::{Notify, oneshot};
 
@@ -18,6 +19,50 @@ const PASSIVE_PERSIST_DEBOUNCE: Duration = Duration::from_secs(15);
 const POST_TURN_DEBOUNCE: Duration = Duration::from_secs(20);
 const POST_TURN_MIN_INTERVAL_SECS: i64 = 60;
 const SECS_PER_DAY: i64 = 86_400;
+const MAX_PENDING_REFRESH_JOBS: usize = 64;
+
+type ProbeOutcomes = BTreeMap<String, (QuotaAvailability, Option<QuotaSource>)>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RefreshJob {
+    Reload,
+    Probe {
+        requested: Option<String>,
+        automatic: bool,
+        stale_secs: Option<u64>,
+        clear_backoff: bool,
+        label: &'static str,
+    },
+}
+
+impl RefreshJob {
+    const fn is_explicit(&self) -> bool {
+        match self {
+            Self::Reload => true,
+            Self::Probe { automatic, .. } => !*automatic,
+        }
+    }
+
+    const fn label(&self) -> &'static str {
+        match self {
+            Self::Reload => "Connection control command",
+            Self::Probe { label, .. } => label,
+        }
+    }
+}
+
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct RefreshJobCompletion {
+    label: &'static str,
+    result: anyhow::Result<ProbeOutcomes>,
+}
 
 /// Per-account exponential backoff state when automatic probes degrade to `Unavailable`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,8 +197,7 @@ impl WorkerState {
             .or_else(|| {
                 llmfs
                     .account_quota(account)
-                    .filter(|snap| snap.source == Some(QuotaSource::ActiveApi))
-                    .map(|snap| snap.captured_at_unix)
+                    .and_then(|snap| snap.effective_active_captured_at_unix())
             });
         let min_wait_secs = last_active
             .map(|ts| {
@@ -180,6 +224,17 @@ impl WorkerState {
 
 impl crate::connection::ConnectionService {
     pub(super) fn start_quota_worker(self: &Arc<Self>, llmfs: Arc<alan_llmfs::LlmFs>) {
+        self.start_quota_worker_with_probe(llmfs, HttpQuotaProbe::for_preset);
+    }
+
+    pub(super) fn start_quota_worker_with_probe<P, F>(
+        self: &Arc<Self>,
+        llmfs: Arc<alan_llmfs::LlmFs>,
+        make_probe: F,
+    ) where
+        P: QuotaProbe + Send + 'static,
+        F: Fn(ProviderPreset) -> P + Clone + Send + Sync + 'static,
+    {
         let mut commands = llmfs.attach_runtime_commands(32);
         let mut cooldown_changes = llmfs.cooldown_changes();
         let mut quota_changes = llmfs.quota_changes();
@@ -206,7 +261,19 @@ impl crate::connection::ConnectionService {
                 false,
             );
 
+            let mut pending_jobs: VecDeque<RefreshJob> = VecDeque::new();
+            let mut in_flight: Option<AbortOnDrop<RefreshJobCompletion>> = None;
+
             loop {
+                if in_flight.is_none()
+                    && let Some(job) = pending_jobs.pop_front()
+                {
+                    let Some(svc) = service.upgrade() else {
+                        break;
+                    };
+                    in_flight = Some(spawn_refresh_job(svc, job, &mut state, make_probe.clone()));
+                }
+
                 let passive_deadline = state.passive_flush_deadline;
                 let next_post_turn = state.next_post_turn_deadline();
                 let post_turn_deadline = next_post_turn.as_ref().map(|(_, at)| *at);
@@ -241,50 +308,52 @@ impl crate::connection::ConnectionService {
                                 Some(tokio::time::Instant::now() + PASSIVE_PERSIST_DEBOUNCE);
                         }
                     }
+                    res = poll_in_flight(&mut in_flight), if in_flight.is_some() => {
+                        in_flight = None;
+                        match res {
+                            Ok(RefreshJobCompletion { label, result: Ok(outcomes) }) => {
+                                state.apply_outcomes(outcomes, unix_now());
+                                let _ = label;
+                            }
+                            Ok(RefreshJobCompletion { label, result: Err(error) }) => {
+                                tracing::warn!(%error, "{label} failed");
+                            }
+                            Err(error) if !error.is_cancelled() => {
+                                tracing::warn!(%error, "Quota worker refresh task panicked");
+                            }
+                            Err(_) => {}
+                        }
+                    }
                     _ = sleep_until_opt(post_turn_deadline) => {
                         if let Some((account, _)) = next_post_turn {
                             state.pending_post_turn.remove(&account);
-                            let Some(svc) = service.upgrade() else { break };
-                            let now = unix_now();
-                            let skip = state.active_backoff_accounts(now);
-                            if let Ok(outcomes) = svc
-                                .refresh_quotas_with_policy(
-                                    Some(&account),
-                                    true,
-                                    None,
-                                    &skip,
-                                    HttpQuotaProbe::for_preset,
-                                )
-                                .await
-                            {
-                                state.apply_outcomes(outcomes, unix_now());
-                            }
+                            enqueue_refresh_job(
+                                &mut pending_jobs,
+                                RefreshJob::Probe {
+                                    requested: Some(account),
+                                    automatic: true,
+                                    stale_secs: None,
+                                    clear_backoff: false,
+                                    label: "Post-turn quota refresh",
+                                },
+                            );
                         }
                     }
                     command = commands.recv() => {
                         let Some(command) = command else { break };
-                        let Some(svc) = service.upgrade() else { break };
-                        handle_command(&svc, command, &mut state).await;
+                        enqueue_refresh_job(&mut pending_jobs, job_for_command(command));
                     }
                     _ = reloaded.notified() => {
-                        let Some(svc) = service.upgrade() else { break };
-                        let now = unix_now();
-                        let skip = state.active_backoff_accounts(now);
-                        match svc
-                            .refresh_quotas_with_policy(
-                                None,
-                                true,
-                                None,
-                                &skip,
-                                HttpQuotaProbe::for_preset,
-                            )
-                            .await
-                        {
-                            Ok(outcomes) => state.apply_outcomes(outcomes, unix_now()),
-                            Err(error) => {
-                                tracing::warn!(%error, "Connection reload quota refresh failed");
-                            }
-                        }
+                        enqueue_refresh_job(
+                            &mut pending_jobs,
+                            RefreshJob::Probe {
+                                requested: None,
+                                automatic: true,
+                                stale_secs: None,
+                                clear_backoff: false,
+                                label: "Connection reload quota refresh",
+                            },
+                        );
                     }
                     _ = interval.tick() => {
                         let now = unix_now();
@@ -295,26 +364,22 @@ impl crate::connection::ConnectionService {
                         if !state.pending_passive.is_empty() {
                             flush_passive_quotas(store.as_ref(), &llmfs, &mut state.pending_passive);
                         }
-                        let Some(svc) = service.upgrade() else { break };
-                        let skip = state.active_backoff_accounts(now);
-                        match svc
-                            .refresh_quotas_with_policy(
-                                None,
-                                true,
-                                None,
-                                &skip,
-                                HttpQuotaProbe::for_preset,
-                            )
-                            .await
-                        {
-                            Ok(outcomes) => state.apply_outcomes(outcomes, unix_now()),
-                            Err(error) => {
-                                tracing::warn!(%error, "Periodic quota refresh failed");
-                            }
-                        }
+                        enqueue_refresh_job(
+                            &mut pending_jobs,
+                            RefreshJob::Probe {
+                                requested: None,
+                                automatic: true,
+                                stale_secs: None,
+                                clear_backoff: false,
+                                label: "Periodic quota refresh",
+                            },
+                        );
                     }
                 }
             }
+
+            // Abort any in-flight network probe immediately on shutdown before final flush.
+            drop(in_flight);
 
             // Final flush on shutdown so cooldowns, usage deltas, and passive snapshots survive restarts.
             flush_cooldowns(store.as_ref(), &llmfs, &mut state.pending_cooldowns);
@@ -361,69 +426,130 @@ impl crate::connection::ConnectionService {
     }
 }
 
-async fn handle_command(
-    service: &crate::connection::ConnectionService,
-    command: RuntimeCommand,
-    state: &mut WorkerState,
-) {
-    let result = match command {
-        RuntimeCommand::Reload => service.reload_connections().await.map(|()| BTreeMap::new()),
-        RuntimeCommand::RefreshQuota(account) => {
-            state.clear_backoff(Some(&account));
-            service
-                .refresh_quotas_with_policy(
-                    Some(&account),
-                    false,
-                    None,
-                    &BTreeSet::new(),
-                    HttpQuotaProbe::for_preset,
-                )
-                .await
-        }
-        RuntimeCommand::RefreshAllQuotas => {
-            state.clear_backoff(None);
-            service
-                .refresh_quotas_with_policy(
-                    None,
-                    false,
-                    None,
-                    &BTreeSet::new(),
-                    HttpQuotaProbe::for_preset,
-                )
-                .await
-        }
+fn job_for_command(command: RuntimeCommand) -> RefreshJob {
+    match command {
+        RuntimeCommand::Reload => RefreshJob::Reload,
+        RuntimeCommand::RefreshQuota(account) => RefreshJob::Probe {
+            requested: Some(account),
+            automatic: false,
+            stale_secs: None,
+            clear_backoff: true,
+            label: "Connection control command",
+        },
+        RuntimeCommand::RefreshAllQuotas => RefreshJob::Probe {
+            requested: None,
+            automatic: false,
+            stale_secs: None,
+            clear_backoff: true,
+            label: "Connection control command",
+        },
         RuntimeCommand::RefreshStaleQuotas {
             account,
             stale_secs,
+        } => RefreshJob::Probe {
+            requested: account,
+            automatic: false,
+            stale_secs: (stale_secs > 0).then_some(stale_secs),
+            clear_backoff: stale_secs == 0,
+            label: "Connection control command",
+        },
+    }
+}
+
+fn enqueue_refresh_job(queue: &mut VecDeque<RefreshJob>, job: RefreshJob) {
+    if queue.iter().any(|existing| existing == &job) {
+        return;
+    }
+    if !job.is_explicit()
+        && queue.iter().any(|existing| {
+            matches!(
+                existing,
+                RefreshJob::Probe {
+                    requested: None,
+                    automatic: true,
+                    stale_secs: None,
+                    ..
+                }
+            )
+        })
+    {
+        return;
+    }
+    if queue.len() >= MAX_PENDING_REFRESH_JOBS {
+        if let Some(pos) = queue.iter().rposition(|existing| !existing.is_explicit()) {
+            let _ = queue.remove(pos);
+        } else {
+            return;
+        }
+    }
+    if job.is_explicit() {
+        let insert_at = queue
+            .iter()
+            .position(|existing| !existing.is_explicit())
+            .unwrap_or(queue.len());
+        queue.insert(insert_at, job);
+    } else {
+        queue.push_back(job);
+    }
+}
+
+fn spawn_refresh_job<P, F>(
+    service: Arc<crate::connection::ConnectionService>,
+    job: RefreshJob,
+    state: &mut WorkerState,
+    make_probe: F,
+) -> AbortOnDrop<RefreshJobCompletion>
+where
+    P: QuotaProbe + Send + 'static,
+    F: Fn(ProviderPreset) -> P + Send + Sync + 'static,
+{
+    let label = job.label();
+    let skip = match &job {
+        RefreshJob::Reload => BTreeSet::new(),
+        RefreshJob::Probe {
+            requested,
+            clear_backoff,
+            ..
         } => {
-            if stale_secs == 0 {
-                state.clear_backoff(account.as_deref());
-                service
-                    .refresh_quotas_with_policy(
-                        account.as_deref(),
-                        false,
-                        None,
-                        &BTreeSet::new(),
-                        HttpQuotaProbe::for_preset,
-                    )
-                    .await
+            if *clear_backoff {
+                state.clear_backoff(requested.as_deref());
+                BTreeSet::new()
             } else {
-                let skip = state.active_backoff_accounts(unix_now());
-                service
-                    .refresh_quotas_with_policy(
-                        account.as_deref(),
-                        false,
-                        Some(stale_secs),
-                        &skip,
-                        HttpQuotaProbe::for_preset,
-                    )
-                    .await
+                state.active_backoff_accounts(unix_now())
             }
         }
     };
-    match result {
-        Ok(outcomes) => state.apply_outcomes(outcomes, unix_now()),
-        Err(error) => tracing::warn!(%error, "Connection control command failed"),
+    let handle = tokio::spawn(async move {
+        let result = match job {
+            RefreshJob::Reload => service.reload_connections().await.map(|()| BTreeMap::new()),
+            RefreshJob::Probe {
+                requested,
+                automatic,
+                stale_secs,
+                ..
+            } => {
+                service
+                    .refresh_quotas_with_policy(
+                        requested.as_deref(),
+                        automatic,
+                        stale_secs,
+                        &skip,
+                        make_probe,
+                    )
+                    .await
+            }
+        };
+        RefreshJobCompletion { label, result }
+    });
+    AbortOnDrop(handle)
+}
+
+async fn poll_in_flight(
+    slot: &mut Option<AbortOnDrop<RefreshJobCompletion>>,
+) -> Result<RefreshJobCompletion, tokio::task::JoinError> {
+    match slot.as_mut() {
+        Some(task) => (&mut task.0).await,
+        None => std::future::pending().await,
     }
 }
 

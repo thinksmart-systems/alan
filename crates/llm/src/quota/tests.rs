@@ -973,3 +973,26 @@ fn passive_headers_parse_openai_durations_codex_and_anthropic_headers() {
     assert_eq!(empty_snap.availability, QuotaAvailability::Unknown);
     assert_eq!(empty_snap.source, None);
 }
+
+#[test]
+fn merge_passive_preserves_active_captured_at_across_json_round_trip() {
+    let mut snap = AccountQuotaSnapshot::reported(
+        ProviderPreset::OpenRouter,
+        Vec::new(),
+        BalanceInfo::reported(15.0, "USD"),
+    );
+    snap.source = Some(super::QuotaSource::ActiveApi);
+    snap.captured_at_unix = 1_000;
+    let mut passive = AccountQuotaSnapshot::unknown(ProviderPreset::OpenRouter);
+    passive.captured_at_unix = 1_500;
+    snap.merge_passive(&passive);
+    assert_eq!(snap.captured_at_unix, 1_500);
+    assert_eq!(snap.effective_active_captured_at_unix(), Some(1_000));
+    let decoded = AccountQuotaSnapshot::from_json(&snap.to_json()).unwrap();
+    assert_eq!(decoded.effective_active_captured_at_unix(), Some(1_000));
+    let mut fresh = AccountQuotaSnapshot::unknown(ProviderPreset::OpenRouter);
+    fresh.source = Some(super::QuotaSource::ActiveApi);
+    fresh.captured_at_unix = 1_600;
+    snap.merge_active(fresh);
+    assert_eq!(snap.effective_active_captured_at_unix(), Some(1_600));
+}

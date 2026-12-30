@@ -731,3 +731,94 @@ fn expired_usage_ledger_clears_stale_persisted_local_usage_on_restore_and_read()
         "expired usage ledger must clear stale local_usage during restore_quotas"
     );
 }
+
+#[tokio::test]
+async fn passive_headers_do_not_mask_stale_active_billing_snapshot_under_swr() {
+    let temp = tempfile::tempdir().unwrap();
+    let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+    let connections = openrouter_fixture();
+    connections.save_to_path(&bindings.metadata_path).unwrap();
+    let profile = &connections.profiles["or-main"];
+
+    let now = unix_timestamp();
+    let mut active = AccountQuotaSnapshot::reported(
+        ProviderPreset::OpenRouter,
+        Vec::new(),
+        BalanceInfo::reported(40.0, "USD"),
+    );
+    active.source = Some(QuotaSource::ActiveApi);
+    active.captured_at_unix = now - 300;
+
+    // A fresh passive header arrives 5 seconds ago, advancing captured_at_unix while
+    // leaving the active balance 300 seconds old.
+    let passive = PassiveQuotaSignal {
+        status: 200,
+        headers: RateLimitHeaders {
+            limit_requests: Some(500),
+            remaining_requests: Some(490),
+            reset_requests_at_unix: Some(now + 120),
+            ..RateLimitHeaders::default()
+        },
+        observed_at_unix: now - 5,
+        detail_code: None,
+    }
+    .to_snapshot(ProviderPreset::OpenRouter);
+    active.merge_passive(&passive);
+    assert_eq!(active.captured_at_unix, now - 5);
+    assert_eq!(active.effective_active_captured_at_unix(), Some(now - 300));
+    assert!(
+        !is_snapshot_fresh(Some(&active), profile, 120, now),
+        "recent passive headers must not make a 300s-old active billing snapshot appear fresh"
+    );
+
+    bindings
+        .reconcile_quotas(BTreeMap::from([("or-main".into(), active.to_json())]))
+        .unwrap();
+
+    // SWR refresh with 120s TTL must execute an active probe and replace the stale balance.
+    let probes = Arc::new(AtomicUsize::new(0));
+    probe_and_persist_quotas(
+        &bindings,
+        Some("or-main"),
+        120,
+        None,
+        |_| Ok(Some("secret-key".into())),
+        |preset| CountingProbe {
+            preset,
+            calls: probes.clone(),
+            delay: Duration::ZERO,
+            expect_org_header: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+    let stored = ConnectionStore::root_for(&bindings.metadata_path)
+        .unwrap()
+        .read_quotas();
+    let refreshed = AccountQuotaSnapshot::from_json(&stored["or-main"]).unwrap();
+    assert_eq!(refreshed.balance, BalanceInfo::reported(55.0, "USD"));
+    assert!(
+        is_snapshot_fresh(Some(&refreshed), profile, 120, unix_timestamp()),
+        "freshly probed active snapshot must now satisfy SWR TTL"
+    );
+
+    // Repeating SWR refresh within TTL must now be skipped.
+    probe_and_persist_quotas(
+        &bindings,
+        Some("or-main"),
+        120,
+        None,
+        |_| Ok(Some("secret-key".into())),
+        |preset| CountingProbe {
+            preset,
+            calls: probes.clone(),
+            delay: Duration::ZERO,
+            expect_org_header: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+}

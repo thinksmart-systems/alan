@@ -26,21 +26,29 @@ pub(super) fn is_snapshot_fresh(
     let Some(snapshot) = snapshot else {
         return false;
     };
-    let age = now_unix.saturating_sub(snapshot.captured_at_unix);
-    if age < 0 || age >= i64::try_from(stale_secs).unwrap_or(i64::MAX) {
-        return false;
-    }
     // Local-usage-only placeholder snapshots have `source == None` and no upstream data:
     // never treat them as a fresh active/metadata snapshot.
     if snapshot.source.is_none() && !snapshot.has_reported_data() {
         return false;
     }
-    // If an active-probe account only has passive headers so far, allow SWR to
-    // run the initial active probe rather than treating passive headers as active.
-    if snapshot.source == Some(QuotaSource::PassiveHeaders) && is_active_billing_profile(profile) {
-        return false;
-    }
-    true
+    // For active-billing accounts, freshness is governed by the last active
+    // probe capture rather than subsequent passive-header observations.
+    let reference_ts = if is_active_billing_profile(profile) {
+        match snapshot.source {
+            Some(QuotaSource::PassiveHeaders) => return false,
+            Some(QuotaSource::ActiveApi) => {
+                let Some(active_ts) = snapshot.effective_active_captured_at_unix() else {
+                    return false;
+                };
+                active_ts
+            }
+            _ => snapshot.captured_at_unix,
+        }
+    } else {
+        snapshot.captured_at_unix
+    };
+    let age = now_unix.saturating_sub(reference_ts);
+    age >= 0 && age < i64::try_from(stale_secs).unwrap_or(i64::MAX)
 }
 
 fn is_placeholder_detail_code(code: &str) -> bool {
@@ -49,9 +57,12 @@ fn is_placeholder_detail_code(code: &str) -> bool {
 
 pub(super) fn merge_with_persisted_snapshot(
     existing: Option<AccountQuotaSnapshot>,
-    fresh: AccountQuotaSnapshot,
+    mut fresh: AccountQuotaSnapshot,
     now_unix: i64,
 ) -> AccountQuotaSnapshot {
+    if fresh.source == Some(QuotaSource::ActiveApi) && fresh.active_captured_at_unix.is_none() {
+        fresh.active_captured_at_unix = Some(fresh.captured_at_unix);
+    }
     let Some(mut existing) = existing else {
         return fresh;
     };

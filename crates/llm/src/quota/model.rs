@@ -572,6 +572,10 @@ pub struct AccountQuotaSnapshot {
     pub preset: ProviderPreset,
     /// Capture time in Unix seconds.
     pub captured_at_unix: i64,
+    /// Capture time of the most recent active probe in Unix seconds, preserved
+    /// across subsequent passive-header observations so SWR freshness checks do
+    /// not mistake passive headers for fresh billing data.
+    pub active_captured_at_unix: Option<i64>,
     /// Reported windows; empty when none were reported.
     pub windows: Vec<QuotaWindow>,
     /// Monetary balance or an honest absence marker.
@@ -596,6 +600,7 @@ impl AccountQuotaSnapshot {
         Self {
             preset,
             captured_at_unix: unix_timestamp(),
+            active_captured_at_unix: None,
             windows: Vec::new(),
             balance: BalanceInfo::Unknown,
             availability: QuotaAvailability::Unknown,
@@ -629,6 +634,7 @@ impl AccountQuotaSnapshot {
         Self {
             preset,
             captured_at_unix: unix_timestamp(),
+            active_captured_at_unix: None,
             windows,
             balance,
             availability,
@@ -638,6 +644,16 @@ impl AccountQuotaSnapshot {
             meta: None,
             local_usage: None,
         }
+    }
+
+    /// Capture time of the most recent active probe in Unix seconds, when known.
+    ///
+    /// Falls back to [`Self::captured_at_unix`] for active-API snapshots that
+    /// were created or deserialized without a separate `active_captured_at_unix`.
+    pub fn effective_active_captured_at_unix(&self) -> Option<i64> {
+        self.active_captured_at_unix.or_else(|| {
+            (self.source == Some(QuotaSource::ActiveApi)).then_some(self.captured_at_unix)
+        })
     }
 
     /// Whether any upstream quota metric, balance, breakdown, or spend was reported.
@@ -721,6 +737,9 @@ impl AccountQuotaSnapshot {
             }
         }
 
+        if has_active_source && self.active_captured_at_unix.is_none() {
+            self.active_captured_at_unix = Some(self.captured_at_unix);
+        }
         if passive.captured_at_unix > self.captured_at_unix {
             self.captured_at_unix = passive.captured_at_unix;
         }
@@ -763,6 +782,15 @@ impl AccountQuotaSnapshot {
 
         self.preset = fresh.preset;
         self.captured_at_unix = fresh.captured_at_unix;
+        self.active_captured_at_unix = if fresh.source == Some(QuotaSource::ActiveApi) {
+            Some(
+                fresh
+                    .active_captured_at_unix
+                    .unwrap_or(fresh.captured_at_unix),
+            )
+        } else {
+            fresh.active_captured_at_unix
+        };
         self.windows = fresh.windows;
         for passive_window in preserved_passive {
             if !self.windows.iter().any(|existing| {
@@ -794,6 +822,12 @@ impl AccountQuotaSnapshot {
         let mut obj = Map::new();
         obj.insert("preset".into(), Value::String(self.preset.as_str().into()));
         obj.insert("captured_at_unix".into(), json!(self.captured_at_unix));
+        if let Some(active_captured_at_unix) = self.active_captured_at_unix {
+            obj.insert(
+                "active_captured_at_unix".into(),
+                json!(active_captured_at_unix),
+            );
+        }
         obj.insert(
             "availability".into(),
             Value::String(self.availability.as_str().into()),
@@ -845,6 +879,7 @@ impl AccountQuotaSnapshot {
     pub fn from_json(value: &Value) -> Option<Self> {
         let preset = ProviderPreset::from_name(value.get("preset")?.as_str()?)?;
         let captured_at_unix = value.get("captured_at_unix")?.as_i64()?;
+        let active_captured_at_unix = value.get("active_captured_at_unix").and_then(Value::as_i64);
         let availability = QuotaAvailability::from_name(value.get("availability")?.as_str()?)?;
         let windows = value
             .get("windows")?
@@ -890,6 +925,7 @@ impl AccountQuotaSnapshot {
         Some(Self {
             preset,
             captured_at_unix,
+            active_captured_at_unix,
             windows,
             balance,
             availability,

@@ -284,6 +284,12 @@ impl Account {
                 existing.meta = None;
             }
         } else {
+            let mut fresh = fresh;
+            if fresh.source == Some(QuotaSource::ActiveApi)
+                && fresh.active_captured_at_unix.is_none()
+            {
+                fresh.active_captured_at_unix = Some(fresh.captured_at_unix);
+            }
             quota.snapshot = Some(fresh);
         }
         let next = quota

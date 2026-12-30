@@ -651,3 +651,182 @@ fn worker_reprojects_idle_accounts_local_usage_across_utc_midnight_and_30d_expir
         alan_llm::quota::AccountQuotaSnapshot::from_json(&persisted["idle-expired"]).unwrap();
     assert_eq!(persisted_expired.local_usage, None);
 }
+
+#[tokio::test]
+async fn hanging_quota_probe_does_not_block_passive_usage_persistence_or_shutdown() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let temp = tempfile::tempdir().unwrap();
+    let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+    let connections: ConnectionsFile = toml::from_str(
+        r#"
+        version = 1
+        [profiles.or-slow]
+        provider = "openrouter"
+        credential_id = "or-key"
+        [profiles.or-slow.settings]
+        base_url = "https://openrouter.ai/api/v1"
+        model = "anthropic/claude-sonnet-4"
+        [credentials.or-key]
+        kind = "secret_string"
+        provider_family = "openrouter"
+        label = "OpenRouter"
+        backend = "host_credential_store"
+        "#,
+    )
+    .unwrap();
+    connections.save_to_path(&bindings.metadata_path).unwrap();
+
+    #[derive(Debug)]
+    struct SlowProbeFactory {
+        allow_credential: Arc<AtomicBool>,
+    }
+    impl crate::LlmClientFactory for SlowProbeFactory {
+        fn create(
+            &self,
+            _: &alan_agent_engine::Config,
+            _: Option<&str>,
+            _: &ConnectionsFile,
+        ) -> Result<alan_agent_engine::LlmClient> {
+            Ok(alan_agent_engine::LlmClient::new(MockLlmProvider::new()))
+        }
+
+        fn quota_credential(&self, _: &str, _: &ConnectionsFile) -> Result<Option<String>> {
+            Ok(self
+                .allow_credential
+                .load(Ordering::SeqCst)
+                .then(|| "or-secret".into()))
+        }
+    }
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct HangingProbe {
+        preset: alan_llm::routing::ProviderPreset,
+        started: Arc<tokio::sync::Notify>,
+        started_flag: Arc<AtomicBool>,
+        dropped_flag: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl alan_llm::quota::QuotaProbe for HangingProbe {
+        fn preset(&self) -> alan_llm::routing::ProviderPreset {
+            self.preset
+        }
+
+        async fn probe(&self, _credential: Option<&str>) -> alan_llm::quota::AccountQuotaSnapshot {
+            let _guard = DropFlag(self.dropped_flag.clone());
+            self.started_flag.store(true, Ordering::SeqCst);
+            self.started.notify_waiters();
+            std::future::pending().await
+        }
+    }
+
+    let allow_credential = Arc::new(AtomicBool::new(false));
+    let service = crate::ConnectionService::open(&bindings).unwrap();
+    let llmfs = Arc::new(alan_llmfs::LlmFs::new());
+    service
+        .attach_callable_registry(
+            llmfs.clone(),
+            Arc::new(SlowProbeFactory {
+                allow_credential: allow_credential.clone(),
+            }),
+            alan_agent_engine::Config::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    // Replace the default worker with one backed by a deterministic hanging probe
+    // before enabling credentials so no real HTTP request is ever sent.
+    service.shutdown_quota_worker().await.unwrap();
+    allow_credential.store(true, Ordering::SeqCst);
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let started_flag = Arc::new(AtomicBool::new(false));
+    let dropped_flag = Arc::new(AtomicBool::new(false));
+    {
+        let started = started.clone();
+        let started_flag = started_flag.clone();
+        let dropped_flag = dropped_flag.clone();
+        service.start_quota_worker_with_probe(llmfs.clone(), move |preset| HangingProbe {
+            preset,
+            started: started.clone(),
+            started_flag: started_flag.clone(),
+            dropped_flag: dropped_flag.clone(),
+        });
+    }
+
+    // Wait until the periodic worker's probe is genuinely in flight and stalled.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !started_flag.load(Ordering::SeqCst) {
+            started.notified().await;
+        }
+    })
+    .await
+    .expect("worker must start the active quota probe");
+    assert!(!dropped_flag.load(Ordering::SeqCst));
+
+    // While the probe is stalled forever, urgent 429 passive updates and settled
+    // local usage MUST still flush and project promptly.
+    let now = unix_timestamp();
+    assert!(llmfs.merge_passive_quota(
+        "or-slow",
+        PassiveQuotaSignal {
+            status: 429,
+            headers: RateLimitHeaders {
+                limit_requests: Some(50),
+                remaining_requests: Some(0),
+                reset_requests_at_unix: Some(now + 60),
+                ..RateLimitHeaders::default()
+            },
+            observed_at_unix: now,
+            detail_code: None,
+        },
+    ));
+    assert!(llmfs.record_account_usage(
+        "or-slow",
+        &TokenUsage {
+            prompt_tokens: 321,
+            cached_prompt_tokens: None,
+            completion_tokens: 45,
+            total_tokens: 366,
+            reasoning_tokens: None,
+            cache_creation_tokens: None,
+            cost_usd: Some(0.01),
+        },
+    ));
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let has_persisted = service.runtime_quotas().contains_key("or-slow");
+            let has_usage = llmfs
+                .account_quota("or-slow")
+                .and_then(|snap| snap.local_usage)
+                .is_some_and(|u| u.today.input_tokens == 321);
+            if has_persisted && has_usage {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("passive quota & local usage must persist while probe is hanging");
+
+    // Shutdown must abort the hanging probe promptly rather than blocking on it.
+    tokio::time::timeout(Duration::from_secs(1), service.shutdown_quota_worker())
+        .await
+        .expect("worker shutdown must abort hanging probe promptly")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !dropped_flag.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("aborted hanging probe future must be dropped on shutdown");
+}
