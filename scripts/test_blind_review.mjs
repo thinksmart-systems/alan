@@ -1,11 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
+  DEFAULT_DIFF_CONTEXT_LINES,
   DEFAULT_FLAGSHIP_REVIEWERS,
   MAX_REVIEW_ROUNDS,
   SCHEMA_VERSION,
@@ -88,20 +90,26 @@ function writeStubRunner(t, name, source) {
 // --- Policy, family resolution, allowlist & auto-selection ---
 
 test('resolveModelFamily maps flagship, fast, and provider-prefixed IDs and fails closed on conflicts', () => {
+  assert.equal(resolveModelFamily('gpt-6.3-astra'), 'openai');
+  assert.equal(resolveModelFamily('gpt-6.2-sol'), 'openai');
   assert.equal(resolveModelFamily('gpt-5.4'), 'openai');
   assert.equal(resolveModelFamily('gpt-5.3-codex'), 'openai');
   assert.equal(resolveModelFamily('gpt-5-mini'), 'openai');
   assert.equal(resolveModelFamily('o4-mini'), 'openai');
-  assert.equal(resolveModelFamily('openrouter/openai/gpt-5.4'), 'openai');
+  assert.equal(resolveModelFamily('openrouter/openai/gpt-6.3-astra'), 'openai');
 
+  assert.equal(resolveModelFamily('gemini-4-neon'), 'gemini');
+  assert.equal(resolveModelFamily('gemini-3.8-flash'), 'gemini');
   assert.equal(resolveModelFamily('gemini-3.1-pro'), 'gemini');
   assert.equal(resolveModelFamily('gemini-2.5-flash'), 'gemini');
-  assert.equal(resolveModelFamily('vertex/gemini-3.1-pro'), 'gemini');
+  assert.equal(resolveModelFamily('vertex/gemini-4-neon'), 'gemini');
 
   assert.equal(resolveModelFamily('claude-opus-4-6'), 'anthropic');
   assert.equal(resolveModelFamily('claude-haiku-4-5'), 'anthropic');
   assert.equal(resolveModelFamily('anthropic/claude-opus-4-6'), 'anthropic');
 
+  assert.equal(resolveModelFamily('deepseek/deepseek-v4-pro'), 'deepseek');
+  assert.equal(resolveModelFamily('deepseek/deepseek-v4.1-flash'), 'deepseek');
   assert.equal(resolveModelFamily('deepseek-r1'), 'deepseek');
   assert.equal(resolveModelFamily('unknown-custom-model'), null);
   assert.equal(resolveModelFamily(''), null);
@@ -112,8 +120,10 @@ test('resolveModelFamily maps flagship, fast, and provider-prefixed IDs and fail
 
 test('validateReviewerPolicy rejects same-family review across all families', () => {
   const pairs = [
+    ['gpt-6.2-sol', 'gpt-6.3-astra'],
     ['gpt-5.3-codex', 'gpt-5.4'],
     ['gpt-5-mini', 'gpt-5.4'],
+    ['gemini-3.8-flash', 'gemini-4-neon'],
     ['gemini-2.5-flash', 'gemini-3.1-pro'],
     ['gemini-3.1-pro', 'gemini-2.5-pro'],
     ['claude-haiku-4-5', 'claude-opus-4-6'],
@@ -129,8 +139,12 @@ test('validateReviewerPolicy rejects same-family review across all families', ()
   }
 });
 
-test('validateReviewerPolicy rejects non-flagship reviewers (no downgrade)', () => {
+test('validateReviewerPolicy rejects non-flagship and builder-only reviewers (no downgrade)', () => {
   const pairs = [
+    ['gemini-4-neon', 'gpt-6.2-sol'],
+    ['gpt-6.3-astra', 'gemini-3.8-flash'],
+    ['gpt-6.3-astra', 'deepseek/deepseek-v4-pro'],
+    ['gpt-6.3-astra', 'deepseek/deepseek-v4.1-flash'],
     ['gemini-3.1-pro', 'gpt-5-mini'],
     ['gemini-2.5-flash', 'gpt-5-mini'],
     ['gpt-5.4', 'gemini-2.5-flash'],
@@ -151,10 +165,14 @@ test('validateReviewerPolicy rejects non-flagship reviewers (no downgrade)', () 
 
 test('validateReviewerPolicy accepts lightweight/fast builders reviewed by a heterogeneous flagship', () => {
   const pairs = [
+    ['deepseek/deepseek-v4.1-flash', 'gpt-6.3-astra', 'deepseek', 'openai'],
+    ['deepseek/deepseek-v4.1-flash', 'gemini-4-neon', 'deepseek', 'gemini'],
+    ['gpt-6.2-sol', 'gemini-4-neon', 'openai', 'gemini'],
+    ['gemini-3.8-flash', 'gpt-6.3-astra', 'gemini', 'openai'],
     ['gemini-2.5-flash', 'gpt-5.4', 'gemini', 'openai'],
     ['gpt-5-mini', 'gemini-3.1-pro', 'openai', 'gemini'],
     ['claude-haiku-4-5', 'gpt-5.4', 'anthropic', 'openai'],
-    ['gemini-3.1-pro', 'openai/gpt-5.4', 'gemini', 'openai'],
+    ['gemini-3.1-pro', 'openai/gpt-6.3-astra', 'gemini', 'openai'],
   ];
   for (const [builderModel, reviewerModel, expectedBuilderFamily, expectedReviewerFamily] of pairs) {
     const result = validateReviewerPolicy({ builderModel, reviewerModel });
@@ -165,31 +183,37 @@ test('validateReviewerPolicy accepts lightweight/fast builders reviewed by a het
   }
 });
 
-test('selectFlagshipReviewer auto-selects an eligible heterogeneous flagship reviewer', () => {
+test('selectFlagshipReviewer auto-selects an eligible calibrated heterogeneous flagship reviewer', () => {
   assert.ok(DEFAULT_FLAGSHIP_REVIEWERS.length >= 3);
 
-  const forGemini = selectFlagshipReviewer({ builderModel: 'gemini-3.1-pro' });
+  const forDeepseek = selectFlagshipReviewer({ builderModel: 'deepseek/deepseek-v4.1-flash' });
+  assert.equal(forDeepseek.family, 'openai');
+  assert.equal(forDeepseek.id, 'gpt-6.3-astra');
+
+  const forGemini = selectFlagshipReviewer({ builderModel: 'gemini-4-neon' });
   assert.equal(forGemini.family, 'openai');
-  assert.equal(forGemini.id, 'gpt-5.4');
+  assert.equal(forGemini.id, 'gpt-6.3-astra');
 
-  const forOpenAi = selectFlagshipReviewer({ builderModel: 'gpt-5.3-codex' });
+  const forOpenAi = selectFlagshipReviewer({ builderModel: 'gpt-6.3-astra' });
   assert.equal(forOpenAi.family, 'gemini');
-  assert.equal(forOpenAi.id, 'gemini-3.1-pro');
+  assert.equal(forOpenAi.id, 'gemini-4-neon');
 
-  const forFastOpenAi = selectFlagshipReviewer({ builderModel: 'gpt-5-mini' });
+  const forFastOpenAi = selectFlagshipReviewer({ builderModel: 'gpt-6.2-sol' });
   assert.equal(forFastOpenAi.family, 'gemini');
+  assert.equal(forFastOpenAi.id, 'gemini-4-neon');
 
   const forAnthropic = selectFlagshipReviewer({ builderModel: 'claude-opus-4-6' });
   assert.equal(forAnthropic.family, 'openai');
+  assert.equal(forAnthropic.id, 'gpt-6.3-astra');
 
   const preferredClaude = selectFlagshipReviewer({
-    builderModel: 'gpt-5.4',
+    builderModel: 'gpt-6.3-astra',
     preferredFamily: 'anthropic',
   });
   assert.equal(preferredClaude.family, 'anthropic');
 
   assert.throws(
-    () => selectFlagshipReviewer({ builderModel: 'gpt-5.4', preferredFamily: 'openai' }),
+    () => selectFlagshipReviewer({ builderModel: 'gpt-6.3-astra', preferredFamily: 'openai' }),
     /matches builder family/,
   );
   assert.throws(
@@ -253,6 +277,7 @@ test('buildBlindReviewPrompt enforces :ro diff-only context and rejects builder 
   });
   assert.match(prompt, /:ro/);
   assert.match(prompt, /Builder conversation history is withheld/);
+  assert.match(prompt, /do NOT downgrade confirmed correctness, safety, or panic defects/i);
   assert.match(prompt, /Reproducible bugs/);
   assert.match(prompt, /Hard-invariant/);
   assert.match(prompt, /J2 \(OS sandbox & mount confinement/);
@@ -350,7 +375,7 @@ test('CLI review --dry-run auto-selects heterogeneous flagship and prints prompt
   assert.equal(preview.dry_run, true);
   assert.equal(preview.base_sha, baseSha);
   assert.equal(preview.head_sha, headSha);
-  assert.equal(preview.policy.reviewer_model, 'gpt-5.4');
+  assert.equal(preview.policy.reviewer_model, 'gpt-6.3-astra');
   assert.equal(preview.policy.reviewer_family, 'openai');
   assert.equal(preview.policy.reviewer_flagship, true);
   assert.match(preview.prompt_preview, /Number\(a\) \+ Number\(b\)/);
@@ -434,7 +459,7 @@ console.log(JSON.stringify({
   assert.equal(receipt.base_sha, baseSha);
   assert.equal(receipt.builder_model, 'gemini-2.5-flash');
   assert.equal(receipt.builder_family, 'gemini');
-  assert.equal(receipt.reviewer_model, 'gpt-5.4');
+  assert.equal(receipt.reviewer_model, 'gpt-6.3-astra');
   assert.equal(receipt.reviewer_family, 'openai');
   assert.equal(receipt.reviewer_flagship, true);
   assert.equal(receipt.isolation?.mode, 'ro');
@@ -449,7 +474,7 @@ console.log(JSON.stringify({
   assert.equal(observed.round, '1');
   assert.equal(observed.mode, 'ro');
   assert.equal(observed.backend, receipt.isolation.backend);
-  assert.equal(observed.reviewer, 'gpt-5.4');
+  assert.equal(observed.reviewer, 'gpt-6.3-astra');
   assert.equal(observed.headSha, headSha);
   assert.equal(observed.hasDiff, true);
 
@@ -512,7 +537,7 @@ if (round === 1) {
   const receipt = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
   assert.equal(receipt.rounds, 2);
   assert.equal(receipt.decision, 'approve');
-  assert.equal(receipt.reviewer_model, 'gemini-3.1-pro');
+  assert.equal(receipt.reviewer_model, 'gemini-4-neon');
   assert.equal(receipt.reviewer_family, 'gemini');
   assert.deepEqual(JSON.parse(receipt.findings[1].description), { round: 2, hasPriorBlocker: true });
 
@@ -821,13 +846,70 @@ test('read-only isolation planner fails closed when OS sandbox is unavailable or
     workdir,
     platform: 'linux',
     bwrapPath: null,
+    nodeSupportsAllowNet: true,
   });
   assert.equal(linuxNodePlan.backend, 'node-permission');
   assert.ok(linuxNodePlan.args.includes('--permission'));
+  assert.equal(linuxNodePlan.args.includes('--allow-net'), false);
   assert.equal(
     linuxNodePlan.args.some((a) => a.startsWith('--allow-fs-write')),
     false,
   );
+
+  // When --allow-network is enabled on a Node runtime supporting --allow-net (e.g., Node 26),
+  // --allow-net is passed alongside --permission; on older Node runtimes without --allow-net it is omitted.
+  const linuxNodeNetPlan = buildIsolatedRunnerPlan({
+    runner: nodeRunner,
+    repo: dir,
+    workdir,
+    platform: 'linux',
+    bwrapPath: null,
+    allowNetwork: true,
+    nodeSupportsAllowNet: true,
+  });
+  assert.ok(linuxNodeNetPlan.args.includes('--permission'));
+  assert.ok(linuxNodeNetPlan.args.includes('--allow-net'));
+  assert.equal(
+    linuxNodeNetPlan.args.some((a) => a.startsWith('--allow-fs-write')),
+    false,
+  );
+
+  const linuxLegacyNodeNetPlan = buildIsolatedRunnerPlan({
+    runner: nodeRunner,
+    repo: dir,
+    workdir,
+    platform: 'linux',
+    bwrapPath: null,
+    allowNetwork: true,
+    nodeSupportsAllowNet: false,
+  });
+  assert.ok(linuxLegacyNodeNetPlan.args.includes('--permission'));
+  assert.equal(linuxLegacyNodeNetPlan.args.includes('--allow-net'), false);
+
+  if (process.platform === 'darwin') {
+    const darwinNetPlan = buildIsolatedRunnerPlan({
+      runner: nodeRunner,
+      repo: dir,
+      workdir,
+      platform: 'darwin',
+      allowNetwork: true,
+      nodeSupportsAllowNet: true,
+    });
+    assert.equal(darwinNetPlan.backend, 'seatbelt');
+    assert.ok(darwinNetPlan.args.includes('--allow-net'));
+    assert.match(darwinNetPlan.args[1], /\(allow network-outbound\)/);
+
+    const darwinNoNetPlan = buildIsolatedRunnerPlan({
+      runner: nodeRunner,
+      repo: dir,
+      workdir,
+      platform: 'darwin',
+      allowNetwork: false,
+      nodeSupportsAllowNet: true,
+    });
+    assert.equal(darwinNoNetPlan.args.includes('--allow-net'), false);
+    assert.doesNotMatch(darwinNoNetPlan.args[1], /\(allow network-outbound\)/);
+  }
 
   // Forbidden --pass-env fails closed.
   assert.throws(
@@ -1090,4 +1172,141 @@ console.log(JSON.stringify({ decision: 'approve', summary: 'ok', findings: [] })
   const receipt = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
   assert.equal(receipt.decision, 'approve');
   assert.equal(receipt.head_sha, headSha);
+});
+
+test('review includes -U8 diff context so surrounding lock/concurrency state is visible in :ro diffs', (t) => {
+  assert.equal(DEFAULT_DIFF_CONTEXT_LINES, 8);
+  const dir = createTempDir(t, 'alan-blind-u8-');
+  git(dir, 'init', '-q', '-b', 'main');
+  git(dir, 'config', 'user.email', 'test@alan.local');
+  git(dir, 'config', 'user.name', 'Test Builder');
+  const lines = [
+    'const SHARED_LOCK_CTX_LINE_1 = "lock_setup";',
+    'const CTX_LINE_2 = 2;',
+    'const CTX_LINE_3 = 3;',
+    'const CTX_LINE_4 = 4;',
+    'const CTX_LINE_5 = 5;',
+    'const CTX_LINE_6 = 6;',
+    'const CTX_LINE_7 = 7;',
+    'const CTX_LINE_8 = 8;',
+    'const TARGET_LINE = "before";',
+    'const AFTER_1 = 1;',
+    'const AFTER_2 = 2;',
+    'const AFTER_3 = 3;',
+    'const AFTER_4 = 4;',
+    'const AFTER_5 = 5;',
+    'const AFTER_6 = 6;',
+    'const AFTER_7 = 7;',
+    'const AFTER_8_CTX = "after_eight";',
+  ];
+  fs.writeFileSync(path.join(dir, 'context.mjs'), lines.join('\n') + '\n');
+  git(dir, 'add', '.');
+  git(dir, 'commit', '-qm', 'base');
+
+  git(dir, 'checkout', '-qb', 'feat/u8');
+  lines[8] = 'const TARGET_LINE = "after";';
+  fs.writeFileSync(path.join(dir, 'context.mjs'), lines.join('\n') + '\n');
+  git(dir, 'add', '.');
+  git(dir, 'commit', '-qm', 'update target line');
+
+  const res = runCli([
+    'review',
+    '--repo',
+    dir,
+    '--base',
+    'main',
+    '--head',
+    'feat/u8',
+    '--builder-model',
+    'deepseek/deepseek-v4.1-flash',
+    '--dry-run',
+  ]);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const preview = JSON.parse(res.stdout);
+  assert.match(preview.prompt_preview, /SHARED_LOCK_CTX_LINE_1/, '8 lines above edit must appear in diff');
+  assert.match(preview.prompt_preview, /AFTER_8_CTX/, '8 lines below edit must appear in diff');
+});
+
+test('Node --permission runner honors --allow-network end-to-end (blocked without flag, allowed with flag)', async (t) => {
+  if (!process.allowedNodeEnvironmentFlags.has('--allow-net')) {
+    t.skip('Node runtime does not gate network behind --allow-net');
+    return;
+  }
+  const { dir, headSha } = createTempRepo(t);
+  const outDir = createTempDir(t, 'alan-blind-net-out-');
+  const srv = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain', connection: 'close' });
+    res.end('LOOPBACK_OK');
+  });
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    srv.closeAllConnections?.();
+    srv.close();
+  });
+  const { port } = srv.address();
+
+  const { command: netRunner } = writeStubRunner(
+    t,
+    'stub-net-runner.mjs',
+    `const resp = await fetch('http://127.0.0.1:${port}/');
+const body = await resp.text();
+if (body !== 'LOOPBACK_OK') throw new Error('unexpected body: ' + body);
+console.log(JSON.stringify({ decision: 'approve', summary: 'Reached loopback endpoint.', findings: [] }));
+`,
+  );
+
+  const runCliAsync = (args) =>
+    new Promise((resolve) => {
+      const child = spawn(process.execPath, [SCRIPT_PATH, ...args], {
+        env: CLEAN_ENV,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.setEncoding('utf8').on('data', (d) => (stdout += d));
+      child.stderr.setEncoding('utf8').on('data', (d) => (stderr += d));
+      child.on('close', (status) => resolve({ status, stdout, stderr }));
+    });
+
+  // Without --allow-network, network access must fail closed.
+  const denied = await runCliAsync([
+    'review',
+    '--repo',
+    dir,
+    '--base',
+    'main',
+    '--head',
+    'feat/change',
+    '--builder-model',
+    'deepseek/deepseek-v4.1-flash',
+    '--runner',
+    netRunner,
+  ]);
+  assert.notEqual(denied.status, 0, 'runner without --allow-network must fail closed on network access');
+  assert.match(denied.stderr, /ERR_ACCESS_DENIED|EPERM|EACCES|Operation not permitted|fetch failed/i);
+
+  // With --allow-network, Node --permission receives --allow-net and succeeds while remaining read-only.
+  const receiptFile = path.join(outDir, 'net-receipt.json');
+  const allowed = await runCliAsync([
+    'review',
+    '--repo',
+    dir,
+    '--base',
+    'main',
+    '--head',
+    'feat/change',
+    '--builder-model',
+    'deepseek/deepseek-v4.1-flash',
+    '--allow-network',
+    '--runner',
+    netRunner,
+    '--receipt-out',
+    receiptFile,
+  ]);
+  assert.equal(allowed.status, 0, allowed.stdout + allowed.stderr);
+  const receipt = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
+  assert.equal(receipt.decision, 'approve');
+  assert.equal(receipt.reviewer_model, 'gpt-6.3-astra');
+  assert.equal(receipt.head_sha, headSha);
+  assert.equal(verifyBlindReviewReceipt(receipt, headSha).ok, true);
 });

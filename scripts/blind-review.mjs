@@ -11,6 +11,7 @@ import { parseArgs } from 'node:util';
 
 export const SCHEMA_VERSION = 1;
 export const MAX_REVIEW_ROUNDS = 2;
+export const DEFAULT_DIFF_CONTEXT_LINES = 8;
 export const VALID_ISOLATION_BACKENDS = Object.freeze(['seatbelt', 'bwrap', 'node-permission']);
 
 const journey = (id, name, entrypoint, contract) => Object.freeze({ id, name, entrypoint, contract });
@@ -29,10 +30,12 @@ export const DEFAULT_DESIGN_PRINCIPLES = Object.freeze([
   'Preserve deterministic, bounded execution (zero prod .unwrap(), async select! lock discipline, linear fast-forward history).',
 ]);
 
-// Explicit flagship reviewer allowlist ordered by default cross-review preference.
-// Lightweight/fast models (mini, nano, flash, lite, haiku, spark) are intentionally excluded.
+// Explicit flagship reviewer allowlist ordered by empirically calibrated cross-review preference.
+// Fast/lightweight and uncalibrated models (sol, mini, nano, flash, lite, haiku, spark, deepseek/*)
+// are intentionally excluded and reserved for the builder-only pool.
 const flagship = (id, family, runnerHint) => Object.freeze({ id, family, runnerHint });
 export const DEFAULT_FLAGSHIP_REVIEWERS = Object.freeze([
+  flagship('gpt-6.3-astra', 'openai', 'codex'),
   flagship('gpt-5.4', 'openai', 'codex'),
   flagship('gpt-5.4-codex', 'openai', 'codex'),
   flagship('gpt-5.3-codex', 'openai', 'codex'),
@@ -41,6 +44,7 @@ export const DEFAULT_FLAGSHIP_REVIEWERS = Object.freeze([
   flagship('gpt-5', 'openai', 'codex'),
   flagship('o3', 'openai', 'codex'),
   flagship('o3-pro', 'openai', 'codex'),
+  flagship('gemini-4-neon', 'gemini', 'gemini'),
   flagship('gemini-3.1-pro', 'gemini', 'gemini'),
   flagship('gemini-3-pro', 'gemini', 'gemini'),
   flagship('gemini-2.5-pro', 'gemini', 'gemini'),
@@ -462,12 +466,12 @@ export function buildBlindReviewPrompt(options = {}) {
     `- Review round: ${round} of ${maxRounds}${round === maxRounds ? ' (final round before human escalation)' : ''}.`,
     '',
     '## Blocking Policy (Strict)',
-    'Return `"decision": "reject"` ONLY for:',
-    '1. Reproducible bugs (include exact location and concrete trigger/reproduction).',
-    '2. Hard-invariant, security, or confinement violations.',
+    'Return `"decision": "reject"` for ANY confirmed defect in these three categories (do NOT downgrade confirmed correctness, safety, or panic defects to `"severity": "note"`):',
+    '1. Reproducible bugs (include exact location and concrete trigger/reproduction) — including path/filename quoting or lexical-normalization mismatches, unbounded loops/busy-spins, race conditions, panics on broken pipes/I/O before cleanup, or silently skipped verification targets.',
+    '2. Hard-invariant, security, or confinement violations (e.g., production `.unwrap()`/`.expect()`, `tokio::select!` lock-discipline hazards, redirect/SSRF trust-boundary bypasses, `:ro` or grant escape).',
     '3. Broken Golden User Journeys (J1-J6).',
-    'Do NOT block on style preferences, speculative refactors, or unverified hypotheticals.',
-    'Non-blocking observations may be included with `"severity": "note"` and `"blocking": false` while approving.',
+    'Do NOT block on style preferences, doc-comment nits, speculative refactors, or unverified hypotheticals.',
+    'Non-blocking observations (style, doc wording, or unverified follow-ups) may be included with `"severity": "note"` and `"blocking": false` while approving.',
     '',
     '## Task Goal',
     String(goal).trim(),
@@ -608,8 +612,8 @@ function resolveMergeBase(repo, baseSha, headSha) {
   return mergeBase;
 }
 
-const readGitDiff = (repo, mergeBase, headSha) =>
-  runGit(repo, ['diff', '--no-color', '--no-ext-diff', `${mergeBase}..${headSha}`]);
+const readGitDiff = (repo, mergeBase, headSha, contextLines = DEFAULT_DIFF_CONTEXT_LINES) =>
+  runGit(repo, ['diff', '--no-color', '--no-ext-diff', `-U${contextLines}`, `${mergeBase}..${headSha}`]);
 
 function deriveDefaultGoal(repo, baseSha, headSha) {
   try {
@@ -894,6 +898,7 @@ export function buildIsolatedRunnerPlan({
   platform = process.platform,
   sandboxExecPath = '/usr/bin/sandbox-exec',
   bwrapPath,
+  nodeSupportsAllowNet = process.allowedNodeEnvironmentFlags.has('--allow-net'),
 } = {}) {
   const tokens = parseRunnerCommand(runner);
   const realNode = fs.realpathSync(process.execPath);
@@ -938,7 +943,13 @@ export function buildIsolatedRunnerPlan({
     }
     assertNotExposingForbiddenRoots(scriptPath, 'runner script', roots);
     const readGrants = [scriptPath, ...grantRoPaths];
-    innerArgs = ['--permission', ...readGrants.map((p) => `--allow-fs-read=${p}`), scriptPath, ...tokens.slice(2)];
+    innerArgs = [
+      '--permission',
+      ...(allowNetwork && nodeSupportsAllowNet ? ['--allow-net'] : []),
+      ...readGrants.map((p) => `--allow-fs-read=${p}`),
+      scriptPath,
+      ...tokens.slice(2),
+    ];
   }
 
   const runtimePrefix = safeRuntimePrefix(realExe, roots);
