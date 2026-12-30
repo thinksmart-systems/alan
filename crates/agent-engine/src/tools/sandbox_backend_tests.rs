@@ -55,6 +55,16 @@ fn os_backend_active_matches_detection() {
     assert_eq!(os_backend_active(), detect_backend().is_os_enforced());
 }
 
+#[test]
+fn codemode_confinement_available_matches_host_backend() {
+    #[cfg(target_os = "macos")]
+    assert_eq!(codemode_confinement_available(), seatbelt_available());
+    #[cfg(target_os = "linux")]
+    assert_eq!(codemode_confinement_available(), landlock_available());
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    assert!(!codemode_confinement_available());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[allow(

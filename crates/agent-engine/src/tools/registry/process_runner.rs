@@ -6,7 +6,7 @@
 
 use super::{Tool, ToolRegistry};
 use crate::config::Config;
-use crate::tools::{ToolContext, ToolExecutionBinding};
+use crate::tools::{ToolContext, ToolExecutionBinding, ToolExecutionObservations};
 use anyhow::{Context, Result};
 use jsonschema::Draft;
 use serde_json::Value;
@@ -32,8 +32,44 @@ struct ToolProcessRunnerInner {
     process_trust_postures: Mutex<HashMap<u64, crate::policy::TrustPosture>>,
     process_tools: Mutex<ProcessToolsMap>,
     read_only_receipts: Mutex<BTreeMap<u64, (u64, String, String)>>,
+    observed_reads: Mutex<BTreeMap<u64, (u64, Vec<String>)>>,
+    active_observations: Mutex<HashMap<u64, Arc<Mutex<ToolExecutionObservations>>>>,
     progress_sinks:
         Mutex<HashMap<u64, crate::tools::sandbox::command_process::OutputProgressCallback>>,
+}
+
+struct ObservedReadsFlushGuard {
+    inner: Arc<ToolProcessRunnerInner>,
+    pid: u64,
+    authority_pid: u64,
+    observations: Arc<Mutex<ToolExecutionObservations>>,
+}
+
+impl Drop for ObservedReadsFlushGuard {
+    fn drop(&mut self) {
+        let paths = self
+            .observations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .read_paths()
+            .to_vec();
+        if !paths.is_empty() {
+            let mut observed = self
+                .inner
+                .observed_reads
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            observed.insert(self.pid, (self.authority_pid, paths));
+            while observed.len() > 256 {
+                observed.pop_first();
+            }
+        }
+        self.inner
+            .active_observations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.pid);
+    }
 }
 
 /// Kernel-neutral inputs for one Tool executable invocation.
@@ -75,6 +111,8 @@ impl ToolProcessRunner {
                 process_trust_postures: Mutex::new(HashMap::new()),
                 process_tools: Mutex::new(HashMap::new()),
                 read_only_receipts: Mutex::new(BTreeMap::new()),
+                observed_reads: Mutex::new(BTreeMap::new()),
+                active_observations: Mutex::new(HashMap::new()),
                 progress_sinks: Mutex::new(HashMap::new()),
             }),
         }
@@ -209,6 +247,42 @@ impl ToolProcessRunner {
     ) -> Option<String> {
         let (owner, tool, scope) = self.inner.read_only_receipts.lock().ok()?.remove(&pid)?;
         (owner == parent && tool == name).then_some(scope)
+    }
+
+    pub(crate) fn take_observed_reads(&self, pid: u64) -> Vec<String> {
+        let mut paths = Vec::new();
+        // Check active observations BEFORE removing flushed reads so a concurrent
+        // Drop guard that flushes then removes from `active_observations` can never
+        // be missed between the two lookups.
+        let active = self
+            .inner
+            .active_observations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&pid)
+            .cloned();
+        if let Some(observations) = active {
+            let live = observations
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .read_paths()
+                .to_vec();
+            paths.extend(live);
+        }
+        if let Some((_, flushed)) = self
+            .inner
+            .observed_reads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&pid)
+        {
+            for path in flushed {
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
+        }
+        paths
     }
 
     /// Install a late-bound authority resolver for one Agent Process.
@@ -520,8 +594,10 @@ impl ToolProcessRunner {
             .get(&authority_pid)
             .copied()
             .unwrap_or_default();
+        let observations = Arc::new(Mutex::new(ToolExecutionObservations::default()));
         let mut context = ToolContext::from_binding(binding, Arc::clone(&self.inner.config))
-            .with_trust_posture(trust_posture);
+            .with_trust_posture(trust_posture)
+            .with_observations(Arc::clone(&observations));
         if let Some(namespace) = namespace {
             context = context.with_namespace(authority_pid, namespace);
         }
@@ -543,6 +619,17 @@ impl ToolProcessRunner {
                 tool.timeout_secs()
             };
         let read_only_before = self.read_only_presentation_scope(authority_pid, name, &arguments);
+        self.inner
+            .active_observations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(invocation.pid, Arc::clone(&observations));
+        let observed_reads_guard = ObservedReadsFlushGuard {
+            inner: Arc::clone(&self.inner),
+            pid: invocation.pid,
+            authority_pid,
+            observations,
+        };
         let execution = tool.execute(arguments, &context);
         let result = if timeout_secs == 0 {
             execution.await
@@ -559,6 +646,7 @@ impl ToolProcessRunner {
                 )),
             }
         };
+        drop(observed_reads_guard);
         match result {
             Ok(mut output) => {
                 // Only the built-in shell supplies execution metadata, never

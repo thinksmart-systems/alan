@@ -20,6 +20,7 @@ struct PreparedToolAction {
     pid: String,
     output: String,
     exit_code: i32,
+    observed_read_paths: Vec<String>,
     action_record: NamespaceActionRecord,
     taint_provenance: Option<crate::agent_machine::TaintProvenance>,
 }
@@ -27,6 +28,16 @@ struct PreparedToolAction {
 impl NamespaceToolExecution {
     fn client(&self) -> NamespaceClient {
         NamespaceClient::new(self.root.clone())
+    }
+
+    fn take_observed_reads(&self, pid: &str) -> Vec<String> {
+        let Some(context) = self.tool_process_context.as_ref() else {
+            return Vec::new();
+        };
+        let Ok(numeric_pid) = pid.parse::<u64>() else {
+            return Vec::new();
+        };
+        context.tool_runner.take_observed_reads(numeric_pid)
     }
 
     pub(crate) fn execution_binding(&self) -> Option<crate::tools::ToolExecutionBinding> {
@@ -241,6 +252,7 @@ impl NamespaceToolExecution {
                     pid: prepared.pid,
                     output: prepared.output,
                     exit_code: prepared.exit_code,
+                    observed_read_paths: prepared.observed_read_paths,
                 })
             }
             (Some(stream), Err(err)) => {
@@ -400,19 +412,28 @@ impl NamespaceToolExecution {
             },
             result = self.process_files.spawn_process(executable, args, &mut retained) => result,
         };
-        let allocation = if let Some(pid) = &retained {
+        let pid = if let Some(pid) = retained {
             operation.capture(format!("/proc/{pid}/ctl"))?;
-            allocation.map_err(|error| {
-                error.context(NamespaceToolProcessError {
-                    category,
-                    pid: pid.clone(),
-                    action_id: preallocated_action_id.map(str::to_string),
-                })
-            })
+            match allocation {
+                Ok(pid) => pid,
+                Err(error) => {
+                    let cleanup = operation.retire().await;
+                    let observed_read_paths = self.take_observed_reads(&pid);
+                    let error = error.context(NamespaceToolProcessError {
+                        category,
+                        pid,
+                        action_id: preallocated_action_id.map(str::to_string),
+                        observed_read_paths,
+                    });
+                    return Err(match cleanup {
+                        Ok(()) => error,
+                        Err(cleanup) => error.context(cleanup),
+                    });
+                }
+            }
         } else {
-            allocation
+            operation.retire_on_error(allocation).await?
         };
-        let pid = operation.retire_on_error(allocation).await?;
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(super::NamespaceToolObservationFailure::Cancelled),
@@ -430,18 +451,22 @@ impl NamespaceToolExecution {
         let result = match result {
             Ok(result) => result,
             Err(category) => {
+                let cleanup = operation.retire().await;
+                let observed_read_paths = self.take_observed_reads(&pid);
                 let error = anyhow::Error::new(NamespaceToolProcessError {
                     category,
                     pid,
                     action_id: preallocated_action_id.map(str::to_string),
+                    observed_read_paths,
                 });
-                return Err(match operation.retire().await {
+                return Err(match cleanup {
                     Ok(()) => error,
                     Err(cleanup) => error.context(cleanup),
                 });
             }
         };
         operation.settled();
+        let observed_read_paths = self.take_observed_reads(&pid);
         let action_exit_code = logical_tool_action_exit_code(&result);
         let native_receipt = self.tool_process_context.as_ref().and_then(|context| {
             context
@@ -466,6 +491,7 @@ impl NamespaceToolExecution {
                     pid: pid.clone(),
                     output: result.output.clone(),
                     exit_code: action_exit_code,
+                    observed_read_paths: Vec::new(),
                 },
             )?;
             crate::runtime::tool_presentation::write_action_metadata(
@@ -483,6 +509,7 @@ impl NamespaceToolExecution {
                 evidence.current_cwd,
                 payload_success,
                 Some(&payload),
+                &observed_read_paths,
                 Some(self.agent_files.async_workstreams()),
             );
             if let Some(provenance) = ingested.into_iter().next() {
@@ -516,6 +543,7 @@ impl NamespaceToolExecution {
             pid,
             output: result.output,
             exit_code: action_exit_code,
+            observed_read_paths,
             action_record,
             taint_provenance,
         })
@@ -539,6 +567,7 @@ impl NamespaceToolExecution {
             pid: prepared.pid,
             output: prepared.output,
             exit_code: prepared.exit_code,
+            observed_read_paths: prepared.observed_read_paths,
         })
     }
 }
@@ -639,6 +668,10 @@ impl StreamingBashAction {
             evidence.map_or(&serde_json::Value::Null, |ev| ev.arguments),
             &outcome,
         );
+        let aborted_observed_reads = err
+            .downcast_ref::<NamespaceToolProcessError>()
+            .map(|process_error| process_error.observed_read_paths.as_slice())
+            .unwrap_or(&[]);
         let aborted_taint = evidence.and_then(|ev| {
             crate::runtime::tool_execution::collect_ingested_taint_provenances(
                 "bash",
@@ -647,6 +680,7 @@ impl StreamingBashAction {
                 ev.current_cwd,
                 false,
                 Some(&outcome),
+                aborted_observed_reads,
                 Some(agent_files.async_workstreams()),
             )
             .into_iter()

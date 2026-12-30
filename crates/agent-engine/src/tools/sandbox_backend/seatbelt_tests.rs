@@ -899,3 +899,99 @@ fn seatbelt_staged_library_grant_allows_ancestor_lstat_and_sqlite_while_denying_
     assert!(!ro_ls_lib.status.success());
     assert!(ro_ls_lib.stdout.is_empty());
 }
+
+#[test]
+fn codemode_worker_seatbelt_profile_enforces_zero_authority_invariants() {
+    let worker_exe = Path::new("/opt/alan/bin/alan");
+    let profile = codemode_worker_seatbelt_profile(worker_exe);
+
+    for required in [
+        "(version 1)",
+        "(deny default)",
+        "(deny network*)",
+        "(deny file-write*)",
+        "(deny process-fork)",
+        "(allow process-exec (literal \"/opt/alan/bin/alan\"))",
+        "(allow file-read* (literal \"/opt/alan/bin/alan\"))",
+        "(subpath \"/usr/lib\")",
+        "(subpath \"/System/Library\")",
+        "(subpath \"/Library/Apple\")",
+        "(subpath \"/private/var/db/dyld\")",
+        "(literal \"/dev/null\")",
+        "(literal \"/dev/random\")",
+        "(literal \"/dev/urandom\")",
+        "(allow file-read-metadata)",
+        "(allow sysctl-read)",
+        "(allow mach-lookup (global-name \"com.apple.system.logger\"))",
+        "(allow process-info* (target self))",
+        "(allow signal (target self))",
+        "(allow file-ioctl (literal \"/dev/null\"))",
+    ] {
+        assert!(
+            profile.contains(required),
+            "codemode worker Seatbelt profile missing `{required}`:\n{profile}"
+        );
+    }
+
+    for forbidden in [
+        "(allow default)",
+        "(allow file-write*",
+        "(allow file-write-data",
+        "(allow network",
+        "(subpath \"/Users",
+        "(subpath \"/Volumes",
+        "(subpath \"/tmp",
+        "(subpath \"/private/tmp",
+        "(subpath \"/private/var/folders",
+    ] {
+        assert!(
+            !profile.contains(forbidden),
+            "codemode worker Seatbelt profile must not contain `{forbidden}`:\n{profile}"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn codemode_worker_seatbelt_enforces_pipe_only_zero_fs_boundary_on_macos() {
+    if !super::super::seatbelt_available() {
+        return;
+    }
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let cat_bin = Path::new("/bin/cat");
+    let profile = codemode_worker_seatbelt_profile(cat_bin);
+
+    // Inherited stdin/stdout pipes succeed under zero-authority confinement.
+    let mut child = Command::new("/usr/bin/sandbox-exec")
+        .args(["-p", &profile, "/bin/cat"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"ap-pipe-ok\n")
+        .unwrap();
+    let pipe_out = child.wait_with_output().unwrap();
+    if !pipe_out.status.success() {
+        return; // Restricted runner cannot invoke sandbox-exec.
+    }
+    assert_eq!(pipe_out.stdout, b"ap-pipe-ok\n");
+
+    // Direct OS filesystem reads of user/temp files are kernel-denied.
+    let secret_dir = tempfile::tempdir().unwrap();
+    let secret_file = secret_dir.path().join("secret.txt");
+    std::fs::write(&secret_file, "TOP_SECRET").unwrap();
+    let blocked = Command::new("/usr/bin/sandbox-exec")
+        .args(["-p", &profile, "/bin/cat"])
+        .arg(&secret_file)
+        .output()
+        .unwrap();
+    assert!(!blocked.status.success());
+    assert!(blocked.stdout.is_empty());
+}

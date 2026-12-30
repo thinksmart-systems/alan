@@ -197,6 +197,31 @@ impl ToolExecutionBinding {
     }
 }
 
+/// Host-owned, guest-unforgeable observation ledger attached per Tool invocation.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ToolExecutionObservations {
+    read_paths: Vec<String>,
+}
+
+impl ToolExecutionObservations {
+    /// Record one canonical `alan9` namespace path actually opened, listed, read, or matched.
+    pub fn record_read_path(&mut self, path: impl Into<String>) {
+        const MAX_OBSERVED_PATHS: usize = 512;
+        let path = path.into();
+        if path.is_empty() || self.read_paths.contains(&path) {
+            return;
+        }
+        if self.read_paths.len() < MAX_OBSERVED_PATHS {
+            self.read_paths.push(path);
+        }
+    }
+
+    /// Return recorded canonical namespace paths in observation order.
+    pub fn read_paths(&self) -> &[String] {
+        &self.read_paths
+    }
+}
+
 /// Context provided to tools during execution.
 /// Contains all dependencies needed by tools.
 #[derive(Clone)]
@@ -217,6 +242,7 @@ pub struct ToolContext {
     secret_resolver: Option<Arc<dyn ToolSecretResolver>>,
     namespace: Option<(u64, alan_ap::InProcessTransport)>,
     progress: Option<super::sandbox::command_process::OutputProgressCallback>,
+    observations: Option<Arc<std::sync::Mutex<ToolExecutionObservations>>>,
     trust_posture: crate::policy::TrustPosture,
 }
 
@@ -237,8 +263,41 @@ impl ToolContext {
             secret_resolver: binding.secret_resolver,
             namespace: None,
             progress: None,
+            observations: None,
             trust_posture: crate::policy::TrustPosture::Governed,
         }
+    }
+
+    /// Attach a Host-owned, guest-unforgeable observation ledger for this Tool invocation.
+    pub fn with_observations(
+        mut self,
+        observations: Arc<std::sync::Mutex<ToolExecutionObservations>>,
+    ) -> Self {
+        self.observations = Some(observations);
+        self
+    }
+
+    /// Record one canonical `alan9` namespace path observed during this Tool invocation.
+    pub fn record_observed_read_path(&self, path: impl Into<String>) {
+        if let Some(observations) = &self.observations {
+            observations
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .record_read_path(path);
+        }
+    }
+
+    /// Return a snapshot of canonical `alan9` namespace paths observed during this Tool invocation.
+    pub fn observed_read_paths(&self) -> Vec<String> {
+        self.observations
+            .as_ref()
+            .map_or_else(Vec::new, |observations| {
+                observations
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .read_paths()
+                    .to_vec()
+            })
     }
 
     /// Attach a Host-owned secret resolver hook for confined packaged Tool execution.
@@ -606,5 +665,39 @@ mod tests {
 
         assert_eq!(binding.namespace_cwd, Path::new("/mnt/project"));
         assert!(binding.has_adapter());
+    }
+
+    #[test]
+    fn observations_deduplicate_cap_and_round_trip_through_tool_context() {
+        let binding = ToolExecutionBinding::awaiting_host_projection(
+            PathBuf::from("/mnt/project"),
+            PathBuf::from("/tmp/scratch"),
+        );
+        let unattached = ToolContext::from_binding(binding.clone(), Arc::new(Config::default()));
+        unattached.record_observed_read_path("/mnt/github/org/repo/issues/1");
+        assert!(unattached.observed_read_paths().is_empty());
+
+        let ledger = Arc::new(std::sync::Mutex::new(ToolExecutionObservations::default()));
+        let attached = ToolContext::from_binding(binding, Arc::new(Config::default()))
+            .with_observations(Arc::clone(&ledger));
+        attached.record_observed_read_path("");
+        attached.record_observed_read_path("/mnt/github/org/repo/issues/1");
+        attached.record_observed_read_path("/mnt/github/org/repo/issues/1");
+        attached.record_observed_read_path("/mnt/mcp/server/tools/search/schema.json");
+        assert_eq!(
+            attached.observed_read_paths(),
+            vec![
+                "/mnt/github/org/repo/issues/1".to_string(),
+                "/mnt/mcp/server/tools/search/schema.json".to_string(),
+            ]
+        );
+
+        let mut capped = ToolExecutionObservations::default();
+        for idx in 0..600 {
+            capped.record_read_path(format!("/mnt/project/file-{idx}.rs"));
+        }
+        assert_eq!(capped.read_paths().len(), 512);
+        assert_eq!(capped.read_paths()[0], "/mnt/project/file-0.rs");
+        assert_eq!(capped.read_paths()[511], "/mnt/project/file-511.rs");
     }
 }

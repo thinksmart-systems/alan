@@ -301,7 +301,7 @@
         let cancel = CancellationToken::new();
 
         for (idx, tool_name) in BUILTIN_BIN_TOOLS.iter().enumerate() {
-            let payload = execute_tool_effect(
+            let (payload, _) = execute_tool_effect(
                 tools.clone(),
                 tool_name,
                 NamespaceToolActionEvidence {

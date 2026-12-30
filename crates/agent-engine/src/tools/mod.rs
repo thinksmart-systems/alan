@@ -37,7 +37,7 @@ pub const TOOL_READ_ONLY_SYSTEM_PREFIXES: &[&str] = &[
 pub(crate) use context::test_execution_binding;
 pub use context::{
     ToolContext, ToolExecutionAdapter, ToolExecutionAuthority, ToolExecutionBinding,
-    ToolSecretResolver,
+    ToolExecutionObservations, ToolSecretResolver,
 };
 pub use registry::{
     Tool, ToolProcessInvocation, ToolProcessOutcome, ToolProcessRunner, ToolRegistry, ToolResult,
@@ -55,10 +55,13 @@ pub use sandbox::{
     SandboxHostMount, SandboxSpec,
 };
 pub(crate) use sandbox::{parse_standalone_cd, review_command};
+#[cfg(target_os = "linux")]
+pub use sandbox_backend::apply_codemode_worker_landlock;
 pub use sandbox_backend::{
     LandlockFsPlan, LinuxReificationCapability, LinuxReificationCapabilityReport,
     LinuxReificationStatus, LinuxReifiedNamespaceBackendReadiness, MAX_LAYER2_SCAN_ENTRIES,
-    SandboxBackendKind, active_backend_name, active_backend_path_mode, confines_network,
+    SandboxBackendKind, active_backend_name, active_backend_path_mode,
+    codemode_confinement_available, codemode_worker_seatbelt_profile, confines_network,
     detect_backend, detect_projection_backend, linux_reified_namespace_backend_readiness,
     os_backend_active, plan_landlock_fs_anchored, preferred_linux_backend_with_reification,
     preferred_linux_backend_with_reification_and_runner, probe_linux_reification, seatbelt_profile,
