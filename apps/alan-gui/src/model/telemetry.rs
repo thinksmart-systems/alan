@@ -286,6 +286,19 @@ pub struct PoolLiveStatus {
     pub cooling: Vec<CandidateCooldown>,
 }
 
+impl PoolLiveStatus {
+    /// Highest-priority eligible account from `/mnt/llm/pools/<pool>/status`
+    /// `order[0]`, falling back to affinity metadata only when no eligible
+    /// candidate remains.
+    pub fn effective_account(&self) -> Option<&str> {
+        self.primary_account
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.pin.as_deref().filter(|s| !s.trim().is_empty()))
+            .or_else(|| self.sticky.as_deref().filter(|s| !s.trim().is_empty()))
+    }
+}
+
 /// Live quota and cooldown snapshot for the focused session's active account
 /// (or active routing pool candidate), read directly from `/mnt/llm/accounts/<id>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -318,12 +331,7 @@ pub fn resolve_active_account(
                     .iter()
                     .find(|p| p.pool == pool_id || p.pool == binding.profile);
                 let candidate = status
-                    .and_then(|p| {
-                        p.pin
-                            .as_deref()
-                            .or(p.sticky.as_deref())
-                            .or(p.primary_account.as_deref())
-                    })
+                    .and_then(|p| p.primary_account.as_deref())
                     .filter(|s| !s.trim().is_empty())
                     .or_else(|| {
                         last_generation
@@ -335,7 +343,8 @@ pub fn resolve_active_account(
                             })
                             .map(|g| g.actual_account.as_str())
                             .filter(|s| !s.trim().is_empty())
-                    });
+                    })
+                    .or_else(|| status.and_then(PoolLiveStatus::effective_account));
                 return candidate.map(|acc| (acc.trim().to_string(), Some(pool_id.to_string())));
             }
         } else if !binding.profile.trim().is_empty() {

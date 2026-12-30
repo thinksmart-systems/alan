@@ -449,12 +449,7 @@ pub(crate) fn resolve_inspector_quota(
                 .pool_statuses
                 .iter()
                 .find(|p| p.pool == pool_id || p.pool == sel.target)
-                .and_then(|p| {
-                    p.pin
-                        .as_deref()
-                        .or(p.sticky.as_deref())
-                        .or(p.primary_account.as_deref())
-                })
+                .and_then(crate::model::PoolLiveStatus::effective_account)
                 .map(str::to_string)
                 .or_else(|| resolve_pool_candidate_from_overview(routing, pool_id))?;
             (candidate, Some(pool_id.to_string()))
@@ -820,6 +815,26 @@ mod tests {
             overridden.card.brief.as_deref(),
             Some("¥110.00 CNY · $5.00 USD")
         );
+
+        // Pool tile override must follow eligible routing order (`primary_account`) rather than
+        // a cooling or disabled pinned/sticky account.
+        let mut cooling_pin_snap = snap;
+        cooling_pin_snap.pool_statuses[0].pin = Some("cooling-pin".into());
+        cooling_pin_snap.pool_statuses[0].sticky = Some("cooling-sticky".into());
+        cooling_pin_snap.pool_statuses[0].primary_account = Some("deepseek-main".into());
+        let pool_override = Selection {
+            target: "pools/coding".into(),
+            effort: None,
+        };
+        let resolved_pool = resolve_inspector_quota(
+            &cooling_pin_snap,
+            Some(&pool_override),
+            Some(&deepseek_routing),
+            NOW,
+        )
+        .expect("pool override quota");
+        assert_eq!(resolved_pool.account_id, "deepseek-main");
+        assert_eq!(resolved_pool.via_pool.as_deref(), Some("coding"));
     }
 
     #[test]

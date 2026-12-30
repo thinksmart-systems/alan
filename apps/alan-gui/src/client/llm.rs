@@ -214,9 +214,13 @@ mod tests {
                 .is_none()
         );
 
-        // Pool candidate priority: pin > sticky > primary_account > last_generation.
+        // Pool candidate priority follows eligible routing order (`primary_account`)
+        // over cooling/disabled pin or sticky metadata; falls back to affinity only
+        // when `order` is empty.
         let mut p = pools[0].clone();
-        p.pin = Some("pinned-acc".into());
+        p.pin = Some("cooling-pin".into());
+        p.sticky = Some("cooling-sticky".into());
+        p.primary_account = Some("first-eligible".into());
         assert_eq!(
             resolve_active_account(
                 Activity::Idle,
@@ -225,14 +229,23 @@ mod tests {
                 None,
                 &[p.clone()]
             ),
-            Some(("pinned-acc".into(), Some("coding".into())))
+            Some(("first-eligible".into(), Some("coding".into())))
+        );
+        p.primary_account = None;
+        assert_eq!(
+            resolve_active_account(
+                Activity::Idle,
+                None,
+                Some(&pool_binding),
+                None,
+                &[p.clone()]
+            ),
+            Some(("cooling-pin".into(), Some("coding".into())))
         );
         p.pin = None;
-        p.sticky = None;
-        p.primary_account = Some("first-eligible".into());
         assert_eq!(
             resolve_active_account(Activity::Idle, None, Some(&pool_binding), None, &[p]),
-            Some(("first-eligible".into(), Some("coding".into())))
+            Some(("cooling-sticky".into(), Some("coding".into())))
         );
     }
 }
