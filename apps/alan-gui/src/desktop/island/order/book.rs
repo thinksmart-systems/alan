@@ -123,6 +123,8 @@ fn read(path: &Path) -> Option<Rules> {
     let rules: Rules = serde_json::from_slice(&bytes).ok()?;
     for lib in std::iter::once(&rules.library).chain(&rules.undo) {
         if let Some(p) = &lib.source {
+            let mut p = p.clone();
+            lib.hydrate(&mut p);
             p.check().ok()?;
         }
         for site in lib.sites() {
@@ -155,6 +157,14 @@ impl Book {
     pub(super) fn write(&self, change: Change) -> Option<Self> {
         let mut next = self.clone();
         next.rules.change(change)?;
+        self.replace(next)
+    }
+
+    pub(super) fn revoke(&self) -> Option<Self> {
+        let mut next = self.clone();
+        next.rules.library.revoke();
+        next.rules.undo = None;
+        next.rules.generation = next.rules.generation.checked_add(1)?;
         self.replace(next)
     }
 

@@ -7,6 +7,10 @@ use serde_json::{Value, json};
 #[serde(deny_unknown_fields, tag = "op", rename_all = "snake_case")]
 enum Request {
     Discover,
+    Build {
+        program: Program,
+        input: Value,
+    },
     Inspect {
         program: Program,
     },
@@ -26,7 +30,8 @@ pub(crate) fn discover() -> Value {
     json!({
         "language":"alan-method/1", "effect":"pure", "max_bytes":LIMIT,
         "authoring":"Return only the program object, with top-level keys definitions, run and examples. Omit the surrounding API manual and any wrapper.",
-        "requests":["inspect(program)", "evaluate(program,input)",
+        "rust":"If existing expressions cannot solve the task, give a named definition body {rust: source}. source is Rust 2024 defining fn apply(input: &str) -> String. Both strings are compact UTF-8 JSON of the declared kinds. std only, no Cargo, no imports or effects. Include a direct example for each Rust definition. Call via ordinary call, never inline. Test with build. Return the program source only.",
+        "requests":["build(program,input) explicitly compiles Rust using rustup stable with wasm32-unknown-unknown on macOS. Runs examples and evaluates, returns the catalog and result. No install.","inspect(program)", "evaluate(program,input)",
             "propose(program,input,base,if_revision) compares the whole base revision and returns a portable candidate. No writes."],
         "program":{"definitions":{"name":{"input":"record","output":"bool","body":{"field":"ready"}}},
             "run":"name","examples":[{"run":"name","input":{"ready":true},"want":true}]},
@@ -48,6 +53,18 @@ fn execute(bytes: &[u8]) -> Result<Value, &'static str> {
     let mut budget = Budget::new();
     let (program, input, prior) = match request {
         Request::Discover => return Ok(discover()),
+        Request::Build { mut program, input } => {
+            if let Err(message) = program.build() {
+                return Ok(
+                    json!({"error_code":"build","message":message,"remediation":"Check Rust diagnostics, macOS sandbox and rustup stable wasm32-unknown-unknown."}),
+                );
+            }
+            let catalog = program.check()?;
+            let result = program.evaluate(&input, &mut budget)?;
+            return Ok(
+                json!({"catalog":catalog,"revision":program.revision()?,"result":result,"proposal":program}),
+            );
+        }
         Request::Inspect { program } => {
             return Ok(
                 json!({"catalog":program.check()?,"revision":program.revision()?,"program":program}),
@@ -100,6 +117,11 @@ pub fn methods(bytes: &[u8]) -> Value {
                    "remediation":"Check discover for the expression syntax and try again."})
         }
         Err(code) => json!({"error_code":code,"message":match code{
+            "unbuilt"=>"Use build with this program and explicit input to compile Rust",
+            "rust_example"=>"Add an example that calls each Rust definition directly",
+            "rust_definition"=>"Use Rust only as the entire body of a named definition",
+            "trap"=>"The Rust call trapped or exhausted its compute or memory budget",
+            "artifact"|"imports"=>"Need a valid self-contained Rust module with no imports",
             "limit"=>"Request, graph, evaluation or output exceeds budget",
             "cycle"=>"A method calls itself through its dependencies",
             "missing_method"=>"Unknown method name",

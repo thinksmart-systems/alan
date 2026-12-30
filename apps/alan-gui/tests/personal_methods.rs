@@ -86,3 +86,58 @@ fn reject_unknown_facts_bad_graphs_and_excess_work_without_partial_results() {
         "limit"
     );
 }
+
+fn unit(source: &str) -> Value {
+    json!({"op":"build","program":{"definitions":{
+        "unit":{"input":"int","output":"int","body":{"rust":source}},
+        "pair":{"input":"int","output":"int","body":{"pipe":[{"call":"unit"},{"call":"unit"}]}}},
+        "examples":[{"run":"unit","input":8,"want":9}],"run":"pair"},"input":10})
+}
+
+#[test]
+fn ordinary_inspection_and_evaluation_never_compile_rust() {
+    let mut request = unit("this isn't Rust");
+    request["op"] = json!("evaluate");
+    assert_eq!(ask(request.clone())["error_code"], "unbuilt");
+    request["program"]["definitions"]["unit"]["body"] = json!({"pipe":[{"rust":"fn main(){}"}]});
+    assert_eq!(ask(request.clone())["error_code"], "rust_definition");
+    request["program"]["builds"] = json!({});
+    assert_eq!(ask(request)["error_code"], "format");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "needs rustup stable with wasm32-unknown-unknown and a real macOS sandbox"]
+fn confined_builds_compose_and_refuse_bad_candidates() {
+    let request = unit("fn apply(s:&str)->String{(s.parse::<i64>().unwrap()+1).to_string()}");
+    let result = ask(request.clone());
+    assert_eq!(result["result"], 12, "{result}");
+    let receipt = &result["catalog"]["unit"]["build"];
+    assert_eq!(receipt["sha256"].as_str().unwrap().len(), 64);
+    assert_eq!(ask(request)["catalog"]["unit"]["build"], *receipt);
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    let read = format!(
+        "fn apply(_:&str)->String{{include_str!({:?}).to_owned()}}",
+        outside.path()
+    );
+    let denied = ask(unit(&read));
+    assert_eq!(denied["error_code"], "build", "{denied}");
+    assert!(
+        denied["message"]
+            .as_str()
+            .unwrap()
+            .contains("Operation not permitted"),
+        "{denied}"
+    );
+    for (expr, code) in [
+        ("loop {}", "trap"),
+        ("\"3\".into()", "example"),
+        ("\"true\".into()", "type"),
+        ("\"a\".repeat(33000)", "limit"),
+        ("\"a\".repeat(8_000_000)", "trap"),
+        ("std::fs::read_to_string(\"/etc/hosts\").unwrap()", "trap"),
+    ] {
+        let r = ask(unit(&format!("fn apply(_:&str)->String{{{expr}}}")));
+        assert_eq!(r["error_code"], code, "{r}");
+    }
+}
