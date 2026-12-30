@@ -16,6 +16,7 @@ pub(crate) enum Target {
     Agent(String, String),
     Namespace(String),
     Diff(String),
+    Record(String, String),
     Project(String),
     Monitor,
     Welcome,
@@ -36,7 +37,7 @@ impl Target {
 
     pub fn boot(&self) -> Option<&str> {
         match self {
-            Self::Agent(k, _) | Self::Namespace(k) | Self::Diff(k) => Some(k),
+            Self::Agent(k, _) | Self::Record(k, _) | Self::Namespace(k) | Self::Diff(k) => Some(k),
             _ => None,
         }
     }
@@ -46,6 +47,7 @@ impl Target {
 pub(super) struct Tile {
     pub id: Id,
     pub target: Target,
+    pub record: Option<super::records::Inspection>,
     pub diff_file: Option<String>,
     pub model: Option<crate::submissions::Selection>,
     pub hidden: bool,
@@ -143,11 +145,19 @@ impl Board {
                     // Give back only the automatic first-screen gutters. A dragged
                     // or restored source keeps its width even when the pair overflows.
                     let original = self.preferred(&self.tiles[p].target, None);
-                    self.tiles[p].width.get_or_insert(original);
-                    let mut spare = self.pair_budget() - self.width(&self.tiles[p]);
+                    if !matches!(target, Target::Record(..)) {
+                        self.tiles[p].width.get_or_insert(original);
+                    }
+                    let src = &self.tiles[p];
+                    let source_width = if src.width.is_none() && src.restore_left.is_none() {
+                        original.max(src.tag_widths.iter().sum())
+                    } else {
+                        self.width(src)
+                    };
+                    let mut spare = self.pair_budget() - source_width;
                     // A third column is optional. Never take space away from a
                     // readable pair just to fit a sliver of the monitor.
-                    if matches!(target, Target::Namespace(_))
+                    if matches!(target, Target::Namespace(_) | Target::Record(..))
                         && self.visible().count() == 2
                         && let Some(monitor) = self
                             .visible()
@@ -165,6 +175,7 @@ impl Board {
                     Tile {
                         id,
                         target,
+                        record: None,
                         diff_file: None,
                         model: None,
                         hidden: false,
@@ -265,7 +276,7 @@ impl Board {
         const FILE_MIN: f32 = 512.;
         let (min, ideal) = match target {
             Target::Monitor => return (self.viewport * 0.2).round().clamp(244., 320.),
-            Target::Namespace(_) => (FILE_MIN, 680.),
+            Target::Namespace(_) | Target::Record(..) => (FILE_MIN, 680.),
             Target::Diff(_) => (720., 880.),
             Target::Settings | Target::Quartermaster | Target::Memory => (800., 960.),
             Target::Welcome => (760., 806.),

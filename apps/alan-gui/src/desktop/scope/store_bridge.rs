@@ -317,6 +317,7 @@ pub(crate) fn host_badge_for_target(store: Store, target: &Target) -> Option<Str
                 .then(|| "Local VM".to_string())
         }
         Target::Agent(b, _)
+        | Target::Record(b, _)
         | Target::Namespace(b)
         | Target::Diff(b)
         | Target::Blank(Environment::Boot(b)) => {
@@ -360,7 +361,7 @@ fn focus_fallback_environment(store: Store) -> Environment {
         }
     };
     match source {
-        Target::Agent(k, agent) => {
+        Target::Agent(k, agent) | Target::Record(k, agent) => {
             if let Some(project_key) = store.project_key_for_scoped_agent(&k, &agent) {
                 Environment::Project(project_key, boot_pin(&k))
             } else if untracked(|| instance(store, &k)).is_some_and(|i| i.is_scratchpad())

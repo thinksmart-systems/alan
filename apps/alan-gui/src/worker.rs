@@ -61,6 +61,11 @@ pub enum Intent {
         agent: String,
         operation: Control,
     },
+    InspectTape {
+        key: Key,
+        path: String,
+        reply: tokio::sync::oneshot::Sender<crate::desktop::records::ResultPage>,
+    },
     Namespace {
         key: Key,
         path: String,
@@ -258,7 +263,8 @@ async fn run(mut intents: mpsc::UnboundedReceiver<Intent>, updates: mpsc::Unboun
             }
             other => {
                 let key = match &other {
-                    Intent::Namespace { key, .. }
+                    Intent::InspectTape { key, .. }
+                    | Intent::Namespace { key, .. }
                     | Intent::ReferenceTargets { key, .. }
                     | Intent::FirstInput { key, .. }
                     | Intent::SubmitScoped { key, .. }
@@ -565,6 +571,12 @@ async fn refresh_loop(
                                 }
                             }
                             let _ = reply.send(agents);
+                        });
+                    }
+                    Intent::InspectTape { path, reply, .. } => {
+                        let session=session.clone();
+                        observers.spawn(async move {
+                            let _=reply.send(crate::desktop::records::read(&session,&path).await);
                         });
                     }
                     Intent::Namespace { path, reply, .. } => {

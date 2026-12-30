@@ -17,6 +17,7 @@ mod monitor;
 mod namespace;
 pub(crate) mod point;
 mod presentation;
+pub(crate) mod records;
 mod recovery_layout;
 #[cfg(test)]
 mod restore_tests;
@@ -344,6 +345,9 @@ impl Store {
                     json!({"kind":"quartermaster","tile_id":id,"path":"/mnt/package"})
                 }
                 Target::Memory => json!({"kind":"memory","tile_id":id,"path":"/mnt/mem"}),
+                Target::Record(boot, path) => {
+                    json!({"kind":"record","tile_id":id,"boot_id":boot,"path":path})
+                }
                 Target::Diff(boot) => json!({"kind":"diff","tile_id":id,"boot_id":boot,
                     "path":"/mnt/branch","file":tile.diff_file}),
                 Target::Namespace(boot) => self.desktop.pages.with(|pages| {
@@ -463,6 +467,7 @@ impl Store {
                 Some(t) => matches!(
                     t.target,
                     Target::Namespace(_)
+                        | Target::Record(..)
                         | Target::Diff(_)
                         | Target::Blank(_)
                         | Target::Monitor
@@ -706,6 +711,7 @@ impl Store {
         match target {
             Some(
                 Target::Monitor
+                | Target::Record(..)
                 | Target::Settings
                 | Target::Quartermaster
                 | Target::Memory
