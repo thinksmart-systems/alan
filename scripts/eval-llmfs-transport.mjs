@@ -165,6 +165,19 @@ export function buildLlmFsRequestDoc(openAiBody, { reasoningEffort = null, defau
   return doc;
 }
 
+export function normalizeOpenAiFinishReason(finishReason, hasToolCalls = false) {
+  const raw = typeof finishReason === 'string' ? finishReason.trim() : '';
+  if (!raw) return hasToolCalls ? 'tool_calls' : 'stop';
+  const lower = raw.toLowerCase();
+  if (lower === 'tool_calls' || lower === 'tool_use') return 'tool_calls';
+  if (lower === 'length' || lower === 'max_tokens' || lower === 'max_output_tokens') return 'length';
+  if (lower === 'content_filter' || lower === 'safety' || lower === 'recitation') return 'content_filter';
+  if (lower === 'stop' || lower === 'end_turn' || lower === 'completed' || lower === 'stop_sequence') {
+    return hasToolCalls ? 'tool_calls' : 'stop';
+  }
+  return raw;
+}
+
 // Reassemble `WireStreamEventV1` records from `/mnt/llm/.../events` into an
 // OpenAI Chat Completions JSON or SSE payload compatible with `Observer.generate()`.
 export function assembleOpenAiResponseFromLlmFsEvents(events, { stream = false, model = 'deepseek/deepseek-v4.1-flash' } = {}) {
@@ -249,7 +262,7 @@ export function assembleOpenAiResponseFromLlmFsEvents(events, { stream = false, 
       },
     }));
 
-  const normalizedFinish = finishReason ?? (toolCalls.length > 0 ? 'tool_calls' : 'stop');
+  const normalizedFinish = normalizeOpenAiFinishReason(finishReason, toolCalls.length > 0);
   const hasValidUsage =
     Number.isInteger(usage?.prompt_tokens) &&
     usage.prompt_tokens >= 0 &&
