@@ -30,19 +30,27 @@ cleanup() {
 }
 trap cleanup EXIT
 
-is_docs_or_openspec_path() {
+normalize_path() {
     local p="$1"
     while [[ "$p" == ./* ]]; do
         p="${p#./}"
     done
+    printf '%s' "$p"
+}
+
+# Lane 1: strictly docs/OpenSpec-only changes (fast-check + openspec-check, <15s).
+is_docs_or_openspec_path() {
+    local p
+    p="$(normalize_path "$1")"
     # Fail closed on any code, Cargo, script, hook, workflow, app, packaging,
-    # deploy, or formal path.
+    # deploy, compiled-skill, harness fixture, or formal path.
     case "$p" in
         crates/* | apps/* | services/* | fuzz/* | scripts/* | packaging/* | deploy/* | \
-        .github/* | .githooks/* | .cargo/* | .config/* | formal/* | ast-grep/*)
+        .github/* | .githooks/* | .cargo/* | .config/* | formal/* | ast-grep/* | \
+        .agents/skills/* | docs/harness/scenarios/* | docs/harness/self_eval/*.env)
             return 1
             ;;
-        *.rs | Cargo.toml | */Cargo.toml | Cargo.lock | */Cargo.lock | \
+        *.rs | *.toml | Cargo.toml | */Cargo.toml | Cargo.lock | */Cargo.lock | \
         justfile | */justfile | *.sh | *.bash | *.zsh | *.mjs | *.cjs | \
         *.js | *.ts | *.tsx | *.py | *.qnt | *.swift | *.c | *.h | *.m | *.mm)
             return 1
@@ -50,6 +58,47 @@ is_docs_or_openspec_path() {
     esac
     case "$p" in
         openspec/* | docs/* | *.md)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+# Lane 2: strictly non-Rust scripts, hooks, workflows, justfile, or docs/OpenSpec
+# (runs static-checks without release-tools Cargo test + openspec-check + optional actionlint).
+is_non_rust_script_or_workflow_path() {
+    local p
+    p="$(normalize_path "$1")"
+    # Fail closed to Lane 3 (full check-quality.sh) on any Rust/Cargo/native/formal/
+    # packaging/standalone-CLI-distribution/release-tools/compiled-skill/unknown path.
+    case "$p" in
+        crates/* | apps/* | fuzz/* | services/* | packaging/* | deploy/* | \
+        formal/* | ast-grep/* | .agents/skills/* | .cargo/* | .config/* | \
+        docs/harness/scenarios/* | docs/harness/self_eval/*.env | \
+        scripts/release-tools/*)
+            return 1
+            ;;
+        Cargo.toml | */Cargo.toml | Cargo.lock | */Cargo.lock | \
+        rust-toolchain.toml | */rust-toolchain.toml | deny.toml | */deny.toml | \
+        clippy.toml | */clippy.toml | rustfmt.toml | */rustfmt.toml | \
+        *.rs | *.toml | *.qnt | *.swift | *.c | *.h | *.m | *.mm)
+            return 1
+            ;;
+        scripts/build_lock.rs | scripts/install-cli.sh | scripts/install-app.sh | \
+        scripts/install-ownership.sh | scripts/uninstall-cli.sh | \
+        scripts/assemble-cli-release.sh | scripts/assemble-macos-app.sh | \
+        scripts/check-standalone-cli.sh | scripts/test-standalone-cli-distribution.sh | \
+        scripts/check-embed-footprint.sh)
+            return 1
+            ;;
+    esac
+    if is_docs_or_openspec_path "$p"; then
+        return 0
+    fi
+    case "$p" in
+        scripts/* | .githooks/* | .github/workflows/*.yml | .github/workflows/*.yaml | justfile)
             return 0
             ;;
         *)
@@ -80,24 +129,52 @@ resolve_default_base() {
 
 saw_stdin_lines=0
 has_non_delete_update=0
+all_docs_only=1
 force_full=0
 full_reason=""
 changed_count=0
+workflow_files=()
+all_pushed_shas_match_head=1
+current_head_sha="$(git rev-parse --verify --quiet HEAD^{commit} 2>/dev/null || true)"
+
+record_workflow_file() {
+    local p="$1"
+    local existing
+    case "$p" in
+        .github/workflows/*.yml | .github/workflows/*.yaml)
+            [[ -f "$ROOT/$p" ]] || return 0
+            if ((${#workflow_files[@]} > 0)); then
+                for existing in "${workflow_files[@]}"; do
+                    if [[ "$existing" == "$p" ]]; then
+                        return 0
+                    fi
+                done
+            fi
+            workflow_files+=("$p")
+            ;;
+    esac
+}
 
 inspect_diff_range() {
     local base_sha="$1"
     local head_sha="$2"
-    local file
+    local file norm
     if ! git diff --name-only -z --no-renames "$base_sha" "$head_sha" >"$diff_tmp" 2>/dev/null; then
         force_full=1
+        all_docs_only=0
         full_reason="could not diff $base_sha..$head_sha"
         return 0
     fi
     while IFS= read -r -d '' file; do
         changed_count=$((changed_count + 1))
-        if ! is_docs_or_openspec_path "$file"; then
+        norm="$(normalize_path "$file")"
+        record_workflow_file "$norm"
+        if ! is_docs_or_openspec_path "$norm"; then
+            all_docs_only=0
+        fi
+        if ! is_non_rust_script_or_workflow_path "$norm"; then
             force_full=1
-            full_reason="non-docs/OpenSpec file changed: $file"
+            full_reason="Rust/Cargo/packaging/unknown file changed: $norm"
             break
         fi
     done <"$diff_tmp"
@@ -109,38 +186,50 @@ if ((${#push_lines[@]} > 0)); then
         read -r _local_ref local_sha _remote_ref remote_sha _extra <<< "$line"
         if [[ -z "${local_sha:-}" || -z "${remote_sha:-}" ]]; then
             force_full=1
+            all_docs_only=0
+            all_pushed_shas_match_head=0
             full_reason="malformed pre-push stdin line"
-            break
+            continue
         fi
         # Standard git delete-ref push: local sha is all zeros.
         if [[ "$local_sha" =~ ^0+$ ]]; then
             continue
         fi
         has_non_delete_update=1
+        if [[ -z "$current_head_sha" || "$local_sha" != "$current_head_sha" ]]; then
+            all_pushed_shas_match_head=0
+        fi
+        if [[ "$force_full" == 1 ]]; then
+            continue
+        fi
         if ! git cat-file -e "${local_sha}^{commit}" 2>/dev/null; then
             force_full=1
+            all_docs_only=0
             full_reason="local object is not a commit: $local_sha"
-            break
+            continue
         fi
         if [[ "$remote_sha" =~ ^0+$ ]]; then
             base_sha="$(resolve_default_base || true)"
             if [[ -z "$base_sha" ]]; then
                 force_full=1
+                all_docs_only=0
                 full_reason="initial or new-ref push without remote main base"
-                break
+                continue
             fi
             merge_base="$(git merge-base "$base_sha" "$local_sha" 2>/dev/null || true)"
             if [[ -z "$merge_base" ]]; then
                 force_full=1
+                all_docs_only=0
                 full_reason="no common ancestor with remote base"
-                break
+                continue
             fi
             inspect_diff_range "$merge_base" "$local_sha"
         else
             if ! git cat-file -e "${remote_sha}^{commit}" 2>/dev/null; then
                 force_full=1
+                all_docs_only=0
                 full_reason="unknown remote commit: $remote_sha"
-                break
+                continue
             fi
             if git merge-base --is-ancestor "$remote_sha" "$local_sha" 2>/dev/null; then
                 inspect_diff_range "$remote_sha" "$local_sha"
@@ -148,8 +237,9 @@ if ((${#push_lines[@]} > 0)); then
                 merge_base="$(git merge-base "$remote_sha" "$local_sha" 2>/dev/null || true)"
                 if [[ -z "$merge_base" ]]; then
                     force_full=1
+                    all_docs_only=0
                     full_reason="non-fast-forward push with no common ancestor"
-                    break
+                    continue
                 fi
                 inspect_diff_range "$merge_base" "$local_sha"
                 if [[ "$force_full" == 0 ]]; then
@@ -157,20 +247,22 @@ if ((${#push_lines[@]} > 0)); then
                 fi
             fi
         fi
-        if [[ "$force_full" == 1 ]]; then
-            break
-        fi
     done
 else
     # Fallback when invoked without stdin: compare origin/main...HEAD.
+    if [[ -z "$current_head_sha" ]]; then
+        all_pushed_shas_match_head=0
+    fi
     base_sha="$(resolve_default_base || true)"
     if [[ -z "$base_sha" ]]; then
         force_full=1
+        all_docs_only=0
         full_reason="no pre-push stdin and no origin/main fallback base"
     else
         merge_base="$(git merge-base "$base_sha" HEAD 2>/dev/null || true)"
         if [[ -z "$merge_base" ]]; then
             force_full=1
+            all_docs_only=0
             full_reason="no common ancestor between origin/main and HEAD"
         else
             inspect_diff_range "$merge_base" HEAD
@@ -183,16 +275,46 @@ if [[ "$saw_stdin_lines" == 1 && "$has_non_delete_update" == 0 ]]; then
     exit 0
 fi
 
-if [[ "$force_full" == 0 && "$changed_count" -gt 0 ]]; then
-    printf 'pre-push: docs/OpenSpec-only push (%d file(s)); running fast gate (just fast-check + just openspec-check).\n' \
+if [[ "${ALAN_PRE_PUSH_FORCE:-0}" == "1" ]]; then
+    force_full=1
+    all_docs_only=0
+    full_reason="forced by ALAN_PRE_PUSH_FORCE=1"
+fi
+
+# Lane 1: strictly docs/OpenSpec-only push.
+if [[ "$force_full" == 0 && "$all_docs_only" == 1 && "$changed_count" -gt 0 ]]; then
+    printf 'pre-push: docs/OpenSpec-only push (%d file(s)); running Lane 1 fast gate (just fast-check + just openspec-check).\n' \
         "$changed_count"
     just fast-check
     just openspec-check
     exit 0
 fi
 
+# Lane 2: strictly non-Rust scripts/workflows/hooks/justfile/docs push (zero Cargo build).
+if [[ "$force_full" == 0 && "$changed_count" -gt 0 ]]; then
+    printf 'pre-push: non-Rust scripts/workflows/hooks push (%d file(s)); running Lane 2 zero-Cargo gate.\n' \
+        "$changed_count"
+    ALAN_STATIC_CHECKS_SKIP_RELEASE_TOOLS=1 node "$ROOT/scripts/static-checks.mjs"
+    just openspec-check
+    if ((${#workflow_files[@]} > 0)) && command -v actionlint >/dev/null 2>&1; then
+        actionlint -ignore 'unexpected key "queue" for "concurrency" section' "${workflow_files[@]}"
+    fi
+    exit 0
+fi
+
+# Lane 3: full quality gate — reuse verified fail-closed Quality Stamp when clean HEAD matches.
+if [[ "${ALAN_PRE_PUSH_FORCE:-0}" != "1" && "$all_pushed_shas_match_head" == 1 && -n "$current_head_sha" && -f "$ROOT/scripts/quality-stamp.mjs" ]]; then
+    if short_sha="$(node "$ROOT/scripts/quality-stamp.mjs" verify --repo "$ROOT" --expected-head "$current_head_sha" 2>/dev/null)" && [[ -n "$short_sha" ]]; then
+        printf 'pre-push: reusing verified check-quality.sh stamp for %s\n' "$short_sha"
+        exit 0
+    fi
+fi
+
 if [[ -z "$full_reason" ]]; then
     full_reason="no changed files detected in push range (fail-closed)"
 fi
 printf 'pre-push: running full quality gate (%s).\n' "$full_reason"
-"$ROOT/scripts/check-quality.sh"
+env -u ALAN_STATIC_CHECKS_SKIP_RELEASE_TOOLS \
+    -u ALAN_RUST_QUALITY_SKIP_FMT \
+    -u ALAN_RUST_QUALITY_SKIP_DOC \
+    "$ROOT/scripts/check-quality.sh"
