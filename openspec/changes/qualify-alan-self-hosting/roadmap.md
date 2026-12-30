@@ -56,7 +56,32 @@ scope. Keep failed attempts.
 | 2.5 · Point | “This here. Why, and can you try a change?” | Refer to a new tile with no reference code. Preserve the original observation across recovery. Investigate with existing grants, find a counterexample and refer to the proposed correction. |
 | 3 · Compose | “Use this method again.” | A second real consumer uses the same typed result on different data. Show one update followed, one pin preserved and a fork diverging. If no second use exists, keep the implementation local. |
 
-## Next · Extend a real behavior in Rust
+## Next · 3.5 · Program the running environment
+
+“I made a test, used it to collect some work and called that collection
+from another tool. Tomorrow I can change any of the three.”
+
+[Delivery scope](../compose-personal-methods/proposal.md) in order
+
+1. **P0 · Definition.** Name a pure behavior outside any view. Inspect its
+   source, input and output contract, dependencies, revision and examples.
+2. **P0 · Composition.** Use one predicate for ordering, selection and
+   aggregation. Call a saved composition from a further definition. Test
+   unrelated data, missing evidence, cycles, incompatible types and limits.
+3. **P0 · Agent.** Discover the vocabulary, propose a program, evaluate it
+   on supplied evidence, find a counterexample and revise. Use the same
+   evaluator offline. A model cannot accept its own proposal.
+4. **P1 · Use in place.** Reuse the command surface and compatible data
+   projections. Preview and undo locally. Require no per-method button,
+   destination field, prompt template or source-to-destination branch.
+
+Freeze the executable before drawing an unfamiliar task and data. Compare
+with independent expected results. Require another use of the new result
+without a rebuild. Keep first failures. Separate synthetic property checks,
+mounted desktop use and real model performance. Pointing at a new tile
+alone does not supply typed facts or a way to change its implementation.
+
+## Then · Extend a real behavior in Rust
 
 Choose a condition the current evaluator cannot express. Keep the previous
 implementation running while Alan builds a bounded candidate and compares

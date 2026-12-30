@@ -25,3 +25,19 @@ When the live MCP schema lists `progress` and your own target has active delegat
 After each completed stage, verification, block or handoff, write a short Dogfooding note using the installed CLI and read it back. Keep a unique filename per stream, writer and stage. Include the workstation, target or workstream, result, evidence, friction and next step. Omit credentials, raw prompts, private paths and task data. Record any isolation reason. See [example](references/orchestration-templates.md).
 
 Keep the scoped process alive until handoff or completion. Stop only your instance with `alan_stop`. Verify the shared Host survives. Report any failed write or unverified UI visibility. Local Memory Store notes are durable evidence. They do not themselves create a live Agent Process or sync to another workstation.
+
+## Try a personal method without access to a Host
+
+When the desktop executable is available, pipe one JSON object into
+`alan-gui --methods --json`. Start with `{"op":"discover"}`. Use
+`{"op":"inspect","program":...}` for identities, calls, source and examples.
+Evaluate on the smallest supplied input, then try a counterexample.
+Use `propose` with the inspected base, its `if_revision`, the new program
+and the same input. Keep the original examples. Return the portable proposal
+and the observed difference for review. No command installs it or reads live
+work. Do not embed private rows in examples without explicit consent.
+
+A nonzero exit carries one diagnostic. Fix syntax (`format`), reduce the
+request or computation (`limit`), check references (`cycle`, `missing_method`),
+check values (`type`, `missing_field`), preserve expectations (`example`) or
+reinspect a changed base (`stale`). Never treat absent evidence as false.

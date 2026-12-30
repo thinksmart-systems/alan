@@ -32,6 +32,8 @@ pub use integrations::setup_agents;
 pub mod mascot;
 pub mod memory;
 mod method;
+mod methods;
+pub use methods::methods;
 pub mod model;
 mod palette;
 pub(crate) mod platform_chrome;
