@@ -355,7 +355,7 @@ async fn linux_sysfs_desktop_platform_drives_niri_and_upgrades_to_alan_comp() {
     )
     .unwrap_or_else(|e| panic!("bind comp sysfs: {e}"));
 
-    let comp_platform = LinuxSysFsDesktopPlatform::from_socket_dir(comp_sys_dir);
+    let comp_platform = Arc::new(LinuxSysFsDesktopPlatform::from_socket_dir(comp_sys_dir));
     assert_eq!(
         comp_platform
             .secure_input_state()
@@ -371,13 +371,63 @@ async fn linux_sysfs_desktop_platform_drives_niri_and_upgrades_to_alan_comp() {
     assert_eq!(capture.width, 640);
     assert_eq!(capture.height, 480);
 
-    // Privacy Shield Sensitive fails closed with SecretRedacted.
+    // Production Tier 1 `CompanionTermFs::from_platform` with `screen_recording = true` must
+    // route `/screen` through the inspected per-window capture and report `capture_scope = "window"`.
+    let mut tier1_cfg = crate::companion_term::CompanionTermConfig::tier1_read_only();
+    tier1_cfg.tcc = crate::companion_term::CompanionTccPermissions {
+        screen_recording: true,
+        accessibility: false,
+    };
+    let term_platform: Arc<dyn DesktopPlatform> = comp_platform.clone();
+    let term_fs = crate::companion_term::CompanionTermFs::from_platform(
+        term_platform,
+        Arc::new(crate::desktopfs::MemoryNshAgentBridge::new()),
+        Vec::new(),
+        tier1_cfg,
+    )
+    .unwrap_or_else(|e| panic!("build CompanionTermFs: {e:?}"));
+    let screen_fid = alan_ap::Fid::fresh();
+    alan_ap::FileServer::walk(&term_fs, alan_ap::Fid::ROOT, screen_fid, &["screen".into()])
+        .await
+        .unwrap_or_else(|e| panic!("walk /screen: {e:?}"));
+    alan_ap::FileServer::open(&term_fs, screen_fid, alan_ap::OpenMode::Read)
+        .await
+        .unwrap_or_else(|e| panic!("open /screen: {e:?}"));
+    let screen_bytes = alan_ap::FileServer::read(&term_fs, screen_fid, 0, 65_536)
+        .await
+        .unwrap_or_else(|e| panic!("read /screen: {e:?}"));
+    let _ = alan_ap::FileServer::clunk(&term_fs, screen_fid).await;
+    let screen_json: serde_json::Value =
+        serde_json::from_slice(&screen_bytes).unwrap_or_else(|e| panic!("parse /screen JSON: {e}"));
+    assert_eq!(screen_json["capture_scope"], "window");
+    assert_eq!(screen_json["captured_window_id"], 42);
+    assert_eq!(screen_json["width"], 640);
+    assert_eq!(screen_json["height"], 480);
+
+    // Privacy Shield Sensitive fails closed with SecretRedacted across both direct and `/screen`.
     *comp_backend.privacy.lock().await = PrivacyShieldMode::Sensitive;
     let redacted = comp_platform
         .capture_screen(Some(42))
         .await
         .expect_err("Privacy Shield must return SecretRedacted");
     assert_eq!(redacted.code, ErrorCode::SecretRedacted);
+    let screen_fid_redacted = alan_ap::Fid::fresh();
+    alan_ap::FileServer::walk(
+        &term_fs,
+        alan_ap::Fid::ROOT,
+        screen_fid_redacted,
+        &["screen".into()],
+    )
+    .await
+    .unwrap_or_else(|e| panic!("walk /screen redacted: {e:?}"));
+    alan_ap::FileServer::open(&term_fs, screen_fid_redacted, alan_ap::OpenMode::Read)
+        .await
+        .unwrap_or_else(|e| panic!("open /screen redacted: {e:?}"));
+    assert_eq!(
+        alan_ap::FileServer::read(&term_fs, screen_fid_redacted, 0, 65_536).await,
+        Err(ErrorCode::SecretRedacted)
+    );
+    let _ = alan_ap::FileServer::clunk(&term_fs, screen_fid_redacted).await;
 
     // Native overlay sync drives `/mnt/sys/security/ctl`.
     let visible_overlay = OverlayState {

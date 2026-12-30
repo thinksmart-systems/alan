@@ -286,10 +286,31 @@ impl DesktopFs {
         }
 
         // Reuse the single `list_windows` probe above instead of spawning a duplicate OS query.
-        let allowlisted_windows = self.filter_allowlisted_windows(all_windows).await;
+        let allowlisted_windows = self.filter_allowlisted_windows(all_windows.clone()).await;
         let allow_full_screen = self.state.lock().await.allow_full_screen_capture;
-        let (capture_window_id, capture_scope) = if allow_full_screen {
+        let (capture_window_id, capture_scope) = if allow_full_screen
+            && self.platform.supports_full_screen_capture()
+        {
             (None, "full_screen".to_string())
+        } else if allow_full_screen {
+            let target = allowlisted_windows
+                .iter()
+                .find(|w| w.focused && w.window_id != 0)
+                .or_else(|| allowlisted_windows.iter().find(|w| w.window_id != 0))
+                .or_else(|| {
+                    all_windows
+                        .iter()
+                        .find(|w| w.visible && w.focused && w.window_id != 0)
+                })
+                .or_else(|| all_windows.iter().find(|w| w.visible && w.window_id != 0));
+            let Some(target) = target else {
+                self.record_err(
+                    "screen capture denied: no visible window available for per-window capture",
+                )
+                .await;
+                return Err(ErrorCode::NoAccess);
+            };
+            (Some(target.window_id), "window".to_string())
         } else {
             let Some(target) = allowlisted_windows
                 .iter()

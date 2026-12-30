@@ -42,6 +42,15 @@ pub trait DesktopPlatform: Send + Sync {
     /// macOS `CGWindowListCopyWindowInfo`).
     async fn list_windows(&self) -> Result<Vec<DesktopWindowInfo>, DesktopBackendError>;
 
+    /// Whether whole-screen capture (`capture_screen(None)`) is supported by this platform.
+    ///
+    /// Platforms that only expose compositor-redacted per-window snapshots (such as AlanOS
+    /// `/mnt/sys/win/windows/<id>/snapshot.png`) return `false` so `DesktopFs` routes authorized
+    /// screen reads to an inspected window and reports `capture_scope = "window"` truthfully.
+    fn supports_full_screen_capture(&self) -> bool {
+        true
+    }
+
     /// Capture an on-demand screenshot (honoring OS Screen Recording permissions).
     ///
     /// When `window_id` is `Some(id)`, implementations MUST capture only that authorized

@@ -235,6 +235,10 @@ impl DesktopPlatform for LinuxSysFsDesktopPlatform {
         "linux-sysfs"
     }
 
+    fn supports_full_screen_capture(&self) -> bool {
+        false
+    }
+
     async fn list_apps(&self) -> Result<Vec<DesktopAppRecord>, DesktopBackendError> {
         let metas = self.fetch_window_metas().await?;
         let mut grouped: BTreeMap<String, DesktopAppRecord> = BTreeMap::new();
