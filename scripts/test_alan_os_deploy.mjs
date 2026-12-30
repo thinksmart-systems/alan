@@ -961,9 +961,12 @@ printf '{"healthy":true,"environment":{"credential_backend":{"backend_id":"secre
   assert.equal(relPathJson.checks.find((c) => c.name === 'credential_and_tpm2_posture')?.status, 'FAIL');
   fs.writeFileSync(credEnvPath, origCredEnv);
 
-  // 1h. verify-host.sh must never use `krunvm list` shortcut for 16K KVM
+  // 1h. verify-host.sh must never use `krunvm list` shortcut for 16K KVM and must handle composefs overlay-on-btrfs fail-closed
   const verifyScriptText = fs.readFileSync(verifyScript, 'utf8');
   assert.doesNotMatch(verifyScriptText, /krunvm\s+list/);
+  assert.match(verifyScriptText, /root_fstype" == "overlay"/);
+  assert.match(verifyScriptText, /var_fstype="\$\(detect_fstype \/var\)"/);
+  assert.match(verifyScriptText, /overlay root without btrfs backing storage/);
 
   // 2. TPM2 workstation staged host (4K pages) passes WITHOUT --allow-no-tpm2 and reports libkrun_kvm_16k=SKIP
   const wsTpm = path.join(tmp, 'verify-ws-tpm');

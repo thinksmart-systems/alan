@@ -888,10 +888,27 @@ check_btrfs_ficlone() {
     record_check "btrfs_ficlone" "SKIP" "live Linux host probe skipped (os=${HOST_OS}, staged_root=${ROOT_DIR:-none}, image_check=${IMAGE_CHECK})"
     return
   fi
-  local fstype
-  fstype="$(detect_fstype /)"
-  if [[ "$fstype" != "btrfs" ]]; then
-    record_check "btrfs_ficlone" "FAIL" "root filesystem is '${fstype:-unknown}', expected btrfs for CoW FICLONE"
+  local root_fstype storage_desc
+  root_fstype="$(detect_fstype /)"
+  if [[ "$root_fstype" == "btrfs" ]]; then
+    storage_desc="btrfs root"
+  elif [[ "$root_fstype" == "overlay" ]]; then
+    # Immutable fedora-bootc systems mount read-only composefs (overlay) on /
+    # while writable persistent storage (/sysroot, /var, /var/lib/alan, /var/tmp)
+    # lives on the backing Btrfs filesystem.
+    local var_fstype sysroot_fstype=""
+    var_fstype="$(detect_fstype /var)"
+    if [[ -d /sysroot ]]; then
+      sysroot_fstype="$(detect_fstype /sysroot)"
+    fi
+    if [[ "$var_fstype" == "btrfs" && ( -z "$sysroot_fstype" || "$sysroot_fstype" == "btrfs" ) ]]; then
+      storage_desc="composefs overlay root backed by btrfs (/var)"
+    else
+      record_check "btrfs_ficlone" "FAIL" "overlay root without btrfs backing storage (var=${var_fstype:-unknown}, sysroot=${sysroot_fstype:-absent}); expected btrfs for CoW FICLONE"
+      return
+    fi
+  else
+    record_check "btrfs_ficlone" "FAIL" "root filesystem is '${root_fstype:-unknown}', expected btrfs for CoW FICLONE"
     return
   fi
   local probe_base=""
@@ -903,17 +920,17 @@ check_btrfs_ficlone() {
     fi
   done
   if [[ -z "$probe_base" ]]; then
-    record_check "btrfs_ficlone" "FAIL" "btrfs root detected, but no writable btrfs scratch directory (/var/tmp) available for FICLONE probe"
+    record_check "btrfs_ficlone" "FAIL" "${storage_desc} detected, but no writable btrfs scratch directory (/var/tmp) available for FICLONE probe"
     return
   fi
   local tmp_probe
   tmp_probe="$(mktemp -d "${probe_base}/alan-ficlone-probe.XXXXXX")"
   if printf 'alan-ficlone-check\n' >"${tmp_probe}/src" && cp --reflink=always "${tmp_probe}/src" "${tmp_probe}/dst" 2>/dev/null; then
     rm -rf "$tmp_probe"
-    record_check "btrfs_ficlone" "PASS" "btrfs root verified and cp --reflink=always (FICLONE) succeeded in ${probe_base}"
+    record_check "btrfs_ficlone" "PASS" "${storage_desc} verified and cp --reflink=always (FICLONE) succeeded in ${probe_base}"
   else
     rm -rf "$tmp_probe"
-    record_check "btrfs_ficlone" "FAIL" "btrfs root detected but FICLONE reflink probe failed in ${probe_base}"
+    record_check "btrfs_ficlone" "FAIL" "${storage_desc} detected but FICLONE reflink probe failed in ${probe_base}"
   fi
 }
 
