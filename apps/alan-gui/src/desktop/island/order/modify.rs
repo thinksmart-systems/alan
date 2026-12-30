@@ -45,6 +45,14 @@ pub(super) fn capture(rows: &[AgentEntry]) -> Vec<Input> {
 }
 
 pub(in crate::desktop) fn entries(store: Store) -> Vec<AgentEntry> {
+    let mut rows = baseline(store);
+    if let Some(Ok((samples, output))) = personal::monitor(store, &rows) {
+        output.apply(&samples, &mut rows, |_| true);
+    }
+    rows
+}
+
+pub(super) fn baseline(store: Store) -> Vec<AgentEntry> {
     let active = store.desktop.monitor_rules.with(|b| b.rules.active);
     store.instances.with(|list| {
         let mut rows = observations(store, list);
@@ -144,6 +152,13 @@ pub(in crate::desktop::island) fn binding(store: Store, rows: Memo<Vec<AgentEntr
     view().child(dynamic(move || {
         let book = store.desktop.monitor_rules.get();
         let rules = &book.rules;
+        if rules.library.resolve(personal::MONITOR).is_some() {
+            return personal::label(
+                &rules.library,
+                personal::MONITOR,
+                personal::monitor(store, &baseline(store)),
+            );
+        }
         if book.unavailable {
             return view().child(caption(
                 "Built-in · local preferences unavailable or incompatible",

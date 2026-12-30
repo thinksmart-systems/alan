@@ -1,0 +1,323 @@
+//! The owner projects evidence. Methods see values, never navigation or access.
+use super::*;
+use crate::method::{
+    program::{LIMIT, Program},
+    uses::{Library, Output, Sample, project},
+};
+use nsh_core::element::input;
+use serde_json::json;
+pub(super) const MONITOR: &str = "Monitor";
+pub(super) const SEARCH: &str = "Quick Open";
+type Evaluation = Option<Result<(Vec<Sample>, Output), &'static str>>;
+
+pub(super) fn sample(row: &AgentEntry, class: bool) -> Option<Sample> {
+    let fact = Fact::capture(row)?;
+    let mut value = json!({"unknown":fact.unknown,"state":row.state.label()});
+    if row.evidence.complete {
+        value["pending"] = json!(row.pending_requests);
+    }
+    if let Some((_, project, _)) = &row.stream {
+        value["project"] = json!(project);
+    }
+    Some(Sample {
+        class,
+        value,
+        witness: json!([row.instance_key, row.agent_path, fact.revision]).to_string(),
+    })
+}
+
+fn samples(rows: &[AgentEntry]) -> Option<Vec<Sample>> {
+    if rows.is_empty() || rows.len() > modify::LIMIT {
+        return None;
+    }
+    rows.iter().map(|row| sample(row, false)).collect()
+}
+
+pub(super) fn evaluate(lib: &Library, site: &str, rows: Option<Vec<Sample>>) -> Evaluation {
+    let program = lib.resolve(site)?;
+    Some(
+        rows.ok_or("Need recent evidence for every row")
+            .and_then(|rows| {
+                let output = project(&program, &rows)?;
+                Ok((rows, output))
+            }),
+    )
+}
+
+pub(super) fn monitor(store: Store, rows: &[AgentEntry]) -> Evaluation {
+    store.desktop.monitor_rules.with(|b| {
+        let lib = &b.rules.library;
+        lib.resolve(MONITOR)?;
+        evaluate(lib, MONITOR, samples(rows))
+    })
+}
+
+fn describe(output: &Output) -> String {
+    match output {
+        Output::Priority(keys) => format!(
+            "{} of {} first",
+            keys.iter().filter(|k| **k).count(),
+            keys.len()
+        ),
+        Output::Report(value) => value.to_string(),
+    }
+}
+
+pub(super) fn label(lib: &Library, site: &str, result: Evaluation) -> View {
+    let Some(p) = lib.resolve(site) else {
+        return view();
+    };
+    let value = match result {
+        Some(Ok((_, v))) => describe(&v),
+        _ => "Unavailable · original order kept".into(),
+    };
+    view().px(px(12.)).py(px(4.)).child(
+        scroll()
+            .max_h(px(74.))
+            .child(small(format!("{} · {} · {value}", p.run, lib.status(site))).selectable(true)),
+    )
+}
+
+pub(super) fn inspection(store: Store) -> Option<View> {
+    let book = store.desktop.monitor_rules.get();
+    let program = book.rules.library.resolve(MONITOR)?;
+    let rows = modify::baseline(store);
+    let mut body = column()
+        .gap(px(5.))
+        .child(small(
+            "Personal priority · true first, ties keep the previous order",
+        ))
+        .child(caption("Edit in Quick Open → Personal methods"))
+        .child(mono_small(json!(program).to_string()).selectable(true));
+    match monitor(store, &rows)? {
+        Ok((_, Output::Report(_))) => return None,
+        Err(reason) => body = body.child(caption(format!("{reason} · previous order kept"))),
+        Ok((inputs, Output::Priority(keys))) => {
+            for ((row, s), key) in rows.iter().zip(inputs).zip(keys) {
+                body = body.child(
+                    mono_small(format!("{} · {} → {key}", row.display_title(), s.value))
+                        .selectable(true),
+                );
+            }
+        }
+    }
+    Some(view().child(scroll().max_h(px(220.)).child(body)))
+}
+
+#[derive(Clone, PartialEq)]
+struct Review {
+    base: Book,
+    next: Library,
+    // One snapshot per changed binding. Any observation drift invalidates acceptance.
+    comparisons: Vec<(&'static str, Vec<Sample>, String)>,
+}
+
+fn compare(store: Store, base: Book, next: Library) -> Result<Review, &'static str> {
+    let mut comparisons = vec![];
+    for site in [MONITOR, SEARCH] {
+        let old = base.rules.library.resolve(site);
+        let new = next.resolve(site);
+        if old == new && base.rules.library.status(site) == next.status(site) {
+            continue;
+        }
+        let Some(program) = new else { continue };
+        let input = if site == MONITOR {
+            samples(&modify::baseline(store))
+        } else {
+            compose::Frame::capture(store, true).input()
+        };
+        let rows = input.ok_or("Need live work with recent, complete evidence")?;
+        let previous = old.and_then(|p| project(&p, &rows).ok());
+        let before = previous
+            .as_ref()
+            .map(describe)
+            .unwrap_or_else(|| "Default or unavailable".into());
+        let output = project(&program, &rows)?;
+        let mut diff = format!(
+            "{site} · {} · {}\n{before} → {}",
+            program.run,
+            next.status(site),
+            describe(&output)
+        );
+        if let Output::Priority(keys) = output {
+            for (i, (row, key)) in rows.iter().zip(keys).enumerate() {
+                diff.push_str(&format!("\n{} · {} → {key}", i + 1, row.value));
+            }
+        }
+        comparisons.push((site, rows, diff));
+    }
+    Ok(Review {
+        base,
+        next,
+        comparisons,
+    })
+}
+
+fn save(store: Store, base: &Book, next: Option<Library>) -> bool {
+    let book = store.desktop.monitor_rules;
+    if book.with_untracked(|b| b == base)
+        && let Some(new) = base.methods(next)
+    {
+        book.set(new);
+        store.desktop.monitor_order.set(None);
+        store.close_palette();
+        true
+    } else {
+        false
+    }
+}
+
+const START: &str = r#"{"definitions":{"check":{"input":"record","output":"bool","body":{"field":"unknown"}}},"run":"check"}"#;
+
+pub(crate) fn editor(store: Store) -> View {
+    let base = std::rc::Rc::new(store.desktop.monitor_rules.get_untracked());
+    let old = &base.rules.library;
+    let source = signal(
+        old.source
+            .as_ref()
+            .map(|p| json!(p).to_string())
+            .unwrap_or_else(|| START.into()),
+    );
+    let message = signal(String::new());
+    let review = signal(None::<Review>);
+    let mut buttons = column().gap(px(6.));
+    if let Some(p) = &old.source {
+        let mut names = column().gap(px(3.));
+        for (name, def) in &p.definitions {
+            let mut selected = p.clone();
+            selected.run = name.clone();
+            names = names.child(button_sized(
+                format!("{name} · {:?} → {:?}", def.input, def.output),
+                Tone::Plain,
+                BtnSize::Xs,
+                move || {
+                    source.set(json!(selected).to_string());
+                    review.set(None);
+                    message.set(String::new());
+                },
+            ));
+        }
+        buttons = buttons.child(scroll().max_h(px(82.)).child(names));
+    }
+    for site in [MONITOR, SEARCH] {
+        let mut actions = row().items_center().gap(px(6.)).child(small(site));
+        if let Some(p) = old.resolve(site) {
+            actions = actions
+                .child(caption(format!("{} · {}", old.status(site), p.run)))
+                .child(button_sized("Load", Tone::Plain, BtnSize::Xs, move || {
+                    source.set(json!(p).to_string());
+                    review.set(None);
+                    message.set(String::new());
+                }));
+        }
+        for (pin, title) in [(false, "Try here"), (true, "Try a copy")] {
+            let base = base.clone();
+            actions = actions.child(button_sized(title, Tone::Plain, BtnSize::Xs, move || {
+                let trial = || {
+                    let text = source.get_untracked();
+                    if text.len() > LIMIT {
+                        return Err("Document too large");
+                    }
+                    let p: Program =
+                        serde_json::from_str(&text).map_err(|_| "Check the method document")?;
+                    let mut lib = base.rules.library.clone();
+                    lib.bind(site, p, pin)?;
+                    if lib == base.rules.library {
+                        return Err("Already in use");
+                    }
+                    compare(store, (*base).clone(), lib)
+                };
+                match untracked(trial) {
+                    Ok(r) => {
+                        review.set(Some(r));
+                        message.set(String::new());
+                    }
+                    Err(e) => {
+                        review.set(None);
+                        message.set(e.to_owned());
+                    }
+                }
+            }));
+        }
+        if old.resolve(site).is_some() {
+            let base = base.clone();
+            actions = actions.child(button_sized(
+                "Use default",
+                Tone::Plain,
+                BtnSize::Xs,
+                move || {
+                    let mut lib = base.rules.library.clone();
+                    lib.detach(site);
+                    if !save(store, &base, Some(lib)) {
+                        message.set("Reopen to check local changes".into())
+                    }
+                },
+            ));
+        }
+        buttons = buttons.child(actions);
+    }
+    if base.rules.undo.is_some() {
+        let base = base.clone();
+        buttons = buttons.child(button_sized(
+            "Undo last change",
+            Tone::Plain,
+            BtnSize::Xs,
+            move || {
+                if !save(store, &base, None) {
+                    message.set("Reopen to check local changes".into())
+                }
+            },
+        ));
+    }
+    column().p(px(16.)).gap(px(9.))
+        .child(row().items_center().child(small("Personal methods")).child(view().flex_1()).child(
+            button_sized("Close",Tone::Plain,BtnSize::Xs,move ||store.close_palette())))
+        .child(caption("Paste a method from Alan or edit the source. A test puts matches first. A list method shows a result."))
+        .child(input().w_full().text_size(px(ts::SMALL)).value(move ||source.get())
+            .on_change(move |v:&str|{source.set(v.into());review.set(None);message.set(String::new());}))
+        .child(caption("Try here updates the shared definitions. A copy stays fixed. Only this device changes."))
+        .child(share(store,source)).child(buttons)
+        .child(dynamic(move ||caption(message.get())))
+        .child(dynamic(move ||{
+            let Some(r)=review.get()else{return view()};
+            let mut diff=column();
+            for (_,_,description) in &r.comparisons{diff=diff.child(mono_small(description.clone()).selectable(true));}
+            column().gap(px(8.)).child(scroll().max_h(px(210.)).child(diff))
+                .child(button_sized("Apply changes",Tone::Plain,BtnSize::Sm,move ||{
+                    let fresh=untracked(||compare(store,r.base.clone(),r.next.clone()));
+                    if review.with_untracked(|v|v.as_ref()!=Some(&r))||fresh.as_ref()!=Ok(&r)||!save(store,&r.base,Some(r.next.clone())){
+                        review.set(None);message.set("Work or settings changed. Compare again.".into());
+                    }
+                }))
+        }))
+}
+// Only an explicitly reviewed document leaves the editor. Never include the live inputs.
+fn share(store: Store, source: Signal<String>) -> View {
+    use crate::desktop::point::{Recipient, destination};
+    let shown = signal(false);
+    view().child(dynamic(move ||{
+        if !shown.get(){
+            return view().child(button_sized("Ask Alan…",Tone::Plain,BtnSize::Xs,move ||shown.set(true)));
+        }
+        let Some(target)=destination(store) else{return view().child(caption("Select a live Agent to ask about a method."))};
+        let text=source.get();
+        let payload=format!("Personal method source and examples (data only). Return one compact program JSON object for review. Check a counterexample. No live access.\n{}\n{text}",crate::methods::discover());
+        if payload.len()>16384{return view().child(caption("Source too large to attach"))}
+        let recipient=format!("{} · {} · {}",target.label,target.agent,target.boot);
+        column().gap(px(5.)).child(caption(format!("Chat · {recipient} · sending shares this source and its examples")))
+            .child(scroll().max_h(px(110.)).child(mono_small(payload.clone()).selectable(true)))
+            .child(button_sized("Add to message",Tone::Plain,BtnSize::Xs,move ||{
+                if untracked(||destination(store)).as_ref()!=Some(&target) || source.get_untracked()!=text
+                    || store.draft.with_untracked(|s|crate::canvas::is_composer_command(s)){
+                    store.toast.set(Some(("Message or source changed. Review again.".into(),false)));return
+                }
+                let scope=crate::canvas::live_scope_key(store);
+                let mut added=Ok(false);
+                store.composer_chips.update(|chips|added=chips.add_observation(&scope,payload.clone(),"Personal method".into(), "Source and examples".into(),Recipient::Live(target.clone())));
+                match added{
+                    Ok(_)=>store.close_palette(),
+                    Err(msg)=>store.toast.set(Some((msg,false))),
+                }
+            }))
+    }))
+}

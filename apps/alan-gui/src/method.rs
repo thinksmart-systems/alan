@@ -1,6 +1,7 @@
 //! A consumer supplies eligible slots, equivalence classes and a typed key.
 //! The plan contains only indices. No labels, access handles or callbacks.
 pub(crate) mod program;
+pub(crate) mod uses;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -42,7 +43,7 @@ impl Plan {
     // Input order is the final tie breaker. Missing keys reject the whole plan.
     pub fn build<I, G: Ord, K: Ord>(
         inputs: &[I],
-        group: impl Fn(&I) -> Option<G>,
+        mut group: impl FnMut(&I) -> Option<G>,
         mut key: impl FnMut(&I) -> Option<K>,
     ) -> Option<Self> {
         let mut groups = BTreeMap::<G, Vec<_>>::new();

@@ -62,7 +62,7 @@ pub(crate) fn register_palette_controls(store: Store) {
     );
 
     use_revealed_scope_unit(
-        move || store.palette_open.get(),
+        move || store.palette_open.get() && !store.desktop.editing_method.get(),
         move || {
             let _ = use_combobox_parts(
                 ComboboxPartsConfig::new(
@@ -133,6 +133,7 @@ pub enum Command {
     ToggleDesktop,
     AgentsMonitor,
     InspectOrder,
+    PersonalMethods,
     Quartermaster,
     Memory,
     OpenProject,
@@ -188,6 +189,11 @@ pub fn items(store: Store) -> Vec<Item> {
             label: "Agents monitor".into(),
             hint: "Live overview".into(),
             command: Command::AgentsMonitor,
+        },
+        Item {
+            label: "Personal methods…".into(),
+            hint: "Try a calculation or change work priority".into(),
+            command: Command::PersonalMethods,
         },
         Item {
             label: "Inspect monitor order".into(),
@@ -571,6 +577,11 @@ pub(crate) fn run(store: Store, command: &Command) {
         Command::NewAgent => store.delegate(),
         Command::ToggleDesktop => store.toggle_desktop(),
         Command::AgentsMonitor => store.open_agents_monitor(),
+        Command::PersonalMethods => {
+            store.palette_query.set(String::new());
+            store.desktop.editing_method.set(true);
+            return;
+        }
         Command::InspectOrder => store.inspect_monitor_order(),
         Command::Quartermaster => store.open_quartermaster(),
         Command::Memory => store.open_memory(),

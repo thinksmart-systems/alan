@@ -11,6 +11,7 @@ use nsh_core::prelude::*;
 
 mod book;
 mod modify;
+pub(crate) mod personal;
 use crate::method;
 pub(crate) mod compose;
 mod reference;
@@ -210,6 +211,15 @@ pub(super) fn panel(store: Store, rows: Memo<Vec<AgentEntry>>) -> View {
         let Some(panel) = detail.get() else {
             return view();
         };
+        if let Some(active) = personal::inspection(store) {
+            return column()
+                .p(px(8.))
+                .gap(px(4.))
+                .child(active)
+                .child(button_sized("Close", Tone::Plain, BtnSize::Xs, move || {
+                    detail.set(None)
+                }));
+        }
         let OrderPanel::Review(snapshot) = panel else {
             return column()
                 .p(px(8.))

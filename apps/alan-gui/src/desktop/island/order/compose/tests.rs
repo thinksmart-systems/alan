@@ -202,3 +202,72 @@ fn partial_hits_cannot_move_exact_hits_decisions_or_saved_work_and_missing_acces
         }
     });
 }
+
+#[test]
+fn personal_methods_preview_in_place_follow_or_pin_and_undo_after_reopen() {
+    let dir = std::env::temp_dir().join(format!("alan-methods-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("methods.json");
+    let initial = Book::open(Some(path.clone()));
+    let (mut h, (store, mut intents)) = AgentCoreHarness::mount_with(move || {
+        let store = Store::new();
+        store.desktop.monitor_rules.set(initial);
+        store.instances.set(vec![
+            work("Alpha", "release audit", "failed"),
+            work("Beta", "release build", "unknown"),
+        ]);
+        store.focus.set(Some("Alpha".into()));
+        store.draft.set("keep me".into());
+        store.palette_open.set(true);
+        (palette::render(store), (store, store.record_intents()))
+    });
+    h.core_mut().host_event("inspect", &serde_json::Value::Null);
+    let open = |h: &mut AgentCoreHarness| {
+        h.with_agent(move |_| {
+            store.palette_open.set(true);
+            palette::run(store, &Command::PersonalMethods);
+        });
+        h.core_mut().remount();
+    };
+    let click = |h: &mut AgentCoreHarness, title: &str, n| {
+        h.core_mut().remount();
+        press_text(h, title, n, 1);
+    };
+    open(&mut h);
+    click(&mut h, "Try here", 0);
+    h.core_mut().remount();
+    let apply = crate::desktop::product_gate::find_press(&mut h, "Apply changes", 0);
+    h.with_agent(move |_| {
+        assert_eq!(modify::entries(store)[0].instance_key, "Alpha");
+        store
+            .instances
+            .update(|list| list[1].snap.continuity = None);
+    });
+    apply(&mut h);
+    assert!(!path.exists());
+    h.with_agent(move |_| {
+        store
+            .instances
+            .update(|list| list[1] = work("Beta", "release build", "unknown"))
+    });
+    open(&mut h);
+    click(&mut h, "Try here", 0);
+    click(&mut h, "Apply changes", 0);
+    h.with_agent(move |_| assert_eq!(modify::entries(store)[0].instance_key, "Beta"));
+    open(&mut h);
+    click(&mut h, "Try a copy", 1);
+    click(&mut h, "Apply changes", 0);
+    let book = Book::open(Some(path.clone()));
+    assert_eq!(book.rules.library.status("Quick Open"), "Pinned");
+    h.with_agent(move |_| {
+        store.desktop.monitor_rules.set(book);
+        assert_eq!(order(store), ["Beta", "Alpha"]);
+        assert_eq!(store.draft.get(), "keep me");
+        assert!(intents.try_recv().is_err());
+    });
+    open(&mut h);
+    click(&mut h, "Undo last change", 0);
+    h.with_agent(move |_| assert_eq!(order(store), ["Alpha", "Beta"]));
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("Alpha"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
