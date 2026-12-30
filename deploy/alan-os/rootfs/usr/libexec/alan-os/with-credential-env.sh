@@ -119,11 +119,12 @@ apply_env_file() {
     if [[ "$clear_before" -eq 1 ]]; then
       clear_cred_vars
     fi
-    [[ "$has_backend" -eq 1 ]] && export ALAN_CREDENTIAL_BACKEND="$val_backend"
-    [[ "$has_key_file" -eq 1 ]] && export ALAN_CREDENTIAL_KEY_FILE="$val_key_file"
-    [[ "$has_key_mode" -eq 1 ]] && export ALAN_SYSTEMD_CREDS_KEY_MODE="$val_key_mode"
-    [[ "$has_posture" -eq 1 ]] && export ALAN_OS_TPM2_POSTURE="$val_posture"
+    if [[ "$has_backend" -eq 1 ]]; then export ALAN_CREDENTIAL_BACKEND="$val_backend"; fi
+    if [[ "$has_key_file" -eq 1 ]]; then export ALAN_CREDENTIAL_KEY_FILE="$val_key_file"; fi
+    if [[ "$has_key_mode" -eq 1 ]]; then export ALAN_SYSTEMD_CREDS_KEY_MODE="$val_key_mode"; fi
+    if [[ "$has_posture" -eq 1 ]]; then export ALAN_OS_TPM2_POSTURE="$val_posture"; fi
   fi
+  return 0
 }
 
 apply_env_file "$SYSTEM_ENV" 1

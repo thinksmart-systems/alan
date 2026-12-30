@@ -1278,4 +1278,45 @@ test('with-credential-env.sh and /etc/profile.d/alan-os-credentials.sh propagate
   );
   assert.equal(profSymRes.status, 0, 'profile.d must not kill login shell on symlink');
   assert.equal(profSymRes.stdout.trim(), 'B=');
+
+  // 6. Partial credential.env omitting ALAN_OS_TPM2_POSTURE must succeed under set -e in both scripts
+  const partialCfgHome = path.join(tmp, 'partial-cfg');
+  fs.mkdirSync(path.join(partialCfgHome, 'alan-os'), { recursive: true });
+  const partialEnv = path.join(partialCfgHome, 'alan-os', 'credential.env');
+  fs.writeFileSync(
+    partialEnv,
+    `ALAN_CREDENTIAL_BACKEND=envelope\nALAN_CREDENTIAL_KEY_FILE=${tmp}/partial.key\n`,
+  );
+  const partialWrapper = runBash(withCredEnvScript, [
+    '--system-env',
+    partialEnv,
+    '--user-env',
+    path.join(tmp, 'missing.env'),
+    'bash',
+    '-c',
+    'printf "B=%s|K=%s|P=%s\\n" "${ALAN_CREDENTIAL_BACKEND:-}" "${ALAN_CREDENTIAL_KEY_FILE:-}" "${ALAN_OS_TPM2_POSTURE:-}"',
+  ]);
+  assert.equal(partialWrapper.status, 0, partialWrapper.stdout + partialWrapper.stderr);
+  assert.equal(partialWrapper.stdout.trim(), `B=envelope|K=${tmp}/partial.key|P=`);
+
+  const partialProfile = spawnSync(
+    'sh',
+    [
+      '-e',
+      '-c',
+      '. "$1"; printf "B=%s|K=%s|P=%s\\n" "${ALAN_CREDENTIAL_BACKEND:-}" "${ALAN_CREDENTIAL_KEY_FILE:-}" "${ALAN_OS_TPM2_POSTURE:-}"',
+      '--',
+      profileCredScript,
+    ],
+    {
+      env: {
+        PATH: process.env.PATH,
+        HOME: tmp,
+        XDG_CONFIG_HOME: partialCfgHome,
+      },
+      encoding: 'utf8',
+    },
+  );
+  assert.equal(partialProfile.status, 0, partialProfile.stdout + partialProfile.stderr);
+  assert.equal(partialProfile.stdout.trim(), `B=envelope|K=${tmp}/partial.key|P=`);
 });

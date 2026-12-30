@@ -86,11 +86,12 @@ _alan_load_cred_env_file() {
 
   if [ "$_alan_found" -eq 1 ]; then
     unset ALAN_CREDENTIAL_BACKEND ALAN_CREDENTIAL_KEY_FILE ALAN_SYSTEMD_CREDS_KEY_MODE ALAN_OS_TPM2_POSTURE
-    [ "$_alan_has_backend" -eq 1 ] && export ALAN_CREDENTIAL_BACKEND="$_alan_val_backend"
-    [ "$_alan_has_key_file" -eq 1 ] && export ALAN_CREDENTIAL_KEY_FILE="$_alan_val_key_file"
-    [ "$_alan_has_key_mode" -eq 1 ] && export ALAN_SYSTEMD_CREDS_KEY_MODE="$_alan_val_key_mode"
-    [ "$_alan_has_posture" -eq 1 ] && export ALAN_OS_TPM2_POSTURE="$_alan_val_posture"
+    if [ "$_alan_has_backend" -eq 1 ]; then export ALAN_CREDENTIAL_BACKEND="$_alan_val_backend"; fi
+    if [ "$_alan_has_key_file" -eq 1 ]; then export ALAN_CREDENTIAL_KEY_FILE="$_alan_val_key_file"; fi
+    if [ "$_alan_has_key_mode" -eq 1 ]; then export ALAN_SYSTEMD_CREDS_KEY_MODE="$_alan_val_key_mode"; fi
+    if [ "$_alan_has_posture" -eq 1 ]; then export ALAN_OS_TPM2_POSTURE="$_alan_val_posture"; fi
   fi
+  return 0
 }
 
 _alan_sys_env="/etc/alan-os/credential.env"
