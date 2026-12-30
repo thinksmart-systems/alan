@@ -17,7 +17,7 @@
 - [x] 3.4 Update `scripts/check-embed-footprint.sh` to assert `quickjs-jit` stays absent from `alan-os-host --no-default-features`, and add lockstep tests covering every documented `error_code`.
 
 ## 4. Verification, A/B Evidence, PR Review & Archive Readiness
-- [ ] 4.1 Run `just openspec-check`, `just fast-check`, `just arch`, `just deny`, `just guard-no-python`, `scripts/check-embed-footprint.sh`, `just quality`, and targeted macOS + Linux integration tests.
+- [x] 4.1 Run `just openspec-check`, `just fast-check`, `just arch`, `just deny`, `just guard-no-python`, `scripts/check-embed-footprint.sh`, `just quality`, and targeted macOS + Linux integration tests.
 - [ ] 4.2 Run a bounded A/B evaluation against representative multi-`/mnt/*` and multi-file exploration tasks (recording turn counts, Tape bytes, and rescue rate) to establish Phase 2 entry evidence.
 - [ ] 4.3 Open focused PR(s) (`<400 LOC` slices where practical) with explicit `Operated runtime:` evidence, pass CI and `@codex review`.
 - [ ] 4.4 After merge, sync delta specs into `openspec/specs/ap-codemode/spec.md` and `openspec/specs/os-boundary-security/spec.md`, and archive under `openspec/changes/archive/YYYY-MM-DD-add-readonly-ap-codemode/`.
