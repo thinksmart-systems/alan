@@ -36,3 +36,14 @@ The Tape SHALL show explicitly attributed project dispatches separately from sch
 #### Scenario: Review without sending
 - **WHEN** a reader checks a previous result or eligible checkpoint
 - **THEN** the recorded source and continuation choices remain distinct, and a new task requires explicit submission against a current eligible revision
+
+### Requirement: Inspect a selected record without implicit recovery
+The desktop SHALL show one selected Tape detail inline or alongside its list based on actual tile width. It SHALL distinguish related submissions by recorded identity, and require a revision-bound preview and confirmation for checkpoint rollback.
+
+#### Scenario: Follow steering inputs
+- **WHEN** a report identifies multiple admitted submissions
+- **THEN** each uniquely matching earlier input in the loaded records can be visited in order and ambiguous or absent IDs are not linked
+
+#### Scenario: Review an old checkpoint
+- **WHEN** a reader opens the checkpoint
+- **THEN** the preview identifies remaining inputs affected by conversation rollback, explains that files and external actions stay unchanged, and no stale confirmation can dispatch

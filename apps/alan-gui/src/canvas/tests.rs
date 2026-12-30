@@ -553,10 +553,12 @@ fn chat_reading_position_survives_remounts_and_only_follows_at_the_tail() {
         });
         let position = signal(None);
         let pane = element_ref();
+        let selected = signal(false);
+        on_host_event("inspect", move |_| selected.set(true));
         let chat = when(
             move || height.get() > 0.,
             move || {
-                reading_scroll(pane, position, false)
+                reading_scroll(pane, position, false, move || selected.get_untracked())
                     .flex_1()
                     .min_h(px(0.))
                     .child(view().h(move || px(height.get())).flex_shrink_0())
@@ -605,4 +607,12 @@ fn chat_reading_position_survives_remounts_and_only_follows_at_the_tail() {
     assert_eq!(resize(&mut harness, 2100), Some(1500.));
     resize(&mut harness, 0);
     assert_eq!(resize(&mut harness, 2200), Some(1600.));
+    report(&mut harness, 1600.);
+    harness.commit();
+    harness.core_mut().host_event("inspect", &true.into());
+    for n in 1..=10 {
+        assert_eq!(resize(&mut harness, 2200 + 80 * n), None);
+    }
+    resize(&mut harness, 0);
+    assert_eq!(resize(&mut harness, 3100), Some(1600.));
 }

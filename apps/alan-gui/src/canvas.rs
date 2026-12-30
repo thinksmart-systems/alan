@@ -370,6 +370,7 @@ pub(crate) fn reading_scroll(
     end: ElementRef,
     position: Signal<Option<f32>>,
     jumping: bool,
+    holding: impl Fn() -> bool + 'static,
 ) -> Scroll {
     let previous = stored(None::<f32>);
     let pending = stored(std::collections::VecDeque::<f32>::new());
@@ -380,8 +381,14 @@ pub(crate) fn reading_scroll(
                 return;
             }
             let bottom = (ev.content_size.height.0 - ev.size.height.0).max(0.);
-            let target = position.get_untracked().unwrap_or(bottom).min(bottom);
             let y = ev.offset.y.0.max(0.);
+            // The user may open a record while still at the tail. Freeze this
+            // offset before an append changes the bottom of the document.
+            let held = holding();
+            if held && position.get_untracked().is_none() {
+                position.set(Some(y));
+            }
+            let target = position.get_untracked().unwrap_or(bottom).min(bottom);
             let moved = previous.replace(Some(y)).map_or(jumping, |last| last != y);
             // Native scroll reports can lag behind streaming layouts or coalesce
             // several commands. Retire every command up through the reported one.
@@ -394,7 +401,7 @@ pub(crate) fn reading_scroll(
                     true
                 })
             {
-                position.set((y + 48. < bottom).then_some(y));
+                position.set((held || y + 48. < bottom).then_some(y));
             } else if (target - y).abs() > 0.5 && pending.with(|p| p.back() != Some(&target)) {
                 pending.with(|p| p.push_back(target));
                 end.scroll_to(point(px(0.), px(target)), false);
@@ -460,26 +467,31 @@ fn stage_conversation(store: Store, position: Signal<Option<f32>>) -> View {
         .child(when(
             move || !is_empty.get(),
             move || {
-                reading_scroll(end, position, store.reading.jump.get_untracked().is_some())
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .child(reading(
-                        column()
-                            .gap(px(16.0))
-                            .py(px(12.0))
-                            .child(when(
-                                move || !has_focus() && has_project(),
-                                move || project_launchpad(store),
-                            ))
-                            .child(when(has_focus, move || {
-                                column()
-                                    .gap(px(0.))
-                                    .child(lost_banner(store))
-                                    .child(notice_banner(store))
-                                    .child(transcript(store))
-                                    .child(handoff_receipt(store))
-                            })),
-                    ))
+                reading_scroll(
+                    end,
+                    position,
+                    store.reading.jump.get_untracked().is_some(),
+                    || false,
+                )
+                .flex_1()
+                .min_h(px(0.0))
+                .child(reading(
+                    column()
+                        .gap(px(16.0))
+                        .py(px(12.0))
+                        .child(when(
+                            move || !has_focus() && has_project(),
+                            move || project_launchpad(store),
+                        ))
+                        .child(when(has_focus, move || {
+                            column()
+                                .gap(px(0.))
+                                .child(lost_banner(store))
+                                .child(notice_banner(store))
+                                .child(transcript(store))
+                                .child(handoff_receipt(store))
+                        })),
+                ))
             },
         ))
         .child(jump_to_latest)

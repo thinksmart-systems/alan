@@ -30,6 +30,14 @@ export const ALL_STAGES = [
 ];
 
 export const JOURNEYS = [
+  "desktop::presentation::tests::mounted_tiles_rotate_input_without_reopening_feeds_or_losing_drafts",
+  "desktop::records::comparison::tests::frozen_quote_requires_the_reviewed_draft_and_deduplicates",
+  "desktop::product_gate::inspect_duplicate_chat_inputs_and_return_without_submitting",
+  "desktop::records::tests::inspect_two_frozen_records_and_return_to_unsent_root",
+  "desktop::records::ranges::tests::retained_work_is_exhaustive_and_searchable_outside_live_budgets",
+  "work::dispatch::tests::same_role_and_pid_do_not_join_a_different_run",
+  "desktop::drafts::visible_blank_mounts_follow_the_rendered_tile",
+  "desktop::product_gate::work_panel_tracks_late_receipts_and_retired_children_without_reopening",
   "desktop::island::order::compose::tests::compose_live_work_without_changing_decisions_or_replaying_access",
   "desktop::island::order::compose::tests::personal_methods_preview_in_place_follow_or_pin_and_undo_after_reopen",
   "canvas::tests::journeys::product_journey_preserves_order_and_scope_at_every_commit",

@@ -15,6 +15,7 @@ use crate::components::*;
 use crate::model::{TapeFrame, TapeKind, content_hash, turns_to_rollback_to_frame};
 use crate::state::{StageTab, Store, TapeFilter};
 use crate::tactile;
+mod detail;
 mod handoffs;
 mod navigation;
 mod receipts;
@@ -282,6 +283,7 @@ pub fn render(store: Store) -> View {
         filter_bar = p.bind_list(filter_bar);
     }
 
+    let wide = signal(false);
     let work_open = signal(false);
     let controls = row()
         .gap(px(10.0))
@@ -339,6 +341,8 @@ pub fn render(store: Store) -> View {
             let preview = selected_checkpoint.get();
             let frame_index = preview.map(|p| p.frame_index).unwrap_or(0);
             let turns = preview.map(|p| p.turns).unwrap_or(0);
+            let seen = untracked(move || current_scope.get());
+            let affected = all_frames.with(|frames| detail::affected(frames, frame_index));
             card()
                     .p(px(12.0))
                     .border_color(ink::accent_border)
@@ -358,9 +362,8 @@ pub fn render(store: Store) -> View {
                                         ))
                                         .font_weight(FontWeight::SEMIBOLD),
                                     )
-                                    .child(small(
-                                        "Rewinds in-memory conversation context by removing later turns; workspace files are not reverted.",
-                                    )),
+                                    .child(small(affected))
+                                    .child(caption("Only conversation context changes. Files and external actions stay as they are.")),
                             )
                             .child(button_sized("Cancel", Tone::Quiet, BtnSize::Sm, move || {
                                 selected_checkpoint.set(None);
@@ -371,9 +374,9 @@ pub fn render(store: Store) -> View {
                                 BtnSize::Sm,
                                 move || {
                                     selected_checkpoint.set(None);
-                                    let Some(expected) = untracked(move || current_scope.get()) else {
+                                    let Some(expected) = seen.clone().filter(|s| Some(s)==untracked(move || current_scope.get()).as_ref()) else {
                                         store.toast.set(Some((
-                                            "Waiting for a live Tape snapshot before rollback."
+                                            "Tape changed. Review the checkpoint again."
                                                 .into(),
                                             false,
                                         )));
@@ -449,6 +452,19 @@ pub fn render(store: Store) -> View {
         })
     });
 
+    let selected = computed(move || {
+        if !wide.get() {
+            return vec![];
+        }
+        let index = expanded.get();
+        frames.with(|rows| {
+            rows.iter()
+                .find(|f| Some(f.index) == index)
+                .map(|f| (scope_key.get(), f.clone()))
+                .into_iter()
+                .collect::<Vec<_>>()
+        })
+    });
     let body_col = column()
         .gap(px(10.0))
         .py(px(16.0))
@@ -474,6 +490,7 @@ pub fn render(store: Store) -> View {
                 "/agent/root/machine/tape".into()
             }
         }))
+        .child(detail::recovery(store))
         .child(divider_h())
         .child(when(
             move || {
@@ -544,7 +561,7 @@ pub fn render(store: Store) -> View {
                         scope,
                         frame,
                         cp_turns,
-                        expanded,
+                        wide,
                         selected_checkpoint,
                     ))
                     .child(actions)
@@ -566,6 +583,8 @@ pub fn render(store: Store) -> View {
                     Tone::Plain,
                     BtnSize::Xs,
                     move || {
+                        expanded.set(None);
+                        selected_checkpoint.set(None);
                         position.set(None);
                         tape_scroll.scroll_to_end(true);
                     },
@@ -579,18 +598,44 @@ pub fn render(store: Store) -> View {
         .flex_col()
         .flex_1()
         .min_h(px(0.0))
+        .on_layout(move |b: &Bounds<Points>| {
+            let split = b.size.width.0 >= 980.;
+            if wide.get_untracked() != split {
+                wide.set(split);
+            }
+        })
         .child(reading(controls.py(px(6.))))
         .child(reading(preview_banner))
         .child(reading(handoffs::panel(store, work_open)))
         .child(
-            crate::canvas::reading_scroll(
-                tape_scroll,
-                position,
-                store.reading.jump.get_untracked().is_some(),
-            )
-            .flex_1()
-            .min_h(px(0.))
-            .child(reading(body_col)),
+            row()
+                .items_stretch()
+                .flex_1()
+                .min_h(px(0.))
+                .child(
+                    crate::canvas::reading_scroll(
+                        tape_scroll,
+                        position,
+                        store.reading.jump.get_untracked().is_some(),
+                        move || expanded.get_untracked().is_some(),
+                    )
+                    .flex_1()
+                    .min_h(px(0.))
+                    .min_w(px(0.))
+                    .child(reading(body_col)),
+                )
+                .child(each(
+                    move || selected.get(),
+                    content_hash,
+                    move |item, _| {
+                        let (scope, frame) = item.get();
+                        scroll().w(relative(0.42)).min_w(px(0.)).child(
+                            view()
+                                .p(px(12.))
+                                .child(detail::render(store, scope, frame, true)),
+                        )
+                    },
+                )),
         )
         .child(jump_to_latest)
 }
@@ -600,9 +645,10 @@ fn frame_row(
     scope: String,
     frame: TapeFrame,
     cp_turns: Option<usize>,
-    expanded: Signal<Option<usize>>,
+    wide: Signal<bool>,
     selected_checkpoint: Signal<Option<RollbackPreview>>,
 ) -> View {
+    let expanded = store.viewport_tape_frame;
     let idx = frame.index;
     let is_checkpoint = frame.kind == TapeKind::Checkpoint;
     let tag_color = match frame.kind {
@@ -685,7 +731,7 @@ fn frame_row(
                 ),
         )
         .child(
-            small(frame.summary)
+            small(frame.summary.clone())
                 .text_color(if input { ink::text } else { ink::muted })
                 .font_weight(if input {
                     FontWeight::MEDIUM
@@ -737,92 +783,12 @@ fn frame_row(
         }
     }));
 
-    let has_message = matches!(frame.kind, TapeKind::Input | TapeKind::Output);
     let head = navigation::anchor(store, StageTab::Tape, idx, head);
-    let payload = frame.body;
-    let checkpoint_id = frame.checkpoint_id;
     let detail = when(
-        move || expanded.get() == Some(idx),
-        move || {
-            let mut box_view = column()
-                .ml(px(44.0))
-                .mb(px(10.0))
-                .p(px(10.0))
-                .gap(px(8.0))
-                .rounded(px(crate::components::R_MD))
-                .border_1()
-                .border_color(ink::line)
-                .bg(ink::well)
-                .child(mono(payload.clone()));
-
-            if has_message {
-                let scope = scope.clone();
-                box_view = box_view.child(
-                    row()
-                        .gap(px(8.))
-                        .child(button_sized(
-                            "Show in Chat ↗",
-                            Tone::Quiet,
-                            BtnSize::Xs,
-                            move || navigation::jump(store, &scope, idx, StageTab::Conversation),
-                        ))
-                        .child(caption(move || {
-                            let later = store
-                                .with_focused(|i| {
-                                    i.snap
-                                        .tape_frames
-                                        .last()
-                                        .map_or(0, |f| f.index.saturating_sub(idx))
-                                })
-                                .unwrap_or_default();
-                            format!("Through #{idx} · {later} later records")
-                        })),
-                );
-            }
-            if frame.is_command {
-                let scope = scope.clone();
-                box_view = box_view.child(button_sized(
-                    "Edit in Composer",
-                    Tone::Quiet,
-                    BtnSize::Sm,
-                    move || {
-                        if let Err(msg) = edit_command(store, &scope, idx) {
-                            store.toast.set(Some((msg.into(), false)));
-                        }
-                    },
-                ));
-            }
-
-            if is_checkpoint && let Some(turns) = cp_turns {
-                let cp_meta = checkpoint_id
-                    .as_deref()
-                    .map(|id| format!("checkpoint {id} · "))
-                    .unwrap_or_default();
-                box_view = box_view.child(hairline()).child(
-                    row()
-                        .gap(px(8.0))
-                        .child(caption(format!(
-                            "{cp_meta}Rewinds {turns} {} of context to Checkpoint #{idx} (files unchanged)",
-                            turn_word(turns)
-                        )))
-                        .child(view().flex_1())
-                        .child(button_sized(
-                            format!("Rollback to Checkpoint #{idx}"),
-                            Tone::Danger,
-                            BtnSize::Xs,
-                            move || {
-                                selected_checkpoint.set(None);
-                                store.rollback_to_frame(idx);
-                            },
-                        )),
-                );
-            }
-
-            tactile::reveal(box_view, 0.0, -4.0, None, tactile::EXPAND_MS, true)
-        },
+        move || !wide.get() && expanded.get() == Some(idx),
+        move || detail::render(store, scope.clone(), frame.clone(), false),
     );
-
-    column().gap(px(0.0)).child(head).child(detail)
+    column().gap(px(0.)).child(head).child(detail)
 }
 
 #[cfg(test)]

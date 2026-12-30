@@ -392,6 +392,85 @@ fn navigation(store: Store, id: Id, pinned: Signal<Option<Entry>>) -> View {
 mod tests {
     use super::*;
     #[test]
+    fn inspect_two_frozen_records_and_return_to_unsent_root() {
+        use crate::desktop::product_gate::find_press;
+        let (mut h, (store, id, mut intents)) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            let i = crate::agent_bridge::tests::mock_live_instance("A", "/agent/8", "/agent/8");
+            store.instances.set(vec![i]);
+            store.open_agent("A".into(), "/agent/8".into());
+            store.draft.set("run 20 more".into());
+            let mut id = 0;
+            store.desktop.board.update(|b| {
+                id = b.inspect(Target::Record("A".into(), "/agent/9".into()), 0.);
+                let r = b
+                    .tiles
+                    .iter_mut()
+                    .find(|t| t.id == id)
+                    .unwrap()
+                    .record
+                    .as_mut()
+                    .unwrap();
+                let rows = ["184 MB", "320 MB"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, label)| Entry {
+                        label: "Output".into(),
+                        summary: label.into(),
+                        body: label.into(),
+                        location: format!("byte {}", 100 - index * 20),
+                    })
+                    .collect();
+                r.page = Some(Arc::new(Ok(Page {
+                    through: 100,
+                    incomplete: None,
+                    rows,
+                    scope: "Tape".into(),
+                    older: None,
+                })));
+            });
+            let show = signal(false);
+            on_host_event("inspect", move |_| show.set(true));
+            let panel = when(
+                move || show.get(),
+                move || render(store, id, "A".into(), "/agent/9".into()),
+            );
+            (
+                view().w(px(520.)).h(px(720.)).child(panel),
+                (store, id, store.record_intents()),
+            )
+        });
+        h.core_mut().host_event("inspect", &serde_json::Value::Null);
+        // Both controls mount once in the same page, before pinning changes its details.
+        let frame = h.core_mut().commit().unwrap();
+        let first = crate::desktop::product_gate::press_in(&mut h, &frame.items, "320 MB", 0);
+        let second = crate::desktop::product_gate::press_in(&mut h, &frame.items, "184 MB", 0);
+        first(&mut h);
+        let pin = find_press(&mut h, "Pin as A", 0);
+        pin(&mut h);
+        h.core_mut().commit();
+        second(&mut h);
+        for label in ["Review comparison", "Attach to draft"] {
+            let press = find_press(&mut h, label, 0);
+            press(&mut h);
+        }
+        h.with_agent(move |_| {
+            store.leave_record(id);
+            assert_eq!(store.visible_agent().unwrap().snap.agent, "/agent/8");
+            assert_eq!(store.draft.get(), "run 20 more");
+            let scope = crate::canvas::live_scope_key(store);
+            store.composer_chips.with(|c| {
+                let refs = c.references(&scope);
+                assert_eq!(refs.len(), 1);
+                let data = &refs[0].reference;
+                assert!(
+                    data.contains("/agent/9") && data.contains("320 MB") && data.contains("184 MB")
+                );
+            });
+        });
+        assert!(intents.try_recv().is_err());
+    }
+    #[test]
     fn peek_is_adjacent_and_preserves_focus_and_manual_size() {
         let mut board = Board::default();
         board.viewport = 1728.;

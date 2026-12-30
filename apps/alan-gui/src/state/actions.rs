@@ -374,27 +374,6 @@ impl Store {
         });
     }
 
-    pub fn rollback_to_frame(&self, frame_index: usize) {
-        let Some(inst) = self.focused() else {
-            return;
-        };
-        if !inst.snap_current() {
-            self.toast.set(Some((
-                "Waiting for selected agent tape snapshot…".into(),
-                false,
-            )));
-            return;
-        }
-        let Some(turns) = turns_to_rollback_to_frame(&inst.snap.tape_frames, frame_index) else {
-            self.toast.set(Some((
-                "No later turns to roll back from this frame".into(),
-                true,
-            )));
-            return;
-        };
-        self.rollback_to_turns(turns);
-    }
-
     pub(crate) fn confirm_tape(
         &self,
         key: &str,
