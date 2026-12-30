@@ -243,7 +243,6 @@ fn render_agent_row(
     store: Store,
     entry: AgentEntry,
     host_label: Option<String>,
-    inspect_order: View,
     group_count: usize,
     multiple: bool,
 ) -> View {
@@ -317,7 +316,7 @@ fn render_agent_row(
         copy = copy.child(detail);
     }
     let clickable_body = row()
-        .flex_1()
+        .w_full()
         .min_w(px(0.))
         .pl(px(inset))
         .pr(px(8.))
@@ -365,12 +364,6 @@ fn render_agent_row(
                 }
             },
         ));
-    let clickable_body = row()
-        .w_full()
-        .items_center()
-        .gap(px(0.))
-        .child(clickable_body)
-        .child(inspect_order);
     if group_count == 0 {
         clickable_body
     } else {
@@ -492,13 +485,6 @@ pub(crate) fn monitor_content(store: Store, id: u64) -> View {
     });
     let show_detail = computed(move || inspecting() || selected.with(Option::is_some));
     let split = computed(move || show_detail.get() && store.scoped_width(id) >= 500.);
-    let choosing = computed(move || {
-        !show_detail.get()
-            && store.desktop.monitor_order.with(|detail| match detail {
-                Some(pair) => all_entries.with(|rows| pair.choosing(rows)),
-                None => !visible.with(Vec::is_empty),
-            })
-    });
     let list_y = stored(0f32);
     let list_body = move || {
         let list = element_ref();
@@ -536,9 +522,7 @@ pub(crate) fn monitor_content(store: Store, id: u64) -> View {
                         },
                         move |item, _| {
                             let (entry, host_label, count, multiple) = item.get();
-                            let pick =
-                                super::order::pick(store.desktop, all_entries, &entry, choosing);
-                            render_agent_row(store, entry, host_label, pick, count, multiple)
+                            render_agent_row(store, entry, host_label, count, multiple)
                         },
                     )),
             )

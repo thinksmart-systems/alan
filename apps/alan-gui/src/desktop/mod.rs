@@ -61,7 +61,7 @@ pub(crate) struct Desktop {
     monitor_rules: Signal<island::order::Book>,
     caret: Stored<Option<point::inline::Caret>>,
     pub(crate) point: Signal<Option<point::Picker>>,
-    monitor_order: Signal<Option<island::OrderInspection>>,
+    monitor_order: Signal<Option<island::OrderPanel>>,
     pub monitor_detail: Signal<Option<(String, String)>>,
     monitor_return: Signal<Option<monitor::ReturnTo>>,
     first_census: Stored<bool>,

@@ -4,7 +4,7 @@
 mod bar;
 mod drawer;
 pub(super) mod order;
-pub(super) use order::OrderInspection;
+pub(super) use order::OrderPanel;
 pub(crate) use order::compose::{quick_matches, quick_open};
 mod yield_strip;
 

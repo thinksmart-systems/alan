@@ -71,7 +71,7 @@ pub(super) fn review(
         let current = store
             .desktop
             .monitor_order
-            .with_untracked(|v| v.as_ref() == Some(&snapshot));
+            .with_untracked(|v| v.as_ref().and_then(OrderPanel::inspection) == Some(&snapshot));
         if !current
             || untracked(|| destination(store)).as_ref() != Some(&target)
             || store
