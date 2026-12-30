@@ -43,6 +43,7 @@ impl Command {
             Attach(_) | CopyAttach | Scan => (6, "Hosts & terminals"),
             Stage(_) | Diff(_) | ToggleDesktop | AgentsMonitor | InspectOrder | PersonalMethods
             | Quartermaster | Memory => (7, "View"),
+            RunMethod(..) => (9, "Personal methods"),
             Models | Accounts | Pools | OpenSettings | CheckUpdates | SetTheme(_) | Stop => {
                 (8, "System")
             }

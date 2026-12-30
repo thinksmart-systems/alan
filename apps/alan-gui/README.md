@@ -181,3 +181,21 @@ priority or creation time where supplied. OpenRouter uses the account-filtered
 catalog, newest first, with text and tool support. A listed model may still
 require quota or additional access. **Save & continue** writes the default
 role for new chats without submitting a prompt.
+
+### Use a method as a command
+
+Open **Personal methods…** in Quick Open. Choose **Try command** for all
+projects or the focused project. Inspect the projected rows, proposed
+result and effects on shared definitions, then choose **Apply changes**.
+This saves a command under the entry name on this device. It leaves the
+Monitor and search bindings alone unless they follow a definition you
+also changed. A list method receives the entire selection. A record
+method returns one value per eligible row. Missing evidence prevents the
+preview and the change.
+
+Find **Run** followed by that name in Quick Open. Opening Quick Open
+alone never invokes a saved command. Each run shows a snapshot with scope
+and values. Choose **Edit method…** to change it, ask Alan, try a different
+scope, remove the command or undo the last change. A project command
+stays with the saved project key when focus moves. Scope filters existing
+visible observations. It gives no additional access to work.

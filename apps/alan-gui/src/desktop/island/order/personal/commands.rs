@@ -1,0 +1,170 @@
+//! Saved commands reuse bindings and the same evidence projection. Listing one
+//! never runs user code. Only an explicit selection takes a snapshot.
+use super::*;
+use crate::palette::{Command, Item};
+
+pub(crate) fn method_items(store: Store, out: &mut Vec<Item>) {
+    store.desktop.monitor_rules.with(|book| {
+        for (site, name, project) in book.rules.library.commands() {
+            out.push(Item {
+                label: format!("Run {name}"),
+                hint: format!("Personal method · {}", project.unwrap_or("All projects")),
+                command: Command::RunMethod(site.into(), book.rules.generation),
+            });
+        }
+    })
+}
+
+pub(crate) fn run_method(store: Store, site: &str, generation: u64) {
+    if !store.desktop.monitor_rules.with_untracked(|book| {
+        book.rules.generation == generation && scope(&book.rules.library, site).is_some()
+    }) {
+        store
+            .toast
+            .set(Some(("Method changed. Reopen Quick Open.".into(), false)));
+        return;
+    }
+    store.desktop.method_from.set(Some(Origin {
+        site: site.into(),
+        query: String::new(),
+    }));
+    crate::palette::run(store, &Command::PersonalMethods)
+}
+
+pub(super) fn scope<'a>(lib: &'a Library, site: &str) -> Option<Option<&'a str>> {
+    lib.commands().find(|c| c.0 == site).map(|c| c.2)
+}
+
+pub(super) fn rows(store: Store, lib: &Library, site: &str) -> Option<Vec<Sample>> {
+    let project = scope(lib, site)?;
+    let mut rows = modify::baseline(store);
+    if let Some(key) = project {
+        rows.retain(|row| {
+            row.stream
+                .as_ref()
+                .is_some_and(|(_, project, _)| project == key)
+        });
+    }
+    samples(&rows)
+}
+
+pub(super) fn inputs(rows: &[Sample]) -> String {
+    rows.iter()
+        .enumerate()
+        .map(|(i, r)| format!("{} · {}", i + 1, r.value))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(super) fn result(store: Store, from: Origin, base: std::rc::Rc<Book>) -> View {
+    let lib = &base.rules.library;
+    let Some(p) = lib.resolve(&from.site) else {
+        return view().child(caption("Method unavailable"));
+    };
+    let scope = scope(lib, &from.site).flatten().unwrap_or("All projects");
+    let edit_mode = signal(false);
+    let label = format!("{} · {scope}", p.run);
+    let result = match untracked(|| evaluate(lib, &from.site, rows(store, lib, &from.site))) {
+        Some(Ok((rows, output))) => format!(
+            "{}\n\n{} items\n{}",
+            describe(&output),
+            rows.len(),
+            inputs(&rows)
+        ),
+        Some(Err(e)) => format!("Result unavailable · {e}"),
+        None => "Method unavailable".to_owned(),
+    };
+    view().child(dynamic(move || {
+        if edit_mode.get() {
+            return edit(store, base.clone(), Some(from.clone()));
+        }
+        column()
+            .p(px(16.))
+            .gap(px(9.))
+            .child(
+                row()
+                    .child(small(label.clone()))
+                    .child(view().flex_1())
+                    .child(button_sized("Close", Tone::Plain, BtnSize::Xs, move || {
+                        store.close_palette()
+                    })),
+            )
+            .child(caption("Snapshot at run time. Run again to refresh."))
+            .child(
+                scroll()
+                    .max_h(px(320.))
+                    .child(mono_small(result.clone()).selectable(true)),
+            )
+            .child(button_sized(
+                "Edit method…",
+                Tone::Plain,
+                BtnSize::Sm,
+                move || edit_mode.set(true),
+            ))
+    }))
+}
+
+fn focused_project(store: Store) -> Option<String> {
+    store
+        .with_focused(|i| {
+            i.snap
+                .project_root
+                .as_ref()
+                .map(|root| root.project_key.clone())
+        })
+        .flatten()
+        .filter(|key| !key.is_empty())
+}
+
+pub(super) fn controls(
+    store: Store,
+    base: std::rc::Rc<Book>,
+    source: Signal<String>,
+    built: Signal<Option<(String, Program)>>,
+    review: Signal<Option<Review>>,
+    message: Signal<String>,
+    origin: Option<&Origin>,
+) -> View {
+    let mut bar = row().gap(px(6.));
+    let project = untracked(|| focused_project(store));
+    let query = origin.map(|o| o.query.as_str()).unwrap_or_default();
+    for target in std::iter::once(None).chain(project.map(Some)) {
+        let query = query.to_owned();
+        let base = base.clone();
+        let label = match target.as_deref() {
+            None => "Try command · all projects".to_owned(),
+            Some(key) => format!("Try command · {key}"),
+        };
+        bar = bar.child(button_sized(label, Tone::Plain, BtnSize::Xs, move || {
+            let trial = || {
+                if target.is_some() && target != focused_project(store) {
+                    return Err("Project changed. Reopen Quick Open.");
+                }
+                let p = candidate(source, built)?;
+                let mut lib = base.rules.library.clone();
+                lib.command(p, target.clone())?;
+                if lib == base.rules.library {
+                    return Err("Already saved in Quick Open");
+                }
+                compare(store, (*base).clone(), lib, &query)
+            };
+            preview(untracked(trial), review, message)
+        }));
+    }
+    if let Some(origin) = origin.filter(|f| scope(&base.rules.library, &f.site).is_some()) {
+        let site = origin.site.clone();
+        bar = bar.child(button_sized(
+            "Remove command",
+            Tone::Plain,
+            BtnSize::Xs,
+            move || {
+                let mut lib = base.rules.library.clone();
+                lib.detach(&site);
+                if !save(store, &base, Some(lib)) {
+                    message.set("Reopen to check local changes".into());
+                }
+            },
+        ));
+    }
+    bar
+}
