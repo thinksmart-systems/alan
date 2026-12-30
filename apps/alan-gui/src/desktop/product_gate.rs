@@ -541,6 +541,7 @@ fn inspect_reference_pins_destination_and_the_original_inputs_until_send() {
         let row = |id| crate::agent_bridge::tests::mock_live_instance(id, "/agent/7", "/agent/7");
         store.instances.set(vec![row("first"), row("second")]);
         store.focus.set(Some("first".into()));
+        store.desktop.owner.set(crate::desktop::current(store));
         store.draft.set("Change this rule".into());
         let show = signal(false);
         on_host_event("inspect", move |_| show.set(true));

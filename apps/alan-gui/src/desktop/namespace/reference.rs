@@ -254,14 +254,10 @@ impl Store {
     }
 
     fn append_reference(&self, key: &str, target: Target, reference: String, preview: String) {
-        let current = self.desktop.owner.get_untracked() == target;
-        let draft = if current {
-            self.draft.get_untracked()
-        } else {
-            self.desktop
-                .drafts
-                .with_untracked(|m| m.get(&target).map(|d| d.text.clone()).unwrap_or_default())
-        };
+        let draft = self
+            .desktop
+            .drafts
+            .with_untracked(|m| m.get(&target).map(|d| d.text.clone()).unwrap_or_default());
         if crate::canvas::is_composer_command(&draft) {
             self.toast.set(Some((
                 "Finish the command before adding a file path".into(),

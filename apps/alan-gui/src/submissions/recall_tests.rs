@@ -37,12 +37,18 @@ fn enqueue(store: Store, id: &str, raw: &str, quote: &str) -> String {
 
 #[test]
 fn recall_resolves_the_reviewed_submission_not_an_identical_preview() {
-    let (mut h, store) = AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    let (mut h, store) = AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        crate::desktop::install(store);
+        (view(), store)
+    });
     h.with_agent(move |_| {
         store
             .instances
             .set(vec![mock_live_instance("one", "/agent/2", "/agent/2")]);
         store.focus.set(Some("one".into()));
+    });
+    h.with_agent(move |_| {
         let scope = live_scope_key(store);
         let raw = "Explain\n〔ref 1〕";
         let sent = enqueue(store, "a", raw, "private first quote");

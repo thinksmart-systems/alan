@@ -470,6 +470,9 @@ impl PromptHistory {
 }
 
 pub(crate) fn live_scope_key(store: Store) -> String {
+    if let Some(scope) = store.draft.scope() {
+        return scope;
+    }
     if let Some((key, agent)) = store.with_focused(|i| (i.key().to_owned(), i.agent_path())) {
         format!("agent:{key}:{agent}")
     } else if let Some(p) = store.focused_project() {
@@ -480,15 +483,7 @@ pub(crate) fn live_scope_key(store: Store) -> String {
 }
 
 pub(crate) fn live_scope_key_untracked(store: Store) -> String {
-    if let Some((key, agent)) =
-        store.with_focused_untracked(|i| (i.key().to_owned(), i.agent_path()))
-    {
-        format!("agent:{key}:{agent}")
-    } else if let Some(p) = untracked(|| store.focused_project()) {
-        format!("project:{}", p.project_key)
-    } else {
-        "live:none".to_owned()
-    }
+    untracked(|| live_scope_key(store))
 }
 
 pub(crate) fn target_scope_key(target: &Target) -> String {

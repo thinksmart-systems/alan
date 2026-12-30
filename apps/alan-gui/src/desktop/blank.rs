@@ -187,13 +187,6 @@ impl Store {
         }
     }
 
-    fn take_draft_mounts(&self) -> Vec<crate::model::MountChip> {
-        let mounts = self.mount_chips.get_untracked();
-        if !mounts.is_empty() {
-            self.mount_chips.set(Vec::new());
-        }
-        mounts
-    }
     pub(super) fn draft_placement(&self, env: &Environment) -> Option<WorkstationPlacement> {
         match env {
             Environment::Home(pin) | Environment::Project(_, pin) => *pin,
@@ -297,7 +290,10 @@ impl Store {
         d.blank_text.update(|m| {
             m.insert(id, body);
         });
-        let mounts = self.take_draft_mounts();
+        // A failed launch leaves the original mounts on this tile for retry.
+        let mounts = d
+            .blank_mounts
+            .with_untracked(|m| m.get(&id).cloned().unwrap_or_default());
         self.spawn_project_host_with_placement(
             dir,
             mode,
@@ -343,6 +339,9 @@ impl Store {
             }
             return None;
         };
+        d.blank_mounts.update(|m| {
+            m.remove(&id);
+        });
         let agent_scope = crate::canvas::target_scope_key(&bound_target);
         if self
             .composer_chips
@@ -602,6 +601,7 @@ fn handle_draft_editor_shortcut(store: Store, id: Id, editing: bool, key: &str) 
 }
 
 pub(super) fn render(store: Store, id: Id) -> View {
+    let mounts = store.blank_mount_store(id);
     let d = store.desktop;
     let starting = d
         .board
@@ -802,11 +802,11 @@ pub(super) fn render(store: Store, id: Id) -> View {
                     crate::canvas::style_composer_frame(composer_frame(), is_cmd)
                         .on_file_drop(move |ev: &FileDropEvent| {
                             if !starting {
-                                crate::canvas::handle_dropped_files(store, &ev.uris);
+                                crate::canvas::handle_dropped_files(mounts, &ev.uris);
                             }
                         })
                         .child(crate::canvas::chips_strip(
-                            store,
+                            mounts,
                             move || crate::canvas::draft_scope_key(id),
                             false,
                         ))
@@ -939,7 +939,12 @@ pub(super) fn render(store: Store, id: Id) -> View {
                                         .shift_mod_key("M"),
                                     move || {
                                         if !starting {
-                                            store.open_mount_picker();
+                                            if !active() {
+                                                store.activate(id);
+                                            }
+                                            if active() {
+                                                store.open_mount_picker();
+                                            }
                                         }
                                     },
                                 ))
