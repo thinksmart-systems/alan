@@ -12,6 +12,13 @@
 
 pub mod compositor;
 pub mod display;
+pub mod host;
+#[cfg(target_os = "linux")]
+mod host_dbus;
+pub mod host_linux;
+mod host_parsers;
+#[cfg(test)]
+mod host_tests;
 pub mod niri;
 mod niri_ipc;
 #[cfg(all(test, unix))]
@@ -33,6 +40,21 @@ pub use compositor::{
     SysSecurityDomain, SysWinDomain,
 };
 pub use display::SysDisplayDomain;
+pub use host::{
+    AudioControlCommand, AudioEndpointMeta, AudioNode, AudioStatus, MAX_INHIBITOR_REASON_BYTES,
+    MAX_NET_PROFILE_NAME_BYTES, MAX_POWER_INHIBITORS, NetConnectivity, NetControlCommand, NetNode,
+    NetStatus, PowerBatteryState, PowerControlCommand, PowerInhibitor, PowerNode, PowerProfile,
+    PowerStatus, SysAudioDomain, SysHostBackend, SysNetDomain, SysPowerDomain,
+    sanitize_inhibitor_reason, validate_net_profile_name,
+};
+#[cfg(unix)]
+pub use host_linux::AlanSysHostService;
+pub use host_linux::{
+    LOW_BATTERY_THRESHOLD_PERCENT, LinuxHostBackend, LinuxHostConfig, NmSavedProfileIdentity,
+    ParsedUpowerSnapshot, ParsedWpctlAudio, extract_nm_profile_identity_from_strings,
+    map_nm_connectivity, map_upower_device_state, parse_nm_ssid_bytes, parse_upower_snapshot,
+    parse_wpctl_get_volume, parse_wpctl_status,
+};
 pub use niri::{AlanSysCompositorService, NiriCompositorBackend, NiriCompositorConfig};
 pub use server::{MAX_SYSFS_CTL_BYTES, SysDomainFs, SysDomainTree, SysNodeSpec};
 
@@ -60,6 +82,9 @@ impl SysDomain {
         Self::Clipboard,
         Self::Display,
     ];
+
+    /// All three domains owned by the system-host fault-domain process (`alan-sys-host`).
+    pub const HOST_DOMAINS: [Self; 3] = [Self::Audio, Self::Net, Self::Power];
 
     /// Short domain identifier used in NDJSON `events` and `/mnt/sys/<name>`.
     pub const fn as_str(self) -> &'static str {
@@ -126,8 +151,8 @@ impl SysDomain {
 pub struct SysMountPolicy {
     /// Whether `ctl` files may be opened for writing (`false` enforces `:ro` at `open`).
     pub writable: bool,
-    /// Whether shell-only privileged `ctl` verbs (`set-privacy`, `overlay-show`, `overlay-hide`)
-    /// are authorized on this mount.
+    /// Whether shell-only privileged `ctl` verbs (`set-privacy`, `overlay-show`, `overlay-hide`,
+    /// `lock`, `suspend`) are authorized on this mount.
     pub privileged_shell: bool,
     /// Whether sensitive reads (`snapshot.png`, `clipboard/{text,primary}`) are permitted while
     /// `secure_input == SecureInputState::Unverifiable` (explicit non-persistent session opt-in).
