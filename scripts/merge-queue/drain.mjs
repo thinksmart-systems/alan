@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_GATE_CMD,
   DEFAULT_MAIN_BRANCH,
@@ -11,6 +12,7 @@ import {
   MAX_BATCH_SIZE,
   MAX_PUSH_RETRIES,
   assertSafeGitName,
+  classifyChangedPaths,
   cleanGitEnv,
   commitParents,
   fetchRemoteMain,
@@ -28,6 +30,7 @@ import {
 import { defaultStateDir, loadQueueState, saveQueueState, withQueueLock } from './state.mjs';
 
 const MAX_FAILURE_SUMMARY_CHARS = 4000;
+const BUNDLED_LAYER_B_SCRIPT = fileURLToPath(new URL('./layer_b.mjs', import.meta.url));
 
 export function selectNextBatch(queuedItems) {
   if (!queuedItems.length) return [];
@@ -238,15 +241,65 @@ function buildGateEnv(ctx, baseSha, candidateSha, items) {
   return env;
 }
 
+function classifyItemAgainstBase(repoRoot, baseSha, item) {
+  const existsRes = runGit(
+    repoRoot,
+    ['rev-parse', '--verify', '--end-of-options', `${item.sha}^{commit}`],
+    { allowFail: true },
+  );
+  if (!existsRes.ok) return item.classification;
+  const commits = resolveUnappliedCommits(repoRoot, baseSha, item);
+  if (commits.length === 0) return item.classification;
+  const files = [];
+  for (const commitSha of commits) {
+    const out = runGit(
+      repoRoot,
+      [
+        'diff-tree',
+        '--no-commit-id',
+        '--name-only',
+        '-r',
+        '-z',
+        '--no-renames',
+        '--root',
+        '-m',
+        '--first-parent',
+        commitSha,
+      ],
+      { allowFail: true },
+    ).stdout;
+    files.push(...out.split('\0').filter(Boolean));
+  }
+  const classified = classifyChangedPaths(files);
+  return {
+    is_core: classified.is_core,
+    batch_limit: classified.batch_limit,
+    core_paths: classified.core_paths,
+    changed_files: classified.changed_files,
+  };
+}
+
 function runGateCommand(ctx, baseSha, candidateSha, items) {
   const env = buildGateEnv(ctx, baseSha, candidateSha, items);
   const start = performance.now();
-  const result = spawnSync('sh', ['-c', ctx.gateCmd], {
-    cwd: ctx.worktreeDir,
-    env,
-    encoding: 'utf8',
-    maxBuffer: 64 * 1024 ** 2,
-  });
+  let result;
+  if (ctx.gateCmd === DEFAULT_GATE_CMD) {
+    const candidateLayerB = path.join(ctx.worktreeDir, 'scripts', 'merge-queue', 'layer_b.mjs');
+    const scriptPath = fs.existsSync(candidateLayerB) ? candidateLayerB : BUNDLED_LAYER_B_SCRIPT;
+    result = spawnSync(process.execPath, [scriptPath], {
+      cwd: ctx.worktreeDir,
+      env,
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 ** 2,
+    });
+  } else {
+    result = spawnSync('sh', ['-c', ctx.gateCmd], {
+      cwd: ctx.worktreeDir,
+      env,
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 ** 2,
+    });
+  }
   const durationMs = Math.round(performance.now() - start);
   if (result.error) {
     return {
@@ -535,6 +588,12 @@ export function drainQueue({
         const queued = state.items.filter((item) => item.status === 'queued');
         if (queued.length === 0) break;
         if (!dryRun) currentBaseSha = fetchRemoteMain(repoRoot, remote, mainBranch);
+
+        // Recompute classification against the exact commits drain will replay onto currentBaseSha
+        // so enqueuing with a newer unlanded --base can never bypass core-path solo isolation.
+        for (const item of queued) {
+          item.classification = classifyItemAgainstBase(repoRoot, currentBaseSha, item);
+        }
 
         const batch = selectNextBatch(queued);
         const batchStartGateRuns = ctx.gateRuns;

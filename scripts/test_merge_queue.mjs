@@ -23,6 +23,7 @@ import {
   createBranchCommit,
   createRepoFixture,
   git,
+  installLayerBStubsOnMain,
   installPushRecorderHook,
   runCli,
   writeFileRel,
@@ -386,6 +387,123 @@ test('core change (crates/kernel/...) automatically isolates as solo batch even 
       [1, false],
     ],
   );
+
+  // Enqueuing a stack [kernelCommit -> docsCommit] with --base <kernelCommit> and full receipt
+  // must STILL reclassify against fetched origin/main before batching and run solo!
+  const fxStack = createRepoFixture(t);
+  const kernelAncSha = createBranchCommit(
+    fxStack.work,
+    'feat/stack-core',
+    { 'crates/kernel/src/core_guard.rs': 'pub fn guard() {}\n' },
+    'unlanded kernel ancestor',
+  );
+  const docsTipSha = appendBranchCommit(
+    fxStack.work,
+    'feat/stack-core',
+    { 'docs/stack.md': 'docs tip\n' },
+    'docs on top of kernel',
+  );
+  const trailingNcSha = createBranchCommit(
+    fxStack.work,
+    'feat/trailing-nc',
+    { 'docs/trailing.md': 'trailing\n' },
+    'trailing non-core',
+  );
+  enqueueItem({
+    repo: fxStack.work,
+    stateDir: fxStack.stateDir,
+    branch: 'feat/stack-core',
+    baseRef: kernelAncSha,
+    receiptPath: writeReceipt(fxStack.receiptsDir, 'stack', docsTipSha, fxStack.initialMainSha),
+  });
+  enqueueItem({
+    repo: fxStack.work,
+    stateDir: fxStack.stateDir,
+    branch: 'feat/trailing-nc',
+    receiptPath: writeReceipt(fxStack.receiptsDir, 'trailing', trailingNcSha, fxStack.initialMainSha),
+  });
+  const stackRes = drainQueue({ repo: fxStack.work, stateDir: fxStack.stateDir, gateCmd: 'true' });
+  assert.deepEqual(
+    stackRes.batches.map((b) => [b.batch_size, b.is_core]),
+    [
+      [1, true],
+      [1, false],
+    ],
+  );
+});
+
+test('default Layer B gate runs quality, verify-changed, diff-mutants, e2e, and core-only abba-bench fail-closed', (t) => {
+  const fx = createRepoFixture(t);
+  const stageLog = path.join(fx.base, 'layer-b-stages.jsonl');
+  const baseAfterStubs = installLayerBStubsOnMain(fx.work, stageLog);
+
+  const ncSha = createBranchCommit(fx.work, 'feat/lb-nc', { 'docs/lb.md': 'nc\n' }, 'non-core');
+  const coreSha = createBranchCommit(
+    fx.work,
+    'feat/lb-core',
+    { 'crates/kernel/src/lb.rs': 'pub fn lb() {}\n' },
+    'core',
+  );
+  enqueueItem({
+    repo: fx.work,
+    stateDir: fx.stateDir,
+    branch: 'feat/lb-nc',
+    receiptPath: writeReceipt(fx.receiptsDir, 'lb-nc', ncSha, baseAfterStubs),
+  });
+  enqueueItem({
+    repo: fx.work,
+    stateDir: fx.stateDir,
+    branch: 'feat/lb-core',
+    receiptPath: writeReceipt(fx.receiptsDir, 'lb-core', coreSha, baseAfterStubs),
+  });
+
+  const saved = {
+    base: process.env.ALAN_MQ_ABBA_BASE_CMD,
+    head: process.env.ALAN_MQ_ABBA_HEAD_CMD,
+    failAbba: process.env.TEST_FAIL_ABBA,
+    failMutants: process.env.TEST_FAIL_MUTANTS,
+  };
+  process.env.ALAN_MQ_ABBA_BASE_CMD = 'true';
+  process.env.ALAN_MQ_ABBA_HEAD_CMD = 'true';
+  try {
+    // 1. Non-core runs stages 1-3 (no abba-bench); core runs all 4 stages and bounces when abba-bench fails.
+    process.env.TEST_FAIL_ABBA = '1';
+    const res = drainQueue({ repo: fx.work, stateDir: fx.stateDir });
+    assert.deepEqual(res.landed.map((i) => i.branch), ['feat/lb-nc']);
+    assert.deepEqual(res.bounced.map((i) => [i.branch, i.bounce_reason]), [['feat/lb-core', 'gate_failed']]);
+    assert.match(res.bounced[0].failure_summary, /abba-bench/);
+
+    const entries = fs.readFileSync(stageLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.deepEqual(entries.slice(0, 4).map((e) => e.stage), ['quality', 'verify-changed', 'diff-mutants', 'golden-e2e']);
+    assert.deepEqual(entries.slice(4).map((e) => e.stage), ['quality', 'verify-changed', 'diff-mutants', 'golden-e2e', 'abba-bench']);
+
+    // 2. Surviving mutant in diff-mutants fails closed before golden-e2e/push.
+    delete process.env.TEST_FAIL_ABBA;
+    process.env.TEST_FAIL_MUTANTS = '1';
+    git(fx.work, 'fetch', '-q', 'origin', 'main');
+    const mainNow = git(fx.bare, 'rev-parse', 'refs/heads/main');
+    const mutSha = createBranchCommit(fx.work, 'feat/lb-mut', { 'docs/mut.md': 'm\n' }, 'mutant test');
+    enqueueItem({
+      repo: fx.work,
+      stateDir: fx.stateDir,
+      branch: 'feat/lb-mut',
+      receiptPath: writeReceipt(fx.receiptsDir, 'lb-mut', mutSha, mainNow),
+    });
+    const mutRes = drainQueue({ repo: fx.work, stateDir: fx.stateDir });
+    assert.deepEqual(mutRes.bounced.map((i) => [i.branch, i.bounce_reason]), [['feat/lb-mut', 'gate_failed']]);
+    assert.match(mutRes.bounced[0].failure_summary, /diff-mutants/);
+    assert.equal(git(fx.bare, 'rev-parse', 'refs/heads/main'), mainNow);
+  } finally {
+    for (const [k, v] of [
+      ['ALAN_MQ_ABBA_BASE_CMD', saved.base],
+      ['ALAN_MQ_ABBA_HEAD_CMD', saved.head],
+      ['TEST_FAIL_ABBA', saved.failAbba],
+      ['TEST_FAIL_MUTANTS', saved.failMutants],
+    ]) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
 });
 
 test('faulty commit in 3-commit batch triggers fail-closed O(log N) bisect and origin/main never sees faulty commit', (t) => {
@@ -622,35 +740,14 @@ test('refresh-dev-cmd runs after real landing and NOT on failure or dry-run', (t
   const shaGood = createBranchCommit(fx.work, 'feat/good', { 'docs/good.md': 'good\n' }, 'good');
   const shaBad = createBranchCommit(fx.work, 'feat/bad', { 'docs/bad.md': 'bad\n' }, 'bad');
 
-  enqueueItem({
-    repo: fx.work,
-    stateDir: fx.stateDir,
-    branch: 'feat/bad',
-    receiptPath: writeReceipt(fx.receiptsDir, 'bad', shaBad, fx.initialMainSha),
-  });
-  const failRes = drainQueue({
-    repo: fx.work,
-    stateDir: fx.stateDir,
-    gateCmd: 'exit 1',
-    refreshDevCmd: refreshCmd,
-  });
+  enqueueItem({ repo: fx.work, stateDir: fx.stateDir, branch: 'feat/bad', receiptPath: writeReceipt(fx.receiptsDir, 'bad', shaBad, fx.initialMainSha) });
+  const failRes = drainQueue({ repo: fx.work, stateDir: fx.stateDir, gateCmd: 'exit 1', refreshDevCmd: refreshCmd });
   assert.equal(failRes.bounced.length, 1);
   assert.equal(failRes.refresh_dev.invoked, false);
   assert.equal(fs.existsSync(refreshLog), false);
 
-  enqueueItem({
-    repo: fx.work,
-    stateDir: fx.stateDir,
-    branch: 'feat/good',
-    receiptPath: writeReceipt(fx.receiptsDir, 'good', shaGood, fx.initialMainSha),
-  });
-  const dryRes = drainQueue({
-    repo: fx.work,
-    stateDir: fx.stateDir,
-    gateCmd: 'true',
-    refreshDevCmd: refreshCmd,
-    dryRun: true,
-  });
+  enqueueItem({ repo: fx.work, stateDir: fx.stateDir, branch: 'feat/good', receiptPath: writeReceipt(fx.receiptsDir, 'good', shaGood, fx.initialMainSha) });
+  const dryRes = drainQueue({ repo: fx.work, stateDir: fx.stateDir, gateCmd: 'true', refreshDevCmd: refreshCmd, dryRun: true });
   assert.equal(dryRes.dry_run, true);
   assert.equal(dryRes.landed.length, 1);
   assert.equal(dryRes.refresh_dev.invoked, false);
@@ -658,12 +755,7 @@ test('refresh-dev-cmd runs after real landing and NOT on failure or dry-run', (t
   assert.equal(git(fx.bare, 'rev-parse', 'refs/heads/main'), fx.initialMainSha);
   assert.equal(getQueueStatus({ repo: fx.work, stateDir: fx.stateDir }).counts.queued, 1);
 
-  const liveRes = drainQueue({
-    repo: fx.work,
-    stateDir: fx.stateDir,
-    gateCmd: 'true',
-    refreshDevCmd: refreshCmd,
-  });
+  const liveRes = drainQueue({ repo: fx.work, stateDir: fx.stateDir, gateCmd: 'true', refreshDevCmd: refreshCmd });
   assert.equal(liveRes.landed.length, 1);
   assert.equal(liveRes.refresh_dev.invoked, true);
   assert.equal(liveRes.refresh_dev.ok, true);
@@ -731,17 +823,7 @@ test('concurrent lock contention fails closed cleanly and stale-PID locks recove
 
   assert.throws(() => acquireQueueLock(fx.stateDir, 'contender'), QueueLockError);
 
-  const enqCli = runCli([
-    'enqueue',
-    '--repo',
-    fx.work,
-    '--state-dir',
-    fx.stateDir,
-    '--branch',
-    'feat/lock',
-    '--receipt',
-    receiptPath,
-  ]);
+  const enqCli = runCli(['enqueue', '--repo', fx.work, '--state-dir', fx.stateDir, '--branch', 'feat/lock', '--receipt', receiptPath]);
   assert.notEqual(enqCli.status, 0);
   assert.match(enqCli.stderr, /already held/);
 
@@ -758,40 +840,14 @@ test('concurrent lock contention fails closed cleanly and stale-PID locks recove
   fs.mkdirSync(fx.stateDir, { recursive: true });
   fs.writeFileSync(
     path.join(fx.stateDir, 'queue.lock'),
-    JSON.stringify({
-      pid: deadPid,
-      hostname: os.hostname(),
-      token: 'stale-token',
-      command: 'crashed-drain',
-      acquired_at: new Date().toISOString(),
-    }) + '\n',
+    JSON.stringify({ pid: deadPid, hostname: os.hostname(), token: 'stale-token', command: 'crashed-drain', acquired_at: new Date().toISOString() }) + '\n',
   );
 
-  const recoveredEnq = runCli([
-    'enqueue',
-    '--repo',
-    fx.work,
-    '--state-dir',
-    fx.stateDir,
-    '--branch',
-    'feat/lock',
-    '--receipt',
-    receiptPath,
-    '--json',
-  ]);
+  const recoveredEnq = runCli(['enqueue', '--repo', fx.work, '--state-dir', fx.stateDir, '--branch', 'feat/lock', '--receipt', receiptPath, '--json']);
   assert.equal(recoveredEnq.status, 0, recoveredEnq.stderr);
   assert.equal(JSON.parse(recoveredEnq.stdout).action, 'enqueued');
 
-  const drainCli = runCli([
-    'drain',
-    '--repo',
-    fx.work,
-    '--state-dir',
-    fx.stateDir,
-    '--gate-cmd',
-    'true',
-    '--json',
-  ]);
+  const drainCli = runCli(['drain', '--repo', fx.work, '--state-dir', fx.stateDir, '--gate-cmd', 'true', '--json']);
   assert.equal(drainCli.status, 0, drainCli.stderr);
   assert.equal(JSON.parse(drainCli.stdout).landed.length, 1);
 

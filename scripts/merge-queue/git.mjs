@@ -8,8 +8,7 @@ export const MAX_BATCH_SIZE = 3;
 export const DEFAULT_REMOTE = 'origin';
 export const DEFAULT_MAIN_BRANCH = 'main';
 export const MAX_PUSH_RETRIES = 3;
-export const DEFAULT_GATE_CMD =
-  'just quality && node scripts/verify-changed.mjs --skip-static --base "$ALAN_MQ_BASE_SHA"';
+export const DEFAULT_GATE_CMD = 'node scripts/merge-queue/layer_b.mjs';
 
 export const CORE_PATH_PREFIXES = Object.freeze([
   'crates/kernel/',

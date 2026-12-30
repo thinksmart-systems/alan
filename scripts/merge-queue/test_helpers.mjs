@@ -114,3 +114,25 @@ export function installPushRecorderHook(bare, logFile) {
     { mode: 0o755 },
   );
 }
+
+export function installLayerBStubsOnMain(work, stageLog) {
+  const logStub = (name, failEnv = null) =>
+    `#!/usr/bin/env node\nimport fs from 'node:fs';\n` +
+    `fs.appendFileSync(${JSON.stringify(stageLog)}, JSON.stringify({ stage: ${JSON.stringify(name)}, argv: process.argv.slice(2), base: process.env.ALAN_MQ_BASE_SHA, candidate: process.env.ALAN_MQ_CANDIDATE_SHA, isCore: process.env.ALAN_MQ_IS_CORE }) + '\\n');\n` +
+    (failEnv ? `if (process.env.${failEnv} === '1') { console.error('${name} forced fail'); process.exit(1); }\n` : '');
+  git(work, 'checkout', '-q', 'main');
+  writeFileRel(
+    work,
+    'scripts/check-quality.sh',
+    `#!/bin/sh\nnode -e 'require("node:fs").appendFileSync(${JSON.stringify(stageLog)}, JSON.stringify({stage:"quality"})+"\\n")'\n`,
+  );
+  fs.chmodSync(path.join(work, 'scripts/check-quality.sh'), 0o755);
+  writeFileRel(work, 'scripts/verify-changed.mjs', logStub('verify-changed'));
+  writeFileRel(work, 'scripts/diff-mutants.mjs', logStub('diff-mutants', 'TEST_FAIL_MUTANTS'));
+  writeFileRel(work, 'scripts/run-golden-e2e.mjs', logStub('golden-e2e'));
+  writeFileRel(work, 'scripts/abba-bench.mjs', logStub('abba-bench', 'TEST_FAIL_ABBA'));
+  git(work, 'add', '.');
+  git(work, 'commit', '-qm', 'add layer-b gate stubs');
+  git(work, 'push', '-q', 'origin', 'main');
+  return git(work, 'rev-parse', 'HEAD');
+}
