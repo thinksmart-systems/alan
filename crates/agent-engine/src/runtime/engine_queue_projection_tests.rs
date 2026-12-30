@@ -147,6 +147,37 @@ async fn admission_failure_never_publishes_accepted_receipt() {
 }
 
 #[tokio::test]
+async fn idle_queue_retries_failed_publication_then_stops_appending_events() {
+    use crate::runtime::queue_publication::{initialize, observe, publish};
+
+    let ns = alan_kernel::LiveNamespace::new(alan_kernel::Namespace::new());
+    let env = NamespaceRuntimeEnvironment::new(
+        InProcessTransport::new(Arc::new(alan_kernel::MountFs::from_live_namespace(
+            ns.clone(),
+        ))),
+        "/agent/1",
+        "default",
+    );
+    let queue = Arc::new(Mutex::new(Default::default()));
+    // The first write fails while AgentFS is unavailable. A retry must still
+    // publish the unknown queue, even though its revision is zero.
+    assert!(initialize(&queue, env.agent_files()).await.is_err());
+    ns.mount(
+        "/agent/1",
+        InProcessTransport::new(Arc::new(alan_agentfs::AgentFs::new())),
+        alan_kernel::Access::ReadWrite,
+    );
+    publish(&queue).await.unwrap();
+    let shell = alan_shell::Shell::new(env.root_transport());
+    let events = shell.cat("/agent/1/events").await.unwrap();
+    assert_eq!(events, b"ui:queue\n");
+    for _ in 0..16 {
+        observe(&queue).await;
+    }
+    assert_eq!(shell.cat("/agent/1/events").await.unwrap(), events);
+}
+
+#[tokio::test]
 async fn accepted_queue_lifecycle_is_serialized_and_not_activity() {
     let temp = TempDir::new().unwrap();
     let mut machine = AgentMachine::new_with_recorder_in_dir("/agent/1", "test", temp.path())
@@ -185,6 +216,7 @@ async fn accepted_queue_lifecycle_is_serialized_and_not_activity() {
     machine.admit_input(&second).await.unwrap();
     let admitted = read(&shell).await;
     assert!(admitted.known && admitted.is_valid());
+    assert_eq!(admitted.revision, 2);
     assert!(admitted.pending_submission_ids.contains(&first.id));
     assert!(admitted.pending_submission_ids.contains(&second.id));
     let mut queues = RuntimeSubmissionQueues::new(queue.clone());
