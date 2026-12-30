@@ -396,8 +396,12 @@ fn project_mounts_section(store: Store) -> View {
                         if chrome.supports_namespace_reify {
                             let finder_label =
                                 move || chrome.mount_action_label(mounted().is_some());
-                            let finder_btn = if let Some(parts) =
-                                use_part::<ButtonParts>(ids::INSPECTOR_FINDER_MOUNT)
+                            let finder_btn = if let Some(parts) = store
+                                .desktop
+                                .reading_tile
+                                .is_none()
+                                .then(|| use_part::<ButtonParts>(ids::INSPECTOR_FINDER_MOUNT))
+                                .flatten()
                             {
                                 parts.bind_trigger_with_presence(button_sized_view(
                                     finder_label,

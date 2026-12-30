@@ -91,9 +91,24 @@ pub(super) fn controls(
     command: impl Fn() -> bool + Copy + 'static,
     frame: nsh_core::element::ElementRef,
 ) -> View {
-    let submit = use_part::<ButtonParts>(ids::COMPOSER_SUBMIT);
-    let steer = use_part::<ButtonParts>(ids::COMPOSER_STEER);
-    let interrupt = use_part::<ButtonParts>(ids::COMPOSER_INTERRUPT);
+    let submit = store
+        .desktop
+        .reading_tile
+        .is_none()
+        .then(|| use_part::<ButtonParts>(ids::COMPOSER_SUBMIT))
+        .flatten();
+    let steer = store
+        .desktop
+        .reading_tile
+        .is_none()
+        .then(|| use_part::<ButtonParts>(ids::COMPOSER_STEER))
+        .flatten();
+    let interrupt = store
+        .desktop
+        .reading_tile
+        .is_none()
+        .then(|| use_part::<ButtonParts>(ids::COMPOSER_INTERRUPT))
+        .flatten();
     let current = computed(move || {
         let scope = chips::live_scope_key(store);
         let has_chips = store.composer_chips.with(|c| c.has_any(&scope));
@@ -173,6 +188,18 @@ fn split_send(
     steer: &Option<ButtonParts>,
     interrupt: &Option<ButtonParts>,
 ) -> View {
+    if store.desktop.reading_tile.is_some() {
+        return row()
+            .w(px(32. + STOP_SIZE))
+            .h(px(28.))
+            .rounded(px(R_SM))
+            .bg(tactile::primary_grad_to)
+            .child(send_arrow(|| hex(0xffffff)))
+            .child(symbol(
+                include_str!("../../assets/iconmcp/chevron-down.path"),
+                || hex(0xffffff),
+            ));
+    }
     let open = signal(false);
     let parts = use_popover_parts(
         PopoverPartsConfig::from_signal(ids::COMPOSER_SEND_POPOVER, "More actions", open)

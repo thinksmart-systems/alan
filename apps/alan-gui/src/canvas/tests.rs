@@ -377,7 +377,7 @@ fn composer_posture_popover_uses_popover_parts_toggle_and_close() {
 
     let (mut harness, _store) = AgentCoreHarness::mount_with(|| {
         let store = Store::new();
-        let v = dock(store);
+        let v = dock(store, None);
         (v, store)
     });
 
@@ -404,7 +404,7 @@ fn composer_slash_popover_escape_dismisses_without_interrupting_and_optimistic_m
 
     let (mut harness, store) = AgentCoreHarness::mount_with(|| {
         let store = Store::new();
-        let v = dock(store);
+        let v = dock(store, None);
         (v, store)
     });
 

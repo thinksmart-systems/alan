@@ -81,7 +81,7 @@ fn observe_update_transfer() -> anyhow::Result<()> {
     }
 }
 
-fn panel_text(h: &mut nsh_ui_sdk::AgentCoreHarness, panel: ElementRef) -> String {
+pub(super) fn panel_text(h: &mut nsh_ui_sdk::AgentCoreHarness, panel: ElementRef) -> String {
     let text = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
     let output = text.clone();
     h.with_agent(move |_| {

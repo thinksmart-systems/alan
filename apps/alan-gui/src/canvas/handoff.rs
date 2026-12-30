@@ -552,7 +552,7 @@ pub(super) fn handoff_receipt(store: Store) -> View {
                     },
                 ));
             }
-            let open_editor_btn = if let Some(ed) = use_part::<ButtonParts>(ids::STAGE_OPEN_EDITOR)
+            let open_editor_btn = if let Some(ed) = store.desktop.reading_tile.is_none().then(||use_part::<ButtonParts>(ids::STAGE_OPEN_EDITOR)).flatten()
             {
                 ed.bind_trigger(button_sized_view("Open ↗", Tone::Quiet, BtnSize::Xs))
             } else {

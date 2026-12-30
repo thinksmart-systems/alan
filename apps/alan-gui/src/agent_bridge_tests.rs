@@ -957,3 +957,15 @@ pub(crate) fn mock_live_instance(key: &str, agent: &str, root: &str) -> crate::s
 
 #[path = "agent_bridge_tests_extra.rs"]
 mod extra;
+
+#[test]
+fn focus_link_does_not_report_a_new_attachment_for_another_live_process() {
+    let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    h.with_agent(move |_| {
+        let mut host = mock_live_instance("boot", "/agent/8", "/agent/8");
+        host.snap.child_issue = Some(crate::client::ChildIssue::Exited);
+        host.select_agent("/agent/9".into());
+        assert!(!host.snap_current());
+        assert_eq!(super::focus_link(store, Some(&host)), "live");
+    });
+}

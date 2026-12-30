@@ -1,10 +1,9 @@
 use super::{Target, instance, layout::Id, namespace};
 use crate::{
     agent_bridge::ids,
-    canvas,
     components::*,
     model::Role,
-    state::{Link, StageTab, Store, preview},
+    state::{StageTab, Store, preview},
 };
 use nsh_core::{
     element::{PanEvent, ScrollEvent},
@@ -48,15 +47,6 @@ fn scroll_edge_overlay(
             })
         },
     )
-}
-fn action(label: impl IntoReactive<SharedString>, f: impl Fn() + 'static) -> View {
-    view()
-        .cursor_pointer()
-        .hover(|s| s.bg(ink::select()))
-        .px(px(4.))
-        .py(px(5.))
-        .on_press(f)
-        .child(body(label))
 }
 fn project(store: Store, target: &Target) -> String {
     match target {
@@ -152,13 +142,20 @@ pub(super) fn description(store: Store, t: &Target) -> String {
         .filter(|i| i.project_name.is_some())
         .map(|i| i.candidate.short_id())
         .unwrap_or_default();
-    format!(
+    let mut label = format!(
         "{}   ·   {}   {}   {}",
         topic(store, t),
         project(store, t),
         path(store, t),
         boot
-    )
+    );
+    if matches!(t, Target::Agent(..)) {
+        let status = store.desktop.frame_status(store, t);
+        if !status.is_empty() {
+            label.push_str(&format!("   ·   {status}"));
+        }
+    }
+    label
 }
 pub(super) fn target(store: Store, id: Id) -> Target {
     store
@@ -397,7 +394,7 @@ fn tag(store: Store, id: Id) -> View {
                 ("Context", StageTab::Context),
                 ("Usage", StageTab::Usage),
             ] {
-                let selected = move || owns_canvas(store, id) && store.stage_tab.get() == tab;
+                let selected = move || super::presentation::stage(store, &target(store, id)) == tab;
                 stage_tabs = stage_tabs.child(tag_tab(label, selected, move || {
                     store.activate_tab(id, tab);
                     if tab == StageTab::Context
@@ -565,81 +562,7 @@ fn tile(store: Store, id: Id, drag: Stored<Option<super::layout::Resize>>) -> Vi
         if let Target::Agent(boot, _) = target(store, id) {
             content = content.child(crate::session_restore::render_restore_notice(store, boot));
         }
-        let connecting = move || super::launch::connecting(store, id);
-        let editing = move || {
-            owns_canvas(store, id)
-                && !store
-                    .with_focused(|i| i.link == Link::Live && !i.snap_current())
-                    .unwrap_or(false)
-        };
-        let issue = move || {
-            store
-                .focused()
-                .filter(|i| i.link == Link::Live && i.snap_current() && owns_canvas(store, id))
-                .and_then(|i| i.snap.child_issue)
-        };
-        let results = move || store.desktop.results_for(store, id);
-        let saved = d
-            .board
-            .with_untracked(|b| b.tile(id).map(|t| t.reading.clone()))
-            .unwrap_or_default();
-        let reading_position = signal(saved.get());
-        effect(move || saved.set(reading_position.get()));
-        content = content
-            .on_press(move || store.activate_at_pointer(id))
-            .child(when(
-                move || owns_canvas(store, id) && !results().is_empty(),
-                move || {
-                    scroll()
-                        .h(move || px((results().len().min(2) * 21 + 6) as f32))
-                        .child(mono_small(move || results().join("\n")))
-                },
-            ))
-            .child(when(
-                move || editing() && !connecting() && issue().is_none(),
-                move || canvas::render(store, reading_position),
-            ))
-            .child(when(
-                move || issue().is_some(),
-                move || {
-                    column()
-                        .p(px(20.))
-                        .gap(px(8.))
-                        .child(body(move || match issue() {
-                            Some(crate::client::ChildIssue::Exited) => "This Agent has exited.",
-                            _ => "Agent unavailable. Waiting for its Tape…",
-                        }))
-                        .child(action("Open Root", move || {
-                            if let Some(i) = store.focused()
-                                && issue().is_some()
-                            {
-                                store.open_agent(i.key().to_owned(), i.snap.root_agent, false);
-                            }
-                        }))
-                },
-            ))
-            .child(when(connecting, move || super::launch::render(store, id)))
-            .child(when(
-                move || !editing() && !connecting(),
-                move || {
-                    let tile_target = move || target(store, id);
-                    canvas::sibling_view(
-                        move |text| d.composer_height(text, Some(id)),
-                        reading_position.get_untracked(),
-                        move || agent_messages(store, &tile_target()),
-                        move || d.inactive_status(store, &tile_target()),
-                        move || {
-                            store.desktop.drafts.with(|m| {
-                                m.get(&tile_target())
-                                    .map(|d| d.text.clone())
-                                    .unwrap_or_default()
-                            })
-                        },
-                        move || d.streaming(&tile_target()),
-                        move || store.activate_at_pointer(id),
-                    )
-                },
-            ));
+        content = super::presentation::agent_tile(store, id, content);
     }
     column()
         .relative()

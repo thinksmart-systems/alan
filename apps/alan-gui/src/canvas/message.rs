@@ -93,7 +93,7 @@ pub(super) fn turn_status_line(store: Store) -> View {
                         }
                     }
                     AgentPhase::Thinking => {
-                        if i.link != Link::Live || !i.snap_current() {
+                        if i.link == Link::Attaching {
                             Some("Connecting…".into())
                         } else if running_children > 0 {
                             Some(if running_children == 1 {

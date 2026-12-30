@@ -196,7 +196,7 @@ impl Desktop {
                 .unwrap_or_default()
         })
     }
-    pub(super) fn inactive_status(&self, store: Store, target: &Target) -> String {
+    pub(super) fn frame_status(&self, store: Store, target: &Target) -> String {
         if let Some(snap) = self
             .frames
             .with(|records| records.get(target)?.snap.clone())
@@ -266,7 +266,7 @@ mod tests {
             });
             assert!(store.respond(&shown, "approve"));
             assert!(matches!(rx.try_recv(), Ok(Intent::Respond { .. })));
-            let status = || store.desktop.inactive_status(store, &a);
+            let status = || store.desktop.frame_status(store, &a);
             assert_eq!(status(), "needs you");
             store.desktop.frames.update(|frames| {
                 let old = frames.get_mut(&a).unwrap().snap.as_mut().unwrap();

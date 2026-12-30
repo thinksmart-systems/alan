@@ -1,8 +1,15 @@
 use super::*;
+mod form;
+use form::form;
 
 /// Unified activity shelf + composer, docked at the bottom of the reading column.
-pub(super) fn dock(store: Store) -> View {
-    reading(column().gap(px(0.0)).pb(px(4.)).child(composer(store)))
+pub(crate) fn dock(store: Store, display: Option<Store>) -> View {
+    reading(
+        column()
+            .gap(px(0.0))
+            .pb(px(4.))
+            .child(composer(store, display)),
+    )
 }
 
 pub(super) const SLASH_COMMANDS: &[(&str, &str, &str, &str)] = &[
@@ -451,7 +458,41 @@ fn bind_popover_nav_keys(
     });
 }
 
-pub(crate) fn composer(store: Store) -> View {
+fn draft_field(
+    store: Store,
+    running: impl Fn() -> bool + Copy + 'static,
+) -> nsh_core::element::Input {
+    input()
+        .multiline(true)
+        .h(move || {
+            store.draft.with(|text| {
+                store
+                    .desktop
+                    .composer_height(text, store.desktop.reading_tile)
+            })
+        })
+        .font_family(move || draft_font(&store.draft.get()))
+        .text_size(px(ts::READING))
+        .placeholder(move || {
+            if running() {
+                "Message Alan…"
+            } else {
+                "Ask Alan, or type / for actions…"
+            }
+        })
+        .caret_color(ink::accent())
+        .value(move || store.draft.get())
+}
+
+pub(crate) fn composer(store: Store, display: Option<Store>) -> View {
+    if store.desktop.reading_tile.is_some() {
+        let running = move || {
+            store
+                .with_focused(|i| i.snap.activity == Activity::Running)
+                .unwrap_or(false)
+        };
+        return form(store, None, element_ref(), draft_field(store, running));
+    }
     let draft_parts = use_part::<InputParts>(ids::COMPOSER_DRAFT);
     let input_ref = draft_parts
         .as_ref()
@@ -476,10 +517,9 @@ pub(crate) fn composer(store: Store) -> View {
 
     let running = computed(move || {
         store
-            .with_focused(|i| i.snap.activity == Activity::Running)
+            .with_focused(|i| i.snap_current() && i.snap.activity == Activity::Running)
             .unwrap_or(false)
     });
-    let is_cmd = move || store.draft.with(|s| s.trim_start().starts_with('!'));
 
     on_key_with(
         "mod+enter",
@@ -498,7 +538,6 @@ pub(crate) fn composer(store: Store) -> View {
 
     // Escape cascade is unified globally through `AgentLayerStack` (`crate::handle_escape`).
     // Global `Tab` is deliberately NOT hijacked for mount RO/RW toggling; users click the explicit badge.
-    let chips_row = chips::chips_strip(store, move || chips::live_scope_key(store), true);
 
     let slash_dismissed_for: Signal<Option<String>> = signal(None);
     let mention_dismissed_for: Signal<Option<String>> = signal(None);
@@ -636,7 +675,8 @@ pub(crate) fn composer(store: Store) -> View {
                 .flatten()
                 .or_else(|| store.focused_project().map(|p| p.canonical_root_path));
             let grants = store
-                .with_focused(|i| i.snap.grants.clone())
+                .with_focused(|i| i.snap_current().then(|| i.snap.grants.clone()))
+                .flatten()
                 .unwrap_or_default();
             let streams = store
                 .focused_project()
@@ -793,28 +833,12 @@ pub(crate) fn composer(store: Store) -> View {
 
     let frame = element_ref();
     let draft_input = {
-        let inp = crate::desktop::point::inline::editor(store, None, input())
+        let field = draft_field(store, move || running.get());
+        let inp = crate::desktop::point::inline::editor(store, None, field)
             .on_focus(move || editing.set(true))
             .on_blur(move || editing.set(false))
             .auto_focus(true)
-            .multiline(true)
             .submit_behavior(SubmitBehavior::Submit)
-            .h(move || {
-                store
-                    .draft
-                    .with(|text| store.desktop.composer_height(text, None))
-            })
-            .font_family(move || draft_font(&store.draft.get()))
-            .text_size(px(ts::READING))
-            .placeholder(move || {
-                if running.get() {
-                    "Message Alan…"
-                } else {
-                    "Ask Alan, or type / for actions…"
-                }
-            })
-            .caret_color(ink::accent())
-            .value(move || store.draft.get())
             .on_submit(move |_: &str| {
                 if modal_or_substage_active(store) {
                     return;
@@ -849,54 +873,7 @@ pub(crate) fn composer(store: Store) -> View {
         .gap(px(4.))
         .child(slash_popover)
         .child(mention_popover)
-        .child(
-            column().gap(px(0.)).child(shelf::render(store)).child(
-                chips::style_composer_frame(composer_frame(), is_cmd)
-                    .element_ref(&frame)
-                    .on_file_drop(move |ev: &FileDropEvent| {
-                        chips::handle_dropped_files(store, &ev.uris);
-                    })
-                    .child(chips_row)
-                    .child(
-                        composer_text().child(
-                            row()
-                                .items_start()
-                                .gap(px(6.))
-                                .child(chips::shell_mode_badge(is_cmd))
-                                .child(view().flex_1().min_w(px(0.)).child(draft_input)),
-                        ),
-                    )
-                    .child(
-                        composer_tools()
-                            .gap(px(3.))
-                            .child(
-                                row()
-                                    .w(px(28.))
-                                    .h(px(28.))
-                                    .justify_center()
-                                    .rounded(px(R_SM))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(ink::hover()))
-                                    .accessible(true)
-                                    .role(AccessibilityRole::Button)
-                                    .label("Mount a folder")
-                                    .tooltip(crate::desktop::hint(format!(
-                                        "Mount a folder  {}",
-                                        crate::platform_chrome::PlatformChrome::current()
-                                            .shift_mod_key("M")
-                                    )))
-                                    .on_press(move || store.open_mount_picker())
-                                    .child(symbol(
-                                        include_str!("../../assets/iconmcp/plus.path"),
-                                        ink::text,
-                                    )),
-                            )
-                            .child(approval_control(store, true))
-                            .child(message::usage_footer(store))
-                            .child(send::controls(store, move || running.get(), is_cmd, frame)),
-                    ),
-            ),
-        )
+        .child(form(store, display, frame, draft_input))
 }
 
 #[cfg(test)]

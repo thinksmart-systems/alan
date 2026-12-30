@@ -26,10 +26,6 @@ pub(crate) fn cycle_default_posture(store: Store) -> Posture {
 
 pub(crate) fn approval_control(store: Store, live: bool) -> View {
     let open = signal(false);
-    let parts = use_popover_parts(
-        PopoverPartsConfig::from_signal(ids::COMPOSER_POSTURE_POPOVER, "Approvals", open)
-            .section("Composer"),
-    );
     let current = move || {
         if live && let Some(i) = store.focused() {
             active_label(&i.posture, i.is_tty())
@@ -59,6 +55,13 @@ pub(crate) fn approval_control(store: Store, live: bool) -> View {
         trigger_row =
             trigger_row.tooltip(crate::desktop::hint("Default approvals · ⇧Tab to cycle"));
     }
+    if store.desktop.reading_tile.is_some() {
+        return trigger_row;
+    }
+    let parts = use_popover_parts(
+        PopoverPartsConfig::from_signal(ids::COMPOSER_POSTURE_POPOVER, "Approvals", open)
+            .section("Composer"),
+    );
     let trigger = parts.bind_trigger(trigger_row);
     view().child(trigger).child(when(
         move || open.get(),

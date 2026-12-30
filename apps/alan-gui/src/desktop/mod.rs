@@ -15,6 +15,7 @@ mod mini;
 mod monitor;
 mod namespace;
 pub(crate) mod point;
+mod presentation;
 mod recovery_layout;
 #[cfg(test)]
 mod restore_tests;
@@ -46,6 +47,8 @@ struct Draft {
 #[derive(Clone, Copy)]
 pub(crate) struct Desktop {
     board: Signal<Board>,
+    /// Display-only canvas. It owns no bridge, keyboard shortcuts or Agent controls.
+    pub(crate) reading_tile: Option<u64>,
     frames: Signal<HashMap<Target, feeds::Frame>>,
     pub menu: Signal<Option<&'static str>>,
     blank_text: Signal<HashMap<Id, String>>,
@@ -143,6 +146,7 @@ impl Desktop {
     pub fn new() -> Self {
         Self {
             board: signal(Board::default()),
+            reading_tile: None,
             frames: signal(HashMap::new()),
             menu: signal(None),
             blank_text: signal(HashMap::new()),
