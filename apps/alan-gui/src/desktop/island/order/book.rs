@@ -1,6 +1,7 @@
 //! Store rule parameters, binding choices and consented examples only.
 //! The evaluator digest covers pinned and forked choices too.
 use super::{ORDER_REVISION, Rule, method::Binding};
+use crate::method::uses::Library;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -35,6 +36,10 @@ pub(super) struct Rules {
     #[serde(default)]
     pub previous_quick: Option<Binding<Rule>>,
     pub examples: Vec<Example>,
+    #[serde(default)]
+    pub library: Library,
+    #[serde(default)]
+    pub undo: Option<Library>,
 }
 
 impl Default for Rules {
@@ -48,6 +53,8 @@ impl Default for Rules {
             quick: Binding::Off,
             previous_quick: None,
             examples: vec![],
+            library: Library::default(),
+            undo: None,
         }
     }
 }
@@ -109,11 +116,19 @@ fn read(path: &Path) -> Option<Rules> {
         other => other.ok()?,
     };
     let mut bytes = Vec::new();
-    file.take(4097).read_to_end(&mut bytes).ok()?;
-    if bytes.len() > 4096 {
+    file.take(262145).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 262144 {
         return None;
     }
     let rules: Rules = serde_json::from_slice(&bytes).ok()?;
+    for lib in std::iter::once(&rules.library).chain(&rules.undo) {
+        if let Some(p) = &lib.source {
+            p.check().ok()?;
+        }
+        for site in lib.sites() {
+            lib.resolve(site)?.check().ok()?;
+        }
+    }
     (rules.evaluator == *ORDER_REVISION && rules.examples.len() <= 4 && rules.generation > 0)
         .then_some(rules)
 }
@@ -138,9 +153,26 @@ impl Book {
     }
 
     pub(super) fn write(&self, change: Change) -> Option<Self> {
-        let path = self.path.as_ref()?;
         let mut next = self.clone();
         next.rules.change(change)?;
+        self.replace(next)
+    }
+
+    pub(super) fn methods(&self, library: Option<Library>) -> Option<Self> {
+        let mut next = self.clone();
+        let rules = &mut next.rules;
+        rules.library = if let Some(lib) = library {
+            rules.undo = Some(self.rules.library.clone());
+            lib
+        } else {
+            rules.undo.take()?
+        };
+        rules.generation = rules.generation.checked_add(1)?;
+        self.replace(next)
+    }
+
+    fn replace(&self, next: Self) -> Option<Self> {
+        let path = self.path.as_ref()?;
         fs::create_dir_all(path.parent()?).ok()?;
         let lock = File::options()
             .create(true)
@@ -153,7 +185,7 @@ impl Book {
             return None;
         }
         let bytes = serde_json::to_vec(&next.rules).ok()?;
-        if bytes.len() > 4096 {
+        if bytes.len() > 262144 {
             return None;
         }
         let stamp = std::time::SystemTime::now()

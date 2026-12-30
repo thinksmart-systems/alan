@@ -12,6 +12,11 @@ use crate::{
 
 type Selection = Binding<Rule>;
 
+fn exact(w: &Choice, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    w.title.to_lowercase() == query || w.name.to_lowercase() == query
+}
+
 fn live(item: &Item) -> Option<&Choice> {
     if let Command::Work(work) = &item.command
         && matches!(&work.destination, Destination::Focus { run, .. } if !run.is_empty())
@@ -22,25 +27,31 @@ fn live(item: &Item) -> Option<&Choice> {
 }
 
 #[derive(Clone, PartialEq)]
-struct Frame {
+pub(super) struct Frame {
     query: String,
     book: Book,
     // Retain only the ordered search matches for comparison, never Monitor's view.
     matches: Vec<Item>,
     facts: Vec<Option<Fact>>,
+    pub(super) samples: Vec<Option<method::uses::Sample>>,
 }
 
 impl Frame {
-    fn capture(store: Store, reviewing: bool) -> Self {
+    pub(super) fn capture(store: Store, reviewing: bool) -> Self {
         let query = store.palette_query.get();
-        let matches = palette::filter(palette::items(store), &query);
+        let preview = store.desktop.editing_method.get();
+        let items = palette::items_with_work(store, preview || !query.trim().is_empty());
+        let matches = palette::filter(items, &query);
         let book = store.desktop.monitor_rules.get();
+        let mut samples = vec![];
         let facts = store.instances.with(|list| {
             let count = matches.iter().filter_map(live).count();
             if count == 0
                 || count > modify::LIMIT
                 || book.unavailable
-                || (!reviewing && book.rules.quick == Binding::Off)
+                || (!reviewing
+                    && book.rules.quick == Binding::Off
+                    && book.rules.library.resolve(personal::SEARCH).is_none())
             {
                 return vec![];
             }
@@ -48,7 +59,7 @@ impl Frame {
                 .iter()
                 .filter_map(live)
                 .map(|choice| {
-                    let Destination::Focus { path, .. } = &choice.destination else {
+                    let Destination::Focus { path, run } = &choice.destination else {
                         return None;
                     };
                     let mut owners = list.iter().filter(|i| choice.current(i));
@@ -62,6 +73,12 @@ impl Frame {
                         return None;
                     }
                     modify::observe(&mut row, owner);
+                    samples.push(
+                        personal::sample(&row, exact(choice, &query)).map(|mut value| {
+                            value.witness = serde_json::json!([value.witness, run]).to_string();
+                            value
+                        }),
+                    );
                     Fact::capture(&row)
                 })
                 .collect()
@@ -70,12 +87,34 @@ impl Frame {
             query,
             book,
             matches,
+            samples: if samples.len() == facts.len() {
+                samples
+            } else {
+                vec![]
+            },
             facts,
         }
     }
 
     fn source(&self) -> Rule {
         Rule::from_active(self.book.rules.active)
+    }
+
+    pub(super) fn input(&self) -> Option<Vec<method::uses::Sample>> {
+        if self.samples.is_empty() {
+            return None;
+        }
+        self.samples.iter().cloned().collect()
+    }
+
+    fn results(&self) -> Vec<Item> {
+        let mut items = self.project(self.book.rules.quick).0;
+        if let Some(Ok((rows, output))) =
+            personal::evaluate(&self.book.rules.library, personal::SEARCH, self.input())
+        {
+            output.apply(&rows, &mut items, |item| live(item).is_some());
+        }
+        items
     }
 
     fn project(&self, binding: Selection) -> (Vec<Item>, &'static str) {
@@ -97,11 +136,11 @@ impl Frame {
             );
         }
         let mut facts = self.facts.iter();
-        let query = self.query.trim().to_lowercase();
+
         // A partial hit must never displace an exact one, even if promoted.
         let plan = Plan::build(
             &items,
-            |i| live(i).map(|w| w.title.to_lowercase() == query || w.name.to_lowercase() == query),
+            |i| live(i).map(|w| exact(w, &self.query)),
             |_| rule.evaluate(*facts.next()?),
         );
         let Some(plan) = plan else {
@@ -136,19 +175,29 @@ fn label(binding: Selection, source: Rule) -> String {
 /// Re-evaluate for SDK queries even when there is no mounted review panel.
 pub(crate) fn quick_matches(store: Store) -> Vec<Item> {
     let frame = Frame::capture(store, false);
-    frame.project(frame.book.rules.quick).0
+    frame.results()
 }
 
 pub(crate) fn quick_open(store: Store) -> (Memo<Vec<Item>>, View) {
     let draft = signal(None::<(std::rc::Rc<Frame>, Selection)>);
     let data = computed(move || Frame::capture(store, draft.with(Option::is_some)));
-    let results = computed(move || data.with(|f| f.project(f.book.rules.quick).0));
+    let results = computed(move || data.with(Frame::results));
     let editor = view().child(dynamic(move || {
         if store.choosing_boot.get().is_some() {
             return view();
         }
         let frame = data.get();
         let book = &frame.book;
+        if book.rules.library.resolve(personal::SEARCH).is_some() {
+            if !frame.matches.iter().any(|item| live(item).is_some()) {
+                return view();
+            }
+            return personal::label(
+                &book.rules.library,
+                personal::SEARCH,
+                personal::evaluate(&book.rules.library, personal::SEARCH, frame.input()),
+            );
+        }
         let active = book.rules.quick;
         let source = frame.source();
         let mut panel = column().px(px(16.)).py(px(6.)).gap(px(5.));

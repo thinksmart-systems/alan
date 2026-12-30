@@ -41,8 +41,8 @@ impl Command {
             }
             Namespace(_) | OpenMountPicker | ToggleMountFinder => (5, "Files & namespace"),
             Attach(_) | CopyAttach | Scan => (6, "Hosts & terminals"),
-            Stage(_) | Diff(_) | ToggleDesktop | AgentsMonitor | InspectOrder | Quartermaster
-            | Memory => (7, "View"),
+            Stage(_) | Diff(_) | ToggleDesktop | AgentsMonitor | InspectOrder | PersonalMethods
+            | Quartermaster | Memory => (7, "View"),
             Models | Accounts | Pools | OpenSettings | CheckUpdates | SetTheme(_) | Stop => {
                 (8, "System")
             }
@@ -51,6 +51,16 @@ impl Command {
 }
 
 pub fn render(store: Store) -> View {
+    view().child(dynamic(move || {
+        if store.desktop.editing_method.get() {
+            picker_panel().child(crate::desktop::island::method_editor(store))
+        } else {
+            normal(store)
+        }
+    }))
+}
+
+fn normal(store: Store) -> View {
     let dialog = use_part::<DialogParts>(ids::PALETTE_OPEN);
     let combo = use_part::<ComboboxParts>(ids::PALETTE_QUERY);
     let (results, order_editor) = crate::desktop::island::quick_open(store);

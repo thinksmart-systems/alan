@@ -6,6 +6,7 @@ mod drawer;
 pub(super) mod order;
 pub(super) use order::OrderPanel;
 pub(crate) use order::compose::{quick_matches, quick_open};
+pub(crate) use order::personal::editor as method_editor;
 mod yield_strip;
 
 pub(crate) use bar::bar_island;

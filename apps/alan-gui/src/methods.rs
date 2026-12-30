@@ -22,15 +22,17 @@ enum Request {
     },
 }
 
-fn discover() -> Value {
+pub(crate) fn discover() -> Value {
     json!({
         "language":"alan-method/1", "effect":"pure", "max_bytes":LIMIT,
+        "authoring":"Return only the program object, with top-level keys definitions, run and examples. Omit the surrounding API manual and any wrapper.",
         "requests":["inspect(program)", "evaluate(program,input)",
             "propose(program,input,base,if_revision) compares the whole base revision and returns a portable candidate. No writes."],
         "program":{"definitions":{"name":{"input":"record","output":"bool","body":{"field":"ready"}}},
             "run":"name","examples":[{"run":"name","input":{"ready":true},"want":true}]},
         "kinds":["bool","text","int","list","record"],
-        "expressions":["it","count (list length)",{"field":"key"},{"call":"name"},{"value":"literal JSON"},
+        "syntax":"Every expression runs on its input. it and count are bare JSON strings. count takes the length of the current list. pipe passes each result to the next expression.",
+        "expressions":["it","count",{"field":"key"},{"call":"name"},{"value":"literal JSON"},
             {"pipe":["expr","then expr"]},{"record":{"key":"expr"}},{"all":["bool expr"]},{"not":"bool expr"},
             {"eq":["expr","expr"]},{"gt":["expr","expr"]},{"map":"item expr"},{"filter":"item bool expr"},
             {"sort":"scalar item key, stable ascending"},{"group":"scalar item key, returns sorted [{key,items}]"}],
@@ -90,6 +92,13 @@ pub fn methods(bytes: &[u8]) -> Value {
         }
     }) {
         Ok(reply) => reply,
+        Err("format") => {
+            let reason = serde_json::from_slice::<Request>(bytes)
+                .err()
+                .map(|e| e.to_string().chars().take(180).collect::<String>());
+            json!({"error_code":"format","message":"Invalid method document","detail":reason,
+                   "remediation":"Check discover for the expression syntax and try again."})
+        }
         Err(code) => json!({"error_code":code,"message":match code{
             "limit"=>"Request, graph, evaluation or output exceeds budget",
             "cycle"=>"A method calls itself through its dependencies",

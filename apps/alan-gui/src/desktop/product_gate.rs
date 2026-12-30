@@ -289,6 +289,13 @@ fn project_attention_expands_read_only_and_drops_previous_project_details() {
 
 fn select_order(h: &mut nsh_ui_sdk::AgentCoreHarness, store: Store, positions: &[usize]) {
     h.with_agent(move |_| {
+        // These fixtures already contain the complete workstation census.
+        // A running developer Host must not become an extra Monitor input.
+        if let Some(dir) = crate::discovery::canonical_runtime_dir() {
+            store
+                .instances
+                .update(|instances| instances[0].candidate.runtime_dir = dir);
+        }
         let commands =
             crate::palette::filter(crate::palette::items(store), "inspect monitor order");
         let command = commands
