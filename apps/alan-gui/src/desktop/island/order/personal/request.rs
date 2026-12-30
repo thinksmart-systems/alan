@@ -81,12 +81,13 @@ impl Request {
     }
 }
 
-pub(super) fn answer(store: Store) -> Option<(String, String)> {
+pub(super) fn answer(store: Store) -> Option<(String, String, Origin)> {
     let request = store.desktop.method_request.get()?;
     if !request.current(store) {
         return None;
     }
-    store.with_focused(|i| request.reply(&i.snap.messages))?
+    let (id, program) = store.with_focused(|i| request.reply(&i.snap.messages))??;
+    Some((id, program, request.origin))
 }
 
 pub(crate) fn review_action(store: Store, message: &Message) -> Option<View> {

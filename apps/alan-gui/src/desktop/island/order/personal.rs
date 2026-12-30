@@ -150,13 +150,14 @@ pub(super) fn inspection(store: Store) -> Option<View> {
 
 #[derive(Clone, PartialEq)]
 struct Review {
+    query: String,
     base: Book,
     next: Library,
     // One snapshot per changed binding. Any observation drift invalidates acceptance.
     comparisons: Vec<(&'static str, Vec<Sample>, String)>,
 }
 
-fn compare(store: Store, base: Book, next: Library) -> Result<Review, &'static str> {
+fn compare(store: Store, base: Book, next: Library, query: &str) -> Result<Review, &'static str> {
     let mut comparisons = vec![];
     for site in [MONITOR, SEARCH] {
         let old = base.rules.library.resolve(site);
@@ -168,7 +169,7 @@ fn compare(store: Store, base: Book, next: Library) -> Result<Review, &'static s
         let input = if site == MONITOR {
             samples(&modify::baseline(store))
         } else {
-            compose::Frame::capture(store, true).input()
+            compose::Frame::at(store, true, query.to_owned()).input()
         };
         let rows = input.ok_or("Need live work with recent, complete evidence")?;
         let previous = old.and_then(|p| project(&p, &rows).ok());
@@ -183,6 +184,9 @@ fn compare(store: Store, base: Book, next: Library) -> Result<Review, &'static s
             next.status(site),
             describe(&output)
         );
+        if site == SEARCH && !query.trim().is_empty() {
+            diff.push_str(&format!("\nSearch · {query} · {} matches", rows.len()));
+        }
         if next.status(site) == "Following" {
             for (name, def) in &program.definitions {
                 let saved = base
@@ -207,6 +211,7 @@ fn compare(store: Store, base: Book, next: Library) -> Result<Review, &'static s
         comparisons.push((site, rows, diff));
     }
     Ok(Review {
+        query: query.to_owned(),
         base,
         next,
         comparisons,
@@ -237,6 +242,7 @@ pub(crate) fn editor(store: Store) -> View {
         .is_none()
         .then(|| untracked(|| request::answer(store)))
         .flatten();
+    let origin = origin.or_else(|| answer.as_ref().map(|a| a.2.clone()));
     let bound = origin.as_ref().and_then(|from| old.resolve(from.site));
     let source = signal(
         answer
@@ -316,6 +322,10 @@ pub(crate) fn editor(store: Store) -> View {
         }
         for (pin, title) in [(false, "Try"), (true, "Try a copy")] {
             let base = base.clone();
+            let query = origin
+                .as_ref()
+                .map(|from| from.query.clone())
+                .unwrap_or_default();
             actions = actions.child(button_sized(
                 format!("{title} in {site}"),
                 Tone::Plain,
@@ -333,7 +343,7 @@ pub(crate) fn editor(store: Store) -> View {
                         if lib == base.rules.library {
                             return Err("Already in use");
                         }
-                        compare(store, (*base).clone(), lib)
+                        compare(store, (*base).clone(), lib, &query)
                     };
                     match untracked(trial) {
                         Ok(r) => {
@@ -384,7 +394,7 @@ pub(crate) fn editor(store: Store) -> View {
         .child(caption("Edit a method or ask Alan to change it. A test puts matches first. A list method shows a result."))
         .child(input().w_full().text_size(px(ts::SMALL)).value(move ||source.get())
             .on_change(move |v:&str|{source.set(v.into());review.set(None);message.set(String::new());}))
-        .child(caption("Preview first. Applying updates shared methods by name. A copy stays fixed. Quick Open previews all live work, then uses each search’s matches. This device only."))
+        .child(caption("Preview first. Applying updates shared methods by name. A copy stays fixed. Quick Open previews the original matches or all live work if there was no search. This device only."))
         .child(info).child(share(store,source,origin.unwrap_or(Origin{site:MONITOR,query:String::new()}))).child(buttons)
         .child(dynamic(move ||caption(message.get())))
         .child(dynamic(move ||{
@@ -394,7 +404,7 @@ pub(crate) fn editor(store: Store) -> View {
             for (_,_,description) in &r.comparisons{diff=diff.child(mono_small(description.clone()).selectable(true));}
             column().gap(px(8.)).child(scroll().max_h(px(210.)).child(diff))
                 .child(button_sized("Apply changes",Tone::Plain,BtnSize::Sm,move ||{
-                    let fresh=untracked(||compare(store,r.base.clone(),r.next.clone()));
+                    let fresh=untracked(||compare(store,r.base.clone(),r.next.clone(),&r.query));
                     if (expected.is_some() && untracked(||request::answer(store))!= *expected) || review.with_untracked(|v|v.as_ref()!=Some(&r))||fresh.as_ref()!=Ok(&r)||!save(store,&r.base,Some(r.next.clone())){
                         review.set(None);message.set("Work or settings changed. Compare again.".into());
                     }
