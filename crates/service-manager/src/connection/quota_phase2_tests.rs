@@ -644,3 +644,90 @@ async fn probe_and_persist_rereads_concurrent_passive_and_usage_updates_after_pr
         "concurrent local usage written mid-probe must be preserved"
     );
 }
+
+#[test]
+fn expired_usage_ledger_clears_stale_persisted_local_usage_on_restore_and_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+    let store = ConnectionStore::root_for(&bindings.metadata_path).unwrap();
+    let now = unix_timestamp();
+
+    // Seed quotas.json with stale local_usage from >30 days ago and a ledger whose only
+    // bucket has already aged past the 30-UTC-day retention window.
+    let stale_ts = now - 45 * 86_400;
+    let mut stale_snapshot = AccountQuotaSnapshot::unknown(ProviderPreset::OpenAi);
+    stale_snapshot.captured_at_unix = stale_ts;
+    stale_snapshot.local_usage = Some(alan_llm::quota::LocalUsageSummary {
+        today: alan_llm::quota::UsageTotals {
+            requests: 9,
+            input_tokens: 9_000,
+            output_tokens: 900,
+            cached_tokens: 0,
+            known_cost_usd: Some(1.25),
+        },
+        last_7d: alan_llm::quota::UsageTotals {
+            requests: 9,
+            input_tokens: 9_000,
+            output_tokens: 900,
+            cached_tokens: 0,
+            known_cost_usd: Some(1.25),
+        },
+        last_30d: alan_llm::quota::UsageTotals {
+            requests: 9,
+            input_tokens: 9_000,
+            output_tokens: 900,
+            cached_tokens: 0,
+            known_cost_usd: Some(1.25),
+        },
+        updated_at_unix: stale_ts,
+    });
+    store
+        .record_quota("openai-idle", stale_snapshot.to_json())
+        .unwrap();
+
+    let mut expired_ledger = crate::connection::usage_ledger::UsageLedgerDoc::default();
+    expired_ledger.record_entry_at(
+        "openai-idle",
+        stale_ts,
+        9,
+        9_000,
+        900,
+        0,
+        Some(1.25),
+        stale_ts,
+    );
+    std::fs::create_dir_all(store.usage_ledger_path().parent().unwrap()).unwrap();
+    std::fs::write(
+        store.usage_ledger_path(),
+        serde_json::to_vec_pretty(&expired_ledger).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Offline CLI/GUI reader must clear stale cached local_usage when all ledger buckets expired.
+    let read_back = bindings.read_quotas_with_usage().unwrap();
+    let read_snap = AccountQuotaSnapshot::from_json(&read_back["openai-idle"]).unwrap();
+    assert_eq!(
+        read_snap.local_usage, None,
+        "expired usage ledger must clear stale persisted local_usage in read_quotas_with_usage"
+    );
+
+    // 2. Host restart restore_quotas() must likewise clear stale local_usage on LlmFs.
+    let llmfs = Arc::new(alan_llmfs::LlmFs::new());
+    llmfs.register_account(
+        "openai-idle",
+        Some(ProviderPreset::OpenAi),
+        None,
+        Some("https://api.openai.com/v1".into()),
+        Some("openai-idle".into()),
+        Vec::new(),
+    );
+    let restored = QuotaRefresher::new(Some(store), llmfs.clone()).restore_quotas();
+    assert_eq!(restored, 1);
+    let live_snap = llmfs
+        .account_quota("openai-idle")
+        .expect("restored snapshot");
+    assert_eq!(
+        live_snap.local_usage, None,
+        "expired usage ledger must clear stale local_usage during restore_quotas"
+    );
+}

@@ -67,6 +67,7 @@ impl Drop for QuotaWorker {
 #[derive(Default)]
 struct WorkerState {
     pending_cooldowns: alan_llmfs::CooldownChanges,
+    pending_usage_deltas: Vec<alan_llmfs::AccountUsageDelta>,
     pending_passive: BTreeMap<String, bool>,
     passive_flush_deadline: Option<tokio::time::Instant>,
     pending_post_turn: BTreeMap<String, tokio::time::Instant>,
@@ -225,7 +226,12 @@ impl crate::connection::ConnectionService {
                     }
                     _ = sleep_until_opt(passive_deadline) => {
                         state.passive_flush_deadline = None;
+                        let usage_retry = flush_usage_deltas(store.as_ref(), &llmfs, &mut state);
                         flush_passive_quotas(store.as_ref(), &llmfs, &mut state.pending_passive);
+                        if usage_retry || !state.pending_passive.is_empty() {
+                            state.passive_flush_deadline =
+                                Some(tokio::time::Instant::now() + PASSIVE_PERSIST_DEBOUNCE);
+                        }
                     }
                     _ = sleep_until_opt(post_turn_deadline) => {
                         if let Some((account, _)) = next_post_turn {
@@ -273,6 +279,12 @@ impl crate::connection::ConnectionService {
                         }
                     }
                     _ = interval.tick() => {
+                        if !state.pending_usage_deltas.is_empty() {
+                            let _ = flush_usage_deltas(store.as_ref(), &llmfs, &mut state);
+                        }
+                        if !state.pending_passive.is_empty() {
+                            flush_passive_quotas(store.as_ref(), &llmfs, &mut state.pending_passive);
+                        }
                         let Some(svc) = service.upgrade() else { break };
                         let now = unix_now();
                         let skip = state.active_backoff_accounts(now);
@@ -413,6 +425,34 @@ async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
     }
 }
 
+fn flush_usage_deltas(
+    store: Option<&ConnectionStore>,
+    llmfs: &alan_llmfs::LlmFs,
+    state: &mut WorkerState,
+) -> bool {
+    if state.pending_usage_deltas.is_empty() {
+        return false;
+    }
+    let Some(store) = store else {
+        state.pending_usage_deltas.clear();
+        return false;
+    };
+    match store.record_usage_deltas(&state.pending_usage_deltas) {
+        Ok(summaries) => {
+            state.pending_usage_deltas.clear();
+            for (account, summary) in summaries {
+                let _ = llmfs.update_account_local_usage(&account, summary);
+                state.pending_passive.entry(account).or_insert(false);
+            }
+            false
+        }
+        Err(error) => {
+            tracing::warn!(%error, "persist local usage ledger deltas");
+            true
+        }
+    }
+}
+
 fn drain_quota_sync(
     store: Option<&ConnectionStore>,
     llmfs: &alan_llmfs::LlmFs,
@@ -422,23 +462,11 @@ fn drain_quota_sync(
 ) {
     let changes = llmfs.take_quota_changes();
 
-    // 1. Persist settled usage deltas immediately into `runtime/usage_ledger.json`
-    //    and re-project updated `local_usage` onto `/mnt/llm/accounts/<id>/quota`.
-    if !changes.usage_deltas.is_empty()
-        && let Some(store) = store
-    {
-        match store.record_usage_deltas(&changes.usage_deltas) {
-            Ok(summaries) => {
-                for (account, summary) in summaries {
-                    let _ = llmfs.update_account_local_usage(&account, summary);
-                    state.pending_passive.entry(account).or_insert(false);
-                }
-            }
-            Err(error) => {
-                tracing::warn!(%error, "persist local usage ledger deltas");
-            }
-        }
-    }
+    // 1. Retain settled usage deltas in worker-owned pending state until
+    //    `runtime/usage_ledger.json` persistence succeeds, then re-project
+    //    updated `local_usage` onto `/mnt/llm/accounts/<id>/quota`.
+    state.pending_usage_deltas.extend(changes.usage_deltas);
+    let usage_retry_needed = flush_usage_deltas(store, llmfs, state);
 
     // 2. Schedule post-turn debounced active refresh for eligible billing presets.
     if !changes.turn_completed.is_empty()
@@ -463,12 +491,20 @@ fn drain_quota_sync(
     }
 
     if state.pending_passive.is_empty() {
+        if usage_retry_needed && !force_flush_passive && state.passive_flush_deadline.is_none() {
+            state.passive_flush_deadline =
+                Some(tokio::time::Instant::now() + PASSIVE_PERSIST_DEBOUNCE);
+        }
         return;
     }
 
     if urgent_flush {
         state.passive_flush_deadline = None;
         flush_passive_quotas(store, llmfs, &mut state.pending_passive);
+        if (usage_retry_needed || !state.pending_passive.is_empty()) && !force_flush_passive {
+            state.passive_flush_deadline =
+                Some(tokio::time::Instant::now() + PASSIVE_PERSIST_DEBOUNCE);
+        }
     } else if state.passive_flush_deadline.is_none() {
         state.passive_flush_deadline = Some(tokio::time::Instant::now() + PASSIVE_PERSIST_DEBOUNCE);
     }

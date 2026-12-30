@@ -463,3 +463,71 @@ async fn service_manager_boot_wires_quota_sink_into_bootstrapped_default_client(
     server.abort();
     manager.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn worker_retains_usage_deltas_across_transient_ledger_write_failure() {
+    use super::{ConnectionStore, WorkerState, drain_quota_sync};
+    use alan_llm::routing::ProviderPreset;
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = ConnectionStore::root_for(&temp.path().join("connections.toml")).unwrap();
+    let llmfs = Arc::new(alan_llmfs::LlmFs::new());
+    llmfs.register_account(
+        "retry-acct",
+        Some(ProviderPreset::OpenAi),
+        None,
+        Some("https://api.openai.com/v1".into()),
+        Some("retry-acct".into()),
+        Vec::new(),
+    );
+
+    // Force `usage_ledger.json` persistence to fail transiently by placing a directory at the target path.
+    let ledger_path = store.usage_ledger_path();
+    std::fs::create_dir_all(&ledger_path).unwrap();
+
+    let mut state = WorkerState::default();
+    assert!(llmfs.record_account_usage(
+        "retry-acct",
+        &alan_llm::TokenUsage {
+            prompt_tokens: 320,
+            completion_tokens: 80,
+            total_tokens: 400,
+            reasoning_tokens: None,
+            cached_prompt_tokens: Some(40),
+            cache_creation_tokens: None,
+            cost_usd: Some(0.05),
+        },
+    ));
+
+    drain_quota_sync(Some(&store), &llmfs, None, &mut state, false);
+    assert_eq!(
+        state.pending_usage_deltas.len(),
+        1,
+        "failed ledger persistence must retain settled deltas for retry"
+    );
+    assert!(
+        state.passive_flush_deadline.is_some(),
+        "failed ledger persistence must schedule retry deadline"
+    );
+
+    // Clear the transient failure and flush again; retained deltas must land intact.
+    std::fs::remove_dir(&ledger_path).unwrap();
+    drain_quota_sync(Some(&store), &llmfs, None, &mut state, true);
+    assert!(state.pending_usage_deltas.is_empty());
+
+    let summary = store
+        .usage_summary_for_account("retry-acct")
+        .unwrap()
+        .expect("retried usage persisted to ledger");
+    assert_eq!(summary.today.requests, 1);
+    assert_eq!(summary.today.input_tokens, 320);
+    assert_eq!(summary.today.output_tokens, 80);
+    assert_eq!(summary.today.cached_tokens, 40);
+    assert_eq!(summary.today.known_cost_usd, Some(0.05));
+
+    let live = llmfs.account_quota("retry-acct").expect("live quota");
+    assert_eq!(
+        live.local_usage.as_ref().map(|u| u.today.input_tokens),
+        Some(320)
+    );
+}

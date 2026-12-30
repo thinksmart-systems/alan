@@ -340,14 +340,13 @@ impl ConnectionStoreBindings {
     pub fn read_quotas_with_usage(&self) -> Result<QuotaRecords> {
         let store = ConnectionStore::root_for(&self.metadata_path)?;
         let mut quotas = store.read_quotas();
-        let ledger = store.read_usage_ledger().unwrap_or_default();
-        let now = unix_timestamp();
-        for (account, value) in &mut quotas {
-            if let Some(summary) = ledger.summary_for_account(account, now)
-                && let Some(mut snapshot) = AccountQuotaSnapshot::from_json(value)
-            {
-                snapshot.local_usage = Some(summary);
-                *value = snapshot.to_json();
+        if let Ok(ledger) = store.read_usage_ledger() {
+            let now = unix_timestamp();
+            for (account, value) in &mut quotas {
+                if let Some(mut snapshot) = AccountQuotaSnapshot::from_json(value) {
+                    snapshot.local_usage = ledger.summary_for_account(account, now);
+                    *value = snapshot.to_json();
+                }
             }
         }
         Ok(quotas)

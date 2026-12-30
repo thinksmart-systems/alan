@@ -121,28 +121,32 @@ impl QuotaRefresher {
         let ledger = self
             .store
             .as_ref()
-            .and_then(|store| store.read_usage_ledger().ok())
-            .unwrap_or_default();
+            .and_then(|store| store.read_usage_ledger().ok());
         let now = unix_now();
         let mut attached = BTreeSet::new();
 
         for (account, value) in self.persisted_quotas() {
             if let Some(mut snapshot) = AccountQuotaSnapshot::from_json(&value) {
-                if let Some(summary) = ledger.summary_for_account(&account, now) {
-                    snapshot.local_usage = Some(summary);
-                    attached.insert(account.clone());
+                if let Some(ledger) = ledger.as_ref() {
+                    let summary = ledger.summary_for_account(&account, now);
+                    if summary.is_some() {
+                        attached.insert(account.clone());
+                    }
+                    snapshot.local_usage = summary;
                 }
                 if self.llmfs.set_account_quota(&account, Some(snapshot)) {
                     restored += 1;
                 }
             }
         }
-        for account in ledger.accounts.keys() {
-            if attached.contains(account) {
-                continue;
-            }
-            if let Some(summary) = ledger.summary_for_account(account, now) {
-                let _ = self.llmfs.update_account_local_usage(account, summary);
+        if let Some(ledger) = ledger.as_ref() {
+            for account in ledger.accounts.keys() {
+                if attached.contains(account) {
+                    continue;
+                }
+                if let Some(summary) = ledger.summary_for_account(account, now) {
+                    let _ = self.llmfs.update_account_local_usage(account, summary);
+                }
             }
         }
         restored
@@ -438,7 +442,7 @@ async fn probe_and_persist_quotas<P: QuotaProbe>(
             continue;
         }
 
-        if let Some(mut fresh) = probe_account_quota_with_client(
+        if let Some(fresh) = probe_account_quota_with_client(
             &connections,
             id,
             false,
@@ -460,10 +464,10 @@ async fn probe_and_persist_quotas<P: QuotaProbe>(
                 .read_quotas()
                 .get(id)
                 .and_then(AccountQuotaSnapshot::from_json);
-            if let Ok(Some(summary)) = store.usage_summary_for_account(id) {
-                fresh.local_usage = Some(summary);
+            let mut merged = merge_with_persisted_snapshot(latest_snapshot, fresh, post_probe_now);
+            if let Ok(summary) = store.usage_summary_for_account(id) {
+                merged.local_usage = summary;
             }
-            let merged = merge_with_persisted_snapshot(latest_snapshot, fresh, post_probe_now);
             bindings.reconcile_quotas(BTreeMap::from([(id.clone(), merged.to_json())]))?;
         }
     }
