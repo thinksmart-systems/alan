@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
@@ -9,16 +10,23 @@ import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_DIFF_CONTEXT_LINES,
   DEFAULT_FLAGSHIP_REVIEWERS,
+  DEFAULT_LLMFS_MAX_TOKENS,
   MAX_REVIEW_ROUNDS,
   SCHEMA_VERSION,
   VALID_ISOLATION_BACKENDS,
   buildBlindReviewPrompt,
   buildIsolatedRunnerPlan,
+  buildLlmFsReviewDoc,
+  invokeLlmFsReview,
   loadFlagshipAllowlist,
   parseRunnerCommand,
   parseRunnerVerdict,
+  resolveBlindReviewApSocketPath,
+  resolveLlmFsModelId,
+  resolveLlmFsReasoningEffort,
   resolveModelFamily,
   runBlindReview,
+  runBlindReviewAsync,
   selectFlagshipReviewer,
   validateReviewerPolicy,
   verifyBlindReviewReceipt,
@@ -1309,4 +1317,465 @@ console.log(JSON.stringify({ decision: 'approve', summary: 'Reached loopback end
   assert.equal(receipt.reviewer_model, 'gpt-6.3-astra');
   assert.equal(receipt.head_sha, headSha);
   assert.equal(verifyBlindReviewReceipt(receipt, headSha).ok, true);
+});
+
+// --- Tool-free Alan `/mnt/llm` (`llmfs`) reviewer runner ---
+
+function startMockApLlmFsServer(t, sockPath, onGeneration) {
+  let genSeq = 0;
+  const server = net.createServer((conn) => {
+    let handshakeDone = false;
+    let buf = Buffer.alloc(0);
+    const fidInfo = new Map();
+    const generations = new Map();
+
+    conn.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (!handshakeDone) {
+        if (buf.length < 4) return;
+        const len = buf.readUInt32BE(0);
+        if (buf.length < 4 + len) return;
+        const hs = JSON.parse(buf.subarray(4, 4 + len).toString('utf8'));
+        assert.deepEqual(hs, { op: 'attach_client' });
+        buf = buf.subarray(4 + len);
+        handshakeDone = true;
+      }
+      let nl;
+      while ((nl = buf.indexOf(0x0a)) !== -1) {
+        const line = buf.subarray(0, nl).toString('utf8').trim();
+        buf = buf.subarray(nl + 1);
+        if (!line) continue;
+        const { tag, request } = JSON.parse(line);
+        const replyOk = (response) => conn.write(JSON.stringify({ tag, status: 'ok', response }) + '\n');
+        const replyErr = (code) => conn.write(JSON.stringify({ tag, status: 'err', code }) + '\n');
+
+        if (request.op === 'walk') {
+          const kind = request.names.at(-1);
+          const account = request.names[3];
+          const encodedModel = request.names[5];
+          const genId = kind === 'clone' ? null : request.names[6];
+          fidInfo.set(request.newfid, { kind, account, encodedModel, genId, eventsSent: false });
+          replyOk({ qids: [] });
+        } else if (request.op === 'open') {
+          replyOk({ iounit: 65536 });
+        } else if (request.op === 'write') {
+          const info = fidInfo.get(request.fid);
+          const gen = generations.get(info.genId);
+          gen.docChunks.push(Buffer.from(request.data));
+          replyOk({ count: request.data.length });
+        } else if (request.op === 'clunk') {
+          const info = fidInfo.get(request.fid);
+          if (info?.kind === 'data') {
+            const gen = generations.get(info.genId);
+            gen.doc = JSON.parse(Buffer.concat(gen.docChunks).toString('utf8'));
+            gen.events = onGeneration({ account: info.account, encodedModel: info.encodedModel, doc: gen.doc });
+          }
+          fidInfo.delete(request.fid);
+          replyOk({});
+        } else if (request.op === 'read') {
+          const info = fidInfo.get(request.fid);
+          if (info.kind === 'clone') {
+            const genId = `gen-${++genSeq}`;
+            generations.set(genId, { docChunks: [], doc: null, events: [] });
+            replyOk({ data: [...Buffer.from(`${genId}\n`, 'utf8')] });
+          } else if (info.kind === 'events') {
+            const gen = generations.get(info.genId);
+            if (!info.eventsSent) {
+              info.eventsSent = true;
+              const payload = gen.events.map((ev) => JSON.stringify(ev)).join('\n') + '\n';
+              replyOk({ data: [...Buffer.from(payload, 'utf8')] });
+            } else {
+              replyOk({ data: [] });
+            }
+          } else {
+            replyErr('NotFound');
+          }
+        } else {
+          replyErr('Unsupported');
+        }
+      }
+    });
+  });
+
+  return new Promise((resolve) => {
+    server.listen(sockPath, () => {
+      t.after(() => server.close());
+      resolve(server);
+    });
+  });
+}
+
+test('llmfs helper defaults calibrate gemini-4-neon@medium, strip tools, and isolate socket env lookup', () => {
+  assert.ok(VALID_ISOLATION_BACKENDS.includes('llmfs-tool-free'));
+  assert.equal(resolveLlmFsReasoningEffort('gemini-4-neon'), 'medium');
+  assert.equal(resolveLlmFsReasoningEffort('vertex/gemini-4-neon'), 'medium');
+  assert.equal(resolveLlmFsReasoningEffort('gemini-4-neon', 'low'), 'low');
+  assert.equal(resolveLlmFsReasoningEffort('gpt-6.3-astra'), null);
+  assert.equal(resolveLlmFsReasoningEffort('gpt-6.3-astra', 'HIGH'), 'high');
+  assert.throws(() => resolveLlmFsReasoningEffort('gemini-4-neon', 'ultra'), /invalid --reasoning-effort/);
+
+  assert.equal(resolveLlmFsModelId('gemini-4-neon'), 'gemini-4-neon');
+  assert.equal(resolveLlmFsModelId('vertex/gemini-4-neon'), 'gemini-4-neon');
+  assert.equal(resolveLlmFsModelId('google-vertex/gemini-4-neon'), 'gemini-4-neon');
+  assert.equal(resolveLlmFsModelId('anthropic/claude-opus-4-6'), 'anthropic/claude-opus-4-6');
+
+  assert.equal(
+    resolveBlindReviewApSocketPath('/tmp/explicit.sock', { ALAN_BLIND_REVIEW_AP_SOCKET: '/tmp/env.sock' }),
+    path.resolve('/tmp/explicit.sock'),
+  );
+  assert.equal(
+    resolveBlindReviewApSocketPath(undefined, { ALAN_BLIND_REVIEW_AP_SOCKET: '/tmp/env.sock' }),
+    path.resolve('/tmp/env.sock'),
+  );
+  // ALAN_EVAL_AP_SOCKET must NOT silently hijack blind-review socket discovery.
+  const withoutEvalLeak = resolveBlindReviewApSocketPath(
+    undefined,
+    { ALAN_EVAL_AP_SOCKET: '/tmp/eval-only.sock', XDG_RUNTIME_DIR: '/tmp/xdg-rt' },
+    'linux',
+    501,
+  );
+  assert.equal(withoutEvalLeak, path.join('/tmp/xdg-rt', 'alan', 'run', 'namespace.ap.sock'));
+
+  const doc = buildLlmFsReviewDoc({ prompt: 'diff --git a/x b/x\n+1', reviewerModel: 'gemini-4-neon' });
+  assert.equal(doc.version, 2);
+  assert.equal('tools' in doc, false, 'tool-free llmfs request must never include tools');
+  assert.equal(doc.max_tokens, DEFAULT_LLMFS_MAX_TOKENS);
+  assert.deepEqual(doc.reasoning, { effort: 'medium' });
+  assert.equal(doc.messages.length, 1);
+  assert.equal(doc.messages[0].role, 'user');
+  assert.match(doc.system, /zero tools/i);
+
+  // Receipt verifier accepts llmfs-tool-free only when mode === "ro".
+  const headSha = 'd'.repeat(40);
+  const llmfsReceipt = {
+    schema_version: SCHEMA_VERSION,
+    head_sha: headSha,
+    base_sha: 'c'.repeat(40),
+    builder_model: 'gpt-6.3-astra',
+    builder_family: 'openai',
+    reviewer_model: 'gemini-4-neon',
+    reviewer_family: 'gemini',
+    reviewer_flagship: true,
+    isolation: { mode: 'ro', backend: 'llmfs-tool-free' },
+    rounds: 1,
+    max_rounds: MAX_REVIEW_ROUNDS,
+    decision: 'approve',
+    findings: [],
+    created_at: new Date().toISOString(),
+  };
+  assert.equal(verifyBlindReviewReceipt(llmfsReceipt, headSha).ok, true);
+  assert.equal(
+    verifyBlindReviewReceipt({ ...llmfsReceipt, isolation: { mode: 'rw', backend: 'llmfs-tool-free' } }, headSha).ok,
+    false,
+  );
+});
+
+test('invokeLlmFsReview handles provider-native STOP and fails closed on truncated/tool/error streams', async () => {
+  const okRes = await invokeLlmFsReview({
+    account: 'vertex-main',
+    reviewerModel: 'gemini-4-neon',
+    prompt: 'Review this diff',
+    socketPath: '/tmp/mock.sock',
+    invokeImpl: async ({ doc, account, model }) => {
+      assert.equal(account, 'vertex-main');
+      assert.equal(model, 'gemini-4-neon');
+      assert.equal('tools' in doc, false);
+      assert.deepEqual(doc.reasoning, { effort: 'medium' });
+      return [
+        { text: '{"decision":"approve","summary":"clean","findings":[]}', finish_reason: 'STOP' },
+        { done: true, usage: { prompt_tokens: 100, completion_tokens: 20 } },
+      ];
+    },
+  });
+  assert.equal(okRes.backend, 'llmfs-tool-free');
+  assert.equal(okRes.finishReason, 'stop');
+  assert.equal(parseRunnerVerdict(okRes.stdout).decision, 'approve');
+
+  // Truncated stream (missing done: true) fails closed.
+  await assert.rejects(
+    () =>
+      invokeLlmFsReview({
+        account: 'vertex-main',
+        reviewerModel: 'gemini-4-neon',
+        prompt: 'Review this diff',
+        socketPath: '/tmp/mock.sock',
+        invokeImpl: async () => [{ text: '{"decision":"approve","findings":[]}' }],
+      }),
+    /without terminal done record/,
+  );
+
+  // Truncated output (MAX_TOKENS -> length) fails closed so partial JSON cannot drop blockers.
+  await assert.rejects(
+    () =>
+      invokeLlmFsReview({
+        account: 'vertex-main',
+        reviewerModel: 'gemini-4-neon',
+        prompt: 'Review this diff',
+        socketPath: '/tmp/mock.sock',
+        invokeImpl: async () => [
+          { text: '{"decision":"approve","findings":[]}', finish_reason: 'MAX_TOKENS' },
+          { done: true },
+        ],
+      }),
+    /finish_reason=length/,
+  );
+
+  // Unexpected tool_calls in tool-free mode fails closed.
+  await assert.rejects(
+    () =>
+      invokeLlmFsReview({
+        account: 'vertex-main',
+        reviewerModel: 'gemini-4-neon',
+        prompt: 'Review this diff',
+        socketPath: '/tmp/mock.sock',
+        invokeImpl: async () => [
+          { tool_call: { index: 0, id: 'tc1', name: 'bash', arguments: '{"cmd":"rm -rf /"}' } },
+          { done: true },
+        ],
+      }),
+    /unexpected tool_calls/,
+  );
+
+  // Invalid walk component fails closed before touching transport.
+  await assert.rejects(
+    () =>
+      invokeLlmFsReview({
+        account: '../evil',
+        reviewerModel: 'gemini-4-neon',
+        prompt: 'Review this diff',
+        socketPath: '/tmp/mock.sock',
+        invokeImpl: async () => {
+          throw new Error('should not invoke');
+        },
+      }),
+    /Invalid aP walk component/,
+  );
+});
+
+test('tool-free /mnt/llm review works end-to-end over real Unix aP socket (CLI approve R1, reject->approve R2, and fail-closed guards)', async (t) => {
+  const { dir, baseSha, headSha } = createTempRepo(t);
+  const sockDir = createTempDir(t, 'ap-');
+  const sockPath = path.join(sockDir, 's.sock');
+  const outDir = createTempDir(t, 'alan-llmfs-out-');
+
+  const seenRequests = [];
+  let scenario = 'approve-r1';
+  await startMockApLlmFsServer(t, sockPath, ({ account, encodedModel, doc }) => {
+    seenRequests.push({ account, encodedModel, doc });
+    if (scenario === 'approve-r1') {
+      return [
+        {
+          text:
+            '```json\n' +
+            JSON.stringify({ decision: 'approve', summary: 'Clean numeric coercion.', findings: [] }) +
+            '\n```',
+          finish_reason: 'STOP',
+        },
+        { done: true, usage: { prompt_tokens: 420, completion_tokens: 45 } },
+      ];
+    }
+    const callNum = seenRequests.length;
+    if (callNum === 1) {
+      return [
+        {
+          text: JSON.stringify({
+            decision: 'reject',
+            summary: 'Missing NaN guard.',
+            findings: [
+              {
+                id: 'F1',
+                severity: 'blocker',
+                blocking: true,
+                location: 'lib.mjs:2',
+                description: 'missing NaN check',
+                repro: 'add("x", 1) -> NaN',
+              },
+            ],
+          }),
+          finish_reason: 'STOP',
+        },
+        { done: true },
+      ];
+    }
+    assert.match(doc.messages[0].content, /missing NaN check/, 'round 2 must receive prior blocker');
+    return [
+      {
+        text: JSON.stringify({
+          decision: 'approve',
+          summary: 'Prior blocker resolved.',
+          findings: [
+            { id: 'F1', severity: 'blocker', blocking: true, resolved: true, location: 'lib.mjs:2', description: 'missing NaN check' },
+          ],
+        }),
+        finish_reason: 'STOP',
+      },
+      { done: true },
+    ];
+  });
+
+  const runCliAsync = (args, env = CLEAN_ENV) =>
+    new Promise((resolve) => {
+      const child = spawn(process.execPath, [SCRIPT_PATH, ...args], {
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.setEncoding('utf8').on('data', (d) => (stdout += d));
+      child.stderr.setEncoding('utf8').on('data', (d) => (stderr += d));
+      child.on('close', (status) => resolve({ status, stdout, stderr }));
+    });
+
+  // 1. CLI --account vertex-main auto-selects gemini-4-neon@medium for gpt-6.3-astra builder, speaks aP over sockPath, emits llmfs-tool-free receipt.
+  const receipt1Path = path.join(outDir, 'llmfs-r1.json');
+  const r1 = await runCliAsync([
+    'review',
+    '--repo',
+    dir,
+    '--base',
+    'main',
+    '--head',
+    'feat/change',
+    '--builder-model',
+    'gpt-6.3-astra',
+    '--account',
+    'vertex-main',
+    '--ap-socket',
+    sockPath,
+    '--receipt-out',
+    receipt1Path,
+  ]);
+  assert.equal(r1.status, 0, r1.stdout + r1.stderr);
+  const receipt1 = JSON.parse(fs.readFileSync(receipt1Path, 'utf8'));
+  assert.equal(receipt1.base_sha, baseSha);
+  assert.equal(receipt1.head_sha, headSha);
+  assert.equal(receipt1.builder_model, 'gpt-6.3-astra');
+  assert.equal(receipt1.reviewer_model, 'gemini-4-neon');
+  assert.equal(receipt1.reviewer_family, 'gemini');
+  assert.equal(receipt1.reviewer_flagship, true);
+  assert.deepEqual(receipt1.isolation, { mode: 'ro', backend: 'llmfs-tool-free' });
+  assert.equal(receipt1.rounds, 1);
+  assert.equal(receipt1.decision, 'approve');
+  assert.equal(verifyBlindReviewReceipt(receipt1, headSha).ok, true);
+  assert.equal(seenRequests.length, 1);
+  assert.equal(seenRequests[0].account, 'vertex-main');
+  assert.equal(seenRequests[0].encodedModel, 'gemini-4-neon');
+  assert.equal('tools' in seenRequests[0].doc, false);
+  assert.deepEqual(seenRequests[0].doc.reasoning, { effort: 'medium' });
+  assert.match(seenRequests[0].doc.messages[0].content, /Number\(a\) \+ Number\(b\)/);
+
+  // 2. Round 1 reject -> Round 2 approve via --runner llmfs + ALAN_BLIND_REVIEW_ACCOUNT env.
+  seenRequests.length = 0;
+  scenario = 'reject-then-approve';
+  const receipt2Path = path.join(outDir, 'llmfs-r2.json');
+  const r2 = await runBlindReviewAsync({
+    repo: dir,
+    base: 'main',
+    head: 'feat/change',
+    builderModel: 'gpt-6.3-astra',
+    runner: 'llmfs',
+    apSocket: sockPath,
+    maxRounds: 2,
+    receiptOut: receipt2Path,
+    env: { ...CLEAN_ENV, ALAN_BLIND_REVIEW_ACCOUNT: 'vertex-main' },
+  });
+  assert.equal(r2.ok, true);
+  assert.equal(r2.receipt.rounds, 2);
+  assert.equal(r2.receipt.decision, 'approve');
+  assert.deepEqual(r2.receipt.isolation, { mode: 'ro', backend: 'llmfs-tool-free' });
+  assert.equal(seenRequests.length, 2);
+  assert.equal(verifyBlindReviewReceipt(r2.receipt, headSha).ok, true);
+
+  // 3. Dry-run reports resolved llmfs metadata without connecting to socket.
+  const dryRes = await runCliAsync([
+    'review',
+    '--repo',
+    dir,
+    '--base',
+    'main',
+    '--head',
+    'feat/change',
+    '--builder-model',
+    'gpt-6.3-astra',
+    '--account',
+    'vertex-main',
+    '--ap-socket',
+    '/tmp/nonexistent-dry-run.sock',
+    '--dry-run',
+  ]);
+  assert.equal(dryRes.status, 0, dryRes.stdout + dryRes.stderr);
+  const dryPayload = JSON.parse(dryRes.stdout);
+  assert.equal(dryPayload.dry_run, true);
+  assert.equal(dryPayload.llmfs.account, 'vertex-main');
+  assert.equal(dryPayload.llmfs.model, 'gemini-4-neon');
+  assert.equal(dryPayload.llmfs.reasoning_effort, 'medium');
+
+  // 4. Fail-closed guards: policy violation, conflicting flags, missing account, invalid effort, sync API call.
+  const beforeCount = seenRequests.length;
+  const sameFamily = await runCliAsync([
+    'review',
+    '--repo',
+    dir,
+    '--base',
+    'main',
+    '--head',
+    'feat/change',
+    '--builder-model',
+    'gemini-3.8-flash',
+    '--reviewer-model',
+    'gemini-4-neon',
+    '--account',
+    'vertex-main',
+    '--ap-socket',
+    sockPath,
+  ]);
+  assert.equal(sameFamily.status, 1);
+  assert.equal(seenRequests.length, beforeCount, 'policy rejection must happen before any llmfs call');
+
+  const conflict = await runCliAsync([
+    'review',
+    '--repo',
+    dir,
+    '--base',
+    'main',
+    '--head',
+    'feat/change',
+    '--builder-model',
+    'gpt-6.3-astra',
+    '--account',
+    'vertex-main',
+    '--runner',
+    'node /tmp/other.mjs',
+  ]);
+  assert.notEqual(conflict.status, 0);
+  assert.match(conflict.stderr, /cannot combine --account/);
+
+  const missingAcct = await runCliAsync([
+    'review',
+    '--repo',
+    dir,
+    '--base',
+    'main',
+    '--head',
+    'feat/change',
+    '--builder-model',
+    'gpt-6.3-astra',
+    '--runner',
+    'llmfs',
+  ]);
+  assert.notEqual(missingAcct.status, 0);
+  assert.match(missingAcct.stderr, /--runner llmfs requires --account/);
+
+  assert.throws(
+    () =>
+      runBlindReview({
+        repo: dir,
+        base: 'main',
+        head: 'feat/change',
+        builderModel: 'gpt-6.3-astra',
+        account: 'vertex-main',
+        apSocket: sockPath,
+      }),
+    /runBlindReviewAsync/,
+  );
 });

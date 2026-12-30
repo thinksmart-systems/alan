@@ -8,11 +8,21 @@ import { randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import {
+  assertSafeApWalkComponent,
+  assembleOpenAiResponseFromLlmFsEvents,
+  buildLlmFsRequestDoc,
+  defaultAlanApSocketPath,
+  invokeLlmFsGeneration,
+} from './eval-llmfs-transport.mjs';
 
 export const SCHEMA_VERSION = 1;
 export const MAX_REVIEW_ROUNDS = 2;
 export const DEFAULT_DIFF_CONTEXT_LINES = 8;
-export const VALID_ISOLATION_BACKENDS = Object.freeze(['seatbelt', 'bwrap', 'node-permission']);
+export const DEFAULT_LLMFS_MAX_TOKENS = 16384;
+export const DEFAULT_LLMFS_TIMEOUT_SECONDS = 180;
+export const VALID_REASONING_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh']);
+export const VALID_ISOLATION_BACKENDS = Object.freeze(['seatbelt', 'bwrap', 'node-permission', 'llmfs-tool-free']);
 
 const journey = (id, name, entrypoint, contract) => Object.freeze({ id, name, entrypoint, contract });
 export const GOLDEN_JOURNEYS = Object.freeze({
@@ -1083,26 +1093,230 @@ function invokeIsolatedRunner({ runner, repo, prompt, reviewVars, grantRo, allow
   }
 }
 
-export function runBlindReview({
-  repo = process.cwd(),
-  base,
-  head,
-  builderModel,
+const LLMFS_REVIEW_SYSTEM_PROMPT =
+  'You are a strictly read-only heterogeneous code reviewer. You have zero tools and zero filesystem access. ' +
+  'Inspect ONLY the unified diff provided in the user message and reply with a single JSON object matching the exact schema requested.';
+
+export function resolveLlmFsReasoningEffort(reviewerModel, explicitEffort) {
+  if (explicitEffort !== undefined && explicitEffort !== null && String(explicitEffort).trim() !== '') {
+    const normalized = String(explicitEffort).trim().toLowerCase();
+    if (!VALID_REASONING_EFFORTS.includes(normalized)) {
+      throw new Error(
+        `invalid --reasoning-effort "${explicitEffort}"; expected one of ${VALID_REASONING_EFFORTS.join(', ')}`,
+      );
+    }
+    return normalized;
+  }
+  const parsed = parseModelId(reviewerModel);
+  if (parsed?.baseId === 'gemini-4-neon') return 'medium';
+  return null;
+}
+
+export function resolveLlmFsModelId(reviewerModel) {
+  const raw = typeof reviewerModel === 'string' ? reviewerModel.trim() : '';
+  if (!raw) throw new Error('reviewer model must be a non-empty string for llmfs review');
+  const parsed = parseModelId(raw);
+  if (parsed && (parsed.prefix === 'vertex' || parsed.prefix === 'google-vertex')) {
+    return parsed.baseId;
+  }
+  return raw;
+}
+
+export function resolveBlindReviewApSocketPath(
+  explicitSocket,
+  env = process.env,
+  platform = process.platform,
+  uid = typeof process.getuid === 'function' ? process.getuid() : null,
+) {
+  if (typeof explicitSocket === 'string' && explicitSocket.trim()) {
+    return path.resolve(explicitSocket.trim());
+  }
+  if (env?.ALAN_BLIND_REVIEW_AP_SOCKET?.trim()) {
+    return path.resolve(env.ALAN_BLIND_REVIEW_AP_SOCKET.trim());
+  }
+  const cleanEnv = { ...(env || {}) };
+  delete cleanEnv.ALAN_EVAL_AP_SOCKET;
+  return defaultAlanApSocketPath(cleanEnv, platform, uid);
+}
+
+export function buildLlmFsReviewDoc({
+  prompt,
   reviewerModel,
-  goal,
-  designPrinciples,
-  journeys,
-  maxRounds = MAX_REVIEW_ROUNDS,
-  runner,
-  receiptOut,
-  allowlist,
-  grantRo = [],
-  allowNetwork = false,
-  passEnv = [],
-  dryRun = false,
-  cwd = process.cwd(),
-  isolationOptions = {},
+  reasoningEffort,
+  maxTokens = DEFAULT_LLMFS_MAX_TOKENS,
 } = {}) {
+  if (typeof prompt !== 'string' || !prompt.trim()) {
+    throw new Error('buildLlmFsReviewDoc requires a non-empty prompt');
+  }
+  if (!Number.isInteger(maxTokens) || maxTokens < 1) {
+    throw new Error(`maxTokens must be a positive integer (got ${maxTokens})`);
+  }
+  const resolvedEffort = resolveLlmFsReasoningEffort(reviewerModel, reasoningEffort);
+  const doc = buildLlmFsRequestDoc(
+    {
+      messages: [
+        { role: 'system', content: LLMFS_REVIEW_SYSTEM_PROMPT },
+        { role: 'user', content: prompt },
+      ],
+      max_tokens: maxTokens,
+    },
+    { reasoningEffort: resolvedEffort, defaultMaxTokens: maxTokens },
+  );
+  delete doc.tools;
+  return doc;
+}
+
+export async function invokeLlmFsReview({
+  account,
+  reviewerModel,
+  prompt,
+  socketPath,
+  reasoningEffort,
+  timeoutSeconds = DEFAULT_LLMFS_TIMEOUT_SECONDS,
+  maxTokens = DEFAULT_LLMFS_MAX_TOKENS,
+  invokeImpl = invokeLlmFsGeneration,
+  env = process.env,
+} = {}) {
+  const safeAccount = assertSafeApWalkComponent('account', typeof account === 'string' ? account.trim() : '');
+  const llmfsModel = resolveLlmFsModelId(reviewerModel);
+  const resolvedSocket = resolveBlindReviewApSocketPath(socketPath, env);
+  if (typeof timeoutSeconds !== 'number' || !Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0) {
+    throw new Error(`timeoutSeconds must be a positive number (got ${timeoutSeconds})`);
+  }
+  const doc = buildLlmFsReviewDoc({ prompt, reviewerModel, reasoningEffort, maxTokens });
+  const events = await invokeImpl({
+    socketPath: resolvedSocket,
+    account: safeAccount,
+    model: llmfsModel,
+    doc,
+    timeoutSeconds,
+  });
+  const assembled = assembleOpenAiResponseFromLlmFsEvents(events, { stream: false, model: llmfsModel });
+  if (!assembled.ok) {
+    throw new Error(`blind review llmfs generation failed: ${assembled.error}`);
+  }
+  let payload;
+  try {
+    payload = JSON.parse(assembled.rawText);
+  } catch (error) {
+    throw new Error(`blind review llmfs returned invalid OpenAI payload: ${error.message}`);
+  }
+  const choice = payload?.choices?.[0];
+  const finishReason = choice?.finish_reason ?? null;
+  if (
+    finishReason === 'tool_calls' ||
+    (Array.isArray(choice?.message?.tool_calls) && choice.message.tool_calls.length > 0)
+  ) {
+    throw new Error('blind review llmfs returned unexpected tool_calls in strictly tool-free mode');
+  }
+  if (finishReason === 'length' || finishReason === 'content_filter') {
+    throw new Error(`blind review llmfs generation incomplete (finish_reason=${finishReason}); refusing partial verdict`);
+  }
+  const content = choice?.message?.content;
+  if (typeof content !== 'string' || !content.trim()) {
+    throw new Error('blind review llmfs returned empty verdict content');
+  }
+  return {
+    stdout: content,
+    backend: 'llmfs-tool-free',
+    usage: assembled.usage,
+    finishReason,
+  };
+}
+
+function resolveReviewTransport({
+  runner,
+  account,
+  apSocket,
+  reasoningEffort,
+  timeoutSeconds = DEFAULT_LLMFS_TIMEOUT_SECONDS,
+  maxTokens = DEFAULT_LLMFS_MAX_TOKENS,
+  grantRo = [],
+  passEnv = [],
+  reviewerModel,
+  dryRun = false,
+  env = process.env,
+}) {
+  const explicitRunner = typeof runner === 'string' ? runner.trim() : '';
+  const explicitAccount = typeof account === 'string' ? account.trim() : '';
+  const explicitRunnerIsLlmFs = explicitRunner.toLowerCase() === 'llmfs';
+  const envRunner = typeof env?.ALAN_BLIND_REVIEW_RUNNER === 'string' ? env.ALAN_BLIND_REVIEW_RUNNER.trim() : '';
+  const envAccount = typeof env?.ALAN_BLIND_REVIEW_ACCOUNT === 'string' ? env.ALAN_BLIND_REVIEW_ACCOUNT.trim() : '';
+
+  if (explicitAccount && explicitRunner && !explicitRunnerIsLlmFs) {
+    throw new Error(
+      `cannot combine --account "${explicitAccount}" with external --runner "${explicitRunner}"; omit --runner or pass --runner llmfs`,
+    );
+  }
+
+  const useLlmFs =
+    Boolean(explicitAccount) ||
+    explicitRunnerIsLlmFs ||
+    (!explicitRunner && (envRunner.toLowerCase() === 'llmfs' || Boolean(envAccount)));
+
+  if (useLlmFs) {
+    const resolvedAccount = explicitAccount || envAccount;
+    if (!resolvedAccount) {
+      throw new Error('--runner llmfs requires --account <account> (or ALAN_BLIND_REVIEW_ACCOUNT env)');
+    }
+    const safeAccount = assertSafeApWalkComponent('account', resolvedAccount);
+    const hasGrantRo = Array.isArray(grantRo) ? grantRo.length > 0 : Boolean(grantRo);
+    const hasPassEnv = Array.isArray(passEnv) ? passEnv.length > 0 : Boolean(passEnv);
+    if (hasGrantRo || hasPassEnv) {
+      throw new Error('--grant-ro and --pass-env apply only to external subprocess runners, not tool-free llmfs');
+    }
+    const rawEffort =
+      reasoningEffort !== undefined && reasoningEffort !== null && String(reasoningEffort).trim() !== ''
+        ? reasoningEffort
+        : env?.ALAN_BLIND_REVIEW_REASONING_EFFORT;
+    const resolvedEffort = resolveLlmFsReasoningEffort(reviewerModel, rawEffort);
+    if (typeof timeoutSeconds !== 'number' || !Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0) {
+      throw new Error(`--timeout-seconds must be a positive number (got ${timeoutSeconds})`);
+    }
+    return {
+      kind: 'llmfs',
+      account: safeAccount,
+      llmfsModel: resolveLlmFsModelId(reviewerModel),
+      socketPath: resolveBlindReviewApSocketPath(apSocket, env),
+      reasoningEffort: resolvedEffort,
+      timeoutSeconds,
+      maxTokens,
+    };
+  }
+
+  const effectiveRunner = explicitRunner || envRunner;
+  if (!dryRun && !effectiveRunner) {
+    throw new Error(
+      'missing --runner <cmd> or --account <account> (or ALAN_BLIND_REVIEW_RUNNER / ALAN_BLIND_REVIEW_ACCOUNT env); refusing to silently invoke a model or fake approval',
+    );
+  }
+  return { kind: 'subprocess', runner: effectiveRunner };
+}
+
+function prepareBlindReview(options) {
+  const {
+    repo = process.cwd(),
+    base,
+    head,
+    builderModel,
+    reviewerModel,
+    goal,
+    designPrinciples,
+    journeys,
+    maxRounds = MAX_REVIEW_ROUNDS,
+    runner,
+    account,
+    apSocket,
+    reasoningEffort,
+    timeoutSeconds = DEFAULT_LLMFS_TIMEOUT_SECONDS,
+    maxTokens = DEFAULT_LLMFS_MAX_TOKENS,
+    allowlist,
+    grantRo = [],
+    passEnv = [],
+    dryRun = false,
+    env = process.env,
+  } = options;
+
   if (!base || typeof base !== 'string') throw new Error('--base <ref> is required');
   if (!head || typeof head !== 'string') throw new Error('--head <ref> is required');
   if (!builderModel || typeof builderModel !== 'string') throw new Error('--builder-model <id> is required');
@@ -1118,22 +1332,36 @@ export function runBlindReview({
       : selectFlagshipReviewer({ builderModel, allowlist: effectiveAllowlist }).id;
 
   const policy = validateReviewerPolicy({ builderModel, reviewerModel: selectedReviewer, allowlist: effectiveAllowlist });
-  if (!policy.ok) return { ok: false, exitCode: 1, errors: policy.errors, policy, receipt: null };
+  if (!policy.ok) {
+    return { rejectedPolicy: { ok: false, exitCode: 1, errors: policy.errors, policy, receipt: null } };
+  }
+
+  const transport = resolveReviewTransport({
+    runner,
+    account,
+    apSocket,
+    reasoningEffort,
+    timeoutSeconds,
+    maxTokens,
+    grantRo,
+    passEnv,
+    reviewerModel: policy.reviewer_model,
+    dryRun,
+    env,
+  });
 
   const baseRefSha = resolveGitCommit(repo, base);
-  let headSha = resolveGitCommit(repo, head);
-  let mergeBase = resolveMergeBase(repo, baseRefSha, headSha);
-  let diff = readGitDiff(repo, mergeBase, headSha);
+  const headSha = resolveGitCommit(repo, head);
+  const mergeBase = resolveMergeBase(repo, baseRefSha, headSha);
+  const diff = readGitDiff(repo, mergeBase, headSha);
   if (!diff.trim()) {
-    throw new Error(
-      `empty diff between merge-base ${mergeBase} (from ${base}) and ${head} (${headSha})`,
-    );
+    throw new Error(`empty diff between merge-base ${mergeBase} (from ${base}) and ${head} (${headSha})`);
   }
   const effectiveGoal =
     goal && String(goal).trim() ? String(goal).trim() : deriveDefaultGoal(repo, mergeBase, headSha);
 
   if (dryRun) {
-    return {
+    const preview = {
       ok: true,
       exitCode: 0,
       dry_run: true,
@@ -1143,71 +1371,53 @@ export function runBlindReview({
       head_sha: headSha,
       max_rounds: maxRounds,
       journeys: journeyIds,
-      prompt_preview: buildBlindReviewPrompt({ diff, goal: effectiveGoal, designPrinciples, journeys: journeyIds, round: 1, maxRounds }),
+      prompt_preview: buildBlindReviewPrompt({
+        diff,
+        goal: effectiveGoal,
+        designPrinciples,
+        journeys: journeyIds,
+        round: 1,
+        maxRounds,
+      }),
       receipt: null,
     };
-  }
-
-  const effectiveRunner = runner || process.env.ALAN_BLIND_REVIEW_RUNNER || '';
-  if (!effectiveRunner.trim()) {
-    throw new Error('missing --runner <cmd> (or ALAN_BLIND_REVIEW_RUNNER env); refusing to silently invoke a model or fake approval');
-  }
-
-  let previousFindings = [];
-  let finalVerdict = null;
-  let completedRounds = 0;
-  let isolationBackend = null;
-
-  for (let round = 1; round <= maxRounds; round++) {
-    completedRounds = round;
-    if (round > 1) {
-      headSha = resolveGitCommit(repo, head);
-      mergeBase = resolveMergeBase(repo, baseRefSha, headSha);
-      diff = readGitDiff(repo, mergeBase, headSha);
-      if (!diff.trim()) {
-        throw new Error(`empty diff on round ${round} between merge-base ${mergeBase} and ${headSha}`);
-      }
+    if (transport.kind === 'llmfs') {
+      preview.llmfs = {
+        account: transport.account,
+        model: transport.llmfsModel,
+        socket_path: transport.socketPath,
+        reasoning_effort: transport.reasoningEffort,
+        timeout_seconds: transport.timeoutSeconds,
+      };
     }
-    const prompt = buildBlindReviewPrompt({
-      diff, goal: effectiveGoal, designPrinciples, journeys: journeyIds, round, maxRounds, previousFindings,
-    });
-    const runResult = invokeIsolatedRunner({
-      runner: effectiveRunner,
-      repo,
-      prompt,
-      cwd,
-      grantRo,
-      allowNetwork,
-      passEnv,
-      isolationOptions,
-      reviewVars: {
-        ALAN_REVIEW_MODE: 'ro',
-        ALAN_REVIEW_ROUND: String(round),
-        ALAN_REVIEW_MAX_ROUNDS: String(maxRounds),
-        ALAN_REVIEW_BUILDER_MODEL: policy.builder_model,
-        ALAN_REVIEW_BUILDER_FAMILY: policy.builder_family,
-        ALAN_REVIEW_REVIEWER_MODEL: policy.reviewer_model,
-        ALAN_REVIEW_REVIEWER_FAMILY: policy.reviewer_family,
-        ALAN_REVIEW_BASE_SHA: mergeBase,
-        ALAN_REVIEW_HEAD_SHA: headSha,
-        ALAN_REVIEW_JOURNEYS: journeyIds.join(','),
-      },
-    });
-    isolationBackend = runResult.backend;
-    const verdict = parseRunnerVerdict(runResult.stdout);
-    const unresolved = findUnresolvedBlockers(verdict.findings);
-    if (verdict.decision === 'approve' && unresolved.length === 0) {
-      finalVerdict = verdict;
-      break;
-    }
-    // Fail closed if runner claimed approve while still reporting unresolved blockers.
-    finalVerdict =
-      verdict.decision === 'approve' && unresolved.length > 0
-        ? { decision: 'reject', summary: verdict.summary || 'Runner returned approve with unresolved blockers; failing closed.', findings: verdict.findings }
-        : verdict;
-    previousFindings = unresolved.length > 0 ? unresolved : verdict.findings;
+    return { dryRunResult: preview };
   }
 
+  return {
+    effectiveAllowlist,
+    journeyIds,
+    policy,
+    transport,
+    baseRefSha,
+    headSha,
+    mergeBase,
+    diff,
+    effectiveGoal,
+    maxRounds,
+  };
+}
+
+function finalizeBlindReview({
+  headSha,
+  mergeBase,
+  policy,
+  isolationBackend,
+  completedRounds,
+  maxRounds,
+  finalVerdict,
+  effectiveAllowlist,
+  receiptOut,
+}) {
   const approved = finalVerdict?.decision === 'approve';
   const receipt = {
     schema_version: SCHEMA_VERSION,
@@ -1241,6 +1451,191 @@ export function runBlindReview({
   };
 }
 
+function settleRoundVerdict(stdout) {
+  const verdict = parseRunnerVerdict(stdout);
+  const unresolved = findUnresolvedBlockers(verdict.findings);
+  if (verdict.decision === 'approve' && unresolved.length === 0) {
+    return { approved: true, finalVerdict: verdict, nextPreviousFindings: [] };
+  }
+  // Fail closed if runner claimed approve while still reporting unresolved blockers.
+  const finalVerdict =
+    verdict.decision === 'approve' && unresolved.length > 0
+      ? {
+          decision: 'reject',
+          summary: verdict.summary || 'Runner returned approve with unresolved blockers; failing closed.',
+          findings: verdict.findings,
+        }
+      : verdict;
+  return {
+    approved: false,
+    finalVerdict,
+    nextPreviousFindings: unresolved.length > 0 ? unresolved : verdict.findings,
+  };
+}
+
+function runSubprocessBlindReview(prep, options) {
+  const {
+    repo = process.cwd(),
+    head,
+    designPrinciples,
+    receiptOut,
+    grantRo = [],
+    allowNetwork = false,
+    passEnv = [],
+    cwd = process.cwd(),
+    isolationOptions = {},
+  } = options;
+
+  let { headSha, mergeBase, diff } = prep;
+  let previousFindings = [];
+  let finalVerdict = null;
+  let completedRounds = 0;
+  let isolationBackend = null;
+
+  for (let round = 1; round <= prep.maxRounds; round++) {
+    completedRounds = round;
+    if (round > 1) {
+      headSha = resolveGitCommit(repo, head);
+      mergeBase = resolveMergeBase(repo, prep.baseRefSha, headSha);
+      diff = readGitDiff(repo, mergeBase, headSha);
+      if (!diff.trim()) {
+        throw new Error(`empty diff on round ${round} between merge-base ${mergeBase} and ${headSha}`);
+      }
+    }
+    const prompt = buildBlindReviewPrompt({
+      diff,
+      goal: prep.effectiveGoal,
+      designPrinciples,
+      journeys: prep.journeyIds,
+      round,
+      maxRounds: prep.maxRounds,
+      previousFindings,
+    });
+    const runResult = invokeIsolatedRunner({
+      runner: prep.transport.runner,
+      repo,
+      prompt,
+      cwd,
+      grantRo,
+      allowNetwork,
+      passEnv,
+      isolationOptions,
+      reviewVars: {
+        ALAN_REVIEW_MODE: 'ro',
+        ALAN_REVIEW_ROUND: String(round),
+        ALAN_REVIEW_MAX_ROUNDS: String(prep.maxRounds),
+        ALAN_REVIEW_BUILDER_MODEL: prep.policy.builder_model,
+        ALAN_REVIEW_BUILDER_FAMILY: prep.policy.builder_family,
+        ALAN_REVIEW_REVIEWER_MODEL: prep.policy.reviewer_model,
+        ALAN_REVIEW_REVIEWER_FAMILY: prep.policy.reviewer_family,
+        ALAN_REVIEW_BASE_SHA: mergeBase,
+        ALAN_REVIEW_HEAD_SHA: headSha,
+        ALAN_REVIEW_JOURNEYS: prep.journeyIds.join(','),
+      },
+    });
+    isolationBackend = runResult.backend;
+    const settled = settleRoundVerdict(runResult.stdout);
+    finalVerdict = settled.finalVerdict;
+    if (settled.approved) break;
+    previousFindings = settled.nextPreviousFindings;
+  }
+
+  return finalizeBlindReview({
+    headSha,
+    mergeBase,
+    policy: prep.policy,
+    isolationBackend,
+    completedRounds,
+    maxRounds: prep.maxRounds,
+    finalVerdict,
+    effectiveAllowlist: prep.effectiveAllowlist,
+    receiptOut,
+  });
+}
+
+export function runBlindReview(options = {}) {
+  const prep = prepareBlindReview(options);
+  if (prep.rejectedPolicy) return prep.rejectedPolicy;
+  if (prep.dryRunResult) return prep.dryRunResult;
+  if (prep.transport.kind === 'llmfs') {
+    throw new Error('llmfs blind review requires asynchronous execution; call await runBlindReviewAsync(...)');
+  }
+  return runSubprocessBlindReview(prep, options);
+}
+
+export async function runBlindReviewAsync(options = {}) {
+  const prep = prepareBlindReview(options);
+  if (prep.rejectedPolicy) return prep.rejectedPolicy;
+  if (prep.dryRunResult) return prep.dryRunResult;
+  if (prep.transport.kind === 'subprocess') {
+    return runSubprocessBlindReview(prep, options);
+  }
+
+  const {
+    repo = process.cwd(),
+    head,
+    designPrinciples,
+    receiptOut,
+    llmfsInvokeImpl = invokeLlmFsGeneration,
+    env = process.env,
+  } = options;
+
+  let { headSha, mergeBase, diff } = prep;
+  let previousFindings = [];
+  let finalVerdict = null;
+  let completedRounds = 0;
+  let isolationBackend = null;
+
+  for (let round = 1; round <= prep.maxRounds; round++) {
+    completedRounds = round;
+    if (round > 1) {
+      headSha = resolveGitCommit(repo, head);
+      mergeBase = resolveMergeBase(repo, prep.baseRefSha, headSha);
+      diff = readGitDiff(repo, mergeBase, headSha);
+      if (!diff.trim()) {
+        throw new Error(`empty diff on round ${round} between merge-base ${mergeBase} and ${headSha}`);
+      }
+    }
+    const prompt = buildBlindReviewPrompt({
+      diff,
+      goal: prep.effectiveGoal,
+      designPrinciples,
+      journeys: prep.journeyIds,
+      round,
+      maxRounds: prep.maxRounds,
+      previousFindings,
+    });
+    const runResult = await invokeLlmFsReview({
+      account: prep.transport.account,
+      reviewerModel: prep.policy.reviewer_model,
+      prompt,
+      socketPath: prep.transport.socketPath,
+      reasoningEffort: prep.transport.reasoningEffort,
+      timeoutSeconds: prep.transport.timeoutSeconds,
+      maxTokens: prep.transport.maxTokens,
+      invokeImpl: llmfsInvokeImpl,
+      env,
+    });
+    isolationBackend = runResult.backend;
+    const settled = settleRoundVerdict(runResult.stdout);
+    finalVerdict = settled.finalVerdict;
+    if (settled.approved) break;
+    previousFindings = settled.nextPreviousFindings;
+  }
+
+  return finalizeBlindReview({
+    headSha,
+    mergeBase,
+    policy: prep.policy,
+    isolationBackend,
+    completedRounds,
+    maxRounds: prep.maxRounds,
+    finalVerdict,
+    effectiveAllowlist: prep.effectiveAllowlist,
+    receiptOut,
+  });
+}
+
 function printHelp() {
   console.log([
     'Usage: node scripts/blind-review.mjs <command> [options]',
@@ -1250,8 +1645,9 @@ function printHelp() {
     '  verify-receipt --receipt <path> --head-sha <sha> [--allowlist <path>]',
     '  review         --base <ref> --head <ref> --builder-model <id>',
     '                 [--reviewer-model <id>] [--goal <text>] [--journeys J1,J2]',
-    '                 [--design-principles <text>] [--max-rounds 2] [--runner <cmd>]',
-    '                 [--grant-ro <path>] [--pass-env <VAR>] [--allow-network]',
+    '                 [--design-principles <text>] [--max-rounds 2] [--runner <cmd|llmfs>]',
+    '                 [--account <id>] [--ap-socket <path>] [--reasoning-effort <low|medium|high|xhigh>]',
+    '                 [--timeout-seconds <n>] [--grant-ro <path>] [--pass-env <VAR>] [--allow-network]',
     '                 [--receipt-out <path>] [--repo <path>] [--allowlist <path>] [--dry-run]',
   ].join('\n'));
 }
@@ -1261,7 +1657,7 @@ function parseIntStrict(raw, flagName) {
   return Number.parseInt(String(raw).trim(), 10);
 }
 
-function main(argv = process.argv.slice(2)) {
+async function main(argv = process.argv.slice(2)) {
   const [command, ...rest] = argv;
   if (!command || command === '--help' || command === '-h' || command === 'help') return printHelp();
 
@@ -1324,6 +1720,8 @@ function main(argv = process.argv.slice(2)) {
         'reviewer-model': { type: 'string' }, goal: { type: 'string' },
         'design-principles': { type: 'string', multiple: true }, journeys: { type: 'string' },
         'max-rounds': { type: 'string' }, runner: { type: 'string' }, 'receipt-out': { type: 'string' },
+        account: { type: 'string' }, 'ap-socket': { type: 'string' }, 'reasoning-effort': { type: 'string' },
+        'timeout-seconds': { type: 'string' },
         'grant-ro': { type: 'string', multiple: true }, 'pass-env': { type: 'string', multiple: true },
         'allow-network': { type: 'boolean' },
         repo: { type: 'string' }, allowlist: { type: 'string' }, 'dry-run': { type: 'boolean' },
@@ -1332,12 +1730,17 @@ function main(argv = process.argv.slice(2)) {
     });
     if (values.help) return printHelp();
     const maxRounds = values['max-rounds'] !== undefined ? parseIntStrict(values['max-rounds'], '--max-rounds') : MAX_REVIEW_ROUNDS;
+    const timeoutSeconds =
+      values['timeout-seconds'] !== undefined
+        ? parseIntStrict(values['timeout-seconds'], '--timeout-seconds')
+        : DEFAULT_LLMFS_TIMEOUT_SECONDS;
     const allowlist = loadFlagshipAllowlist({ configPath: values.allowlist });
-    const result = runBlindReview({
+    const result = await runBlindReviewAsync({
       repo: values.repo || process.cwd(), base: values.base, head: values.head,
       builderModel: values['builder-model'], reviewerModel: values['reviewer-model'],
       goal: values.goal, designPrinciples: values['design-principles'], journeys: values.journeys,
-      maxRounds, runner: values.runner, receiptOut: values['receipt-out'],
+      maxRounds, runner: values.runner, account: values.account, apSocket: values['ap-socket'],
+      reasoningEffort: values['reasoning-effort'], timeoutSeconds, receiptOut: values['receipt-out'],
       grantRo: values['grant-ro'], allowNetwork: Boolean(values['allow-network']), passEnv: values['pass-env'],
       allowlist, dryRun: Boolean(values['dry-run']),
     });
@@ -1363,10 +1766,8 @@ function isMainModule() {
 }
 
 if (isMainModule()) {
-  try {
-    main();
-  } catch (error) {
+  main().catch((error) => {
     console.error('error:', error.message);
     process.exitCode = 2;
-  }
+  });
 }
