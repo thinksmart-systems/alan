@@ -443,7 +443,14 @@ pub(crate) fn resolve_inspector_quota(
     routing: Option<&RoutingOverview>,
     now_unix: i64,
 ) -> Option<InspectorQuotaView> {
-    let (account_id, via_pool) = if let Some(sel) = tile_override {
+    let effective_override = if snap.activity == crate::model::Activity::Running
+        && (snap.active_account_quota.is_some() || snap.active_model.is_some())
+    {
+        None
+    } else {
+        tile_override
+    };
+    let (account_id, via_pool) = if let Some(sel) = effective_override {
         if let Some(pool_id) = sel.target.strip_prefix("pools/") {
             let candidate = snap
                 .pool_statuses
@@ -835,6 +842,20 @@ mod tests {
         .expect("pool override quota");
         assert_eq!(resolved_pool.account_id, "deepseek-main");
         assert_eq!(resolved_pool.via_pool.as_deref(), Some("coding"));
+
+        // While a turn is running, a pending next-turn tile override must not replace
+        // the actively running account's quota or Refresh target.
+        let mut running_snap = cooling_pin_snap;
+        running_snap.activity = crate::model::Activity::Running;
+        let during_run = resolve_inspector_quota(
+            &running_snap,
+            Some(&override_sel),
+            Some(&deepseek_routing),
+            NOW,
+        )
+        .expect("running account quota");
+        assert_eq!(during_run.account_id, "openrouter-main");
+        assert_eq!(during_run.via_pool.as_deref(), Some("coding"));
     }
 
     #[test]
