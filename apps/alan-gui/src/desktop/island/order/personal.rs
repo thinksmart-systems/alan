@@ -6,6 +6,7 @@ use crate::method::{
 };
 use nsh_core::element::input;
 use serde_json::json;
+mod compile;
 mod request;
 pub(crate) use request::{Request, review_action};
 pub(super) const MONITOR: &str = "Monitor";
@@ -158,6 +159,7 @@ struct Review {
 }
 
 fn compare(store: Store, base: Book, next: Library, query: &str) -> Result<Review, &'static str> {
+    book::check_size(&next)?;
     let mut comparisons = vec![];
     for site in [MONITOR, SEARCH] {
         let old = base.rules.library.resolve(site);
@@ -290,6 +292,8 @@ pub(crate) fn editor(store: Store) -> View {
             ));
     }
     let review = signal(None::<Review>);
+    let built = signal(None::<(String, Program)>);
+    let controls = compile::controls(store, base.clone(), source, built, message);
     let mut buttons = column().gap(px(6.));
     if let Some(p) = &old.source {
         let mut names = column().gap(px(3.));
@@ -336,8 +340,13 @@ pub(crate) fn editor(store: Store) -> View {
                         if text.len() > LIMIT {
                             return Err("Document too large");
                         }
-                        let p: Program =
-                            serde_json::from_str(&text).map_err(|_| "Check the method document")?;
+                        let p = if let Some((s, p)) = built.get_untracked()
+                            && text == s
+                        {
+                            p
+                        } else {
+                            serde_json::from_str(&text).map_err(|_| "Check the method document")?
+                        };
                         let mut lib = base.rules.library.clone();
                         lib.bind(site, p, pin)?;
                         if lib == base.rules.library {
@@ -395,7 +404,7 @@ pub(crate) fn editor(store: Store) -> View {
         .child(input().w_full().text_size(px(ts::SMALL)).value(move ||source.get())
             .on_change(move |v:&str|{source.set(v.into());review.set(None);message.set(String::new());}))
         .child(caption("Preview first. Applying updates shared methods by name. A copy stays fixed. Quick Open previews the original matches or all live work if there was no search. This device only."))
-        .child(info).child(share(store,source,origin.unwrap_or(Origin{site:MONITOR,query:String::new()}))).child(buttons)
+        .child(info).child(controls).child(share(store,source,origin.unwrap_or(Origin{site:MONITOR,query:String::new()}))).child(buttons)
         .child(dynamic(move ||caption(message.get())))
         .child(dynamic(move ||{
             let Some(r)=review.get()else{return view()};

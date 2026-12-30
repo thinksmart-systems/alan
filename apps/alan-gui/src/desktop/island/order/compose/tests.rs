@@ -424,3 +424,93 @@ fn personal_methods_accept_only_the_matching_final_reply_and_recheck_before_appl
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "needs rustup stable with wasm32-unknown-unknown and a real macOS sandbox"]
+fn rust_methods_survive_restart_hold_their_revision_and_revoke_all_dependent_uses() {
+    use crate::method::{program::Program, uses::Output};
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("methods.json");
+    let open = move || Book::open(Some(path.clone()));
+    let mut lib = open().rules.library;
+    let helper: Program = serde_json::from_value(json!({
+        "run":"keep","definitions":{"keep":{"input":"list","output":"int","body":"count"}},
+        "examples":[{"run":"keep","input":[],"want":0}]
+    }))
+    .unwrap();
+    lib.bind(personal::MONITOR, helper.clone(), false).unwrap();
+    let author = |k, library: &crate::method::uses::Library| {
+        let mut p:Program=serde_json::from_value(json!({"definitions":{
+            "step":{"input":"int","output":"int","body":{"rust":format!("#[unsafe(no_mangle)] pub static DATA:[u8;102400]=[1;102400]; fn apply(s:&str)->String{{(s.parse::<i64>().unwrap()*{k}).to_string()}}")}},
+            "combined":{"input":"list","output":"int","body":{"pipe":[{"call":"keep"},{"call":"step"}]}}
+        },"examples":[{"run":"step","input":0,"want":0}],"run":"combined"})).unwrap();
+        assert!(!p.definitions.contains_key("keep"));
+        library.hydrate(&mut p);
+        p.build().unwrap();
+        library.check_candidate(&p).unwrap();
+        assert!(!p.retains(&helper));
+        p
+    };
+    let first = author(2, &lib);
+    lib.bind(personal::MONITOR, first, false).unwrap();
+    let full = lib.resolve(personal::MONITOR).unwrap();
+    assert!(full.retains(&helper));
+    lib.bind(personal::SEARCH, full, true).unwrap();
+    let mut copy: Program = serde_json::from_value(json!({
+        "run":"step","definitions":{"step":{"input":"int","output":"int",
+        "body":{"rust":"fn apply(_: &str)->String{1.to_string()}"}}},
+        "examples":[{"run":"step","input":0,"want":1}]
+    }))
+    .unwrap();
+    copy.build().unwrap();
+    lib.check_candidate(&copy).unwrap();
+    let mut trial = lib.clone();
+    assert_eq!(trial.bind("other", copy.clone(), false), Err("example"));
+    trial.bind("other", copy.clone(), true).unwrap();
+    assert_eq!(trial.resolve("other").unwrap(), copy);
+    let old = open().methods(Some(lib.clone())).unwrap();
+    assert_eq!(old, open());
+    assert!(serde_json::to_vec(&old.rules.library).unwrap().len() > 128 * 1024);
+    let old_program = old.rules.library.resolve(personal::MONITOR).unwrap();
+    lib.bind(personal::MONITOR, author(3, &lib), false).unwrap();
+    let next = old.methods(Some(lib.clone())).unwrap();
+    assert_eq!(open(), next);
+    assert!(serde_json::to_vec(&next.rules).unwrap().len() > 256 * 1024);
+    let (mut h, s) = AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    h.with_agent(move |_| {
+        s.desktop.monitor_rules.set(open());
+        s.instances.set(vec![
+            work("A", "release", "failed"),
+            work("B", "release", "unknown"),
+        ]);
+        s.palette_query.set("release".into());
+        let rows = modify::baseline(s);
+        let (_, monitor) = personal::monitor(s, &rows).unwrap().unwrap();
+        assert_eq!(monitor, Output::Report(json!(6)));
+        let input = Frame::capture(s, true).input();
+        let (values, search) = personal::evaluate(&lib, personal::SEARCH, input)
+            .unwrap()
+            .unwrap();
+        assert_eq!(search, Output::Report(json!(4)));
+        assert_eq!(
+            crate::method::uses::project(&old_program, &values).unwrap(),
+            search
+        );
+        assert_eq!(next.methods(None).unwrap().rules.library, old.rules.library);
+        let revoked = open().revoke().unwrap();
+        s.desktop.monitor_rules.set(open());
+        assert!(personal::monitor(s, &rows).is_none());
+        assert!(revoked.rules.library.resolve(personal::SEARCH).is_none());
+        assert!(revoked.methods(None).is_none());
+        assert!(next.methods(Some(lib)).is_none());
+        let remaining = revoked.rules.library.source.unwrap();
+        assert_eq!(remaining.run, "keep");
+        assert!(remaining.check().is_ok());
+        assert_eq!(
+            crate::method::uses::project(&old_program, &values).unwrap(),
+            search
+        );
+    });
+}

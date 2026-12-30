@@ -110,19 +110,40 @@ pub(crate) struct Book {
     pub(super) unavailable: bool,
 }
 
+// Each revision has its own budget, including base64 images and pins.
+// Leave independent space for the previous revision and fixed rule fields.
+const REVISION_BYTES: usize = 1024 * 1024;
+const BOOK_BYTES: usize = 2 * REVISION_BYTES + 4096;
+
+pub(super) fn check_size(lib: &Library) -> Result<(), &'static str> {
+    if serde_json::to_vec(lib)
+        .map_err(|_| "Cannot encode methods")?
+        .len()
+        > REVISION_BYTES
+    {
+        return Err("Methods exceed 1 MiB. Remove pinned copies or use a smaller build.");
+    }
+    Ok(())
+}
+
 fn read(path: &Path) -> Option<Rules> {
     let file = match File::open(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Rules::default()),
         other => other.ok()?,
     };
     let mut bytes = Vec::new();
-    file.take(262145).read_to_end(&mut bytes).ok()?;
-    if bytes.len() > 262144 {
+    file.take(BOOK_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > BOOK_BYTES {
         return None;
     }
     let rules: Rules = serde_json::from_slice(&bytes).ok()?;
     for lib in std::iter::once(&rules.library).chain(&rules.undo) {
+        check_size(lib).ok()?;
         if let Some(p) = &lib.source {
+            let mut p = p.clone();
+            lib.hydrate(&mut p);
             p.check().ok()?;
         }
         for site in lib.sites() {
@@ -158,6 +179,14 @@ impl Book {
         self.replace(next)
     }
 
+    pub(super) fn revoke(&self) -> Option<Self> {
+        let mut next = self.clone();
+        next.rules.library.revoke();
+        next.rules.undo = None;
+        next.rules.generation = next.rules.generation.checked_add(1)?;
+        self.replace(next)
+    }
+
     pub(super) fn methods(&self, library: Option<Library>) -> Option<Self> {
         let mut next = self.clone();
         let rules = &mut next.rules;
@@ -172,6 +201,7 @@ impl Book {
     }
 
     fn replace(&self, next: Self) -> Option<Self> {
+        check_size(&next.rules.library).ok()?;
         let path = self.path.as_ref()?;
         fs::create_dir_all(path.parent()?).ok()?;
         let lock = File::options()
@@ -185,7 +215,7 @@ impl Book {
             return None;
         }
         let bytes = serde_json::to_vec(&next.rules).ok()?;
-        if bytes.len() > 262144 {
+        if bytes.len() > BOOK_BYTES {
             return None;
         }
         let stamp = std::time::SystemTime::now()
@@ -209,6 +239,26 @@ impl Book {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_full_library_fails_before_replacing_the_previous_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.json");
+        let initial = Book::open(Some(path.clone()));
+        let saved = initial.methods(Some(Library::default())).unwrap();
+        let mut large = Library::default();
+        let p: crate::method::program::Program = serde_json::from_value(serde_json::json!({
+            "run":"label","definitions":{"label":{"input":"list","output":"text",
+                "body":{"value":"A".repeat(30000)}}}
+        }))
+        .unwrap();
+        for i in 0..36 {
+            large.bind(&format!("pin-{i}"), p.clone(), true).unwrap();
+        }
+        assert!(check_size(&large).unwrap_err().contains("1 MiB"));
+        assert!(saved.methods(Some(large)).is_none());
+        assert_eq!(Book::open(Some(path)), saved);
+    }
+
     #[test]
     fn examples_gate_activation_and_old_writers_cannot_replace_a_newer_binding() {
         let dir = std::env::temp_dir().join(format!("alan-order-{}", std::process::id()));

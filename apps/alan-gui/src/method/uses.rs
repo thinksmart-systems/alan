@@ -11,6 +11,10 @@ use std::{cmp::Reverse, collections::BTreeMap};
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Library {
+    // Portable source never supplies its own executable. Images arrive only
+    // through a local build and are saved once per source in this snapshot.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    builds: super::rust::Builds,
     pub source: Option<Program>,
     links: BTreeMap<String, Link>,
 }
@@ -22,28 +26,87 @@ enum Link {
 }
 
 impl Library {
+    pub fn hydrate(&self, p: &mut Program) {
+        for id in p.sources().map(super::rust::id).collect::<Vec<_>>() {
+            if let Some(b) = self.builds.get(&id).filter(|b| b.matches(&id)) {
+                p.builds.insert(id, b.clone());
+            }
+        }
+    }
+    pub fn has_builds(&self) -> bool {
+        !self.builds.is_empty()
+    }
+    fn compact(&mut self) {
+        let mut ids = std::collections::BTreeSet::new();
+        for p in self
+            .source
+            .iter()
+            .chain(self.links.values().filter_map(|l| match l {
+                Link::Pin(p) => Some(p),
+                _ => None,
+            }))
+        {
+            ids.extend(p.sources().map(super::rust::id));
+        }
+        self.builds.retain(|id, _| ids.contains(id));
+    }
+    pub fn revoke(&mut self) {
+        self.builds.clear();
+        if let Some(p) = &mut self.source
+            && !p.remove_rust()
+        {
+            self.source = None;
+        }
+        self.links.retain(|_, link| match link {
+            Link::Follow(n) => self
+                .source
+                .as_ref()
+                .is_some_and(|p| p.definitions.contains_key(n)),
+            Link::Pin(p) => {
+                let entry = p.run.clone();
+                p.remove_rust() && p.run == entry
+            }
+        });
+    }
     pub fn resolve(&self, site: &str) -> Option<Program> {
-        match self.links.get(site)? {
-            Link::Pin(p) => Some(p.clone()),
+        let mut p = match self.links.get(site)? {
+            Link::Pin(p) => p.clone(),
             Link::Follow(name) => {
                 let mut program = self.source.clone()?;
                 program.run = name.clone();
-                Some(program)
+                program
             }
-        }
+        };
+        self.hydrate(&mut p);
+        Some(p)
     }
     pub fn sites(&self) -> impl Iterator<Item = &str> {
         self.links.keys().map(String::as_str)
     }
     pub fn detach(&mut self, site: &str) {
         self.links.remove(site);
+        self.compact();
     }
-    pub fn bind(&mut self, site: &str, mut p: Program, pin: bool) -> Result<(), &'static str> {
+    // Before a destination is chosen, a build may be valid as a standalone
+    // copy or as a shared edit. Only bind checks the selected context.
+    pub fn check_candidate(&self, p: &Program) -> Result<BTreeMap<String, Value>, &'static str> {
+        p.check().or_else(|_| {
+            let mut shared = p.clone();
+            self.prepare(&mut shared, false);
+            shared.check()
+        })
+    }
+    fn prepare(&self, p: &mut Program, pin: bool) {
         if !pin && let Some(base) = &self.source {
             p.extend_from(base);
         }
+        self.hydrate(p);
+    }
+    pub fn bind(&mut self, site: &str, mut p: Program, pin: bool) -> Result<(), &'static str> {
+        self.prepare(&mut p, pin);
         p.check()?;
         let mut next = self.clone();
+        next.builds.append(&mut p.builds);
         let link = if pin {
             Link::Pin(p)
         } else {
@@ -52,6 +115,7 @@ impl Library {
             Link::Follow(name)
         };
         next.links.insert(site.into(), link);
+        next.compact();
         for site in next.sites() {
             next.resolve(site).ok_or("Missing method")?.check()?;
         }

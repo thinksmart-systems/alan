@@ -1,4 +1,5 @@
 //! Portable pure methods. No ambient catalog, service handles or evaluator callbacks.
+use super::rust;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -41,6 +42,7 @@ pub struct Definition {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Expr {
+    Rust(String),
     It,
     Count,
     Field(String),
@@ -69,6 +71,8 @@ pub struct Example {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Program {
+    #[serde(skip)]
+    pub(crate) builds: rust::Builds,
     pub definitions: BTreeMap<String, Definition>,
     #[serde(default)]
     examples: Vec<Example>,
@@ -80,12 +84,16 @@ fn digest(v: impl Serialize) -> Result<String> {
     if bytes.len() > LIMIT {
         return Err("limit");
     }
+    Ok(sha256(&bytes))
+}
+
+pub(super) fn sha256(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(64);
     for byte in Sha256::digest(bytes) {
-        write!(out, "{byte:02x}").map_err(|_| "format")?;
+        let _ = write!(out, "{byte:02x}");
     }
-    Ok(out)
+    out
 }
 
 impl Expr {
@@ -117,6 +125,7 @@ impl Expr {
             Value(v) => {
                 measure(v, 0)?;
             }
+            Rust(_) => return Err("rust_definition"),
             Field(_) | It | Count => {}
         }
         Ok(())
@@ -139,6 +148,7 @@ impl Program {
         };
         let infer = |e: &Expr| self.infer(e, input);
         Ok(Some(match expr {
+            Expr::Rust(_) => return Err("rust_definition"),
             Expr::It => return Ok(input),
             Expr::Value(v) => Kind::of(v)?,
             Expr::Count => {
@@ -217,26 +227,46 @@ impl Program {
         if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
             return Err("format");
         }
-        if self
-            .infer(&def.body, Some(def.input))?
-            .is_some_and(|ty| ty != def.output)
-        {
-            return Err("type");
-        }
-        path.push(name.into());
         let mut deps = BTreeSet::new();
-        def.body.references(&mut deps)?;
+        let build = if let Expr::Rust(source) = &def.body {
+            if !self.examples.iter().any(|e| e.run == name) {
+                return Err("rust_example");
+            }
+            Some(
+                self.builds
+                    .get(&rust::id(source))
+                    .ok_or("unbuilt")?
+                    .receipt(),
+            )
+        } else {
+            if self
+                .infer(&def.body, Some(def.input))?
+                .is_some_and(|ty| ty != def.output)
+            {
+                return Err("type");
+            }
+            def.body.references(&mut deps)?;
+            None
+        };
+        path.push(name.into());
         let mut hashes = BTreeMap::new();
         for dep in deps {
             self.resolve(dep, path, catalog)?;
             hashes.insert(dep, catalog[dep]["revision"].clone());
         }
-        let revision = digest(("alan-method/1", name, def, &hashes))?;
+        let revision = if let Some(b) = &build {
+            digest(("rust-json/1", name, def, &hashes, b))?
+        } else {
+            digest(("alan-method/1", name, def, &hashes))?
+        };
         catalog.insert(
             name.into(),
             json!({"input":def.input,"output":def.output,
             "revision":revision,"calls":hashes.keys().collect::<Vec<_>>()}),
         );
+        if let Some(b) = build {
+            catalog.get_mut(name).ok_or("missing_method")?["build"] = b;
+        }
         path.pop();
         Ok(())
     }
@@ -254,6 +284,52 @@ impl Program {
                 self.examples.push(e.clone());
             }
         }
+    }
+
+    // Drop the reverse dependency closure, including examples. Keep every
+    // unrelated definition, even in a pinned copy.
+    pub(super) fn remove_rust(&mut self) -> bool {
+        loop {
+            let known = self.definitions.keys().cloned().collect::<BTreeSet<_>>();
+            self.definitions.retain(|_, d| {
+                let mut deps = BTreeSet::new();
+                d.body.references(&mut deps).is_ok() && deps.iter().all(|n| known.contains(*n))
+            });
+            if known.len() == self.definitions.len() {
+                break;
+            }
+        }
+        self.examples
+            .retain(|e| self.definitions.contains_key(&e.run));
+        if !self.definitions.contains_key(&self.run) {
+            let Some(first) = self.definitions.keys().next() else {
+                return false;
+            };
+            self.run = first.clone();
+        }
+        true
+    }
+
+    pub(crate) fn sources(&self) -> impl Iterator<Item = &str> {
+        self.definitions.values().filter_map(|d| match &d.body {
+            Expr::Rust(s) => Some(s.as_str()),
+            _ => None,
+        })
+    }
+    pub(crate) fn build(&mut self) -> std::result::Result<(), String> {
+        self.revision()?;
+        let sources = self.sources().map(str::to_owned).collect::<BTreeSet<_>>();
+        if sources.len() > 4 {
+            return Err("At most four distinct Rust sources".into());
+        }
+        for source in sources {
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                self.builds.entry(rust::id(&source))
+            {
+                entry.insert(rust::Build::compile(&source)?);
+            }
+        }
+        Ok(())
     }
 
     pub fn retains(&self, base: &Self) -> bool {
@@ -319,10 +395,10 @@ fn measure(v: &Value, depth: usize) -> Result<usize> {
     Ok(n)
 }
 
-pub struct Budget(usize);
+pub struct Budget(usize, usize);
 impl Budget {
     pub fn new() -> Self {
-        Self(2_000_000)
+        Self(2_000_000, 64)
     }
     fn spend(&mut self, v: &Value) -> Result<()> {
         self.0 = self.0.checked_sub(measure(v, 0)?).ok_or("limit")?;
@@ -360,6 +436,13 @@ impl Program {
         budget.spend(input)?;
         let mut sub = |e: &Expr, x: &Value| self.eval(e, x, depth + 1, budget);
         let v = match expr {
+            Expr::Rust(source) => {
+                budget.1 = budget.1.checked_sub(1).ok_or("limit")?;
+                self.builds
+                    .get(&rust::id(source))
+                    .ok_or("unbuilt")?
+                    .eval(input)?
+            }
             Expr::It => input.clone(),
             Expr::Count => json!(input.as_array().ok_or("type")?.len()),
             Expr::Field(field) => input.get(field).ok_or("missing_field")?.clone(),
