@@ -37,6 +37,14 @@ pub(crate) struct NamespaceWalkFile {
     pub size: u64,
 }
 
+#[cfg(feature = "codemode")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NamespaceReadSliceError {
+    Protocol(ErrorCode),
+    SpecialFile(FileKind),
+    TooLarge { limit: usize },
+}
+
 enum ReadBoundedError {
     Protocol(ErrorCode),
     TooLarge,
@@ -127,6 +135,67 @@ impl NamespaceFs {
         Ok(stat)
     }
 
+    /// Inspect a namespace path without opening it, preserving the typed `ErrorCode`.
+    #[cfg(feature = "codemode")]
+    pub(crate) async fn stat_code(&self, path: &str) -> std::result::Result<Stat, ErrorCode> {
+        let stat = self.stat_raw(path).await?;
+        self.observe_read(path);
+        Ok(stat)
+    }
+
+    /// Read a byte slice of a regular file (`FileKind::File`) starting at `offset`.
+    /// Never opens directories, streams, or clone control files.
+    #[cfg(feature = "codemode")]
+    pub(crate) async fn read_file_slice(
+        &self,
+        path: &str,
+        offset: u64,
+        max_bytes: usize,
+        reject_if_exceeds: bool,
+    ) -> std::result::Result<Vec<u8>, NamespaceReadSliceError> {
+        let (fid, qid) = self
+            .walk_to(path)
+            .await
+            .map_err(NamespaceReadSliceError::Protocol)?;
+        if qid.kind != FileKind::File {
+            self.clunk_quietly(fid).await;
+            return Err(NamespaceReadSliceError::SpecialFile(qid.kind));
+        }
+        let stat = match self.stat_fid(fid).await {
+            Ok(stat) => stat,
+            Err(err) => {
+                self.clunk_quietly(fid).await;
+                return Err(NamespaceReadSliceError::Protocol(err));
+            }
+        };
+        if stat.qid.kind != FileKind::File {
+            self.clunk_quietly(fid).await;
+            return Err(NamespaceReadSliceError::SpecialFile(stat.qid.kind));
+        }
+        if reject_if_exceeds && stat.length.saturating_sub(offset) > max_bytes as u64 {
+            self.clunk_quietly(fid).await;
+            return Err(NamespaceReadSliceError::TooLarge { limit: max_bytes });
+        }
+        if let Err(err) = self.open_fid(fid, OpenMode::Read).await {
+            self.clunk_quietly(fid).await;
+            return Err(NamespaceReadSliceError::Protocol(err));
+        }
+        let read_res = self
+            .read_slice_opened(fid, offset, max_bytes, reject_if_exceeds)
+            .await;
+        self.clunk_quietly(fid).await;
+        match read_res {
+            Ok(bytes) => {
+                self.observe_read(path);
+                Ok(bytes)
+            }
+            Err(ReadBoundedError::TooLarge) => {
+                Err(NamespaceReadSliceError::TooLarge { limit: max_bytes })
+            }
+            Err(ReadBoundedError::Protocol(err)) => Err(NamespaceReadSliceError::Protocol(err)),
+        }
+    }
+
     /// Read a regular file (`FileKind::File`) up to `max_bytes`.
     /// Never opens directories, streams, or clone files.
     pub(crate) async fn read_file_bytes(&self, path: &str, max_bytes: usize) -> Result<Vec<u8>> {
@@ -186,15 +255,32 @@ impl NamespaceFs {
             .await
     }
 
+    /// List immediate entries of a directory (`FileKind::Dir`) with typed protocol errors.
+    #[cfg(feature = "codemode")]
+    pub(crate) async fn list_dir_entries_code(
+        &self,
+        path: &str,
+    ) -> std::result::Result<(Vec<NamespaceDirEntry>, bool), ErrorCode> {
+        self.list_dir_entries_limited_code(path, MAX_NAMESPACE_DIR_ENTRIES)
+            .await
+    }
+
     async fn list_dir_entries_limited(
         &self,
         path: &str,
         max_dir_entries: usize,
     ) -> Result<(Vec<NamespaceDirEntry>, bool)> {
-        let (names, truncated) = self
-            .read_dir_names_limited(path, max_dir_entries)
+        self.list_dir_entries_limited_code(path, max_dir_entries)
             .await
-            .map_err(|err| anyhow!("Failed to list directory '{path}': {err}"))?;
+            .map_err(|err| anyhow!("Failed to list directory '{path}': {err}"))
+    }
+
+    async fn list_dir_entries_limited_code(
+        &self,
+        path: &str,
+        max_dir_entries: usize,
+    ) -> std::result::Result<(Vec<NamespaceDirEntry>, bool), ErrorCode> {
+        let (names, truncated) = self.read_dir_names_limited(path, max_dir_entries).await?;
         let mut entries = Vec::with_capacity(names.len());
         for name in names {
             let child_path = join_child(path, &name);
@@ -210,7 +296,7 @@ impl NamespaceFs {
                     // Entry vanished (e.g. exited /proc pid) or is an inaccessible symlink.
                 }
                 Err(err) => {
-                    return Err(anyhow!("Failed to stat '{child_path}': {err}"));
+                    return Err(err);
                 }
             }
         }
@@ -683,6 +769,46 @@ impl NamespaceFs {
         Ok(parse_dir_names(&text, max_entries))
     }
 
+    #[cfg(feature = "codemode")]
+    async fn read_slice_opened(
+        &self,
+        fid: Fid,
+        start_offset: u64,
+        max_bytes: usize,
+        reject_if_exceeds: bool,
+    ) -> std::result::Result<Vec<u8>, ReadBoundedError> {
+        let mut out = Vec::new();
+        let mut offset = start_offset;
+        loop {
+            let remaining = max_bytes.saturating_sub(out.len());
+            if remaining == 0 && !reject_if_exceeds {
+                break;
+            }
+            let want_usize = if reject_if_exceeds {
+                remaining.saturating_add(1).min(IO_CHUNK_BYTES)
+            } else {
+                remaining.min(IO_CHUNK_BYTES)
+            };
+            let chunk = self
+                .read_at(fid, offset, want_usize as u32)
+                .await
+                .map_err(ReadBoundedError::Protocol)?;
+            if chunk.is_empty() {
+                break;
+            }
+            if chunk.len() > remaining {
+                if reject_if_exceeds {
+                    return Err(ReadBoundedError::TooLarge);
+                }
+                out.extend_from_slice(&chunk[..remaining]);
+                break;
+            }
+            offset = offset.saturating_add(chunk.len() as u64);
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
+    }
+
     async fn read_bounded_opened(
         &self,
         fid: Fid,
@@ -843,7 +969,7 @@ fn format_read_error(path: &str, op: &str, err: ErrorCode) -> anyhow::Error {
     }
 }
 
-fn file_kind_label(kind: FileKind) -> &'static str {
+pub(crate) fn file_kind_label(kind: FileKind) -> &'static str {
     match kind {
         FileKind::Dir => "directory",
         FileKind::File => "file",

@@ -46,7 +46,7 @@ minimal_tree="$(
 assert_absent \
     "alan-os-host (--no-default-features)" \
     "$minimal_tree" \
-    alan-terminal-ui ratatui crossterm tree-sitter tree-sitter-bash tokio-tungstenite openrouter-rs
+    alan-terminal-ui ratatui crossterm tree-sitter tree-sitter-bash tokio-tungstenite openrouter-rs quickjs-jit
 
 openrouter_tree="$(
     cargo tree --locked -p alan-os-host --no-default-features --features provider-openrouter \
@@ -59,7 +59,7 @@ assert_present \
 assert_absent \
     "alan-os-host (--no-default-features --features provider-openrouter)" \
     "$openrouter_tree" \
-    alan-terminal-ui ratatui crossterm tree-sitter tree-sitter-bash tokio-tungstenite
+    alan-terminal-ui ratatui crossterm tree-sitter tree-sitter-bash tokio-tungstenite quickjs-jit
 
 first_party_tree="$(
     cargo tree --locked -p alan-os-host --no-default-features \
@@ -69,7 +69,7 @@ first_party_tree="$(
 assert_absent \
     "alan-os-host (first-party providers only)" \
     "$first_party_tree" \
-    alan-terminal-ui ratatui crossterm tree-sitter tree-sitter-bash
+    alan-terminal-ui ratatui crossterm tree-sitter tree-sitter-bash quickjs-jit
 
 cargo check --locked -p alan-os-host --no-default-features
 cargo check --locked -p alan-os-host --no-default-features --features provider-openrouter

@@ -9,6 +9,8 @@
 //! - All: core + read-only exploration tools
 
 mod bash_classifier;
+#[cfg(feature = "codemode")]
+pub mod codemode;
 mod execution_adapter;
 mod exploration_gitignore;
 mod exploration_tools;
@@ -17,6 +19,8 @@ mod namespace_fs;
 #[cfg(test)]
 mod test_support;
 
+#[cfg(feature = "codemode")]
+pub use codemode::CodemodeTool;
 pub use exploration_tools::{GlobTool, GrepTool, ListDirTool};
 pub use file_tools::{EditFileTool, ReadFileTool, WriteFileTool};
 
@@ -287,6 +291,8 @@ fn register_builtin_tool_factories(registry: &mut ToolRegistry) {
     registry.register_tool_factory("grep", || Box::new(GrepTool::new()));
     registry.register_tool_factory("glob", || Box::new(GlobTool::new()));
     registry.register_tool_factory("list_dir", || Box::new(ListDirTool::new()));
+    #[cfg(feature = "codemode")]
+    registry.register_tool_factory("codemode", || Box::new(CodemodeTool::new()));
 }
 
 /// Register the built-in tool catalog on an existing registry.
@@ -326,12 +332,14 @@ pub fn create_read_only_tools() -> Vec<Box<dyn Tool>> {
     ]
 }
 
-/// Create all 7 built-in tools.
+/// Create all built-in tools (8 with `codemode` enabled, 7 otherwise).
 pub fn create_all_tools() -> Vec<Box<dyn Tool>> {
     let mut tools = create_core_tools();
     tools.push(Box::new(GrepTool::new()));
     tools.push(Box::new(GlobTool::new()));
     tools.push(Box::new(ListDirTool::new()));
+    #[cfg(feature = "codemode")]
+    tools.push(Box::new(CodemodeTool::new()));
     tools
 }
 
@@ -367,7 +375,7 @@ pub fn create_tool_registry_with_read_only_tools(host_root: std::path::PathBuf) 
     registry
 }
 
-/// Create a ToolRegistry with all 7 built-in tools pre-registered.
+/// Create a ToolRegistry with all built-in tools pre-registered (8 with `codemode` enabled, 7 otherwise).
 pub fn create_tool_registry_with_all_tools(host_root: std::path::PathBuf) -> ToolRegistry {
     let mut registry = ToolRegistry::new();
     register_builtin_tool_catalog(&mut registry);
@@ -396,6 +404,8 @@ mod tests {
             (Box::new(WriteFileTool), false),
             (Box::new(EditFileTool), false),
             (Box::new(BashTool), false),
+            #[cfg(feature = "codemode")]
+            (Box::new(CodemodeTool::new()), false),
         ];
         for (tool, eligible) in tools {
             assert_eq!(
@@ -598,6 +608,8 @@ mod tests {
             Box::new(GrepTool::new()),
             Box::new(GlobTool::new()),
             Box::new(ListDirTool::new()),
+            #[cfg(feature = "codemode")]
+            Box::new(CodemodeTool::new()),
         ];
 
         for tool in tools {
@@ -643,7 +655,8 @@ mod tests {
     #[test]
     fn test_create_all_tools() {
         let tools = create_all_tools();
-        assert_eq!(tools.len(), 7);
+        let expected = if cfg!(feature = "codemode") { 8 } else { 7 };
+        assert_eq!(tools.len(), expected);
     }
 
     #[test]
@@ -717,6 +730,8 @@ mod tests {
         assert!(registry.get("grep").is_some());
         assert!(registry.get("glob").is_some());
         assert!(registry.get("list_dir").is_some());
+        #[cfg(feature = "codemode")]
+        assert!(registry.get("codemode").is_some());
     }
 
     #[cfg(unix)]
