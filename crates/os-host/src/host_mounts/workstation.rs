@@ -339,6 +339,11 @@ pub(crate) fn discover_repositories_under_root(
             let Some(name) = file_name.to_str() else {
                 continue;
             };
+            let mut child_rel = rel.clone();
+            child_rel.push(name.to_string());
+            if is_layer1_excluded(&child_rel) {
+                continue;
+            }
             if let Some(marker) = repo_marker_for_entry(name) {
                 markers.insert(marker.to_string());
                 continue;
@@ -350,11 +355,6 @@ pub(crate) fn discover_repositories_under_root(
                 continue;
             }
             if should_skip_discovery_dir(name) {
-                continue;
-            }
-            let mut child_rel = rel.clone();
-            child_rel.push(name.to_string());
-            if is_layer1_excluded(&child_rel) {
                 continue;
             }
             if child_rel.len() <= MAX_DISCOVERY_DEPTH {

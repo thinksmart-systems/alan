@@ -578,3 +578,42 @@ async fn jit_lease_derivation_enforces_allowlist_and_blocks_ancestors_siblings_a
         .await
         .unwrap();
 }
+
+#[test]
+fn discover_workstation_repositories_ignores_markers_in_strict_allowlist_ancestors() {
+    let (_temp, home) = create_test_home();
+    // Put non-allowlisted markers (`.git`, `package.json`) directly in strict ancestor `Documents/`
+    // plus a sibling repo `Documents/private-repo/` outside `Documents/work`.
+    std::fs::create_dir_all(home.join("Documents/.git")).unwrap();
+    std::fs::write(home.join("Documents/package.json"), "{}").unwrap();
+    std::fs::create_dir_all(home.join("Documents/private-repo/.git")).unwrap();
+    std::fs::write(home.join("Documents/private-repo/Cargo.toml"), "").unwrap();
+
+    // Put a real allowlisted repository beneath `Documents/work/app`.
+    std::fs::create_dir_all(home.join("Documents/work/app/.git")).unwrap();
+    std::fs::write(home.join("Documents/work/app/Cargo.toml"), "").unwrap();
+
+    let resolved = resolve_workstation_read_root(
+        &WorkstationConfig::allowlisted(["Documents/work"]).read_root,
+        Some(&home),
+        &[],
+    )
+    .unwrap()
+    .unwrap();
+    let ws_export = export_workstation_read_root(&resolved).unwrap();
+    let hints = ws_export.discover_workstation_repositories();
+
+    let paths: Vec<Vec<String>> = hints
+        .iter()
+        .map(|hint| hint.relative_path.clone())
+        .collect();
+    assert_eq!(
+        paths,
+        vec![vec![
+            "Documents".to_string(),
+            "work".to_string(),
+            "app".to_string(),
+        ]]
+    );
+    assert_eq!(hints[0].markers, vec!["cargo", "git"]);
+}
