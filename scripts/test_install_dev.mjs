@@ -14,7 +14,7 @@ function sha256(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
 }
 
-function makeFakeBinary(dir, name, versionText, exitCode = 0) {
+function makeFakeBinary(dir, name, versionText, exitCode = 0, aboutExitCode = 0) {
   const filePath = path.join(dir, name);
   const body =
     `#!/usr/bin/env bash\n` +
@@ -22,7 +22,21 @@ function makeFakeBinary(dir, name, versionText, exitCode = 0) {
     `  printf '%s\\n' ${JSON.stringify(versionText)}\n` +
     `  exit ${exitCode}\n` +
     `fi\n` +
-    `printf 'fake %s\\n' ${JSON.stringify(versionText)}\n`;
+    // Mirror crates/os-host/src/installation.rs: reject retired argv[0] == alan-dev on subcommands.
+    `base="$(basename -- "$0")"\n` +
+    `if [[ "$base" == "alan-dev" || "$base" == "alan-os-host-dev" ]]; then\n` +
+    `  printf 'Error: this executable name is retired; invoke alan\\n' >&2\n` +
+    `  exit 1\n` +
+    `fi\n` +
+    `if [[ "\${1:-}" == "about" ]]; then\n` +
+    `  printf 'ALAN(1) %s (argv0=%s)\\n' ${JSON.stringify(versionText)} "$base"\n` +
+    `  exit ${aboutExitCode}\n` +
+    `fi\n` +
+    `printf 'argv0=%s argc=%d' "$base" "$#"\n` +
+    `for arg in "$@"; do\n` +
+    `  printf '|<%s>' "$arg"\n` +
+    `done\n` +
+    `printf '\\n'\n`;
   fs.writeFileSync(filePath, body, { mode: 0o755 });
   return filePath;
 }
@@ -76,20 +90,47 @@ test('installs and atomically updates alan-dev while leaving installed alan byte
   assert.equal(res1.status, 0, res1.stdout + res1.stderr);
 
   const installedDev = path.join(fx.binDir, 'alan-dev');
+  const backingBin = path.join(fx.binDir, '.alan-dev-libexec', 'alan');
   const provPath = path.join(fx.binDir, '.alan-dev-provenance.json');
   assert.equal(fs.existsSync(installedDev), true);
+  assert.equal(fs.existsSync(backingBin), true);
   assert.equal(fs.existsSync(provPath), true);
 
   const devV1Bytes = fs.readFileSync(devV1);
-  assert.deepEqual(fs.readFileSync(installedDev), devV1Bytes);
+  assert.deepEqual(fs.readFileSync(backingBin), devV1Bytes);
+  const wrapperV1Bytes = fs.readFileSync(installedDev);
   const stat1 = fs.statSync(installedDev);
-  assert.notEqual(stat1.mode & 0o111, 0, 'alan-dev must be executable');
+  const binStat1 = fs.statSync(backingBin);
+  assert.notEqual(stat1.mode & 0o111, 0, 'alan-dev wrapper must be executable');
+  assert.notEqual(binStat1.mode & 0o111, 0, 'backing .alan-dev-libexec/alan must be executable');
+
+  // Verify subcommands, zero-arg invocation, argument preservation, and symlink invocation
+  // execute the backing `alan` binary with argv[0] ending in `alan` (not retired `alan-dev`).
+  const aboutRes = spawnSync(installedDev, ['about'], { encoding: 'utf8' });
+  assert.equal(aboutRes.status, 0, aboutRes.stdout + aboutRes.stderr);
+  assert.match(aboutRes.stdout, /ALAN\(1\) alan 0\.10\.0-dev\+aaa111 \(argv0=alan\)/);
+
+  const subcmdRes = spawnSync(installedDev, ['host', 'list', '--json', '', 'two words'], { encoding: 'utf8' });
+  assert.equal(subcmdRes.status, 0, subcmdRes.stdout + subcmdRes.stderr);
+  assert.equal(subcmdRes.stdout.trim(), 'argv0=alan argc=5|<host>|<list>|<--json>|<>|<two words>');
+
+  const zeroArgRes = spawnSync(installedDev, [], { encoding: 'utf8' });
+  assert.equal(zeroArgRes.status, 0, zeroArgRes.stdout + zeroArgRes.stderr);
+  assert.equal(zeroArgRes.stdout.trim(), 'argv0=alan argc=0');
+
+  const symlinkPath = path.join(fx.tmp, 'my-alan-dev-link');
+  fs.symlinkSync(installedDev, symlinkPath);
+  const symlinkRes = spawnSync(symlinkPath, ['about'], { encoding: 'utf8' });
+  assert.equal(symlinkRes.status, 0, symlinkRes.stdout + symlinkRes.stderr);
+  assert.match(symlinkRes.stdout, /ALAN\(1\) alan 0\.10\.0-dev\+aaa111 \(argv0=alan\)/);
 
   const prov1 = JSON.parse(fs.readFileSync(provPath, 'utf8'));
   assert.equal(prov1.schema_version, 1);
   assert.equal(prov1.binary, 'alan-dev');
   assert.equal(prov1.version, 'alan 0.10.0-dev+aaa111');
-  assert.equal(prov1.sha256, sha256(devV1Bytes));
+  assert.equal(prov1.sha256, sha256(wrapperV1Bytes));
+  assert.equal(prov1.binary_path, '.alan-dev-libexec/alan');
+  assert.equal(prov1.binary_sha256, sha256(devV1Bytes));
 
   // Verify installed stable `alan` and its manifest are byte-for-byte untouched.
   assert.deepEqual(fs.readFileSync(fx.stableAlanPath), fx.stableAlanBytes);
@@ -100,13 +141,21 @@ test('installs and atomically updates alan-dev while leaving installed alan byte
   assert.equal(res2.status, 0, res2.stdout + res2.stderr);
 
   const devV2Bytes = fs.readFileSync(devV2);
-  assert.deepEqual(fs.readFileSync(installedDev), devV2Bytes);
+  assert.deepEqual(fs.readFileSync(backingBin), devV2Bytes);
+  const wrapperV2Bytes = fs.readFileSync(installedDev);
   const stat2 = fs.statSync(installedDev);
-  assert.notEqual(stat2.ino, stat1.ino, 'atomic mv replacement should produce a fresh inode');
+  const binStat2 = fs.statSync(backingBin);
+  assert.notEqual(stat2.ino, stat1.ino, 'atomic mv replacement should produce a fresh wrapper inode');
+  assert.notEqual(binStat2.ino, binStat1.ino, 'atomic mv replacement should produce a fresh binary inode');
+
+  const aboutV2Res = spawnSync(installedDev, ['about'], { encoding: 'utf8' });
+  assert.equal(aboutV2Res.status, 0, aboutV2Res.stdout + aboutV2Res.stderr);
+  assert.match(aboutV2Res.stdout, /ALAN\(1\) alan 0\.10\.0-dev\+bbb222 \(argv0=alan\)/);
 
   const prov2 = JSON.parse(fs.readFileSync(provPath, 'utf8'));
   assert.equal(prov2.version, 'alan 0.10.0-dev+bbb222');
-  assert.equal(prov2.sha256, sha256(devV2Bytes));
+  assert.equal(prov2.sha256, sha256(wrapperV2Bytes));
+  assert.equal(prov2.binary_sha256, sha256(devV2Bytes));
 
   // No leftover staging directories and stable `alan` still untouched.
   const leftovers = fs.readdirSync(fx.binDir).filter((name) => name.startsWith('.alan-dev-stage.'));
@@ -115,13 +164,15 @@ test('installs and atomically updates alan-dev while leaving installed alan byte
   assert.deepEqual(fs.readFileSync(fx.manifestPath), fx.manifestBytes);
 });
 
-test('fails closed when --binary is missing, non-executable, a directory, or fails --version', (t) => {
+test('fails closed when --binary is missing, non-executable, a directory, fails --version/about, or libexec path is invalid', (t) => {
   const fx = setupFixture(t);
   const goodDev = makeFakeBinary(fx.srcDir, 'alan-good', 'alan 0.10.0-dev+good');
   const seed = runInstaller(['--binary', goodDev], makeEnv(fx.homeDir));
   assert.equal(seed.status, 0, seed.stdout + seed.stderr);
   const installedDev = path.join(fx.binDir, 'alan-dev');
-  const goodBytes = fs.readFileSync(installedDev);
+  const backingBin = path.join(fx.binDir, '.alan-dev-libexec', 'alan');
+  const goodWrapperBytes = fs.readFileSync(installedDev);
+  const goodBinBytes = fs.readFileSync(backingBin);
 
   // 1. Missing binary
   const missing = runInstaller(['--binary', path.join(fx.srcDir, 'does-not-exist')], makeEnv(fx.homeDir));
@@ -146,12 +197,30 @@ test('fails closed when --binary is missing, non-executable, a directory, or fai
   assert.notEqual(resBroken.status, 0);
   assert.match(resBroken.stderr, /--version smoke check/);
 
-  // Existing working alan-dev and installed stable alan remain completely intact.
-  assert.deepEqual(fs.readFileSync(installedDev), goodBytes);
+  // 5. Binary passing --version but failing subcommand smoke check (`about`) must fail closed
+  const brokenSubcmd = makeFakeBinary(fx.srcDir, 'alan-broken-subcmd', 'alan 0.10.0-broken-subcmd', 0, 1);
+  const resBrokenSubcmd = runInstaller(['--binary', brokenSubcmd], makeEnv(fx.homeDir));
+  assert.notEqual(resBrokenSubcmd.status, 0);
+  assert.match(resBrokenSubcmd.stderr, /subcommand smoke check/);
+
+  // Existing working alan-dev, backing binary, and installed stable alan remain completely intact.
+  assert.deepEqual(fs.readFileSync(installedDev), goodWrapperBytes);
+  assert.deepEqual(fs.readFileSync(backingBin), goodBinBytes);
   assert.deepEqual(fs.readFileSync(fx.stableAlanPath), fx.stableAlanBytes);
   assert.deepEqual(fs.readFileSync(fx.manifestPath), fx.manifestBytes);
   const leftovers = fs.readdirSync(fx.binDir).filter((name) => name.startsWith('.alan-dev-stage.'));
   assert.deepEqual(leftovers, []);
+
+  // 6. Symlink at .alan-dev-libexec must be refused fail-closed
+  const badBinDir = path.join(fx.tmp, 'bad-libexec-bin');
+  const outsideDir = path.join(fx.tmp, 'outside-dir');
+  fs.mkdirSync(badBinDir, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+  fs.symlinkSync(outsideDir, path.join(badBinDir, '.alan-dev-libexec'));
+  const resBadLibexec = runInstaller(['--binary', goodDev, '--bin-dir', badBinDir], makeEnv(fx.homeDir));
+  assert.notEqual(resBadLibexec.status, 0);
+  assert.match(resBadLibexec.stderr, /non-directory libexec path/);
+  assert.deepEqual(fs.readdirSync(outsideDir), []);
 });
 
 test('reuses warm CARGO_TARGET_DIR/debug/alan without invoking cargo and respects ALAN_DEV_BIN_DIR', (t) => {
@@ -178,7 +247,10 @@ test('reuses warm CARGO_TARGET_DIR/debug/alan without invoking cargo and respect
 
   const res = runInstaller([], env);
   assert.equal(res.status, 0, res.stdout + res.stderr);
-  assert.deepEqual(fs.readFileSync(path.join(customBinDir, 'alan-dev')), fs.readFileSync(warmBin));
+  assert.deepEqual(
+    fs.readFileSync(path.join(customBinDir, '.alan-dev-libexec', 'alan')),
+    fs.readFileSync(warmBin),
+  );
   assert.deepEqual(fs.readFileSync(fx.stableAlanPath), fx.stableAlanBytes);
 });
 
@@ -229,12 +301,18 @@ test('resolves configured Cargo target-dir via cargo metadata and installs exact
   // 1. Without --build, warm binary from cargo metadata target_directory/debug/alan is reused.
   const warmRes = runInstaller([], env);
   assert.equal(warmRes.status, 0, warmRes.stdout + warmRes.stderr);
-  assert.deepEqual(fs.readFileSync(path.join(customBinDir, 'alan-dev')), fs.readFileSync(staleBin));
+  assert.deepEqual(
+    fs.readFileSync(path.join(customBinDir, '.alan-dev-libexec', 'alan')),
+    fs.readFileSync(staleBin),
+  );
 
   // 2. With --build, --target-dir is passed consistently and exact JSON-reported executable is installed (not stale debug/alan).
   const buildRes = runInstaller(['--build'], env);
   assert.equal(buildRes.status, 0, buildRes.stdout + buildRes.stderr);
-  assert.deepEqual(fs.readFileSync(path.join(customBinDir, 'alan-dev')), fs.readFileSync(builtBin));
+  assert.deepEqual(
+    fs.readFileSync(path.join(customBinDir, '.alan-dev-libexec', 'alan')),
+    fs.readFileSync(builtBin),
+  );
   const logged = fs.readFileSync(cargoLog, 'utf8');
   assert.match(logged, new RegExp(`--target-dir ${configuredTargetDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
   assert.match(logged, /--message-format=json-render-diagnostics/);
@@ -251,8 +329,10 @@ test('subsequent stable scripts/install-cli.sh upgrade succeeds and preserves ma
   assert.equal(devRes.status, 0, devRes.stdout + devRes.stderr);
 
   const installedDev = path.join(fx.binDir, 'alan-dev');
+  const backingBin = path.join(fx.binDir, '.alan-dev-libexec', 'alan');
   const provPath = path.join(fx.binDir, '.alan-dev-provenance.json');
   const devBytesBefore = fs.readFileSync(installedDev);
+  const backingBinBefore = fs.readFileSync(backingBin);
   const provBytesBefore = fs.readFileSync(provPath);
 
   // 2. Run stable install-cli.sh upgrade in the same bin dir; must succeed and preserve alan-dev.
@@ -272,6 +352,7 @@ test('subsequent stable scripts/install-cli.sh upgrade succeeds and preserves ma
   assert.equal(stableRes.status, 0, stableRes.stdout + stableRes.stderr);
   assert.deepEqual(fs.readFileSync(fx.stableAlanPath), fs.readFileSync(stableV2));
   assert.deepEqual(fs.readFileSync(installedDev), devBytesBefore);
+  assert.deepEqual(fs.readFileSync(backingBin), backingBinBefore);
   assert.deepEqual(fs.readFileSync(provPath), provBytesBefore);
 
   // 3. If alan-dev is tampered with after install-dev, stable install-cli.sh still fails closed.
@@ -298,7 +379,11 @@ test('install-dev migrates matching legacy .alan-cli-manifest-dev so stable upgr
   const devRes = runInstaller(['--binary', newDev], makeEnv(fx.homeDir));
   assert.equal(devRes.status, 0, devRes.stdout + devRes.stderr);
   assert.equal(fs.existsSync(legacyManifest), false, 'legacy manifest-dev should be retired');
-  assert.deepEqual(fs.readFileSync(path.join(fx.binDir, 'alan-dev')), fs.readFileSync(newDev));
+  const backingBin = path.join(fx.binDir, '.alan-dev-libexec', 'alan');
+  assert.deepEqual(fs.readFileSync(backingBin), fs.readFileSync(newDev));
+  const aboutRes = spawnSync(path.join(fx.binDir, 'alan-dev'), ['about'], { encoding: 'utf8' });
+  assert.equal(aboutRes.status, 0, aboutRes.stdout + aboutRes.stderr);
+  assert.match(aboutRes.stdout, /ALAN\(1\) alan 0\.10\.0-dev\+migrated \(argv0=alan\)/);
 
   const stableRes = spawnSync('bash', [stableInstaller], {
     cwd: repoRoot,
@@ -312,5 +397,44 @@ test('install-dev migrates matching legacy .alan-cli-manifest-dev so stable upgr
   });
   assert.equal(stableRes.status, 0, stableRes.stdout + stableRes.stderr);
   assert.deepEqual(fs.readFileSync(fx.stableAlanPath), fs.readFileSync(stableV2));
-  assert.deepEqual(fs.readFileSync(path.join(fx.binDir, 'alan-dev')), fs.readFileSync(newDev));
+  assert.deepEqual(fs.readFileSync(backingBin), fs.readFileSync(newDev));
+});
+
+test('wrapper supports bare PATH lookup, spaces in bin dir, seamless direct-binary upgrade, and fails closed on symlinked backing binary', (t) => {
+  const fx = setupFixture(t);
+  const spacedBinDir = path.join(fx.tmp, 'bin with spaces');
+  fs.mkdirSync(spacedBinDir, { recursive: true });
+
+  // Simulate an older direct-binary alan-dev install (no .alan-dev-libexec yet).
+  const oldDirect = makeFakeBinary(spacedBinDir, 'alan-dev', 'alan 0.10.0-old-direct');
+  fs.writeFileSync(
+    path.join(spacedBinDir, '.alan-dev-provenance.json'),
+    JSON.stringify({
+      schema_version: 1,
+      binary: 'alan-dev',
+      version: 'alan 0.10.0-old-direct',
+      sha256: sha256(fs.readFileSync(oldDirect)),
+    }) + '\n',
+    'utf8',
+  );
+
+  const freshDev = makeFakeBinary(fx.srcDir, 'alan-fresh', 'alan 0.10.0-dev+spaced');
+  const upgradeRes = runInstaller(['--binary', freshDev, '--bin-dir', spacedBinDir], makeEnv(fx.homeDir));
+  assert.equal(upgradeRes.status, 0, upgradeRes.stdout + upgradeRes.stderr);
+
+  // Bare PATH invocation (`alan-dev about`) inside a directory with spaces.
+  const pathRes = spawnSync('alan-dev', ['about'], {
+    env: { ...process.env, PATH: `${spacedBinDir}:${process.env.PATH || ''}` },
+    encoding: 'utf8',
+  });
+  assert.equal(pathRes.status, 0, pathRes.stdout + pathRes.stderr);
+  assert.match(pathRes.stdout, /ALAN\(1\) alan 0\.10\.0-dev\+spaced \(argv0=alan\)/);
+
+  // Wrapper refuses a symlinked backing binary fail-closed.
+  const backingBin = path.join(spacedBinDir, '.alan-dev-libexec', 'alan');
+  fs.unlinkSync(backingBin);
+  fs.symlinkSync(freshDev, backingBin);
+  const tamperedRes = spawnSync(path.join(spacedBinDir, 'alan-dev'), ['about'], { encoding: 'utf8' });
+  assert.notEqual(tamperedRes.status, 0, 'wrapper must reject symlinked backing binary');
+  assert.match(tamperedRes.stderr, /backing binary is missing or invalid/);
 });
