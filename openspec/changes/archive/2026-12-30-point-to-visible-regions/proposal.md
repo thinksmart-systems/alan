@@ -16,7 +16,7 @@ phrase can be ambiguous even in a single frame.
 
 ## Impact
 
-Phase 2.5 of [the self-hosting roadmap](../qualify-alan-self-hosting/roadmap.md).
+Phase 2.5 of [the self-hosting roadmap](../../qualify-alan-self-hosting/roadmap.md).
 The GUI owns selection and draft editing. The execution owner still controls
 access. No new agent command, global object registry, screen recording,
 permission or upstream NSH extension.

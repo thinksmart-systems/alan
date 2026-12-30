@@ -4,7 +4,7 @@
 - [x] 1.1a Verify the built-in ordering source and state evidence, explicit transfer of captured inputs to a draft, and handback pause through admission. See [Inspect 1.5](../archive/2026-12-29-inspect-monitor-definition/verification.md).
 - [x] 1.2 Prove local draft comparison, executable examples, restart and undo with explicit outcome coverage. See [Modify](../archive/2026-12-29-modify-monitor-order/verification.md).
 - [x] 1.2a Verify [references to visible work](../archive/2026-12-29-reference-visible-work/verification.md) in the shared desktop, including an unregistered passage, a gap, recipient changes and retained history.
-- [ ] 1.2b Qualify [Phase 2.5](../point-to-visible-regions/tasks.md) before Compose. Separate desktop, history and autonomous model evidence.
+- [x] 1.2b Qualify [Phase 2.5](../archive/2026-12-30-point-to-visible-regions/verification.md) on an unfamiliar tile. Verify recipient, history and investigation, and record the limits of the separate live model trial.
 - [ ] 1.3 Demonstrate reuse in a second production consumer before extracting shared machinery. Test pin, follow, fork and denied access.
 - [ ] 1.4 Extend a real behavior through Rust. Verify compatibility, candidate rejection, confinement and retention.
 

@@ -29,19 +29,23 @@ The [pointing experiment](design.md#let-me-point-before-i-know-the-question)
 lets a person refer to a view, gap or selected passage before asking a
 question. [Check the evidence and limits](../archive/2026-12-29-reference-visible-work/verification.md)
 before extending this to deeper targets.
-[Phase 2.5](../point-to-visible-regions/proposal.md) tests the path from a
-question in one draft to an unfamiliar region in another view and back.
-First prove common, non-activating selection without upstream NSH changes
-(P0-A), recipient and observation continuity (P0-B), then authorized
-investigation and correction of a proposal (P0-C). Improve precision and
-local preview only after those checks (P1). Freeze the selector and tool
-instructions before introducing an unfamiliar view. Record wrong targets,
-accidental actions, excess disclosure and time to a verified proposal.
-Separate scripted evidence from model choices and platform acceptance.
 
-Compose still needs a second real consumer of a behavior. Try Quick Open
+[Phase 2.5](../archive/2026-12-30-point-to-visible-regions/verification.md) verifies the round trip from a draft to an unfamiliar
+tile and back. The shared desktop can select a region without activating it
+or requiring changes in a tile or in NSH. Review binds the observation to
+the intended recipient. Reusing history starts from recorded evidence.
+The Agent must check current facts under existing grants. A local macOS
+redraw helps review and supplies no image to the model. Read the scripted
+Host case and the two synthetic model cases separately. A region alone
+cannot identify a hidden handler, prove an outcome or authorize an action.
+
+For **Compose**, start with a second real use for a behavior. Try Quick Open
 work results only if real searches need the Monitor's unknown-outcome
-judgment. Preserve text relevance, decision order and unavailable evidence.
+judgment. Preserve search relevance, decision order and gaps in the evidence.
+On different data, change the original rule once. Verify a follower updates, a pin stays
+fixed and a fork can diverge. Deny a data source and check that reuse grants
+no access. Keep the rule local until the second use earns its place.
+
 Each milestone requires the preceding proof and its own approved delivery
 scope. Keep failed attempts.
 
