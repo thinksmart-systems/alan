@@ -132,6 +132,7 @@ mod tests {
             read_root: WorkstationReadRootConfig {
                 enabled: true,
                 path: Some(home.join("Developer")),
+                allowed_subpaths: Vec::new(),
                 extra_denylist: Vec::new(),
             },
         };

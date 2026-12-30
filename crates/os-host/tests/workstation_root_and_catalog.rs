@@ -538,6 +538,7 @@ async fn workstation_read_root_supports_narrowing_extra_denylist_and_disabling()
         read_root: WorkstationReadRootConfig {
             enabled: true,
             path: Some(PathBuf::from("~/Developer")),
+            allowed_subpaths: Vec::new(),
             extra_denylist: vec![PathBuf::from("secret-vault")],
         },
     };

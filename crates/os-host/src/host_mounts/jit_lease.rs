@@ -12,10 +12,11 @@ use alan_agent_engine::tools::PROTECTED_SUBPATHS;
 use alan_ap::ErrorCode;
 use alan_hostfs::{HostDirAccess, HostDirFs, HostDirPolicy};
 use alan_service_manager::{HostMountAccess, HostMountExport, HostMountToolProjection};
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 use super::secret_guard::ensure_host_path_not_layer1_excluded;
-use super::{NativeHostMountExport, NativeToolMount, canonical_host_path, shell_sandbox};
+use super::workstation_allowlist::{collect_native_tool_mounts, is_rel_covered_by_allowlist};
+use super::{NativeHostMountExport, canonical_host_path, shell_sandbox};
 
 /// Derive a strictly read-only, Secret-Guard-enforced subtree export beneath an active
 /// Workstation Read Root export.
@@ -45,6 +46,10 @@ pub(super) fn derive_workstation_read_only_subtree(
             return Err(ErrorCode::BadRequest);
         }
         lexical_target.push(segment);
+    }
+
+    if !is_rel_covered_by_allowlist(&parent.workstation_allowed_subpaths, relative_path) {
+        return Err(ErrorCode::NoAccess);
     }
 
     if !relative_path.is_empty() {
@@ -93,6 +98,10 @@ pub(super) fn derive_workstation_read_only_subtree(
         .filter_map(|component| component.as_os_str().to_str().map(str::to_string))
         .collect();
 
+    if !is_rel_covered_by_allowlist(&parent.workstation_allowed_subpaths, &canonical_rel) {
+        return Err(ErrorCode::NoAccess);
+    }
+
     if ensure_host_path_not_layer1_excluded(&canonical, &parent.extra_read_denylist).is_err() {
         return Err(ErrorCode::NoAccess);
     }
@@ -133,6 +142,7 @@ pub(super) fn derive_workstation_read_only_subtree(
         staged_workspace: false,
         workstation_read_root: false,
         workstation_is_default_home: false,
+        workstation_allowed_subpaths: Vec::new(),
         extra_read_denylist: parent.extra_read_denylist.clone(),
     }))
 }
@@ -143,32 +153,10 @@ pub(super) fn validate_additional_projection(
     existing: &[HostMountToolProjection],
     candidate: &HostMountToolProjection,
 ) -> Result<()> {
-    let mut mounts = Vec::with_capacity(existing.len() + 1);
-    for projection in existing.iter().chain(std::iter::once(candidate)) {
-        let export = projection
-            .export()
-            .as_any()
-            .downcast_ref::<NativeHostMountExport>()
-            .context("Host Mount export was not produced by the native Host adapter")?;
-        anyhow::ensure!(
-            export.maximum_access == HostMountAccess::ReadWrite
-                || projection.access == HostMountAccess::ReadOnly,
-            "Host Mount Tool authority cannot amplify export access"
-        );
-        anyhow::ensure!(
-            export.root_is_current(),
-            "Host Mount backing changed or is unavailable at {}",
-            projection.namespace_path.display()
-        );
-        mounts.push(NativeToolMount {
-            namespace_path: projection.namespace_path.clone(),
-            host_path: export.host_path.clone(),
-            access: projection.access,
-            staged_workspace: export.staged_workspace,
-            workstation_read_root: export.workstation_read_root,
-            extra_read_denylist: export.extra_read_denylist.clone(),
-        });
-    }
+    let mut combined = Vec::with_capacity(existing.len() + 1);
+    combined.extend(existing.iter().cloned());
+    combined.push(candidate.clone());
+    let (mounts, _extra_read_denylist) = collect_native_tool_mounts(&combined)?;
     shell_sandbox::validate_native_tool_mounts(&mounts)
 }
 
@@ -204,6 +192,7 @@ mod tests {
             &WorkstationReadRootConfig {
                 enabled: true,
                 path: None,
+                allowed_subpaths: Vec::new(),
                 extra_denylist: vec![PathBuf::from("Developer/private-vault")],
             },
             Some(&home),

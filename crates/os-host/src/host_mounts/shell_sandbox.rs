@@ -40,9 +40,13 @@ pub(super) fn sandbox_host_mounts(mounts: &[NativeToolMount]) -> Vec<SandboxHost
         .collect()
 }
 
-pub(super) fn sandbox_spec_for_mounts(mounts: &[NativeToolMount]) -> SandboxSpec {
+pub(super) fn sandbox_spec_for_mounts(
+    mounts: &[NativeToolMount],
+    extra_read_denylist: &[PathBuf],
+) -> SandboxSpec {
     let mut spec = SandboxSpec::from_host_mounts(&sandbox_host_mounts(mounts));
     append_extra_read_denylist(&mut spec, mounts);
+    append_extra_denylist_paths(&mut spec, extra_read_denylist);
     spec
 }
 
@@ -79,10 +83,14 @@ pub(super) fn validate_native_tool_mounts(mounts: &[NativeToolMount]) -> Result<
 
 fn append_extra_read_denylist(spec: &mut SandboxSpec, mounts: &[NativeToolMount]) {
     for mount in mounts {
-        for entry in &mount.extra_read_denylist {
-            if !spec.read_denylist.iter().any(|existing| existing == entry) {
-                spec.read_denylist.push(entry.clone());
-            }
+        append_extra_denylist_paths(spec, &mount.extra_read_denylist);
+    }
+}
+
+fn append_extra_denylist_paths(spec: &mut SandboxSpec, paths: &[PathBuf]) {
+    for entry in paths {
+        if !spec.read_denylist.iter().any(|existing| existing == entry) {
+            spec.read_denylist.push(entry.clone());
         }
     }
 }
