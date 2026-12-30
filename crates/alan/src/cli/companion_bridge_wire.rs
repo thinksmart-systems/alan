@@ -498,7 +498,7 @@ pub(crate) fn spawn_stdin_lines() -> mpsc::UnboundedReceiver<String> {
     rx
 }
 
-/// Attach the fail-closed GUI `OverlayConfirmationGate` sink to [`LinuxSysFsDesktopPlatform`]
+/// Attach the fail-closed GUI `OverlayConfirmationGate` sink to `LinuxSysFsDesktopPlatform`
 /// so compositors without native `/mnt/sys/security/ctl` overlay (e.g. Step 2 `niri` with
 /// `Alan.app`'s `zwlr-layer-shell-v1` fallback) confirm visible presence before actuation.
 #[cfg(any(target_os = "linux", all(unix, test)))]
