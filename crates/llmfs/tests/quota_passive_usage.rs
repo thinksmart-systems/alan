@@ -14,7 +14,7 @@ use alan_llm::quota::{
 };
 use alan_llm::routing::{ProtocolDriver, ProviderPreset};
 use alan_llm::{GenerationResponse, LlmProvider, MockLlmProvider, TokenUsage};
-use alan_llmfs::{Candidate, LlmFs, PoolRules, PoolStrategy, RuntimeCommand};
+use alan_llmfs::{Candidate, ConnectionProfile, LlmFs, PoolRules, PoolStrategy, RuntimeCommand};
 
 async fn read_json(fs: &impl FileServer, path: &[&str], fid: Fid) -> serde_json::Value {
     let names: Vec<String> = path.iter().map(|s| s.to_string()).collect();
@@ -498,4 +498,220 @@ async fn unsupported_metadata_refresh_preserves_passive_codex_balance_and_limit_
         meta.detail_code.as_deref(),
         Some("subscription_sharing_usage_limit_exceeded")
     );
+}
+
+#[tokio::test]
+async fn connection_snapshot_with_provider_forwards_settled_usage_and_turn_completion_to_live_registry()
+ {
+    let live = LlmFs::new();
+    live.register_account(
+        "openai-main",
+        Some(ProviderPreset::OpenAi),
+        Some(ProtocolDriver::OpenAiResponses),
+        Some("https://api.openai.com/v1".into()),
+        Some("key".into()),
+        Vec::new(),
+    );
+
+    let explicit_provider = MockLlmProvider::new().with_responses(vec![
+        GenerationResponse {
+            content: "explicit model reply".into(),
+            thinking: None,
+            thinking_signature: None,
+            redacted_thinking: Vec::new(),
+            tool_calls: Vec::new(),
+            usage: Some(TokenUsage {
+                prompt_tokens: 210,
+                cached_prompt_tokens: Some(50),
+                completion_tokens: 45,
+                total_tokens: 255,
+                reasoning_tokens: None,
+                cache_creation_tokens: None,
+                cost_usd: Some(0.0042),
+            }),
+            finish_reason: Some("stop".into()),
+            provider_response_id: None,
+            provider_response_status: None,
+            warnings: Vec::new(),
+        },
+        GenerationResponse {
+            content: "no usage reply".into(),
+            thinking: None,
+            thinking_signature: None,
+            redacted_thinking: Vec::new(),
+            tool_calls: Vec::new(),
+            usage: None,
+            finish_reason: Some("stop".into()),
+            provider_response_id: None,
+            provider_response_status: None,
+            warnings: Vec::new(),
+        },
+    ]);
+
+    let snapshot = live.connection_snapshot_with_provider(
+        "openai-main",
+        ConnectionProfile::new("openai_responses", "gpt-5-mini", "key"),
+        Box::new(explicit_provider),
+        None,
+    );
+
+    let mut changes = live.quota_changes();
+
+    // 1. First call settles with TokenUsage -> forwards usage delta and turn_completed to live LlmFs.
+    let clone_path = ["connections", "openai-main", "clone"].map(str::to_owned);
+    snapshot
+        .walk(Fid::ROOT, Fid::new(1), &clone_path)
+        .await
+        .unwrap();
+    snapshot
+        .open(Fid::new(1), OpenMode::ReadWrite)
+        .await
+        .unwrap();
+    let gen1 = String::from_utf8(snapshot.read(Fid::new(1), 0, 64).await.unwrap()).unwrap();
+    snapshot.clunk(Fid::new(1)).await.unwrap();
+
+    let data1 = ["connections", "openai-main", &gen1, "data"].map(str::to_owned);
+    snapshot.walk(Fid::ROOT, Fid::new(2), &data1).await.unwrap();
+    snapshot.open(Fid::new(2), OpenMode::Write).await.unwrap();
+    snapshot
+        .write(
+            Fid::new(2),
+            0,
+            br#"{"version":2,"messages":[{"role":"user","content":"first"}]}"#,
+        )
+        .await
+        .unwrap();
+    snapshot.clunk(Fid::new(2)).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), changes.changed())
+        .await
+        .expect("usage delta from explicit-model snapshot")
+        .unwrap();
+    let pending1 = live.take_quota_changes();
+    assert_eq!(pending1.usage_deltas.len(), 1);
+    assert_eq!(pending1.usage_deltas[0].account, "openai-main");
+    assert_eq!(pending1.usage_deltas[0].requests, 1);
+    assert_eq!(pending1.usage_deltas[0].input_tokens, 210);
+    assert_eq!(pending1.usage_deltas[0].output_tokens, 45);
+    assert_eq!(pending1.usage_deltas[0].cached_tokens, 50);
+    assert_eq!(pending1.usage_deltas[0].known_cost_usd, Some(0.0042));
+    assert!(pending1.turn_completed.contains("openai-main"));
+
+    // 2. Second call settles without TokenUsage -> still forwards turn_completed to live LlmFs.
+    snapshot
+        .walk(Fid::ROOT, Fid::new(3), &clone_path)
+        .await
+        .unwrap();
+    snapshot
+        .open(Fid::new(3), OpenMode::ReadWrite)
+        .await
+        .unwrap();
+    let gen2 = String::from_utf8(snapshot.read(Fid::new(3), 0, 64).await.unwrap()).unwrap();
+    snapshot.clunk(Fid::new(3)).await.unwrap();
+
+    let data2 = ["connections", "openai-main", &gen2, "data"].map(str::to_owned);
+    snapshot.walk(Fid::ROOT, Fid::new(4), &data2).await.unwrap();
+    snapshot.open(Fid::new(4), OpenMode::Write).await.unwrap();
+    snapshot
+        .write(
+            Fid::new(4),
+            0,
+            br#"{"version":2,"messages":[{"role":"user","content":"second"}]}"#,
+        )
+        .await
+        .unwrap();
+    snapshot.clunk(Fid::new(4)).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), changes.changed())
+        .await
+        .expect("turn completion from explicit-model snapshot")
+        .unwrap();
+    let pending2 = live.take_quota_changes();
+    assert!(pending2.usage_deltas.is_empty());
+    assert!(pending2.turn_completed.contains("openai-main"));
+
+    // 3. Unregistered connection name must not emit usage deltas into live quota_sync.
+    let unregistered = live.connection_snapshot_with_provider(
+        "ephemeral-unregistered",
+        ConnectionProfile::new("openai_responses", "gpt-5-mini", ""),
+        Box::new(MockLlmProvider::new().with_response(GenerationResponse {
+            content: "ignored".into(),
+            thinking: None,
+            thinking_signature: None,
+            redacted_thinking: Vec::new(),
+            tool_calls: Vec::new(),
+            usage: Some(TokenUsage {
+                prompt_tokens: 10,
+                cached_prompt_tokens: None,
+                completion_tokens: 5,
+                total_tokens: 15,
+                reasoning_tokens: None,
+                cache_creation_tokens: None,
+                cost_usd: None,
+            }),
+            finish_reason: Some("stop".into()),
+            provider_response_id: None,
+            provider_response_status: None,
+            warnings: Vec::new(),
+        })),
+        None,
+    );
+    let unreg_clone = ["connections", "ephemeral-unregistered", "clone"].map(str::to_owned);
+    unregistered
+        .walk(Fid::ROOT, Fid::new(1), &unreg_clone)
+        .await
+        .unwrap();
+    unregistered
+        .open(Fid::new(1), OpenMode::ReadWrite)
+        .await
+        .unwrap();
+    let gen3 = String::from_utf8(unregistered.read(Fid::new(1), 0, 64).await.unwrap()).unwrap();
+    unregistered.clunk(Fid::new(1)).await.unwrap();
+
+    let unreg_data = ["connections", "ephemeral-unregistered", &gen3, "data"].map(str::to_owned);
+    unregistered
+        .walk(Fid::ROOT, Fid::new(2), &unreg_data)
+        .await
+        .unwrap();
+    unregistered
+        .open(Fid::new(2), OpenMode::Write)
+        .await
+        .unwrap();
+    unregistered
+        .write(
+            Fid::new(2),
+            0,
+            br#"{"version":2,"messages":[{"role":"user","content":"third"}]}"#,
+        )
+        .await
+        .unwrap();
+    unregistered.clunk(Fid::new(2)).await.unwrap();
+
+    // Wait for the unregistered generation to settle to Done, then confirm live queue stayed empty.
+    let status_path = ["connections", "ephemeral-unregistered", &gen3, "status"].map(str::to_owned);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let status = read_json(
+            &unregistered,
+            &[
+                status_path[0].as_str(),
+                status_path[1].as_str(),
+                status_path[2].as_str(),
+                status_path[3].as_str(),
+            ],
+            Fid::new(3),
+        )
+        .await;
+        if status["status"] == "done" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "unregistered generation never settled: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let pending3 = live.take_quota_changes();
+    assert!(pending3.usage_deltas.is_empty());
+    assert!(pending3.turn_completed.is_empty());
 }
