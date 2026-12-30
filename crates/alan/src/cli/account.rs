@@ -6,7 +6,14 @@
 //! projection. They never expose secret bytes: only opaque credential
 //! references and derived presence booleans.
 
+pub(crate) mod billing;
+pub(crate) mod quota_view;
 pub(crate) mod store;
+
+use billing::best_effort_post_login_quota_probe;
+pub use billing::{run_account_clear_billing_key, run_account_set_billing_key};
+#[cfg(test)]
+use quota_view::{quota_balance, quota_list_fields};
 
 use super::connection::{
     add_connection_profile, connection_profile, display_identifier, load_connections,
@@ -35,6 +42,10 @@ pub async fn run_account_list(json: bool) -> Result<()> {
     let (_, connections) = load_connections().await?;
     let store = RoutingStore::open()?;
     let quotas = store.read_quotas();
+    let usage_ledger = store.read_usage_ledger();
+    let managed_auth = alan_os_host::HostStorePaths::detect()
+        .ok()
+        .map(|host| host.managed_auth);
     let now = unix_now();
     let cooldowns = store.read_cooldowns();
     if json {
@@ -43,13 +54,32 @@ pub async fn run_account_list(json: bool) -> Result<()> {
             .iter()
             .map(|(id, profile)| {
                 let active_cooldown = cooldowns.get(id).filter(|c| c.until_unix > now);
+                let enriched_quota = quota_view::enrich_account_quota_json(
+                    id,
+                    profile,
+                    quotas.get(id),
+                    &usage_ledger,
+                    managed_auth.as_deref(),
+                    now,
+                );
+                let preset = quota_view::profile_preset(profile).map(|p| p.as_str());
+                let console_url = enriched_quota
+                    .get("meta")
+                    .and_then(|meta| meta.get("console_url"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| quota_view::profile_console_url(profile).map(str::to_owned));
                 serde_json::json!({
                     "id": id,
                     "provider": profile.provider.as_str(),
+                    "preset": preset,
                     "model": profile.settings.get("model").cloned().unwrap_or_default(),
                     "credential": credential_state(profile),
                     "is_default": connections.default_profile.as_deref() == Some(id),
-                    "quota": quotas.get(id),
+                    "has_billing_key": profile.billing_credential_id().is_some(),
+                    "supports_billing_key": profile.supports_billing_credential(),
+                    "console_url": console_url,
+                    "quota": enriched_quota,
                     "cooldown": active_cooldown,
                 })
             })
@@ -63,19 +93,31 @@ pub async fn run_account_list(json: bool) -> Result<()> {
     }
     for (id, profile) in &connections.profiles {
         let model = profile.settings.get("model").cloned().unwrap_or_default();
-        let snapshot = quotas.get(id);
+        let enriched_quota = quota_view::enrich_account_quota_json(
+            id,
+            profile,
+            quotas.get(id),
+            &usage_ledger,
+            managed_auth.as_deref(),
+            now,
+        );
         let model_part = if model.is_empty() {
             String::new()
         } else {
             format!(" | model={model}")
         };
         println!(
-            "{} | provider={}{} | credential={} | {}{}",
+            "{} | provider={}{} | credential={}{} | {}{}",
             display_identifier(id),
             profile.provider.as_str(),
             model_part,
             credential_state(profile),
-            quota_list_fields(snapshot),
+            if profile.billing_credential_id().is_some() {
+                " | billing_key=set"
+            } else {
+                ""
+            },
+            quota_view::quota_list_fields_at(Some(&enriched_quota), now),
             if connections.default_profile.as_deref() == Some(id) {
                 " | default"
             } else {
@@ -92,24 +134,53 @@ pub async fn run_account_show(account_id: &str, json: bool) -> Result<()> {
     let profile = connection_profile(&connections, account_id)?;
     let store = RoutingStore::open()?;
     let quotas = store.read_quotas();
+    let usage_ledger = store.read_usage_ledger();
+    let managed_auth = alan_os_host::HostStorePaths::detect()
+        .ok()
+        .map(|host| host.managed_auth);
+    let now = unix_now();
     let cooldowns = store.read_cooldowns();
+    let active_cooldown = cooldowns.get(account_id).filter(|c| c.until_unix > now);
+    let enriched_quota = quota_view::enrich_account_quota_json(
+        account_id,
+        profile,
+        quotas.get(account_id),
+        &usage_ledger,
+        managed_auth.as_deref(),
+        now,
+    );
+    let preset = quota_view::profile_preset(profile).map(|p| p.as_str());
+    let console_url = enriched_quota
+        .get("meta")
+        .and_then(|meta| meta.get("console_url"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| quota_view::profile_console_url(profile).map(str::to_owned));
     let mut keys: Vec<&String> = profile.settings.keys().collect();
     keys.sort();
     if json {
         let payload = serde_json::json!({
             "account": account_id,
+            "id": account_id,
             "provider": profile.provider.as_str(),
+            "preset": preset,
             "credential": credential_state(profile),
             "is_default": connections.default_profile.as_deref() == Some(account_id),
+            "has_billing_key": profile.billing_credential_id().is_some(),
+            "supports_billing_key": profile.supports_billing_credential(),
+            "console_url": console_url,
             "settings_keys": keys,
-            "quota": quotas.get(account_id),
-            "cooldown": cooldowns.get(account_id),
+            "quota": enriched_quota,
+            "cooldown": active_cooldown,
         });
         println!("{}", super::encode_cli_json(&payload)?);
         return Ok(());
     }
     println!("account: {}", display_identifier(account_id));
     println!("provider: {}", profile.provider.as_str());
+    if let Some(preset) = preset {
+        println!("preset: {preset}");
+    }
     println!("credential: {}", credential_state(profile));
     if profile.settings.is_empty() {
         println!("settings: none");
@@ -119,8 +190,8 @@ pub async fn run_account_show(account_id: &str, json: bool) -> Result<()> {
             keys.into_iter().cloned().collect::<Vec<_>>().join(", ")
         );
     }
-    print_quota_summary(account_id, quotas.get(account_id));
-    print_cooldown_summary(account_id, cooldowns.get(account_id));
+    quota_view::print_quota_summary(account_id, Some(profile), Some(&enriched_quota), None, now);
+    print_cooldown_summary(account_id, active_cooldown);
     Ok(())
 }
 
@@ -258,6 +329,7 @@ pub async fn run_account_login(account_id: &str, open_browser: bool) -> Result<(
         || managed_opencode_preset(&connections, account_id, profile)?.is_some()
     {
         run_connection_login(account_id, open_browser).await?;
+        best_effort_post_login_quota_probe(account_id).await;
         println!(
             "Logged in account {} ({}).",
             display_identifier(account_id),
@@ -267,6 +339,7 @@ pub async fn run_account_login(account_id: &str, open_browser: bool) -> Result<(
     }
     if descriptor.supports_secret_entry {
         super::connection::run_connection_set_secret(account_id, None).await?;
+        best_effort_post_login_quota_probe(account_id).await;
         println!(
             "Stored API credential for account {} ({}).",
             display_identifier(account_id),
@@ -285,60 +358,173 @@ pub async fn run_account_logout(account_id: &str) -> Result<()> {
     run_connection_logout(account_id).await
 }
 
-/// Execute `alan account quota [<account>] [--refresh]`.
-pub async fn run_account_quota(account_id: Option<String>, refresh: bool) -> Result<()> {
+/// Execute `alan account quota [<account>] [--refresh] [--stale-secs <N>] [--json]`.
+pub async fn run_account_quota(
+    account_id: Option<String>,
+    refresh: bool,
+    stale_secs: Option<u64>,
+    json: bool,
+) -> Result<()> {
     let account_id = account_id
         .as_deref()
         .map(validated_profile_id)
         .transpose()?;
+    let (_, connections) = load_connections().await?;
+    if let Some(id) = account_id.as_deref() {
+        anyhow::ensure!(
+            connections.profiles.contains_key(id),
+            "unknown account `{}`",
+            display_identifier(id)
+        );
+    }
     let store = RoutingStore::open()?;
-    if refresh {
+    let should_probe = refresh || stale_secs.is_some();
+    let effective_stale_secs = stale_secs.unwrap_or(0);
+    if should_probe {
         if std::env::var_os(super::host::INSTANCE_RUNTIME_DIR_ENV).is_some() {
-            request_quota_refresh(account_id.as_deref()).await?;
+            request_quota_refresh(account_id.as_deref(), effective_stale_secs, json).await?;
         } else {
             store
-                .refresh_quotas(
+                .refresh_quotas_with_stale(
                     account_id.as_deref(),
+                    effective_stale_secs,
                     &alan_os_host::HostStorePaths::detect()?,
                 )
                 .await?;
         }
     }
     let quotas = store.read_quotas();
-    let ids = selected_ids(account_id, quotas.keys().cloned().collect());
+    let usage_ledger = store.read_usage_ledger();
+    let cooldowns = store.read_cooldowns();
+    let managed_auth = alan_os_host::HostStorePaths::detect()
+        .ok()
+        .map(|host| host.managed_auth);
+    let now = unix_now();
+    let ids = selected_ids(account_id, connections.profiles.keys().cloned().collect());
+    if json {
+        let rows: Vec<Value> = ids
+            .iter()
+            .filter_map(|id| {
+                let profile = connections.profiles.get(id)?;
+                let enriched_quota = quota_view::enrich_account_quota_json(
+                    id,
+                    profile,
+                    quotas.get(id),
+                    &usage_ledger,
+                    managed_auth.as_deref(),
+                    now,
+                );
+                let active_cooldown = cooldowns.get(id).filter(|c| c.until_unix > now);
+                let preset = quota_view::profile_preset(profile).map(|p| p.as_str());
+                let console_url = enriched_quota
+                    .get("meta")
+                    .and_then(|meta| meta.get("console_url"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| quota_view::profile_console_url(profile).map(str::to_owned));
+                Some(serde_json::json!({
+                    "id": id,
+                    "provider": profile.provider.as_str(),
+                    "preset": preset,
+                    "quota": enriched_quota,
+                    "cooldown": active_cooldown,
+                    "has_billing_key": profile.billing_credential_id().is_some(),
+                    "supports_billing_key": profile.supports_billing_credential(),
+                    "console_url": console_url,
+                }))
+            })
+            .collect();
+        println!("{}", super::encode_cli_json(&rows)?);
+        return Ok(());
+    }
     if ids.is_empty() {
-        println!("No quota snapshots recorded.");
+        println!("No accounts configured.");
         return Ok(());
     }
     for id in ids {
-        print_quota_summary(&id, quotas.get(&id));
+        let profile = connections.profiles.get(&id);
+        let enriched_quota = profile.map(|profile| {
+            quota_view::enrich_account_quota_json(
+                &id,
+                profile,
+                quotas.get(&id),
+                &usage_ledger,
+                managed_auth.as_deref(),
+                now,
+            )
+        });
+        quota_view::print_quota_summary(
+            &id,
+            profile,
+            enriched_quota.as_ref().or_else(|| quotas.get(&id)),
+            cooldowns.get(&id),
+            now,
+        );
     }
     Ok(())
 }
 
-async fn request_quota_refresh(account: Option<&str>) -> Result<()> {
+async fn request_quota_refresh(account: Option<&str>, stale_secs: u64, quiet: bool) -> Result<()> {
     let paths = super::host::explicit_instance_paths()?;
     let root = alan_os_host::LocalAttachment::new(paths)
         .connect()
         .await?
         .root;
     let shell = alan_shell::Shell::new(root);
-    let ids = match account {
-        Some(id) => vec![validated_profile_id(id)?],
-        None => shell.ls("/mnt/llm/accounts").await?,
-    };
-    for id in ids {
-        let id = validated_profile_id(&id)?;
-        shell
-            .write(&format!("/mnt/llm/accounts/{id}/ctl"), b"refresh-quota\n")
-            .await
-            .with_context(|| {
-                format!("request live quota refresh for {}", display_identifier(&id))
-            })?;
-        println!(
-            "Requested live quota refresh for {}.",
-            display_identifier(&id)
-        );
+    match (account, stale_secs) {
+        (Some(id), 0) => {
+            let id = validated_profile_id(id)?;
+            shell
+                .write(&format!("/mnt/llm/accounts/{id}/ctl"), b"refresh-quota\n")
+                .await
+                .with_context(|| {
+                    format!("request live quota refresh for {}", display_identifier(&id))
+                })?;
+            if !quiet {
+                println!(
+                    "Requested live quota refresh for {}.",
+                    display_identifier(&id)
+                );
+            }
+        }
+        (Some(id), ttl) => {
+            let id = validated_profile_id(id)?;
+            let cmd = format!("refresh-quota-if-stale {ttl}\n");
+            shell
+                .write(&format!("/mnt/llm/accounts/{id}/ctl"), cmd.as_bytes())
+                .await
+                .with_context(|| {
+                    format!(
+                        "request live stale quota refresh for {}",
+                        display_identifier(&id)
+                    )
+                })?;
+            if !quiet {
+                println!(
+                    "Requested live stale quota refresh for {} (stale_secs={ttl}).",
+                    display_identifier(&id)
+                );
+            }
+        }
+        (None, 0) => {
+            shell
+                .write("/mnt/llm/ctl", b"refresh-all-quotas\n")
+                .await
+                .context("request live quota refresh for all accounts")?;
+            if !quiet {
+                println!("Requested live quota refresh for all accounts.");
+            }
+        }
+        (None, ttl) => {
+            let cmd = format!("refresh-stale-quotas {ttl}\n");
+            shell
+                .write("/mnt/llm/ctl", cmd.as_bytes())
+                .await
+                .context("request live stale quota refresh for all accounts")?;
+            if !quiet {
+                println!("Requested live stale quota refresh (stale_secs={ttl}).");
+            }
+        }
     }
     Ok(())
 }
@@ -383,107 +569,6 @@ pub fn run_account_cooldown(account_id: Option<String>, clear: bool) -> Result<(
         }
     }
     Ok(())
-}
-
-fn quota_availability(snapshot: Option<&Value>) -> &str {
-    snapshot
-        .and_then(|value| value.get("availability"))
-        .and_then(Value::as_str)
-        .unwrap_or("unknown")
-}
-
-fn quota_windows(snapshot: &Value) -> impl Iterator<Item = &Value> {
-    snapshot
-        .get("windows")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-}
-
-fn remaining_quota(window: &Value) -> String {
-    window
-        .get("remaining")
-        .and_then(Value::as_f64)
-        .map(|remaining| remaining.to_string())
-        .or_else(|| {
-            let limit = window.get("limit")?.as_f64()?;
-            let used = window.get("used")?.as_f64()?;
-            Some((limit - used).max(0.0).to_string())
-        })
-        .unwrap_or_else(|| "unknown".to_string())
-}
-
-fn quota_balance(snapshot: &Value) -> Option<String> {
-    let balance = snapshot.get("balance")?;
-    let kind = balance.get("kind")?.as_str()?;
-    if kind != "reported" {
-        return Some(kind.to_string());
-    }
-    let amount = balance.get("amount")?.as_f64()?;
-    let amount = if amount != 0.0 && amount.abs() < 0.01 {
-        amount.to_string()
-    } else {
-        format!("{amount:.2}")
-    };
-    Some(match balance.get("currency").and_then(Value::as_str) {
-        Some("USD") => format!("${amount} USD"),
-        Some(currency) if !currency.is_empty() => format!("{amount} {currency}"),
-        _ => amount,
-    })
-}
-
-fn quota_list_fields(snapshot: Option<&Value>) -> String {
-    let mut fields = vec![format!("quota={}", quota_availability(snapshot))];
-    if let Some(snapshot) = snapshot {
-        if let Some(balance) = quota_balance(snapshot) {
-            fields.push(format!("balance={balance}"));
-        }
-        let windows = quota_windows(snapshot)
-            .map(|window| {
-                let id = window.get("id").and_then(Value::as_str).unwrap_or("?");
-                let unit = window
-                    .get("unit")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unspecified");
-                format!("{id} {} {unit}", remaining_quota(window))
-            })
-            .collect::<Vec<_>>();
-        if !windows.is_empty() {
-            fields.push(format!("windows={}", windows.join(", ")));
-        }
-    }
-    fields.join(" | ")
-}
-
-fn print_quota_summary(account_id: &str, snapshot: Option<&Value>) {
-    let Some(value) = snapshot else {
-        println!(
-            "{}: quota unknown (no snapshot recorded)",
-            display_identifier(account_id)
-        );
-        return;
-    };
-    let availability = quota_availability(snapshot);
-    println!("{}: quota {availability}", display_identifier(account_id));
-    for window in quota_windows(value) {
-        let id = window
-            .get("id")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("?");
-        let unit = window
-            .get("unit")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("unspecified");
-        let remaining = remaining_quota(window);
-        let reset = window
-            .get("resets_at_unix")
-            .and_then(serde_json::Value::as_i64)
-            .map(|ts| ts.to_string())
-            .unwrap_or_else(|| "unknown".to_string());
-        println!("  window {id}: remaining={remaining} unit={unit} reset={reset}");
-    }
-    let balance = quota_balance(value).unwrap_or_else(|| "unknown".to_string());
-    println!("  balance: {balance}");
 }
 
 fn print_cooldown_summary(account_id: &str, record: Option<&CooldownRecord>) {

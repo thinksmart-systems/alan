@@ -66,13 +66,28 @@ pub enum AccountAction {
     },
     /// Remove stored credentials for an account
     Logout { account_id: String },
-    /// Inspect recorded quota snapshots
+    /// Inspect or refresh account quotas and local usage
     Quota {
         account_id: Option<String>,
-        /// Refresh quota before showing the recorded snapshot
+        /// Refresh quota before showing the snapshot (forces refresh unless --stale-secs is also set)
         #[arg(long)]
         refresh: bool,
+        /// Refresh only accounts missing a snapshot or older than N seconds (SWR)
+        #[arg(long = "stale-secs")]
+        stale_secs: Option<u64>,
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
     },
+    /// Store an optional read-only Admin billing key for an OpenAI or official Anthropic account
+    SetBillingKey {
+        account_id: String,
+        /// Read the billing key from the first line of stdin
+        #[arg(long = "api-key-stdin")]
+        api_key_stdin: bool,
+    },
+    /// Remove an account's optional read-only Admin billing key
+    ClearBillingKey { account_id: String },
     /// Inspect or clear recorded cooldowns
     Cooldown {
         account_id: Option<String>,
@@ -240,6 +255,7 @@ pub async fn dispatch_account(action: AccountAction) -> Result<()> {
                     Some(false),
                 )
                 .await?;
+                account::billing::best_effort_post_login_quota_probe(&id).await;
                 println!("Saved Jev account {id}. Role bindings are unchanged.");
             } else if provider.eq_ignore_ascii_case("custom") {
                 super::custom_endpoint::run_account_add_custom(
@@ -269,7 +285,16 @@ pub async fn dispatch_account(action: AccountAction) -> Result<()> {
         AccountAction::Quota {
             account_id,
             refresh,
-        } => account::run_account_quota(account_id, refresh).await?,
+            stale_secs,
+            json,
+        } => account::run_account_quota(account_id, refresh, stale_secs, json).await?,
+        AccountAction::SetBillingKey {
+            account_id,
+            api_key_stdin,
+        } => account::run_account_set_billing_key(&account_id, api_key_stdin).await?,
+        AccountAction::ClearBillingKey { account_id } => {
+            account::run_account_clear_billing_key(&account_id).await?
+        }
         AccountAction::Cooldown { account_id, clear } => {
             account::run_account_cooldown(account_id, clear)?;
         }
@@ -366,6 +391,26 @@ mod tests {
         for argv in [
             vec!["alan", "account", "list", "--json"],
             vec!["alan", "account", "show", "openai", "--json"],
+            vec!["alan", "account", "quota", "--json"],
+            vec!["alan", "account", "quota", "openai", "--refresh", "--json"],
+            vec![
+                "alan",
+                "account",
+                "quota",
+                "--refresh",
+                "--stale-secs",
+                "120",
+                "--json",
+            ],
+            vec!["alan", "account", "quota", "--stale-secs", "120"],
+            vec![
+                "alan",
+                "account",
+                "set-billing-key",
+                "openai",
+                "--api-key-stdin",
+            ],
+            vec!["alan", "account", "clear-billing-key", "openai"],
             vec!["alan", "pool", "list", "--json"],
             vec!["alan", "pool", "show", "default", "--json"],
             vec!["alan", "pool", "status", "default", "--json"],

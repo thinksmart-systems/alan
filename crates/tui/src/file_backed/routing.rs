@@ -6,6 +6,12 @@ use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
 
 use serde_json::Value;
 
+#[cfg(test)]
+pub(super) use super::quota_view::quota_summary;
+pub(super) use super::quota_view::{
+    QuotaTone, quota_summary_at, quota_tone_at, select_pool_candidate,
+};
+
 /// A configured Connection account and its public runtime telemetry.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RoutingAccount {
@@ -19,6 +25,8 @@ pub struct RoutingAccount {
     pub models: Vec<String>,
     /// Whether this account provides calibrated native decisions (e.g. TypeSafe Jev).
     pub calibrated: bool,
+    /// Whether an optional read-only Admin billing key is configured for this account.
+    pub has_billing_key: bool,
     /// Public JSON from the account's quota file.
     pub quota: Option<Value>,
     /// Public JSON from the account's cooldown file.
@@ -27,9 +35,7 @@ pub struct RoutingAccount {
 
 impl RoutingAccount {
     pub(super) fn quota_label(&self) -> String {
-        self.quota
-            .as_ref()
-            .map_or_else(|| UNKNOWN_QUOTA.into(), quota_summary)
+        super::quota_view::account_list_quota_label(self, super::quota_view::unix_now())
     }
 }
 
@@ -112,6 +118,13 @@ pub enum RoutingControl {
         /// Account to refresh.
         account: Option<String>,
     },
+    /// Refresh only accounts missing a snapshot or older than `stale_secs` (SWR).
+    RefreshStaleQuotas {
+        /// Optional account to refresh, or all stale accounts when absent.
+        account: Option<String>,
+        /// Freshness window in seconds (`120` for UI SWR).
+        stale_secs: u64,
+    },
     /// Bind a role to a callable target, or withhold it when absent.
     SetRole {
         /// Role to change.
@@ -182,12 +195,15 @@ pub type RoutingControlHandler =
 pub(super) const UNKNOWN_QUOTA: &str = "quota unknown";
 
 /// Concise routing state for the status bar, `/model`, and Ctrl+T panel.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct RoutingSnapshot {
     pub account: Option<String>,
     pub model: Option<String>,
     pub pool: Option<String>,
+    pub active_quota_account: Option<String>,
     pub quota: Option<String>,
+    pub quota_tone: QuotaTone,
+    pub quota_raw: Option<Value>,
     pub cooldown: Option<String>,
     pub pin: Option<String>,
     pub cooling: usize,
@@ -200,8 +216,28 @@ pub(super) struct RoutingSnapshot {
 
 impl RoutingSnapshot {
     /// One-line suffix for the status bar (`pool coding · quota 5h 42% · cool 30s`).
+    #[cfg(test)]
     pub(super) fn bar_suffix(&self) -> Option<String> {
         self.suffix(false)
+    }
+
+    pub(super) fn bar_pool_segment(&self) -> Option<String> {
+        self.pool
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .map(|pool| format!("pool {pool}"))
+    }
+
+    pub(super) fn bar_quota_segment(&self) -> Option<&str> {
+        self.quota
+            .as_deref()
+            .filter(|value| !value.is_empty() && *value != UNKNOWN_QUOTA)
+    }
+
+    pub(super) fn bar_cooldown_segment(&self) -> Option<&str> {
+        self.cooldown
+            .as_deref()
+            .filter(|value| !value.is_empty() && *value != "cool none")
     }
 
     pub(super) fn status_suffix(&self) -> Option<String> {
@@ -302,6 +338,7 @@ pub(super) async fn read_routing_for_model(
         ..Default::default()
     };
 
+    let now_unix = super::quota_view::unix_now();
     if binding.provider == "pool" {
         let status = read_json(shell, &format!("/mnt/llm/pools/{account}/status"))
             .await
@@ -317,9 +354,31 @@ pub(super) async fn read_routing_for_model(
                 .filter(|candidate| candidate.get("cooling").and_then(Value::as_bool) == Some(true))
                 .count();
         }
+        let last_gen_account = model
+            .last_generation
+            .as_ref()
+            .map(|g| g.actual_account.as_str());
+        if let Some(candidate) = select_pool_candidate(&status, last_gen_account) {
+            snapshot.active_quota_account = Some(candidate.clone());
+            if let Some(quota) =
+                read_json(shell, &format!("/mnt/llm/accounts/{candidate}/quota")).await
+            {
+                snapshot.quota = Some(quota_summary_at(&quota, now_unix));
+                snapshot.quota_tone = quota_tone_at(&quota, now_unix);
+                snapshot.quota_raw = Some(quota);
+            }
+            if let Some(cooldown) =
+                read_json(shell, &format!("/mnt/llm/accounts/{candidate}/cooldown")).await
+            {
+                snapshot.cooldown = Some(cooldown_summary(&cooldown));
+            }
+        }
     } else {
+        snapshot.active_quota_account = Some(account.clone());
         if let Some(quota) = read_json(shell, &format!("/mnt/llm/accounts/{account}/quota")).await {
-            snapshot.quota = Some(quota_summary(&quota));
+            snapshot.quota = Some(quota_summary_at(&quota, now_unix));
+            snapshot.quota_tone = quota_tone_at(&quota, now_unix);
+            snapshot.quota_raw = Some(quota);
         }
         if let Some(cooldown) =
             read_json(shell, &format!("/mnt/llm/accounts/{account}/cooldown")).await
@@ -343,57 +402,6 @@ async fn read_json(shell: &alan_shell::Shell, path: &str) -> Option<Value> {
         .await
         .ok()?;
     serde_json::from_str(&text).ok()
-}
-
-/// Render `accounts/<account>/quota` honestly (never invent a zero).
-pub(super) fn quota_summary(value: &Value) -> String {
-    let body = value.get("quota").unwrap_or(value);
-    let mut parts = Vec::new();
-    if let Some(balance) = body.get("balance")
-        && balance.get("kind").and_then(Value::as_str) == Some("reported")
-        && let Some(amount) = balance.get("amount").and_then(Value::as_f64)
-    {
-        let currency = balance
-            .get("currency")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        parts.push(match super::model::safe(currency).trim() {
-            "USD" => format!("${amount:.2}"),
-            "" => format!("{amount:.2}"),
-            currency => format!("{amount:.2} {currency}"),
-        });
-    }
-    for window in body
-        .get("windows")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let metric = |field: &str| window.get(field).and_then(Value::as_f64);
-        if let Some(remaining) =
-            metric("remaining").or_else(|| Some(metric("limit")? - metric("used")?))
-        {
-            let id = super::model::safe(window.get("id").and_then(Value::as_str).unwrap_or("?"));
-            let amount = match window.get("unit").and_then(Value::as_str) {
-                Some("percent") => format!("{remaining:.0}%"),
-                Some("tokens") => format!("{remaining:.0}t"),
-                Some("requests") => format!("{remaining:.0}r"),
-                Some("currency") => format!("{remaining:.2}"),
-                _ => format!("{remaining:.0}"),
-            };
-            parts.push(format!("{id} {amount}"));
-        }
-    }
-    if parts.is_empty() {
-        match body.get("availability").and_then(Value::as_str) {
-            Some("unavailable") => "quota unavailable".into(),
-            Some("none") => "quota none".into(),
-            Some("reported") => "quota remaining unknown".into(),
-            _ => UNKNOWN_QUOTA.into(),
-        }
-    } else {
-        format!("quota {}", parts.join(" / "))
-    }
 }
 
 /// Render `accounts/<account>/cooldown` honestly.

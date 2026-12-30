@@ -123,6 +123,10 @@ impl RoutingStore {
             .unwrap_or_default()
     }
 
+    pub(crate) fn read_usage_ledger(&self) -> alan_service_manager::UsageLedgerDoc {
+        self.bindings.read_usage_ledger().unwrap_or_default()
+    }
+
     pub(crate) fn read_cooldowns(&self) -> CooldownRecords {
         read_json_opt(&self.cooldowns_path())
             .ok()
@@ -130,15 +134,26 @@ impl RoutingStore {
             .unwrap_or_default()
     }
 
+    #[allow(dead_code, reason = "called from foreground binary module")]
     pub(crate) async fn refresh_quotas(
         &self,
         account: Option<&str>,
         host: &alan_os_host::HostStorePaths,
     ) -> Result<()> {
+        self.refresh_quotas_with_stale(account, 0, host).await
+    }
+
+    pub(crate) async fn refresh_quotas_with_stale(
+        &self,
+        account: Option<&str>,
+        stale_secs: u64,
+        host: &alan_os_host::HostStorePaths,
+    ) -> Result<()> {
         let secrets = alan_os_host::SecretStore::from_directory(&host.credentials)?;
-        alan_service_manager::probe_and_persist_account_quotas_with_managed_auth(
+        alan_service_manager::probe_and_persist_stale_account_quotas(
             &self.bindings,
             account,
+            stale_secs,
             Some(&host.managed_auth),
             |id| secrets.load(id),
         )

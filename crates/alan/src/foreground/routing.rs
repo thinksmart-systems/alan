@@ -35,7 +35,10 @@ async fn handle_routing_control(
     control: RoutingControl,
     reload: impl AsyncFnOnce() -> Result<()>,
 ) -> Result<RoutingResult> {
-    let should_reload = !matches!(control, RoutingControl::Overview);
+    let mut should_reload = !matches!(
+        control,
+        RoutingControl::Overview | RoutingControl::RefreshStaleQuotas { .. }
+    );
     let notice = match control {
         RoutingControl::Overview => None,
         RoutingControl::RefreshQuotas { account } => {
@@ -44,6 +47,17 @@ async fn handle_routing_control(
                 Some(id) => format!("Refreshed quota for {id}."),
                 None => "Refreshed account quotas.".to_string(),
             })
+        }
+        RoutingControl::RefreshStaleQuotas {
+            account,
+            stale_secs,
+        } => {
+            let before = store.read_quotas();
+            store
+                .refresh_quotas_with_stale(account.as_deref(), stale_secs, host)
+                .await?;
+            should_reload = store.read_quotas() != before;
+            None
         }
         RoutingControl::SetRole { role, target } => {
             set_routing_role(store, role.as_str(), target.as_deref())?;
@@ -145,7 +159,9 @@ fn routing_overview(store: &RoutingStore) -> Result<RoutingOverview> {
         .inspect()?
         .read_metadata()?
         .unwrap_or_default();
-    let mut quotas = store.read_quotas();
+    let quotas = store.read_quotas();
+    let usage_ledger = store.read_usage_ledger();
+    let managed_auth = HostStorePaths::detect().ok().map(|host| host.managed_auth);
     let mut cooldowns = store.read_cooldowns();
     let cached_models = alan_service_manager::cached_models_for_connections(
         &store.bindings.metadata_path,
@@ -159,6 +175,15 @@ fn routing_overview(store: &RoutingStore) -> Result<RoutingOverview> {
             let calibrated = matches!(
                 profile.provider,
                 alan_agent_engine::LlmProvider::TypesafeEvaluation
+            );
+            let has_billing_key = profile.billing_credential_id().is_some();
+            let enriched_quota = crate::cli::account::quota_view::enrich_account_quota_json(
+                &id,
+                &profile,
+                quotas.get(&id),
+                &usage_ledger,
+                managed_auth.as_deref(),
+                now,
             );
             let mut normalized = alan_service_manager::normalize_profile_settings(
                 profile.provider,
@@ -197,7 +222,8 @@ fn routing_overview(store: &RoutingStore) -> Result<RoutingOverview> {
                 model,
                 models,
                 calibrated,
-                quota: quotas.remove(&id),
+                has_billing_key,
+                quota: Some(enriched_quota),
                 cooldown: cooldowns.remove(&id).map(|cooldown| {
                     serde_json::json!({
                         "active": cooldown.until_unix > now,
@@ -444,6 +470,20 @@ mod tests {
         );
         assert_eq!(store.read_quotas()["work"]["availability"], "unknown");
         assert_eq!(reloads.get(), 11);
+
+        // Fresh snapshot (<120s) on RefreshStaleQuotas is skipped without reloading the Host.
+        let swr_skipped = request(RoutingControl::RefreshStaleQuotas {
+            account: Some("work".into()),
+            stale_secs: 120,
+        })
+        .await
+        .unwrap();
+        assert!(swr_skipped.notice.is_none());
+        assert_eq!(reloads.get(), 11, "fresh SWR check must not reload Host");
+        assert_eq!(
+            swr_skipped.overview.accounts[0].quota.as_ref().unwrap()["meta"]["console_url"],
+            "https://platform.openai.com/usage"
+        );
     }
 
     #[test]

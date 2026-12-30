@@ -64,6 +64,7 @@ mod queue_lineage_tests;
 mod queue_removed_hint_tests;
 #[cfg(test)]
 mod queue_root_lifetime_tests;
+mod quota_view;
 mod resume_picker;
 mod routing;
 mod routing_flow;
@@ -826,9 +827,18 @@ pub async fn run(config: FileBackedRunConfig) -> Result<()> {
                 app.finish_post_login_model_sync(generation, result);
                 dirty = true;
             }
-            Some(Ok((generation, result))) = routing_tasks.join_next(), if !routing_tasks.is_empty() => {
-                if app.routing_flow.apply(generation, result) && !app.model.owner.is_empty() {
+            Some(Ok((generation, is_bg, result))) = routing_tasks.join_next(), if !routing_tasks.is_empty() => {
+                let updated = if is_bg {
+                    app.routing_flow.apply_bg(generation, result)
+                } else {
+                    app.routing_flow.apply(generation, result)
+                };
+                if updated && !app.model.owner.is_empty() {
                     observation_io::request(&observation_readers.model, app.model.owner.clone());
+                    observation_io::request(&observation_readers.routing, app.model.owner.clone());
+                }
+                if let Some(handler) = &config.routing_control {
+                    routing_flow::dispatch(&mut app.routing_flow, handler, &mut routing_tasks);
                 }
                 dirty = true;
             }

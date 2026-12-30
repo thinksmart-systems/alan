@@ -257,6 +257,7 @@ async fn login_browser_command(
     .await?;
     drop(stores);
     run_connection_login(profile_id, open_browser).await?;
+    super::account::billing::best_effort_post_login_quota_probe(profile_id).await;
     if !set_default {
         println!("Connected {}.", display_identifier(profile_id));
         return Ok(());
@@ -309,6 +310,8 @@ async fn login_vertex_command(profile_id: &str, open_browser: bool) -> Result<()
     if matches!(resolved.source, GoogleCredentialSource::ManagedOAuth) {
         record_google_credential(&mut stores, &mut connections, profile_id, &credential_id).await?;
     }
+    drop(stores);
+    super::account::billing::best_effort_post_login_quota_probe(profile_id).await;
     let model = effective_profile_model(&connections, profile_id);
     println!(
         "Connected {} (provider=google_gemini_generate_content, model={}) and set as default profile.",
@@ -360,6 +363,8 @@ async fn login_openai_command(profile_id: &str) -> Result<()> {
         "ready",
     )
     .await?;
+    drop(stores);
+    super::account::billing::best_effort_post_login_quota_probe(profile_id).await;
 
     let model = effective_profile_model(&connections, profile_id);
     println!(

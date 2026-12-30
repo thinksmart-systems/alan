@@ -177,24 +177,39 @@ pub(in crate::file_backed) fn row1_line(app: &FileBackedApp, width: usize) -> Li
 
     let (posture_segs, urgent_unsandboxed) = row1_posture_segments(app, theme, mid_dot);
 
-    let (mut right_full, mut right_no_profile, mut right_model_only, right_style) =
+    let (right_full, right_no_profile, right_model_only, right_style) =
         row1_model_variants(app, theme, sep, unconfigured);
-    if !unconfigured
-        && let Some(routing) = app
-            .routing
-            .known()
-            .and_then(super::routing::RoutingSnapshot::bar_suffix)
-    {
-        let suffix = format!("{sep}{routing}");
-        right_full.push_str(&suffix);
-        right_no_profile.push_str(&suffix);
-        right_model_only.push_str(&suffix);
-    }
+    let (pool_seg, quota_seg, cool_seg) =
+        if !unconfigured && let Some(routing) = app.routing.known() {
+            let pool = routing
+                .bar_pool_segment()
+                .map(|text| Segment::new(text, right_style));
+            let quota = routing.bar_quota_segment().map(|text| {
+                let clean = if theme.is_dumb {
+                    text.replace('¥', "CNY ")
+                } else {
+                    text.to_string()
+                };
+                Segment::new(
+                    clean,
+                    quota_tone_style(routing.quota_tone, theme, right_style),
+                )
+            });
+            let cool = routing
+                .bar_cooldown_segment()
+                .map(|text| Segment::new(text, theme.wait_style()));
+            (pool, quota, cool)
+        } else {
+            (None, None, None)
+        };
 
     let mut include_git = git_seg.is_some();
     let mut include_posture = !posture_segs.is_empty();
+    let mut include_pool = pool_seg.is_some();
+    let mut include_quota = quota_seg.is_some();
+    let mut include_cool = cool_seg.is_some();
     let mut location = full_location;
-    let mut right_text = right_full;
+    let mut model_text = right_full;
 
     let left_width_for = |loc: &str, git: bool, posture: bool| -> usize {
         let mut w = dot_width + loc.width();
@@ -207,31 +222,88 @@ pub(in crate::file_backed) fn row1_line(app: &FileBackedApp, width: usize) -> Li
         w
     };
 
+    let build_right = |model: &str, pool: bool, quota: bool, cool: bool| -> Vec<Segment> {
+        let mut segs = Vec::new();
+        if !model.is_empty() {
+            segs.push(Segment::new(model, right_style));
+        }
+        if pool && let Some(ref p) = pool_seg {
+            segs.push(p.clone());
+        }
+        if quota && let Some(ref q) = quota_seg {
+            segs.push(q.clone());
+        }
+        if cool && let Some(ref c) = cool_seg {
+            segs.push(c.clone());
+        }
+        segs
+    };
+
+    let right_width_for = |model: &str, pool: bool, quota: bool, cool: bool| -> usize {
+        joined_width(&build_right(model, pool, quota, cool), sep)
+    };
+
     // Priority degradation for narrow terminals (<80 cols):
     // 1. Shorten <project · focus:x> -> focus:x if focused stream
-    if left_width_for(&location, include_git, include_posture) + 2 + right_text.width() > width {
+    if left_width_for(&location, include_git, include_posture)
+        + 2
+        + right_width_for(&model_text, include_pool, include_quota, include_cool)
+        > width
+    {
         location = short_location;
     }
     // 2. Drop <profile/> from right side -> model · effort
-    if left_width_for(&location, include_git, include_posture) + 2 + right_text.width() > width {
-        right_text = right_no_profile;
+    if left_width_for(&location, include_git, include_posture)
+        + 2
+        + right_width_for(&model_text, include_pool, include_quota, include_cool)
+        > width
+    {
+        model_text = right_no_profile;
     }
     // 3. Drop git branch
-    if left_width_for(&location, include_git, include_posture) + 2 + right_text.width() > width {
+    if left_width_for(&location, include_git, include_posture)
+        + 2
+        + right_width_for(&model_text, include_pool, include_quota, include_cool)
+        > width
+    {
         include_git = false;
     }
     // 4. Drop non-urgent rw·gov/smart/trust badge (NEVER drop bold red ! unsandboxed here)
     if !urgent_unsandboxed
-        && left_width_for(&location, include_git, include_posture) + 2 + right_text.width() > width
+        && left_width_for(&location, include_git, include_posture)
+            + 2
+            + right_width_for(&model_text, include_pool, include_quota, include_cool)
+            > width
     {
         include_posture = false;
     }
-    // 5. Drop effort from right side -> model only
-    if left_width_for(&location, include_git, include_posture) + 2 + right_text.width() > width {
-        right_text = right_model_only;
+    // 5. Yield secondary quota/cooldown suffix BEFORE model identity or effort.
+    if left_width_for(&location, include_git, include_posture)
+        + 2
+        + right_width_for(&model_text, include_pool, include_quota, include_cool)
+        > width
+    {
+        include_quota = false;
+        include_cool = false;
+    }
+    // 6. Yield pool suffix before dropping effort or model identity.
+    if left_width_for(&location, include_git, include_posture)
+        + 2
+        + right_width_for(&model_text, include_pool, include_quota, include_cool)
+        > width
+    {
+        include_pool = false;
+    }
+    // 7. Drop effort from right side -> model only
+    if left_width_for(&location, include_git, include_posture)
+        + 2
+        + right_width_for(&model_text, include_pool, include_quota, include_cool)
+        > width
+    {
+        model_text = right_model_only;
     }
 
-    // 6. Fit remaining left/right cleanly within width (preserving urgent ! unsandboxed).
+    // 8. Fit remaining left/right cleanly within width (preserving urgent ! unsandboxed).
     let posture_w = if include_posture && !posture_segs.is_empty() {
         2 + segments_width(&posture_segs)
     } else {
@@ -242,12 +314,17 @@ pub(in crate::file_backed) fn row1_line(app: &FileBackedApp, width: usize) -> Li
     } else {
         0
     };
-    let min_gap = usize::from(!right_text.is_empty());
-    let right_w = right_text.width();
+    let mut right_spans = join_segments(
+        build_right(&model_text, include_pool, include_quota, include_cool),
+        sep,
+        right_style,
+    );
+    let min_gap = usize::from(!right_spans.is_empty());
+    let right_w = spans_width(&right_spans);
     let fixed_left = dot_width + git_w + posture_w;
 
     if fixed_left + location.width() + min_gap + right_w > width {
-        // First shrink location while keeping right_text and urgent posture intact.
+        // First shrink location while keeping right_spans and urgent posture intact.
         let avail_for_loc = width.saturating_sub(fixed_left + min_gap + right_w);
         if avail_for_loc >= 4 {
             location = truncate_for_theme(&location, avail_for_loc, theme.is_dumb);
@@ -261,7 +338,7 @@ pub(in crate::file_backed) fn row1_line(app: &FileBackedApp, width: usize) -> Li
                 String::new()
             };
         } else if urgent_unsandboxed && fixed_left + min_gap <= width {
-            // Shrink both location and right_text so `! unsandboxed` stays visible.
+            // Shrink both location and right side so `! unsandboxed` stays visible.
             let remaining = width.saturating_sub(dot_width + posture_w + min_gap);
             let loc_budget = (remaining / 3).min(location.width());
             location = if loc_budget >= 3 {
@@ -279,14 +356,20 @@ pub(in crate::file_backed) fn row1_line(app: &FileBackedApp, width: usize) -> Li
                     }
                     + min_gap,
             );
-            right_text = truncate_for_theme(&right_text, right_budget, theme.is_dumb);
+            let clamped = truncate_for_theme(&model_text, right_budget, theme.is_dumb);
+            right_spans = if clamped.is_empty() {
+                Vec::new()
+            } else {
+                vec![Span::styled(clamped, right_style)]
+            };
         } else {
             let right_budget = width.saturating_sub(dot_width + min_gap + 4);
             if right_budget >= 6 {
-                right_text = truncate_for_theme(&right_text, right_budget, theme.is_dumb);
-                let loc_budget = width
-                    .saturating_sub(dot_width + git_w + posture_w + min_gap + right_text.width());
+                let clamped = truncate_for_theme(&model_text, right_budget, theme.is_dumb);
+                let loc_budget =
+                    width.saturating_sub(dot_width + git_w + posture_w + min_gap + clamped.width());
                 location = truncate_for_theme(&location, loc_budget, theme.is_dumb);
+                right_spans = vec![Span::styled(clamped, right_style)];
             } else {
                 include_posture =
                     urgent_unsandboxed && dot_width + segments_width(&posture_segs) <= width;
@@ -299,7 +382,12 @@ pub(in crate::file_backed) fn row1_line(app: &FileBackedApp, width: usize) -> Li
                             0
                         },
                 );
-                right_text = truncate_for_theme(&right_text, r_budget, theme.is_dumb);
+                let clamped = truncate_for_theme(&model_text, r_budget, theme.is_dumb);
+                right_spans = if clamped.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![Span::styled(clamped, right_style)]
+                };
             }
         }
     }
@@ -325,12 +413,6 @@ pub(in crate::file_backed) fn row1_line(app: &FileBackedApp, width: usize) -> Li
             left_spans.push(Span::styled(seg.text, seg.style));
         }
     }
-
-    let right_spans = if right_text.is_empty() {
-        Vec::new()
-    } else {
-        vec![Span::styled(right_text, right_style)]
-    };
 
     align_left_right(left_spans, right_spans, width)
 }
@@ -728,6 +810,18 @@ pub(in crate::file_backed) fn ratio_semantic_style(pct: Option<f64>, theme: Them
         Some(p) if p >= 90.0 => theme.block_style(),
         Some(p) if p >= 75.0 => theme.wait_style(),
         _ => theme.muted_style(),
+    }
+}
+
+fn quota_tone_style(
+    tone: super::quota_view::QuotaTone,
+    theme: Theme,
+    default_style: Style,
+) -> Style {
+    match tone {
+        super::quota_view::QuotaTone::Critical => theme.block_style(),
+        super::quota_view::QuotaTone::Warn => theme.wait_style(),
+        super::quota_view::QuotaTone::Neutral => default_style,
     }
 }
 

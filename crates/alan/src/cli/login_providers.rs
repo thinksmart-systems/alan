@@ -321,6 +321,7 @@ pub(super) async fn login_preset_command(
         reload_selected_instance().await?;
     }
     let (profile_id, model) = result;
+    super::account::billing::best_effort_post_login_quota_probe(&profile_id).await;
     println!(
         "Connected {} (provider={}, model={}) and set as default profile.",
         display_identifier(&profile_id),
@@ -586,6 +587,7 @@ pub(super) async fn login_typesafe_command(profile: Option<&str>) -> Result<()> 
     let (profile, message) =
         save_typesafe_login(profile_id.as_deref(), profile.is_some(), &key, bind_system1).await?;
     reload_selected_instance().await?;
+    super::account::billing::best_effort_post_login_quota_probe(&profile).await;
     println!(
         "Connected {} (provider=typesafe, model={TYPESAFE_MODEL}). {message}",
         display_identifier(&profile)
