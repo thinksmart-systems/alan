@@ -277,7 +277,10 @@ test('SSOT manifests, Containerfile stages, systemd units, niri config, and work
   assert.match(storageToml, /^tpm2_pcrs = \[7\]$/m);
 
   const bibToml = readText('bootc-image-builder.toml');
-  assert.match(bibToml, /\[customizations\.filesystem\]/);
+  assert.match(bibToml, /^\[\[customizations\.filesystem\]\]$/m);
+  assert.match(bibToml, /^mountpoint\s*=\s*"\/"$/m);
+  assert.match(bibToml, /^minsize\s*=\s*"12 GiB"$/m);
+  assert.match(bibToml, /^\[customizations\.kernel\]$/m);
   assert.match(bibToml, /lsm=landlock/);
 
   // CI workflow guard for .github/workflows/alan-os-image.yml

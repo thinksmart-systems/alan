@@ -15,9 +15,10 @@
 #     --type qcow2 --rootfs btrfs --local \
 #     ghcr.io/thinksmart-systems/alan-os-workstation:latest
 
-[customizations.filesystem]
+[[customizations.filesystem]]
 # Root Btrfs filesystem (`--rootfs btrfs`) provides zero-copy FICLONE reflinks
 # across `@`, `@home`, and `@var-lib-alan` subvolumes on a single Btrfs superblock.
+mountpoint = "/"
 minsize = "12 GiB"
 
 [customizations.kernel]
