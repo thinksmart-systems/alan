@@ -7,7 +7,7 @@
 - [x] 1.2b Qualify [Phase 2.5](../archive/2026-12-30-point-to-visible-regions/verification.md) on an unfamiliar tile. Verify recipient, history and investigation, and record the limits of the separate live model trial.
 - [x] 1.3 Verify [Compose](../archive/2026-12-30-compose-live-order/verification.md) on Monitor and Quick Open with separate inputs, follow, pin, fork, undo and unavailable evidence.
 - [x] 1.3a Verify independent definitions, recursive reuse, Agent proposals and a post-build blind evaluation in [Phase 3.5](../archive/2026-12-30-compose-personal-methods/verification.md).
-- [ ] 1.4 Extend a real behavior through Rust. Verify compatibility, candidate rejection, confinement and retention.
+- [x] 1.4 Verify [Extend](../archive/2026-12-31-extend-personal-methods/verification.md) through Rust with compatibility, candidate rejection, confinement, retention and reuse as a scoped command.
 
 ## 2. Qualification
 
