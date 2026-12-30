@@ -149,6 +149,7 @@ struct NativeToolExecutionAdapter {
     mounts: Vec<NativeToolMount>,
     package_script_mounts: Vec<NativeToolMount>,
     projection_mounts: Vec<NativeToolMount>,
+    extra_read_denylist: Vec<PathBuf>,
     namespace_cwd: PathBuf,
     cwd: Option<PathBuf>,
     sandbox: Option<Sandbox>,
@@ -298,6 +299,7 @@ impl ToolExecutionAdapter for NativeToolExecutionAdapter {
         shell_sandbox::resolve_shell_execution_for_directory(
             &self.mounts,
             &self.package_script_mounts,
+            &self.extra_read_denylist,
             &resolved_ns,
         )
     }
@@ -335,49 +337,21 @@ impl HostMountExportAdapter for NativeHostMountExportAdapter {
                     .context("selected Host Mount owns native cwd")?,
             );
         }
-        let at_namespace_root = requested_namespace_cwd == Path::new("/");
         let package_script_mounts =
             shell_sandbox::validate_package_script_projections(package_scripts)?;
         let mut projection_mounts = mounts.clone();
         projection_mounts.extend(package_script_mounts.iter().cloned());
-        let (cwd, sandbox, shell_sandbox) = if mounts.is_empty() && at_namespace_root {
-            (None, None, None)
-        } else {
-            let selected = if at_namespace_root {
-                mounts
-                    .iter()
-                    .find(|mount| mount.access == HostMountAccess::ReadWrite)
-                    .or_else(|| mounts.first())
-            } else {
-                longest_namespace_mount(&mounts, &requested_namespace_cwd)
-            }
-            .context(
-                "Tool cwd is outside live Host Mount authority; choose an explicit directory",
-            )?;
-            let cwd = requested_namespace_cwd
-                .strip_prefix(&selected.namespace_path)
-                .ok()
-                .map(|suffix| selected.host_path.join(suffix));
-            let sandbox_spec =
-                shell_sandbox::sandbox_spec_for_mounts(&mounts, &extra_read_denylist);
-            let staged_workspace_roots = mounts
-                .iter()
-                .filter(|mount| mount.staged_workspace)
-                .map(|mount| mount.host_path.clone())
-                .collect::<Vec<_>>();
-            let sandbox = Sandbox::from_spec(sandbox_spec)
-                .with_staged_workspace_roots(staged_workspace_roots);
-            let shell_sandbox = shell_sandbox::build_shell_sandbox_for_mount(
-                &mounts,
-                &package_script_mounts,
-                selected,
-            );
-            (cwd, Some(sandbox), Some(shell_sandbox))
-        };
+        let (cwd, sandbox, shell_sandbox) = shell_sandbox::build_adapter_sandboxes(
+            &mounts,
+            &package_script_mounts,
+            &extra_read_denylist,
+            &requested_namespace_cwd,
+        )?;
         Ok(Arc::new(NativeToolExecutionAdapter {
             mounts,
             package_script_mounts,
             projection_mounts,
+            extra_read_denylist,
             namespace_cwd: requested_namespace_cwd,
             cwd,
             sandbox,

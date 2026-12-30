@@ -28,6 +28,61 @@ fn create_test_home() -> (tempfile::TempDir, PathBuf) {
     (temp, canonical_home)
 }
 
+async fn request_mount_id(
+    service: &Arc<HostMountService>,
+    pid: u64,
+    fid_num: u32,
+    namespace_path: &str,
+    access: HostMountAccess,
+    reason: &str,
+) -> String {
+    let transport = InProcessTransport::new(service.file_server_for_process(pid));
+    let fid = Fid::new(u64::from(fid_num));
+    transport
+        .call(Request::Walk {
+            fid: Fid::ROOT,
+            newfid: fid,
+            names: vec!["requests".into(), "clone".into()],
+        })
+        .await
+        .unwrap();
+    transport
+        .call(Request::Open {
+            fid,
+            mode: OpenMode::ReadWrite,
+        })
+        .await
+        .unwrap();
+    let alan_ap::Response::Read { data } = transport
+        .call(Request::Read {
+            fid,
+            offset: 0,
+            count: 128,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected request id");
+    };
+    let req_id = String::from_utf8(data).unwrap();
+    let body = serde_json::to_vec(&serde_json::json!({
+        "namespace_path": namespace_path,
+        "access": access,
+        "reason": reason,
+    }))
+    .unwrap();
+    transport
+        .call(Request::Write {
+            fid,
+            offset: 0,
+            data: body,
+        })
+        .await
+        .unwrap();
+    transport.call(Request::Clunk { fid }).await.unwrap();
+    req_id
+}
+
 #[test]
 fn workstation_config_allowlisted_roundtrips_toml_exact_schema() {
     let temp = tempfile::tempdir().unwrap();
@@ -297,52 +352,15 @@ async fn allowlisted_workstation_never_projects_raw_home_into_sandbox_or_tool_ad
     assert!(!ws_shell.spec().readable_roots.contains(&home));
 
     // 4. Coexisting RW project grant nested under `$HOME/Projects/my-repo` passes non-overlap validation.
-    let req_transport = InProcessTransport::new(service.file_server_for_process(1));
-    req_transport
-        .call(Request::Walk {
-            fid: Fid::ROOT,
-            newfid: Fid::new(1),
-            names: vec!["requests".into(), "clone".into()],
-        })
-        .await
-        .unwrap();
-    req_transport
-        .call(Request::Open {
-            fid: Fid::new(1),
-            mode: OpenMode::ReadWrite,
-        })
-        .await
-        .unwrap();
-    let alan_ap::Response::Read { data } = req_transport
-        .call(Request::Read {
-            fid: Fid::new(1),
-            offset: 0,
-            count: 128,
-        })
-        .await
-        .unwrap()
-    else {
-        panic!("expected request id");
-    };
-    let req_id = String::from_utf8(data).unwrap();
-    let body = serde_json::to_vec(&serde_json::json!({
-        "namespace_path": "/mnt/project",
-        "access": HostMountAccess::ReadWrite,
-        "reason": "allowlist sibling overlap check",
-    }))
-    .unwrap();
-    req_transport
-        .call(Request::Write {
-            fid: Fid::new(1),
-            offset: 0,
-            data: body,
-        })
-        .await
-        .unwrap();
-    req_transport
-        .call(Request::Clunk { fid: Fid::new(1) })
-        .await
-        .unwrap();
+    let req_id = request_mount_id(
+        &service,
+        1,
+        1,
+        "/mnt/project",
+        HostMountAccess::ReadWrite,
+        "allowlist sibling overlap check",
+    )
+    .await;
     approve_host_mount(&service, &req_id, &repo, "test", "test").unwrap();
 
     let project_binding = service
@@ -642,52 +660,15 @@ async fn direct_allowlisted_repo_coexists_with_equal_root_rw_project_grant() {
         .unwrap();
 
     // Request and approve an explicit RW grant for the exact same directory `$HOME/Projects/my-repo`.
-    let req_transport = InProcessTransport::new(service.file_server_for_process(1));
-    req_transport
-        .call(Request::Walk {
-            fid: Fid::ROOT,
-            newfid: Fid::new(1),
-            names: vec!["requests".into(), "clone".into()],
-        })
-        .await
-        .unwrap();
-    req_transport
-        .call(Request::Open {
-            fid: Fid::new(1),
-            mode: OpenMode::ReadWrite,
-        })
-        .await
-        .unwrap();
-    let alan_ap::Response::Read { data } = req_transport
-        .call(Request::Read {
-            fid: Fid::new(1),
-            offset: 0,
-            count: 128,
-        })
-        .await
-        .unwrap()
-    else {
-        panic!("expected request id");
-    };
-    let req_id = String::from_utf8(data).unwrap();
-    let body = serde_json::to_vec(&serde_json::json!({
-        "namespace_path": "/mnt/project",
-        "access": HostMountAccess::ReadWrite,
-        "reason": "explicit rw grant matching direct allowlisted subpath",
-    }))
-    .unwrap();
-    req_transport
-        .call(Request::Write {
-            fid: Fid::new(1),
-            offset: 0,
-            data: body,
-        })
-        .await
-        .unwrap();
-    req_transport
-        .call(Request::Clunk { fid: Fid::new(1) })
-        .await
-        .unwrap();
+    let req_id = request_mount_id(
+        &service,
+        1,
+        1,
+        "/mnt/project",
+        HostMountAccess::ReadWrite,
+        "explicit rw grant matching direct allowlisted subpath",
+    )
+    .await;
     approve_host_mount(&service, &req_id, &repo, "test", "test").unwrap();
 
     let binding = service
@@ -772,50 +753,188 @@ async fn direct_allowlisted_repo_coexists_with_equal_root_rw_project_grant() {
     );
 
     // 4. Non-workstation RO/RW overlaps on the exact same root still fail closed.
-    req_transport
-        .call(Request::Walk {
-            fid: Fid::ROOT,
-            newfid: Fid::new(3),
-            names: vec!["requests".into(), "clone".into()],
-        })
-        .await
-        .unwrap();
-    req_transport
-        .call(Request::Open {
-            fid: Fid::new(3),
-            mode: OpenMode::ReadWrite,
-        })
-        .await
-        .unwrap();
-    let alan_ap::Response::Read { data } = req_transport
-        .call(Request::Read {
-            fid: Fid::new(3),
-            offset: 0,
-            count: 128,
-        })
-        .await
-        .unwrap()
-    else {
-        panic!("expected request id");
-    };
-    let ro_req_id = String::from_utf8(data).unwrap();
-    let ro_body = serde_json::to_vec(&serde_json::json!({
-        "namespace_path": "/mnt/ro-alias",
-        "access": HostMountAccess::ReadOnly,
-        "reason": "non-workstation ro overlap must fail",
-    }))
-    .unwrap();
-    req_transport
-        .call(Request::Write {
-            fid: Fid::new(3),
-            offset: 0,
-            data: ro_body,
-        })
-        .await
-        .unwrap();
-    req_transport
-        .call(Request::Clunk { fid: Fid::new(3) })
-        .await
-        .unwrap();
+    let ro_req_id = request_mount_id(
+        &service,
+        1,
+        3,
+        "/mnt/ro-alias",
+        HostMountAccess::ReadOnly,
+        "non-workstation ro overlap must fail",
+    )
+    .await;
     assert!(approve_host_mount(&service, &ro_req_id, &repo, "test", "test").is_err());
+}
+
+#[tokio::test]
+async fn missing_allowlisted_subdirs_still_propagate_workstation_extra_denylist_to_shell_and_vm() {
+    let (_temp, home) = create_test_home();
+    let repo = home.join("Projects/my-repo");
+    let blocked_sub = repo.join("private-vault");
+    std::fs::create_dir_all(&blocked_sub).unwrap();
+    std::fs::write(blocked_sub.join("token.txt"), "PRIVATE\n").unwrap();
+    std::fs::write(repo.join("lib.rs"), "pub fn ok() {}\n").unwrap();
+
+    // Configure an allowlisted Workstation Read Root whose ONLY allowlisted subdir (`Notes`)
+    // does NOT exist on disk (0 expanded mounts), plus `extra_denylist` targeting a subtree
+    // beneath an explicit RW project grant.
+    let resolved = resolve_workstation_read_root(
+        &WorkstationReadRootConfig {
+            enabled: true,
+            path: None,
+            allowed_subpaths: vec![PathBuf::from("Notes")],
+            extra_denylist: vec![PathBuf::from("Projects/my-repo/private-vault")],
+        },
+        Some(&home),
+        &[],
+    )
+    .unwrap()
+    .unwrap();
+    let ws_export = export_workstation_read_root(&resolved).unwrap();
+
+    let service = HostMountService::new(Arc::new(NativeHostMountExportAdapter));
+    service.register_process(Pid::new(1), LiveNamespace::new(Namespace::new()));
+    service
+        .project_workstation_read_root(Pid::new(1), ws_export.clone())
+        .unwrap();
+
+    let req_id = request_mount_id(
+        &service,
+        1,
+        1,
+        "/mnt/project",
+        HostMountAccess::ReadWrite,
+        "explicit project alongside empty-expanded allowlist",
+    )
+    .await;
+    approve_host_mount(&service, &req_id, &repo, "test", "test").unwrap();
+
+    let binding = service
+        .reconcile(
+            1,
+            ToolExecutionBinding::awaiting_host_projection(
+                PathBuf::from("/mnt/project"),
+                PathBuf::from("/tmp/alan-empty-allowlist-denylist-scratch"),
+            ),
+        )
+        .unwrap();
+    let adapter = binding.adapter().unwrap();
+
+    let shell_sb = adapter.shell_sandbox().unwrap();
+    assert!(
+        shell_sb.spec().read_denylist.contains(&blocked_sub),
+        "shell_sandbox must retain workstation extra_denylist even when 0 allowlisted subdirs exist: {:?}",
+        shell_sb.spec().read_denylist
+    );
+    assert!(shell_sb.read(&blocked_sub.join("token.txt")).await.is_err());
+
+    let (_cwd, exec_sb) = adapter
+        .shell_execution_at(Path::new("/"), Path::new("/mnt/project"))
+        .unwrap();
+    assert!(
+        exec_sb.spec().read_denylist.contains(&blocked_sub),
+        "shell_execution_at sandbox must retain workstation extra_denylist when 0 allowlisted subdirs exist: {:?}",
+        exec_sb.spec().read_denylist
+    );
+    assert!(exec_sb.read(&blocked_sub.join("token.txt")).await.is_err());
+
+    // VM combined adapter also retains workstation extra_denylist when 0 allowlisted subdirs exist.
+    let personal_dir = tempfile::tempdir().unwrap();
+    let personal_tree =
+        Arc::new(HostDirFs::new(personal_dir.path(), HostDirAccess::ReadWrite).unwrap());
+    let personal_export: Arc<dyn alan_service_manager::HostMountExport> =
+        Arc::new(WorkstationMountExport::personal(
+            personal_tree,
+            std::fs::canonicalize(personal_dir.path()).unwrap(),
+        ));
+    let vm_service = HostMountService::new(Arc::new(WorkstationHostMountExportAdapter));
+    vm_service.register_process(Pid::new(2), LiveNamespace::new(Namespace::new()));
+    vm_service
+        .grant_direct_with_scopes(
+            Pid::new(2),
+            "personal".to_string(),
+            "Personal".to_string(),
+            "/mnt/personal".to_string(),
+            HostMountAccess::ReadWrite,
+            personal_export,
+            "test-vm-personal",
+            Vec::new(),
+        )
+        .unwrap();
+    vm_service
+        .project_workstation_read_root(Pid::new(2), ws_export)
+        .unwrap();
+    let vm_binding = vm_service
+        .reconcile(
+            2,
+            ToolExecutionBinding::awaiting_host_projection(
+                PathBuf::from("/mnt/personal"),
+                PathBuf::from("/tmp/alan-empty-allowlist-vm-scratch"),
+            ),
+        )
+        .unwrap();
+    let vm_sb = vm_binding.adapter().unwrap().sandbox().unwrap();
+    assert!(vm_sb.spec().read_denylist.contains(&blocked_sub));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn allowlisted_namespace_prefix_normalizes_to_actual_filesystem_casing_on_macos() {
+    let (_temp, home) = create_test_home();
+    let projects = home.join("Projects");
+    std::fs::create_dir_all(projects.join("Alpha")).unwrap();
+    std::fs::write(projects.join("Alpha/lib.rs"), "pub fn alpha() {}\n").unwrap();
+
+    // Configure lowercase `projects` while actual APFS directory spelling is `Projects`.
+    let resolved = resolve_workstation_read_root(
+        &WorkstationConfig::allowlisted(["projects"]).read_root,
+        Some(&home),
+        &[],
+    )
+    .unwrap()
+    .unwrap();
+    let ws_export = export_workstation_read_root(&resolved).unwrap();
+
+    let service = HostMountService::new(Arc::new(NativeHostMountExportAdapter));
+    service.register_process(Pid::new(1), LiveNamespace::new(Namespace::new()));
+    service
+        .project_workstation_read_root(Pid::new(1), ws_export)
+        .unwrap();
+
+    let binding = service
+        .reconcile(
+            1,
+            ToolExecutionBinding::awaiting_host_projection(
+                PathBuf::from("/"),
+                PathBuf::from("/tmp/alan-case-norm-scratch"),
+            ),
+        )
+        .unwrap();
+    let adapter = binding.adapter().unwrap();
+
+    // Actual on-disk spelling `/mnt/workstation/Projects/...` (as advertised by readdir/catalog)
+    // resolves cleanly across resolve_path, resolve_directory, shell_execution_at, and visible_path.
+    assert_eq!(
+        adapter
+            .resolve_path(
+                Path::new("/"),
+                Path::new("/mnt/workstation/Projects/Alpha/lib.rs"),
+            )
+            .unwrap(),
+        projects.join("Alpha/lib.rs")
+    );
+    assert_eq!(
+        adapter
+            .resolve_directory(Path::new("/"), Path::new("/mnt/workstation/Projects/Alpha"))
+            .unwrap(),
+        PathBuf::from("/mnt/workstation/Projects/Alpha")
+    );
+    let (shell_cwd, shell_sb) = adapter
+        .shell_execution_at(Path::new("/"), Path::new("/mnt/workstation/Projects"))
+        .unwrap();
+    assert_eq!(shell_cwd, projects);
+    assert!(shell_sb.is_readable(&projects.join("Alpha/lib.rs")));
+    assert_eq!(
+        adapter.visible_path(&projects.join("Alpha/lib.rs")),
+        PathBuf::from("/mnt/workstation/Projects/Alpha/lib.rs")
+    );
 }

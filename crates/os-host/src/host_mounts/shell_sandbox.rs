@@ -219,6 +219,7 @@ fn ensure_no_escaping_symlinks(root: &Path, namespace_path: &Path) -> Result<()>
 pub(super) fn build_shell_sandbox_for_mount(
     mounts: &[NativeToolMount],
     package_scripts: &[NativeToolMount],
+    extra_read_denylist: &[PathBuf],
     selected: &NativeToolMount,
 ) -> Sandbox {
     let sandbox_mounts = sandbox_host_mounts(mounts);
@@ -276,15 +277,53 @@ pub(super) fn build_shell_sandbox_for_mount(
         .collect();
     let mut spec = SandboxSpec::from_host_mounts(&shell_mounts);
     append_extra_read_denylist(&mut spec, mounts);
+    append_extra_denylist_paths(&mut spec, extra_read_denylist);
     Sandbox::from_spec(spec)
         .with_excluded_host_roots(excluded_roots)
         .with_package_script_roots(package_script_roots)
         .with_staged_workspace_roots(staged_workspace_roots)
 }
 
+pub(super) fn build_adapter_sandboxes(
+    mounts: &[NativeToolMount],
+    package_scripts: &[NativeToolMount],
+    extra_read_denylist: &[PathBuf],
+    requested_namespace_cwd: &Path,
+) -> Result<(Option<PathBuf>, Option<Sandbox>, Option<Sandbox>)> {
+    let at_namespace_root = requested_namespace_cwd == Path::new("/");
+    if mounts.is_empty() && at_namespace_root {
+        return Ok((None, None, None));
+    }
+    let selected = if at_namespace_root {
+        mounts
+            .iter()
+            .find(|mount| mount.access == HostMountAccess::ReadWrite)
+            .or_else(|| mounts.first())
+    } else {
+        longest_namespace_mount(mounts, requested_namespace_cwd)
+    }
+    .context("Tool cwd is outside live Host Mount authority; choose an explicit directory")?;
+    let cwd = requested_namespace_cwd
+        .strip_prefix(&selected.namespace_path)
+        .ok()
+        .map(|suffix| selected.host_path.join(suffix));
+    let sandbox_spec = sandbox_spec_for_mounts(mounts, extra_read_denylist);
+    let staged_workspace_roots = mounts
+        .iter()
+        .filter(|mount| mount.staged_workspace)
+        .map(|mount| mount.host_path.clone())
+        .collect::<Vec<_>>();
+    let sandbox =
+        Sandbox::from_spec(sandbox_spec).with_staged_workspace_roots(staged_workspace_roots);
+    let shell_sandbox =
+        build_shell_sandbox_for_mount(mounts, package_scripts, extra_read_denylist, selected);
+    Ok((cwd, Some(sandbox), Some(shell_sandbox)))
+}
+
 pub(super) fn resolve_shell_execution_for_directory(
     mounts: &[NativeToolMount],
     package_scripts: &[NativeToolMount],
+    extra_read_denylist: &[PathBuf],
     resolved_namespace_dir: &Path,
 ) -> Result<(PathBuf, Sandbox)> {
     anyhow::ensure!(
@@ -310,7 +349,7 @@ pub(super) fn resolve_shell_execution_for_directory(
     );
     Ok((
         host_dir,
-        build_shell_sandbox_for_mount(mounts, package_scripts, selected),
+        build_shell_sandbox_for_mount(mounts, package_scripts, extra_read_denylist, selected),
     ))
 }
 

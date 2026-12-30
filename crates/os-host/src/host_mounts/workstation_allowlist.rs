@@ -85,14 +85,16 @@ pub(super) fn collect_native_tool_mounts(
     Ok((mounts, extra_read_denylist))
 }
 
-/// Expand one `NativeHostMountExport` projection into `SandboxHostMount` entries for callers
-/// (such as `WorkstationHostMountExportAdapter`) that combine native projections into a unified
-/// sandbox without ever exposing raw `$HOME` for an allowlisted Workstation Read Root.
+/// Expand one `NativeHostMountExport` projection into `SandboxHostMount` entries and its
+/// extra Layer 1 read-denylist paths for callers (such as `WorkstationHostMountExportAdapter`)
+/// that combine native projections into a unified sandbox without ever exposing raw `$HOME` for
+/// an allowlisted Workstation Read Root or dropping workstation exclusions when all allowlisted
+/// subdirectories are missing.
 ///
 /// Returns `Ok(None)` when `projection` is not backed by `NativeHostMountExport`.
 pub(crate) fn native_export_sandbox_mounts(
     projection: &HostMountToolProjection,
-) -> Result<Option<Vec<SandboxHostMount>>> {
+) -> Result<Option<(Vec<SandboxHostMount>, Vec<PathBuf>)>> {
     if projection
         .export()
         .as_any()
@@ -104,19 +106,18 @@ pub(crate) fn native_export_sandbox_mounts(
     let mut mounts = Vec::new();
     let mut extra_read_denylist = Vec::new();
     expand_projection_into_tool_mounts(projection, &mut mounts, &mut extra_read_denylist)?;
-    Ok(Some(
-        mounts
-            .into_iter()
-            .map(|mount| SandboxHostMount {
-                namespace_path: mount.namespace_path,
-                host_path: mount.host_path,
-                access: match mount.access {
-                    HostMountAccess::ReadOnly => ReifiedMountAccess::ReadOnly,
-                    HostMountAccess::ReadWrite => ReifiedMountAccess::ReadWrite,
-                },
-            })
-            .collect(),
-    ))
+    let sandbox_mounts = mounts
+        .into_iter()
+        .map(|mount| SandboxHostMount {
+            namespace_path: mount.namespace_path,
+            host_path: mount.host_path,
+            access: match mount.access {
+                HostMountAccess::ReadOnly => ReifiedMountAccess::ReadOnly,
+                HostMountAccess::ReadWrite => ReifiedMountAccess::ReadWrite,
+            },
+        })
+        .collect();
+    Ok(Some((sandbox_mounts, extra_read_denylist)))
 }
 
 fn expand_projection_into_tool_mounts(
@@ -169,10 +170,10 @@ fn expand_projection_into_tool_mounts(
             // native Tool mounts while `HostDirFs` keeps enforcing the allowlist policy.
             continue;
         };
-        let mut namespace_path = projection.namespace_path.clone();
-        for segment in segments {
-            namespace_path.push(segment);
-        }
+        let canonical_rel = canonical_sub
+            .strip_prefix(&export.host_path)
+            .context("live Workstation allowlisted subtree resolved outside Read Root")?;
+        let namespace_path = projection.namespace_path.join(canonical_rel);
         if mounts
             .iter()
             .any(|existing| existing.namespace_path == namespace_path)

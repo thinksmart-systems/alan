@@ -190,13 +190,20 @@ impl HostMountExportAdapter for WorkstationHostMountExportAdapter {
                     tree: ws_export.tree.clone(),
                 });
             } else {
-                if let Some(sandbox_mounts) = native_export_sandbox_mounts(projection)? {
+                if let Some((sandbox_mounts, native_denylist)) =
+                    native_export_sandbox_mounts(projection)?
+                {
                     let is_staged = native_export_is_staged_workspace(projection.export().as_ref());
                     for mount in sandbox_mounts {
                         if is_staged && !exempt_roots.iter().any(|r| r == &mount.host_path) {
                             exempt_roots.push(mount.host_path.clone());
                         }
                         combined_sandbox_mounts.push(mount);
+                    }
+                    for denied in native_denylist {
+                        if !extra_read_denylist.iter().any(|e| e == &denied) {
+                            extra_read_denylist.push(denied);
+                        }
                     }
                 }
                 native_projections.push(projection.clone());
