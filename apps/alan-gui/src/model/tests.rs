@@ -79,6 +79,14 @@ fn snapshots_parse_or_report_unknown() {
         Activity::Running
     );
     assert_eq!(Activity::parse(b"{}"), Activity::Unknown);
+    assert_eq!(
+        Activity::parse(br#"{"state":"running"}"#),
+        Activity::Unknown
+    );
+    assert_eq!(
+        Activity::parse(br#"{"version":0,"state":"running"}"#),
+        Activity::Unknown
+    );
     let plan = parse_plan(
         br#"{"version":1,"items":[{"id":"1","content":"Scope","status":"completed"},
             {"id":"2","content":"Edit","status":"in_progress"}]}"#,

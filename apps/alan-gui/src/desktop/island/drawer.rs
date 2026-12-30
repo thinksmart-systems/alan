@@ -148,20 +148,6 @@ fn agent_detail(store: Store, entry: AgentEntry) -> impl IntoElement {
                 review_entry(store, &key, &agent, request.as_deref());
             },
         ))
-    } else if entry.state != AgentState::Unknown
-        && let Some((verb, rev)) = entry.delegation
-        && let Some((btn_label, tone)) = match verb {
-            "grant" => Some(("Allow", Tone::Primary)),
-            "takeover" => Some(("Take Over", Tone::Plain)),
-            "handback" => Some(("Hand Back", Tone::Plain)),
-            _ => None,
-        }
-    {
-        let dk = entry.instance_key.clone();
-        let dp = entry.agent_path.clone();
-        Some(button_sized(btn_label, tone, BtnSize::Xs, move || {
-            apply_delegation(store, &dk, &dp, verb, rev);
-        }))
     } else {
         None
     };
@@ -224,6 +210,31 @@ fn agent_detail(store: Store, entry: AgentEntry) -> impl IntoElement {
         .child(crate::components::body(format_agent_activity_line(&entry)));
     if let Some(action) = primary_action {
         body = body.child(row().child(action));
+    }
+    if entry.state != AgentState::Unknown
+        && let Some((verb, rev)) = entry.delegation
+        && let Some((label, hint)) = match verb {
+            "grant" => Some(("Allow writes", "Allow this client to operate this Agent.")),
+            "takeover" => Some((
+                "Revoke writes",
+                "Pause the queue and block client writes. The current turn can finish.",
+            )),
+            "handback" => Some((
+                "Allow writes again",
+                "Restore access for this client without resuming queued work.",
+            )),
+            _ => None,
+        }
+    {
+        body = body
+            .child(divider_h())
+            .child(section("External client access"))
+            .child(small(hint))
+            .child(
+                row().child(button_sized(label, Tone::Plain, BtnSize::Xs, move || {
+                    apply_delegation(store, &entry.instance_key, &entry.agent_path, verb, rev);
+                })),
+            );
     }
     scroll().flex_1().min_h(px(0.)).child(body)
 }
@@ -332,7 +343,9 @@ fn render_agent_row(
         .tooltip(hint(row_a11y_label))
         .on_press(move || {
             store.desktop.monitor_order.set(None);
-            if entry.state == AgentState::NeedsYou {
+            if entry.state == AgentState::NeedsYou
+                && store.desktop.monitor_filter.get_untracked() != MonitorFilter::External
+            {
                 review_entry(store, &key.0, &key.1, entry.first_request_id.as_deref());
             } else {
                 store.yield_inspect_open.set(false);
@@ -654,7 +667,7 @@ mod tests {
             AgentState::ExternalActive,
             "No recent activity",
         );
-        assert_eq!(format_agent_activity_line(&ext), "External control");
+        assert_eq!(format_agent_activity_line(&ext), "Client connected");
 
         assert_eq!(filter_tab_label(MonitorFilter::All, 0), "All");
         assert_eq!(filter_tab_label(MonitorFilter::NeedsYou, 2), "Needs you 2");

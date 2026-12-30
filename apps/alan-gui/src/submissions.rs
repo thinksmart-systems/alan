@@ -44,7 +44,7 @@ impl crate::client::Session {
         let (intent, mode, payload) =
             prepare_submission_payload(body, steer, mounts).map_err(anyhow::Error::msg)?;
         let mut write = self.submit(agent, intent, &payload, mode, model).await?;
-        write.preview = crate::state::preview(body, 80);
+        write.remember_draft(body);
         Ok(write)
     }
 
@@ -255,6 +255,8 @@ pub struct InputWrite {
     pub agent: String,
     pub id: String,
     pub preview: String,
+    // The full draft and reviewed data stay in the bounded local history only.
+    pub(crate) observation_digest: Option<[u8; 32]>,
     pub uncertain: bool,
     pub admitted: bool,
     pub steer: bool,
@@ -262,6 +264,14 @@ pub struct InputWrite {
 }
 
 impl InputWrite {
+    fn remember_draft(&mut self, body: &str) {
+        use sha2::{Digest, Sha256};
+        self.preview = crate::state::preview(body, 80);
+        self.observation_digest = body
+            .contains(alan_agent_protocol::FROZEN_REFERENCES_HEADER)
+            .then(|| Sha256::digest(body.as_bytes()).into());
+    }
+
     pub(crate) fn label(&self, snap: &Snapshot) -> &'static str {
         if self.uncertain {
             "Delivery uncertain"
@@ -301,6 +311,7 @@ impl InputWrite {
             agent: agent.to_owned(),
             id,
             preview: String::new(),
+            observation_digest: None,
             uncertain,
             admitted: false,
             steer: false,
@@ -471,13 +482,15 @@ fn summary(snap: &Snapshot, writes: &[InputWrite], live: bool) -> String {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct QueueItem {
+    boot: String,
+    agent: String,
     id: String,
     badge: String,
     preview: String,
     recallable: bool,
 }
 
-fn queue_items(snap: &Snapshot, writes: &[InputWrite], live: bool) -> Vec<QueueItem> {
+fn queue_items(boot: &str, snap: &Snapshot, writes: &[InputWrite], live: bool) -> Vec<QueueItem> {
     let q = &snap.queue;
     let known = live && q.known && q.is_valid();
     let mut out = Vec::new();
@@ -514,6 +527,8 @@ fn queue_items(snap: &Snapshot, writes: &[InputWrite], live: bool) -> Vec<QueueI
                     let recallable =
                         kind != "Active" && write.is_some_and(|w| !w.preview.trim().is_empty());
                     out.push(QueueItem {
+                        boot: boot.into(),
+                        agent: snap.agent.clone(),
                         id: id.clone(),
                         badge,
                         preview,
@@ -541,6 +556,8 @@ fn queue_items(snap: &Snapshot, writes: &[InputWrite], live: bool) -> Vec<QueueI
             w.preview.trim().to_string()
         };
         out.push(QueueItem {
+            boot: boot.into(),
+            agent: snap.agent.clone(),
             id: w.id.clone(),
             badge,
             preview,
@@ -550,19 +567,57 @@ fn queue_items(snap: &Snapshot, writes: &[InputWrite], live: bool) -> Vec<QueueI
     out
 }
 
-fn recall_to_draft(store: Store, preview: &str) -> bool {
+fn recall_item(store: Store, item: &QueueItem) -> bool {
+    let write = store.with_focused_untracked(|i| {
+        if !item.recallable
+            || i.key() != item.boot
+            || !i.snap_current()
+            || i.snap.agent != item.agent
+            || i.snap.queue.active_submission_ids.contains(&item.id)
+        {
+            return None;
+        }
+        i.writes
+            .iter()
+            .find(|w| w.id == item.id && w.agent == item.agent)
+            .map(|w| (w.preview.clone(), w.observation_digest))
+    });
+    let Some(Some((preview, digest))) = write else {
+        store
+            .toast
+            .set(Some(("Queue changed. Review it again.".into(), false)));
+        return false;
+    };
+    recall_to_draft(store, &preview, digest)
+}
+
+fn recall_to_draft(store: Store, preview: &str, digest: Option<[u8; 32]>) -> bool {
     let trimmed = preview.trim();
     if trimmed.is_empty() {
         return false;
     }
-    if store.draft.with_untracked(|d| !d.trim().is_empty()) {
+    let scope = untracked(|| crate::canvas::live_scope_key(store));
+    if store.draft.with_untracked(|d| !d.trim().is_empty())
+        || !store.mount_chips.with_untracked(Vec::is_empty)
+        || store.composer_chips.with_untracked(|c| c.has_any(&scope))
+    {
         store.toast.set(Some((
-            "Clear the composer first to recall a queued prompt.".into(),
+            "Clear the draft and attachments before recalling a queued prompt.".into(),
             false,
         )));
         return false;
     }
-    store.draft.set(trimmed.to_string());
+    if let Some(digest) = digest {
+        if !store.recall_queued_observation(&scope, digest) {
+            store.toast.set(Some((
+                "Original references unavailable. Select them again or reuse them from chat history.".into(),
+                false,
+            )));
+            return false;
+        }
+    } else {
+        store.draft.set(trimmed.to_string());
+    }
     true
 }
 
@@ -584,7 +639,7 @@ pub(crate) fn queue_shelf_section(store: Store) -> View {
     let expanded = signal(false);
     let items = move || {
         store
-            .with_focused(|i| queue_items(&i.snap, &i.writes, fresh(i)))
+            .with_focused(|i| queue_items(i.key(), &i.snap, &i.writes, fresh(i)))
             .unwrap_or_default()
     };
     column()
@@ -621,7 +676,7 @@ pub(crate) fn queue_shelf_section(store: Store) -> View {
                     .max_h(px(112.))
                     .child(column().gap(px(4.)).child(each(
                         items,
-                        |item: &QueueItem| item.id.clone(),
+                        |item: &QueueItem| (item.boot.clone(), item.agent.clone(), item.id.clone()),
                         move |item, _| {
                             row()
                                 .gap(px(6.))
@@ -640,9 +695,7 @@ pub(crate) fn queue_shelf_section(store: Store) -> View {
                                             Tone::Quiet,
                                             BtnSize::Xs,
                                             move || {
-                                                let preview =
-                                                    item.with_untracked(|i| i.preview.clone());
-                                                recall_to_draft(store, &preview);
+                                                recall_item(store, &item.get_untracked());
                                             },
                                         )
                                     },
@@ -716,6 +769,8 @@ fn only_unconsumed_steering_is_recoverable() {
     assert_eq!(result(vec!["mine".into()], "turn failed"), Some(false));
 }
 
+#[cfg(test)]
+mod recall_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -796,7 +851,7 @@ mod tests {
         snap.queue.pending_submission_ids =
             vec!["uuid-secret-111".into(), "uuid-secret-222".into()];
 
-        let items = queue_items(&snap, &[w1, w2], true);
+        let items = queue_items("boot", &snap, &[w1, w2], true);
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].badge, "#1");
         assert_eq!(items[0].preview, "Add unit tests");
@@ -808,11 +863,23 @@ mod tests {
         let (mut harness, store) =
             nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
         harness.with_agent(move |_| {
-            assert!(recall_to_draft(store, "Add unit tests"));
+            assert!(recall_to_draft(store, "Add unit tests", None));
             assert_eq!(store.draft.get_untracked(), "Add unit tests");
             // Never clobbers a non-empty draft.
-            assert!(!recall_to_draft(store, "Other prompt"));
+            assert!(!recall_to_draft(store, "Other prompt", None));
             assert_eq!(store.draft.get_untracked(), "Add unit tests");
+            store.draft.set(String::new());
+            let scope = crate::canvas::live_scope_key(store);
+            store.composer_chips.update(|c| {
+                c.add_reference(&scope, "@/mnt/draft".into(), String::new());
+            });
+            assert!(!recall_to_draft(store, "Unrelated request", None));
+            assert!(store.composer_chips.with(|c| c.has_any(&scope)));
+            store.composer_chips.update(|c| c.remove_scope(&scope));
+            store.add_mount_chip("/tmp/example".into(), false);
+            assert!(!recall_to_draft(store, "Unrelated request", None));
+            assert!(store.draft.get().is_empty());
+            assert_eq!(store.mount_chips.with(Vec::len), 1);
         });
     }
 
@@ -879,7 +946,7 @@ mod tests {
         snap.queue.uncertain_submission_ids = vec!["uncertain-1".into(), "uncertain-2".into()];
         snap.queue.pending_submission_ids = vec!["steer-1".into(), "steer-2".into()];
 
-        let items = queue_items(&snap, &[s1, s2], true);
+        let items = queue_items("boot", &snap, &[s1, s2], true);
         assert_eq!(items.len(), 4);
         assert_eq!(items[0].badge, "Uncertain");
         assert_eq!(items[0].preview, "Delivery uncertain");

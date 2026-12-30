@@ -78,10 +78,7 @@ impl Store {
                 steer,
                 mounts,
             });
-            self.prompt_history.with(|h| h.record(&scope, &sent));
-            self.composer_chips.update(|c| {
-                let _ = c.take_payload(&scope, &raw_body);
-            });
+            self.record_submission(&scope, raw_body, sent);
             self.draft.set(String::new());
             self.mount_chips.set(Vec::new());
             return;
@@ -92,10 +89,7 @@ impl Store {
                 self.toast.set(Some((message, false)));
                 return;
             }
-            self.prompt_history.with(|h| h.record(&scope, &sent));
-            self.composer_chips.update(|c| {
-                let _ = c.take_payload(&scope, &raw_body);
-            });
+            self.record_submission(&scope, raw_body, sent);
             self.draft.set(String::new());
             self.mount_chips.set(Vec::new());
             return;

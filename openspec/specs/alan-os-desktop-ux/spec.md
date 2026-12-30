@@ -38,9 +38,9 @@ Destructive GUI actions SHALL require confirmation through a unified confirmatio
 - **THEN** the unified confirmation modal opens describing the target and consequence
 - **AND** the destructive action executes only after explicit confirmation
 
-#### Scenario: Review the paused queue after takeover
-- **WHEN** a user takes control while the current turn runs
-- **THEN** show the owner beside the hand-back action and distinguish the running turn from paused work
+#### Scenario: Review the paused queue after revoking client writes
+- **WHEN** a user revokes an external client’s write access during a turn
+- **THEN** distinguish the running turn from paused work and keep access controls out of the conversation
 - **AND** keep submission identifiers in expandable details and distinguish guidance from waiting prompts when known
 - **AND** only offer queue resumption or whole-queue discard once the active turn settles on a live, paused queue
 - **AND** reject confirmation after the selected Agent or queue revision changes
@@ -127,7 +127,7 @@ On an ordinary launch without a restored target, the desktop SHALL open an edita
 - **WHEN** the user types a leading `!` in a draft or a live conversation
 - **THEN** monospace input and a Shell label identify local execution and the square submit control stays in place
 - **WHEN** a turn is running
-- **THEN** Stop remains available and typing a follow-up exposes Follow up (↩) and Steer (⌘↩) beside the draft
+- **THEN** Stop remains available and typing a message offers immediate guidance by default and an explicit Queue action
 
 #### Scenario: Cancel setup
 
@@ -182,13 +182,13 @@ The Composer SHALL present one primary action and keep interruption accessible. 
 #### Scenario: Stop an Agent without competing send controls
 - **WHEN** an Agent is running and the Composer contains only whitespace or is empty
 - **THEN** the only turn action in the toolbar is Stop
-- **AND** typing a message moves Stop to the chevron menu alongside Steer
+- **AND** typing a message moves Stop to the chevron menu alongside Queue
 - **AND** after the draft clears, Stop replaces the chevron without overlapping the previous send arrow
 
 #### Scenario: Send while an Agent is running
 - **WHEN** the user types a message during a running turn
-- **THEN** the main send button queues a follow-up and the chevron reveals a one-time Steer action with its shortcut and explanation
-- **AND** Return defaults to Follow up, Command-Return to Steer and Shift-Return to a new line
+- **THEN** the main send button guides the running turn and the chevron offers Queue for a later turn
+- **AND** Return defaults to immediate guidance, Command-Return to Queue and Shift-Return to a new line
 - **AND** General keyboard shortcuts can swap the two send shortcuts without changing the buttons or idle submission
 
 ### Requirement: Top-left Namespace Switcher SHALL filter workspaces non-destructively across local and remote Hosts
@@ -232,7 +232,7 @@ The Composer SHALL present one primary action and keep interruption accessible. 
 - **THEN** the Alan system menu opens and any open Island Drawer closes
 - **WHEN** the user clicks the pending count, the activity bars, or the pause glyph
 - **THEN** the floating drawer opens beneath Alan with Needs you, Running, or All selected respectively, closing the Alan menu and respecting Reduce Motion
-- **AND** External includes idle externally controlled Agents. Running counts only active work, so a completed external turn drops out even when its client retains control
+- **AND** External includes idle Agents with attached clients. Running counts only active work, so a completed turn drops out even when an external client stays connected
 - **AND** clicking another status changes filters in place, while clicking the selected status closes the drawer. Neither changes the Namespace or active conversation
 - **AND** clicking the transparent click-outside dismissal layer (without dimming the desktop behind a dark modal scrim) or pressing `Esc` dismisses the Island Drawer via LIFO overlay ordering without interrupting running Agents
 

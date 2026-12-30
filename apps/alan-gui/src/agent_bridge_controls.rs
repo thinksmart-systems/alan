@@ -13,6 +13,19 @@ use crate::state::{StageTab, Store};
 
 use super::{base_state, emit_change_if_diff, ids};
 
+// Channel B replaces text verbatim. It can remove existing markers, but a
+// multiline prefill must not create new paste attachments.
+fn replace_viewport_draft(store: Store, next: &str) -> String {
+    let prev = untracked(|| store.draft.try_get()).unwrap_or_default();
+    let scope = untracked(|| crate::canvas::live_scope_key(store));
+    store.prompt_history.with(|h| h.reset_cursor(&scope));
+    store
+        .composer_chips
+        .update(|c| c.detach_removed_markers(&scope, &prev, next));
+    store.draft.set(next.to_owned());
+    prev
+}
+
 fn register_bridge_control(
     registry: &AgentRegistry,
     section: &str,
@@ -275,14 +288,12 @@ pub(super) fn register_viewport_presentation_controls(registry: &AgentRegistry, 
                 let Some(next) = args.first().and_then(Value::as_str) else {
                     return ActionOutcome::Error("expected string".to_string());
                 };
-                let prev = untracked(|| store.draft.try_get()).unwrap_or_default();
-                store.draft.set(next.to_string());
+                let prev = replace_viewport_draft(store, next);
                 emit_change_if_diff(ctx, "value", json!(prev), json!(next));
                 ActionOutcome::Ok
             })
             .action_with_context("clear", move |ctx, _| {
-                let prev = untracked(|| store.draft.try_get()).unwrap_or_default();
-                store.draft.set(String::new());
+                let prev = replace_viewport_draft(store, "");
                 emit_change_if_diff(ctx, "value", json!(prev), json!(""));
                 ActionOutcome::Ok
             }),

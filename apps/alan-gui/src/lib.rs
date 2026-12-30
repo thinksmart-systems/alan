@@ -148,7 +148,7 @@ pub fn App() -> impl IntoElement {
     let store = Store::new();
     let saved_prefs = prefs::load();
     store.last_saved_project.set(saved_prefs.last_project_key);
-    store.steer_on_return.set(saved_prefs.steer_on_return);
+    store.queue_on_return.set(saved_prefs.queue_on_return);
     store.reopen_on_launch.set(saved_prefs.reopen_on_launch);
     let initial_theme = LAUNCH_THEME
         .get()
@@ -869,7 +869,7 @@ pub(crate) fn confirm_sheet_modal(
         .border_color(ink::line_strong)
         .shadow(components::floating())
         .child(components::title(title_text))
-        .child(body(body_text));
+        .child(scroll().max_h(px(300.)).child(body(body_text)));
     if let Some(extra_view) = extra {
         sheet = sheet.child(extra_view);
     }

@@ -801,7 +801,7 @@ fn canonical_attach_vs_own_preserves_quit_confirmation_and_detach_semantics() {
 }
 
 #[test]
-fn external_workstream_peer_delegation_surfaces_live_yield_and_takeover_handback() {
+fn client_write_access_is_scoped_to_the_peer_and_independent_of_approval() {
     use crate::client::Peer;
     use crate::desktop::agents_monitor::{
         AgentSource, AgentState, apply_delegation, project_agents,
@@ -848,7 +848,7 @@ fn external_workstream_peer_delegation_surfaces_live_yield_and_takeover_handback
         }];
         store.instances.set(vec![canonical]);
 
-        // Externally delegated peer workstream appears live with External badge and Takeover control.
+        // An external client has write access to a single live peer.
         let entries = project_agents(&store.instances.get_untracked());
         let ext = entries
             .iter()
@@ -858,7 +858,7 @@ fn external_workstream_peer_delegation_surfaces_live_yield_and_takeover_handback
         assert_eq!(ext.state, AgentState::ExternalActive);
         assert_eq!(ext.delegation, Some(("takeover", 11)));
 
-        // Clicking Take Over dispatches Control::Delegation("takeover", 11) for the peer agent.
+        // Revoking client writes targets the displayed peer and revision.
         apply_delegation(store, "canonical-1", "/agent/12", "takeover", 11);
         assert!(matches!(
             rx.try_recv(),
@@ -894,7 +894,7 @@ fn external_workstream_peer_delegation_surfaces_live_yield_and_takeover_handback
         assert_eq!(ext.delegation, Some(("handback", 12)));
         assert_eq!(collect_attention(&store.instances.get_untracked()).len(), 1);
 
-        // Hand-back dispatches cleanly for the peer agent.
+        // Reauthorizing client writes leaves the pending request unanswered.
         apply_delegation(store, "canonical-1", "/agent/12", "handback", 12);
         assert!(matches!(
             rx.try_recv(),

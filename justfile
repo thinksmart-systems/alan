@@ -72,6 +72,11 @@ verify-fast base="":
         node scripts/verify-changed.mjs
     fi
 
+# Run local flagship heterogeneous blind review
+[positional-arguments]
+blind-review *args:
+    @exec node scripts/blind-review.mjs "$@"
+
 # Run OpenSpec guard fixtures, current-surface checks, and strict validation
 openspec-check:
     bash scripts/test-openspec-current-surfaces.sh
@@ -237,6 +242,10 @@ product-gate:
 # Deterministic Golden User Journeys (J1-J6) E2E gate (supports `--journey J1,J2` and `--dry-run`)
 e2e *args:
     node scripts/run-golden-e2e.mjs {{args}}
+
+# Exact-SHA real-model J1-J6 Eval Scorecard (opt-in; pass --dry-run or --runner for offline checks)
+eval *args:
+    node scripts/run-eval-scorecard.mjs {{args}}
 
 # Run repo-worker smoke loop
 repo-worker-smoke:

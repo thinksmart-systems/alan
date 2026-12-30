@@ -8,9 +8,9 @@ use std::path::PathBuf;
 pub use super::routing::{AccountAction, PoolAction, RoleAction};
 use super::{
     about, attach, connection, doctor, fileserver_browser, fileserver_desktop, fileserver_gdrive,
-    fileserver_github, goal, host, host_serve, login, man, mcp_serve, memory, ns, project, q,
-    remote, reset, routing, rpc, skill_authoring, skills, skills_list, trust, update, workflow,
-    workstation,
+    fileserver_github, fileserver_sys_compositor, goal, host, host_serve, login, man, mcp_serve,
+    memory, ns, project, q, remote, reset, routing, rpc, skill_authoring, skills, skills_list,
+    trust, update, workflow, workstation,
 };
 
 /// Top-level `alan` command-line interface.
@@ -166,6 +166,9 @@ pub enum Commands {
     /// Serve the Desktop Accessibility / nsh-agent aP file server over stdio
     #[command(name = "__fileserver-desktop", hide = true)]
     FileserverDesktop(fileserver_desktop::FileserverDesktopArgs),
+    /// Serve AlanOS compositor-domain `/srv/sys-*` aP sockets (`niri` adapter)
+    #[command(name = "__fileserver-sys-compositor", hide = true)]
+    FileserverSysCompositor(fileserver_sys_compositor::FileserverSysCompositorArgs),
 }
 
 /// Execution mode selected for bare `alan` (without subcommands).
@@ -715,6 +718,7 @@ pub async fn dispatch_subcommand(command: Commands) -> Result<Option<LegacyState
         Commands::FileserverGdrive(args) => fileserver_gdrive::run(args).await?,
         Commands::FileserverBrowser(args) => fileserver_browser::run(args).await?,
         Commands::FileserverDesktop(args) => fileserver_desktop::run(args).await?,
+        Commands::FileserverSysCompositor(args) => fileserver_sys_compositor::run(args).await?,
     }
     Ok(None)
 }

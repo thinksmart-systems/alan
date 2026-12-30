@@ -914,7 +914,7 @@ async fn apply_control(
         Control::ContinueQueue => ("queue-v1 continue".into(), "Queue resume requested"),
         Control::DiscardQueue => ("queue-v1 discard".into(), "Queue discard requested"),
         Control::Delegation(verb, revision) => {
-            (format!("{verb} {revision}"), "Agent control updated")
+            (format!("{verb} {revision}"), "Client access updated")
         }
         Control::SelectProjectCwd(path) => (
             format!(

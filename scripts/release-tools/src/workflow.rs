@@ -20,6 +20,13 @@ pub(super) fn prepare(channel: &str) -> Result<()> {
     };
     let publish = match event.as_str() {
         "push" => true,
+        "schedule" => {
+            ensure!(
+                channel == "beta",
+                "Unsupported event for {channel}: {event}"
+            );
+            true
+        }
         "workflow_dispatch" => !flag("INPUT_DRY_RUN", true),
         _ => anyhow::bail!("Unsupported event: {event}"),
     };
@@ -27,23 +34,22 @@ pub(super) fn prepare(channel: &str) -> Result<()> {
     let expected = format!("v{version}");
     let tag = match channel {
         "beta" => {
-            let tag = Command::new("git")
-                .args([
-                    "rev-parse",
-                    "-q",
-                    "--verify",
-                    &format!("refs/tags/{expected}"),
-                ])
-                .output()?;
-            ensure!(
-                matches!(tag.status.code(), Some(0 | 1)),
-                "Failed to inspect tag {expected}"
-            );
-            if tag.status.success() {
-                let mut base = semver::Version::parse(&version)?;
+            let mut base = semver::Version::parse(&version)?;
+            loop {
+                let candidate_tag = format!("refs/tags/v{base}");
+                let tag = Command::new("git")
+                    .args(["rev-parse", "-q", "--verify", &candidate_tag])
+                    .output()?;
+                ensure!(
+                    matches!(tag.status.code(), Some(0 | 1)),
+                    "Failed to inspect tag v{base}"
+                );
+                if !tag.status.success() {
+                    break;
+                }
                 base.patch = base.patch.checked_add(1).context("Invalid patch")?;
-                version = base.to_string();
             }
+            version = base.to_string();
             let run = env::var("RUN_NUMBER")?.trim().parse::<u64>()?;
             ensure!(run > 0, "Invalid run number");
             version = format!(
