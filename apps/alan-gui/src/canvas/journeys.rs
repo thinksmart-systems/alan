@@ -2,7 +2,7 @@
 //! the generated history, never the application's computed action tags.
 use super::*;
 use crate::client::Snapshot;
-use crate::model::{MAX_ACTIONS, tag_current_turn_actions, tape_with_ids};
+use crate::model::{LIVE_RECEIPTS, tag_current_turn_actions, tape_with_ids};
 use crate::worker::Update;
 
 fn history(count: usize, admitted: bool) -> Update {
@@ -41,7 +41,7 @@ fn history(count: usize, admitted: bool) -> Update {
         }
     }
     let total = actions.len();
-    actions.drain(..total.saturating_sub(MAX_ACTIONS));
+    actions.drain(..total.saturating_sub(LIVE_RECEIPTS));
     tag_current_turn_actions(&mut actions, bytes.as_bytes(), events.as_bytes());
     let (messages, tape_inputs) = tape_with_ids(bytes.as_bytes(), 200);
     let mut snap = Snapshot {
@@ -67,7 +67,7 @@ fn history(count: usize, admitted: bool) -> Update {
 
 #[test]
 fn product_journey_preserves_order_and_scope_at_every_commit() -> anyhow::Result<()> {
-    for count in [0, 1, 17, MAX_ACTIONS - 2, MAX_ACTIONS + 3] {
+    for count in [0, 1, 17, LIVE_RECEIPTS - 2, LIVE_RECEIPTS + 3] {
         for queue_first in [false, true] {
             replay(count, queue_first)?;
         }
@@ -154,17 +154,17 @@ fn replay(count: usize, queue_first: bool) -> anyhow::Result<()> {
         }
         if count > 0 && step < 4 {
             assert!(
-                c.contains(&format!("Read {} item", count.min(MAX_ACTIONS))),
+                c.contains(&format!("Read {} item", count.min(LIVE_RECEIPTS))),
                 "{context}"
             );
         } else {
             assert!(!c.contains("Read "), "{context}");
         }
-        let retained = (count + 2).min(MAX_ACTIONS);
+        let retained = (count + 2).min(LIVE_RECEIPTS);
         assert_eq!(t.matches("record-").count(), retained, "{t}");
         assert_eq!(
             t.matches("record-1-").count(),
-            count.min(MAX_ACTIONS),
+            count.min(LIVE_RECEIPTS),
             "{t}"
         );
         if retained < count + 2 {

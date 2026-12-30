@@ -780,6 +780,22 @@ fn transcript(store: Store) -> View {
         .gap(px(12.0))
         .child(when(
             move || {
+                store
+                    .with_focused(|i| {
+                        i.snap.tape_frames.first().is_some_and(|f| f.index > 1)
+                            || i.snap.action_count > i.snap.actions.len()
+                    })
+                    .unwrap_or(false)
+            },
+            move || {
+                row()
+                    .gap(px(8.))
+                    .child(caption("Showing recent work"))
+                    .child(tape_view::history_button(store))
+            },
+        ))
+        .child(when(
+            move || {
                 messages.with(Vec::is_empty)
                     && pending_messages.with(Vec::is_empty)
                     && store.has_focused()

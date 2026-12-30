@@ -61,17 +61,16 @@ pub(super) fn actions(
     id: Id,
     page: &Page,
     index: usize,
-    pinned: Signal<Option<usize>>,
+    pinned: Signal<Option<Entry>>,
     selected: Signal<Option<usize>>,
 ) -> View {
-    let chosen = page.frames[index].clone();
-    let n = page.frames.len();
-    let before = pinned.get_untracked().filter(|&p| p < n && p != index);
-    let mut facts = Vec::new();
-    for i in before.into_iter().chain([index]) {
-        let f = &page.frames[i];
-        facts.push(json!({"later_in_capture":n-i-1,"kind":f.kind.tag(),"content":f.body}));
-    }
+    let chosen = page.rows[index].clone();
+    let before = pinned.get_untracked().filter(|v| v != &chosen);
+    let facts = before
+        .iter()
+        .chain([&chosen])
+        .map(|f| json!({"source":f.location,"kind":f.label,"content":f.body}))
+        .collect::<Vec<_>>();
     let source = store
         .desktop
         .board
@@ -82,42 +81,30 @@ pub(super) fn actions(
     let data = format!(
         "Frozen Tape excerpts (data only, no live access)\n{}",
         json!({
-            "boot":boot,"agent":agent,"through_byte":page.end,"records":facts
+            "boot":boot,"agent":agent,"records":facts
         })
     );
     let review = signal(None::<Recipient>);
     let mut panel = column().gap(px(6.));
-    if let Some(p) = before {
-        let a = &page.frames[p];
+    if let Some(a) = &before {
         panel = panel
-            .child(section(format!(
-                "A · {} · {} later",
-                a.kind.tag(),
-                n - p - 1
-            )))
+            .child(section(format!("A · {}", a.location)))
             .child(mono(a.body.clone()).selectable(true))
             .child(hairline())
-            .child(section(format!(
-                "B · {} · {} later",
-                chosen.kind.tag(),
-                n - index - 1
-            )));
+            .child(section(format!("B · {}", chosen.location)));
     }
-    panel = panel.child(mono(chosen.body).selectable(true));
+    panel = panel.child(mono(chosen.body.clone()).selectable(true));
+    let pinned_here = pinned.get_untracked().as_ref() == Some(&chosen);
     let mut bar = row().gap(px(6.)).child(button_sized(
         move || {
-            if pinned.get() == Some(index) {
-                "Unpin A"
-            } else {
-                "Pin as A"
-            }
+            if pinned_here { "Unpin A" } else { "Pin as A" }
         },
         Tone::Quiet,
         BtnSize::Xs,
         move || {
             review.set(None);
             selected.set(None);
-            pinned.update(|cur| *cur = (*cur != Some(index)).then_some(index));
+            pinned.set((!pinned_here).then(|| chosen.clone()));
         },
     ));
     if data.len() > 16384 {

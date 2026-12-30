@@ -30,8 +30,11 @@ impl Store {
     /// The first external client may start the Host after desktop launch.
     /// Discover it without taking ownership or retargeting the active draft.
     pub(crate) fn attach_monitor_host_if_live(&self) {
-        if self.bridge.with(|bridge| bridge.is_some()) {
-            self.attach_live_host(false, crate::discovery::inspect_canonical);
+        if let Some(inspect) = self
+            .bridge
+            .with(|bridge| bridge.as_ref().map(|b| b.inspect_canonical))
+        {
+            self.attach_live_host(false, inspect);
         }
     }
 

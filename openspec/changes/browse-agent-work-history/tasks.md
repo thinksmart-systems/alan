@@ -9,5 +9,5 @@
 - [ ] Compare frozen evidence and review before quoting.
 
 ## 3. Retained work
-- [ ] Browse and find earlier records, messages and receipts without unbounded live views.
+- [x] Browse and find earlier records, messages and receipts without unbounded live views.
 - [ ] Review recorded Workstream handoffs and supported recovery. Verify stale boundaries.

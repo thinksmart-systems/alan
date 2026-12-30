@@ -175,6 +175,19 @@ fn edit_command(store: Store, scope: &str, index: usize) -> Result<(), &'static 
     Ok(())
 }
 
+pub(crate) fn history_button(store: Store) -> View {
+    button_sized("Browse history ↗", Tone::Quiet, BtnSize::Xs, move || {
+        if let Some(i) = store.visible_agent() {
+            store.inspect_tape(i.key(), &i.snap.agent);
+        } else {
+            store.toast.set(Some((
+                "Select a live Agent to browse history.".into(),
+                false,
+            )));
+        }
+    })
+}
+
 pub fn render(store: Store) -> View {
     let filter_parts = store
         .desktop
@@ -270,7 +283,7 @@ pub fn render(store: Store) -> View {
 
     let controls = row()
         .gap(px(10.0))
-        .child(section("Execution Tape"))
+        .flex_wrap().child(history_button(store))
         .child(filter_bar)
         .child(view().flex_1())
         .child(when(move || can_undo.get(), {
@@ -440,7 +453,18 @@ pub fn render(store: Store) -> View {
             if let Some(p) =
                 store.with_focused(|i| format!("{} · {}/machine/tape", i.label(), i.agent_path()))
             {
-                p
+                let span = store
+                    .with_focused(|i| {
+                        let frames = &i.snap.tape_frames;
+                        Some(format!(
+                            " · #{}–{}",
+                            frames.first()?.index,
+                            frames.last()?.index
+                        ))
+                    })
+                    .flatten()
+                    .unwrap_or_default();
+                format!("{p}{span}")
             } else if let Some(p) = store.focused_project() {
                 format!("{} · /agent/root/machine/tape (idle)", p.display_name())
             } else {
