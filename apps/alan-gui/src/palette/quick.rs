@@ -2,8 +2,6 @@ use super::*;
 
 pub(super) fn agent_items(store: Store, out: &mut Vec<Item>) {
     let chrome = crate::platform_chrome::PlatformChrome::current();
-    out.extend(crate::desktop::delegation::control_item(store));
-    out.extend(crate::desktop::delegation::guide_item(store));
     if store.focused().is_some() {
         if chrome.supports_namespace_reify {
             out.push(Item {
@@ -34,9 +32,7 @@ impl Command {
             Work(w) if !matches!(w.destination, crate::work::Destination::Focus { .. }) => {
                 (2, "Saved work")
             }
-            Guide(..) | Delegation(..) | Agent(..) | Window(_) | Work(_) | Focus(_) => {
-                (1, "Open now")
-            }
+            Agent(..) | Window(_) | Work(_) | Focus(_) => (1, "Open now"),
             ProjectHistory(_) => (2, "Saved work"),
             Namespace(path) if path == crate::desktop::HISTORY => (2, "Saved work"),
             SelectProject(_) => (3, "Projects"),

@@ -166,53 +166,45 @@ fn manual_skill_slug<'a>(pkg_id: &'a str, manual_path: &'a str) -> &'a str {
     }
 }
 
-pub(super) fn run_local_slash_command(store: Store, raw_cmd: &str) -> bool {
+pub(super) enum LocalSlash<'a> {
+    Run(fn(&Store)),
+    Complete(&'static str),
+    Project(&'a str),
+    SetPosture(Posture),
+}
+
+pub(super) fn local_slash_command(raw_cmd: &str) -> Option<LocalSlash<'_>> {
     let trimmed = raw_cmd.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if let Some(arg) = lower.strip_prefix("/posture ") {
-        if let Some(p) = Posture::ALL
-            .into_iter()
-            .find(|p| p.label().eq_ignore_ascii_case(arg.trim()) || p.to_wire() == arg.trim())
-        {
-            store.default_posture.set(p);
-            store.persist_prefs();
-            store.draft.set(String::new());
-            store
-                .toast
-                .set(Some((format!("New chats: {}", p.label()), true)));
-            return true;
-        }
-        return false;
+    if !trimmed.starts_with('/') {
+        return None;
     }
     if let Some(arg) = trimmed.strip_prefix("/project ") {
-        let key = arg.trim();
-        if !key.is_empty() {
-            store.select_project(key);
-            store.draft.set(String::new());
-            return true;
-        }
+        return Some(LocalSlash::Project(arg.trim()));
     }
-    match lower.as_str() {
-        "/mount" => store.open_mount_picker(),
-        "/project" => store.draft.set("/project ".into()),
-        "/posture" => store.draft.set("/posture ".into()),
-        "/model" => store.open_settings_tab(SettingsTab::Routing),
-        "/quartermaster" | "/q" => store.open_quartermaster(),
-        "/memory" => store.open_memory(),
-        "/resume" => store.browse_active(crate::desktop::HISTORY),
-        "/settings" => store.open_settings(),
-        "/new" => store.new_view(),
-        "/tape" => store.stage_tab.set(StageTab::Tape),
-        "/diff" => store.show_diff(),
-        "/attach" => store.copy_attach(),
-        "/discard" => store.discard_queue(),
-        "/stop" => store.interrupt(),
-        _ => return false,
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(arg) = lower.strip_prefix("/posture ") {
+        return Posture::ALL
+            .into_iter()
+            .find(|p| p.label().eq_ignore_ascii_case(arg.trim()) || p.to_wire() == arg.trim())
+            .map(LocalSlash::SetPosture);
     }
-    if !matches!(lower.as_str(), "/project" | "/posture") {
-        store.draft.set(String::new());
-    }
-    true
+    Some(LocalSlash::Run(match lower.as_str() {
+        "/mount" => Store::open_mount_picker,
+        "/project" => return Some(LocalSlash::Complete("/project ")),
+        "/posture" => return Some(LocalSlash::Complete("/posture ")),
+        "/model" => |s| s.open_settings_tab(SettingsTab::Routing),
+        "/quartermaster" | "/q" => Store::open_quartermaster,
+        "/memory" => Store::open_memory,
+        "/resume" => |s| s.browse_active(crate::desktop::HISTORY),
+        "/settings" => Store::open_settings,
+        "/new" => Store::new_view,
+        "/tape" => |s| s.stage_tab.set(StageTab::Tape),
+        "/diff" => Store::show_diff,
+        "/attach" => Store::copy_attach,
+        "/discard" => Store::discard_queue,
+        "/stop" => Store::interrupt,
+        _ => return None,
+    }))
 }
 
 pub(super) fn accept_slash_item(store: Store, cmd: &str, group: &str) {

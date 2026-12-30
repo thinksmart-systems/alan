@@ -235,7 +235,7 @@ mod tests {
         assert!(!paused_state.is_running_dot());
         assert_eq!(
             island_accessible_label(paused),
-            "Agents Monitor · 1 live · 1 held/paused"
+            "Agents Monitor · 1 live · 1 read-only or paused"
         );
 
         let needs_one = MonitorSummary {

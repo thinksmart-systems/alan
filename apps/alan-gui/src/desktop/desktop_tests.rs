@@ -434,3 +434,88 @@ fn monitor_does_not_lose_foreground_or_peer_status_during_focus_transfer() {
         2
     );
 }
+
+#[test]
+fn running_composer_steers_by_return_and_primary_press_without_changing_client_access() {
+    use crate::{agent_bridge::tests::mock_live_instance, model::Activity, worker::Intent};
+
+    let (mut harness, store) = AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        install(store);
+        crate::canvas::register_canvas_controls(store);
+        on_host_event("setDraft", move |arg| {
+            store.draft.set(arg.as_str().unwrap().to_owned())
+        });
+        (render(store), store)
+    });
+    harness.with_agent(move |_| {
+        let mut i = mock_live_instance("boot", "/agent/8", "/agent/8");
+        i.snap.activity = Activity::Running;
+        i.snap.delegation = delegation::parse_control(b"active 7");
+        store.instances.set(vec![i]);
+        store.select_instance("boot");
+    });
+    let mut intents = harness.with_agent(move |_| {
+        store.draft.set("review this".into());
+        store.record_intents()
+    });
+    let editor = scroll_away_and_press_return(&mut harness, 0.);
+    let mut assert_send = |expected: &str, live| {
+        assert!(matches!(intents.try_recv(),
+            Ok(Intent::Submit { key, agent, body, steer, .. })
+              if key == "boot" && agent == "/agent/8" && body == expected && steer == live));
+        assert!(intents.try_recv().is_err());
+    };
+    assert_send("review this", true);
+    for (text, primary, steer) in [
+        ("and this", "Send now", true),
+        ("later", "More actions", false),
+        ("!pwd", "Submit Prompt", false),
+    ] {
+        harness.core_mut().commit();
+        harness
+            .core_mut()
+            .host_event("setDraft", &serde_json::json!(text));
+        let core = harness.core_mut();
+        let button = core
+            .commit()
+            .expect("draft rendered")
+            .items
+            .into_iter()
+            .find_map(|item| match item {
+                MountItem::ViewProps { id, props }
+                    if props.accessibility.label.as_deref() == Some(primary) =>
+                {
+                    Some(id)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {primary}"));
+        assert!(core.component_event(button, EventKind::Press, &EventPayload::None));
+        if primary == "More actions" {
+            tests::press_text(&mut harness, "Queue", 0, 1);
+        }
+        assert_send(text, steer);
+    }
+    harness.with_agent(move |_| store.draft.set("!pwd".into()));
+    assert!(
+        harness
+            .core_mut()
+            .component_event(editor, EventKind::SubmitEditing, &draft_event())
+    );
+    assert_send("!pwd", false);
+    harness.with_agent(move |_| {
+        store
+            .instances
+            .update(|i| i[0].snap.agent = "/agent/7".into());
+        store.draft.set("stale".into());
+    });
+    // Switching targets unmounts the old editor until the new snapshot arrives.
+    assert!(
+        !harness
+            .core_mut()
+            .component_event(editor, EventKind::SubmitEditing, &draft_event())
+    );
+    assert!(intents.try_recv().is_err());
+    harness.with_agent(move |_| assert_eq!(store.draft.get(), "stale"));
+}

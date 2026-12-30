@@ -48,19 +48,19 @@ pub(super) fn classify_state(
     } else if pending > 0 {
         (NeedsYou, "Pending request observed")
     } else if matches!(delegation, Some(("grant", _))) {
-        (WaitingPermission, "Control grant pending")
+        (WaitingPermission, "Client write request pending")
     } else if activity == Activity::Running {
         (Running, "Machine reports running")
     } else if queue.is_some_and(|q| !q.active_submission_ids.is_empty() && !q.paused) {
         (Running, "Active submission on an unpaused queue")
     } else if matches!(delegation, Some(("handback", _))) {
-        (Held, "Control handed back")
+        (Held, "Client writes revoked")
     } else if activity == Activity::Paused {
         (Paused, "Machine reports paused")
     } else if queue.is_some_and(|q| q.paused) {
         (Paused, "Queue paused")
     } else if matches!(delegation, Some(("takeover", _))) {
-        (ExternalActive, "External control taken")
+        (ExternalActive, "Client writes allowed")
     } else if activity == Activity::Idle && complete {
         (Idle, "Idle with no requests in a complete list")
     } else if !complete {
@@ -82,7 +82,13 @@ impl AgentEntry {
             text.push_str(&format!("\nFirst request · {id}"));
         }
         if let Some((state, rev)) = self.delegation {
-            text.push_str(&format!("\nControl · {state} · revision {rev}"));
+            let status = match state {
+                "grant" => "requested",
+                "takeover" => "allowed",
+                "handback" => "read-only",
+                _ => "unknown",
+            };
+            text.push_str(&format!("\nClient access · {status} · revision {rev}"));
         }
         match &e.queue {
             None => text.push_str("\nQueue unavailable"),

@@ -26,7 +26,9 @@ pub struct GuiPrefs {
     pub theme: Option<String>,
     pub default_mode: Option<String>,
     pub default_posture: Option<String>,
-    pub steer_on_return: bool,
+    /// Old builds serialized `steer_on_return: false` even for untouched settings.
+    /// Only an explicit Queue choice in this version changes the new Send default.
+    pub queue_on_return: bool,
     pub reopen_on_launch: bool,
     pub update_policy: Option<String>,
     pub companion_idle_timeout_secs: Option<u64>,
@@ -114,7 +116,7 @@ mod tests {
             theme: Some("dark".into()),
             default_mode: Some("ephemeral".into()),
             default_posture: Some("smart".into()),
-            steer_on_return: true,
+            queue_on_return: true,
             reopen_on_launch: true,
             update_policy: Some("auto_when_idle".into()),
             companion_idle_timeout_secs: Some(900),
@@ -129,13 +131,13 @@ mod tests {
         // and missing `reopen_on_launch` defaults to false, `update_policy` to None.
         fs::write(
             &path,
-            r#"{"last_project_key":"p","rack_layout":"top","style":"field","theme":"light"}"#,
+            r#"{"last_project_key":"p","rack_layout":"top","style":"field","theme":"light","steer_on_return":false}"#,
         )
         .expect("write legacy prefs");
         let legacy = load_from_path(&path);
         assert_eq!(legacy.last_project_key.as_deref(), Some("p"));
         assert_eq!(legacy.theme.as_deref(), Some("light"));
-        assert!(!legacy.steer_on_return);
+        assert!(!legacy.queue_on_return);
         assert!(!legacy.reopen_on_launch);
         assert_eq!(legacy.update_policy, None);
 

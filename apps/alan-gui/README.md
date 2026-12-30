@@ -14,7 +14,7 @@ The Rust NSH 0.10 desktop displays multiple Alan instances on one horizontally s
 | **Needs you** (`⌘J`) | Review a background request under Alan. Back returns to the filtered list. Jump or ⌘J navigates to the Agent. |
 | **Stage** | `Chat` (narrative, collapsed read summaries, Handoff Receipts after user-initiated work), `Tape` (`⌘T`, checkpoints and rollback). |
 | **Diff** | `⌘D`, `/diff`, and Quick Open open one tile per Host for `/mnt/branch`. A completion receipt offers View project changes when the Host reports changes. This shows the current project diff, which can include other turns. Esc returns to the Agent. |
-| **Composer** | ↩ sends, ⇧↩ inserts a newline. During a run an empty draft shows Stop. Type a message to replace it with a send arrow (Follow up, ↩) and chevron. The chevron offers Steer (⌘↩) for the current turn and Stop without clearing the draft. Esc stops the run when no popover is open. Settings → General → Keyboard shortcuts can swap ↩ and ⌘↩ while running. The plus selects a project in a draft or mounts a folder in a live chat (`⌘⇧M`, RO by default). The connection opens model settings. A leading `!` switches to Shell and monospace input. Posture and usage share the toolbar. The Activity Shelf takes one row above it while work is active. Click the amber label for a local decision, the activity count to open a local Agent, or the controls on the right for a plan, changes, queued input and drafts. |
+| **Composer** | ↩ sends, ⇧↩ inserts a newline. During a run the send arrow or ↩ guides the current turn. Choose Queue from the chevron or press ⌘↩ (Ctrl+Enter on Linux) to wait for the next turn. Settings → General can swap the two shortcuts. Stop stays in the chevron while typing and replaces Send when the draft is empty. Esc stops the run when no popover is open. The plus selects a project in a draft or mounts a folder in a live chat (`⌘⇧M`, RO by default). The connection opens model settings. A leading `!` switches to Shell and monospace input. Posture and usage share the toolbar. The Activity Shelf takes one row above it while work is active. Click the amber label for a local decision, the activity count to open a local Agent, or the controls on the right for a plan, changes, queued input and drafts. |
 | **Inspector** (`⌘I`) | `Context` (host mounts, explicit Finder mount, memory, inbox), `Usage` (tokens, cost, context window, budget limits, model connections). Browse files in Files (`⇧⌘B`). |
 
 In **Agents Monitor**, choose **Why?** on a row. Optionally **Pick** a
@@ -46,13 +46,18 @@ names or operation IDs are saved. **Save revision** keeps the choice locally.
 comparator changes, the old preferences stay on disk and Alan uses the
 built-in order.
 
-Use Quick Open to attach a Host by boot. A new automation attachment needs
-**Allow control** before it can write. During work, **Steer** adds the draft
-at the next available turn boundary. **Take over** blocks further delegated
-writes and pauses queued work while the active turn can finish. Use **Stop**
-to interrupt it. **Hand back** restores only the original live connection.
-After the turn ends, use **Resume queue** or **Discard all…** separately. Closing a tile leaves the Host
-running. After a disconnect, verify the boot before attaching again.
+Use Quick Open to attach a Host by boot. External clients such as Codex
+can submit work to Alan on your behalf. You can message Alan directly
+while a client stays connected. Sending a message leaves its permissions
+unchanged.
+
+Open **Agents Monitor → External** and select an Agent to manage the
+client's write access. **Allow writes** authorizes the waiting client.
+**Revoke writes** blocks further client writes and pauses queued work
+while the active turn can finish. Use **Stop** to interrupt it. **Allow
+writes again** restores access only for the same live client. After the
+turn ends, use **Resume queue** or **Discard all…** separately. Closing
+a tile leaves the Host running. Verify the boot before reconnecting.
 
 Confirmations answer `{"choice":"<option>"}`; single-question forms answer `{"<id>": <value>}`; free-text yields answer plain text.
 

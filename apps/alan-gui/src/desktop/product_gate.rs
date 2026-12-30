@@ -769,3 +769,39 @@ fn inspect_modify_trial_preserves_decisions_and_restores_the_local_order() {
     assert!(intents.try_recv().is_err());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn client_access_is_separate_from_a_pending_approval() {
+    use crate::worker::{Control, Intent};
+    let (mut h, (store, mut intents)) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        let mut instance =
+            crate::agent_bridge::tests::mock_live_instance("boot", "/agent/8", "/agent/8");
+        instance.snap.observed = Some(Instant::now());
+        instance
+            .snap
+            .requests
+            .push(crate::model::PendingRequest::from_files(
+                "1", "approval", "Proceed?", "",
+            ));
+        instance.snap.delegation = delegation::parse_control(b"active 3");
+        store.instances.set(vec![instance]);
+        store
+            .desktop
+            .monitor_filter
+            .set(agents_monitor::MonitorFilter::External);
+        (show_monitor(store), (store, store.record_intents()))
+    });
+    h.core_mut().host_event("inspect", &serde_json::Value::Null);
+    attention::press_id(&mut h, "alan.monitor.row.boot./agent/8");
+    tests::press_text(&mut h, "Revoke writes", 0, 1);
+    assert!(matches!(
+        intents.try_recv(),
+        Ok(Intent::Control {
+            operation: Control::Delegation("takeover", 3),
+            ..
+        })
+    ));
+    assert!(intents.try_recv().is_err());
+    h.with_agent(move |_| assert_eq!(store.attention().len(), 1));
+}

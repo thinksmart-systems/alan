@@ -34,15 +34,15 @@ fn send_arrow(tint: impl Fn() -> Hsla + 'static) -> impl IntoElement {
     symbol(include_str!("../../assets/iconmcp/arrow-up.path"), tint)
 }
 
-fn should_steer(running: bool, command: bool, steer_on_return: bool) -> bool {
-    running && (command != steer_on_return)
+fn should_steer(running: bool, modified: bool, queue_on_return: bool) -> bool {
+    running && (modified == queue_on_return)
 }
 
-pub(super) fn keyboard(store: Store, command: bool) {
+pub(super) fn keyboard(store: Store, modified: bool) {
     let running = store
         .with_focused_untracked(|i| i.snap.activity == Activity::Running)
         .unwrap_or(false);
-    let steer = should_steer(running, command, store.steer_on_return.get_untracked());
+    let steer = should_steer(running, modified, store.queue_on_return.get_untracked());
     submit_composer_or_slash(store, steer);
 }
 
@@ -59,7 +59,7 @@ enum Action {
     Empty,
     Send,
     Stop,
-    FollowUp,
+    Steer,
     Command,
 }
 
@@ -68,8 +68,10 @@ fn action(running: bool, draft: &str, has_chips: bool) -> Action {
         (false, "", false) => Action::Empty,
         (true, "", false) => Action::Stop,
         (false, _, _) => Action::Send,
-        (true, text, _) if text.starts_with('!') => Action::Command,
-        (true, _, _) => Action::FollowUp,
+        (true, text, _) if text.starts_with('!') || local_slash_command(text).is_some() => {
+            Action::Command
+        }
+        (true, _, _) => Action::Steer,
     }
 }
 
@@ -108,7 +110,7 @@ pub(super) fn controls(
             move || {
                 matches!(
                     current.get(),
-                    Action::Empty | Action::Send | Action::Stop | Action::FollowUp
+                    Action::Empty | Action::Send | Action::Stop | Action::Steer
                 )
             },
             move || model_tool(store, command, None),
@@ -134,10 +136,10 @@ pub(super) fn controls(
                         .child(stop_mark()),
                     move || store.interrupt(),
                 ),
-                Action::FollowUp | Action::Command => split_send(
+                Action::Steer | Action::Command => split_send(
                     store,
                     frame,
-                    state.get() == Action::FollowUp,
+                    state.get() == Action::Steer,
                     &submit,
                     &steer,
                     &interrupt,
@@ -190,10 +192,10 @@ fn split_send(
             let chrome = crate::platform_chrome::PlatformChrome::current();
             if !can_steer {
                 format!("Run command  {}", chrome.return_key())
-            } else if store.steer_on_return.get() {
-                format!("Follow up  {}", chrome.mod_return())
+            } else if store.queue_on_return.get() {
+                format!("Send now  {}", chrome.mod_return())
             } else {
-                format!("Follow up  {}", chrome.return_key())
+                format!("Send now  {}", chrome.return_key())
             }
         }))
         .child(send_arrow(|| hex(0xffffff)));
@@ -219,7 +221,7 @@ fn split_send(
                 || hex(0xffffff),
             )),
     );
-    let steer = steer.clone();
+    let queue = submit.clone();
     let interrupt = interrupt.clone();
     row()
         .relative()
@@ -233,9 +235,11 @@ fn split_send(
         .flex_shrink_0()
         .overflow_hidden()
         .child(crate::tactile::overlay(8., crate::tactile::primary_btn))
-        .child(bind(submit, primary, move || {
-            submit_composer_or_slash(store, false)
-        }))
+        .child(bind(
+            if can_steer { steer } else { submit },
+            primary,
+            move || submit_composer_or_slash(store, can_steer),
+        ))
         .child(view().w(px(1.)).h(px(14.)).bg(hexa(0xffffff52)))
         .child(trigger)
         .child(when(
@@ -252,13 +256,13 @@ fn split_send(
                         .hover(|s| s.bg(ink::accent_wash()))
                         .child(
                             row()
-                                .child(body("Steer").font_weight(FontWeight::MEDIUM))
+                                .child(body("Queue").font_weight(FontWeight::MEDIUM))
                                 .child(view().flex_1())
                                 .child(
                                     kbd(move || {
                                         let chrome =
                                             crate::platform_chrome::PlatformChrome::current();
-                                        if store.steer_on_return.get() {
+                                        if store.queue_on_return.get() {
                                             chrome.return_key()
                                         } else {
                                             chrome.mod_return()
@@ -267,11 +271,12 @@ fn split_send(
                                     .rounded(px(4.)),
                                 ),
                         )
-                        .child(small("Guide the current turn."));
+                        .child(small("Send in queue order."));
                     menu = menu
-                        .child(bind(&steer, item, move || {
-                            submit_composer_or_slash(store, true)
-                        }))
+                        .child(
+                            bind(&queue, item, move || submit_composer_or_slash(store, false))
+                                .label("Queue"),
+                        )
                         .child(hairline().my(px(3.)));
                 }
                 let stop = row()
@@ -303,17 +308,30 @@ fn running_turn_replaces_stop_with_send_until_the_draft_clears() {
     assert_eq!(action(false, "", true), Action::Send);
     assert_eq!(action(false, "hello", false), Action::Send);
     assert_eq!(action(true, "  \n", false), Action::Stop);
-    assert_eq!(action(true, "  \n", true), Action::FollowUp);
-    assert_eq!(action(true, "one more thing", false), Action::FollowUp);
+    assert_eq!(action(true, "  \n", true), Action::Steer);
+    assert_eq!(action(true, "one more thing", false), Action::Steer);
     assert_eq!(action(true, "  !pwd", false), Action::Command);
     assert_eq!(action(true, "", false), Action::Stop);
 }
 
 #[test]
+fn queue_is_only_offered_for_messages_not_local_commands() {
+    for &(cmd, ..) in SLASH_COMMANDS {
+        assert_eq!(action(true, cmd, false), Action::Command, "{cmd}");
+    }
+    for cmd in ["  /STOP ", "/q", "/project Demo", "/posture Ask"] {
+        assert_eq!(action(true, cmd, false), Action::Command, "{cmd}");
+    }
+    for draft in ["/tmp/file", ":/stop", "/stop here", "/posture invalid"] {
+        assert_eq!(action(true, draft, false), Action::Steer, "{draft}");
+    }
+}
+
+#[test]
 fn return_and_command_return_swap_only_during_a_run() {
     for preference in [false, true] {
-        assert_eq!(should_steer(true, false, preference), preference);
-        assert_eq!(should_steer(true, true, preference), !preference);
+        assert_eq!(should_steer(true, false, preference), !preference);
+        assert_eq!(should_steer(true, true, preference), preference);
         assert!(!should_steer(false, false, preference));
         assert!(!should_steer(false, true, preference));
     }

@@ -188,14 +188,17 @@ pub enum Activity {
 
 impl Activity {
     pub fn parse(bytes: &[u8]) -> Self {
-        let state = serde_json::from_slice::<Value>(bytes)
+        use alan_agent_protocol::{UI_SURFACE_VERSION, UiActivitySnapshot, UiActivityState};
+
+        match serde_json::from_slice::<UiActivitySnapshot>(bytes)
             .ok()
-            .and_then(|v| v.get("state").and_then(Value::as_str).map(str::to_string));
-        match state.as_deref() {
-            Some("idle") => Self::Idle,
-            Some("running") => Self::Running,
-            Some("paused") => Self::Paused,
-            _ => Self::Unknown,
+            .filter(|snapshot| snapshot.version == UI_SURFACE_VERSION)
+            .map(|snapshot| snapshot.state)
+        {
+            Some(UiActivityState::Idle) => Self::Idle,
+            Some(UiActivityState::Running) => Self::Running,
+            Some(UiActivityState::Paused) => Self::Paused,
+            None => Self::Unknown,
         }
     }
 

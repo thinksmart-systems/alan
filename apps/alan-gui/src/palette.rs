@@ -122,8 +122,6 @@ pub(crate) fn register_palette_controls(store: Store) {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Window(u64),
-    Guide(String, String, u64),
-    Delegation(String, String, &'static str, u64),
     Agent(String, String),
     Work(Box<crate::work::Choice>),
     Decision(String, String, String),
@@ -534,9 +532,6 @@ pub fn filter(items: Vec<Item>, query: &str) -> Vec<Item> {
 
 pub(crate) fn run(store: Store, command: &Command) {
     match command {
-        Command::Guide(..) | Command::Delegation(..) => {
-            crate::desktop::delegation::apply(store, command)
-        }
         Command::Window(id) => crate::desktop::restore(store, *id),
         Command::Decision(key, path, id) => {
             if let Some(att) = store
