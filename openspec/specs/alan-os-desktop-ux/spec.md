@@ -59,7 +59,7 @@ Submitting a prompt from the Composer SHALL immediately render the user's messag
 #### Scenario: Closing a live Agent tile preserves background execution
 - **WHEN** the user clicks `Close` on a live Agent tile's title bar
 - **THEN** the tile projection unmounts immediately without confirmation and without stopping the Agent
-- **AND** the running Agent remains discoverable via Quick Open and the unified Island Drawer
+- **AND** the running Agent remains discoverable via Quick Open and the Agents Monitor Tile
 
 #### Scenario: Focus a conversation on a scrolling desktop
 - **WHEN** a draft, chat or reference opens
@@ -215,7 +215,7 @@ The Composer SHALL present one primary action and keep interruption accessible. 
 - **AND** only tiles belonging to `Local VM` or `Alan Anywhere` remote peers show a lightweight host badge in their title bar while local Host-Native tiles omit it
 
 ### Requirement: Centered Alan Dynamic Island SHALL unify global agent telemetry, Alan menu, and Yield triage
-`Alan.app` SHALL center a flat Swiss Plan 9 `Alan` Dynamic Island in the 40 pt System Bar between dual window-drag spacers (no hardware notch; honoring Light, Dark, Klein Blue, and Reduce Motion), locking the `Alan` wordmark at `0 pt` horizontal drift across states and transitions. Globally scoped, it SHALL show graphic-first wings (glyph + count), opening the Alan menu on the wordmark and a compact anchored Yield + Agents drawer on the wings.
+`Alan.app` SHALL center a flat Swiss Plan 9 `Alan` Dynamic Island in the 40 pt System Bar between dual window-drag spacers (no hardware notch; honoring Light, Dark, Klein Blue, and Reduce Motion), locking the `Alan` wordmark at `0 pt` horizontal drift across states and transitions. Globally scoped, it SHALL show graphic-first wings (glyph + count), opening the Alan menu on the wordmark and the Agents Monitor Tile on the wings.
 
 #### Scenario: Dynamic Island reflects global state with graphic-first wings and stationary wordmark
 - **WHEN** zero Agents are running or paused and zero Yields are pending
@@ -227,23 +227,38 @@ The Composer SHALL present one primary action and keep interruption accessible. 
 - **AND** the wordmark and counts have no enclosing border or fill. Hover and selection affect only the individual control
 - **AND** across Quiet, Running/Paused, Needs You, Needs You + Running, and every animation frame, the `Alan` wordmark stays locked at `0 pt` horizontal drift from the window midpoint
 
-#### Scenario: Split click targets separate Alan menu from unified Island Drawer
-- **WHEN** the user clicks the `Alan` wordmark inside the Dynamic Island
-- **THEN** the Alan system menu opens and any open Island Drawer closes
-- **WHEN** the user clicks the pending count, the activity bars, or the pause glyph
-- **THEN** the floating drawer opens beneath Alan with Needs you, Running, or All selected respectively, closing the Alan menu and respecting Reduce Motion
-- **AND** External includes idle Agents with attached clients. Running counts only active work, so a completed turn drops out even when an external client stays connected
-- **AND** clicking another status changes filters in place, while clicking the selected status closes the drawer. Neither changes the Namespace or active conversation
-- **AND** clicking the transparent click-outside dismissal layer (without dimming the desktop behind a dark modal scrim) or pressing `Esc` dismisses the Island Drawer via LIFO overlay ordering without interrupting running Agents
+#### Scenario: Separate the Alan menu from Monitor entry points
+- **WHEN** the user clicks the wordmark, the pending count, the activity bars or the pause glyph
+- **THEN** the wordmark opens the Alan menu. The other targets reveal the same global monitor Tile with Needs you, Running or All selected respectively
+- **AND** External includes idle externally controlled Agents. Running counts only active work
+- **AND** repeated entry changes the filter in place, preserving the Namespace, active conversation, draft and sending target
+- **AND** the Tile can be moved, resized, filled, hidden and located through the Dock
+- **AND** after a deliberate visit to another Agent, Back returns to the previous work and restores its sending target and horizontal position
 
-#### Scenario: Unified Island Drawer triages Yields in place and lists Agents in flat rows
-- **WHEN** a background Agent on another Host or hidden Namespace emits a blocking Yield while the Island Drawer is collapsed
-- **THEN** the global count includes the Agent once, and selecting Needs you exposes the origin and request for review
-- **AND** Review replaces the list with the selected request, Back restores the list, and Jump explicitly navigates to its Agent
-- **AND** if the selected request expires or is withdrawn, the drawer returns to the list. A stale action cannot answer another request or deliver a steering note
-- **AND** approving, denying, or answering a request preserves the active tile, Namespace and Composer draft, with the same typing guard for approval as the local decision panel
-- **AND** answering the last item in Needs you closes the drawer. Other requests remain available in the list without automatically opening another approval
-- **AND** the drawer stays within 440 pt and shows a filter row with Scan and flat Agent rows with at most one trailing contextual action per row
+#### Scenario: Review a Yield in the Monitor tile
+- **WHEN** a user reviews a pending item
+- **THEN** the Tile shows the chosen request and its origin. Back restores the list and Jump explicitly navigates to its Agent
+- **AND** existing confirmation and typing guards apply. Expiry cannot retarget an action or deliver a steering note
+- **AND** answering the last item leaves the monitor available. No other approval opens automatically
+- **AND** Escape dismisses higher layers and request details before returning to work without interrupting an Agent
+
+#### Scenario: Start with concurrent work
+- **WHEN** there is no saved layout and the first live inventory has several Agents
+- **THEN** place an automatic Monitor (20% of the usable viewport, bounded to 244–320 pt) to the left of the untouched conversation or draft. Use the remaining width for work, keeping the text and composer within a centered reading measure
+- **AND** below the threshold for both columns and a 672 pt work tile, reveal the complete work tile with the Monitor accessible to the left
+- **AND** later activity only updates the monitor and global counts. It cannot reopen a dismissed Tile or move the viewport
+- **AND** opening Files reclaims automatic first-screen margins before budgeting a readable pair. Keep the Monitor beside that pair when at least 512 pt remains for Files. Preserve manually chosen or restored sizes
+
+#### Scenario: Scan and inspect
+- **WHEN** the user selects a row
+- **THEN** compact groups expose human-readable task names, a single disambiguator and a second line for actionable context. Show request multiplicity before preview text and suppress stale progress when state is unknown
+- **AND** details replace the list in a narrow monitor and sit alongside it at 500 pt or more. A deliberate Go to Agent or Jump changes work
+
+#### Scenario: Distinguish delegation from a Workstream
+- **WHEN** the Root Agent delegates an ordinary task, a persistent Workstream and a one-off task while another Agent needs attention
+- **THEN** the pending item stays first and each live Agent contributes one row and one count
+- **AND** show an observed parent separately from a current Workstream association, with explicit navigation to that parent
+- **AND** missing or ambiguous ownership, inactive history, and independent processes sharing the same host do not establish a relationship or add live counts
 
 ### Requirement: System Bar right zone SHALL retain only persistent safety boundaries and system utilities
 The right zone of the 40 pt System Bar SHALL omit the `Local VM` pill and global `Ask Alan` selection action, retaining only persistent safety-boundary indicators (`Companion /mnt/term` with Takeover and `Primary Browser Bridge`), the `Update` indicator ring, `Settings`, and `Clock` (hidden on narrow widths).
@@ -448,3 +463,49 @@ another definition without a rebuild, a special prompt or a new UI control.
 - **THEN** I can compare the result and choose its scope before accepting
 - **AND** changed inputs or preferences invalidate the pending comparison
 - **AND** I can recover the previous selection and a denied observation cannot cause a partial reorder
+
+### Requirement: Opt-in desktop recovery SHALL preserve eligible work without changing authority
+The desktop SHALL remember the monitor's visibility, width and place and restore eligible workspace views when reopening is enabled. Saved layout hints SHALL NOT create a host, a grant or a project binding.
+
+#### Scenario: Reconnect to the same live Agent
+- **WHEN** a saved canonical host and Agent are observed running again in the same boot
+- **THEN** reconnect the saved view and unsent text, preserve the selected stage and restore the adjacent diff or an authorized file
+- **AND** only restore an eligible file when its grant and Agent access are revalidated, without stealing focus after navigation
+
+#### Scenario: Keep drafts when recovery is unavailable
+- **WHEN** the previous session cannot be verified or the user explicitly opens a different target
+- **THEN** do not send or silently retarget text to the new Agent
+- **AND** keep the draft for recovery, offering a copy into an unsent draft and confirmation before discarding it
+
+### Requirement: Live Agent tiles independent of focus
+
+Every open Agent tile SHALL retain its own observed conversation, streaming text and state across keyboard focus changes. A focus change alone SHALL NOT initiate a Host attachment, replace the conversation with a peer summary, or present a connection transition.
+
+#### Scenario: Concurrent observation
+
+- **WHEN** two open tiles refer to different Agents on one live Host and the reader alternates between them
+- **THEN** their subscriptions survive, including while outside the viewport, and opening the same Agent again reveals its existing editable tile
+- **AND** closing the last background view releases its observers and late observations cannot populate another view
+
+#### Scenario: Input remains scoped
+
+- **WHEN** the user selects a tile for which a fresh control snapshot is pending
+- **THEN** its own observed display stays available without authorizing writes from cached evidence or another Agent
+
+#### Scenario: Empty conversations
+
+- **WHEN** the user alternates between an empty session and a new draft
+- **THEN** the layout of the empty conversation and composer remains consistent and draft-only actions do not change the session identity
+
+#### Scenario: A launch resolves to an existing editor
+
+- **WHEN** a draft, restored view or Root alias resolves to a process that already has an editable tile on that Host
+- **THEN** the desktop retains one editable tile for that process and preserves the active tile and its unsent work
+- **AND** a read-only Tape or an Agent on another Host with the same process number remains independent
+
+#### Scenario: Editing across a focus handoff
+
+- **WHEN** keyboard ownership moves between Agents or unbound tiles
+- **THEN** each Host and Agent pair or unbound tile retains its own text, references and mounts in place
+- **AND** an event from a previous editor cannot submit another draft, and pending control evidence never disables local typing
+- **AND** a failed launch retains the unbound tile’s mounts for retry and a late failure cannot overwrite a newer draft

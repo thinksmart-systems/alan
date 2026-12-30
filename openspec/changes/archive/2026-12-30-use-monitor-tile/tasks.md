@@ -9,5 +9,5 @@
 
 ## 2. Delivery
 
-- [ ] 2.1 Pass local and hosted verification and obtain review for each layer.
-- [ ] 2.2 After merge, sync the requirements and check archive readiness.
+- [x] 2.1 Pass local and hosted verification and obtain review for each layer.
+- [x] 2.2 After merge, sync the requirements and check archive readiness.

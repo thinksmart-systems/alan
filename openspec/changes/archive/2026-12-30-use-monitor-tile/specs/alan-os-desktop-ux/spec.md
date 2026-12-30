@@ -47,7 +47,7 @@
 - **AND** the wordmark and counts have no enclosing border or fill. Hover and selection affect only the individual control
 - **AND** across Quiet, Running/Paused, Needs You, Needs You + Running, and every animation frame, the `Alan` wordmark stays locked at `0 pt` horizontal drift from the window midpoint
 
-#### Scenario: Split click targets separate Alan menu from unified Island Drawer
+#### Scenario: Separate the Alan menu from Monitor entry points
 - **WHEN** the user clicks the wordmark, the pending count, the activity bars or the pause glyph
 - **THEN** the wordmark opens the Alan menu. The other targets reveal the same global monitor Tile with Needs you, Running or All selected respectively
 - **AND** External includes idle externally controlled Agents. Running counts only active work
@@ -55,7 +55,7 @@
 - **AND** the Tile can be moved, resized, filled, hidden and located through the Dock
 - **AND** after a deliberate visit to another Agent, Back returns to the previous work and restores its sending target and horizontal position
 
-#### Scenario: Unified Island Drawer triages Yields in place and lists Agents in flat rows
+#### Scenario: Review a Yield in the Monitor tile
 - **WHEN** a user reviews a pending item
 - **THEN** the Tile shows the chosen request and its origin. Back restores the list and Jump explicitly navigates to its Agent
 - **AND** existing confirmation and typing guards apply. Expiry cannot retarget an action or deliver a steering note
