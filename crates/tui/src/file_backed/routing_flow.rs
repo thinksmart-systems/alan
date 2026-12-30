@@ -17,11 +17,15 @@ use super::{
     FileBackedApp,
     app::Notice,
     model::safe,
+    quota_view,
     routing::{
         RoutingCandidate, RoutingControl, RoutingControlHandler, RoutingOverview, RoutingPool,
-        RoutingResult, RoutingRole, cooldown_summary,
+        RoutingResult, RoutingRole,
     },
 };
+
+/// Default stale-while-revalidate TTL in seconds when opening `/quota`.
+pub(super) const SWR_STALE_SECS: u64 = 120;
 
 #[path = "routing_flow_edit.rs"]
 mod edit;
@@ -31,7 +35,7 @@ use edit::{
     role_target_entries,
 };
 
-pub(super) type RoutingTasks = tokio::task::JoinSet<(u64, Result<RoutingResult, String>)>;
+pub(super) type RoutingTasks = tokio::task::JoinSet<(u64, bool, Result<RoutingResult, String>)>;
 
 pub(super) fn dispatch(
     flow: &mut RoutingFlowState,
@@ -43,7 +47,15 @@ pub(super) fn dispatch(
         let handler = Arc::clone(handler);
         tasks.spawn(async move {
             let result = handler(control).await.map_err(|error| format!("{error:#}"));
-            (generation, result)
+            (generation, false, result)
+        });
+    }
+    if let Some(control) = flow.bg_request.take() {
+        let generation = flow.bg_generation;
+        let handler = Arc::clone(handler);
+        tasks.spawn(async move {
+            let result = handler(control).await.map_err(|error| format!("{error:#}"));
+            (generation, true, result)
         });
     }
 }
@@ -140,6 +152,10 @@ pub(super) struct RoutingFlowState {
     generation: u64,
     request: Option<RoutingControl>,
     applying: Option<RoutingControl>,
+    auto_swr_pending: bool,
+    bg_generation: u64,
+    bg_request: Option<RoutingControl>,
+    bg_refreshing: bool,
     feedback: Option<(String, bool)>,
 }
 
@@ -153,11 +169,21 @@ impl RoutingFlowState {
         self.feedback = None;
         self.applying = Some(control.clone());
         self.request = Some(control);
+        // Any explicit user action supersedes a pending background SWR refresh.
+        self.bg_generation += 1;
+        self.bg_request = None;
+        self.bg_refreshing = false;
     }
 
     fn back(&mut self) {
         self.pages.pop();
         self.feedback = None;
+        if self.pages.is_empty() {
+            self.auto_swr_pending = false;
+            self.bg_generation += 1;
+            self.bg_request = None;
+            self.bg_refreshing = false;
+        }
     }
 
     /// Return whether the matching operation updated the overview.
@@ -170,7 +196,23 @@ impl RoutingFlowState {
         };
         match result {
             Ok(result) => {
+                let trigger_swr = self.auto_swr_pending
+                    && matches!(control, RoutingControl::Overview)
+                    && quota_view::needs_swr_refresh(
+                        &result.overview,
+                        quota_view::unix_now(),
+                        SWR_STALE_SECS,
+                    );
+                self.auto_swr_pending = false;
                 self.overview = Some(result.overview);
+                if trigger_swr {
+                    self.bg_generation += 1;
+                    self.bg_refreshing = true;
+                    self.bg_request = Some(RoutingControl::RefreshStaleQuotas {
+                        account: None,
+                        stale_secs: SWR_STALE_SECS,
+                    });
+                }
                 match control {
                     RoutingControl::RemovePool { .. } => {
                         self.back();
@@ -193,7 +235,7 @@ impl RoutingFlowState {
                     _ => {}
                 }
                 let default_notice = match control {
-                    RoutingControl::Overview => None,
+                    RoutingControl::Overview | RoutingControl::RefreshStaleQuotas { .. } => None,
                     RoutingControl::RefreshQuotas { .. } => Some("Quota refresh requested."),
                     RoutingControl::SetRole { .. } => Some("Role binding saved."),
                     RoutingControl::SetPoolPin { .. }
@@ -209,9 +251,28 @@ impl RoutingFlowState {
                 true
             }
             Err(error) => {
+                self.auto_swr_pending = false;
                 self.feedback = Some((safe(&error), true));
                 false
             }
+        }
+    }
+
+    /// Apply a completed non-blocking background SWR refresh without disturbing navigation.
+    pub(super) fn apply_bg(
+        &mut self,
+        generation: u64,
+        result: Result<RoutingResult, String>,
+    ) -> bool {
+        if generation != self.bg_generation || !self.is_active() {
+            return false;
+        }
+        self.bg_refreshing = false;
+        if let Ok(result) = result {
+            self.overview = Some(result.overview);
+            true
+        } else {
+            false
         }
     }
 
@@ -406,7 +467,15 @@ impl RoutingFlowState {
                     }
                 }
             }
-            KeyCode::Char('r') if key.modifiers.is_empty() => self.begin(RoutingControl::Overview),
+            KeyCode::Char('r') if key.modifiers.is_empty() => match page {
+                Page::Account(id) => self.begin(RoutingControl::RefreshQuotas {
+                    account: Some(id.clone()),
+                }),
+                Page::Section(Section::Accounts) => {
+                    self.begin(RoutingControl::RefreshQuotas { account: None })
+                }
+                _ => self.begin(RoutingControl::Overview),
+            },
             _ => {}
         }
     }
@@ -528,6 +597,7 @@ impl FileBackedApp {
         self.notice = None;
         self.completion = None;
         self.routing_flow.overview = None;
+        self.routing_flow.auto_swr_pending = name == "quota";
         self.routing_flow.pages = vec![(Page::Section(section), 0)];
         self.routing_flow.begin(RoutingControl::Overview);
     }
@@ -550,7 +620,16 @@ fn summary(value: Option<&str>, fallback: &str) -> String {
     safe(value.unwrap_or(fallback))
 }
 
+#[cfg(test)]
 fn page_details(page: &Page, overview: Option<&RoutingOverview>) -> Vec<String> {
+    page_details_for_theme(page, overview, false)
+}
+
+fn page_details_for_theme(
+    page: &Page,
+    overview: Option<&RoutingOverview>,
+    is_dumb: bool,
+) -> Vec<String> {
     let Some(overview) = overview else {
         return Vec::new();
     };
@@ -566,15 +645,7 @@ fn page_details(page: &Page, overview: Option<&RoutingOverview>) -> Vec<String> 
             .iter()
             .find(|account| account.id == *id)
             .map(|account| {
-                vec![
-                    format!("Provider  {}", safe(&account.provider)),
-                    format!("Model     {}", summary(account.model.as_deref(), "unknown")),
-                    account.quota_label(),
-                    account
-                        .cooldown
-                        .as_ref()
-                        .map_or_else(|| "cooldown unknown".into(), cooldown_summary),
-                ]
+                quota_view::account_detail_lines(account, quota_view::unix_now(), is_dumb)
             })
             .unwrap_or_default(),
         Page::Role(role) => vec![format!(
@@ -698,12 +769,21 @@ fn draw(frame: &mut Frame<'_>, app: &FileBackedApp) {
     let mut lines = vec![Line::styled(title, theme.accent_bold())];
     lines.extend(wrapped(hint, width, theme.muted_style()));
     if let Some(control) = &flow.applying {
-        let status = if *control == RoutingControl::Overview {
-            "Loading routing…"
-        } else {
-            "Applying routing change…"
+        let status = match control {
+            RoutingControl::Overview => "Loading routing…",
+            RoutingControl::RefreshQuotas { .. } | RoutingControl::RefreshStaleQuotas { .. } => {
+                "Refreshing quota…"
+            }
+            _ => "Applying routing change…",
         };
         lines.push(Line::raw(status));
+    } else if flow.bg_refreshing {
+        let status = if theme.is_dumb {
+            "Refreshing stale quotas..."
+        } else {
+            "Refreshing stale quotas…"
+        };
+        lines.push(Line::styled(status, theme.muted_style()));
     } else if let Some((message, warning)) = &flow.feedback {
         let style = if *warning {
             theme.accent_bold()
@@ -718,7 +798,7 @@ fn draw(frame: &mut Frame<'_>, app: &FileBackedApp) {
     let body = if let Page::Edit(edit) = page {
         edit_lines(edit, width, room)
     } else {
-        let details: Vec<_> = page_details(page, flow.overview.as_ref())
+        let details: Vec<_> = page_details_for_theme(page, flow.overview.as_ref(), theme.is_dumb)
             .iter()
             .flat_map(|detail| wrapped(detail, width, theme.muted_style()))
             .collect();

@@ -344,6 +344,9 @@ pub(crate) async fn run_account_add_custom(request: AccountAddCustom) -> Result<
         request.make_default,
     )
     .await?;
+    if secret.is_some() {
+        super::account::billing::best_effort_post_login_quota_probe(&account).await;
+    }
     println!(
         "Created custom endpoint account {} (driver={}, model={}).",
         display_identifier(&account),
@@ -558,6 +561,9 @@ pub(crate) async fn run_login_custom(profile_override: Option<&str>) -> Result<(
     let (account, model) =
         save_custom_endpoint(&endpoint, Some(&account), None, Some(&key), true).await?;
     super::login_providers::reload_selected_instance().await?;
+    if !key.trim().is_empty() {
+        super::account::billing::best_effort_post_login_quota_probe(&account).await;
+    }
     println!(
         "Connected {} (provider={}, model={}) and set as default profile.",
         display_identifier(&account),

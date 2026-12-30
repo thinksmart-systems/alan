@@ -143,6 +143,12 @@ pub(in crate::file_backed) fn build_rows(app: &FileBackedApp) -> Vec<Line<'stati
             budget.push(format!("{} cooling", routing.cooling));
         }
         rows.push(kv_row("quota", &budget.join(" · "), label_style));
+        let now_unix = super::quota_view::unix_now();
+        for (label, value) in
+            super::quota_view::status_panel_quota_rows(routing, now_unix, theme.is_dumb)
+        {
+            rows.push(kv_row(&label, &value, label_style));
+        }
         if let Some(provenance) = routing.provenance_line() {
             rows.push(kv_row("last generation", &provenance, label_style));
         }

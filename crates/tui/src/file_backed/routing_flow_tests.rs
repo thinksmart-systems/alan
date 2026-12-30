@@ -13,6 +13,7 @@ fn overview() -> RoutingOverview {
             model: Some("vendor/model".into()),
             models: vec!["vendor/model".into()],
             calibrated: false,
+            has_billing_key: false,
             quota: Some(
                 json!({"balance": {"kind": "reported", "amount": 12.34, "currency": "USD"}}),
             ),
@@ -414,6 +415,7 @@ fn pool_builder_supports_strategy_cross_model_candidate_reorder_edit_and_role_bi
         model: Some("claude-sonnet-5".into()),
         models: vec!["claude-sonnet-5".into()],
         calibrated: false,
+        has_billing_key: false,
         quota: None,
         cooldown: None,
     });
@@ -522,6 +524,7 @@ fn system1_page_offers_one_click_calibrated_first_fallback_pool_scheme_a() {
                 model: Some("vendor/model".into()),
                 models: vec!["vendor/model".into()],
                 calibrated: false,
+                has_billing_key: false,
                 quota: None,
                 cooldown: None,
             },
@@ -531,6 +534,7 @@ fn system1_page_offers_one_click_calibrated_first_fallback_pool_scheme_a() {
                 model: Some("jev-1.13.0".into()),
                 models: vec!["jev-1.13.0".into()],
                 calibrated: true,
+                has_billing_key: false,
                 quota: None,
                 cooldown: None,
             },
@@ -614,7 +618,8 @@ async fn routing_dispatch_ignores_stale_results_and_can_retry_host_errors() {
     });
     let mut tasks = RoutingTasks::new();
     dispatch(&mut app.routing_flow, &handler, &mut tasks);
-    let (generation, result) = tasks.join_next().await.unwrap().unwrap();
+    let (generation, is_bg, result) = tasks.join_next().await.unwrap().unwrap();
+    assert!(!is_bg);
     assert!(!app.routing_flow.apply(generation, result));
     assert_eq!(labels(&app), ["Retry"]);
     assert_eq!(
@@ -655,4 +660,273 @@ fn role_view_decodes_callable_model_slashes_and_explains_withheld_roles() {
     let system2_details =
         page_details(&flow.pages.last().unwrap().0, flow.overview.as_ref()).join("\n");
     assert!(system2_details.contains("withheld (unbound"));
+}
+
+#[test]
+fn slash_quota_triggers_non_blocking_swr_refresh_for_stale_active_accounts_and_skips_fresh() {
+    let now = quota_view::unix_now();
+
+    // 1. Stale active-probe account (`openrouter`, captured 300s ago) triggers non-blocking SWR.
+    let stale_overview = RoutingOverview {
+        accounts: vec![RoutingAccount {
+            id: "router".into(),
+            provider: "openrouter".into(),
+            model: Some("vendor/model".into()),
+            models: vec!["vendor/model".into()],
+            calibrated: false,
+            has_billing_key: false,
+            quota: Some(json!({
+                "captured_at_unix": now - 300,
+                "availability": "reported",
+                "source": "active_api",
+                "balance": {"kind": "reported", "amount": 10.0, "currency": "USD"}
+            })),
+            cooldown: None,
+        }],
+        ..Default::default()
+    };
+    let mut app = FileBackedApp::new("/agent/1".into());
+    app.routing_flow.available = true;
+    assert!(app.handle_command("/quota").is_none());
+    finish(&mut app, RoutingControl::Overview, stale_overview);
+
+    // Cached overview is visible immediately AND SWR background refresh is queued.
+    assert!(labels(&app)[0].contains("quota $10.00"));
+    assert!(app.routing_flow.bg_refreshing);
+    assert_eq!(
+        app.routing_flow.bg_request.take(),
+        Some(RoutingControl::RefreshStaleQuotas {
+            account: None,
+            stale_secs: SWR_STALE_SECS,
+        })
+    );
+
+    // Navigation remains completely responsive while SWR refresh is in flight.
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(app.routing_flow.pages.len(), 2);
+
+    // Background completion updates overview in place without popping the user's Account page.
+    let updated_overview = RoutingOverview {
+        accounts: vec![RoutingAccount {
+            id: "router".into(),
+            provider: "openrouter".into(),
+            model: Some("vendor/model".into()),
+            models: vec!["vendor/model".into()],
+            calibrated: false,
+            has_billing_key: false,
+            quota: Some(json!({
+                "captured_at_unix": now,
+                "availability": "reported",
+                "source": "active_api",
+                "balance": {"kind": "reported", "amount": 42.5, "currency": "USD"}
+            })),
+            cooldown: None,
+        }],
+        ..Default::default()
+    };
+    assert!(app.routing_flow.apply_bg(
+        app.routing_flow.bg_generation,
+        Ok(RoutingResult {
+            overview: updated_overview,
+            notice: None,
+        })
+    ));
+    assert!(!app.routing_flow.bg_refreshing);
+    assert_eq!(app.routing_flow.pages.len(), 2);
+    let details = page_details(
+        &app.routing_flow.pages.last().unwrap().0,
+        app.routing_flow.overview.as_ref(),
+    )
+    .join("\n");
+    assert!(details.contains("$42.50"), "{details}");
+
+    // Pressing 'r' on Account detail forces an immediate single-account probe.
+    key(&mut app, KeyCode::Char('r'));
+    assert_eq!(
+        app.routing_flow.request.take(),
+        Some(RoutingControl::RefreshQuotas {
+            account: Some("router".into())
+        })
+    );
+
+    // 2. Fresh active account (captured 10s ago) does NOT trigger SWR refresh.
+    let fresh_overview = RoutingOverview {
+        accounts: vec![RoutingAccount {
+            id: "router".into(),
+            provider: "openrouter".into(),
+            model: Some("vendor/model".into()),
+            models: vec!["vendor/model".into()],
+            calibrated: false,
+            has_billing_key: false,
+            quota: Some(json!({
+                "captured_at_unix": now - 10,
+                "availability": "reported",
+                "source": "active_api",
+                "balance": {"kind": "reported", "amount": 42.5, "currency": "USD"}
+            })),
+            cooldown: None,
+        }],
+        ..Default::default()
+    };
+    let mut fresh_app = FileBackedApp::new("/agent/1".into());
+    fresh_app.routing_flow.available = true;
+    fresh_app.handle_command("/quota");
+    finish(&mut fresh_app, RoutingControl::Overview, fresh_overview);
+    assert!(fresh_app.routing_flow.bg_request.is_none());
+    assert!(!fresh_app.routing_flow.bg_refreshing);
+
+    // 3. Well-known custom endpoints (Moonshot/SiliconFlow) without preset trigger SWR too.
+    let custom_overview = RoutingOverview {
+        accounts: vec![RoutingAccount {
+            id: "moonshot-main".into(),
+            provider: "openai_chat_completions_compatible".into(),
+            model: Some("moonshot-v1-8k".into()),
+            models: vec!["moonshot-v1-8k".into()],
+            calibrated: false,
+            has_billing_key: false,
+            quota: Some(json!({
+                "captured_at_unix": null,
+                "availability": "unknown",
+                "meta": {"console_url": "https://platform.moonshot.ai/console/account"}
+            })),
+            cooldown: None,
+        }],
+        ..Default::default()
+    };
+    let mut custom_app = FileBackedApp::new("/agent/1".into());
+    custom_app.routing_flow.available = true;
+    custom_app.handle_command("/quota");
+    finish(&mut custom_app, RoutingControl::Overview, custom_overview);
+    assert_eq!(
+        custom_app.routing_flow.bg_request.take(),
+        Some(RoutingControl::RefreshStaleQuotas {
+            account: None,
+            stale_secs: SWR_STALE_SECS,
+        })
+    );
+
+    // 4. Passive headers advancing `captured_at_unix` must not suppress SWR when `active_captured_at_unix` is stale.
+    let passive_masked_overview = RoutingOverview {
+        accounts: vec![RoutingAccount {
+            id: "router".into(),
+            provider: "openrouter".into(),
+            model: Some("vendor/model".into()),
+            models: vec!["vendor/model".into()],
+            calibrated: false,
+            has_billing_key: false,
+            quota: Some(json!({
+                "captured_at_unix": now - 5,
+                "active_captured_at_unix": now - 300,
+                "availability": "reported",
+                "source": "active_api",
+                "balance": {"kind": "reported", "amount": 42.5, "currency": "USD"}
+            })),
+            cooldown: None,
+        }],
+        ..Default::default()
+    };
+    let mut masked_app = FileBackedApp::new("/agent/1".into());
+    masked_app.routing_flow.available = true;
+    masked_app.handle_command("/quota");
+    finish(
+        &mut masked_app,
+        RoutingControl::Overview,
+        passive_masked_overview,
+    );
+    assert_eq!(
+        masked_app.routing_flow.bg_request.take(),
+        Some(RoutingControl::RefreshStaleQuotas {
+            account: None,
+            stale_secs: SWR_STALE_SECS,
+        })
+    );
+}
+
+#[test]
+fn quota_account_detail_renders_balances_windows_pace_spend_local_usage_and_console() {
+    let now = quota_view::unix_now();
+    let resets_5h = now + 2 * 3_600 + 14 * 60;
+    let account = RoutingAccount {
+        id: "openrouter-main".into(),
+        provider: "openrouter".into(),
+        model: Some("anthropic/claude-sonnet-4".into()),
+        models: vec!["anthropic/claude-sonnet-4".into()],
+        calibrated: false,
+        has_billing_key: true,
+        quota: Some(json!({
+            "preset": "openrouter",
+            "captured_at_unix": now - 120,
+            "availability": "reported",
+            "source": "active_api",
+            "balance": {"kind": "reported", "amount": 42.5, "currency": "USD"},
+            "balances": [
+                {"scope": "account", "currency": "USD", "remaining": 42.5, "limit": 100.0, "used": 57.5},
+                {"scope": "api_key", "currency": "USD", "remaining": 15.0, "limit": 20.0, "used": 5.0, "reset_period": "monthly"}
+            ],
+            "windows": [{
+                "id": "5h",
+                "label": "5-hour rolling",
+                "unit": "percent",
+                "limit": 100.0,
+                "used": 35.0,
+                "remaining": 65.0,
+                "window_secs": 18000,
+                "resets_at_unix": resets_5h,
+                "source": "active_api"
+            }],
+            "reported_spend": {"currency": "USD", "daily": 1.25, "weekly": 8.40, "monthly": 24.10},
+            "meta": {
+                "plan": "pro",
+                "is_available": true,
+                "console_url": "https://openrouter.ai/settings/credits",
+                "detail_code": "key_scope_only"
+            },
+            "local_usage": {
+                "updated_at_unix": now,
+                "today": {"requests": 12, "input_tokens": 48000, "output_tokens": 9200, "cached_tokens": 0, "known_cost_usd": 0.14},
+                "last_7d": {"requests": 94, "input_tokens": 390000, "output_tokens": 71000, "cached_tokens": 0},
+                "last_30d": {"requests": 310, "input_tokens": 1250000, "output_tokens": 230000, "cached_tokens": 0, "known_cost_usd": 3.85}
+            }
+        })),
+        cooldown: Some(json!({"active": false})),
+    };
+
+    let detail = quota_view::account_detail_lines(&account, now, false).join("\n");
+    for expected in [
+        "openrouter · plan pro",
+        "source live · updated 2m ago",
+        "Balance (account)  $42.50 USD",
+        "Balance (api_key)  $15.00 USD",
+        "resets monthly",
+        "5h (5-hour rolling)",
+        "65% left",
+        "pace ",
+        "resets in 2h 14m",
+        "Spend     today $1.25 · 7d $8.40 · 30d $24.10",
+        "Local     today 12 req / 57.2k tok ($0.14)",
+        "(Alan local)",
+        "API key scope only",
+        "https://openrouter.ai/settings/credits",
+        "read-only admin key configured",
+    ] {
+        assert!(
+            detail.contains(expected),
+            "missing `{expected}` in:\n{detail}"
+        );
+    }
+    assert!(
+        !detail.contains(&resets_5h.to_string()),
+        "raw Unix timestamp leaked into detail:\n{detail}"
+    );
+    assert!(
+        !detail.contains("7d 94 req / 461k tok ($0.00)"),
+        "must not fabricate $0.00 when known_cost_usd is None:\n{detail}"
+    );
+
+    let dumb_detail = quota_view::account_detail_lines(&account, now, true).join("\n");
+    assert!(
+        dumb_detail.is_ascii(),
+        "dumb detail must be pure ASCII:\n{dumb_detail}"
+    );
+    assert!(dumb_detail.contains("[#######---]"), "{dumb_detail}");
 }

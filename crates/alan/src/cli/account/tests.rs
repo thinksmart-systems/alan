@@ -283,3 +283,235 @@ fn account_credential_state_reports_none_for_no_auth_endpoints() {
         "unset"
     );
 }
+
+#[test]
+fn quota_relative_reset_and_freshness_never_emit_raw_unix_timestamps() {
+    let now = 1_767_080_000;
+    assert_eq!(quota_view::format_relative_reset(now - 5, now), "now");
+    assert_eq!(quota_view::format_relative_reset(now + 45, now), "in 45s");
+    assert_eq!(
+        quota_view::format_relative_reset(now + 2 * 60 + 15, now),
+        "in 2m 15s"
+    );
+    assert_eq!(
+        quota_view::format_relative_reset(now + 12 * 60 + 30, now),
+        "in 12m"
+    );
+    assert_eq!(
+        quota_view::format_relative_reset(now + 2 * 3_600 + 14 * 60, now),
+        "in 2h 14m"
+    );
+    assert_eq!(
+        quota_view::format_relative_reset(now + 4 * 86_400 + 3 * 3_600, now),
+        "in 4d 3h"
+    );
+
+    assert_eq!(quota_view::format_freshness(None, now), "not probed");
+    assert_eq!(quota_view::format_freshness(Some(0), now), "not probed");
+    assert_eq!(quota_view::format_freshness(Some(now - 2), now), "just now");
+    assert_eq!(quota_view::format_freshness(Some(now - 42), now), "42s ago");
+    assert_eq!(quota_view::format_freshness(Some(now - 125), now), "2m ago");
+    assert_eq!(
+        quota_view::format_freshness(Some(now - 7_200), now),
+        "2h ago"
+    );
+    assert_eq!(
+        quota_view::format_freshness(Some(now - 172_800), now),
+        "2d ago"
+    );
+}
+
+#[test]
+fn enrich_account_quota_overlays_local_usage_chatgpt_plan_and_console_before_first_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let auth_path = dir.path().join("auth.json");
+    std::fs::write(
+        &auth_path,
+        serde_json::json!({
+            "version": 2,
+            "chatgpt_accounts": {
+                "chatgpt-main": {
+                    "access_token": "SECRET_TOKEN_NEVER_EXPOSED",
+                    "plan_type": "plus",
+                    "email": "hidden@example.com"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let now = 1_781_524_800;
+    let mut ledger = alan_service_manager::UsageLedgerDoc::default();
+    ledger.record_entry_at("chatgpt-main", now - 60, 3, 12_000, 3_000, 1_000, None, now);
+
+    let mut chatgpt = profile(LlmProvider::Chatgpt);
+    chatgpt.credential_id = Some("chatgpt-main".into());
+
+    let enriched = quota_view::enrich_account_quota_json(
+        "chatgpt-main",
+        &chatgpt,
+        None,
+        &ledger,
+        Some(&auth_path),
+        now,
+    );
+    assert!(enriched["captured_at_unix"].is_null());
+    assert_eq!(enriched["availability"], "unknown");
+    assert_eq!(enriched["meta"]["plan"], "plus");
+    assert_eq!(
+        enriched["meta"]["console_url"],
+        "https://chatgpt.com/settings/usage"
+    );
+    assert_eq!(enriched["meta"]["detail_code"], "passive_headers_only");
+    assert_eq!(enriched["local_usage"]["today"]["requests"], 3);
+    assert!(
+        enriched["local_usage"]["today"]
+            .get("known_cost_usd")
+            .is_none()
+    );
+
+    // When all ledger buckets have aged out (> 30 days), stale cached local_usage is cleared.
+    let stale_cached = serde_json::json!({
+        "preset": "chatgpt",
+        "captured_at_unix": now - 60,
+        "availability": "unknown",
+        "windows": [],
+        "balance": {"kind": "unknown"},
+        "local_usage": {
+            "today": {"requests": 9, "input_tokens": 900, "output_tokens": 90, "cached_tokens": 0},
+            "last_7d": {"requests": 9, "input_tokens": 900, "output_tokens": 90, "cached_tokens": 0},
+            "last_30d": {"requests": 9, "input_tokens": 900, "output_tokens": 90, "cached_tokens": 0},
+            "updated_at_unix": now - 31 * 86_400
+        }
+    });
+    let cleared = quota_view::enrich_account_quota_json(
+        "chatgpt-main",
+        &chatgpt,
+        Some(&stale_cached),
+        &ledger,
+        Some(&auth_path),
+        now + 35 * 86_400,
+    );
+    assert!(
+        cleared.get("local_usage").is_none(),
+        "expired ledger buckets must clear stale cached local_usage: {cleared}"
+    );
+
+    let serialized = enriched.to_string();
+    assert!(!serialized.contains("SECRET_TOKEN_NEVER_EXPOSED"));
+    assert!(!serialized.contains("hidden@example.com"));
+
+    // Custom proxy on OpenAI profile withholds official OpenAI console URL.
+    let mut proxy_openai = profile(LlmProvider::OpenAiResponses);
+    proxy_openai
+        .settings
+        .insert("base_url".into(), "https://proxy.example.com/v1".into());
+    assert_eq!(quota_view::profile_console_url(&proxy_openai), None);
+
+    // Moonshot & SiliconFlow custom hosts resolve official billing console URLs strictly over HTTPS origin.
+    let mut moonshot = profile(LlmProvider::OpenAiChatCompletionsCompatible);
+    moonshot
+        .settings
+        .insert("base_url".into(), "https://api.moonshot.ai/v1".into());
+    assert_eq!(
+        quota_view::profile_console_url(&moonshot),
+        Some("https://platform.moonshot.ai/console/account")
+    );
+    for bad_url in [
+        "http://api.moonshot.ai/v1",
+        "https://api.moonshot.ai:8443/v1",
+        "http://api.anthropic.com/v1",
+        "https://api.anthropic.com:8443/v1",
+        "https://api.siliconflow.cn.evil.test/v1",
+    ] {
+        let mut bad = profile(LlmProvider::OpenAiChatCompletionsCompatible);
+        bad.settings.insert("base_url".into(), bad_url.into());
+        assert_eq!(
+            quota_view::profile_console_url(&bad),
+            None,
+            "non-canonical origin must not map to official console URL: {bad_url}"
+        );
+    }
+}
+
+#[test]
+fn cli_filters_expired_passive_windows_and_explains_workplace_chatgpt_limit() {
+    let now = 1_781_524_800;
+    let snap = serde_json::json!({
+        "availability": "reported",
+        "source": "passive_headers",
+        "balance": {"kind": "unknown"},
+        "windows": [
+            {"id": "requests", "unit": "requests", "remaining": 0.0, "resets_at_unix": now - 30, "source": "passive_headers"},
+            {"id": "5h", "unit": "percent", "remaining": 80.0, "resets_at_unix": now - 30, "source": "active_api"}
+        ],
+        "meta": {"detail_code": "subscription_sharing_workplace_individual_usage_limit_exceeded"}
+    });
+    let list = quota_view::quota_list_fields_at(Some(&snap), now);
+    assert!(!list.contains("requests 0"), "{list}");
+    assert!(list.contains("5h 80 percent"), "{list}");
+
+    let detail =
+        quota_view::format_quota_detail_lines("chatgpt-work", None, Some(&snap), None, now)
+            .join("\n");
+    assert!(!detail.contains("window requests"), "{detail}");
+    assert!(detail.contains("window 5h"), "{detail}");
+    assert!(
+        detail.contains("ChatGPT subscription usage limit reached"),
+        "{detail}"
+    );
+}
+
+#[test]
+fn quota_detail_lines_render_multi_currency_windows_spend_local_usage_and_relative_resets() {
+    let now = 1_781_524_800;
+    let resets = now + 2 * 3_600 + 14 * 60;
+    let mut ds = profile(LlmProvider::OpenAiChatCompletionsCompatible);
+    ds.settings.insert("preset".into(), "deepseek".into());
+    let snap = serde_json::json!({
+        "preset": "deepseek",
+        "captured_at_unix": now - 120,
+        "availability": "reported",
+        "source": "active_api",
+        "balance": {"kind": "reported", "amount": 110.0, "currency": "CNY"},
+        "balances": [
+            {"scope": "account", "currency": "CNY", "remaining": 110.0, "granted": 10.0, "topped_up": 100.0},
+            {"scope": "account", "currency": "USD", "remaining": 5.0, "granted": 0.0, "topped_up": 5.0}
+        ],
+        "windows": [
+            {"id": "5h", "label": "5-hour rolling", "unit": "percent", "limit": 100.0, "used": 32.0, "remaining": 68.0, "resets_at_unix": resets, "source": "active_api"}
+        ],
+        "reported_spend": {"currency": "USD", "daily": 1.25, "weekly": 8.40, "monthly": 24.10},
+        "meta": {"plan": "pro", "is_available": true, "console_url": "https://platform.deepseek.com/usage"},
+        "local_usage": {
+            "updated_at_unix": now,
+            "today": {"requests": 5, "input_tokens": 10000, "output_tokens": 2000, "cached_tokens": 0, "known_cost_usd": 0.08},
+            "last_7d": {"requests": 20, "input_tokens": 40000, "output_tokens": 8000, "cached_tokens": 0},
+            "last_30d": {"requests": 80, "input_tokens": 160000, "output_tokens": 32000, "cached_tokens": 0, "known_cost_usd": 0.90}
+        }
+    });
+
+    let rendered =
+        quota_view::format_quota_detail_lines("ds-main", Some(&ds), Some(&snap), None, now)
+            .join("\n");
+    for expected in [
+        "ds-main: quota reported [deepseek · plan=pro] | source=live | updated=2m ago",
+        "balance: ¥110.00 CNY",
+        "balance (account): remaining=¥110.00 CNY, granted=¥10.00 CNY, topped_up=¥100.00 CNY",
+        "balance (account): remaining=$5.00 USD",
+        "window 5h (5-hour rolling): remaining=68 used=32 limit=100 unit=percent reset=in 2h 14m source=live",
+        "reported_spend: daily=$1.25 USD, weekly=$8.40 USD, monthly=$24.10 USD",
+        "local_usage (local): today=5 req / 12.0k tok ($0.08) | 7d=20 req / 48.0k tok | 30d=80 req / 192k tok ($0.90)",
+        "console: https://platform.deepseek.com/usage",
+    ] {
+        assert!(
+            rendered.contains(expected),
+            "missing `{expected}` in:\n{rendered}"
+        );
+    }
+    assert!(
+        !rendered.contains(&resets.to_string()),
+        "raw Unix timestamp must never appear in CLI output:\n{rendered}"
+    );
+}

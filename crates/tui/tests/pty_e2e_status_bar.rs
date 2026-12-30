@@ -292,6 +292,7 @@ async fn run_status_bar_child(dumb: bool, quota: serde_json::Value) -> Result<()
                             model: Some("gpt-5.4".into()),
                             models: vec!["gpt-5.4".into()],
                             calibrated: false,
+                            has_billing_key: false,
                             quota: Some(account_quota),
                             cooldown: None,
                         }],
