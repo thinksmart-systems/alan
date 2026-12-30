@@ -33,7 +33,7 @@ async fn foreground_instances_have_independent_lifetimes() {
 }
 
 #[test]
-fn product_root_agent_has_all_seven_builtin_tools() {
+fn product_root_agent_has_all_builtin_tools() {
     let tools = product_tool_registry(Arc::new(Config::default()));
     let names = tools
         .list_tools()
@@ -51,6 +51,7 @@ fn product_root_agent_has_all_seven_builtin_tools() {
         "write_file",
     ]
     .into_iter()
+    .chain(cfg!(feature = "codemode").then_some("codemode"))
     .map(str::to_string)
     .collect();
     assert_eq!(names, expected);
