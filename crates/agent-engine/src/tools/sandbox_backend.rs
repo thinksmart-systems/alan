@@ -28,11 +28,15 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+#[cfg(target_os = "linux")]
+pub use landlock_rules::apply_codemode_worker_landlock;
 pub(crate) use landlock_rules::collect_reified_secret_masks;
+#[cfg(target_os = "linux")]
+use landlock_rules::landlock_supports_codemode_confinement;
 #[cfg(target_os = "linux")]
 pub(crate) use landlock_rules::plan_landlock_fs;
 pub use landlock_rules::{LandlockFsPlan, MAX_LAYER2_SCAN_ENTRIES, plan_landlock_fs_anchored};
-pub use seatbelt::seatbelt_profile;
+pub use seatbelt::{codemode_worker_seatbelt_profile, seatbelt_profile};
 pub(crate) use seatbelt::{
     read_denylist_excluding_writable_roots, seatbelt_host_mount_exclusions,
     seatbelt_layer2_secret_read_denies, seatbelt_profile_for_loopback_proxy, seatbelt_read_only,
@@ -942,6 +946,22 @@ fn landlock_supports_network() -> bool {
 #[cfg(not(target_os = "linux"))]
 fn landlock_supports_network() -> bool {
     false
+}
+
+/// Whether zero-authority OS confinement is available for `codemode` worker subprocesses.
+pub fn codemode_confinement_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        seatbelt_available()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        landlock_available() && landlock_supports_codemode_confinement()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
 }
 
 #[cfg(test)]

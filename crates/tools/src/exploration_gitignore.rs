@@ -164,7 +164,7 @@ impl GitignoreMatcher {
     }
 }
 
-pub(super) fn normalize_slashes(path: &Path) -> String {
+pub(crate) fn normalize_slashes(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
@@ -225,7 +225,7 @@ fn trim_unescaped_trailing_spaces(mut s: &str) -> &str {
 
 /// Compile a glob pattern (supporting `*`, `**`, `?`, `[abc]`, `{a,b}`) into a
 /// full-string anchored `Regex`.
-pub(super) fn compile_glob_regex(pattern: &str) -> Result<Regex> {
+pub(crate) fn compile_glob_regex(pattern: &str) -> Result<Regex> {
     let variants = expand_braces(pattern);
     let mut parts = Vec::with_capacity(variants.len());
     for variant in variants {

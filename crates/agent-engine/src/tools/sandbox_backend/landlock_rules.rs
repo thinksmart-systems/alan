@@ -776,6 +776,54 @@ fn scan_limit_error(max_scan_entries: usize) -> io::Error {
     ))
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn landlock_supports_codemode_confinement() -> bool {
+    use landlock::{
+        ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, Ruleset, RulesetAttr,
+    };
+
+    Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .handle_access(AccessFs::from_all(ABI::V4))
+        .and_then(|ruleset| ruleset.handle_access(AccessNet::from_all(ABI::V4)))
+        .and_then(|ruleset| ruleset.create())
+        .is_ok()
+}
+
+/// Apply a fail-closed zero-authority Landlock ruleset (zero filesystem rules, all TCP denied).
+///
+/// Requires at least Landlock ABI v4 (`AccessFs` + `AccessNet` TCP bind/connect denial) as a hard
+/// requirement, while best-effort handling newer filesystem rights (`ABI::V5` `IOCTL_DEV`).
+#[cfg(target_os = "linux")]
+pub fn apply_codemode_worker_landlock() -> io::Result<()> {
+    use landlock::{
+        ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, Ruleset, RulesetAttr,
+        RulesetStatus,
+    };
+
+    let to_io = |err| io::Error::other(format!("codemode landlock enforcement failed: {err}"));
+    let status = Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .handle_access(AccessFs::from_all(ABI::V4))
+        .map_err(to_io)?
+        .handle_access(AccessNet::from_all(ABI::V4))
+        .map_err(to_io)?
+        .set_compatibility(CompatLevel::BestEffort)
+        .handle_access(AccessFs::from_all(ABI::V5))
+        .map_err(to_io)?
+        .set_compatibility(CompatLevel::HardRequirement)
+        .create()
+        .map_err(to_io)?
+        .restrict_self()
+        .map_err(to_io)?;
+    if matches!(status.ruleset, RulesetStatus::NotEnforced) {
+        return Err(io::Error::other(
+            "codemode landlock enforcement failed: ruleset not enforced by kernel",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "landlock_rules_tests.rs"]
 mod tests;

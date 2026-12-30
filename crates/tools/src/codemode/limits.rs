@@ -1,0 +1,328 @@
+//! Resource limits and stable error codes for read-only `aP` codemode.
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+use super::protocol::WorkerLimits;
+
+/// Resource limits and hard ceilings governing a single `codemode` execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodemodeLimits {
+    /// QuickJS heap limit in bytes.
+    pub memory_bytes: usize,
+    /// QuickJS call stack limit in bytes.
+    pub stack_bytes: usize,
+    /// Default execution timeout in milliseconds when omitted by the caller.
+    pub timeout_ms: u64,
+    /// Hard Host ceiling for per-call `timeout_ms` overrides.
+    pub max_timeout_ms: u64,
+    /// Default serialized output limit in bytes when omitted by the caller.
+    pub max_output_bytes: usize,
+    /// Hard Host ceiling for per-call `max_output_bytes` overrides.
+    pub max_output_bytes_ceiling: usize,
+    /// Maximum cumulative bytes accepted across `alan.log(...)` entries.
+    pub max_log_bytes: usize,
+    /// Maximum cumulative `aP` broker calls per script invocation.
+    pub max_calls: usize,
+    /// Maximum concurrently executing `aP` broker calls.
+    pub max_concurrent_calls: usize,
+    /// Maximum cumulative bytes read across all `aP` reads/greps in one run.
+    pub max_total_read_bytes: usize,
+    /// Maximum bytes read from a single file in one operation.
+    pub max_per_file_bytes: usize,
+    /// Maximum NDJSON wire frame size between Host and worker.
+    pub max_frame_bytes: usize,
+}
+
+impl CodemodeLimits {
+    /// Default QuickJS heap limit (32 MiB).
+    pub const DEFAULT_MEMORY_BYTES: usize = 32 * 1024 * 1024;
+    /// Minimum QuickJS heap limit (4 MiB).
+    pub const MIN_MEMORY_BYTES: usize = 4 * 1024 * 1024;
+    /// Hard ceiling for QuickJS heap limit (64 MiB).
+    pub const MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+    /// Default QuickJS call stack limit (1 MiB).
+    pub const DEFAULT_STACK_BYTES: usize = 1024 * 1024;
+    /// Default wall/CPU timeout (10 seconds).
+    pub const DEFAULT_TIMEOUT_MS: u64 = 10_000;
+    /// Minimum allowed per-call timeout (500 ms).
+    pub const MIN_TIMEOUT_MS: u64 = 500;
+    /// Hard ceiling for per-call timeout (30 seconds).
+    pub const MAX_TIMEOUT_MS: u64 = 30_000;
+    /// Default serialized return value ceiling (16 KiB).
+    pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 16_384;
+    /// Minimum allowed per-call output cap (1 KiB).
+    pub const MIN_MAX_OUTPUT_BYTES: usize = 1_024;
+    /// Hard ceiling for per-call output cap (64 KiB).
+    pub const MAX_OUTPUT_BYTES_CEILING: usize = 65_536;
+    /// Default cumulative `alan.log` byte cap (8 KiB).
+    pub const DEFAULT_MAX_LOG_BYTES: usize = 8_192;
+    /// Default maximum `aP` broker calls per run.
+    pub const DEFAULT_MAX_CALLS: usize = 64;
+    /// Default maximum concurrent in-flight `aP` calls.
+    pub const DEFAULT_MAX_CONCURRENT_CALLS: usize = 8;
+    /// Default cumulative bytes read across one run (16 MiB).
+    pub const DEFAULT_MAX_TOTAL_READ_BYTES: usize = 16 * 1024 * 1024;
+    /// Default per-file read limit (2 MiB).
+    pub const DEFAULT_MAX_PER_FILE_BYTES: usize = 2 * 1024 * 1024;
+    /// Default maximum NDJSON wire frame size (4 MiB).
+    pub const DEFAULT_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+    /// Maximum accepted source length for `code` (256 KiB).
+    pub const MAX_CODE_BYTES: usize = 256 * 1024;
+
+    /// Apply per-call overrides strictly as narrowing-only bounds within Host ceilings.
+    pub fn apply_call_overrides(
+        &self,
+        requested_timeout_ms: Option<u64>,
+        requested_max_output_bytes: Option<usize>,
+    ) -> Self {
+        let timeout_ceiling = self
+            .max_timeout_ms
+            .clamp(Self::MIN_TIMEOUT_MS, Self::MAX_TIMEOUT_MS);
+        let default_timeout = self.timeout_ms.clamp(Self::MIN_TIMEOUT_MS, timeout_ceiling);
+        let timeout_ms = requested_timeout_ms.map_or(default_timeout, |req| {
+            req.clamp(Self::MIN_TIMEOUT_MS, timeout_ceiling)
+        });
+
+        let output_ceiling = self
+            .max_output_bytes_ceiling
+            .clamp(Self::MIN_MAX_OUTPUT_BYTES, Self::MAX_OUTPUT_BYTES_CEILING);
+        let default_output = self
+            .max_output_bytes
+            .clamp(Self::MIN_MAX_OUTPUT_BYTES, output_ceiling);
+        let max_output_bytes = requested_max_output_bytes.map_or(default_output, |req| {
+            req.clamp(Self::MIN_MAX_OUTPUT_BYTES, output_ceiling)
+        });
+
+        let memory_bytes = self
+            .memory_bytes
+            .clamp(Self::MIN_MEMORY_BYTES, Self::MAX_MEMORY_BYTES);
+        let stack_bytes = self.stack_bytes.clamp(64 * 1024, Self::DEFAULT_STACK_BYTES);
+        let max_concurrent_calls = self.max_concurrent_calls.max(1);
+        let max_frame_bytes = self.max_frame_bytes.max(64 * 1024);
+
+        Self {
+            memory_bytes,
+            stack_bytes,
+            timeout_ms,
+            max_timeout_ms: timeout_ceiling,
+            max_output_bytes,
+            max_output_bytes_ceiling: output_ceiling,
+            max_log_bytes: self.max_log_bytes,
+            max_calls: self.max_calls,
+            max_concurrent_calls,
+            max_total_read_bytes: self.max_total_read_bytes,
+            max_per_file_bytes: self.max_per_file_bytes,
+            max_frame_bytes,
+        }
+    }
+
+    /// Project limits into the subset sent to the worker in the `Init` frame.
+    pub(crate) const fn to_worker_limits(self) -> WorkerLimits {
+        WorkerLimits {
+            memory_bytes: self.memory_bytes,
+            stack_bytes: self.stack_bytes,
+            cpu_ms: self.timeout_ms,
+            max_log_bytes: self.max_log_bytes,
+            max_output_bytes: self.max_output_bytes,
+            max_frame_bytes: self.max_frame_bytes,
+        }
+    }
+}
+
+impl Default for CodemodeLimits {
+    fn default() -> Self {
+        Self {
+            memory_bytes: Self::DEFAULT_MEMORY_BYTES,
+            stack_bytes: Self::DEFAULT_STACK_BYTES,
+            timeout_ms: Self::DEFAULT_TIMEOUT_MS,
+            max_timeout_ms: Self::MAX_TIMEOUT_MS,
+            max_output_bytes: Self::DEFAULT_MAX_OUTPUT_BYTES,
+            max_output_bytes_ceiling: Self::MAX_OUTPUT_BYTES_CEILING,
+            max_log_bytes: Self::DEFAULT_MAX_LOG_BYTES,
+            max_calls: Self::DEFAULT_MAX_CALLS,
+            max_concurrent_calls: Self::DEFAULT_MAX_CONCURRENT_CALLS,
+            max_total_read_bytes: Self::DEFAULT_MAX_TOTAL_READ_BYTES,
+            max_per_file_bytes: Self::DEFAULT_MAX_PER_FILE_BYTES,
+            max_frame_bytes: Self::DEFAULT_MAX_FRAME_BYTES,
+        }
+    }
+}
+
+/// Stable machine-readable error codes emitted by `codemode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CodemodeErrorCode {
+    /// Tool arguments failed schema or semantic validation.
+    #[serde(rename = "CODEMODE_INVALID_ARGS")]
+    InvalidArgs,
+    /// Required OS confinement backend could not be activated for the worker.
+    #[serde(rename = "CODEMODE_SANDBOX_UNAVAILABLE")]
+    SandboxUnavailable,
+    /// Script exceeded its wall/CPU timeout and the worker was terminated.
+    #[serde(rename = "CODEMODE_TIMEOUT")]
+    Timeout,
+    /// Execution was cancelled by the caller or turn cancellation token.
+    #[serde(rename = "CODEMODE_CANCELLED")]
+    Cancelled,
+    /// Script exhausted the worker's QuickJS heap memory ceiling.
+    #[serde(rename = "CODEMODE_MEMORY_LIMIT")]
+    MemoryLimit,
+    /// Script exceeded the maximum number of `aP` broker calls per run.
+    #[serde(rename = "CODEMODE_CALL_LIMIT")]
+    CallLimit,
+    /// Script exceeded per-file or cumulative `aP` byte read limits.
+    #[serde(rename = "CODEMODE_READ_LIMIT")]
+    ReadLimit,
+    /// Script failed to parse as valid strict async JavaScript.
+    #[serde(rename = "CODEMODE_JS_SYNTAX_ERROR")]
+    JsSyntaxError,
+    /// Script threw an uncaught JavaScript runtime exception.
+    #[serde(rename = "CODEMODE_JS_RUNTIME_ERROR")]
+    JsRuntimeError,
+    /// Worker subprocess crashed or closed its protocol pipe unexpectedly.
+    #[serde(rename = "CODEMODE_WORKER_CRASHED")]
+    WorkerCrashed,
+    /// Path escaped root, referenced an unmounted/inaccessible path, or targeted a stream/clone node.
+    #[serde(rename = "CODEMODE_PATH_DENIED")]
+    PathDenied,
+}
+
+const ALL_ERROR_CODES: &[CodemodeErrorCode] = &[
+    CodemodeErrorCode::InvalidArgs,
+    CodemodeErrorCode::SandboxUnavailable,
+    CodemodeErrorCode::Timeout,
+    CodemodeErrorCode::Cancelled,
+    CodemodeErrorCode::MemoryLimit,
+    CodemodeErrorCode::CallLimit,
+    CodemodeErrorCode::ReadLimit,
+    CodemodeErrorCode::JsSyntaxError,
+    CodemodeErrorCode::JsRuntimeError,
+    CodemodeErrorCode::WorkerCrashed,
+    CodemodeErrorCode::PathDenied,
+];
+
+impl CodemodeErrorCode {
+    /// Canonical string representation matching the wire and OpenSpec catalog.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::InvalidArgs => "CODEMODE_INVALID_ARGS",
+            Self::SandboxUnavailable => "CODEMODE_SANDBOX_UNAVAILABLE",
+            Self::Timeout => "CODEMODE_TIMEOUT",
+            Self::Cancelled => "CODEMODE_CANCELLED",
+            Self::MemoryLimit => "CODEMODE_MEMORY_LIMIT",
+            Self::CallLimit => "CODEMODE_CALL_LIMIT",
+            Self::ReadLimit => "CODEMODE_READ_LIMIT",
+            Self::JsSyntaxError => "CODEMODE_JS_SYNTAX_ERROR",
+            Self::JsRuntimeError => "CODEMODE_JS_RUNTIME_ERROR",
+            Self::WorkerCrashed => "CODEMODE_WORKER_CRASHED",
+            Self::PathDenied => "CODEMODE_PATH_DENIED",
+        }
+    }
+
+    /// Parse a canonical error code string.
+    pub fn from_code_str(code: &str) -> Option<Self> {
+        ALL_ERROR_CODES
+            .iter()
+            .copied()
+            .find(|variant| variant.as_str() == code)
+    }
+
+    /// Complete catalog of stable codemode error codes.
+    pub const fn all() -> &'static [Self] {
+        ALL_ERROR_CODES
+    }
+
+    /// Actionable remediation hint paired with the error code, when applicable.
+    pub const fn remediation(&self) -> Option<&'static str> {
+        match self {
+            Self::InvalidArgs => Some(
+                "Provide a non-empty `code` string and valid optional `cwd`, `timeout_ms` (500..=30000), and `max_output_bytes` (1024..=65536) parameters.",
+            ),
+            Self::SandboxUnavailable => Some(
+                "OS confinement for the codemode worker is unavailable on this host. Use `read_file`/`list_dir`/`glob`/`grep`, or run on a supported macOS Seatbelt or Linux Landlock kernel.",
+            ),
+            Self::Timeout => Some(
+                "Reduce work inside the script, avoid tight loops, or increase `timeout_ms` up to 30000.",
+            ),
+            Self::Cancelled => None,
+            Self::MemoryLimit => Some(
+                "Reduce in-memory allocations, read smaller file slices with `maxBytes`, and return compact summaries.",
+            ),
+            Self::CallLimit => Some(
+                "Batch reads or narrow `glob`/`grep` patterns to stay within the per-script `aP` call limit.",
+            ),
+            Self::ReadLimit => Some(
+                "Use `alan.ns.grep`, `alan.ns.glob`, or `alan.ns.read(path, { offset, maxBytes })` to stay within the read byte budget.",
+            ),
+            Self::JsSyntaxError => Some(
+                "Fix the JavaScript syntax error in `code` and retry. Note that `code` executes as the body of an async function.",
+            ),
+            Self::JsRuntimeError => Some(
+                "Inspect the JavaScript runtime error message and verify target paths with `alan.ns.list` or `alan.ns.stat`.",
+            ),
+            Self::WorkerCrashed => Some(
+                "Retry with a smaller script or fall back to `read_file`/`list_dir`/`glob`/`grep`.",
+            ),
+            Self::PathDenied => Some(
+                "Verify the path exists inside mounted namespaces, avoids `..` escapes, and does not target a stream or clone control file.",
+            ),
+        }
+    }
+}
+
+impl fmt::Display for CodemodeErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overrides_only_narrow_within_host_ceilings() {
+        let defaults = CodemodeLimits::default();
+        let widened = defaults.apply_call_overrides(Some(120_000), Some(1_000_000));
+        assert_eq!(widened.timeout_ms, CodemodeLimits::MAX_TIMEOUT_MS);
+        assert_eq!(
+            widened.max_output_bytes,
+            CodemodeLimits::MAX_OUTPUT_BYTES_CEILING
+        );
+
+        let too_small = defaults.apply_call_overrides(Some(1), Some(10));
+        assert_eq!(too_small.timeout_ms, CodemodeLimits::MIN_TIMEOUT_MS);
+        assert_eq!(
+            too_small.max_output_bytes,
+            CodemodeLimits::MIN_MAX_OUTPUT_BYTES
+        );
+
+        let tight_host = CodemodeLimits {
+            timeout_ms: 2_000,
+            max_timeout_ms: 3_000,
+            max_output_bytes: 2_048,
+            max_output_bytes_ceiling: 4_096,
+            memory_bytes: 512 * 1024 * 1024,
+            ..CodemodeLimits::default()
+        };
+        let resolved = tight_host.apply_call_overrides(Some(20_000), Some(32_768));
+        assert_eq!(resolved.timeout_ms, 3_000);
+        assert_eq!(resolved.max_output_bytes, 4_096);
+        assert_eq!(resolved.memory_bytes, CodemodeLimits::MAX_MEMORY_BYTES);
+    }
+
+    #[test]
+    fn error_code_catalog_round_trips_and_matches_serde() {
+        assert_eq!(CodemodeErrorCode::all().len(), 11);
+        for &code in CodemodeErrorCode::all() {
+            let text = code.as_str();
+            assert!(text.starts_with("CODEMODE_"));
+            assert_eq!(CodemodeErrorCode::from_code_str(text), Some(code));
+            let serialized = serde_json::to_string(&code).expect("serialize code");
+            assert_eq!(serialized, format!("\"{text}\""));
+            let round_trip: CodemodeErrorCode =
+                serde_json::from_str(&serialized).expect("deserialize code");
+            assert_eq!(round_trip, code);
+        }
+    }
+}

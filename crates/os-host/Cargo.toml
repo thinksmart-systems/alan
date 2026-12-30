@@ -11,7 +11,7 @@ name = "alan-os-host"
 path = "src/bin/alan-os-host.rs"
 
 [features]
-default = ["all-providers", "tree-sitter-sandbox"]
+default = ["all-providers", "tree-sitter-sandbox", "codemode"]
 all-providers = [
     "provider-openai",
     "provider-vertex",
@@ -23,6 +23,7 @@ provider-vertex = ["alan-llm/provider-vertex"]
 provider-openrouter = ["alan-llm/provider-openrouter"]
 provider-anthropic-adapter = ["alan-llm/provider-anthropic-adapter"]
 tree-sitter-sandbox = ["alan-agent-engine/tree-sitter-sandbox"]
+codemode = ["alan-tools/codemode"]
 test-utils = []
 
 [dependencies]

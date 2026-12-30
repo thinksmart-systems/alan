@@ -1,0 +1,306 @@
+//! Read-only `aP` codemode tool (`codemode`).
+//!
+//! Runs model-authored async JavaScript inside an ephemeral, zero-authority,
+//! OS-confined QuickJS worker subprocess (`quickjs-jit`, interpreter-only) that
+//! communicates solely with the Host `aP` broker over framed `stdin`/`stdout`.
+
+mod broker;
+mod limits;
+mod ops;
+mod protocol;
+mod sandbox;
+mod worker;
+
+pub use limits::{CodemodeErrorCode, CodemodeLimits};
+pub use sandbox::WORKER_SUBCOMMAND_ARG;
+pub use worker::{maybe_run_worker, run_worker_stdio};
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use alan_agent_engine::tools::{Tool, ToolContext, ToolResult};
+use alan_agent_protocol::ToolCapability;
+use anyhow::Result;
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+use crate::namespace_fs::resolve_namespace_path;
+use broker::{finalize_error_envelope, run_codemode};
+use sandbox::WorkerLaunch;
+
+/// `codemode` — execute read-only async JavaScript over the Process `aP` namespace.
+#[derive(Debug, Clone, Default)]
+pub struct CodemodeTool {
+    worker_launch: Option<WorkerLaunch>,
+    limits: CodemodeLimits,
+}
+
+impl CodemodeTool {
+    /// Construct a `codemode` tool using the current `alan` executable as the worker.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Construct a `codemode` tool targeting an explicit worker executable
+    /// (such as `CARGO_BIN_EXE_alan-codemode-worker` in integration tests).
+    pub fn with_worker_executable(worker_executable: PathBuf) -> Self {
+        Self {
+            worker_launch: Some(WorkerLaunch::custom_executable(worker_executable)),
+            limits: CodemodeLimits::default(),
+        }
+    }
+
+    /// Construct a `codemode` tool targeting an explicit worker executable and leading arguments
+    /// (such as `CARGO_BIN_EXE_alan` with `vec![WORKER_SUBCOMMAND_ARG.into()]`).
+    pub fn with_worker_command(executable: PathBuf, extra_args: Vec<String>) -> Self {
+        Self {
+            worker_launch: Some(WorkerLaunch::custom_command(executable, extra_args)),
+            limits: CodemodeLimits::default(),
+        }
+    }
+
+    /// Override the Host resource ceilings for this tool instance.
+    pub fn with_limits(mut self, limits: CodemodeLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Execute `codemode` with an explicit [`CancellationToken`].
+    pub async fn execute_with_cancel(
+        &self,
+        args: Value,
+        ctx: &ToolContext,
+        cancel: CancellationToken,
+    ) -> Result<Value> {
+        let start = Instant::now();
+        let parsed = match parse_codemode_args(&args, &self.limits) {
+            Ok(parsed) => parsed,
+            Err((error_code, message)) => {
+                return Ok(finalize_error_envelope(
+                    ctx,
+                    error_code,
+                    message,
+                    Vec::new(),
+                    start,
+                    0,
+                    0,
+                ));
+            }
+        };
+
+        let initial_cwd = match resolve_namespace_path(&ctx.namespace_cwd, parsed.cwd.as_deref()) {
+            Ok(path) => path,
+            Err(err) => {
+                return Ok(finalize_error_envelope(
+                    ctx,
+                    CodemodeErrorCode::PathDenied,
+                    err.to_string(),
+                    Vec::new(),
+                    start,
+                    0,
+                    0,
+                ));
+            }
+        };
+
+        let launch = match &self.worker_launch {
+            Some(launch) => launch.clone(),
+            None => match WorkerLaunch::current_exe_default() {
+                Ok(launch) => launch,
+                Err(sandbox::SpawnError::SandboxUnavailable(message)) => {
+                    return Ok(finalize_error_envelope(
+                        ctx,
+                        CodemodeErrorCode::SandboxUnavailable,
+                        message,
+                        Vec::new(),
+                        start,
+                        0,
+                        0,
+                    ));
+                }
+                Err(sandbox::SpawnError::LaunchFailed(message)) => {
+                    return Ok(finalize_error_envelope(
+                        ctx,
+                        CodemodeErrorCode::WorkerCrashed,
+                        message,
+                        Vec::new(),
+                        start,
+                        0,
+                        0,
+                    ));
+                }
+            },
+        };
+
+        run_codemode(
+            parsed.code,
+            initial_cwd,
+            parsed.limits,
+            ctx,
+            &launch,
+            cancel,
+        )
+        .await
+    }
+}
+
+struct ParsedCodemodeArgs {
+    code: String,
+    cwd: Option<String>,
+    limits: CodemodeLimits,
+}
+
+fn parse_codemode_args(
+    args: &Value,
+    host_limits: &CodemodeLimits,
+) -> std::result::Result<ParsedCodemodeArgs, (CodemodeErrorCode, String)> {
+    let Some(obj) = args.as_object() else {
+        return Err((
+            CodemodeErrorCode::InvalidArgs,
+            "codemode arguments must be a JSON object".to_string(),
+        ));
+    };
+
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "code" | "cwd" | "timeout_ms" | "max_output_bytes"
+        ) {
+            return Err((
+                CodemodeErrorCode::InvalidArgs,
+                format!("unexpected codemode argument `{key}`"),
+            ));
+        }
+    }
+
+    let code = obj
+        .get("code")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            (
+                CodemodeErrorCode::InvalidArgs,
+                "codemode requires a non-empty string `code`".to_string(),
+            )
+        })?;
+    if code.len() > CodemodeLimits::MAX_CODE_BYTES {
+        return Err((
+            CodemodeErrorCode::InvalidArgs,
+            format!(
+                "codemode `code` exceeds {} byte source limit",
+                CodemodeLimits::MAX_CODE_BYTES
+            ),
+        ));
+    }
+    if code.contains('\0') {
+        return Err((
+            CodemodeErrorCode::InvalidArgs,
+            "codemode `code` must not contain NUL bytes".to_string(),
+        ));
+    }
+
+    let cwd = match obj.get("cwd") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => {
+            return Err((
+                CodemodeErrorCode::InvalidArgs,
+                "codemode `cwd` must be a string".to_string(),
+            ));
+        }
+    };
+
+    let requested_timeout_ms = match obj.get("timeout_ms") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().ok_or_else(|| {
+            (
+                CodemodeErrorCode::InvalidArgs,
+                "codemode `timeout_ms` must be a non-negative integer".to_string(),
+            )
+        })?),
+    };
+
+    let requested_max_output_bytes = match obj.get("max_output_bytes") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let raw = v.as_u64().ok_or_else(|| {
+                (
+                    CodemodeErrorCode::InvalidArgs,
+                    "codemode `max_output_bytes` must be a non-negative integer".to_string(),
+                )
+            })?;
+            let bytes = usize::try_from(raw).unwrap_or(usize::MAX);
+            Some(bytes)
+        }
+    };
+
+    let limits = host_limits.apply_call_overrides(requested_timeout_ms, requested_max_output_bytes);
+    Ok(ParsedCodemodeArgs {
+        code: code.to_string(),
+        cwd,
+        limits,
+    })
+}
+
+impl Tool for CodemodeTool {
+    fn name(&self) -> &str {
+        "codemode"
+    }
+
+    fn description(&self) -> &str {
+        "Execute a read-only async JavaScript snippet inside an isolated, OS-confined QuickJS worker with access only to the Process `aP` namespace (`alan.ns`). Use this to explore multiple `/mnt/*` trees, read/parse JSON or text files, and filter or aggregate data in a single turn without dumping intermediate files onto the Tape. `code` runs as the body of an `async () => { ... }` function and must `return` a JSON-serializable value. Read-only API: `alan.ns.cwd(): string`, `alan.ns.stat(path): Promise<{ path, kind, size, writable, executable }>`, `alan.ns.list(path?): Promise<Array<{ name, kind, size }>>`, `alan.ns.read(path, opts?: { offset?, maxBytes? }): Promise<string>`, `alan.ns.readJson(path, opts?: { maxBytes? }): Promise<unknown>`, `alan.ns.glob(pattern, opts?: { path?, includeHidden?, maxResults? }): Promise<string[]>`, `alan.ns.grep(pattern, opts?: { path?, glob?, maxMatches? }): Promise<Array<{ path, line, text }>>`, `alan.log(...args): void`. No filesystem, network, env, `eval`, or mutating operations exist."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "required": ["code"],
+            "additionalProperties": false,
+            "properties": {
+                "code": {
+                    "type": "string",
+                    "description": "Async JavaScript function body returning a JSON-serializable value."
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Optional initial alan9 namespace working directory (absolute or relative to Process cwd)."
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "description": "Optional execution timeout in milliseconds (default 10000, range 500..=30000; narrowing-only).",
+                    "minimum": CodemodeLimits::MIN_TIMEOUT_MS,
+                    "maximum": CodemodeLimits::MAX_TIMEOUT_MS,
+                    "default": CodemodeLimits::DEFAULT_TIMEOUT_MS
+                },
+                "max_output_bytes": {
+                    "type": "integer",
+                    "description": "Optional serialized return value limit in bytes (default 16384, range 1024..=65536; narrowing-only).",
+                    "minimum": CodemodeLimits::MIN_MAX_OUTPUT_BYTES,
+                    "maximum": CodemodeLimits::MAX_OUTPUT_BYTES_CEILING,
+                    "default": CodemodeLimits::DEFAULT_MAX_OUTPUT_BYTES
+                }
+            }
+        })
+    }
+
+    fn execute(&self, arguments: Value, ctx: &ToolContext) -> ToolResult {
+        let tool = self.clone();
+        let ctx = ctx.clone();
+        Box::pin(async move {
+            tool.execute_with_cancel(arguments, &ctx, CancellationToken::new())
+                .await
+        })
+    }
+
+    fn capability(&self, _arguments: &Value) -> ToolCapability {
+        ToolCapability::Read
+    }
+
+    fn presentation_is_read_only(&self) -> bool {
+        false
+    }
+
+    fn timeout_secs(&self) -> usize {
+        45
+    }
+}
