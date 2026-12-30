@@ -588,3 +588,66 @@ fn sysfs_revocation_monitor_streams_lock_events_and_fails_closed_on_stream_eof()
     drop(guard);
     let _ = stop_tx.send(true);
 }
+
+#[test]
+fn sysfs_revocation_monitor_fails_closed_on_unrecognized_initial_lock_state_and_revokes_if_locked()
+{
+    assert_eq!(parse_lock_state_leaf("unlocked\n"), Ok(None));
+    assert_eq!(
+        parse_lock_state_leaf("locked\n"),
+        Ok(Some(SystemRevocationEvent::ScreenLocked))
+    );
+    assert_eq!(
+        parse_lock_state_leaf("sleeping"),
+        Ok(Some(SystemRevocationEvent::SystemWillSleep))
+    );
+    assert_eq!(
+        parse_lock_state_leaf("resigned"),
+        Ok(Some(SystemRevocationEvent::SessionResigned))
+    );
+    assert_eq!(parse_lock_state_leaf(""), Err(ErrorCode::Io));
+    assert_eq!(parse_lock_state_leaf("unknown_state"), Err(ErrorCode::Io));
+
+    let tmp = ShortSocketTempDir::new("lck");
+    let dir = tmp.path().to_path_buf();
+    let state = Arc::new(Mutex::new(MockSysState::niri()));
+    state
+        .lock()
+        .unwrap_or_else(|e| panic!("lock: {e}"))
+        .lock_state = "garbled".into();
+    let sec_stream = Stream::new();
+    let (_server_rt, stop_tx, _eof_tx) = spawn_mock_sysfs_dir(&dir, Arc::clone(&state), sec_stream);
+    let driver = SysFsCompanionDriver::try_connect_dir(dir, false)
+        .unwrap_or_else(|| panic!("connect sysfs driver"));
+
+    // Unrecognized initial `lock_state` MUST refuse to arm (fail closed).
+    let (ev_tx, ev_rx) = mpsc::channel::<SystemRevocationEvent>();
+    assert!(
+        driver
+            .install_revocation_monitor(Arc::new(move |ev| {
+                let _ = ev_tx.send(ev);
+            }))
+            .is_none(),
+        "monitor must not arm when initial lock_state is unrecognized"
+    );
+    assert!(ev_rx.try_recv().is_err());
+
+    // Already-locked initial `lock_state` arms and immediately emits ScreenLocked.
+    state
+        .lock()
+        .unwrap_or_else(|e| panic!("lock: {e}"))
+        .lock_state = "locked".into();
+    let (ev_tx2, ev_rx2) = mpsc::channel::<SystemRevocationEvent>();
+    let guard = driver
+        .install_revocation_monitor(Arc::new(move |ev| {
+            let _ = ev_tx2.send(ev);
+        }))
+        .unwrap_or_else(|| panic!("install revocation monitor on locked state"));
+    assert_eq!(
+        ev_rx2.recv_timeout(Duration::from_secs(2)).ok(),
+        Some(SystemRevocationEvent::ScreenLocked)
+    );
+
+    drop(guard);
+    let _ = stop_tx.send(true);
+}

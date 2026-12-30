@@ -266,13 +266,18 @@ async fn ap_write_ctl(
     client.clunk(fid).await
 }
 
-fn map_lock_state_to_revocation(lock_state: &str) -> Option<SystemRevocationEvent> {
-    match lock_state.trim() {
-        "locked" => Some(SystemRevocationEvent::ScreenLocked),
-        "sleeping" => Some(SystemRevocationEvent::SystemWillSleep),
-        "resigned" | "session_inactive" => Some(SystemRevocationEvent::SessionResigned),
-        _ => None,
+fn parse_lock_state_leaf(raw: &str) -> Result<Option<SystemRevocationEvent>, ErrorCode> {
+    match raw.trim() {
+        "unlocked" => Ok(None),
+        "locked" => Ok(Some(SystemRevocationEvent::ScreenLocked)),
+        "sleeping" => Ok(Some(SystemRevocationEvent::SystemWillSleep)),
+        "resigned" | "session_inactive" => Ok(Some(SystemRevocationEvent::SessionResigned)),
+        _ => Err(ErrorCode::Io),
     }
+}
+
+fn map_lock_state_to_revocation(lock_state: &str) -> Option<SystemRevocationEvent> {
+    parse_lock_state_leaf(lock_state).ok().flatten()
 }
 
 fn map_security_event_to_revocation(event: &SysEventDto) -> Option<SystemRevocationEvent> {
@@ -691,13 +696,39 @@ impl LinuxCompanionDriver for SysFsCompanionDriver {
                 }
             };
 
-            // Also inspect current lock state before returning armed so an already-locked
-            // session revokes immediately rather than waiting for the next transition.
-            let initial_revocation = ap_read_all(&client, &["lock_state"], 128)
-                .await
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-                .and_then(|text| map_lock_state_to_revocation(&text));
+            // Fail closed unless the initial `lock_state` leaf is read and recognized before
+            // arming so an unreadable or already-locked session can never slip past activation.
+            let initial_revocation = match tokio::time::timeout(
+                AP_IO_TIMEOUT,
+                ap_read_all(&client, &["lock_state"], 128),
+            )
+            .await
+            {
+                Ok(Ok(bytes)) => match std::str::from_utf8(&bytes)
+                    .map_err(|_| ErrorCode::Io)
+                    .and_then(parse_lock_state_leaf)
+                {
+                    Ok(rev) => rev,
+                    Err(code) => {
+                        let _ = client.clunk(ev_fid).await;
+                        armed_task.store(false, Ordering::Release);
+                        let _ = ready_tx.send(Err(code));
+                        return;
+                    }
+                },
+                Ok(Err(code)) => {
+                    let _ = client.clunk(ev_fid).await;
+                    armed_task.store(false, Ordering::Release);
+                    let _ = ready_tx.send(Err(code));
+                    return;
+                }
+                Err(_) => {
+                    let _ = client.clunk(ev_fid).await;
+                    armed_task.store(false, Ordering::Release);
+                    let _ = ready_tx.send(Err(ErrorCode::Io));
+                    return;
+                }
+            };
 
             let _ = ready_tx.send(Ok(()));
             if let Some(ev) = initial_revocation {
