@@ -5,6 +5,7 @@ mod blank;
 pub(crate) use blank::empty_conversation;
 pub(crate) mod delegation;
 mod drafts;
+pub(crate) use drafts::DraftField;
 mod feeds;
 pub(crate) mod island;
 mod launch;
@@ -52,6 +53,7 @@ pub(crate) struct Desktop {
     frames: Signal<HashMap<Target, feeds::Frame>>,
     pub menu: Signal<Option<&'static str>>,
     blank_text: Signal<HashMap<Id, String>>,
+    blank_mounts: Signal<HashMap<Id, Vec<MountChip>>>,
     drafts: Signal<HashMap<Target, Draft>>,
     parked: Signal<HashMap<Target, VecDeque<Draft>>>,
     owner: Signal<Target>,
@@ -145,6 +147,7 @@ impl Desktop {
             frames: signal(HashMap::new()),
             menu: signal(None),
             blank_text: signal(HashMap::new()),
+            blank_mounts: signal(HashMap::new()),
             drafts: signal(HashMap::new()),
             parked: signal(HashMap::new()),
             owner: signal(Target::Home),
@@ -202,55 +205,18 @@ impl Desktop {
         let blank = self
             .blank_text
             .with(|m| m.values().any(|s| !s.trim().is_empty()));
-        saved || parked || blank
+        saved
+            || parked
+            || blank
+            || self
+                .blank_mounts
+                .with(|m| m.values().any(|v| !v.is_empty()))
     }
 
     fn park(&self, target: Target, draft: Draft) {
         if !draft.text.is_empty() || !draft.mounts.is_empty() || draft.parked_chips.is_some() {
             self.parked
                 .update(|m| m.entry(target).or_default().push_back(draft));
-        }
-    }
-
-    // Migrate the identity of an existing view, including drafts parked while
-    // the host was starting in the background. Only aliases are rewritten.
-    pub(crate) fn rebind(&self, alias: Target, target: &Target) {
-        if &alias == target {
-            return;
-        }
-        if self.owner.get_untracked() == alias {
-            self.owner.set(target.clone());
-        }
-        self.parked.update(|m| {
-            if let Some(drafts) = m.remove(&alias) {
-                m.entry(target.clone()).or_default().extend(drafts);
-            }
-        });
-        // When the active alias acquires a concrete PID the composer stays
-        // live. A previously saved draft for that PID must leave the map
-        // before the next focus change can overwrite it.
-        let active = self.owner.get_untracked() == *target;
-        self.drafts.update(|m| {
-            if active && let Some(saved) = m.remove(target) {
-                self.park(target.clone(), saved);
-            }
-            if let Some(draft) = m.remove(&alias) {
-                if active || m.contains_key(target) {
-                    self.park(target.clone(), draft);
-                } else {
-                    m.insert(target.clone(), draft);
-                }
-            }
-        });
-        if untracked(|| self.contains(&alias)) {
-            self.board.update(|b| {
-                for tile in &mut b.tiles {
-                    if tile.target == alias {
-                        tile.target = target.clone();
-                    }
-                }
-                b.coalesce_agent(target);
-            });
         }
     }
 }
@@ -300,9 +266,9 @@ pub(crate) fn install(store: Store) {
                 if i.managed
                     && let Some(project) = store.matched_project_for_instance(boot)
                 {
-                    d.rebind(Target::Project(project.project_key), &next);
+                    store.rebind(Target::Project(project.project_key), &next);
                 }
-                d.rebind(Target::Agent(boot.clone(), "/agent/root".into()), &next);
+                store.rebind(Target::Agent(boot.clone(), "/agent/root".into()), &next);
             }
             drafts::switch(store, &next);
             d.owner.set(next.clone());
@@ -542,19 +508,13 @@ impl Store {
             parked_chips,
             ..Default::default()
         };
-        let active = self.desktop.owner.get_untracked() == target;
         let occupied = self
             .composer_chips
-            .with_untracked(|chips| chips.has_any(&scope))
-            || if active {
-                !self.draft.with_untracked(String::is_empty)
-                    || !self.mount_chips.with_untracked(Vec::is_empty)
-            } else {
-                self.desktop.drafts.with_untracked(|m| {
-                    m.get(&target)
-                        .is_some_and(|d| !d.text.is_empty() || !d.mounts.is_empty())
-                })
-            };
+            .with_untracked(|all| all.has_any(&scope))
+            || self
+                .desktop
+                .drafts
+                .with_untracked(|m| m.get(&target).is_some_and(Draft::occupied));
         if occupied {
             self.desktop.park(target, draft);
             return;
@@ -564,16 +524,11 @@ impl Store {
                 all.exchange(&scope, Some(chips));
             });
         }
-        if active {
-            self.draft.set(draft.text);
-            self.mount_chips.set(draft.mounts);
-        } else {
-            self.desktop.drafts.update(|m| {
-                let saved = m.entry(target).or_default();
-                saved.text = draft.text;
-                saved.mounts = draft.mounts;
-            });
-        }
+        self.desktop.drafts.update(|m| {
+            let saved = m.entry(target).or_default();
+            saved.text = draft.text;
+            saved.mounts = draft.mounts;
+        });
     }
 
     pub(crate) fn park_missed_steer(&self, key: String, agent: String, text: String) {
@@ -827,7 +782,13 @@ impl Store {
         let has_draft_chips = self
             .composer_chips
             .with_untracked(|c| c.has_any(&draft_scope));
-        if has_blank_text || has_draft_chips {
+        if has_blank_text
+            || has_draft_chips
+            || self
+                .desktop
+                .blank_mounts
+                .with_untracked(|m| m.get(&id).is_some_and(|v| !v.is_empty()))
+        {
             let store = *self;
             self.request_confirm(
                 "Discard unsent draft?",
@@ -870,6 +831,9 @@ impl Store {
     fn dismiss(&self, id: Id, close: bool) {
         let active = self.desktop.board.with_untracked(|b| b.active == Some(id));
         if close {
+            self.desktop.blank_mounts.update(|m| {
+                m.remove(&id);
+            });
             self.desktop.blank_text.update(|m| {
                 m.remove(&id);
             });

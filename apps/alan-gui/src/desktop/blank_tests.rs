@@ -262,10 +262,21 @@ fn draft_project_toggle_and_mount_forwarding_preserve_staged_mounts() {
 
         store.add_mount_chip(std::path::PathBuf::from("/tmp/notes"), false);
         assert_eq!(store.mount_chips.get().len(), 1);
-        let taken = store.take_draft_mounts();
-        assert_eq!(taken.len(), 1);
-        assert_eq!(taken[0].path, std::path::PathBuf::from("/tmp/notes"));
-        assert!(store.mount_chips.get().is_empty());
+        let start = || {
+            store
+                .desktop
+                .board
+                .update(|b| b.tiles.iter_mut().find(|t| t.id == id).unwrap().starting = true)
+        };
+        start();
+        store.finish_blank(id, None, None);
+        assert_eq!(
+            store.mount_chips.get()[0].path,
+            std::path::PathBuf::from("/tmp/notes")
+        );
+        start();
+        store.finish_blank(id, Some("new"), Some("/agent/8"));
+        assert!(!store.desktop.blank_mounts.get().contains_key(&id));
         assert_eq!(
             crate::canvas::decode_file_url("file:///tmp/my%20docs/"),
             Some(std::path::PathBuf::from("/tmp/my docs"))

@@ -54,6 +54,9 @@ pub(super) fn agent_tile(store: Store, id: Id, content: View) -> View {
     let mut reader = Store::new();
     reader.desktop.reading_tile = Some(id);
     reader.desktop.board = d.board;
+    reader.desktop.drafts = d.drafts;
+    reader.draft = reader.desktop.text();
+    reader.mount_chips = reader.desktop.mounts();
     reader.projects = store.projects;
     reader.window_width = store.window_width;
     reader.window_height = store.window_height;
@@ -113,21 +116,17 @@ pub(super) fn agent_tile(store: Store, id: Id, content: View) -> View {
         let t = target.get();
         reader.stage_tab.set(stage(store, &t));
         if d.owner.with(|owner| owner == &t) {
-            reader.draft.set(store.draft.get());
-            reader.mount_chips.set(store.mount_chips.get());
             reader.reading.offset.set(store.reading.offset.get());
             reader.tape_filter.set(store.tape_filter.get());
             reader
                 .viewport_tape_frame
                 .set(store.viewport_tape_frame.get());
         } else {
-            let draft = d
+            let tape = d
                 .drafts
-                .with(|drafts| drafts.get(&t).cloned())
+                .with(|drafts| drafts.get(&t).map(|d| d.tape.clone()))
                 .unwrap_or_default();
-            draft.tape.restore(reader);
-            reader.draft.set(draft.text);
-            reader.mount_chips.set(draft.mounts);
+            tape.restore(reader);
         }
     });
     let connecting = move || super::launch::connecting(store, id);

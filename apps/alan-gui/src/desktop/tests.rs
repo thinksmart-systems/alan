@@ -67,10 +67,11 @@ fn active_root_alias_preserves_a_previously_saved_concrete_draft() {
             "!pwd".into(),
             vec![MountChip::new("/project".into(), false)],
         );
-        d.rebind(alias, &pid);
+        store.rebind(alias.clone(), &pid);
         assert_eq!(store.draft.get(), "still typing");
         assert_eq!(store.parked_count(), 1);
-        assert!(!d.drafts.get().contains_key(&pid));
+        assert!(!d.drafts.get().contains_key(&alias));
+        assert_eq!(d.drafts.get()[&pid].text, "still typing");
         let saved = &d.parked.get()[&pid][0];
         assert_eq!(saved.text, "!pwd");
         assert_eq!(saved.mounts[0].path, std::path::PathBuf::from("/project"));

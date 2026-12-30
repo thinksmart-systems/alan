@@ -57,7 +57,7 @@ impl Store {
         };
         if active == Some(&pending.root) {
             // A launch may finish after focus has moved to another tile.
-            self.desktop.rebind(
+            self.rebind(
                 Target::Agent(key.into(), "/agent/root".into()),
                 &Target::Agent(key.into(), pending.root.clone()),
             );

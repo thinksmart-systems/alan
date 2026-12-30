@@ -91,8 +91,12 @@ fn project_decisions() -> anyhow::Result<()> {
             })
         });
         let project = key.clone();
+        h.with_agent(move |_| store.select_project(&project));
+        let selected = key.clone();
+        wait(&mut h, store, "project editor", move |s| {
+            (s.desktop.owner.get() == Target::Project(selected.clone())).then_some(())
+        });
         h.with_agent(move |_| {
-            store.select_project(&project);
             store.draft.set(format!("decision-for-{name}"));
             store.submit(false);
         });
@@ -275,14 +279,21 @@ fn project_decisions() -> anyhow::Result<()> {
         let core = h.core_mut();
         core.run_component_tasks();
         if let Some(id) = core.commit().and_then(|frame| {
-            frame.items.into_iter().find_map(|item| match item {
+            let mut cards = frame.items.into_iter().filter_map(|item| match item {
                 MountItem::ViewProps { id, props }
                     if props.test_id.as_deref() == Some("alan.chat.decisions") =>
                 {
                     Some(id)
                 }
                 _ => None,
-            })
+            });
+            let id = cards.next()?;
+            assert_eq!(
+                cards.next(),
+                None,
+                "only the input owner can review requests"
+            );
+            Some(id)
         }) {
             break id;
         }

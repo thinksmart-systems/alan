@@ -316,12 +316,22 @@ fn trigger(
     panel: Panel,
     label: impl Fn() -> String + Copy + 'static,
 ) -> View {
-    row()
+    let strip = row()
         .h(px(27.))
         .px(px(6.))
         .gap(px(5.))
         .rounded(px(7.))
-        .min_w(px(0.))
+        .min_w(px(0.));
+    // A background shelf can show the same request. Only the input owner
+    // publishes actionable controls, including to accessibility and tests.
+    if store.desktop.reading_tile.is_some() {
+        return strip;
+    }
+    let button = match panel {
+        Panel::Agents => strip.test_id("alan.chat.agents"),
+        _ => strip,
+    };
+    button
         .cursor_pointer()
         .accessible(true)
         .role(AccessibilityRole::Button)
@@ -499,7 +509,6 @@ pub(super) fn render(store: Store) -> impl IntoElement {
                     trigger(store, open, Panel::Agents, move || {
                         format!("Show local agents · {}", summary.get().unwrap_or_default())
                     })
-                    .test_id("alan.chat.agents")
                     .child(symbol_sized(
                         include_str!("../../assets/iconmcp/activity.path"),
                         13.,

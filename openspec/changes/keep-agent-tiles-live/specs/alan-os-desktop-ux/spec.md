@@ -25,3 +25,10 @@ Every open Agent tile SHALL retain its own observed conversation, streaming text
 - **WHEN** a draft, restored view or Root alias resolves to a process that already has an editable tile on that Host
 - **THEN** the desktop retains one editable tile for that process and preserves the active tile and its unsent work
 - **AND** a read-only Tape or an Agent on another Host with the same process number remains independent
+
+#### Scenario: Editing across a focus handoff
+
+- **WHEN** keyboard ownership moves between Agents or unbound tiles
+- **THEN** each Host and Agent pair or unbound tile retains its own text, references and mounts in place
+- **AND** an event from a previous editor cannot submit another draft, and pending control evidence never disables local typing
+- **AND** a failed launch retains the unbound tile’s mounts for retry and a late failure cannot overwrite a newer draft

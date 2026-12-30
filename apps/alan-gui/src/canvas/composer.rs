@@ -493,6 +493,8 @@ pub(crate) fn composer(store: Store, display: Option<Store>) -> View {
         };
         return form(store, None, element_ref(), draft_field(store, running));
     }
+    let tile = display.and_then(|reader| reader.desktop.reading_tile);
+    let current = move || tile.is_none_or(|id| store.editing_tile(id));
     let draft_parts = use_part::<InputParts>(ids::COMPOSER_DRAFT);
     let input_ref = draft_parts
         .as_ref()
@@ -529,7 +531,7 @@ pub(crate) fn composer(store: Store, display: Option<Store>) -> View {
             ..Default::default()
         },
         move |_| {
-            if modal_or_substage_active(store) {
+            if !current() || modal_or_substage_active(store) {
                 return;
             }
             send::keyboard(store, true);
@@ -814,7 +816,8 @@ pub(crate) fn composer(store: Store, display: Option<Store>) -> View {
                     ..Default::default()
                 },
                 move |_| {
-                    if modal_or_substage_active(store)
+                    if !current()
+                        || modal_or_substage_active(store)
                         || untracked(slash_open)
                         || untracked(mention_open)
                     {
@@ -840,7 +843,7 @@ pub(crate) fn composer(store: Store, display: Option<Store>) -> View {
             .auto_focus(true)
             .submit_behavior(SubmitBehavior::Submit)
             .on_submit(move |_: &str| {
-                if modal_or_substage_active(store) {
+                if !current() || modal_or_substage_active(store) {
                     return;
                 }
                 if !at_mentions_cache.with_untracked(Vec::is_empty)
@@ -856,9 +859,17 @@ pub(crate) fn composer(store: Store, display: Option<Store>) -> View {
                 send::keyboard(store, false);
             });
         if let Some(p) = &draft_parts {
-            p.bind_text_input(inp)
+            let parts = p.clone();
+            p.bind_input(inp).on_change(move |v: &str| {
+                if current() {
+                    let _ = parts.set_value(v);
+                }
+            })
         } else {
             inp.element_ref(&input_ref).on_change(move |v: &str| {
+                if !current() {
+                    return;
+                }
                 store.mark_composer_typing();
                 let scope = chips::live_scope_key_untracked(store);
                 let prev = store.draft.get_untracked();

@@ -303,12 +303,12 @@ pub struct Store {
     pub live_output: Signal<HashMap<Key, String>>,
     live_watermarks: Stored<HashMap<Key, u64>>,
     pub focus: Signal<Option<Key>>,
-    pub draft: Signal<String>,
+    pub(crate) draft: crate::desktop::DraftField<String>,
     pub answer_draft: Signal<String>,
     pub palette_open: Signal<bool>,
     pub(crate) choosing_boot: Signal<Option<PathBuf>>,
     pub palette_query: Signal<String>,
-    pub mount_chips: Signal<Vec<MountChip>>,
+    pub(crate) mount_chips: crate::desktop::DraftField<Vec<MountChip>>,
     pub(crate) composer_chips: Signal<crate::canvas::ComposerChips>,
     pub(crate) prompt_history: Stored<crate::canvas::PromptHistory>,
     pub mount_picker_open: Signal<bool>,
@@ -419,19 +419,20 @@ impl Default for Store {
 
 impl Store {
     pub fn new() -> Self {
+        let desktop = crate::desktop::Desktop::new();
         Self {
-            desktop: crate::desktop::Desktop::new(),
+            desktop,
             candidates: signal(Vec::new()),
             instances: signal(Vec::new()),
             live_output: signal(HashMap::new()),
             live_watermarks: stored(HashMap::new()),
             focus: signal(None),
-            draft: signal(String::new()),
+            draft: desktop.text(),
             answer_draft: signal(String::new()),
             palette_open: signal(false),
             choosing_boot: signal(None),
             palette_query: signal(String::new()),
-            mount_chips: signal(Vec::new()),
+            mount_chips: desktop.mounts(),
             composer_chips: signal(crate::canvas::ComposerChips::default()),
             prompt_history: stored(crate::canvas::PromptHistory::default()),
             mount_picker_open: signal(false),

@@ -20,7 +20,7 @@ impl Store {
     }
 
     pub fn submit(&self, steer: bool) {
-        if self.quitting.get_untracked() {
+        if self.quitting.get_untracked() || !self.draft_ready() {
             return;
         }
         let scope = crate::canvas::live_scope_key(*self);
@@ -732,7 +732,7 @@ impl Store {
                     // the placeholder in this batch, before focus opens a second tile.
                     if first_root {
                         use crate::desktop::Target;
-                        self.desktop.rebind(
+                        self.rebind(
                             Target::Agent(key.clone(), "/agent/root".into()),
                             &Target::Agent(key.clone(), agent.clone()),
                         );

@@ -40,6 +40,7 @@ fn mounted() -> (AgentCoreHarness, Store) {
                 "one", "/agent/2", "/agent/2",
             )]);
         store.focus.set(Some("one".into()));
+        store.desktop.owner.set(crate::desktop::current(store));
         store.desktop.board.update(|b| {
             b.viewport = 1200.;
             b.open(Target::Monitor, false);
@@ -284,6 +285,7 @@ pub(in crate::desktop) fn quote_probe(passage: String, question: &str) -> String
                 "one", "/agent/2", "/agent/2",
             )]);
         store.focus.set(Some("one".into()));
+        store.desktop.owner.set(crate::desktop::current(store));
         let mut tile = None;
         store.desktop.board.update(|b| {
             b.viewport = 1200.;

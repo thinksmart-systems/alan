@@ -57,14 +57,7 @@ fn run_local_slash_command(store: Store, raw_cmd: &str) -> bool {
 }
 
 fn submit_composer_or_slash(store: Store, steer: bool) {
-    if !store.composer_in_view(None) {
-        return;
-    }
-    if store.with_focused_untracked(|i| i.link == Link::Live && !i.snap_current()) == Some(true) {
-        store.toast.set(Some((
-            "Draft kept. Send again when this Agent is ready.".into(),
-            false,
-        )));
+    if !store.composer_in_view(None) || !store.draft_ready() {
         return;
     }
     let draft = store.draft.get_untracked();
