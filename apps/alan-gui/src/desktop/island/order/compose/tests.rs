@@ -36,13 +36,8 @@ fn work(key: &str, title: &str, outcome: &str) -> Instance {
     i
 }
 
-fn results(store: Store) -> Vec<Item> {
-    let frame = Frame::capture(store, true);
-    frame.project(frame.book.rules.quick).0
-}
-
 fn order(store: Store) -> Vec<String> {
-    results(store)
+    quick_matches(store)
         .iter()
         .filter_map(live)
         .map(|w| w.root.boot_id.clone())
@@ -132,7 +127,7 @@ fn compose_live_work_without_changing_decisions_or_replaying_access() {
         store.instances.update(|v| v[1].snap.continuity = None);
         assert_eq!(order(store), ["Alpha", "Beta"]);
         assert!(
-            results(store)
+            quick_matches(store)
                 .iter()
                 .all(|i| !i.hint.contains("Unknown Tool"))
         );

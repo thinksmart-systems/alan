@@ -133,6 +133,12 @@ fn label(binding: Selection, source: Rule) -> String {
     }
 }
 
+/// Re-evaluate for SDK queries even when there is no mounted review panel.
+pub(crate) fn quick_matches(store: Store) -> Vec<Item> {
+    let frame = Frame::capture(store, false);
+    frame.project(frame.book.rules.quick).0
+}
+
 pub(crate) fn quick_open(store: Store) -> (Memo<Vec<Item>>, View) {
     let draft = signal(None::<(std::rc::Rc<Frame>, Selection)>);
     let data = computed(move || Frame::capture(store, draft.with(Option::is_some)));
