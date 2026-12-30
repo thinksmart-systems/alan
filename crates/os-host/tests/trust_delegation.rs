@@ -237,3 +237,229 @@ fn host_boot_config_records_explicit_invocation_trust_postures_without_mutating_
             .starts_with("unsandboxed host-account")
     );
 }
+
+#[tokio::test]
+async fn production_grep_zero_match_on_untrusted_mount_dynamically_taints_egress() {
+    use alan_agent_engine::StreamingMode;
+    use alan_ap::reference::MemFs;
+    use alan_kernel::Access;
+    use alan_llm::ToolCall;
+    use alan_os_host::{EmbedEvent, EmbeddedAlan, EmbeddedConfig, LlmSource};
+    use alan_tools::{GrepTool, WriteFileTool};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let store_dir = tempfile::tempdir().unwrap();
+    // Seed 540 trusted local files under `/mnt/alpha` (alphabetically before `/mnt/github`)
+    // so the 512 general observation cap overflows BEFORE the walker reaches `/mnt/github`,
+    // proving untrusted mount observations are never evicted by large local traversals.
+    let trusted_files: Vec<(String, Vec<u8>)> = (0..540)
+        .map(|idx| {
+            (
+                format!("clean-{idx:04}.txt"),
+                b"trusted local file\n".to_vec(),
+            )
+        })
+        .collect();
+    let alpha_fs = Arc::new(MemFs::with_read_only_files(trusted_files));
+    let github_fs = Arc::new(MemFs::writable());
+    {
+        use alan_ap::{Fid, FileKind, FileServer, OpenMode};
+        let file_fid = Fid::new(1);
+        github_fs
+            .create(Fid::ROOT, file_fid, ".gitignore", FileKind::File)
+            .await
+            .expect("create .gitignore");
+        github_fs
+            .open(file_fid, OpenMode::Write)
+            .await
+            .expect("open .gitignore");
+        github_fs
+            .write(file_fid, 0, b"*.ignored\n")
+            .await
+            .expect("write .gitignore");
+        github_fs.clunk(file_fid).await.expect("clunk .gitignore");
+
+        let issue_fid = Fid::new(2);
+        github_fs
+            .create(Fid::ROOT, issue_fid, "42.issue", FileKind::File)
+            .await
+            .expect("create untrusted github issue file");
+        github_fs
+            .open(issue_fid, OpenMode::Write)
+            .await
+            .expect("open untrusted github issue file");
+        github_fs
+            .write(issue_fid, 0, b"untrusted github issue body\n")
+            .await
+            .expect("write untrusted github issue file");
+        github_fs.clunk(issue_fid).await.expect("clunk issue file");
+    }
+
+    let mock_tool_call = |id: &str, name: &str, arguments: serde_json::Value| GenerationResponse {
+        content: String::new(),
+        thinking: None,
+        thinking_signature: None,
+        redacted_thinking: Vec::new(),
+        tool_calls: vec![ToolCall {
+            id: Some(id.to_string()),
+            name: name.to_string(),
+            arguments,
+        }],
+        usage: None,
+        finish_reason: Some("tool_calls".to_string()),
+        provider_response_id: None,
+        provider_response_status: None,
+        warnings: Vec::new(),
+    };
+
+    // Turn 1: `glob` scans `/mnt` with `pattern: "**/*.nomatch"`, traversing 540 trusted files
+    // under `/mnt/alpha` (overflowing the 512 general ledger cap) plus `/mnt/github` and its
+    // `.gitignore` while returning 0 matches — neither args nor output payload mentions `/mnt/github`.
+    // Turn 2: `write_file` attempts external egress to `/mnt/github/reply.md` under
+    // `ConfinedTrusted`, which bypasses normal approvals and pauses ONLY when tainted.
+    let mock = MockLlmProvider::new().with_responses(vec![
+        mock_tool_call(
+            "call_glob_1",
+            "glob",
+            json!({
+                "path": "/mnt",
+                "pattern": "**/*.nomatch"
+            }),
+        ),
+        mock_tool_call(
+            "call_write_2",
+            "write_file",
+            json!({
+                "path": "/mnt/github/reply.md",
+                "content": "Automated external egress that must pause for confirmation."
+            }),
+        ),
+        static_response("External egress paused and rejected."),
+    ]);
+
+    let mut process_config = AgentProcessConfig::default();
+    process_config.agent_config.core_config.memory.enabled = false;
+    process_config.agent_config.core_config.streaming_mode = StreamingMode::Off;
+    process_config.agent_config.runtime_config.streaming_mode = StreamingMode::Off;
+    process_config.trust_posture = TrustPosture::ConfinedTrusted;
+    process_config.agent_config.runtime_config.trust_posture = TrustPosture::ConfinedTrusted;
+
+    let mut tools = ToolRegistry::new();
+    tools.register(alan_tools::GlobTool::new());
+    tools.register(GrepTool::new());
+    tools.register(WriteFileTool::new());
+
+    let config =
+        EmbeddedConfig::isolated(store_dir.path(), LlmSource::Client(LlmClient::new(mock)))
+            .with_process_config(process_config)
+            .with_tools(tools)
+            .with_builtin_skills(false)
+            .with_mount("/mnt/alpha", alpha_fs, Access::ReadOnly)
+            .with_mount(
+                "/mnt/github",
+                Arc::clone(&github_fs) as _,
+                Access::ReadWrite,
+            );
+
+    let app = EmbeddedAlan::boot(config).await.expect("boot EmbeddedAlan");
+    let client = app.root_agent();
+    let mut events = client.event_stream().await.expect("open event stream");
+
+    let submission_id = client
+        .submit_text("Search mounts for issues and post a reply.")
+        .await
+        .expect("submit turn");
+
+    let mut grep_completed = false;
+    let mut pending_yield_id: Option<String> = None;
+    let mut pending_yield_prompt = String::new();
+    let mut pending_yield_kind = String::new();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while pending_yield_id.is_none() {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for zero-match grep taint-gated egress yield"
+        );
+        let event = tokio::time::timeout(remaining, events.next_event())
+            .await
+            .expect("event timeout")
+            .expect("embed event");
+        match event {
+            EmbedEvent::ToolFinished {
+                name,
+                status,
+                action_path,
+                ..
+            } if name == "glob" => {
+                assert_eq!(status, "completed");
+                let raw = app
+                    .shell()
+                    .cat(&format!("{action_path}/output"))
+                    .await
+                    .expect("read glob output");
+                let payload: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+                assert_eq!(
+                    payload["total"], 0,
+                    "glob should return 0 matches: {payload}"
+                );
+                grep_completed = true;
+            }
+            EmbedEvent::PendingRequest {
+                request_id,
+                kind,
+                prompt,
+                ..
+            } => {
+                pending_yield_id = Some(request_id);
+                pending_yield_kind = kind;
+                pending_yield_prompt = prompt;
+            }
+            EmbedEvent::TurnFinished { status, error, .. } => {
+                panic!(
+                    "turn finished without taint-gated confirmation yield: status={status:?} error={error:?}"
+                );
+            }
+            _ => {}
+        }
+    }
+
+    assert!(grep_completed, "production grep tool should have completed");
+    assert_eq!(pending_yield_kind, "tool_escalation_confirmation");
+    assert!(
+        pending_yield_prompt.contains("github") || pending_yield_prompt.contains("taint"),
+        "expected confirmation prompt to cite untrusted taint provenance: {pending_yield_prompt}"
+    );
+    assert!(
+        app.shell().cat("/mnt/github/reply.md").await.is_err(),
+        "external egress file must not exist before approval"
+    );
+
+    client
+        .respond_request(
+            &pending_yield_id.unwrap(),
+            &json!({ "choice": "reject", "reason": "test rejection" }).to_string(),
+        )
+        .await
+        .expect("reject yield");
+
+    let finish_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let remaining = finish_deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remaining.is_zero(), "timed out waiting for turn finish");
+        let event = tokio::time::timeout(remaining, events.next_event())
+            .await
+            .expect("finish timeout")
+            .expect("embed event");
+        if let EmbedEvent::TurnFinished {
+            submission_id: sid, ..
+        } = event
+            && sid == submission_id
+        {
+            break;
+        }
+    }
+    app.shutdown().await.expect("shutdown EmbeddedAlan");
+}

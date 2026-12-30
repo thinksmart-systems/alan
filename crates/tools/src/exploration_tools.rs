@@ -174,6 +174,7 @@ impl Tool for GrepTool {
         let case_sensitive = args["case_sensitive"].as_bool().unwrap_or(false);
         let files_only = args["files_only"].as_bool().unwrap_or(false);
         let respect_gitignore = args["respect_gitignore"].as_bool().unwrap_or(true);
+        let ctx = ctx.clone();
 
         Box::pin(async move {
             let regex = RegexBuilder::new(&pattern)
@@ -208,9 +209,11 @@ impl Tool for GrepTool {
                         if grep_filters_match(&path, &path, &opts) {
                             let content = sandbox.read_string(&path).await?;
                             let visible = adapter.visible_path(&path);
+                            let visible_str = visible.to_string_lossy();
+                            ctx.record_observed_read_path(visible_str.as_ref());
                             search_file_content(
                                 &content,
-                                &visible.to_string_lossy(),
+                                &visible_str,
                                 &regex,
                                 &opts,
                                 &mut matches,
@@ -225,6 +228,7 @@ impl Tool for GrepTool {
                             &path,
                             &regex,
                             &adapter,
+                            &ctx,
                             &opts,
                             &ignore,
                             &mut matches,
@@ -238,7 +242,7 @@ impl Tool for GrepTool {
                         return Err(host_err);
                     };
                     let (transport, path) = ns_resolved?;
-                    let ns = NamespaceFs::new(transport);
+                    let ns = NamespaceFs::with_observer(transport, ctx.clone());
                     grep_namespace(&ns, &path, &regex, &opts, &mut matches, &mut truncated).await?;
                 }
             }
@@ -327,6 +331,7 @@ async fn search_directory(
     dir: &Path,
     regex: &Regex,
     adapter: &Arc<dyn ToolExecutionAdapter>,
+    ctx: &ToolContext,
     opts: &GrepOptions,
     parent_ignore: &GitignoreMatcher,
     matches: &mut Vec<Value>,
@@ -338,6 +343,7 @@ async fn search_directory(
     }
     let ignore = parent_ignore.child_for_dir(dir, root, sandbox);
     let mut entries = sandbox.list_dir(dir).await?;
+    ctx.record_observed_read_path(adapter.visible_path(dir).to_string_lossy().as_ref());
     entries.sort_by_key(|e| e.file_name());
 
     for entry in entries {
@@ -362,7 +368,7 @@ async fn search_directory(
 
         if is_dir {
             Box::pin(search_directory(
-                sandbox, root, &path, regex, adapter, opts, &ignore, matches, truncated,
+                sandbox, root, &path, regex, adapter, ctx, opts, &ignore, matches, truncated,
             ))
             .await?;
         } else if file_type.is_file() {
@@ -371,14 +377,9 @@ async fn search_directory(
             }
             if let Ok(content) = sandbox.read_string(&path).await {
                 let visible = adapter.visible_path(&path);
-                search_file_content(
-                    &content,
-                    &visible.to_string_lossy(),
-                    regex,
-                    opts,
-                    matches,
-                    truncated,
-                );
+                let visible_str = visible.to_string_lossy();
+                ctx.record_observed_read_path(visible_str.as_ref());
+                search_file_content(&content, &visible_str, regex, opts, matches, truncated);
             }
         }
     }
@@ -531,6 +532,7 @@ impl Tool for GlobTool {
         let limit = (args["limit"].as_u64().unwrap_or(DEFAULT_GLOB_LIMIT as u64) as usize)
             .clamp(1, MAX_GLOB_LIMIT);
         let respect_gitignore = args["respect_gitignore"].as_bool().unwrap_or(true);
+        let ctx = ctx.clone();
 
         Box::pin(async move {
             if Path::new(&pattern).is_absolute() {
@@ -561,6 +563,7 @@ impl Tool for GlobTool {
                             include_hidden,
                             &ignore,
                             &adapter,
+                            &ctx,
                             &mut found,
                         )
                         .await?;
@@ -571,6 +574,12 @@ impl Tool for GlobTool {
                     let truncated = found.len() > limit;
                     found.truncate(limit);
                     let matches: Vec<String> = found.into_iter().map(|(_, path)| path).collect();
+                    ctx.record_observed_read_path(
+                        adapter.visible_path(&base_path).to_string_lossy().as_ref(),
+                    );
+                    for matched in &matches {
+                        ctx.record_observed_read_path(matched);
+                    }
 
                     Ok(json!({
                         "matches": matches,
@@ -583,7 +592,7 @@ impl Tool for GlobTool {
                         return Err(host_err);
                     };
                     let (transport, base_path) = ns_resolved?;
-                    let ns = NamespaceFs::new(transport);
+                    let ns = NamespaceFs::with_observer(transport, ctx.clone());
                     glob_namespace(
                         &ns,
                         &base_path,
@@ -615,10 +624,12 @@ async fn collect_glob_matches(
     include_hidden: bool,
     parent_ignore: &GitignoreMatcher,
     adapter: &Arc<dyn ToolExecutionAdapter>,
+    ctx: &ToolContext,
     found: &mut Vec<(SystemTime, String)>,
 ) -> Result<()> {
     let ignore = parent_ignore.child_for_dir(dir, base_path, sandbox);
     let mut entries = sandbox.list_dir(dir).await?;
+    ctx.record_observed_read_path(adapter.visible_path(dir).to_string_lossy().as_ref());
     entries.sort_by_key(|e| e.file_name());
 
     for entry in entries {
@@ -647,10 +658,13 @@ async fn collect_glob_matches(
                 include_hidden,
                 &ignore,
                 adapter,
+                ctx,
                 found,
             ))
             .await?;
         } else if file_type.is_file() && sandbox.is_readable(&path) {
+            let visible = adapter.visible_path(&path).to_string_lossy().into_owned();
+            ctx.record_observed_read_path(&visible);
             let rel = path.strip_prefix(base_path).unwrap_or(&path);
             let rel_slash = normalize_slashes(rel);
             if glob_re.is_match(&rel_slash) {
@@ -659,10 +673,7 @@ async fn collect_glob_matches(
                     .await
                     .and_then(|m| m.modified())
                     .unwrap_or(SystemTime::UNIX_EPOCH);
-                found.push((
-                    mtime,
-                    adapter.visible_path(&path).to_string_lossy().into_owned(),
-                ));
+                found.push((mtime, visible));
             }
         }
     }
@@ -772,7 +783,7 @@ impl Tool for ListDirTool {
                 Ok(path) => path,
                 Err(err) => return Box::pin(async move { Err(err) }),
             };
-            let ns = NamespaceFs::new(transport);
+            let ns = NamespaceFs::with_observer(transport, ctx.clone());
             return Box::pin(async move {
                 if check {
                     ns.check_directory(&path).await?;
@@ -814,6 +825,7 @@ impl Tool for ListDirTool {
             }
         };
         let visible_path = ctx.visible_path(&path).to_string_lossy().to_string();
+        let ctx = ctx.clone();
 
         Box::pin(async move {
             if check {
@@ -821,6 +833,7 @@ impl Tool for ListDirTool {
                 return Ok(json!({"path": visible_path, "readable": true}));
             }
             let entries = sandbox.list_dir(&path).await?;
+            ctx.record_observed_read_path(&visible_path);
             let mut items = Vec::new();
 
             for entry in entries {

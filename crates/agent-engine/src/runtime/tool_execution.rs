@@ -184,6 +184,7 @@ where
             current_tool_cwd,
             success,
             Some(&replay_payload),
+            &[],
             runtime.async_workstreams.as_ref(),
         )
         .await;
@@ -261,7 +262,7 @@ where
         // On failure the in-memory index and initial durable checkpoint remain Unknown.
         runtime.machine.flush_recorder().await?;
     }
-    if let Ok(value) = &tool_result
+    if let Ok((value, _)) = &tool_result
         && let (Some(effect), Some(started)) = (effect_lifecycle.as_ref(), effect_start.as_ref())
     {
         let success = value.get("success").and_then(Value::as_bool) != Some(false);
@@ -275,19 +276,27 @@ where
     }
     // Preserve the spawned Process before cancellation resets transition state.
     if task_cancel.is_cancelled() {
-        let (payload, payload_success) = match &tool_result {
-            Ok(value) => (
+        let (payload, payload_success, observed_read_paths) = match &tool_result {
+            Ok((value, observed_read_paths)) => (
                 Some(tool_payload_for_tape(&runtime.agent_files, value).await),
                 value.get("success").and_then(Value::as_bool) != Some(false),
+                observed_read_paths.as_slice(),
             ),
-            Err(error) if error.downcast_ref::<NamespaceToolProcessError>().is_some() => {
-                (Some(tool_error_payload(error)), false)
+            Err(error) => {
+                if let Some(process_error) = error.downcast_ref::<NamespaceToolProcessError>() {
+                    (
+                        Some(tool_error_payload(error)),
+                        false,
+                        process_error.observed_read_paths.as_slice(),
+                    )
+                } else {
+                    (None, false, &[][..])
+                }
             }
-            Err(_) => (None, false),
         };
         if let Some(payload) = payload {
             let taint_payload = match &tool_result {
-                Ok(value) => value,
+                Ok((value, _)) => value,
                 Err(_) => &payload,
             };
             runtime
@@ -302,6 +311,7 @@ where
                 current_tool_cwd,
                 payload_success,
                 Some(taint_payload),
+                observed_read_paths,
                 runtime.async_workstreams.as_ref(),
             )
             .await;
@@ -321,7 +331,7 @@ where
     }
 
     match tool_result {
-        Ok(value) => {
+        Ok((value, observed_read_paths)) => {
             // `Ok` is only the transport result — the Tool may report a logical
             // failure in its payload. Derive effect and completion status from it.
             let payload_success = value.get("success").and_then(Value::as_bool) != Some(false);
@@ -358,6 +368,7 @@ where
                 current_tool_cwd,
                 payload_success,
                 Some(&value),
+                &observed_read_paths,
                 runtime.async_workstreams.as_ref(),
             )
             .await;
@@ -370,6 +381,10 @@ where
             Ok(ToolExecutionOutcome::Completed)
         }
         Err(err) => {
+            let observed_read_paths = err
+                .downcast_ref::<NamespaceToolProcessError>()
+                .map(|process_error| process_error.observed_read_paths.as_slice())
+                .unwrap_or(&[]);
             let error_payload = tool_error_payload(&err);
             if err.downcast_ref::<NamespaceToolProcessError>().is_none()
                 && let (Some(effect), Some(effect_start)) =
@@ -411,6 +426,7 @@ where
                 current_tool_cwd,
                 false,
                 Some(&error_payload),
+                observed_read_paths,
                 runtime.async_workstreams.as_ref(),
             )
             .await;
@@ -426,6 +442,10 @@ where
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Taint ingestion inspection combines tool metadata, payload, host-observed read paths, and async registry"
+)]
 pub(super) fn collect_ingested_taint_provenances(
     tool_name: &str,
     tool_arguments: &Value,
@@ -433,19 +453,33 @@ pub(super) fn collect_ingested_taint_provenances(
     current_tool_cwd: Option<&std::path::Path>,
     payload_success: bool,
     tool_payload: Option<&Value>,
+    observed_read_paths: &[String],
     async_workstreams: Option<&super::async_workstreams::AsyncWorkstreamRegistry>,
 ) -> Vec<crate::agent_machine::TaintProvenance> {
-    // Avoid false taint when a local read tool fails (e.g. ENOENT on an unmounted path),
-    // while failing closed whenever external content was read or a remote/MCP/web tool executed.
-    if !payload_success && matches!(tool_name, "read_file" | "list_dir" | "glob" | "grep") {
-        return Vec::new();
-    }
     let mut provenances = Vec::new();
     let mut push = |provenance: crate::agent_machine::TaintProvenance| {
         if !provenances.contains(&provenance) {
             provenances.push(provenance);
         }
     };
+    // Always evaluate Host-observed namespace reads fail-closed, even when the
+    // tool reported failure, threw an exception, timed out, or was cancelled.
+    for path in observed_read_paths {
+        if let Some((kind, normalized)) = crate::policy::classify_untrusted_mount_path(path) {
+            push(crate::agent_machine::TaintProvenance::new(kind, normalized));
+        }
+        if let Some(registry) = async_workstreams
+            && let Some(provenance) = registry.tainted_provenance_for_path(path)
+        {
+            push(provenance);
+        }
+    }
+    // Avoid false taint from static argument inspection when a local read tool
+    // fails (e.g. ENOENT on an unmounted path), while keeping any Host-observed
+    // reads collected above.
+    if !payload_success && matches!(tool_name, "read_file" | "list_dir" | "glob" | "grep") {
+        return provenances;
+    }
     if let Some(provenance) = crate::policy::classify_taint_ingestion(
         tool_name,
         tool_arguments,
@@ -486,7 +520,7 @@ pub(super) fn collect_ingested_taint_provenances(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "Taint ingestion inspection passes machine, tool call inputs, output payload, and async registry directly"
+    reason = "Taint ingestion inspection passes machine, tool call inputs, output payload, host-observed reads, and async registry directly"
 )]
 async fn record_taint_if_ingested(
     machine: &mut crate::agent_machine::AgentMachine,
@@ -497,6 +531,7 @@ async fn record_taint_if_ingested(
     current_tool_cwd: Option<&std::path::Path>,
     payload_success: bool,
     tool_payload: Option<&Value>,
+    observed_read_paths: &[String],
     async_workstreams: Option<&super::async_workstreams::AsyncWorkstreamRegistry>,
 ) {
     let provenances = collect_ingested_taint_provenances(
@@ -506,6 +541,7 @@ async fn record_taint_if_ingested(
         current_tool_cwd,
         payload_success,
         tool_payload,
+        observed_read_paths,
         async_workstreams,
     );
     if let (Some(first), Some(action_id), Some(registry)) = (
@@ -633,11 +669,11 @@ pub(super) async fn execute_tool_effect(
     tool_arguments: Value,
     cancel: &CancellationToken,
     timeout_secs: usize,
-) -> Result<Value> {
+) -> Result<(Value, Vec<String>)> {
     let executable = format!("/bin/{tool_name}");
     let arguments_doc =
         serde_json::to_string(&tool_arguments).context("serialize tool arguments")?;
-    let tool = tools
+    let mut tool = tools
         .run_action_with_cancel_and_timeout(
             tool_name,
             Some(evidence),
@@ -647,5 +683,10 @@ pub(super) async fn execute_tool_effect(
             timeout_secs,
         )
         .await?;
-    namespace_tool_payload(tool)
+    let observed_read_paths = std::mem::take(&mut tool.observed_read_paths);
+    let payload = namespace_tool_payload(tool)?;
+    Ok((payload, observed_read_paths))
 }
+
+#[cfg(test)]
+mod tests;

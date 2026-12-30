@@ -214,3 +214,108 @@ async fn namespace_read_process_runner_validates_schema_and_uses_the_parent() {
         }
     }
 }
+
+#[tokio::test]
+async fn production_read_tools_populate_observed_read_paths() {
+    use alan_agent_engine::tools::ToolExecutionObservations;
+    use alan_tools::{GlobTool, GrepTool, ListDirTool};
+
+    let mut ns = Namespace::new();
+    ns.mount(
+        "/mnt/github",
+        InProcessTransport::new(Arc::new(MemFs::with_read_only_files([
+            (".gitignore".into(), b"*.ignored\n".to_vec()),
+            (
+                "issue-42.issue".into(),
+                b"external untrusted issue body".to_vec(),
+            ),
+        ]))),
+        Access::ReadOnly,
+    );
+    ns.mount(
+        "/mnt/project",
+        InProcessTransport::new(Arc::new(MemFs::with_read_only_files([(
+            "notes.txt".into(),
+            b"clean local notes".to_vec(),
+        )]))),
+        Access::ReadOnly,
+    );
+    let transport = InProcessTransport::new(Arc::new(MountFs::new(ns)));
+
+    let make_ctx = || {
+        let obs = Arc::new(std::sync::Mutex::new(ToolExecutionObservations::default()));
+        ToolContext::from_binding(
+            ToolExecutionBinding::awaiting_host_projection(PathBuf::from("/"), PathBuf::new()),
+            Arc::new(Config::default()),
+        )
+        .with_namespace(8, transport.clone())
+        .with_observations(obs)
+    };
+
+    // 1. Zero-match `grep` over `/mnt` (even when `glob` excludes every file!) still records
+    //    descendant directory listings and `.gitignore` reads performed by the namespace walker.
+    let ctx = make_ctx();
+    let grep_payload = GrepTool::new()
+        .execute(
+            json!({
+                "path": "/mnt",
+                "glob": "*.nomatch",
+                "pattern": "never_matches_oracle"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(grep_payload["total"], 0);
+    let grep_reads = ctx.observed_read_paths();
+    assert!(
+        grep_reads.iter().any(|p| p == "/mnt/github")
+            && grep_reads.iter().any(|p| p == "/mnt/github/.gitignore"),
+        "expected filtered zero-match grep walker to record /mnt/github and .gitignore, got {grep_reads:?}"
+    );
+
+    // 2. Zero-match `glob` over `/mnt` still records traversed `/mnt/github` directories and
+    //    `.gitignore` reads before filtering out non-matching entries.
+    let ctx = make_ctx();
+    let glob_payload = GlobTool::new()
+        .execute(json!({"path": "/mnt", "pattern": "**/*.nomatch"}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(glob_payload["total"], 0);
+    let glob_reads = ctx.observed_read_paths();
+    assert!(
+        glob_reads.iter().any(|p| p == "/mnt/github")
+            && glob_reads.iter().any(|p| p == "/mnt/github/.gitignore"),
+        "expected zero-match glob walker to record /mnt/github and .gitignore, got {glob_reads:?}"
+    );
+
+    // 3. `read_file`, `glob`, and `list_dir` each record their canonical namespace reads.
+    let ctx = make_ctx();
+    ReadFileTool::new()
+        .execute(json!({"path": "/mnt/project/notes.txt"}), &ctx)
+        .await
+        .unwrap();
+    assert!(
+        ctx.observed_read_paths()
+            .iter()
+            .any(|p| p == "/mnt/project/notes.txt")
+    );
+
+    let ctx = make_ctx();
+    GlobTool::new()
+        .execute(json!({"path": "/mnt", "pattern": "**/*.issue"}), &ctx)
+        .await
+        .unwrap();
+    assert!(
+        ctx.observed_read_paths()
+            .iter()
+            .any(|p| p == "/mnt/github/issue-42.issue")
+    );
+
+    let ctx = make_ctx();
+    ListDirTool::new()
+        .execute(json!({"path": "/mnt/github"}), &ctx)
+        .await
+        .unwrap();
+    assert!(ctx.observed_read_paths().iter().any(|p| p == "/mnt/github"));
+}

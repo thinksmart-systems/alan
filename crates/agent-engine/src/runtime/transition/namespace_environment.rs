@@ -103,6 +103,7 @@ pub(crate) struct NamespaceToolProcessError {
     pub(crate) pid: String,
     pub(crate) category: NamespaceToolObservationFailure,
     pub(crate) action_id: Option<String>,
+    pub(crate) observed_read_paths: Vec<String>,
 }
 
 /// Correlation and human-approval evidence for one Tool Action.
@@ -190,6 +191,7 @@ pub struct NamespaceToolActionOutput {
     pub pid: String,
     pub output: String,
     pub exit_code: i32,
+    pub observed_read_paths: Vec<String>,
 }
 
 /// Namespace-backed environment for an Agent Process.

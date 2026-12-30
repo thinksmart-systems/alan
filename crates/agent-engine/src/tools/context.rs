@@ -3,6 +3,7 @@
 use super::sandbox::Sandbox;
 use crate::config::Config;
 use anyhow::{Context, Result};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -197,6 +198,86 @@ impl ToolExecutionBinding {
     }
 }
 
+/// Host-owned, guest-unforgeable observation ledger attached per Tool invocation.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ToolExecutionObservations {
+    read_paths: Vec<String>,
+    seen_paths: HashSet<String>,
+    seen_untrusted_kinds: HashSet<crate::agent_machine::TaintSourceKind>,
+    seen_evidence_prefixes: HashSet<String>,
+}
+
+impl ToolExecutionObservations {
+    const MAX_GENERAL_OBSERVED_PATHS: usize = 512;
+    const MAX_OVERFLOW_EVIDENCE_PREFIXES: usize = 1024;
+
+    /// Record one canonical `alan9` namespace path actually opened, listed, read, or matched.
+    ///
+    /// General paths are deduplicated and capped at 512 entries to keep memory bounded during
+    /// large local tree walks. Once the general cap is reached, taint-relevant observations
+    /// (untrusted external mounts and `/agent` / `/actions` child evidence prefixes) are still
+    /// preserved fail-closed so broad local traversals cannot evict taint provenance.
+    pub fn record_read_path(&mut self, path: impl Into<String>) {
+        let path = path.into();
+        if path.is_empty() {
+            return;
+        }
+        let untrusted = crate::policy::classify_untrusted_mount_path(&path);
+        let evidence_prefix = child_evidence_prefix(&path);
+
+        if self.read_paths.len() < Self::MAX_GENERAL_OBSERVED_PATHS {
+            if let Some((kind, _)) = &untrusted {
+                self.seen_untrusted_kinds.insert(*kind);
+            }
+            if let Some(prefix) = &evidence_prefix {
+                self.seen_evidence_prefixes.insert(prefix.clone());
+            }
+            if self.seen_paths.insert(path.clone()) {
+                self.read_paths.push(path);
+            }
+            return;
+        }
+
+        if let Some((kind, normalized)) = untrusted
+            && self.seen_untrusted_kinds.insert(kind)
+            && self.seen_paths.insert(normalized.clone())
+        {
+            self.read_paths.push(normalized);
+        }
+        if let Some(prefix) = evidence_prefix
+            && self.seen_evidence_prefixes.len() < Self::MAX_OVERFLOW_EVIDENCE_PREFIXES
+            && self.seen_evidence_prefixes.insert(prefix.clone())
+            && self.seen_paths.insert(prefix.clone())
+        {
+            self.read_paths.push(prefix);
+        }
+    }
+
+    /// Return recorded canonical namespace paths in observation order.
+    pub fn read_paths(&self) -> &[String] {
+        &self.read_paths
+    }
+}
+
+fn child_evidence_prefix(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if !trimmed.starts_with('/') {
+        return None;
+    }
+    let segments: Vec<&str> = trimmed
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    match segments.as_slice() {
+        ["agent", pid, "actions", action_id, ..] => {
+            Some(format!("/agent/{pid}/actions/{action_id}"))
+        }
+        ["agent", pid, ..] => Some(format!("/agent/{pid}")),
+        ["actions", action_id, ..] => Some(format!("/actions/{action_id}")),
+        _ => None,
+    }
+}
+
 /// Context provided to tools during execution.
 /// Contains all dependencies needed by tools.
 #[derive(Clone)]
@@ -217,6 +298,7 @@ pub struct ToolContext {
     secret_resolver: Option<Arc<dyn ToolSecretResolver>>,
     namespace: Option<(u64, alan_ap::InProcessTransport)>,
     progress: Option<super::sandbox::command_process::OutputProgressCallback>,
+    observations: Option<Arc<std::sync::Mutex<ToolExecutionObservations>>>,
     trust_posture: crate::policy::TrustPosture,
 }
 
@@ -237,8 +319,41 @@ impl ToolContext {
             secret_resolver: binding.secret_resolver,
             namespace: None,
             progress: None,
+            observations: None,
             trust_posture: crate::policy::TrustPosture::Governed,
         }
+    }
+
+    /// Attach a Host-owned, guest-unforgeable observation ledger for this Tool invocation.
+    pub fn with_observations(
+        mut self,
+        observations: Arc<std::sync::Mutex<ToolExecutionObservations>>,
+    ) -> Self {
+        self.observations = Some(observations);
+        self
+    }
+
+    /// Record one canonical `alan9` namespace path observed during this Tool invocation.
+    pub fn record_observed_read_path(&self, path: impl Into<String>) {
+        if let Some(observations) = &self.observations {
+            observations
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .record_read_path(path);
+        }
+    }
+
+    /// Return a snapshot of canonical `alan9` namespace paths observed during this Tool invocation.
+    pub fn observed_read_paths(&self) -> Vec<String> {
+        self.observations
+            .as_ref()
+            .map_or_else(Vec::new, |observations| {
+                observations
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .read_paths()
+                    .to_vec()
+            })
     }
 
     /// Attach a Host-owned secret resolver hook for confined packaged Tool execution.
@@ -606,5 +721,67 @@ mod tests {
 
         assert_eq!(binding.namespace_cwd, Path::new("/mnt/project"));
         assert!(binding.has_adapter());
+    }
+
+    #[test]
+    fn observations_deduplicate_cap_and_round_trip_through_tool_context() {
+        let binding = ToolExecutionBinding::awaiting_host_projection(
+            PathBuf::from("/mnt/project"),
+            PathBuf::from("/tmp/scratch"),
+        );
+        let unattached = ToolContext::from_binding(binding.clone(), Arc::new(Config::default()));
+        unattached.record_observed_read_path("/mnt/github/org/repo/issues/1");
+        assert!(unattached.observed_read_paths().is_empty());
+
+        let ledger = Arc::new(std::sync::Mutex::new(ToolExecutionObservations::default()));
+        let attached = ToolContext::from_binding(binding, Arc::new(Config::default()))
+            .with_observations(Arc::clone(&ledger));
+        attached.record_observed_read_path("");
+        attached.record_observed_read_path("/mnt/github/org/repo/issues/1");
+        attached.record_observed_read_path("/mnt/github/org/repo/issues/1");
+        attached.record_observed_read_path("/mnt/mcp/server/tools/search/schema.json");
+        assert_eq!(
+            attached.observed_read_paths(),
+            vec![
+                "/mnt/github/org/repo/issues/1".to_string(),
+                "/mnt/mcp/server/tools/search/schema.json".to_string(),
+            ]
+        );
+
+        let mut capped = ToolExecutionObservations::default();
+        for idx in 0..600 {
+            capped.record_read_path(format!("/mnt/project/file-{idx}.rs"));
+        }
+        assert_eq!(capped.read_paths().len(), 512);
+        assert_eq!(capped.read_paths()[0], "/mnt/project/file-0.rs");
+        assert_eq!(capped.read_paths()[511], "/mnt/project/file-511.rs");
+
+        // After the 512 general cap fills with trusted local paths, untrusted mount reads
+        // and child-agent evidence reads must still be preserved fail-closed.
+        capped.record_read_path("/mnt/github/org/repo/issues/42");
+        capped.record_read_path("/mnt/github/org/repo/issues/43");
+        capped.record_read_path("/mnt/mcp/server/doc.json");
+        capped.record_read_path("/agent/9/actions/a1/output");
+        capped.record_read_path("/agent/9/actions/a1/output");
+        assert!(
+            capped
+                .read_paths()
+                .iter()
+                .any(|p| p == "/mnt/github/org/repo/issues/42")
+        );
+        assert!(
+            capped
+                .read_paths()
+                .iter()
+                .any(|p| p == "/mnt/mcp/server/doc.json")
+        );
+        assert!(
+            capped
+                .read_paths()
+                .iter()
+                .any(|p| p == "/agent/9/actions/a1")
+        );
+        // Same untrusted mount kind is deduplicated to keep overflow storage bounded.
+        assert_eq!(capped.read_paths().len(), 515);
     }
 }
