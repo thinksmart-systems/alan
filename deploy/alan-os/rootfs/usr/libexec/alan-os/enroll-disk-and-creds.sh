@@ -71,11 +71,11 @@ file_size_bytes() {
   fi
 }
 
-is_private_mode() {
+is_private_key_file_mode() {
   local mode_octal="$1"
   [[ "$mode_octal" =~ ^[0-7]{3,4}$ ]] || return 1
   local mode_dec=$(( 8#${mode_octal} ))
-  (( (mode_dec & 077) == 0 ))
+  (( mode_dec == 8#600 || mode_dec == 8#400 ))
 }
 
 while [[ $# -gt 0 ]]; do
@@ -286,21 +286,23 @@ if [[ -n "$LUKS_DEVICE" ]]; then
 fi
 
 # 2. For No-TPM2 SessionEnvelope, ensure a Host-private 0600 >=32-byte key file exists.
+KEY_DIR=""
 if [[ "$EFFECTIVE_POSTURE" == "absent_session_envelope" ]]; then
-  key_dir="$(dirname "$STAGED_KEY_FILE")"
-  [[ ! -L "$key_dir" ]] || die "refusing to use symlinked credential key directory: ${key_dir}"
-  install -d -m 0700 "$key_dir"
+  KEY_DIR="$(dirname "$STAGED_KEY_FILE")"
+  [[ ! -L "$KEY_DIR" ]] || die "refusing to use symlinked credential key directory: ${KEY_DIR}"
+  install -d -m 0700 "$KEY_DIR"
+  chmod 0700 "$KEY_DIR"
   if [[ -e "$STAGED_KEY_FILE" ]]; then
     [[ -f "$STAGED_KEY_FILE" && ! -L "$STAGED_KEY_FILE" ]] || die "existing key path is not a regular file: ${STAGED_KEY_FILE}"
     existing_mode="$(file_mode_octal "$STAGED_KEY_FILE")"
-    is_private_mode "$existing_mode" || die "existing key file ${STAGED_KEY_FILE} has overly broad permissions (${existing_mode}); expected 0600 or 0400"
+    is_private_key_file_mode "$existing_mode" || die "existing key file ${STAGED_KEY_FILE} has invalid permissions (${existing_mode}); expected 0600 or 0400 (non-executable, no special/group/other bits)"
     existing_size="$(file_size_bytes "$STAGED_KEY_FILE")"
     (( existing_size >= 32 )) || die "existing key file ${STAGED_KEY_FILE} is shorter than 32 bytes (${existing_size} bytes)"
     printf 'Preserving existing 0%s envelope key file (%s bytes): %s\n' "$existing_mode" "$existing_size" "$STAGED_KEY_FILE"
   else
     tmp_key="$(
       umask 077
-      mktemp "${key_dir}/.secrets.key.XXXXXX"
+      mktemp "${KEY_DIR}/.secrets.key.XXXXXX"
     )"
     cleanup_key() { rm -f "${tmp_key:-}"; }
     trap cleanup_key EXIT
@@ -314,20 +316,29 @@ if [[ "$EFFECTIVE_POSTURE" == "absent_session_envelope" ]]; then
     mv "$tmp_key" "$STAGED_KEY_FILE"
     trap - EXIT
     if [[ -z "$ROOT_DIR" && "$(id -u)" -eq 0 && "$RUNTIME_KEY_FILE" == /var/lib/alan/* ]] && id -u alan >/dev/null 2>&1; then
-      chown alan:alan "$key_dir" "$STAGED_KEY_FILE"
+      chown alan:alan "$KEY_DIR" "$STAGED_KEY_FILE"
     fi
     printf 'Generated 0600 %s-byte SessionEnvelope key file: %s\n' "$gen_size" "$STAGED_KEY_FILE"
   fi
 fi
 
-# 3. Atomically write credential.env.
+# 3. Atomically write credential.env without widening any existing private directory.
 cred_dir="$(dirname "$STAGED_CRED_ENV")"
 [[ ! -L "$cred_dir" ]] || die "refusing to use symlinked credential env directory: ${cred_dir}"
-install -d -m 0755 "$cred_dir"
-tmp_env="$(mktemp "${cred_dir}/.credential.env.XXXXXX")"
+cred_env_mode="0644"
+if [[ -n "$KEY_DIR" && "$cred_dir" == "$KEY_DIR" ]]; then
+  cred_env_mode="0600"
+  chmod 0700 "$cred_dir"
+elif [[ ! -d "$cred_dir" ]]; then
+  install -d -m 0755 "$cred_dir"
+fi
+tmp_env="$(
+  umask 077
+  mktemp "${cred_dir}/.credential.env.XXXXXX"
+)"
 trap 'rm -f "${tmp_env:-}"' EXIT
 printf '%s\n' "$CRED_ENV_BODY" >"$tmp_env"
-chmod 0644 "$tmp_env"
+chmod "$cred_env_mode" "$tmp_env"
 mv "$tmp_env" "$STAGED_CRED_ENV"
 trap - EXIT
 

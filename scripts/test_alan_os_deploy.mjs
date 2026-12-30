@@ -516,6 +516,36 @@ test('enroll-disk-and-creds.sh --dry-run and fail-closed symlink/image-build gua
   const symRes = runBash(enrollScript, ['--tpm2-mode', 'disabled', '--root', symRoot]);
   assert.notEqual(symRes.status, 0);
   assert.match(symRes.stderr, /symlinked credential key file/);
+
+  // 6. Per-user co-located --credential-env + --key-file preserves 0700 dir and 0600 files
+  const userConfigDir = path.join(tmp, 'user-home', '.config', 'alan-os');
+  const userCredEnv = path.join(userConfigDir, 'credential.env');
+  const userKeyFile = path.join(userConfigDir, 'secrets.key');
+  const colocatedRes = runBash(enrollScript, [
+    '--tpm2-mode',
+    'disabled',
+    '--credential-env',
+    userCredEnv,
+    '--key-file',
+    userKeyFile,
+  ]);
+  assert.equal(colocatedRes.status, 0, colocatedRes.stdout + colocatedRes.stderr);
+  assert.equal(fs.statSync(userConfigDir).mode & 0o7777, 0o700, 'co-located key/env dir must stay 0700');
+  assert.equal(fs.statSync(userKeyFile).mode & 0o7777, 0o600, 'co-located secrets.key must be 0600');
+  assert.equal(fs.statSync(userCredEnv).mode & 0o7777, 0o600, 'co-located credential.env must be 0600');
+
+  // 7. Existing executable key file (0700) fails closed on re-run
+  fs.chmodSync(userKeyFile, 0o700);
+  const execKeyRes = runBash(enrollScript, [
+    '--tpm2-mode',
+    'disabled',
+    '--credential-env',
+    userCredEnv,
+    '--key-file',
+    userKeyFile,
+  ]);
+  assert.notEqual(execKeyRes.status, 0, 'executable 0700 key file must fail closed');
+  assert.match(execKeyRes.stderr, /invalid permissions/);
 });
 
 test('verify-host.sh --json --check-16k-pages enforces TPM2, No-TPM2, socket perms, image key guard, and truthful 16K KVM probe', (t) => {
@@ -645,6 +675,84 @@ test('verify-host.sh --json --check-16k-pages enforces TPM2, No-TPM2, socket per
   assert.notEqual(badPermRes.status, 0, '0755 sysfs dir must fail closed');
   const badPermJson = JSON.parse(badPermRes.stdout);
   assert.equal(badPermJson.checks.find((c) => c.name === 'sysfs_socket_perms')?.status, 'FAIL');
+
+  // 1e. Ambient ALAN_CREDENTIAL_KEY_FILE / ALAN_SYSTEMD_CREDS_KEY_MODE must not leak into alan doctor
+  fs.chmodSync(sysfsDir, 0o700);
+  const leakDetectorAlan = makeFakeBin(
+    binSrc,
+    'alan-leak-detector',
+    `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${ALAN_SYSTEMD_CREDS_KEY_MODE:-}" == "leaked_ambient" ]]; then
+  echo "leaked ambient key mode" >&2
+  exit 1
+fi
+if [[ "\${ALAN_CREDENTIAL_KEY_FILE:-}" == "/tmp/leaked-ambient.key" ]]; then
+  echo "leaked ambient key file" >&2
+  exit 1
+fi
+printf '{"healthy":true,"environment":{"credential_backend":{"backend_id":"secrets_enc","trust_level":"session_envelope","disclosure":"ok","encrypted_at_rest":true,"shared_with_same_uid_session":false}}}\\n'
+`,
+  );
+  const noLeakRes = runBash(
+    verifyScript,
+    [
+      '--expect-sku',
+      'desktop',
+      '--allow-no-tpm2',
+      '--root',
+      desktopNoTpm,
+      '--alan-bin',
+      leakDetectorAlan,
+      '--json',
+    ],
+    {
+      ALAN_CREDENTIAL_KEY_FILE: '/tmp/leaked-ambient.key',
+      ALAN_SYSTEMD_CREDS_KEY_MODE: 'leaked_ambient',
+    },
+  );
+  assert.equal(noLeakRes.status, 0, noLeakRes.stdout + noLeakRes.stderr);
+
+  // 1f. Executable 0700 key file fails closed in verify-host.sh
+  const keyFilePath = path.join(desktopNoTpm, 'var/lib/alan/credentials/secrets.key');
+  fs.chmodSync(keyFilePath, 0o700);
+  const execKeyVerify = runBash(verifyScript, [
+    '--expect-sku',
+    'desktop',
+    '--allow-no-tpm2',
+    '--root',
+    desktopNoTpm,
+    '--json',
+  ]);
+  assert.notEqual(execKeyVerify.status, 0, 'executable 0700 key file must fail closed in verify-host.sh');
+  fs.chmodSync(keyFilePath, 0o600);
+
+  // 1g. Relative '..' path in credential.env ALAN_CREDENTIAL_KEY_FILE fails closed
+  const credEnvPath = path.join(desktopNoTpm, 'etc/alan-os/credential.env');
+  const origCredEnv = fs.readFileSync(credEnvPath, 'utf8');
+  fs.writeFileSync(
+    credEnvPath,
+    origCredEnv.replace(
+      /^ALAN_CREDENTIAL_KEY_FILE=.*$/m,
+      'ALAN_CREDENTIAL_KEY_FILE=/var/lib/alan/credentials/../credentials/secrets.key',
+    ),
+  );
+  const relPathVerify = runBash(verifyScript, [
+    '--expect-sku',
+    'desktop',
+    '--allow-no-tpm2',
+    '--root',
+    desktopNoTpm,
+    '--json',
+  ]);
+  assert.notEqual(relPathVerify.status, 0, 'relative .. segment in ALAN_CREDENTIAL_KEY_FILE must fail closed');
+  const relPathJson = JSON.parse(relPathVerify.stdout);
+  assert.equal(relPathJson.checks.find((c) => c.name === 'credential_and_tpm2_posture')?.status, 'FAIL');
+  fs.writeFileSync(credEnvPath, origCredEnv);
+
+  // 1h. verify-host.sh must never use `krunvm list` shortcut for 16K KVM
+  const verifyScriptText = fs.readFileSync(verifyScript, 'utf8');
+  assert.doesNotMatch(verifyScriptText, /krunvm\s+list/);
 
   // 2. TPM2 workstation staged host (4K pages) passes WITHOUT --allow-no-tpm2 and reports libkrun_kvm_16k=SKIP
   const wsTpm = path.join(tmp, 'verify-ws-tpm');

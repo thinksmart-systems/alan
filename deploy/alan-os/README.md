@@ -79,7 +79,11 @@ sudo deploy/alan-os/assemble-alan-os.sh \
 In `--mode host`, `assemble-alan-os.sh` detects Apple Silicon Asahi systems
 (`asahi-*`, `/boot/efi/m1n1`, `/boot/dtb/apple`) and excludes
 `kernel*,asahi-*,m1n1*,uboot-*,u-boot*` from `dnf` so the Asahi kernel and
-bootloader stack remain untouched.
+bootloader stack remain untouched. Because system-wide
+`/var/lib/alan/credentials/secrets.key` is `0600 alan:alan`, desktop users on
+No-TPM2 hosts must also run the per-user enrollment command in Section 3
+(`~/.config/alan-os/credential.env`) so `alan-gui.service` loads a UID-owned
+`0600` envelope key instead of failing closed.
 
 ## 3. TPM2 vs No-TPM2 Enrollment Posture
 

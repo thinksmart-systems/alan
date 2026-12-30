@@ -40,15 +40,21 @@ die() {
   exit 1
 }
 
+is_safe_abs_path() {
+  local value="$1"
+  [[ -n "$value" ]] || return 1
+  [[ "$value" == /* ]] || return 1
+  [[ "$value" != *$'\n'* && "$value" != *$'\r'* ]] || return 1
+  case "/$value/" in
+    */../* | */./*) return 1 ;;
+  esac
+  return 0
+}
+
 validate_abs_path() {
   local label="$1"
   local value="$2"
-  [[ -n "$value" ]] || die "$label must not be empty"
-  [[ "$value" == /* ]] || die "$label must be an absolute path: $value"
-  [[ "$value" != *$'\n'* && "$value" != *$'\r'* ]] || die "$label must not contain newlines"
-  case "/$value/" in
-    */../* | */./*) die "$label must not contain relative path components: $value" ;;
-  esac
+  is_safe_abs_path "$value" || die "$label must be a clean absolute path without relative components or newlines: $value"
 }
 
 file_mode_octal() {
@@ -73,7 +79,21 @@ is_private_mode() {
   local mode_octal="$1"
   [[ "$mode_octal" =~ ^[0-7]{3,4}$ ]] || return 1
   local mode_dec=$(( 8#${mode_octal} ))
-  (( (mode_dec & 077) == 0 ))
+  (( (mode_dec & 07077) == 0 ))
+}
+
+is_private_key_file_mode() {
+  local mode_octal="$1"
+  [[ "$mode_octal" =~ ^[0-7]{3,4}$ ]] || return 1
+  local mode_dec=$(( 8#${mode_octal} ))
+  (( mode_dec == 8#600 || mode_dec == 8#400 ))
+}
+
+is_private_socket_mode() {
+  local mode_octal="$1"
+  [[ "$mode_octal" =~ ^[0-7]{3,4}$ ]] || return 1
+  local mode_dec=$(( 8#${mode_octal} ))
+  (( (mode_dec & 07177) == 0 ))
 }
 
 # Safe KEY=VALUE lookup without executing shell code from env files.
@@ -395,8 +415,8 @@ check_credential_posture() {
       record_check "credential_and_tpm2_posture" "FAIL" "No-TPM2 posture must set ALAN_OS_TPM2_POSTURE=absent_session_envelope (got '${posture:-unset}')"
       return
     fi
-    if [[ -z "$key_file" || "$key_file" != /* ]]; then
-      record_check "credential_and_tpm2_posture" "FAIL" "No-TPM2 posture requires an absolute ALAN_CREDENTIAL_KEY_FILE"
+    if ! is_safe_abs_path "$key_file"; then
+      record_check "credential_and_tpm2_posture" "FAIL" "No-TPM2 posture requires a clean absolute ALAN_CREDENTIAL_KEY_FILE without relative segments or newlines (got '${key_file:-unset}')"
       return
     fi
     if [[ -n "$ROOT_DIR" ]]; then
@@ -410,8 +430,8 @@ check_credential_posture() {
     fi
     local kmode ksize
     kmode="$(file_mode_octal "$staged_key_file")"
-    if ! is_private_mode "$kmode"; then
-      record_check "credential_and_tpm2_posture" "FAIL" "envelope key file ${staged_key_file} has broad permissions (${kmode}); expected 0600/0400"
+    if ! is_private_key_file_mode "$kmode"; then
+      record_check "credential_and_tpm2_posture" "FAIL" "envelope key file ${staged_key_file} has invalid permissions (${kmode}); expected 0600 or 0400 (non-executable, no special/group/other bits)"
       return
     fi
     ksize="$(file_size_bytes "$staged_key_file")"
@@ -456,7 +476,12 @@ check_credential_posture() {
       doctor_env+=("ALAN_CREDENTIAL_KEY_FILE=${key_file}")
     fi
     local doctor_json
-    if ! doctor_json="$(env "${doctor_env[@]}" "$effective_alan" doctor --json 2>/dev/null)"; then
+    if ! doctor_json="$(env \
+      -u ALAN_CREDENTIAL_BACKEND \
+      -u ALAN_CREDENTIAL_KEY_FILE \
+      -u ALAN_SYSTEMD_CREDS_KEY_MODE \
+      -u ALAN_OS_TPM2_POSTURE \
+      "${doctor_env[@]}" "$effective_alan" doctor --json 2>/dev/null)"; then
       record_check "credential_and_tpm2_posture" "FAIL" "alan doctor --json failed under configured credential.env"
       return
     fi
@@ -621,8 +646,8 @@ check_sysfs_and_state_perms() {
         fi
         local sock_mode
         sock_mode="$(file_mode_octal "$sock")"
-        if ! is_private_mode "$sock_mode"; then
-          issues+=("sysfs socket ${sock} mode ${sock_mode} is broader than 0600")
+        if ! is_private_socket_mode "$sock_mode"; then
+          issues+=("sysfs socket ${sock} mode ${sock_mode} is broader than 0600 or has special/exec bits")
         fi
       done
     fi
@@ -709,9 +734,9 @@ check_16k_suite() {
   if [[ "$EFFECTIVE_PAGESIZE" != "16384" ]]; then
     record_check "libkrun_kvm_16k" "SKIP" "pagesize=${EFFECTIVE_PAGESIZE}; 16K KVM/libkrun check applies only to 16384-byte page hosts"
   elif [[ -n "$ROOT_DIR" || "$HOST_OS" != "Linux" ]]; then
-    record_check "libkrun_kvm_16k" "UNSUPPORTED_16K_KVM" "16K-page profile without live Linux 16K KVM/libkrun verification; cannot claim 16K microVM support (use rootless podman/bubblewrap fallback until verified on live 16K kernel)"
+    record_check "libkrun_kvm_16k" "UNSUPPORTED_16K_KVM" "16K-page profile without live Linux 16K KVM/libkrun guest verification; cannot claim 16K microVM support (use rootless podman/bubblewrap fallback until verified on live 16K kernel)"
   else
-    local has_kvm=0 has_libkrun=0
+    local has_kvm=0 has_libkrun=0 has_libkrunfw=0
     if [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]]; then
       has_kvm=1
     fi
@@ -719,12 +744,14 @@ check_16k_suite() {
        (command -v rpm >/dev/null 2>&1 && rpm -q libkrun >/dev/null 2>&1); then
       has_libkrun=1
     fi
-    if [[ "$has_kvm" -ne 1 || "$has_libkrun" -ne 1 ]]; then
-      record_check "libkrun_kvm_16k" "UNSUPPORTED_16K_KVM" "16K-page Linux host lacks accessible /dev/kvm (present=${has_kvm}) or libkrun (present=${has_libkrun}); use podman/bubblewrap fallback"
-    elif command -v krunvm >/dev/null 2>&1 && krunvm list >/dev/null 2>&1; then
-      record_check "libkrun_kvm_16k" "PASS" "16K-page Linux host has accessible /dev/kvm, libkrun, and responsive krunvm"
+    if (command -v ldconfig >/dev/null 2>&1 && ldconfig -p 2>/dev/null | grep -q 'libkrunfw\.so') || \
+       (command -v rpm >/dev/null 2>&1 && rpm -q libkrunfw >/dev/null 2>&1); then
+      has_libkrunfw=1
+    fi
+    if [[ "$has_kvm" -ne 1 || "$has_libkrun" -ne 1 || "$has_libkrunfw" -ne 1 ]]; then
+      record_check "libkrun_kvm_16k" "UNSUPPORTED_16K_KVM" "16K-page Linux host lacks accessible /dev/kvm (present=${has_kvm}), libkrun (present=${has_libkrun}), or libkrunfw (present=${has_libkrunfw}); use podman/bubblewrap fallback"
     else
-      record_check "libkrun_kvm_16k" "UNSUPPORTED_16K_KVM" "16K-page Linux host has /dev/kvm and libkrun installed, but 16K-host guest VM launch is unverified (install/verify 16K-compatible libkrun guest kernel or use podman/bubblewrap fallback)"
+      record_check "libkrun_kvm_16k" "UNSUPPORTED_16K_KVM" "16K-page Linux host has /dev/kvm, libkrun, and libkrunfw installed, but read-only verify-host.sh has not executed a live 16K-host guest VM boot probe (refusing to emit PASS without live 16K KVM guest verification; use podman/bubblewrap fallback unless verified)"
     fi
   fi
 }
