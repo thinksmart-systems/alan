@@ -417,9 +417,9 @@ async fn fetch_power_snapshot_inner(conn: &Connection) -> Result<LivePowerSnapsh
         .map_err(|e| map_dbus_error(&e))?;
     let display_path: OwnedObjectPath = match upower.call("GetDisplayDevice", &()).await {
         Ok(path) => path,
-        Err(_) => ObjectPath::try_from(UPOWER_DISPLAY_DEVICE_PATH)
-            .map(OwnedObjectPath::from)
-            .map_err(|_| ErrorCode::Io)?,
+        Err(_) => {
+            OwnedObjectPath::try_from(UPOWER_DISPLAY_DEVICE_PATH).map_err(|_| ErrorCode::Io)?
+        }
     };
     let device = uncached_proxy(
         conn,
@@ -582,15 +582,26 @@ where
     F: Fn(bool) + Send,
     G: Fn() -> Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send,
 {
-    let Ok(conn) = connect_system_bus().await else {
-        return false;
+    let setup = tokio::select! {
+        biased;
+        changed = shutdown_rx.changed() => {
+            return changed.is_err() || *shutdown_rx.borrow();
+        }
+        res = tokio::time::timeout(DBUS_TIMEOUT, async {
+            let conn = Connection::system().await.ok()?;
+            let manager = ProxyBuilder::<Proxy<'static>>::new(&conn)
+                .destination(LOGIND_DEST)
+                .path(LOGIND_MANAGER_PATH)
+                .interface(LOGIND_MANAGER_IFACE)
+                .cache_properties(CacheProperties::No)
+                .build()
+                .await
+                .ok()?;
+            let sleep_stream = manager.receive_signal("PrepareForSleep").await.ok()?;
+            Some((manager, sleep_stream))
+        }) => res,
     };
-    let Ok(manager) =
-        Proxy::new_owned(conn, LOGIND_DEST, LOGIND_MANAGER_PATH, LOGIND_MANAGER_IFACE).await
-    else {
-        return false;
-    };
-    let Ok(sleep_stream) = manager.receive_signal("PrepareForSleep").await else {
+    let Ok(Some((_manager, sleep_stream))) = setup else {
         return false;
     };
     tokio::pin!(sleep_stream);

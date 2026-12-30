@@ -137,6 +137,9 @@ impl Default for LinuxHostState {
 
 impl LinuxHostState {
     fn mark_audio_disconnected(&mut self) {
+        if self.audio_connected {
+            self.audio_gen = self.audio_gen.saturating_add(1);
+        }
         self.audio_connected = false;
         self.sinks.clear();
         self.sources.clear();
@@ -147,6 +150,9 @@ impl LinuxHostState {
     }
 
     fn mark_net_disconnected(&mut self) {
+        if self.net_connected {
+            self.net_gen = self.net_gen.saturating_add(1);
+        }
         self.net_connected = false;
         self.connectivity = NetConnectivity::Unknown;
         self.active_interfaces.clear();
@@ -156,6 +162,9 @@ impl LinuxHostState {
     }
 
     fn mark_power_disconnected(&mut self) {
+        if self.power_connected {
+            self.power_gen = self.power_gen.saturating_add(1);
+        }
         self.power_connected = false;
         self.on_ac = false;
         self.battery_percent = None;
@@ -359,10 +368,10 @@ impl LinuxHostBackend {
                     || st.wifi_enabled != snap.wifi_enabled
                     || st.vpn_active != snap.vpn_active
                     || st.active_ssid != snap.active_ssid);
-            let scan_done = match (st.last_wifi_scan, snap.last_wifi_scan) {
-                (Some(prev), Some(next)) if next > prev => true,
-                _ => false,
-            };
+            let scan_done = matches!(
+                (st.last_wifi_scan, snap.last_wifi_scan),
+                (Some(prev), Some(next)) if next > prev
+            );
             if !was_connected || conn_changed || iface_changed {
                 st.net_gen = st.net_gen.saturating_add(1);
             }
@@ -499,6 +508,7 @@ impl LinuxHostBackend {
                     }
                     let _ = backend.refresh_all().await;
                     tokio::select! {
+                        biased;
                         changed = shutdown_rx.changed() => {
                             if changed.is_err() || *shutdown_rx.borrow() {
                                 break;
@@ -601,7 +611,7 @@ impl SysHostBackend for LinuxHostBackend {
                 AudioControlCommand::SetDefaultSink { .. }
                     | AudioControlCommand::SetDefaultSource { .. }
             ) {
-                let _ = self.refresh_audio().await;
+                self.refresh_audio().await?;
             }
             let (sinks, sources) = {
                 let st = self.state.lock().await;
@@ -879,5 +889,39 @@ impl Drop for AlanSysHostService {
             task.abort();
         }
         self.cleanup_sockets();
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn disconnect_helpers_bump_generation_only_on_connected_to_disconnected_transition() {
+        let mut st = LinuxHostState::default();
+        assert_eq!((st.audio_gen, st.net_gen, st.power_gen), (1, 1, 1));
+
+        // Disconnecting when already disconnected must not spuriously bump generations.
+        st.mark_audio_disconnected();
+        st.mark_net_disconnected();
+        st.mark_power_disconnected();
+        assert_eq!((st.audio_gen, st.net_gen, st.power_gen), (1, 1, 1));
+
+        // Connected -> disconnected must clear stale values and bump each generation once.
+        st.audio_connected = true;
+        st.volume_percent = Some(55);
+        st.net_connected = true;
+        st.active_interfaces = vec!["wlan0".into()];
+        st.power_connected = true;
+        st.on_ac = true;
+        st.battery_percent = Some(84);
+
+        st.mark_audio_disconnected();
+        st.mark_net_disconnected();
+        st.mark_power_disconnected();
+        assert_eq!((st.audio_gen, st.net_gen, st.power_gen), (2, 2, 2));
+        assert!(st.volume_percent.is_none());
+        assert!(st.active_interfaces.is_empty());
+        assert!(!st.on_ac && st.battery_percent.is_none());
     }
 }
