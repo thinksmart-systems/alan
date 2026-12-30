@@ -7,9 +7,19 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
+import { StringDecoder } from 'node:string_decoder';
 
 const WRITE_CHUNK_BYTES = 64 * 1024;
+const MAX_RESPONSE_BYTES = 8_000_000;
 const VALID_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh']);
+
+export function assertSafeApWalkComponent(label, value) {
+  const s = typeof value === 'string' ? value : '';
+  if (!s || s === '.' || s === '..' || /[\/\\\0\r\n]/.test(s)) {
+    throw new Error(`Invalid aP walk component for ${label}: '${String(value ?? '')}'`);
+  }
+  return s;
+}
 
 export function defaultAlanApSocketPath(env = process.env, platform = process.platform) {
   if (env.ALAN_EVAL_AP_SOCKET?.trim()) {
@@ -151,12 +161,14 @@ export function assembleOpenAiResponseFromLlmFsEvents(events, { stream = false, 
   let finishReason = null;
   let responseId = 'llmfs-gen';
   let usage = null;
+  let sawDone = false;
   const toolCallsByIndex = new Map();
+  const hasBilledActivity = () => Boolean(text || thinking || toolCallsByIndex.size > 0 || usage);
 
   for (const ev of events ?? []) {
     if (!ev || typeof ev !== 'object') continue;
     if (ev.rejected) {
-      return { ok: false, error: 'llmfs generation rejected', transientStatus: 429, unbilled: true };
+      return { ok: false, error: 'llmfs generation rejected', transientStatus: 429, unbilled: !hasBilledActivity() };
     }
     if (ev.aborted) {
       return { ok: false, error: 'llmfs generation aborted', transientStatus: null, unbilled: false };
@@ -164,13 +176,14 @@ export function assembleOpenAiResponseFromLlmFsEvents(events, { stream = false, 
     if (typeof ev.error === 'string' && ev.error.trim()) {
       const msg = ev.error.trim();
       if (/\b429\b|rate[- ]?limit|quota|too many requests/i.test(msg)) {
-        return { ok: false, error: msg, transientStatus: 429, unbilled: true };
+        return { ok: false, error: msg, transientStatus: 429, unbilled: !hasBilledActivity() };
       }
       if (/\b(408|500|502|503|504)\b|timeout|timed out|overloaded|temporarily|connection reset/i.test(msg)) {
         return { ok: false, error: msg, transientStatus: 503, unbilled: false };
       }
       return { ok: false, error: msg, transientStatus: null, unbilled: false };
     }
+    if (ev.done === true) sawDone = true;
     if (typeof ev.text === 'string') text += ev.text;
     if (typeof ev.thinking === 'string') thinking += ev.thinking;
     if (typeof ev.finish_reason === 'string' && ev.finish_reason) finishReason = ev.finish_reason;
@@ -191,6 +204,15 @@ export function assembleOpenAiResponseFromLlmFsEvents(events, { stream = false, 
     }
   }
 
+  if (!sawDone) {
+    return {
+      ok: false,
+      error: 'llmfs event stream ended without terminal done record',
+      transientStatus: 503,
+      unbilled: false,
+    };
+  }
+
   const toolCalls = [...toolCallsByIndex.values()]
     .sort((a, b) => a.index - b.index)
     .map((tc, idx) => ({
@@ -204,14 +226,19 @@ export function assembleOpenAiResponseFromLlmFsEvents(events, { stream = false, 
     }));
 
   const normalizedFinish = finishReason ?? (toolCalls.length > 0 ? 'tool_calls' : 'stop');
-  const promptTokens = Number.isInteger(usage?.prompt_tokens) ? usage.prompt_tokens : 0;
-  const completionTokens = Number.isInteger(usage?.completion_tokens) ? usage.completion_tokens : 0;
-  const openAiUsage = {
-    prompt_tokens: promptTokens,
-    completion_tokens: completionTokens,
-    total_tokens: promptTokens + completionTokens,
-    ...(typeof usage?.cost_usd === 'number' && Number.isFinite(usage.cost_usd) ? { cost: usage.cost_usd } : {}),
-  };
+  const hasValidUsage =
+    Number.isInteger(usage?.prompt_tokens) &&
+    usage.prompt_tokens >= 0 &&
+    Number.isInteger(usage?.completion_tokens) &&
+    usage.completion_tokens >= 0;
+  const openAiUsage = hasValidUsage
+    ? {
+        prompt_tokens: usage.prompt_tokens,
+        completion_tokens: usage.completion_tokens,
+        total_tokens: usage.prompt_tokens + usage.completion_tokens,
+        ...(typeof usage?.cost_usd === 'number' && Number.isFinite(usage.cost_usd) ? { cost: usage.cost_usd } : {}),
+      }
+    : null;
 
   const created = Math.floor(Date.now() / 1000);
   if (stream) {
@@ -232,7 +259,7 @@ export function assembleOpenAiResponseFromLlmFsEvents(events, { stream = false, 
       created,
       model,
       choices: [{ index: 0, delta: {}, finish_reason: normalizedFinish }],
-      usage: openAiUsage,
+      ...(openAiUsage ? { usage: openAiUsage } : {}),
     };
     return {
       ok: true,
@@ -255,7 +282,7 @@ export function assembleOpenAiResponseFromLlmFsEvents(events, { stream = false, 
     created,
     model,
     choices: [{ index: 0, message, finish_reason: normalizedFinish }],
-    usage: openAiUsage,
+    ...(openAiUsage ? { usage: openAiUsage } : {}),
   };
   return {
     ok: true,
@@ -272,7 +299,10 @@ export async function invokeLlmFsGeneration({
   model,
   doc,
   timeoutSeconds = 120,
+  maxResponseBytes = MAX_RESPONSE_BYTES,
 }) {
+  const safeAccount = assertSafeApWalkComponent('account', account);
+  const safeModel = assertSafeApWalkComponent('model', encodeLlmFsModelComponent(model));
   const deadlineMs = Date.now() + Math.max(5_000, Math.ceil(timeoutSeconds * 1000));
   const remainingMs = () => Math.max(100, deadlineMs - Date.now());
 
@@ -350,7 +380,7 @@ export async function invokeLlmFsGeneration({
     lenPrefix.writeUInt32BE(hsBytes.length, 0);
     sock.write(Buffer.concat([lenPrefix, hsBytes]));
 
-    const baseNames = ['mnt', 'llm', 'accounts', account, 'call', encodeLlmFsModelComponent(model)];
+    const baseNames = ['mnt', 'llm', 'accounts', safeAccount, 'call', safeModel];
 
     // 2. Allocate generation via `clone`
     const cloneFid = nextFid++;
@@ -358,10 +388,7 @@ export async function invokeLlmFsGeneration({
     openFids.push(cloneFid);
     await rpc({ op: 'open', fid: cloneFid, mode: 'read_write' });
     const cloneRead = await rpc({ op: 'read', fid: cloneFid, offset: 0, count: 4096 });
-    const genId = Buffer.from(cloneRead.data).toString('utf8').trim();
-    if (!genId) {
-      throw new Error(`Empty generation id returned by /mnt/llm/${baseNames.slice(2).join('/')}/clone`);
-    }
+    const genId = assertSafeApWalkComponent('genId', Buffer.from(cloneRead.data).toString('utf8').trim());
 
     // 3. Write WireRequestDocV2 to `<genId>/data` in 64 KiB chunks and commit on clunk
     const dataFid = nextFid++;
@@ -383,14 +410,20 @@ export async function invokeLlmFsGeneration({
     await rpc({ op: 'open', fid: eventsFid, mode: 'read' });
 
     const events = [];
+    const decoder = new StringDecoder('utf8');
     let readOffset = 0;
+    let totalBytes = 0;
     let carry = '';
     let finished = false;
     while (!finished) {
       const res = await rpc({ op: 'read', fid: eventsFid, offset: readOffset, count: 65536 });
       if (!Array.isArray(res.data) || res.data.length === 0) break;
+      totalBytes += res.data.length;
+      if (totalBytes > maxResponseBytes) {
+        throw new Error('response too large');
+      }
       readOffset += res.data.length;
-      carry += Buffer.from(res.data).toString('utf8');
+      carry += decoder.write(Buffer.from(res.data));
       const lines = carry.split('\n');
       carry = lines.pop() ?? '';
       for (const line of lines) {
@@ -402,6 +435,7 @@ export async function invokeLlmFsGeneration({
         }
       }
     }
+    carry += decoder.end();
     if (carry.trim()) {
       events.push(JSON.parse(carry.trim()));
     }

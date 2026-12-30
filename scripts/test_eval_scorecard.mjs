@@ -43,6 +43,7 @@ import {
   verifyConcurrentDeliveryEvidence,
 } from './eval-live-adapter.mjs';
 import {
+  assertSafeApWalkComponent,
   defaultAlanApSocketPath,
   encodeLlmFsModelComponent,
   buildLlmFsRequestDoc,
@@ -1994,4 +1995,196 @@ test('ALAN_EVAL_ACCOUNT resolves llmfs transport, meters spend via SpendTracker,
   assert.doesNotMatch(res.stderr, /requires explicit live provider credentials/);
   const receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8'));
   assert.equal(receipt.summary.total_tasks, 2);
+});
+
+test('eval-llmfs-transport fails closed on truncated stream, missing usage, mid-stream 429, split UTF-8, oversized response, and unsafe walk components', async (t) => {
+  // 1. Truncated stream (missing done: true) fails closed with transientStatus: 503 and unbilled: false
+  const truncated = assembleOpenAiResponseFromLlmFsEvents([{ text: 'partial' }]);
+  assert.deepEqual(truncated, {
+    ok: false,
+    error: 'llmfs event stream ended without terminal done record',
+    transientStatus: 503,
+    unbilled: false,
+  });
+
+  // 2. Missing usage returns usage: null (never fabricated 0/0) and leaves SpendTracker reservation locked fail-closed
+  const missingUsage = assembleOpenAiResponseFromLlmFsEvents([{ text: 'ok' }, { done: true }], {
+    stream: false,
+    model: HARNESS_MODEL,
+  });
+  assert.equal(missingUsage.ok, true);
+  assert.equal(missingUsage.usage, null);
+  assert.equal('usage' in JSON.parse(missingUsage.rawText), false);
+
+  const cfg = resolveProviderConfig({ ALAN_EVAL_ACCOUNT: 'commandcode-main' });
+  const missingUsageTracker = new SpendTracker(cfg.pricing, 2.0);
+  const missingUsageChat = createProviderChat(
+    cfg,
+    async () => [{ text: 'ok' }, { done: true }],
+    missingUsageTracker,
+  );
+  await missingUsageChat(
+    'alan-llmfs-host',
+    JSON.stringify({ model: HARNESS_MODEL, stream: false, max_tokens: 256, messages: [{ role: 'user', content: 'hi' }] }),
+    30,
+  );
+  assert.equal(missingUsageTracker.snapshot().unsettled_calls, 1);
+
+  // 3. Mid-stream 429 / rejected after output streamed preserves spend reservation (unbilled: false)
+  const midStream429 = assembleOpenAiResponseFromLlmFsEvents([
+    { text: 'already streamed' },
+    { error: 'HTTP 429 rate limit' },
+  ]);
+  assert.equal(midStream429.ok, false);
+  assert.equal(midStream429.transientStatus, 429);
+  assert.equal(midStream429.unbilled, false);
+
+  const midStreamRejected = assembleOpenAiResponseFromLlmFsEvents([{ thinking: 'draft' }, { rejected: true }]);
+  assert.equal(midStreamRejected.ok, false);
+  assert.equal(midStreamRejected.transientStatus, 429);
+  assert.equal(midStreamRejected.unbilled, false);
+
+  const midStreamTracker = new SpendTracker(cfg.pricing, 2.0);
+  const midStreamChat = createProviderChat(
+    cfg,
+    async () => [{ text: 'partial' }, { error: '429 quota exceeded' }],
+    midStreamTracker,
+  );
+  await assert.rejects(
+    () =>
+      midStreamChat(
+        'alan-llmfs-host',
+        JSON.stringify({ model: HARNESS_MODEL, stream: true, max_tokens: 256, messages: [{ role: 'user', content: 'hi' }] }),
+        30,
+      ),
+    (err) => err instanceof TransientUpstream && err.status === 429,
+  );
+  assert.equal(midStreamTracker.snapshot().unsettled_calls, 1);
+
+  // 4. Invalid aP walk components rejected fail-closed before opening socket
+  for (const bad of ['', '.', '..', 'a/b', 'a\\b', 'bad\0id', 'line\nbreak']) {
+    assert.throws(() => assertSafeApWalkComponent('account', bad), /Invalid aP walk component/);
+  }
+  await assert.rejects(
+    () =>
+      invokeLlmFsGeneration({
+        socketPath: '/tmp/nonexistent-should-not-connect.sock',
+        account: '../escape',
+        model: 'deepseek/deepseek-v4.1-flash',
+        doc: { version: 2, messages: [{ role: 'user', content: 'hi' }], max_tokens: 32 },
+      }),
+    /Invalid aP walk component for account/,
+  );
+  await assert.rejects(
+    () =>
+      invokeLlmFsGeneration({
+        socketPath: '/tmp/nonexistent-should-not-connect.sock',
+        account: 'commandcode-main',
+        model: '..',
+        doc: { version: 2, messages: [{ role: 'user', content: 'hi' }], max_tokens: 32 },
+      }),
+    /Invalid aP walk component for model/,
+  );
+
+  // 5. Split multibyte UTF-8 across aP read chunks decodes cleanly without U+FFFD, and oversized response fails closed
+  const dir = makeTempDir(t, 'ap-utf8-');
+  const sockPath = path.join(dir, 'namespace.ap.sock');
+  const fullEventPayload = Buffer.from(
+    JSON.stringify({ text: '中文🚀验证', usage: { prompt_tokens: 5, completion_tokens: 3 } }) +
+      '\n' +
+      JSON.stringify({ done: true }) +
+      '\n',
+    'utf8',
+  );
+  // Split right inside the 3-byte UTF-8 sequence of '中' (byte index inside {"text":"中...)
+  const splitIdx = fullEventPayload.indexOf(Buffer.from('中', 'utf8')) + 1;
+  const chunks = [fullEventPayload.subarray(0, splitIdx), fullEventPayload.subarray(splitIdx)];
+  let mode = 'utf8';
+
+  const server = net.createServer((conn) => {
+    let handshakeDone = false;
+    let buf = Buffer.alloc(0);
+    const fidKind = new Map();
+    let chunkCursor = 0;
+
+    conn.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (!handshakeDone) {
+        if (buf.length < 4) return;
+        const len = buf.readUInt32BE(0);
+        if (buf.length < 4 + len) return;
+        buf = buf.subarray(4 + len);
+        handshakeDone = true;
+      }
+      let nl;
+      while ((nl = buf.indexOf(0x0a)) !== -1) {
+        const line = buf.subarray(0, nl).toString('utf8').trim();
+        buf = buf.subarray(nl + 1);
+        if (!line) continue;
+        const { tag, request } = JSON.parse(line);
+        const reply = (response) => conn.write(JSON.stringify({ tag, status: 'ok', response }) + '\n');
+        if (request.op === 'walk') {
+          fidKind.set(request.newfid, request.names.at(-1));
+          reply({ qids: [] });
+        } else if (request.op === 'open') {
+          reply({ iounit: 65536 });
+        } else if (request.op === 'read') {
+          const kind = fidKind.get(request.fid);
+          if (kind === 'clone') {
+            reply({ data: [...Buffer.from(mode === 'bad_gen' ? '../evil\n' : 'gen-utf8\n', 'utf8')] });
+          } else if (kind === 'events') {
+            if (mode === 'oversize') {
+              reply({ data: [...Buffer.alloc(2048, 0x61)] });
+            } else if (chunkCursor < chunks.length) {
+              reply({ data: [...chunks[chunkCursor++]] });
+            }
+          }
+        } else if (request.op === 'write') {
+          reply({ count: request.data.length });
+        } else if (request.op === 'clunk') {
+          reply({});
+        }
+      }
+    });
+  });
+
+  await new Promise((resolve) => server.listen(sockPath, resolve));
+  t.after(() => server.close());
+
+  const events = await invokeLlmFsGeneration({
+    socketPath: sockPath,
+    account: 'commandcode-main',
+    model: 'deepseek/deepseek-v4.1-flash',
+    doc: { version: 2, messages: [{ role: 'user', content: 'hi' }], max_tokens: 32 },
+    timeoutSeconds: 10,
+  });
+  assert.equal(events[0].text, '中文🚀验证');
+  assert.doesNotMatch(events[0].text, /\uFFFD/);
+
+  mode = 'oversize';
+  await assert.rejects(
+    () =>
+      invokeLlmFsGeneration({
+        socketPath: sockPath,
+        account: 'commandcode-main',
+        model: 'deepseek/deepseek-v4.1-flash',
+        doc: { version: 2, messages: [{ role: 'user', content: 'hi' }], max_tokens: 32 },
+        timeoutSeconds: 10,
+        maxResponseBytes: 1024,
+      }),
+    /response too large/,
+  );
+
+  mode = 'bad_gen';
+  await assert.rejects(
+    () =>
+      invokeLlmFsGeneration({
+        socketPath: sockPath,
+        account: 'commandcode-main',
+        model: 'deepseek/deepseek-v4.1-flash',
+        doc: { version: 2, messages: [{ role: 'user', content: 'hi' }], max_tokens: 32 },
+        timeoutSeconds: 10,
+      }),
+    /Invalid aP walk component for genId/,
+  );
 });
