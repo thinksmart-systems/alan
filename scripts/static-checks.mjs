@@ -28,15 +28,17 @@ else if (process.argv[2] === 'fast') {
   checks.push(
     ['governance', 'scripts/test-governance-scripts.sh'],
     ['dead-exports', process.execPath, 'scripts/check-dead-exports.mjs'],
-    [
+  );
+  if (process.env.ALAN_STATIC_CHECKS_SKIP_RELEASE_TOOLS !== '1') {
+    checks.push([
       'release-tools',
       'cargo',
       'test',
       '--locked',
       '--manifest-path',
       'scripts/release-tools/Cargo.toml',
-    ],
-  );
+    ]);
+  }
   const discoveredScriptTests = new Set();
   for (const directory of ['scripts', 'scripts/harness']) {
     for (const file of readdirSync(directory).sort()) {
