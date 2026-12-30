@@ -1,0 +1,25 @@
+[Unit]
+Description=AlanOS Host Domain System FileServer (/mnt/sys/{audio,net,power})
+Documentation=https://github.com/thinksmart-systems/alan
+PartOf=graphical-session.target
+After=graphical-session.target pipewire.service wireplumber.service
+Wants=pipewire.service wireplumber.service
+
+[Service]
+Type=simple
+UMask=0077
+Environment=ALAN_SYSFS_DIR=%t/alan/sys
+EnvironmentFile=-/etc/alan-os/credential.env
+EnvironmentFile=-%E/alan-os/credential.env
+ExecStartPre=/usr/bin/install -d -m 0700 %t/alan %t/alan/sys
+ExecStart=/usr/bin/alan __fileserver-sys-host --privileged-shell
+Restart=on-failure
+RestartSec=2
+KillSignal=SIGTERM
+TimeoutStopSec=15
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=graphical-session.target

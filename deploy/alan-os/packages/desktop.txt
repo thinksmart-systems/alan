@@ -1,0 +1,32 @@
+# AlanOS desktop SKU package overlay (SSOT for both fedora-bootc and Fedora Minimal / Asahi Minimal).
+# Installed in addition to `workstation.txt` for the `alan-os-desktop` SKU.
+
+# Display manager and pluggable Wayland compositor (Step 2: niri; Steps 3-4: alan-comp)
+greetd
+tuigreet
+niri
+
+# GTK4 / Wayland client, portals, clipboard, and desktop audio bridges
+gtk4
+pango
+cairo
+glib2
+libxkbcommon
+wayland-utils
+wl-clipboard
+xdg-desktop-portal
+xdg-desktop-portal-gtk
+xdg-user-dirs
+polkit
+pipewire-alsa
+pipewire-pulseaudio
+
+# Standalone POSIX/VT terminal (alan-gui never embeds a PTY per ADR-0054 / ADR-0064 / ADR-0076)
+foot
+
+# Graphics drivers and baseline fonts
+mesa-dri-drivers
+mesa-vulkan-drivers
+fontconfig
+dejavu-sans-fonts
+dejavu-sans-mono-fonts

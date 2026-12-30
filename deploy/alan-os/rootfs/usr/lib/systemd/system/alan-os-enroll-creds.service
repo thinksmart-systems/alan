@@ -1,0 +1,17 @@
+[Unit]
+Description=AlanOS First-Boot Credential Backend Enrollment
+Documentation=https://github.com/thinksmart-systems/alan
+ConditionPathExists=!/etc/alan-os/credential.env
+After=local-fs.target systemd-sysusers.service systemd-tmpfiles-setup.service
+Wants=systemd-sysusers.service systemd-tmpfiles-setup.service
+Before=alan-workstation.service display-manager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=ALAN_OS_TPM2_POLICY=auto
+EnvironmentFile=-/etc/alan-os/assembly.env
+ExecStart=/usr/libexec/alan-os/enroll-disk-and-creds.sh --tpm2-mode ${ALAN_OS_TPM2_POLICY}
+
+[Install]
+WantedBy=multi-user.target

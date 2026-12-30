@@ -1,0 +1,28 @@
+[Unit]
+Description=AlanOS Desktop Shell (isolated aP client over /mnt/sys/*)
+Documentation=https://github.com/thinksmart-systems/alan
+# Isolated from the Wayland compositor (niri / alan-comp): restarting or crashing
+# alan-gui never terminates the compositor, client windows, or running Workstreams.
+PartOf=graphical-session.target
+After=graphical-session.target alan-sys-compositor.service alan-sys-host.service alan-host.service
+Wants=alan-sys-compositor.service alan-sys-host.service alan-host.service
+
+[Service]
+Type=simple
+UMask=0077
+Environment=GDK_BACKEND=wayland
+Environment=ALAN_SYSFS_DIR=%t/alan/sys
+EnvironmentFile=/etc/alan-os/credential.env
+EnvironmentFile=-%E/alan-os/credential.env
+ExecStartPre=/usr/libexec/alan-os/wait-for-sysfs-ready.sh
+ExecStart=/usr/bin/alan-gui
+Restart=on-failure
+RestartSec=2
+KillSignal=SIGTERM
+TimeoutStopSec=15
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=graphical-session.target

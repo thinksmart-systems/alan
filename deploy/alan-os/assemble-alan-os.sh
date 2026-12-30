@@ -1,0 +1,432 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Shared, idempotent AlanOS assembler used verbatim by:
+#   1. `deploy/alan-os/Containerfile` (`--mode image`, immutable fedora-bootc dual-SKU)
+#   2. Live Fedora Minimal and Apple Silicon M1 Pro Fedora Asahi Minimal hosts (`--mode host`)
+#
+# Usage:
+#   assemble-alan-os.sh \
+#     --sku workstation|desktop \
+#     --mode image|host \
+#     [--tpm2 auto|required|disabled] \
+#     [--root <dir>] \
+#     [--skip-packages] \
+#     [--local-alan-bin /path/to/alan] \
+#     [--local-alan-gui-bin /path/to/alan-gui] \
+#     [--dry-run]
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PKG_DIR="${SCRIPT_DIR}/packages"
+ROOTFS_DIR="${SCRIPT_DIR}/rootfs"
+
+SKU="workstation"
+MODE=""
+TPM2_MODE="auto"
+ROOT_DIR=""
+SKIP_PACKAGES=0
+LOCAL_ALAN_BIN=""
+LOCAL_ALAN_GUI_BIN=""
+DRY_RUN=0
+
+usage() {
+  sed -n '3,16p' "$0"
+}
+
+die() {
+  printf 'assemble-alan-os: error: %s\n' "$*" >&2
+  exit 1
+}
+
+validate_abs_path() {
+  local label="$1"
+  local value="$2"
+  [[ -n "$value" ]] || die "$label must not be empty"
+  [[ "$value" == /* ]] || die "$label must be an absolute path: $value"
+  [[ "$value" != *$'\n'* && "$value" != *$'\r'* ]] || die "$label must not contain newlines"
+  case "/$value/" in
+    */../* | */./*) die "$label must not contain relative path components: $value" ;;
+  esac
+}
+
+validate_local_bin() {
+  local label="$1"
+  local bin_path="$2"
+  [[ -e "$bin_path" ]] || die "$label does not exist: $bin_path"
+  [[ ! -L "$bin_path" ]] || die "$label must not be a symlink: $bin_path"
+  [[ -f "$bin_path" ]] || die "$label must be a regular file: $bin_path"
+  [[ -x "$bin_path" ]] || die "$label is not executable: $bin_path"
+}
+
+read_manifest() {
+  local manifest="$1"
+  [[ -f "$manifest" ]] || die "missing package manifest: $manifest"
+  grep -Ev '^[[:space:]]*(#|$)' "$manifest" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+}
+
+install_file() {
+  local mode="$1"
+  local src="$2"
+  local rel_dst="$3"
+  local dst="${ROOT_DIR}/${rel_dst}"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    printf '[dry-run] install -m %s %s -> %s\n' "$mode" "$src" "$dst"
+    return 0
+  fi
+  install -d -m 0755 "$(dirname "$dst")"
+  install -m "$mode" "$src" "$dst"
+}
+
+link_unit() {
+  local target="$1"
+  local rel_link="$2"
+  local dst="${ROOT_DIR}/${rel_link}"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    printf '[dry-run] ln -sfn %s %s\n' "$target" "$dst"
+    return 0
+  fi
+  install -d -m 0755 "$(dirname "$dst")"
+  ln -sfn "$target" "$dst"
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --sku)
+      SKU="${2:?missing value for --sku}"
+      shift 2
+      ;;
+    --mode)
+      MODE="${2:?missing value for --mode}"
+      shift 2
+      ;;
+    --tpm2)
+      TPM2_MODE="${2:?missing value for --tpm2}"
+      shift 2
+      ;;
+    --root)
+      ROOT_DIR="${2:?missing value for --root}"
+      shift 2
+      ;;
+    --skip-packages)
+      SKIP_PACKAGES=1
+      shift
+      ;;
+    --local-alan-bin)
+      LOCAL_ALAN_BIN="${2:?missing value for --local-alan-bin}"
+      shift 2
+      ;;
+    --local-alan-gui-bin)
+      LOCAL_ALAN_GUI_BIN="${2:?missing value for --local-alan-gui-bin}"
+      shift 2
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      die "unknown option: $1"
+      ;;
+  esac
+done
+
+case "$SKU" in
+  workstation|desktop) ;;
+  *) die "invalid --sku '$SKU' (expected workstation or desktop)" ;;
+esac
+
+case "$MODE" in
+  image|host) ;;
+  *) die "--mode is required and must be 'image' or 'host'" ;;
+esac
+
+case "$TPM2_MODE" in
+  auto|required|disabled) ;;
+  *) die "invalid --tpm2 '$TPM2_MODE' (expected auto, required, or disabled)" ;;
+esac
+
+if [[ -n "$ROOT_DIR" ]]; then
+  validate_abs_path "--root" "$ROOT_DIR"
+  ROOT_DIR="${ROOT_DIR%/}"
+fi
+
+if [[ -n "$LOCAL_ALAN_BIN" ]]; then
+  validate_local_bin "--local-alan-bin" "$LOCAL_ALAN_BIN"
+fi
+if [[ -n "$LOCAL_ALAN_GUI_BIN" ]]; then
+  validate_local_bin "--local-alan-gui-bin" "$LOCAL_ALAN_GUI_BIN"
+fi
+
+# Detect architecture, host page size (16384 vs 4096), TPM2, and Apple Silicon Asahi stack.
+RAW_ARCH="$(uname -m)"
+case "$RAW_ARCH" in
+  x86_64|amd64) ARCH="x86_64" ;;
+  aarch64|arm64) ARCH="aarch64" ;;
+  *) die "unsupported architecture: $RAW_ARCH" ;;
+esac
+
+PAGESIZE="$(getconf PAGESIZE 2>/dev/null || echo 4096)"
+if ! [[ "$PAGESIZE" =~ ^[0-9]+$ ]]; then
+  PAGESIZE=4096
+fi
+
+TPM_PROBE_PATH="${ROOT_DIR}/dev/tpmrm0"
+TPM2_PRESENT="false"
+if [[ -n "$ROOT_DIR" ]]; then
+  if [[ -c "$TPM_PROBE_PATH" || -e "$TPM_PROBE_PATH" ]]; then
+    TPM2_PRESENT="true"
+  fi
+else
+  if [[ -c "/dev/tpmrm0" ]]; then
+    TPM2_PRESENT="true"
+  fi
+fi
+
+ASAHI_DETECTED="false"
+if [[ -d "${ROOT_DIR}/boot/efi/m1n1" || -d "${ROOT_DIR}/boot/dtb/apple" ]]; then
+  ASAHI_DETECTED="true"
+elif [[ -f "${ROOT_DIR}/etc/os-release" ]] && grep -qi 'asahi' "${ROOT_DIR}/etc/os-release"; then
+  ASAHI_DETECTED="true"
+elif [[ -z "$ROOT_DIR" ]] && command -v rpm >/dev/null 2>&1 && rpm -qa 'asahi-*' 2>/dev/null | grep -q .; then
+  ASAHI_DETECTED="true"
+fi
+
+ASAHI_PRESERVED="false"
+if [[ "$MODE" == "host" && "$ASAHI_DETECTED" == "true" ]]; then
+  ASAHI_PRESERVED="true"
+fi
+
+# Fail closed before mutating the host if --mode host requires TPM2 and /dev/tpmrm0 is absent.
+if [[ "$MODE" == "host" && "$TPM2_MODE" == "required" && "$TPM2_PRESENT" != "true" ]]; then
+  die "TPM2 is required (--tpm2 required) for --mode host, but ${TPM_PROBE_PATH} is absent; refusing to silently downgrade from HardwareSealed. Pass --tpm2 disabled only if you explicitly accept SessionEnvelope posture."
+fi
+
+printf 'AlanOS assembly: sku=%s mode=%s tpm2=%s arch=%s pagesize=%s tpm2_present=%s asahi_preserved=%s root=%s\n' \
+  "$SKU" "$MODE" "$TPM2_MODE" "$ARCH" "$PAGESIZE" "$TPM2_PRESENT" "$ASAHI_PRESERVED" "${ROOT_DIR:-/}"
+
+# 1. Install packages from SSOT manifests (unless --skip-packages).
+PACKAGES=()
+while IFS= read -r pkg; do
+  [[ -n "$pkg" ]] && PACKAGES+=("$pkg")
+done < <(read_manifest "${PKG_DIR}/workstation.txt")
+
+if [[ "$SKU" == "desktop" ]]; then
+  while IFS= read -r pkg; do
+    [[ -n "$pkg" ]] && PACKAGES+=("$pkg")
+  done < <(read_manifest "${PKG_DIR}/desktop.txt")
+fi
+
+if [[ "$SKIP_PACKAGES" -eq 0 ]]; then
+  DNF_CMD=(dnf -y install --setopt=install_weak_deps=False)
+  if [[ -n "$ROOT_DIR" ]]; then
+    DNF_CMD+=(--installroot="$ROOT_DIR")
+  fi
+  if [[ "$ASAHI_PRESERVED" == "true" ]]; then
+    # Never alter Apple Silicon Asahi kernel or bootloader stack on live Fedora Asahi hosts.
+    DNF_CMD+=(--exclude='kernel*,asahi-*,m1n1*,uboot-*,u-boot*')
+  fi
+  DNF_CMD+=("${PACKAGES[@]}")
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    printf '[dry-run] would run:'
+    printf ' %q' "${DNF_CMD[@]}"
+    printf '\n'
+  else
+    command -v dnf >/dev/null 2>&1 || die "dnf is required when --skip-packages is not set"
+    "${DNF_CMD[@]}"
+    if [[ "$MODE" == "image" ]]; then
+      dnf clean all
+    fi
+  fi
+else
+  printf 'Skipping dnf package installation (--skip-packages; %d packages declared in manifests).\n' "${#PACKAGES[@]}"
+fi
+
+# 2. Install shared rootfs configuration, tmpfiles/sysusers, enrollment/config helpers, and verifier.
+install_file 0644 "${ROOTFS_DIR}/etc/alan-os/workstation-defaults.toml" "etc/alan-os/workstation-defaults.toml"
+install_file 0644 "${ROOTFS_DIR}/etc/profile.d/alan-os-credentials.sh" "etc/profile.d/alan-os-credentials.sh"
+install_file 0644 "${ROOTFS_DIR}/usr/lib/tmpfiles.d/alan-os.conf" "usr/lib/tmpfiles.d/alan-os.conf"
+install_file 0644 "${ROOTFS_DIR}/usr/lib/sysusers.d/alan-os.conf" "usr/lib/sysusers.d/alan-os.conf"
+install_file 0755 "${ROOTFS_DIR}/usr/libexec/alan-os/enroll-disk-and-creds.sh" "usr/libexec/alan-os/enroll-disk-and-creds.sh"
+install_file 0755 "${ROOTFS_DIR}/usr/libexec/alan-os/init-workstation-config.sh" "usr/libexec/alan-os/init-workstation-config.sh"
+install_file 0755 "${ROOTFS_DIR}/usr/libexec/alan-os/wait-for-sysfs-ready.sh" "usr/libexec/alan-os/wait-for-sysfs-ready.sh"
+install_file 0755 "${ROOTFS_DIR}/usr/libexec/alan-os/with-credential-env.sh" "usr/libexec/alan-os/with-credential-env.sh"
+install_file 0755 "${SCRIPT_DIR}/verify-host.sh" "usr/libexec/alan-os/verify-host.sh"
+
+# 3. Install shared first-boot enrollment unit + SKU-specific units, compositor config, and presets.
+install_file 0644 "${ROOTFS_DIR}/usr/lib/systemd/system/alan-os-enroll-creds.service" "usr/lib/systemd/system/alan-os-enroll-creds.service"
+link_unit "/usr/lib/systemd/system/alan-os-enroll-creds.service" \
+  "etc/systemd/system/multi-user.target.wants/alan-os-enroll-creds.service"
+install_file 0644 "${ROOTFS_DIR}/usr/lib/systemd/system/alan-workstation.service" "usr/lib/systemd/system/alan-workstation.service"
+
+if [[ "$SKU" == "workstation" ]]; then
+  link_unit "/usr/lib/systemd/system/alan-workstation.service" \
+    "etc/systemd/system/multi-user.target.wants/alan-workstation.service"
+  link_unit "/usr/lib/systemd/system/multi-user.target" \
+    "etc/systemd/system/default.target"
+  if [[ "$DRY_RUN" -eq 0 ]]; then
+    install -d -m 0755 "${ROOT_DIR}/usr/lib/systemd/system-preset"
+    cat >"${ROOT_DIR}/usr/lib/systemd/system-preset/80-alan-os.preset" <<'EOF'
+enable NetworkManager.service
+enable upower.service
+enable power-profiles-daemon.service
+enable alan-os-enroll-creds.service
+enable alan-workstation.service
+EOF
+  fi
+else
+  # Desktop SKU: install greetd + niri + isolated user units + /etc/skel workstation config;
+  # disable headless workstation default.
+  install_file 0644 "${ROOTFS_DIR}/etc/greetd/config.toml" "etc/greetd/config.toml"
+  install_file 0644 "${ROOTFS_DIR}/etc/alan-os/niri/config.kdl" "etc/alan-os/niri/config.kdl"
+  install_file 0644 "${ROOTFS_DIR}/usr/lib/systemd/user/alan-sys-compositor.service" "usr/lib/systemd/user/alan-sys-compositor.service"
+  install_file 0644 "${ROOTFS_DIR}/usr/lib/systemd/user/alan-sys-host.service" "usr/lib/systemd/user/alan-sys-host.service"
+  install_file 0644 "${ROOTFS_DIR}/usr/lib/systemd/user/alan-host.service" "usr/lib/systemd/user/alan-host.service"
+  install_file 0644 "${ROOTFS_DIR}/usr/lib/systemd/user/alan-gui.service" "usr/lib/systemd/user/alan-gui.service"
+
+  # Pre-populate /etc/skel so newly created desktop accounts narrow /mnt/workstation to ~/Projects.
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    printf '[dry-run] install -d -m 0755 %s/etc/skel/{Projects,Documents,Notes}\n' "${ROOT_DIR}"
+    printf '[dry-run] install -m 0600 %s -> %s/etc/skel/.local/share/Alan/Host Store/workstation.toml\n' \
+      "${ROOTFS_DIR}/etc/alan-os/skel-workstation.toml" "${ROOT_DIR}"
+  else
+    install -d -m 0755 \
+      "${ROOT_DIR}/etc/skel/Projects" \
+      "${ROOT_DIR}/etc/skel/Documents" \
+      "${ROOT_DIR}/etc/skel/Notes"
+    install -d -m 0700 \
+      "${ROOT_DIR}/etc/skel/.local" \
+      "${ROOT_DIR}/etc/skel/.local/share" \
+      "${ROOT_DIR}/etc/skel/.local/share/Alan" \
+      "${ROOT_DIR}/etc/skel/.local/share/Alan/Host Store"
+    install -m 0600 \
+      "${ROOTFS_DIR}/etc/alan-os/skel-workstation.toml" \
+      "${ROOT_DIR}/etc/skel/.local/share/Alan/Host Store/workstation.toml"
+  fi
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    printf '[dry-run] rm -f %s/etc/systemd/system/multi-user.target.wants/alan-workstation.service\n' "${ROOT_DIR}"
+  else
+    rm -f "${ROOT_DIR}/etc/systemd/system/multi-user.target.wants/alan-workstation.service"
+  fi
+
+  link_unit "/usr/lib/systemd/system/greetd.service" \
+    "etc/systemd/system/display-manager.service"
+  link_unit "/usr/lib/systemd/system/graphical.target" \
+    "etc/systemd/system/default.target"
+  link_unit "/usr/lib/systemd/user/alan-sys-compositor.service" \
+    "etc/systemd/user/graphical-session.target.wants/alan-sys-compositor.service"
+  link_unit "/usr/lib/systemd/user/alan-sys-host.service" \
+    "etc/systemd/user/graphical-session.target.wants/alan-sys-host.service"
+  link_unit "/usr/lib/systemd/user/alan-host.service" \
+    "etc/systemd/user/graphical-session.target.wants/alan-host.service"
+  link_unit "/usr/lib/systemd/user/alan-gui.service" \
+    "etc/systemd/user/graphical-session.target.wants/alan-gui.service"
+
+  if [[ "$DRY_RUN" -eq 0 ]]; then
+    install -d -m 0755 "${ROOT_DIR}/usr/lib/systemd/system-preset" "${ROOT_DIR}/usr/lib/systemd/user-preset"
+    cat >"${ROOT_DIR}/usr/lib/systemd/system-preset/80-alan-os.preset" <<'EOF'
+enable NetworkManager.service
+enable upower.service
+enable power-profiles-daemon.service
+enable alan-os-enroll-creds.service
+enable greetd.service
+disable alan-workstation.service
+EOF
+    cat >"${ROOT_DIR}/usr/lib/systemd/user-preset/80-alan-os.preset" <<'EOF'
+enable pipewire.service
+enable wireplumber.service
+enable alan-sys-compositor.service
+enable alan-sys-host.service
+enable alan-host.service
+enable alan-gui.service
+EOF
+  fi
+fi
+
+# 4. Install optional local binaries into immutable /usr/bin paths.
+if [[ -n "$LOCAL_ALAN_BIN" ]]; then
+  install_file 0755 "$LOCAL_ALAN_BIN" "usr/bin/alan"
+fi
+if [[ -n "$LOCAL_ALAN_GUI_BIN" ]]; then
+  if [[ "$SKU" != "desktop" ]]; then
+    printf 'Note: ignoring --local-alan-gui-bin for headless workstation SKU.\n'
+  else
+    install_file 0755 "$LOCAL_ALAN_GUI_BIN" "usr/bin/alan-gui"
+  fi
+fi
+
+# 5. Record non-secret assembly metadata.
+ASSEMBLY_ENV_BODY="$(cat <<EOF
+# Managed by deploy/alan-os/assemble-alan-os.sh (ADR-0076)
+ALAN_OS_SKU=${SKU}
+ALAN_OS_ASSEMBLY_MODE=${MODE}
+ALAN_OS_ARCH=${ARCH}
+ALAN_OS_PAGESIZE=${PAGESIZE}
+ALAN_OS_TPM2_POLICY=${TPM2_MODE}
+ALAN_OS_ASAHI_PRESERVED=${ASAHI_PRESERVED}
+EOF
+)"
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  printf '[dry-run] would write %s/etc/alan-os/assembly.env:\n%s\n' "${ROOT_DIR}" "$ASSEMBLY_ENV_BODY"
+else
+  install -d -m 0755 "${ROOT_DIR}/etc/alan-os"
+  printf '%s\n' "$ASSEMBLY_ENV_BODY" >"${ROOT_DIR}/etc/alan-os/assembly.env"
+  chmod 0644 "${ROOT_DIR}/etc/alan-os/assembly.env"
+fi
+
+# 6. Mode-specific state & credential boundary.
+#    CRITICAL SECURITY INVARIANT: --mode image MUST NEVER bake a static secrets.key!
+#    First-boot enrollment is enforced fail-closed by alan-os-enroll-creds.service
+#    reading ALAN_OS_TPM2_POLICY from /etc/alan-os/assembly.env before runtime services start.
+if [[ "$MODE" == "image" ]]; then
+  export ALAN_OS_IMAGE_BUILD=1
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    printf '[dry-run] image mode (policy=%s): deferring /etc/alan-os/credential.env to first-boot alan-os-enroll-creds.service (zero baked keys)\n' "$TPM2_MODE"
+  else
+    rm -f "${ROOT_DIR}/etc/alan-os/credential.env"
+    if [[ -e "${ROOT_DIR}/var/lib/alan/credentials/secrets.key" || -e "${ROOT_DIR}/etc/alan-os/secrets.key" ]]; then
+      die "security invariant violated: static secrets.key detected inside --mode image root"
+    fi
+  fi
+else
+  # --mode host: create Host-private 0700 state dirs and run host credential enrollment.
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    printf '[dry-run] would create 0700 Host state dirs under %s/var/lib/alan\n' "${ROOT_DIR}"
+  else
+    install -d -m 0700 \
+      "${ROOT_DIR}/var/lib/alan" \
+      "${ROOT_DIR}/var/lib/alan/data" \
+      "${ROOT_DIR}/var/lib/alan/config" \
+      "${ROOT_DIR}/var/lib/alan/workspace" \
+      "${ROOT_DIR}/var/lib/alan/credentials"
+    if [[ -z "$ROOT_DIR" && "$(id -u)" -eq 0 ]]; then
+      if ! id -u alan >/dev/null 2>&1; then
+        useradd --system --home-dir /var/lib/alan --shell /sbin/nologin alan
+      fi
+      chown -R alan:alan /var/lib/alan
+    fi
+  fi
+
+  ENROLL_SCRIPT="${ROOTFS_DIR}/usr/libexec/alan-os/enroll-disk-and-creds.sh"
+  if [[ "$DRY_RUN" -eq 0 && -x "${ROOT_DIR}/usr/libexec/alan-os/enroll-disk-and-creds.sh" ]]; then
+    ENROLL_SCRIPT="${ROOT_DIR}/usr/libexec/alan-os/enroll-disk-and-creds.sh"
+  fi
+  ENROLL_ARGS=(--tpm2-mode "$TPM2_MODE")
+  if [[ -n "$ROOT_DIR" ]]; then
+    ENROLL_ARGS+=(--root "$ROOT_DIR")
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    ENROLL_ARGS+=(--dry-run)
+  fi
+  "$ENROLL_SCRIPT" "${ENROLL_ARGS[@]}"
+
+  if [[ "$DRY_RUN" -eq 0 && -z "$ROOT_DIR" && -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload || true
+  fi
+fi
+
+printf 'AlanOS assembly complete (sku=%s, mode=%s, root=%s).\n' "$SKU" "$MODE" "${ROOT_DIR:-/}"

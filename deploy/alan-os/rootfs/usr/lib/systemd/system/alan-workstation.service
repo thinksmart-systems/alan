@@ -1,0 +1,38 @@
+[Unit]
+Description=AlanOS Headless Workstation Host (alan9 remote aP)
+Documentation=https://github.com/thinksmart-systems/alan
+After=network-online.target local-fs.target alan-os-enroll-creds.service
+Wants=network-online.target
+Requires=alan-os-enroll-creds.service
+ConditionPathExists=/etc/alan-os/credential.env
+
+[Service]
+Type=simple
+User=alan
+Group=alan
+UMask=0077
+WorkingDirectory=/var/lib/alan/workspace
+Environment=HOME=/var/lib/alan
+Environment=XDG_DATA_HOME=/var/lib/alan/data
+Environment=XDG_CONFIG_HOME=/var/lib/alan/config
+Environment=XDG_RUNTIME_DIR=/run/alan-workstation
+Environment=ALAN_BROWSERFS_HEADLESS=1
+EnvironmentFile=/etc/alan-os/credential.env
+EnvironmentFile=-/etc/alan-os/workstation.env
+RuntimeDirectory=alan-workstation
+RuntimeDirectoryMode=0700
+StateDirectory=alan
+StateDirectoryMode=0700
+ExecStartPre=/usr/bin/install -d -m 0700 /var/lib/alan/data /var/lib/alan/config /var/lib/alan/workspace /var/lib/alan/credentials
+ExecStartPre=/usr/libexec/alan-os/init-workstation-config.sh --profile workstation
+ExecStart=/usr/bin/alan host serve --remote --no-stdin-eof --no-auto-mount
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=30
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

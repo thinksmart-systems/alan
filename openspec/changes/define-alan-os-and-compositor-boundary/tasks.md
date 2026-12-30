@@ -9,7 +9,7 @@
 ## 2. Immutable Dual-SKU Base & `/mnt/sys/*` (Step 2)
 
 - [x] 2.1 Ship shared `sysfs` `FileServer` crate + `alan-sys-compositor` (`niri` adapter for `/mnt/sys/{win,security,input,clipboard,display}`), `SysFsCompanionDriver`, and `LinuxSysFsDesktopPlatform` (Slice 4).
-- [ ] 2.2 Ship `alan-sys-host` (`/mnt/sys/{audio,net,power}`) and `fedora-bootc` dual-SKU `Containerfile` (`alan-os-workstation` headless + `alan-os-desktop` with `greetd` + `niri` + `alan-gui`) (Slice 5).
+- [x] 2.2 Ship `alan-sys-host` (`/mnt/sys/{audio,net,power}`) and `fedora-bootc` dual-SKU `Containerfile` (`alan-os-workstation` headless + `alan-os-desktop` with `greetd` + `niri` + `alan-gui`) with shared Fedora Minimal / M1 Pro Fedora Asahi Minimal host assembly reuse, fail-closed No-TPM2 `SessionEnvelope` enrollment, and optional 16K-page verification (`verify-host.sh --check-16k-pages`) (Slice 5).
 - [ ] 2.3 Configure Btrfs (`FICLONE`), KVM/`libkrun`, Landlock ABI v4+, `LUKS2 + TPM2` enrollment with recovery slot, and allowlisted default `/mnt/workstation` roots; verify atomic update and rollback.
 
 ## 3. `alan-comp` MVP (Step 3)

@@ -82,12 +82,47 @@ shell + standalone Wayland apps (Layer 3).
      `wayland-protocols-wlr` (`ext-data-control-v1`, `ext-idle-notify-v1`,
      `ext-foreign-toplevel-list-v1`, `zwlr-layer-shell-v1`), zero C bindings.
 6. **Envelope-encrypted `CredentialBackend` & defense-in-depth Linux Secret Guard**:
-   - At rest: `LUKS2 + TPM2` (`systemd-cryptenroll --tpm2-pcrs=7` with recovery
-     slot); runtime: `secrets.enc` envelope encryption unlocked per session
-     rather than shared `org.freedesktop.secrets`.
+   - At rest: `LUKS2 + TPM2` (`systemd-cryptenroll --recovery-key` +
+     `--tpm2-device=auto --tpm2-pcrs=7`) paired with
+     `ALAN_CREDENTIAL_BACKEND=systemd-creds` +
+     `ALAN_SYSTEMD_CREDS_KEY_MODE=tpm2` (`HardwareSealed`) when `/dev/tpmrm0`
+     is present; fail closed whenever `--tpm2-mode required` is requested
+     without TPM2.
+   - No-TPM2 hardware (such as Apple Silicon M1 Pro running Fedora Asahi
+     Minimal): keep the LUKS2 passphrase + mandatory `--recovery-key` slot,
+     generate a host-local `0600` `>=32`-byte random key file at enrollment
+     time (NEVER baked into container images), and configure
+     `ALAN_CREDENTIAL_BACKEND=envelope` + `ALAN_CREDENTIAL_KEY_FILE=<path>` +
+     `ALAN_OS_TPM2_POSTURE=absent_session_envelope` (`SessionEnvelope`),
+     NEVER faking `HardwareSealed` and NEVER falling back to shared
+     `org.freedesktop.secrets`.
    - Cross-distro Layer 1 Secret Guard (shipped in PR #1647) paired with
-     allowlisted `/mnt/workstation` defaults (`~/Projects`, `~/Documents`,
-     `~/Notes`) on AlanOS.
+     narrowed `Host Store/workstation.toml` defaults materialized by
+     `/usr/libexec/alan-os/init-workstation-config.sh` and `/etc/skel`: current
+     `crates/os-host` enforces a single `[read_root]` (`path = "~/Projects"` on
+     desktop, `path = "/var/lib/alan/workspace"` on headless workstation —
+     never full `$HOME`), with `~/Documents` and `~/Notes` pre-created for
+     explicit grants until multi-root `workstation.toml` lands in task `2.3`.
+7. **Single-source assembly across `fedora-bootc` & Fedora Minimal / M1 Pro Asahi + 16K-page verification**:
+   - `deploy/alan-os/assemble-alan-os.sh` consumes SSOT manifests
+     (`packages/{workstation,desktop}.txt`) and `rootfs/` units verbatim in
+     both `Containerfile` (`--mode image`) and live Fedora Minimal / Apple
+     Silicon M1 Pro Fedora Asahi Minimal hosts (`--mode host`), preserving
+     Asahi kernel and bootloader packages (`asahi-*`, `m1n1`, `u-boot`) and
+     enforcing zero baked `secrets.key` in `--mode image` (with first-boot
+     `alan-os-enroll-creds.service` gating startup fail-closed).
+   - Desktop sessions run canonical `alan host serve` in an independent
+     `alan-host.service` user unit and gate `alan-gui.service` on
+     `wait-for-sysfs-ready.sh`, so restarting `alan-gui` preserves `niri`,
+     open windows, and active Workstreams while avoiding startup-race fallback
+     caching in `alan-gui`.
+   - `deploy/alan-os/verify-host.sh` provides read-only verification of SKU
+     enablement, `/mnt/workstation` allowlists, TPM2 vs No-TPM2 posture
+     (`alan doctor --json`), `/mnt/sys/*` socket permissions (`0700`/`0600`),
+     Btrfs `FICLONE`, `/dev/kvm`, Landlock ABI v4+, and optional 16K-page
+     M1 Pro probes (`--check-16k-pages`: `PAGESIZE=16384`, GTK4/`memfd` SHM,
+     `alan-gui.service` restart isolation, and truthful `libkrun`/KVM
+     `PASS`/`SKIP`/`UNSUPPORTED_16K_KVM` reporting).
 
 ## Risks / Trade-offs
 

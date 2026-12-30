@@ -1,0 +1,52 @@
+# AlanOS default Workstation mount allowlist and Host security posture (ADR-0076).
+#
+# Runtime enforcement (`Host Store/workstation.toml`):
+#   Current `crates/os-host` reads a single `[read_root]` path from
+#   `${XDG_DATA_HOME}/Alan/Host Store/workstation.toml` (`#[serde(deny_unknown_fields)]`).
+#   `/usr/libexec/alan-os/init-workstation-config.sh` and `/etc/skel` materialize
+#   that file so fresh AlanOS profiles NEVER default `/mnt/workstation` to full $HOME:
+#   - Desktop profiles: `read_root.path = "~/Projects"`, with `~/Documents` and
+#     `~/Notes` pre-created for explicit Host Mount grants until multi-root
+#     `workstation.toml` support lands in OpenSpec task 2.3.
+#   - Headless workstation SKU: `read_root.path = "/var/lib/alan/workspace"`.
+#
+# Two-Layer Secret Guard:
+#   Even if a user explicitly expands /mnt/workstation to include additional
+#   paths or $HOME, cross-distro Linux Layer 1 Secret Guard exclusions remain
+#   non-escalatable and hide desktop keyrings, KWallet, browser profiles,
+#   messaging/mail vaults, Flatpak/Snap user trees, custom XDG_* secret roots,
+#   and $XDG_RUNTIME_DIR/alan from Agent namespaces.
+#
+# Credential backend posture:
+#   Runtime credentials are configured by /usr/libexec/alan-os/enroll-disk-and-creds.sh
+#   into /etc/alan-os/credential.env (or per-user ~/.config/alan-os/credential.env):
+#   - TPM2 present -> ALAN_CREDENTIAL_BACKEND=systemd-creds + ALAN_SYSTEMD_CREDS_KEY_MODE=tpm2 (HardwareSealed)
+#   - No TPM2      -> ALAN_CREDENTIAL_BACKEND=envelope + 0600 host-generated keyfile (SessionEnvelope)
+#   Shared org.freedesktop.secrets collections are NEVER the default AlanOS store,
+#   and No-TPM2 hosts NEVER fake HardwareSealed posture.
+
+schema_version = 1
+
+[workstation]
+mount_point = "/mnt/workstation"
+allow_full_home_by_default = false
+runtime_desktop_read_root = "~/Projects"
+runtime_workstation_read_root = "/var/lib/alan/workspace"
+default_roots = [
+  "~/Projects",
+  "~/Documents",
+  "~/Notes",
+]
+
+[secret_guard]
+layer1_enforced = true
+exclude_xdg_runtime_alan = true
+non_escalatable = true
+
+[credentials]
+tpm2_backend = "systemd-creds"
+tpm2_key_mode = "tpm2"
+no_tpm2_backend = "envelope"
+no_tpm2_trust_level = "session_envelope"
+forbid_org_freedesktop_secrets_default = true
+forbid_baked_image_keys = true

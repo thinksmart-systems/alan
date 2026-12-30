@@ -1,0 +1,6 @@
+# AlanOS /etc/skel default Host Store/workstation.toml (ADR-0076).
+# Installed to /etc/skel/.local/share/Alan/Host Store/workstation.toml (0600)
+# so fresh desktop profiles narrow /mnt/workstation to ~/Projects instead of $HOME.
+[read_root]
+enabled = true
+path = "~/Projects"

@@ -1,0 +1,68 @@
+# syntax=docker/dockerfile:1.7
+# AlanOS dual-SKU immutable fedora-bootc image definition (ADR-0076).
+#
+# Single-source-of-truth build: delegates all package installation, systemd units,
+# compositor configuration, and presets to `assemble-alan-os.sh --mode image`
+# with zero duplicated manifests or unit files.
+#
+# Build examples (context = deploy/alan-os):
+#   podman build -f deploy/alan-os/Containerfile --target alan-os-workstation -t alan-os-workstation:latest deploy/alan-os
+#   podman build -f deploy/alan-os/Containerfile --target alan-os-desktop     -t alan-os-desktop:latest     deploy/alan-os
+#
+# Optional prebuilt binaries placed in `deploy/alan-os/bin/{alan,alan-gui}` are
+# installed automatically when executable; static secrets.key files are NEVER baked.
+
+ARG FEDORA_BOOTC_IMAGE=quay.io/fedora/fedora-bootc:42
+ARG ALAN_TPM2_POLICY=auto
+
+FROM ${FEDORA_BOOTC_IMAGE} AS base
+ARG ALAN_TPM2_POLICY
+LABEL org.opencontainers.image.vendor="ThinkSmart Systems" \
+      org.opencontainers.image.source="https://github.com/thinksmart-systems/alan" \
+      org.opencontainers.image.documentation="https://github.com/thinksmart-systems/alan/blob/main/deploy/alan-os/README.md"
+
+# Assert clean base root with no baked host secrets.
+RUN /usr/bin/bash -euo pipefail -c 'test ! -e /var/lib/alan/credentials/secrets.key && test ! -e /etc/alan-os/secrets.key'
+
+FROM base AS alan-os-workstation
+ARG ALAN_TPM2_POLICY
+LABEL org.opencontainers.image.title="AlanOS Workstation" \
+      org.opencontainers.image.description="Immutable AlanOS headless workstation SKU (alan9 remote aP)"
+
+RUN --mount=type=bind,source=.,target=/run/alan-os-src \
+    /usr/bin/bash -euo pipefail -c '\
+      extra_args=(); \
+      if [[ -f /run/alan-os-src/bin/alan && ! -L /run/alan-os-src/bin/alan && -x /run/alan-os-src/bin/alan ]]; then \
+        extra_args+=(--local-alan-bin /run/alan-os-src/bin/alan); \
+      fi; \
+      /run/alan-os-src/assemble-alan-os.sh \
+        --sku workstation \
+        --mode image \
+        --tpm2 "${ALAN_TPM2_POLICY:-auto}" \
+        "${extra_args[@]}"; \
+      test ! -e /var/lib/alan/credentials/secrets.key; \
+      test ! -e /etc/alan-os/secrets.key; \
+      bootc container lint'
+
+FROM alan-os-workstation AS alan-os-desktop
+ARG ALAN_TPM2_POLICY
+LABEL org.opencontainers.image.title="AlanOS Desktop" \
+      org.opencontainers.image.description="Immutable AlanOS desktop SKU (greetd + niri + alan-gui + /mnt/sys/*)"
+
+RUN --mount=type=bind,source=.,target=/run/alan-os-src \
+    /usr/bin/bash -euo pipefail -c '\
+      extra_args=(); \
+      if [[ -f /run/alan-os-src/bin/alan && ! -L /run/alan-os-src/bin/alan && -x /run/alan-os-src/bin/alan ]]; then \
+        extra_args+=(--local-alan-bin /run/alan-os-src/bin/alan); \
+      fi; \
+      if [[ -f /run/alan-os-src/bin/alan-gui && ! -L /run/alan-os-src/bin/alan-gui && -x /run/alan-os-src/bin/alan-gui ]]; then \
+        extra_args+=(--local-alan-gui-bin /run/alan-os-src/bin/alan-gui); \
+      fi; \
+      /run/alan-os-src/assemble-alan-os.sh \
+        --sku desktop \
+        --mode image \
+        --tpm2 "${ALAN_TPM2_POLICY:-auto}" \
+        "${extra_args[@]}"; \
+      test ! -e /var/lib/alan/credentials/secrets.key; \
+      test ! -e /etc/alan-os/secrets.key; \
+      bootc container lint'
