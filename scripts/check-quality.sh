@@ -38,9 +38,21 @@ alan_binary="$quality_target_dir/$host_target/debug/alan"
 export CARGO_BUILD_TARGET="$host_target"
 export CARGO_TARGET_DIR="$quality_target_dir"
 
-# Invalidate any prior stamp before running so a failed quality run never leaves a reusable stamp.
+# Invalidate any prior stamp and capture a clean startup snapshot before Phase 1
+# so a failed run or mid-gate commit can never certify unexamined code.
+stamp_start_dir=""
+stamp_start_file=""
+cleanup_stamp_start() {
+    if [[ -n "$stamp_start_dir" ]]; then
+        rm -rf "$stamp_start_dir"
+    fi
+}
+trap cleanup_stamp_start EXIT
 if [[ -f "$ROOT/scripts/quality-stamp.mjs" ]]; then
     node "$ROOT/scripts/quality-stamp.mjs" clear --repo "$ROOT" || true
+    stamp_start_dir="$(mktemp -d)"
+    stamp_start_file="$stamp_start_dir/start.json"
+    node "$ROOT/scripts/quality-stamp.mjs" capture --repo "$ROOT" --out "$stamp_start_file" || true
 fi
 
 # Phase 1: independent static checks and script tests (full gate always tests release-tools).
@@ -59,8 +71,8 @@ ALAN_BUILD_PROFILE=debug \
 ALAN_SKIP_BUILD=1 \
     "$ROOT/scripts/test-standalone-cli-distribution.sh"
 
-if [[ -f "$ROOT/scripts/quality-stamp.mjs" ]]; then
-    node "$ROOT/scripts/quality-stamp.mjs" write --repo "$ROOT" || true
+if [[ -f "$ROOT/scripts/quality-stamp.mjs" && -n "$stamp_start_file" ]]; then
+    node "$ROOT/scripts/quality-stamp.mjs" write --repo "$ROOT" --expected-snapshot "$stamp_start_file" || true
 fi
 
 printf 'Repository quality gate passed.\n'

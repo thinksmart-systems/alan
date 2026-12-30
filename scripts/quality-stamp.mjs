@@ -60,8 +60,9 @@ export function computeGateScriptsSha256(repoRoot) {
   return hash.digest('hex');
 }
 
-export function readRustcVersion(env = process.env) {
+export function readRustcVersion(repoRoot, env = process.env) {
   const output = execFileSync('rustc', ['-vV'], {
+    cwd: repoRoot,
     env: sanitizedEnv(env),
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -83,7 +84,7 @@ export function computeCurrentSnapshot(repoRoot, { env = process.env, baseRef } 
   return {
     head_sha: headSha,
     tree_sha: treeSha,
-    rustc_version: readRustcVersion(env),
+    rustc_version: readRustcVersion(repoRoot, env),
     gate_scripts_sha256: computeGateScriptsSha256(repoRoot),
     base_ref: String(effectiveBaseRef),
   };
@@ -115,16 +116,51 @@ function writeJsonAtomic(filePath, payload) {
   }
 }
 
-export function writeQualityStamp(
-  repoRoot,
-  { env = process.env, nowEpoch = Math.floor(Date.now() / 1000), baseRef } = {},
-) {
-  const stampPath = resolveStampPath(repoRoot, env);
-  if (
+function hasPartialSkipEnv(env = process.env) {
+  return (
     env.ALAN_STATIC_CHECKS_SKIP_RELEASE_TOOLS === '1' ||
     env.ALAN_RUST_QUALITY_SKIP_FMT === '1' ||
     env.ALAN_RUST_QUALITY_SKIP_DOC === '1'
-  ) {
+  );
+}
+
+function snapshotsMatch(a, b) {
+  return (
+    Boolean(a && b) &&
+    a.head_sha === b.head_sha &&
+    a.tree_sha === b.tree_sha &&
+    a.rustc_version === b.rustc_version &&
+    a.gate_scripts_sha256 === b.gate_scripts_sha256 &&
+    (a.base_ref ?? '') === (b.base_ref ?? '')
+  );
+}
+
+export function captureStartSnapshot(repoRoot, outPath, { env = process.env, baseRef } = {}) {
+  fs.rmSync(outPath, { force: true });
+  if (hasPartialSkipEnv(env)) {
+    return { captured: false, reason: 'partial quality gate skips are active' };
+  }
+  if (!isWorkingTreeClean(repoRoot, env)) {
+    return { captured: false, reason: 'working tree is dirty at gate startup' };
+  }
+  const snapshot = computeCurrentSnapshot(repoRoot, { env, baseRef });
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  writeJsonAtomic(outPath, { version: STAMP_VERSION, ...snapshot });
+  return { captured: true, snapshot_path: outPath, snapshot };
+}
+
+export function writeQualityStamp(
+  repoRoot,
+  {
+    env = process.env,
+    nowEpoch = Math.floor(Date.now() / 1000),
+    baseRef,
+    expectedSnapshot,
+    expectedSnapshotPath,
+  } = {},
+) {
+  const stampPath = resolveStampPath(repoRoot, env);
+  if (hasPartialSkipEnv(env)) {
     fs.rmSync(stampPath, { force: true });
     return { written: false, reason: 'partial quality gate skips are active', stamp_path: stampPath };
   }
@@ -132,7 +168,39 @@ export function writeQualityStamp(
     fs.rmSync(stampPath, { force: true });
     return { written: false, reason: 'working tree is dirty', stamp_path: stampPath };
   }
+  let startSnapshot = expectedSnapshot ?? null;
+  if (expectedSnapshotPath !== undefined) {
+    let stat;
+    try {
+      stat = fs.lstatSync(expectedSnapshotPath);
+    } catch {
+      fs.rmSync(stampPath, { force: true });
+      return {
+        written: false,
+        reason: 'missing clean startup snapshot (tree was dirty or uncaptured at gate start)',
+        stamp_path: stampPath,
+      };
+    }
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      fs.rmSync(stampPath, { force: true });
+      return { written: false, reason: 'invalid startup snapshot file', stamp_path: stampPath };
+    }
+    try {
+      startSnapshot = JSON.parse(fs.readFileSync(expectedSnapshotPath, 'utf8'));
+    } catch {
+      fs.rmSync(stampPath, { force: true });
+      return { written: false, reason: 'unreadable startup snapshot JSON', stamp_path: stampPath };
+    }
+  }
   const snapshot = computeCurrentSnapshot(repoRoot, { env, baseRef });
+  if (startSnapshot !== null && !snapshotsMatch(startSnapshot, snapshot)) {
+    fs.rmSync(stampPath, { force: true });
+    return {
+      written: false,
+      reason: 'repository state changed while quality gate was running',
+      stamp_path: stampPath,
+    };
+  }
   const stamp = {
     version: STAMP_VERSION,
     ...snapshot,
@@ -238,6 +306,8 @@ function parseCliArgs(argv) {
     if (arg === '--repo' && rest[i + 1]) opts.repo = rest[++i];
     else if (arg === '--expected-head' && rest[i + 1]) opts.expectedHeadSha = rest[++i];
     else if (arg === '--max-age' && rest[i + 1]) opts.maxAgeSeconds = Number(rest[++i]);
+    else if (arg === '--out' && rest[i + 1]) opts.outPath = rest[++i];
+    else if (arg === '--expected-snapshot' && rest[i + 1]) opts.expectedSnapshotPath = rest[++i];
     else throw new Error(`unexpected argument: ${arg}`);
   }
   return { command, opts };
@@ -245,8 +315,18 @@ function parseCliArgs(argv) {
 
 function runCli(argv = process.argv.slice(2)) {
   const { command, opts } = parseCliArgs(argv);
+  if (command === 'capture') {
+    if (!opts.outPath) throw new Error('capture requires --out <path>');
+    const result = captureStartSnapshot(opts.repo, opts.outPath);
+    if (!result.captured) {
+      process.stderr.write(`quality-stamp: startup snapshot skipped (${result.reason})\n`);
+    }
+    return 0;
+  }
   if (command === 'write') {
-    const result = writeQualityStamp(opts.repo);
+    const result = writeQualityStamp(opts.repo, {
+      expectedSnapshotPath: opts.expectedSnapshotPath,
+    });
     if (!result.written) {
       process.stderr.write(`quality-stamp: skipped (${result.reason})\n`);
     }
@@ -271,7 +351,9 @@ function runCli(argv = process.argv.slice(2)) {
     process.stdout.write(`${result.short_sha}\n`);
     return 0;
   }
-  process.stderr.write('usage: quality-stamp.mjs <write|clear|verify> [--repo DIR] [--expected-head SHA]\n');
+  process.stderr.write(
+    'usage: quality-stamp.mjs <capture|write|clear|verify> [--repo DIR] [--out PATH] [--expected-snapshot PATH] [--expected-head SHA]\n',
+  );
   return 2;
 }
 

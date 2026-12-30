@@ -7,6 +7,8 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_MAX_AGE_SECONDS,
+  captureStartSnapshot,
+  computeCurrentSnapshot,
   resolveStampPath,
   verifyQualityStamp,
   writeQualityStamp,
@@ -373,6 +375,50 @@ test('Quality Stamp: clean matching HEAD reuses verified check-quality.sh stamp;
     const res = writeQualityStamp(fx.workDir, { env: fx.hookEnv() });
     assert.equal(res.written, true);
   }
+
+  // 11. Startup snapshot TOCTOU guard: a commit made mid-gate prevents certifying unexamined code.
+  const startSnapPath = path.join(fx.tmp, 'start-snap.json');
+  const cap = captureStartSnapshot(fx.workDir, startSnapPath, { env: fx.hookEnv() });
+  assert.equal(cap.captured, true);
+  writeRepoFile(fx.workDir, 'crates/alan/src/lib.rs', 'pub fn ok() -> u32 { 777 }\n');
+  mustGit(fx.workDir, 'add', '-A');
+  mustGit(fx.workDir, 'commit', '-qm', 'mid-gate commit');
+  const midGateWrite = writeQualityStamp(fx.workDir, {
+    env: fx.hookEnv(),
+    expectedSnapshotPath: startSnapPath,
+  });
+  assert.equal(midGateWrite.written, false);
+  assert.match(midGateWrite.reason, /changed while quality gate was running/);
+  assert.equal(fs.existsSync(stampPath), false, 'mid-gate mutation must clear stamp');
+
+  // 12. Missing startup snapshot (dirty at startup) also prevents writing a stamp even if cleaned later.
+  const missingSnapPath = path.join(fx.tmp, 'missing-snap.json');
+  writeRepoFile(fx.workDir, 'temp-dirty.txt', 'dirty at start\n');
+  const dirtyCap = captureStartSnapshot(fx.workDir, missingSnapPath, { env: fx.hookEnv() });
+  assert.equal(dirtyCap.captured, false);
+  fs.rmSync(path.join(fx.workDir, 'temp-dirty.txt'));
+  const dirtyStartWrite = writeQualityStamp(fx.workDir, {
+    env: fx.hookEnv(),
+    expectedSnapshotPath: missingSnapPath,
+  });
+  assert.equal(dirtyStartWrite.written, false);
+  assert.match(dirtyStartWrite.reason, /missing clean startup snapshot/);
+  assert.equal(fs.existsSync(stampPath), false);
+});
+
+test('quality-stamp resolves rustc -vV from target repoRoot cwd (not caller cwd)', (t) => {
+  const fx = setupRepoWithRemote(t);
+  const stubRustc = path.join(fx.stubBin, 'rustc');
+  fs.writeFileSync(
+    stubRustc,
+    '#!/usr/bin/env bash\nprintf "rustc 1.101.0 (cwd=%s)\\n" "$(pwd -P)"\n',
+    { mode: 0o755 },
+  );
+  const snap = computeCurrentSnapshot(fx.workDir, { env: fx.hookEnv() });
+  assert.equal(
+    snap.rustc_version,
+    `rustc 1.101.0 (cwd=${fs.realpathSync.native(fx.workDir)})`,
+  );
 });
 
 test('Lane 3 strips ambient skip env vars before invoking scripts/check-quality.sh', (t) => {
@@ -484,6 +530,16 @@ test('static-checks.mjs and check-quality.sh honor skip toggle, unset ambient sk
     qualitySrc,
     /^unset ALAN_STATIC_CHECKS_SKIP_RELEASE_TOOLS$/m,
     'check-quality.sh must unset ALAN_STATIC_CHECKS_SKIP_RELEASE_TOOLS before static-checks.mjs',
+  );
+  assert.match(
+    qualitySrc,
+    /quality-stamp\.mjs" capture --repo "\$ROOT" --out "\$stamp_start_file"/,
+    'check-quality.sh must capture a clean startup snapshot before running checks',
+  );
+  assert.match(
+    qualitySrc,
+    /quality-stamp\.mjs" write --repo "\$ROOT" --expected-snapshot "\$stamp_start_file"/,
+    'check-quality.sh must bind final stamp write to startup snapshot',
   );
   const wrapperBlock = /if \[\[ -z "\$\{RUSTC_WRAPPER\+x\}" && -z "\$\{CARGO_BUILD_RUSTC_WRAPPER\+x\}" \]\] && command -v sccache >\/dev\/null 2>&1; then\n\s+export RUSTC_WRAPPER="\$\(command -v sccache\)"\nfi/.exec(
     qualitySrc,
