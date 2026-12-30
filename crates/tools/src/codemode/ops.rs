@@ -7,7 +7,6 @@
 //! BEFORE returning data to the worker.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use alan_agent_engine::tools::alan_ap::{ErrorCode, FileKind};
 use regex::RegexBuilder;
@@ -95,14 +94,6 @@ fn walk_error_to_protocol(err: anyhow::Error) -> ProtocolError {
     }
 }
 
-fn try_charge_read_bytes(counter: &AtomicUsize, delta: usize, limit: usize) -> bool {
-    counter
-        .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
-            current.checked_add(delta).filter(|&next| next <= limit)
-        })
-        .is_ok()
-}
-
 async fn handle_stat(
     shared: &BrokerShared,
     args: &Value,
@@ -182,26 +173,9 @@ async fn handle_read(
     let requested_max_bytes = parse_optional_usize(opts, "maxBytes")?;
     let canonical = resolve_broker_path(&shared.initial_cwd, Some(path_arg))?;
 
-    let used = shared.bytes_read.load(Ordering::SeqCst);
-    let remaining_total = shared.limits.max_total_read_bytes.saturating_sub(used);
-    if remaining_total == 0 && requested_max_bytes != Some(0) {
-        return Err(ProtocolError {
-            error_code: CodemodeErrorCode::ReadLimit,
-            message: format!(
-                "cumulative read limit ({} bytes) exceeded",
-                shared.limits.max_total_read_bytes
-            ),
-        });
-    }
-
     let (read_cap, reject_if_exceeds) = match requested_max_bytes {
-        Some(req) => {
-            let clamped = req.min(shared.limits.max_per_file_bytes);
-            let cap = clamped.min(remaining_total);
-            let reject = clamped > remaining_total;
-            (cap, reject)
-        }
-        None => (shared.limits.max_per_file_bytes.min(remaining_total), true),
+        Some(req) => (req.min(shared.limits.max_per_file_bytes), false),
+        None => (shared.limits.max_per_file_bytes, true),
     };
 
     let bytes = shared
@@ -217,24 +191,14 @@ async fn handle_read(
                 error_code: CodemodeErrorCode::ReadLimit,
                 message: format!("read of '{canonical}' exceeded {limit} byte read limit"),
             },
+            NamespaceReadSliceError::BudgetExceeded { limit } => ProtocolError {
+                error_code: CodemodeErrorCode::ReadLimit,
+                message: format!("cumulative read limit ({limit} bytes) exceeded"),
+            },
         })?;
 
     // Record taint immediately once bytes have been read from the file.
     shared.ctx.record_observed_read_path(&canonical);
-
-    if !try_charge_read_bytes(
-        &shared.bytes_read,
-        bytes.len(),
-        shared.limits.max_total_read_bytes,
-    ) {
-        return Err(ProtocolError {
-            error_code: CodemodeErrorCode::ReadLimit,
-            message: format!(
-                "cumulative read limit ({} bytes) exceeded",
-                shared.limits.max_total_read_bytes
-            ),
-        });
-    }
 
     let text = match String::from_utf8(bytes) {
         Ok(text) => text,
@@ -432,24 +396,22 @@ async fn grep_single_file(
     max_matches: usize,
     matches: &mut Vec<Value>,
 ) -> std::result::Result<(), ProtocolError> {
-    let used = shared.bytes_read.load(Ordering::SeqCst);
-    let remaining_total = shared.limits.max_total_read_bytes.saturating_sub(used);
-    if remaining_total == 0 {
-        return Err(ProtocolError {
-            error_code: CodemodeErrorCode::ReadLimit,
-            message: format!(
-                "cumulative read limit ({} bytes) exceeded",
-                shared.limits.max_total_read_bytes
-            ),
-        });
-    }
-    let cap = shared.limits.max_per_file_bytes.min(remaining_total);
-    let bytes = match shared.ns.read_file_slice(path, 0, cap, true).await {
+    let bytes = match shared
+        .ns
+        .read_file_slice(path, 0, shared.limits.max_per_file_bytes, true)
+        .await
+    {
         Ok(bytes) => bytes,
         Err(NamespaceReadSliceError::TooLarge { limit }) => {
             return Err(ProtocolError {
                 error_code: CodemodeErrorCode::ReadLimit,
                 message: format!("grep read of '{path}' exceeded {limit} byte read limit"),
+            });
+        }
+        Err(NamespaceReadSliceError::BudgetExceeded { limit }) => {
+            return Err(ProtocolError {
+                error_code: CodemodeErrorCode::ReadLimit,
+                message: format!("cumulative read limit ({limit} bytes) exceeded"),
             });
         }
         Err(NamespaceReadSliceError::Protocol(_) | NamespaceReadSliceError::SpecialFile(_)) => {
@@ -458,19 +420,6 @@ async fn grep_single_file(
     };
 
     shared.ctx.record_observed_read_path(path);
-    if !try_charge_read_bytes(
-        &shared.bytes_read,
-        bytes.len(),
-        shared.limits.max_total_read_bytes,
-    ) {
-        return Err(ProtocolError {
-            error_code: CodemodeErrorCode::ReadLimit,
-            message: format!(
-                "cumulative read limit ({} bytes) exceeded",
-                shared.limits.max_total_read_bytes
-            ),
-        });
-    }
 
     if bytes.contains(&0) {
         return Ok(());

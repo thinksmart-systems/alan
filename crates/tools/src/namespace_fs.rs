@@ -5,12 +5,19 @@
 //! Every operation inspects `Qid`/`Stat` before calling `Open` so `FileKind::Stream`
 //! and `FileKind::Clone` nodes are never opened, blocked on, or allocated.
 
+#[cfg(feature = "codemode")]
+mod budget;
 mod walk;
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
+
 #[cfg(feature = "codemode")]
-use std::sync::{Arc, atomic::AtomicUsize};
+use budget::ReadBudgetReservation;
+#[cfg(feature = "codemode")]
+pub(crate) use budget::{
+    NamespaceReadBudget, NamespaceReadBudgetExceeded, NamespaceReadSliceError,
+};
 
 use alan_agent_engine::tools::ToolContext;
 use alan_agent_engine::tools::alan_ap::{
@@ -51,36 +58,23 @@ enum ReadStage {
 enum ReadCoreError {
     Protocol(ReadStage, ErrorCode),
     SpecialFile(FileKind),
-    TooLarge { actual: Option<u64>, limit: usize },
+    TooLarge {
+        actual: Option<u64>,
+        limit: usize,
+    },
+    #[cfg(feature = "codemode")]
+    BudgetExceeded {
+        limit: usize,
+    },
 }
-
-#[cfg(feature = "codemode")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NamespaceReadSliceError {
-    Protocol(ErrorCode),
-    SpecialFile(FileKind),
-    TooLarge { limit: usize },
-}
-
-#[cfg(feature = "codemode")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct NamespaceReadBudgetExceeded {
-    pub limit: usize,
-}
-
-#[cfg(feature = "codemode")]
-impl std::fmt::Display for NamespaceReadBudgetExceeded {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "cumulative read limit ({} bytes) exceeded", self.limit)
-    }
-}
-
-#[cfg(feature = "codemode")]
-impl std::error::Error for NamespaceReadBudgetExceeded {}
 
 enum ReadBoundedError {
     Protocol(ErrorCode),
     TooLarge,
+    #[cfg(feature = "codemode")]
+    BudgetExceeded {
+        limit: usize,
+    },
 }
 
 /// Normalize a raw path (or default cwd when `raw` is `None`) against `namespace_cwd`
@@ -136,7 +130,7 @@ pub(crate) struct NamespaceFs {
     transport: InProcessTransport,
     observer: Option<ToolContext>,
     #[cfg(feature = "codemode")]
-    read_budget: Option<(Arc<AtomicUsize>, usize)>,
+    read_budget: Option<NamespaceReadBudget>,
 }
 
 impl NamespaceFs {
@@ -159,8 +153,8 @@ impl NamespaceFs {
     }
 
     #[cfg(feature = "codemode")]
-    pub(crate) fn with_read_budget(mut self, bytes_read: Arc<AtomicUsize>, limit: usize) -> Self {
-        self.read_budget = Some((bytes_read, limit));
+    pub(crate) fn with_read_budget(mut self, read_budget: NamespaceReadBudget) -> Self {
+        self.read_budget = Some(read_budget);
         self
     }
 
@@ -221,13 +215,43 @@ impl NamespaceFs {
                 limit: max_bytes,
             });
         }
+        let expected_file_bytes = stat.length.saturating_sub(offset);
+        #[cfg(feature = "codemode")]
+        let mut reservation = if let Some(budget) = &self.read_budget {
+            let expected_read = usize::try_from(expected_file_bytes)
+                .unwrap_or(usize::MAX)
+                .min(max_bytes);
+            let Some(res) = budget.reserve_exact(expected_read) else {
+                self.clunk_quietly(fid).await;
+                return Err(ReadCoreError::BudgetExceeded {
+                    limit: budget.limit(),
+                });
+            };
+            Some(res)
+        } else {
+            None
+        };
         if let Err(err) = self.open_fid(fid, OpenMode::Read).await {
             self.clunk_quietly(fid).await;
             return Err(ReadCoreError::Protocol(ReadStage::Open, err));
         }
+        #[cfg(feature = "codemode")]
         let read_res = self
-            .read_slice_opened(fid, offset, max_bytes, reject_if_exceeds)
+            .read_slice_opened(
+                fid,
+                offset,
+                max_bytes,
+                reject_if_exceeds,
+                expected_file_bytes,
+                reservation.as_mut(),
+            )
             .await;
+        #[cfg(not(feature = "codemode"))]
+        let read_res = {
+            let _ = expected_file_bytes;
+            self.read_slice_opened(fid, offset, max_bytes, reject_if_exceeds)
+                .await
+        };
         self.clunk_quietly(fid).await;
         match read_res {
             Ok(bytes) => {
@@ -238,6 +262,10 @@ impl NamespaceFs {
                 actual: None,
                 limit: max_bytes,
             }),
+            #[cfg(feature = "codemode")]
+            Err(ReadBoundedError::BudgetExceeded { limit }) => {
+                Err(ReadCoreError::BudgetExceeded { limit })
+            }
             Err(ReadBoundedError::Protocol(err)) => {
                 Err(ReadCoreError::Protocol(ReadStage::Read, err))
             }
@@ -261,6 +289,9 @@ impl NamespaceFs {
                 ReadCoreError::SpecialFile(kind) => NamespaceReadSliceError::SpecialFile(kind),
                 ReadCoreError::TooLarge { limit, .. } => {
                     NamespaceReadSliceError::TooLarge { limit }
+                }
+                ReadCoreError::BudgetExceeded { limit } => {
+                    NamespaceReadSliceError::BudgetExceeded { limit }
                 }
             })
     }
@@ -292,6 +323,10 @@ impl NamespaceFs {
                     actual: None,
                     limit,
                 } => anyhow!("File '{path}' exceeds {limit} byte read limit"),
+                #[cfg(feature = "codemode")]
+                ReadCoreError::BudgetExceeded { limit } => {
+                    NamespaceReadBudgetExceeded { limit }.into()
+                }
             })
     }
 
@@ -621,12 +656,84 @@ impl NamespaceFs {
             Ok(bytes) => bytes,
             Err(ReadBoundedError::Protocol(err)) => return Err(err),
             Err(ReadBoundedError::TooLarge) => return Err(ErrorCode::Io),
+            #[cfg(feature = "codemode")]
+            Err(ReadBoundedError::BudgetExceeded { .. }) => return Err(ErrorCode::Io),
         };
         let text = String::from_utf8(bytes).map_err(|_| ErrorCode::Io)?;
         self.observe_read(path);
         Ok(parse_dir_names(&text, max_entries))
     }
 
+    #[cfg(feature = "codemode")]
+    async fn read_slice_opened(
+        &self,
+        fid: Fid,
+        start_offset: u64,
+        max_bytes: usize,
+        reject_if_exceeds: bool,
+        expected_file_bytes: u64,
+        mut reservation: Option<&mut ReadBudgetReservation>,
+    ) -> std::result::Result<Vec<u8>, ReadBoundedError> {
+        let mut out = Vec::new();
+        let mut offset = start_offset;
+        loop {
+            let remaining = max_bytes.saturating_sub(out.len());
+            if remaining == 0 && !reject_if_exceeds {
+                break;
+            }
+            let mut want_usize = if reject_if_exceeds {
+                remaining.saturating_add(1).min(IO_CHUNK_BYTES)
+            } else {
+                remaining.min(IO_CHUNK_BYTES)
+            };
+            if let Some(res) = reservation.as_deref_mut() {
+                let avail = res.remaining_reserved();
+                if want_usize > avail {
+                    let _ = res.try_reserve_more(want_usize - avail);
+                }
+                let avail = res.remaining_reserved();
+                if avail == 0 {
+                    if reject_if_exceeds
+                        && out.len() as u64 == expected_file_bytes
+                        && expected_file_bytes > 0
+                    {
+                        let probe = self
+                            .read_at(fid, offset, 1)
+                            .await
+                            .map_err(ReadBoundedError::Protocol)?;
+                        if probe.is_empty() {
+                            break;
+                        }
+                        res.commit_chunk(probe.len());
+                    }
+                    return Err(ReadBoundedError::BudgetExceeded { limit: res.limit() });
+                }
+                want_usize = want_usize.min(avail);
+            }
+            let chunk = self
+                .read_at(fid, offset, want_usize as u32)
+                .await
+                .map_err(ReadBoundedError::Protocol)?;
+            if let Some(res) = reservation.as_deref_mut() {
+                res.commit_chunk(chunk.len());
+            }
+            if chunk.is_empty() {
+                break;
+            }
+            if chunk.len() > remaining {
+                if reject_if_exceeds {
+                    return Err(ReadBoundedError::TooLarge);
+                }
+                out.extend_from_slice(&chunk[..remaining]);
+                break;
+            }
+            offset = offset.saturating_add(chunk.len() as u64);
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
+    }
+
+    #[cfg(not(feature = "codemode"))]
     async fn read_slice_opened(
         &self,
         fid: Fid,
@@ -671,7 +778,15 @@ impl NamespaceFs {
         fid: Fid,
         max_bytes: usize,
     ) -> std::result::Result<Vec<u8>, ReadBoundedError> {
-        self.read_slice_opened(fid, 0, max_bytes, true).await
+        #[cfg(feature = "codemode")]
+        {
+            self.read_slice_opened(fid, 0, max_bytes, true, 0, None)
+                .await
+        }
+        #[cfg(not(feature = "codemode"))]
+        {
+            self.read_slice_opened(fid, 0, max_bytes, true).await
+        }
     }
 
     async fn stat_raw(&self, path: &str) -> std::result::Result<Stat, ErrorCode> {

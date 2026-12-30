@@ -16,7 +16,7 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use crate::namespace_fs::NamespaceFs;
+use crate::namespace_fs::{NamespaceFs, NamespaceReadBudget};
 
 use super::limits::{CodemodeErrorCode, CodemodeLimits};
 use super::ops::execute_ns_op;
@@ -46,7 +46,7 @@ pub(super) struct BrokerShared {
     pub(super) limits: CodemodeLimits,
     semaphore: Arc<Semaphore>,
     ap_calls: Arc<AtomicUsize>,
-    pub(super) bytes_read: Arc<AtomicUsize>,
+    read_budget: NamespaceReadBudget,
     rejected_limit_calls: Arc<AtomicUsize>,
     cancel: CancellationToken,
 }
@@ -192,16 +192,16 @@ pub(super) async fn run_codemode(
     let broker_cancel = cancel.child_token();
     let _cancel_guard = CancelOnDrop(broker_cancel.clone());
 
-    let bytes_read = Arc::new(AtomicUsize::new(0));
+    let read_budget = NamespaceReadBudget::new(limits.max_total_read_bytes);
     let shared = BrokerShared {
         ns: NamespaceFs::with_observer(transport, ctx.clone())
-            .with_read_budget(Arc::clone(&bytes_read), limits.max_total_read_bytes),
+            .with_read_budget(read_budget.clone()),
         ctx: ctx.clone(),
         initial_cwd: initial_cwd.clone(),
         limits,
         semaphore: Arc::new(Semaphore::new(limits.max_concurrent_calls)),
         ap_calls: Arc::new(AtomicUsize::new(0)),
-        bytes_read,
+        read_budget,
         rejected_limit_calls: Arc::new(AtomicUsize::new(0)),
         cancel: broker_cancel.clone(),
     };
@@ -362,7 +362,7 @@ pub(super) async fn run_codemode(
     }
 
     let total_calls = shared.ap_calls.load(Ordering::SeqCst);
-    let total_bytes = shared.bytes_read.load(Ordering::SeqCst);
+    let total_bytes = shared.read_budget.bytes_read();
 
     let envelope = match outcome {
         BrokerOutcome::Finished {

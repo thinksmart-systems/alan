@@ -1,8 +1,6 @@
 //! Recursive `aP` namespace directory walking and scoped `.gitignore` loading.
 
 use std::path::{Path, PathBuf};
-#[cfg(feature = "codemode")]
-use std::sync::atomic::Ordering;
 
 use alan_agent_engine::tools::alan_ap::{ErrorCode, FileKind};
 use anyhow::{Result, anyhow};
@@ -209,25 +207,14 @@ impl NamespaceFs {
 
     async fn read_gitignore_text(&self, path: &str) -> Result<Option<String>> {
         #[cfg(feature = "codemode")]
-        if let Some((counter, limit)) = &self.read_budget {
-            let remaining = limit.saturating_sub(counter.load(Ordering::SeqCst));
-            let cap = MAX_GITIGNORE_BYTES.min(remaining);
-            return match self.read_file_slice(path, 0, cap, true).await {
-                Ok(bytes) => {
-                    if counter
-                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
-                            cur.checked_add(bytes.len()).filter(|&next| next <= *limit)
-                        })
-                        .is_err()
-                    {
-                        return Err(NamespaceReadBudgetExceeded { limit: *limit }.into());
-                    }
-                    Ok(String::from_utf8(bytes).ok())
-                }
-                Err(NamespaceReadSliceError::TooLarge { .. })
-                    if remaining < MAX_GITIGNORE_BYTES =>
-                {
-                    Err(NamespaceReadBudgetExceeded { limit: *limit }.into())
+        if self.read_budget.is_some() {
+            return match self
+                .read_file_slice(path, 0, MAX_GITIGNORE_BYTES, true)
+                .await
+            {
+                Ok(bytes) => Ok(String::from_utf8(bytes).ok()),
+                Err(NamespaceReadSliceError::BudgetExceeded { limit }) => {
+                    Err(NamespaceReadBudgetExceeded { limit }.into())
                 }
                 Err(_) => Ok(None),
             };

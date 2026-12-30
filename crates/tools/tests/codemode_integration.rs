@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -31,10 +31,15 @@ struct MockApServer {
     nodes: BTreeMap<String, Node>,
     fids: Mutex<HashMap<Fid, String>>,
     opened_special: Arc<AtomicBool>,
+    backing_file_bytes_read: Arc<AtomicUsize>,
 }
 
 impl MockApServer {
-    fn new(entries: Vec<(&str, Node)>, opened_special: Arc<AtomicBool>) -> Self {
+    fn new(
+        entries: Vec<(&str, Node)>,
+        opened_special: Arc<AtomicBool>,
+        backing_file_bytes_read: Arc<AtomicUsize>,
+    ) -> Self {
         let mut nodes = BTreeMap::new();
         nodes.insert("/".to_string(), Node::Dir);
         for (raw_path, node) in entries {
@@ -54,6 +59,7 @@ impl MockApServer {
             nodes,
             fids: Mutex::new(fids),
             opened_special,
+            backing_file_bytes_read,
         }
     }
 
@@ -168,7 +174,12 @@ impl FileServer for MockApServer {
             return Ok(Vec::new());
         }
         let end = start.saturating_add(count as usize).min(data.len());
-        Ok(data[start..end].to_vec())
+        let slice = data[start..end].to_vec();
+        if matches!(node, Node::File(_)) {
+            self.backing_file_bytes_read
+                .fetch_add(slice.len(), Ordering::SeqCst);
+        }
+        Ok(slice)
     }
 
     async fn write(&self, _fid: Fid, _offset: u64, _data: &[u8]) -> Result<u32, ErrorCode> {
@@ -261,8 +272,19 @@ fn worker_tool() -> CodemodeTool {
     CodemodeTool::with_worker_executable(PathBuf::from(env!("CARGO_BIN_EXE_alan-codemode-worker")))
 }
 
+fn assert_err_code(result: &serde_json::Value, expected: CodemodeErrorCode) {
+    assert_eq!(result["success"], false, "{result}");
+    assert_eq!(result["error_code"], expected.as_str(), "{result}");
+}
+
 fn test_context() -> (ToolContext, Arc<AtomicBool>) {
+    let (ctx, opened_special, _) = test_context_with_metrics();
+    (ctx, opened_special)
+}
+
+fn test_context_with_metrics() -> (ToolContext, Arc<AtomicBool>, Arc<AtomicUsize>) {
     let opened_special = Arc::new(AtomicBool::new(false));
+    let backing_file_bytes_read = Arc::new(AtomicUsize::new(0));
     let server = MockApServer::new(
         vec![
             (
@@ -298,6 +320,7 @@ fn test_context() -> (ToolContext, Arc<AtomicBool>) {
             ("/proc/clone", Node::CloneFile),
         ],
         Arc::clone(&opened_special),
+        Arc::clone(&backing_file_bytes_read),
     );
     let transport = InProcessTransport::new(Arc::new(server));
     let binding = ToolExecutionBinding::awaiting_host_projection(
@@ -310,7 +333,7 @@ fn test_context() -> (ToolContext, Arc<AtomicBool>) {
     let ctx = ToolContext::from_binding(binding, Arc::new(Config::default()))
         .with_namespace(42, transport)
         .with_observations(Arc::new(Mutex::new(ToolExecutionObservations::default())));
-    (ctx, opened_special)
+    (ctx, opened_special, backing_file_bytes_read)
 }
 
 #[tokio::test]
@@ -689,21 +712,56 @@ async fn timeout_memory_call_read_and_cancellation_limits_are_enforced() {
         )
         .await
         .unwrap();
-    assert_eq!(over_glob_ignore["success"], false, "{over_glob_ignore}");
-    assert_eq!(
-        over_glob_ignore["error_code"],
-        CodemodeErrorCode::ReadLimit.as_str(),
-        "{over_glob_ignore}"
-    );
+    assert_err_code(&over_glob_ignore, CodemodeErrorCode::ReadLimit);
     let over_grep_ignore = read_limited
         .execute(json!({"code": "return await alan.ns.grep('hello');"}), &ctx)
         .await
         .unwrap();
-    assert_eq!(over_grep_ignore["success"], false, "{over_grep_ignore}");
+    assert_err_code(&over_grep_ignore, CodemodeErrorCode::ReadLimit);
+
+    // Concurrent reads must reserve cumulative budget BEFORE backing FileServer I/O so
+    // 8 concurrent 128 KiB reads under a 200 KiB cap perform at most one 128 KiB backing read.
+    let (concurrent_ctx, _, backing_bytes) = test_context_with_metrics();
+    let concurrent_limited = worker_tool().with_limits(CodemodeLimits {
+        max_total_read_bytes: 200 * 1024,
+        ..CodemodeLimits::default()
+    });
+    let concurrent_res = concurrent_limited
+        .execute(
+            json!({
+                "code": r#"
+                    const results = await Promise.all(
+                        Array.from({ length: 8 }, () =>
+                            alan.ns.read("pipe_fill.txt")
+                                .then(s => ({ ok: true, len: s.length }))
+                                .catch(e => ({ ok: false, code: e.code ?? e.message }))
+                        )
+                    );
+                    return {
+                        okCount: results.filter(r => r.ok).length,
+                        readLimitCount: results.filter(r => !r.ok && r.code === "CODEMODE_READ_LIMIT").length,
+                    };
+                "#
+            }),
+            &concurrent_ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(concurrent_res["success"], true, "{concurrent_res}");
+    assert_eq!(concurrent_res["value"]["okCount"], 1, "{concurrent_res}");
     assert_eq!(
-        over_grep_ignore["error_code"],
-        CodemodeErrorCode::ReadLimit.as_str(),
-        "{over_grep_ignore}"
+        concurrent_res["value"]["readLimitCount"], 7,
+        "{concurrent_res}"
+    );
+    assert_eq!(
+        backing_bytes.load(Ordering::SeqCst),
+        128 * 1024,
+        "backing FileServer I/O must stay strictly within pre-reserved cumulative budget"
+    );
+    assert_eq!(
+        concurrent_res["stats"]["bytes_read"].as_u64(),
+        Some(128 * 1024),
+        "{concurrent_res}"
     );
 
     // Explicit cancellation kills worker promptly
@@ -721,12 +779,7 @@ async fn timeout_memory_call_read_and_cancellation_limits_are_enforced() {
         )
         .await
         .unwrap();
-    assert_eq!(cancelled["success"], false);
-    assert_eq!(
-        cancelled["error_code"],
-        CodemodeErrorCode::Cancelled.as_str(),
-        "{cancelled}"
-    );
+    assert_err_code(&cancelled, CodemodeErrorCode::Cancelled);
 
     // Queued large responses with a worker that stops draining stdin must never stall cancellation.
     let cancel_full_pipe = CancellationToken::new();
@@ -739,12 +792,7 @@ async fn timeout_memory_call_read_and_cancellation_limits_are_enforced() {
         Duration::from_secs(5),
         worker_tool().execute_with_cancel(
             json!({
-                "code": r#"
-                    for (let i = 0; i < 6; i++) {
-                        alan.ns.read("pipe_fill.txt");
-                    }
-                    while (true) {}
-                "#,
+                "code": "for (let i = 0; i < 6; i++) alan.ns.read('pipe_fill.txt'); while (true) {}",
                 "timeout_ms": 10000
             }),
             &ctx,
@@ -754,12 +802,7 @@ async fn timeout_memory_call_read_and_cancellation_limits_are_enforced() {
     .await
     .expect("cancellation must not hang on blocked stdin writer")
     .unwrap();
-    assert_eq!(full_pipe_cancelled["success"], false);
-    assert_eq!(
-        full_pipe_cancelled["error_code"],
-        CodemodeErrorCode::Cancelled.as_str(),
-        "{full_pipe_cancelled}"
-    );
+    assert_err_code(&full_pipe_cancelled, CodemodeErrorCode::Cancelled);
 
     // Oversized serialized broker response (e.g. 40 KiB of tabs -> ~80 KiB JSON-escaped > 64 KiB
     // max_frame_bytes) must return a structured ReadLimit error without closing the worker pipe.
