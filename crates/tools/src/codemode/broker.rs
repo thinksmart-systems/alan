@@ -318,7 +318,9 @@ pub(super) async fn run_codemode(
     join_set.abort_all();
     while join_set.join_next().await.is_some() {}
     drop(tx_worker);
-    let _ = writer_handle.await;
+    // Abort the pipe writer before child teardown so a blocked `write_all` on a full
+    // stdin pipe buffer drops `child_stdin` immediately instead of stalling worker kill/reap.
+    writer_handle.abort();
 
     let clean_finish = matches!(outcome, BrokerOutcome::Finished { .. });
     if clean_finish {
@@ -327,18 +329,24 @@ pub(super) async fn run_codemode(
             .is_err()
         {
             let _ = child.kill().await;
-            let _ = child.wait().await;
+            let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
         }
     } else {
         let _ = child.kill().await;
-        let _ = child.wait().await;
+        let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
     }
+    let _ = tokio::time::timeout(Duration::from_millis(200), writer_handle).await;
 
-    let stderr_tail = tokio::time::timeout(Duration::from_millis(200), stderr_handle)
-        .await
-        .ok()
-        .and_then(|res| res.ok())
-        .unwrap_or_default();
+    let mut stderr_handle = stderr_handle;
+    let stderr_tail =
+        match tokio::time::timeout(Duration::from_millis(200), &mut stderr_handle).await {
+            Ok(Ok(tail)) => tail,
+            Ok(Err(_)) => String::new(),
+            Err(_) => {
+                stderr_handle.abort();
+                String::new()
+            }
+        };
 
     if let BrokerOutcome::Failed {
         error_code: CodemodeErrorCode::WorkerCrashed,

@@ -279,6 +279,10 @@ fn test_context() -> (ToolContext, Arc<AtomicBool>) {
             ),
             ("/mnt/project/tabs.txt", Node::File(vec![b'\t'; 40_000])),
             (
+                "/mnt/project/pipe_fill.txt",
+                Node::File(vec![b'a'; 128 * 1024]),
+            ),
+            (
                 "/mnt/catalog/tools.json",
                 Node::File(br#"["read_file","codemode"]"#.to_vec()),
             ),
@@ -681,6 +685,39 @@ async fn timeout_memory_call_read_and_cancellation_limits_are_enforced() {
         cancelled["error_code"],
         CodemodeErrorCode::Cancelled.as_str(),
         "{cancelled}"
+    );
+
+    // Queued large responses with a worker that stops draining stdin must never stall cancellation.
+    let cancel_full_pipe = CancellationToken::new();
+    let cancel_full_pipe_trigger = cancel_full_pipe.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        cancel_full_pipe_trigger.cancel();
+    });
+    let full_pipe_cancelled = tokio::time::timeout(
+        Duration::from_secs(5),
+        worker_tool().execute_with_cancel(
+            json!({
+                "code": r#"
+                    for (let i = 0; i < 6; i++) {
+                        alan.ns.read("pipe_fill.txt");
+                    }
+                    while (true) {}
+                "#,
+                "timeout_ms": 10000
+            }),
+            &ctx,
+            cancel_full_pipe,
+        ),
+    )
+    .await
+    .expect("cancellation must not hang on blocked stdin writer")
+    .unwrap();
+    assert_eq!(full_pipe_cancelled["success"], false);
+    assert_eq!(
+        full_pipe_cancelled["error_code"],
+        CodemodeErrorCode::Cancelled.as_str(),
+        "{full_pipe_cancelled}"
     );
 
     // Oversized serialized broker response (e.g. 40 KiB of tabs -> ~80 KiB JSON-escaped > 64 KiB
