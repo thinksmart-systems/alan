@@ -224,3 +224,37 @@ fn late_failure_after_eviction_requires_review_before_resending() {
         assert_eq!(retry, body);
     });
 }
+
+#[test]
+fn path_questions_send_and_recover_their_own_evidence_while_commands_skip_it() {
+    let (mut h, store) = mounted();
+    h.with_agent(move |_| {
+        let mut requests = store.record_intents();
+        let scope = live_scope_key(store);
+        for (raw, steer) in [
+            ("/tmp/file compared with this?", false),
+            ("/stop here?", true),
+        ] {
+            attach(store, "only with this question");
+            for cmd in ["/model", "  !pwd"] {
+                assert_eq!(
+                    store
+                        .composer_chips
+                        .with(|c| c.reviewed_payload(store, &scope, cmd).unwrap()),
+                    cmd
+                );
+            }
+            store.draft.set(raw.into());
+            store.submit(steer);
+            let Intent::Submit { body, .. } = requests.try_recv().unwrap() else {
+                panic!()
+            };
+            assert!(body.starts_with(raw));
+            assert!(body.contains("only with this question"));
+            assert!(!store.composer_chips.with(|c| c.has_any(&scope)));
+            let (original, snapshot) = store.recover_observation(&scope, body);
+            assert_eq!(original, raw);
+            assert!(snapshot.is_some());
+        }
+    });
+}

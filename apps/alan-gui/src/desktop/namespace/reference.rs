@@ -261,7 +261,7 @@ impl Store {
                 .drafts
                 .with_untracked(|m| m.get(&target).map(|d| d.text.clone()).unwrap_or_default())
         };
-        if draft.trim_start().starts_with(['!', '/']) {
+        if crate::canvas::is_composer_command(&draft) {
             self.toast.set(Some((
                 "Finish the command before adding a file reference".into(),
                 false,

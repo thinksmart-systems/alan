@@ -30,6 +30,11 @@ use crate::{tactile, tape_view};
 
 const READING: f32 = 776.0;
 
+/// Send, Queue and attachment recovery must agree on ordinary path questions.
+pub(crate) fn is_composer_command(text: &str) -> bool {
+    text.trim_start().starts_with('!') || local_slash_command(text).is_some()
+}
+
 fn run_local_slash_command(store: Store, raw_cmd: &str) -> bool {
     match local_slash_command(raw_cmd) {
         None => return false,

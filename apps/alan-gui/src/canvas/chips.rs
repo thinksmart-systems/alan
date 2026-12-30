@@ -178,7 +178,7 @@ impl ComposerChips {
         scope: &str,
         text: &str,
     ) -> Result<String, String> {
-        if !text.trim_start().starts_with(['!', '/'])
+        if !crate::canvas::is_composer_command(text)
             && let Some(chips) = self.scopes.get(scope)
             && chips.references.iter().any(|r| {
                 r.frozen()
@@ -314,7 +314,7 @@ impl ComposerChips {
     /// Expands attached reference + paste chips around `text` without disturbing
     /// `!` shell commands or `/` slash commands.
     pub(crate) fn compose_payload(&self, scope: &str, text: &str) -> String {
-        if text.trim_start().starts_with(['!', '/']) {
+        if crate::canvas::is_composer_command(text) {
             return text.to_owned();
         }
         let Some(entry) = self.scopes.get(scope) else {

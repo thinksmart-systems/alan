@@ -59,7 +59,7 @@ impl Recipient {
         let edit = |text: &mut String| {
             if remove {
                 *text = text.replace(marker, "");
-            } else if text.trim_start().starts_with(['!', '/']) || !self.valid(store, scope) {
+            } else if crate::canvas::is_composer_command(text) || !self.valid(store, scope) {
                 store.toast.set(Some((
                     "Choose the original chat draft to insert a reference.".into(),
                     false,

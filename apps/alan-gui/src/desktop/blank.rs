@@ -233,7 +233,7 @@ impl Store {
             .unwrap_or_default();
         let body = self.composer_chips.with_untracked(|c| {
             // A successful launch retires this draft's scope.
-            if raw_body.trim_start().starts_with(['!', '/']) && c.has_any(&scope) {
+            if crate::canvas::is_composer_command(&raw_body) && c.has_any(&scope) {
                 return Err(
                     "Commands skip attachments. Send a message or remove them first.".into(),
                 );

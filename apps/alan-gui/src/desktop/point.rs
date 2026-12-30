@@ -301,7 +301,7 @@ fn attach_reviewed(store: Store, index: usize, note: &str) {
                 .with_untracked(|m| m.get(&id).cloned().unwrap_or_default()),
         ),
     };
-    if raw.trim_start().starts_with(['!', '/']) {
+    if crate::canvas::is_composer_command(&raw) {
         store.toast.set(Some((
             "Use a chat draft to attach a reference.".into(),
             false,
