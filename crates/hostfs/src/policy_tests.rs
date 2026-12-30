@@ -199,18 +199,18 @@ async fn hostdirfs_enforces_read_allowed_subpaths_across_readdir_walk_open_read_
     fs.clunk(Fid::new(4)).await.unwrap();
 
     // 4. Layer 2 redaction (.env, *.key) remains enforced inside allowlisted subtrees.
-    for secret_name in [".env", "signing.key"] {
+    for redacted_filename in [".env", "signing.key"] {
         fs.walk(
             Fid::ROOT,
             Fid::new(5),
-            &["Projects".into(), "alan".into(), secret_name.into()],
+            &["Projects".into(), "alan".into(), redacted_filename.into()],
         )
         .await
         .unwrap();
         assert_eq!(
             fs.open(Fid::new(5), OpenMode::Read).await,
             Err(ErrorCode::SecretRedacted),
-            "{secret_name} inside allowlisted subtree must stay SecretRedacted"
+            "{redacted_filename} inside allowlisted subtree must stay SecretRedacted"
         );
         fs.clunk(Fid::new(5)).await.unwrap();
     }

@@ -138,7 +138,7 @@ async fn allowlisted_workstation_enforces_ap_catalog_and_sandbox_parity() {
             .unwrap(),
         b"# Alan OS\n"
     );
-    for secret in [".env", "cert.key"] {
+    for redacted_filename in [".env", "cert.key"] {
         transport
             .call(Request::Walk {
                 fid: Fid::ROOT,
@@ -148,7 +148,7 @@ async fn allowlisted_workstation_enforces_ap_catalog_and_sandbox_parity() {
                     "workstation".into(),
                     "Projects".into(),
                     "alan".into(),
-                    secret.into(),
+                    redacted_filename.into(),
                 ],
             })
             .await
