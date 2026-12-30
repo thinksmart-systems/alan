@@ -19,7 +19,7 @@ which evidence is stale and who must decide. Those answers supply inputs
 for inspection. External client support remains valuable even when Alan
 can do the development itself.
 
-## Next · Carry a change into a second use
+## Verified · Carry a change into a second use
 
 [Inspect is verified for Monitor ordering](../archive/2026-12-29-inspect-monitor-order/verification.md).
 [Inspect 1.5](../archive/2026-12-29-inspect-monitor-definition/verification.md) follows that result to the compiled Rust rule, observed state and an explicitly chosen draft.
@@ -39,12 +39,11 @@ redraw helps review and supplies no image to the model. Read the scripted
 Host case and the two synthetic model cases separately. A region alone
 cannot identify a hidden handler, prove an outcome or authorize an action.
 
-For **Compose**, start with a second real use for a behavior. Try Quick Open
-work results only if real searches need the Monitor's unknown-outcome
-judgment. Preserve search relevance, decision order and gaps in the evidence.
-On different data, change the original rule once. Verify a follower updates, a pin stays
-fixed and a fork can diverge. Deny a data source and check that reuse grants
-no access. Keep the rule local until the second use earns its place.
+[Compose](../archive/2026-12-30-compose-live-order/verification.md) verifies reuse of a pure ordering
+method. Quick Open uses its own matching live Workstreams and keeps its own
+ties, exact matches, decisions and saved work. A follower tracks Monitor,
+a pin stays fixed and an edited fork survives reload. Missing access keeps
+search order. The proof stops at the existing evaluator.
 
 Each milestone requires the preceding proof and its own approved delivery
 scope. Keep failed attempts.
@@ -57,7 +56,12 @@ scope. Keep failed attempts.
 | 2.5 · Point | “This here. Why, and can you try a change?” | Refer to a new tile with no reference code. Preserve the original observation across recovery. Investigate with existing grants, find a counterexample and refer to the proposed correction. |
 | 3 · Compose | “Use this method again.” | A second real consumer uses the same typed result on different data. Show one update followed, one pin preserved and a fork diverging. If no second use exists, keep the implementation local. |
 
-## Later · Develop Alan inside Alan
+## Next · Extend a real behavior in Rust
+
+Choose a condition the current evaluator cannot express. Keep the previous
+implementation running while Alan builds a bounded candidate and compares
+the two on retained examples. Verify rejection, confinement, lease lifetime
+and revocation in the actual caller before attempting self-hosting.
 
 | Milestone | User outcome | Exit evidence |
 | --- | --- | --- |

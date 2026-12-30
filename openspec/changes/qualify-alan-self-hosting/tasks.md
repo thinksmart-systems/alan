@@ -5,7 +5,7 @@
 - [x] 1.2 Prove local draft comparison, executable examples, restart and undo with explicit outcome coverage. See [Modify](../archive/2026-12-29-modify-monitor-order/verification.md).
 - [x] 1.2a Verify [references to visible work](../archive/2026-12-29-reference-visible-work/verification.md) in the shared desktop, including an unregistered passage, a gap, recipient changes and retained history.
 - [x] 1.2b Qualify [Phase 2.5](../archive/2026-12-30-point-to-visible-regions/verification.md) on an unfamiliar tile. Verify recipient, history and investigation, and record the limits of the separate live model trial.
-- [ ] 1.3 Demonstrate reuse in a second production consumer before extracting shared machinery. Test pin, follow, fork and denied access.
+- [x] 1.3 Verify [Compose](../archive/2026-12-30-compose-live-order/verification.md) on Monitor and Quick Open with separate inputs, follow, pin, fork, undo and unavailable evidence.
 - [ ] 1.4 Extend a real behavior through Rust. Verify compatibility, candidate rejection, confinement and retention.
 
 ## 2. Qualification
