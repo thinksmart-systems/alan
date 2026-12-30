@@ -202,8 +202,12 @@ OPTIONS
   --quiet               suppress routine status output
 
 SUPPORTED TARGETS
-  aarch64-apple-darwin       x86_64-apple-darwin
+  aarch64-apple-darwin
   x86_64-unknown-linux-gnu   aarch64-unknown-linux-gnu
+
+  Intel Macs can keep an existing CLI or select a historical release
+  with --version v0.1.15. On Apple silicon, run install.sh again to
+  replace a translated Intel CLI with the native build.
 
 OWNERSHIP & PASSIVE CHECK
   Coordinates updates via `<install_dir>/.alan-cli-install.lock` and

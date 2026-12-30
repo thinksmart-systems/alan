@@ -96,6 +96,9 @@ fn validate_manifest(
     validate_manifest_metadata(manifest, requested_ver, expected_channel)?;
 
     let artifact = manifest.targets.get(target_triple).with_context(|| {
+        if target_triple == "x86_64-apple-darwin" {
+            return "This release has no Intel Mac build. Keep your existing installation or select a historical version. On Apple silicon, rerun install.sh for the native build.".to_owned();
+        }
         let available = manifest
             .targets
             .keys()

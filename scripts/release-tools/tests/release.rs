@@ -22,7 +22,7 @@ mod workflow;
 const MAC: &str = "aarch64-apple-darwin";
 const INTEL: &str = "x86_64-apple-darwin";
 const LINUX: &str = "x86_64-unknown-linux-gnu";
-const TARGETS: [&str; 4] = [MAC, INTEL, LINUX, "aarch64-unknown-linux-gnu"];
+const TARGETS: [&str; 3] = [MAC, LINUX, "aarch64-unknown-linux-gnu"];
 const STABLE: &str = "0.1.15";
 const TAG: &str = "v0.1.15";
 const BETA: &str = "0.1.15-beta.20261226.400";

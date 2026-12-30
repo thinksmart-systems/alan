@@ -110,14 +110,10 @@ jobs:
             --pattern latest.json \
             --pattern checksums.txt \
             --pattern 'signing-proof-aarch64-apple-darwin.txt' \
-            --pattern 'signing-proof-x86_64-apple-darwin.txt' \
             --pattern 'signing-proof-host-aarch64-apple-darwin.txt' \
-            --pattern 'signing-proof-host-x86_64-apple-darwin.txt' \
             --pattern 'signing-proof-app-aarch64-apple-darwin.txt' \
             --pattern 'notary-aarch64-apple-darwin.json' \
-            --pattern 'notary-x86_64-apple-darwin.json' \
             --pattern 'notary-host-aarch64-apple-darwin.json' \
-            --pattern 'notary-host-x86_64-apple-darwin.json' \
             --pattern 'notary-app-aarch64-apple-darwin.json'
 
           beta_ver="$(jq -er '.version' "$beta_dir/latest.json")"
@@ -131,7 +127,7 @@ jobs:
           fi
 
           patterns=()
-          for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+          for target in aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
             patterns+=(
               --pattern "alan-${beta_ver}-${target}.tar.gz"
               --pattern "alan-${beta_ver}-${target}.tar.gz.sha256"
@@ -294,8 +290,8 @@ jobs:
             release-assets/signing-proof-*.txt
             release-assets/notary-*.json
           )
-          if [ "${#payload_assets[@]}" -ne 28 ] || [ ! -s release-assets/latest.json ] || [ ! -s release-assets/checksums.txt ]; then
-            echo "error: unexpected promoted payload count (${#payload_assets[@]}, expected 28)" >&2
+          if [ "${#payload_assets[@]}" -ne 20 ] || [ ! -s release-assets/latest.json ] || [ ! -s release-assets/checksums.txt ]; then
+            echo "error: unexpected promoted payload count (${#payload_assets[@]}, expected 20)" >&2
             exit 1
           fi
 

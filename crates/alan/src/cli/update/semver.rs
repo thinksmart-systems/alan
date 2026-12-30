@@ -4,10 +4,9 @@ use anyhow::{Context, Result, bail, ensure};
 use std::cmp::Ordering;
 use std::fmt;
 
-/// Release target triples supported by official `alan` builds and self-updates.
-pub const SUPPORTED_TARGETS: [&str; 4] = [
+/// Targets produced by new Beta and Stable builds.
+pub const SUPPORTED_TARGETS: [&str; 3] = [
     "aarch64-apple-darwin",
-    "x86_64-apple-darwin",
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
 ];
@@ -219,7 +218,7 @@ pub fn is_newer_version(current: &str, candidate: &str) -> Result<bool> {
     Ok(candidate > current)
 }
 
-/// Map `(os, arch)` from `std::env::consts` to one of the supported release target triples.
+/// Resolve the exact executable architecture even for historical Intel manifests.
 pub fn target_triple_for(os: &str, arch: &str) -> Result<&'static str> {
     match (os, arch) {
         ("macos", "aarch64") => Ok("aarch64-apple-darwin"),

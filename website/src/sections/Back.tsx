@@ -110,7 +110,6 @@ const QUICKSTART = [
 
 const PLATFORMS = [
   ['aarch64-apple-darwin', 'macOS, Apple silicon', 'signed, notarized'],
-  ['x86_64-apple-darwin', 'macOS, Intel', 'signed, notarized'],
   ['x86_64-unknown-linux-gnu', 'Linux x86_64, glibc', 'SHA-256 verified'],
   ['aarch64-unknown-linux-gnu', 'Linux arm64, glibc', 'SHA-256 verified'],
 ]

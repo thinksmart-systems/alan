@@ -9,7 +9,6 @@ import assert from 'node:assert/strict';
 
 const targets = [
   'aarch64-apple-darwin',
-  'x86_64-apple-darwin',
   'x86_64-unknown-linux-gnu',
   'aarch64-unknown-linux-gnu',
 ];
@@ -64,7 +63,8 @@ switch (mode) {
       targets: {},
     };
     if (channel === 'beta') doc.commit = '6c1dfd7';
-    for (const t of targets) {
+    const published = version === '0.1.0' ? [...targets, 'x86_64-apple-darwin'] : targets;
+    for (const t of published) {
       const name = 'alan-' + version + '-' + t + '.tar.gz';
       const entry = asset(
         dir,

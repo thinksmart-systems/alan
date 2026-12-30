@@ -74,7 +74,12 @@ fn prune_retains_current_and_highest_previous_across_all_variants() {
     let mut assets = Vec::new();
     for run in [2, 9, 10, 400] {
         for (prefix, ext) in [("Alan", "zip"), ("alan-host", "tar.gz"), ("alan", "tar.gz")] {
-            let name = format!("{prefix}-{STABLE}-beta.20261226.{run}-{MAC}.{ext}");
+            let target = if run < 400 && prefix != "Alan" {
+                INTEL
+            } else {
+                MAC
+            };
+            let name = format!("{prefix}-{STABLE}-beta.20261226.{run}-{target}.{ext}");
             assets.push(json!({"name":name}));
             assets.push(json!({"name":format!("{name}.sha256")}));
         }
@@ -101,8 +106,8 @@ fn release_verification_checks_digests_count_and_published_set() {
     let d = dir.path();
     let mut assets = Vec::new();
     let mut files = Vec::new();
-    for i in 0..9 {
-        let name = format!("{i}.{}", if i == 8 { "zip" } else { "tar.gz" });
+    for i in 0..7 {
+        let name = format!("{i}.{}", if i == 6 { "zip" } else { "tar.gz" });
         fs::write(d.join(&name), name.as_bytes()).unwrap();
         assets.push(json!({"name":name,"state":"uploaded","digest":format!("sha256:{}",sha(name.as_bytes()))}));
         files.push(name);
@@ -118,7 +123,18 @@ fn release_verification_checks_digests_count_and_published_set() {
     let full = ["--promotion", "--published-tag", TAG];
     assert!(verify(&full, &files, &doc));
     assert!(verify(&[], &files[..1], &doc));
-    assert!(!verify(&["--promotion"], &files[..8], &doc));
+    assert!(!verify(&["--promotion"], &files[..6], &doc));
+    let mut rolling = doc.clone();
+    let legacy = format!("alan-{BETA}-{INTEL}.tar.gz");
+    rolling["assets"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":legacy}));
+    assert!(verify(&[], &files, &rolling));
+    assert!(!verify(&["--promotion"], &files, &rolling));
+    let mut stale = files.clone();
+    stale.push(format!("signing-proof-{INTEL}.txt"));
+    assert!(!verify(&[], &stale, &rolling));
     for (key, value) in [
         ("tag_name", json!("v9.0.0")),
         ("draft", json!(true)),
