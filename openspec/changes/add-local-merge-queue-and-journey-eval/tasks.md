@@ -2,11 +2,11 @@
 
 ## Phase 1: Local Blind Review, Single-Writer Merge Queue & `alan-dev`
 
-- [ ] 1.1 Add local flagship heterogeneous blind review CLI/script enforcing `reviewer_family != builder_family`, flagship allowlist, `:ro` diff-only context, live-repro blocker rule, and 1–2 round cap.
-- [ ] 1.2 Implement the local Apple Silicon single-writer Merge Queue (`scripts/merge-queue/`): FIFO queue intake from worktree branches, batching (`<= 3`), core-path solo detection (`kernel`, `agent-engine`, `sandbox`, `provider-routing`), warm `CARGO_TARGET_DIR` + `sccache` reuse, exact-SHA Layer B execution, fail-closed `O(log N)` bisect isolation, and linear fast-forward push to `origin/main`.
-- [ ] 1.3 Add zero-work guards to the repository quality and test gates so zero executed tests or silently skipped affected crates fail closed.
-- [ ] 1.4 Add `just install-dev` installing the locally built binary to `~/.local/bin/alan-dev` without overwriting the installed `stable` `~/.local/bin/alan`.
-- [ ] 1.5 Update GitHub `main` branch protection and `ci.yml` so internal Merge Queue pushes land linearly without blocking on GitHub PR `@codex review` threads, while `push: main` runs asynchronous Linux/cross-OS verification and external PRs remain supported.
+- [x] 1.1 Add local flagship heterogeneous blind review CLI/script enforcing `reviewer_family != builder_family`, flagship allowlist, `:ro` diff-only context, live-repro blocker rule, and 1–2 round cap.
+- [x] 1.2 Implement the local Apple Silicon single-writer Merge Queue (`scripts/merge-queue/`): FIFO queue intake from worktree branches, batching (`<= 3`), core-path solo detection (`kernel`, `agent-engine`, `sandbox`, `provider-routing`), warm `CARGO_TARGET_DIR` + `sccache` reuse, exact-SHA Layer B execution, fail-closed `O(log N)` bisect isolation, and linear fast-forward push to `origin/main`.
+- [x] 1.3 Add zero-work guards to the repository quality and test gates so zero executed tests or silently skipped affected crates fail closed.
+- [x] 1.4 Add `just install-dev` installing the locally built binary to `~/.local/bin/alan-dev` without overwriting the installed `stable` `~/.local/bin/alan`.
+- [ ] 1.5 Update GitHub `main` branch protection and `ci.yml` so internal Merge Queue pushes land linearly without blocking on GitHub PR `@codex review` threads, while `push: main` runs asynchronous Linux/cross-OS verification and external PRs remain supported. (Note: `.github/workflows/ci.yml` is updated; only the remote GitHub `main` branch protection toggle remains.)
 
 ## Phase 2: Golden User Journeys (`J1`–`J6`), Harness Consolidation & Shift-Left Gates
 
