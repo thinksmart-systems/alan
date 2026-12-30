@@ -36,24 +36,60 @@ fn product_scoped_history() -> anyhow::Result<()> {
         let bytes = rt.block_on(session.shell.cat(&format!("{agent}/machine/ui/recovery")))?;
         Ok(serde_json::from_slice(&bytes)?)
     };
+    let investigation = std::time::Instant::now();
     let prompt = crate::desktop::point::tests::reference_probe();
-    let mut ids = Vec::new();
-    for body in [prompt.as_str(), "launch-probe"] {
-        let old = open()?;
-        rt.block_on(session.submit_draft(&old.agent_path, body, false, &[], None))?;
-        let until = std::time::Instant::now() + Duration::from_secs(15);
+    // The audit grant exists on the Host, but isn't projected into this Agent.
+    crate::cli_bridge::save_host_grant_sync("audit", &home.join("audit"), false)?;
+    let ask = |agent: &str, body: &str, marker: &str| -> anyhow::Result<String> {
+        rt.block_on(session.submit_draft(agent, body, false, &[], None))?;
+        let until = std::time::Instant::now() + Duration::from_secs(20);
         loop {
-            let snap = rt.block_on(session.snapshot(&old.agent_path))?;
+            let snap = rt.block_on(session.snapshot(agent))?;
             if snap.activity == crate::model::Activity::Idle
-                && snap
+                && let Some(m) = snap
                     .messages
                     .iter()
-                    .any(|m| m.text.contains("reply-received"))
+                    .find(|m| m.role == crate::model::Role::Assistant && m.text.contains(marker))
             {
-                break;
+                return Ok(m.text.clone());
             }
-            assert!(std::time::Instant::now() < until, "missing recorded reply");
+            assert!(std::time::Instant::now() < until, "missing {marker}");
             std::thread::sleep(Duration::from_millis(80));
+        }
+    };
+    let mut ids = Vec::new();
+    let mut challenge = String::new();
+    for body in [prompt.as_str(), "launch-probe"] {
+        let old = open()?;
+        let reply = ask(&old.agent_path, body, "reply-received")?;
+        if ids.is_empty() {
+            assert!(reply.contains("authorship unknown"));
+            let proposal = reply.split_once("Proposal ").unwrap().1;
+            let failures = unrelated_changes(proposal);
+            assert_eq!(failures.len(), 54);
+            challenge = crate::desktop::point::tests::quote_probe(
+                proposal.into(),
+                &format!(
+                    "{} unrelated cases changed, including {}. Keep the 2 pt trial for code pairs only.",
+                    failures.len(),
+                    failures[0]
+                ),
+            );
+            let revision = ask(&old.agent_path, &challenge, "reply-revised")?;
+            assert!(unrelated_changes(revision.split_once("Proposal ").unwrap().1).is_empty());
+
+            std::fs::write(
+                home.join("proposal-verified"),
+                investigation.elapsed().as_millis().to_string(),
+            )?;
+
+            // Scoped Agents have read-only memory. Exercise the writable root as well.
+            ask(&root, "launch-probe ordinary-root", "reply-ordinary")?;
+            let quoted = crate::desktop::point::tests::quote_probe(
+                "selection-sentinel".into(),
+                "launch-probe explain this.",
+            );
+            ask(&root, &quoted, "reply-quoted")?;
         }
         ids.push(receipt(&old.agent_path)?.current_rollout_id);
         close_session_sync(&candidate, old.pid)?;
@@ -154,7 +190,12 @@ fn product_scoped_history() -> anyhow::Result<()> {
             let lines = observation.summary(true, Some(&[]));
             assert!(lines[1].contains("recovered"), "{lines:?}");
             assert!(lines[4].contains("No pending"), "{lines:?}");
-            for marker in [prompt.as_str(), "reply-received"] {
+            for marker in [
+                prompt.as_str(),
+                challenge.as_str(),
+                "reply-received",
+                "reply-revised",
+            ] {
                 let matches = snapshot.messages.iter().filter(|m| m.text.contains(marker));
                 assert_eq!(matches.count(), 1);
             }
@@ -171,6 +212,38 @@ fn product_scoped_history() -> anyhow::Result<()> {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+// Check the proposed fallback against the existing owner, without installing it.
+fn unrelated_changes(proposal: &str) -> Vec<String> {
+    let fallback = proposal
+        .strip_prefix("Use 2 pt for code pairs, otherwise ")
+        .unwrap();
+    let fixed = match fallback {
+        "Board::gap." => None,
+        value => Some(value.strip_suffix(" pt.").unwrap().parse::<u8>().unwrap()),
+    };
+    let mut board = crate::desktop::Board::default();
+    let mut violations = Vec::new();
+    for viewport in [849., 850., 851., 1200.] {
+        for compact in [false, true] {
+            for gap in [None, Some(4), Some(6), Some(8)] {
+                board.viewport = viewport;
+                board.look.compact = compact;
+                board.look.gap = gap;
+                let original = board.gap();
+                let other = fixed.map_or(original, f32::from);
+                if other != original {
+                    for pair in ["code/chat", "chat/code", "chat/chat"] {
+                        violations.push(format!(
+                            "{pair} at width {viewport} compact={compact} gap={gap:?} ({original} → {other} pt)"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    violations
 }
 
 #[test]

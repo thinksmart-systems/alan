@@ -57,6 +57,34 @@ impl ScopeChips {
 }
 
 impl Store {
+    // Queue previews are lossy. Only an exact local snapshot can recover
+    // attachments, including the original recipient and inline markers.
+    pub(crate) fn recall_queued_observation(&self, scope: &str, digest: [u8; 32]) -> bool {
+        use sha2::{Digest, Sha256};
+        let snapshot = self.prompt_history.with(|h| {
+            h.scopes
+                .get(scope)?
+                .entries
+                .iter()
+                .rev()
+                .find(|entry| {
+                    let hash: [u8; 32] = Sha256::digest(entry.sent.as_bytes()).into();
+                    hash == digest
+                })?
+                .snapshot
+                .clone()
+        });
+        let Some((raw, chips)) = snapshot else {
+            return false;
+        };
+        self.prompt_history.with(|h| h.reset_cursor(scope));
+        self.composer_chips.update(|c| {
+            c.exchange(scope, Some(chips));
+        });
+        self.draft.set(raw);
+        true
+    }
+
     pub(crate) fn record_submission(&self, scope: &str, raw: String, sent: String) {
         let mut snapshot = None;
         if !raw.trim_start().starts_with(['!', '/']) {

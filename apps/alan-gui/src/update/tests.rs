@@ -221,6 +221,7 @@ fn idle_blockers_fail_closed_across_all_owner_backed_conditions() {
                 agent: "/agent/8".into(),
                 id: "w-1".into(),
                 preview: "hello".into(),
+                observation_digest: None,
                 uncertain: false,
                 admitted: true,
                 steer: false,
