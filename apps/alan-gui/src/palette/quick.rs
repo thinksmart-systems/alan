@@ -54,7 +54,7 @@ impl Command {
 pub fn render(store: Store) -> View {
     let dialog = use_part::<DialogParts>(ids::PALETTE_OPEN);
     let combo = use_part::<ComboboxParts>(ids::PALETTE_QUERY);
-    let (results, order_editor) = crate::desktop::compose::quick_open(store);
+    let (results, order_editor) = crate::desktop::island::quick_open(store);
     let visible = move || results.get();
     let selected_idx = signal(0usize);
     let last_query = stored(store.palette_query.get_untracked());

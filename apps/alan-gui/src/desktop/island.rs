@@ -5,6 +5,7 @@ mod bar;
 mod drawer;
 pub(super) mod order;
 pub(super) use order::OrderInspection;
+pub(crate) use order::compose::quick_open;
 mod yield_strip;
 
 pub(crate) use bar::bar_island;

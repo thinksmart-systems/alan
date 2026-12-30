@@ -12,7 +12,7 @@ use nsh_core::prelude::*;
 
 mod book;
 mod modify;
-use crate::desktop::method;
+use crate::method;
 pub(crate) mod compose;
 mod reference;
 use crate::desktop::agents_monitor::ordering::promote;
