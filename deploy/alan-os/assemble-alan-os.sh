@@ -239,15 +239,23 @@ if [[ "$SKIP_PACKAGES" -eq 0 ]]; then
     "${DNF_CMD[@]}"
     if [[ "$MODE" == "image" ]]; then
       dnf clean all
+      rm -rf \
+        "${ROOT_DIR}/var/cache/dnf" \
+        "${ROOT_DIR}/var/cache/libdnf5" \
+        "${ROOT_DIR}/var/log/dnf"* \
+        "${ROOT_DIR}/var/log/hawkey"*
     fi
   fi
 else
   printf 'Skipping dnf package installation (--skip-packages; %d packages declared in manifests).\n' "${#PACKAGES[@]}"
 fi
 
-# 2. Install shared rootfs configuration, tmpfiles/sysusers, enrollment/config helpers, and verifier.
+# 2. Install shared rootfs configuration, bootc kargs, storage layout, tmpfiles/sysusers,
+#    enrollment/config helpers, and verifiers.
 install_file 0644 "${ROOTFS_DIR}/etc/alan-os/workstation-defaults.toml" "etc/alan-os/workstation-defaults.toml"
+install_file 0644 "${ROOTFS_DIR}/etc/alan-os/storage-layout.toml" "etc/alan-os/storage-layout.toml"
 install_file 0644 "${ROOTFS_DIR}/etc/profile.d/alan-os-credentials.sh" "etc/profile.d/alan-os-credentials.sh"
+install_file 0644 "${ROOTFS_DIR}/usr/lib/bootc/kargs.d/10-alan-os-security.toml" "usr/lib/bootc/kargs.d/10-alan-os-security.toml"
 install_file 0644 "${ROOTFS_DIR}/usr/lib/tmpfiles.d/alan-os.conf" "usr/lib/tmpfiles.d/alan-os.conf"
 install_file 0644 "${ROOTFS_DIR}/usr/lib/sysusers.d/alan-os.conf" "usr/lib/sysusers.d/alan-os.conf"
 install_file 0755 "${ROOTFS_DIR}/usr/libexec/alan-os/enroll-disk-and-creds.sh" "usr/libexec/alan-os/enroll-disk-and-creds.sh"
@@ -255,6 +263,7 @@ install_file 0755 "${ROOTFS_DIR}/usr/libexec/alan-os/init-workstation-config.sh"
 install_file 0755 "${ROOTFS_DIR}/usr/libexec/alan-os/wait-for-sysfs-ready.sh" "usr/libexec/alan-os/wait-for-sysfs-ready.sh"
 install_file 0755 "${ROOTFS_DIR}/usr/libexec/alan-os/with-credential-env.sh" "usr/libexec/alan-os/with-credential-env.sh"
 install_file 0755 "${SCRIPT_DIR}/verify-host.sh" "usr/libexec/alan-os/verify-host.sh"
+install_file 0755 "${SCRIPT_DIR}/verify-bootc-update-rollback.sh" "usr/libexec/alan-os/verify-bootc-update-rollback.sh"
 
 # 3. Install shared first-boot enrollment unit + SKU-specific units, compositor config, and presets.
 install_file 0644 "${ROOTFS_DIR}/usr/lib/systemd/system/alan-os-enroll-creds.service" "usr/lib/systemd/system/alan-os-enroll-creds.service"
@@ -287,7 +296,7 @@ else
   install_file 0644 "${ROOTFS_DIR}/usr/lib/systemd/user/alan-host.service" "usr/lib/systemd/user/alan-host.service"
   install_file 0644 "${ROOTFS_DIR}/usr/lib/systemd/user/alan-gui.service" "usr/lib/systemd/user/alan-gui.service"
 
-  # Pre-populate /etc/skel so newly created desktop accounts narrow /mnt/workstation to ~/Projects.
+  # Pre-populate /etc/skel so newly created desktop accounts allowlist ~/Projects, ~/Documents, ~/Notes.
   if [[ "$DRY_RUN" -eq 1 ]]; then
     printf '[dry-run] install -d -m 0755 %s/etc/skel/{Projects,Documents,Notes}\n' "${ROOT_DIR}"
     printf '[dry-run] install -m 0600 %s -> %s/etc/skel/.local/share/Alan/Host Store/workstation.toml\n' \
@@ -406,6 +415,12 @@ else
     if [[ -z "$ROOT_DIR" && "$(id -u)" -eq 0 ]]; then
       if ! id -u alan >/dev/null 2>&1; then
         useradd --system --home-dir /var/lib/alan --shell /sbin/nologin alan
+      fi
+      if getent group kvm >/dev/null 2>&1; then
+        alan_groups="$(id -nG alan 2>/dev/null || true)"
+        if ! grep -qw kvm <<<"$alan_groups"; then
+          usermod -aG kvm alan
+        fi
       fi
       chown -R alan:alan /var/lib/alan
     fi

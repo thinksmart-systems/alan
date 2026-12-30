@@ -11,6 +11,7 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 const deployDir = path.join(repoRoot, 'deploy', 'alan-os');
 const assembleScript = path.join(deployDir, 'assemble-alan-os.sh');
 const verifyScript = path.join(deployDir, 'verify-host.sh');
+const verifyBootcScript = path.join(deployDir, 'verify-bootc-update-rollback.sh');
 const enrollScript = path.join(
   deployDir,
   'rootfs',
@@ -128,6 +129,7 @@ test('all AlanOS bash scripts pass bash -n and have executable permissions', () 
   for (const script of [
     assembleScript,
     verifyScript,
+    verifyBootcScript,
     enrollScript,
     initWorkstationScript,
     waitSysfsScript,
@@ -154,6 +156,7 @@ test('SSOT manifests, Containerfile stages, systemd units, niri config, and work
     'btrfs-progs',
     'cryptsetup',
     'libkrun',
+    'libkrunfw',
     'qemu-kvm-core',
     'podman',
     'bubblewrap',
@@ -247,11 +250,52 @@ test('SSOT manifests, Containerfile stages, systemd units, niri config, and work
 
   const defaultsToml = readText('rootfs/etc/alan-os/workstation-defaults.toml');
   assert.match(defaultsToml, /allow_full_home_by_default = false/);
+  assert.match(defaultsToml, /runtime_desktop_allowed_subpaths\s*=\s*\[\s*"Projects",\s*"Documents",\s*"Notes",?\s*\]/);
   assert.match(defaultsToml, /"~\/Projects"/);
   assert.match(defaultsToml, /"~\/Documents"/);
   assert.match(defaultsToml, /"~\/Notes"/);
   assert.match(defaultsToml, /forbid_org_freedesktop_secrets_default = true/);
   assert.doesNotMatch(defaultsToml, /"(\$HOME|\$\{HOME\}|~|\/home|~\/)"/);
+
+  // OS substrate drop-ins (Landlock kargs, sysusers kvm, Btrfs/LUKS2 layout, bootc-image-builder)
+  const kargsToml = readText('rootfs/usr/lib/bootc/kargs.d/10-alan-os-security.toml');
+  assert.match(kargsToml, /^kargs\s*=\s*\["lsm=landlock,lockdown,yama,integrity,selinux,bpf"\]$/m);
+
+  const sysusersConf = readText('rootfs/usr/lib/sysusers.d/alan-os.conf');
+  assert.match(sysusersConf, /^u alan - /m);
+  assert.match(sysusersConf, /^m alan kvm$/m);
+
+  const storageToml = readText('rootfs/etc/alan-os/storage-layout.toml');
+  assert.match(storageToml, /^filesystem = "btrfs"$/m);
+  assert.match(storageToml, /compress=zstd:1/);
+  assert.match(storageToml, /noatime/);
+  assert.match(storageToml, /^name = "@"$/m);
+  assert.match(storageToml, /^name = "@home"$/m);
+  assert.match(storageToml, /^name = "@var-lib-alan"$/m);
+  assert.match(storageToml, /^luks_version = 2$/m);
+  assert.match(storageToml, /^require_recovery_keyslot = true$/m);
+  assert.match(storageToml, /^tpm2_pcrs = \[7\]$/m);
+
+  const bibToml = readText('bootc-image-builder.toml');
+  assert.match(bibToml, /^\[\[customizations\.filesystem\]\]$/m);
+  assert.match(bibToml, /^mountpoint\s*=\s*"\/"$/m);
+  assert.match(bibToml, /^minsize\s*=\s*"12 GiB"$/m);
+  assert.match(bibToml, /^\[customizations\.kernel\]$/m);
+  assert.match(bibToml, /lsm=landlock/);
+
+  // CI workflow guard for .github/workflows/alan-os-image.yml
+  const imageWorkflow = fs.readFileSync(
+    path.join(repoRoot, '.github', 'workflows', 'alan-os-image.yml'),
+    'utf8',
+  );
+  assert.match(imageWorkflow, /^permissions:\n  contents: read$/m);
+  assert.match(imageWorkflow, /persist-credentials: false/);
+  assert.match(imageWorkflow, /timeout-minutes:/);
+  assert.match(imageWorkflow, /--target alan-os-workstation/);
+  assert.match(imageWorkflow, /--target alan-os-desktop/);
+  assert.match(imageWorkflow, /bootc install to-disk/);
+  assert.match(imageWorkflow, /verify-bootc-update-rollback\.sh/);
+  assert.match(imageWorkflow, /verify-host\.sh/);
 });
 
 test('staged --root --mode image across workstation/desktop x auto/required/disabled never bakes secrets.key', (t) => {
@@ -308,7 +352,10 @@ echo alan
 
       assert.equal(fs.existsSync(path.join(stageRoot, 'usr/bin/alan')), true);
       assert.equal(fs.existsSync(path.join(stageRoot, 'etc/alan-os/workstation-defaults.toml')), true);
+      assert.equal(fs.existsSync(path.join(stageRoot, 'etc/alan-os/storage-layout.toml')), true);
+      assert.equal(fs.existsSync(path.join(stageRoot, 'usr/lib/bootc/kargs.d/10-alan-os-security.toml')), true);
       assert.equal(fs.existsSync(path.join(stageRoot, 'usr/lib/tmpfiles.d/alan-os.conf')), true);
+      assert.equal(fs.existsSync(path.join(stageRoot, 'usr/lib/sysusers.d/alan-os.conf')), true);
       assert.equal(fs.existsSync(path.join(stageRoot, 'usr/lib/systemd/system/alan-os-enroll-creds.service')), true);
       assert.equal(
         fs.lstatSync(path.join(stageRoot, 'etc/systemd/system/multi-user.target.wants/alan-os-enroll-creds.service')).isSymbolicLink(),
@@ -321,6 +368,7 @@ echo alan
       assert.equal(fs.existsSync(path.join(stageRoot, 'usr/libexec/alan-os/with-credential-env.sh')), true);
       assert.equal(fs.existsSync(path.join(stageRoot, 'etc/profile.d/alan-os-credentials.sh')), true);
       assert.equal(fs.existsSync(path.join(stageRoot, 'usr/libexec/alan-os/verify-host.sh')), true);
+      assert.equal(fs.existsSync(path.join(stageRoot, 'usr/libexec/alan-os/verify-bootc-update-rollback.sh')), true);
 
       if (sku === 'workstation') {
         assert.equal(
@@ -355,11 +403,31 @@ echo alan
         }
         const skelWs = path.join(stageRoot, 'etc/skel/.local/share/Alan/Host Store/workstation.toml');
         assert.equal(fs.statSync(skelWs).mode & 0o7777, 0o600, '/etc/skel workstation.toml must be 0600');
-        assert.match(fs.readFileSync(skelWs, 'utf8'), /^\[read_root\]\nenabled = true\npath = "~\/Projects"$/m);
+        assert.match(
+          fs.readFileSync(skelWs, 'utf8'),
+          /^\[read_root\]\nenabled = true\nallowed_subpaths = \["Projects", "Documents", "Notes"\]$/m,
+        );
         for (const dirName of ['Projects', 'Documents', 'Notes']) {
           assert.equal(fs.statSync(path.join(stageRoot, 'etc/skel', dirName)).isDirectory(), true);
         }
       }
+
+      // --image-check passes cleanly on unenrolled image root (including substrate_configs)
+      const imgCheck = runBash(verifyScript, [
+        '--image-check',
+        '--expect-sku',
+        sku,
+        '--root',
+        stageRoot,
+        '--json',
+      ]);
+      assert.equal(imgCheck.status, 0, `${sku}/${tpm2} --image-check failed:\n${imgCheck.stdout}\n${imgCheck.stderr}`);
+      const imgCheckJson = JSON.parse(imgCheck.stdout);
+      const imgChecks = Object.fromEntries(imgCheckJson.checks.map((c) => [c.name, c]));
+      assert.equal(imgChecks.sku_units.status, 'PASS');
+      assert.equal(imgChecks.substrate_configs.status, 'PASS');
+      assert.equal(imgChecks.no_baked_image_key.status, 'PASS');
+      assert.equal(imgChecks.credential_and_tpm2_posture.status, 'SKIP');
 
       // All --mode image builds defer credential.env to first-boot alan-os-enroll-creds.service
       // using ALAN_OS_TPM2_POLICY recorded in assembly.env.
@@ -896,9 +964,12 @@ printf '{"healthy":true,"environment":{"credential_backend":{"backend_id":"secre
   assert.equal(relPathJson.checks.find((c) => c.name === 'credential_and_tpm2_posture')?.status, 'FAIL');
   fs.writeFileSync(credEnvPath, origCredEnv);
 
-  // 1h. verify-host.sh must never use `krunvm list` shortcut for 16K KVM
+  // 1h. verify-host.sh must never use `krunvm list` shortcut for 16K KVM and must handle composefs overlay-on-btrfs fail-closed
   const verifyScriptText = fs.readFileSync(verifyScript, 'utf8');
   assert.doesNotMatch(verifyScriptText, /krunvm\s+list/);
+  assert.match(verifyScriptText, /root_fstype" == "overlay"/);
+  assert.match(verifyScriptText, /var_fstype="\$\(detect_fstype \/var\)"/);
+  assert.match(verifyScriptText, /overlay root without btrfs backing storage/);
 
   // 2. TPM2 workstation staged host (4K pages) passes WITHOUT --allow-no-tpm2 and reports libkrun_kvm_16k=SKIP
   const wsTpm = path.join(tmp, 'verify-ws-tpm');
@@ -1084,7 +1155,7 @@ printf '{"healthy":true,"environment":{"credential_backend":{"backend_id":"secre
 test('init-workstation-config.sh writes strict 0600 Host Store/workstation.toml without overwriting or following symlinks', (t) => {
   const tmp = makeTmpDir(t, 'alan-os-init-ws-');
 
-  // 1. Desktop profile creates ~/Projects, ~/Documents, ~/Notes and narrows read_root to ~/Projects
+  // 1. Desktop profile creates ~/Projects, ~/Documents, ~/Notes and structurally allowlists all three
   const desktopHome = path.join(tmp, 'desktop-home');
   fs.mkdirSync(desktopHome, { recursive: true });
   const deskRes = runBash(initWorkstationScript, [
@@ -1104,7 +1175,11 @@ test('init-workstation-config.sh writes strict 0600 Host Store/workstation.toml 
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter((l) => l && !l.startsWith('#'));
-  assert.deepEqual(deskLines, ['[read_root]', 'enabled = true', 'path = "~/Projects"']);
+  assert.deepEqual(deskLines, [
+    '[read_root]',
+    'enabled = true',
+    'allowed_subpaths = ["Projects", "Documents", "Notes"]',
+  ]);
 
   // Idempotency: existing workstation.toml is never overwritten
   const customToml = '[read_root]\nenabled = true\npath = "~/Documents"\n';
@@ -1388,4 +1463,485 @@ test('with-credential-env.sh and /etc/profile.d/alan-os-credentials.sh propagate
   );
   assert.equal(partialProfile.status, 0, partialProfile.stdout + partialProfile.stderr);
   assert.equal(partialProfile.stdout.trim(), `B=envelope|K=${tmp}/partial.key|P=`);
+});
+
+test('verify-host.sh --luks-device and enroll-disk-and-creds.sh --unlock-key-file enforce LUKS2 + recovery + TPM2 PCR 7 fail-closed', (t) => {
+  const tmp = makeTmpDir(t, 'alan-os-luks-');
+  const binDir = path.join(tmp, 'bins');
+  fs.mkdirSync(binDir, { recursive: true });
+
+  // Dry-run with --unlock-key-file passes it to systemd-cryptenroll cleanly
+  const passFile = path.join(tmp, 'luks.pass');
+  fs.writeFileSync(passFile, 'dummy-pass', { mode: 0o600 });
+  const dryUnlock = runBash(enrollScript, [
+    '--tpm2-mode',
+    'disabled',
+    '--luks-device',
+    '/dev/loop9',
+    '--unlock-key-file',
+    passFile,
+    '--dry-run',
+  ]);
+  assert.equal(dryUnlock.status, 0, dryUnlock.stdout + dryUnlock.stderr);
+  assert.match(dryUnlock.stdout, new RegExp(`systemd-cryptenroll --unlock-key-file=${passFile.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} --recovery-key /dev/loop9`));
+
+  // Stage a No-TPM2 desktop root and a TPM2-required workstation root
+  const mockEnvAlan = makeMockAlanDoctor(binDir, 'alan-env', {
+    backendId: 'secrets_enc',
+    trustLevel: 'session_envelope',
+  });
+  const mockTpmAlan = makeMockAlanDoctor(binDir, 'alan-tpm', {
+    backendId: 'systemd_creds',
+    trustLevel: 'hardware_sealed',
+  });
+
+  const noTpmRoot = path.join(tmp, 'root-notpm');
+  fs.mkdirSync(noTpmRoot, { recursive: true });
+  assert.equal(
+    runBash(assembleScript, [
+      '--sku',
+      'desktop',
+      '--mode',
+      'host',
+      '--tpm2',
+      'disabled',
+      '--root',
+      noTpmRoot,
+      '--skip-packages',
+      '--local-alan-bin',
+      mockEnvAlan,
+    ]).status,
+    0,
+  );
+
+  const tpmReqRoot = path.join(tmp, 'root-tpm-req');
+  fs.mkdirSync(path.join(tpmReqRoot, 'dev'), { recursive: true });
+  fs.writeFileSync(path.join(tpmReqRoot, 'dev', 'tpmrm0'), '');
+  assert.equal(
+    runBash(assembleScript, [
+      '--sku',
+      'workstation',
+      '--mode',
+      'host',
+      '--tpm2',
+      'required',
+      '--root',
+      tpmReqRoot,
+      '--skip-packages',
+      '--local-alan-bin',
+      mockTpmAlan,
+    ]).status,
+    0,
+  );
+
+  const fakeLuksFile = path.join(tmp, 'luks2.img');
+  fs.writeFileSync(fakeLuksFile, 'mock-luks-header');
+
+  const makeMockCryptsetup = (name, dumpText) =>
+    makeFakeBin(
+      binDir,
+      name,
+      `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "luksDump" ]]; then
+  cat <<'DUMP'
+${dumpText}
+DUMP
+  exit 0
+fi
+exit 1
+`,
+    );
+
+  const csFullTpm = makeMockCryptsetup(
+    'cs-full-tpm',
+    `LUKS header information
+Version:        2
+Tokens:
+  0: systemd-recovery
+\tKeyslot: 1
+  1: systemd-tpm2
+\ttpm2-hash-pcrs: 7
+\ttpm2-pcr-bank: sha256
+\tKeyslot: 2`,
+  );
+  const csRecoveryOnly = makeMockCryptsetup(
+    'cs-recovery-only',
+    `LUKS header information
+Version:        2
+Tokens:
+  0: systemd-recovery
+\tKeyslot: 1`,
+  );
+  const csNoRecovery = makeMockCryptsetup(
+    'cs-no-recovery',
+    `LUKS header information
+Version:        2
+Tokens:
+  0: systemd-tpm2
+\ttpm2-hash-pcrs: 7
+\tKeyslot: 1`,
+  );
+  const csWrongPcr = makeMockCryptsetup(
+    'cs-wrong-pcr',
+    `LUKS header information
+Version:        2
+Tokens:
+  0: systemd-recovery
+\tKeyslot: 1
+  1: systemd-tpm2
+\ttpm2-hash-pcrs: 0+17
+\tKeyslot: 2`,
+  );
+  const csMultiPcr7 = makeMockCryptsetup(
+    'cs-multi-pcr7',
+    `LUKS header information
+Version:        2
+Tokens:
+  0: systemd-recovery
+\tKeyslot: 1
+  1: systemd-tpm2
+\ttpm2-hash-pcrs: 0+7
+\tKeyslot: 2`,
+  );
+  const csLuks1 = makeMockCryptsetup(
+    'cs-luks1',
+    `LUKS header information
+Version:        1`,
+  );
+
+  // 1. TPM2-required host + LUKS2 with recovery + TPM2 PCR 7 (single & multi-PCR 0+7) -> PASS
+  for (const csBin of [csFullTpm, csMultiPcr7]) {
+    const fullPass = runBash(verifyScript, [
+      '--expect-sku',
+      'workstation',
+      '--root',
+      tpmReqRoot,
+      '--luks-device',
+      fakeLuksFile,
+      '--cryptsetup-bin',
+      csBin,
+      '--json',
+    ]);
+    assert.equal(fullPass.status, 0, fullPass.stdout + fullPass.stderr);
+    assert.equal(
+      JSON.parse(fullPass.stdout).checks.find((c) => c.name === 'luks2_enrollment')?.status,
+      'PASS',
+    );
+  }
+
+  // 2. No-TPM2 host + recovery-only LUKS2 -> PASS with --allow-no-tpm2
+  const noTpmPass = runBash(verifyScript, [
+    '--expect-sku',
+    'desktop',
+    '--allow-no-tpm2',
+    '--root',
+    noTpmRoot,
+    '--luks-device',
+    fakeLuksFile,
+    '--cryptsetup-bin',
+    csRecoveryOnly,
+    '--json',
+  ]);
+  assert.equal(noTpmPass.status, 0, noTpmPass.stdout + noTpmPass.stderr);
+  const noTpmLuksCheck = JSON.parse(noTpmPass.stdout).checks.find((c) => c.name === 'luks2_enrollment');
+  assert.equal(noTpmLuksCheck?.status, 'PASS');
+  assert.match(noTpmLuksCheck.detail, /systemd-tpm2=absent/);
+
+  // 3. TPM2-required host + recovery-only LUKS2 -> FAIL CLOSED even if --allow-no-tpm2 is passed
+  const reqMissingTpmSlot = runBash(verifyScript, [
+    '--expect-sku',
+    'workstation',
+    '--allow-no-tpm2',
+    '--root',
+    tpmReqRoot,
+    '--luks-device',
+    fakeLuksFile,
+    '--cryptsetup-bin',
+    csRecoveryOnly,
+    '--json',
+  ]);
+  assert.notEqual(reqMissingTpmSlot.status, 0);
+  assert.equal(
+    JSON.parse(reqMissingTpmSlot.stdout).checks.find((c) => c.name === 'luks2_enrollment')?.status,
+    'FAIL',
+  );
+
+  // 4. Missing systemd-recovery, wrong PCR, and LUKS1 all FAIL CLOSED
+  for (const [label, bin, root, extra] of [
+    ['missing recovery token', csNoRecovery, noTpmRoot, ['--expect-sku', 'desktop', '--allow-no-tpm2']],
+    ['wrong PCR (0 instead of 7)', csWrongPcr, tpmReqRoot, ['--expect-sku', 'workstation']],
+    ['LUKS1 instead of LUKS2', csLuks1, noTpmRoot, ['--expect-sku', 'desktop', '--allow-no-tpm2']],
+  ]) {
+    const res = runBash(verifyScript, [
+      ...extra,
+      '--root',
+      root,
+      '--luks-device',
+      fakeLuksFile,
+      '--cryptsetup-bin',
+      bin,
+      '--json',
+    ]);
+    assert.notEqual(res.status, 0, `${label} must fail closed`);
+    assert.equal(
+      JSON.parse(res.stdout).checks.find((c) => c.name === 'luks2_enrollment')?.status,
+      'FAIL',
+      `${label} must mark luks2_enrollment=FAIL`,
+    );
+  }
+});
+
+test('verify-bootc-update-rollback.sh supports --dry-run and verifies atomic switch, upgrade, rollback, and fail-closed mismatches', (t) => {
+  const tmp = makeTmpDir(t, 'alan-os-bootc-verify-');
+  const binDir = path.join(tmp, 'bins');
+  fs.mkdirSync(binDir, { recursive: true });
+
+  // 1. --dry-run works safely without mutating state or requiring live bootc
+  const dryState = path.join(tmp, 'dry-state.env');
+  const dryRes = runBash(verifyBootcScript, [
+    '--mode',
+    'host',
+    '--target-image',
+    'ghcr.io/thinksmart-systems/alan-os-desktop:latest',
+    '--state-file',
+    dryState,
+    '--dry-run',
+    '--json',
+  ]);
+  assert.equal(dryRes.status, 0, dryRes.stdout + dryRes.stderr);
+  const dryJson = JSON.parse(dryRes.stdout);
+  assert.equal(dryJson.overall, 'PASS');
+  assert.equal(dryJson.dry_run, true);
+  assert.equal(dryJson.phase, 'stage-switch');
+  assert.equal(fs.existsSync(dryState), false, '--dry-run must never write state file');
+
+  // 2. --mode inspect rejects mutating phases fail-closed
+  const inspectReject = runBash(verifyBootcScript, [
+    '--mode',
+    'inspect',
+    '--phase',
+    'stage-switch',
+    '--target-image',
+    'ghcr.io/thinksmart-systems/alan-os-desktop:latest',
+  ]);
+  assert.notEqual(inspectReject.status, 0);
+  assert.match(inspectReject.stderr, /only permits read-only --phase status/);
+
+  // 3. Full mock bootc A/B lifecycle: stage-switch -> reboot -> verify-updated -> stage-rollback -> reboot -> verify-rolled-back
+  const mockStatusFile = path.join(tmp, 'bootc-status.json');
+  const stateDir = path.join(tmp, 'sticky-state-dir');
+  fs.mkdirSync(stateDir);
+  fs.chmodSync(stateDir, 0o1777);
+  const stateFile = path.join(stateDir, 'bootc-verify.env');
+  const digestV1 = 'sha256:1111111111111111111111111111111111111111111111111111111111111111';
+  const digestV2 = 'sha256:2222222222222222222222222222222222222222222222222222222222222222';
+  const imgV1 = '10.0.2.2:5000/alan-os-workstation:v1';
+  const imgV2 = '10.0.2.2:5000/alan-os-workstation:v2';
+
+  const writeMockStatus = ({ booted, staged = null, rollback = null, rollbackQueued = false }) => {
+    fs.writeFileSync(
+      mockStatusFile,
+      JSON.stringify({
+        status: {
+          booted: booted ? { image: { image: { image: booted.image }, imageDigest: booted.digest } } : null,
+          staged: staged ? { image: { image: { image: staged.image }, imageDigest: staged.digest } } : null,
+          rollback: rollback ? { image: { image: { image: rollback.image }, imageDigest: rollback.digest } } : null,
+          rollbackQueued,
+        },
+      }),
+    );
+  };
+
+  const mockBootc = makeFakeBin(
+    binDir,
+    'bootc',
+    `#!/usr/bin/env bash
+set -euo pipefail
+case "\${1:-}" in
+  status)
+    cat ${JSON.stringify(mockStatusFile)}
+    ;;
+  switch)
+    target="\${2:?missing target}"
+    if [[ "\${MOCK_SAME_DIGEST:-0}" == "1" ]]; then
+      staged_dig=${JSON.stringify(digestV1)}
+    else
+      staged_dig=${JSON.stringify(digestV2)}
+    fi
+    printf '{"status":{"booted":{"image":{"image":{"image":"%s"},"imageDigest":"%s"}},"staged":{"image":{"image":{"image":"%s"},"imageDigest":"%s"}},"rollback":null,"rollbackQueued":false}}\\n' \
+      ${JSON.stringify(imgV1)} ${JSON.stringify(digestV1)} "$target" "$staged_dig" >${JSON.stringify(mockStatusFile)}
+    ;;
+  rollback)
+    if [[ "\${MOCK_NOOP_ROLLBACK:-0}" == "1" ]]; then
+      exit 0
+    fi
+    printf '{"status":{"booted":{"image":{"image":{"image":"%s"},"imageDigest":"%s"}},"staged":null,"rollback":{"image":{"image":{"image":"%s"},"imageDigest":"%s"}},"rollbackQueued":true}}\\n' \
+      ${JSON.stringify(imgV2)} ${JSON.stringify(digestV2)} ${JSON.stringify(imgV1)} ${JSON.stringify(digestV1)} >${JSON.stringify(mockStatusFile)}
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`,
+  );
+  const mockVerifyHost = makeFakeBin(
+    binDir,
+    'verify-host.sh',
+    '#!/usr/bin/env bash\nprintf \'{"overall":"PASS","checks":[]}\\n\'\n',
+  );
+
+  // 3a. Fail closed if staged digest == booted digest
+  writeMockStatus({ booted: { image: imgV1, digest: digestV1 } });
+  const sameDigestRes = runBash(
+    verifyBootcScript,
+    [
+      '--mode',
+      'host',
+      '--phase',
+      'stage-switch',
+      '--target-image',
+      imgV2,
+      '--state-file',
+      stateFile,
+      '--bootc-bin',
+      mockBootc,
+      '--verify-host-bin',
+      mockVerifyHost,
+      '--json',
+    ],
+    { MOCK_SAME_DIGEST: '1' },
+  );
+  assert.notEqual(sameDigestRes.status, 0, 'identical staged and booted digest must fail closed');
+  assert.equal(JSON.parse(sameDigestRes.stdout).overall, 'FAIL');
+
+  // 3b. Valid stage-switch v1 -> v2
+  writeMockStatus({ booted: { image: imgV1, digest: digestV1 } });
+  const stageRes = runBash(verifyBootcScript, [
+    '--mode',
+    'host',
+    '--phase',
+    'stage-switch',
+    '--target-image',
+    imgV2,
+    '--state-file',
+    stateFile,
+    '--bootc-bin',
+    mockBootc,
+    '--verify-host-bin',
+    mockVerifyHost,
+    '--json',
+  ]);
+  assert.equal(stageRes.status, 0, stageRes.stdout + stageRes.stderr);
+  assert.equal(JSON.parse(stageRes.stdout).overall, 'PASS');
+  assert.equal(fs.statSync(stateFile).mode & 0o7777, 0o600);
+  assert.equal(
+    fs.statSync(stateDir).mode & 0o7777,
+    0o1777,
+    'write_state_file must preserve existing directory permissions (e.g. /var/tmp 1777)',
+  );
+
+  // 3c. Post-reboot verify-updated fails closed if still booted on v1
+  writeMockStatus({ booted: { image: imgV1, digest: digestV1 } });
+  const wrongBootRes = runBash(verifyBootcScript, [
+    '--mode',
+    'host',
+    '--phase',
+    'verify-updated',
+    '--state-file',
+    stateFile,
+    '--bootc-bin',
+    mockBootc,
+    '--verify-host-bin',
+    mockVerifyHost,
+    '--json',
+  ]);
+  assert.notEqual(wrongBootRes.status, 0, 'verify-updated must fail when booted digest did not advance');
+
+  // 3d. Post-reboot verify-updated PASSES when booted == v2 and rollback == v1
+  writeMockStatus({
+    booted: { image: imgV2, digest: digestV2 },
+    rollback: { image: imgV1, digest: digestV1 },
+  });
+  const updatedRes = runBash(verifyBootcScript, [
+    '--mode',
+    'host',
+    '--phase',
+    'verify-updated',
+    '--state-file',
+    stateFile,
+    '--bootc-bin',
+    mockBootc,
+    '--verify-host-bin',
+    mockVerifyHost,
+    '--json',
+  ]);
+  assert.equal(updatedRes.status, 0, updatedRes.stdout + updatedRes.stderr);
+  assert.equal(JSON.parse(updatedRes.stdout).overall, 'PASS');
+
+  // 3e-0. No-op rollback (rollbackQueued=false, staged=null) must FAIL CLOSED
+  const rbNoopRes = runBash(
+    verifyBootcScript,
+    [
+      '--mode',
+      'host',
+      '--phase',
+      'stage-rollback',
+      '--state-file',
+      stateFile,
+      '--bootc-bin',
+      mockBootc,
+      '--verify-host-bin',
+      mockVerifyHost,
+      '--skip-verify-host',
+      '--json',
+    ],
+    { MOCK_NOOP_ROLLBACK: '1' },
+  );
+  assert.notEqual(rbNoopRes.status, 0, 'no-op bootc rollback must fail closed');
+  assert.equal(
+    JSON.parse(rbNoopRes.stdout).checks.find((c) => c.name === 'bootc_rollback_stage')?.status,
+    'FAIL',
+  );
+
+  // 3e. stage-rollback queues rollback toward v1
+  const rbStageRes = runBash(verifyBootcScript, [
+    '--mode',
+    'host',
+    '--phase',
+    'stage-rollback',
+    '--state-file',
+    stateFile,
+    '--bootc-bin',
+    mockBootc,
+    '--verify-host-bin',
+    mockVerifyHost,
+    '--skip-verify-host',
+    '--json',
+  ]);
+  assert.equal(rbStageRes.status, 0, rbStageRes.stdout + rbStageRes.stderr);
+  const rbStageJson = JSON.parse(rbStageRes.stdout);
+  assert.equal(rbStageJson.overall, 'PASS');
+  assert.equal(rbStageJson.rollback.queued, true);
+
+  // 3f. Post-rollback reboot verify-rolled-back PASSES when booted == v1
+  writeMockStatus({
+    booted: { image: imgV1, digest: digestV1 },
+    rollback: { image: imgV2, digest: digestV2 },
+  });
+  const rbDoneRes = runBash(verifyBootcScript, [
+    '--mode',
+    'host',
+    '--phase',
+    'verify-rolled-back',
+    '--state-file',
+    stateFile,
+    '--bootc-bin',
+    mockBootc,
+    '--verify-host-bin',
+    mockVerifyHost,
+    '--json',
+  ]);
+  assert.equal(rbDoneRes.status, 0, rbDoneRes.stdout + rbDoneRes.stderr);
+  assert.equal(JSON.parse(rbDoneRes.stdout).overall, 'PASS');
 });

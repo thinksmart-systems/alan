@@ -1,0 +1,4 @@
+# Immutable bootc kernel arguments drop-in for AlanOS security substrate (ADR-0076).
+# Ensures Landlock LSM (ABI v4+ on Fedora 42 Linux >= 6.7) remains active alongside
+# SELinux and the standard Linux security module stack across atomic updates.
+kargs = ["lsm=landlock,lockdown,yama,integrity,selinux,bpf"]

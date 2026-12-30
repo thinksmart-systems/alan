@@ -1,13 +1,15 @@
 # AlanOS default Workstation mount allowlist and Host security posture (ADR-0076).
 #
 # Runtime enforcement (`Host Store/workstation.toml`):
-#   Current `crates/os-host` reads a single `[read_root]` path from
-#   `${XDG_DATA_HOME}/Alan/Host Store/workstation.toml` (`#[serde(deny_unknown_fields)]`).
+#   `crates/os-host` reads `${XDG_DATA_HOME}/Alan/Host Store/workstation.toml`
+#   (`#[serde(deny_unknown_fields)]`) and enforces structural allowlisting in
+#   both `alan-hostfs` (`HostDirPolicy::read_allowed_subpaths`) and native OS
+#   sandbox mounts (`NativeToolMount` per validated subtree — never projecting
+#   raw $HOME when `allowed_subpaths` is non-empty).
 #   `/usr/libexec/alan-os/init-workstation-config.sh` and `/etc/skel` materialize
 #   that file so fresh AlanOS profiles NEVER default `/mnt/workstation` to full $HOME:
-#   - Desktop profiles: `read_root.path = "~/Projects"`, with `~/Documents` and
-#     `~/Notes` pre-created for explicit Host Mount grants until multi-root
-#     `workstation.toml` support lands in OpenSpec task 2.3.
+#   - Desktop profiles: `read_root.allowed_subpaths = ["Projects", "Documents", "Notes"]`
+#     under `$HOME` (`~/Projects`, `~/Documents`, `~/Notes`).
 #   - Headless workstation SKU: `read_root.path = "/var/lib/alan/workspace"`.
 #
 # Two-Layer Secret Guard:
@@ -30,7 +32,11 @@ schema_version = 1
 [workstation]
 mount_point = "/mnt/workstation"
 allow_full_home_by_default = false
-runtime_desktop_read_root = "~/Projects"
+runtime_desktop_allowed_subpaths = [
+  "Projects",
+  "Documents",
+  "Notes",
+]
 runtime_workstation_read_root = "/var/lib/alan/workspace"
 default_roots = [
   "~/Projects",

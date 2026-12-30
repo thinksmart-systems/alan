@@ -9,6 +9,7 @@ tpm2-tss
 
 # ExecutionArena virtualization, rootless containers, and OS confinement
 libkrun
+libkrunfw
 qemu-kvm-core
 podman
 bubblewrap
@@ -26,7 +27,7 @@ dbus-broker
 
 # Core runtime, remote access, and verification utilities
 ca-certificates
-curl
+/usr/bin/curl
 git
 jq
 openssh-server

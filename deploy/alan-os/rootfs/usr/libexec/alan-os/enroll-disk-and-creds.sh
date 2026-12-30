@@ -19,6 +19,7 @@ set -euo pipefail
 #   enroll-disk-and-creds.sh \
 #     [--tpm2-mode auto|required|disabled] \
 #     [--luks-device /dev/nvme0n1p3] \
+#     [--unlock-key-file /path/to/existing-luks-passphrase] \
 #     [--credential-env /etc/alan-os/credential.env] \
 #     [--key-file /var/lib/alan/credentials/secrets.key] \
 #     [--tpm-device /dev/tpmrm0] \
@@ -27,6 +28,7 @@ set -euo pipefail
 
 TPM2_MODE="auto"
 LUKS_DEVICE=""
+UNLOCK_KEY_FILE=""
 CREDENTIAL_ENV="/etc/alan-os/credential.env"
 KEY_FILE="/var/lib/alan/credentials/secrets.key"
 TPM_DEVICE=""
@@ -34,7 +36,7 @@ ROOT_DIR=""
 DRY_RUN=0
 
 usage() {
-  sed -n '3,26p' "$0"
+  sed -n '3,27p' "$0"
 }
 
 die() {
@@ -88,6 +90,10 @@ while [[ $# -gt 0 ]]; do
       LUKS_DEVICE="${2:?missing value for --luks-device}"
       shift 2
       ;;
+    --unlock-key-file)
+      UNLOCK_KEY_FILE="${2:?missing value for --unlock-key-file}"
+      shift 2
+      ;;
     --credential-env)
       CREDENTIAL_ENV="${2:?missing value for --credential-env}"
       shift 2
@@ -132,6 +138,9 @@ validate_abs_path "--credential-env" "$CREDENTIAL_ENV"
 validate_abs_path "--key-file" "$KEY_FILE"
 if [[ -n "$LUKS_DEVICE" ]]; then
   validate_abs_path "--luks-device" "$LUKS_DEVICE"
+fi
+if [[ -n "$UNLOCK_KEY_FILE" ]]; then
+  validate_abs_path "--unlock-key-file" "$UNLOCK_KEY_FILE"
 fi
 if [[ -n "$TPM_DEVICE" ]]; then
   validate_abs_path "--tpm-device" "$TPM_DEVICE"
@@ -222,6 +231,9 @@ if [[ -n "$LUKS_DEVICE" && "$DRY_RUN" -eq 0 ]]; then
   [[ -z "$ROOT_DIR" ]] || die "--luks-device cannot be mutated alongside --root without --dry-run"
   [[ -b "$LUKS_DEVICE" ]] || die "LUKS2 target is not a block device: ${LUKS_DEVICE}"
   command -v systemd-cryptenroll >/dev/null 2>&1 || die "systemd-cryptenroll is required to enroll ${LUKS_DEVICE}"
+  if [[ -n "$UNLOCK_KEY_FILE" ]]; then
+    [[ -f "$UNLOCK_KEY_FILE" && ! -L "$UNLOCK_KEY_FILE" ]] || die "--unlock-key-file must be a regular non-symlink file: ${UNLOCK_KEY_FILE}"
+  fi
 fi
 
 # Build credential.env payload.
@@ -249,9 +261,13 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   printf '[dry-run] tpm2_mode=%s tpm2_device=%s tpm2_present=%s posture=%s\n' \
     "$TPM2_MODE" "$PROBE_TPM_PATH" "$TPM2_PRESENT" "$EFFECTIVE_POSTURE"
   if [[ -n "$LUKS_DEVICE" ]]; then
-    printf '[dry-run] would run: systemd-cryptenroll --recovery-key %s\n' "$LUKS_DEVICE"
+    local_unlock_note=""
+    if [[ -n "$UNLOCK_KEY_FILE" ]]; then
+      local_unlock_note=" --unlock-key-file=${UNLOCK_KEY_FILE}"
+    fi
+    printf '[dry-run] would run: systemd-cryptenroll%s --recovery-key %s\n' "$local_unlock_note" "$LUKS_DEVICE"
     if [[ "$EFFECTIVE_POSTURE" == "tpm2_hardware_sealed" ]]; then
-      printf '[dry-run] would run: systemd-cryptenroll --tpm2-device=auto --tpm2-pcrs=7 %s\n' "$LUKS_DEVICE"
+      printf '[dry-run] would run: systemd-cryptenroll%s --tpm2-device=auto --tpm2-pcrs=7 %s\n' "$local_unlock_note" "$LUKS_DEVICE"
     else
       printf '[dry-run] keeping LUKS2 passphrase + recovery-key slot only (no TPM2 enrollment)\n'
     fi
@@ -275,11 +291,15 @@ fi
 
 # 1. Optional LUKS2 enrollment on live host.
 if [[ -n "$LUKS_DEVICE" ]]; then
+  CRYPTENROLL_UNLOCK_ARGS=()
+  if [[ -n "$UNLOCK_KEY_FILE" ]]; then
+    CRYPTENROLL_UNLOCK_ARGS+=("--unlock-key-file=${UNLOCK_KEY_FILE}")
+  fi
   printf 'Enrolling mandatory LUKS2 recovery key slot on %s...\n' "$LUKS_DEVICE"
-  systemd-cryptenroll --recovery-key "$LUKS_DEVICE"
+  systemd-cryptenroll "${CRYPTENROLL_UNLOCK_ARGS[@]}" --recovery-key "$LUKS_DEVICE"
   if [[ "$EFFECTIVE_POSTURE" == "tpm2_hardware_sealed" ]]; then
     printf 'Enrolling TPM2 PCR 7 unlock slot on %s...\n' "$LUKS_DEVICE"
-    systemd-cryptenroll --tpm2-device=auto --tpm2-pcrs=7 "$LUKS_DEVICE"
+    systemd-cryptenroll "${CRYPTENROLL_UNLOCK_ARGS[@]}" --tpm2-device=auto --tpm2-pcrs=7 "$LUKS_DEVICE"
   else
     printf 'No-TPM2 posture: keeping LUKS2 passphrase + mandatory recovery key slot on %s.\n' "$LUKS_DEVICE"
   fi

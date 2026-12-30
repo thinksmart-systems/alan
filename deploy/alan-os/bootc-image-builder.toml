@@ -1,0 +1,27 @@
+# Declarative bootc-image-builder provisioning blueprint for AlanOS (ADR-0076).
+#
+# Produces installable Btrfs disk images (`qcow2`, `raw`, `iso`) from built
+# `alan-os-workstation` or `alan-os-desktop` container images without baking
+# static host keys or credentials (first-boot `alan-os-enroll-creds.service`
+# enrolls Host credentials and operators bind LUKS2 + recovery/TPM2 on target disks).
+#
+# Example:
+#   sudo podman run --rm -it --privileged --pull=newer \
+#     --security-opt label=type:unconfined_t \
+#     -v ./deploy/alan-os/bootc-image-builder.toml:/config.toml:ro \
+#     -v ./output:/output \
+#     -v /var/lib/containers/storage:/var/lib/containers/storage \
+#     quay.io/centos-bootc/bootc-image-builder:latest \
+#     --type qcow2 --rootfs btrfs --local \
+#     ghcr.io/thinksmart-systems/alan-os-workstation:latest
+
+[[customizations.filesystem]]
+# Root Btrfs filesystem (`--rootfs btrfs`) provides zero-copy FICLONE reflinks
+# across `@`, `@home`, and `@var-lib-alan` subvolumes on a single Btrfs superblock.
+mountpoint = "/"
+minsize = "12 GiB"
+
+[customizations.kernel]
+# Mirrors /usr/lib/bootc/kargs.d/10-alan-os-security.toml so Landlock ABI v4+
+# stays active in installer and freshly provisioned disk boots.
+append = "lsm=landlock,lockdown,yama,integrity,selinux,bpf"

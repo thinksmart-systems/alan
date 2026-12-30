@@ -97,12 +97,23 @@ shell + standalone Wayland apps (Layer 3).
      NEVER faking `HardwareSealed` and NEVER falling back to shared
      `org.freedesktop.secrets`.
    - Cross-distro Layer 1 Secret Guard (shipped in PR #1647) paired with
-     narrowed `Host Store/workstation.toml` defaults materialized by
-     `/usr/libexec/alan-os/init-workstation-config.sh` and `/etc/skel`: current
-     `crates/os-host` enforces a single `[read_root]` (`path = "~/Projects"` on
-     desktop, `path = "/var/lib/alan/workspace"` on headless workstation —
-     never full `$HOME`), with `~/Documents` and `~/Notes` pre-created for
-     explicit grants until multi-root `workstation.toml` lands in task `2.3`.
+     structural multi-root allowlisting in `Host Store/workstation.toml`
+     materialized by `/usr/libexec/alan-os/init-workstation-config.sh` and
+     `/etc/skel`: desktop profiles set
+     `allowed_subpaths = ["Projects", "Documents", "Notes"]` under `$HOME`
+     (enforced in both `alan-hostfs` `HostDirPolicy::read_allowed_subpaths`
+     and per-subtree OS sandbox `NativeToolMount` projection — never exposing
+     raw `$HOME`), while headless workstation sets
+     `path = "/var/lib/alan/workspace"`.
+   - OS substrate configuration: `workstation.txt` bundles `libkrun` and
+     `libkrunfw`, `sysusers.d/alan-os.conf` grants `m alan kvm`,
+     `usr/lib/bootc/kargs.d/10-alan-os-security.toml` keeps Landlock active
+     (`lsm=landlock,lockdown,yama,integrity,selinux,bpf`), and
+     `storage-layout.toml` / `bootc-image-builder.toml` define single-volume
+     Btrfs (`compress=zstd:1,noatime`, subvolumes `@`/`@home`/`@var-lib-alan`
+     for cross-subvolume `FICLONE` reflinks, matched by `crates/os-host` Btrfs
+     superblock detection in `clone.rs`) plus LUKS2 with mandatory
+     `systemd-recovery` keyslot and TPM2 PCR 7 binding.
 7. **Single-source assembly across `fedora-bootc` & Fedora Minimal / M1 Pro Asahi + 16K-page verification**:
    - `deploy/alan-os/assemble-alan-os.sh` consumes SSOT manifests
      (`packages/{workstation,desktop}.txt`) and `rootfs/` units verbatim in
@@ -116,13 +127,18 @@ shell + standalone Wayland apps (Layer 3).
      `wait-for-sysfs-ready.sh`, so restarting `alan-gui` preserves `niri`,
      open windows, and active Workstreams while avoiding startup-race fallback
      caching in `alan-gui`.
-   - `deploy/alan-os/verify-host.sh` provides read-only verification of SKU
-     enablement, `/mnt/workstation` allowlists, TPM2 vs No-TPM2 posture
-     (`alan doctor --json`), `/mnt/sys/*` socket permissions (`0700`/`0600`),
-     Btrfs `FICLONE`, `/dev/kvm`, Landlock ABI v4+, and optional 16K-page
-     M1 Pro probes (`--check-16k-pages`: `PAGESIZE=16384`, GTK4/`memfd` SHM,
-     `alan-gui.service` restart isolation, and truthful `libkrun`/KVM
-     `PASS`/`SKIP`/`UNSUPPORTED_16K_KVM` reporting).
+   - `deploy/alan-os/verify-host.sh` and
+     `deploy/alan-os/verify-bootc-update-rollback.sh` (exercised live in
+     `.github/workflows/alan-os-image.yml` on `ubuntu-24.04` KVM) verify dual-SKU
+     `fedora-bootc` builds, `bootc container lint`, substrate drop-ins,
+     multi-root `/mnt/workstation` allowlists, TPM2 vs No-TPM2 posture
+     (`alan doctor --json`), real `cryptsetup luksDump` LUKS2 + recovery slot
+     (`--luks-device`), `/mnt/sys/*` socket permissions (`0700`/`0600`), real
+     Btrfs `FICLONE`, `/dev/kvm`, Landlock ABI v4+, live atomic `bootc switch`
+     and `bootc rollback` digest transitions across QEMU KVM reboots, and
+     optional 16K-page M1 Pro probes (`--check-16k-pages`: `PAGESIZE=16384`,
+     GTK4/`memfd` SHM, `alan-gui.service` restart isolation, and truthful
+     `libkrun`/KVM `PASS`/`SKIP`/`UNSUPPORTED_16K_KVM` reporting).
 
 ## Risks / Trade-offs
 

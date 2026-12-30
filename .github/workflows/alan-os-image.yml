@@ -1,0 +1,427 @@
+name: AlanOS Image & Substrate
+
+on:
+  pull_request:
+    branches: [main, master, 'stack/**']
+    paths:
+      - deploy/alan-os/**
+      - scripts/test_alan_os_deploy.mjs
+      - .github/workflows/alan-os-image.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build-and-substrate:
+    name: Dual-SKU fedora-bootc Build, Lint & Substrate Verification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Reclaim runner disk space and install Linux substrate tools
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+          sudo apt-get update
+          sudo apt-get install -y podman btrfs-progs cryptsetup jq
+          test -c /dev/kvm
+          command -v systemd-cryptenroll
+          grep -qw landlock /sys/kernel/security/lsm
+
+      - name: Build alan binary and stage for Containerfile
+        run: |
+          set -euo pipefail
+          cargo build --locked -p alan --bin alan
+          install -d -m 0755 deploy/alan-os/bin
+          install -m 0755 target/debug/alan deploy/alan-os/bin/alan
+          ./deploy/alan-os/bin/alan --version
+
+      - name: Upload alan binary for bootc E2E job
+        uses: actions/upload-artifact@v7
+        with:
+          name: alan-linux-x86_64-bin
+          path: deploy/alan-os/bin/alan
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Build, lint, and verify both fedora-bootc SKUs
+        run: |
+          set -euo pipefail
+          cleanup() {
+            rm -rf deploy/alan-os/bin
+          }
+          trap cleanup EXIT
+
+          # Preserve a copy of alan outside deploy/alan-os/bin for the host substrate step.
+          install -m 0755 deploy/alan-os/bin/alan "$RUNNER_TEMP/alan"
+
+          sudo podman build \
+            -f deploy/alan-os/Containerfile \
+            --target alan-os-workstation \
+            -t localhost/alan-os-workstation:ci \
+            deploy/alan-os
+
+          sudo podman build \
+            -f deploy/alan-os/Containerfile \
+            --target alan-os-desktop \
+            -t localhost/alan-os-desktop:ci \
+            deploy/alan-os
+
+          for sku in workstation desktop; do
+            img="localhost/alan-os-${sku}:ci"
+            echo "=== Verifying built image ${img} ==="
+            sudo podman run --rm "$img" /usr/bin/alan --version
+            sudo podman run --rm "$img" /usr/bin/bash -euo pipefail -c \
+              'test ! -e /var/lib/alan/credentials/secrets.key && test ! -e /etc/alan-os/secrets.key && test ! -e /etc/alan-os/credential.env'
+            sudo podman run --rm "$img" \
+              /usr/libexec/alan-os/verify-host.sh --image-check --expect-sku "$sku" --json
+          done
+
+      - name: Verify real Linux Btrfs FICLONE, Landlock ABI v4+, /dev/kvm, and LUKS2 recovery slot
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/substrate-e2e"
+          mkdir -p "$WORK/btrfs-mnt" "$WORK/staged-root" "$WORK/luks-cred"
+          LOOP_DEV=""
+          BTRFS_MOUNTED=0
+
+          cleanup() {
+            if [[ "$BTRFS_MOUNTED" -eq 1 ]]; then
+              sudo umount "$WORK/btrfs-mnt" || true
+            fi
+            if [[ -n "$LOOP_DEV" ]]; then
+              sudo losetup -d "$LOOP_DEV" || true
+            fi
+            rm -rf "$WORK"
+          }
+          trap cleanup EXIT
+
+          # 1. Real loopback Btrfs with @, @home, @var-lib-alan subvolumes and cross-subvolume FICLONE
+          truncate -s 512M "$WORK/btrfs.img"
+          mkfs.btrfs -q "$WORK/btrfs.img"
+          sudo mount -o loop,compress=zstd:1,noatime "$WORK/btrfs.img" "$WORK/btrfs-mnt"
+          BTRFS_MOUNTED=1
+          sudo btrfs subvolume create "$WORK/btrfs-mnt/@"
+          sudo btrfs subvolume create "$WORK/btrfs-mnt/@home"
+          sudo btrfs subvolume create "$WORK/btrfs-mnt/@var-lib-alan"
+          printf 'alan-cross-subvol-ficlone\n' | sudo tee "$WORK/btrfs-mnt/@home/src.txt" >/dev/null
+          sudo cp --reflink=always "$WORK/btrfs-mnt/@home/src.txt" "$WORK/btrfs-mnt/@var-lib-alan/dst.txt"
+          cmp "$WORK/btrfs-mnt/@home/src.txt" "$WORK/btrfs-mnt/@var-lib-alan/dst.txt"
+          sudo chown "$(id -u):$(id -g)" "$WORK/btrfs-mnt/@var-lib-alan"
+
+          # 2. Real loopback LUKS2 volume + enroll-disk-and-creds.sh mandatory recovery keyslot
+          truncate -s 64M "$WORK/luks2.img"
+          (
+            umask 077
+            printf 'alan-ci-ephemeral-luks-passphrase' >"$WORK/luks.pass"
+          )
+          LOOP_DEV="$(sudo losetup --find --show "$WORK/luks2.img")"
+          sudo cryptsetup luksFormat \
+            --type luks2 \
+            --batch-mode \
+            --pbkdf pbkdf2 \
+            --pbkdf-force-iterations 1000 \
+            --key-file "$WORK/luks.pass" \
+            "$LOOP_DEV"
+          sudo deploy/alan-os/rootfs/usr/libexec/alan-os/enroll-disk-and-creds.sh \
+            --tpm2-mode disabled \
+            --luks-device "$LOOP_DEV" \
+            --unlock-key-file "$WORK/luks.pass" \
+            --credential-env "$WORK/luks-cred/credential.env" \
+            --key-file "$WORK/luks-cred/secrets.key"
+          luks_dump="$(sudo cryptsetup luksDump "$LOOP_DEV")"
+          grep -Eq '^[[:space:]]*[0-9]+:[[:space:]]*systemd-recovery([[:space:]]|$)' <<<"$luks_dump"
+
+          # 3. Stage desktop host root with real alan binary and run verify-host.sh across Btrfs + LUKS2 + alan doctor
+          deploy/alan-os/assemble-alan-os.sh \
+            --sku desktop \
+            --mode host \
+            --tpm2 disabled \
+            --root "$WORK/staged-root" \
+            --skip-packages \
+            --local-alan-bin "$RUNNER_TEMP/alan"
+
+          # Positive check: Btrfs FICLONE + LUKS2 recovery slot + real alan doctor --json all PASS
+          report="$(sudo deploy/alan-os/verify-host.sh \
+            --expect-sku desktop \
+            --allow-no-tpm2 \
+            --root "$WORK/staged-root" \
+            --btrfs-probe-dir "$WORK/btrfs-mnt/@var-lib-alan" \
+            --luks-device "$LOOP_DEV" \
+            --json)"
+          printf '%s\n' "$report"
+          printf '%s\n' "$report" | jq -e '
+            .overall == "PASS" and
+            (.checks[] | select(.name == "sku_units") | .status == "PASS") and
+            (.checks[] | select(.name == "substrate_configs") | .status == "PASS") and
+            (.checks[] | select(.name == "credential_and_tpm2_posture") | .status == "PASS" and (.detail | contains("doctor=verified(secrets_enc/session_envelope)"))) and
+            (.checks[] | select(.name == "luks2_enrollment") | .status == "PASS") and
+            (.checks[] | select(.name == "btrfs_ficlone") | .status == "PASS")
+          ' >/dev/null
+
+          # Negative fail-closed check: without --allow-no-tpm2, missing systemd-tpm2 token MUST fail
+          if sudo deploy/alan-os/verify-host.sh \
+            --expect-sku desktop \
+            --root "$WORK/staged-root" \
+            --luks-device "$LOOP_DEV" \
+            --json >/dev/null; then
+            echo "Expected verify-host.sh to fail closed without --allow-no-tpm2 on No-TPM2 LUKS2 device" >&2
+            exit 1
+          fi
+
+          # 4. Real runner /dev/kvm and Landlock ABI v4+ (Linux >= 6.7)
+          test -c /dev/kvm
+          grep -qw landlock /sys/kernel/security/lsm
+          krel="$(uname -r)"
+          major="${krel%%.*}"
+          rest="${krel#*.}"
+          minor="${rest%%.*}"
+          minor="${minor%%-*}"
+          (( major > 6 || (major == 6 && minor >= 7) ))
+          echo "Host Linux ${krel}: Landlock ABI v4+ and /dev/kvm verified."
+
+  bootc-update-rollback-e2e:
+    name: Atomic bootc Disk Install, Switch & Rollback E2E
+    needs: [build-and-substrate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download prebuilt alan binary
+        uses: actions/download-artifact@v8
+        with:
+          name: alan-linux-x86_64-bin
+          path: deploy/alan-os/bin
+
+      - name: Reclaim runner disk space and install podman + QEMU/KVM
+        run: |
+          set -euo pipefail
+          chmod 0755 deploy/alan-os/bin/alan
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+          sudo apt-get update
+          sudo apt-get install -y podman qemu-system-x86 qemu-utils ovmf openssh-client jq
+          test -c /dev/kvm
+
+      - name: Build & push v1/v2 images to local OCI registry, install to Btrfs disk, and verify atomic switch + rollback in QEMU KVM
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/bootc-e2e"
+          mkdir -p "$WORK/ci-images"
+          QEMU_PID=""
+
+          cleanup() {
+            local rc=$?
+            if [[ "$rc" -ne 0 && -f "$WORK/vm-serial.log" ]]; then
+              echo "=== Last 200 lines of VM serial console ==="
+              tail -n 200 "$WORK/vm-serial.log" || true
+            fi
+            if [[ -n "$QEMU_PID" ]]; then
+              sudo kill "$QEMU_PID" 2>/dev/null || true
+              wait "$QEMU_PID" 2>/dev/null || true
+            fi
+            sudo podman rm -f alan-ci-registry 2>/dev/null || true
+            rm -rf deploy/alan-os/bin "$WORK"
+          }
+          trap cleanup EXIT
+
+          # 1. Start local OCI registry reachable from host (127.0.0.1:5000) and QEMU guest (10.0.2.2:5000).
+          sudo podman run -d --name alan-ci-registry -p 0.0.0.0:5000:5000 quay.io/libpod/registry:2.8
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:5000/v2/ >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:5000/v2/ >/dev/null
+
+          # 2. Build production alan-os-workstation image, then wrap thin disposable CI-only v1 and v2 layers.
+          sudo podman build \
+            -f deploy/alan-os/Containerfile \
+            --target alan-os-workstation \
+            -t localhost/alan-os-workstation:base \
+            deploy/alan-os
+          rm -rf deploy/alan-os/bin
+
+          cat >"$WORK/ci-images/Containerfile.v1" <<'EOF'
+          FROM localhost/alan-os-workstation:base
+          RUN mkdir -p /etc/containers/registries.conf.d && \
+              printf '[[registry]]\nlocation = "10.0.2.2:5000"\ninsecure = true\n' \
+                >/etc/containers/registries.conf.d/99-ci-local-registry.conf && \
+              printf 'v1\n' >/usr/share/alan-os-ci-version && \
+              systemctl enable sshd.service
+          EOF
+
+          cat >"$WORK/ci-images/Containerfile.v2" <<'EOF'
+          FROM 127.0.0.1:5000/alan-os-workstation:v1
+          RUN printf 'v2\n' >/usr/share/alan-os-ci-version
+          EOF
+
+          sudo podman build \
+            -f "$WORK/ci-images/Containerfile.v1" \
+            -t 127.0.0.1:5000/alan-os-workstation:v1 \
+            "$WORK/ci-images"
+          sudo podman push --tls-verify=false 127.0.0.1:5000/alan-os-workstation:v1
+
+          sudo podman build \
+            -f "$WORK/ci-images/Containerfile.v2" \
+            -t 127.0.0.1:5000/alan-os-workstation:v2 \
+            "$WORK/ci-images"
+          sudo podman push --tls-verify=false 127.0.0.1:5000/alan-os-workstation:v2
+
+          # 3. Install v1 onto a sparse Btrfs disk image with disposable CI-only SSH key.
+          ssh-keygen -t ed25519 -N "" -q -f "$WORK/ci_ed25519"
+          truncate -s 12G "$WORK/disk.raw"
+
+          sudo podman run --rm --privileged --pid=host \
+            --security-opt label=disable \
+            -v /dev:/dev \
+            -v /var/lib/containers:/var/lib/containers \
+            -v "$WORK:/output" \
+            127.0.0.1:5000/alan-os-workstation:v1 \
+            bootc install to-disk \
+              --via-loopback \
+              --filesystem btrfs \
+              --generic-image \
+              --disable-selinux \
+              --skip-fetch-check \
+              --karg console=ttyS0,115200n8 \
+              --target-imgref 10.0.2.2:5000/alan-os-workstation:v1 \
+              --root-ssh-authorized-keys /output/ci_ed25519.pub \
+              /output/disk.raw
+
+          # 4. Boot disk image in QEMU KVM (UEFI OVMF when present).
+          QEMU_ARGS=(
+            -machine "q35,accel=kvm"
+            -cpu host
+            -m 2048
+            -smp 2
+            -nographic
+            -serial "file:${WORK}/vm-serial.log"
+            -monitor none
+            -drive "if=virtio,format=raw,file=${WORK}/disk.raw"
+            -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22"
+            -device "virtio-net-pci,netdev=net0"
+          )
+          if [[ -f /usr/share/OVMF/OVMF_CODE_4M.fd && -f /usr/share/OVMF/OVMF_VARS_4M.fd ]]; then
+            cp /usr/share/OVMF/OVMF_VARS_4M.fd "$WORK/OVMF_VARS.fd"
+            QEMU_ARGS+=(
+              -drive "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd"
+              -drive "if=pflash,format=raw,file=${WORK}/OVMF_VARS.fd"
+            )
+          elif [[ -f /usr/share/OVMF/OVMF_CODE.fd && -f /usr/share/OVMF/OVMF_VARS.fd ]]; then
+            cp /usr/share/OVMF/OVMF_VARS.fd "$WORK/OVMF_VARS.fd"
+            QEMU_ARGS+=(
+              -drive "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE.fd"
+              -drive "if=pflash,format=raw,file=${WORK}/OVMF_VARS.fd"
+            )
+          fi
+
+          sudo qemu-system-x86_64 "${QEMU_ARGS[@]}" &
+          QEMU_PID=$!
+
+          SSH_OPTS=(
+            -i "$WORK/ci_ed25519"
+            -p 2222
+            -o BatchMode=yes
+            -o StrictHostKeyChecking=no
+            -o UserKnownHostsFile=/dev/null
+            -o ConnectTimeout=5
+            -o LogLevel=ERROR
+          )
+          vm_ssh() {
+            # shellcheck disable=SC2029
+            ssh "${SSH_OPTS[@]}" root@127.0.0.1 "$@"
+          }
+
+          wait_for_ssh() {
+            local prev_boot_id="${1:-}"
+            for _ in $(seq 1 90); do
+              if ! sudo kill -0 "$QEMU_PID" 2>/dev/null; then
+                echo "QEMU exited unexpectedly while waiting for SSH" >&2
+                return 1
+              fi
+              local cur_boot_id=""
+              if cur_boot_id="$(vm_ssh 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null)"; then
+                if [[ -n "$cur_boot_id" && "$cur_boot_id" != "$prev_boot_id" ]]; then
+                  printf '%s' "$cur_boot_id"
+                  return 0
+                fi
+              fi
+              sleep 2
+            done
+            echo "Timed out waiting for VM SSH (prev_boot_id=${prev_boot_id:-none})" >&2
+            return 1
+          }
+
+          wait_for_alan_services() {
+            for _ in $(seq 1 30); do
+              if vm_ssh 'test -f /etc/alan-os/credential.env && systemctl is-active --quiet alan-workstation.service' 2>/dev/null; then
+                return 0
+              fi
+              sleep 2
+            done
+            vm_ssh 'systemctl status alan-os-enroll-creds.service alan-workstation.service --no-pager || true'
+            return 1
+          }
+
+          # --- Boot 1: v1 ---
+          BOOT1_ID="$(wait_for_ssh)"
+          echo "Boot 1 online (boot_id=${BOOT1_ID})"
+          wait_for_alan_services
+          test "$(vm_ssh 'cat /usr/share/alan-os-ci-version')" = "v1"
+          vm_ssh 'grep -qw landlock /sys/kernel/security/lsm'
+          vm_ssh '/usr/libexec/alan-os/verify-host.sh --expect-sku workstation --allow-no-tpm2 --allow-no-kvm --json'
+          vm_ssh '/usr/libexec/alan-os/verify-bootc-update-rollback.sh --mode host --phase stage-switch --target-image 10.0.2.2:5000/alan-os-workstation:v2 --state-file /var/tmp/alan-os-bootc-e2e.env --expect-sku workstation --allow-no-tpm2 --allow-no-kvm --json'
+
+          # Reboot into v2
+          vm_ssh 'systemctl reboot' || true
+          BOOT2_ID="$(wait_for_ssh "$BOOT1_ID")"
+          echo "Boot 2 online (boot_id=${BOOT2_ID})"
+          wait_for_alan_services
+
+          # --- Boot 2: v2 ---
+          test "$(vm_ssh 'cat /usr/share/alan-os-ci-version')" = "v2"
+          vm_ssh '/usr/libexec/alan-os/verify-bootc-update-rollback.sh --mode host --phase verify-updated --state-file /var/tmp/alan-os-bootc-e2e.env --expect-sku workstation --allow-no-tpm2 --allow-no-kvm --json'
+          vm_ssh '/usr/libexec/alan-os/verify-bootc-update-rollback.sh --mode host --phase stage-rollback --state-file /var/tmp/alan-os-bootc-e2e.env --skip-verify-host --json'
+
+          # Reboot back into v1 via atomic rollback
+          vm_ssh 'systemctl reboot' || true
+          BOOT3_ID="$(wait_for_ssh "$BOOT2_ID")"
+          echo "Boot 3 online (boot_id=${BOOT3_ID})"
+          wait_for_alan_services
+
+          # --- Boot 3: rolled back to v1 ---
+          test "$(vm_ssh 'cat /usr/share/alan-os-ci-version')" = "v1"
+          vm_ssh '/usr/libexec/alan-os/verify-bootc-update-rollback.sh --mode host --phase verify-rolled-back --state-file /var/tmp/alan-os-bootc-e2e.env --expect-sku workstation --allow-no-tpm2 --allow-no-kvm --json'
+
+          echo "Atomic bootc switch (v1 -> v2) and rollback (v2 -> v1) verified end-to-end!"
+          vm_ssh 'systemctl poweroff' || true
+          for _ in $(seq 1 30); do
+            if ! sudo kill -0 "$QEMU_PID" 2>/dev/null; then
+              QEMU_PID=""
+              break
+            fi
+            sleep 1
+          done
