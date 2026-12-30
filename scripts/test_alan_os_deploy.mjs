@@ -1010,6 +1010,75 @@ printf '{"healthy":true,"environment":{"credential_backend":{"backend_id":"secre
   assert.equal(disabledCred?.status, 'PASS');
   assert.match(disabledCred.detail, /policy=disabled/);
   assert.match(disabledCred.detail, /doctor=verified\(secrets_enc\/session_envelope\)/);
+
+  // 5. No-TPM2 desktop with unreadable system key passes when per-user override credential.env + 0600 key is enrolled
+  const userHome = path.join(tmp, 'desktop-user-home');
+  const userCredEnv = path.join(userHome, '.config', 'alan-os', 'credential.env');
+  const userKeyFile = path.join(userHome, '.config', 'alan-os', 'secrets.key');
+  const userEnroll = runBash(enrollScript, [
+    '--tpm2-mode',
+    'disabled',
+    '--credential-env',
+    userCredEnv,
+    '--key-file',
+    userKeyFile,
+  ]);
+  assert.equal(userEnroll.status, 0, userEnroll.stdout + userEnroll.stderr);
+
+  // Simulate non-root desktop user unable to traverse 0700 alan:alan /var/lib/alan/credentials/secrets.key
+  fs.rmSync(path.join(desktopNoTpm, 'var/lib/alan/credentials/secrets.key'));
+  const userKeyCheckerAlan = makeFakeBin(
+    binSrc,
+    'alan-user-key-check',
+    `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${ALAN_CREDENTIAL_KEY_FILE:-}" != ${JSON.stringify(userKeyFile)} ]]; then
+  echo "expected user key file, got \${ALAN_CREDENTIAL_KEY_FILE:-unset}" >&2
+  exit 1
+fi
+printf '{"healthy":true,"environment":{"credential_backend":{"backend_id":"secrets_enc","trust_level":"session_envelope","disclosure":"ok","encrypted_at_rest":true,"shared_with_same_uid_session":false}}}\\n'
+`,
+  );
+  const userOverridePass = runBash(verifyScript, [
+    '--expect-sku',
+    'desktop',
+    '--allow-no-tpm2',
+    '--root',
+    desktopNoTpm,
+    '--user-credential-env',
+    userCredEnv,
+    '--alan-bin',
+    userKeyCheckerAlan,
+    '--json',
+  ]);
+  assert.equal(userOverridePass.status, 0, userOverridePass.stdout + userOverridePass.stderr);
+  const userOverrideJson = JSON.parse(userOverridePass.stdout);
+  const userOverrideCred = userOverrideJson.checks.find(
+    (c) => c.name === 'credential_and_tpm2_posture',
+  );
+  assert.equal(userOverrideCred?.status, 'PASS');
+  assert.match(userOverrideCred.detail, /source=user/);
+  assert.match(userOverrideCred.detail, /doctor=verified\(secrets_enc\/session_envelope\)/);
+
+  // Symlinked --user-credential-env must fail closed
+  const symUserOverride = path.join(tmp, 'symlink-user-cred.env');
+  fs.symlinkSync(userCredEnv, symUserOverride);
+  const symUserRes = runBash(verifyScript, [
+    '--expect-sku',
+    'desktop',
+    '--allow-no-tpm2',
+    '--root',
+    desktopNoTpm,
+    '--user-credential-env',
+    symUserOverride,
+    '--json',
+  ]);
+  assert.notEqual(symUserRes.status, 0, 'symlinked --user-credential-env must fail closed');
+  const symUserJson = JSON.parse(symUserRes.stdout);
+  assert.equal(
+    symUserJson.checks.find((c) => c.name === 'credential_and_tpm2_posture')?.status,
+    'FAIL',
+  );
 });
 
 test('init-workstation-config.sh writes strict 0600 Host Store/workstation.toml without overwriting or following symlinks', (t) => {

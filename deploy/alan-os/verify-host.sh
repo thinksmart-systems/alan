@@ -21,6 +21,7 @@ set -euo pipefail
 #     [--root <dir>] \
 #     [--alan-bin <path>] \
 #     [--sysfs-dir <dir>] \
+#     [--user-credential-env <path>] \
 #     [--json]
 
 EXPECT_SKU=""
@@ -29,10 +30,11 @@ CHECK_16K_PAGES=0
 ROOT_DIR=""
 ALAN_BIN=""
 SYSFS_DIR=""
+USER_CREDENTIAL_ENV=""
 JSON_OUT=0
 
 usage() {
-  sed -n '3,26p' "$0"
+  sed -n '3,27p' "$0"
 }
 
 die() {
@@ -178,6 +180,10 @@ while [[ $# -gt 0 ]]; do
       SYSFS_DIR="${2:?missing value for --sysfs-dir}"
       shift 2
       ;;
+    --user-credential-env)
+      USER_CREDENTIAL_ENV="${2:?missing value for --user-credential-env}"
+      shift 2
+      ;;
     --json)
       JSON_OUT=1
       shift
@@ -207,6 +213,9 @@ if [[ -n "$ALAN_BIN" ]]; then
 fi
 if [[ -n "$SYSFS_DIR" ]]; then
   validate_abs_path "--sysfs-dir" "$SYSFS_DIR"
+fi
+if [[ -n "$USER_CREDENTIAL_ENV" ]]; then
+  validate_abs_path "--user-credential-env" "$USER_CREDENTIAL_ENV"
 fi
 
 HOST_OS="$(uname -s)"
@@ -442,11 +451,51 @@ check_credential_posture() {
     return
   fi
 
+  # Optional per-user desktop override (`~/.config/alan-os/credential.env`).
+  local active_cred_env="$cred_env"
+  local cred_source="system"
+  local using_user_cred_env=0
+  if [[ -n "$USER_CREDENTIAL_ENV" ]]; then
+    if [[ -L "$USER_CREDENTIAL_ENV" ]]; then
+      record_check "credential_and_tpm2_posture" "FAIL" "refusing to read symlinked user credential env: ${USER_CREDENTIAL_ENV}"
+      return
+    fi
+    if [[ ! -f "$USER_CREDENTIAL_ENV" ]]; then
+      record_check "credential_and_tpm2_posture" "FAIL" "--user-credential-env missing or not a regular file: ${USER_CREDENTIAL_ENV}"
+      return
+    fi
+    active_cred_env="$USER_CREDENTIAL_ENV"
+    cred_source="user"
+    using_user_cred_env=1
+  elif [[ -z "$ROOT_DIR" && "$EFFECTIVE_SKU" == "desktop" ]]; then
+    local user_cand=""
+    if [[ -n "${XDG_CONFIG_HOME:-}" ]] && is_safe_abs_path "$XDG_CONFIG_HOME"; then
+      user_cand="${XDG_CONFIG_HOME%/}/alan-os/credential.env"
+    elif [[ -n "${HOME:-}" ]] && is_safe_abs_path "$HOME"; then
+      user_cand="${HOME%/}/.config/alan-os/credential.env"
+    fi
+    if [[ -n "$user_cand" ]]; then
+      if [[ -L "$user_cand" ]]; then
+        record_check "credential_and_tpm2_posture" "FAIL" "refusing to read symlinked user credential env: ${user_cand}"
+        return
+      fi
+      if [[ -e "$user_cand" ]]; then
+        if [[ ! -f "$user_cand" ]]; then
+          record_check "credential_and_tpm2_posture" "FAIL" "user credential env is not a regular file: ${user_cand}"
+          return
+        fi
+        active_cred_env="$user_cand"
+        cred_source="user"
+        using_user_cred_env=1
+      fi
+    fi
+  fi
+
   local backend key_mode key_file posture
-  backend="$(read_env_key "$cred_env" ALAN_CREDENTIAL_BACKEND || true)"
-  key_mode="$(read_env_key "$cred_env" ALAN_SYSTEMD_CREDS_KEY_MODE || true)"
-  key_file="$(read_env_key "$cred_env" ALAN_CREDENTIAL_KEY_FILE || true)"
-  posture="$(read_env_key "$cred_env" ALAN_OS_TPM2_POSTURE || true)"
+  backend="$(read_env_key "$active_cred_env" ALAN_CREDENTIAL_BACKEND || true)"
+  key_mode="$(read_env_key "$active_cred_env" ALAN_SYSTEMD_CREDS_KEY_MODE || true)"
+  key_file="$(read_env_key "$active_cred_env" ALAN_CREDENTIAL_KEY_FILE || true)"
+  posture="$(read_env_key "$active_cred_env" ALAN_OS_TPM2_POSTURE || true)"
 
   if [[ "$backend" == *"secret"* && "$backend" != "secrets_enc" ]] || [[ "$backend" == *"freedesktop"* ]]; then
     record_check "credential_and_tpm2_posture" "FAIL" "forbidden shared keyring backend configured: ${backend}"
@@ -494,7 +543,15 @@ check_credential_posture() {
       return
     fi
     if [[ -n "$ROOT_DIR" ]]; then
-      staged_key_file="${ROOT_DIR}${key_file}"
+      if [[ "$using_user_cred_env" -eq 1 ]]; then
+        if [[ "$active_cred_env" == "${ROOT_DIR}/"* && "$key_file" != "${ROOT_DIR}/"* ]]; then
+          staged_key_file="${ROOT_DIR}${key_file}"
+        else
+          staged_key_file="$key_file"
+        fi
+      else
+        staged_key_file="${ROOT_DIR}${key_file}"
+      fi
     else
       staged_key_file="$key_file"
     fi
@@ -592,9 +649,9 @@ check_credential_posture() {
   fi
 
   if [[ "$expect_tpm2" -eq 1 ]]; then
-    record_check "credential_and_tpm2_posture" "PASS" "tpm2_present=true policy=${ASSEMBLY_TPM2_POLICY:-auto} backend=${backend} key_mode=${key_mode} ${doctor_note}"
+    record_check "credential_and_tpm2_posture" "PASS" "source=${cred_source} tpm2_present=true policy=${ASSEMBLY_TPM2_POLICY:-auto} backend=${backend} key_mode=${key_mode} ${doctor_note}"
   else
-    record_check "credential_and_tpm2_posture" "PASS" "tpm2_present=$([[ "$tpm_present" -eq 1 ]] && echo true || echo false) policy=${ASSEMBLY_TPM2_POLICY:-auto} posture=${posture} backend=${backend} ${doctor_note}"
+    record_check "credential_and_tpm2_posture" "PASS" "source=${cred_source} tpm2_present=$([[ "$tpm_present" -eq 1 ]] && echo true || echo false) policy=${ASSEMBLY_TPM2_POLICY:-auto} posture=${posture} backend=${backend} ${doctor_note}"
   fi
 }
 
