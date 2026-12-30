@@ -16,6 +16,8 @@ pub mod nsh_bridge;
 mod nsh_bridge_tests;
 mod nsh_discovery;
 pub mod platform;
+#[cfg(unix)]
+pub mod platform_linux;
 #[cfg(target_os = "macos")]
 pub mod platform_macos;
 pub mod policy;
@@ -49,6 +51,8 @@ pub use nsh_discovery::{default_nsh_discovery_dirs, default_nsh_discovery_dirs_f
 pub use platform::{DesktopPlatform, UnavailableDesktopPlatform, default_platform};
 #[cfg(any(test, feature = "test-utils"))]
 pub use platform::{MemoryDesktopPlatform, RecordedAccessibilityAction};
+#[cfg(unix)]
+pub use platform_linux::{ENV_ALAN_SYSFS_DIR, LinuxOverlaySink, LinuxSysFsDesktopPlatform};
 pub use policy::{
     AppAllowlist, AppCtlCommand, SensitiveSurfaceKind, SensitiveSurfaceMatch, TopCtlCommand,
     action_fingerprint, classify_sensitive_app, classify_sensitive_window, normalize_app_key,

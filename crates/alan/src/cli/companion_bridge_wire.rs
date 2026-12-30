@@ -5,16 +5,16 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(unix, test))]
 use std::time::Duration;
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(unix, test))]
 use alan_ap::ErrorCode;
 use alan_service_manager::companion_term::{
     CompanionExportHandle, CompanionRevocationReason, CompanionSelectionSnapshot,
     CompanionTccPermissions, CompanionTermFs, CompanionTier, CompanionTransportKind,
 };
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(unix, test))]
 use alan_service_manager::desktopfs::DesktopBackendError;
 use alan_service_manager::desktopfs::{
     DesktopPlatform, DesktopYieldRequirement, NshAgentBridge, OverlayState, TrustedOverlayWindow,
@@ -27,7 +27,7 @@ use tokio::sync::{mpsc, oneshot};
 
 /// Maximum time desktop actuation will wait for `Alan.app` to confirm that the native
 /// click-through presence overlay window is visible on screen before failing closed.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 pub(crate) const OVERLAY_ACK_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Shared mutex holding the active trusted Companion overlay window identity for hit-test exclusion.
@@ -186,7 +186,7 @@ pub(crate) enum CompanionBridgeEvent {
 
 #[derive(Default)]
 struct OverlayConfirmationState {
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(unix, test))]
     cancelled: bool,
     pending: HashMap<u64, oneshot::Sender<bool>>,
 }
@@ -204,7 +204,7 @@ impl OverlayConfirmationGate {
         Self::default()
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     pub(crate) fn mark_sink_attached(&self) {
         self.sink_attached.store(true, Ordering::Release);
     }
@@ -215,7 +215,7 @@ impl OverlayConfirmationGate {
 
     /// Forward `overlay` to `Alan.app` and, when `overlay.visible` is true, wait up to `timeout`
     /// for a matching `CompanionOverlayAck { displayed: true }` before allowing actuation.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(unix, test))]
     pub(crate) async fn sync_and_confirm(
         &self,
         request_id: Option<u64>,
@@ -302,7 +302,7 @@ impl OverlayConfirmationGate {
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            #[cfg(any(target_os = "macos", test))]
+            #[cfg(any(unix, test))]
             {
                 state.cancelled = true;
             }
@@ -313,7 +313,7 @@ impl OverlayConfirmationGate {
         }
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(unix, test))]
     fn remove_pending(&self, generation: u64) {
         self.inner
             .lock()
@@ -498,6 +498,30 @@ pub(crate) fn spawn_stdin_lines() -> mpsc::UnboundedReceiver<String> {
     rx
 }
 
+/// Attach the fail-closed GUI `OverlayConfirmationGate` sink to `LinuxSysFsDesktopPlatform`
+/// so compositors without native `/mnt/sys/security/ctl` overlay (e.g. Step 2 `niri` with
+/// `Alan.app`'s `zwlr-layer-shell-v1` fallback) confirm visible presence before actuation.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+pub(crate) fn attach_linux_overlay_sink(
+    platform: alan_service_manager::desktopfs::platform_linux::LinuxSysFsDesktopPlatform,
+    request_id: Option<u64>,
+    overlay_gate: OverlayConfirmationGate,
+    event_tx: mpsc::UnboundedSender<CompanionBridgeEvent>,
+) -> alan_service_manager::desktopfs::platform_linux::LinuxSysFsDesktopPlatform {
+    overlay_gate.mark_sink_attached();
+    let sink: alan_service_manager::desktopfs::platform_linux::LinuxOverlaySink =
+        Arc::new(move |state| {
+            let overlay = state.clone();
+            let gate = overlay_gate.clone();
+            let tx = event_tx.clone();
+            Box::pin(async move {
+                gate.sync_and_confirm(request_id, overlay, &tx, OVERLAY_ACK_TIMEOUT)
+                    .await
+            })
+        });
+    platform.with_overlay_sink(sink)
+}
+
 pub(crate) fn platform_factory_with_discovery_dirs(
     explicit_discovery_dirs: Vec<PathBuf>,
 ) -> PlatformFactory {
@@ -526,7 +550,29 @@ pub(crate) fn platform_factory_with_discovery_dirs(
                 let _ = (request_id, trusted_overlay, overlay_gate, event_tx);
                 default_platform()
             };
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
+            let platform: Arc<dyn DesktopPlatform> = {
+                let _ = trusted_overlay;
+                if let Some(sysfs) =
+                    alan_service_manager::desktopfs::platform_linux::LinuxSysFsDesktopPlatform::try_default()
+                {
+                    if overlay_connected {
+                        Arc::new(attach_linux_overlay_sink(
+                            sysfs,
+                            request_id,
+                            overlay_gate,
+                            event_tx,
+                        ))
+                    } else {
+                        let _ = (request_id, overlay_gate, event_tx);
+                        Arc::new(sysfs)
+                    }
+                } else {
+                    let _ = (request_id, overlay_connected, overlay_gate, event_tx);
+                    default_platform()
+                }
+            };
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             let platform: Arc<dyn DesktopPlatform> = {
                 let _ = (
                     request_id,
@@ -829,5 +875,76 @@ mod tests {
             "expected updated selection on pending term_fs, got: {raw}"
         );
         session.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn linux_sysfs_overlay_sink_routes_through_overlay_confirmation_gate() {
+        use alan_service_manager::desktopfs::platform_linux::LinuxSysFsDesktopPlatform;
+        use alan_service_manager::sysfs::{
+            AlanSysCompositorService, NiriCompositorBackend, NiriCompositorConfig, SysMountPolicy,
+        };
+
+        let dir = tempfile::tempdir_in("/tmp").expect("sysfs tempdir");
+        let sys_dir = dir.path().join("sys");
+        let backend = Arc::new(NiriCompositorBackend::new(NiriCompositorConfig::default()));
+        let service =
+            AlanSysCompositorService::bind(sys_dir.clone(), backend, SysMountPolicy::read_write())
+                .expect("bind niri sys compositor");
+
+        let gate = OverlayConfirmationGate::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let platform = attach_linux_overlay_sink(
+            LinuxSysFsDesktopPlatform::from_socket_dir(sys_dir),
+            Some(77),
+            gate.clone(),
+            tx,
+        );
+        assert!(gate.is_sink_attached());
+
+        let overlay = OverlayState {
+            visible: true,
+            click_through: true,
+            generation: 11,
+            ..OverlayState::default()
+        };
+        let gate_ok = gate.clone();
+        let ack_task = tokio::spawn(async move {
+            match rx.recv().await {
+                Some(CompanionBridgeEvent::CompanionOverlay {
+                    request_id,
+                    overlay,
+                }) => {
+                    assert_eq!(request_id, Some(77));
+                    assert!(overlay.visible);
+                    assert_eq!(overlay.generation, 11);
+                    gate_ok.resolve(overlay.generation, true);
+                }
+                other => panic!("expected CompanionOverlay, got: {other:?}"),
+            }
+            // Second visible sync rejected by GUI -> must fail closed.
+            if let Some(CompanionBridgeEvent::CompanionOverlay { overlay, .. }) = rx.recv().await {
+                gate_ok.resolve(overlay.generation, false);
+            }
+        });
+
+        platform
+            .sync_overlay(&overlay)
+            .await
+            .expect("confirmed LayerShell fallback must succeed");
+
+        let denied = OverlayState {
+            visible: true,
+            click_through: true,
+            generation: 12,
+            ..OverlayState::default()
+        };
+        let err = platform
+            .sync_overlay(&denied)
+            .await
+            .expect_err("unconfirmed overlay ack(false) must fail closed");
+        assert_eq!(err.code, ErrorCode::NoAccess);
+        let _ = ack_task.await;
+        service.shutdown().await;
     }
 }
