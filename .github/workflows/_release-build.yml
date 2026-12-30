@@ -471,13 +471,16 @@ jobs:
       - name: Publish GitHub Release
         if: inputs.should_publish
         env:
-          # Moving a tag across commits that modified `.github/workflows/*` requires
-          # `workflows: write` (GitHub forbids granting `workflows: write` to default
-          # `GITHUB_TOKEN`, and `gh release edit --target` ignores `target_commitish`
-          # when tag `beta` already exists). Prefer optional `RELEASE_PUBLISH_TOKEN`
-          # (`Contents: write` + `Workflows: write`), falling back to `github.token`.
-          GH_TOKEN: ${{ secrets.RELEASE_PUBLISH_TOKEN || github.token }}
-          HAS_RELEASE_PUBLISH_TOKEN: ${{ secrets.RELEASE_PUBLISH_TOKEN != '' }}
+          # Keep default `github.token` for release API calls (so emergency
+          # `workflow_dispatch` tag creation does not re-trigger `release.yml`).
+          # Advancing `refs/tags/beta` across commits that modified `.github/workflows/*`
+          # requires `workflows: write` (which GitHub forbids on default `GITHUB_TOKEN`,
+          # and `gh release edit --target` ignores `target_commitish` when tag `beta`
+          # already exists), so `update_beta_tag` falls back to optional
+          # `RELEASE_PUBLISH_TOKEN` (`Contents: write` + `Workflows: write`) only when
+          # default `github.token` hits a `workflows` permission rejection.
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_PUBLISH_TOKEN: ${{ secrets.RELEASE_PUBLISH_TOKEN }}
           TAG: ${{ inputs.tag }}
           VERSION: ${{ inputs.version }}
           CHANNEL: ${{ inputs.channel }}
@@ -549,7 +552,9 @@ jobs:
           update_beta_tag() {
             # GitHub's Update Release API ignores `target_commitish` when tag `beta`
             # already exists, so advance `refs/tags/beta` explicitly via Git Refs API
-            # using `$GH_TOKEN` (avoiding `actions/checkout` git-config token clashes).
+            # using `$GH_TOKEN` first, falling back to optional `$RELEASE_PUBLISH_TOKEN`
+            # only on a `workflows` permission error (avoiding `actions/checkout` git
+            # config clashes and leaving `github.token` for all other release API calls).
             local ref_probe ref_err current_type current_sha api_err err_file
             err_file="$(mktemp)"
             if ref_probe="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/beta" 2>"$err_file")"; then
@@ -560,18 +565,24 @@ jobs:
                 echo "Rolling beta tag already points to $TARGET_SHA"
                 return 0
               fi
-              if ! api_err="$(gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/beta" -f sha="$TARGET_SHA" -F force=true 2>&1)"; then
-                if grep -Eiq 'workflows? permission|create or update workflow' <<< "$api_err"; then
-                  if [ "${HAS_RELEASE_PUBLISH_TOKEN:-false}" = "true" ]; then
-                    echo "error: GitHub rejected advancing tag 'beta' to $TARGET_SHA because RELEASE_PUBLISH_TOKEN lacks 'Workflows: Read and write' (and 'Contents: Read and write') permission on $GITHUB_REPOSITORY." >&2
-                  else
-                    echo "error: GitHub rejected advancing tag 'beta' to $TARGET_SHA across commits touching .github/workflows/* using default GITHUB_TOKEN (which cannot hold 'workflows: write'). Configure repository secret RELEASE_PUBLISH_TOKEN (Contents: Read and write + Workflows: Read and write) and re-run Release Beta." >&2
-                  fi
-                fi
-                printf 'Failed to update refs/tags/beta to %s:\n%s\n' "$TARGET_SHA" "$api_err" >&2
-                return 1
+              if api_err="$(gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/beta" -f sha="$TARGET_SHA" -F force=true 2>&1)"; then
+                return 0
               fi
-              return 0
+              if grep -Eiq 'workflows? permission|create or update workflow' <<< "$api_err"; then
+                if [ -n "${RELEASE_PUBLISH_TOKEN:-}" ]; then
+                  if api_err="$(GH_TOKEN="$RELEASE_PUBLISH_TOKEN" gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/beta" -f sha="$TARGET_SHA" -F force=true 2>&1)"; then
+                    return 0
+                  fi
+                  if grep -Eiq 'workflows? permission|create or update workflow' <<< "$api_err"; then
+                    echo "error: GitHub rejected advancing tag 'beta' to $TARGET_SHA because RELEASE_PUBLISH_TOKEN lacks 'Workflows: Read and write' (and 'Contents: Read and write') permission on $GITHUB_REPOSITORY." >&2
+                  fi
+                  printf 'Failed to update refs/tags/beta to %s using RELEASE_PUBLISH_TOKEN:\n%s\n' "$TARGET_SHA" "$api_err" >&2
+                  return 1
+                fi
+                echo "error: GitHub rejected advancing tag 'beta' to $TARGET_SHA across commits touching .github/workflows/* using default GITHUB_TOKEN (which cannot hold 'workflows: write'). Configure repository secret RELEASE_PUBLISH_TOKEN (Contents: Read and write + Workflows: Read and write) and re-run Release Beta." >&2
+              fi
+              printf 'Failed to update refs/tags/beta to %s:\n%s\n' "$TARGET_SHA" "$api_err" >&2
+              return 1
             fi
             ref_err="$(cat "$err_file")"
             rm -f "$err_file"
@@ -579,17 +590,24 @@ jobs:
               printf 'Failed to inspect refs/tags/beta:\n%s\n%s\n' "$ref_err" "$ref_probe" >&2
               return 1
             fi
-            if ! api_err="$(gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/beta" -f sha="$TARGET_SHA" 2>&1)"; then
-              if grep -Eiq 'workflows? permission|create or update workflow' <<< "$api_err"; then
-                if [ "${HAS_RELEASE_PUBLISH_TOKEN:-false}" = "true" ]; then
-                  echo "error: GitHub rejected creating tag 'beta' at $TARGET_SHA because RELEASE_PUBLISH_TOKEN lacks 'Workflows: Read and write' (and 'Contents: Read and write') permission on $GITHUB_REPOSITORY." >&2
-                else
-                  echo "error: GitHub rejected creating tag 'beta' at $TARGET_SHA across commits touching .github/workflows/* using default GITHUB_TOKEN (which cannot hold 'workflows: write'). Configure repository secret RELEASE_PUBLISH_TOKEN (Contents: Read and write + Workflows: Read and write) and re-run Release Beta." >&2
-                fi
-              fi
-              printf 'Failed to create refs/tags/beta at %s:\n%s\n' "$TARGET_SHA" "$api_err" >&2
-              return 1
+            if api_err="$(gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/beta" -f sha="$TARGET_SHA" 2>&1)"; then
+              return 0
             fi
+            if grep -Eiq 'workflows? permission|create or update workflow' <<< "$api_err"; then
+              if [ -n "${RELEASE_PUBLISH_TOKEN:-}" ]; then
+                if api_err="$(GH_TOKEN="$RELEASE_PUBLISH_TOKEN" gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/beta" -f sha="$TARGET_SHA" 2>&1)"; then
+                  return 0
+                fi
+                if grep -Eiq 'workflows? permission|create or update workflow' <<< "$api_err"; then
+                  echo "error: GitHub rejected creating tag 'beta' at $TARGET_SHA because RELEASE_PUBLISH_TOKEN lacks 'Workflows: Read and write' (and 'Contents: Read and write') permission on $GITHUB_REPOSITORY." >&2
+                fi
+                printf 'Failed to create refs/tags/beta at %s using RELEASE_PUBLISH_TOKEN:\n%s\n' "$TARGET_SHA" "$api_err" >&2
+                return 1
+              fi
+              echo "error: GitHub rejected creating tag 'beta' at $TARGET_SHA across commits touching .github/workflows/* using default GITHUB_TOKEN (which cannot hold 'workflows: write'). Configure repository secret RELEASE_PUBLISH_TOKEN (Contents: Read and write + Workflows: Read and write) and re-run Release Beta." >&2
+            fi
+            printf 'Failed to create refs/tags/beta at %s:\n%s\n' "$TARGET_SHA" "$api_err" >&2
+            return 1
           }
 
           if [ "$CHANNEL" = "beta" ]; then
