@@ -162,6 +162,12 @@ fn partial_hits_cannot_move_exact_hits_decisions_or_saved_work_and_missing_acces
         list[1].snap.work.push(saved);
         store.instances.set(list);
         store.palette_query.set("release".into());
+        let selection = Binding::Pin(Rule::UnknownFirst);
+        let unavailable = Frame::capture(store, true);
+        assert_eq!(unavailable.project(selection).0, unavailable.matches);
+        let path =
+            std::env::temp_dir().join(format!("alan-order-readonly-{}.json", std::process::id()));
+        store.desktop.monitor_rules.set(Book::open(Some(path)));
         let mut frame = Frame::capture(store, true);
         // A decision in the result sequence must never share a rank with work.
         frame.matches.insert(
@@ -172,8 +178,8 @@ fn partial_hits_cannot_move_exact_hits_decisions_or_saved_work_and_missing_acces
                 command: Command::Decision("A".into(), "/agent/2".into(), "1".into()),
             },
         );
-        let selection = Binding::Pin(Rule::UnknownFirst);
-        let (after, _) = frame.project(selection);
+        let (after, coverage) = frame.project(selection);
+        assert_eq!(coverage, "Tracked Tool outcomes");
         for (i, old) in frame.matches.iter().enumerate() {
             if live(old).is_none_or(|w| w.name == "release") {
                 assert_eq!(after[i].command, old.command);

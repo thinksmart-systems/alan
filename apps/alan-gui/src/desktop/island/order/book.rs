@@ -203,6 +203,25 @@ mod tests {
         open().write(Change::Undo).unwrap();
         assert!(!open().rules.active);
         assert!(active.write(Change::Undo).is_none());
+        let mut legacy = serde_json::to_value(&open().rules).unwrap();
+        let fields = legacy.as_object_mut().unwrap();
+        fields.remove("quick");
+        fields.remove("previous_quick");
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let original = open();
+        assert!(!original.unavailable);
+        assert_eq!(original.rules.quick, Binding::Off);
+        let linked = original.write(Change::Bind(Binding::Follow)).unwrap();
+        assert!(
+            original
+                .write(Change::Bind(Binding::Pin(Rule::Original)))
+                .is_none()
+        );
+        assert_eq!(linked, open());
+        legacy["quick"] = serde_json::json!({"Pin":"FutureRule"});
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert!(open().unavailable);
+        assert!(linked.write(Change::UndoBinding).is_none());
         fs::write(&path, "future").unwrap();
         assert!(open().unavailable);
         assert!(open().write(Change::Save(false)).is_none());
