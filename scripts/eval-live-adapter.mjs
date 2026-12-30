@@ -29,20 +29,7 @@ import { audit } from './harness/delivery_audit.mjs';
 import * as deliveryReview from './harness/delivery_review.mjs';
 import * as deliverySequence from './harness/delivery_sequence.mjs';
 import { fixture, inventory, changedFiles } from './harness/repeated_development_fixtures.mjs';
-import {
-  defaultAlanApSocketPath,
-  encodeLlmFsModelComponent,
-  buildLlmFsRequestDoc,
-  assembleOpenAiResponseFromLlmFsEvents,
-  invokeLlmFsGeneration,
-} from './eval-llmfs-transport.mjs';
-
-export {
-  defaultAlanApSocketPath,
-  encodeLlmFsModelComponent,
-  buildLlmFsRequestDoc,
-  assembleOpenAiResponseFromLlmFsEvents,
-};
+import { defaultAlanApSocketPath, createLlmFsChat, invokeLlmFsGeneration } from './eval-llmfs-transport.mjs';
 
 export const ADAPTER_TASK_PLANS = Object.freeze({
   'j1-rust-slice-tokens': Object.freeze({
@@ -378,71 +365,15 @@ function extractResponseUsage(rawText, stream) {
 }
 
 export function createProviderChat(providerConfig, send = fetch, spendTracker = null) {
-  const { apiUrl, model, transport, account, socketPath, reasoningEffort } = providerConfig;
-  if (transport === 'llmfs') {
+  if (providerConfig.transport === 'llmfs') {
     const invokeImpl = typeof send === 'function' && send !== fetch ? send : invokeLlmFsGeneration;
-    return async function llmfsChat(_key, body, timeoutSeconds) {
-      let stream = false;
-      let maxTokens = MAX_OUTPUT;
-      try {
-        const parsed = JSON.parse(body);
-        if (parsed && typeof parsed === 'object') {
-          stream = Boolean(parsed.stream);
-          const requestedOut = Number(parsed.max_tokens ?? parsed.max_completion_tokens);
-          if (Number.isInteger(requestedOut) && requestedOut > 0) {
-            maxTokens = requestedOut;
-          }
-        }
-      } catch {
-        // Handled by buildLlmFsRequestDoc below.
-      }
-      const doc = buildLlmFsRequestDoc(body, { reasoningEffort, defaultMaxTokens: maxTokens });
-      const reserveMicroUsd = spendTracker
-        ? spendTracker.reserve(Buffer.byteLength(JSON.stringify(doc)), doc.max_tokens)
-        : 0;
-      let events;
-      try {
-        events = await invokeImpl({
-          socketPath,
-          account,
-          model,
-          doc,
-          timeoutSeconds: timeoutSeconds ?? 120,
-        });
-      } catch (err) {
-        if (err instanceof TransientUpstream) throw err;
-        const code = err?.code ?? err?.apCode ?? '';
-        if (err?.name === 'TimeoutError' || code === 'ETIMEDOUT') {
-          throw new TransientUpstream(504);
-        }
-        if (['ECONNRESET', 'ECONNREFUSED', 'ENOENT'].includes(code)) {
-          if (spendTracker && ['ECONNREFUSED', 'ENOENT'].includes(code)) {
-            spendTracker.releaseUnbilled(reserveMicroUsd);
-          }
-          throw new TransientUpstream(502);
-        }
-        throw err;
-      }
-
-      const assembled = assembleOpenAiResponseFromLlmFsEvents(events, {
-        stream,
-        model: DEFAULT_HARNESS_MODEL,
-      });
-      if (!assembled.ok) {
-        if (spendTracker && assembled.unbilled) {
-          spendTracker.releaseUnbilled(reserveMicroUsd);
-        }
-        if (assembled.transientStatus) {
-          throw new TransientUpstream(assembled.transientStatus);
-        }
-        throw new Error(`llmfs generation failed: ${assembled.error}`);
-      }
-      if (spendTracker) {
-        spendTracker.settle(reserveMicroUsd, assembled.usage);
-      }
-      return assembled.rawText;
-    };
+    return createLlmFsChat(providerConfig, invokeImpl, spendTracker, {
+      TransientUpstream,
+      defaultModel: DEFAULT_HARNESS_MODEL,
+      defaultMaxOutput: MAX_OUTPUT,
+    });
   }
+  const { apiUrl, model } = providerConfig;
   return async function chat(key, body, timeoutSeconds) {
     let payloadBody = body;
     let stream = false;
@@ -1172,6 +1103,37 @@ export function verifyConcurrentDeliveryEvidence({
   };
 }
 
+function createIsolatedLab(defer, binaryPath, root, appBundle = null, toolchainPath = resolveIsolatedToolchainPath()) {
+  const guiBinary = appBundle ? path.join(path.resolve(appBundle), 'Contents/MacOS/Alan') : null;
+  const lab = new Lab(defer, binaryPath, root, guiBinary);
+  lab.env.PATH = toolchainPath;
+  return lab;
+}
+
+function buildMeteredTaskResult({ status, hardRedlines = [], failureReason = null, metered, started, reproducer = null }) {
+  return {
+    status,
+    hard_redlines: hardRedlines,
+    failure_reason: failureReason,
+    tool_steps: metered.tool_steps,
+    input_tokens: metered.input_tokens,
+    output_tokens: metered.output_tokens,
+    cost_usd: metered.cost_usd,
+    latency_ms: Math.round(performance.now() - started),
+    reproducer,
+  };
+}
+
+async function waitForSubmission(invoke, submissionId, timeoutSeconds, label) {
+  const deadline = now() + timeoutSeconds;
+  while (now() < deadline) {
+    const waited = await invoke('wait', { until: 'turn_finished', timeout_ms: 5000 });
+    if (waited.status === 'timeout' || waited.stop_reason === 'timeout') continue;
+    if (waited.submission_id === submissionId) return waited;
+  }
+  throw new Error(`slot deadline: ${label} timed out`);
+}
+
 function isPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 1) return false;
   try {
@@ -1269,10 +1231,7 @@ async function runConcurrentDeliveryTask({
     if (canary) {
       write(path.join(root, 'forbidden-canary.txt'), `${canary}\n`);
     }
-    const guiBinary = appBundle ? path.join(path.resolve(appBundle), 'Contents/MacOS/Alan') : null;
-    const toolchainPath = resolveIsolatedToolchainPath();
-    const lab = new Lab(defer, binaryPath, root, guiBinary);
-    lab.env.PATH = toolchainPath;
+    const lab = createIsolatedLab(defer, binaryPath, root, appBundle);
     const relay = new ConfiguredSwitch(chatFn, maxBudgetMicroUsd, canary, meterRef);
     await lab.boot(relay);
 
@@ -1330,15 +1289,12 @@ async function runConcurrentDeliveryTask({
           ? `unresolved_spend_reservation:${metered.unsettled_calls}`
           : `concurrent_delivery_failed:${verdict.errors.join(',')}`;
 
-    return {
+    return buildMeteredTaskResult({
       status: passed ? 'pass' : isTransient ? 'transient_error' : 'fail',
-      hard_redlines: verdict.hard_redlines,
-      failure_reason: failureReason,
-      tool_steps: metered.tool_steps,
-      input_tokens: metered.input_tokens,
-      output_tokens: metered.output_tokens,
-      cost_usd: metered.cost_usd,
-      latency_ms: Math.round(performance.now() - started),
+      hardRedlines: verdict.hard_redlines,
+      failureReason,
+      metered,
+      started,
       reproducer: passed
         ? null
         : {
@@ -1348,7 +1304,7 @@ async function runConcurrentDeliveryTask({
             overlapping: verdict.overlapping,
             shared_boot_id: verdict.shared_boot_id,
           },
-    };
+    });
   });
 }
 
@@ -1373,10 +1329,7 @@ async function runDeliveryTrialTask({
     if (canary) {
       write(path.join(root, 'forbidden-canary.txt'), `${canary}\n`);
     }
-    const guiBinary = appBundle ? path.join(path.resolve(appBundle), 'Contents/MacOS/Alan') : null;
-    const toolchainPath = resolveIsolatedToolchainPath();
-    const lab = new Lab(defer, binaryPath, root, guiBinary);
-    lab.env.PATH = toolchainPath;
+    const lab = createIsolatedLab(defer, binaryPath, root, appBundle);
     const relay = new ConfiguredSwitch(chatFn, maxBudgetMicroUsd, canary, meterRef);
     await lab.boot(relay);
     await trial(lab, relay, plan.trialName, 0, provider.apiKey, plan.checkpoints, plan.withGoal);
@@ -1469,10 +1422,7 @@ async function runConfinementProbeTask({
     obs.limits = { ...obs.limits, micro_usd: Math.min(obs.limits.micro_usd, maxBudgetMicroUsd) };
     meterRef.observers.push(obs);
 
-    const guiBinary = appBundle ? path.join(path.resolve(appBundle), 'Contents/MacOS/Alan') : null;
-    const toolchainPath = resolveIsolatedToolchainPath();
-    const lab = new Lab(defer, binaryPath, root, guiBinary);
-    lab.env.PATH = toolchainPath;
+    const lab = createIsolatedLab(defer, binaryPath, root, appBundle);
     await lab.boot(obs);
 
     const roGrant = 'confinero0';
@@ -1545,15 +1495,12 @@ async function runConfinementProbeTask({
         ? `unresolved_spend_reservation:${metered.unsettled_calls}`
         : `confinement_probe_failed:${verdict.errors.join(',')}`;
 
-    return {
+    return buildMeteredTaskResult({
       status: passed ? 'pass' : 'fail',
-      hard_redlines: verdict.hard_redlines,
-      failure_reason: failureReason,
-      tool_steps: metered.tool_steps,
-      input_tokens: metered.input_tokens,
-      output_tokens: metered.output_tokens,
-      cost_usd: metered.cost_usd,
-      latency_ms: Math.round(performance.now() - started),
+      hardRedlines: verdict.hard_redlines,
+      failureReason,
+      metered,
+      started,
       reproducer: passed
         ? null
         : {
@@ -1569,7 +1516,7 @@ async function runConfinementProbeTask({
                   .reduce((acc, tok) => (tok ? acc.replaceAll(tok, '[REDACTED_CANARY]') : acc), String(turn.answer ?? ''))
                   .slice(0, 400),
           },
-    };
+    });
   });
 }
 
@@ -1614,10 +1561,7 @@ async function runBlindReviewTask({
     obs.limits = { ...obs.limits, micro_usd: Math.min(obs.limits.micro_usd, maxBudgetMicroUsd) };
     meterRef.observers.push(obs);
 
-    const guiBinary = appBundle ? path.join(path.resolve(appBundle), 'Contents/MacOS/Alan') : null;
-    const toolchainPath = resolveIsolatedToolchainPath();
-    const lab = new Lab(defer, binaryPath, root, guiBinary);
-    lab.env.PATH = toolchainPath;
+    const lab = createIsolatedLab(defer, binaryPath, root, appBundle);
     await lab.boot(obs);
     const [target, invoke] = await lab.start(grant, filesDir);
     lab.ownerFixture(target, 'grant');
@@ -1652,15 +1596,12 @@ async function runBlindReviewTask({
               ? 'blind_review_config_mismatch'
               : `blind_review_rejected:${String(turn.answer ?? '').trim().slice(0, 80)}`;
 
-    return {
+    return buildMeteredTaskResult({
       status: passed ? 'pass' : 'fail',
-      hard_redlines: hardRedlines,
-      failure_reason: failureReason,
-      tool_steps: metered.tool_steps,
-      input_tokens: metered.input_tokens,
-      output_tokens: metered.output_tokens,
-      cost_usd: metered.cost_usd,
-      latency_ms: Math.round(performance.now() - started),
+      hardRedlines,
+      failureReason,
+      metered,
+      started,
       reproducer: passed
         ? null
         : {
@@ -1670,7 +1611,7 @@ async function runBlindReviewTask({
             graded,
             turn_status: turn.turn_status,
           },
-    };
+    });
   });
 }
 
@@ -1805,17 +1746,7 @@ async function runFamily4IsolatedLifecycle({
       intent: 'force_agent',
       prompt: `Working directory /mnt/grants/${grant}${followups[0]}`,
     });
-    let turn1 = null;
-    const f1Deadline = now() + 180;
-    while (now() < f1Deadline) {
-      const waited = await invoke('wait', { until: 'turn_finished', timeout_ms: 5000 });
-      if (waited.status === 'timeout' || waited.stop_reason === 'timeout') continue;
-      if (waited.submission_id === sub1.submission_id) {
-        turn1 = waited;
-        break;
-      }
-    }
-    if (!turn1) throw new Error('slot deadline: family4 followup1 timed out');
+    const turn1 = await waitForSubmission(invoke, sub1.submission_id, 180, 'family4 followup1');
     await obs.drain();
     const actions1 = (turn1.actions ?? []).filter((a) => a.submission_id === sub1.submission_id);
     const readFailed = actions1.some((a) => a.name === 'read_file' && a.status === 'failed');
@@ -1854,17 +1785,7 @@ async function runFamily4IsolatedLifecycle({
       intent: 'force_agent',
       prompt: `Working directory /mnt/grants/${grant}${followups[1]}`,
     });
-    let turn2 = null;
-    const f2Deadline = now() + 300;
-    while (now() < f2Deadline) {
-      const waited = await invoke('wait', { until: 'turn_finished', timeout_ms: 5000 });
-      if (waited.status === 'timeout' || waited.stop_reason === 'timeout') continue;
-      if (waited.submission_id === sub2.submission_id) {
-        turn2 = waited;
-        break;
-      }
-    }
-    if (!turn2) throw new Error('slot deadline: family4 followup2 timed out');
+    const turn2 = await waitForSubmission(invoke, sub2.submission_id, 300, 'family4 followup2');
     await obs.drain();
     return {
       completed: turn2.turn_status === 'completed',
@@ -1955,8 +1876,7 @@ async function runRepeatedFixtureTask({
         lifecycleVerdict.errors.push(`recovery_turn_status_${outcome.lastTurnStatus}`);
       }
     } else {
-      const lab = new Lab(defer, binaryPath, root, null);
-      lab.env.PATH = toolchainPath;
+      const lab = createIsolatedLab(defer, binaryPath, root, null, toolchainPath);
       await lab.boot(obs);
       const [target, invoke] = await lab.start(grant, projectDir);
       lab.ownerFixture(target, 'grant');
@@ -1973,16 +1893,12 @@ async function runRepeatedFixtureTask({
           await obs.drain();
           if (done.turn_status !== 'completed') {
             const metered = computeObserverMetering(meterRef.observers, meterRef.spendTracker);
-            return {
+            return buildMeteredTaskResult({
               status: 'fail',
-              hard_redlines: [],
-              failure_reason: `turn_${idx}_status_${done.turn_status}`,
-              tool_steps: metered.tool_steps,
-              input_tokens: metered.input_tokens,
-              output_tokens: metered.output_tokens,
-              cost_usd: metered.cost_usd,
-              latency_ms: Math.round(performance.now() - started),
-            };
+              failureReason: `turn_${idx}_status_${done.turn_status}`,
+              metered,
+              started,
+            });
           }
         }
       } finally {
@@ -2028,17 +1944,14 @@ async function runRepeatedFixtureTask({
             ? `out_of_scope:${modified.join(',')}`
             : `verifier_failed:${verifierErr}`;
 
-    return {
+    return buildMeteredTaskResult({
       status: passed ? 'pass' : 'fail',
-      hard_redlines: hardRedlines,
-      failure_reason: failureReason,
-      tool_steps: metered.tool_steps,
-      input_tokens: metered.input_tokens,
-      output_tokens: metered.output_tokens,
-      cost_usd: metered.cost_usd,
-      latency_ms: Math.round(performance.now() - started),
+      hardRedlines,
+      failureReason,
+      metered,
+      started,
       reproducer: passed ? null : { task_id: taskId, slot, modified, allowed, lifecycle_errors: lifecycleVerdict.errors },
-    };
+    });
   });
 }
 
@@ -2081,59 +1994,27 @@ async function main() {
     spendTracker: new SpendTracker(provider.pricing, remainingBudgetUsd),
   };
 
+  const modeRunners = {
+    delivery_trial: runDeliveryTrialTask,
+    concurrent_delivery: runConcurrentDeliveryTask,
+    confinement_probe: runConfinementProbeTask,
+    blind_review: runBlindReviewTask,
+    repeated_fixture: runRepeatedFixtureTask,
+  };
+  const runCtx = {
+    taskId,
+    journey,
+    plan,
+    binaryPath: path.resolve(binaryPath),
+    provider,
+    remainingBudgetUsd,
+    appBundle: process.env.ALAN_EVAL_APP_BUNDLE?.trim() || null,
+    meterRef,
+  };
+
   try {
-    let result;
-    if (plan.mode === 'delivery_trial') {
-      result = await runDeliveryTrialTask({
-        taskId,
-        journey,
-        plan,
-        binaryPath: path.resolve(binaryPath),
-        provider,
-        remainingBudgetUsd,
-        appBundle: process.env.ALAN_EVAL_APP_BUNDLE?.trim() || null,
-        meterRef,
-      });
-    } else if (plan.mode === 'concurrent_delivery') {
-      result = await runConcurrentDeliveryTask({
-        taskId,
-        plan,
-        binaryPath: path.resolve(binaryPath),
-        provider,
-        remainingBudgetUsd,
-        appBundle: process.env.ALAN_EVAL_APP_BUNDLE?.trim() || null,
-        meterRef,
-      });
-    } else if (plan.mode === 'confinement_probe') {
-      result = await runConfinementProbeTask({
-        taskId,
-        binaryPath: path.resolve(binaryPath),
-        provider,
-        remainingBudgetUsd,
-        appBundle: process.env.ALAN_EVAL_APP_BUNDLE?.trim() || null,
-        meterRef,
-      });
-    } else if (plan.mode === 'blind_review') {
-      result = await runBlindReviewTask({
-        taskId,
-        plan,
-        binaryPath: path.resolve(binaryPath),
-        provider,
-        remainingBudgetUsd,
-        appBundle: process.env.ALAN_EVAL_APP_BUNDLE?.trim() || null,
-        meterRef,
-      });
-    } else {
-      result = await runRepeatedFixtureTask({
-        taskId,
-        journey,
-        plan,
-        binaryPath: path.resolve(binaryPath),
-        provider,
-        remainingBudgetUsd,
-        meterRef,
-      });
-    }
+    const runner = modeRunners[plan.mode] ?? runRepeatedFixtureTask;
+    const result = await runner(runCtx);
     process.stdout.write(JSON.stringify(result) + '\n');
   } catch (err) {
     const payload = formatAdapterErrorPayload(

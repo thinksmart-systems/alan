@@ -21,20 +21,32 @@ export function assertSafeApWalkComponent(label, value) {
   return s;
 }
 
-export function defaultAlanApSocketPath(env = process.env, platform = process.platform) {
+export function defaultAlanApSocketPath(
+  env = process.env,
+  platform = process.platform,
+  uid = typeof process.getuid === 'function' ? process.getuid() : null,
+) {
   if (env.ALAN_EVAL_AP_SOCKET?.trim()) {
     return path.resolve(env.ALAN_EVAL_AP_SOCKET.trim());
   }
+  const canonicalRoot =
+    platform === 'darwin'
+      ? path.join(os.homedir(), 'Library', 'Application Support', 'Alan', 'run')
+      : env.XDG_RUNTIME_DIR?.trim()
+        ? path.join(env.XDG_RUNTIME_DIR.trim(), 'alan', 'run')
+        : path.join(env.TMPDIR?.trim() || os.tmpdir(), `alan-os-${uid ?? 0}`, 'run');
   if (env.ALAN_INSTANCE_RUNTIME_DIR?.trim()) {
     const rtDir = path.resolve(env.ALAN_INSTANCE_RUNTIME_DIR.trim());
-    const nested = path.join(rtDir, 'Alan OS', 'namespace.ap.sock');
-    return fs.existsSync(nested) ? nested : path.join(rtDir, 'namespace.ap.sock');
+    const hasDirectEndpointFiles =
+      rtDir === canonicalRoot ||
+      fs.existsSync(path.join(rtDir, 'namespace.ap.sock')) ||
+      fs.existsSync(path.join(rtDir, 'host.json')) ||
+      fs.existsSync(path.join(rtDir, 'host.lock'));
+    return hasDirectEndpointFiles
+      ? path.join(rtDir, 'namespace.ap.sock')
+      : path.join(rtDir, 'Alan OS', 'namespace.ap.sock');
   }
-  if (platform === 'darwin') {
-    return path.join(os.homedir(), 'Library', 'Application Support', 'Alan', 'run', 'namespace.ap.sock');
-  }
-  const xdg = env.XDG_DATA_HOME?.trim() || path.join(os.homedir(), '.local', 'share');
-  return path.join(xdg, 'Alan', 'run', 'namespace.ap.sock');
+  return path.join(canonicalRoot, 'namespace.ap.sock');
 }
 
 export function encodeLlmFsModelComponent(model) {
@@ -175,10 +187,22 @@ export function assembleOpenAiResponseFromLlmFsEvents(events, { stream = false, 
     }
     if (typeof ev.error === 'string' && ev.error.trim()) {
       const msg = ev.error.trim();
-      if (/\b429\b|rate[- ]?limit|quota|too many requests/i.test(msg)) {
+      // Match production sanitized `crates/llm/src/failure.rs` tags first, then raw HTTP fallback.
+      if (msg === 'stream_error:rate_limit' || /\b429\b|rate[-_ ]?limit|too many requests/i.test(msg)) {
         return { ok: false, error: msg, transientStatus: 429, unbilled: !hasBilledActivity() };
       }
-      if (/\b(408|500|502|503|504)\b|timeout|timed out|overloaded|temporarily|connection reset/i.test(msg)) {
+      if (msg === 'stream_error:timeout' || /\b408\b|timeout|timed out/i.test(msg)) {
+        return { ok: false, error: msg, transientStatus: 504, unbilled: false };
+      }
+      if (msg === 'stream_error:connect') {
+        return { ok: false, error: msg, transientStatus: 502, unbilled: false };
+      }
+      if (
+        msg === 'stream_error:unavailable' ||
+        msg === 'stream_error:closed' ||
+        msg === 'stream_error:body' ||
+        /\b(500|502|503|504)\b|overloaded|temporarily|connection reset/i.test(msg)
+      ) {
         return { ok: false, error: msg, transientStatus: 503, unbilled: false };
       }
       return { ok: false, error: msg, transientStatus: null, unbilled: false };
@@ -390,7 +414,10 @@ export async function invokeLlmFsGeneration({
     const cloneRead = await rpc({ op: 'read', fid: cloneFid, offset: 0, count: 4096 });
     const genId = assertSafeApWalkComponent('genId', Buffer.from(cloneRead.data).toString('utf8').trim());
 
-    // 3. Write WireRequestDocV2 to `<genId>/data` in 64 KiB chunks and commit on clunk
+    // 3. Write WireRequestDocV2 to `<genId>/data` in 64 KiB chunks and commit on clunk.
+    // On startup rejection (e.g. HTTP 429/503), `stream_single()` appends the terminal
+    // error event to `<genId>/events` before returning `ErrorCode::Io`/`NoAccess` on clunk,
+    // so recover terminal events before propagating a commit failure.
     const dataFid = nextFid++;
     await rpc({ op: 'walk', fid: 0, newfid: dataFid, names: [...baseNames, genId, 'data'] });
     openFids.push(dataFid);
@@ -400,44 +427,63 @@ export async function invokeLlmFsGeneration({
       const slice = docBytes.subarray(offset, Math.min(docBytes.length, offset + WRITE_CHUNK_BYTES));
       await rpc({ op: 'write', fid: dataFid, offset, data: [...slice] });
     }
-    await rpc({ op: 'clunk', fid: dataFid });
-    openFids.splice(openFids.indexOf(dataFid), 1);
+    let commitErr = null;
+    try {
+      await rpc({ op: 'clunk', fid: dataFid });
+    } catch (err) {
+      if (err?.apCode) {
+        commitErr = err;
+      } else {
+        throw err;
+      }
+    } finally {
+      const idx = openFids.indexOf(dataFid);
+      if (idx !== -1) openFids.splice(idx, 1);
+    }
 
     // 4. Stream `<genId>/events` until terminal record (`done` / `error` / `aborted` / `rejected`)
-    const eventsFid = nextFid++;
-    await rpc({ op: 'walk', fid: 0, newfid: eventsFid, names: [...baseNames, genId, 'events'] });
-    openFids.push(eventsFid);
-    await rpc({ op: 'open', fid: eventsFid, mode: 'read' });
-
     const events = [];
-    const decoder = new StringDecoder('utf8');
-    let readOffset = 0;
-    let totalBytes = 0;
-    let carry = '';
-    let finished = false;
-    while (!finished) {
-      const res = await rpc({ op: 'read', fid: eventsFid, offset: readOffset, count: 65536 });
-      if (!Array.isArray(res.data) || res.data.length === 0) break;
-      totalBytes += res.data.length;
-      if (totalBytes > maxResponseBytes) {
-        throw new Error('response too large');
-      }
-      readOffset += res.data.length;
-      carry += decoder.write(Buffer.from(res.data));
-      const lines = carry.split('\n');
-      carry = lines.pop() ?? '';
-      for (const line of lines) {
-        if (!line.trim()) continue;
-        const ev = JSON.parse(line);
-        events.push(ev);
-        if (ev.done || ev.error || ev.aborted || ev.rejected) {
-          finished = true;
+    try {
+      const eventsFid = nextFid++;
+      await rpc({ op: 'walk', fid: 0, newfid: eventsFid, names: [...baseNames, genId, 'events'] });
+      openFids.push(eventsFid);
+      await rpc({ op: 'open', fid: eventsFid, mode: 'read' });
+
+      const decoder = new StringDecoder('utf8');
+      let readOffset = 0;
+      let totalBytes = 0;
+      let carry = '';
+      let finished = false;
+      while (!finished) {
+        const res = await rpc({ op: 'read', fid: eventsFid, offset: readOffset, count: 65536 });
+        if (!Array.isArray(res.data) || res.data.length === 0) break;
+        totalBytes += res.data.length;
+        if (totalBytes > maxResponseBytes) {
+          throw new Error('response too large');
+        }
+        readOffset += res.data.length;
+        carry += decoder.write(Buffer.from(res.data));
+        const lines = carry.split('\n');
+        carry = lines.pop() ?? '';
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const ev = JSON.parse(line);
+          events.push(ev);
+          if (ev.done || ev.error || ev.aborted || ev.rejected) {
+            finished = true;
+          }
         }
       }
+      carry += decoder.end();
+      if (carry.trim()) {
+        events.push(JSON.parse(carry.trim()));
+      }
+    } catch (readErr) {
+      if (commitErr) throw commitErr;
+      throw readErr;
     }
-    carry += decoder.end();
-    if (carry.trim()) {
-      events.push(JSON.parse(carry.trim()));
+    if (commitErr && !events.some((ev) => ev && (ev.done || ev.error || ev.aborted || ev.rejected))) {
+      throw commitErr;
     }
     return events;
   } finally {
@@ -456,4 +502,68 @@ export async function invokeLlmFsGeneration({
     rl.close();
     sock.destroy();
   }
+}
+
+export function createLlmFsChat(
+  { account, model, socketPath, reasoningEffort },
+  invokeImpl = invokeLlmFsGeneration,
+  spendTracker = null,
+  { TransientUpstream, defaultModel = 'deepseek/deepseek-v4.1-flash', defaultMaxOutput = 8192 } = {},
+) {
+  return async function llmfsChat(_key, body, timeoutSeconds) {
+    let stream = false;
+    let maxTokens = defaultMaxOutput;
+    try {
+      const parsed = JSON.parse(body);
+      if (parsed && typeof parsed === 'object') {
+        stream = Boolean(parsed.stream);
+        const requestedOut = Number(parsed.max_tokens ?? parsed.max_completion_tokens);
+        if (Number.isInteger(requestedOut) && requestedOut > 0) maxTokens = requestedOut;
+      }
+    } catch {
+      // Handled by buildLlmFsRequestDoc below.
+    }
+    const doc = buildLlmFsRequestDoc(body, { reasoningEffort, defaultMaxTokens: maxTokens });
+    const reserveMicroUsd = spendTracker
+      ? spendTracker.reserve(Buffer.byteLength(JSON.stringify(doc)), doc.max_tokens)
+      : 0;
+    let events;
+    try {
+      events = await invokeImpl({
+        socketPath,
+        account,
+        model,
+        doc,
+        timeoutSeconds: timeoutSeconds ?? 120,
+      });
+    } catch (err) {
+      if (TransientUpstream && err instanceof TransientUpstream) throw err;
+      const code = err?.code ?? err?.apCode ?? '';
+      if (err?.name === 'TimeoutError' || code === 'ETIMEDOUT') {
+        throw TransientUpstream ? new TransientUpstream(504) : err;
+      }
+      if (['ECONNRESET', 'ECONNREFUSED', 'ENOENT'].includes(code)) {
+        if (spendTracker && ['ECONNREFUSED', 'ENOENT'].includes(code)) {
+          spendTracker.releaseUnbilled(reserveMicroUsd);
+        }
+        throw TransientUpstream ? new TransientUpstream(502) : err;
+      }
+      throw err;
+    }
+
+    const assembled = assembleOpenAiResponseFromLlmFsEvents(events, { stream, model: defaultModel });
+    if (!assembled.ok) {
+      if (spendTracker && assembled.unbilled) {
+        spendTracker.releaseUnbilled(reserveMicroUsd);
+      }
+      if (assembled.transientStatus && TransientUpstream) {
+        throw new TransientUpstream(assembled.transientStatus);
+      }
+      throw new Error(`llmfs generation failed: ${assembled.error}`);
+    }
+    if (spendTracker) {
+      spendTracker.settle(reserveMicroUsd, assembled.usage);
+    }
+    return assembled.rawText;
+  };
 }
