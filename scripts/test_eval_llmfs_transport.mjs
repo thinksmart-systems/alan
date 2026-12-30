@@ -11,6 +11,7 @@ import {
   defaultAlanApSocketPath,
   encodeLlmFsModelComponent,
   buildLlmFsRequestDoc,
+  normalizeOpenAiFinishReason,
   assembleOpenAiResponseFromLlmFsEvents,
   invokeLlmFsGeneration,
 } from './eval-llmfs-transport.mjs';
@@ -198,6 +199,25 @@ test('encodeLlmFsModelComponent, buildLlmFsRequestDoc, and assembleOpenAiRespons
   const parsed = JSON.parse(nonStream.rawText);
   assert.equal(typeof parsed.created, 'number');
   assert.equal(parsed.choices[0].message.content, 'done');
+
+  // Provider-native finish reasons (Google Gemini STOP/MAX_TOKENS, Anthropic end_turn/tool_use) normalize to OpenAI Chat Completions values
+  assert.equal(normalizeOpenAiFinishReason('STOP', false), 'stop');
+  assert.equal(normalizeOpenAiFinishReason('STOP', true), 'tool_calls');
+  assert.equal(normalizeOpenAiFinishReason('MAX_TOKENS', false), 'length');
+  assert.equal(normalizeOpenAiFinishReason('end_turn', false), 'stop');
+  assert.equal(normalizeOpenAiFinishReason('tool_use', true), 'tool_calls');
+  assert.equal(normalizeOpenAiFinishReason('max_output_tokens', false), 'length');
+  assert.equal(normalizeOpenAiFinishReason('completed', false), 'stop');
+  const geminiCompaction = assembleOpenAiResponseFromLlmFsEvents(
+    [{ text: 'checkpoint summary' }, { finish_reason: 'STOP', usage: { prompt_tokens: 50, completion_tokens: 10 } }, { done: true }],
+    { stream: true, model: HARNESS_MODEL },
+  );
+  assert.equal(geminiCompaction.ok, true);
+  const geminiFrames = geminiCompaction.rawText
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith('data: {'))
+    .map((line) => JSON.parse(line.slice(6)));
+  assert.equal(geminiFrames[1].choices[0].finish_reason, 'stop');
 });
 
 test('assembleOpenAiResponseFromLlmFsEvents classifies exact production crates/llm/src/failure.rs stream_error tags', () => {
