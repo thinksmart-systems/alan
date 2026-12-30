@@ -1,8 +1,8 @@
 //! Three system-host `/mnt/sys/*` trees (`audio`, `net`, `power`) backed by a pluggable
 //! [`SysHostBackend`] trait (`alan-sys-host` fault domain, ADR-0076).
 //!
-//! Security boundaries enforced directly at the `aP` [`FileServer`] layer:
-//! - `:ro` mounts fail at `open` with [`ErrorCode::NoAccess`] (via [`SysDomainFs`]).
+//! Security boundaries enforced directly at the `aP` [`alan_ap::FileServer`] layer:
+//! - `:ro` mounts fail at `open` with [`ErrorCode::NoAccess`] (via [`super::SysDomainFs`]).
 //! - `/mnt/sys/net` never reads, requests, or projects Wi-Fi PSKs, VPN private keys, or
 //!   802.1X credentials; only saved profiles may be activated by name or UUID.
 //! - `/mnt/sys/power` requires `policy.privileged_shell` for `lock` and `suspend`
@@ -11,11 +11,11 @@
 
 use std::sync::Arc;
 
-use alan_ap::{ErrorCode, FileServer, Stream};
+use alan_ap::{ErrorCode, Stream};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use super::server::{SysDomainFs, SysDomainTree, SysNodeSpec};
+use super::server::{SysDomainTree, SysNodeSpec};
 use super::{SysDomain, SysEventLog, SysMountPolicy, valid_sys_entry_id};
 use crate::fileserver_util::{encode_pretty_json, join_lines, parse_single_line_ctl};
 
@@ -237,74 +237,6 @@ pub trait SysHostBackend: Send + Sync {
     async fn power_status(&self) -> Result<PowerStatus, ErrorCode>;
     /// Execute one validated `/mnt/sys/power/ctl` command.
     async fn power_ctl(&self, command: PowerControlCommand) -> Result<(), ErrorCode>;
-}
-
-/// Bundled set of the 3 system-host `aP` [`FileServer`] instances sharing one backend.
-pub struct HostDomainServers {
-    pub audio: Arc<dyn FileServer>,
-    pub net: Arc<dyn FileServer>,
-    pub power: Arc<dyn FileServer>,
-}
-
-impl HostDomainServers {
-    /// Build all three host-domain `aP` file servers bound to `backend` under `policy`.
-    pub fn build<B: SysHostBackend + 'static>(backend: Arc<B>, policy: SysMountPolicy) -> Self {
-        Self {
-            audio: Arc::new(SysDomainFs::new(
-                Arc::new(SysAudioDomain::new(Arc::clone(&backend))),
-                policy,
-            )),
-            net: Arc::new(SysDomainFs::new(
-                Arc::new(SysNetDomain::new(Arc::clone(&backend))),
-                policy,
-            )),
-            power: Arc::new(SysDomainFs::new(
-                Arc::new(SysPowerDomain::new(backend)),
-                policy,
-            )),
-        }
-    }
-
-    /// Construct a fresh per-connection [`FileServer`] for one host domain.
-    pub fn server_for_domain<B: SysHostBackend + 'static>(
-        domain: SysDomain,
-        backend: Arc<B>,
-        policy: SysMountPolicy,
-    ) -> Option<Arc<dyn FileServer>> {
-        match domain {
-            SysDomain::Audio => Some(Arc::new(SysDomainFs::new(
-                Arc::new(SysAudioDomain::new(backend)),
-                policy,
-            ))),
-            SysDomain::Net => Some(Arc::new(SysDomainFs::new(
-                Arc::new(SysNetDomain::new(backend)),
-                policy,
-            ))),
-            SysDomain::Power => Some(Arc::new(SysDomainFs::new(
-                Arc::new(SysPowerDomain::new(backend)),
-                policy,
-            ))),
-            SysDomain::Win
-            | SysDomain::Security
-            | SysDomain::Input
-            | SysDomain::Clipboard
-            | SysDomain::Display => None,
-        }
-    }
-
-    /// Look up the prebuilt [`FileServer`] for one host domain.
-    pub fn for_domain(&self, domain: SysDomain) -> Option<Arc<dyn FileServer>> {
-        match domain {
-            SysDomain::Audio => Some(Arc::clone(&self.audio)),
-            SysDomain::Net => Some(Arc::clone(&self.net)),
-            SysDomain::Power => Some(Arc::clone(&self.power)),
-            SysDomain::Win
-            | SysDomain::Security
-            | SysDomain::Input
-            | SysDomain::Clipboard
-            | SysDomain::Display => None,
-        }
-    }
 }
 
 /// Sanitize and validate an inhibitor reason string for `/mnt/sys/power/ctl`.

@@ -5,7 +5,30 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(any(target_os = "linux", test))]
+use super::host::PowerProfile;
 use super::host::{AudioEndpointMeta, NetConnectivity, PowerBatteryState};
+
+/// Snapshot produced by NetworkManager queries (or unit tests) and applied by `LinuxHostBackend`.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct HostNetSnapshot {
+    pub connectivity: NetConnectivity,
+    pub active_interfaces: Vec<String>,
+    pub wifi_enabled: bool,
+    pub active_ssid: Option<String>,
+    pub vpn_active: bool,
+    pub last_wifi_scan: Option<i64>,
+}
+
+/// Snapshot produced by UPower + PowerProfiles queries (or unit tests) and applied by
+/// `LinuxHostBackend`.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HostPowerSnapshot {
+    pub upower: ParsedUpowerSnapshot,
+    pub power_profile: Option<PowerProfile>,
+}
 
 /// Battery percentage threshold at or below which `/mnt/sys/power/events` emits `low_battery`
 /// when running off AC power.

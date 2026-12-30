@@ -18,9 +18,9 @@ use zbus::export::futures_core::Stream as FuturesStream;
 use zbus::proxy::{Builder as ProxyBuilder, CacheProperties};
 use zbus::{Connection, ObjectPath, OwnedFd, OwnedObjectPath, OwnedVariant, Proxy};
 
-use super::host::{AudioControlCommand, NetConnectivity, NetControlCommand, PowerProfile};
+use super::host::{AudioControlCommand, NetControlCommand, PowerProfile};
 use super::host_parsers::{
-    ParsedUpowerSnapshot, ParsedWpctlAudio, extract_nm_profile_identity_from_strings,
+    HostNetSnapshot, HostPowerSnapshot, ParsedWpctlAudio, extract_nm_profile_identity_from_strings,
     map_nm_connectivity, parse_nm_ssid_bytes, parse_upower_snapshot, parse_wpctl_get_volume,
     parse_wpctl_status,
 };
@@ -61,20 +61,6 @@ const NM_AP_IFACE: &str = "org.freedesktop.NetworkManager.AccessPoint";
 const NM_SETTINGS_PATH: &str = "/org/freedesktop/NetworkManager/Settings";
 const NM_SETTINGS_IFACE: &str = "org.freedesktop.NetworkManager.Settings";
 const NM_SETTINGS_CONN_IFACE: &str = "org.freedesktop.NetworkManager.Settings.Connection";
-
-pub(super) struct LiveNetSnapshot {
-    pub connectivity: NetConnectivity,
-    pub active_interfaces: Vec<String>,
-    pub wifi_enabled: bool,
-    pub active_ssid: Option<String>,
-    pub vpn_active: bool,
-    pub last_wifi_scan: Option<i64>,
-}
-
-pub(super) struct LivePowerSnapshot {
-    pub upower: ParsedUpowerSnapshot,
-    pub power_profile: Option<PowerProfile>,
-}
 
 async fn uncached_proxy<'a, P>(
     conn: &Connection,
@@ -234,13 +220,13 @@ pub(super) async fn exec_audio_ctl(
 // NetworkManager (`org.freedesktop.NetworkManager`) — zero secret reads
 // ---------------------------------------------------------------------------
 
-pub(super) async fn fetch_net_snapshot(conn: &Connection) -> Result<LiveNetSnapshot, ErrorCode> {
+pub(super) async fn fetch_net_snapshot(conn: &Connection) -> Result<HostNetSnapshot, ErrorCode> {
     tokio::time::timeout(DBUS_TIMEOUT, fetch_net_snapshot_inner(conn))
         .await
         .map_err(|_| ErrorCode::Io)?
 }
 
-async fn fetch_net_snapshot_inner(conn: &Connection) -> Result<LiveNetSnapshot, ErrorCode> {
+async fn fetch_net_snapshot_inner(conn: &Connection) -> Result<HostNetSnapshot, ErrorCode> {
     let nm = uncached_proxy(conn, NM_DEST, NM_PATH, NM_IFACE).await?;
     let connectivity_code: u32 = nm
         .get_property("Connectivity")
@@ -307,7 +293,7 @@ async fn fetch_net_snapshot_inner(conn: &Connection) -> Result<LiveNetSnapshot, 
         }
     }
 
-    Ok(LiveNetSnapshot {
+    Ok(HostNetSnapshot {
         connectivity: map_nm_connectivity(connectivity_code),
         active_interfaces: active_ifaces.into_iter().collect(),
         wifi_enabled,
@@ -403,13 +389,13 @@ async fn exec_net_ctl_inner(
 
 pub(super) async fn fetch_power_snapshot(
     conn: &Connection,
-) -> Result<LivePowerSnapshot, ErrorCode> {
+) -> Result<HostPowerSnapshot, ErrorCode> {
     tokio::time::timeout(DBUS_TIMEOUT, fetch_power_snapshot_inner(conn))
         .await
         .map_err(|_| ErrorCode::Io)?
 }
 
-async fn fetch_power_snapshot_inner(conn: &Connection) -> Result<LivePowerSnapshot, ErrorCode> {
+async fn fetch_power_snapshot_inner(conn: &Connection) -> Result<HostPowerSnapshot, ErrorCode> {
     let upower = uncached_proxy(conn, UPOWER_DEST, UPOWER_PATH, UPOWER_IFACE).await?;
     let on_battery: bool = upower
         .get_property("OnBattery")
@@ -445,7 +431,7 @@ async fn fetch_power_snapshot_inner(conn: &Connection) -> Result<LivePowerSnapsh
         warning_level,
     );
     let power_profile = read_power_profile(conn).await;
-    Ok(LivePowerSnapshot {
+    Ok(HostPowerSnapshot {
         upower: upower_snap,
         power_profile,
     })

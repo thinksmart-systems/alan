@@ -14,11 +14,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use alan_ap::{ErrorCode, export_file_server};
+use alan_ap::ErrorCode;
+#[cfg(unix)]
+use alan_ap::{FileServer, export_file_server};
+#[cfg(unix)]
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::Utc;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 use serde_json::json;
 #[cfg(unix)]
 use tokio::io::BufReader;
@@ -26,18 +29,26 @@ use tokio::io::BufReader;
 use tokio::net::UnixListener;
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
+#[cfg(unix)]
+use tokio::task::JoinSet;
 
+#[cfg(unix)]
+use super::SysMountPolicy;
 use super::host::{
-    AudioControlCommand, AudioEndpointMeta, AudioStatus, HostDomainServers, MAX_POWER_INHIBITORS,
-    NetConnectivity, NetControlCommand, NetStatus, PowerBatteryState, PowerControlCommand,
-    PowerInhibitor, PowerProfile, PowerStatus, SysHostBackend,
+    AudioControlCommand, AudioEndpointMeta, AudioStatus, MAX_POWER_INHIBITORS, NetConnectivity,
+    NetControlCommand, NetStatus, PowerBatteryState, PowerControlCommand, PowerInhibitor,
+    PowerProfile, PowerStatus, SysAudioDomain, SysHostBackend, SysNetDomain, SysPowerDomain,
 };
+#[cfg(any(target_os = "linux", test))]
+use super::host_parsers::{HostNetSnapshot, HostPowerSnapshot};
 pub use super::host_parsers::{
     LOW_BATTERY_THRESHOLD_PERCENT, NmSavedProfileIdentity, ParsedUpowerSnapshot, ParsedWpctlAudio,
     extract_nm_profile_identity_from_strings, map_nm_connectivity, map_upower_device_state,
     parse_nm_ssid_bytes, parse_upower_snapshot, parse_wpctl_get_volume, parse_wpctl_status,
 };
-use super::{SysDomain, SysEventLog, SysMountPolicy};
+#[cfg(unix)]
+use super::server::SysDomainFs;
+use super::{SysDomain, SysEventLog};
 
 #[cfg(target_os = "linux")]
 use super::host_dbus;
@@ -65,6 +76,8 @@ struct HeldInhibitor {
 
 struct LinuxHostState {
     audio_connected: bool,
+    #[cfg(any(target_os = "linux", test))]
+    audio_had_snapshot: bool,
     audio_gen: u64,
     sinks: BTreeMap<String, AudioEndpointMeta>,
     sources: BTreeMap<String, AudioEndpointMeta>,
@@ -74,23 +87,27 @@ struct LinuxHostState {
     muted: Option<bool>,
 
     net_connected: bool,
+    #[cfg(any(target_os = "linux", test))]
+    net_had_snapshot: bool,
     net_gen: u64,
     connectivity: NetConnectivity,
     active_interfaces: Vec<String>,
     wifi_enabled: bool,
     active_ssid: Option<String>,
     vpn_active: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     last_wifi_scan: Option<i64>,
 
     power_connected: bool,
+    #[cfg(any(target_os = "linux", test))]
+    power_had_snapshot: bool,
     power_gen: u64,
     on_ac: bool,
     battery_percent: Option<u8>,
     battery_state: PowerBatteryState,
     time_to_empty_secs: Option<u64>,
     power_profile: Option<PowerProfile>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     low_battery_notified: bool,
     #[cfg(target_os = "linux")]
     next_inhibitor_seq: u64,
@@ -101,6 +118,8 @@ impl Default for LinuxHostState {
     fn default() -> Self {
         Self {
             audio_connected: false,
+            #[cfg(any(target_os = "linux", test))]
+            audio_had_snapshot: false,
             audio_gen: 1,
             sinks: BTreeMap::new(),
             sources: BTreeMap::new(),
@@ -110,23 +129,27 @@ impl Default for LinuxHostState {
             muted: None,
 
             net_connected: false,
+            #[cfg(any(target_os = "linux", test))]
+            net_had_snapshot: false,
             net_gen: 1,
             connectivity: NetConnectivity::Unknown,
             active_interfaces: Vec::new(),
             wifi_enabled: false,
             active_ssid: None,
             vpn_active: false,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", test))]
             last_wifi_scan: None,
 
             power_connected: false,
+            #[cfg(any(target_os = "linux", test))]
+            power_had_snapshot: false,
             power_gen: 1,
             on_ac: false,
             battery_percent: None,
             battery_state: PowerBatteryState::Unknown,
             time_to_empty_secs: None,
             power_profile: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", test))]
             low_battery_notified: false,
             #[cfg(target_os = "linux")]
             next_inhibitor_seq: 0,
@@ -171,6 +194,10 @@ impl LinuxHostState {
         self.battery_state = PowerBatteryState::Unknown;
         self.time_to_empty_secs = None;
         self.power_profile = None;
+        #[cfg(any(target_os = "linux", test))]
+        {
+            self.low_battery_notified = false;
+        }
         // Preserve `self.inhibitors` so held `logind` `OwnedFd` leases are not dropped
         // on a transient UPower disconnect.
     }
@@ -313,21 +340,25 @@ impl LinuxHostBackend {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     async fn apply_audio_snapshot(&self, parsed: ParsedWpctlAudio) {
         let (vol_event, mute_event, dev_event) = {
             let mut st = self.state.lock().await;
             let was_connected = st.audio_connected;
-            let vol_changed = was_connected && st.volume_percent != parsed.volume_percent;
-            let mute_changed = was_connected && st.muted != parsed.muted;
-            let dev_changed = was_connected
-                && (st.default_sink != parsed.default_sink
-                    || st.default_source != parsed.default_source
-                    || st.sinks != parsed.sinks
-                    || st.sources != parsed.sources);
+            let recovered = st.audio_had_snapshot && !was_connected;
+            let vol_changed =
+                recovered || (was_connected && st.volume_percent != parsed.volume_percent);
+            let mute_changed = recovered || (was_connected && st.muted != parsed.muted);
+            let dev_changed = recovered
+                || (was_connected
+                    && (st.default_sink != parsed.default_sink
+                        || st.default_source != parsed.default_source
+                        || st.sinks != parsed.sinks
+                        || st.sources != parsed.sources));
             if !was_connected || vol_changed || mute_changed || dev_changed {
                 st.audio_gen = st.audio_gen.saturating_add(1);
             }
+            st.audio_had_snapshot = true;
             st.audio_connected = true;
             st.sinks = parsed.sinks;
             st.sources = parsed.sources;
@@ -357,17 +388,19 @@ impl LinuxHostBackend {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    async fn apply_net_snapshot(&self, snap: host_dbus::LiveNetSnapshot) {
+    #[cfg(any(target_os = "linux", test))]
+    async fn apply_net_snapshot(&self, snap: HostNetSnapshot) {
         let (conn_event, iface_event, scan_event) = {
             let mut st = self.state.lock().await;
             let was_connected = st.net_connected;
-            let conn_changed = was_connected && st.connectivity != snap.connectivity;
-            let iface_changed = was_connected
-                && (st.active_interfaces != snap.active_interfaces
-                    || st.wifi_enabled != snap.wifi_enabled
-                    || st.vpn_active != snap.vpn_active
-                    || st.active_ssid != snap.active_ssid);
+            let recovered = st.net_had_snapshot && !was_connected;
+            let conn_changed = recovered || (was_connected && st.connectivity != snap.connectivity);
+            let iface_changed = recovered
+                || (was_connected
+                    && (st.active_interfaces != snap.active_interfaces
+                        || st.wifi_enabled != snap.wifi_enabled
+                        || st.vpn_active != snap.vpn_active
+                        || st.active_ssid != snap.active_ssid));
             let scan_done = matches!(
                 (st.last_wifi_scan, snap.last_wifi_scan),
                 (Some(prev), Some(next)) if next > prev
@@ -375,6 +408,7 @@ impl LinuxHostBackend {
             if !was_connected || conn_changed || iface_changed {
                 st.net_gen = st.net_gen.saturating_add(1);
             }
+            st.net_had_snapshot = true;
             st.net_connected = true;
             st.connectivity = snap.connectivity;
             st.active_interfaces = snap.active_interfaces;
@@ -415,22 +449,25 @@ impl LinuxHostBackend {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    async fn apply_power_snapshot(&self, snap: host_dbus::LivePowerSnapshot) {
+    #[cfg(any(target_os = "linux", test))]
+    async fn apply_power_snapshot(&self, snap: HostPowerSnapshot) {
         let (power_event, low_batt_event) = {
             let mut st = self.state.lock().await;
             let was_connected = st.power_connected;
-            let changed = was_connected
-                && (st.on_ac != snap.upower.on_ac
-                    || st.battery_percent != snap.upower.battery_percent
-                    || st.battery_state != snap.upower.state
-                    || st.power_profile != snap.power_profile);
+            let recovered = st.power_had_snapshot && !was_connected;
+            let changed = recovered
+                || (was_connected
+                    && (st.on_ac != snap.upower.on_ac
+                        || st.battery_percent != snap.upower.battery_percent
+                        || st.battery_state != snap.upower.state
+                        || st.power_profile != snap.power_profile));
             if !was_connected || changed {
                 st.power_gen = st.power_gen.saturating_add(1);
             }
             let emit_low = snap.upower.low_battery
                 && (!st.low_battery_notified || st.battery_percent != snap.upower.battery_percent);
             st.low_battery_notified = snap.upower.low_battery;
+            st.power_had_snapshot = true;
             st.power_connected = true;
             st.on_ac = snap.upower.on_ac;
             st.battery_percent = snap.upower.battery_percent;
@@ -814,13 +851,16 @@ impl AlanSysHostService {
             let mut rx = shutdown_rx.clone();
             let domain_backend = Arc::clone(&backend);
             let task = tokio::spawn(async move {
+                let mut client_tasks: JoinSet<()> = JoinSet::new();
                 loop {
                     tokio::select! {
-                        _ = rx.changed() => {
-                            if *rx.borrow() {
+                        biased;
+                        changed = rx.changed() => {
+                            if changed.is_err() || *rx.borrow() {
                                 break;
                             }
                         }
+                        Some(_) = client_tasks.join_next(), if !client_tasks.is_empty() => {}
                         accepted = listener.accept() => {
                             let (stream, _) = match accepted {
                                 Ok(conn) => conn,
@@ -831,20 +871,43 @@ impl AlanSysHostService {
                             };
                             // Dedicated `SysDomainFs` per Unix client so concurrent sessions
                             // never collide on `aP` fid namespaces while sharing one backend.
-                            let Some(srv) = HostDomainServers::server_for_domain(
-                                domain,
-                                Arc::clone(&domain_backend),
-                                policy,
-                            ) else {
-                                continue;
+                            let srv: Arc<dyn FileServer> = match domain {
+                                SysDomain::Audio => Arc::new(SysDomainFs::new(
+                                    Arc::new(SysAudioDomain::new(Arc::clone(&domain_backend))),
+                                    policy,
+                                )),
+                                SysDomain::Net => Arc::new(SysDomainFs::new(
+                                    Arc::new(SysNetDomain::new(Arc::clone(&domain_backend))),
+                                    policy,
+                                )),
+                                SysDomain::Power => Arc::new(SysDomainFs::new(
+                                    Arc::new(SysPowerDomain::new(Arc::clone(&domain_backend))),
+                                    policy,
+                                )),
+                                _ => continue,
                             };
-                            tokio::spawn(async move {
+                            let mut client_rx = rx.clone();
+                            client_tasks.spawn(async move {
                                 let (read_half, write_half) = stream.into_split();
-                                let _ = export_file_server(srv, BufReader::new(read_half), write_half).await;
+                                let serve =
+                                    export_file_server(srv, BufReader::new(read_half), write_half);
+                                tokio::select! {
+                                    biased;
+                                    _ = async {
+                                        while !*client_rx.borrow() {
+                                            if client_rx.changed().await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    } => {}
+                                    _ = serve => {}
+                                }
                             });
                         }
                     }
                 }
+                client_tasks.abort_all();
+                while client_tasks.join_next().await.is_some() {}
             });
             accept_tasks.push(task);
         }
@@ -893,35 +956,5 @@ impl Drop for AlanSysHostService {
 }
 
 #[cfg(test)]
-mod unit_tests {
-    use super::*;
-
-    #[test]
-    fn disconnect_helpers_bump_generation_only_on_connected_to_disconnected_transition() {
-        let mut st = LinuxHostState::default();
-        assert_eq!((st.audio_gen, st.net_gen, st.power_gen), (1, 1, 1));
-
-        // Disconnecting when already disconnected must not spuriously bump generations.
-        st.mark_audio_disconnected();
-        st.mark_net_disconnected();
-        st.mark_power_disconnected();
-        assert_eq!((st.audio_gen, st.net_gen, st.power_gen), (1, 1, 1));
-
-        // Connected -> disconnected must clear stale values and bump each generation once.
-        st.audio_connected = true;
-        st.volume_percent = Some(55);
-        st.net_connected = true;
-        st.active_interfaces = vec!["wlan0".into()];
-        st.power_connected = true;
-        st.on_ac = true;
-        st.battery_percent = Some(84);
-
-        st.mark_audio_disconnected();
-        st.mark_net_disconnected();
-        st.mark_power_disconnected();
-        assert_eq!((st.audio_gen, st.net_gen, st.power_gen), (2, 2, 2));
-        assert!(st.volume_percent.is_none());
-        assert!(st.active_interfaces.is_empty());
-        assert!(!st.on_ac && st.battery_percent.is_none());
-    }
-}
+#[path = "host_linux_tests.rs"]
+mod unit_tests;

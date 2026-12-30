@@ -41,11 +41,11 @@ pub use compositor::{
 };
 pub use display::SysDisplayDomain;
 pub use host::{
-    AudioControlCommand, AudioEndpointMeta, AudioNode, AudioStatus, HostDomainServers,
-    MAX_INHIBITOR_REASON_BYTES, MAX_NET_PROFILE_NAME_BYTES, MAX_POWER_INHIBITORS, NetConnectivity,
-    NetControlCommand, NetNode, NetStatus, PowerBatteryState, PowerControlCommand, PowerInhibitor,
-    PowerNode, PowerProfile, PowerStatus, SysAudioDomain, SysHostBackend, SysNetDomain,
-    SysPowerDomain, sanitize_inhibitor_reason, validate_net_profile_name,
+    AudioControlCommand, AudioEndpointMeta, AudioNode, AudioStatus, MAX_INHIBITOR_REASON_BYTES,
+    MAX_NET_PROFILE_NAME_BYTES, MAX_POWER_INHIBITORS, NetConnectivity, NetControlCommand, NetNode,
+    NetStatus, PowerBatteryState, PowerControlCommand, PowerInhibitor, PowerNode, PowerProfile,
+    PowerStatus, SysAudioDomain, SysHostBackend, SysNetDomain, SysPowerDomain,
+    sanitize_inhibitor_reason, validate_net_profile_name,
 };
 #[cfg(unix)]
 pub use host_linux::AlanSysHostService;

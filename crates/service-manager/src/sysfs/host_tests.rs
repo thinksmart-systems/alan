@@ -17,10 +17,10 @@ use tokio::net::{
 use tokio::sync::Mutex;
 
 use super::host::{
-    AudioControlCommand, AudioEndpointMeta, AudioStatus, HostDomainServers,
-    MAX_INHIBITOR_REASON_BYTES, MAX_POWER_INHIBITORS, NetConnectivity, NetControlCommand,
-    NetStatus, PowerBatteryState, PowerControlCommand, PowerInhibitor, PowerProfile, PowerStatus,
-    SysHostBackend, sanitize_inhibitor_reason,
+    AudioControlCommand, AudioEndpointMeta, AudioStatus, MAX_INHIBITOR_REASON_BYTES,
+    MAX_POWER_INHIBITORS, NetConnectivity, NetControlCommand, NetStatus, PowerBatteryState,
+    PowerControlCommand, PowerInhibitor, PowerProfile, PowerStatus, SysAudioDomain, SysHostBackend,
+    SysNetDomain, SysPowerDomain, sanitize_inhibitor_reason,
 };
 #[cfg(unix)]
 use super::host_linux::AlanSysHostService;
@@ -28,6 +28,7 @@ use super::host_linux::{
     extract_nm_profile_identity_from_strings, map_nm_connectivity, map_upower_device_state,
     parse_nm_ssid_bytes, parse_upower_snapshot, parse_wpctl_get_volume, parse_wpctl_status,
 };
+use super::server::SysDomainFs;
 use super::tests::{ap_read_all, ap_write_ctl};
 use super::{SysDomain, SysEvent, SysEventLog, SysMountPolicy};
 
@@ -398,31 +399,51 @@ impl SysHostBackend for MockHostBackend {
     }
 }
 
+struct TestHostServers {
+    audio: Arc<dyn FileServer>,
+    net: Arc<dyn FileServer>,
+    power: Arc<dyn FileServer>,
+}
+
+impl TestHostServers {
+    fn build(backend: Arc<MockHostBackend>, policy: SysMountPolicy) -> Self {
+        Self {
+            audio: Arc::new(SysDomainFs::new(
+                Arc::new(SysAudioDomain::new(Arc::clone(&backend))),
+                policy,
+            )),
+            net: Arc::new(SysDomainFs::new(
+                Arc::new(SysNetDomain::new(Arc::clone(&backend))),
+                policy,
+            )),
+            power: Arc::new(SysDomainFs::new(
+                Arc::new(SysPowerDomain::new(backend)),
+                policy,
+            )),
+        }
+    }
+}
+
 #[tokio::test]
 async fn ro_and_unprivileged_host_mounts_fail_closed_at_ap_boundary() {
     let backend = Arc::new(MockHostBackend::new());
-    let ro = HostDomainServers::build(Arc::clone(&backend), SysMountPolicy::read_only());
+    let ro = TestHostServers::build(Arc::clone(&backend), SysMountPolicy::read_only());
 
     // `:ro` mounts MUST reject `ctl` at `open` with `ErrorCode::NoAccess` across all 3 host domains.
-    assert_eq!(
-        ap_write_ctl(ro.audio.as_ref(), &["ctl"], "mute").await,
-        Err(ErrorCode::NoAccess)
-    );
-    assert_eq!(
-        ap_write_ctl(ro.net.as_ref(), &["ctl"], "wifi off").await,
-        Err(ErrorCode::NoAccess)
-    );
-    assert_eq!(
-        ap_write_ctl(ro.power.as_ref(), &["ctl"], "profile balanced").await,
-        Err(ErrorCode::NoAccess)
-    );
-    assert_eq!(
-        ap_write_ctl(ro.power.as_ref(), &["ctl"], "lock").await,
-        Err(ErrorCode::NoAccess)
-    );
+    for (srv, cmd) in [
+        (ro.audio.as_ref(), "mute"),
+        (ro.net.as_ref(), "wifi off"),
+        (ro.power.as_ref(), "profile balanced"),
+        (ro.power.as_ref(), "lock"),
+    ] {
+        assert_eq!(
+            ap_write_ctl(srv, &["ctl"], cmd).await,
+            Err(ErrorCode::NoAccess)
+        );
+    }
 
     // Non-privileged `:rw` mount allows standard verbs but MUST reject `lock` and `suspend`.
-    let rw = HostDomainServers::build(Arc::clone(&backend), SysMountPolicy::read_write());
+    let rw = TestHostServers::build(Arc::clone(&backend), SysMountPolicy::read_write());
     for verb in ["lock", "suspend"] {
         assert_eq!(
             ap_write_ctl(rw.power.as_ref(), &["ctl"], verb).await,
@@ -439,7 +460,7 @@ async fn ro_and_unprivileged_host_mounts_fail_closed_at_ap_boundary() {
     assert_eq!(backend.state.lock().await.suspend_calls, 0);
 
     // Privileged shell mount authorizes `lock` and `suspend`.
-    let shell = HostDomainServers::build(Arc::clone(&backend), SysMountPolicy::privileged_shell());
+    let shell = TestHostServers::build(Arc::clone(&backend), SysMountPolicy::privileged_shell());
     for verb in ["lock", "suspend"] {
         assert_eq!(
             ap_write_ctl(shell.power.as_ref(), &["ctl"], verb).await,
@@ -453,7 +474,7 @@ async fn ro_and_unprivileged_host_mounts_fail_closed_at_ap_boundary() {
 #[tokio::test]
 async fn power_inhibitor_lifecycle_sanitization_and_cap_enforced() {
     let backend = Arc::new(MockHostBackend::new());
-    let rw = HostDomainServers::build(Arc::clone(&backend), SysMountPolicy::read_write());
+    let rw = TestHostServers::build(Arc::clone(&backend), SysMountPolicy::read_write());
 
     // Sanitization & bounds validation.
     assert_eq!(
@@ -950,51 +971,4 @@ fn upower_snapshot_maps_laptop_battery_low_battery_and_ac_only_desktop() {
     assert_eq!(map_upower_device_state(1), PowerBatteryState::Charging);
     assert_eq!(map_upower_device_state(4), PowerBatteryState::FullyCharged);
     assert_eq!(map_upower_device_state(99), PowerBatteryState::Unknown);
-}
-
-#[cfg(not(target_os = "linux"))]
-#[tokio::test]
-async fn non_linux_host_backend_fails_closed_with_unsupported() {
-    use super::host_linux::{LinuxHostBackend, LinuxHostConfig};
-
-    let backend = Arc::new(LinuxHostBackend::new(LinuxHostConfig::default()));
-    assert_eq!(backend.refresh_all().await, Err(ErrorCode::Unsupported));
-    assert_eq!(
-        backend.audio_ctl(AudioControlCommand::Mute).await,
-        Err(ErrorCode::Unsupported)
-    );
-    assert_eq!(
-        backend
-            .net_ctl(NetControlCommand::Wifi { enabled: false })
-            .await,
-        Err(ErrorCode::Unsupported)
-    );
-    assert_eq!(
-        backend
-            .power_ctl(PowerControlCommand::SetProfile(PowerProfile::Balanced))
-            .await,
-        Err(ErrorCode::Unsupported)
-    );
-
-    let (a, n, p) = (
-        backend.audio_status().await,
-        backend.net_status().await,
-        backend.power_status().await,
-    );
-    assert!(
-        !a.unwrap_or_else(|e| panic!("audio: {e:?}"))
-            .backend_connected
-    );
-    assert!(!n.unwrap_or_else(|e| panic!("net: {e:?}")).backend_connected);
-    assert!(
-        !p.unwrap_or_else(|e| panic!("power: {e:?}"))
-            .backend_connected
-    );
-
-    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    let handle = backend.spawn_event_observer(stop_rx, Duration::from_millis(50));
-    let _ = stop_tx.send(true);
-    handle
-        .await
-        .unwrap_or_else(|e| panic!("observer join: {e}"));
 }
