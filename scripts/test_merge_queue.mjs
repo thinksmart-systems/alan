@@ -432,10 +432,11 @@ test('core change (crates/kernel/...) automatically isolates as solo batch even 
   );
 });
 
-test('default Layer B gate runs quality, verify-changed, diff-mutants, e2e, and core-only abba-bench fail-closed', (t) => {
+test('default Layer B gate runs quality, verify-changed, diff-mutants, e2e, and default core smoke_test ABBA workload fail-closed', (t) => {
   const fx = createRepoFixture(t);
   const stageLog = path.join(fx.base, 'layer-b-stages.jsonl');
-  const baseAfterStubs = installLayerBStubsOnMain(fx.work, stageLog);
+  const fakeCargoDir = path.join(fx.base, 'fake-cargo-bin');
+  const baseAfterStubs = installLayerBStubsOnMain(fx.work, stageLog, { fakeCargoDir });
 
   const ncSha = createBranchCommit(fx.work, 'feat/lb-nc', { 'docs/lb.md': 'nc\n' }, 'non-core');
   const coreSha = createBranchCommit(
@@ -444,29 +445,22 @@ test('default Layer B gate runs quality, verify-changed, diff-mutants, e2e, and 
     { 'crates/kernel/src/lb.rs': 'pub fn lb() {}\n' },
     'core',
   );
-  enqueueItem({
-    repo: fx.work,
-    stateDir: fx.stateDir,
-    branch: 'feat/lb-nc',
-    receiptPath: writeReceipt(fx.receiptsDir, 'lb-nc', ncSha, baseAfterStubs),
-  });
-  enqueueItem({
-    repo: fx.work,
-    stateDir: fx.stateDir,
-    branch: 'feat/lb-core',
-    receiptPath: writeReceipt(fx.receiptsDir, 'lb-core', coreSha, baseAfterStubs),
-  });
+  enqueueItem({ repo: fx.work, stateDir: fx.stateDir, branch: 'feat/lb-nc', receiptPath: writeReceipt(fx.receiptsDir, 'lb-nc', ncSha, baseAfterStubs) });
+  enqueueItem({ repo: fx.work, stateDir: fx.stateDir, branch: 'feat/lb-core', receiptPath: writeReceipt(fx.receiptsDir, 'lb-core', coreSha, baseAfterStubs) });
 
   const saved = {
+    path: process.env.PATH,
     base: process.env.ALAN_MQ_ABBA_BASE_CMD,
     head: process.env.ALAN_MQ_ABBA_HEAD_CMD,
     failAbba: process.env.TEST_FAIL_ABBA,
     failMutants: process.env.TEST_FAIL_MUTANTS,
   };
-  process.env.ALAN_MQ_ABBA_BASE_CMD = 'true';
-  process.env.ALAN_MQ_ABBA_HEAD_CMD = 'true';
+  // Do NOT override ALAN_MQ_ABBA_BASE_CMD / HEAD_CMD so the real default core smoke_test ABBA path runs!
+  delete process.env.ALAN_MQ_ABBA_BASE_CMD;
+  delete process.env.ALAN_MQ_ABBA_HEAD_CMD;
+  process.env.PATH = `${fakeCargoDir}${path.delimiter}${saved.path}`;
   try {
-    // 1. Non-core runs stages 1-3 (no abba-bench); core runs all 4 stages and bounces when abba-bench fails.
+    // 1. Non-core runs stages 1-3 (no abba-bench); core builds base+head alan::smoke_test binaries and fails closed when abba-bench fails.
     process.env.TEST_FAIL_ABBA = '1';
     const res = drainQueue({ repo: fx.work, stateDir: fx.stateDir });
     assert.deepEqual(res.landed.map((i) => i.branch), ['feat/lb-nc']);
@@ -475,7 +469,19 @@ test('default Layer B gate runs quality, verify-changed, diff-mutants, e2e, and 
 
     const entries = fs.readFileSync(stageLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
     assert.deepEqual(entries.slice(0, 4).map((e) => e.stage), ['quality', 'verify-changed', 'diff-mutants', 'golden-e2e']);
-    assert.deepEqual(entries.slice(4).map((e) => e.stage), ['quality', 'verify-changed', 'diff-mutants', 'golden-e2e', 'abba-bench']);
+    assert.deepEqual(entries.slice(4).map((e) => e.stage), ['quality', 'verify-changed', 'diff-mutants', 'golden-e2e', 'cargo', 'cargo', 'abba-bench']);
+    const cargoBuilds = entries.filter((e) => e.stage === 'cargo');
+    for (const c of cargoBuilds) {
+      assert.ok(c.argv.includes('--no-run') && c.argv.includes('smoke_test'), `expected smoke_test build, got ${c.argv}`);
+    }
+    const abbaEntry = entries.find((e) => e.stage === 'abba-bench');
+    const baseCmdArg = abbaEntry.argv[abbaEntry.argv.indexOf('--base-cmd') + 1];
+    const headCmdArg = abbaEntry.argv[abbaEntry.argv.indexOf('--head-cmd') + 1];
+    assert.match(baseCmdArg, /alan-core-bench-base".*--test-threads=1 --quiet/);
+    assert.match(headCmdArg, /alan-core-bench-head".*--test-threads=1 --quiet/);
+    assert.doesNotMatch(baseCmdArg, /--version/);
+    // Baseline ABBA worktree must be cleaned up.
+    assert.equal(git(fx.work, 'worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('worktree ')).length, 1);
 
     // 2. Surviving mutant in diff-mutants fails closed before golden-e2e/push.
     delete process.env.TEST_FAIL_ABBA;
@@ -483,17 +489,13 @@ test('default Layer B gate runs quality, verify-changed, diff-mutants, e2e, and 
     git(fx.work, 'fetch', '-q', 'origin', 'main');
     const mainNow = git(fx.bare, 'rev-parse', 'refs/heads/main');
     const mutSha = createBranchCommit(fx.work, 'feat/lb-mut', { 'docs/mut.md': 'm\n' }, 'mutant test');
-    enqueueItem({
-      repo: fx.work,
-      stateDir: fx.stateDir,
-      branch: 'feat/lb-mut',
-      receiptPath: writeReceipt(fx.receiptsDir, 'lb-mut', mutSha, mainNow),
-    });
+    enqueueItem({ repo: fx.work, stateDir: fx.stateDir, branch: 'feat/lb-mut', receiptPath: writeReceipt(fx.receiptsDir, 'lb-mut', mutSha, mainNow) });
     const mutRes = drainQueue({ repo: fx.work, stateDir: fx.stateDir });
     assert.deepEqual(mutRes.bounced.map((i) => [i.branch, i.bounce_reason]), [['feat/lb-mut', 'gate_failed']]);
     assert.match(mutRes.bounced[0].failure_summary, /diff-mutants/);
     assert.equal(git(fx.bare, 'rev-parse', 'refs/heads/main'), mainNow);
   } finally {
+    process.env.PATH = saved.path;
     for (const [k, v] of [
       ['ALAN_MQ_ABBA_BASE_CMD', saved.base],
       ['ALAN_MQ_ABBA_HEAD_CMD', saved.head],
@@ -659,6 +661,37 @@ test('queued descendant followed by ancestor never marks ancestor landed before 
     git(fx2.bare, 'ls-tree', '-r', '--name-only', head2).split('\n').includes('POISON.marker'),
     false,
   );
+
+  // Case 3: main contains a patch-equivalent commit followed by its revert; a distinct equivalent
+  // queued commit MUST still replay against current main, run the gate, and restore the file!
+  const fx3 = createRepoFixture(t);
+  git(fx3.work, 'checkout', '-q', 'main');
+  writeFileRel(fx3.work, 'docs/reverted.md', 'restored content\n');
+  git(fx3.work, 'add', 'docs/reverted.md');
+  git(fx3.work, 'commit', '-qm', 'add reverted.md on main');
+  const addedOnMain = git(fx3.work, 'rev-parse', 'HEAD');
+  git(fx3.work, 'revert', '--no-edit', addedOnMain);
+  git(fx3.work, 'push', '-q', 'origin', 'main');
+  const mainAfterRevert = git(fx3.work, 'rev-parse', 'HEAD');
+
+  const readdSha = createBranchCommit(
+    fx3.work,
+    'feat/readd-after-revert',
+    { 'docs/reverted.md': 'restored content\n' },
+    're-add reverted.md',
+    fx3.initialMainSha,
+  );
+  enqueueItem({
+    repo: fx3.work,
+    stateDir: fx3.stateDir,
+    branch: 'feat/readd-after-revert',
+    receiptPath: writeReceipt(fx3.receiptsDir, 'readd', readdSha, fx3.initialMainSha),
+  });
+  const revertRes = drainQueue({ repo: fx3.work, stateDir: fx3.stateDir, gateCmd: 'true' });
+  assert.equal(revertRes.gate_runs, 1);
+  assert.deepEqual(revertRes.landed.map((i) => i.branch), ['feat/readd-after-revert']);
+  const head3 = git(fx3.bare, 'rev-parse', 'refs/heads/main');
+  assert.equal(git(fx3.bare, 'show', `${head3}:docs/reverted.md`), 'restored content');
 });
 
 test('merge conflict bounces only conflicting item and lands clean items (and avoids false conflict bounces)', (t) => {

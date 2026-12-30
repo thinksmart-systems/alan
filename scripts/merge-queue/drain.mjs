@@ -45,15 +45,9 @@ export function selectNextBatch(queuedItems) {
   return batch;
 }
 
-function resolveUnappliedCommits(repoRoot, baseSha, item) {
+function resolveNonAncestorCommits(repoRoot, baseSha, item) {
   if (isAncestor(repoRoot, item.sha, baseSha)) return [];
-  const revList = runGit(repoRoot, [
-    'rev-list',
-    '--reverse',
-    '--cherry-pick',
-    '--right-only',
-    `${baseSha}...${item.sha}`,
-  ]);
+  const revList = runGit(repoRoot, ['rev-list', '--reverse', `${baseSha}..${item.sha}`]);
   return revList.stdout
     .split('\n')
     .map((line) => line.trim())
@@ -119,27 +113,27 @@ function applySingleItemLinearly(repoRoot, worktreeDir, remoteBaseSha, currentHe
     };
   }
 
-  // Only classify as already landed when already present on the fetched remote base,
-  // never when merely subsumed by an unpushed earlier item in the same tentative batch.
-  const unappliedAgainstRemote = resolveUnappliedCommits(repoRoot, remoteBaseSha, item);
-  if (unappliedAgainstRemote.length === 0) {
+  // Replay all non-ancestor commits against the actual current tree rather than dropping
+  // historical patch-id matches (which would falsely skip commits whose main-side copy was reverted).
+  const nonAncestorRemote = resolveNonAncestorCommits(repoRoot, remoteBaseSha, item);
+  if (nonAncestorRemote.length === 0) {
     return { status: 'already_on_main', headSha: remoteBaseSha };
   }
 
-  const coverage = verifyCommitsCoveredByReceipt(repoRoot, item, unappliedAgainstRemote);
+  const coverage = verifyCommitsCoveredByReceipt(repoRoot, item, nonAncestorRemote);
   if (!coverage.ok) {
     return { status: 'conflict', reason: coverage.reason, summary: coverage.summary };
   }
 
-  const commits = resolveUnappliedCommits(repoRoot, currentHead, item);
+  const commits = resolveNonAncestorCommits(repoRoot, currentHead, item);
   if (commits.length === 0) {
-    // Subsumed by an earlier tentative item in this batch (e.g. descendant followed by ancestor).
-    // Keep it attached to the containing batch so it is marked landed ONLY if the batch pushes,
-    // and bisected independently if the batch fails!
+    // Ancestor of an earlier tentative item in this batch (e.g. descendant followed by ancestor).
+    // Keep attached to the batch so it is marked landed ONLY after push succeeds.
     return { status: 'subsumed_by_batch', headSha: currentHead };
   }
 
   let head = currentHead;
+  let appliedCount = 0;
   const cfgArgs = gitCommitterArgs(worktreeDir);
 
   for (const commitSha of commits) {
@@ -156,6 +150,7 @@ function applySingleItemLinearly(repoRoot, worktreeDir, remoteBaseSha, currentHe
     if (parents[0] === head) {
       runGit(worktreeDir, ['reset', '--hard', commitSha]);
       head = commitSha;
+      appliedCount += 1;
       continue;
     }
 
@@ -164,6 +159,7 @@ function applySingleItemLinearly(repoRoot, worktreeDir, remoteBaseSha, currentHe
     });
     if (pick.ok) {
       head = gitOut(worktreeDir, ['rev-parse', 'HEAD']);
+      appliedCount += 1;
       continue;
     }
 
@@ -191,6 +187,12 @@ function applySingleItemLinearly(repoRoot, worktreeDir, remoteBaseSha, currentHe
 
     resetWorktreeClean(worktreeDir, currentHead);
     return { status: 'conflict', reason: 'merge_conflict', summary: conflictDetail };
+  }
+
+  if (appliedCount === 0) {
+    return currentHead === remoteBaseSha
+      ? { status: 'already_on_main', headSha: remoteBaseSha }
+      : { status: 'subsumed_by_batch', headSha: currentHead };
   }
 
   return { status: 'applied', headSha: head };
@@ -248,7 +250,7 @@ function classifyItemAgainstBase(repoRoot, baseSha, item) {
     { allowFail: true },
   );
   if (!existsRes.ok) return item.classification;
-  const commits = resolveUnappliedCommits(repoRoot, baseSha, item);
+  const commits = resolveNonAncestorCommits(repoRoot, baseSha, item);
   if (commits.length === 0) return item.classification;
   const files = [];
   for (const commitSha of commits) {

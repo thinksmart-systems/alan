@@ -11,6 +11,10 @@ import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { cleanGitEnv, runGit } from './git.mjs';
 
+export const DEFAULT_CORE_ABBA_PACKAGE = 'alan';
+export const DEFAULT_CORE_ABBA_TEST_TARGET = 'smoke_test';
+export const DEFAULT_CORE_ABBA_WORKLOAD_ARGS = '--test-threads=1 --quiet';
+
 function runStage(label, cmd, args, { cwd, env }) {
   const start = performance.now();
   console.log(`==> [layer-b] ${label}`);
@@ -35,18 +39,21 @@ function runStage(label, cmd, args, { cwd, env }) {
   return result.stdout ?? '';
 }
 
-function buildAlanBinaryTo(worktreeDir, targetDir, destPath, env) {
+function buildCoreWorkloadBinaryTo(worktreeDir, targetDir, destPath, env) {
+  const pkg = env.ALAN_MQ_ABBA_PACKAGE?.trim() || DEFAULT_CORE_ABBA_PACKAGE;
+  const testTarget = env.ALAN_MQ_ABBA_TEST_TARGET?.trim() || DEFAULT_CORE_ABBA_TEST_TARGET;
   const res = spawnSync(
     'cargo',
     [
-      'build',
+      'test',
+      '--no-run',
       '--manifest-path',
       path.join(worktreeDir, 'Cargo.toml'),
       '--locked',
       '-p',
-      'alan',
-      '--bin',
-      'alan',
+      pkg,
+      '--test',
+      testTarget,
       '--target-dir',
       targetDir,
       '--message-format=json-render-diagnostics',
@@ -58,10 +65,10 @@ function buildAlanBinaryTo(worktreeDir, targetDir, destPath, env) {
       maxBuffer: 64 * 1024 ** 2,
     },
   );
-  if (res.error) throw new Error(`cargo build alan failed to start: ${res.error.message}`);
+  if (res.error) throw new Error(`cargo test --no-run ${pkg}::${testTarget} failed to start: ${res.error.message}`);
   if (res.status !== 0) {
     const detail = [res.stderr, res.stdout].filter(Boolean).join('\n').trim();
-    throw new Error(`cargo build alan failed (exit ${res.status}):\n${detail}`);
+    throw new Error(`cargo test --no-run ${pkg}::${testTarget} failed (exit ${res.status}):\n${detail}`);
   }
 
   let exePath = null;
@@ -71,9 +78,8 @@ function buildAlanBinaryTo(worktreeDir, targetDir, destPath, env) {
       const msg = JSON.parse(line);
       if (
         msg.reason === 'compiler-artifact' &&
-        msg.target?.name === 'alan' &&
-        Array.isArray(msg.target?.kind) &&
-        msg.target.kind.includes('bin') &&
+        msg.target?.name === testTarget &&
+        msg.profile?.test === true &&
         typeof msg.executable === 'string'
       ) {
         exePath = msg.executable;
@@ -83,7 +89,9 @@ function buildAlanBinaryTo(worktreeDir, targetDir, destPath, env) {
     }
   }
   if (!exePath || !fs.existsSync(exePath)) {
-    throw new Error(`cargo build did not report an existing alan executable for ${worktreeDir}`);
+    throw new Error(
+      `cargo test --no-run did not report an existing ${pkg}::${testTarget} executable for ${worktreeDir}`,
+    );
   }
   fs.mkdirSync(path.dirname(destPath), { recursive: true });
   fs.copyFileSync(exePath, destPath);
@@ -127,9 +135,19 @@ function runCoreAbbaStage({ cwd, env, baseSha, targetDir }) {
     runGit(cwd, ['worktree', 'add', '--detach', baseWorktree, baseSha]);
     baseWtCreated = true;
 
-    const baseBin = buildAlanBinaryTo(baseWorktree, targetDir, path.join(tmpRoot, 'bin', 'alan-base'), env);
-    const headBin = buildAlanBinaryTo(cwd, targetDir, path.join(tmpRoot, 'bin', 'alan-head'), env);
-    const workloadArgs = (env.ALAN_MQ_ABBA_WORKLOAD_ARGS || '--version').trim();
+    const baseBin = buildCoreWorkloadBinaryTo(
+      baseWorktree,
+      targetDir,
+      path.join(tmpRoot, 'bin', 'alan-core-bench-base'),
+      env,
+    );
+    const headBin = buildCoreWorkloadBinaryTo(
+      cwd,
+      targetDir,
+      path.join(tmpRoot, 'bin', 'alan-core-bench-head'),
+      env,
+    );
+    const workloadArgs = (env.ALAN_MQ_ABBA_WORKLOAD_ARGS || DEFAULT_CORE_ABBA_WORKLOAD_ARGS).trim();
     const baseCmd = `${JSON.stringify(baseBin)} ${workloadArgs}`;
     const headCmd = `${JSON.stringify(headBin)} ${workloadArgs}`;
 

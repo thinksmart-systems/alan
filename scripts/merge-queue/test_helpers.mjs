@@ -115,12 +115,13 @@ export function installPushRecorderHook(bare, logFile) {
   );
 }
 
-export function installLayerBStubsOnMain(work, stageLog) {
+export function installLayerBStubsOnMain(work, stageLog, { fakeCargoDir } = {}) {
   const logStub = (name, failEnv = null) =>
     `#!/usr/bin/env node\nimport fs from 'node:fs';\n` +
     `fs.appendFileSync(${JSON.stringify(stageLog)}, JSON.stringify({ stage: ${JSON.stringify(name)}, argv: process.argv.slice(2), base: process.env.ALAN_MQ_BASE_SHA, candidate: process.env.ALAN_MQ_CANDIDATE_SHA, isCore: process.env.ALAN_MQ_IS_CORE }) + '\\n');\n` +
     (failEnv ? `if (process.env.${failEnv} === '1') { console.error('${name} forced fail'); process.exit(1); }\n` : '');
   git(work, 'checkout', '-q', 'main');
+  writeFileRel(work, 'Cargo.toml', '[package]\nname = "alan"\nversion = "0.1.0"\n');
   writeFileRel(
     work,
     'scripts/check-quality.sh',
@@ -134,5 +135,32 @@ export function installLayerBStubsOnMain(work, stageLog) {
   git(work, 'add', '.');
   git(work, 'commit', '-qm', 'add layer-b gate stubs');
   git(work, 'push', '-q', 'origin', 'main');
+
+  if (fakeCargoDir) {
+    fs.mkdirSync(fakeCargoDir, { recursive: true });
+    const fakeCargo = path.join(fakeCargoDir, 'cargo');
+    fs.writeFileSync(
+      fakeCargo,
+      `#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+const args = process.argv.slice(2);
+if (args[0] === 'metadata') {
+  console.log(JSON.stringify({ target_directory: path.join(process.cwd(), 'target') }));
+  process.exit(0);
+}
+fs.appendFileSync(${JSON.stringify(stageLog)}, JSON.stringify({ stage: 'cargo', argv: args }) + '\\n');
+const tIdx = args.indexOf('--target-dir');
+const targetDir = tIdx >= 0 ? args[tIdx + 1] : path.join(process.cwd(), 'target');
+const testIdx = args.indexOf('--test');
+const targetName = testIdx >= 0 ? args[testIdx + 1] : 'smoke_test';
+const exe = path.join(targetDir, 'debug', 'deps', targetName + '-fake');
+fs.mkdirSync(path.dirname(exe), { recursive: true });
+fs.writeFileSync(exe, '#!/bin/sh\\nexit 0\\n', { mode: 0o755 });
+console.log(JSON.stringify({ reason: 'compiler-artifact', target: { name: targetName, kind: ['test'] }, profile: { test: true }, executable: exe }));
+`,
+      { mode: 0o755 },
+    );
+  }
   return git(work, 'rev-parse', 'HEAD');
 }
