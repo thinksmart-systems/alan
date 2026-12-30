@@ -9,6 +9,8 @@
 - [x] 1.3a Verify independent definitions, recursive reuse, Agent proposals and a post-build blind evaluation in [Phase 3.5](../archive/2026-12-30-compose-personal-methods/verification.md).
 - [x] 1.4 Verify [Extend](../archive/2026-12-31-extend-personal-methods/verification.md) through Rust with compatibility, candidate rejection, confinement, retention and reuse as a scoped command.
 
+- [ ] 1.4a Qualify [programmable commands](../unify-programmable-commands/tasks.md) and record independent blind results.
+
 ## 2. Qualification
 
 - [ ] 2.1 Link five supervised runs and independent review corrections. Keep daily-use scoring separate.
