@@ -339,6 +339,11 @@ impl Program {
         digest(("alan-method/1", self))
     }
 
+    pub(crate) fn entry_revision(&self) -> Result<Value> {
+        let mut catalog = BTreeMap::new();
+        self.resolve(&self.run, &mut vec![], &mut catalog)?;
+        Ok(catalog[&self.run]["revision"].clone())
+    }
     pub fn check(&self) -> Result<BTreeMap<String, Value>> {
         self.revision()?;
         if self.definitions.len() > 64 || self.examples.len() > 32 {

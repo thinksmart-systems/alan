@@ -290,9 +290,24 @@ fn personal_methods_preview_in_place_follow_or_pin_and_undo_after_reopen() {
 
 #[test]
 fn personal_methods_keep_search_matches_when_reviewing_an_answer() {
-    let dir = std::env::temp_dir().join(format!("alan-search-reply-{}", std::process::id()));
-    std::fs::create_dir(&dir).unwrap();
-    let path = dir.join("methods.json");
+    search_change(
+        serde_json::json!({"run":"any","definitions":{"any":{"input":"list","output":"bool","body":{"gt":["count",{"value":0}]}}}}),
+        "1 → true",
+    );
+}
+
+#[test]
+fn personal_methods_can_save_only_an_example_and_undo_without_requiring_unrelated_work() {
+    search_change(
+        serde_json::json!({"run":"size","definitions":{"size":{"input":"list","output":"int","body":"count"}},
+            "examples":[{"run":"size","input":[1,2],"want":2}]}),
+        "Examples changed",
+    );
+}
+
+fn search_change(proposed: serde_json::Value, expected: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("methods.json");
     let mut lib = crate::method::uses::Library::default();
     let program = serde_json::json!({"run":"size","definitions":{"size":{"input":"list","output":"int","body":"count"}}});
     lib.bind(
@@ -301,6 +316,10 @@ fn personal_methods_keep_search_matches_when_reviewing_an_answer() {
         false,
     )
     .unwrap();
+    let old = lib.resolve(personal::SEARCH).unwrap();
+    // Shares the library, but its project has no usable observations.
+    lib.command(old.clone(), Some("Beta".into())).unwrap();
+    let change: crate::method::program::Program = serde_json::from_value(proposed.clone()).unwrap();
     let book = Book::open(Some(path.clone())).methods(Some(lib)).unwrap();
     let (mut h, (s, panel)) = AgentCoreHarness::mount_with(move || {
         let s = Store::new();
@@ -328,7 +347,6 @@ fn personal_methods_keep_search_matches_when_reviewing_an_answer() {
         let payload=s.composer_chips.with(|c|c.compose_payload(&crate::canvas::live_scope_key(s),"Any matches?"));
         assert!(payload.contains("Alpha")&&!payload.contains("Beta"));
         let input=serde_json::json!({"kind":"message","role":"user","content":payload,"submission_id":"a"});
-        let proposed=serde_json::json!({"run":"any","definitions":{"any":{"input":"list","output":"bool","body":{"gt":["count",{"value":0}]}}}});
         let reply=serde_json::json!({"kind":"message","role":"assistant","content":proposed.to_string(),"submission_id":"a","final_response":true});
         let tape=crate::model::parse_tape(format!("{input}\n{reply}").as_bytes(),2);
         s.instances.update(|l|l[0].snap.messages=tape);
@@ -339,20 +357,29 @@ fn personal_methods_keep_search_matches_when_reviewing_an_answer() {
     click(&mut h, "Try in Quick Open");
     let text = crate::desktop::product_gate::panel_text(&mut h, panel);
     assert!(
-        text.contains("1 → true") && text.contains("Search · release"),
+        text.contains(expected) && text.contains("Search · release"),
         "{text}"
     );
-    click(&mut h, "Apply changes");
+    let reopen = || Book::open(Some(path.clone()));
     assert_eq!(
-        Book::open(Some(path))
-            .rules
-            .library
-            .resolve(personal::SEARCH)
-            .unwrap()
-            .run,
-        "any"
+        reopen().rules.library.resolve(personal::SEARCH).unwrap(),
+        old
     );
-    std::fs::remove_dir_all(dir).unwrap();
+    click(&mut h, "Apply changes");
+    let book = reopen();
+    let saved = book.rules.library.resolve(personal::SEARCH).unwrap();
+    assert_eq!(saved.run, change.run);
+    assert!(saved.retains(&change));
+    h.with_agent(move |_| {
+        s.desktop.monitor_rules.set(book);
+        s.palette_open.set(true);
+        palette::run(s, &Command::PersonalMethods);
+    });
+    click(&mut h, "Undo last change");
+    assert_eq!(
+        reopen().rules.library.resolve(personal::SEARCH).unwrap(),
+        old
+    );
 }
 
 #[test]
@@ -513,4 +540,195 @@ fn rust_methods_survive_restart_hold_their_revision_and_revoke_all_dependent_use
             search
         );
     });
+}
+
+#[test]
+fn personal_methods_commands_reopen_the_exact_project_and_undo_scope_changes() {
+    use crate::desktop::product_gate::panel_text;
+    use nsh_core::element::element_ref;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("methods.json");
+    let book = Book::open(Some(path.clone()));
+    let (mut h, (s, panel)) = AgentCoreHarness::mount_with(move || {
+        let s = Store::new();
+        s.desktop.monitor_rules.set(book);
+        s.instances.set(vec![
+            work("Alpha", "audit", "failed"),
+            work("Beta", "build", "unknown"),
+        ]);
+        s.focus.set(Some("Alpha".into()));
+        s.palette_open.set(true);
+        s.draft.set("keep".into());
+        let panel = element_ref();
+        (palette::render(s).element_ref(&panel), (s, panel))
+    });
+    let click = |h: &mut AgentCoreHarness, label: &str| {
+        h.core_mut().remount();
+        press_text(h, label, 0, 1);
+    };
+    h.core_mut().host_event("inspect", &serde_json::Value::Null);
+    h.with_agent(move |_| {
+        s.instances.update(|l| l[1].snap.census_complete = false);
+        palette::run(s, &Command::PersonalMethods);
+    });
+    click(&mut h, "Try command · Alpha");
+    click(&mut h, "Apply changes");
+    let reopen = |h: &mut AgentCoreHarness| {
+        let b = Book::open(Some(path.clone()));
+        assert!(b.rules.library.resolve(personal::MONITOR).is_none());
+        assert!(b.rules.library.resolve(personal::SEARCH).is_none());
+        h.with_agent(move |_| {
+            s.desktop.monitor_rules.set(b);
+            s.palette_open.set(true);
+            let matches = palette::filter(palette::items(s), "Run check");
+            let [item] = matches.as_slice() else {
+                panic!("missing command")
+            };
+            palette::run(s, &item.command);
+        });
+        panel_text(h, panel)
+    };
+    let local = reopen(&mut h);
+    assert!(
+        local.contains("Alpha") && !local.contains("Beta") && local.contains("[false]"),
+        "{local}"
+    );
+    click(&mut h, "Edit method…");
+    click(&mut h, "Try command · all projects");
+    assert!(panel_text(&mut h, panel).contains("Need live work"));
+    click(&mut h, "Close");
+    h.with_agent(move |_| {
+        s.instances.update(|l| {
+            l[1].snap.census_complete = true;
+            l[1].snap.observed = None;
+        });
+        s.focus.set(Some("Beta".into()));
+    });
+    assert_eq!(reopen(&mut h), local);
+    click(&mut h, "Close");
+    h.with_agent(move |_| s.instances.update(|l| l[0].snap.census_complete = false));
+    assert!(reopen(&mut h).contains("unavailable"));
+    click(&mut h, "Close");
+    h.with_agent(move |_| {
+        s.instances.set(vec![
+            work("Alpha", "audit", "failed"),
+            work("Beta", "build", "unknown"),
+        ]);
+        s.focus.set(Some("Alpha".into()));
+    });
+    assert_eq!(reopen(&mut h), local);
+    click(&mut h, "Edit method…");
+    click(&mut h, "Try command · all projects");
+    click(&mut h, "Apply changes");
+    let all = reopen(&mut h);
+    assert!(
+        all.contains("Alpha")
+            && all.contains("Beta")
+            && (all.contains("[true,false]") || all.contains("[false,true]")),
+        "{all}"
+    );
+    click(&mut h, "Edit method…");
+    click(&mut h, "Undo last change");
+    assert_eq!(reopen(&mut h), local);
+    click(&mut h, "Edit method…");
+    click(&mut h, "Remove command");
+    h.with_agent(move |_| {
+        assert!(
+            palette::items(s)
+                .iter()
+                .all(|i| !matches!(i.command, Command::RunMethod(..)))
+        );
+        assert_eq!(s.draft.get(), "keep");
+        assert_eq!(s.focus.get().as_deref(), Some("Alpha"));
+    });
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires an accepted synthetic proposal from the Extend harness and sandboxed rustc"]
+fn desktop_admits_a_tested_rust_reply_only_after_review_and_can_undo() {
+    use crate::desktop::product_gate::panel_text;
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let program = std::fs::read_to_string(
+        std::env::var_os("ALAN_TEST_METHOD_REPLY").expect("pass --proposal to extend_methods.mjs"),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book");
+    let book = Book::open(Some(path.clone()));
+    let (mut h, (s, panel)) = AgentCoreHarness::mount_with(move || {
+        let s = Store::new();
+        s.desktop.monitor_rules.set(book);
+        s.instances.set(vec![
+            work("Alpha", "audit", "failed"),
+            work("Beta", "build", "unknown"),
+        ]);
+        s.focus.set(Some("Alpha".into()));
+        s.palette_open.set(true);
+        let panel = element_ref();
+        let reply = dynamic(move || {
+            let last = s
+                .with_focused(|i| i.snap.messages.last().cloned())
+                .flatten();
+            last.as_ref()
+                .and_then(|m| personal::review_action(s, m))
+                .unwrap_or_else(view)
+        });
+        (
+            column()
+                .child(reply)
+                .child(palette::render(s).element_ref(&panel)),
+            (s, panel),
+        )
+    });
+    let click = |h: &mut AgentCoreHarness, label: &str| {
+        h.core_mut().remount();
+        press_text(h, label, 0, 1);
+    };
+    h.core_mut().host_event("inspect", &serde_json::Value::Null);
+    h.with_agent(move |_| palette::run(s, &Command::PersonalMethods));
+    click(&mut h, "Ask Alan…");
+    click(&mut h, "Include Monitor values…");
+    click(&mut h, "Add to message");
+    h.with_agent(move |_|{
+        let payload=s.composer_chips.with(|c|c.compose_payload(&crate::canvas::live_scope_key(s),"Change this"));
+        let input=serde_json::json!({"kind":"message","role":"user","content":payload,"submission_id":"a"});
+        let reply=serde_json::json!({"kind":"message","role":"assistant","content":program,"submission_id":"a","final_response":true});
+        let tape=crate::model::parse_tape(format!("{input}\n{reply}").as_bytes(),2);
+        s.instances.update(|l|l[0].snap.messages=tape);
+    });
+    click(&mut h, "Review method…");
+    click(&mut h, "Build Rust and check examples");
+    let start = Instant::now();
+    loop {
+        let text = panel_text(&mut h, panel);
+        if text.contains("Examples passed") {
+            break;
+        }
+        assert!(start.elapsed().as_secs() < 55, "{text}");
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    click(&mut h, "Try command · all projects");
+    assert!(!path.exists());
+    click(&mut h, "Apply changes");
+    let restored = Book::open(Some(path.clone()));
+    assert!(restored.rules.library.has_builds());
+    h.with_agent(move |_| {
+        s.desktop.monitor_rules.set(restored);
+        s.palette_open.set(true);
+        let item = palette::items(s)
+            .into_iter()
+            .find(|i| matches!(i.command, Command::RunMethod(..)))
+            .unwrap();
+        palette::run(s, &item.command);
+    });
+    let text = panel_text(&mut h, panel);
+    assert!(
+        text.contains("2 items") && !text.contains("unavailable"),
+        "{text}"
+    );
+    click(&mut h, "Edit method…");
+    click(&mut h, "Undo last change");
+    assert!(!Book::open(Some(path)).rules.library.has_builds());
 }

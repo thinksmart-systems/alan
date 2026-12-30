@@ -22,6 +22,10 @@ pub(crate) struct Library {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Link {
     Follow(String),
+    Command {
+        name: String,
+        project: Option<String>,
+    },
     Pin(Program),
 }
 
@@ -58,7 +62,7 @@ impl Library {
             self.source = None;
         }
         self.links.retain(|_, link| match link {
-            Link::Follow(n) => self
+            Link::Follow(n) | Link::Command { name: n, .. } => self
                 .source
                 .as_ref()
                 .is_some_and(|p| p.definitions.contains_key(n)),
@@ -71,7 +75,7 @@ impl Library {
     pub fn resolve(&self, site: &str) -> Option<Program> {
         let mut p = match self.links.get(site)? {
             Link::Pin(p) => p.clone(),
-            Link::Follow(name) => {
+            Link::Follow(name) | Link::Command { name, .. } => {
                 let mut program = self.source.clone()?;
                 program.run = name.clone();
                 program
@@ -122,11 +126,28 @@ impl Library {
         *self = next;
         Ok(())
     }
+    pub fn commands(&self) -> impl Iterator<Item = (&str, &str, Option<&str>)> {
+        self.links.iter().filter_map(|(site, link)| match link {
+            Link::Command { name, project } => {
+                Some((site.as_str(), name.as_str(), project.as_deref()))
+            }
+            _ => None,
+        })
+    }
+    pub fn command(&mut self, p: Program, project: Option<String>) -> Result<String, &'static str> {
+        let name = p.run.clone();
+        let site = format!("command/{name}");
+        self.bind(&site, p, false)?;
+        self.links
+            .insert(site.clone(), Link::Command { name, project });
+        Ok(site)
+    }
     pub fn status(&self, site: &str) -> &'static str {
         match self.links.get(site) {
             None => "Default",
             Some(Link::Pin(_)) => "Pinned",
             Some(Link::Follow(_)) => "Following",
+            Some(Link::Command { .. }) => "Command",
         }
     }
 }

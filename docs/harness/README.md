@@ -91,3 +91,13 @@ when the tested source and independently rebuilt revision match.
 Pass `--proposal <new-file>` to retain the accepted synthetic reply for
 desktop replay. It is written exclusively after the independent Goal passes.
 Keep it outside the project and delete it when the replay finishes.
+
+To replay an accepted answer on desktop, use a synthetic task compatible
+with the work projection (two test rows with opposite `unknown` values).
+The test inserts the accepted text into a synthetic Tape after attaching
+a reviewed copy. It exercises the mounted reply action, background build,
+comparison, local acceptance, Quick Open, disk reload and undo.
+
+```sh
+ALAN_TEST_METHOD_REPLY="$reply" cargo test --locked --manifest-path apps/alan-gui/Cargo.toml --lib -- --ignored desktop_admits_a_tested_rust_reply_only_after_review_and_can_undo
+```

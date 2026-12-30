@@ -6,6 +6,7 @@ use crate::method::{
 };
 use nsh_core::element::input;
 use serde_json::json;
+pub(crate) mod commands;
 mod compile;
 mod request;
 pub(crate) use request::{Request, review_action};
@@ -36,12 +37,36 @@ fn samples(rows: &[AgentEntry]) -> Option<Vec<Sample>> {
     rows.iter().map(|row| sample(row, false)).collect()
 }
 
+// In a view a predicate controls ordering. A command returns its value
+// for every record and can use records with any declared output type.
+fn output(p: &Program, rows: &[Sample], command: bool) -> Result<Output, &'static str> {
+    use crate::method::program::{Budget, Kind};
+    if command
+        && p.definitions
+            .get(&p.run)
+            .is_some_and(|d| d.input == Kind::Record)
+    {
+        let mut budget = Budget::new();
+        let mut bytes = 2;
+        let mut values = Vec::new();
+        for row in rows {
+            let value = p.evaluate(&row.value, &mut budget)?;
+            bytes += value.to_string().len() + 1;
+            if bytes > LIMIT {
+                return Err("limit");
+            }
+            values.push(value);
+        }
+        return Ok(Output::Report(values.into()));
+    }
+    project(p, rows)
+}
 pub(super) fn evaluate(lib: &Library, site: &str, rows: Option<Vec<Sample>>) -> Evaluation {
     let program = lib.resolve(site)?;
     Some(
         rows.ok_or("Need recent evidence for every row")
             .and_then(|rows| {
-                let output = project(&program, &rows)?;
+                let output = output(&program, &rows, commands::scope(lib, site).is_some())?;
                 Ok((rows, output))
             }),
     )
@@ -68,12 +93,18 @@ fn describe(output: &Output) -> String {
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct Origin {
-    site: &'static str,
+    site: String,
     query: String,
 }
 
 impl Origin {
     fn rows(&self, store: Store) -> Option<Vec<Sample>> {
+        if self.site != SEARCH && self.site != MONITOR {
+            return store
+                .desktop
+                .monitor_rules
+                .with(|b| commands::rows(store, &b.rules.library, &self.site));
+        }
         if self.site == SEARCH {
             compose::Frame::at(store, true, self.query.clone()).input()
         } else {
@@ -91,7 +122,7 @@ pub(super) fn label(store: Store, lib: &Library, site: &'static str, result: Eva
         _ => "Unavailable · original order kept".into(),
     };
     let origin = Origin {
-        site,
+        site: site.into(),
         query: if site == SEARCH {
             store.palette_query.get()
         } else {
@@ -151,45 +182,91 @@ pub(super) fn inspection(store: Store) -> Option<View> {
 
 #[derive(Clone, PartialEq)]
 struct Review {
+    selected: String,
     query: String,
     base: Book,
     next: Library,
     // One snapshot per changed binding. Any observation drift invalidates acceptance.
-    comparisons: Vec<(&'static str, Vec<Sample>, String)>,
+    comparisons: Vec<(String, Vec<Sample>, String)>,
 }
 
-fn compare(store: Store, base: Book, next: Library, query: &str) -> Result<Review, &'static str> {
+fn compare(
+    store: Store,
+    base: Book,
+    next: Library,
+    query: &str,
+    selected: &str,
+) -> Result<Review, &'static str> {
     book::check_size(&next)?;
     let mut comparisons = vec![];
-    for site in [MONITOR, SEARCH] {
+    for site in [MONITOR, SEARCH]
+        .into_iter()
+        .chain(next.commands().map(|c| c.0))
+    {
         let old = base.rules.library.resolve(site);
         let new = next.resolve(site);
-        if old == new && base.rules.library.status(site) == next.status(site) {
+        let old_scope = commands::scope(&base.rules.library, site);
+        let scope = commands::scope(&next, site);
+        // Review the entire document at the edited binding. Other bindings
+        // share its examples and helpers but only need live evidence when
+        // their own executable dependency graph or binding changes.
+        let unchanged = if site == selected {
+            old == new
+        } else {
+            old.as_ref().map(Program::entry_revision).transpose()?
+                == new.as_ref().map(Program::entry_revision).transpose()?
+        };
+        if unchanged && base.rules.library.status(site) == next.status(site) && old_scope == scope {
             continue;
         }
         let Some(program) = new else { continue };
-        let input = if site == MONITOR {
+        let input = if scope.is_some() {
+            commands::rows(store, &next, site)
+        } else if site == MONITOR {
             samples(&modify::baseline(store))
         } else {
             compose::Frame::at(store, true, query.to_owned()).input()
         };
         let rows = input.ok_or("Need live work with recent, complete evidence")?;
-        let previous = old.and_then(|p| project(&p, &rows).ok());
+        let previous = old
+            .as_ref()
+            .and_then(|p| output(p, &rows, scope.is_some()).ok());
         let before = previous
             .as_ref()
             .map(describe)
             .unwrap_or_else(|| "Default or unavailable".into());
-        let output = project(&program, &rows)?;
+        let output = output(&program, &rows, scope.is_some())?;
         let mut diff = format!(
             "{site} · {} · {}\n{before} → {}",
             program.run,
             next.status(site),
             describe(&output)
         );
+        if site == selected
+            && old
+                .as_ref()
+                .is_some_and(|p| !p.retains(&program) || !program.retains(p))
+        {
+            diff.push_str("\nExamples changed");
+        }
         if site == SEARCH && !query.trim().is_empty() {
             diff.push_str(&format!("\nSearch · {query} · {} matches", rows.len()));
         }
-        if next.status(site) == "Following" {
+        if let Some(project) = scope {
+            diff.push_str(&format!(
+                "\n{} · {} items\n{}",
+                project.unwrap_or("All projects"),
+                rows.len(),
+                commands::inputs(&rows)
+            ));
+            if let Some(old) = old_scope.filter(|s| *s != project) {
+                diff.push_str(&format!(
+                    "\nReplaces scope · {} · both versions compared on the new scope",
+                    old.unwrap_or("All projects")
+                ));
+            }
+        }
+        if next.status(site) != "Pinned" {
             for (name, def) in &program.definitions {
                 let saved = base
                     .rules
@@ -210,9 +287,13 @@ fn compare(store: Store, base: Book, next: Library, query: &str) -> Result<Revie
                 diff.push_str(&format!("\n{} · {} → {key}", i + 1, row.value));
             }
         }
-        comparisons.push((site, rows, diff));
+        comparisons.push((site.into(), rows, diff));
+    }
+    if comparisons.is_empty() {
+        return Err("No change to the selected behavior");
     }
     Ok(Review {
+        selected: selected.into(),
         query: query.to_owned(),
         base,
         next,
@@ -234,18 +315,60 @@ fn save(store: Store, base: &Book, next: Option<Library>) -> bool {
     }
 }
 
+fn candidate(
+    source: Signal<String>,
+    built: Signal<Option<(String, Program)>>,
+) -> Result<Program, &'static str> {
+    let text = source.get_untracked();
+    if text.len() > LIMIT {
+        return Err("Document too large");
+    }
+    let p = if let Some((s, p)) = built.get_untracked()
+        && text == s
+    {
+        p
+    } else {
+        serde_json::from_str(&text).map_err(|_| "Check the method document")?
+    };
+    Ok(p)
+}
+fn preview(
+    result: Result<Review, &'static str>,
+    review: Signal<Option<Review>>,
+    message: Signal<String>,
+) {
+    match result {
+        Ok(r) => {
+            review.set(Some(r));
+            message.set(String::new());
+        }
+        Err(e) => {
+            review.set(None);
+            message.set(e.to_owned());
+        }
+    }
+}
 const START: &str = r#"{"definitions":{"check":{"input":"record","output":"bool","body":{"field":"unknown"}}},"run":"check"}"#;
 
 pub(crate) fn editor(store: Store) -> View {
     let base = std::rc::Rc::new(store.desktop.monitor_rules.get_untracked());
     let old = &base.rules.library;
     let origin = store.desktop.method_from.get_untracked();
+    if let Some(from) = &origin
+        && commands::scope(old, &from.site).is_some()
+    {
+        return commands::result(store, from.clone(), base);
+    }
+    edit(store, base, origin)
+}
+fn edit(store: Store, base: std::rc::Rc<Book>, origin: Option<Origin>) -> View {
+    let old = &base.rules.library;
     let answer = origin
         .is_none()
         .then(|| untracked(|| request::answer(store)))
         .flatten();
     let origin = origin.or_else(|| answer.as_ref().map(|a| a.2.clone()));
-    let bound = origin.as_ref().and_then(|from| old.resolve(from.site));
+    let bound = origin.as_ref().and_then(|from| old.resolve(&from.site));
     let source = signal(
         answer
             .as_ref()
@@ -266,7 +389,7 @@ pub(crate) fn editor(store: Store) -> View {
                 mono_small(format!(
                     "{} · {} · {} · {}\n{}",
                     from.site,
-                    old.status(from.site),
+                    old.status(&from.site),
                     p.run,
                     rev,
                     json!(data)
@@ -313,6 +436,15 @@ pub(crate) fn editor(store: Store) -> View {
         }
         buttons = buttons.child(scroll().max_h(px(82.)).child(names));
     }
+    buttons = buttons.child(commands::controls(
+        store,
+        base.clone(),
+        source,
+        built,
+        review,
+        message,
+        origin.as_ref(),
+    ));
     for site in [MONITOR, SEARCH] {
         let mut actions = row().items_center().gap(px(6.));
         if let Some(p) = old.resolve(site) {
@@ -336,34 +468,15 @@ pub(crate) fn editor(store: Store) -> View {
                 BtnSize::Xs,
                 move || {
                     let trial = || {
-                        let text = source.get_untracked();
-                        if text.len() > LIMIT {
-                            return Err("Document too large");
-                        }
-                        let p = if let Some((s, p)) = built.get_untracked()
-                            && text == s
-                        {
-                            p
-                        } else {
-                            serde_json::from_str(&text).map_err(|_| "Check the method document")?
-                        };
+                        let p = candidate(source, built)?;
                         let mut lib = base.rules.library.clone();
                         lib.bind(site, p, pin)?;
                         if lib == base.rules.library {
                             return Err("Already in use");
                         }
-                        compare(store, (*base).clone(), lib, &query)
+                        compare(store, (*base).clone(), lib, &query, site)
                     };
-                    match untracked(trial) {
-                        Ok(r) => {
-                            review.set(Some(r));
-                            message.set(String::new());
-                        }
-                        Err(e) => {
-                            review.set(None);
-                            message.set(e.to_owned());
-                        }
-                    }
+                    preview(untracked(trial), review, message);
                 },
             ));
         }
@@ -397,14 +510,14 @@ pub(crate) fn editor(store: Store) -> View {
             },
         ));
     }
-    column().p(px(16.)).gap(px(9.))
+    let content=column().p(px(16.)).gap(px(9.))
         .child(row().items_center().child(small("Personal methods")).child(view().flex_1()).child(
             button_sized("Close",Tone::Plain,BtnSize::Xs,move ||store.close_palette())))
-        .child(caption("Edit a method or ask Alan to change it. A test puts matches first. A list method shows a result."))
+        .child(caption("Try a command to save it in Quick Open. In a view, a test puts matches first and a list method shows a result."))
         .child(input().w_full().text_size(px(ts::SMALL)).value(move ||source.get())
             .on_change(move |v:&str|{source.set(v.into());review.set(None);message.set(String::new());}))
         .child(caption("Preview first. Applying updates shared methods by name. A copy stays fixed. Quick Open previews the original matches or all live work if there was no search. This device only."))
-        .child(info).child(controls).child(share(store,source,origin.unwrap_or(Origin{site:MONITOR,query:String::new()}))).child(buttons)
+        .child(info).child(controls).child(share(store,source,origin.unwrap_or(Origin{site:MONITOR.into(),query:String::new()}))).child(buttons)
         .child(dynamic(move ||caption(message.get())))
         .child(dynamic(move ||{
             let Some(r)=review.get()else{return view()};
@@ -413,12 +526,13 @@ pub(crate) fn editor(store: Store) -> View {
             for (_,_,description) in &r.comparisons{diff=diff.child(mono_small(description.clone()).selectable(true));}
             column().gap(px(8.)).child(scroll().max_h(px(210.)).child(diff))
                 .child(button_sized("Apply changes",Tone::Plain,BtnSize::Sm,move ||{
-                    let fresh=untracked(||compare(store,r.base.clone(),r.next.clone(),&r.query));
+                    let fresh=untracked(||compare(store,r.base.clone(),r.next.clone(),&r.query,&r.selected));
                     if (expected.is_some() && untracked(||request::answer(store))!= *expected) || review.with_untracked(|v|v.as_ref()!=Some(&r))||fresh.as_ref()!=Ok(&r)||!save(store,&r.base,Some(r.next.clone())){
                         review.set(None);message.set("Work or settings changed. Compare again.".into());
                     }
                 }))
-        }))
+        }));
+    view().child(scroll().max_h(px(560.)).child(content))
 }
 // The user chooses whether to include a preview of projected values.
 fn share(store: Store, source: Signal<String>, origin: Origin) -> View {
@@ -444,8 +558,10 @@ fn share(store: Store, source: Signal<String>, origin: Origin) -> View {
                 "Remove work values"
             } else if origin.site == MONITOR {
                 "Include Monitor values…"
-            } else {
+            } else if origin.site == SEARCH {
                 "Include search values…"
+            } else {
+                "Include these values…"
             },
             Tone::Plain,
             BtnSize::Xs,

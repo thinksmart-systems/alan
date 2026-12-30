@@ -134,6 +134,7 @@ pub enum Command {
     AgentsMonitor,
     InspectOrder,
     PersonalMethods,
+    RunMethod(String, u64),
     Quartermaster,
     Memory,
     OpenProject,
@@ -504,6 +505,7 @@ pub(crate) fn items_with_work(store: Store, include_work: bool) -> Vec<Item> {
             });
         }
     }
+    crate::desktop::island::method_items(store, &mut out);
     quick::agent_items(store, &mut out);
     if store.focused().is_none() && store.focused_project().is_none() {
         out.retain(|i| !matches!(i.command, Command::Stage(_)));
@@ -579,6 +581,10 @@ pub(crate) fn run(store: Store, command: &Command) {
         Command::NewAgent => store.delegate(),
         Command::ToggleDesktop => store.toggle_desktop(),
         Command::AgentsMonitor => store.open_agents_monitor(),
+        Command::RunMethod(site, generation) => {
+            crate::desktop::island::run_method(store, site, *generation);
+            return;
+        }
         Command::PersonalMethods => {
             store.palette_query.set(String::new());
             store.desktop.editing_method.set(true);
