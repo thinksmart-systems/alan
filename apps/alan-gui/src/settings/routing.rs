@@ -13,6 +13,7 @@ use nsh_core::prelude::*;
 mod accounts;
 mod picker;
 mod pools;
+mod quota_card;
 
 use alan_agent_protocol::UiProfileModelCatalog;
 pub(crate) use picker::chooser;
@@ -169,9 +170,13 @@ pub(crate) fn account_name(id: &str) -> String {
     match id {
         "chatgpt-main" => "ChatGPT".into(),
         "commandcode-main" => "CommandCode".into(),
+        "deepseek-main" => "DeepSeek".into(),
         "openrouter-main" => "OpenRouter".into(),
         "vertex-main" => "Vertex AI".into(),
         "opencode_go-main" => "OpenCode Go".into(),
+        "opencode_zen-main" => "OpenCode Zen".into(),
+        "openai-main" => "OpenAI".into(),
+        "anthropic-main" => "Anthropic".into(),
         "typesafe-main" => "TypeSafe Jev".into(),
         _ => id.into(),
     }
@@ -277,6 +282,11 @@ pub(crate) fn usage_routing_section(store: Store) -> View {
             }
             col = col.child(block);
         }
+        col = col.child(quota_card::render_inspector_active_quota(
+            store,
+            &i,
+            override_sel.as_ref(),
+        ));
         if !i.snap.pool_statuses.is_empty() {
             let mut pools_col = column().gap(px(4.)).child(small("Pools"));
             for p in &i.snap.pool_statuses {

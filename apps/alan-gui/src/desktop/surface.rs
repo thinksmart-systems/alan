@@ -390,6 +390,8 @@ fn tag(store: Store, id: Id) -> View {
                         && let Some(p) = store.focused_project()
                     {
                         store.refresh_project_inbox(p.canonical_root_path);
+                    } else if tab == StageTab::Usage {
+                        store.refresh_quotas_if_stale(crate::model::QUOTA_SWR_STALE_SECS);
                     }
                 }));
             }

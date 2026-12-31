@@ -275,6 +275,17 @@ pub(crate) fn is_placeholder_detail_code(code: &str) -> bool {
     matches!(code, "passive_headers_only" | "no_provider_api")
 }
 
+pub(crate) fn is_active_capability_detail_code(code: &str) -> bool {
+    matches!(
+        code,
+        "passive_headers_only"
+            | "no_provider_api"
+            | "key_scope_only"
+            | "public_free_tier"
+            | "billing_scope_unavailable"
+    )
+}
+
 pub(crate) fn is_passive_window_fresh(
     window: &alan_llm::quota::QuotaWindow,
     captured_at_unix: i64,

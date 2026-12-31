@@ -363,6 +363,9 @@ impl PassiveQuotaSignal {
         } else {
             None
         };
+        if is_available == Some(false) && self.observed_at_unix > 0 {
+            snapshot.refusal_captured_at_unix = Some(self.observed_at_unix);
+        }
         let plan =
             (self.headers.codex_credits_unlimited == Some(true)).then(|| "unlimited".to_string());
         let meta = AccountQuotaMeta {

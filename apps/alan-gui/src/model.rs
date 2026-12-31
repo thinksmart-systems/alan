@@ -7,9 +7,12 @@ use std::path::PathBuf;
 use alan_agent_protocol::{InputIntent, UiNoticeKind, UiNoticeSnapshot};
 use serde_json::Value;
 
+mod quota;
 mod tape;
 mod telemetry;
 
+pub use quota::*;
+pub(crate) use quota::{merge_live_and_cached_quota, select_compact_windows};
 pub(crate) use tape::tape_with_ids;
 pub use tape::*;
 pub use telemetry::*;

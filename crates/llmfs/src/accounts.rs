@@ -177,18 +177,21 @@ impl Account {
             meta.detail_code = None;
         }
         if healthy_2xx
-            && target.source != Some(QuotaSource::ActiveApi)
-            && let Some(meta) = target.meta.as_mut()
+            && (target.source != Some(QuotaSource::ActiveApi)
+                || target.refusal_captured_at_unix.is_some())
         {
-            if meta.is_available == Some(false) {
-                meta.is_available = None;
-            }
-            if meta
-                .detail_code
-                .as_deref()
-                .is_some_and(|code| !crate::quota::is_placeholder_detail_code(code))
-            {
-                meta.detail_code = None;
+            target.refusal_captured_at_unix = None;
+            if let Some(meta) = target.meta.as_mut() {
+                if meta.is_available == Some(false) {
+                    meta.is_available = None;
+                }
+                if meta
+                    .detail_code
+                    .as_deref()
+                    .is_some_and(|code| !crate::quota::is_active_capability_detail_code(code))
+                {
+                    meta.detail_code = None;
+                }
             }
         }
         if target.meta.as_ref().is_some_and(AccountQuotaMeta::is_empty) {
@@ -247,6 +250,10 @@ impl Account {
                     .filter(|available| !*available)
             })
             .flatten();
+            let preserved_refusal_at = (fresh_is_unsupported
+                && (preserved_passive_detail.is_some() || preserved_passive_unavailable.is_some()))
+            .then_some(existing.refusal_captured_at_unix)
+            .flatten();
 
             existing
                 .windows
@@ -265,6 +272,9 @@ impl Account {
                 }
                 if let Some(false) = preserved_passive_unavailable {
                     meta.is_available = Some(false);
+                }
+                if let Some(ts) = preserved_refusal_at {
+                    existing.refusal_captured_at_unix = Some(ts);
                 }
             }
             if existing.source == Some(QuotaSource::PassiveHeaders)

@@ -576,6 +576,10 @@ pub struct AccountQuotaSnapshot {
     /// across subsequent passive-header observations so SWR freshness checks do
     /// not mistake passive headers for fresh billing data.
     pub active_captured_at_unix: Option<i64>,
+    /// Capture time of the most recent passive refusal in Unix seconds,
+    /// tracked separately from `captured_at_unix` so subsequent non-refusal
+    /// header updates cannot make an older refusal appear newer than recovery.
+    pub refusal_captured_at_unix: Option<i64>,
     /// Reported windows; empty when none were reported.
     pub windows: Vec<QuotaWindow>,
     /// Monetary balance or an honest absence marker.
@@ -601,6 +605,7 @@ impl AccountQuotaSnapshot {
             preset,
             captured_at_unix: unix_timestamp(),
             active_captured_at_unix: None,
+            refusal_captured_at_unix: None,
             windows: Vec::new(),
             balance: BalanceInfo::Unknown,
             availability: QuotaAvailability::Unknown,
@@ -635,6 +640,7 @@ impl AccountQuotaSnapshot {
             preset,
             captured_at_unix: unix_timestamp(),
             active_captured_at_unix: None,
+            refusal_captured_at_unix: None,
             windows,
             balance,
             availability,
@@ -737,6 +743,23 @@ impl AccountQuotaSnapshot {
             }
         }
 
+        let passive_has_refusal = passive.refusal_captured_at_unix.is_some()
+            || passive
+                .meta
+                .as_ref()
+                .is_some_and(|meta| meta.is_available == Some(false) || meta.detail_code.is_some());
+        if passive_has_refusal {
+            let ts = passive
+                .refusal_captured_at_unix
+                .unwrap_or(passive.captured_at_unix);
+            if ts > 0 {
+                self.refusal_captured_at_unix = Some(
+                    self.refusal_captured_at_unix
+                        .map_or(ts, |prev| prev.max(ts)),
+                );
+            }
+        }
+
         if has_active_source && self.active_captured_at_unix.is_none() {
             self.active_captured_at_unix = Some(self.captured_at_unix);
         }
@@ -791,6 +814,7 @@ impl AccountQuotaSnapshot {
         } else {
             fresh.active_captured_at_unix
         };
+        self.refusal_captured_at_unix = fresh.refusal_captured_at_unix;
         self.windows = fresh.windows;
         for passive_window in preserved_passive {
             if !self.windows.iter().any(|existing| {
@@ -826,6 +850,12 @@ impl AccountQuotaSnapshot {
             obj.insert(
                 "active_captured_at_unix".into(),
                 json!(active_captured_at_unix),
+            );
+        }
+        if let Some(refusal_captured_at_unix) = self.refusal_captured_at_unix {
+            obj.insert(
+                "refusal_captured_at_unix".into(),
+                json!(refusal_captured_at_unix),
             );
         }
         obj.insert(
@@ -880,6 +910,10 @@ impl AccountQuotaSnapshot {
         let preset = ProviderPreset::from_name(value.get("preset")?.as_str()?)?;
         let captured_at_unix = value.get("captured_at_unix")?.as_i64()?;
         let active_captured_at_unix = value.get("active_captured_at_unix").and_then(Value::as_i64);
+        let refusal_captured_at_unix = value
+            .get("refusal_captured_at_unix")
+            .and_then(Value::as_i64)
+            .filter(|&ts| ts > 0);
         let availability = QuotaAvailability::from_name(value.get("availability")?.as_str()?)?;
         let windows = value
             .get("windows")?
@@ -926,6 +960,7 @@ impl AccountQuotaSnapshot {
             preset,
             captured_at_unix,
             active_captured_at_unix,
+            refusal_captured_at_unix,
             windows,
             balance,
             availability,

@@ -434,9 +434,11 @@ impl Store {
         self.settings_tab.set(tab);
         self.open_tile(crate::desktop::Target::Settings, false);
         match tab {
-            SettingsTab::Routing | SettingsTab::Accounts | SettingsTab::Pools => {
-                self.refresh_routing()
+            SettingsTab::Accounts => {
+                self.refresh_routing();
+                self.refresh_quotas_if_stale(crate::model::QUOTA_SWR_STALE_SECS);
             }
+            SettingsTab::Routing | SettingsTab::Pools => self.refresh_routing(),
             SettingsTab::Remote => self.refresh_remote(),
             SettingsTab::Companion => self.refresh_companion_environment(),
             SettingsTab::Workstation => self.refresh_workstation_status(),

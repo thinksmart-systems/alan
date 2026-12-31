@@ -356,6 +356,9 @@ pub(crate) fn register_yield_and_topbar_controls(store: Store) {
     let _ = use_tabs_parts(
         TabsPartsConfig::from_choice(ids::STAGE_TAB, "Stage Tab", store.stage_tab, move |next| {
             store.stage_tab.set(next);
+            if next == state::StageTab::Usage {
+                store.refresh_quotas_if_stale(crate::model::QUOTA_SWR_STALE_SECS);
+            }
             Ok(())
         })
         .section("Stage")

@@ -21,18 +21,19 @@ use tokio::net::UnixStream;
 
 use crate::discovery::{Candidate, inspect_live, socket_path};
 use crate::model::{
-    ActionReceipt, Activity, BranchInfo, Budget, FsEntry, FsPreview, LIVE_RECEIPTS, LIVE_RECORDS,
-    Message, MountedGrantRef, PendingRequest, PlanStep, PoolLiveStatus, ProcessNode, RouteEdge,
-    RoutingEvent, RuntimeNotice, TapeFrame, TurnTelemetry, Usage, build_turn_telemetry,
-    grant_record_matches, parse_branch_record, parse_budget, parse_llm_events, parse_notice,
-    parse_plan, parse_pool_status, parse_route_log, parse_system1, parse_tape, parse_tape_frames,
-    parse_ui_models, parse_usage, tag_current_turn_actions,
+    ActionReceipt, ActiveAccountQuota, Activity, BranchInfo, Budget, FsEntry, FsPreview,
+    LIVE_RECEIPTS, LIVE_RECORDS, Message, MountedGrantRef, PendingRequest, PlanStep,
+    PoolLiveStatus, ProcessNode, RouteEdge, RoutingEvent, RuntimeNotice, TapeFrame, TurnTelemetry,
+    Usage, build_turn_telemetry, grant_record_matches, parse_branch_record, parse_budget,
+    parse_notice, parse_plan, parse_route_log, parse_system1, parse_tape, parse_tape_frames,
+    parse_ui_models, parse_usage, resolve_active_account, tag_current_turn_actions,
 };
 
 mod actions;
 mod activity;
 use activity::WorkState;
 mod grants;
+mod llm;
 pub use actions::{OpenedSession, close_session_sync, open_session_sync};
 pub(crate) use actions::{ResumeRejected, ResumeSelection, fresh_uuid_v4, launch_session_sync};
 pub use grants::HostMountGrantItem;
@@ -186,6 +187,16 @@ impl Session {
         let models = sh.cat(&ui("models")).await.unwrap_or_default();
         let (next_model, active_model, last_generation, model_catalog) =
             parse_ui_models(&models, agent);
+        let active_account_quota = match resolve_active_account(
+            activity,
+            active_model.as_ref(),
+            next_model.as_ref(),
+            last_generation.as_ref(),
+            &pool_statuses,
+        ) {
+            Some((account_id, pool)) => self.read_active_account_quota(&account_id, pool).await,
+            None => None,
+        };
         let system1 = parse_system1(&sh.cat(&ui("system1")).await.unwrap_or_default());
         let usage = parse_usage(&sh.cat(&ui("usage")).await.unwrap_or_default());
         let budget = parse_budget(&sh.cat(&ui("budget")).await.unwrap_or_default());
@@ -263,6 +274,7 @@ impl Session {
             llm_summary,
             pool_statuses,
             llm_events,
+            active_account_quota,
             ..Default::default()
         })
     }
@@ -477,59 +489,6 @@ impl Session {
             }
         }
         out
-    }
-
-    async fn llm_routing(&self) -> (Vec<String>, Vec<PoolLiveStatus>, Vec<RoutingEvent>) {
-        let mut summary = Vec::new();
-        let mut pool_statuses = Vec::new();
-        for (dir, label) in [
-            ("/mnt/llm/accounts", "accounts"),
-            ("/mnt/llm/pools", "pools"),
-        ] {
-            let Ok(entries) = self.shell.ls(dir).await else {
-                continue;
-            };
-            let names: Vec<String> = entries
-                .into_iter()
-                .map(|e| e.trim().to_string())
-                .filter(|e| !e.is_empty())
-                .take(8)
-                .collect();
-            if label == "pools" {
-                for pool in &names {
-                    if let Ok(bytes) = self
-                        .shell
-                        .cat(&format!("/mnt/llm/pools/{pool}/status"))
-                        .await
-                        && let Some(status) = parse_pool_status(&bytes)
-                    {
-                        pool_statuses.push(status);
-                    }
-                }
-            }
-            if !names.is_empty() {
-                summary.push(format!("{label}: {}", names.join(", ")));
-            }
-        }
-        let llm_events = match self.shell.stat("/mnt/llm/events").await {
-            Ok(stat) if stat.length > 0 => {
-                let start = stat.length.saturating_sub(16 * 1024);
-                let len = stat.length - start;
-                self.shell
-                    .read_range_bounded(
-                        "/mnt/llm/events",
-                        start,
-                        Some(len),
-                        len,
-                        Duration::from_secs(1),
-                    )
-                    .await
-                    .map(|bytes| parse_llm_events(&bytes, 8))
-                    .unwrap_or_default()
-            }
-            _ => Vec::new(),
-        };
-        (summary, pool_statuses, llm_events)
     }
 
     /// Bounded read-only directory listing for the Namespace `Files` browser.
@@ -961,6 +920,7 @@ pub struct Snapshot {
     pub llm_summary: Vec<String>,
     pub pool_statuses: Vec<PoolLiveStatus>,
     pub llm_events: Vec<RoutingEvent>,
+    pub active_account_quota: Option<ActiveAccountQuota>,
 }
 
 impl Snapshot {
