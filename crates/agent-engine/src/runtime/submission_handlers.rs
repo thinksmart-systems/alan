@@ -359,6 +359,16 @@ where
                         super::task_budget::resolve_inherited(runtime.machine, &pending, approved)
                             .await?;
                         if !approved {
+                            if let Some(batch) = runtime
+                                .machine
+                                .take_tool_replay_batch(&pending.checkpoint_id)
+                            {
+                                for call in &batch.tool_calls {
+                                    if super::mcp::inbox::is_call(call) {
+                                        runtime.mcp_inbox.discard(&call.id);
+                                    }
+                                }
+                            }
                             // The stop settled the child subtree; resuming the turn
                             // here would restart work the rejection just closed.
                             runtime.machine.take_pending(&request_id);
@@ -732,12 +742,45 @@ async fn handle_confirmation_resolution(
             {
                 return Ok(RuntimeOpAction::FinishRejectedExplicitCommand { tool_call });
             }
-            for call in batch.tool_calls {
+            let (stamped, unstamped) =
+                super::transition::codemode_proposals::split_unstamped_proposals(
+                    runtime.machine,
+                    &batch.tool_calls,
+                );
+            let stamped = stamped.to_vec();
+            let unstamped = unstamped.to_vec();
+            for call in stamped {
                 runtime.machine.add_tool_message(
                     &call.id,
                     &call.name,
                     json!({"status":"cancelled", "reason":"task budget extension declined"}),
                 );
+            }
+            if !unstamped.is_empty() {
+                let requests = unstamped
+                    .iter()
+                    .map(|call| crate::tape::ToolRequest {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        arguments: call.arguments.clone(),
+                    })
+                    .collect();
+                runtime
+                    .machine
+                    .add_assistant_message_with_tool_calls_and_reasoning(
+                        "",
+                        requests,
+                        None,
+                        None,
+                        &[],
+                    );
+                for call in unstamped {
+                    runtime.machine.add_tool_message(
+                        &call.id,
+                        &call.name,
+                        json!({"status":"cancelled", "reason":"task budget extension declined"}),
+                    );
+                }
             }
         }
         runtime

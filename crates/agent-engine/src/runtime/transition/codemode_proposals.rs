@@ -493,7 +493,7 @@ pub(super) fn cleanup_cancelled_batch_calls(
     );
 }
 
-fn split_unstamped_proposals<'a>(
+pub(in crate::runtime) fn split_unstamped_proposals<'a>(
     machine: &AgentMachine,
     trailing: &'a [NormalizedToolCall],
 ) -> (&'a [NormalizedToolCall], &'a [NormalizedToolCall]) {

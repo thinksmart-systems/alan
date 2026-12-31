@@ -678,3 +678,139 @@ async fn steering_after_single_codemode_call_records_synthetic_request_before_sk
         }
     }
 }
+
+#[tokio::test]
+async fn declined_budget_wait_records_synthetic_requests_for_unstamped_codemode_proposals() {
+    let cm_calls = Arc::new(AtomicUsize::new(0));
+    let write_calls = Arc::new(AtomicUsize::new(0));
+    let executed_paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut tools = ToolRegistry::new();
+    tools.register(StubCodemodeTool {
+        calls: Arc::clone(&cm_calls),
+        observed_paths: Vec::new(),
+        response: json!({
+            "success": true,
+            "value": "ok",
+            "logs": [],
+            "proposals": [
+                {"kind": "write_file", "path": "/mnt/project/declined_prop.txt", "content": "x"}
+            ],
+            "dispatched": false
+        }),
+    });
+    tools.register(RecordingFileTool {
+        name: "write_file",
+        calls: Arc::clone(&write_calls),
+        executed_paths: Arc::clone(&executed_paths),
+    });
+
+    let mut machine = AgentMachine::new();
+    machine.add_user_message("budget decline with unstamped proposal");
+    // Limit tool_calls to 1 so `codemode` succeeds and stages its proposal, then `sibling`
+    // exhausts tool_calls before the staged proposal's synthetic ToolRequest is recorded.
+    let limits = crate::TaskBudgetLimits {
+        tool_calls: std::num::NonZeroU64::MIN,
+        ..Default::default()
+    };
+    machine.task_budget = Some(
+        crate::agent_machine::task_budget::TaskBudget::start("task-decline".into(), limits, None)
+            .await
+            .unwrap(),
+    );
+    let cm_call = NormalizedToolCall {
+        id: "cm-budget-decline".into(),
+        name: "codemode".into(),
+        arguments: json!({"code": "return 1;", "dispatch_proposals": true}),
+    };
+    let sibling_call = NormalizedToolCall {
+        id: "sibling-budget-decline".into(),
+        name: "write_file".into(),
+        arguments: json!({"path": "/mnt/project/sibling_declined.txt", "content": "y"}),
+    };
+    machine.add_assistant_message_with_tool_calls_and_reasoning(
+        "",
+        vec![
+            crate::tape::ToolRequest {
+                id: cm_call.id.clone(),
+                name: cm_call.name.clone(),
+                arguments: cm_call.arguments.clone(),
+            },
+            crate::tape::ToolRequest {
+                id: sibling_call.id.clone(),
+                name: sibling_call.name.clone(),
+                arguments: sibling_call.arguments.clone(),
+            },
+        ],
+        None,
+        None,
+        &[],
+    );
+    let mut state = create_codemode_proposal_state(machine, tools, None, None, "/agent/1").await;
+    let cancel = CancellationToken::new();
+    let writer = state.agent_files().begin_tape_generation().await.unwrap();
+    let outcome = orchestrate_tool_batch_internal(
+        &mut ToolLoopGuard::new(None, 5),
+        &mut state,
+        &[cm_call, sibling_call],
+        ToolOrchestratorInputs {
+            explicit_command: false,
+            cancel: &cancel,
+            steering_broker: None,
+        },
+        (None, None),
+        &writer,
+        &mut |_| async {},
+    )
+    .await
+    .unwrap();
+    writer.finish().await.unwrap();
+    assert_eq!(outcome, ToolBatchOrchestratorOutcome::PauseTurn);
+
+    let request_id = state
+        .machine
+        .pending_request_ids()
+        .into_iter()
+        .next()
+        .expect("task budget confirmation must be pending");
+    handle_submission_with_cancel(
+        &mut state,
+        Submission::new(Op::Resume {
+            request_id,
+            content: vec![alan_agent_protocol::ContentPart::structured(
+                json!({"choice": "reject"}),
+            )],
+        }),
+        &mut |_| async {},
+        &cancel,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(write_calls.load(Ordering::SeqCst), 0);
+    let declined_prop = state
+        .machine
+        .tool_payload_by_call_id("cm-budget-decline:p:0")
+        .expect("declined proposal must record cancelled tool message on Tape");
+    assert_eq!(declined_prop["status"], "cancelled");
+
+    let mut seen_requests = std::collections::HashSet::new();
+    for msg in state.machine.messages() {
+        match msg {
+            crate::tape::Message::Assistant { tool_requests, .. } => {
+                for req in tool_requests {
+                    seen_requests.insert(req.id.clone());
+                }
+            }
+            crate::tape::Message::Tool { responses } => {
+                for resp in responses {
+                    assert!(
+                        seen_requests.contains(&resp.id),
+                        "Tool response `{}` on Tape is missing a preceding Assistant ToolRequest",
+                        resp.id
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
