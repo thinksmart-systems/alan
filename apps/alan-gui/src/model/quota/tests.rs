@@ -711,6 +711,7 @@ fn merge_live_and_cached_preserves_fresher_active_balance_while_retaining_newer_
         "availability": "reported",
         "captured_at_unix": NOW - 2,
         "active_captured_at_unix": NOW - 300,
+        "refusal_captured_at_unix": NOW - 2,
         "balance": { "kind": "reported", "amount": 50.0, "currency": "USD" },
         "windows": [],
         "meta": {
@@ -750,6 +751,7 @@ fn merge_live_and_cached_preserves_fresher_active_balance_while_retaining_newer_
         refusal_card.detail_note.as_deref(),
         Some("Upstream rate limit reached.")
     );
+    assert_eq!(merged_refusal["refusal_captured_at_unix"], json!(NOW - 2));
 
     // Passive 402 refusal (is_available = false without detail_code) must also surface
     // over a cached neutral capability note such as `key_scope_only`.
@@ -759,6 +761,7 @@ fn merge_live_and_cached_preserves_fresher_active_balance_while_retaining_newer_
         "availability": "reported",
         "captured_at_unix": NOW - 2,
         "active_captured_at_unix": NOW - 300,
+        "refusal_captured_at_unix": NOW - 2,
         "balance": { "kind": "reported", "amount": 50.0, "currency": "USD" },
         "windows": [],
         "meta": {
@@ -782,21 +785,35 @@ fn merge_live_and_cached_preserves_fresher_active_balance_while_retaining_newer_
         Some("Account balance unavailable for requests.")
     );
 
-    // An older live refusal must NOT overwrite a newer cached active probe that recovered.
-    let older_live_refusal = json!({
+    // An older refusal (refusal_captured_at_unix = NOW - 30) whose Host snapshot later
+    // received healthy passive rate-limit headers (captured_at_unix = NOW - 2) must NOT
+    // resurrect over a newer recovered CLI refresh (active_captured_at_unix = NOW - 10),
+    // while still merging the fresher passive headers.
+    let older_refusal_later_headers = json!({
         "preset": "openrouter",
         "source": "active_api",
         "availability": "reported",
-        "captured_at_unix": NOW - 30,
+        "captured_at_unix": NOW - 2,
         "active_captured_at_unix": NOW - 300,
+        "refusal_captured_at_unix": NOW - 30,
         "balance": { "kind": "reported", "amount": 0.0, "currency": "USD" },
-        "windows": [],
+        "windows": [
+            {
+                "id": "requests",
+                "unit": "requests",
+                "limit": 500.0,
+                "remaining": 495.0,
+                "resets_at_unix": NOW + 60,
+                "source": "passive_headers"
+            }
+        ],
         "meta": {
             "is_available": false,
             "detail_code": "credit_exhausted"
         }
     });
-    let merged_recovered = merge_live_and_cached_quota(&older_live_refusal, &cached_available, NOW);
+    let merged_recovered =
+        merge_live_and_cached_quota(&older_refusal_later_headers, &cached_available, NOW);
     let recovered_card = QuotaCardModel::from_parts(
         "openrouter-main".into(),
         &merged_recovered,
@@ -808,6 +825,11 @@ fn merge_live_and_cached_preserves_fresher_active_balance_while_retaining_newer_
     );
     assert_eq!(recovered_card.tone, QuotaTone::Neutral);
     assert_eq!(merged_recovered["meta"]["is_available"], Value::Bool(true));
+    assert_eq!(merged_recovered["meta"]["detail_code"], "key_scope_only");
+    assert!(
+        recovered_card.windows.iter().any(|w| w.id == "requests"),
+        "fresher passive headers must still merge when stale refusal is ignored"
+    );
 }
 
 #[test]

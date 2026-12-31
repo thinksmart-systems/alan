@@ -715,3 +715,149 @@ async fn connection_snapshot_with_provider_forwards_settled_usage_and_turn_compl
     assert!(pending3.usage_deltas.is_empty());
     assert!(pending3.turn_completed.is_empty());
 }
+
+#[tokio::test]
+async fn passive_refusal_tracks_timestamp_and_clears_on_healthy_2xx_for_active_snapshots() {
+    let fs = LlmFs::new();
+    fs.register_account(
+        "or-main",
+        Some(ProviderPreset::OpenRouter),
+        Some(ProtocolDriver::OpenAiChat),
+        Some("https://openrouter.ai/api/v1".into()),
+        Some("or-cred".into()),
+        Vec::new(),
+    );
+
+    let mut active = AccountQuotaSnapshot::reported(
+        ProviderPreset::OpenRouter,
+        Vec::new(),
+        BalanceInfo::reported(12.5, "USD"),
+    );
+    active.source = Some(QuotaSource::ActiveApi);
+    active.captured_at_unix = 1_000;
+    active.active_captured_at_unix = Some(1_000);
+    active.meta = Some(AccountQuotaMeta {
+        detail_code: Some("key_scope_only".into()),
+        ..AccountQuotaMeta::default()
+    });
+    assert!(fs.merge_active_quota("or-main", active));
+
+    // Passive 402 refusal stamps refusal_captured_at_unix = 1_050 while keeping active_captured_at_unix = 1_000.
+    assert!(fs.merge_passive_quota(
+        "or-main",
+        PassiveQuotaSignal {
+            status: 402,
+            headers: RateLimitHeaders::default(),
+            observed_at_unix: 1_050,
+            detail_code: Some("credit_exhausted".into()),
+        },
+    ));
+    let refused = fs.account_quota("or-main").expect("refused snapshot");
+    assert_eq!(refused.active_captured_at_unix, Some(1_000));
+    assert_eq!(refused.refusal_captured_at_unix, Some(1_050));
+    assert_eq!(
+        refused.meta.as_ref().and_then(|m| m.is_available),
+        Some(false)
+    );
+    assert_eq!(
+        refused.meta.as_ref().and_then(|m| m.detail_code.as_deref()),
+        Some("credit_exhausted")
+    );
+    let roundtrip = AccountQuotaSnapshot::from_json(&refused.to_json()).expect("roundtrip");
+    assert_eq!(roundtrip.refusal_captured_at_unix, Some(1_050));
+
+    // A non-refusal non-2xx header update must NOT advance refusal_captured_at_unix.
+    assert!(fs.merge_passive_quota(
+        "or-main",
+        PassiveQuotaSignal {
+            status: 500,
+            headers: RateLimitHeaders {
+                limit_requests: Some(500),
+                remaining_requests: Some(490),
+                reset_requests_at_unix: Some(unix_timestamp() + 120),
+                ..RateLimitHeaders::default()
+            },
+            observed_at_unix: 1_080,
+            detail_code: None,
+        },
+    ));
+    let after_500 = fs.account_quota("or-main").expect("after 500");
+    assert_eq!(after_500.captured_at_unix, 1_080);
+    assert_eq!(after_500.refusal_captured_at_unix, Some(1_050));
+
+    // A subsequent healthy 200 OK response clears passive refusal metadata even on ActiveApi.
+    assert!(fs.merge_passive_quota(
+        "or-main",
+        PassiveQuotaSignal {
+            status: 200,
+            headers: RateLimitHeaders {
+                limit_requests: Some(500),
+                remaining_requests: Some(489),
+                reset_requests_at_unix: Some(unix_timestamp() + 120),
+                ..RateLimitHeaders::default()
+            },
+            observed_at_unix: 1_100,
+            detail_code: None,
+        },
+    ));
+    let recovered = fs.account_quota("or-main").expect("recovered");
+    assert_eq!(recovered.refusal_captured_at_unix, None);
+    assert_eq!(recovered.meta.as_ref().and_then(|m| m.is_available), None);
+    assert_eq!(
+        recovered
+            .meta
+            .as_ref()
+            .and_then(|m| m.detail_code.as_deref()),
+        None
+    );
+
+    // A 402 without detail_code on top of `key_scope_only` preserves the active capability code on 200 recovery.
+    let mut active_scoped = AccountQuotaSnapshot::reported(
+        ProviderPreset::OpenRouter,
+        Vec::new(),
+        BalanceInfo::reported(5.0, "USD"),
+    );
+    active_scoped.source = Some(QuotaSource::ActiveApi);
+    active_scoped.captured_at_unix = 1_150;
+    active_scoped.meta = Some(AccountQuotaMeta {
+        detail_code: Some("key_scope_only".into()),
+        ..AccountQuotaMeta::default()
+    });
+    assert!(fs.merge_active_quota("or-main", active_scoped));
+    assert!(fs.merge_passive_quota(
+        "or-main",
+        PassiveQuotaSignal {
+            status: 402,
+            headers: RateLimitHeaders::default(),
+            observed_at_unix: 1_200,
+            detail_code: None,
+        },
+    ));
+    assert!(fs.merge_passive_quota(
+        "or-main",
+        PassiveQuotaSignal {
+            status: 200,
+            headers: RateLimitHeaders {
+                limit_requests: Some(500),
+                remaining_requests: Some(488),
+                reset_requests_at_unix: Some(unix_timestamp() + 120),
+                ..RateLimitHeaders::default()
+            },
+            observed_at_unix: 1_250,
+            detail_code: None,
+        },
+    ));
+    let scoped_recovered = fs.account_quota("or-main").expect("scoped recovered");
+    assert_eq!(scoped_recovered.refusal_captured_at_unix, None);
+    assert_eq!(
+        scoped_recovered.meta.as_ref().and_then(|m| m.is_available),
+        None
+    );
+    assert_eq!(
+        scoped_recovered
+            .meta
+            .as_ref()
+            .and_then(|m| m.detail_code.as_deref()),
+        Some("key_scope_only")
+    );
+}

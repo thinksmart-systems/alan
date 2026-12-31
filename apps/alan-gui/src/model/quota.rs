@@ -708,10 +708,32 @@ fn is_active_capability_detail_code(code: &str) -> bool {
     )
 }
 
+fn effective_refusal_captured_at(body: &Value) -> Option<i64> {
+    body.get("refusal_captured_at_unix")
+        .and_then(Value::as_i64)
+        .filter(|&ts| ts > 0)
+        .or_else(|| {
+            // Backward compatibility for pure passive snapshots without an explicit
+            // `refusal_captured_at_unix`: when no active probe timestamp exists, any
+            // refusal metadata came from the passive observation at `captured_at_unix`.
+            if effective_active_captured_at(body).is_some() {
+                return None;
+            }
+            let meta = body.get("meta").and_then(Value::as_object)?;
+            let has_refusal = meta.get("is_available") == Some(&Value::Bool(false))
+                || meta
+                    .get("detail_code")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|c| !c.is_empty() && !is_active_capability_detail_code(c));
+            has_refusal.then(|| raw_captured_at(body)).flatten()
+        })
+}
+
 /// Merge a live `/mnt/llm` quota snapshot with a cached CLI-refreshed snapshot
 /// by comparing active capture timestamps for active fields while retaining
-/// newer non-expired passive response-header windows, passive refusal metadata,
-/// and fresher local usage.
+/// newer non-expired passive response-header windows, refusal metadata whose
+/// own refusal timestamp supersedes recovery, and fresher local usage.
 pub(crate) fn merge_live_and_cached_quota(live: &Value, cached: &Value, now_unix: i64) -> Value {
     let Some(live_body) = unwrap_quota_body(live) else {
         return cached.clone();
@@ -732,10 +754,11 @@ pub(crate) fn merge_live_and_cached_quota(live: &Value, cached: &Value, now_unix
         (None, None) => cached_ts > live_ts,
     };
 
-    let (mut merged, other, base_ts, other_ts, other_active) = if cached_wins_active {
+    let (mut merged, other, base_active, base_ts, other_ts, other_active) = if cached_wins_active {
         (
             cached_body.clone(),
             live_body,
+            cached_active,
             cached_ts,
             live_ts,
             live_active,
@@ -744,11 +767,15 @@ pub(crate) fn merge_live_and_cached_quota(live: &Value, cached: &Value, now_unix
         (
             live_body.clone(),
             cached_body,
+            live_active,
             live_ts,
             cached_ts,
             cached_active,
         )
     };
+
+    let base_refusal = effective_refusal_captured_at(&merged);
+    let other_refusal = effective_refusal_captured_at(other);
 
     if let Some(base_obj) = merged.as_object_mut() {
         let mut windows = base_obj
@@ -810,6 +837,15 @@ pub(crate) fn merge_live_and_cached_quota(live: &Value, cached: &Value, now_unix
             }
         }
 
+        let base_is_unsupported =
+            base_obj.get("source").and_then(Value::as_str) == Some("unsupported");
+        let other_refusal_ts = other_refusal.filter(|&refusal_ts| {
+            base_refusal.is_none_or(|b| refusal_ts > b)
+                && (base_is_unsupported
+                    || (base_active.is_none_or(|active_ts| refusal_ts > active_ts)
+                        && (base_active.is_some() || base_ts.is_none_or(|ts| refusal_ts > ts))))
+        });
+
         if let Some(other_meta) = other.get("meta").and_then(Value::as_object) {
             let mut meta = base_obj
                 .get("meta")
@@ -823,7 +859,7 @@ pub(crate) fn merge_live_and_cached_quota(live: &Value, cached: &Value, now_unix
                     meta.insert(key.into(), val.clone());
                 }
             }
-            if other_is_newer_passive {
+            if let Some(refusal_ts) = other_refusal_ts {
                 if other_meta.get("is_available") == Some(&Value::Bool(false)) {
                     meta.insert("is_available".into(), Value::Bool(false));
                 }
@@ -835,6 +871,10 @@ pub(crate) fn merge_live_and_cached_quota(live: &Value, cached: &Value, now_unix
                 {
                     meta.insert("detail_code".into(), Value::String(code.to_string()));
                 }
+                base_obj.insert(
+                    "refusal_captured_at_unix".into(),
+                    serde_json::json!(refusal_ts),
+                );
             }
             if !meta.is_empty() {
                 base_obj.insert("meta".into(), Value::Object(meta));

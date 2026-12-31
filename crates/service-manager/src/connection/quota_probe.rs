@@ -102,6 +102,10 @@ pub(super) fn merge_with_persisted_snapshot(
             .filter(|available| !*available)
     })
     .flatten();
+    let preserved_refusal_at = (fresh_is_unsupported
+        && (preserved_passive_detail.is_some() || preserved_passive_unavailable.is_some()))
+    .then_some(existing.refusal_captured_at_unix)
+    .flatten();
 
     existing.windows.retain(|window| {
         if window.source != Some(QuotaSource::PassiveHeaders) {
@@ -125,6 +129,9 @@ pub(super) fn merge_with_persisted_snapshot(
         }
         if let Some(false) = preserved_passive_unavailable {
             meta.is_available = Some(false);
+        }
+        if let Some(ts) = preserved_refusal_at {
+            existing.refusal_captured_at_unix = Some(ts);
         }
     }
     if existing.source == Some(QuotaSource::PassiveHeaders)
