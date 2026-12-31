@@ -437,7 +437,7 @@ pub fn render(store: Store) -> View {
                     && !other.is_empty()
                     && other.iter().all(|a| a.succeeded() && a.child_run.is_none())
                     && store.tape_filter.get() == TapeFilter::All;
-                (i.snap.action_count, linked, other, quiet)
+                (i.snap.action_count, linked, flow::project(i, other), quiet)
             })
             .unwrap_or_default()
     });
@@ -454,7 +454,12 @@ pub fn render(store: Store) -> View {
                                 .cloned()
                                 .collect::<Vec<_>>()
                         });
-                        (prefix.clone(), cp_turns, f.clone(), linked)
+                        let links = store
+                            .with_focused(|i| flow::project(i, linked))
+                            .unwrap_or_default();
+                        let mut frame = f.clone();
+                        flow::summarize(&mut frame, &links);
+                        (prefix.clone(), cp_turns, frame, links)
                     })
                     .collect::<Vec<_>>()
             })
@@ -568,17 +573,22 @@ pub fn render(store: Store) -> View {
                     }))
                     .child(each(
                         move || {
-                            receipts
-                                .get()
-                                .2
+                            let steps = receipts.get().2;
+                            (!steps.is_empty())
+                                .then(|| {
+                                    (
+                                        scope_key.get(),
+                                        steps,
+                                        store.tape_filter.get() == TapeFilter::All,
+                                    )
+                                })
                                 .into_iter()
-                                .map(|a| (scope_key.get(), a))
                                 .collect::<Vec<_>>()
                         },
                         content_hash,
                         move |item, _| {
-                            let (scope, a) = item.get();
-                            receipts::receipt(store, scope, a)
+                            let (scope, steps, compact) = item.get();
+                            flow::render(store, &scope, steps, compact)
                         },
                     ))
                     .child(divider_h())
@@ -587,16 +597,11 @@ pub fn render(store: Store) -> View {
         .child(column().gap(px(0.0)).child(each(
             move || scoped_frames.get(),
             content_hash,
-            move |item, idx| {
+            move |item, _| {
                 let (scope, cp_turns, frame, linked) = item.get();
-                let input = frame.kind == TapeKind::Input;
-                let mut actions = column().gap(px(1.));
-                for a in linked {
-                    actions = actions.child(receipts::receipt(store, scope.clone(), a));
-                }
+                let actions = flow::render(store, &scope, linked, true);
                 column()
                     .gap(px(0.0))
-                    .child(when(move || input && idx.get() > 0, hairline))
                     .child(frame_row(
                         store,
                         scope,

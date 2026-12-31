@@ -12,10 +12,30 @@ pub(super) fn partition(
 }
 
 pub(super) fn receipt(store: Store, scope: String, a: ActionReceipt) -> View {
-    let input = a
-        .input_number
-        .map_or_else(|| "Unassigned".into(), |n| format!("Input {n}"));
-    let id = a.id.clone();
+    let link = |label: &'static str, file: &'static str| {
+        let scope = scope.clone();
+        let id = a.id.clone();
+        let run = a.child_run.clone();
+        button_sized(label, Tone::Quiet, BtnSize::Xs, move || {
+            if let Some(i) = store.visible_agent().filter(|i| {
+                tape_scope(i) == scope
+                    && i.snap
+                        .actions
+                        .iter()
+                        .any(|r| r.id == id && r.child_run == run)
+            }) {
+                store.browse(
+                    i.key().to_owned(),
+                    format!("{}/actions/{id}/{file}", i.snap.agent),
+                );
+            } else {
+                store.toast.set(Some((
+                    "Action source changed. Select it again.".into(),
+                    false,
+                )));
+            }
+        })
+    };
     let mut detail = format!("{} · {}", a.id, a.name);
     if let Some(cmd) = &a.command
         && cmd != &a.title
@@ -23,51 +43,28 @@ pub(super) fn receipt(store: Store, scope: String, a: ActionReceipt) -> View {
         detail.push('\n');
         detail.push_str(cmd);
     }
-    let handoff = if a.child_run.is_some() {
-        handoffs::receipt(store, &scope, &a.id)
-    } else {
-        view()
-    };
-    row()
-        .flex_wrap()
-        .pl(px(28.))
-        .gap(px(8.))
-        .py(px(2.))
-        .child(caption(input))
-        .child(
-            small(a.title.clone())
-                .flex_1()
-                .min_w(px(0.))
-                .truncate()
+    let mut evidence = row().min_w(px(0.)).flex_1().gap(px(6.)).flex_wrap();
+    if let Some((pid, run)) = &a.child_run {
+        detail.push_str(&format!("\nRun {run}"));
+        evidence = evidence.child(
+            mono_small(format!("#{} · {}", pid, a.id))
                 .tooltip(crate::desktop::hint(move || detail.clone())),
-        )
-        .child(handoff)
-        .child(caption(a.status.clone()).text_color(if a.failed() {
-            ink::danger
-        } else {
-            ink::muted
-        }))
-        .child(button_sized(
-            "Result ↗",
-            Tone::Quiet,
-            BtnSize::Xs,
-            move || {
-                if let Some(i) = store
-                    .visible_agent()
-                    .filter(|i| tape_scope(i) == scope && i.snap.actions.iter().any(|r| r.id == id))
-                {
-                    store.browse(
-                        i.key().to_owned(),
-                        format!("{}/actions/{id}/result", i.snap.agent),
-                    );
-                } else {
-                    store.toast.set(Some((
-                        "Action source changed. Select it again.".into(),
-                        false,
-                    )));
-                }
-            },
-        ))
+        );
+    } else {
+        evidence = evidence.child(small(detail).min_w(px(0.)).flex_1().truncate());
+    }
+    if a.child_reply.is_some() {
+        evidence = evidence.child(link("Output ↗", "output"));
+    }
+    // The detail belongs to this event. Keep the Agent rail continuous
+    // even if the receipt wraps in a narrow Tile.
+    row()
+        .items_stretch()
+        .gap(px(0.))
+        .pl(px(72.))
+        .child(view().w(px(1.5)).flex_shrink_0().bg(ink::line_strong))
+        .child(view().w(px(22.5)).flex_shrink_0())
+        .child(evidence.child(link("Result ↗", "result")))
 }
 
 #[cfg(test)]
