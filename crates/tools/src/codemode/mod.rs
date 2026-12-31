@@ -466,6 +466,7 @@ impl Tool for CodemodeTool {
                 "input": {
                     "description": "JSON value passed to the pure function when `file` is supplied. Use safe integers only.",
                     "anyOf": [
+                        {"type": "null"},
                         {"type": "array", "items": {}},
                         {"type": "integer"},
                         {"type": "boolean"},
@@ -594,5 +595,41 @@ mod tests {
         assert!(precise(&json!({"a": [1, 9007199254740991i64]})));
         assert!(!precise(&json!({"a": [1, 9007199254740992i64]})));
         assert!(!precise(&json!([1.5])));
+    }
+
+    #[tokio::test]
+    async fn registry_validation_accepts_explicit_null_input_and_rejects_missing_input() {
+        use std::sync::Arc;
+
+        use alan_agent_engine::Config;
+        use alan_agent_engine::tools::{ToolExecutionBinding, ToolRegistry};
+
+        let mut registry = ToolRegistry::new();
+        registry.register(CodemodeTool::new());
+        let ctx = ToolContext::from_binding(
+            ToolExecutionBinding::awaiting_host_projection(
+                PathBuf::from("/mnt/grants/me"),
+                PathBuf::from("<temp>/scratch"),
+            ),
+            Arc::new(Config::default()),
+        );
+
+        let accepted = registry
+            .execute_with_context("codemode", json!({"file": "probe.js", "input": null}), &ctx)
+            .await
+            .expect("explicit null input must pass schema validation");
+        assert_eq!(accepted["success"], false, "{accepted}");
+        assert_eq!(accepted["error_code"], "CODEMODE_PATH_DENIED", "{accepted}");
+
+        let rejected = registry
+            .execute_with_context("codemode", json!({"file": "probe.js"}), &ctx)
+            .await
+            .expect_err("missing input must fail schema validation");
+        assert!(
+            rejected
+                .to_string()
+                .contains("Tool arguments validation failed"),
+            "{rejected:#}"
+        );
     }
 }
