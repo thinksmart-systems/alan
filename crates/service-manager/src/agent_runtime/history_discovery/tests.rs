@@ -953,10 +953,6 @@ fn reviewed_reply_needs_its_request_content_and_successful_terminal_record() {
     .unwrap();
     let history = [
         meta_line(&locator.rollout_id, "/", "now"),
-        event(
-            "machine_input_dispatched_v1",
-            json!({"submission_id":"past"}),
-        ),
         event("decision_resume", json!({"input":"past","request":"r0"})),
         event(
             "machine_input_dispatched_v1",
@@ -973,6 +969,10 @@ fn reviewed_reply_needs_its_request_content_and_successful_terminal_record() {
             "input_terminal",
             json!({"inputs":["in1"],"status":"completed"}),
         ),
+        event(
+            "machine_input_dispatched_v1",
+            json!({"submission_id":"next"}),
+        ),
         user_line("later", "now"),
     ]
     .join("\n")
@@ -983,6 +983,7 @@ fn reviewed_reply_needs_its_request_content_and_successful_terminal_record() {
     assert_eq!(recorded_project_reply(&stores, "rebound", &locator), None);
     for bad in [
         history.replace("r0", "r1"),
+        history.replace("other", "r0"),
         history.replace("original", "edited"),
         history.replace("final_response", "commentary"),
         history.replace("completed", "failed"),
