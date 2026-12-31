@@ -53,21 +53,50 @@ Smithay compositor (`alan-comp`) without changing `alan9`, `/mnt/sys/*`, or
 | Layer | Component | Owns | Must NOT Own |
 | --- | --- | --- | --- |
 | **0 · Immutable OS** | `fedora-bootc` dual-SKU (`alan-os-workstation`, `alan-os-desktop`) | Read-only `/`, atomic A/B updates and rollback, Btrfs (`FICLONE`), KVM + Landlock ABI v4+ + `userns`, `LUKS2 + TPM2` (`systemd-cryptenroll`), optional `systemd-homed` | Agent state, LLM profiles, or ambient root helpers |
-| **1 · Compositor** | Pluggable Wayland compositor (`niri` first → `alan-comp` on Smithay) | DRM/KMS, `libinput`, outputs/scaling/HDR, XWayland, IME, `wlr-layer-shell-v1`, `ext-image-copy-capture-v1`, **Privacy Shield**, native top-layer Presence Overlay, per-seat virtual cursor/keyboard | Prompts, Tape, Workstreams, credentials, or LLM routing |
+| **1 · Compositor** | Pluggable Wayland compositor (`niri` first → hidden resident `alan-comp` on Smithay `0.7.1`) | DRM/KMS, `libinput`, outputs/scaling/HDR, Wayland client hosting (`wl_compositor`, `wl_shm`/`dmabuf`, `xdg_shell`, `wlr-layer-shell-v1`, `xdg-decoration`, `wl_data_device`/`ext-data-control-v1`, `ext-idle-notify-v1`, `zwp_text_input_v3`), top-layer `xdg_popup` anchoring, **Privacy Shield** frame-composition redaction, Direct Scanout bypass, built-in horizontal fallback strip (`apps/alan-comp/src/layout.rs`), Shell-only `0600` `SCM_RIGHTS` DMA-BUF/`wl_shm` surface frame channel (`$XDG_RUNTIME_DIR/alan/sys/sys-surface-bridge.sock`, never mounted into Agents), native top-layer Presence Overlay, per-seat virtual cursor/keyboard | Prompts, Tape, Workstreams, credentials, or LLM routing |
 | **2 · `alan9` & System FileServers** | `alan9` Kernel, Service Manager, `q`, `/mnt/sys/*` | Namespaces, grants, Two-Layer Secret Guard, Context Taint, `ExecutionArena` (`libkrun`), `CredentialBackend`, and ordinary `kind = "fileserver"` system trees under `/mnt/sys/{win,security,input,audio,net,power,display,clipboard}` | Direct compositor rendering or private GUI state |
-| **3 · Alan Shell & Apps** | `alan-gui` (separate process) + standalone Wayland apps | Pure `aP` desktop shell via `wlr-layer-shell-v1` and `/mnt/sys/win`; Agent tiles, Dynamic Island, Dock, Quick Open, Quartermaster, Memory; independent terminals and vertical apps | Embedded PTY, private business database, or direct hardware/root access bypassing `aP` |
+| **3 · Alan Shell & Apps** | `alan-gui` (separate process) + standalone Wayland apps | Unified full-screen `Board` (`apps/alan-gui/src/desktop/layout.rs`) with no second competing desktop WM; pure `aP` control over `/mnt/sys/*`; Agent / Diff / Namespace / Memory tiles plus `Target::ExternalWindow(win_id)` Texture-in-Tile external Wayland apps via `nsh-platform-linux::NativeComponent` (`gdk::DmabufTextureBuilder` / `MemoryTexture`); Dynamic Island, Dock, Quick Open, Quartermaster, Memory; independent terminals and vertical apps | Embedded PTY, private business database, or direct hardware/root access bypassing `aP` |
 
 ### Key architectural choices
 
-1. **Multi-process compositor and shell**: `alan-comp` and `alan-gui` always
-   run as separate processes. A crash, restart, or `nsh` backend switch
-   (`nsh-platform-linux` GTK 4 → optional `nsh-platform-gpui` / `wgpu`) in
-   `alan-gui` never terminates terminals, browsers, or active Workstreams.
-2. **System capabilities are ordinary `aP` FileServers**: hardware and window
-   controls project through `/mnt/sys/{win,security,input,audio,net,power,display,clipboard}`
-   so humans, CLI tools, and explicitly granted Agents share one tree under
-   identical namespace, mount-grant, and revocation rules. Unmounted
-   `/mnt/sys/*` entries do not exist in a Process namespace.
+1. **Unified single-`Board` UX via Texture-in-Tile + hidden resident Smithay (fault isolation preserved)**:
+   - On AlanOS Desktop Edition, the full screen *is* Alan's single `Board`
+     (`apps/alan-gui/src/desktop/layout.rs`), with no competing desktop window
+     manager fighting `Board` ("no scroll-inside-scroll"). External Wayland
+     applications (`foot`, browsers, editors, `.nshpkg` Live Apps) appear
+     directly as `Target::ExternalWindow(win_id)` tiles inside `Board`, sharing
+     the same horizontal scroll strip, rounded corners (`TILE_RADIUS`),
+     shadows, drag-to-resize, `open_from` pairing, and Overview as Agent, Diff,
+     Namespace, and Memory tiles.
+   - Under the hood, `alan-comp` (Smithay `0.7.1`) runs as a separate, hidden
+     resident display and security daemon (analogous to macOS `WindowServer`).
+     Rather than cross-process transparent punch-through cutouts (which risk
+     1-frame scroll desync), `alan-comp` exports each external window's live
+     GPU `DMA-BUF` file descriptor over a dedicated Shell-only `0600` Unix
+     socket (`$XDG_RUNTIME_DIR/alan/sys/sys-surface-bridge.sock`, **never**
+     mounted into any Agent namespace) via `SCM_RIGHTS` into GTK 4.14
+     `gdk::DmabufTextureBuilder` (or `wl_shm` fallback `gdk::MemoryTexture`)
+     hosted by `nsh-platform-linux::NativeComponent`, and receives routed
+     pointer, keyboard, scroll, and IME events back for the focused external
+     tile. When an external window is maximized or focused, `alan-comp` can
+     engage Direct Scanout bypass while keeping top-layer `xdg_popup` anchoring
+     and Privacy Shield redaction compositor-owned.
+   - **Fault isolation & zero NSH rewrite**: because `alan-comp` and `alan-gui`
+     remain separate OS processes, restarting or upgrading the `Board` Shell
+     never terminates terminals, browsers, or running `alan9` Workstreams
+     (`alan-host.service`); during the restart gap, `alan-comp`'s built-in
+     horizontal fallback strip (`apps/alan-comp/src/layout.rs`) keeps windows
+     usable and hotkeys alive, and when `alan-gui` reconnects it automatically
+     re-attaches every surviving `Target::ExternalWindow(id)` tile. This reuses
+     100% of `nsh-platform-linux` (GTK 4.14, Pango, IME, accessibility, and
+     `Board`) on one shared codebase across macOS and AlanOS instead of
+     rewriting ~69k LOC of platform backend.
+2. **System capabilities are ordinary `aP` FileServers**: all Agent, CLI, and
+   Shell control, metadata, events, and security posture continue flowing
+   through `/mnt/sys/{win,security,input,audio,net,power,display,clipboard}`
+   (`alan-sysfs`), with no second general-purpose IPC protocol, under identical
+   namespace, mount-grant, and revocation rules. Unmounted `/mnt/sys/*` entries
+   do not exist in a Process namespace.
 3. **Fail-closed Companion and Privacy Shield**:
    - Under generic Wayland (`niri`), `is_secure_input_active()` cannot inspect
      other clients' password fields and MUST fail closed (report `Unknown` /
@@ -95,6 +124,26 @@ Smithay compositor (`alan-comp`) without changing `alan9`, `/mnt/sys/*`, or
    `add-cloud-linux-workstation-host`) and `alan-os-desktop` (`greetd` +
    compositor + `alan-gui` + `/mnt/sys/*`), separating OS updates (`bootc`
    signed images) from capability packages (`q` + `.nshpkg` + signed TUF).
+6. **Flicker-free boot, unified greeter, and lock-screen continuity**:
+   - **Flicker-free handover**: configure `quiet splash vt.global_cursor_default=0`
+     kernel arguments and a minimal `alan-os` Plymouth theme matching `Board`'s
+     dark background (`#0c0e11`) with a centered Alan mark; hand off via
+     `plymouth deactivate` / `--retain-splash` until `alan-comp` presents its
+     first frame (eliminating black-screen modeset flicker).
+   - **Unified greeter and lock UI (`greetd` + `alan-greeter` + `ext-session-lock-v1`)**:
+     keep `greetd` as the minimal PAM/session backend, replace `tuigreet` in
+     Steps 3–4 with `alan-comp --greeter` hosting a minimal NSH greeter surface
+     (`alan-greeter` speaking `GREETD_SOCK` under the isolated `greeter` UID,
+     zero GNOME/Qt dependencies, discreet `niri` fallback toggle), and reuse
+     the exact same UI for desktop screen locking via Wayland
+     `ext-session-lock-v1` (enforced by `alan-comp` covering all outputs and
+     setting `/mnt/sys/security/lock_state = locked`).
+   - **No-TPM2 single-password unlock**: on single-user No-TPM2 hosts (such as
+     Apple Silicon M1 Pro / Fedora Asahi Minimal), support optional
+     LUKS2-unlock-to-session (`greetd` `initial_session`) so the user enters
+     their strong disk passphrase once in the matching Alan Plymouth screen and
+     transitions smoothly into `Board`, with `ext-session-lock-v1` locking on
+     sleep and idle.
 
 ## Scoped Amendment & Preserved Non-Goals
 
@@ -116,12 +165,22 @@ Smithay compositor (`alan-comp`) without changing `alan9`, `/mnt/sys/*`, or
 2. **Immutable dual-SKU base (`niri`)**: stand up `fedora-bootc` images
    (`alan-os-workstation` and `alan-os-desktop`) with Btrfs, KVM/`libkrun`,
    `LUKS2 + TPM2`, and v1 `/mnt/sys/*` FileServers.
-3. **`alan-comp` drop-in MVP**: implement Smithay compositor covering DRM/KMS,
-   `libinput`, `wlr-layer-shell-v1`, continuous horizontal tiling, and
-   `/mnt/sys/win` parity so `alan-gui` switches with zero contract changes.
-4. **Compositor-native security & renderer eval**: add Privacy Shield,
-   native overlay, per-seat virtual cursor, exact `secure_input`, and
-   evaluate `nsh-platform-gpui` (`wgpu`) backend.
+3. **`alan-comp` drop-in MVP & Texture-in-Tile `Board` hosting**: implement the
+   hidden resident Smithay `0.7.1` compositor (`alan-comp`) covering DRM/KMS,
+   `libinput`, `wlr-layer-shell-v1`, Headless/Winit/DRM backends, built-in
+   horizontal restart fallback strip, `/mnt/sys/*` parity, and the Shell-only
+   `0600` `SCM_RIGHTS` DMA-BUF/`wl_shm` surface frame channel + input
+   forwarding; wire `Target::ExternalWindow` tiles into `Board` via
+   `nsh-platform-linux::NativeComponent` so `alan-gui` swaps from `niri` to
+   `alan-comp` with zero `/mnt/sys/*` contract changes and survives Shell
+   restarts.
+4. **Compositor-native security & frame-pacing eval**: add Privacy Shield
+   frame-composition redaction, Direct Scanout bypass for maximized/focused
+   external windows, native overlay, per-seat virtual cursor, exact
+   `secure_input`, and evaluate GPU/Direct-Scanout frame pacing plus optional
+   future renderer migration (noting `nsh-platform-gpui` is a GPUI Wayland
+   client adapter that cannot own DRM/KMS directly) once Step 3 and 4.1
+   stabilize.
 
 ## Related Decisions
 
