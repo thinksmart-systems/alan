@@ -1,6 +1,6 @@
 //! Agent list and single-request review.
 
-use super::{host_label_for_instance, yield_strip::render_yield_triage};
+use super::{host_label_for_instance, order::personal::builtins, yield_strip::render_yield_triage};
 use crate::{
     components::*,
     desktop::{
@@ -49,7 +49,11 @@ fn status_dot_color(state: AgentState) -> ColorFn {
 }
 
 /// Concise second-line activity copy that omits `"No recent activity"` boilerplate.
+#[cfg(test)]
 fn format_agent_activity_line(entry: &AgentEntry) -> String {
+    activity_line(entry, None)
+}
+fn activity_line(entry: &AgentEntry, label: Option<&str>) -> String {
     if entry.state == AgentState::Unknown {
         return entry.state.label().into();
     }
@@ -62,6 +66,8 @@ fn format_agent_activity_line(entry: &AgentEntry) -> String {
 
     let mut line = if has_real_preview {
         trimmed.to_string()
+    } else if let Some(custom) = label {
+        custom.to_owned()
     } else if entry.source == AgentSource::Managed || entry.state == AgentState::ExternalActive {
         entry.state.label().to_string()
     } else {
@@ -135,7 +141,7 @@ fn filter_pill(tab: MonitorFilter, summary: Memo<MonitorSummary>, store: Store) 
         )
 }
 
-fn agent_detail(store: Store, entry: AgentEntry) -> impl IntoElement {
+fn agent_detail(store: Store, entry: AgentEntry, label: Option<String>) -> impl IntoElement {
     let primary_action: Option<View> = if entry.state == AgentState::NeedsYou {
         let key = entry.instance_key.clone();
         let agent = entry.agent_path.clone();
@@ -215,7 +221,10 @@ fn agent_detail(store: Store, entry: AgentEntry) -> impl IntoElement {
     }
     body = body
         .child(divider_h())
-        .child(crate::components::body(format_agent_activity_line(&entry)));
+        .child(crate::components::body(activity_line(
+            &entry,
+            label.as_deref(),
+        )));
     if let Some(action) = primary_action {
         body = body.child(row().child(action));
     }
@@ -253,12 +262,13 @@ fn render_agent_row(
     host_label: Option<String>,
     group_count: usize,
     multiple: bool,
+    label: Option<String>,
 ) -> View {
     let name = entry.display_title().to_owned();
     let inset = if entry.parent.is_some() { 16. } else { 8. };
     let relation = entry.relationship();
     let dot_color = status_dot_color(entry.state);
-    let activity_line = format_agent_activity_line(&entry);
+    let activity_line = activity_line(&entry, label.as_deref());
     let key = (entry.instance_key, entry.agent_path);
     let selection = key.clone();
     let current = computed(move || {
@@ -398,10 +408,42 @@ pub(crate) fn monitor_content(store: Store, id: u64) -> View {
         }
         entries
     });
-    let summary = computed(move || all_entries.with(|list| MonitorSummary::from_entries(list)));
+    let answers = builtins::observe(store, all_entries);
+    let label = move |e: &AgentEntry| {
+        answers.with(|a| {
+            a.get(builtins::ACTIVITY, e)
+                .and_then(|x| x.as_str())
+                .map(str::to_owned)
+        })
+    };
+    let select = move |list: &[AgentEntry], filter| {
+        let site = match filter {
+            MonitorFilter::Running => builtins::RUNNING,
+            MonitorFilter::External => builtins::EXTERNAL,
+            _ => return filter_agents(list, filter),
+        };
+        answers.with(|a| {
+            list.iter()
+                .filter(|e| {
+                    a.get(site, e)
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or_else(|| filter.matches(e))
+                })
+                .cloned()
+                .collect()
+        })
+    };
+    let summary = computed(move || {
+        all_entries.with(|list| {
+            let mut counts = MonitorSummary::from_entries(list);
+            counts.running = select(list, MonitorFilter::Running).len();
+            counts.external = select(list, MonitorFilter::External).len();
+            counts
+        })
+    });
 
     let visible = computed(move || {
-        let entries = all_entries.with(|list| filter_agents(list, active_filter.get()));
+        let entries = all_entries.with(|list| select(list, active_filter.get()));
         let multiple = entries
             .first()
             .is_some_and(|first| entries.iter().any(|e| e.instance_key != first.instance_key));
@@ -414,6 +456,7 @@ pub(crate) fn monitor_content(store: Store, id: u64) -> View {
                     host_label,
                     if idx == 0 { group.len() } else { 0 },
                     multiple,
+                    label(entry),
                 ));
             }
         }
@@ -525,12 +568,15 @@ pub(crate) fn monitor_content(store: Store, id: u64) -> View {
                     ))
                     .child(each(
                         move || visible.get(),
-                        |(entry, host_label, count, multiple)| {
-                            format!("{}:{host_label:?}:{count}:{multiple}", entry.row_key())
+                        |(entry, host_label, count, multiple, label)| {
+                            format!(
+                                "{}:{host_label:?}:{count}:{multiple}:{label:?}",
+                                entry.row_key()
+                            )
                         },
                         move |item, _| {
-                            let (entry, host_label, count, multiple) = item.get();
-                            render_agent_row(store, entry, host_label, count, multiple)
+                            let (entry, host_label, count, multiple, label) = item.get();
+                            render_agent_row(store, entry, host_label, count, multiple, label)
                         },
                     )),
             )
@@ -559,9 +605,18 @@ pub(crate) fn monitor_content(store: Store, id: u64) -> View {
                         )
                         .child(divider_h())
                         .child(each(
-                            move || selected.get().into_iter().collect::<Vec<_>>(),
-                            AgentEntry::row_key,
-                            move |item, _| agent_detail(store, item.get()),
+                            move || {
+                                selected
+                                    .get()
+                                    .map(|e| (label(&e), e))
+                                    .into_iter()
+                                    .collect::<Vec<_>>()
+                            },
+                            |(label, e)| format!("{}:{label:?}", e.row_key()),
+                            move |item, _| {
+                                let (label, entry) = item.get();
+                                agent_detail(store, entry, label)
+                            },
                         ))
                 }),
             )

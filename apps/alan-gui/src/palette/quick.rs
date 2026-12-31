@@ -41,9 +41,9 @@ impl Command {
             }
             Namespace(_) | OpenMountPicker | ToggleMountFinder => (5, "Files & namespace"),
             Attach(_) | CopyAttach | Scan => (6, "Hosts & terminals"),
-            Stage(_) | Diff(_) | ToggleDesktop | AgentsMonitor | InspectOrder | PersonalMethods
-            | Quartermaster | Memory => (7, "View"),
-            RunMethod(..) => (9, "Personal methods"),
+            Stage(_) | Diff(_) | ToggleDesktop | AgentsMonitor | InspectOrder | Quartermaster
+            | Memory => (7, "View"),
+            CreateDefinition | EditDefinition | InvokeDefinition(..) => (9, "Commands"),
             Models | Accounts | Pools | OpenSettings | CheckUpdates | SetTheme(_) | Stop => {
                 (8, "System")
             }
@@ -283,7 +283,8 @@ fn quick_open_starts_with_other_work_and_keeps_headers_out_of_keyboard_order() {
         assert!(matches!(found[start].command, Command::NewView));
         store.palette_query.set("new".into());
         let filtered = filter(items(store), "new");
-        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered.len(), 2);
+        assert!(matches!(filtered[1].command, Command::CreateDefinition));
         assert!(matches!(filtered[0].command, Command::NewView));
     });
 }

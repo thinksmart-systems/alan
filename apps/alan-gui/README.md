@@ -104,13 +104,29 @@ Supported CLI launch flags:
 
 Recovery requires a running managed project and an attributed rollout. Legacy entries recorded only against the shared namespace root cannot be safely attributed. Additional mount grants are not forwarded. The source instance and global resume pointer remain unchanged.
 
-## Extend a personal method on macOS
+## Change a command on macOS
 
-Choose **Personal methods…** in Quick Open or select a result's method name.
+Find the command by name in Quick Open or choose **New command…**.
+**Running filter**, **External filter** and **Activity label** are built in.
+Run one, choose **Edit command…** and compare the result on current work.
+Edit JavaScript or Rust directly. **Source & examples** shows the complete
+document for changing its name, types, dependencies or tests. A proposal
+from Alan opens with all definitions visible.
+The label supplies the fallback when a real preview is missing. Disconnected
+rows expose only state and source. Review, queue and permission indicators
+stay under desktop control. Use **Restore default** to detach an override.
+An import of a built-in by name copies the default if no local definition
+exists. Importing a name cannot override a built-in.
+
+**Try as JavaScript** stages a conversion of a simple old command. Alan
+checks examples and replays affected uses on current work before accepting
+a migration. Pinned copies keep their original source. For other expressions
+ask Alan to supply an equivalent function. Give changed behavior a new name.
+
 **Ask Alan…** previews the exact copy before adding it to the selected chat.
 Including values is optional. Only a matching final answer can offer **Review
-method…**. Try the candidate on your work before applying. **Undo last
-change** restores the previous bindings. **Remove Rust methods…** also
+command…**. Try the candidate on your work before applying. **Undo last
+change** restores the previous bindings. **Remove Rust commands…** also
 removes dependent copies and clears undo history.
 
 For a local trial use `alan-gui --methods --json` with one request on stdin.
@@ -212,9 +228,9 @@ catalog, newest first, with text and tool support. A listed model may still
 require quota or additional access. **Save & continue** writes the default
 role for new chats without submitting a prompt.
 
-### Use a method as a command
+### Save a command
 
-Open **Personal methods…** in Quick Open. Choose **Try command** for all
+Open **New command…** in Quick Open. Choose **Try command** for all
 projects or the focused project. Inspect the projected rows, proposed
 result and effects on shared definitions, then choose **Apply changes**.
 This saves a command under the entry name on this device. It leaves the
@@ -223,9 +239,9 @@ also changed. A list method receives the entire selection. A record
 method returns one value per eligible row. Missing evidence prevents the
 preview and the change.
 
-Find **Run** followed by that name in Quick Open. Opening Quick Open
+Find that name in Quick Open. Opening Quick Open
 alone never invokes a saved command. Each run shows a snapshot with scope
-and values. Choose **Edit method…** to change it, ask Alan, try a different
+and values. Choose **Edit command…** to change it, ask Alan, try a different
 scope, remove the command or undo the last change. A project command
 stays with the saved project key when focus moves. Scope filters existing
 visible observations. It gives no additional access to work.

@@ -91,6 +91,13 @@ impl Worker {
             return Err(io::Error::other("No confined JavaScript worker"));
         }
         let exe = std::env::current_exe()?.canonicalize()?;
+        #[cfg(test)]
+        let helper = std::env::var_os("ALAN_TEST_GUI_BIN");
+        #[cfg(test)]
+        let exe = match &helper {
+            Some(p) => std::path::PathBuf::from(p).canonicalize()?,
+            None => exe,
+        };
         let (host, guest) = UnixStream::pair()?;
         let mut cmd = Command::new("/usr/bin/sandbox-exec");
         cmd.env_clear()
@@ -99,11 +106,31 @@ impl Worker {
             .arg(format!("WORKER={}", exe.display()))
             .args(["-p", include_str!("worker.sb")])
             .arg(exe)
-            .arg("--offline-worker")
             .stdin(Stdio::from(std::os::fd::OwnedFd::from(guest.try_clone()?)))
             .stdout(Stdio::from(std::os::fd::OwnedFd::from(guest)))
             .stderr(Stdio::null());
-        Ok(Self(cmd.spawn()?, BufReader::new(host)))
+        #[cfg(test)]
+        if helper.is_none() {
+            cmd.args([
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+                "javascript::worker_entry",
+            ])
+            .env("ALAN_TEST_WORKER", "1");
+            host.set_read_timeout(Some(Duration::from_secs(1)))?;
+            let mut w = Self(cmd.spawn()?, BufReader::new(host));
+            for _ in 0..8 {
+                if line(&mut w.1).map_err(io::Error::other)?.trim() == "READY" {
+                    return Ok(w);
+                }
+            }
+            return Err(io::Error::other("worker failed to start"));
+        }
+        Ok(Self(
+            cmd.arg("--offline-worker").spawn()?,
+            BufReader::new(host),
+        ))
     }
 
     pub fn run(
@@ -150,5 +177,17 @@ fn precise(v: &Value) -> bool {
         Value::Object(m) => m.values().all(precise),
         Value::Number(n) => n.as_i64().is_some_and(|i| i.unsigned_abs() < 1 << 53),
         _ => true,
+    }
+}
+
+// Unit tests run the same worker inside the same sandbox with libtest's
+// entry point, including in clean builds where the app isn't installed.
+#[test]
+#[ignore = "child of a confined command evaluator"]
+fn worker_entry() {
+    if std::env::var_os("ALAN_TEST_WORKER").is_some() {
+        println!("\nREADY");
+        io::stdout().flush().unwrap();
+        worker();
     }
 }

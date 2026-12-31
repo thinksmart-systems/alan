@@ -24,6 +24,7 @@ impl Request {
     ) -> Self {
         let generation = store.desktop.monitor_rules.with(|b| b.rules.generation);
         let mut document = json!({
+            "template": source==START && store.desktop.method_from.with_untracked(|v|v.as_ref().is_none_or(|o|o.site.is_empty())),
             "source": source, "generation": generation, "manual":crate::method::requests::discover(),
             "request": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                 .map(|t|t.as_nanos().to_string()).unwrap_or_default(),
@@ -41,10 +42,7 @@ impl Request {
     }
 
     pub(super) fn payload(&self) -> String {
-        format!(
-            "Personal method (reviewed copy, no live access)\n{}",
-            self.document
-        )
+        format!("Command (reviewed copy, no live access)\n{}", self.document)
     }
 
     pub(super) fn current(&self, store: Store) -> bool {
@@ -75,8 +73,7 @@ impl Request {
         // Parse only. An unsolicited model response never triggers compilation or evaluation.
         let program: Program = serde_json::from_str(response.text.trim()).ok()?;
         let original: Program = serde_json::from_str(self.document["source"].as_str()?).ok()?;
-        program
-            .retains(&original)
+        (self.document["template"] == true || program.retains(&original))
             .then(|| (id.to_owned(), json!(program).to_string()))
     }
 }
@@ -100,7 +97,7 @@ pub(crate) fn review_action(store: Store, message: &Message) -> Option<View> {
         return None;
     }
     Some(button_sized(
-        "Review method…",
+        "Review command…",
         Tone::Plain,
         BtnSize::Xs,
         move || {
@@ -108,7 +105,7 @@ pub(crate) fn review_action(store: Store, message: &Message) -> Option<View> {
                 && untracked(|| self::answer(store)).as_ref() == Some(&answer)
             {
                 store.palette_open.set(true);
-                crate::palette::run(store, &crate::palette::Command::PersonalMethods);
+                crate::palette::run(store, &crate::palette::Command::EditDefinition);
             }
         },
     ))

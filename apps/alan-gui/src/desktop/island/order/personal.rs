@@ -6,6 +6,7 @@ use crate::method::{
 };
 use nsh_core::element::input;
 use serde_json::json;
+pub(crate) mod builtins;
 pub(crate) mod commands;
 mod compile;
 mod request;
@@ -62,7 +63,7 @@ fn output(p: &Program, rows: &[Sample], command: bool) -> Result<Output, &'stati
     project(p, rows)
 }
 pub(super) fn evaluate(lib: &Library, site: &str, rows: Option<Vec<Sample>>) -> Evaluation {
-    let program = lib.resolve(site)?;
+    let program = builtins::resolve(lib, site)?;
     Some(
         rows.ok_or("Need recent evidence for every row")
             .and_then(|rows| {
@@ -98,6 +99,13 @@ pub(crate) struct Origin {
 }
 
 impl Origin {
+    pub(crate) fn new_command() -> Self {
+        Self {
+            site: String::new(),
+            query: String::new(),
+        }
+    }
+
     fn rows(&self, store: Store) -> Option<Vec<Sample>> {
         if self.site != SEARCH && self.site != MONITOR {
             return store
@@ -141,10 +149,10 @@ pub(super) fn label(store: Store, lib: &Library, site: &'static str, result: Eva
                 move || {
                     store.desktop.method_from.set(Some(origin.clone()));
                     store.palette_open.set(true);
-                    crate::palette::run(store, &crate::palette::Command::PersonalMethods);
+                    crate::palette::run(store, &crate::palette::Command::EditDefinition);
                 },
             )
-            .tooltip(hint("Inspect this result and its method.")),
+            .tooltip(hint("Inspect this result and its command.")),
         )
         .child(scroll().max_h(px(74.)).child(small(value).selectable(true)))
 }
@@ -163,7 +171,7 @@ pub(super) fn inspection(store: Store) -> Option<View> {
         .child(small(
             "Personal priority · true first, ties keep the previous order",
         ))
-        .child(caption("Edit in Quick Open → Personal methods"))
+        .child(caption("Select the command name to edit it"))
         .child(mono_small(json!(program).to_string()).selectable(true));
     match monitor(store, &rows)? {
         Ok((_, Output::Report(_))) => return None,
@@ -181,7 +189,7 @@ pub(super) fn inspection(store: Store) -> Option<View> {
 }
 
 #[derive(Clone, PartialEq)]
-struct Review {
+pub(super) struct Review {
     selected: String,
     query: String,
     base: Book,
@@ -190,7 +198,7 @@ struct Review {
     comparisons: Vec<(String, Vec<Sample>, String)>,
 }
 
-fn compare(
+pub(super) fn compare(
     store: Store,
     base: Book,
     next: Library,
@@ -201,10 +209,10 @@ fn compare(
     let mut comparisons = vec![];
     for site in [MONITOR, SEARCH]
         .into_iter()
-        .chain(next.commands().map(|c| c.0))
+        .chain(commands::catalog(&next).map(|c| c.0))
     {
-        let old = base.rules.library.resolve(site);
-        let new = next.resolve(site);
+        let old = builtins::resolve(&base.rules.library, site);
+        let new = builtins::resolve(&next, site);
         let old_scope = commands::scope(&base.rules.library, site);
         let scope = commands::scope(&next, site);
         // Review the entire document at the edited binding. Other bindings
@@ -236,6 +244,12 @@ fn compare(
             .map(describe)
             .unwrap_or_else(|| "Default or unavailable".into());
         let output = output(&program, &rows, scope.is_some())?;
+        if let Some(original) = old.as_ref().filter(|p| p.migrating_to(&program))
+            && (!program.retains(original) || previous.as_ref() != Some(&output))
+        {
+            return Err("Migration changed the result. Keep the old command or use a new name.");
+        }
+        builtins::validate(site, &program, &output)?;
         let mut diff = format!(
             "{site} · {} · {}\n{before} → {}",
             program.run,
@@ -328,7 +342,7 @@ fn candidate(
     {
         p
     } else {
-        serde_json::from_str(&text).map_err(|_| "Check the method document")?
+        serde_json::from_str(&text).map_err(|_| "Check the command document")?
     };
     Ok(p)
 }
@@ -348,6 +362,9 @@ fn preview(
         }
     }
 }
+#[cfg(target_os = "macos")]
+const START: &str = r#"{"definitions":{"check":{"input":"record","output":"bool","body":{"javascript":"x => x.unknown"}}},"run":"check","examples":[{"run":"check","input":{"unknown":true},"want":true}]}"#;
+#[cfg(not(target_os = "macos"))]
 const START: &str = r#"{"definitions":{"check":{"input":"record","output":"bool","body":{"field":"unknown"}}},"run":"check"}"#;
 
 pub(crate) fn editor(store: Store) -> View {
@@ -363,18 +380,28 @@ pub(crate) fn editor(store: Store) -> View {
 }
 fn edit(store: Store, base: std::rc::Rc<Book>, origin: Option<Origin>) -> View {
     let old = &base.rules.library;
+    let creating = origin.as_ref().is_some_and(|o| o.site.is_empty());
     let answer = origin
         .is_none()
         .then(|| untracked(|| request::answer(store)))
         .flatten();
-    let origin = origin.or_else(|| answer.as_ref().map(|a| a.2.clone()));
-    let bound = origin.as_ref().and_then(|from| old.resolve(&from.site));
+    let origin = origin
+        .filter(|_| !creating)
+        .or_else(|| answer.as_ref().map(|a| a.2.clone()));
+    let bound = origin
+        .as_ref()
+        .and_then(|from| builtins::resolve(old, &from.site));
     let source = signal(
         answer
             .as_ref()
             .map(|a| a.1.clone())
             .or_else(|| bound.as_ref().map(|p| json!(p).to_string()))
-            .or_else(|| old.source.as_ref().map(|p| json!(p).to_string()))
+            .or_else(|| {
+                old.source
+                    .as_ref()
+                    .filter(|_| !creating)
+                    .map(|p| json!(p).to_string())
+            })
             .unwrap_or_else(|| START.into()),
     );
     let message = signal(String::new());
@@ -418,6 +445,27 @@ fn edit(store: Store, base: std::rc::Rc<Book>, origin: Option<Origin>) -> View {
     let built = signal(None::<(String, Program)>);
     let controls = compile::controls(store, base.clone(), source, built, message);
     let mut buttons = column().gap(px(6.));
+    if cfg!(target_os = "macos")
+        && answer.is_none()
+        && let Some(original) = bound.as_ref()
+        && let Some(migrated) = original.as_javascript()
+    {
+        let before = json!(original).to_string();
+        buttons = buttons.child(button_sized(
+            "Try as JavaScript",
+            Tone::Plain,
+            BtnSize::Xs,
+            move || {
+                if source.get_untracked() != before {
+                    message.set("Reopen the original command before converting it.".into());
+                    return;
+                }
+                source.set(json!(migrated).to_string());
+                review.set(None);
+                message.set("Compare with the original before applying.".into());
+            },
+        ));
+    }
     if let Some(p) = &old.source {
         let mut names = column().gap(px(3.));
         for (name, def) in &p.definitions {
@@ -468,7 +516,8 @@ fn edit(store: Store, base: std::rc::Rc<Book>, origin: Option<Origin>) -> View {
                 BtnSize::Xs,
                 move || {
                     let trial = || {
-                        let p = candidate(source, built)?;
+                        let mut p = candidate(source, built)?;
+                        builtins::imports(&base.rules.library, &mut p, pin);
                         let mut lib = base.rules.library.clone();
                         lib.bind(site, p, pin)?;
                         if lib == base.rules.library {
@@ -511,12 +560,11 @@ fn edit(store: Store, base: std::rc::Rc<Book>, origin: Option<Origin>) -> View {
         ));
     }
     let content=column().p(px(16.)).gap(px(9.))
-        .child(row().items_center().child(small("Personal methods")).child(view().flex_1()).child(
+        .child(row().items_center().child(small(if creating {"New command"}else{"Edit command"})).child(view().flex_1()).child(
             button_sized("Close",Tone::Plain,BtnSize::Xs,move ||store.close_palette())))
-        .child(caption("Try a command to save it in Quick Open. In a view, a test puts matches first and a list method shows a result."))
-        .child(input().w_full().text_size(px(ts::SMALL)).value(move ||source.get())
-            .on_change(move |v:&str|{source.set(v.into());review.set(None);message.set(String::new());}))
-        .child(caption("Preview first. Applying updates shared methods by name. A copy stays fixed. Quick Open previews the original matches or all live work if there was no search. This device only."))
+        .child(caption("Try a command to save it in Quick Open. In a view, a test puts matches first and a list command shows a result."))
+        .child(commands::function_editor(source,review,message,answer.is_some()))
+        .child(caption("Preview first. Applying updates shared definitions by name. A copy stays fixed. Quick Open previews the original matches or all live work if there was no search. This device only."))
         .child(info).child(controls).child(share(store,source,origin.unwrap_or(Origin{site:MONITOR.into(),query:String::new()}))).child(buttons)
         .child(dynamic(move ||caption(message.get())))
         .child(dynamic(move ||{
@@ -549,7 +597,7 @@ fn share(store: Store, source: Signal<String>, origin: Origin) -> View {
             ));
         }
         let Some(target) = destination(store) else {
-            return view().child(caption("Select a live Agent to ask about a method."));
+            return view().child(caption("Select a live Agent to ask about a command."));
         };
         let text = source.get();
         let use_values = include.get();
@@ -623,7 +671,7 @@ fn share(store: Store, source: Signal<String>, origin: Origin) -> View {
                         added = chips.add_observation(
                             &scope,
                             payload.clone(),
-                            "Personal method".into(),
+                            "Command".into(),
                             if use_values {
                                 "Source, examples and work values"
                             } else {

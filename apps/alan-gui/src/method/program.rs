@@ -1,5 +1,6 @@
 //! Portable pure methods. No ambient catalog, service handles or evaluator callbacks.
 mod link;
+mod migrate;
 use super::{javascript::Worker, rust};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -334,6 +335,19 @@ impl Program {
             if !self.examples.contains(e) {
                 self.examples.push(e.clone());
             }
+        }
+    }
+
+    // Resolve only explicitly imported definitions. A local name always
+    // wins over a shipped one, and importing never binds a desktop site.
+    pub(crate) fn import_default(&mut self, default: &Self) {
+        if !self.definitions.contains_key(&default.run)
+            && self.definitions.values().any(|d| {
+                matches!(&d.body,
+                Body::Script{imports,..} if imports.values().any(|name|name==&default.run))
+            })
+        {
+            self.extend_from(default);
         }
     }
 
