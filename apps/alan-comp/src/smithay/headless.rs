@@ -184,6 +184,16 @@ fn render_headless_frame(
             Kind::Unspecified,
         ));
     }
+    for (popup_surface, rect) in state.mapped_popup_render_targets() {
+        elements.extend(render_elements_from_surface_tree(
+            renderer,
+            &popup_surface,
+            (rect.x, rect.y),
+            1.0,
+            1.0,
+            Kind::Unspecified,
+        ));
+    }
 
     if let Ok(mut frame) = renderer.render(&mut target, size, Transform::Normal) {
         let _ = frame.clear(Color32F::new(0.06, 0.07, 0.09, 1.0), &[damage]);

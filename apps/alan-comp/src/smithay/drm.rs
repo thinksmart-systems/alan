@@ -494,17 +494,48 @@ fn init_crtc_output(
 
 fn render_drm_outputs(gpu: &mut DrmGpuRuntime, state: &SmithayCompState) {
     let targets = state.mapped_render_targets();
+    let popups = state.mapped_popup_render_targets();
     for active in gpu.active_crtcs.values_mut() {
         if active.waiting_for_vblank {
             continue;
         }
+        let (out_origin_x, out_origin_y, out_logical_w, out_logical_h, scale) =
+            match state.outputs.get(&active.output_name) {
+                Some(output) => {
+                    let loc = output.current_location();
+                    let scale = output.current_scale().fractional_scale().max(0.25);
+                    let (phys_w, phys_h) = output
+                        .current_mode()
+                        .map(|m| (m.size.w.max(1), m.size.h.max(1)))
+                        .unwrap_or((1920, 1080));
+                    let log_w = (f64::from(phys_w) / scale).round().max(1.0) as i32;
+                    let log_h = (f64::from(phys_h) / scale).round().max(1.0) as i32;
+                    (loc.x, loc.y, log_w, log_h, scale)
+                }
+                None => (0, 0, 1920, 1080, 1.0),
+            };
+
         let mut elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = Vec::new();
         for (surface, rect) in &targets {
+            let local_x = rect.x.saturating_sub(out_origin_x);
+            let local_y = rect.y.saturating_sub(out_origin_y);
+            if !rect_intersects_output(
+                local_x,
+                local_y,
+                rect.width,
+                rect.height,
+                out_logical_w,
+                out_logical_h,
+            ) {
+                continue;
+            }
+            let phys_x = (f64::from(local_x) * scale).round() as i32;
+            let phys_y = (f64::from(local_y) * scale).round() as i32;
             elements.extend(render_elements_from_surface_tree(
                 &mut gpu.renderer,
                 surface,
-                (rect.x, rect.y),
-                1.0,
+                (phys_x, phys_y),
+                scale,
                 1.0,
                 Kind::Unspecified,
             ));
@@ -514,7 +545,31 @@ fn render_drm_outputs(gpu: &mut DrmGpuRuntime, state: &SmithayCompState) {
                 &mut gpu.renderer,
                 layer.wl_surface(),
                 (0, 0),
+                scale,
                 1.0,
+                Kind::Unspecified,
+            ));
+        }
+        for (popup_surface, rect) in &popups {
+            let local_x = rect.x.saturating_sub(out_origin_x);
+            let local_y = rect.y.saturating_sub(out_origin_y);
+            if !rect_intersects_output(
+                local_x,
+                local_y,
+                rect.width,
+                rect.height,
+                out_logical_w,
+                out_logical_h,
+            ) {
+                continue;
+            }
+            let phys_x = (f64::from(local_x) * scale).round() as i32;
+            let phys_y = (f64::from(local_y) * scale).round() as i32;
+            elements.extend(render_elements_from_surface_tree(
+                &mut gpu.renderer,
+                popup_surface,
+                (phys_x, phys_y),
+                scale,
                 1.0,
                 Kind::Unspecified,
             ));
@@ -545,6 +600,19 @@ fn render_drm_outputs(gpu: &mut DrmGpuRuntime, state: &SmithayCompState) {
             }
         }
     }
+}
+
+fn rect_intersects_output(
+    local_x: i32,
+    local_y: i32,
+    width: u32,
+    height: u32,
+    out_w: i32,
+    out_h: i32,
+) -> bool {
+    let right = local_x.saturating_add(width.min(i32::MAX as u32) as i32);
+    let bottom = local_y.saturating_add(height.min(i32::MAX as u32) as i32);
+    local_x < out_w && right > 0 && local_y < out_h && bottom > 0
 }
 
 fn dispatch_libinput_event(state: &mut SmithayCompState, event: InputEvent<LibinputInputBackend>) {

@@ -214,6 +214,19 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
                         Kind::Unspecified,
                     ));
                 }
+                for (popup_surface, rect) in state.mapped_popup_render_targets() {
+                    elements.extend(render_elements_from_surface_tree(
+                        renderer,
+                        &popup_surface,
+                        (
+                            (f64::from(rect.x) * current_scale).round() as i32,
+                            (f64::from(rect.y) * current_scale).round() as i32,
+                        ),
+                        current_scale,
+                        1.0,
+                        Kind::Unspecified,
+                    ));
+                }
 
                 if let Ok(mut frame) =
                     renderer.render(&mut framebuffer, size, Transform::Flipped180)

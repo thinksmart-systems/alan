@@ -10,6 +10,7 @@
 #![cfg(target_os = "linux")]
 
 pub mod drm;
+mod handlers;
 pub mod headless;
 pub mod state;
 pub mod winit;

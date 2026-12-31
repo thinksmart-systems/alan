@@ -419,6 +419,21 @@ async fn live_headless_wayland_toplevel_layer_shell_and_sysfs_win_parity() {
         "expected initial xdg_surface configure before attaching buffer"
     );
 
+    // Bufferless initial commit must NOT map into /mnt/sys/win yet.
+    let win_client = connect_domain(&win_sock).await;
+    let pre_map_bytes = must(
+        ap_read_all(&win_client, &["status"]).await,
+        "read pre-map win status",
+    );
+    let pre_map_status: WinStatus = must(
+        serde_json::from_slice(&pre_map_bytes),
+        "parse pre-map WinStatus",
+    );
+    assert_eq!(
+        pre_map_status.window_count, 0,
+        "bufferless initial commit must not register window in /mnt/sys/win"
+    );
+
     let mut shm_file = must(tempfile::tempfile(), "create wl_shm backing file");
     let width: i32 = 64;
     let height: i32 = 64;
@@ -447,7 +462,6 @@ async fn live_headless_wayland_toplevel_layer_shell_and_sysfs_win_parity() {
         .unwrap_or_else(|| panic!("missing initial configured size"));
 
     // 3. Verify /mnt/sys/win status and meta.json over live Unix-socket aP.
-    let win_client = connect_domain(&win_sock).await;
     let status_bytes = must(
         ap_read_all(&win_client, &["status"]).await,
         "read win status",
@@ -523,7 +537,78 @@ async fn live_headless_wayland_toplevel_layer_shell_and_sysfs_win_parity() {
         "expected xdg_toplevel::Close after close ctl"
     );
 
-    // 7. Destroying toplevel & disconnecting client unmaps window back to window_count == 0.
+    // 6b. Map a second toplevel, verify focus moves to it, then null-buffer unmap it and verify
+    // focus transfers cleanly back to window 1.
+    app.xdg_surface_configured = false;
+    let wl_surface_2 = compositor.create_surface(&qh, ());
+    let xdg_surface_2 = wm_base.get_xdg_surface(&wl_surface_2, &qh, ());
+    let xdg_toplevel_2 = xdg_surface_2.get_toplevel(&qh, ());
+    xdg_toplevel_2.set_app_id("org.alan.test.second".to_string());
+    xdg_toplevel_2.set_title("Second Wayland Window".to_string());
+    wl_surface_2.commit();
+    assert!(
+        pump_wayland_until(&mut queue, &mut app, Duration::from_secs(5), |a| {
+            a.xdg_surface_configured
+        }),
+        "expected initial configure for second xdg_surface"
+    );
+    wl_surface_2.attach(Some(&buffer), 0, 0);
+    wl_surface_2.commit();
+    let _ = queue.roundtrip(&mut app);
+
+    let two_win_deadline = Instant::now() + Duration::from_secs(5);
+    let mut second_focused = false;
+    while Instant::now() < two_win_deadline {
+        let _ = queue.roundtrip(&mut app);
+        let bytes = must(
+            ap_read_all(&win_client, &["status"]).await,
+            "poll win status for 2 windows",
+        );
+        let st: WinStatus = must(serde_json::from_slice(&bytes), "parse 2-window WinStatus");
+        if st.window_count == 2 && st.focused_id.as_deref() != Some(window_id.as_str()) {
+            second_focused = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        second_focused,
+        "expected second mapped window to take focus"
+    );
+
+    // Null-buffer commit on window 2 must unmap it and transfer focus back to window 1.
+    app.toplevel_activated = false;
+    wl_surface_2.attach(None, 0, 0);
+    wl_surface_2.commit();
+    let _ = queue.roundtrip(&mut app);
+
+    let focus_back_deadline = Instant::now() + Duration::from_secs(5);
+    let mut focus_restored = false;
+    while Instant::now() < focus_back_deadline {
+        let _ = queue.roundtrip(&mut app);
+        let bytes = must(
+            ap_read_all(&win_client, &["status"]).await,
+            "poll win status after null-buffer unmap",
+        );
+        let st: WinStatus = must(serde_json::from_slice(&bytes), "parse WinStatus");
+        if st.window_count == 1
+            && st.focused_id.as_deref() == Some(window_id.as_str())
+            && app.toplevel_activated
+        {
+            focus_restored = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        focus_restored,
+        "expected null-buffer unmap to remove window 2 and transfer Activated focus back to window 1"
+    );
+
+    // 7. Destroying toplevels & disconnecting client unmaps remaining window to window_count == 0.
+    xdg_toplevel_2.destroy();
+    xdg_surface_2.destroy();
+    wl_surface_2.destroy();
     xdg_toplevel.destroy();
     xdg_surface.destroy();
     wl_surface.destroy();

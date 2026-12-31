@@ -1,0 +1,287 @@
+//! Wayland protocol handler trait implementations and `delegate_*!` glue for [`SmithayCompState`].
+//!
+//! Kept in a sibling module to keep `smithay/state.rs` well below the 1,000-line file cap.
+
+#![cfg(target_os = "linux")]
+
+use std::io::Write;
+use std::os::unix::io::OwnedFd;
+use std::sync::LazyLock;
+
+use smithay::backend::allocator::dmabuf::Dmabuf;
+use smithay::backend::renderer::utils::on_commit_buffer_handler;
+use smithay::desktop::PopupKind;
+use smithay::input::pointer::CursorImageStatus;
+use smithay::input::{Seat, SeatHandler, SeatState};
+use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
+use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
+use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
+use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::wayland_server::{Client, Resource};
+use smithay::utils::Serial;
+use smithay::wayland::buffer::BufferHandler;
+use smithay::wayland::compositor::{CompositorClientState, CompositorHandler, CompositorState};
+use smithay::wayland::dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
+use smithay::wayland::idle_notify::{IdleNotifierHandler, IdleNotifierState};
+use smithay::wayland::output::OutputHandler;
+use smithay::wayland::selection::data_device::{
+    ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
+    set_data_device_focus,
+};
+use smithay::wayland::selection::ext_data_control::{DataControlHandler, DataControlState};
+use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
+use smithay::wayland::shell::wlr_layer::{
+    Layer, LayerSurface, WlrLayerShellHandler, WlrLayerShellState,
+};
+use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
+use smithay::wayland::shell::xdg::{
+    PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+};
+use smithay::wayland::shm::{ShmHandler, ShmState};
+use smithay::{
+    delegate_compositor, delegate_data_device, delegate_dmabuf, delegate_ext_data_control,
+    delegate_idle_notify, delegate_layer_shell, delegate_output, delegate_seat, delegate_shm,
+    delegate_text_input_manager, delegate_xdg_decoration, delegate_xdg_shell,
+};
+
+use crate::smithay::state::{ClientState, SmithayCompState};
+
+/// Fallback compositor client state returned if a Wayland client lacks attached [`ClientState`].
+static FALLBACK_CLIENT_STATE: LazyLock<CompositorClientState> =
+    LazyLock::new(CompositorClientState::default);
+
+impl BufferHandler for SmithayCompState {
+    fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
+}
+
+impl CompositorHandler for SmithayCompState {
+    fn compositor_state(&mut self) -> &mut CompositorState {
+        &mut self.compositor_state
+    }
+
+    fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        client
+            .get_data::<ClientState>()
+            .map(|data| &data.compositor_state)
+            .unwrap_or(&FALLBACK_CLIENT_STATE)
+    }
+
+    fn commit(&mut self, surface: &WlSurface) {
+        on_commit_buffer_handler::<Self>(surface);
+        self.popups.commit(surface);
+        self.register_or_update_toplevel_on_commit(surface);
+    }
+}
+
+impl ShmHandler for SmithayCompState {
+    fn shm_state(&self) -> &ShmState {
+        &self.shm_state
+    }
+}
+
+impl DmabufHandler for SmithayCompState {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        &mut self.dmabuf_state
+    }
+
+    fn dmabuf_imported(
+        &mut self,
+        _global: &DmabufGlobal,
+        _dmabuf: Dmabuf,
+        notifier: ImportNotifier,
+    ) {
+        let _ = notifier.successful::<Self>();
+    }
+}
+
+impl XdgShellHandler for SmithayCompState {
+    fn xdg_shell_state(&mut self) -> &mut XdgShellState {
+        &mut self.xdg_shell_state
+    }
+
+    fn new_toplevel(&mut self, surface: ToplevelSurface) {
+        surface.with_pending_state(|st| {
+            st.states.set(xdg_toplevel::State::Activated);
+        });
+        surface.send_configure();
+    }
+
+    fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+        surface.with_pending_state(|st| {
+            st.geometry = positioner.get_geometry();
+            st.positioner = positioner;
+        });
+        if let Err(err) = self.popups.track_popup(PopupKind::Xdg(surface.clone())) {
+            tracing::debug!(error = ?err, "failed to track xdg_popup");
+        }
+        let _ = surface.send_configure();
+    }
+
+    fn grab(&mut self, _surface: PopupSurface, _seat: WlSeat, _serial: Serial) {}
+
+    fn reposition_request(
+        &mut self,
+        surface: PopupSurface,
+        positioner: PositionerState,
+        token: u32,
+    ) {
+        surface.with_pending_state(|st| {
+            st.geometry = positioner.get_geometry();
+            st.positioner = positioner;
+        });
+        surface.send_repositioned(token);
+    }
+
+    fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        let obj_id = surface.wl_surface().id();
+        if let Some(window_id) = self.surface_to_window.remove(&obj_id) {
+            self.unmap_window_id(&window_id);
+        }
+        self.popups.cleanup();
+    }
+
+    fn popup_destroyed(&mut self, _surface: PopupSurface) {
+        self.popups.cleanup();
+    }
+}
+
+impl XdgDecorationHandler for SmithayCompState {
+    fn new_decoration(&mut self, toplevel: ToplevelSurface) {
+        toplevel.with_pending_state(|st| {
+            st.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+        });
+        toplevel.send_configure();
+    }
+
+    fn request_mode(
+        &mut self,
+        toplevel: ToplevelSurface,
+        _mode: zxdg_toplevel_decoration_v1::Mode,
+    ) {
+        toplevel.with_pending_state(|st| {
+            st.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+        });
+        toplevel.send_configure();
+    }
+
+    fn unset_mode(&mut self, toplevel: ToplevelSurface) {
+        toplevel.with_pending_state(|st| {
+            st.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+        });
+        toplevel.send_configure();
+    }
+}
+
+impl WlrLayerShellHandler for SmithayCompState {
+    fn shell_state(&mut self) -> &mut WlrLayerShellState {
+        &mut self.layer_shell_state
+    }
+
+    fn new_layer_surface(
+        &mut self,
+        surface: LayerSurface,
+        _output: Option<WlOutput>,
+        _layer: Layer,
+        namespace: String,
+    ) {
+        tracing::debug!(namespace, "registered wlr-layer-shell surface");
+        surface.send_configure();
+        self.layer_surfaces.push(surface);
+    }
+
+    fn new_popup(&mut self, _parent: LayerSurface, popup: PopupSurface) {
+        if let Err(err) = self.popups.track_popup(PopupKind::Xdg(popup.clone())) {
+            tracing::debug!(error = ?err, "failed to track layer-shell popup");
+        }
+        let _ = popup.send_configure();
+    }
+
+    fn layer_destroyed(&mut self, surface: LayerSurface) {
+        self.layer_surfaces
+            .retain(|existing| existing.wl_surface() != surface.wl_surface());
+        self.popups.cleanup();
+    }
+}
+
+impl SeatHandler for SmithayCompState {
+    type KeyboardFocus = WlSurface;
+    type PointerFocus = WlSurface;
+    type TouchFocus = WlSurface;
+
+    fn seat_state(&mut self) -> &mut SeatState<Self> {
+        &mut self.seat_state
+    }
+
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        let client = focused.and_then(|surf| self.display_handle.get_client(surf.id()).ok());
+        set_data_device_focus(&self.display_handle, seat, client);
+    }
+
+    fn cursor_image(&mut self, _seat: &Seat<Self>, _image: CursorImageStatus) {}
+}
+
+impl SelectionHandler for SmithayCompState {
+    type SelectionUserData = ();
+
+    fn new_selection(
+        &mut self,
+        _ty: SelectionTarget,
+        _source: Option<SelectionSource>,
+        _seat: Seat<Self>,
+    ) {
+    }
+
+    fn send_selection(
+        &mut self,
+        ty: SelectionTarget,
+        _mime_type: String,
+        fd: OwnedFd,
+        _seat: Seat<Self>,
+        _user_data: &Self::SelectionUserData,
+    ) {
+        if ty == SelectionTarget::Clipboard
+            && let Some(text) = self.clipboard_text()
+        {
+            let mut file = std::fs::File::from(fd);
+            let _ = file.write_all(text.as_bytes());
+        }
+    }
+}
+
+impl DataDeviceHandler for SmithayCompState {
+    fn data_device_state(&self) -> &DataDeviceState {
+        &self.data_device_state
+    }
+}
+
+impl ClientDndGrabHandler for SmithayCompState {}
+impl ServerDndGrabHandler for SmithayCompState {}
+
+impl DataControlHandler for SmithayCompState {
+    fn data_control_state(&self) -> &DataControlState {
+        &self.data_control_state
+    }
+}
+
+impl IdleNotifierHandler for SmithayCompState {
+    fn idle_notifier_state(&mut self) -> &mut IdleNotifierState<Self> {
+        &mut self.idle_notifier_state
+    }
+}
+
+impl OutputHandler for SmithayCompState {}
+
+delegate_compositor!(SmithayCompState);
+delegate_shm!(SmithayCompState);
+delegate_dmabuf!(SmithayCompState);
+delegate_xdg_shell!(SmithayCompState);
+delegate_xdg_decoration!(SmithayCompState);
+delegate_layer_shell!(SmithayCompState);
+delegate_seat!(SmithayCompState);
+delegate_data_device!(SmithayCompState);
+delegate_ext_data_control!(SmithayCompState);
+delegate_idle_notify!(SmithayCompState);
+delegate_text_input_manager!(SmithayCompState);
+delegate_output!(SmithayCompState);

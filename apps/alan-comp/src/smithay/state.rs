@@ -4,79 +4,54 @@
 //! `xdg_wm_base`, `zxdg_decoration_manager_v1`, `zwlr_layer_shell_v1`, `wl_seat`,
 //! `wl_data_device_manager`, `ext_data_control_manager_v1`, `ext_idle_notifier_v1`,
 //! `zwp_text_input_manager_v3`, `wl_output`) and synchronizes mapped `xdg_toplevel` surfaces,
-//! focus, layout geometry, clipboard, display state, and built-in keybindings with
-//! [`AlanCompBackend`].
+//! `xdg_popup` menus, focus, layout geometry, clipboard, display state, and built-in keybindings
+//! with [`AlanCompBackend`].
 
 #![cfg(target_os = "linux")]
 
 use std::collections::HashMap;
-use std::io::Write;
-use std::os::unix::io::OwnedFd;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Instant;
 
-use alan_sysfs::{PrivacyShieldMode, WindowRect};
-use smithay::backend::allocator::dmabuf::Dmabuf;
+use alan_sysfs::{PrivacyShieldMode, SysCompositorBackend, WindowRect};
 use smithay::backend::input::{ButtonState, KeyState};
-use smithay::backend::renderer::utils::on_commit_buffer_handler;
+use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
+use smithay::desktop::PopupManager;
 use smithay::input::keyboard::{FilterResult, Keycode, Keysym, ModifiersState, XkbConfig, keysyms};
-use smithay::input::pointer::{
-    AxisFrame, ButtonEvent, CursorImageStatus, MotionEvent, RelativeMotionEvent,
-};
-use smithay::input::{Seat, SeatHandler, SeatState};
+use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent, RelativeMotionEvent};
+use smithay::input::{Seat, SeatState};
 use smithay::output::{Mode as OutputMode, Output, PhysicalProperties, Scale, Subpixel};
 use smithay::reexports::calloop::LoopHandle;
-use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::backend::{
     ClientData, ClientId, DisconnectReason, ObjectId,
 };
-use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
-use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
-use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
-use smithay::utils::{Logical, Point, SERIAL_COUNTER, Serial, Size, Transform};
-use smithay::wayland::buffer::BufferHandler;
+use smithay::reexports::wayland_server::{DisplayHandle, Resource};
+use smithay::utils::{Logical, Point, SERIAL_COUNTER, Size, Transform};
 use smithay::wayland::compositor::{
-    CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes, TraversalAction,
-    with_states, with_surface_tree_downward,
+    CompositorClientState, CompositorState, SurfaceAttributes, TraversalAction, with_states,
+    with_surface_tree_downward,
 };
-use smithay::wayland::dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
-use smithay::wayland::idle_notify::{IdleNotifierHandler, IdleNotifierState};
-use smithay::wayland::output::{OutputHandler, OutputManagerState};
+use smithay::wayland::dmabuf::{DmabufGlobal, DmabufState};
+use smithay::wayland::idle_notify::IdleNotifierState;
+use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::selection::data_device::{
-    ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
-    clear_data_device_selection, set_data_device_focus, set_data_device_selection,
+    DataDeviceState, clear_data_device_selection, set_data_device_focus, set_data_device_selection,
 };
-use smithay::wayland::selection::ext_data_control::{DataControlHandler, DataControlState};
-use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
-use smithay::wayland::shell::wlr_layer::{
-    Layer, LayerSurface, WlrLayerShellHandler, WlrLayerShellState,
-};
-use smithay::wayland::shell::xdg::decoration::{XdgDecorationHandler, XdgDecorationState};
-use smithay::wayland::shell::xdg::{
-    PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
-    XdgToplevelSurfaceData,
-};
-use smithay::wayland::shm::{ShmHandler, ShmState};
+use smithay::wayland::selection::ext_data_control::DataControlState;
+use smithay::wayland::shell::wlr_layer::{LayerSurface, WlrLayerShellState};
+use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
+use smithay::wayland::shell::xdg::{ToplevelSurface, XdgShellState, XdgToplevelSurfaceData};
+use smithay::wayland::shm::ShmState;
 use smithay::wayland::text_input::TextInputManagerState;
-use smithay::{
-    delegate_compositor, delegate_data_device, delegate_dmabuf, delegate_ext_data_control,
-    delegate_idle_notify, delegate_layer_shell, delegate_output, delegate_seat, delegate_shm,
-    delegate_text_input_manager, delegate_xdg_decoration, delegate_xdg_shell,
-};
 use tokio::runtime::Handle;
 
 use crate::command::{CompositorCommand, CompositorCommandReceiver};
 use crate::config::{InputConfig, KeyCombo, KeyModifiers, lookup_builtin_keybinding};
 use crate::layout::{OutputConfig, WindowInput};
 use crate::state::AlanCompBackend;
-
-/// Fallback compositor client state returned if a Wayland client lacks attached [`ClientState`].
-static FALLBACK_CLIENT_STATE: LazyLock<CompositorClientState> =
-    LazyLock::new(CompositorClientState::default);
 
 /// Per-client Wayland state attached when inserting an accepted Unix stream.
 #[derive(Default)]
@@ -122,6 +97,8 @@ pub struct SmithayCompState {
     pub xdg_decoration_state: XdgDecorationState,
     /// `zwlr_layer_shell_v1` state hosting AlanOS panels/overlays.
     pub layer_shell_state: WlrLayerShellState,
+    /// Tracked `xdg_popup` manager for menus/tooltips/popovers.
+    pub popups: PopupManager,
     /// `wl_seat` registry.
     pub seat_state: SeatState<Self>,
     /// Primary compositor seat.
@@ -205,6 +182,7 @@ impl SmithayCompState {
             xdg_shell_state,
             xdg_decoration_state,
             layer_shell_state,
+            popups: PopupManager::default(),
             seat_state,
             seat,
             data_device_state,
@@ -223,6 +201,11 @@ impl SmithayCompState {
             clipboard_text: None,
             pending_vt_switch: None,
         }
+    }
+
+    /// Return the current server-set clipboard UTF-8 text, if any.
+    pub(crate) fn clipboard_text(&self) -> Option<&str> {
+        self.clipboard_text.as_deref()
     }
 
     /// Elapsed compositor uptime in milliseconds (wrapping `u32` per Wayland protocol).
@@ -368,14 +351,7 @@ impl SmithayCompState {
             .mapped_toplevels
             .get(window_id)
             .map(|tl| tl.wl_surface().clone());
-        let serial = SERIAL_COUNTER.next_serial();
-        if let Some(keyboard) = self.seat.get_keyboard() {
-            keyboard.set_focus(self, target_surface.clone(), serial);
-        }
-        let target_client = target_surface
-            .as_ref()
-            .and_then(|surf| self.display_handle.get_client(surf.id()).ok());
-        set_data_device_focus(&self.display_handle, &self.seat, target_client);
+        self.set_seat_focus(target_surface);
 
         for (id, toplevel) in &self.mapped_toplevels {
             let active = id == window_id;
@@ -388,6 +364,17 @@ impl SmithayCompState {
             });
             toplevel.send_configure();
         }
+    }
+
+    fn set_seat_focus(&mut self, target_surface: Option<WlSurface>) {
+        let serial = SERIAL_COUNTER.next_serial();
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            keyboard.set_focus(self, target_surface.clone(), serial);
+        }
+        let target_client = target_surface
+            .as_ref()
+            .and_then(|surf| self.display_handle.get_client(surf.id()).ok());
+        set_data_device_focus(&self.display_handle, &self.seat, target_client);
     }
 
     fn spawn_argv(&self, argv: &[String]) {
@@ -417,7 +404,6 @@ impl SmithayCompState {
     /// Reconcile [`AlanCompBackend`] layout rectangles and focus state into live `xdg_toplevel`
     /// configure events whenever `/mnt/sys/win` generation advances.
     pub fn sync_layout_to_wayland(&mut self) {
-        // Also prune any dead surfaces whose Wayland client disconnected abruptly.
         let dead_ids: Vec<String> = self
             .mapped_toplevels
             .iter()
@@ -427,6 +413,7 @@ impl SmithayCompState {
         for id in dead_ids {
             self.unmap_window_id(&id);
         }
+        self.popups.cleanup();
 
         let current_gen = self.runtime.block_on(self.backend.win_generation());
         if current_gen == self.last_win_gen {
@@ -593,18 +580,26 @@ impl SmithayCompState {
         self.runtime.block_on(self.backend.record_physical_input());
     }
 
-    /// Send Wayland frame-done callbacks to all mapped toplevel and layer surfaces.
+    /// Send Wayland frame-done callbacks to all mapped toplevel, layer, and popup surfaces.
     pub fn send_frame_callbacks(&self) {
         let time = self.elapsed_ms();
         for toplevel in self.mapped_toplevels.values() {
-            send_frames_surface_tree(toplevel.wl_surface(), time);
+            let parent = toplevel.wl_surface();
+            send_frames_surface_tree(parent, time);
+            for (popup, _) in PopupManager::popups_for_surface(parent) {
+                send_frames_surface_tree(popup.wl_surface(), time);
+            }
         }
         for layer in &self.layer_surfaces {
-            send_frames_surface_tree(layer.wl_surface(), time);
+            let parent = layer.wl_surface();
+            send_frames_surface_tree(parent, time);
+            for (popup, _) in PopupManager::popups_for_surface(parent) {
+                send_frames_surface_tree(popup.wl_surface(), time);
+            }
         }
     }
 
-    /// Return mapped `(WlSurface, WindowRect)` pairs for rendering.
+    /// Return mapped `(WlSurface, WindowRect)` pairs for toplevel rendering.
     pub fn mapped_render_targets(&self) -> Vec<(WlSurface, WindowRect)> {
         let geometries = self.runtime.block_on(self.backend.window_geometries());
         let mut out = Vec::with_capacity(geometries.len());
@@ -616,23 +611,60 @@ impl SmithayCompState {
         out
     }
 
+    /// Return tracked `(WlSurface, WindowRect)` pairs for active `xdg_popup` surfaces positioned
+    /// relative to their parent toplevel or layer surface.
+    pub fn mapped_popup_render_targets(&self) -> Vec<(WlSurface, WindowRect)> {
+        let mut out = Vec::new();
+        for (parent_surface, parent_rect) in self.mapped_render_targets() {
+            for (popup, rel_loc) in PopupManager::popups_for_surface(&parent_surface) {
+                let geom = popup.geometry();
+                out.push((
+                    popup.wl_surface().clone(),
+                    WindowRect {
+                        x: parent_rect.x.saturating_add(rel_loc.x),
+                        y: parent_rect.y.saturating_add(rel_loc.y),
+                        width: geom.size.w.max(1) as u32,
+                        height: geom.size.h.max(1) as u32,
+                    },
+                ));
+            }
+        }
+        for layer in &self.layer_surfaces {
+            for (popup, rel_loc) in PopupManager::popups_for_surface(layer.wl_surface()) {
+                let geom = popup.geometry();
+                out.push((
+                    popup.wl_surface().clone(),
+                    WindowRect {
+                        x: rel_loc.x,
+                        y: rel_loc.y,
+                        width: geom.size.w.max(1) as u32,
+                        height: geom.size.h.max(1) as u32,
+                    },
+                ));
+            }
+        }
+        out
+    }
+
     fn surface_under_pointer(
         &self,
         location: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
+        // Check active popups first so open menus/popovers intercept pointer events above parents.
+        for (surface, rect) in self.mapped_popup_render_targets().into_iter().rev() {
+            if point_in_rect(location, rect) {
+                return Some((surface, (f64::from(rect.x), f64::from(rect.y)).into()));
+            }
+        }
         for (surface, rect) in self.mapped_render_targets() {
-            let x = f64::from(rect.x);
-            let y = f64::from(rect.y);
-            let w = f64::from(rect.width);
-            let h = f64::from(rect.height);
-            if location.x >= x && location.x < x + w && location.y >= y && location.y < y + h {
-                return Some((surface, (x, y).into()));
+            if point_in_rect(location, rect) {
+                return Some((surface, (f64::from(rect.x), f64::from(rect.y)).into()));
             }
         }
         None
     }
 
-    fn register_or_update_toplevel_on_commit(&mut self, surface: &WlSurface) {
+    pub(crate) fn register_or_update_toplevel_on_commit(&mut self, surface: &WlSurface) {
         let Some(toplevel) = self
             .xdg_shell_state
             .toplevel_surfaces()
@@ -643,8 +675,21 @@ impl SmithayCompState {
             return;
         };
 
-        let (app_id, title) = read_toplevel_identity(surface);
         let obj_id = surface.id();
+        let has_buffer = surface_has_buffer(surface);
+
+        if !has_buffer {
+            if let Some(window_id) = self.surface_to_window.get(&obj_id).cloned() {
+                // Null-buffer commit unmaps the toplevel per xdg_shell specification.
+                self.unmap_window_id(&window_id);
+            } else {
+                // Initial bufferless commit: send configure without mapping into /mnt/sys/win yet.
+                toplevel.send_configure();
+            }
+            return;
+        }
+
+        let (app_id, title) = read_toplevel_identity(surface);
 
         if let Some(window_id) = self.surface_to_window.get(&obj_id).cloned() {
             if let Err(code) = self.runtime.block_on(
@@ -656,7 +701,7 @@ impl SmithayCompState {
             return;
         }
 
-        // Register newly committed toplevel in AlanCompBackend and send exact layout rect.
+        // First committed buffer maps the toplevel into AlanCompBackend and configures layout rect.
         let window_id = format!("w-{}", self.next_window_serial);
         self.next_window_serial = self.next_window_serial.saturating_add(1);
 
@@ -701,7 +746,7 @@ impl SmithayCompState {
         }
     }
 
-    fn unmap_window_id(&mut self, window_id: &str) {
+    pub(crate) fn unmap_window_id(&mut self, window_id: &str) {
         if let Some(toplevel) = self.mapped_toplevels.remove(window_id) {
             self.surface_to_window.remove(&toplevel.wl_surface().id());
         }
@@ -709,8 +754,36 @@ impl SmithayCompState {
         if let Err(code) = self.runtime.block_on(self.backend.remove_window(window_id)) {
             tracing::debug!(window_id, %code, "window already removed from AlanCompBackend");
         }
-        self.last_win_gen = self.runtime.block_on(self.backend.win_generation());
+
+        // Reconcile Wayland seat keyboard/data-device focus with the backend's replacement window.
+        let next_focused = self
+            .runtime
+            .block_on(self.backend.win_status())
+            .ok()
+            .and_then(|status| status.focused_id);
+        match next_focused {
+            Some(next_id) => self.apply_focus_window(&next_id),
+            None => self.set_seat_focus(None),
+        }
     }
+}
+
+fn point_in_rect(location: Point<f64, Logical>, rect: WindowRect) -> bool {
+    let x = f64::from(rect.x);
+    let y = f64::from(rect.y);
+    let w = f64::from(rect.width);
+    let h = f64::from(rect.height);
+    location.x >= x && location.x < x + w && location.y >= y && location.y < y + h
+}
+
+fn surface_has_buffer(surface: &WlSurface) -> bool {
+    with_states(surface, |states| {
+        states
+            .data_map
+            .get::<RendererSurfaceStateUserData>()
+            .and_then(|mutex| mutex.lock().ok())
+            .is_some_and(|data| data.buffer().is_some())
+    })
 }
 
 fn read_toplevel_identity(surface: &WlSurface) -> (Option<String>, Option<String>) {
@@ -775,216 +848,3 @@ fn key_combo_from_smithay(modifiers: &ModifiersState, sym: Keysym) -> Option<Key
         key,
     })
 }
-
-impl BufferHandler for SmithayCompState {
-    fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
-}
-
-impl CompositorHandler for SmithayCompState {
-    fn compositor_state(&mut self) -> &mut CompositorState {
-        &mut self.compositor_state
-    }
-
-    fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
-        client
-            .get_data::<ClientState>()
-            .map(|data| &data.compositor_state)
-            .unwrap_or(&FALLBACK_CLIENT_STATE)
-    }
-
-    fn commit(&mut self, surface: &WlSurface) {
-        on_commit_buffer_handler::<Self>(surface);
-        self.register_or_update_toplevel_on_commit(surface);
-    }
-}
-
-impl ShmHandler for SmithayCompState {
-    fn shm_state(&self) -> &ShmState {
-        &self.shm_state
-    }
-}
-
-impl DmabufHandler for SmithayCompState {
-    fn dmabuf_state(&mut self) -> &mut DmabufState {
-        &mut self.dmabuf_state
-    }
-
-    fn dmabuf_imported(
-        &mut self,
-        _global: &DmabufGlobal,
-        _dmabuf: Dmabuf,
-        notifier: ImportNotifier,
-    ) {
-        let _ = notifier.successful::<Self>();
-    }
-}
-
-impl XdgShellHandler for SmithayCompState {
-    fn xdg_shell_state(&mut self) -> &mut XdgShellState {
-        &mut self.xdg_shell_state
-    }
-
-    fn new_toplevel(&mut self, surface: ToplevelSurface) {
-        surface.with_pending_state(|st| {
-            st.states.set(xdg_toplevel::State::Activated);
-        });
-        surface.send_configure();
-    }
-
-    fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
-        let _ = surface.send_configure();
-    }
-
-    fn grab(&mut self, _surface: PopupSurface, _seat: WlSeat, _serial: Serial) {}
-
-    fn reposition_request(
-        &mut self,
-        surface: PopupSurface,
-        positioner: PositionerState,
-        token: u32,
-    ) {
-        surface.with_pending_state(|st| {
-            st.geometry = positioner.get_geometry();
-            st.positioner = positioner;
-        });
-        surface.send_repositioned(token);
-    }
-
-    fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
-        let obj_id = surface.wl_surface().id();
-        if let Some(window_id) = self.surface_to_window.remove(&obj_id) {
-            self.unmap_window_id(&window_id);
-        }
-    }
-}
-
-impl XdgDecorationHandler for SmithayCompState {
-    fn new_decoration(&mut self, toplevel: ToplevelSurface) {
-        toplevel.with_pending_state(|st| {
-            st.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ServerSide);
-        });
-        toplevel.send_configure();
-    }
-
-    fn request_mode(
-        &mut self,
-        toplevel: ToplevelSurface,
-        _mode: zxdg_toplevel_decoration_v1::Mode,
-    ) {
-        toplevel.with_pending_state(|st| {
-            st.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ServerSide);
-        });
-        toplevel.send_configure();
-    }
-
-    fn unset_mode(&mut self, toplevel: ToplevelSurface) {
-        toplevel.with_pending_state(|st| {
-            st.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ServerSide);
-        });
-        toplevel.send_configure();
-    }
-}
-
-impl WlrLayerShellHandler for SmithayCompState {
-    fn shell_state(&mut self) -> &mut WlrLayerShellState {
-        &mut self.layer_shell_state
-    }
-
-    fn new_layer_surface(
-        &mut self,
-        surface: LayerSurface,
-        _output: Option<WlOutput>,
-        _layer: Layer,
-        namespace: String,
-    ) {
-        tracing::debug!(namespace, "registered wlr-layer-shell surface");
-        surface.send_configure();
-        self.layer_surfaces.push(surface);
-    }
-
-    fn layer_destroyed(&mut self, surface: LayerSurface) {
-        self.layer_surfaces
-            .retain(|existing| existing.wl_surface() != surface.wl_surface());
-    }
-}
-
-impl SeatHandler for SmithayCompState {
-    type KeyboardFocus = WlSurface;
-    type PointerFocus = WlSurface;
-    type TouchFocus = WlSurface;
-
-    fn seat_state(&mut self) -> &mut SeatState<Self> {
-        &mut self.seat_state
-    }
-
-    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
-        let client = focused.and_then(|surf| self.display_handle.get_client(surf.id()).ok());
-        set_data_device_focus(&self.display_handle, seat, client);
-    }
-
-    fn cursor_image(&mut self, _seat: &Seat<Self>, _image: CursorImageStatus) {}
-}
-
-impl SelectionHandler for SmithayCompState {
-    type SelectionUserData = ();
-
-    fn new_selection(
-        &mut self,
-        _ty: SelectionTarget,
-        _source: Option<SelectionSource>,
-        _seat: Seat<Self>,
-    ) {
-    }
-
-    fn send_selection(
-        &mut self,
-        ty: SelectionTarget,
-        _mime_type: String,
-        fd: OwnedFd,
-        _seat: Seat<Self>,
-        _user_data: &Self::SelectionUserData,
-    ) {
-        if ty == SelectionTarget::Clipboard
-            && let Some(text) = &self.clipboard_text
-        {
-            let mut file = std::fs::File::from(fd);
-            let _ = file.write_all(text.as_bytes());
-        }
-    }
-}
-
-impl DataDeviceHandler for SmithayCompState {
-    fn data_device_state(&self) -> &DataDeviceState {
-        &self.data_device_state
-    }
-}
-
-impl ClientDndGrabHandler for SmithayCompState {}
-impl ServerDndGrabHandler for SmithayCompState {}
-
-impl DataControlHandler for SmithayCompState {
-    fn data_control_state(&self) -> &DataControlState {
-        &self.data_control_state
-    }
-}
-
-impl IdleNotifierHandler for SmithayCompState {
-    fn idle_notifier_state(&mut self) -> &mut IdleNotifierState<Self> {
-        &mut self.idle_notifier_state
-    }
-}
-
-impl OutputHandler for SmithayCompState {}
-
-delegate_compositor!(SmithayCompState);
-delegate_shm!(SmithayCompState);
-delegate_dmabuf!(SmithayCompState);
-delegate_xdg_shell!(SmithayCompState);
-delegate_xdg_decoration!(SmithayCompState);
-delegate_layer_shell!(SmithayCompState);
-delegate_seat!(SmithayCompState);
-delegate_data_device!(SmithayCompState);
-delegate_ext_data_control!(SmithayCompState);
-delegate_idle_notify!(SmithayCompState);
-delegate_text_input_manager!(SmithayCompState);
-delegate_output!(SmithayCompState);
