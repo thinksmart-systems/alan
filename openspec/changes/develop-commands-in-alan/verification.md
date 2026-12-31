@@ -43,3 +43,33 @@ They do not test the rendered window or prove model comprehension.
 | Author CLI | `67f8f54895a4c26260731df3658bf6e5930efe2dfc61b56e624d059a8ffed84f` |
 | Author's personal-method | `85730ca93a1e9f86799403b15d763027bb7aea929e7aa3beb3b0e52fc76628ec` |
 | Reviewed product patch before integration | `814f6fd56027e8eacf0c8494d6efa86180102615c4b183f27dca02b55bcd26c8` |
+
+## Check helpers and find failures
+
+A valid command stopped working when an author extracted a small JavaScript
+helper. Reporting only a type or budget failure left the
+author guessing where to edit. These changes affect the same evaluation
+path. The author kept the shared deadline and capped actual JavaScript work
+and helper calls. One slow socket or interrupted helper must not be
+misreported as invalid source.
+
+Run the personal-method-command tests in `tests/regression.rs` and
+`tests/diagnostics.rs`, including the opt-in typed Rust test on macOS with
+the stable wasm32-unknown-unknown target. An independent replay used batches
+of 2, 63, 64, 65, 92 and 128 values for inline, JavaScript and Rust helpers.
+All 18 agreed. A runaway loop and an excessive computation failed closed.
+Five further rounds each ran 12 JS comparisons and both refusals. Retained
+legacy inputs of 128, 1,023, 1,024 and 2,000 items still agreed with A.
+This is bounded work on small values. Large data or a slow machine can
+still exhaust the shared deadline.
+
+Five withheld diagnostics covered nested failure, wrong type, mismatched
+expectation, exhausted work and a compiler failure. Each identified its
+location without echoing the planted private data. The example index is
+zero-based. Review and replay exposed two potential leaks, from malformed
+type input and from raw Rust source diagnostics. Alan repaired both.
+
+| Change | Reviewed diff SHA-256 | Author's personal-method SHA-256 |
+| --- | --- | --- |
+| Helper | `dc85bb2b29e9131adbb74568af983c94c02d2c5bcb0d2551e17f680f9e3bb659` | `c3f957aa00ad2c20fd01f8779030579fa78ed5005c2987a2a060f31b19628a06` |
+| Diagnostic | `5fcf73b6ebc564612555396eb5e854769097a252f725be4bdf64f78731218ca5` | `9074736d4fcdc541af263d75fc6eb4d2f026dc0bd2b8e416135063a64ce71263` |
