@@ -35,6 +35,7 @@ pub use agent_machine::{
     ContextTaintState, ROLLBACK_NON_DURABLE_WARNING, TaintProvenance, TaintSourceKind,
     latest_compaction_attempt_from_rollout_items, latest_memory_flush_attempt_from_rollout_items,
 };
+pub use alan_agent_protocol::continuity::DecisionRef;
 pub use alan_agent_protocol::{
     AGENT_DEFINITION_DESCRIPTOR as AGENT_DEFINITION_FD,
     AGENT_DEFINITION_DESCRIPTOR_NAME as AGENT_DEFINITION_DESCRIPTOR, AgentExecutablePause,

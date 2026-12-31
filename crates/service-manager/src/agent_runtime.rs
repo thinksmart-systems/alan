@@ -30,6 +30,7 @@ mod child_wait;
 mod helpers;
 #[path = "agent_runtime/history_discovery.rs"]
 mod history_discovery;
+pub use history_discovery::recorded_project_reply;
 mod pause_answer;
 mod pause_record;
 mod process_cleanup;

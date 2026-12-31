@@ -116,7 +116,7 @@ pub enum Intent {
         key: Key,
         agent: String,
         request_id: String,
-        follow: Option<String>,
+        follow: Option<(String, Option<String>)>,
         bytes: Vec<u8>,
     },
     RevokeHostGrant {
@@ -130,7 +130,9 @@ pub enum Intent {
 
 #[derive(Debug)]
 pub enum Update {
+    Recovered(Vec<crate::submissions::recovery::Recovered>),
     Answered {
+        saved: bool,
         key: Key,
         agent: String,
         submission: String,
@@ -401,6 +403,12 @@ async fn supervise(
     // A view change must not orphan receipts for already sent child
     // inputs. Detaching the owning boot cancels its parked readers.
     let mut observers = tokio::task::JoinSet::new();
+    if candidate.is_canonical() {
+        observers.spawn(crate::submissions::recovery::restore(
+            session.clone(),
+            updates.clone(),
+        ));
+    }
     let mut feeds = feeds::Feeds::default();
     let _host = AbortOnDrop(vec![
         tokio::spawn(hint_tail(
@@ -893,9 +901,18 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
                     ok: false,
                 };
             }
-            match session.respond(&target_agent, &request_id, &bytes).await {
-                Ok(()) => match follow {
-                    Some(submission) => Update::Answered {
+            let outcome = crate::submissions::recovery::respond(
+                session,
+                &target_agent,
+                &request_id,
+                follow.as_ref(),
+                &bytes,
+            )
+            .await;
+            match outcome {
+                Ok(saved) => match follow {
+                    Some((submission, _)) => Update::Answered {
+                        saved,
                         key,
                         agent: target_agent,
                         submission,

@@ -20,3 +20,9 @@ See the [local evaluation](evaluation.md) for scenarios, measurements, fixes and
 
 ## 7. Cold Root and project replies
 - [x] Verify initial durable queue evidence, same-title text decisions, in-place replies and missing project identity against the Host and native desktop.
+
+## 8. P4 · Recover reviewed decisions
+- [x] Preserve bounded references and verify delivery, final response and terminal status against original scoped evidence.
+- [x] Verify real Host and native desktop restarts, ambiguous outcomes, revoked identity, dismissal and no replay.
+
+See [P4–P7 delivery sequence](design.md#p4p7-delivery-sequence) for subsequent work.

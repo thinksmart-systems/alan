@@ -97,6 +97,9 @@ export class Lab {
   async boot(obs, { durable = false, separateStore = false } = {}) {
     const port = await serve(this.defer, obs, obs.route?.bind(obs));
     configure(this.cli.bind(this), port, obs.secret);
+    await this.launch({ durable, separateStore });
+  }
+  async launch({ durable, separateStore = false }) {
     const launch = (cmd, args, label, gui) => {
       const log = fs.openSync(this.root + "/" + label + ".log", "w");
       try {
@@ -111,6 +114,7 @@ export class Lab {
     if (!durable) args.push("--ephemeral");
     if (separateStore) args.push("--state-dir", this.home + "/app-state");
     const host = launch(this.binary, args, "host", false);
+    this.stopHost = () => stop(host, 15);
     this.boot_id = await until(() => {
       assert(host.exitCode === null && !host.signalCode, "Host exited");
       if (separateStore) {

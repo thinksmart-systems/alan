@@ -1,5 +1,6 @@
 // Only the model is scripted. The Host, project workflows, GUI worker and inbox CLI are real.
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { exec, mkdir, scoped } from "./common.mjs";
 import { Lab, Offline } from "./delivery_lab.mjs";
 import { frame, reply, tool } from "./joint_provider.mjs";
@@ -84,7 +85,40 @@ function exercise(cli, tests, root, inline) {
     if (inline) {
       assert.deepEqual(provider.received.sort(), [["alpha", "Pine17"], ["beta", "Lake26"]]);
       assert.equal(provider.decisions, 4);
-      return { decisions: provider.received, boot: lab.boot_id, total_calls: provider.calls };
+      const firstBoot = lab.boot_id;
+      const file = lab.home + "/Library/Application Support/systems.thinksmart.alan/reviewed-decisions.json";
+      const pins = fs.readFileSync(file, "utf8");
+      assert.equal(JSON.parse(pins).length, 2);
+      assert.doesNotMatch(pins, /Pine17|Lake26|Preparing|Same title|Unsent personal note/);
+      const reopen = async (stage) => {
+        const before = lab.cli("ns", "ls", "/agent");
+        await exec(tests, ["--ignored", "--exact", "desktop::product_gate::attention::project_decisions"], {
+          ...opts, env: { ...env, ALAN_FIXTURE_BOOT: lab.boot_id, ALAN_REPLY_RESTART: stage },
+        });
+        assert.equal(lab.cli("ns", "ls", "/agent"), before, "no new Agent on recovery");
+        await provider.drain();
+        assert.equal(provider.decisions, 4, "reopening must not replay a decision");
+      };
+      await reopen(inline);
+      await lab.stopHost();
+      await lab.launch({ durable: true });
+      assert.notEqual(lab.boot_id, firstBoot);
+      await reopen(inline);
+      if (inline === "inline") {
+        const dir = lab.home + "/alpha";
+        // Simulate exit after the write but before the desktop persisted its acknowledgement.
+        const pending = JSON.parse(pins);
+        const { project_key } = JSON.parse(lab.cli("project", "status", dir, "--json"));
+        pending.find((p) => p.target.project_key === project_key).delivered = false;
+        fs.writeFileSync(file, JSON.stringify(pending));
+        await reopen("uncertain");
+        fs.writeFileSync(file, pins);
+        lab.cli("project", "unbind", dir, "--json");
+        lab.cli("project", "bind", dir, "--json");
+        await reopen("rebound");
+        await reopen("dismissed");
+      }
+      return { decisions: provider.received, boot: firstBoot, restarted: lab.boot_id, total_calls: provider.calls };
     }
     assert.deepEqual(provider.received, [["beta", "reject"], ["alpha", "approve"], ["beta", "approve"], ["alpha", "reject"]]);
     assert.equal(provider.decisions, 8, "only one call per request and reply");

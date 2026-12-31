@@ -821,6 +821,13 @@ where
                 )
                 .await
                 .context("write namespace turn tape state")?;
+            if tool_calls.is_empty() && state.machine.resumed_decision() {
+                // Bind the actual final Tape text to its submission without copying it.
+                state.machine.record_event("final_response", serde_json::json!({
+                    "input":state.machine.current_submission_id(),
+                    "sha256":crate::agent_machine::owner_work::digest(response.content.as_bytes())
+                }));
+            }
         }
 
         if !tool_calls.is_empty() {

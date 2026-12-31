@@ -236,6 +236,78 @@ pub(super) async fn handle_open_session(
     }
 }
 
+type MountIdentity = (Vec<u8>, u64, u64, HostMountAccess, Option<(String, u64)>);
+
+fn mount_identity(
+    path: &std::path::Path,
+    meta: &std::fs::Metadata,
+    access: HostMountAccess,
+    saved: Option<(String, u64)>,
+) -> MountIdentity {
+    use std::os::unix::fs::MetadataExt;
+    (
+        path.as_os_str().as_encoded_bytes().to_vec(),
+        meta.dev(),
+        meta.ino(),
+        access,
+        saved,
+    )
+}
+
+fn session_identity(
+    key: &[MountIdentity],
+    selected: Option<&std::path::Path>,
+    project: &Option<String>,
+    grant: &Option<String>,
+) -> Result<String> {
+    let cwd = selected.map(|path| path.as_os_str().as_encoded_bytes());
+    Ok(match grant {
+        Some(grant) => serde_json::to_string(&(key, cwd, project, grant))?,
+        None => serde_json::to_string(&(key, cwd, project))?,
+    })
+}
+
+/// Local desktop history only. Reconstruct a standard single-project launch
+/// without mounting anything. Additional mounts require a fresh explicit review.
+pub(super) fn read_reply(
+    defaults: &SessionDefaults,
+    decision: &alan_agent_protocol::continuity::DecisionRef,
+) -> Option<String> {
+    let projects = defaults.store.as_ref()?.projects().ok()?;
+    let current = || {
+        let binding =
+            alan_agent_engine::load_project_binding(&projects, &decision.project_key).ok()??;
+        let dir = &binding.canonical_root_path;
+        if !dir.is_dir() || resolve_bound_project(&projects, dir).ok()?? != binding {
+            return None;
+        }
+        if let Some(grant) = &binding.grant_ref {
+            let record = crate::SavedProjectGrantStore::system()
+                .ok()?
+                .revalidate_grant(grant)
+                .ok()?;
+            if record.canonical_path != *dir {
+                return None;
+            }
+        }
+        let key = mount_identity(dir, &dir.metadata().ok()?, HostMountAccess::ReadWrite, None);
+        session_identity(
+            &[key],
+            Some(dir),
+            &Some(binding.project_key),
+            &binding.grant_ref,
+        )
+        .ok()
+    };
+    let key = current()?;
+    let reply = alan_service_manager::recorded_project_reply(
+        defaults.process.store_bindings.as_ref()?,
+        &key,
+        decision,
+    )?;
+    (current()? == key).then_some(reply)
+}
+
 async fn open_session_inner(
     service_manager: &Arc<ServiceManager>,
     defaults: &SessionDefaults,
@@ -385,13 +457,7 @@ async fn open_session_inner(
                 let mut mounted = Vec::new();
                 for (canonical, access, saved) in specs.clone() {
                     let meta = canonical.metadata()?;
-                    key.push((
-                        canonical.as_os_str().as_encoded_bytes().to_vec(),
-                        meta.dev(),
-                        meta.ino(),
-                        access,
-                        saved.clone(),
-                    ));
+                    key.push(mount_identity(&canonical, &meta, access, saved.clone()));
                     let grant = activate(&mounts, pid, canonical.clone(), access, saved)?;
                     let after = canonical.metadata()?;
                     ensure!(
@@ -413,13 +479,8 @@ async fn open_session_inner(
                 *prepared.lock().unwrap_or_else(|e| e.into_inner()) = mounted;
                 // Identical mounts need not select the same project. Reject
                 // continuation after a cwd switch or a new binding at the same path.
-                let cwd = selected
-                    .as_deref()
-                    .map(|path| path.as_os_str().as_encoded_bytes());
-                let fingerprint = match &grant_ref {
-                    Some(grant) => serde_json::to_string(&(key, cwd, &project_key, grant))?,
-                    None => serde_json::to_string(&(key, cwd, &project_key))?,
-                };
+                let fingerprint =
+                    session_identity(&key, selected.as_deref(), &project_key, &grant_ref)?;
                 Ok((fingerprint, ids))
             },
             selection,

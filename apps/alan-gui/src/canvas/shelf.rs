@@ -390,7 +390,7 @@ pub(super) fn render(store: Store) -> impl IntoElement {
                                 "Dismiss",
                                 Tone::Quiet,
                                 BtnSize::Xs,
-                                move || store.answered.update(|ids| ids.retain(|id| id != &key)),
+                                move || store.dismiss_reply(&key),
                             ))
                     },
                 )))

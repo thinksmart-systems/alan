@@ -54,8 +54,7 @@ const MAX_LOCAL_REQUEST_BYTES: usize = 64 * 1024;
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum LocalRequest {
-    // Keep the original operation's Shell Process behavior for older clients.
-    Attach,
+    Attach, // Original Shell Process behavior for older clients.
     AttachClient,
     AttachAutomation {
         process: String,
@@ -75,6 +74,10 @@ enum LocalRequest {
     },
     ResumeSession(sessions::ResumeSessionRequest),
     LookupResume(sessions::ResumeSessionRequest),
+    ReadProjectReply {
+        boot_id: Uuid,
+        decision: alan_agent_protocol::continuity::DecisionRef,
+    },
     CloseSession {
         pid: u64,
     },
@@ -139,6 +142,8 @@ struct LocalResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session: Option<sessions::OpenedSession>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_reply: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     root_trust_posture: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pair_token: Option<crate::remote_iroh::PairingToken>,
@@ -163,6 +168,7 @@ impl LocalResponse {
             grant: None,
             host_path: None,
             session: None,
+            project_reply: None,
             root_trust_posture: None,
             pair_token: None,
             revocation: None,
@@ -458,23 +464,19 @@ impl AlanOsHost {
                                 let response = sessions::handle_open_session(&service_manager, &session_defaults, boot_id, request, Some(directory)).await;
                                 write_local_response(&mut write, response).await
                             }
+                            LocalRequest::ReadProjectReply { boot_id: expected, decision } => {
+                                let mut response = LocalResponse::empty(boot_id);
+                                if expected == boot_id {
+                                    response.project_reply = tokio::task::spawn_blocking(move || sessions::read_reply(&session_defaults, &decision)).await?;
+                                }
+                                write_local_response(&mut write, response).await
+                            }
                             LocalRequest::OpenSession(request) => {
-                                let response = sessions::handle_open_session(
-                                    &service_manager,
-                                    &session_defaults,
-                                    boot_id,
-                                    request,
-                                    None,
-                                )
-                                .await;
+                                let response = sessions::handle_open_session(&service_manager, &session_defaults, boot_id, request, None).await;
                                 write_local_response(&mut write, response).await
                             }
                             LocalRequest::CloseSession { pid } => {
-                                let result = sessions::handle_close_session(
-                                    &service_manager,
-                                    pid,
-                                )
-                                .await;
+                                let result = sessions::handle_close_session(&service_manager, pid).await;
                                 write_local_response(&mut write, completion(result)).await
                             }
                             LocalRequest::PromoteWorkspace { workspace, reviewed_patch } => {

@@ -233,15 +233,7 @@ impl Store {
                     .find(|s| s.boot == i.key() && s.agent == node.agent_path)?;
                 Some(self.projects.with(|projects| {
                     let project = origin.project(projects)?;
-                    let label = project.display_name();
-                    let ambiguous = projects
-                        .iter()
-                        .any(|p| p.project_key != project.project_key && p.display_name() == label);
-                    Some(if ambiguous {
-                        project.canonical_root_path.display().to_string()
-                    } else {
-                        label
-                    })
+                    Some(project.decision_label(projects))
                 }))
             }) {
                 return label;
@@ -281,7 +273,7 @@ impl Store {
 
     /// A successful write acknowledges delivery only. Show the project's reply
     /// only once the original input has settled and Tape identifies its author.
-    pub(crate) fn root_replies(&self) -> Vec<(crate::submissions::ReplyKey, String)> {
+    pub(crate) fn live_replies(&self) -> Vec<(crate::submissions::ReplyKey, String)> {
         self.with_focused(|i| {
             self.answered.with(|ids| {
                 ids.iter()

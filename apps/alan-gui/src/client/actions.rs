@@ -2,6 +2,30 @@ use super::*;
 use crate::host_runner::{LaunchMode, Posture};
 use crate::model::MountChip;
 
+impl Session {
+    pub(crate) async fn local_query<T: serde::de::DeserializeOwned>(
+        &self,
+        req: &Value,
+    ) -> Result<T> {
+        let req_bytes = serde_json::to_vec(req)?;
+        let sock_path = socket_path(&self.runtime_dir);
+        tokio::time::timeout(CONNECT_TIMEOUT, async {
+            let mut stream = UnixStream::connect(&sock_path)
+                .await
+                .context("connect to Host socket for local request")?;
+            stream.write_u32(req_bytes.len() as u32).await?;
+            stream.write_all(&req_bytes).await?;
+            let len = stream.read_u32().await? as usize;
+            ensure!(len <= MAX_LOCAL_RESPONSE_BYTES, "Host response too large");
+            let mut buf = vec![0u8; len];
+            stream.read_exact(&mut buf).await?;
+            serde_json::from_slice(&buf).context("decode Host response")
+        })
+        .await
+        .context("timed out waiting for Host")?
+    }
+}
+
 impl Peer {
     pub(crate) fn settled_reply(&self, id: &str) -> Option<&str> {
         let last = self.messages.last()?;

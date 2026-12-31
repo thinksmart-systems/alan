@@ -211,6 +211,18 @@ pub struct ProjectRecordDto {
 }
 
 impl ProjectRecordDto {
+    pub(crate) fn decision_label(&self, projects: &[Self]) -> String {
+        let label = self.display_name();
+        if projects
+            .iter()
+            .any(|p| p.project_key != self.project_key && p.display_name() == label)
+        {
+            self.canonical_root_path.display().to_string()
+        } else {
+            label
+        }
+    }
+
     pub fn display_name(&self) -> String {
         self.canonical_root_path
             .file_name()

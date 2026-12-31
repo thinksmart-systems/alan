@@ -218,7 +218,12 @@ impl Store {
                 let [id] = peer.queue.active_submission_ids.as_slice() else {
                     return None;
                 };
-                (peer.queue.known && !id.is_empty()).then(|| id.clone())
+                (peer.queue.known && !id.is_empty()).then(|| {
+                    (
+                        id.clone(),
+                        self.project_key_for_scoped_agent(i.key(), &attention.agent),
+                    )
+                })
             })
             .flatten();
         self.send(Intent::Respond {
@@ -692,6 +697,7 @@ impl Store {
 
     pub(super) fn apply(&self, update: Update) {
         match update {
+            Update::Recovered(rows) => self.recovered.set(rows),
             Update::TileSnapshot { key, ticket, snap } => {
                 self.record_frame(&key, Some(ticket), &snap)
             }
@@ -924,6 +930,7 @@ impl Store {
                 }
             }
             Update::Answered {
+                saved,
                 key,
                 agent,
                 submission,
@@ -933,7 +940,12 @@ impl Store {
                     ids.insert(0, (key, agent, submission));
                     ids.truncate(8);
                 });
-                self.toast.set(Some(("Answer delivered".into(), true)));
+                let message = if saved {
+                    "Answer delivered"
+                } else {
+                    "Answer delivered · history not confirmed"
+                };
+                self.toast.set(Some((message.into(), saved)));
             }
             Update::Receipt { message, ok, .. } => self.toast.set(Some((message, ok))),
             Update::SubmitFailed {
