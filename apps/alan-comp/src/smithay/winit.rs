@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use smithay::backend::input::{
@@ -129,6 +129,8 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
         "alan-comp Winit nested Wayland compositor ready"
     );
 
+    const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+    let mut next_frame_at = Instant::now();
     let result = (|| -> Result<()> {
         while running.load(Ordering::Acquire) {
             let mut close_requested = false;
@@ -194,8 +196,11 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
                 break;
             }
 
+            let wait = next_frame_at
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(8));
             event_loop
-                .dispatch(Some(Duration::from_millis(8)), &mut state)
+                .dispatch(Some(wait), &mut state)
                 .context("dispatch winit calloop event loop")?;
             display
                 .dispatch_clients(&mut state)
@@ -233,75 +238,80 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
             state.pending_brightness_changes.clear();
             state.sync_layout_to_wayland();
 
-            let render_scale = state
-                .outputs
-                .get(WINIT_OUTPUT_NAME)
-                .map(|o| o.current_scale().fractional_scale().max(0.25))
-                .unwrap_or(host_scale);
-            match &state.cursor_status {
-                CursorImageStatus::Named(_) => winit_backend.window().set_cursor_visible(true),
-                CursorImageStatus::Hidden | CursorImageStatus::Surface(_) => {
-                    winit_backend.window().set_cursor_visible(false);
+            let now = Instant::now();
+            if now >= next_frame_at {
+                let render_scale = state
+                    .outputs
+                    .get(WINIT_OUTPUT_NAME)
+                    .map(|o| o.current_scale().fractional_scale().max(0.25))
+                    .unwrap_or(host_scale);
+                match &state.cursor_status {
+                    CursorImageStatus::Named(_) => winit_backend.window().set_cursor_visible(true),
+                    CursorImageStatus::Hidden | CursorImageStatus::Surface(_) => {
+                        winit_backend.window().set_cursor_visible(false);
+                    }
                 }
-            }
-            let size = winit_backend.window_size();
-            let damage = Rectangle::from_size(size);
-            {
-                let (renderer, mut framebuffer) = winit_backend
-                    .bind()
-                    .map_err(|err| anyhow::anyhow!("bind Winit EGL framebuffer: {err}"))?;
-                // Smithay `draw_render_elements` expects cursor first, then canonical front-to-back order.
-                let mut elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = Vec::new();
-                if let CursorImageStatus::Surface(cursor_surface) = &state.cursor_status {
-                    let hotspot = with_states(cursor_surface, |states| {
-                        states
-                            .data_map
-                            .get::<CursorImageSurfaceData>()
-                            .and_then(|mutex| mutex.lock().ok())
-                            .map(|attrs| attrs.hotspot)
-                            .unwrap_or_default()
-                    });
-                    let cx = ((state.pointer_location.x - f64::from(hotspot.x)) * render_scale)
-                        .round() as i32;
-                    let cy = ((state.pointer_location.y - f64::from(hotspot.y)) * render_scale)
-                        .round() as i32;
-                    elements.extend(render_elements_from_surface_tree(
-                        renderer,
-                        cursor_surface,
-                        (cx, cy),
-                        render_scale,
-                        1.0,
-                        Kind::Unspecified,
-                    ));
-                }
-                for (surface, rect, _) in state.stacked_render_targets() {
-                    elements.extend(render_elements_from_surface_tree(
-                        renderer,
-                        &surface,
-                        (
-                            (f64::from(rect.x) * render_scale).round() as i32,
-                            (f64::from(rect.y) * render_scale).round() as i32,
-                        ),
-                        render_scale,
-                        1.0,
-                        Kind::Unspecified,
-                    ));
-                }
-
-                if let Ok(mut frame) =
-                    renderer.render(&mut framebuffer, size, Transform::Flipped180)
+                let size = winit_backend.window_size();
+                let damage = Rectangle::from_size(size);
                 {
-                    let _ = frame.clear(Color32F::new(0.06, 0.07, 0.09, 1.0), &[damage]);
-                    let _ = draw_render_elements(&mut frame, render_scale, &elements, &[damage]);
-                    let _ = frame.finish();
-                }
-            }
+                    let (renderer, mut framebuffer) = winit_backend
+                        .bind()
+                        .map_err(|err| anyhow::anyhow!("bind Winit EGL framebuffer: {err}"))?;
+                    // Smithay `draw_render_elements` expects cursor first, then canonical front-to-back order.
+                    let mut elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = Vec::new();
+                    if let CursorImageStatus::Surface(cursor_surface) = &state.cursor_status {
+                        let hotspot = with_states(cursor_surface, |states| {
+                            states
+                                .data_map
+                                .get::<CursorImageSurfaceData>()
+                                .and_then(|mutex| mutex.lock().ok())
+                                .map(|attrs| attrs.hotspot)
+                                .unwrap_or_default()
+                        });
+                        let cx = ((state.pointer_location.x - f64::from(hotspot.x)) * render_scale)
+                            .round() as i32;
+                        let cy = ((state.pointer_location.y - f64::from(hotspot.y)) * render_scale)
+                            .round() as i32;
+                        elements.extend(render_elements_from_surface_tree(
+                            renderer,
+                            cursor_surface,
+                            (cx, cy),
+                            render_scale,
+                            1.0,
+                            Kind::Unspecified,
+                        ));
+                    }
+                    for (surface, rect, _) in state.stacked_render_targets() {
+                        elements.extend(render_elements_from_surface_tree(
+                            renderer,
+                            &surface,
+                            (
+                                (f64::from(rect.x) * render_scale).round() as i32,
+                                (f64::from(rect.y) * render_scale).round() as i32,
+                            ),
+                            render_scale,
+                            1.0,
+                            Kind::Unspecified,
+                        ));
+                    }
 
-            state.send_frame_callbacks();
-            display.flush_clients().context("flush Wayland clients")?;
-            if let Err(err) = winit_backend.submit(Some(&[damage])) {
-                tracing::warn!(error = ?err, "failed to submit Winit frame");
+                    if let Ok(mut frame) =
+                        renderer.render(&mut framebuffer, size, Transform::Flipped180)
+                    {
+                        let _ = frame.clear(Color32F::new(0.06, 0.07, 0.09, 1.0), &[damage]);
+                        let _ =
+                            draw_render_elements(&mut frame, render_scale, &elements, &[damage]);
+                        let _ = frame.finish();
+                    }
+                }
+
+                state.send_frame_callbacks();
+                if let Err(err) = winit_backend.submit(Some(&[damage])) {
+                    tracing::warn!(error = ?err, "failed to submit Winit frame");
+                }
+                next_frame_at = now + FRAME_INTERVAL;
             }
+            display.flush_clients().context("flush Wayland clients")?;
         }
         Ok(())
     })();

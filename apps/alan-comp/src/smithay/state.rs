@@ -616,6 +616,23 @@ impl SmithayCompState {
         }
     }
 
+    /// Send Wayland frame-done callbacks only for mapped surfaces belonging to `output_name`
+    /// (plus global layer/cursor surfaces), paced by that output's vblank/render completion.
+    pub fn send_frame_callbacks_for_output(&self, output_name: &str) {
+        let time = self.elapsed_ms();
+        for (surface, _, owner_output) in self.stacked_render_targets() {
+            if owner_output
+                .as_deref()
+                .is_none_or(|owner| owner == output_name)
+            {
+                send_frames_surface_tree(&surface, time);
+            }
+        }
+        if let CursorImageStatus::Surface(cursor_surface) = &self.cursor_status {
+            send_frames_surface_tree(cursor_surface, time);
+        }
+    }
+
     /// Return mapped `wlr-layer-shell-v1` `(WlSurface, WindowRect, Layer)` tuples.
     pub fn mapped_layer_render_targets(&self) -> Vec<(WlSurface, WindowRect, Layer)> {
         self.layer_surfaces

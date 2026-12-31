@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use smithay::backend::allocator::Fourcc;
@@ -130,10 +130,13 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
         "alan-comp headless Wayland + Pixman compositor ready"
     );
 
+    const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+    let mut next_frame_at = Instant::now();
     let result = (|| -> Result<()> {
         while running.load(Ordering::Acquire) {
+            let wait = next_frame_at.saturating_duration_since(Instant::now());
             event_loop
-                .dispatch(Some(Duration::from_millis(16)), &mut state)
+                .dispatch(Some(wait), &mut state)
                 .context("dispatch headless calloop event loop")?;
             display
                 .dispatch_clients(&mut state)
@@ -167,8 +170,12 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
             }
             state.pending_brightness_changes.clear();
             state.sync_layout_to_wayland();
-            render_headless_frame(&mut renderer, &mut offscreen, target_size, &state);
-            state.send_frame_callbacks();
+            let now = Instant::now();
+            if now >= next_frame_at {
+                render_headless_frame(&mut renderer, &mut offscreen, target_size, &state);
+                state.send_frame_callbacks();
+                next_frame_at = now + FRAME_INTERVAL;
+            }
             display.flush_clients().context("flush Wayland clients")?;
         }
         Ok(())

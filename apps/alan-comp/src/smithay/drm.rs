@@ -295,11 +295,15 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
                 tracing::warn!(error = %err, "failed to rescan DRM connectors");
             }
 
+            let mut completed_outputs: Vec<String> = Vec::new();
             if let Ok(mut pending) = vblank_queue.lock() {
                 for crtc_handle in pending.drain(..) {
                     if let Some(active) = gpu.active_crtcs.get_mut(&crtc_handle) {
                         let _ = active.drm_output.frame_submitted();
                         active.waiting_for_vblank = false;
+                        if !gpu.session_paused && active.dpms_on {
+                            completed_outputs.push(active.output_name.clone());
+                        }
                     }
                 }
             }
@@ -314,10 +318,12 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
             state.sync_layout_to_wayland();
 
             if !gpu.session_paused {
+                for output_name in completed_outputs {
+                    state.send_frame_callbacks_for_output(&output_name);
+                }
                 render_drm_outputs(&mut gpu, &state);
             }
 
-            state.send_frame_callbacks();
             display.flush_clients().context("flush Wayland clients")?;
         }
         Ok(())
