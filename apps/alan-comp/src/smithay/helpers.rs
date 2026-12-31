@@ -633,7 +633,10 @@ pub(crate) fn resolve_layer_axis(
     };
 
     let pos = match (anchor_start, anchor_end) {
-        (true, true) | (true, false) => origin.saturating_add(margin_start),
+        (true, true) => origin
+            .saturating_add(margin_start)
+            .saturating_add(stretched.saturating_sub(size) / 2),
+        (true, false) => origin.saturating_add(margin_start),
         (false, true) => origin
             .saturating_add(extent)
             .saturating_sub(size)
