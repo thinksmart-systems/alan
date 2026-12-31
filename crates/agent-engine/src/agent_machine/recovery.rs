@@ -71,6 +71,7 @@ impl AgentMachine {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn rebase_recovered_actions(
         items: &mut [RolloutItem],
         process_path: &str,
@@ -283,7 +284,7 @@ impl AgentMachine {
             true,
         )
         .await
-        .map(|(machine, _)| machine)
+        .map(|(machine, _, _)| machine)
     }
 
     pub(crate) async fn load_from_rollout_with_recorder_options(
@@ -293,7 +294,7 @@ impl AgentMachine {
         rollouts_dir: Option<&Path>,
         mut options: RecorderOptions<'_>,
         durability_required: bool,
-    ) -> anyhow::Result<(Self, Option<anyhow::Error>)> {
+    ) -> anyhow::Result<(Self, Option<anyhow::Error>, Vec<EventRecord>)> {
         let mut items = RolloutRecorder::load_history(path).await?;
         let Some(RolloutItem::AgentMachineMeta(meta)) = items.first() else {
             anyhow::bail!("rollout does not begin with current Agent Machine metadata");
@@ -437,6 +438,12 @@ impl AgentMachine {
             machine.user_turn_ordinal = machine.user_turn_ordinal.max(max_effect_turn);
         }
 
+        let actions = event_records
+            .iter()
+            .filter(|event| event.event_type == "agent_action_v1")
+            .cloned()
+            .collect();
+
         // Semantic replay must succeed before creating replacement durable evidence.
         let mut durability_error =
             match Self::new_with_recorder_options(process_path, model, rollouts_dir, options).await
@@ -492,7 +499,7 @@ impl AgentMachine {
         }
 
         machine.resumed_from_rollout_id = Some(source_id);
-        Ok((machine, durability_error))
+        Ok((machine, durability_error, actions))
     }
 }
 

@@ -351,15 +351,16 @@ fn spawn_with_prepared_runtime_environment(
             let _ = ready_tx.send(Err(format!("restore Agent dialogue: {error:#}")));
             return;
         }
-        let completed_directory_ids = match recovery_rollout_path.as_ref() {
-            Some(path) => match environment.agent_files().restore_actions(path).await {
-                Ok(ids) => ids,
-                Err(error) => {
-                    let _ = ready_tx.send(Err(format!("restore Action evidence: {error:#}")));
-                    return;
-                }
-            },
-            None => HashSet::new(),
+        let completed_directory_ids = match environment
+            .agent_files()
+            .publish_recovered_actions(startup.actions)
+            .await
+        {
+            Ok(ids) => ids,
+            Err(error) => {
+                let _ = ready_tx.send(Err(format!("restore Action evidence: {error:#}")));
+                return;
+            }
         };
         let mut state = RuntimeLoopState {
             machine,

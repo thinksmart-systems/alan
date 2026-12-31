@@ -1,7 +1,7 @@
 ## 1. Define and recover
 
 - [x] 1.1 Document ownership, compatibility and rollout stages.
-- [ ] 1.2 Restore Machine and action views from a single read and verify Resume.
+- [x] 1.2 Restore Machine and action views from a single read and verify Resume.
 
 ## 2. Commit and branch
 
