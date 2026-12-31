@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=AlanOS (niri)
+Comment=AlanOS Desktop session on niri Wayland compositor
+Exec=/usr/libexec/alan-os/start-session.sh niri
+Type=Application
+DesktopNames=AlanOS:niri

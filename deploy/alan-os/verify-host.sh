@@ -274,6 +274,7 @@ ASSEMBLY_SKU="$(read_env_key "$ASSEMBLY_ENV" ALAN_OS_SKU || true)"
 ASSEMBLY_MODE="$(read_env_key "$ASSEMBLY_ENV" ALAN_OS_ASSEMBLY_MODE || true)"
 ASSEMBLY_PAGESIZE="$(read_env_key "$ASSEMBLY_ENV" ALAN_OS_PAGESIZE || true)"
 ASSEMBLY_TPM2_POLICY="$(read_env_key "$ASSEMBLY_ENV" ALAN_OS_TPM2_POLICY || true)"
+ASSEMBLY_DEFAULT_COMPOSITOR="$(read_env_key "$ASSEMBLY_ENV" ALAN_OS_DEFAULT_COMPOSITOR || true)"
 
 EFFECTIVE_SKU="${EXPECT_SKU:-${ASSEMBLY_SKU:-unknown}}"
 HOST_PAGESIZE="$(getconf PAGESIZE 2>/dev/null || echo 4096)"
@@ -353,16 +354,47 @@ check_sku_and_defaults() {
     desktop)
       local greetd="${ROOT_DIR}/etc/greetd/config.toml"
       local niri_cfg="${ROOT_DIR}/etc/alan-os/niri/config.kdl"
+      local comp_cfg="${ROOT_DIR}/etc/alan-os/alan-comp.toml"
+      local start_sess="${ROOT_DIR}/usr/libexec/alan-os/start-session.sh"
+      local niri_desktop="${ROOT_DIR}/usr/share/wayland-sessions/alan-os-niri.desktop"
+      local comp_desktop="${ROOT_DIR}/usr/share/wayland-sessions/alan-os-comp.desktop"
       local comp_unit="${ROOT_DIR}/usr/lib/systemd/user/alan-sys-compositor.service"
       local host_unit="${ROOT_DIR}/usr/lib/systemd/user/alan-sys-host.service"
       local alan_host_unit="${ROOT_DIR}/usr/lib/systemd/user/alan-host.service"
       local gui_unit="${ROOT_DIR}/usr/lib/systemd/user/alan-gui.service"
       local skel_ws="${ROOT_DIR}/etc/skel/.local/share/Alan/Host Store/workstation.toml"
+      local expected_comp="${ASSEMBLY_DEFAULT_COMPOSITOR:-niri}"
+
+      [[ -x "$start_sess" && ! -L "$start_sess" ]] || issues+=("missing executable usr/libexec/alan-os/start-session.sh")
+
+      if [[ ! -f "$comp_cfg" || -L "$comp_cfg" ]]; then
+        issues+=("missing etc/alan-os/alan-comp.toml")
+      else
+        grep -q '^schema_version = 1$' "$comp_cfg" || issues+=("alan-comp.toml missing schema_version = 1")
+        grep -q '^\[layout\]$' "$comp_cfg" || issues+=("alan-comp.toml missing [layout] section")
+        grep -q '^\[input\]$' "$comp_cfg" || issues+=("alan-comp.toml missing [input] section")
+        grep -q '^\[keybindings\]$' "$comp_cfg" || issues+=("alan-comp.toml missing [keybindings] section")
+        grep -q '^spawn_terminal = \["foot"\]$' "$comp_cfg" || issues+=("alan-comp.toml missing spawn_terminal = [\"foot\"]")
+      fi
+
+      if [[ ! -f "$niri_desktop" || -L "$niri_desktop" ]]; then
+        issues+=("missing usr/share/wayland-sessions/alan-os-niri.desktop")
+      else
+        grep -q '^Exec=/usr/libexec/alan-os/start-session.sh niri$' "$niri_desktop" || issues+=("alan-os-niri.desktop missing start-session.sh niri Exec")
+      fi
+
+      if [[ ! -f "$comp_desktop" || -L "$comp_desktop" ]]; then
+        issues+=("missing usr/share/wayland-sessions/alan-os-comp.desktop")
+      else
+        grep -q '^Exec=/usr/libexec/alan-os/start-session.sh alan-comp$' "$comp_desktop" || issues+=("alan-os-comp.desktop missing start-session.sh alan-comp Exec")
+      fi
 
       if [[ ! -f "$greetd" ]]; then
         issues+=("missing etc/greetd/config.toml")
       else
-        grep -q 'with-credential-env.sh /usr/bin/niri' "$greetd" || issues+=("greetd config must wrap niri with with-credential-env.sh")
+        grep -q -- '--sessions /usr/share/wayland-sessions' "$greetd" || issues+=("greetd config must pass --sessions /usr/share/wayland-sessions")
+        grep -q -- '--remember-session' "$greetd" || issues+=("greetd config must pass --remember-session")
+        grep -q -- "--cmd '/usr/libexec/alan-os/start-session.sh ${expected_comp}'" "$greetd" || issues+=("greetd config --cmd must match default compositor (${expected_comp})")
       fi
       if [[ ! -f "$niri_cfg" ]]; then
         issues+=("missing etc/alan-os/niri/config.kdl")
@@ -380,6 +412,7 @@ check_sku_and_defaults() {
         issues+=("missing alan-sys-compositor.service")
       else
         grep -q '__fileserver-sys-compositor --privileged-shell' "$comp_unit" || issues+=("alan-sys-compositor.service missing --privileged-shell exec")
+        grep -q '^ConditionEnvironment=NIRI_SOCKET$' "$comp_unit" || issues+=("alan-sys-compositor.service must gate on ConditionEnvironment=NIRI_SOCKET")
       fi
 
       if [[ ! -f "$host_unit" ]]; then
@@ -394,6 +427,9 @@ check_sku_and_defaults() {
         grep -q 'init-workstation-config.sh --profile desktop' "$alan_host_unit" || issues+=("alan-host.service missing desktop workstation.toml initializer")
         grep -q 'ExecStart=/usr/bin/alan host serve --no-stdin-eof --no-auto-mount' "$alan_host_unit" || issues+=("alan-host.service missing canonical alan host serve exec")
         grep -q '^EnvironmentFile=/etc/alan-os/credential.env$' "$alan_host_unit" || issues+=("alan-host.service must require non-optional EnvironmentFile=/etc/alan-os/credential.env")
+        if grep -Eq '^Wants=.*alan-sys-compositor\.service' "$alan_host_unit"; then
+          issues+=("alan-host.service must not Wants=alan-sys-compositor.service (breaks dual-session alan-comp)")
+        fi
       fi
 
       if [[ ! -f "$gui_unit" ]]; then
@@ -404,6 +440,9 @@ check_sku_and_defaults() {
         grep -q 'ExecStartPre=/usr/libexec/alan-os/wait-for-sysfs-ready.sh' "$gui_unit" || issues+=("alan-gui.service missing wait-for-sysfs-ready.sh gate")
         grep -q 'After=.*alan-host.service' "$gui_unit" || issues+=("alan-gui.service must order After= alan-host.service")
         grep -q '^EnvironmentFile=/etc/alan-os/credential.env$' "$gui_unit" || issues+=("alan-gui.service must require non-optional EnvironmentFile=/etc/alan-os/credential.env")
+        if grep -Eq '^Wants=.*alan-sys-compositor\.service' "$gui_unit"; then
+          issues+=("alan-gui.service must not Wants=alan-sys-compositor.service (breaks dual-session alan-comp)")
+        fi
       fi
 
       if [[ ! -f "$skel_ws" || -L "$skel_ws" ]]; then
@@ -414,7 +453,9 @@ check_sku_and_defaults() {
       fi
 
       [[ -L "${ROOT_DIR}/etc/systemd/system/display-manager.service" ]] || issues+=("greetd display-manager.service not enabled")
-      [[ -L "${ROOT_DIR}/etc/systemd/user/graphical-session.target.wants/alan-sys-compositor.service" ]] || issues+=("alan-sys-compositor.service user unit not enabled")
+      if [[ -e "${ROOT_DIR}/etc/systemd/user/graphical-session.target.wants/alan-sys-compositor.service" || -L "${ROOT_DIR}/etc/systemd/user/graphical-session.target.wants/alan-sys-compositor.service" ]]; then
+        issues+=("alan-sys-compositor.service must not be globally enabled in graphical-session.target.wants")
+      fi
       [[ -L "${ROOT_DIR}/etc/systemd/user/graphical-session.target.wants/alan-sys-host.service" ]] || issues+=("alan-sys-host.service user unit not enabled")
       [[ -L "${ROOT_DIR}/etc/systemd/user/graphical-session.target.wants/alan-host.service" ]] || issues+=("alan-host.service user unit not enabled")
       [[ -L "${ROOT_DIR}/etc/systemd/user/graphical-session.target.wants/alan-gui.service" ]] || issues+=("alan-gui.service user unit not enabled")

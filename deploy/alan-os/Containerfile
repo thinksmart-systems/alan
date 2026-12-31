@@ -9,11 +9,12 @@
 #   podman build -f deploy/alan-os/Containerfile --target alan-os-workstation -t alan-os-workstation:latest deploy/alan-os
 #   podman build -f deploy/alan-os/Containerfile --target alan-os-desktop     -t alan-os-desktop:latest     deploy/alan-os
 #
-# Optional prebuilt binaries placed in `deploy/alan-os/bin/{alan,alan-gui}` are
+# Optional prebuilt binaries placed in `deploy/alan-os/bin/{alan,alan-gui,alan-comp}` are
 # installed automatically when executable; static secrets.key files are NEVER baked.
 
 ARG FEDORA_BOOTC_IMAGE=quay.io/fedora/fedora-bootc:42
 ARG ALAN_TPM2_POLICY=auto
+ARG ALAN_DEFAULT_COMPOSITOR=niri
 
 FROM ${FEDORA_BOOTC_IMAGE} AS base
 ARG ALAN_TPM2_POLICY
@@ -46,8 +47,9 @@ RUN --mount=type=bind,source=.,target=/run/alan-os-src \
 
 FROM alan-os-workstation AS alan-os-desktop
 ARG ALAN_TPM2_POLICY
+ARG ALAN_DEFAULT_COMPOSITOR
 LABEL org.opencontainers.image.title="AlanOS Desktop" \
-      org.opencontainers.image.description="Immutable AlanOS desktop SKU (greetd + niri + alan-gui + /mnt/sys/*)"
+      org.opencontainers.image.description="Immutable AlanOS desktop SKU (greetd + niri/alan-comp + alan-gui + /mnt/sys/*)"
 
 RUN --mount=type=bind,source=.,target=/run/alan-os-src \
     /usr/bin/bash -euo pipefail -c '\
@@ -58,10 +60,14 @@ RUN --mount=type=bind,source=.,target=/run/alan-os-src \
       if [[ -f /run/alan-os-src/bin/alan-gui && ! -L /run/alan-os-src/bin/alan-gui && -x /run/alan-os-src/bin/alan-gui ]]; then \
         extra_args+=(--local-alan-gui-bin /run/alan-os-src/bin/alan-gui); \
       fi; \
+      if [[ -f /run/alan-os-src/bin/alan-comp && ! -L /run/alan-os-src/bin/alan-comp && -x /run/alan-os-src/bin/alan-comp ]]; then \
+        extra_args+=(--local-alan-comp-bin /run/alan-os-src/bin/alan-comp); \
+      fi; \
       /run/alan-os-src/assemble-alan-os.sh \
         --sku desktop \
         --mode image \
         --tpm2 "${ALAN_TPM2_POLICY:-auto}" \
+        --compositor "${ALAN_DEFAULT_COMPOSITOR:-niri}" \
         "${extra_args[@]}"; \
       test ! -e /var/lib/alan/credentials/secrets.key; \
       test ! -e /etc/alan-os/secrets.key; \

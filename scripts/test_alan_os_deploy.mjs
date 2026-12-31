@@ -44,6 +44,14 @@ const withCredEnvScript = path.join(
   'alan-os',
   'with-credential-env.sh',
 );
+const startSessionScript = path.join(
+  deployDir,
+  'rootfs',
+  'usr',
+  'libexec',
+  'alan-os',
+  'start-session.sh',
+);
 const profileCredScript = path.join(
   deployDir,
   'rootfs',
@@ -134,6 +142,7 @@ test('all AlanOS bash scripts pass bash -n and have executable permissions', () 
     initWorkstationScript,
     waitSysfsScript,
     withCredEnvScript,
+    startSessionScript,
   ]) {
     const stat = fs.statSync(script);
     assert.notEqual(stat.mode & 0o111, 0, `${script} must be executable`);
@@ -169,7 +178,19 @@ test('SSOT manifests, Containerfile stages, systemd units, niri config, and work
     assert.ok(wsPkgs.includes(required), `workstation.txt missing required package: ${required}`);
   }
 
-  for (const required of ['greetd', 'niri', 'gtk4', 'wl-clipboard']) {
+  for (const required of [
+    'greetd',
+    'tuigreet',
+    'niri',
+    'libseat',
+    'libinput',
+    'libdrm',
+    'mesa-libgbm',
+    'mesa-libEGL',
+    'pixman',
+    'gtk4',
+    'wl-clipboard',
+  ]) {
     assert.ok(desktopPkgs.includes(required), `desktop.txt missing required package: ${required}`);
   }
 
@@ -182,8 +203,10 @@ test('SSOT manifests, Containerfile stages, systemd units, niri config, and work
   assert.match(containerfile, /^FROM \$\{FEDORA_BOOTC_IMAGE\} AS base$/m);
   assert.match(containerfile, /^FROM base AS alan-os-workstation$/m);
   assert.match(containerfile, /^FROM alan-os-workstation AS alan-os-desktop$/m);
+  assert.match(containerfile, /^ARG ALAN_DEFAULT_COMPOSITOR=niri$/m);
   assert.match(containerfile, /assemble-alan-os\.sh[\s\S]*--sku workstation[\s\S]*--mode image/);
-  assert.match(containerfile, /assemble-alan-os\.sh[\s\S]*--sku desktop[\s\S]*--mode image/);
+  assert.match(containerfile, /assemble-alan-os\.sh[\s\S]*--sku desktop[\s\S]*--mode image[\s\S]*--compositor/);
+  assert.match(containerfile, /--local-alan-comp-bin \/run\/alan-os-src\/bin\/alan-comp/);
   assert.match(containerfile, /test ! -e \/var\/lib\/alan\/credentials\/secrets\.key/);
   assert.match(containerfile, /bootc container lint/);
   // Zero duplicated units or package installs inside Containerfile
@@ -214,6 +237,7 @@ test('SSOT manifests, Containerfile stages, systemd units, niri config, and work
 
   const compService = readText('rootfs/usr/lib/systemd/user/alan-sys-compositor.service');
   assert.match(compService, /ExecStart=\/usr\/bin\/alan __fileserver-sys-compositor --privileged-shell/);
+  assert.match(compService, /^ConditionEnvironment=NIRI_SOCKET$/m);
 
   const hostService = readText('rootfs/usr/lib/systemd/user/alan-sys-host.service');
   assert.match(hostService, /ExecStart=\/usr\/bin\/alan __fileserver-sys-host --privileged-shell/);
@@ -224,10 +248,12 @@ test('SSOT manifests, Containerfile stages, systemd units, niri config, and work
   assert.match(alanHostService, /^EnvironmentFile=\/etc\/alan-os\/credential\.env$/m);
   assert.match(alanHostService, /^EnvironmentFile=-%E\/alan-os\/credential\.env$/m);
   assert.match(alanHostService, /Restart=on-failure/);
+  assert.doesNotMatch(alanHostService, /^Wants=.*alan-sys-compositor\.service/m);
 
   const guiService = readText('rootfs/usr/lib/systemd/user/alan-gui.service');
   assert.match(guiService, /After=.*alan-host\.service/);
   assert.match(guiService, /Wants=.*alan-host\.service/);
+  assert.doesNotMatch(guiService, /^Wants=.*alan-sys-compositor\.service/m);
   assert.match(guiService, /ExecStartPre=\/usr\/libexec\/alan-os\/wait-for-sysfs-ready\.sh/);
   assert.match(guiService, /ExecStart=\/usr\/bin\/alan-gui/);
   assert.match(guiService, /Restart=on-failure/);
@@ -236,7 +262,38 @@ test('SSOT manifests, Containerfile stages, systemd units, niri config, and work
   assert.doesNotMatch(guiService, /ALAN_OS_WORKSTATION_DEFAULTS/);
 
   const greetdConfig = readText('rootfs/etc/greetd/config.toml');
-  assert.match(greetdConfig, /with-credential-env\.sh \/usr\/bin\/niri --config \/etc\/alan-os\/niri\/config\.kdl/);
+  assert.match(greetdConfig, /--sessions \/usr\/share\/wayland-sessions/);
+  assert.match(greetdConfig, /--remember-session/);
+  assert.match(greetdConfig, /--cmd '\/usr\/libexec\/alan-os\/start-session\.sh niri'/);
+
+  const niriDesktop = readText('rootfs/usr/share/wayland-sessions/alan-os-niri.desktop');
+  assert.match(niriDesktop, /^Name=AlanOS \(niri\)$/m);
+  assert.match(niriDesktop, /^Exec=\/usr\/libexec\/alan-os\/start-session\.sh niri$/m);
+
+  const compDesktop = readText('rootfs/usr/share/wayland-sessions/alan-os-comp.desktop');
+  assert.match(compDesktop, /^Name=AlanOS \(alan-comp\)$/m);
+  assert.match(compDesktop, /^Exec=\/usr\/libexec\/alan-os\/start-session\.sh alan-comp$/m);
+
+  // Exact locked /etc/alan-os/alan-comp.toml contract shared with apps/alan-comp (Slice 7b)
+  const compToml = readText('rootfs/etc/alan-os/alan-comp.toml');
+  assert.equal(
+    compToml.trim(),
+    [
+      'schema_version = 1',
+      '',
+      '[layout]',
+      'default_column_width = 0.5',
+      'gap_px = 8',
+      'focus_follows_mouse = false',
+      '',
+      '[input]',
+      'repeat_delay_ms = 250',
+      'repeat_rate = 30',
+      '',
+      '[keybindings]',
+      'spawn_terminal = ["foot"]',
+    ].join('\n'),
+  );
 
   const niriConfig = readText('rootfs/etc/alan-os/niri/config.kdl');
   assert.match(niriConfig, /WAYLAND_DISPLAY/);
@@ -381,6 +438,10 @@ echo alan
         assert.equal(fs.existsSync(path.join(stageRoot, 'usr/bin/alan-gui')), true);
         assert.equal(fs.existsSync(path.join(stageRoot, 'etc/greetd/config.toml')), true);
         assert.equal(fs.existsSync(path.join(stageRoot, 'etc/alan-os/niri/config.kdl')), true);
+        assert.equal(fs.existsSync(path.join(stageRoot, 'etc/alan-os/alan-comp.toml')), true);
+        assert.equal(fs.existsSync(path.join(stageRoot, 'usr/libexec/alan-os/start-session.sh')), true);
+        assert.equal(fs.existsSync(path.join(stageRoot, 'usr/share/wayland-sessions/alan-os-niri.desktop')), true);
+        assert.equal(fs.existsSync(path.join(stageRoot, 'usr/share/wayland-sessions/alan-os-comp.desktop')), true);
         assert.equal(
           fs.lstatSync(path.join(stageRoot, 'etc/systemd/system/display-manager.service')).isSymbolicLink(),
           true,
@@ -389,8 +450,14 @@ echo alan
           fs.existsSync(path.join(stageRoot, 'etc/systemd/system/multi-user.target.wants/alan-workstation.service')),
           false,
         );
+        assert.equal(
+          fs.existsSync(
+            path.join(stageRoot, 'etc/systemd/user/graphical-session.target.wants/alan-sys-compositor.service'),
+          ),
+          false,
+          'alan-sys-compositor.service must not be globally enabled in graphical-session.target.wants',
+        );
         for (const unit of [
-          'alan-sys-compositor.service',
           'alan-sys-host.service',
           'alan-host.service',
           'alan-gui.service',
@@ -1944,4 +2011,261 @@ esac
   ]);
   assert.equal(rbDoneRes.status, 0, rbDoneRes.stdout + rbDoneRes.stderr);
   assert.equal(JSON.parse(rbDoneRes.stdout).overall, 'PASS');
+});
+
+test('dual-session compositor assembly (--compositor, --local-alan-comp-bin) and start-session.sh prevent socket races and fail closed', (t) => {
+  const tmp = makeTmpDir(t, 'alan-os-dual-session-');
+  const binSrc = path.join(tmp, 'bins');
+  fs.mkdirSync(binSrc, { recursive: true });
+  const fakeAlan = makeFakeBin(binSrc, 'alan', '#!/usr/bin/env bash\necho alan\n');
+  const fakeGui = makeFakeBin(binSrc, 'alan-gui', '#!/usr/bin/env bash\necho alan-gui\n');
+  const fakeComp = makeFakeBin(
+    binSrc,
+    'alan-comp',
+    `#!/usr/bin/env bash
+set -euo pipefail
+printf 'COMP_ARGS=%s|DESK=%s|TYPE=%s|NIRI=%s|SYSFS=%s|CRED=%s\\n' \
+  "$*" "\${XDG_CURRENT_DESKTOP:-}" "\${XDG_SESSION_TYPE:-}" "\${NIRI_SOCKET:-}" "\${ALAN_SYSFS_DIR:-}" "\${ALAN_CREDENTIAL_BACKEND:-}"
+`,
+  );
+  const fakeNiri = makeFakeBin(
+    binSrc,
+    'niri',
+    `#!/usr/bin/env bash
+set -euo pipefail
+printf 'NIRI_ARGS=%s|DESK=%s|TYPE=%s|CRED=%s\\n' \
+  "$*" "\${XDG_CURRENT_DESKTOP:-}" "\${XDG_SESSION_TYPE:-}" "\${ALAN_CREDENTIAL_BACKEND:-}"
+`,
+  );
+
+  // 1. --compositor alan-comp + --local-alan-comp-bin installs /usr/local/bin/alan-comp, updates greetd --cmd, and removes legacy alan-sys-compositor.service wants symlink
+  const compRoot = path.join(tmp, 'desktop-comp');
+  const legacyWantsDir = path.join(compRoot, 'etc/systemd/user/graphical-session.target.wants');
+  fs.mkdirSync(legacyWantsDir, { recursive: true });
+  fs.symlinkSync(
+    '/usr/lib/systemd/user/alan-sys-compositor.service',
+    path.join(legacyWantsDir, 'alan-sys-compositor.service'),
+  );
+
+  const asmComp = runBash(assembleScript, [
+    '--sku',
+    'desktop',
+    '--mode',
+    'image',
+    '--compositor',
+    'alan-comp',
+    '--root',
+    compRoot,
+    '--skip-packages',
+    '--local-alan-bin',
+    fakeAlan,
+    '--local-alan-gui-bin',
+    fakeGui,
+    '--local-alan-comp-bin',
+    fakeComp,
+  ]);
+  assert.equal(asmComp.status, 0, asmComp.stdout + asmComp.stderr);
+  assert.equal(fs.statSync(path.join(compRoot, 'usr/local/bin/alan-comp')).mode & 0o777, 0o755);
+  assert.equal(
+    fs.existsSync(path.join(legacyWantsDir, 'alan-sys-compositor.service')),
+    false,
+    're-assembling desktop must remove legacy alan-sys-compositor.service wants symlink',
+  );
+  assert.match(
+    fs.readFileSync(path.join(compRoot, 'etc/alan-os/assembly.env'), 'utf8'),
+    /^ALAN_OS_DEFAULT_COMPOSITOR=alan-comp$/m,
+  );
+  assert.match(
+    fs.readFileSync(path.join(compRoot, 'etc/greetd/config.toml'), 'utf8'),
+    /--cmd '\/usr\/libexec\/alan-os\/start-session\.sh alan-comp'/,
+  );
+  assert.match(
+    fs.readFileSync(path.join(compRoot, 'usr/lib/systemd/user-preset/80-alan-os.preset'), 'utf8'),
+    /^disable alan-sys-compositor\.service$/m,
+  );
+
+  // verify-host.sh --image-check passes for --compositor alan-comp
+  const verifyCompOk = runBash(verifyScript, [
+    '--image-check',
+    '--expect-sku',
+    'desktop',
+    '--root',
+    compRoot,
+    '--json',
+  ]);
+  assert.equal(verifyCompOk.status, 0, verifyCompOk.stdout + verifyCompOk.stderr);
+
+  // Manually re-adding alan-sys-compositor.service to graphical-session.target.wants must FAIL CLOSED in verify-host.sh
+  fs.symlinkSync(
+    '/usr/lib/systemd/user/alan-sys-compositor.service',
+    path.join(legacyWantsDir, 'alan-sys-compositor.service'),
+  );
+  const verifyLegacyFail = runBash(verifyScript, [
+    '--image-check',
+    '--expect-sku',
+    'desktop',
+    '--root',
+    compRoot,
+    '--json',
+  ]);
+  assert.notEqual(verifyLegacyFail.status, 0, 'global alan-sys-compositor.service wants symlink must fail closed');
+  assert.equal(
+    JSON.parse(verifyLegacyFail.stdout).checks.find((c) => c.name === 'sku_units')?.status,
+    'FAIL',
+  );
+
+  // 2. Invalid --compositor fails closed; workstation ignores --local-alan-comp-bin
+  const badComp = runBash(assembleScript, [
+    '--sku',
+    'desktop',
+    '--mode',
+    'image',
+    '--compositor',
+    'sway',
+    '--root',
+    path.join(tmp, 'bad-comp'),
+    '--skip-packages',
+  ]);
+  assert.notEqual(badComp.status, 0);
+  assert.match(badComp.stderr, /invalid --compositor/);
+
+  const wsRoot = path.join(tmp, 'ws-ignores-comp');
+  fs.mkdirSync(wsRoot, { recursive: true });
+  const wsRes = runBash(assembleScript, [
+    '--sku',
+    'workstation',
+    '--mode',
+    'image',
+    '--root',
+    wsRoot,
+    '--skip-packages',
+    '--local-alan-comp-bin',
+    fakeComp,
+  ]);
+  assert.equal(wsRes.status, 0, wsRes.stdout + wsRes.stderr);
+  assert.equal(fs.existsSync(path.join(wsRoot, 'usr/local/bin/alan-comp')), false);
+
+  // 3. start-session.sh runtime behavior
+  const credEnv = path.join(tmp, 'cred.env');
+  fs.writeFileSync(credEnv, 'ALAN_CREDENTIAL_BACKEND=systemd-creds\nALAN_SYSTEMD_CREDS_KEY_MODE=tpm2\n');
+  const testWithCred = makeFakeBin(
+    binSrc,
+    'with-cred-wrapper',
+    `#!/usr/bin/env bash
+set -euo pipefail
+exec ${JSON.stringify(withCredEnvScript)} --system-env ${JSON.stringify(credEnv)} --user-env ${JSON.stringify(path.join(tmp, 'no-user.env'))} "$@"
+`,
+  );
+
+  // 3a. Missing alan-comp binary fails closed with clear actionable message
+  const missingComp = runBash(startSessionScript, [
+    '--alan-comp-bin',
+    path.join(tmp, 'missing-alan-comp'),
+    '--with-cred-bin',
+    testWithCred,
+    'alan-comp',
+  ]);
+  assert.notEqual(missingComp.status, 0, 'missing alan-comp binary must fail closed');
+  assert.match(missingComp.stderr, /alan-comp binary is not installed/);
+  assert.match(missingComp.stderr, /AlanOS \(niri\)/);
+
+  // 3b. Dry-run works for both niri and alan-comp
+  const dryNiri = runBash(startSessionScript, ['--dry-run', 'niri']);
+  assert.equal(dryNiri.status, 0, dryNiri.stdout + dryNiri.stderr);
+  assert.match(dryNiri.stdout, /session=niri exec:.*with-credential-env\.sh.*\/usr\/bin\/niri --config \/etc\/alan-os\/niri\/config\.kdl/);
+
+  const dryComp = runBash(startSessionScript, [
+    '--dry-run',
+    '--alan-comp-bin',
+    fakeComp,
+    'alan-comp',
+  ]);
+  assert.equal(dryComp.status, 0, dryComp.stdout + dryComp.stderr);
+  assert.match(dryComp.stdout, /systemctl --user stop alan-sys-compositor\.service/);
+  assert.match(dryComp.stdout, /unset-environment NIRI_SOCKET/);
+  assert.match(dryComp.stdout, /--privileged-shell --config \/etc\/alan-os\/alan-comp\.toml/);
+
+  // 3c. Live niri session wraps with credential env and passes /etc/alan-os/niri/config.kdl
+  const niriConfig = path.join(deployDir, 'rootfs/etc/alan-os/niri/config.kdl');
+  const liveNiri = runBash(startSessionScript, [
+    '--niri-bin',
+    fakeNiri,
+    '--niri-config',
+    niriConfig,
+    '--with-cred-bin',
+    testWithCred,
+    'niri',
+  ]);
+  assert.equal(liveNiri.status, 0, liveNiri.stdout + liveNiri.stderr);
+  assert.equal(
+    liveNiri.stdout.trim(),
+    `NIRI_ARGS=--config ${niriConfig}|DESK=AlanOS:niri|TYPE=wayland|CRED=systemd-creds`,
+  );
+
+  // 3d. Live alan-comp session stops stale niri adapter, unsets NIRI_SOCKET, creates 0700 runtime sysfs dir, and execs alan-comp
+  const systemctlLog = path.join(tmp, 'systemctl.log');
+  const fakeSystemctl = makeFakeBin(
+    binSrc,
+    'systemctl',
+    `#!/usr/bin/env bash
+printf '%s\\n' "$*" >>${JSON.stringify(systemctlLog)}
+exit 0
+`,
+  );
+  const runtimeDir = path.join(tmp, 'xdg-runtime');
+  fs.mkdirSync(runtimeDir, { mode: 0o700 });
+  const compConfig = path.join(deployDir, 'rootfs/etc/alan-os/alan-comp.toml');
+  const liveComp = runBash(
+    startSessionScript,
+    [
+      '--alan-comp-bin',
+      fakeComp,
+      '--alan-comp-config',
+      compConfig,
+      '--with-cred-bin',
+      testWithCred,
+      '--systemctl-bin',
+      fakeSystemctl,
+      'alan-comp',
+    ],
+    {
+      XDG_RUNTIME_DIR: runtimeDir,
+      NIRI_SOCKET: '/tmp/stale-niri.sock',
+      ALAN_SYSFS_DIR: '',
+    },
+  );
+  assert.equal(liveComp.status, 0, liveComp.stdout + liveComp.stderr);
+  const scLines = fs.readFileSync(systemctlLog, 'utf8').trim().split(/\r?\n/);
+  assert.deepEqual(scLines, [
+    '--user stop alan-sys-compositor.service',
+    '--user unset-environment NIRI_SOCKET',
+  ]);
+  assert.equal(fs.statSync(path.join(runtimeDir, 'alan')).mode & 0o7777, 0o700);
+  assert.equal(fs.statSync(path.join(runtimeDir, 'alan/sys')).mode & 0o7777, 0o700);
+  assert.equal(
+    liveComp.stdout.trim(),
+    `COMP_ARGS=--privileged-shell --config ${compConfig}|DESK=AlanOS:alan-comp|TYPE=wayland|NIRI=|SYSFS=${path.join(runtimeDir, 'alan/sys')}|CRED=systemd-creds`,
+  );
+
+  // 3e. Symlinked $XDG_RUNTIME_DIR/alan/sys fails closed
+  const symRuntimeDir = path.join(tmp, 'sym-runtime');
+  fs.mkdirSync(path.join(symRuntimeDir, 'alan'), { recursive: true, mode: 0o700 });
+  fs.symlinkSync(tmp, path.join(symRuntimeDir, 'alan/sys'));
+  const symRuntimeRes = runBash(
+    startSessionScript,
+    [
+      '--alan-comp-bin',
+      fakeComp,
+      '--alan-comp-config',
+      compConfig,
+      '--with-cred-bin',
+      testWithCred,
+      '--systemctl-bin',
+      fakeSystemctl,
+      'alan-comp',
+    ],
+    { XDG_RUNTIME_DIR: symRuntimeDir },
+  );
+  assert.notEqual(symRuntimeRes.status, 0, 'symlinked XDG_RUNTIME_DIR/alan/sys must fail closed');
+  assert.match(symRuntimeRes.stderr, /symlinked runtime directory/);
 });

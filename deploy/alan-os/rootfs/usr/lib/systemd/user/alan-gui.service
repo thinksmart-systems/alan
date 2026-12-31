@@ -5,7 +5,7 @@ Documentation=https://github.com/thinksmart-systems/alan
 # alan-gui never terminates the compositor, client windows, or running Workstreams.
 PartOf=graphical-session.target
 After=graphical-session.target alan-sys-compositor.service alan-sys-host.service alan-host.service
-Wants=alan-sys-compositor.service alan-sys-host.service alan-host.service
+Wants=alan-sys-host.service alan-host.service
 
 [Service]
 Type=simple

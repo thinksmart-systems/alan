@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=AlanOS (alan-comp)
+Comment=AlanOS Desktop session on native Smithay alan-comp Wayland compositor
+Exec=/usr/libexec/alan-os/start-session.sh alan-comp
+Type=Application
+DesktopNames=AlanOS:alan-comp
