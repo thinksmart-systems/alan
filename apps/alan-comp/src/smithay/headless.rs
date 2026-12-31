@@ -57,14 +57,13 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
         .into_owned();
 
     let mut state = SmithayCompState::new(
-        dh.clone(),
+        dh,
         loop_handle.clone(),
         Arc::clone(&backend),
         runtime.clone(),
         wayland_socket_name.clone(),
         "headless",
-        opts.config.input.repeat_delay_ms,
-        opts.config.input.repeat_rate,
+        &opts.config.input,
     );
 
     state.register_output(OutputConfig {

@@ -69,8 +69,7 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
         runtime.clone(),
         wayland_socket_name.clone(),
         "winit",
-        opts.config.input.repeat_delay_ms,
-        opts.config.input.repeat_rate,
+        &opts.config.input,
     );
 
     let initial_size = winit_backend.window_size();

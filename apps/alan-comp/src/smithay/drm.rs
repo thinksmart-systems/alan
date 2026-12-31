@@ -133,8 +133,7 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
         runtime.clone(),
         wayland_socket_name.clone(),
         &seat_name,
-        opts.config.input.repeat_delay_ms,
-        opts.config.input.repeat_rate,
+        &opts.config.input,
     );
 
     let dmabuf_global = state

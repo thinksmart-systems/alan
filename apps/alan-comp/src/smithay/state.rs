@@ -70,7 +70,7 @@ use smithay::{
 use tokio::runtime::Handle;
 
 use crate::command::{CompositorCommand, CompositorCommandReceiver};
-use crate::config::{KeyCombo, KeyModifiers, lookup_builtin_keybinding};
+use crate::config::{InputConfig, KeyCombo, KeyModifiers, lookup_builtin_keybinding};
 use crate::layout::{OutputConfig, WindowInput};
 use crate::state::AlanCompBackend;
 
@@ -168,8 +168,7 @@ impl SmithayCompState {
         runtime: Handle,
         wayland_socket_name: String,
         seat_name: &str,
-        repeat_delay_ms: u32,
-        repeat_rate: u32,
+        input: &InputConfig,
     ) -> Self {
         let compositor_state = CompositorState::new::<Self>(&display_handle);
         let shm_state = ShmState::new::<Self>(&display_handle, Vec::new());
@@ -181,8 +180,8 @@ impl SmithayCompState {
         let mut seat = seat_state.new_wl_seat(&display_handle, seat_name);
         if let Err(err) = seat.add_keyboard(
             XkbConfig::default(),
-            repeat_delay_ms.min(i32::MAX as u32) as i32,
-            repeat_rate.min(i32::MAX as u32) as i32,
+            input.repeat_delay_ms.min(i32::MAX as u32) as i32,
+            input.repeat_rate.min(i32::MAX as u32) as i32,
         ) {
             tracing::warn!(error = %err, "failed to initialize xkb keyboard on Wayland seat");
         }
@@ -495,13 +494,12 @@ impl SmithayCompState {
         if let Some(vt) = matched_vt {
             self.pending_vt_switch = Some(vt);
         }
-        if let Some(action) = matched_action {
-            if let Err(code) = self
+        if let Some(action) = matched_action
+            && let Err(code) = self
                 .runtime
                 .block_on(self.backend.handle_key_action(action))
-            {
-                tracing::warn!(?action, %code, "built-in keybinding action failed");
-            }
+        {
+            tracing::warn!(?action, %code, "built-in keybinding action failed");
         }
     }
 
