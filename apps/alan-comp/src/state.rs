@@ -532,25 +532,21 @@ impl SysCompositorBackend for AlanCompBackend {
                 Ok(())
             }
             WinControlCommand::Close { window_id } => {
-                let (prev_focus, next_focus, permit) = {
-                    let mut st = self.state.lock().await;
+                let permit = {
+                    let st = self.state.lock().await;
                     if st.layout.window(&window_id).is_none() {
                         return Err(ErrorCode::NotFound);
                     }
-                    let permit = self.reserve_command()?;
-                    let prev = st.layout.focused_window().map(str::to_string);
-                    let next = st.layout.remove_window(&window_id)?;
-                    st.win_gen = st.win_gen.saturating_add(1);
-                    (prev, next, permit)
+                    self.reserve_command()?
                 };
-                self.win_events
-                    .emit("window_closed", json!({ "window_id": window_id }));
-                if prev_focus != next_focus {
-                    self.win_events
-                        .emit("focus_changed", json!({ "window_id": next_focus }));
+                if let Some(permit) = permit {
+                    // Command-backed Wayland/DRM consumers forward a close request to the client
+                    // and invoke `remove_window` once the surface actually unmaps.
+                    permit.send(CompositorCommand::CloseWindow { window_id });
+                    Ok(())
+                } else {
+                    self.remove_window(&window_id).await
                 }
-                Self::commit_command(permit, CompositorCommand::CloseWindow { window_id });
-                Ok(())
             }
             WinControlCommand::Maximize { window_id } => {
                 let maximized = {

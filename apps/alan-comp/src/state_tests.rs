@@ -250,3 +250,72 @@ async fn emergency_revoke_preempts_full_queue_and_regular_commands_fail_closed_w
         Err(ErrorCode::Io)
     );
 }
+
+#[tokio::test]
+async fn close_retains_mapped_window_for_command_consumers_until_unmap_and_removes_in_headless() {
+    let sample_win = |id: &str| WindowInput {
+        id: id.into(),
+        app_id: format!("app.{id}"),
+        title: format!("Window {id}"),
+        pid: Some(200),
+        cgroup: None,
+        alan_process: None,
+        output: None,
+        width_ratio: None,
+        privacy_shield: PrivacyShieldMode::Normal,
+    };
+
+    // 1. Command-backed mode emits CloseWindow without prematurely removing from LayoutEngine.
+    let (backed, mut rx) = AlanCompBackend::with_command_channel(AlanCompConfig::default(), 8);
+    backed
+        .register_default_headless_output()
+        .await
+        .unwrap_or_else(|e| panic!("register output: {e:?}"));
+    backed
+        .add_window(sample_win("w-1"))
+        .await
+        .unwrap_or_else(|e| panic!("add w-1: {e:?}"));
+    let events_before = backed.events(SysDomain::Win).byte_len();
+
+    assert_eq!(
+        backed
+            .win_ctl(WinControlCommand::Close {
+                window_id: "w-1".into()
+            })
+            .await,
+        Ok(())
+    );
+    assert_eq!(
+        rx.try_recv(),
+        Ok(CompositorCommand::CloseWindow {
+            window_id: "w-1".into()
+        })
+    );
+    assert!(backed.window_meta("w-1").await.is_ok());
+    assert_eq!(backed.events(SysDomain::Win).byte_len(), events_before);
+
+    // Subsequent compositor unmap callback succeeds and emits window_closed.
+    assert_eq!(backed.remove_window("w-1").await, Ok(()));
+    assert_eq!(backed.window_meta("w-1").await, Err(ErrorCode::NotFound));
+    assert!(backed.events(SysDomain::Win).byte_len() > events_before);
+
+    // 2. Headless mode (no command consumer) removes the window immediately.
+    let headless = AlanCompBackend::new(AlanCompConfig::default());
+    headless
+        .register_default_headless_output()
+        .await
+        .unwrap_or_else(|e| panic!("register headless output: {e:?}"));
+    headless
+        .add_window(sample_win("w-1"))
+        .await
+        .unwrap_or_else(|e| panic!("add headless w-1: {e:?}"));
+    assert_eq!(
+        headless
+            .win_ctl(WinControlCommand::Close {
+                window_id: "w-1".into()
+            })
+            .await,
+        Ok(())
+    );
+    assert_eq!(headless.window_meta("w-1").await, Err(ErrorCode::NotFound));
+}
