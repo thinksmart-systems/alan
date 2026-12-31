@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -47,6 +47,27 @@ import {
 
 process.env.GIT_CONFIG_NOSYSTEM = '1';
 process.env.GIT_CONFIG_GLOBAL = '/dev/null';
+
+const savedAmbientEnv = new Map();
+before(() => {
+  for (const key of Object.keys(process.env)) {
+    if (
+      key.startsWith('ALAN_BLIND_REVIEW_') ||
+      key === 'ALAN_AP_SOCKET' ||
+      key === 'ALAN_EVAL_AP_SOCKET'
+    ) {
+      savedAmbientEnv.set(key, process.env[key]);
+      delete process.env[key];
+    }
+  }
+});
+after(() => {
+  for (const [key, val] of savedAmbientEnv) {
+    if (val === undefined) delete process.env[key];
+    else process.env[key] = val;
+  }
+  savedAmbientEnv.clear();
+});
 
 test('core-path solo classification isolates core prefixes, exact files, and renames', (t) => {
   const coreSamples = [

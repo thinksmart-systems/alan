@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -36,11 +36,33 @@ import {
 } from './blind-review.mjs';
 
 const SCRIPT_PATH = fileURLToPath(new URL('./blind-review.mjs', import.meta.url));
+const AMBIENT_SCRUB_PREFIXES = ['ALAN_BLIND_REVIEW_'];
+const AMBIENT_SCRUB_KEYS = new Set(['ALAN_AP_SOCKET', 'ALAN_EVAL_AP_SOCKET']);
 const CLEAN_ENV = Object.fromEntries(
   Object.entries(process.env).filter(
-    ([key]) => !key.startsWith('GIT_') && !key.startsWith('ALAN_BLIND_REVIEW_'),
+    ([key]) =>
+      !key.startsWith('GIT_') &&
+      !AMBIENT_SCRUB_PREFIXES.some((p) => key.startsWith(p)) &&
+      !AMBIENT_SCRUB_KEYS.has(key),
   ),
 );
+
+const savedAmbientEnv = new Map();
+before(() => {
+  for (const key of Object.keys(process.env)) {
+    if (AMBIENT_SCRUB_PREFIXES.some((p) => key.startsWith(p)) || AMBIENT_SCRUB_KEYS.has(key)) {
+      savedAmbientEnv.set(key, process.env[key]);
+      delete process.env[key];
+    }
+  }
+});
+after(() => {
+  for (const [key, val] of savedAmbientEnv) {
+    if (val === undefined) delete process.env[key];
+    else process.env[key] = val;
+  }
+  savedAmbientEnv.clear();
+});
 
 function git(repo, ...args) {
   return execFileSync(
@@ -432,7 +454,8 @@ test('Engine A llmfs helpers calibrate defaults, strip tools, classify quota err
   // Quota / rate-limit / 429 / cooldown classification (strictly scoped).
   assert.equal(isQuotaOrRateLimitError(Object.assign(new Error('rejected'), { transientStatus: 429 })), true);
   assert.equal(isQuotaOrRateLimitError(Object.assign(new Error('aP error: NoAccess'), { apCode: 'NoAccess' })), true);
-  assert.equal(isQuotaOrRateLimitError(new Error('aP error: NoAccess')), true);
+  assert.equal(isQuotaOrRateLimitError(Object.assign(new Error('aP error: no_access'), { apCode: 'no_access' })), true);
+  assert.equal(isQuotaOrRateLimitError(new Error('aP error: no_access')), true);
   assert.equal(isQuotaOrRateLimitError(new Error('blind review llmfs generation failed: stream_error:rate_limit')), true);
   assert.equal(isQuotaOrRateLimitError(new Error('blind review llmfs generation failed: stream_error:usage_limit')), true);
   assert.equal(isQuotaOrRateLimitError(new Error('blind review llmfs generation failed: stream_error:credit_exhausted')), true);
@@ -989,7 +1012,7 @@ test('Quota/429/cooldown fallback routes chatgpt-main -> vertex-main and records
     ['stream_error:usage_limit', () => { cloneErr = null; chatgptBehavior = 'usage_limit'; }],
     ['stream_error:credit_exhausted', () => { cloneErr = null; chatgptBehavior = 'credit_exhausted'; }],
     ['ev.rejected (429)', () => { cloneErr = null; chatgptBehavior = 'rejected'; }],
-    ['aP NoAccess cooldown', () => { cloneErr = 'NoAccess'; chatgptBehavior = 'rate_limit'; }],
+    ['aP no_access cooldown', () => { cloneErr = 'no_access'; chatgptBehavior = 'rate_limit'; }],
   ]) {
     seen.length = 0;
     setup();
