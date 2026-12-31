@@ -578,15 +578,15 @@ impl ConnectionService {
                 profile.provider == alan_agent_engine::LlmProvider::OpenAiChatCompletionsCompatible
                     && profile.settings.get("model").map(String::as_str) == Some(requested)
             };
-        if let Some(requested_model) = model {
-            let mut callables = self.callables.lock().await;
-            let skip_retry = self
-                .metadata()
+        let skip_retry = model.is_some_and(|requested_model| {
+            self.metadata()
                 .profiles
                 .get(profile_id)
-                .is_some_and(|profile| is_compatible_configured_model(profile, requested_model));
-            if !skip_retry
-                && let Some(registry) = callables.as_mut()
+                .is_some_and(|profile| is_compatible_configured_model(profile, requested_model))
+        });
+        if model.is_some() && !skip_retry {
+            let mut callables = self.callables.lock().await;
+            if let Some(registry) = callables.as_mut()
                 && registry
                     .published_catalogs
                     .get(profile_id)
@@ -599,37 +599,78 @@ impl ConnectionService {
         self.refresh_with_active_catalog_retry(retried_failed.then_some(profile_id))
             .await?;
         if let Some(requested_model) = model {
-            let pending_slot = {
-                let callables = self.callables.lock().await;
-                callables.as_ref().and_then(|registry| {
-                    let slot = registry.published_catalogs.get(profile_id)?;
-                    if slot.is_live_settled() {
-                        return None;
-                    }
-                    let published = slot.published();
-                    let already_cached = !retried_failed
-                        && published.as_ref().is_some_and(|cat| {
-                            cat.models.iter().any(|m| m.slug == requested_model)
-                        });
-                    let profile_ready =
-                        registry
-                            .published_profiles
-                            .get(profile_id)
-                            .is_some_and(|profile| {
-                                (profile.provider == alan_agent_engine::LlmProvider::Chatgpt
-                                    && (profile.settings.get("model").map(String::as_str)
-                                        == Some(requested_model)
-                                        || (published.is_none()
-                                            && catalog::chatgpt_baseline_contains(
+            let mut waited_passive = false;
+            for _ in 0..4 {
+                enum CatalogWaitStep {
+                    Ready,
+                    Wait(catalog::ModelCatalogPublication),
+                    RetryActive,
+                }
+                let step = {
+                    let mut callables = self.callables.lock().await;
+                    match callables.as_mut() {
+                        Some(registry) => match registry.published_catalogs.get(profile_id) {
+                            Some(slot) => {
+                                let published = slot.published();
+                                let already_cached = !retried_failed
+                                    && published.as_ref().is_some_and(|cat| {
+                                        cat.models.iter().any(|m| m.slug == requested_model)
+                                    });
+                                let profile_ready = registry
+                                    .published_profiles
+                                    .get(profile_id)
+                                    .is_some_and(|profile| {
+                                        (profile.provider
+                                            == alan_agent_engine::LlmProvider::Chatgpt
+                                            && (profile.settings.get("model").map(String::as_str)
+                                                == Some(requested_model)
+                                                || (published.is_none()
+                                                    && catalog::chatgpt_baseline_contains(
+                                                        requested_model,
+                                                    ))))
+                                            || is_compatible_configured_model(
+                                                profile,
                                                 requested_model,
-                                            ))))
-                                    || is_compatible_configured_model(profile, requested_model)
-                            });
-                    (!already_cached && !profile_ready).then(|| slot.clone())
-                })
-            };
-            if let Some(slot) = pending_slot {
-                slot.wait_settled().await;
+                                            )
+                                    });
+                                if already_cached || profile_ready {
+                                    CatalogWaitStep::Ready
+                                } else if !slot.is_live_settled() {
+                                    CatalogWaitStep::Wait(slot.clone())
+                                } else if !retried_failed
+                                    && !skip_retry
+                                    && slot.is_live_failed()
+                                    && !slot.allows_auth_refresh()
+                                {
+                                    registry.published_catalogs.remove(profile_id);
+                                    CatalogWaitStep::RetryActive
+                                } else {
+                                    CatalogWaitStep::Ready
+                                }
+                            }
+                            None if waited_passive && !retried_failed && !skip_retry => {
+                                CatalogWaitStep::RetryActive
+                            }
+                            None => CatalogWaitStep::Ready,
+                        },
+                        None => CatalogWaitStep::Ready,
+                    }
+                };
+                match step {
+                    CatalogWaitStep::Ready => break,
+                    CatalogWaitStep::Wait(slot) => {
+                        slot.wait_settled().await;
+                        if slot.allows_auth_refresh() || retried_failed {
+                            break;
+                        }
+                        waited_passive = true;
+                    }
+                    CatalogWaitStep::RetryActive => {
+                        retried_failed = true;
+                        self.refresh_with_active_catalog_retry(Some(profile_id))
+                            .await?;
+                    }
+                }
             }
         }
         let callables = self.callables.lock().await;

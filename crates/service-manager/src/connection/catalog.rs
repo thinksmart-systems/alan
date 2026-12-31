@@ -65,19 +65,25 @@ struct CatalogSlotState {
 /// followed by non-blocking background live discovery and pointer-checked replacement.
 pub(crate) struct CatalogSlot {
     state: Mutex<CatalogSlotState>,
+    allow_auth_refresh: bool,
     settled: tokio::sync::Notify,
 }
 
 impl CatalogSlot {
-    pub(crate) fn new(initial: Option<PublishedCatalog>) -> Arc<Self> {
+    pub(crate) fn new(initial: Option<PublishedCatalog>, allow_auth_refresh: bool) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(CatalogSlotState {
                 published: initial,
                 live_settled: false,
                 live_succeeded: false,
             }),
+            allow_auth_refresh,
             settled: tokio::sync::Notify::new(),
         })
+    }
+
+    pub(crate) fn allows_auth_refresh(&self) -> bool {
+        self.allow_auth_refresh
     }
 
     pub(crate) fn published(&self) -> Option<PublishedCatalog> {
@@ -228,9 +234,9 @@ impl ConnectionService {
         profile_id: String,
         provider_kind: LlmProvider,
         publication: ModelCatalogPublication,
-        allow_auth_refresh: bool,
     ) {
         let ctx = self.discovery_context();
+        let allow_auth_refresh = publication.allows_auth_refresh();
         let timeout = if allow_auth_refresh {
             EXPLICIT_CATALOG_DISCOVERY_TIMEOUT
         } else {

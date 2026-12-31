@@ -401,7 +401,8 @@ impl ConnectionService {
                         .llmfs
                         .set_connection_models(&profile_id, cached_pub.models.clone());
                 }
-                let publication = CatalogSlot::new(cached);
+                let allow_auth_refresh = active_retry_profile == Some(profile_id.as_str());
+                let publication = CatalogSlot::new(cached, allow_auth_refresh);
                 registry
                     .published_catalogs
                     .insert(profile_id.clone(), publication.clone());
@@ -461,13 +462,7 @@ impl ConnectionService {
         drop(callables);
         self.project_pools().await;
         for (profile_id, provider_kind, publication) in catalog_requests {
-            let allow_auth_refresh = active_retry_profile == Some(profile_id.as_str());
-            self.spawn_catalog_discovery(
-                profile_id,
-                provider_kind,
-                publication,
-                allow_auth_refresh,
-            );
+            self.spawn_catalog_discovery(profile_id, provider_kind, publication);
         }
     }
 
