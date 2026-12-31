@@ -1,0 +1,154 @@
+//! Offline Code Mode. Only explicit, revision-checked imports cross the
+//! worker channel. No namespace client, wall clock or persistent JS state.
+use super::program::LIMIT;
+use serde_json::{Value, json};
+use std::{
+    io::{self, BufRead, BufReader, Write},
+    os::unix::net::UnixStream,
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+type Result<T> = std::result::Result<T, &'static str>;
+const FRAME: usize = LIMIT * 3;
+
+fn line(input: impl BufRead) -> Result<String> {
+    let mut s = String::new();
+    input
+        .take(FRAME as u64)
+        .read_line(&mut s)
+        .map_err(|_| "javascript")?;
+    if !s.ends_with('\n') {
+        return Err("javascript");
+    }
+    Ok(s)
+}
+
+fn reply(v: &Value) -> Option<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "{v}").ok()?;
+    out.flush().ok()
+}
+
+pub fn worker() {
+    use rquickjs::{Context, Function, Runtime};
+    fn run(code: &str, input: &Value) -> Option<Value> {
+        let rt = Runtime::new().ok()?;
+        rt.set_memory_limit(8 << 20);
+        rt.set_max_stack_size(256 << 10);
+        let end = Instant::now() + Duration::from_millis(100);
+        rt.set_interrupt_handler(Some(Box::new(move || Instant::now() >= end)));
+        let ctx = Context::full(&rt).ok()?;
+        ctx.with(|ctx| {
+            ctx.eval::<(), _>(include_str!(
+                "../../../../crates/tools/src/codemode/harden.js"
+            ))
+            .ok()?;
+            ctx.eval::<(), _>(
+                "delete globalThis.Date; delete Math.random; delete globalThis.performance;",
+            )
+            .ok()?;
+            let import = Function::new(
+                ctx.clone(),
+                |name: String, bytes: String| -> Option<String> {
+                    let value: Value = serde_json::from_str(&bytes).ok()?;
+                    reply(&json!({"call":name,"input":value}))?;
+                    line(io::stdin().lock()).ok()
+                },
+            )
+            .ok()?;
+            let invoke: Function = ctx.eval(include_str!("invoke.js")).ok()?;
+            let f: Function = ctx.eval(format!("(\n{code}\n)")).ok()?;
+            let answer: String = invoke.call((f, input.to_string(), import)).ok()?;
+            serde_json::from_str(&answer).ok()
+        })
+    }
+    while let Ok(request) = line(io::stdin().lock()) {
+        let Ok((code, input)) = serde_json::from_str::<(String, Value)>(&request) else {
+            break;
+        };
+        let Some(result) = run(&code, &input) else {
+            break;
+        };
+        if reply(&json!({"result":result})).is_none() {
+            break;
+        }
+    }
+}
+
+// One process per active JS frame, reused across rows within one budget.
+// A fresh VM per invocation prevents prototypes or globals carrying over.
+pub(super) struct Worker(Child, BufReader<UnixStream>);
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+impl Worker {
+    pub fn start() -> io::Result<Self> {
+        if !cfg!(target_os = "macos") {
+            return Err(io::Error::other("No confined JavaScript worker"));
+        }
+        let exe = std::env::current_exe()?.canonicalize()?;
+        let (host, guest) = UnixStream::pair()?;
+        let mut cmd = Command::new("/usr/bin/sandbox-exec");
+        cmd.env_clear()
+            .current_dir("/")
+            .arg("-D")
+            .arg(format!("WORKER={}", exe.display()))
+            .args(["-p", include_str!("worker.sb")])
+            .arg(exe)
+            .arg("--offline-worker")
+            .stdin(Stdio::from(std::os::fd::OwnedFd::from(guest.try_clone()?)))
+            .stdout(Stdio::from(std::os::fd::OwnedFd::from(guest)))
+            .stderr(Stdio::null());
+        Ok(Self(cmd.spawn()?, BufReader::new(host)))
+    }
+
+    pub fn run(
+        &mut self,
+        code: &str,
+        input: &Value,
+        deadline: Instant,
+        mut call: impl FnMut(&str, &Value) -> Result<Value>,
+    ) -> Result<Value> {
+        let mut send = json!([code, input]);
+        loop {
+            if !precise(&send) {
+                return Err("precision");
+            }
+            let time = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or("limit")?;
+            let socket = self.1.get_mut();
+            socket
+                .set_write_timeout(Some(time))
+                .map_err(|_| "javascript")?;
+            socket
+                .set_read_timeout(Some(time))
+                .map_err(|_| "javascript")?;
+            let msg = send.to_string();
+            if msg.len() >= FRAME {
+                return Err("limit");
+            }
+            writeln!(socket, "{msg}").map_err(|_| "javascript")?;
+            let mut frame: Value =
+                serde_json::from_str(&line(&mut self.1)?).map_err(|_| "javascript")?;
+            if let Some(out) = frame.get_mut("result") {
+                return Ok(out.take());
+            }
+            send = call(frame["call"].as_str().ok_or("javascript")?, &frame["input"])?;
+        }
+    }
+}
+
+// JSON numbers enter JavaScript only if they survive the round trip.
+fn precise(v: &Value) -> bool {
+    match v {
+        Value::Array(xs) => xs.iter().all(precise),
+        Value::Object(m) => m.values().all(precise),
+        Value::Number(n) => n.as_i64().is_some_and(|i| i.unsigned_abs() < 1 << 53),
+        _ => true,
+    }
+}

@@ -116,8 +116,18 @@ removes dependent copies and clears undo history.
 For a local trial use `alan-gui --methods --json` with one request on stdin.
 Start with `{"op":"discover"}`. The explicit `build` request compiles source
 with rustup stable and the installed `wasm32-unknown-unknown` target.
-A named Rust definition implements `fn apply(input: &str) -> String` over
-one compact JSON value in each direction. Supply a direct example.
+Supply a direct example for each function. On macOS use
+`{"javascript":"xs => xs.filter(x => x.pending > 0)"}` as a definition body.
+Use `{"javascript":"(xs, call) => call('keep', xs).length","imports":{"keep":"pending"}}`
+to call the definition named `pending`. Offline functions run synchronously
+in fresh Code Mode QuickJS contexts in a confined child, with explicit
+values, safe integers, no namespace or clock, and a shared time budget.
+The old expression grammar is frozen.
+
+A `rust_fn` body contains Rust source such as
+`fn apply(xs: Vec<i64>) -> i64 { xs.into_iter().sum() }`.
+Use i64, bool, String, Vec or Value for nested records. Old `rust`
+definitions keep their JSON ABI and revision.
 Execution has no imports. Each call gets fresh memory, at most 4 MiB and
 one million units of interpreter fuel. A single evaluation allows 64 calls.
 

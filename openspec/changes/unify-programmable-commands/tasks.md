@@ -1,6 +1,6 @@
 ## 1. P0 in order
 
-- [ ] 1.1 Run pure Code Mode JavaScript and typed Rust on explicit data. Compare offline, bound execution and freeze the old DSL.
+- [x] 1.1 Run pure Code Mode JavaScript and typed Rust on explicit data. Compare offline, bound execution and freeze the old DSL.
 - [ ] 1.2 Author with files under existing grants. Build on demand and reuse independent sources with colliding names.
 - [ ] 1.3 Inspect, change, try, reuse and restore two shipping behaviors through the same mechanism.
 

@@ -9,6 +9,7 @@ name = "personal-method"
 path = "command.rs"
 
 [dependencies]
+rquickjs.workspace = true
 wasmi.workspace = true
 tempfile.workspace = true
 base64.workspace = true

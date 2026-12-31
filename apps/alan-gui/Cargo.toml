@@ -13,6 +13,7 @@ members = ["src/method"]
 resolver = "3"
 
 [workspace.dependencies]
+rquickjs = { package = "quickjs-jit", version = "=0.15.3", default-features = false, features = ["std"] }
 wasmi = { version = "2.0.6", default-features = false, features = ["stable", "std", "validate", "deterministic", "portable-dispatch"] }
 tempfile = "3"
 base64 = "0.22"
@@ -30,6 +31,7 @@ codegen-units = 1
 panic = "abort"
 
 [dependencies]
+rquickjs.workspace = true
 alan-ap = { path = "../../crates/ap" }
 alan-shell = { path = "../../crates/shell" }
 alan-agent-protocol = { path = "../../crates/agent-protocol" }
