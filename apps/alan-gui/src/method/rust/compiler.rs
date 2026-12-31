@@ -7,11 +7,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) fn compile(source: &str) -> Result<(Vec<u8>, String), String> {
+pub(super) fn compile(source: super::Source<'_>) -> Result<(Vec<u8>, String), String> {
     run(source).map_err(|e| e.to_string())
 }
 
-fn run(source: &str) -> std::io::Result<(Vec<u8>, String)> {
+fn run(source: super::Source<'_>) -> std::io::Result<(Vec<u8>, String)> {
     use std::io::Error;
     let host = format!("{}-apple-darwin", std::env::consts::ARCH);
     // Packaged tools have a scratch HOME. Their operator fixes the toolchain
@@ -69,7 +69,17 @@ fn run(source: &str) -> std::io::Result<(Vec<u8>, String)> {
             "Need stable rustup with wasm32-unknown-unknown",
         ))?;
     let mut input = File::create(scratch.join("lib.rs"))?;
-    writeln!(input, "{}\n{source}", include_str!("guest.rs.in"))?;
+    if source.typed {
+        writeln!(
+            input,
+            "mod wire {{\n{}\n}}\n{}",
+            include_str!("wire.rs"),
+            include_str!("typed.rs.in")
+        )?;
+    } else {
+        writeln!(input, "{}", include_str!("guest.rs.in"))?;
+    }
+    writeln!(input, "{}", source.code)?;
     cmd.args([
         "lib.rs",
         "--crate-name",

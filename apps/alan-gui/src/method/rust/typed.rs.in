@@ -1,0 +1,47 @@
+pub use wire::Value;
+
+trait Argument: Sized {
+    fn read_value(v: Value) -> Option<Self>;
+    fn into_value(self) -> Value;
+}
+impl Argument for Value {
+    fn read_value(v: Value) -> Option<Self> { Some(v) }
+    fn into_value(self) -> Value { self }
+}
+macro_rules! primitive {
+    ($ty:ty, $variant:ident) => {
+        impl Argument for $ty {
+            fn read_value(v: Value) -> Option<Self> {
+                if let Value::$variant(x) = v { Some(x) } else { None }
+            }
+            fn into_value(self) -> Value { Value::$variant(self) }
+        }
+    }
+}
+primitive!(bool, Bool);
+primitive!(i64, Int);
+primitive!(String, Text);
+impl<T: Argument> Argument for Vec<T> {
+    fn read_value(v: Value) -> Option<Self> {
+        let Value::List(xs) = v else { return None };
+        xs.into_iter().map(T::read_value).collect()
+    }
+    fn into_value(self) -> Value {
+        Value::List(self.into_iter().map(T::into_value).collect())
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn reserve(n: usize) -> *mut u8 {
+    vec![0_u8; n].leak().as_mut_ptr()
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn invoke(p: *const u8, n: usize) -> u64 {
+    // SAFETY: host calls reserve and writes the bounded input before invoking.
+    let bytes = unsafe { std::slice::from_raw_parts(p, n) };
+    let Some(x) = Value::read(bytes).and_then(Argument::read_value) else { return 0 };
+    let mut out = Vec::new();
+    apply(x).into_value().write(&mut out);
+    let result = out.leak();
+    ((result.len() as u64) << 32) | (result.as_ptr() as u64)
+}

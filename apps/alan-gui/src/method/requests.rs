@@ -30,7 +30,7 @@ pub(crate) fn discover() -> Value {
     json!({
         "language":"alan-method/1", "effect":"pure", "max_bytes":LIMIT,
         "authoring":"Return only the program object, with top-level keys definitions, run and examples. Omit the surrounding API manual and any wrapper.",
-        "rust":"If existing expressions cannot solve the task, give a named definition body {rust: source}. source is Rust 2024 defining fn apply(input: &str) -> String. Both strings are compact UTF-8 JSON of the declared kinds. std only, no Cargo, no imports or effects. Include a direct example for each Rust definition. Call via ordinary call, never inline. Test with build. Return the program source only.",
+        "rust":"Use a named body {rust_fn: source} for typed Rust 2024. Define fn apply(xs: Vec<i64>) -> i64 or another combination of i64, String, bool, Vec<T> or Value (Bool, Int, Text, List, Record). Values cross directly. std only, no Cargo, imports or effects. Include a direct example for each Rust function and test with build. Old {rust: source} reads and writes JSON strings.",
         "requests":["build(program,input) explicitly compiles Rust using rustup stable with wasm32-unknown-unknown on macOS. Runs examples and evaluates, returns the catalog and result. No install.","inspect(program)", "evaluate(program,input)",
             "propose(program,input,base,if_revision) compares the whole base revision and returns a portable candidate. No writes."],
         "program":{"definitions":{"name":{"input":"record","output":"bool","body":{"field":"ready"}}},

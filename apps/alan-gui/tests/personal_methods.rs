@@ -151,3 +151,31 @@ fn confined_builds_compose_and_refuse_bad_candidates() {
         assert_eq!(r["error_code"], code, "{r}");
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "needs the real confined wasm32 compiler"]
+fn typed_functions_use_exact_values_and_reject_shape_changes() {
+    let mut p = json!({"definitions":{
+        "reverse":{"input":"list","output":"list","body":{"rust_fn":"fn apply(mut xs: Vec<i64>) -> Vec<i64> { xs.reverse(); xs }"}},
+        "wrap":{"input":"list","output":"list","body":{"call":"reverse"}}
+    },"run":"wrap","examples":[{"run":"reverse","input":[1,2],"want":[2,1]}]});
+    let r = ask(json!({"op":"build","program":p,"input":[i64::MIN,0,i64::MAX]}));
+    assert_eq!(r["result"], json!([i64::MAX, 0, i64::MIN]), "{r}");
+    assert_eq!(r["proposal"], p);
+    assert_eq!(
+        ask(json!({"op":"build","program":p,"input":[true]}))["error_code"],
+        "type"
+    );
+    p["definitions"]["reverse"]["body"]["rust_fn"] = json!("fn apply(x: Value) -> Value { x }");
+    p["examples"][0]["want"] = json!([1, 2]);
+    let xs = json!([{"text":"🌙\n","x":[true,-1]},false]);
+    let r = ask(json!({"op":"build","program":p,"input":xs}));
+    assert_eq!(r["result"], xs, "{r}");
+    p["definitions"]["reverse"]["body"]["rust"] =
+        json!("fn apply(_: &str) -> String { String::new() }");
+    assert_eq!(
+        ask(json!({"op":"build","program":p,"input":[]}))["error_code"],
+        "format"
+    );
+}

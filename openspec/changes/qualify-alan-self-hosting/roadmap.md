@@ -100,6 +100,29 @@ Save a command for one project or all visible work. Find it by name,
 inspect its result and open the definition again. This is a local command
 over a fresh snapshot, with no extra grants.
 
+## Now · 4.5 · Change an ordinary command
+
+[Delivery](../unify-programmable-commands/tasks.md). Point at a result, ask
+Alan to change how it was computed, compare on the same work and decide
+whether to keep it. A second command can use the first by name.
+
+1. **P0 · Write ordinary functions.** Reuse Code Mode JavaScript offline
+   and pass typed values to Rust. Freeze the expression language. Compare
+   both implementations and keep the old reader.
+2. **P0 · Author inside Alan.** Edit real files under existing grants and
+   build as needed. Combine two independent sources with overlapping names.
+   The author cannot accept its own proposal.
+3. **P0 · Change Alan itself.** Put two shipping behaviors through one
+   inspection, comparison, reuse and restoration path.
+4. **P1 · Keep the environment.** Find commands by name. Replay old work
+   before migration and recover the old version after a failed replacement.
+
+Freeze the build before drawing at least 30 unseen tasks. Let Alan choose
+the approach with ordinary tools available. Target 80% first-attempt
+success, 90% after independent repair and at most 10% unnecessary extensions.
+Report all interventions. No outside implementation, unauthorized adoption
+or lost work qualifies.
+
 ## Next · 5 · Self-host
 
 Start with a limitation encountered while developing Alan inside Alan.

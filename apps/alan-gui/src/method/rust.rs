@@ -8,6 +8,8 @@ use wasmi::{Config, Engine, Linker, Module, Store, StoreLimitsBuilder};
 
 #[cfg(target_os = "macos")]
 mod compiler;
+mod typed;
+mod wire;
 use serde_json::{Value, json};
 
 pub(crate) type Builds = BTreeMap<String, Build>;
@@ -52,22 +54,36 @@ impl TryFrom<Image> for Build {
         Ok(Self(Arc::new(image), module))
     }
 }
-pub(super) fn id(source: &str) -> String {
-    sha256(format!("rust-json/1\n{source}").as_bytes())
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Source<'a> {
+    pub code: &'a str,
+    pub typed: bool,
+}
+impl Source<'_> {
+    pub fn abi(self) -> &'static str {
+        if self.typed {
+            "rust-typed/1"
+        } else {
+            "rust-json/1"
+        }
+    }
+    pub fn id(self) -> String {
+        sha256(format!("{}\n{}", self.abi(), self.code).as_bytes())
+    }
 }
 impl Build {
     #[cfg(target_os = "macos")]
-    pub(super) fn compile(source: &str) -> Result<Self, String> {
+    pub(super) fn compile(source: Source<'_>) -> Result<Self, String> {
         let (bytes, compiler) = compiler::compile(source)?;
         Ok(Self::try_from(Image {
-            source: id(source),
+            source: source.id(),
             compiler,
             digest: sha256(&bytes),
             wasm: STANDARD.encode(bytes),
         })?)
     }
     #[cfg(not(target_os = "macos"))]
-    pub(super) fn compile(_: &str) -> Result<Self, String> {
+    pub(super) fn compile(_: Source<'_>) -> Result<Self, String> {
         Err("Confined compilation requires macOS".into())
     }
 
@@ -78,8 +94,12 @@ impl Build {
         json!({"compiler":self.0.compiler,"target":"wasm32-unknown-unknown","sha256":self.0.digest})
     }
 
-    pub(super) fn eval(&self, input: &Value) -> Result<Value, &'static str> {
-        let bytes = serde_json::to_vec(input).map_err(|_| "type")?;
+    pub(super) fn eval(&self, input: &Value, typed: bool) -> Result<Value, &'static str> {
+        let bytes = if typed {
+            typed::encode(input).ok_or("type")?
+        } else {
+            serde_json::to_vec(input).map_err(|_| "type")?
+        };
         if bytes.len() > super::program::LIMIT {
             return Err("limit");
         }
@@ -118,6 +138,10 @@ impl Build {
         memory
             .read(&store, result as u32 as usize, &mut reply)
             .map_err(|_| "trap")?;
-        serde_json::from_slice(&reply).map_err(|_| "type")
+        if typed {
+            typed::decode(&reply).ok_or("type")
+        } else {
+            serde_json::from_slice(&reply).map_err(|_| "type")
+        }
     }
 }

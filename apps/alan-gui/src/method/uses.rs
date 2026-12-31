@@ -31,7 +31,7 @@ enum Link {
 
 impl Library {
     pub fn hydrate(&self, p: &mut Program) {
-        for id in p.sources().map(super::rust::id).collect::<Vec<_>>() {
+        for id in p.sources().map(super::rust::Source::id).collect::<Vec<_>>() {
             if let Some(b) = self.builds.get(&id).filter(|b| b.matches(&id)) {
                 p.builds.insert(id, b.clone());
             }
@@ -50,7 +50,7 @@ impl Library {
                 _ => None,
             }))
         {
-            ids.extend(p.sources().map(super::rust::id));
+            ids.extend(p.sources().map(super::rust::Source::id));
         }
         self.builds.retain(|id, _| ids.contains(id));
     }
