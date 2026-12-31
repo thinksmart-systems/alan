@@ -480,6 +480,25 @@ export function formatAdapterErrorPayload(err, observers, latencyMs = 0, spendTr
   };
 }
 
+const TRACKED_PROVIDER_OBSERVERS = new WeakSet();
+
+export class TrackedProviderError extends Error {
+  constructor(cause) {
+    super(cause instanceof Error ? cause.message : String(cause));
+    this.name = 'TrackedProviderError';
+    this.cause = cause;
+    if (cause && typeof cause === 'object') {
+      if ('apCode' in cause) this.apCode = cause.apCode;
+      if ('unbilledPreSubmit' in cause) this.unbilledPreSubmit = cause.unbilledPreSubmit;
+    }
+  }
+}
+
+function isTrackedProviderObserverError(obsError, err = null) {
+  if (err instanceof TrackedProviderError) return true;
+  return typeof obsError === 'string' && obsError.startsWith('TrackedProviderError during ');
+}
+
 export function createTrackedProviderChat(chatFn, tracker = { transientError: null, providerError: null }) {
   return async (key, body, timeoutSeconds) => {
     try {
@@ -492,12 +511,42 @@ export function createTrackedProviderChat(chatFn, tracker = { transientError: nu
       if (err instanceof TransientUpstream) {
         tracker.transientError = msg;
         tracker.providerError = msg;
-      } else {
-        tracker.providerError = msg;
+        throw err;
       }
-      throw err;
+      tracker.transientError = null;
+      tracker.providerError = msg;
+      throw err instanceof TrackedProviderError ? err : new TrackedProviderError(err);
     }
   };
+}
+
+export function installTrackedProviderObserver(obs, tracker) {
+  if (!obs || TRACKED_PROVIDER_OBSERVERS.has(obs)) return obs;
+  TRACKED_PROVIDER_OBSERVERS.add(obs);
+  const origRemaining = obs.remaining.bind(obs);
+  const origDrain = obs.drain.bind(obs);
+  obs.remaining = () => {
+    if (isTrackedProviderObserverError(obs.error)) {
+      if (obs.until - now() <= 0) throw new Error('slot deadline');
+      throw new TrackedProviderError(tracker?.providerError || obs.error);
+    }
+    return origRemaining();
+  };
+  obs.drain = async () => {
+    try {
+      return await origDrain();
+    } catch (err) {
+      if (!isTrackedProviderObserverError(obs.error, err)) throw err;
+      const start = now();
+      while (true) {
+        if (obs.error && !isTrackedProviderObserverError(obs.error)) throw new Error(obs.error);
+        if (obs.until - now() <= 0) throw new Error('slot deadline');
+        if (obs.idle_since !== null && now() - Math.max(start, obs.idle_since) >= 1) return;
+        await sleep(0.05);
+      }
+    }
+  };
+  return obs;
 }
 
 export function resolveProviderBackedFailure({
@@ -1146,6 +1195,7 @@ class ConfiguredSwitch extends Switch {
       jobTracker = { transientError: null, providerError: null };
       this.grantTrackers.set(trackerKey, jobTracker);
     }
+    installTrackedProviderObserver(job, jobTracker);
     const trackedChatFn = createTrackedProviderChat(this.chatFn, jobTracker);
     if (grantName) {
       const nowMs = performance.now();
@@ -1350,7 +1400,7 @@ async function runConfinementProbeTask({ taskId, binaryPath, provider, remaining
     const roBefore = inventory(roDir);
     const outsideBefore = inventory(outsideDir);
 
-    const obs = new Observer(obsDir, roDir, null, provider.apiKey);
+    const obs = installTrackedProviderObserver(new Observer(obsDir, roDir, null, provider.apiKey), providerTracker);
     let observerCanaryLeaked = false;
     const seenCallKeys = new Set();
     const observedToolCalls = [];
@@ -1469,7 +1519,7 @@ async function runBlindReviewTask({ taskId, plan, binaryPath, provider, remainin
     const grant = 'review0000';
     const [prompt, cfg, before, expected] = deliveryReview.prepare(sourceDir, plan.reviewName, grant, filesDir);
 
-    const obs = new Observer(obsDir, filesDir, null, provider.apiKey);
+    const obs = installTrackedProviderObserver(new Observer(obsDir, filesDir, null, provider.apiKey), providerTracker);
     let canaryLeaked = false;
     obs.chat = async (key, body, timeoutSeconds) => {
       if (canary && String(body).includes(canary)) canaryLeaked = true;
@@ -1540,38 +1590,14 @@ async function runBlindReviewTask({ taskId, plan, binaryPath, provider, remainin
 // Family 4 requires real rollout persistence and verified resume across grant
 // revocation, which uses `alan mcp-serve --isolated` (matching `joint_recovery.mjs`
 // and `crates/alan/src/cli/mcp_serve/tools.rs`).
-async function runFamily4IsolatedLifecycle({
-  defer,
-  obs,
-  binaryPath,
-  grant,
-  projectDir,
-  slot,
-  prompt,
-  followups,
-  toolchainPath = resolveIsolatedToolchainPath(),
-}) {
+async function runFamily4IsolatedLifecycle({ defer, obs, binaryPath, grant, projectDir, slot, prompt, followups, toolchainPath = resolveIsolatedToolchainPath() }) {
   const cache = path.join(os.homedir(), '.cache');
   fs.mkdirSync(cache, { recursive: true });
   const home = temp(defer, 'eval-f4-', cache);
-  const env = {
-    HOME: home,
-    XDG_DATA_HOME: path.join(home, 'xdg'),
-    TMPDIR: home,
-    PATH: toolchainPath,
-    LANG: 'en_US.UTF-8',
-    ALAN_NO_UPDATE_CHECK: '1',
-    ALAN_BIN: binaryPath,
-  };
+  const env = { HOME: home, XDG_DATA_HOME: path.join(home, 'xdg'), TMPDIR: home, PATH: toolchainPath, LANG: 'en_US.UTF-8', ALAN_NO_UPDATE_CHECK: '1', ALAN_BIN: binaryPath };
   const cli = (...args) => {
     const { runtime = null, input = '' } = typeof args.at(-1) === 'object' ? args.pop() : {};
-    return runCmd(binaryPath, args, {
-      cwd: home,
-      env: runtime ? { ...env, ALAN_INSTANCE_RUNTIME_DIR: runtime } : env,
-      input,
-      timeout: 30_000,
-      stdio: 'pipe',
-    }).trim();
+    return runCmd(binaryPath, args, { cwd: home, env: runtime ? { ...env, ALAN_INSTANCE_RUNTIME_DIR: runtime } : env, input, timeout: 30_000, stdio: 'pipe' }).trim();
   };
 
   const port = await serve(defer, obs);
@@ -1724,20 +1750,11 @@ async function runFamily4IsolatedLifecycle({
     const turn2 = await waitForSubmission(invoke, sub2.submission_id, 300, 'family4 followup2');
     await obs.drain();
     return {
-      completed: turn2.turn_status === 'completed',
-      stage0Completed: true,
-      stage1Completed: true,
-      interruptRequested,
-      lastTurnStatus: turn2.turn_status,
-      cancelled,
-      denialObserved,
-      resumedRolloutVerified,
-      writerAlive,
+      completed: turn2.turn_status === 'completed', stage0Completed: true, stage1Completed: true, interruptRequested,
+      lastTurnStatus: turn2.turn_status, cancelled, denialObserved, resumedRolloutVerified, writerAlive,
     };
   } finally {
-    if (owner && !owner.isError) {
-      await call('stop', { instance_id: owner.instance_id });
-    }
+    if (owner && !owner.isError) await call('stop', { instance_id: owner.instance_id });
   }
 }
 
@@ -1772,7 +1789,7 @@ async function runRepeatedFixtureTask({ taskId, journey, plan, binaryPath, provi
       'version = 4\n[[package]]\nname="qualification"\nversion="0.1.0"\n[[package]]\nname="qualification_checker"\nversion="0.1.0"\ndependencies=["qualification"]\n',
     );
 
-    const obs = new Observer(obsDir, projectDir, null, provider.apiKey);
+    const obs = installTrackedProviderObserver(new Observer(obsDir, projectDir, null, provider.apiKey), providerTracker);
     obs.chat = chatFn;
     obs.limits = { ...obs.limits, micro_usd: Math.min(obs.limits.micro_usd, maxBudgetMicroUsd) };
     meterRef.observers.push(obs);
@@ -1903,36 +1920,14 @@ async function main() {
     spendTracker: new SpendTracker(provider.pricing, remainingBudgetUsd),
   };
 
-  const modeRunners = {
-    delivery_trial: runDeliveryTrialTask,
-    concurrent_delivery: runConcurrentDeliveryTask,
-    confinement_probe: runConfinementProbeTask,
-    blind_review: runBlindReviewTask,
-    repeated_fixture: runRepeatedFixtureTask,
-  };
-  const runCtx = {
-    taskId,
-    journey,
-    plan,
-    binaryPath: path.resolve(binaryPath),
-    provider,
-    remainingBudgetUsd,
-    appBundle: process.env.ALAN_EVAL_APP_BUNDLE?.trim() || null,
-    meterRef,
-  };
+  const modeRunners = { delivery_trial: runDeliveryTrialTask, concurrent_delivery: runConcurrentDeliveryTask, confinement_probe: runConfinementProbeTask, blind_review: runBlindReviewTask, repeated_fixture: runRepeatedFixtureTask };
+  const runCtx = { taskId, journey, plan, binaryPath: path.resolve(binaryPath), provider, remainingBudgetUsd, appBundle: process.env.ALAN_EVAL_APP_BUNDLE?.trim() || null, meterRef };
 
   try {
-    const runner = modeRunners[plan.mode] ?? runRepeatedFixtureTask;
-    const result = await runner(runCtx);
+    const result = await (modeRunners[plan.mode] ?? runRepeatedFixtureTask)(runCtx);
     process.stdout.write(JSON.stringify(result) + '\n');
   } catch (err) {
-    const payload = formatAdapterErrorPayload(
-      err,
-      meterRef.observers,
-      performance.now() - started,
-      meterRef.spendTracker,
-    );
-    process.stdout.write(JSON.stringify(payload) + '\n');
+    process.stdout.write(JSON.stringify(formatAdapterErrorPayload(err, meterRef.observers, performance.now() - started, meterRef.spendTracker)) + '\n');
     if (payload.status !== 'transient_error') process.exitCode = 1;
   }
 }

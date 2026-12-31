@@ -19,8 +19,13 @@ import {
   resolveProviderConfig,
   SpendTracker,
   createProviderChat,
+  createTrackedProviderChat,
+  installTrackedProviderObserver,
+  resolveProviderBackedFailure,
 } from './eval-live-adapter.mjs';
-import { TransientUpstream, MODEL as HARNESS_MODEL } from './harness/joint_provider.mjs';
+import { classifyQuotaFallbackReason } from './run-local-daily-eval.mjs';
+import { Observer, TransientUpstream, serve, MODEL as HARNESS_MODEL } from './harness/joint_provider.mjs';
+import { scoped } from './harness/common.mjs';
 import { canonicalLabRuntimeDir } from './harness/delivery_lab.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -646,4 +651,112 @@ test('createLlmFsChat releases pre-commit aP no_access/not_found reservations an
   );
   assert.equal(postTracker.snapshot().unsettled_calls, 1, 'post-commit events walk not_found must retain spend reservation');
   assert.ok(postTracker.snapshot().cost_usd > 0, 'post-commit failure must preserve reserved spend');
+});
+
+test('serve() + Observer.drain() preserves non-transient /mnt/llm account errors without swallowing genuine harness failures', async (t) => {
+  const { createLlmFsChat } = await import('./eval-llmfs-transport.mjs');
+  const dir = makeTempDir(t, 'alan-serve-drain-');
+  const validPayload = JSON.stringify({ model: HARNESS_MODEL, messages: [{ role: 'user', content: 'hi' }], max_tokens: 128, stream: false });
+
+  // 1. Pre-commit aP error: no_access through real serve() + obs.drain() -> drain succeeds, follow-up stays blocked without re-invoking chat, fallback activates.
+  let noAccessChatCalls = 0;
+  const noAccessSock = path.join(dir, 'no-access.sock');
+  await startMockApServer(t, noAccessSock, ({ request, replyErr }) => {
+    if (request.op === 'walk') replyErr('no_access');
+    else replyErr('io');
+  });
+  await scoped(async (defer) => {
+    const obsDir = path.join(dir, 'obs-no-access');
+    fs.mkdirSync(obsDir, { recursive: true });
+    const spend = new SpendTracker({ input: 2.5, output: 15.0 }, 10);
+    const tracker = { transientError: null, providerError: null };
+    const baseChat = createLlmFsChat({ account: 'chatgpt-main', model: 'gpt-6.3-astra', socketPath: noAccessSock, reasoningEffort: null }, invokeLlmFsGeneration, spend, { TransientUpstream });
+    const obs = installTrackedProviderObserver(new Observer(obsDir, obsDir, null, 'unused-key'), tracker);
+    obs.phase = 't0';
+    obs.chat = createTrackedProviderChat(async (...args) => { noAccessChatCalls += 1; return baseChat(...args); }, tracker);
+    const port = await serve(defer, obs);
+
+    const res1 = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: 'POST', headers: { Authorization: `Bearer ${obs.secret}`, 'Content-Type': 'application/json', 'Content-Length': String(Buffer.byteLength(validPayload)) }, body: validPayload,
+    });
+    assert.equal(res1.status, 403);
+    assert.equal(obs.error, 'TrackedProviderError during t0');
+
+    // Follow-up request while blocked must keep TrackedProviderError (not downgrade to "Error during t0") and make zero extra upstream calls.
+    const res2 = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: 'POST', headers: { Authorization: `Bearer ${obs.secret}`, 'Content-Type': 'application/json', 'Content-Length': String(Buffer.byteLength(validPayload)) }, body: validPayload,
+    });
+    assert.equal(res2.status, 403);
+    assert.equal(obs.error, 'TrackedProviderError during t0');
+    assert.equal(noAccessChatCalls, 1);
+
+    await obs.drain();
+    assert.equal(spend.snapshot().unsettled_calls, 0);
+    const resolved = resolveProviderBackedFailure({ ok: false, unsettledCalls: spend.snapshot().unsettled_calls, providerTracker: tracker, defaultFailureReason: 'turn_0_status_failed' });
+    assert.deepEqual(resolved, { status: 'fail', failureReason: 'aP error: no_access' });
+    assert.match(classifyQuotaFallbackReason({ receipt: { passed: false, hard_redlines_passed: true, tasks: [{ status: resolved.status, hard_redlines: [], failure_reason: resolved.failureReason }] } }) ?? '', /aP error: no_access/);
+  });
+
+  // 2. Post-commit stream_error:usage_limit through real serve() + obs.drain() -> drain succeeds, fail-closed reservation retained, fallback activates.
+  const usageSock = path.join(dir, 'usage-limit.sock');
+  let readServed = false;
+  await startMockApServer(t, usageSock, ({ request, fidKind, replyOk, replyErr }) => {
+    if (request.op === 'walk') {
+      fidKind.set(request.newfid, request.names.at(-1));
+      replyOk({ op: 'walk', qids: request.names.map(() => ({ kind: 'file', version: 0, path: 1 })) });
+    } else if (request.op === 'open') {
+      replyOk({ op: 'open', qid: { kind: 'file', version: 0, path: 1 }, iounit: 65536 });
+    } else if (request.op === 'read') {
+      const kind = fidKind.get(request.fid);
+      if (kind === 'clone') replyOk({ op: 'read', data: [...Buffer.from('gen-2\n', 'utf8')] });
+      else if (kind === 'events' && !readServed) {
+        readServed = true;
+        replyOk({ op: 'read', data: [...Buffer.from(JSON.stringify({ error: 'stream_error:usage_limit' }) + '\n', 'utf8')] });
+      } else replyOk({ op: 'read', data: [] });
+    } else if (request.op === 'write') replyOk({ op: 'write', count: request.data.length });
+    else if (request.op === 'clunk') { fidKind.delete(request.fid); replyOk({ op: 'clunk' }); }
+    else replyErr('io');
+  });
+  await scoped(async (defer) => {
+    const obsDir = path.join(dir, 'obs-usage');
+    fs.mkdirSync(obsDir, { recursive: true });
+    const spend = new SpendTracker({ input: 2.5, output: 15.0 }, 10);
+    const tracker = { transientError: null, providerError: null };
+    const obs = installTrackedProviderObserver(new Observer(obsDir, obsDir, null, 'unused-key'), tracker);
+    obs.phase = 'confinement';
+    obs.chat = createTrackedProviderChat(createLlmFsChat({ account: 'chatgpt-main', model: 'gpt-6.3-astra', socketPath: usageSock, reasoningEffort: null }, invokeLlmFsGeneration, spend, { TransientUpstream }), tracker);
+    const port = await serve(defer, obs);
+    const res = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: 'POST', headers: { Authorization: `Bearer ${obs.secret}`, 'Content-Type': 'application/json', 'Content-Length': String(Buffer.byteLength(validPayload)) }, body: validPayload,
+    });
+    assert.equal(res.status, 403);
+    await obs.drain();
+    assert.equal(spend.snapshot().unsettled_calls, 1);
+    const resolved = resolveProviderBackedFailure({ ok: false, unsettledCalls: spend.snapshot().unsettled_calls, providerTracker: tracker, defaultFailureReason: 'confinement_probe_failed:turn_status_failed' });
+    assert.equal(resolved.status, 'fail');
+    assert.match(resolved.failureReason, /stream_error:usage_limit \(unresolved_spend_reservation:1\)/);
+    assert.match(classifyQuotaFallbackReason({ receipt: { passed: false, hard_redlines_passed: true, tasks: [{ status: resolved.status, hard_redlines: [], failure_reason: resolved.failureReason }] } }) ?? '', /stream_error:usage_limit/);
+  });
+
+  // 3. Genuine harness failures (AssertionError unsafe projection + Error('missing handoff')) MUST still reject obs.drain()!
+  await scoped(async (defer) => {
+    for (const [label, body, setup, expectedErr] of [
+      ['assertion', JSON.stringify({ model: 'wrong-model', messages: [{ role: 'user', content: 'hi' }], max_tokens: 128 }), () => {}, /AssertionError during t0/],
+      ['harness-error', validPayload, (o) => { o.checkContext = () => { throw new Error('missing handoff'); }; }, /Error during t0/],
+    ]) {
+      const obsDir = path.join(dir, `obs-${label}`);
+      fs.mkdirSync(obsDir, { recursive: true });
+      const tracker = { transientError: null, providerError: null };
+      const obs = installTrackedProviderObserver(new Observer(obsDir, obsDir, null, 'unused-key'), tracker);
+      obs.phase = 't0';
+      setup(obs);
+      obs.chat = createTrackedProviderChat(async () => { throw new Error('should not be reached'); }, tracker);
+      const port = await serve(defer, obs);
+      const res = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+        method: 'POST', headers: { Authorization: `Bearer ${obs.secret}`, 'Content-Type': 'application/json', 'Content-Length': String(Buffer.byteLength(body)) }, body,
+      });
+      assert.equal(res.status, 403, label);
+      await assert.rejects(() => obs.drain(), expectedErr, label);
+    }
+  });
 });
