@@ -227,3 +227,111 @@ pub(crate) fn observe(store: Store, entries: Memo<Vec<AgentEntry>>) -> Memo<Resu
         })
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::agents_monitor::build_entry;
+    use crate::method::requests::discover;
+    use serde_json::json;
+
+    fn row(outcome: &str) -> AgentEntry {
+        let mut inst =
+            crate::agent_bridge::tests::mock_live_instance("Alpha", "/agent/2", "/agent/1");
+        inst.snap.census_complete = true;
+        inst.snap.observed = Some(std::time::Instant::now());
+        inst.snap.requests_complete = true;
+        let data = json!({
+            "version":1,
+            "runtime":{"boot_id":"Alpha","pid":2,"backend":"local","recovered":false,
+                "effects":{"revision":2,"count":1,"operations":[{"id":"ef-00000000-0000-4000-8000-000000000001","outcome":outcome}]}},
+            "completed":0,"failed":0,"unresolved":0,"has_work":false,"pending":[],
+            "observed_at":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+        });
+        inst.snap.continuity = alan_agent_protocol::continuity::Observation::parse(
+            data.to_string().as_bytes(),
+            "Alpha",
+            "/agent/2",
+        );
+        let mut row = build_entry(&inst, "/agent/2", "");
+        crate::desktop::island::order::modify::observe(&mut row, &inst);
+        row
+    }
+
+    fn keys(value: &Value) -> Vec<&str> {
+        let mut keys = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        keys.sort();
+        keys
+    }
+
+    #[test]
+    fn discover_work_contract_matches_real_projections() {
+        let manual = discover();
+        let work = &manual["work"];
+        let fields = work["fields"].as_object().unwrap();
+        let documented = |value: &Value| {
+            for key in keys(value) {
+                assert!(fields.contains_key(key), "undocumented work field {key}");
+            }
+        };
+
+        let mut row = row("failed");
+        row.stream = Some(("Workstream", "Alpha".into(), "release".into()));
+        let sample = super::super::sample(&row, false).unwrap().value;
+        documented(&sample);
+        assert_eq!(keys(&sample), ["pending", "project", "state", "unknown"]);
+
+        let builtin = inputs(&[row.clone()]).unwrap();
+        let builtin_value = &builtin[0].value;
+        documented(builtin_value);
+        assert_eq!(
+            keys(builtin_value),
+            ["pending", "project", "source", "state", "unknown"]
+        );
+
+        row.evidence.complete = false;
+        let incomplete = super::super::sample(&row, false).unwrap().value;
+        documented(&incomplete);
+        assert!(!incomplete.as_object().unwrap().contains_key("pending"));
+
+        row.stream = None;
+        let no_project = super::super::sample(&row, false).unwrap().value;
+        documented(&no_project);
+        assert!(!no_project.as_object().unwrap().contains_key("project"));
+
+        row.effects = None;
+        assert!(super::super::sample(&row, false).is_none());
+        let fallback = inputs(&[row]).unwrap();
+        let fallback_value = &fallback[0].value;
+        documented(fallback_value);
+        assert_eq!(keys(fallback_value), ["source", "state"]);
+
+        let commands = work["builtins"]["commands"].as_object().unwrap();
+        for cmd in ALL {
+            let entry = commands
+                .get(cmd.name)
+                .unwrap_or_else(|| panic!("undocumented built-in {}", cmd.name));
+            let uses = entry["uses"].as_array().unwrap();
+            let example = serde_json::to_value(cmd.default_program().unwrap()).unwrap();
+            let input = &example["examples"][0]["input"];
+            for field in uses {
+                let field = field.as_str().unwrap();
+                assert!(fields.contains_key(field));
+                assert!(
+                    cmd.source.contains(field),
+                    "{} does not use {field}",
+                    cmd.name
+                );
+                assert!(input.get(field).is_some());
+            }
+        }
+        if cfg!(target_os = "macos") {
+            assert_eq!(commands.len(), ALL.len());
+        }
+    }
+}

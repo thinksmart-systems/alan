@@ -42,7 +42,32 @@ pub(crate) fn discover() -> Value {
         "modules":"Optional map of aliases to independent programs on build. Import each alias to call its entry. Private names are qualified under the alias. Supply examples in each program.",
         "composition":{"javascript":"(xs, call) => xs.filter(x => call('test', x))","imports":{"test":"ready"}},
         "compatibility":"alan-method/1 expression trees are frozen. Preserve existing examples and use JavaScript or typed Rust for new definitions.",
-        "work":"list of records with unknown (bool), pending (int), state (text), project (text). Missing fields are errors. Use only supplied facts."
+        "inputs":"The input field on build, evaluate and propose is the value itself, matching the definition's declared input kind: bool, int, text, list (array) or record (object). No wrapper. Work rows use the shapes under work.",
+        "work":{
+            "rows":"Records projected from Monitor rows. state (text) is always present. unknown (bool) is present only when tracked Tool effects are available. pending (int) is present only when the request list is complete. project (text) is present only when the row belongs to a project stream. Missing optional fields are absent, not null. Use only supplied facts.",
+            "fields":{
+                "state":"text, always present",
+                "unknown":"bool, optional: present only when tracked Tool effects are available",
+                "pending":"int, optional: present only when the request list is complete",
+                "project":"text, optional: present only when the row belongs to a project stream",
+                "source":"text, present for built-in commands: External, Terminal or Managed"
+            },
+            "builtins":{
+                "platform":"macOS",
+                "commands":{
+                    "Running filter":{"input":"record","output":"bool","uses":["state"]},
+                    "External filter":{"input":"record","output":"bool","uses":["source"]},
+                    "Activity label":{"input":"record","output":"text","uses":["state","source"]}
+                }
+            },
+            "incomplete":"Regular commands, Monitor and Quick Open require recent tracked Tool effects for every row; if any row lacks effects they receive no input. Incomplete request lists omit pending. Built-in commands still receive fallback rows containing only state and source.",
+            "shapes":{
+                "record":"One record per row for Monitor and Quick Open priority tests and for saved commands. A record method returns a value per row for commands; Monitor and Quick Open require bool (true first).",
+                "list":"An array of row records for list methods. List methods return one report value."
+            },
+            "outputs":"Record input with bool output is a priority/filter (true first). Record input with any other output is a per-row report for saved commands. List input returns one report value. Built-in commands return bool or short single-line text.",
+            "reuse":"Reuse definitions with imports or modules instead of duplicating a per-tile behavior."
+        }
     })
 }
 
