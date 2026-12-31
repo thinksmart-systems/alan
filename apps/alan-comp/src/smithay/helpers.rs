@@ -18,12 +18,13 @@ use smithay::input::pointer::{
     AxisFrame, ButtonEvent, CursorImageStatus, MotionEvent, RelativeMotionEvent,
 };
 use smithay::output::Output;
+use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 use smithay::wayland::compositor::{
     SurfaceAttributes, TraversalAction, get_parent, with_states, with_surface_tree_downward,
 };
-use smithay::wayland::shell::wlr_layer::Layer;
+use smithay::wayland::shell::wlr_layer::{KeyboardInteractivity, Layer, LayerSurfaceCachedState};
 use smithay::wayland::shell::xdg::{SurfaceCachedState, XdgToplevelSurfaceData};
 
 use crate::config::{KeyCombo, KeyModifiers};
@@ -93,6 +94,7 @@ impl SmithayCompState {
         self.record_physical_activity();
         if state == ButtonState::Pressed && !self.has_exclusive_layer_surface() {
             if let Some(layer_surface) = self.focusable_layer_under_pointer(self.pointer_location) {
+                self.focused_layer_surface = Some(layer_surface.clone());
                 self.set_seat_focus(Some(layer_surface));
             } else if let Some(window_id) = self.window_id_under_pointer(self.pointer_location) {
                 if let Err(code) =
@@ -153,6 +155,48 @@ impl SmithayCompState {
             pointer.axis(self, frame);
             pointer.frame(self);
         }
+    }
+
+    /// Return the layer `WlSurface` under `location` if it accepts `OnDemand` or `Exclusive` focus.
+    pub(crate) fn focusable_layer_under_pointer(
+        &self,
+        location: Point<f64, Logical>,
+    ) -> Option<WlSurface> {
+        let (hit_surface, _) = self.surface_under_pointer(location)?;
+        let root_surface = root_surface_of(&hit_surface);
+        let entry = self
+            .layer_surfaces
+            .iter()
+            .find(|e| e.surface.wl_surface() == &root_surface)?;
+        let interactivity = with_states(&root_surface, |states| {
+            states
+                .cached_state
+                .get::<LayerSurfaceCachedState>()
+                .current()
+                .keyboard_interactivity
+        });
+        match interactivity {
+            KeyboardInteractivity::OnDemand | KeyboardInteractivity::Exclusive => {
+                Some(entry.surface.wl_surface().clone())
+            }
+            KeyboardInteractivity::None => None,
+        }
+    }
+
+    pub(crate) fn window_id_under_pointer(&self, location: Point<f64, Logical>) -> Option<String> {
+        let (hit_surface, _) = self.surface_under_pointer(location)?;
+        let root_surface = root_surface_of(&hit_surface);
+        if let Some(id) = self.surface_to_window.get(&root_surface.id()) {
+            return Some(id.clone());
+        }
+        for (id, toplevel) in &self.mapped_toplevels {
+            for (popup, _) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
+                if popup.wl_surface() == &root_surface {
+                    return Some(id.clone());
+                }
+            }
+        }
+        None
     }
 
     /// Return mapped `(WlSurface, WindowRect, Option<owning_output>)` tuples for toplevel rendering

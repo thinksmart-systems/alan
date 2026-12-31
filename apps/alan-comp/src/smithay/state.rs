@@ -10,7 +10,7 @@
 #![cfg(target_os = "linux")]
 
 use std::collections::HashMap;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -52,8 +52,8 @@ use crate::config::{InputConfig, lookup_builtin_keybinding};
 use crate::layout::{OutputConfig, WindowInput};
 use crate::smithay::helpers::{
     clamp_point_to_output_rects, hit_test_surface_tree, key_combo_from_smithay,
-    read_toplevel_identity, resolve_layer_axis, root_surface_of, send_frames_surface_tree,
-    surface_has_buffer, vt_switch_target,
+    read_toplevel_identity, resolve_layer_axis, send_frames_surface_tree, surface_has_buffer,
+    vt_switch_target,
 };
 use crate::state::AlanCompBackend;
 
@@ -149,8 +149,10 @@ pub struct SmithayCompState {
     pub pointer_location: Point<f64, Logical>,
     /// Current pointer cursor image posture requested by clients.
     pub cursor_status: CursorImageStatus,
-    /// Whether a mapped `wlr-layer-shell-v1` surface currently holds `Exclusive` keyboard focus.
-    exclusive_layer_focused: bool,
+    /// Tracked `wlr-layer-shell-v1` surface holding `Exclusive` or `OnDemand` keyboard focus.
+    pub(crate) focused_layer_surface: Option<WlSurface>,
+    /// Spawned child processes (e.g. `Super+Return` terminals) reaped via `try_wait`.
+    spawned_children: Vec<Child>,
     /// Server-side clipboard UTF-8 text set via `/mnt/sys/clipboard/ctl`.
     clipboard_text: Option<String>,
     /// Monotonic clipboard selection generation guarding async client clipboard reads.
@@ -231,7 +233,8 @@ impl SmithayCompState {
             next_window_serial: 1,
             pointer_location: (0.0, 0.0).into(),
             cursor_status: CursorImageStatus::default_named(),
-            exclusive_layer_focused: false,
+            focused_layer_surface: None,
+            spawned_children: Vec::new(),
             clipboard_text: None,
             clipboard_selection_gen: Arc::new(tokio::sync::Mutex::new(0)),
             clipboard_io_permits: Arc::new(tokio::sync::Semaphore::new(16)),
@@ -324,9 +327,16 @@ impl SmithayCompState {
 
     /// Drain all pending [`CompositorCommand`] items and apply them to live Wayland surfaces.
     pub fn drain_commands(&mut self, cmd_rx: &mut CompositorCommandReceiver) {
+        self.reap_spawned_children();
         while let Ok(cmd) = cmd_rx.try_recv() {
             self.apply_command(cmd);
         }
+    }
+
+    /// Reap any exited child processes spawned by compositor keybindings.
+    pub fn reap_spawned_children(&mut self) {
+        self.spawned_children
+            .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
     }
 
     fn apply_command(&mut self, cmd: CompositorCommand) {
@@ -415,9 +425,10 @@ impl SmithayCompState {
 
     pub(crate) fn apply_focus_window(&mut self, window_id: &str) {
         if let Some(exclusive_surf) = self.top_exclusive_layer_surface() {
-            self.exclusive_layer_focused = true;
+            self.focused_layer_surface = Some(exclusive_surf.clone());
             self.set_seat_focus(Some(exclusive_surf));
         } else {
+            self.focused_layer_surface = None;
             let target_surface = self
                 .mapped_toplevels
                 .get(window_id)
@@ -449,7 +460,8 @@ impl SmithayCompState {
         set_data_device_focus(&self.display_handle, &self.seat, target_client);
     }
 
-    fn spawn_argv(&self, argv: &[String]) {
+    fn spawn_argv(&mut self, argv: &[String]) {
+        self.reap_spawned_children();
         let Some((program, args)) = argv.split_first() else {
             return;
         };
@@ -466,6 +478,7 @@ impl SmithayCompState {
                     pid = child.id(),
                     "spawned compositor child process"
                 );
+                self.spawned_children.push(child);
             }
             Err(err) => {
                 tracing::warn!(program, error = %err, "failed to spawn compositor child process");
@@ -760,68 +773,43 @@ impl SmithayCompState {
         None
     }
 
-    /// Reconcile seat keyboard focus with `wlr-layer-shell-v1` `KeyboardInteractivity::Exclusive`
-    /// surfaces, restoring backend toplevel focus when exclusive layers unmap or clear.
+    /// Reconcile seat keyboard focus with `wlr-layer-shell-v1` `Exclusive` and `OnDemand`
+    /// surfaces, restoring backend toplevel focus when a focused layer unmaps or clears.
     pub(crate) fn reconcile_layer_keyboard_focus(&mut self) {
         if let Some(exclusive_surf) = self.top_exclusive_layer_surface() {
-            self.exclusive_layer_focused = true;
+            self.focused_layer_surface = Some(exclusive_surf.clone());
             self.set_seat_focus(Some(exclusive_surf));
             return;
         }
-        if self.exclusive_layer_focused {
-            self.exclusive_layer_focused = false;
-            let next_focused = self
-                .runtime
-                .block_on(self.backend.win_status())
-                .ok()
-                .and_then(|status| status.focused_id);
-            match next_focused {
-                Some(id) => self.apply_focus_window(&id),
-                None => self.set_seat_focus(None),
-            }
-        }
-    }
-
-    /// Return the layer `WlSurface` under `location` if it accepts `OnDemand` or `Exclusive` focus.
-    pub(crate) fn focusable_layer_under_pointer(
-        &self,
-        location: Point<f64, Logical>,
-    ) -> Option<WlSurface> {
-        let (hit_surface, _) = self.surface_under_pointer(location)?;
-        let root_surface = root_surface_of(&hit_surface);
-        let entry = self
+        let Some(focused_layer) = self.focused_layer_surface.as_ref() else {
+            return;
+        };
+        let still_focusable = self
             .layer_surfaces
             .iter()
-            .find(|e| e.surface.wl_surface() == &root_surface)?;
-        let interactivity = with_states(&root_surface, |states| {
-            states
-                .cached_state
-                .get::<LayerSurfaceCachedState>()
-                .current()
-                .keyboard_interactivity
-        });
-        match interactivity {
-            KeyboardInteractivity::OnDemand | KeyboardInteractivity::Exclusive => {
-                Some(entry.surface.wl_surface().clone())
-            }
-            KeyboardInteractivity::None => None,
+            .any(|e| e.surface.wl_surface() == focused_layer)
+            && surface_has_buffer(focused_layer)
+            && with_states(focused_layer, |states| {
+                states
+                    .cached_state
+                    .get::<LayerSurfaceCachedState>()
+                    .current()
+                    .keyboard_interactivity
+                    == KeyboardInteractivity::OnDemand
+            });
+        if still_focusable {
+            return;
         }
-    }
-
-    pub(crate) fn window_id_under_pointer(&self, location: Point<f64, Logical>) -> Option<String> {
-        let (hit_surface, _) = self.surface_under_pointer(location)?;
-        let root_surface = root_surface_of(&hit_surface);
-        if let Some(id) = self.surface_to_window.get(&root_surface.id()) {
-            return Some(id.clone());
+        self.focused_layer_surface = None;
+        let next_focused = self
+            .runtime
+            .block_on(self.backend.win_status())
+            .ok()
+            .and_then(|status| status.focused_id);
+        match next_focused {
+            Some(id) => self.apply_focus_window(&id),
+            None => self.set_seat_focus(None),
         }
-        for (id, toplevel) in &self.mapped_toplevels {
-            for (popup, _) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
-                if popup.wl_surface() == &root_surface {
-                    return Some(id.clone());
-                }
-            }
-        }
-        None
     }
 
     pub(crate) fn surface_under_pointer(
@@ -970,9 +958,9 @@ impl SmithayCompState {
             Some(next_id) => self.apply_focus_window(&next_id),
             None => {
                 if let Some(exclusive_surf) = self.top_exclusive_layer_surface() {
-                    self.exclusive_layer_focused = true;
+                    self.focused_layer_surface = Some(exclusive_surf.clone());
                     self.set_seat_focus(Some(exclusive_surf));
-                } else {
+                } else if self.focused_layer_surface.is_none() {
                     self.set_seat_focus(None);
                 }
             }
