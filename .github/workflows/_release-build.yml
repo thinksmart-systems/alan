@@ -468,6 +468,16 @@ jobs:
           path: release-assets/
           if-no-files-found: error
 
+      - name: Mint GitHub App release publish token
+        id: release_app_token
+        if: inputs.should_publish && inputs.channel == 'beta' && vars.MERGE_QUEUE_APP_ID != ''
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ vars.MERGE_QUEUE_APP_ID }}
+          private-key: ${{ secrets.MERGE_QUEUE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-workflows: write
+
       - name: Publish GitHub Release
         if: inputs.should_publish
         env:
@@ -476,11 +486,11 @@ jobs:
           # Advancing `refs/tags/beta` across commits that modified `.github/workflows/*`
           # requires `workflows: write` (which GitHub forbids on default `GITHUB_TOKEN`,
           # and `gh release edit --target` ignores `target_commitish` when tag `beta`
-          # already exists), so `update_beta_tag` falls back to optional
-          # `RELEASE_PUBLISH_TOKEN` (`Contents: write` + `Workflows: write`) only when
-          # default `github.token` hits a `workflows` permission rejection.
+          # already exists), so `update_beta_tag` falls back to a short-lived GitHub App
+          # installation token (`MERGE_QUEUE_APP_ID`) or optional `RELEASE_PUBLISH_TOKEN`
+          # (`Contents: write` + `Workflows: write`) only on `workflows`-permission rejection.
           GH_TOKEN: ${{ github.token }}
-          RELEASE_PUBLISH_TOKEN: ${{ secrets.RELEASE_PUBLISH_TOKEN }}
+          RELEASE_PUBLISH_TOKEN: ${{ steps.release_app_token.outputs.token || secrets.RELEASE_PUBLISH_TOKEN }}
           TAG: ${{ inputs.tag }}
           VERSION: ${{ inputs.version }}
           CHANNEL: ${{ inputs.channel }}

@@ -30,6 +30,8 @@ const CLEAN_ENV = Object.fromEntries(
   Object.entries(process.env).filter(
     ([key]) =>
       !key.startsWith('ALAN_EVAL_') &&
+      key !== 'ALAN_AP_SOCKET' &&
+      key !== 'ALAN_INSTANCE_RUNTIME_DIR' &&
       key !== 'CANDIDATE_SHA' &&
       key !== 'OPENROUTER_API_KEY' &&
       key !== 'OPENAI_API_KEY' &&
@@ -84,8 +86,12 @@ function startMockApServer(t, sockPath, handlers) {
 
 test('defaultAlanApSocketPath matches HostEndpointPaths::canonical() on macOS and Linux plus explicit overrides', (t) => {
   assert.equal(
-    defaultAlanApSocketPath({ ALAN_EVAL_AP_SOCKET: '/tmp/custom-ap.sock' }, 'darwin', 501),
+    defaultAlanApSocketPath({ ALAN_EVAL_AP_SOCKET: '/tmp/custom-ap.sock', ALAN_AP_SOCKET: '/tmp/shared-ap.sock' }, 'darwin', 501),
     path.resolve('/tmp/custom-ap.sock'),
+  );
+  assert.equal(
+    defaultAlanApSocketPath({ ALAN_AP_SOCKET: '/tmp/shared-ap.sock' }, 'linux', 1000),
+    path.resolve('/tmp/shared-ap.sock'),
   );
   assert.equal(
     defaultAlanApSocketPath({}, 'darwin', 501),
@@ -477,6 +483,20 @@ test('ALAN_EVAL_ACCOUNT resolves llmfs transport, meters spend fail-closed, and 
   const chatgptCfg = resolveProviderConfig({ ALAN_EVAL_ACCOUNT: 'chatgpt-main' });
   assert.equal(chatgptCfg.model, 'gpt-6.3-astra');
   assert.deepEqual(chatgptCfg.pricing, { input: 2.5, output: 15 });
+
+  // vertex-main defaults to flagship gemini-4-neon with built-in pricing and honors ALAN_AP_SOCKET
+  const vertexCfg = resolveProviderConfig({
+    ALAN_EVAL_ACCOUNT: 'vertex-main',
+    ALAN_EVAL_REASONING_EFFORT: 'medium',
+    ALAN_AP_SOCKET: '/tmp/workstation-ap.sock',
+  });
+  assert.equal(vertexCfg.provider, 'alan-llmfs');
+  assert.equal(vertexCfg.transport, 'llmfs');
+  assert.equal(vertexCfg.account, 'vertex-main');
+  assert.equal(vertexCfg.model, 'gemini-4-neon');
+  assert.equal(vertexCfg.reasoningEffort, 'medium');
+  assert.equal(vertexCfg.socketPath, path.resolve('/tmp/workstation-ap.sock'));
+  assert.deepEqual(vertexCfg.pricing, { input: 1.25, output: 10 });
 
   // Missing usage locks SpendTracker reservation fail-closed
   const missingUsageTracker = new SpendTracker(cfg.pricing, 2.0);

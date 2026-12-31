@@ -191,13 +191,42 @@ test('daily-eval-promote.yml enforces no-op short-circuit, green cross-OS push C
   assert.match(text, /\.workflow_run\.head_branch == "main"/);
   assert.match(text, /unzip -j -q -o "\$work\/receipt\.zip" eval-receipt\.json/);
   assert.match(text, /node scripts\/run-eval-scorecard\.mjs verify-receipt/);
-  // Exact-SHA signed beta download + full git history for fixture extraction + live provider config wiring
+  // Self-hosted / configurable runner + fail-closed refs/heads/main guard before checkout
+  assert.match(text, /runs-on:\s*\$\{\{\s*fromJSON\(vars\.ALAN_EVAL_RUNS_ON \|\| '\["macos-latest"\]'\)\s*\}\}/);
+  const guardIdx = text.indexOf('Enforce trusted main ref and trigger on Eval runner');
+  const evalCheckoutIdx = text.indexOf('ref: ${{ needs.prepare.outputs.candidate_sha }}');
+  assert.ok(guardIdx > 0 && evalCheckoutIdx > guardIdx, 'self-hosted main/trigger guard must precede eval checkout');
+  assert.match(text, /if \[ "\$REF" != "refs\/heads\/main" \]; then/);
+  assert.match(text, /if \[ "\$EVENT_NAME" != "schedule" \] && \[ "\$EVENT_NAME" != "workflow_dispatch" \]; then/);
+  // Exact-SHA OS/arch-aware beta download + rolling-beta drift check + zero-API-key /mnt/llm env wiring
   assert.match(text, /ref:\s*\$\{\{\s*needs\.prepare\.outputs\.candidate_sha\s*\}\}\n\s+fetch-depth:\s*0/);
-  assert.match(text, /actual_sha="\$\(shasum -a 256/);
+  assert.doesNotMatch(text, /\.targets\["aarch64-apple-darwin"\]/);
+  assert.match(text, /resolve_eval_target_triple "\$\(uname -s\)" "\$\(uname -m\)"/);
+  assert.match(text, /actual_sha="\$\(sha256_file "\$work\/download\/\$eval_asset"\)"/);
+  assert.match(text, /ALAN_EVAL_ACCOUNT:\s*\$\{\{\s*vars\.ALAN_EVAL_ACCOUNT\s*\}\}/);
+  assert.match(text, /ALAN_EVAL_REASONING_EFFORT:\s*\$\{\{\s*vars\.ALAN_EVAL_REASONING_EFFORT\s*\}\}/);
+  assert.match(text, /ALAN_AP_SOCKET:\s*\$\{\{\s*vars\.ALAN_AP_SOCKET\s*\}\}/);
   assert.match(text, /ALAN_EVAL_API_URL:\s*\$\{\{\s*vars\.ALAN_EVAL_API_URL\s*\}\}/);
   assert.match(text, /ALAN_EVAL_MODEL:\s*\$\{\{\s*vars\.ALAN_EVAL_MODEL\s*\}\}/);
+  const dryRunIdx = text.indexOf('if [ "$DRY_RUN" = "true" ]; then');
+  const customRunnerIdx = text.indexOf('elif [ -n "${ALAN_EVAL_RUNNER:-}" ]; then');
+  assert.ok(dryRunIdx > 0 && customRunnerIdx > dryRunIdx, 'DRY_RUN=true must take precedence over ALAN_EVAL_RUNNER');
   assert.match(text, /node scripts\/run-eval-scorecard\.mjs next-version/);
   assert.match(text, /node scripts\/run-eval-scorecard\.mjs/);
+  // Execute extracted `resolve_eval_target_triple()` across macOS/Linux/unsupported platforms
+  const resolveTargetFn = text.match(/resolve_eval_target_triple\(\) \{[\s\S]*?\n          \}/)?.[0];
+  assert.ok(resolveTargetFn, 'expected resolve_eval_target_triple() helper in daily-eval-promote.yml');
+  const runResolveTarget = (osName, archName) =>
+    spawnSync('bash', ['-euo', 'pipefail', '-c', `${resolveTargetFn}\nresolve_eval_target_triple "$1" "$2"`, '_', osName, archName], {
+      env: CLEAN_ENV,
+      encoding: 'utf8',
+    });
+  assert.equal(runResolveTarget('Darwin', 'arm64').stdout.trim(), 'aarch64-apple-darwin');
+  assert.equal(runResolveTarget('Linux', 'aarch64').stdout.trim(), 'aarch64-unknown-linux-gnu');
+  assert.equal(runResolveTarget('Linux', 'arm64').stdout.trim(), 'aarch64-unknown-linux-gnu');
+  assert.equal(runResolveTarget('Linux', 'x86_64').stdout.trim(), 'x86_64-unknown-linux-gnu');
+  assert.notEqual(runResolveTarget('Darwin', 'x86_64').status, 0);
+  assert.notEqual(runResolveTarget('Linux', 'riscv64').status, 0);
   // Uploads both Eval Receipt and failure regression candidates
   assert.match(text, /name:\s*eval-receipt-\$\{\{\s*needs\.prepare\.outputs\.candidate_sha\s*\}\}/);
   assert.match(text, /name:\s*eval-regression-candidates-\$\{\{\s*needs\.prepare\.outputs\.candidate_sha\s*\}\}/);
@@ -459,14 +488,37 @@ test('rolling beta and stable tag updates fall back to optional RELEASE_PUBLISH_
   const promote = assertValidWorkflowYaml(WORKFLOW_PROMOTE);
   const release = assertValidWorkflowYaml(WORKFLOW_RELEASE);
 
-  // Release workflows keep default `github.token` for normal release API calls and pass
-  // optional `RELEASE_PUBLISH_TOKEN` strictly for `workflows`-permission fallback on tag refs.
+  // Release workflows keep default `github.token` for normal release API calls, mint a
+  // short-lived single-repo GitHub App token strictly on live publish when `MERGE_QUEUE_APP_ID`
+  // is configured, and pass it (or legacy `secrets.RELEASE_PUBLISH_TOKEN`) for `workflows`-permission fallback.
   assert.match(beta, /uses:\s*\.\/\.github\/workflows\/_release-build\.yml[\s\S]*?secrets:\s*inherit/);
+  assert.match(
+    build,
+    /id:\s*release_app_token\n\s+if:\s*inputs\.should_publish && inputs\.channel == 'beta' && vars\.MERGE_QUEUE_APP_ID != ''\n\s+uses:\s*actions\/create-github-app-token@[0-9a-f]{40}/,
+  );
+  assert.match(build, /app-id:\s*\$\{\{\s*vars\.MERGE_QUEUE_APP_ID\s*\}\}/);
+  assert.match(build, /private-key:\s*\$\{\{\s*secrets\.MERGE_QUEUE_APP_PRIVATE_KEY\s*\}\}/);
+  assert.match(build, /permission-contents:\s*write/);
+  assert.match(build, /permission-workflows:\s*write/);
   assert.match(build, /GH_TOKEN:\s*\$\{\{\s*github\.token\s*\}\}/);
-  assert.match(build, /RELEASE_PUBLISH_TOKEN:\s*\$\{\{\s*secrets\.RELEASE_PUBLISH_TOKEN\s*\}\}/);
+  assert.match(
+    build,
+    /RELEASE_PUBLISH_TOKEN:\s*\$\{\{\s*steps\.release_app_token\.outputs\.token \|\| secrets\.RELEASE_PUBLISH_TOKEN\s*\}\}/,
+  );
   assert.doesNotMatch(build, /git push origin refs\/tags\/beta/);
+  assert.match(
+    promote,
+    /id:\s*release_app_token\n\s+if:\s*\$\{\{\s*!inputs\.dry_run && vars\.MERGE_QUEUE_APP_ID != ''\s*\}\}\n\s+uses:\s*actions\/create-github-app-token@[0-9a-f]{40}/,
+  );
+  assert.match(promote, /app-id:\s*\$\{\{\s*vars\.MERGE_QUEUE_APP_ID\s*\}\}/);
+  assert.match(promote, /private-key:\s*\$\{\{\s*secrets\.MERGE_QUEUE_APP_PRIVATE_KEY\s*\}\}/);
+  assert.match(promote, /permission-contents:\s*write/);
+  assert.match(promote, /permission-workflows:\s*write/);
   assert.match(promote, /GH_TOKEN:\s*\$\{\{\s*github\.token\s*\}\}/);
-  assert.match(promote, /RELEASE_PUBLISH_TOKEN:\s*\$\{\{\s*secrets\.RELEASE_PUBLISH_TOKEN\s*\}\}/);
+  assert.match(
+    promote,
+    /RELEASE_PUBLISH_TOKEN:\s*\$\{\{\s*steps\.release_app_token\.outputs\.token \|\| secrets\.RELEASE_PUBLISH_TOKEN\s*\}\}/,
+  );
   assert.doesNotMatch(promote, /git push origin "refs\/tags\/\$\{TAG\}"/);
 
   // Emergency rebuild workflow must skip promoted tags before `prepare stable` and `_release-build.yml`.

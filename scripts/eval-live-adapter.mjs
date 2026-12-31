@@ -121,6 +121,9 @@ export function resolveAdapterPlan(taskId) {
 
 export const MODEL_PRICING_PER_MILLION_USD = Object.freeze({
   'deepseek/deepseek-v4.1-flash': Object.freeze({ input: 0.45, output: 1.5 }),
+  'gemini-4-neon': Object.freeze({ input: 1.25, output: 10.0 }),
+  'vertex/gemini-4-neon': Object.freeze({ input: 1.25, output: 10.0 }),
+  'google/gemini-4-neon': Object.freeze({ input: 1.25, output: 10.0 }),
   'gpt-6.3-astra': Object.freeze({ input: 2.5, output: 15.0 }),
   'gpt-5.4': Object.freeze({ input: 2.5, output: 15.0 }),
   'gpt-5.4-mini': Object.freeze({ input: 0.75, output: 4.5 }),
@@ -287,7 +290,13 @@ export function resolveProviderConfig(env = process.env) {
   }
   if (env.ALAN_EVAL_ACCOUNT?.trim()) {
     const account = env.ALAN_EVAL_ACCOUNT.trim();
-    const model = explicitModel ?? (account.includes('chatgpt') ? 'gpt-6.3-astra' : DEFAULT_HARNESS_MODEL);
+    const model =
+      explicitModel ??
+      (account.includes('chatgpt')
+        ? 'gpt-6.3-astra'
+        : account.includes('vertex')
+          ? 'gemini-4-neon'
+          : DEFAULT_HARNESS_MODEL);
     return {
       provider: 'alan-llmfs',
       transport: 'llmfs',

@@ -7,7 +7,11 @@ import { fileURLToPath } from 'node:url';
 
 export const SCRIPT_PATH = fileURLToPath(new URL('../merge-queue.mjs', import.meta.url));
 export const CLEAN_ENV = {
-  ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))),
+  ...Object.fromEntries(
+    Object.entries(process.env).filter(
+      ([key]) => !key.startsWith('GIT_') && !key.startsWith('MERGE_QUEUE_'),
+    ),
+  ),
   GIT_CONFIG_NOSYSTEM: '1',
   GIT_CONFIG_GLOBAL: '/dev/null',
 };

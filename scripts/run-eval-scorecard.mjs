@@ -1408,7 +1408,7 @@ function runScorecardCli(argv) {
     }
     if (!hasLiveEvalCredentials()) {
       throw new Error(
-        'Live evaluation requires provider credentials (ALAN_EVAL_API_KEY, OPENROUTER_API_KEY, or OPENAI_API_KEY).',
+        'Live evaluation requires provider credentials (ALAN_EVAL_API_KEY, OPENROUTER_API_KEY, OPENAI_API_KEY, or ALAN_EVAL_ACCOUNT).',
       );
     }
     if (!fs.existsSync(DEFAULT_LIVE_ADAPTER)) {
