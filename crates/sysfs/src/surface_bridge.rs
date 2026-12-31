@@ -23,6 +23,8 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
+#[cfg(unix)]
+use tokio::sync::Mutex;
 
 #[cfg(unix)]
 use crate::scm_rights::{
@@ -521,7 +523,7 @@ impl SurfaceBridgeListener {
     ) -> Result<(SurfaceBridgeStream, PeerCredentials), SurfaceBridgeError> {
         let (stream, _) = self.listener.accept().await?;
         let creds = verify_peer_uid(stream.as_raw_fd(), self.expected_uid)?;
-        Ok((SurfaceBridgeStream { stream, creds }, creds))
+        Ok((SurfaceBridgeStream::new(stream, creds), creds))
     }
 }
 
@@ -537,14 +539,28 @@ impl Drop for SurfaceBridgeListener {
 }
 
 /// Authenticated bidirectional framed `SCM_RIGHTS` stream for the Texture-in-Tile surface bridge.
+///
+/// Uses independent send and receive locks so an `Arc<SurfaceBridgeStream>` supports full-duplex
+/// concurrent send + receive while preventing same-direction frame or `SCM_RIGHTS` interleaving.
 #[cfg(unix)]
 pub struct SurfaceBridgeStream {
     stream: UnixStream,
     creds: PeerCredentials,
+    send_lock: Mutex<()>,
+    recv_lock: Mutex<()>,
 }
 
 #[cfg(unix)]
 impl SurfaceBridgeStream {
+    fn new(stream: UnixStream, creds: PeerCredentials) -> Self {
+        Self {
+            stream,
+            creds,
+            send_lock: Mutex::new(()),
+            recv_lock: Mutex::new(()),
+        }
+    }
+
     /// Connect to a compositor's `sys-surface-bridge.sock` and verify same-UID peer credentials.
     pub async fn connect(socket_path: impl AsRef<Path>) -> Result<Self, SurfaceBridgeError> {
         let path = socket_path.as_ref();
@@ -562,7 +578,7 @@ impl SurfaceBridgeStream {
     /// Wrap an already-connected [`UnixStream`] after verifying same-UID peer credentials.
     pub fn from_unix_stream(stream: UnixStream) -> Result<Self, SurfaceBridgeError> {
         let creds = verify_peer_uid(stream.as_raw_fd(), current_effective_uid())?;
-        Ok(Self { stream, creds })
+        Ok(Self::new(stream, creds))
     }
 
     /// Return kernel-attested peer credentials verified at connection establishment.
@@ -577,6 +593,7 @@ impl SurfaceBridgeStream {
         fds: &[BorrowedFd<'_>],
     ) -> Result<(), SurfaceBridgeError> {
         let payload = serde_json::to_vec(msg)?;
+        let _guard = self.send_lock.lock().await;
         send_framed_with_fds(&self.stream, &payload, fds).await
     }
 
@@ -584,7 +601,10 @@ impl SurfaceBridgeStream {
     pub async fn recv_with_fds<T: DeserializeOwned>(
         &self,
     ) -> Result<(T, Vec<OwnedFd>), SurfaceBridgeError> {
-        let (payload, fds) = recv_framed_with_fds(&self.stream).await?;
+        let (payload, fds) = {
+            let _guard = self.recv_lock.lock().await;
+            recv_framed_with_fds(&self.stream).await?
+        };
         let msg = serde_json::from_slice(&payload)?;
         Ok((msg, fds))
     }

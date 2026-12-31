@@ -26,9 +26,7 @@ fn make_short_socket_dir() -> TempDir {
 }
 
 fn is_fd_cloexec(fd: std::os::fd::RawFd) -> bool {
-    // Check via std::process/stat-free POSIX fcntl? Keep tests zero-unsafe by using
-    // a tiny helper or `nix`-free check; wait: `crate::scm_rights` is internal, let's check
-    // via a `pub(crate)` helper on `scm_rights`!
+    // Delegate to `scm_rights::is_cloexec` so tests remain 100% safe Rust.
     crate::scm_rights::is_cloexec(fd).unwrap_or(false)
 }
 

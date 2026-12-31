@@ -68,8 +68,10 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
+ "libc",
  "serde",
  "serde_json",
+ "thiserror",
  "tokio",
  "tracing",
 ]
