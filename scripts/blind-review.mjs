@@ -833,10 +833,13 @@ function resolveFallbackPlan({
     return { configured: false, eligible: false, reason: 'fallback disabled' };
   }
 
+  const hasExplicitFallbackModel =
+    fallbackModel !== undefined && fallbackModel !== null && String(fallbackModel).trim() !== '';
+  const envFallbackModel = env?.ALAN_BLIND_REVIEW_FALLBACK_MODEL?.trim() || '';
+  const isAutomaticFallback = rawAccount === null && !hasExplicitFallbackModel && !envFallbackModel;
+
   let resolvedAccount = rawAccount;
   if (resolvedAccount === null) {
-    const hasExplicitFallbackModel =
-      fallbackModel !== undefined && fallbackModel !== null && String(fallbackModel).trim() !== '';
     // Default quota-only fallback: chatgpt-main (openai) -> vertex-main (gemini-4-neon@medium).
     if (primaryAccount !== DEFAULT_PRIMARY_ACCOUNT || primaryFamily !== 'openai') {
       if (hasExplicitFallbackModel) {
@@ -850,10 +853,9 @@ function resolveFallbackPlan({
   }
 
   const safeAccount = assertSafeApWalkComponent('fallback-account', resolvedAccount);
-  const rawModel =
-    fallbackModel !== undefined && fallbackModel !== null && String(fallbackModel).trim() !== ''
-      ? String(fallbackModel).trim()
-      : env?.ALAN_BLIND_REVIEW_FALLBACK_MODEL?.trim() || DEFAULT_MODEL_BY_ACCOUNT[safeAccount] || '';
+  const rawModel = hasExplicitFallbackModel
+    ? String(fallbackModel).trim()
+    : envFallbackModel || DEFAULT_MODEL_BY_ACCOUNT[safeAccount] || '';
 
   if (!rawModel) {
     throw new Error(`--fallback-model is required for custom --fallback-account "${safeAccount}"`);
@@ -867,8 +869,10 @@ function resolveFallbackPlan({
   const resolvedEffort = resolveLlmFsReasoningEffort(rawModel, rawEffort);
   const policy = validateReviewerPolicy({ builderModel, reviewerModel: rawModel, allowlist });
 
-  // Non-flagship fallback models are always forbidden upfront (no downgrade allowed).
-  if (!policy.reviewer_flagship) {
+  // Explicitly configured non-flagship fallback models fail closed upfront (no downgrade allowed).
+  // Automatic default fallback excluded by a replacement allowlist is marked ineligible so valid
+  // primary reviews still run, while quota fallback still fails closed without calling it.
+  if (!policy.reviewer_flagship && !isAutomaticFallback) {
     throw new Error(`invalid fallback reviewer "${rawModel}": ${policy.errors.join('; ')}`);
   }
 

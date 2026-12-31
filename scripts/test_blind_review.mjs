@@ -1173,7 +1173,7 @@ test('Fallback guardrails fail closed: NEVER fallback on reject/parse/non-stop/a
   assert.notEqual(disabledEnv.status, 0);
   assert.equal(seen.length, 1);
 
-  // 4. Non-flagship --fallback-model fails closed upfront before ANY aP call.
+  // 4. Explicit non-flagship --fallback-model fails closed upfront before ANY aP call.
   seen.length = 0;
   for (const nonFlagship of ['gemini-3.8-flash', 'gpt-6.2-sol', 'deepseek/deepseek-v4-pro']) {
     const res = await runCliAsync([
@@ -1186,6 +1186,42 @@ test('Fallback guardrails fail closed: NEVER fallback on reject/parse/non-stop/a
     assert.match(res.stderr, /not in the flagship reviewer allowlist/);
   }
   assert.equal(seen.length, 0, 'non-flagship fallback must fail before any aP call');
+
+  // 5. Replacement allowlist excluding default fallback (gemini-4-neon) marks automatic fallback ineligible
+  // instead of aborting valid primary reviews, and still fails closed without calling vertex-main on quota hit.
+  const replacedAllowlist = [
+    { id: 'gpt-5.4', family: 'openai' },
+    { id: 'claude-opus-4-6', family: 'anthropic' },
+  ];
+  const dryReplaced = await runBlindReview({
+    repo: dir, base: 'main', head: 'feat/change',
+    builderModel: 'deepseek/deepseek-v4.1-flash',
+    allowlist: replacedAllowlist,
+    dryRun: true,
+    env: CLEAN_ENV,
+  });
+  assert.equal(dryReplaced.ok, true);
+  assert.equal(dryReplaced.llmfs.account, 'chatgpt-main');
+  assert.equal(dryReplaced.llmfs.model, 'gpt-5.4');
+  assert.equal(dryReplaced.llmfs.fallback.eligible, false);
+  assert.match(dryReplaced.llmfs.fallback.reason, /not in the flagship reviewer allowlist/);
+
+  seen.length = 0;
+  behavior = 'rate_limit';
+  cloneErr = null;
+  await assert.rejects(
+    () =>
+      runBlindReview({
+        repo: dir, base: 'main', head: 'feat/change',
+        builderModel: 'deepseek/deepseek-v4.1-flash',
+        allowlist: replacedAllowlist,
+        apSocket: sockPath,
+        env: CLEAN_ENV,
+      }),
+    /refused fail-closed.*not in the flagship reviewer allowlist/,
+  );
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].account, 'chatgpt-main');
 });
 
 // --- Receipt verification & forgery resistance ---
