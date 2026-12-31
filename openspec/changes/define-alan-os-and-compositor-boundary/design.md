@@ -23,7 +23,10 @@ shell + standalone Wayland apps (Layer 3).
 - Do not put API keys in shared `org.freedesktop.secrets` collections by
   default, because same-UID processes can enumerate or request unlocked items.
 - Do not link C `gtk4-layer-shell` bindings inside `apps/alan-gui` (keep
-  overlay rendering GTK-agnostic for future `nsh-platform-gpui` migration).
+  overlay rendering toolkit-agnostic across future renderer evaluations).
+- Do not introduce a second competing desktop window manager fighting `Board`
+  on AlanOS Desktop Edition ("no scroll-inside-scroll"), and do not expose the
+  Shell-only surface frame channel into any Agent namespace.
 
 ## Decisions
 
@@ -139,6 +142,67 @@ shell + standalone Wayland apps (Layer 3).
      optional 16K-page M1 Pro probes (`--check-16k-pages`: `PAGESIZE=16384`,
      GTK4/`memfd` SHM, `alan-gui.service` restart isolation, and truthful
      `libkrun`/KVM `PASS`/`SKIP`/`UNSUPPORTED_16K_KVM` reporting).
+8. **Unified Single-`Board` UX via Texture-in-Tile + Hidden Resident Smithay (`alan-comp`)**:
+   - **Single `Board` surface**: on AlanOS Desktop Edition, the full screen is
+     Alan's single `Board` (`apps/alan-gui/src/desktop/layout.rs`) with no
+     competing desktop WM fighting `Board`. External Wayland applications
+     (`foot`, browsers, editors, `.nshpkg` Live Apps) appear directly as
+     `Target::ExternalWindow(win_id)` tiles inside `Board`, sharing the exact
+     same horizontal scroll strip, rounded corners (`TILE_RADIUS`), shadows,
+     drag-to-resize, `open_from` pairing, and Overview as Agent, Diff,
+     Namespace, and Memory tiles.
+   - **Hidden resident Smithay daemon (`alan-comp`, Smithay `0.7.1`)**: runs as
+     a separate resident display/security process (analogous to macOS
+     `WindowServer`) owning DRM/KMS, `libinput`, Wayland client hosting
+     (`wl_compositor`, `wl_shm`/`dmabuf`, `xdg_shell`, `wlr-layer-shell-v1`,
+     `xdg-decoration`, `wl_data_device`/`ext-data-control-v1`,
+     `ext-idle-notify-v1`, `zwp_text_input_v3`), Privacy Shield
+     frame-composition redaction, top-layer `xdg_popup` anchoring, and Direct
+     Scanout bypass when an external window is maximized or focused.
+   - **Zero-copy Texture-in-Tile frame transport & input routing**: instead of
+     cross-process transparent punch-through cutouts (which risk 1-frame scroll
+     desync), `alan-comp` exports each external window's live GPU `DMA-BUF` fd
+     via `SCM_RIGHTS` (imported zero-copy into GTK 4.14
+     `gdk::DmabufTextureBuilder`) or `wl_shm` fallback (`gdk::MemoryTexture`)
+     into `nsh-platform-linux::NativeComponent` over a dedicated Shell-only
+     `0600` Unix socket (`$XDG_RUNTIME_DIR/alan/sys/sys-surface-bridge.sock`,
+     NEVER mounted into any Agent namespace), and receives routed pointer,
+     keyboard, scroll, and IME input back for the focused external tile. All
+     Agent, CLI, and Shell control, metadata, events, and security posture stay
+     on `/mnt/sys/*` (`alan-sysfs`), with no second general-purpose IPC
+     protocol.
+   - **Restart survival & zero NSH rewrite**: restarting or upgrading
+     `alan-gui` never terminates open Wayland clients or `alan-host.service`
+     Workstreams; during the restart gap, `alan-comp`'s built-in horizontal
+     fallback strip (`apps/alan-comp/src/layout.rs`) keeps windows usable and
+     hotkeys alive, and reconnecting `alan-gui` automatically re-attaches every
+     surviving `Target::ExternalWindow(id)`. Reusing 100% of
+     `nsh-platform-linux` (GTK 4.14, Pango, IME, accessibility, `Board`) avoids
+     rewriting ~69k LOC of platform backend and keeps macOS single-window
+     `Board` and AlanOS full-screen `Board` on one codebase.
+   - **Renderer evaluation boundary**: `nsh-platform-gpui` is a GPUI Wayland
+     client adapter (it cannot own DRM/KMS directly), so Step 4.2 evaluates
+     GPU/Direct-Scanout frame pacing and optional future renderer migration
+     only once Step 3 and Step 4.1 stabilize.
+9. **Flicker-Free Boot, Greeter & Lock Screen Continuity**:
+   - **Flicker-free handover**: pair `quiet splash vt.global_cursor_default=0`
+     kernel arguments with a minimal `alan-os` Plymouth theme matching `Board`'s
+     dark background (`#0c0e11`) and centered Alan mark, handing off via
+     `plymouth deactivate` / `--retain-splash` until `alan-comp` presents its
+     first frame so there is no black-screen modeset flicker.
+   - **Unified Greeter & Lock UI (`greetd` + `alan-greeter` + `ext-session-lock-v1`)**:
+     retain `greetd` as the minimal PAM/session backend, replace `tuigreet` in
+     Steps 3–4 with `alan-comp --greeter` hosting a minimal NSH greeter surface
+     (`alan-greeter` speaking `GREETD_SOCK` under the isolated `greeter` UID,
+     zero GNOME/Qt dependencies, discreet `niri` fallback toggle), and reuse
+     the exact same UI for desktop screen locking via Wayland
+     `ext-session-lock-v1` (enforced by `alan-comp` across all outputs while
+     setting `/mnt/sys/security/lock_state = locked`).
+   - **No-TPM2 single-password unlock**: on single-user No-TPM2 hosts (e.g.
+     Apple Silicon M1 Pro / Asahi), support optional LUKS2-unlock-to-session
+     (`greetd` `initial_session`) so the user enters their strong disk
+     passphrase once in the matching Alan Plymouth screen and transitions
+     smoothly into `Board` (with `ext-session-lock-v1` locking on sleep/idle).
 
 ## Risks / Trade-offs
 

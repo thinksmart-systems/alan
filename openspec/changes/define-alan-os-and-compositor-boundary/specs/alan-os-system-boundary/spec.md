@@ -27,14 +27,69 @@ SHALL consume `/mnt/sys/*` as governed Agent surfaces.
   802.1X credentials
 
 ### Requirement: Compositor and Shell remain isolated processes
-The Wayland compositor (`niri` adapter or `alan-comp`) and `alan-gui` SHALL run
-as separate OS processes so restarting `alan-gui` preserves open windows and
-running Workstreams.
+The Wayland compositor (`niri` adapter or hidden resident `alan-comp`) and
+`alan-gui` SHALL run as separate OS processes so restarting `alan-gui`
+preserves open windows and running Workstreams.
 
 #### Scenario: Shell restart preserves active session
 - **WHEN** `alan-gui` terminates or restarts during an active desktop session
 - **THEN** open terminal windows, browsers, and running `alan9` Workstreams
   remain alive under the compositor and Host
+- **AND** under `alan-comp`, the compositor's built-in horizontal fallback
+  strip keeps windows usable and hotkeys active until `alan-gui` reconnects
+  and re-attaches surviving `Target::ExternalWindow` tiles automatically
+
+### Requirement: AlanOS Desktop hosts external Wayland windows as Texture-in-Tile `Board` tiles
+On AlanOS Desktop Edition with `alan-comp`, `alan-gui` SHALL present a single
+full-screen `Board` hosting external Wayland windows as
+`Target::ExternalWindow` tiles via `nsh-platform-linux::NativeComponent`
+(`DMA-BUF` via `SCM_RIGHTS` or `wl_shm` fallback) over a Shell-only `0600`
+surface frame channel (`$XDG_RUNTIME_DIR/alan/sys/sys-surface-bridge.sock`),
+while `/mnt/sys/*` remains the sole `aP` control and security contract.
+
+#### Scenario: External Wayland window renders seamlessly inside unified `Board`
+- **WHEN** an external Wayland application (`foot`, browser, editor, or
+  `.nshpkg` Live App) maps a toplevel window under `alan-comp`
+- **THEN** `alan-comp` exports its live `DMA-BUF` (or `wl_shm` fallback) frame
+  over the Shell-only `0600` surface frame socket into `Board`'s
+  `Target::ExternalWindow(win_id)` tile (`gdk::DmabufTextureBuilder` /
+  `gdk::MemoryTexture`) without cross-process cutout scroll desync
+- **AND** the tile shares `Board`'s horizontal strip, `TILE_RADIUS`, shadows,
+  drag-to-resize, `open_from` pairing, and Overview while routing focused
+  pointer, keyboard, scroll, and IME input back to `alan-comp`
+
+#### Scenario: Agent namespaces cannot access the Shell-only surface frame channel
+- **WHEN** a Sandboxed Workstream or Agent runs on AlanOS Desktop Edition
+- **THEN** `$XDG_RUNTIME_DIR/alan/sys/sys-surface-bridge.sock` is `0600` and
+  is never mounted into any Agent namespace
+- **AND** all Agent/CLI window and security operations continue flowing
+  exclusively through granted `/mnt/sys/*` FileServers with compositor-enforced
+  Privacy Shield redaction and optional Direct Scanout bypass for maximized
+  external windows
+
+### Requirement: AlanOS provides flicker-free boot, unified greeter, and compositor-enforced session lock
+AlanOS Desktop Edition SHALL provide flicker-free Plymouth handover into a
+unified NSH greeter and `ext-session-lock-v1` lock surface hosted by
+`alan-comp`, with optional single-password LUKS2-to-session unlock on
+single-user No-TPM2 hosts.
+
+#### Scenario: Flicker-free Plymouth handover into unified `alan-greeter` and `ext-session-lock-v1`
+- **WHEN** `alan-os-desktop` boots with `quiet splash vt.global_cursor_default=0`
+  and the `#0c0e11` `alan-os` Plymouth theme
+- **THEN** Plymouth retains the splash via `plymouth deactivate` /
+  `--retain-splash` until `alan-comp --greeter` presents its first frame
+- **AND** `alan-greeter` runs under the isolated `greeter` UID speaking
+  `GREETD_SOCK` (zero GNOME/Qt dependencies, discreet `niri` fallback toggle),
+  and the exact same UI locks all outputs via `ext-session-lock-v1` while
+  setting `/mnt/sys/security/lock_state = locked`
+
+#### Scenario: Single-user No-TPM2 host supports single-password LUKS2 unlock into `Board`
+- **WHEN** a single-user No-TPM2 host (such as Apple Silicon M1 Pro / Asahi)
+  enables optional `greetd` `initial_session` handover
+- **THEN** the user enters their strong disk passphrase once in the matching
+  Alan Plymouth prompt and transitions smoothly into `Board` without a second
+  password prompt on boot, while `ext-session-lock-v1` locks the session on
+  sleep and idle
 
 ### Requirement: Capture and Companion state enforce fail-closed Privacy Shield
 `DesktopPlatform` and `alan-gui` SHALL model secure input via
