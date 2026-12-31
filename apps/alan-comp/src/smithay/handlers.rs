@@ -78,8 +78,8 @@ impl CompositorHandler for SmithayCompState {
         on_commit_buffer_handler::<Self>(surface);
         self.popups.commit(surface);
         self.configure_layer_surface_if_needed(surface);
-        self.reconcile_layer_keyboard_focus();
         self.register_or_update_toplevel_on_commit(surface);
+        self.reconcile_layer_keyboard_focus();
     }
 }
 

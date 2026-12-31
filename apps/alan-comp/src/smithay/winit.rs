@@ -74,7 +74,7 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
     );
 
     let initial_size = winit_backend.window_size();
-    let mut current_scale = winit_backend.scale_factor();
+    let mut host_scale = winit_backend.scale_factor();
     state.register_output(OutputConfig {
         name: WINIT_OUTPUT_NAME.to_string(),
         width: initial_size.w.max(1) as u32,
@@ -82,7 +82,7 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
         refresh_mhz: WINIT_REFRESH_MHZ,
         logical_x: 0,
         logical_y: 0,
-        scale: current_scale as f32,
+        scale: host_scale as f32,
         enabled: true,
         dpms_on: Some(true),
         brightness_percent: Some(100),
@@ -132,7 +132,7 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
             let mut close_requested = false;
             let status = winit_loop.dispatch_new_events(|event| match event {
                 WinitEvent::Resized { size, scale_factor } => {
-                    current_scale = scale_factor;
+                    host_scale = scale_factor;
                     state.register_output(OutputConfig {
                         name: WINIT_OUTPUT_NAME.to_string(),
                         width: size.w.max(1) as u32,
@@ -155,9 +155,14 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
                         );
                     }
                     InputEvent::PointerMotionAbsolute { event } => {
+                        let effective_scale = state
+                            .outputs
+                            .get(WINIT_OUTPUT_NAME)
+                            .map(|o| o.current_scale().fractional_scale().max(0.25))
+                            .unwrap_or(host_scale);
                         let win_size = winit_backend.window_size();
                         let pos = event.position_transformed((win_size.w, win_size.h).into());
-                        let logical = (pos.x / current_scale, pos.y / current_scale).into();
+                        let logical = (pos.x / effective_scale, pos.y / effective_scale).into();
                         state.handle_pointer_motion_absolute(logical, event.time_msec());
                     }
                     InputEvent::PointerButton { event } => {
@@ -194,6 +199,11 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
             state.pending_brightness_changes.clear();
             state.sync_layout_to_wayland();
 
+            let render_scale = state
+                .outputs
+                .get(WINIT_OUTPUT_NAME)
+                .map(|o| o.current_scale().fractional_scale().max(0.25))
+                .unwrap_or(host_scale);
             let size = winit_backend.window_size();
             let damage = Rectangle::from_size(size);
             {
@@ -209,10 +219,10 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
                         renderer,
                         &popup_surface,
                         (
-                            (f64::from(rect.x) * current_scale).round() as i32,
-                            (f64::from(rect.y) * current_scale).round() as i32,
+                            (f64::from(rect.x) * render_scale).round() as i32,
+                            (f64::from(rect.y) * render_scale).round() as i32,
                         ),
-                        current_scale,
+                        render_scale,
                         1.0,
                         Kind::Unspecified,
                     ));
@@ -224,10 +234,10 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
                                 renderer,
                                 layer_surface,
                                 (
-                                    (f64::from(rect.x) * current_scale).round() as i32,
-                                    (f64::from(rect.y) * current_scale).round() as i32,
+                                    (f64::from(rect.x) * render_scale).round() as i32,
+                                    (f64::from(rect.y) * render_scale).round() as i32,
                                 ),
-                                current_scale,
+                                render_scale,
                                 1.0,
                                 Kind::Unspecified,
                             ));
@@ -239,10 +249,10 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
                         renderer,
                         &surface,
                         (
-                            (f64::from(rect.x) * current_scale).round() as i32,
-                            (f64::from(rect.y) * current_scale).round() as i32,
+                            (f64::from(rect.x) * render_scale).round() as i32,
+                            (f64::from(rect.y) * render_scale).round() as i32,
                         ),
-                        current_scale,
+                        render_scale,
                         1.0,
                         Kind::Unspecified,
                     ));
@@ -254,10 +264,10 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
                                 renderer,
                                 layer_surface,
                                 (
-                                    (f64::from(rect.x) * current_scale).round() as i32,
-                                    (f64::from(rect.y) * current_scale).round() as i32,
+                                    (f64::from(rect.x) * render_scale).round() as i32,
+                                    (f64::from(rect.y) * render_scale).round() as i32,
                                 ),
-                                current_scale,
+                                render_scale,
                                 1.0,
                                 Kind::Unspecified,
                             ));
@@ -269,7 +279,7 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
                     renderer.render(&mut framebuffer, size, Transform::Flipped180)
                 {
                     let _ = frame.clear(Color32F::new(0.06, 0.07, 0.09, 1.0), &[damage]);
-                    let _ = draw_render_elements(&mut frame, current_scale, &elements, &[damage]);
+                    let _ = draw_render_elements(&mut frame, render_scale, &elements, &[damage]);
                     let _ = frame.finish();
                 }
             }

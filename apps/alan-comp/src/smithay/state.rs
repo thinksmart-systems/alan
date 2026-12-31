@@ -410,11 +410,16 @@ impl SmithayCompState {
     }
 
     pub(crate) fn apply_focus_window(&mut self, window_id: &str) {
-        let target_surface = self
-            .mapped_toplevels
-            .get(window_id)
-            .map(|tl| tl.wl_surface().clone());
-        self.set_seat_focus(target_surface);
+        if let Some(exclusive_surf) = self.top_exclusive_layer_surface() {
+            self.exclusive_layer_focused = true;
+            self.set_seat_focus(Some(exclusive_surf));
+        } else {
+            let target_surface = self
+                .mapped_toplevels
+                .get(window_id)
+                .map(|tl| tl.wl_surface().clone());
+            self.set_seat_focus(target_surface);
+        }
 
         for (id, toplevel) in &self.mapped_toplevels {
             let active = id == window_id;
