@@ -4,7 +4,6 @@
 
 #![cfg(target_os = "linux")]
 
-use std::io::Read;
 use std::os::unix::io::OwnedFd;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -50,7 +49,9 @@ use smithay::{
     delegate_text_input_manager, delegate_xdg_decoration, delegate_xdg_shell,
 };
 
-use crate::smithay::helpers::{clipboard_mimes_indicate_sensitive, write_fd_with_timeout};
+use crate::smithay::helpers::{
+    clipboard_mimes_indicate_sensitive, read_fd_with_timeout_and_cancel, write_fd_with_timeout,
+};
 use crate::smithay::state::{ClientState, SmithayCompState, TrackedLayerSurface};
 
 /// Fallback compositor client state returned if a Wayland client lacks attached [`ClientState`].
@@ -316,12 +317,17 @@ impl SelectionHandler for SmithayCompState {
         let runtime = self.runtime.clone();
         self.runtime.spawn_blocking(move || {
             let _permit = permit;
-            const MAX_CLIPBOARD_BYTES: u64 = 64 * 1024;
-            let file = std::fs::File::from(read_fd);
-            let mut buf = Vec::new();
-            if file.take(MAX_CLIPBOARD_BYTES).read_to_end(&mut buf).is_ok()
-                && let Ok(text) = String::from_utf8(buf)
-            {
+            const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
+            let cancel_gen = Arc::clone(&selection_gen);
+            let Some(buf) = read_fd_with_timeout_and_cancel(
+                read_fd,
+                MAX_CLIPBOARD_BYTES,
+                Duration::from_secs(2),
+                move || cancel_gen.try_lock().is_ok_and(|g| *g != expected_gen),
+            ) else {
+                return;
+            };
+            if let Ok(text) = String::from_utf8(buf) {
                 runtime.block_on(async {
                     let current = selection_gen.lock().await;
                     if *current == expected_gen {

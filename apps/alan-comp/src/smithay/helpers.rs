@@ -370,6 +370,58 @@ pub(crate) fn apply_sysfs_backlight_percent(percent: u8) -> bool {
     false
 }
 
+/// Read up to `max_bytes` from a non-blocking pipe `OwnedFd` with a strict wall-clock deadline
+/// and cooperative cancellation check so stalled clients never hold permits or block shutdown.
+pub(crate) fn read_fd_with_timeout_and_cancel(
+    fd: std::os::unix::io::OwnedFd,
+    max_bytes: usize,
+    timeout: std::time::Duration,
+    is_cancelled: impl Fn() -> bool,
+) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::os::fd::AsFd;
+    use std::time::{Duration, Instant};
+
+    use smithay::reexports::rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use smithay::reexports::rustix::fs::{OFlags, fcntl_setfl};
+
+    if fcntl_setfl(&fd, OFlags::NONBLOCK).is_err() {
+        return None;
+    }
+    let mut file = std::fs::File::from(fd);
+    let deadline = Instant::now() + timeout;
+    let slice = Duration::from_millis(50);
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+
+    while out.len() < max_bytes {
+        if is_cancelled() {
+            return None;
+        }
+        let max_read = (max_bytes - out.len()).min(chunk.len());
+        match file.read(&mut chunk[..max_read]) {
+            Ok(0) => return Some(out),
+            Ok(n) => out.extend_from_slice(&chunk[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                let rem = deadline.checked_duration_since(Instant::now())?;
+                let wait = rem.min(slice);
+                let ts = Timespec {
+                    tv_sec: wait.as_secs() as i64,
+                    tv_nsec: wait.subsec_nanos() as i64,
+                };
+                let mut fds = [PollFd::new(file.as_fd(), PollFlags::IN)];
+                match poll(&mut fds, Some(&ts)) {
+                    Ok(_) => continue,
+                    Err(_) => return None,
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    Some(out)
+}
+
 /// Write bytes to a non-blocking pipe `OwnedFd` with a strict wall-clock deadline so slow or
 /// stalled Wayland clipboard clients can never block the compositor or leak worker threads.
 pub(crate) fn write_fd_with_timeout(

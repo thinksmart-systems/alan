@@ -24,7 +24,7 @@ use smithay::output::{Mode as OutputMode, Output, PhysicalProperties, Scale, Sub
 use smithay::reexports::calloop::LoopHandle;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::backend::{
-    ClientData, ClientId, DisconnectReason, ObjectId,
+    ClientData, ClientId, DisconnectReason, GlobalId, ObjectId,
 };
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -131,6 +131,8 @@ pub struct SmithayCompState {
 
     /// Registered Smithay outputs keyed by connector name (`HEADLESS-1`, `WINIT-1`, `eDP-1`, ...).
     pub outputs: HashMap<String, Output>,
+    /// Wayland `wl_output` registry global IDs keyed by connector name (removed on disconnect).
+    output_globals: HashMap<String, GlobalId>,
     /// Mapped `xdg_toplevel` surfaces keyed by `/mnt/sys/win/windows/<id>` identifier.
     pub mapped_toplevels: HashMap<String, ToplevelSurface>,
     /// Reverse lookup from `wl_surface` object ID to `/mnt/sys/win` window ID.
@@ -218,6 +220,7 @@ impl SmithayCompState {
             text_input_state,
             output_manager_state,
             outputs: HashMap::new(),
+            output_globals: HashMap::new(),
             mapped_toplevels: HashMap::new(),
             surface_to_window: HashMap::new(),
             layer_surfaces: Vec::new(),
@@ -288,7 +291,8 @@ impl SmithayCompState {
                 Some(location),
             );
             output.set_preferred(mode);
-            let _global = output.create_global::<Self>(&self.display_handle);
+            let global = output.create_global::<Self>(&self.display_handle);
+            self.output_globals.insert(cfg.name.clone(), global);
             self.outputs.insert(cfg.name.clone(), output);
         }
 
@@ -302,6 +306,9 @@ impl SmithayCompState {
     /// remaining connected outputs.
     pub fn remove_output(&mut self, name: &str) {
         self.outputs.remove(name);
+        if let Some(global_id) = self.output_globals.remove(name) {
+            self.display_handle.remove_global::<Self>(global_id);
+        }
         self.pointer_location = self.clamp_pointer_to_outputs(self.pointer_location);
         if let Err(code) = self.runtime.block_on(self.backend.remove_output(name)) {
             tracing::warn!(output = name, %code, "failed to remove output from AlanCompBackend");
