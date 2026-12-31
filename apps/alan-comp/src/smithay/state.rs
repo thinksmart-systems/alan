@@ -435,9 +435,12 @@ impl SmithayCompState {
                 .map(|tl| tl.wl_surface().clone());
             self.set_seat_focus(target_surface);
         }
+        self.sync_toplevel_activated_state(window_id);
+    }
 
+    fn sync_toplevel_activated_state(&self, focused_window_id: &str) {
         for (id, toplevel) in &self.mapped_toplevels {
-            let active = id == window_id;
+            let active = id == focused_window_id;
             toplevel.with_pending_state(|st| {
                 if active {
                     st.states.set(xdg_toplevel::State::Activated);
@@ -929,7 +932,12 @@ impl SmithayCompState {
                 toplevel.send_configure();
                 self.last_configured
                     .insert(window_id.clone(), (rect.width, rect.height, true));
-                self.apply_focus_window(&window_id);
+                self.reconcile_layer_keyboard_focus();
+                if self.focused_layer_surface.is_some() {
+                    self.sync_toplevel_activated_state(&window_id);
+                } else {
+                    self.apply_focus_window(&window_id);
+                }
                 self.last_win_gen = self.runtime.block_on(self.backend.win_generation());
             }
             Err(code) => {
@@ -948,19 +956,24 @@ impl SmithayCompState {
             tracing::debug!(window_id, %code, "window already removed from AlanCompBackend");
         }
 
-        // Reconcile Wayland seat keyboard/data-device focus with the backend's replacement window.
+        // Reconcile Wayland seat keyboard/data-device focus with the backend's replacement window,
+        // preserving active layer-shell focus (`Exclusive` or `OnDemand`).
+        self.reconcile_layer_keyboard_focus();
         let next_focused = self
             .runtime
             .block_on(self.backend.win_status())
             .ok()
             .and_then(|status| status.focused_id);
         match next_focused {
-            Some(next_id) => self.apply_focus_window(&next_id),
+            Some(next_id) => {
+                if self.focused_layer_surface.is_some() {
+                    self.sync_toplevel_activated_state(&next_id);
+                } else {
+                    self.apply_focus_window(&next_id);
+                }
+            }
             None => {
-                if let Some(exclusive_surf) = self.top_exclusive_layer_surface() {
-                    self.focused_layer_surface = Some(exclusive_surf.clone());
-                    self.set_seat_focus(Some(exclusive_surf));
-                } else if self.focused_layer_surface.is_none() {
+                if self.focused_layer_surface.is_none() {
                     self.set_seat_focus(None);
                 }
             }

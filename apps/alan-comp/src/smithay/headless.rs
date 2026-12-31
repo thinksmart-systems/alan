@@ -162,6 +162,11 @@ fn render_headless_frame(
     size: Size<i32, Physical>,
     state: &SmithayCompState,
 ) {
+    let render_scale = state
+        .outputs
+        .get(DEFAULT_HEADLESS_OUTPUT)
+        .map(|o| o.current_scale().fractional_scale().max(0.25))
+        .unwrap_or(1.0);
     let damage = Rectangle::from_size(size);
     let Ok(mut target) = renderer.bind(offscreen) else {
         return;
@@ -175,8 +180,11 @@ fn render_headless_frame(
         elements.extend(render_elements_from_surface_tree(
             renderer,
             &popup_surface,
-            (rect.x, rect.y),
-            1.0,
+            (
+                (f64::from(rect.x) * render_scale).round() as i32,
+                (f64::from(rect.y) * render_scale).round() as i32,
+            ),
+            render_scale,
             1.0,
             Kind::Unspecified,
         ));
@@ -187,8 +195,11 @@ fn render_headless_frame(
                 elements.extend(render_elements_from_surface_tree(
                     renderer,
                     layer_surface,
-                    (rect.x, rect.y),
-                    1.0,
+                    (
+                        (f64::from(rect.x) * render_scale).round() as i32,
+                        (f64::from(rect.y) * render_scale).round() as i32,
+                    ),
+                    render_scale,
                     1.0,
                     Kind::Unspecified,
                 ));
@@ -199,8 +210,11 @@ fn render_headless_frame(
         elements.extend(render_elements_from_surface_tree(
             renderer,
             &surface,
-            (rect.x, rect.y),
-            1.0,
+            (
+                (f64::from(rect.x) * render_scale).round() as i32,
+                (f64::from(rect.y) * render_scale).round() as i32,
+            ),
+            render_scale,
             1.0,
             Kind::Unspecified,
         ));
@@ -211,8 +225,11 @@ fn render_headless_frame(
                 elements.extend(render_elements_from_surface_tree(
                     renderer,
                     layer_surface,
-                    (rect.x, rect.y),
-                    1.0,
+                    (
+                        (f64::from(rect.x) * render_scale).round() as i32,
+                        (f64::from(rect.y) * render_scale).round() as i32,
+                    ),
+                    render_scale,
                     1.0,
                     Kind::Unspecified,
                 ));
@@ -222,7 +239,7 @@ fn render_headless_frame(
 
     if let Ok(mut frame) = renderer.render(&mut target, size, Transform::Normal) {
         let _ = frame.clear(Color32F::new(0.06, 0.07, 0.09, 1.0), &[damage]);
-        let _ = draw_render_elements(&mut frame, 1.0, &elements, &[damage]);
+        let _ = draw_render_elements(&mut frame, render_scale, &elements, &[damage]);
         let _ = frame.finish();
     }
 }
