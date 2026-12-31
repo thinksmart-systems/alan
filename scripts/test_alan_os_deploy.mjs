@@ -1085,16 +1085,48 @@ esac
   assert.equal(JSON.parse(rbDone.stdout).overall, 'PASS');
 });
 
-test('dual-session compositor assembly (--compositor, --local-alan-comp-bin) and start-session.sh prevent socket races and fail closed', (t) => {
+test('dual-session compositor assembly (--compositor, --local-alan-comp-bin) and start-session.sh prevent socket races and fail closed', async (t) => {
   const tmp = makeTmpDir(t, 'alan-os-dual-session-');
   const binSrc = path.join(tmp, 'bins');
   fs.mkdirSync(binSrc, { recursive: true });
   const fakeAlan = makeFakeBin(binSrc, 'alan', '#!/usr/bin/env bash\necho alan\n');
   const fakeGui = makeFakeBin(binSrc, 'alan-gui', '#!/usr/bin/env bash\necho alan-gui\n');
+  const bootstrapMarker = path.join(tmp, 'bootstrapped.marker');
+  const fakeCompScript = path.join(binSrc, 'fake-alan-comp.mjs');
+  fs.writeFileSync(
+    fakeCompScript,
+    `import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+const marker = process.env.TEST_BOOTSTRAP_MARKER || '';
+const args = process.argv.slice(2).join(' ');
+console.log(\`COMP_ARGS=\${args}|DESK=\${process.env.XDG_CURRENT_DESKTOP || ''}|TYPE=\${process.env.XDG_SESSION_TYPE || ''}|NIRI=\${process.env.NIRI_SOCKET || ''}|SYSFS=\${process.env.ALAN_SYSFS_DIR || ''}|CRED=\${process.env.ALAN_CREDENTIAL_BACKEND || ''}\`);
+const servers = [];
+const listen = (p) => new Promise((res, rej) => {
+  const s = net.createServer();
+  s.once('error', rej);
+  s.listen(p, () => { servers.push(s); res(); });
+});
+await listen(path.join(process.env.ALAN_SYSFS_DIR, 'sys-win.sock'));
+await listen(path.join(process.env.ALAN_SYSFS_DIR, 'sys-security.sock'));
+await listen(path.join(process.env.XDG_RUNTIME_DIR, 'wayland-1'));
+const deadline = Date.now() + 5000;
+while (marker && !fs.existsSync(marker) && Date.now() < deadline) {
+  await new Promise((r) => setTimeout(r, 25));
+}
+for (const s of servers) s.close();
+process.exit(0);
+`,
+  );
   const fakeComp = makeFakeBin(
     binSrc,
     'alan-comp',
-    `#!/usr/bin/env bash\nset -euo pipefail\nprintf 'COMP_ARGS=%s|DESK=%s|TYPE=%s|NIRI=%s|SYSFS=%s|CRED=%s\\n' "$*" "\${XDG_CURRENT_DESKTOP:-}" "\${XDG_SESSION_TYPE:-}" "\${NIRI_SOCKET:-}" "\${ALAN_SYSFS_DIR:-}" "\${ALAN_CREDENTIAL_BACKEND:-}"\n`,
+    `#!/usr/bin/env bash\nset -euo pipefail\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeCompScript)} "$@"\n`,
+  );
+  const failingComp = makeFakeBin(
+    binSrc,
+    'alan-comp-fail',
+    '#!/usr/bin/env bash\necho "drm backend unavailable" >&2\nexit 42\n',
   );
   const fakeNiri = makeFakeBin(
     binSrc,
@@ -1170,8 +1202,11 @@ test('dual-session compositor assembly (--compositor, --local-alan-comp-bin) and
   assert.equal(dryComp.status, 0, dryComp.stdout + dryComp.stderr);
   assertMatches(dryComp.stdout, [
     /systemctl --user stop alan-sys-compositor\.service/,
-    /unset-environment NIRI_SOCKET/,
+    /unset-environment NIRI_SOCKET WAYLAND_DISPLAY/,
     /--privileged-shell --config \/etc\/alan-os\/alan-comp\.toml/,
+    /import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE GDK_BACKEND ALAN_SYSFS_DIR/,
+    /dbus-update-activation-environment --systemd WAYLAND_DISPLAY/,
+    /systemctl --user start --no-block alan-sys-host\.service alan-host\.service alan-gui\.service/,
   ]);
 
   // 3c. Live niri session wraps with credential env and passes /etc/alan-os/niri/config.kdl
@@ -1180,30 +1215,108 @@ test('dual-session compositor assembly (--compositor, --local-alan-comp-bin) and
   assert.equal(liveNiri.status, 0, liveNiri.stdout + liveNiri.stderr);
   assert.equal(liveNiri.stdout.trim(), `NIRI_ARGS=--config ${niriConfig}|DESK=AlanOS:niri|TYPE=wayland|CRED=systemd-creds`);
 
-  // 3d. Live alan-comp stops stale niri adapter, unsets NIRI_SOCKET, creates 0700 runtime sysfs dir, and execs alan-comp
+  // 3d. Live alan-comp stops stale niri adapter, ignores pre-existing wayland-0, detects new wayland-1 + sysfs sockets,
+  // exports session env to systemd --user + D-Bus, and starts desktop services (never alan-sys-compositor.service)
   const systemctlLog = path.join(tmp, 'systemctl.log');
-  const fakeSystemctl = makeFakeBin(binSrc, 'systemctl', `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >>${JSON.stringify(systemctlLog)}\nexit 0\n`);
-  const runtimeDir = path.join(tmp, 'xdg-runtime');
-  fs.mkdirSync(runtimeDir, { mode: 0o700 });
+  const dbusLog = path.join(tmp, 'dbus.log');
+  const fakeSystemctl = makeFakeBin(
+    binSrc,
+    'systemctl',
+    `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s|WD=%s|DESK=%s|TYPE=%s|GDK=%s|SYSFS=%s|NIRI=%s\\n' "$*" "\${WAYLAND_DISPLAY:-}" "\${XDG_CURRENT_DESKTOP:-}" "\${XDG_SESSION_TYPE:-}" "\${GDK_BACKEND:-}" "\${ALAN_SYSFS_DIR:-}" "\${NIRI_SOCKET:-}" >>${JSON.stringify(systemctlLog)}
+if [[ "\${1:-}" == "--user" && "\${2:-}" == "start" ]]; then
+  : >${JSON.stringify(bootstrapMarker)}
+fi
+exit 0
+`,
+  );
+  const fakeDbusUpdate = makeFakeBin(
+    binSrc,
+    'dbus-update-activation-environment',
+    `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s|WD=%s|DESK=%s|TYPE=%s|GDK=%s|SYSFS=%s|NIRI=%s\\n' "$*" "\${WAYLAND_DISPLAY:-}" "\${XDG_CURRENT_DESKTOP:-}" "\${XDG_SESSION_TYPE:-}" "\${GDK_BACKEND:-}" "\${ALAN_SYSFS_DIR:-}" "\${NIRI_SOCKET:-}" >>${JSON.stringify(dbusLog)}
+exit 0
+`,
+  );
+  const runtimeDir = fs.mkdtempSync(path.join('/tmp', 'alan-comp-rt-'));
+  fs.chmodSync(runtimeDir, 0o700);
+  t.after(() => fs.rmSync(runtimeDir, { recursive: true, force: true }));
+  const staleWayland = await new Promise((res, rej) => {
+    const s = net.createServer();
+    s.once('error', rej);
+    s.listen(path.join(runtimeDir, 'wayland-0'), () => res(s));
+  });
+  t.after(() => staleWayland.close());
+
   const compConfig = path.join(deployDir, 'rootfs/etc/alan-os/alan-comp.toml');
+  const expectedSysfs = path.join(runtimeDir, 'alan/sys');
   const liveComp = runBash(
     startSessionScript,
-    ['--alan-comp-bin', fakeComp, '--alan-comp-config', compConfig, '--with-cred-bin', testWithCred, '--systemctl-bin', fakeSystemctl, 'alan-comp'],
-    { XDG_RUNTIME_DIR: runtimeDir, NIRI_SOCKET: '/tmp/stale-niri.sock', ALAN_SYSFS_DIR: '' },
+    [
+      '--alan-comp-bin', fakeComp, '--alan-comp-config', compConfig,
+      '--with-cred-bin', testWithCred, '--systemctl-bin', fakeSystemctl,
+      '--dbus-update-bin', fakeDbusUpdate, '--ready-timeout-ms', '5000', '--ready-interval-ms', '25',
+      'alan-comp',
+    ],
+    {
+      XDG_RUNTIME_DIR: runtimeDir,
+      NIRI_SOCKET: '/tmp/stale-niri.sock',
+      WAYLAND_DISPLAY: '',
+      ALAN_SYSFS_DIR: '',
+      TEST_BOOTSTRAP_MARKER: bootstrapMarker,
+    },
   );
   assert.equal(liveComp.status, 0, liveComp.stdout + liveComp.stderr);
-  assert.deepEqual(fs.readFileSync(systemctlLog, 'utf8').trim().split(/\r?\n/), [
-    '--user stop alan-sys-compositor.service',
-    '--user unset-environment NIRI_SOCKET',
-  ]);
   assert.equal(modeOf(path.join(runtimeDir, 'alan')), 0o700);
-  assert.equal(modeOf(path.join(runtimeDir, 'alan/sys')), 0o700);
+  assert.equal(modeOf(expectedSysfs), 0o700);
   assert.equal(
     liveComp.stdout.trim(),
-    `COMP_ARGS=--privileged-shell --config ${compConfig}|DESK=AlanOS:alan-comp|TYPE=wayland|NIRI=|SYSFS=${path.join(runtimeDir, 'alan/sys')}|CRED=systemd-creds`,
+    `COMP_ARGS=--privileged-shell --config ${compConfig}|DESK=AlanOS:alan-comp|TYPE=wayland|NIRI=|SYSFS=${expectedSysfs}|CRED=systemd-creds`,
+  );
+  const expectedEnvSuffix = `WD=wayland-1|DESK=AlanOS:alan-comp|TYPE=wayland|GDK=wayland|SYSFS=${expectedSysfs}|NIRI=`;
+  const sysctlLines = fs.readFileSync(systemctlLog, 'utf8').trim().split(/\r?\n/);
+  assert.equal(sysctlLines.length, 4, sysctlLines.join('\n'));
+  assert.match(sysctlLines[0], /^--user stop alan-sys-compositor\.service\|/);
+  assert.match(sysctlLines[1], /^--user unset-environment NIRI_SOCKET WAYLAND_DISPLAY\|/);
+  assert.equal(
+    sysctlLines[2],
+    `--user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE GDK_BACKEND ALAN_SYSFS_DIR|${expectedEnvSuffix}`,
+  );
+  assert.equal(
+    sysctlLines[3],
+    `--user start --no-block alan-sys-host.service alan-host.service alan-gui.service|${expectedEnvSuffix}`,
+  );
+  assert.doesNotMatch(sysctlLines[3], /alan-sys-compositor\.service/);
+  assert.equal(
+    fs.readFileSync(dbusLog, 'utf8').trim(),
+    `--systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE GDK_BACKEND ALAN_SYSFS_DIR|${expectedEnvSuffix}`,
   );
 
-  // 3e. Symlinked $XDG_RUNTIME_DIR/alan/sys fails closed
+  // 3e. Early-exiting alan-comp returns its exact exit code promptly without importing env or starting desktop units
+  fs.rmSync(systemctlLog, { force: true });
+  fs.rmSync(dbusLog, { force: true });
+  const failStartMs = Date.now();
+  const failComp = runBash(
+    startSessionScript,
+    [
+      '--alan-comp-bin', failingComp, '--alan-comp-config', compConfig,
+      '--with-cred-bin', testWithCred, '--systemctl-bin', fakeSystemctl,
+      '--dbus-update-bin', fakeDbusUpdate, '--ready-timeout-ms', '5000', '--ready-interval-ms', '25',
+      'alan-comp',
+    ],
+    { XDG_RUNTIME_DIR: runtimeDir, NIRI_SOCKET: '/tmp/stale-niri.sock', WAYLAND_DISPLAY: '', ALAN_SYSFS_DIR: '' },
+  );
+  assert.equal(failComp.status, 42);
+  assert.ok(Date.now() - failStartMs < 3000, 'early-failing alan-comp must not wait for readiness timeout');
+  const failSysctlLines = fs.readFileSync(systemctlLog, 'utf8').trim().split(/\r?\n/);
+  assert.equal(failSysctlLines.length, 2, failSysctlLines.join('\n'));
+  assert.match(failSysctlLines[0], /^--user stop alan-sys-compositor\.service\|/);
+  assert.match(failSysctlLines[1], /^--user unset-environment NIRI_SOCKET WAYLAND_DISPLAY\|/);
+  assert.equal(fs.existsSync(dbusLog), false);
+
+  // 3f. Symlinked $XDG_RUNTIME_DIR/alan/sys fails closed
   const symRuntimeDir = path.join(tmp, 'sym-runtime');
   fs.mkdirSync(path.join(symRuntimeDir, 'alan'), { recursive: true, mode: 0o700 });
   fs.symlinkSync(tmp, path.join(symRuntimeDir, 'alan/sys'));

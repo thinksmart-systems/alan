@@ -71,12 +71,20 @@ podman build -f deploy/alan-os/Containerfile \
   is gated on `ConditionEnvironment=NIRI_SOCKET` and is NOT globally enabled in
   `graphical-session.target.wants/` (nor pulled by `Wants=` from `alan-host.service`
   or `alan-gui.service`). On `AlanOS (alan-comp)` login, `start-session.sh alan-comp`
-  stops any lingering `alan-sys-compositor.service`, unsets `NIRI_SOCKET`, ensures
-  `0700` `$XDG_RUNTIME_DIR/alan/sys`, and execs `/usr/bin/alan-comp --privileged-shell --config /etc/alan-os/alan-comp.toml`
+  stops any lingering `alan-sys-compositor.service`, unsets `NIRI_SOCKET` and
+  `WAYLAND_DISPLAY` in `systemd --user`, ensures `0700` `$XDG_RUNTIME_DIR/alan/sys`,
+  and supervises `/usr/bin/alan-comp --privileged-shell --config /etc/alan-os/alan-comp.toml`
   (falling back to `/usr/local/bin/alan-comp` for local dev builds, and failing
-  closed with a clear message if `alan-comp` is not yet installed).
-  `alan-sys-host.service`, `alan-host.service`, and `alan-gui.service` remain
-  100% identical across both compositors.
+  closed with a clear message if `alan-comp` is not yet installed). Once
+  `sys-win.sock`, `sys-security.sock`, and `alan-comp`'s Wayland socket bind,
+  `start-session.sh` imports `WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP`,
+  `XDG_SESSION_TYPE`, `GDK_BACKEND`, and `ALAN_SYSFS_DIR` into `systemd --user`
+  (and D-Bus activation when present) and starts `alan-sys-host.service`,
+  `alan-host.service`, and `alan-gui.service` (never `alan-sys-compositor.service`).
+  If `alan-comp` exits early, no user units are started and `start-session.sh`
+  returns `alan-comp`'s exact exit code. `alan-sys-host.service`,
+  `alan-host.service`, and `alan-gui.service` remain 100% identical across both
+  compositors.
 - **Bundling `alan-comp`**: pass `--local-alan-comp-bin /path/to/alan-comp` to
   `assemble-alan-os.sh` (or place an executable binary at `deploy/alan-os/bin/alan-comp`
   before `podman build`) to install immutable `/usr/bin/alan-comp`.
