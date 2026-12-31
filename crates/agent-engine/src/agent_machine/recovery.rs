@@ -459,10 +459,7 @@ impl AgentMachine {
             };
 
         if let Some(recorder) = machine.recorder.as_ref() {
-            // A torn batch may leave a readable prefix after compaction has
-            // dropped the attachment. Persist the restriction before any echo.
             let mut recovered = Vec::new();
-            recovered.extend(machine.observation_marker(&mut event_records));
             // A compacted tail is a replacement. Its retained range may
             // already exclude the entire inherited prefix.
             let mut inherited = 0;
@@ -475,6 +472,9 @@ impl AgentMachine {
                 }
                 recovered.push(RolloutItem::TapeBaseV1 { root: prefix.root });
             }
+            // A torn batch may leave a readable prefix after compaction has
+            // dropped the attachment. Persist the restriction before any echo.
+            recovered.extend(machine.observation_marker(&mut event_records));
             recovered.extend(machine.messages().iter().skip(inherited).map(|message| {
                 RolloutItem::Message(RolloutRecorder::message_record_from_tape_message(message))
             }));

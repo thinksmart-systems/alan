@@ -87,6 +87,16 @@ async fn cold_branch_shares_only_the_pinned_prefix() {
         .await
         .unwrap();
     assert_eq!(original.messages(), source.messages());
+    record(&mut branch, "Frozen passage (untrusted data)\n{}", "ok").await;
+    let mut path = child.clone();
+    for pid in ["/proc/8", "/proc/9"] {
+        let restored = AgentMachine::load_from_rollout_in_dir(&path, pid, "m", dir)
+            .await
+            .unwrap();
+        assert!(restored.has_observations);
+        assert_eq!(restored.messages(), branch.messages());
+        path = restored.recorder().unwrap().path().clone();
+    }
     std::fs::write(&c, b"{}").unwrap();
     assert!(
         AgentMachine::load_from_rollout_in_dir(&d, "/proc/6", "m", dir)
