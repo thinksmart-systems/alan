@@ -11,8 +11,6 @@
 //! [`CompositorCommandReceiver::try_recv`] and [`CompositorCommandReceiver::recv`], guaranteeing
 //! fail-closed revocation is never dropped even when the regular queue is completely full.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use alan_ap::ErrorCode;
 use tokio::sync::{mpsc, watch};
 
@@ -51,7 +49,6 @@ pub enum CompositorCommand {
 pub(crate) struct CompositorCommandSender {
     tx: mpsc::Sender<CompositorCommand>,
     emergency_tx: watch::Sender<u64>,
-    emergency_gen: AtomicU64,
 }
 
 impl CompositorCommandSender {
@@ -60,11 +57,7 @@ impl CompositorCommandSender {
         let (tx, rx) = mpsc::channel(capacity.max(1));
         let (emergency_tx, emergency_rx) = watch::channel(0u64);
         (
-            Self {
-                tx,
-                emergency_tx,
-                emergency_gen: AtomicU64::new(0),
-            },
+            Self { tx, emergency_tx },
             CompositorCommandReceiver {
                 rx,
                 emergency_rx,
@@ -84,13 +77,20 @@ impl CompositorCommandSender {
 
     /// Deliver a coalescing emergency revocation signal without competing for regular queue slots.
     ///
-    /// Returns `Err(ErrorCode::Io)` only if the [`CompositorCommandReceiver`] has been dropped.
+    /// Uses [`watch::Sender::send_modify`] so concurrent revocations increment the generation
+    /// strictly monotonically under the watch channel lock. Returns `Err(ErrorCode::Io)` only if
+    /// the [`CompositorCommandReceiver`] has been dropped.
     pub(crate) fn send_emergency_revoke(&self) -> Result<(), ErrorCode> {
-        let next_gen = self
-            .emergency_gen
-            .fetch_add(1, Ordering::AcqRel)
-            .saturating_add(1);
-        self.emergency_tx.send(next_gen).map_err(|_| ErrorCode::Io)
+        if self.emergency_tx.is_closed() {
+            return Err(ErrorCode::Io);
+        }
+        self.emergency_tx.send_modify(|g| {
+            *g = g.saturating_add(1);
+        });
+        if self.emergency_tx.is_closed() {
+            return Err(ErrorCode::Io);
+        }
+        Ok(())
     }
 }
 
