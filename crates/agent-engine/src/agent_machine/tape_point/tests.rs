@@ -22,14 +22,13 @@ async fn cold_branch_shares_only_the_pinned_prefix() {
     let mut source = AgentMachine::new_with_recorder_in_dir("/proc/1", "m", dir)
         .await
         .unwrap();
-    let items = vec![crate::tape::ContextItem {
-        id: "ref".into(),
-        kind: "test".into(),
-        title: "note".into(),
-        content: "context-at-C".into(),
-        fingerprint: "v1".into(),
-    }];
-    source.apply_context_items_for_test(items.clone());
+    source.apply_context_items_for_test(vec![crate::tape::ContextItem::new(
+        "ref",
+        "test",
+        "note",
+        "context-at-C",
+    )]);
+    let items = source.context_items().to_vec();
     source.record_turn_context_if_changed(
         "m",
         None,
@@ -41,12 +40,20 @@ async fn cold_branch_shares_only_the_pinned_prefix() {
         &source.last_context_delta().clone(),
     );
     record(&mut source, "A", "B").await;
-    let file = record(&mut source, "C", "at-C").await;
+    let file = record(&mut source, "C", "answer-only-C").await;
+    let text = std::fs::read_to_string(&file).unwrap();
+    let stale = text.replace(&items[0].fingerprint, "stale");
+    assert_ne!(text, stale);
+    assert!(point::seal(dir, stale.as_bytes(), None).is_err());
     let c = seal(&file, None);
     let expected = source.messages().to_vec();
     record(&mut source, "D", "only-at-F").await;
     let f = seal(&file, c.file_stem().unwrap().to_str());
-    assert!(!std::fs::read_to_string(&f).unwrap().contains("at-C"));
+    assert!(
+        !std::fs::read_to_string(&f)
+            .unwrap()
+            .contains("answer-only-C")
+    );
     std::fs::remove_file(file).unwrap();
     let mut branch = AgentMachine::load_from_rollout_in_dir(&c, "/proc/2", "m", dir)
         .await
@@ -60,9 +67,13 @@ async fn cold_branch_shares_only_the_pinned_prefix() {
     let bytes = std::fs::read_to_string(&child).unwrap();
     assert!(bytes.contains("tape_base_v1"));
     assert!(!bytes.contains("context-at-C"));
-    assert!(!bytes.contains("at-C") && !bytes.contains("only-at-F"));
+    assert!(!bytes.contains("answer-only-C") && !bytes.contains("only-at-F"));
     let d = seal(&child, None);
-    assert!(!std::fs::read_to_string(&d).unwrap().contains("at-C"));
+    assert!(
+        !std::fs::read_to_string(&d)
+            .unwrap()
+            .contains("answer-only-C")
+    );
     let resumed = AgentMachine::load_from_rollout_in_dir(&child, "/proc/3", "m", dir)
         .await
         .unwrap();
