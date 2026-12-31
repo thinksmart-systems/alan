@@ -135,8 +135,8 @@ publication of callable connection trees. Platform credential adapters own
 secrets and native login, returning only opaque credential references.
 _Avoid_: Host connection registry, Inline provider credentials
 
-**Agent Machine** — Tape and transition-local state for one Agent Process. It
-is surfaced through `/agent/<pid>/machine`.
+**Agent Machine** — Working Tape and transition-local state hosted by a
+replaceable Agent Process. It is surfaced through `/agent/<pid>/machine`.
 
 **Tape** — Ordered messages, context items, Tool records, and compaction state
 consumed by the transition function.
@@ -149,7 +149,12 @@ shipped, while general mixed transitions remain unfinished.
 **Yield** — A transition pause that exposes a pending request through AgentFS.
 
 **Checkpoint** — Durable Agent Machine evidence tied to a tape root and
-execution record.
+execution record. A recoverable Tape checkpoint pins a verified prefix.
+A view root or confirmation alone cannot establish that boundary.
+
+**Fork** — Independent continuation from a committed Agent Tape boundary
+under new execution authority (ADR-0078). The legacy Workstream fork command
+creates work from a quoted result.
 
 **Rollout** — Append-only durable execution evidence. A rollout has its own
 identifier and records the Process path that produced it.
