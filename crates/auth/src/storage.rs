@@ -648,6 +648,10 @@ impl AuthStorage {
         Ok(path)
     }
 
+    pub(crate) fn resolve_root_dir_path(&self) -> io::Result<PathBuf> {
+        self.resolve_root_dir()
+    }
+
     fn resolve_root_dir(&self) -> io::Result<PathBuf> {
         match fs::canonicalize(&self.root_dir) {
             Ok(path) => Ok(path),

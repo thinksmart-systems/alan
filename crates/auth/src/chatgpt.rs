@@ -8,13 +8,18 @@ use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 
+mod audit;
 mod browser;
 mod refresh;
 mod session;
 
+pub use audit::{
+    AUTH_REFRESH_AUDIT_FILE_NAME, ChatgptRefreshAuditEntry, read_latest_chatgpt_refresh_audit,
+};
 pub use browser::{
     BrowserLoginCompletion, BrowserLoginOptions, PendingBrowserLogin, parse_manual_browser_callback,
 };
+pub use refresh::wait_for_in_flight_chatgpt_refreshes;
 pub use session::new_chatgpt_session_id;
 
 use refresh::RefreshMode;
@@ -563,3 +568,6 @@ mod concurrency_tests;
 
 #[cfg(test)]
 mod refresh_tests;
+
+#[cfg(test)]
+mod drain_audit_tests;
