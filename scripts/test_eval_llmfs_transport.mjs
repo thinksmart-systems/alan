@@ -484,11 +484,14 @@ test('ALAN_EVAL_ACCOUNT resolves llmfs transport, meters spend fail-closed, and 
   assert.equal(chatgptCfg.model, 'gpt-6.3-astra');
   assert.deepEqual(chatgptCfg.pricing, { input: 2.5, output: 15 });
 
-  // vertex-main defaults to flagship gemini-4-neon with built-in pricing and honors ALAN_AP_SOCKET
+  // vertex-main defaults to flagship gemini-4-neon with built-in pricing, honors ALAN_AP_SOCKET,
+  // and takes precedence over ambient generic OPENAI_API_KEY / OPENROUTER_API_KEY.
   const vertexCfg = resolveProviderConfig({
     ALAN_EVAL_ACCOUNT: 'vertex-main',
     ALAN_EVAL_REASONING_EFFORT: 'medium',
     ALAN_AP_SOCKET: '/tmp/workstation-ap.sock',
+    OPENAI_API_KEY: 'sk-ambient-openai',
+    OPENROUTER_API_KEY: 'sk-ambient-openrouter',
   });
   assert.equal(vertexCfg.provider, 'alan-llmfs');
   assert.equal(vertexCfg.transport, 'llmfs');

@@ -1026,6 +1026,9 @@ test('GitHub App push auth: env loading, remote parsing, RS256 JWT, token mintin
   assert.equal(fromEnvOverride.appId, '67890');
   assert.equal(fromEnvOverride.installationId, '999');
   assert.equal(loadMergeQueueAppConfig({ HOME: dir, MERGE_QUEUE_APP_AUTH: '0' }), null);
+  assert.equal(loadMergeQueueAppConfig({ HOME: dir, MERGE_QUEUE_ENV_FILE: '' }), null);
+  assert.equal(loadMergeQueueAppConfig({ HOME: dir, MERGE_QUEUE_APP_ENV_FILE: '' }), null);
+  assert.equal(loadMergeQueueAppConfig({ HOME: dir, MERGE_QUEUE_APP_ENV_FILE: envFile }).appId, '12345');
   assert.equal(loadMergeQueueAppConfig({}, { envFile: null }), null);
 
   assert.throws(
@@ -1311,8 +1314,14 @@ test('GitHub App push auth: env loading, remote parsing, RS256 JWT, token mintin
     env: {
       ...CLEAN_ENV,
       HOME: dir,
-      // Point HTTPS proxy to a closed loopback port so git fails immediately without external network access.
+      // Point HTTPS proxy to a closed loopback port (and clear NO_PROXY/ALL_PROXY) so git fails
+      // immediately offline without external network access.
       HTTPS_PROXY: 'http://127.0.0.1:1',
+      https_proxy: 'http://127.0.0.1:1',
+      ALL_PROXY: '',
+      all_proxy: '',
+      NO_PROXY: '',
+      no_proxy: '',
     },
     mintTokenSync: (params) => {
       seenMintParams.push(params);

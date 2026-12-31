@@ -268,26 +268,6 @@ export function resolveProviderConfig(env = process.env) {
       pricing: resolveModelPricing(model, env),
     };
   }
-  if (env.OPENROUTER_API_KEY?.trim()) {
-    const model = explicitModel ?? DEFAULT_HARNESS_MODEL;
-    return {
-      provider: 'openrouter',
-      apiKey: env.OPENROUTER_API_KEY.trim(),
-      apiUrl: explicitUrl ?? 'https://openrouter.ai/api/v1/chat/completions',
-      model,
-      pricing: resolveModelPricing(model, env),
-    };
-  }
-  if (env.OPENAI_API_KEY?.trim()) {
-    const model = explicitModel ?? 'gpt-5.4';
-    return {
-      provider: 'openai',
-      apiKey: env.OPENAI_API_KEY.trim(),
-      apiUrl: explicitUrl ?? 'https://api.openai.com/v1/chat/completions',
-      model,
-      pricing: resolveModelPricing(model, env),
-    };
-  }
   if (env.ALAN_EVAL_ACCOUNT?.trim()) {
     const account = env.ALAN_EVAL_ACCOUNT.trim();
     const model =
@@ -305,6 +285,26 @@ export function resolveProviderConfig(env = process.env) {
       reasoningEffort: env.ALAN_EVAL_REASONING_EFFORT?.trim() || null,
       apiKey: 'alan-llmfs-host',
       apiUrl: null,
+      model,
+      pricing: resolveModelPricing(model, env),
+    };
+  }
+  if (env.OPENROUTER_API_KEY?.trim()) {
+    const model = explicitModel ?? DEFAULT_HARNESS_MODEL;
+    return {
+      provider: 'openrouter',
+      apiKey: env.OPENROUTER_API_KEY.trim(),
+      apiUrl: explicitUrl ?? 'https://openrouter.ai/api/v1/chat/completions',
+      model,
+      pricing: resolveModelPricing(model, env),
+    };
+  }
+  if (env.OPENAI_API_KEY?.trim()) {
+    const model = explicitModel ?? 'gpt-5.4';
+    return {
+      provider: 'openai',
+      apiKey: env.OPENAI_API_KEY.trim(),
+      apiUrl: explicitUrl ?? 'https://api.openai.com/v1/chat/completions',
       model,
       pricing: resolveModelPricing(model, env),
     };

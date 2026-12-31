@@ -272,11 +272,22 @@ export function loadMergeQueueAppConfig(env = process.env, options = {}) {
   const homeDir = options.homeDir ?? (env?.HOME?.trim() || os.homedir());
   let envFilePath = null;
   if (options.envFile !== null) {
-    envFilePath =
-      options.envFile ??
-      (env?.MERGE_QUEUE_ENV_FILE?.trim()
-        ? path.resolve(expandLeadingTilde(env.MERGE_QUEUE_ENV_FILE.trim(), homeDir))
-        : path.join(homeDir, DEFAULT_MERGE_QUEUE_ENV_RELPATH));
+    if (options.envFile !== undefined) {
+      envFilePath = options.envFile;
+    } else {
+      const hasEnvFileKey =
+        env != null &&
+        (Object.hasOwn(env, 'MERGE_QUEUE_ENV_FILE') || Object.hasOwn(env, 'MERGE_QUEUE_APP_ENV_FILE'));
+      if (hasEnvFileKey) {
+        const rawEnvFile = Object.hasOwn(env, 'MERGE_QUEUE_ENV_FILE')
+          ? env.MERGE_QUEUE_ENV_FILE
+          : env.MERGE_QUEUE_APP_ENV_FILE;
+        const trimmed = typeof rawEnvFile === 'string' ? rawEnvFile.trim() : '';
+        envFilePath = trimmed ? path.resolve(expandLeadingTilde(trimmed, homeDir)) : null;
+      } else {
+        envFilePath = path.join(homeDir, DEFAULT_MERGE_QUEUE_ENV_RELPATH);
+      }
+    }
   }
 
   let fileVars = {};
@@ -619,6 +630,8 @@ export function pushLinearFastForwardWithAuth({
           'credential.helper=',
           '-c',
           'http.extraheader=',
+          '-c',
+          `http.https://${ghRemote.host}/.extraheader=`,
           'push',
           ghRemote.httpsUrl,
           `${candidateSha}:refs/heads/${mainBranch}`,
