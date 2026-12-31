@@ -1,0 +1,43 @@
+# cargo-deny configuration for standalone `apps/alan-comp` workspace.
+# Mirrors root `deny.toml` licenses/bans/sources rules while keeping Smithay 0.7.1
+# upstream-unmaintained transitive ignores scoped strictly to `apps/alan-comp`.
+
+[graph]
+all-features = false
+no-default-features = false
+
+[advisories]
+version = 2
+ignore = [
+    # Existing workspace/transitive unmaintained crates tracked for future migration;
+    # keep all security vulnerabilities and any newly introduced unmaintained deps denied.
+    { id = "RUSTSEC-2026-0543", reason = "chrono workspace-wide dependency; migration to jiff/time tracked separately" },
+    { id = "RUSTSEC-2026-0196", reason = "cgmath 0.18.0 transitive via smithay 0.7.1; awaiting upstream smithay migration" },
+    { id = "RUSTSEC-2024-0436", reason = "paste 1.0.15 transitive via pixman 0.2.1 <- smithay 0.7.1; awaiting upstream pixman migration" },
+]
+
+[licenses]
+version = 2
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unlicense",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

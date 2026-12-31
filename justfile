@@ -102,7 +102,7 @@ merge-queue *args:
 deny:
     cargo deny check
     cargo deny --manifest-path apps/alan-gui/Cargo.toml check
-    cargo deny --manifest-path apps/alan-comp/Cargo.toml --config deny.toml check
+    cargo deny --manifest-path apps/alan-comp/Cargo.toml --config apps/alan-comp/deny.toml check
     cargo deny --manifest-path apps/alan-ios/Cargo.toml --config scripts/alan-ios-deny.toml check
 
 # Run Quint formal specification typecheck, trace tests, and bounded invariant simulation (parallel)

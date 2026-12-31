@@ -1,16 +1,23 @@
 //! `alan-comp` CLI entrypoint (ADR-0076, Step 3).
 //!
 //! Exports `/srv/sys-{win,security,input,clipboard,display}` over `0700`/`0600` Unix-socket `aP`
-//! directly from the in-process [`AlanCompBackend`]. Supports `--backend headless` cross-platform;
-//! Linux Smithay `winit`/`drm` backends fail closed cleanly until Slice 8.
+//! directly from the in-process [`AlanCompBackend`]. On Linux, runs the native Smithay Wayland
+//! compositor (`headless`/Pixman, `winit`/GLES, or `drm`/KMS + `libinput` + `libseat`); on
+//! non-Linux hosts, `--backend headless` serves virtual `/mnt/sys/*` while `winit`/`drm` fail
+//! closed cleanly.
 
 use std::io::Write;
 use std::path::PathBuf;
+#[cfg(not(target_os = "linux"))]
 use std::sync::Arc;
 
-use alan_comp::{AlanCompBackend, AlanCompConfig};
+#[cfg(not(target_os = "linux"))]
+use alan_comp::AlanCompBackend;
+use alan_comp::AlanCompConfig;
 use alan_sysfs::SysMountPolicy;
-use anyhow::{Context, Result, bail};
+#[cfg(not(target_os = "linux"))]
+use anyhow::bail;
+use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
 
 /// Environment variable overriding the sysfs Unix socket directory.
@@ -19,11 +26,11 @@ const ENV_SYSFS_DIR: &str = "ALAN_SYSFS_DIR";
 /// Compositor backend mode for `alan-comp`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CompositorBackendKind {
-    /// Virtual in-process output (`HEADLESS-1`, 1920x1080@60Hz) serving `/mnt/sys/*`.
+    /// Virtual output (`HEADLESS-1`, 1920x1080@60Hz) serving `/mnt/sys/*` (and Wayland/Pixman on Linux).
     Headless,
-    /// Nested windowed Wayland compositor via Smithay `winit` (Linux, Slice 8).
+    /// Nested windowed Wayland compositor via Smithay `winit` (Linux).
     Winit,
-    /// Native Linux KMS/DRM + libseat + libinput compositor via Smithay (Linux, Slice 8).
+    /// Native Linux KMS/DRM + `libseat` + `libinput` compositor via Smithay (Linux).
     Drm,
 }
 
@@ -40,6 +47,9 @@ struct CliArgs {
     /// Directory where `sys-{win,security,input,clipboard,display}.sock` are bound (`0700`).
     #[arg(long = "socket-dir")]
     socket_dir: Option<PathBuf>,
+    /// Explicit Wayland listening socket name inside `$XDG_RUNTIME_DIR` (Linux only; auto `wayland-N` when omitted).
+    #[arg(long = "wayland-socket")]
+    wayland_socket: Option<String>,
     /// Explicit TOML configuration file overriding layered `/etc/alan-os` + `~/.config/alan-os`.
     #[arg(long = "config")]
     config: Option<PathBuf>,
@@ -93,17 +103,24 @@ async fn main() -> Result<()> {
     init_tracing();
 
     let config = AlanCompConfig::load(args.config.as_deref())?;
-    match args.backend {
-        CompositorBackendKind::Headless => run_headless(args, config).await,
-        CompositorBackendKind::Winit => {
-            bail!(
-                "alan-comp --backend winit requires the Linux Smithay backend (landing in Slice 8); use --backend headless for virtual /mnt/sys/* operation"
-            );
-        }
-        CompositorBackendKind::Drm => {
-            bail!(
-                "alan-comp --backend drm requires the Linux Smithay backend (landing in Slice 8); use --backend headless for virtual /mnt/sys/* operation"
-            );
+    #[cfg(target_os = "linux")]
+    {
+        run_linux(args, config).await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        match args.backend {
+            CompositorBackendKind::Headless => run_headless_non_linux(args, config).await,
+            CompositorBackendKind::Winit => {
+                bail!(
+                    "alan-comp --backend winit requires Linux (Smithay); use --backend headless for virtual /mnt/sys/* operation"
+                );
+            }
+            CompositorBackendKind::Drm => {
+                bail!(
+                    "alan-comp --backend drm requires Linux (Smithay); use --backend headless for virtual /mnt/sys/* operation"
+                );
+            }
         }
     }
 }
@@ -117,7 +134,31 @@ fn init_tracing() {
         .try_init();
 }
 
-async fn run_headless(args: CliArgs, config: AlanCompConfig) -> Result<()> {
+#[cfg(target_os = "linux")]
+async fn run_linux(args: CliArgs, config: AlanCompConfig) -> Result<()> {
+    use alan_comp::smithay::{BackendKind, SmithayRunOptions, run_backend};
+
+    let socket_dir = resolve_socket_dir(args.socket_dir)?;
+    let policy = resolve_policy(args.read_only, args.privileged_shell);
+    let kind = match args.backend {
+        CompositorBackendKind::Headless => BackendKind::Headless,
+        CompositorBackendKind::Winit => BackendKind::Winit,
+        CompositorBackendKind::Drm => BackendKind::Drm,
+    };
+    let opts = SmithayRunOptions {
+        config,
+        socket_dir,
+        policy,
+        wayland_socket: args.wayland_socket,
+    };
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || run_backend(kind, opts, runtime))
+        .await
+        .context("join Smithay compositor thread")?
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn run_headless_non_linux(args: CliArgs, config: AlanCompConfig) -> Result<()> {
     #[cfg(not(unix))]
     {
         let _ = (args, config);
@@ -149,7 +190,7 @@ async fn run_headless(args: CliArgs, config: AlanCompConfig) -> Result<()> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 async fn wait_for_termination() {
     use tokio::signal::unix::{SignalKind, signal};
 

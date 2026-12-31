@@ -1,0 +1,588 @@
+//! Native Linux KMS/DRM + `libinput` + `libseat` compositor backend (`--backend drm`).
+//!
+//! Initializes `LibSeatSession`, `UdevBackend`, `LibinputInputBackend`, primary DRM/GBM device,
+//! `EGLDisplay` + `EGLContext` + `GlesRenderer`, and `DrmOutputManager`, syncing connector
+//! hotplug events and physical HID input with [`SmithayCompState`] and [`crate::AlanCompBackend`].
+//! Fails closed with descriptive errors when no seat or DRM device is available (e.g. headless CI).
+
+#![cfg(target_os = "linux")]
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use smithay::backend::allocator::Fourcc;
+use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
+use smithay::backend::drm::compositor::FrameFlags;
+use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
+use smithay::backend::drm::output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements};
+use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEvent, DrmNode};
+use smithay::backend::egl::{EGLContext, EGLDisplay};
+use smithay::backend::input::{
+    Axis, AxisSource, Event, InputEvent, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
+    PointerMotionEvent,
+};
+use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
+use smithay::backend::renderer::ImportDma;
+use smithay::backend::renderer::element::Kind;
+use smithay::backend::renderer::element::surface::{
+    WaylandSurfaceRenderElement, render_elements_from_surface_tree,
+};
+use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::session::libseat::LibSeatSession;
+use smithay::backend::session::{Event as SessionEvent, Session};
+use smithay::backend::udev::{self, UdevBackend, UdevEvent};
+use smithay::input::pointer::AxisFrame;
+use smithay::output::Output;
+use smithay::reexports::calloop::generic::Generic;
+use smithay::reexports::calloop::{EventLoop, Interest, Mode, PostAction};
+use smithay::reexports::drm::control::{Device as ControlDevice, connector, crtc};
+use smithay::reexports::input::Libinput;
+use smithay::reexports::rustix::fs::OFlags;
+use smithay::reexports::wayland_server::Display;
+use smithay::utils::DeviceFd;
+use tokio::runtime::Handle;
+
+use crate::layout::OutputConfig;
+use crate::smithay::state::{ClientState, SmithayCompState};
+use crate::smithay::{
+    SmithayRunOptions, bind_wayland_socket, install_termination_signal, shutdown_sysfs_service,
+    start_sysfs_service,
+};
+
+type GbmDrmOutputManager = DrmOutputManager<
+    GbmAllocator<DrmDeviceFd>,
+    GbmFramebufferExporter<DrmDeviceFd>,
+    (),
+    DrmDeviceFd,
+>;
+type GbmDrmOutput =
+    DrmOutput<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>;
+
+const SUPPORTED_COLOR_FORMATS: [Fourcc; 2] = [Fourcc::Argb8888, Fourcc::Xrgb8888];
+
+struct ActiveCrtc {
+    output_name: String,
+    drm_output: GbmDrmOutput,
+    waiting_for_vblank: bool,
+}
+
+struct DrmGpuRuntime {
+    output_manager: GbmDrmOutputManager,
+    renderer: GlesRenderer,
+    active_crtcs: HashMap<crtc::Handle, ActiveCrtc>,
+    session_paused: bool,
+}
+
+/// Run the native Linux DRM/KMS + `libinput` + `libseat` compositor until `SIGTERM`/`SIGINT`.
+pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
+    let (mut session, session_notifier) = LibSeatSession::new()
+        .context("initialize libseat session (DRM backend requires an active seat/logind)")?;
+    let seat_name = session.seat();
+
+    let primary_gpu_path = udev::primary_gpu(&seat_name)
+        .context("query udev for primary DRM GPU")?
+        .ok_or_else(|| anyhow::anyhow!("no primary DRM GPU found on seat '{seat_name}'"))?;
+
+    let (drm_fd, drm_device, drm_notifier) = open_drm_device(&mut session, &primary_gpu_path)?;
+    let gbm = GbmDevice::new(drm_fd.clone()).context("create GBM device from DRM fd")?;
+    let egl_display = create_egl_display(gbm.clone())?;
+    let egl_context = EGLContext::new(&egl_display).context("create EGL context")?;
+    let renderer = create_gles_renderer(egl_context)?;
+
+    let allocator = GbmAllocator::new(
+        gbm.clone(),
+        GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
+    );
+    let drm_node = DrmNode::from_file(&drm_fd).ok();
+    let exporter = GbmFramebufferExporter::new(gbm.clone(), drm_node);
+    let renderer_formats: Vec<_> = renderer.dmabuf_formats().into_iter().collect();
+    let output_manager = DrmOutputManager::new(
+        drm_device,
+        allocator,
+        exporter,
+        Some(gbm),
+        SUPPORTED_COLOR_FORMATS,
+        renderer_formats.clone(),
+    );
+
+    let (backend, mut cmd_rx, service) = start_sysfs_service(&opts, &runtime)?;
+
+    let mut event_loop: EventLoop<'static, SmithayCompState> =
+        EventLoop::try_new().context("create calloop event loop")?;
+    let loop_handle = event_loop.handle();
+    let loop_signal = event_loop.get_signal();
+
+    let mut display: Display<SmithayCompState> =
+        Display::new().context("create Wayland display")?;
+    let dh = display.handle();
+
+    let listening_socket = bind_wayland_socket(opts.wayland_socket.as_deref())?;
+    let wayland_socket_name = listening_socket
+        .socket_name()
+        .to_string_lossy()
+        .into_owned();
+
+    let mut state = SmithayCompState::new(
+        dh.clone(),
+        loop_handle.clone(),
+        Arc::clone(&backend),
+        runtime.clone(),
+        wayland_socket_name.clone(),
+        &seat_name,
+        opts.config.input.repeat_delay_ms,
+        opts.config.input.repeat_rate,
+    );
+
+    let dmabuf_global = state
+        .dmabuf_state
+        .create_global::<SmithayCompState>(&dh, renderer_formats);
+    state.dmabuf_global = Some(dmabuf_global);
+
+    let mut gpu = DrmGpuRuntime {
+        output_manager,
+        renderer,
+        active_crtcs: HashMap::new(),
+        session_paused: false,
+    };
+
+    sync_drm_connectors(&mut gpu, &mut state)?;
+
+    // Register Wayland socket + display poll fd.
+    loop_handle
+        .insert_source(listening_socket, move |stream, _, comp_state| {
+            if let Err(err) = comp_state
+                .display_handle
+                .insert_client(stream, Arc::new(ClientState::default()))
+            {
+                tracing::warn!(error = %err, "failed to insert Wayland client");
+            }
+        })
+        .map_err(|err| anyhow::anyhow!("register Wayland listening socket source: {err}"))?;
+
+    let display_fd = display
+        .backend()
+        .poll_fd()
+        .try_clone_to_owned()
+        .context("clone Wayland display poll fd")?;
+    loop_handle
+        .insert_source(
+            Generic::new(display_fd, Interest::READ, Mode::Level),
+            |_, _, _| Ok(PostAction::Continue),
+        )
+        .map_err(|err| anyhow::anyhow!("register Wayland display poll source: {err}"))?;
+
+    // Register libinput HID event source.
+    let mut libinput_ctx =
+        Libinput::new_with_udev::<LibinputSessionInterface<LibSeatSession>>(session.clone().into());
+    libinput_ctx
+        .udev_assign_seat(&seat_name)
+        .map_err(|()| anyhow::anyhow!("assign libinput seat '{seat_name}'"))?;
+    let libinput_backend = LibinputInputBackend::new(libinput_ctx.clone());
+    loop_handle
+        .insert_source(libinput_backend, move |event, _, comp_state| {
+            dispatch_libinput_event(comp_state, event);
+        })
+        .map_err(|err| anyhow::anyhow!("register libinput source: {err}"))?;
+
+    // Track pending hotplug / session / vblank flags updated from calloop callbacks.
+    let rescan_connectors = Arc::new(AtomicBool::new(false));
+    let udev_rescan = Arc::clone(&rescan_connectors);
+    let udev_backend = UdevBackend::new(&seat_name).context("create udev backend")?;
+    loop_handle
+        .insert_source(udev_backend, move |event, _, _| match event {
+            UdevEvent::Added { .. } | UdevEvent::Changed { .. } | UdevEvent::Removed { .. } => {
+                udev_rescan.store(true, Ordering::Release);
+            }
+        })
+        .map_err(|err| anyhow::anyhow!("register udev source: {err}"))?;
+
+    let session_pause_flag = Arc::new(AtomicBool::new(false));
+    let session_resume_flag = Arc::new(AtomicBool::new(false));
+    let pause_cb = Arc::clone(&session_pause_flag);
+    let resume_cb = Arc::clone(&session_resume_flag);
+    let mut libinput_session_ctx = libinput_ctx;
+    loop_handle
+        .insert_source(session_notifier, move |event, _, _| match event {
+            SessionEvent::PauseSession => {
+                libinput_session_ctx.suspend();
+                pause_cb.store(true, Ordering::Release);
+            }
+            SessionEvent::ActivateSession => {
+                if let Err(()) = libinput_session_ctx.resume() {
+                    tracing::warn!("failed to resume libinput after VT reactivation");
+                }
+                resume_cb.store(true, Ordering::Release);
+            }
+        })
+        .map_err(|err| anyhow::anyhow!("register libseat notifier source: {err}"))?;
+
+    let vblank_queue = Arc::new(std::sync::Mutex::new(Vec::<crtc::Handle>::new()));
+    let vblank_cb = Arc::clone(&vblank_queue);
+    loop_handle
+        .insert_source(drm_notifier, move |event, _, _| match event {
+            DrmEvent::VBlank(crtc_handle) => {
+                if let Ok(mut pending) = vblank_cb.lock() {
+                    pending.push(crtc_handle);
+                }
+            }
+            DrmEvent::Error(err) => {
+                tracing::warn!(error = %err, "DRM device event error");
+            }
+        })
+        .map_err(|err| anyhow::anyhow!("register DRM notifier source: {err}"))?;
+
+    let running = Arc::new(AtomicBool::new(true));
+    let signal_running = Arc::clone(&running);
+    let signal_loop = loop_signal.clone();
+    let signal_task = install_termination_signal(&runtime, loop_signal);
+    let watcher_task = runtime.spawn(async move {
+        let _ = signal_task.await;
+        signal_running.store(false, Ordering::Release);
+        signal_loop.wakeup();
+    });
+
+    tracing::info!(
+        wayland_display = %wayland_socket_name,
+        seat = %seat_name,
+        gpu = %primary_gpu_path.display(),
+        socket_dir = %opts.socket_dir.display(),
+        "alan-comp DRM/KMS Wayland compositor ready"
+    );
+
+    let result = (|| -> Result<()> {
+        while running.load(Ordering::Acquire) {
+            event_loop
+                .dispatch(Some(Duration::from_millis(16)), &mut state)
+                .context("dispatch DRM calloop event loop")?;
+
+            if let Some(vt) = state.pending_vt_switch.take()
+                && let Err(err) = session.change_vt(vt)
+            {
+                tracing::warn!(vt, error = %err, "libseat change_vt failed");
+            }
+
+            if session_pause_flag.swap(false, Ordering::AcqRel) {
+                gpu.session_paused = true;
+                gpu.output_manager.pause();
+            }
+            if session_resume_flag.swap(false, Ordering::AcqRel) {
+                gpu.session_paused = false;
+                if let Err(err) = gpu.output_manager.activate(false) {
+                    tracing::warn!(error = %err, "failed to reactivate DRM device");
+                }
+                rescan_connectors.store(true, Ordering::Release);
+            }
+            if rescan_connectors.swap(false, Ordering::AcqRel)
+                && !gpu.session_paused
+                && let Err(err) = sync_drm_connectors(&mut gpu, &mut state)
+            {
+                tracing::warn!(error = %err, "failed to rescan DRM connectors");
+            }
+
+            if let Ok(mut pending) = vblank_queue.lock() {
+                for crtc_handle in pending.drain(..) {
+                    if let Some(active) = gpu.active_crtcs.get_mut(&crtc_handle) {
+                        let _ = active.drm_output.frame_submitted();
+                        active.waiting_for_vblank = false;
+                    }
+                }
+            }
+
+            display
+                .dispatch_clients(&mut state)
+                .context("dispatch Wayland clients")?;
+            state.drain_commands(&mut cmd_rx);
+            state.sync_layout_to_wayland();
+
+            if !gpu.session_paused {
+                render_drm_outputs(&mut gpu, &state);
+            }
+
+            state.send_frame_callbacks();
+            display.flush_clients().context("flush Wayland clients")?;
+        }
+        Ok(())
+    })();
+
+    tracing::info!("shutting down alan-comp DRM/KMS Wayland compositor");
+    shutdown_sysfs_service(&runtime, watcher_task, service);
+    result
+}
+
+fn open_drm_device(
+    session: &mut LibSeatSession,
+    path: &Path,
+) -> Result<(
+    DrmDeviceFd,
+    DrmDevice,
+    smithay::backend::drm::DrmDeviceNotifier,
+)> {
+    let fd = session
+        .open(
+            path,
+            OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
+        )
+        .map_err(|err| anyhow::anyhow!("open DRM device {} via libseat: {err}", path.display()))?;
+    let device_fd = DrmDeviceFd::new(DeviceFd::from(fd));
+    let (device, notifier) = DrmDevice::new(device_fd.clone(), true)
+        .with_context(|| format!("initialize DRM device {}", path.display()))?;
+    Ok((device_fd, device, notifier))
+}
+
+#[allow(
+    unsafe_code,
+    reason = "Smithay EGLDisplay::new is marked unsafe for native GBM display lifetime guarantees"
+)]
+fn create_egl_display(gbm: GbmDevice<DrmDeviceFd>) -> Result<EGLDisplay> {
+    // SAFETY: `gbm` is a valid, freshly opened GBM device backed by a ref-counted `DrmDeviceFd`
+    // and Smithay owns the native handle inside `EGLDisplay`.
+    unsafe { EGLDisplay::new(gbm) }.context("create EGLDisplay from GBM device")
+}
+
+#[allow(
+    unsafe_code,
+    reason = "Smithay GlesRenderer::new is marked unsafe for EGL context validity guarantees"
+)]
+fn create_gles_renderer(context: EGLContext) -> Result<GlesRenderer> {
+    // SAFETY: `context` was just created from a valid `EGLDisplay` on this thread and is owned
+    // exclusively by the returned `GlesRenderer`.
+    unsafe { GlesRenderer::new(context) }.context("create GlesRenderer from EGLContext")
+}
+
+fn sync_drm_connectors(gpu: &mut DrmGpuRuntime, state: &mut SmithayCompState) -> Result<()> {
+    let resources = gpu
+        .output_manager
+        .device()
+        .resource_handles()
+        .context("query DRM resource handles")?;
+
+    let mut seen_crtcs: HashSet<crtc::Handle> = HashSet::new();
+    let mut logical_x: i32 = 0;
+
+    for &conn_handle in resources.connectors() {
+        let Ok(info) = gpu.output_manager.device().get_connector(conn_handle, true) else {
+            continue;
+        };
+        if info.state() != connector::State::Connected {
+            continue;
+        }
+        let Some(&mode) = info
+            .modes()
+            .iter()
+            .find(|m| {
+                m.mode_type()
+                    .contains(smithay::reexports::drm::control::ModeTypeFlags::PREFERRED)
+            })
+            .or_else(|| info.modes().first())
+        else {
+            continue;
+        };
+
+        let Some(crtc_handle) =
+            choose_crtc_for_connector(gpu.output_manager.device(), &resources, &info, &seen_crtcs)
+        else {
+            continue;
+        };
+        seen_crtcs.insert(crtc_handle);
+
+        let name = format!("{}-{}", info.interface().as_str(), info.interface_id());
+        let (w, h) = mode.size();
+        let refresh_mhz = mode.vrefresh().saturating_mul(1000).max(1);
+
+        state.register_output(OutputConfig {
+            name: name.clone(),
+            width: u32::from(w).max(1),
+            height: u32::from(h).max(1),
+            refresh_mhz,
+            logical_x,
+            logical_y: 0,
+            scale: 1.0,
+            enabled: true,
+            dpms_on: Some(true),
+            brightness_percent: None,
+        });
+        logical_x = logical_x.saturating_add(i32::from(w));
+
+        if !gpu.active_crtcs.contains_key(&crtc_handle)
+            && let Some(smithay_output) = state.outputs.get(&name).cloned()
+        {
+            match init_crtc_output(gpu, crtc_handle, mode, conn_handle, &smithay_output) {
+                Ok(drm_output) => {
+                    gpu.active_crtcs.insert(
+                        crtc_handle,
+                        ActiveCrtc {
+                            output_name: name,
+                            drm_output,
+                            waiting_for_vblank: false,
+                        },
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(output = %name, error = %err, "failed to initialize DRM CRTC output");
+                }
+            }
+        }
+    }
+
+    let removed_crtcs: Vec<crtc::Handle> = gpu
+        .active_crtcs
+        .keys()
+        .copied()
+        .filter(|handle| !seen_crtcs.contains(handle))
+        .collect();
+    for crtc_handle in removed_crtcs {
+        if let Some(removed) = gpu.active_crtcs.remove(&crtc_handle) {
+            state.remove_output(&removed.output_name);
+        }
+    }
+
+    Ok(())
+}
+
+fn choose_crtc_for_connector(
+    device: &DrmDevice,
+    resources: &smithay::reexports::drm::control::ResourceHandles,
+    connector_info: &connector::Info,
+    used_crtcs: &HashSet<crtc::Handle>,
+) -> Option<crtc::Handle> {
+    if let Some(enc_handle) = connector_info.current_encoder()
+        && let Ok(enc) = device.get_encoder(enc_handle)
+        && let Some(crtc_handle) = enc.crtc()
+        && !used_crtcs.contains(&crtc_handle)
+    {
+        return Some(crtc_handle);
+    }
+    for &enc_handle in connector_info.encoders() {
+        let Ok(enc) = device.get_encoder(enc_handle) else {
+            continue;
+        };
+        for crtc_handle in resources.filter_crtcs(enc.possible_crtcs()) {
+            if !used_crtcs.contains(&crtc_handle) {
+                return Some(crtc_handle);
+            }
+        }
+    }
+    None
+}
+
+fn init_crtc_output(
+    gpu: &mut DrmGpuRuntime,
+    crtc_handle: crtc::Handle,
+    mode: smithay::reexports::drm::control::Mode,
+    connector: connector::Handle,
+    output: &Output,
+) -> Result<GbmDrmOutput> {
+    let empty_elements: DrmOutputRenderElements<
+        GlesRenderer,
+        WaylandSurfaceRenderElement<GlesRenderer>,
+    > = DrmOutputRenderElements::new();
+    gpu.output_manager
+        .initialize_output(
+            crtc_handle,
+            mode,
+            &[connector],
+            output,
+            None,
+            &mut gpu.renderer,
+            &empty_elements,
+        )
+        .map_err(|err| anyhow::anyhow!("initialize DRM output for CRTC {crtc_handle:?}: {err}"))
+}
+
+fn render_drm_outputs(gpu: &mut DrmGpuRuntime, state: &SmithayCompState) {
+    let targets = state.mapped_render_targets();
+    for active in gpu.active_crtcs.values_mut() {
+        if active.waiting_for_vblank {
+            continue;
+        }
+        let mut elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = Vec::new();
+        for (surface, rect) in &targets {
+            elements.extend(render_elements_from_surface_tree(
+                &mut gpu.renderer,
+                surface,
+                (rect.x, rect.y),
+                1.0,
+                1.0,
+                Kind::Unspecified,
+            ));
+        }
+        for layer in &state.layer_surfaces {
+            elements.extend(render_elements_from_surface_tree(
+                &mut gpu.renderer,
+                layer.wl_surface(),
+                (0, 0),
+                1.0,
+                1.0,
+                Kind::Unspecified,
+            ));
+        }
+
+        match active.drm_output.render_frame(
+            &mut gpu.renderer,
+            &elements,
+            [0.06, 0.07, 0.09, 1.0],
+            FrameFlags::DEFAULT,
+        ) {
+            Ok(_) => match active.drm_output.queue_frame(()) {
+                Ok(()) => active.waiting_for_vblank = true,
+                Err(err) => {
+                    tracing::debug!(
+                        output = %active.output_name,
+                        error = %err,
+                        "DRM queue_frame skipped"
+                    );
+                }
+            },
+            Err(err) => {
+                tracing::debug!(
+                    output = %active.output_name,
+                    error = %err,
+                    "DRM render_frame failed"
+                );
+            }
+        }
+    }
+}
+
+fn dispatch_libinput_event(state: &mut SmithayCompState, event: InputEvent<LibinputInputBackend>) {
+    match event {
+        InputEvent::Keyboard { event } => {
+            state.handle_keyboard_input(event.key_code(), event.state(), event.time_msec());
+        }
+        InputEvent::PointerMotion { event } => {
+            state.handle_pointer_motion_relative(
+                event.delta(),
+                event.delta_unaccel(),
+                event.time(),
+                event.time_msec(),
+            );
+        }
+        InputEvent::PointerButton { event } => {
+            state.handle_pointer_button(event.button_code(), event.state(), event.time_msec());
+        }
+        InputEvent::PointerAxis { event } => {
+            let source = event.source();
+            let mut frame = AxisFrame::new(event.time_msec()).source(source);
+            if let Some(h) = event.amount(Axis::Horizontal) {
+                frame = frame.value(Axis::Horizontal, h);
+            }
+            if let Some(v) = event.amount(Axis::Vertical) {
+                frame = frame.value(Axis::Vertical, v);
+            }
+            if source == AxisSource::Wheel {
+                if let Some(h) = event.amount_v120(Axis::Horizontal) {
+                    frame = frame.v120(Axis::Horizontal, h as i32);
+                }
+                if let Some(v) = event.amount_v120(Axis::Vertical) {
+                    frame = frame.v120(Axis::Vertical, v as i32);
+                }
+            }
+            state.handle_pointer_axis(frame);
+        }
+        _ => {}
+    }
+}

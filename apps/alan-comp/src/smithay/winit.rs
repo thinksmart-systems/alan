@@ -1,0 +1,240 @@
+//! Nested Winit + GLES Wayland compositor backend (`--backend winit`).
+//!
+//! Opens a nested Winit window with a Smithay [`GlesRenderer`], forwards keyboard/pointer/resize
+//! events into [`SmithayCompState`] (including built-in AlanOS keybindings), renders mapped
+//! `xdg_toplevel` and `wlr-layer-shell-v1` surfaces, and serves `/mnt/sys/*` over Unix-socket
+//! `aP`.
+
+#![cfg(target_os = "linux")]
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use smithay::backend::input::{
+    AbsolutePositionEvent, Event, InputEvent, KeyboardKeyEvent, PointerButtonEvent,
+};
+use smithay::backend::renderer::element::Kind;
+use smithay::backend::renderer::element::surface::{
+    WaylandSurfaceRenderElement, render_elements_from_surface_tree,
+};
+use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::renderer::utils::draw_render_elements;
+use smithay::backend::renderer::{Color32F, Frame, Renderer};
+use smithay::backend::winit::{self, WinitEvent};
+use smithay::reexports::calloop::generic::Generic;
+use smithay::reexports::calloop::{EventLoop, Interest, Mode, PostAction};
+use smithay::reexports::wayland_server::Display;
+use smithay::reexports::winit::platform::pump_events::PumpStatus;
+use smithay::utils::{Rectangle, Transform};
+use tokio::runtime::Handle;
+
+use crate::layout::OutputConfig;
+use crate::smithay::state::{ClientState, SmithayCompState};
+use crate::smithay::{
+    SmithayRunOptions, bind_wayland_socket, install_termination_signal, shutdown_sysfs_service,
+    start_sysfs_service,
+};
+
+const WINIT_OUTPUT_NAME: &str = "WINIT-1";
+const WINIT_REFRESH_MHZ: u32 = 60_000;
+
+/// Run the nested Winit + GLES Wayland compositor until window close or `SIGTERM`/`SIGINT`.
+pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
+    let (mut winit_backend, mut winit_loop) = winit::init::<GlesRenderer>()
+        .map_err(|err| anyhow::anyhow!("initialize Winit GLES backend: {err}"))?;
+
+    let (backend, mut cmd_rx, service) = start_sysfs_service(&opts, &runtime)?;
+
+    let mut event_loop: EventLoop<'static, SmithayCompState> =
+        EventLoop::try_new().context("create calloop event loop")?;
+    let loop_handle = event_loop.handle();
+    let loop_signal = event_loop.get_signal();
+
+    let mut display: Display<SmithayCompState> =
+        Display::new().context("create Wayland display")?;
+    let dh = display.handle();
+
+    let listening_socket = bind_wayland_socket(opts.wayland_socket.as_deref())?;
+    let wayland_socket_name = listening_socket
+        .socket_name()
+        .to_string_lossy()
+        .into_owned();
+
+    let mut state = SmithayCompState::new(
+        dh,
+        loop_handle.clone(),
+        Arc::clone(&backend),
+        runtime.clone(),
+        wayland_socket_name.clone(),
+        "winit",
+        opts.config.input.repeat_delay_ms,
+        opts.config.input.repeat_rate,
+    );
+
+    let initial_size = winit_backend.window_size();
+    let mut current_scale = winit_backend.scale_factor();
+    state.register_output(OutputConfig {
+        name: WINIT_OUTPUT_NAME.to_string(),
+        width: initial_size.w.max(1) as u32,
+        height: initial_size.h.max(1) as u32,
+        refresh_mhz: WINIT_REFRESH_MHZ,
+        logical_x: 0,
+        logical_y: 0,
+        scale: current_scale as f32,
+        enabled: true,
+        dpms_on: Some(true),
+        brightness_percent: Some(100),
+    });
+
+    loop_handle
+        .insert_source(listening_socket, move |stream, _, comp_state| {
+            if let Err(err) = comp_state
+                .display_handle
+                .insert_client(stream, Arc::new(ClientState::default()))
+            {
+                tracing::warn!(error = %err, "failed to insert Wayland client");
+            }
+        })
+        .map_err(|err| anyhow::anyhow!("register Wayland listening socket source: {err}"))?;
+
+    let display_fd = display
+        .backend()
+        .poll_fd()
+        .try_clone_to_owned()
+        .context("clone Wayland display poll fd")?;
+    loop_handle
+        .insert_source(
+            Generic::new(display_fd, Interest::READ, Mode::Level),
+            |_, _, _| Ok(PostAction::Continue),
+        )
+        .map_err(|err| anyhow::anyhow!("register Wayland display poll source: {err}"))?;
+
+    let running = Arc::new(AtomicBool::new(true));
+    let signal_running = Arc::clone(&running);
+    let signal_loop = loop_signal.clone();
+    let signal_task = install_termination_signal(&runtime, loop_signal);
+    let watcher_task = runtime.spawn(async move {
+        let _ = signal_task.await;
+        signal_running.store(false, Ordering::Release);
+        signal_loop.wakeup();
+    });
+
+    tracing::info!(
+        wayland_display = %wayland_socket_name,
+        socket_dir = %opts.socket_dir.display(),
+        "alan-comp Winit nested Wayland compositor ready"
+    );
+
+    let result = (|| -> Result<()> {
+        while running.load(Ordering::Acquire) {
+            let mut close_requested = false;
+            let status = winit_loop.dispatch_new_events(|event| match event {
+                WinitEvent::Resized { size, scale_factor } => {
+                    current_scale = scale_factor;
+                    state.register_output(OutputConfig {
+                        name: WINIT_OUTPUT_NAME.to_string(),
+                        width: size.w.max(1) as u32,
+                        height: size.h.max(1) as u32,
+                        refresh_mhz: WINIT_REFRESH_MHZ,
+                        logical_x: 0,
+                        logical_y: 0,
+                        scale: scale_factor as f32,
+                        enabled: true,
+                        dpms_on: Some(true),
+                        brightness_percent: Some(100),
+                    });
+                }
+                WinitEvent::Input(input_event) => match input_event {
+                    InputEvent::Keyboard { event } => {
+                        state.handle_keyboard_input(
+                            event.key_code(),
+                            event.state(),
+                            event.time_msec(),
+                        );
+                    }
+                    InputEvent::PointerMotionAbsolute { event } => {
+                        let win_size = winit_backend.window_size();
+                        let pos = event.position_transformed((win_size.w, win_size.h).into());
+                        let logical = (pos.x / current_scale, pos.y / current_scale).into();
+                        state.handle_pointer_motion_absolute(logical, event.time_msec());
+                    }
+                    InputEvent::PointerButton { event } => {
+                        state.handle_pointer_button(
+                            event.button_code(),
+                            event.state(),
+                            event.time_msec(),
+                        );
+                    }
+                    _ => {}
+                },
+                WinitEvent::CloseRequested => {
+                    close_requested = true;
+                }
+                WinitEvent::Focus(_) | WinitEvent::Redraw => {}
+            });
+
+            if close_requested || matches!(status, PumpStatus::Exit(_)) {
+                break;
+            }
+
+            event_loop
+                .dispatch(Some(Duration::from_millis(8)), &mut state)
+                .context("dispatch winit calloop event loop")?;
+            display
+                .dispatch_clients(&mut state)
+                .context("dispatch Wayland clients")?;
+            state.drain_commands(&mut cmd_rx);
+            state.sync_layout_to_wayland();
+
+            let size = winit_backend.window_size();
+            let damage = Rectangle::from_size(size);
+            {
+                let (renderer, mut framebuffer) = winit_backend
+                    .bind()
+                    .map_err(|err| anyhow::anyhow!("bind Winit EGL framebuffer: {err}"))?;
+                let mut elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = Vec::new();
+                for (surface, rect) in state.mapped_render_targets() {
+                    elements.extend(render_elements_from_surface_tree(
+                        renderer,
+                        &surface,
+                        (rect.x, rect.y),
+                        current_scale,
+                        1.0,
+                        Kind::Unspecified,
+                    ));
+                }
+                for layer in &state.layer_surfaces {
+                    elements.extend(render_elements_from_surface_tree(
+                        renderer,
+                        layer.wl_surface(),
+                        (0, 0),
+                        current_scale,
+                        1.0,
+                        Kind::Unspecified,
+                    ));
+                }
+
+                if let Ok(mut frame) =
+                    renderer.render(&mut framebuffer, size, Transform::Flipped180)
+                {
+                    let _ = frame.clear(Color32F::new(0.06, 0.07, 0.09, 1.0), &[damage]);
+                    let _ = draw_render_elements(&mut frame, current_scale, &elements, &[damage]);
+                    let _ = frame.finish();
+                }
+            }
+
+            state.send_frame_callbacks();
+            display.flush_clients().context("flush Wayland clients")?;
+            if let Err(err) = winit_backend.submit(Some(&[damage])) {
+                tracing::warn!(error = ?err, "failed to submit Winit frame");
+            }
+        }
+        Ok(())
+    })();
+
+    tracing::info!("shutting down alan-comp Winit Wayland compositor");
+    shutdown_sysfs_service(&runtime, watcher_task, service);
+    result
+}

@@ -787,6 +787,43 @@ impl LayoutEngine {
             .position(|c| c.window_id == window_id)
     }
 
+    /// Update `app_id` and/or `title` on an already-mapped window.
+    ///
+    /// Returns `Ok(true)` if either field changed, `Ok(false)` if unchanged.
+    pub fn update_window_identity(
+        &mut self,
+        window_id: &str,
+        app_id: Option<String>,
+        title: Option<String>,
+    ) -> Result<bool, ErrorCode> {
+        let meta = self.windows.get_mut(window_id).ok_or(ErrorCode::NotFound)?;
+        let mut changed = false;
+        if let Some(next_app) = app_id
+            && meta.app_id != next_app
+        {
+            meta.app_id = next_app;
+            changed = true;
+        }
+        if let Some(next_title) = title
+            && meta.title != next_title
+        {
+            meta.title = next_title;
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    /// Snapshot `(window_id, rect, focused)` for every mapped window in deterministic order.
+    pub fn window_geometries(&self) -> Vec<(String, WindowRect, bool)> {
+        self.windows
+            .iter()
+            .map(|(id, meta)| {
+                let focused = self.focused_window.as_deref() == Some(id.as_str());
+                (id.clone(), meta.rect, focused)
+            })
+            .collect()
+    }
+
     fn focused_column_index_for_output(&self, output_name: &str) -> Option<usize> {
         let strip = self.outputs.get(output_name)?;
         if let Some(global_id) = self.focused_window.as_deref()

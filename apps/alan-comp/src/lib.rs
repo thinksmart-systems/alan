@@ -12,6 +12,8 @@
 pub mod command;
 pub mod config;
 pub mod layout;
+#[cfg(target_os = "linux")]
+pub mod smithay;
 pub mod state;
 
 pub use command::{CompositorCommand, CompositorCommandReceiver};
