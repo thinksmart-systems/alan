@@ -147,3 +147,53 @@ impl CompositorCommandReceiver {
         }
     }
 }
+
+/// Parsed `/mnt/sys/display/ctl` `set-mode` target.
+pub(crate) enum ParsedDisplayMode {
+    Auto,
+    Specific {
+        width: u32,
+        height: u32,
+        refresh_mhz: Option<u32>,
+    },
+}
+
+/// Parse a display mode string (`auto`, `WxH`, or `WxH@Hz`) with strict bounds.
+pub(crate) fn parse_display_mode(mode: &str) -> Result<ParsedDisplayMode, ErrorCode> {
+    if mode.eq_ignore_ascii_case("auto") || mode.eq_ignore_ascii_case("automatic") {
+        return Ok(ParsedDisplayMode::Auto);
+    }
+    let (dims, refresh_raw) = match mode.split_once('@') {
+        Some((d, r)) => (d, Some(r)),
+        None => (mode, None),
+    };
+    let (w_raw, h_raw) = dims.split_once('x').ok_or(ErrorCode::BadRequest)?;
+    let width = w_raw.parse::<u32>().map_err(|_| ErrorCode::BadRequest)?;
+    let height = h_raw.parse::<u32>().map_err(|_| ErrorCode::BadRequest)?;
+    if !(1..=16_384).contains(&width) || !(1..=16_384).contains(&height) {
+        return Err(ErrorCode::BadRequest);
+    }
+    let refresh_mhz = match refresh_raw {
+        Some(raw) => {
+            let trimmed = raw
+                .strip_suffix("Hz")
+                .or_else(|| raw.strip_suffix("hz"))
+                .unwrap_or(raw);
+            let hz = trimmed.parse::<f64>().map_err(|_| ErrorCode::BadRequest)?;
+            if !hz.is_finite() || hz <= 0.0 || hz > 1000.0 {
+                return Err(ErrorCode::BadRequest);
+            }
+            let mhz = (hz * 1000.0).round() as u32;
+            if mhz == 0 {
+                return Err(ErrorCode::BadRequest);
+            }
+            Some(mhz)
+        }
+        None => None,
+    };
+    Ok(ParsedDisplayMode::Specific {
+        width,
+        height,
+        refresh_mhz,
+    })
+}

@@ -19,8 +19,8 @@ use chrono::Utc;
 use serde_json::json;
 use tokio::sync::{Mutex, mpsc};
 
-use crate::command::CompositorCommandSender;
 pub use crate::command::{CompositorCommand, CompositorCommandReceiver};
+use crate::command::{CompositorCommandSender, ParsedDisplayMode, parse_display_mode};
 use crate::config::{AlanCompConfig, KeyAction};
 use crate::layout::{LayoutEngine, OutputConfig, WindowInput};
 
@@ -368,11 +368,9 @@ impl AlanCompBackend {
     pub async fn handle_key_action(&self, action: KeyAction) -> Result<(), ErrorCode> {
         match action {
             KeyAction::SpawnTerminal => {
-                let (argv, permit) = {
-                    let st = self.state.lock().await;
-                    let permit = self.reserve_command()?;
-                    (st.config.keybindings.spawn_terminal.clone(), permit)
-                };
+                let st = self.state.lock().await;
+                let permit = self.reserve_command()?;
+                let argv = st.config.keybindings.spawn_terminal.clone();
                 Self::commit_command(permit, CompositorCommand::SpawnTerminal { argv });
                 Ok(())
             }
@@ -410,7 +408,7 @@ impl AlanCompBackend {
     }
 
     async fn shift_focus_column(&self, delta: i32) -> Result<(), ErrorCode> {
-        let changed = {
+        let changed_id = {
             let mut st = self.state.lock().await;
             let prev = st.layout.focused_window().map(str::to_string);
             let target = st.layout.peek_focus_column_delta(delta);
@@ -420,26 +418,39 @@ impl AlanCompBackend {
                 let permit = self.reserve_command()?;
                 let next = st.layout.focus_column_delta(delta)?;
                 st.win_gen = st.win_gen.saturating_add(1);
-                next.map(|window_id| (window_id, permit))
+                if let Some(window_id) = next {
+                    Self::commit_command(
+                        permit,
+                        CompositorCommand::FocusWindow {
+                            window_id: window_id.clone(),
+                        },
+                    );
+                    Some(window_id)
+                } else {
+                    None
+                }
             }
         };
-        if let Some((window_id, permit)) = changed {
+        if let Some(window_id) = changed_id {
             self.win_events
                 .emit("focus_changed", json!({ "window_id": window_id }));
-            Self::commit_command(permit, CompositorCommand::FocusWindow { window_id });
         }
         Ok(())
     }
 
     async fn revoke_all(&self, source: &str) -> Result<(), ErrorCode> {
-        let had_lease = {
+        let (had_lease, revoke_res) = {
             let mut st = self.state.lock().await;
             st.overlay.visible = false;
             st.overlay.generation = st.overlay.generation.saturating_add(1);
             st.sec_gen = st.sec_gen.saturating_add(1);
             let had_lease = st.active_lease_id.take().is_some();
             st.input_gen = st.input_gen.saturating_add(1);
-            had_lease
+            let revoke_res = match &self.commands {
+                Some(sender) => sender.send_emergency_revoke(),
+                None => Ok(()),
+            };
+            (had_lease, revoke_res)
         };
         self.sec_events
             .emit("emergency_revoked", json!({ "source": source }));
@@ -447,10 +458,7 @@ impl AlanCompBackend {
             self.input_events
                 .emit("cancelled", json!({ "source": source }));
         }
-        if let Some(sender) = &self.commands {
-            sender.send_emergency_revoke()?;
-        }
-        Ok(())
+        revoke_res
     }
 
     /// Return current scroll offset for `output_name`, if registered.
@@ -516,7 +524,7 @@ impl SysCompositorBackend for AlanCompBackend {
         match command {
             WinControlCommand::Refresh => Ok(()),
             WinControlCommand::Focus { window_id } => {
-                let permit = {
+                {
                     let mut st = self.state.lock().await;
                     if st.layout.window(&window_id).is_none() {
                         return Err(ErrorCode::NotFound);
@@ -524,25 +532,35 @@ impl SysCompositorBackend for AlanCompBackend {
                     let permit = self.reserve_command()?;
                     st.layout.focus_window(&window_id)?;
                     st.win_gen = st.win_gen.saturating_add(1);
-                    permit
-                };
+                    Self::commit_command(
+                        permit,
+                        CompositorCommand::FocusWindow {
+                            window_id: window_id.clone(),
+                        },
+                    );
+                }
                 self.win_events
                     .emit("focus_changed", json!({ "window_id": window_id }));
-                Self::commit_command(permit, CompositorCommand::FocusWindow { window_id });
                 Ok(())
             }
             WinControlCommand::Close { window_id } => {
-                let permit = {
+                let forwarded = {
                     let st = self.state.lock().await;
                     if st.layout.window(&window_id).is_none() {
                         return Err(ErrorCode::NotFound);
                     }
-                    self.reserve_command()?
+                    if let Some(permit) = self.reserve_command()? {
+                        // Command-backed Wayland/DRM consumers forward a close request to the
+                        // client and invoke `remove_window` once the surface actually unmaps.
+                        permit.send(CompositorCommand::CloseWindow {
+                            window_id: window_id.clone(),
+                        });
+                        true
+                    } else {
+                        false
+                    }
                 };
-                if let Some(permit) = permit {
-                    // Command-backed Wayland/DRM consumers forward a close request to the client
-                    // and invoke `remove_window` once the surface actually unmaps.
-                    permit.send(CompositorCommand::CloseWindow { window_id });
+                if forwarded {
                     Ok(())
                 } else {
                     self.remove_window(&window_id).await
@@ -713,7 +731,7 @@ impl SysCompositorBackend for AlanCompBackend {
     async fn clipboard_ctl(&self, command: ClipboardControlCommand) -> Result<(), ErrorCode> {
         match command {
             ClipboardControlCommand::Clear => {
-                let (change_count, permit) = {
+                let change_count = {
                     let mut st = self.state.lock().await;
                     let permit = self.reserve_command()?;
                     st.clipboard_text = None;
@@ -722,7 +740,8 @@ impl SysCompositorBackend for AlanCompBackend {
                     st.clipboard_source_app = None;
                     st.clipboard_change_count = st.clipboard_change_count.saturating_add(1);
                     st.clip_gen = st.clip_gen.saturating_add(1);
-                    (st.clipboard_change_count, permit)
+                    Self::commit_command(permit, CompositorCommand::ClipboardClear);
+                    st.clipboard_change_count
                 };
                 self.clip_events.emit(
                     "clipboard_changed",
@@ -732,12 +751,11 @@ impl SysCompositorBackend for AlanCompBackend {
                         "cleared": true,
                     }),
                 );
-                Self::commit_command(permit, CompositorCommand::ClipboardClear);
                 Ok(())
             }
             ClipboardControlCommand::SetText(text) => {
                 let byte_len = text.len();
-                let (change_count, permit) = {
+                let change_count = {
                     let mut st = self.state.lock().await;
                     let permit = self.reserve_command()?;
                     st.clipboard_text = Some(text.clone());
@@ -745,7 +763,8 @@ impl SysCompositorBackend for AlanCompBackend {
                     st.clipboard_source_app = Some("alan-comp".to_string());
                     st.clipboard_change_count = st.clipboard_change_count.saturating_add(1);
                     st.clip_gen = st.clip_gen.saturating_add(1);
-                    (st.clipboard_change_count, permit)
+                    Self::commit_command(permit, CompositorCommand::ClipboardSetText { text });
+                    st.clipboard_change_count
                 };
                 // Metadata-only event: NEVER carry clipboard plaintext.
                 self.clip_events.emit(
@@ -756,7 +775,6 @@ impl SysCompositorBackend for AlanCompBackend {
                         "byte_len": byte_len,
                     }),
                 );
-                Self::commit_command(permit, CompositorCommand::ClipboardSetText { text });
                 Ok(())
             }
         }
@@ -792,7 +810,7 @@ impl SysCompositorBackend for AlanCompBackend {
     async fn display_ctl(&self, command: DisplayControlCommand) -> Result<(), ErrorCode> {
         match command {
             DisplayControlCommand::Dpms { output, on } => {
-                let permit = {
+                {
                     let mut st = self.state.lock().await;
                     if output != "all" && st.layout.output_strip(&output).is_none() {
                         return Err(ErrorCode::NotFound);
@@ -807,18 +825,23 @@ impl SysCompositorBackend for AlanCompBackend {
                         })?;
                     }
                     st.display_gen = st.display_gen.saturating_add(1);
-                    permit
-                };
+                    Self::commit_command(
+                        permit,
+                        CompositorCommand::Dpms {
+                            output: output.clone(),
+                            on,
+                        },
+                    );
+                }
                 self.display_events
                     .emit("dpms_changed", json!({ "output": output, "dpms_on": on }));
-                Self::commit_command(permit, CompositorCommand::Dpms { output, on });
                 Ok(())
             }
             DisplayControlCommand::SetScale { output, scale } => {
                 if !scale.is_finite() || !(0.25..=4.0).contains(&scale) {
                     return Err(ErrorCode::BadRequest);
                 }
-                let permit = {
+                {
                     let mut st = self.state.lock().await;
                     if st.layout.output_strip(&output).is_none() {
                         return Err(ErrorCode::NotFound);
@@ -832,18 +855,23 @@ impl SysCompositorBackend for AlanCompBackend {
                     if affected > 0 {
                         st.win_gen = st.win_gen.saturating_add(1);
                     }
-                    permit
-                };
+                    Self::commit_command(
+                        permit,
+                        CompositorCommand::SetScale {
+                            output: output.clone(),
+                            scale,
+                        },
+                    );
+                }
                 self.display_events.emit(
                     "output_changed",
                     json!({ "output": output, "scale": scale }),
                 );
-                Self::commit_command(permit, CompositorCommand::SetScale { output, scale });
                 Ok(())
             }
             DisplayControlCommand::SetMode { output, mode } => {
                 let parsed = parse_display_mode(&mode)?;
-                let (width, height, refresh_mhz, permit) = {
+                let (width, height, refresh_mhz) = {
                     let mut st = self.state.lock().await;
                     if st.layout.output_strip(&output).is_none() {
                         return Err(ErrorCode::NotFound);
@@ -877,7 +905,17 @@ impl SysCompositorBackend for AlanCompBackend {
                     if affected > 0 {
                         st.win_gen = st.win_gen.saturating_add(1);
                     }
-                    (resolved.0, resolved.1, resolved.2, permit)
+                    Self::commit_command(
+                        permit,
+                        CompositorCommand::SetMode {
+                            output: output.clone(),
+                            width: resolved.0,
+                            height: resolved.1,
+                            refresh_mhz: resolved.2,
+                            mode: mode.clone(),
+                        },
+                    );
+                    resolved
                 };
                 self.display_events.emit(
                     "output_changed",
@@ -889,23 +927,13 @@ impl SysCompositorBackend for AlanCompBackend {
                         "mode": mode,
                     }),
                 );
-                Self::commit_command(
-                    permit,
-                    CompositorCommand::SetMode {
-                        output,
-                        width,
-                        height,
-                        refresh_mhz,
-                        mode,
-                    },
-                );
                 Ok(())
             }
             DisplayControlCommand::SetBrightness { output, percent } => {
                 if percent > 100 {
                     return Err(ErrorCode::BadRequest);
                 }
-                let permit = {
+                {
                     let mut st = self.state.lock().await;
                     if st.layout.output_strip(&output).is_none() {
                         return Err(ErrorCode::NotFound);
@@ -916,65 +944,22 @@ impl SysCompositorBackend for AlanCompBackend {
                         Ok(())
                     })?;
                     st.display_gen = st.display_gen.saturating_add(1);
-                    permit
-                };
+                    Self::commit_command(
+                        permit,
+                        CompositorCommand::SetBrightness {
+                            output: output.clone(),
+                            percent,
+                        },
+                    );
+                }
                 self.display_events.emit(
                     "brightness_changed",
                     json!({ "output": output, "brightness_percent": percent }),
                 );
-                Self::commit_command(permit, CompositorCommand::SetBrightness { output, percent });
                 Ok(())
             }
         }
     }
-}
-
-enum ParsedDisplayMode {
-    Auto,
-    Specific {
-        width: u32,
-        height: u32,
-        refresh_mhz: Option<u32>,
-    },
-}
-
-fn parse_display_mode(mode: &str) -> Result<ParsedDisplayMode, ErrorCode> {
-    if mode.eq_ignore_ascii_case("auto") || mode.eq_ignore_ascii_case("automatic") {
-        return Ok(ParsedDisplayMode::Auto);
-    }
-    let (dims, refresh_raw) = match mode.split_once('@') {
-        Some((d, r)) => (d, Some(r)),
-        None => (mode, None),
-    };
-    let (w_raw, h_raw) = dims.split_once('x').ok_or(ErrorCode::BadRequest)?;
-    let width = w_raw.parse::<u32>().map_err(|_| ErrorCode::BadRequest)?;
-    let height = h_raw.parse::<u32>().map_err(|_| ErrorCode::BadRequest)?;
-    if !(1..=16_384).contains(&width) || !(1..=16_384).contains(&height) {
-        return Err(ErrorCode::BadRequest);
-    }
-    let refresh_mhz = match refresh_raw {
-        Some(raw) => {
-            let trimmed = raw
-                .strip_suffix("Hz")
-                .or_else(|| raw.strip_suffix("hz"))
-                .unwrap_or(raw);
-            let hz = trimmed.parse::<f64>().map_err(|_| ErrorCode::BadRequest)?;
-            if !hz.is_finite() || hz <= 0.0 || hz > 1000.0 {
-                return Err(ErrorCode::BadRequest);
-            }
-            let mhz = (hz * 1000.0).round() as u32;
-            if mhz == 0 {
-                return Err(ErrorCode::BadRequest);
-            }
-            Some(mhz)
-        }
-        None => None,
-    };
-    Ok(ParsedDisplayMode::Specific {
-        width,
-        height,
-        refresh_mhz,
-    })
 }
 
 #[cfg(test)]

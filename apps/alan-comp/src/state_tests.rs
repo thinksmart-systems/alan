@@ -319,3 +319,66 @@ async fn close_retains_mapped_window_for_command_consumers_until_unmap_and_remov
     );
     assert_eq!(headless.window_meta("w-1").await, Err(ErrorCode::NotFound));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_mutations_preserve_strict_state_to_command_linearization() {
+    use std::sync::Arc;
+
+    const ITERS: usize = 64;
+    let (backend, mut rx) =
+        AlanCompBackend::with_command_channel(AlanCompConfig::default(), ITERS * 4);
+    let backend = Arc::new(backend);
+    backend
+        .register_default_headless_output()
+        .await
+        .unwrap_or_else(|e| panic!("register headless: {e:?}"));
+
+    let mut tasks = Vec::with_capacity(ITERS * 2);
+    for i in 0..ITERS {
+        let clip_backend = Arc::clone(&backend);
+        tasks.push(tokio::spawn(async move {
+            clip_backend
+                .clipboard_ctl(ClipboardControlCommand::SetText(format!("clip-{i}")))
+                .await
+                .unwrap_or_else(|e| panic!("clipboard set {i}: {e:?}"));
+        }));
+
+        let disp_backend = Arc::clone(&backend);
+        let pct = (i % 101) as u8;
+        tasks.push(tokio::spawn(async move {
+            disp_backend
+                .display_ctl(DisplayControlCommand::SetBrightness {
+                    output: DEFAULT_HEADLESS_OUTPUT.into(),
+                    percent: pct,
+                })
+                .await
+                .unwrap_or_else(|e| panic!("brightness {pct}: {e:?}"));
+        }));
+    }
+
+    for task in tasks {
+        task.await.unwrap_or_else(|e| panic!("join worker: {e}"));
+    }
+
+    let mut last_clip: Option<String> = None;
+    let mut last_brightness: Option<u8> = None;
+    while let Ok(cmd) = rx.try_recv() {
+        match cmd {
+            CompositorCommand::ClipboardSetText { text } => last_clip = Some(text),
+            CompositorCommand::SetBrightness { percent, .. } => last_brightness = Some(percent),
+            _ => {}
+        }
+    }
+
+    let final_clip = backend
+        .clipboard_text()
+        .await
+        .unwrap_or_else(|e| panic!("read final clipboard: {e:?}"));
+    let final_brightness = backend
+        .display_output(DEFAULT_HEADLESS_OUTPUT)
+        .await
+        .unwrap_or_else(|e| panic!("read final output: {e:?}"))
+        .brightness_percent;
+    assert_eq!(last_clip, final_clip);
+    assert_eq!(last_brightness, final_brightness);
+}
