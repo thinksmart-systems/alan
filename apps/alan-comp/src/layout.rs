@@ -116,6 +116,19 @@ pub struct ColumnLayout {
     pub saved_width_ratio: Option<f32>,
 }
 
+/// Logical pixel insets reserved by `wlr-layer-shell-v1` exclusive zones on one output.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ExclusiveInsets {
+    /// Reserved logical pixels along the top edge.
+    pub top: u32,
+    /// Reserved logical pixels along the bottom edge.
+    pub bottom: u32,
+    /// Reserved logical pixels along the left edge.
+    pub left: u32,
+    /// Reserved logical pixels along the right edge.
+    pub right: u32,
+}
+
 /// Horizontal scrolling strip of columns belonging to one logical output.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OutputStrip {
@@ -133,6 +146,8 @@ pub struct OutputStrip {
     pub scroll_offset: i32,
     /// Most recently focused window on this output.
     pub focused_window: Option<String>,
+    /// Logical edge insets reserved by mapped `wlr-layer-shell-v1` exclusive zones.
+    pub exclusive_insets: ExclusiveInsets,
 }
 
 impl OutputStrip {
@@ -148,6 +163,7 @@ impl OutputStrip {
             columns: Vec::new(),
             scroll_offset: 0,
             focused_window: None,
+            exclusive_insets: ExclusiveInsets::default(),
         }
     }
 }
@@ -848,6 +864,25 @@ impl LayoutEngine {
             .and_then(|local_id| strip.columns.iter().position(|c| c.window_id == local_id))
     }
 
+    /// Update the `wlr-layer-shell-v1` exclusive-zone edge insets for `output_name` and
+    /// recompute column geometry if changed.
+    pub fn set_output_exclusive_insets(
+        &mut self,
+        output_name: &str,
+        insets: ExclusiveInsets,
+    ) -> bool {
+        let Some(strip) = self.outputs.get_mut(output_name) else {
+            return false;
+        };
+        if strip.exclusive_insets == insets {
+            return false;
+        }
+        strip.exclusive_insets = insets;
+        let focus_idx = self.focused_column_index_for_output(output_name);
+        self.recompute_output(output_name, focus_idx);
+        true
+    }
+
     /// Deterministically recompute column strip positions, viewport `scroll_offset`, and
     /// logical [`WindowRect`] values for every window on `output_name`.
     fn recompute_output(&mut self, output_name: &str, ensure_visible_col: Option<usize>) {
@@ -855,7 +890,14 @@ impl LayoutEngine {
         let Some(strip) = self.outputs.get_mut(output_name) else {
             return;
         };
-        let (vp_w, vp_h) = strip.output.logical_size();
+        let (full_w, full_h) = strip.output.logical_size();
+        let insets = strip.exclusive_insets;
+        let vp_w = full_w
+            .saturating_sub(insets.left.saturating_add(insets.right))
+            .max(1);
+        let vp_h = full_h
+            .saturating_sub(insets.top.saturating_add(insets.bottom))
+            .max(1);
         let usable_w = vp_w.saturating_sub(gap.saturating_mul(2)).max(1);
         let usable_h = vp_h.saturating_sub(gap.saturating_mul(2)).max(1);
 
@@ -896,8 +938,8 @@ impl LayoutEngine {
         }
         strip.scroll_offset = scroll;
 
-        let origin_x = strip.output.logical_x;
-        let origin_y = strip.output.logical_y;
+        let origin_x = strip.output.logical_x.saturating_add(insets.left as i32);
+        let origin_y = strip.output.logical_y.saturating_add(insets.top as i32);
         let updates: Vec<(String, u32, WindowRect)> = strip
             .columns
             .iter()

@@ -5,6 +5,8 @@
 use alan_ap::ErrorCode;
 use alan_sysfs::WindowRect;
 
+use crate::layout::ExclusiveInsets;
+
 use super::AlanCompBackend;
 
 impl AlanCompBackend {
@@ -38,5 +40,19 @@ impl AlanCompBackend {
             st.win_gen = st.win_gen.saturating_add(1);
         }
         Ok(changed)
+    }
+
+    /// Update the `wlr-layer-shell-v1` exclusive-zone insets for `output_name`.
+    pub async fn set_output_exclusive_insets(
+        &self,
+        output_name: &str,
+        insets: ExclusiveInsets,
+    ) -> bool {
+        let mut st = self.state.lock().await;
+        let changed = st.layout.set_output_exclusive_insets(output_name, insets);
+        if changed {
+            st.win_gen = st.win_gen.saturating_add(1);
+        }
+        changed
     }
 }

@@ -4,6 +4,8 @@
 
 #![cfg(target_os = "linux")]
 
+use std::collections::HashMap;
+
 use alan_sysfs::{SysCompositorBackend, WinControlCommand, WindowRect};
 use smithay::backend::input::{
     Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent, KeyboardKeyEvent,
@@ -24,10 +26,13 @@ use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 use smithay::wayland::compositor::{
     SurfaceAttributes, TraversalAction, get_parent, with_states, with_surface_tree_downward,
 };
-use smithay::wayland::shell::wlr_layer::{KeyboardInteractivity, Layer, LayerSurfaceCachedState};
+use smithay::wayland::shell::wlr_layer::{
+    Anchor, ExclusiveZone, KeyboardInteractivity, Layer, LayerSurfaceCachedState,
+};
 use smithay::wayland::shell::xdg::{SurfaceCachedState, XdgToplevelSurfaceData};
 
 use crate::config::{KeyCombo, KeyModifiers};
+use crate::layout::ExclusiveInsets;
 use crate::smithay::state::SmithayCompState;
 
 impl SmithayCompState {
@@ -133,9 +138,15 @@ impl SmithayCompState {
         let mut frame = AxisFrame::new(event.time_msec()).source(source);
         if let Some(h) = event.amount(Axis::Horizontal) {
             frame = frame.value(Axis::Horizontal, h);
+            if source == AxisSource::Finger && h == 0.0 {
+                frame = frame.stop(Axis::Horizontal);
+            }
         }
         if let Some(v) = event.amount(Axis::Vertical) {
             frame = frame.value(Axis::Vertical, v);
+            if source == AxisSource::Finger && v == 0.0 {
+                frame = frame.stop(Axis::Vertical);
+            }
         }
         if source == AxisSource::Wheel {
             if let Some(h) = event.amount_v120(Axis::Horizontal) {
@@ -154,6 +165,64 @@ impl SmithayCompState {
         if let Some(pointer) = self.seat.get_pointer() {
             pointer.axis(self, frame);
             pointer.frame(self);
+        }
+    }
+
+    /// Recompute per-output `wlr-layer-shell-v1` exclusive-zone edge insets from all mapped
+    /// layer surfaces and propagate them into [`crate::AlanCompBackend`].
+    pub(crate) fn sync_layer_exclusive_zones(&self) {
+        let mut per_output: HashMap<String, ExclusiveInsets> = self
+            .outputs
+            .keys()
+            .map(|name| (name.clone(), ExclusiveInsets::default()))
+            .collect();
+        let fallback_output = self.outputs.keys().next().cloned();
+        for entry in &self.layer_surfaces {
+            let surf = entry.surface.wl_surface();
+            if !surface_has_buffer(surf) {
+                continue;
+            }
+            let target_output = entry
+                .output
+                .as_ref()
+                .and_then(Output::from_resource)
+                .map(|o| o.name())
+                .or_else(|| fallback_output.clone());
+            let Some(out_name) = target_output else {
+                continue;
+            };
+            let Some(insets) = per_output.get_mut(&out_name) else {
+                continue;
+            };
+            let (anchor, zone) = with_states(surf, |states| {
+                let current = states
+                    .cached_state
+                    .get::<LayerSurfaceCachedState>()
+                    .current();
+                (current.anchor, current.exclusive_zone)
+            });
+            if let ExclusiveZone::Exclusive(px) = zone
+                && px > 0
+            {
+                let top = anchor.contains(Anchor::TOP);
+                let bottom = anchor.contains(Anchor::BOTTOM);
+                let left = anchor.contains(Anchor::LEFT);
+                let right = anchor.contains(Anchor::RIGHT);
+                if top && !bottom && left == right {
+                    insets.top = insets.top.saturating_add(px);
+                } else if bottom && !top && left == right {
+                    insets.bottom = insets.bottom.saturating_add(px);
+                } else if left && !right && top == bottom {
+                    insets.left = insets.left.saturating_add(px);
+                } else if right && !left && top == bottom {
+                    insets.right = insets.right.saturating_add(px);
+                }
+            }
+        }
+        for (out_name, insets) in per_output {
+            let _ = self
+                .runtime
+                .block_on(self.backend.set_output_exclusive_insets(&out_name, insets));
         }
     }
 
