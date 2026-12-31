@@ -797,6 +797,7 @@ where
         let allow_approved_tool_escalation_execution =
             approved_tool_escalation_call_index.is_some_and(|approved_index| approved_index == idx);
         let mut call_proposals = Vec::new();
+        let allow_proposal_dispatch = tool_call.name == "codemode" && idx + 1 == tool_calls.len();
         let result = Box::pin(orchestrate_tool_call(
             loop_guard,
             state,
@@ -804,7 +805,7 @@ where
             inputs,
             allow_approved_unknown_effect_execution,
             allow_approved_tool_escalation_execution,
-            (tool_call.name == "codemode").then_some(&mut call_proposals),
+            allow_proposal_dispatch.then_some(&mut call_proposals),
             emit,
         ))
         .await;
@@ -874,6 +875,14 @@ where
                 )
                 .await?
                 {
+                    if !deferred_proposals.is_empty() {
+                        codemode_proposals::record_skipped_proposals_due_to_steering(
+                            state,
+                            deferred_proposals,
+                            emit,
+                        )
+                        .await;
+                    }
                     return Ok(ToolBatchOrchestratorOutcome::ContinueTurnLoop {
                         refresh_context: true,
                     });
@@ -919,8 +928,8 @@ where
         }
     }
 
-    if !deferred_proposals.is_empty() {
-        return codemode_proposals::dispatch_proposal_batches(
+    if !deferred_proposals.is_empty()
+        && let Some(outcome) = codemode_proposals::dispatch_proposal_batches(
             loop_guard,
             state,
             deferred_proposals,
@@ -928,7 +937,16 @@ where
             writer,
             emit,
         )
-        .await;
+        .await?
+    {
+        return Ok(match outcome {
+            ToolBatchOrchestratorOutcome::ContinueTurnLoop {
+                refresh_context: prop_refresh,
+            } => ToolBatchOrchestratorOutcome::ContinueTurnLoop {
+                refresh_context: refresh_context | prop_refresh,
+            },
+            other => other,
+        });
     }
 
     if let Some(msg) = loop_guard.after_tool_batch() {

@@ -221,7 +221,7 @@ pub(super) async fn run_codemode(
     let init_sent = tx_worker.send(init_frame).await.is_ok();
 
     let mut proposals = ProposalLedger::new(initial_cwd, limits.max_proposals);
-    let mut rejected_proposal_limit_calls = 0usize;
+    let mut rejected_proposal_calls = 0usize;
     let mut stdout_reader = BufReader::new(child_stdout);
     let mut join_set = JoinSet::new();
     let timeout_sleep = tokio::time::sleep_until(deadline);
@@ -263,21 +263,19 @@ pub(super) async fn run_codemode(
                                                 .to_string(),
                                         };
                                     }
-                                    if rejected_proposal_limit_calls >= MAX_REJECTED_LIMIT_SPAM {
-                                        break BrokerOutcome::Failed {
-                                            error_code: CodemodeErrorCode::ProposalLimit,
-                                            message: "worker repeatedly exceeded proposal limit"
-                                                .to_string(),
-                                        };
-                                    }
                                     let response = match proposals.record(&args) {
                                         Ok(ack) => HostToWorker::NsResponse {
                                             id,
                                             result: NsResponsePayload::Ok(ack),
                                         },
                                         Err(err) => {
-                                            if err.error_code == CodemodeErrorCode::ProposalLimit {
-                                                rejected_proposal_limit_calls += 1;
+                                            rejected_proposal_calls += 1;
+                                            if rejected_proposal_calls >= MAX_REJECTED_LIMIT_SPAM {
+                                                break BrokerOutcome::Failed {
+                                                    error_code: err.error_code,
+                                                    message: "worker repeatedly emitted rejected proposals"
+                                                        .to_string(),
+                                                };
                                             }
                                             HostToWorker::NsResponse {
                                                 id,
@@ -285,13 +283,10 @@ pub(super) async fn run_codemode(
                                             }
                                         }
                                     };
-                                    if tx_worker.send(response).await.is_err() {
-                                        break BrokerOutcome::Failed {
-                                            error_code: CodemodeErrorCode::WorkerCrashed,
-                                            message: "failed to deliver proposal response to worker"
-                                                .to_string(),
-                                        };
-                                    }
+                                    let task_tx = tx_worker.clone();
+                                    join_set.spawn(async move {
+                                        let _ = task_tx.send(response).await;
+                                    });
                                 }
                                 Ok(WorkerToHost::NsRequest { id, op, args }) => {
                                     if shared.pure {

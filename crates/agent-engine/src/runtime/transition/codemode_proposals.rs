@@ -150,10 +150,9 @@ fn translate_proposal(call_id: &str, raw: &Value) -> TranslatedProposal {
 
 /// Dispatch all validated `codemode` proposals after durably flushing observed taint.
 ///
-/// Appends matching synthetic assistant `ToolRequest` messages before recording failed
-/// preparations or handing staged `NormalizedToolCall`s to `orchestrate_tool_batch_internal`,
-/// guaranteeing valid Tape pairing, taint-gated HITE Yield, `PendingToolReplayBatch`,
-/// `ToolEffectLifecycle`, and `mcpfs/invoke.rs` `effect_id`/`schema_revision` barriers.
+/// Returns `Ok(Some(outcome))` when staged proposals ran through `orchestrate_tool_batch_internal`,
+/// or `Ok(None)` when every proposal failed pre-dispatch validation (so the outer batch preserves
+/// its `refresh_context` and runs `loop_guard.after_tool_batch()` once).
 pub(super) async fn dispatch_proposal_batches<E, F>(
     loop_guard: &mut ToolLoopGuard,
     state: &mut RuntimeLoopState,
@@ -161,7 +160,7 @@ pub(super) async fn dispatch_proposal_batches<E, F>(
     inputs: ToolOrchestratorInputs<'_>,
     writer: &NamespaceTapeWriter,
     emit: &mut E,
-) -> Result<ToolBatchOrchestratorOutcome>
+) -> Result<Option<ToolBatchOrchestratorOutcome>>
 where
     E: FnMut(Event) -> F,
     F: std::future::Future<Output = ()>,
@@ -308,9 +307,7 @@ where
     }
 
     if staged.is_empty() {
-        return Ok(ToolBatchOrchestratorOutcome::ContinueTurnLoop {
-            refresh_context: false,
-        });
+        return Ok(None);
     }
 
     let requests = staged
@@ -325,7 +322,7 @@ where
         .machine
         .add_assistant_message_with_tool_calls_and_reasoning("", requests, None, None, &[]);
 
-    Box::pin(orchestrate_tool_batch_internal(
+    match Box::pin(orchestrate_tool_batch_internal(
         loop_guard,
         state,
         &staged,
@@ -335,6 +332,133 @@ where
         emit,
     ))
     .await
+    {
+        Ok(ToolBatchOrchestratorOutcome::EndTurn { surfaces_refreshed }) => {
+            cleanup_unsettled_staged_calls(
+                state,
+                &staged,
+                json!({
+                    "success": false,
+                    "status": "cancelled",
+                    "error": "Proposal execution ended before completion.",
+                }),
+            );
+            Ok(Some(ToolBatchOrchestratorOutcome::EndTurn {
+                surfaces_refreshed,
+            }))
+        }
+        Ok(outcome) => Ok(Some(outcome)),
+        Err(err) => {
+            cleanup_unsettled_staged_calls(
+                state,
+                &staged,
+                json!({
+                    "success": false,
+                    "error": err.to_string(),
+                }),
+            );
+            Err(err)
+        }
+    }
+}
+
+fn cleanup_unsettled_staged_calls(
+    state: &mut RuntimeLoopState,
+    staged: &[NormalizedToolCall],
+    fallback_payload: Value,
+) {
+    for call in staged {
+        if mcp_file::is_call(call) {
+            state.environment.mcp_inbox.discard(&call.id);
+        }
+        if state.machine.tool_payload_by_call_id(&call.id).is_none() {
+            state
+                .machine
+                .add_tool_message(&call.id, &call.name, fallback_payload.clone());
+        }
+    }
+}
+
+/// Record explicit skipped proposal outcomes on Tape when queued steering interrupts a
+/// `codemode` call whose proposals were marked `dispatched: true`.
+pub(super) async fn record_skipped_proposals_due_to_steering<E, F>(
+    state: &mut RuntimeLoopState,
+    batches: Vec<PendingCodemodeProposalBatch>,
+    emit: &mut E,
+) where
+    E: FnMut(Event) -> F,
+    F: std::future::Future<Output = ()>,
+{
+    let mut skipped_calls = Vec::new();
+    for batch in batches {
+        for (idx, raw) in batch.proposals.iter().enumerate() {
+            let call_id = format!("{}:p:{idx}", batch.parent_call_id);
+            let call = match translate_proposal(&call_id, raw) {
+                TranslatedProposal::File(call) => call,
+                TranslatedProposal::Mcp {
+                    server,
+                    tool,
+                    arguments,
+                    ..
+                } => NormalizedToolCall {
+                    id: call_id,
+                    name: canonical_mcp_tool_name(&server, &tool)
+                        .unwrap_or_else(|_| "mcp_call".to_string()),
+                    arguments,
+                },
+                TranslatedProposal::Invalid {
+                    name, arguments, ..
+                } => NormalizedToolCall {
+                    id: call_id,
+                    name,
+                    arguments,
+                },
+            };
+            skipped_calls.push(call);
+        }
+    }
+    if skipped_calls.is_empty() {
+        return;
+    }
+    let requests = skipped_calls
+        .iter()
+        .map(|call| ToolRequest {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            arguments: call.arguments.clone(),
+        })
+        .collect();
+    state
+        .machine
+        .add_assistant_message_with_tool_calls_and_reasoning("", requests, None, None, &[]);
+    let payload = json!({
+        "status": "skipped_due_to_steering",
+        "error": "Skipped due to queued user steering input.",
+    });
+    for call in skipped_calls {
+        emit(Event::ToolCallStarted {
+            title: None,
+            id: call.id.clone(),
+            name: call.name.clone(),
+            audit: None,
+        })
+        .await;
+        emit(Event::ToolCallCompleted {
+            presentation: None,
+            id: call.id.clone(),
+            name: Some(call.name.clone()),
+            success: Some(false),
+            result_preview: tool_result_preview(&payload),
+            audit: None,
+        })
+        .await;
+        state
+            .machine
+            .record_tool_call(&call.name, call.arguments, payload.clone(), false);
+        state
+            .machine
+            .add_tool_message(&call.id, &call.name, payload.clone());
+    }
 }
 
 /// Retain a paused tool batch in memory and persist `pending_tool_replay_batch_v1` durably

@@ -32,6 +32,7 @@ pub struct McpFileServer {
     current: Arc<dyn Fn() -> bool + Send + Sync>,
     revoked: AtomicBool,
     refresh: Semaphore,
+    connect_lock: Semaphore,
     generation: AtomicU32,
     session: watch::Sender<Option<Arc<Session>>>,
     snapshot: watch::Sender<Option<Arc<Tree>>>,
@@ -72,6 +73,7 @@ impl McpFileServer {
             current,
             revoked: AtomicBool::new(false),
             refresh: Semaphore::new(1),
+            connect_lock: Semaphore::new(1),
             generation: AtomicU32::new(1),
             session,
             calls,
@@ -107,6 +109,17 @@ impl McpFileServer {
 
     async fn connect_session(&self) -> Result<Arc<Session>, ErrorCode> {
         let cached = self.session.borrow().clone();
+        if let Some(session) = cached
+            && session.connected.elapsed() < Duration::from_secs(60)
+        {
+            return Ok(session);
+        }
+        let _guard = self
+            .connect_lock
+            .acquire()
+            .await
+            .map_err(|_| ErrorCode::Io)?;
+        let cached = self.session.borrow().clone();
         if let Some(session) = cached {
             if session.connected.elapsed() < Duration::from_secs(60) {
                 return Ok(session);
@@ -122,7 +135,9 @@ impl McpFileServer {
             client,
             connected: Instant::now(),
         });
-        self.session.send_replace(Some(session.clone()));
+        if let Some(old) = self.session.send_replace(Some(session.clone())) {
+            old.client.shutdown().await;
+        }
         Ok(session)
     }
 

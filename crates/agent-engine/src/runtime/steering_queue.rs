@@ -88,6 +88,9 @@ where
     }
 
     for skipped in remaining {
+        if super::mcp::inbox::is_call(skipped) {
+            environment.mcp_inbox().discard(&skipped.id);
+        }
         let skipped_payload = json!({
             "status": "skipped_due_to_steering",
             "error": "Skipped due to queued user steering input."

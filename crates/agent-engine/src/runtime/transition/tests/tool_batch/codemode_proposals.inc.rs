@@ -250,10 +250,7 @@ async fn codemode_preview_mode_does_not_dispatch_while_opt_in_dispatches_with_sy
     ));
     assert_eq!(edit_calls.load(Ordering::SeqCst), 0);
     assert_eq!(
-        state
-            .machine
-            .tool_payload_by_call_id("cm-preview")
-            .unwrap()["dispatched"],
+        state.machine.tool_payload_by_call_id("cm-preview").unwrap()["dispatched"],
         false
     );
 
@@ -322,8 +319,18 @@ async fn codemode_preview_mode_does_not_dispatch_while_opt_in_dispatches_with_sy
             .unwrap()["dispatched"],
         true
     );
-    assert!(state.machine.tool_payload_by_call_id("cm-dispatch:p:0").is_some());
-    assert!(state.machine.tool_payload_by_call_id("cm-dispatch:p:1").is_some());
+    assert!(
+        state
+            .machine
+            .tool_payload_by_call_id("cm-dispatch:p:0")
+            .is_some()
+    );
+    assert!(
+        state
+            .machine
+            .tool_payload_by_call_id("cm-dispatch:p:1")
+            .is_some()
+    );
     let has_synthetic_requests = state.machine.messages().iter().any(|msg| {
         let ids: Vec<&str> = msg.tool_requests().iter().map(|r| r.id.as_str()).collect();
         ids == vec!["cm-dispatch:p:0", "cm-dispatch:p:1"]
@@ -361,10 +368,9 @@ async fn codemode_flushes_taint_before_dispatching_mcp_and_term_proposals() {
         ),
     ] {
         let dir = TempDir::new().unwrap();
-        let mut machine =
-            AgentMachine::new_with_recorder_in_dir("/proc/1", "mock", dir.path())
-                .await
-                .unwrap();
+        let mut machine = AgentMachine::new_with_recorder_in_dir("/proc/1", "mock", dir.path())
+            .await
+            .unwrap();
         machine.add_user_message("triage github issue 42");
         let cm_calls = Arc::new(AtomicUsize::new(0));
         let write_calls = Arc::new(AtomicUsize::new(0));
@@ -456,7 +462,10 @@ async fn codemode_flushes_taint_before_dispatching_mcp_and_term_proposals() {
             AgentMachine::load_from_rollout_in_dir(&rollout_path, "/proc/9", "mock", dir.path())
                 .await
                 .unwrap();
-        assert!(recovered.is_context_tainted(), "{label}: taint must be durable on disk");
+        assert!(
+            recovered.is_context_tainted(),
+            "{label}: taint must be durable on disk"
+        );
 
         let pending = state
             .machine
@@ -483,7 +492,12 @@ async fn codemode_flushes_taint_before_dispatching_mcp_and_term_proposals() {
         assert_eq!(mcp_dispatched.load(Ordering::SeqCst), 0, "{label}");
 
         // Approve the human Yield -> proposal executes cleanly now.
-        let req_id = state.machine.pending_request_ids().into_iter().next().unwrap();
+        let req_id = state
+            .machine
+            .pending_request_ids()
+            .into_iter()
+            .next()
+            .unwrap();
         handle_submission_with_cancel(
             &mut state,
             Submission::new(Op::Resume {
@@ -625,8 +639,16 @@ async fn codemode_multi_proposal_pause_resumes_across_host_restart_without_repla
 
     assert_eq!(outcome, ToolBatchOrchestratorOutcome::PauseTurn);
     assert_eq!(cm_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(edit_calls.load(Ordering::SeqCst), 1, "proposal 1 must apply before pause");
-    assert_eq!(write_calls.load(Ordering::SeqCst), 0, "proposals 2 & 3 must wait");
+    assert_eq!(
+        edit_calls.load(Ordering::SeqCst),
+        1,
+        "proposal 1 must apply before pause"
+    );
+    assert_eq!(
+        write_calls.load(Ordering::SeqCst),
+        0,
+        "proposals 2 & 3 must wait"
+    );
     assert_eq!(*executed_paths.lock().unwrap(), vec!["/mnt/project/p1.txt"]);
     state.machine.flush_recorder().await.unwrap();
     let rollout_path = state.machine.rollout_path().unwrap().clone();
