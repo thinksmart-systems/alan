@@ -511,58 +511,44 @@ impl NamespaceAgentFiles {
         Ok(())
     }
 
-    pub(crate) async fn restore_actions(
+    pub(crate) async fn publish_recovered_actions(
         &self,
-        path: &std::path::PathBuf,
+        actions: Vec<crate::rollout::EventRecord>,
     ) -> Result<std::collections::HashSet<String>> {
-        // ponytail: startup scans the rollout once more; index evidence if large histories warrant it.
         let client = NamespaceClient::new(self.root.clone());
-        let mut items = crate::rollout::RolloutRecorder::load_history(path).await?;
-        let pid = self
-            .agent_path
-            .strip_prefix("/agent/")
-            .context("recovered Agent path")?;
-        crate::agent_machine::AgentMachine::rebase_recovered_actions(
-            &mut items,
-            &format!("/proc/{pid}"),
-        )?;
         let mut directory_ids = std::collections::HashSet::new();
-        for item in items {
-            if let crate::rollout::RolloutItem::Event(event) = item
-                && event.event_type == "agent_action_v1"
+        for event in actions {
+            let record: NamespaceActionRecord =
+                serde_json::from_value(event.payload["record"].clone())
+                    .context("decode recovered Action evidence")?;
+            if record.name == "cd"
+                && matches!(record.status.as_str(), "completed" | "failed")
+                && let Some(result) = record.result.as_deref()
+                && let Ok(result) = serde_json::from_str::<serde_json::Value>(result)
+                && result["title"] == "Select Process directory"
+                && let Some(id) = result["call_id"].as_str()
+                && uuid::Uuid::parse_str(id).is_ok()
             {
-                let record: NamespaceActionRecord =
-                    serde_json::from_value(event.payload["record"].clone())
-                        .context("decode recovered Action evidence")?;
-                if record.name == "cd"
-                    && matches!(record.status.as_str(), "completed" | "failed")
-                    && let Some(result) = record.result.as_deref()
-                    && let Ok(result) = serde_json::from_str::<serde_json::Value>(result)
-                    && result["title"] == "Select Process directory"
-                    && let Some(id) = result["call_id"].as_str()
-                    && uuid::Uuid::parse_str(id).is_ok()
-                {
-                    directory_ids.insert(id.to_owned());
-                }
-                let restored_taint = record
-                    .result
-                    .as_deref()
-                    .and_then(crate::agent_machine::TaintProvenance::from_action_result_json);
-                let restored_id = publish_action_record(
-                    &client,
+                directory_ids.insert(id.to_owned());
+            }
+            let restored_taint = record
+                .result
+                .as_deref()
+                .and_then(crate::agent_machine::TaintProvenance::from_action_result_json);
+            let restored_id = publish_action_record(
+                &client,
+                &self.agent_path,
+                &mut PendingActionPublication::from_durable_record(record),
+                None,
+            )
+            .await?;
+            if let Some((provenance, child_agent)) = restored_taint {
+                self.async_workstreams.record_tainted_child_evidence(
                     &self.agent_path,
-                    &mut PendingActionPublication::from_durable_record(record),
-                    None,
-                )
-                .await?;
-                if let Some((provenance, child_agent)) = restored_taint {
-                    self.async_workstreams.record_tainted_child_evidence(
-                        &self.agent_path,
-                        Some(&restored_id),
-                        child_agent.as_deref(),
-                        provenance,
-                    );
-                }
+                    Some(&restored_id),
+                    child_agent.as_deref(),
+                    provenance,
+                );
             }
         }
         Ok(directory_ids)

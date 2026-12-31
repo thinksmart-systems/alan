@@ -63,7 +63,7 @@ pub(super) async fn load_for_store(
     let Some(header) = candidate(path, store_id) else {
         return Ok(None);
     };
-    let items = RolloutRecorder::load_history(&path.to_owned()).await?;
+    let items = RolloutRecorder::load_history(path).await?;
     // Recheck the data actually loaded rather than relying on the earlier probe.
     let matches = matches!(items.first(), Some(RolloutItem::AgentMachineMeta(meta))
         if meta.memory_store_id.as_deref() == Some(store_id) && meta.rollout_id == header.rollout_id);

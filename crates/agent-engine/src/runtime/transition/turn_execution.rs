@@ -897,6 +897,9 @@ where
         {
             return Ok(TurnExecutionOutcome::Finished);
         }
+        if let Err(error) = state.machine.record_closed_tape() {
+            tracing::warn!(%error, "Tape point unavailable");
+        }
         emit_task_completed_success(emit, "Task completed").await?;
         return Ok(TurnExecutionOutcome::Finished);
     }

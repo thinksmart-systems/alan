@@ -16,6 +16,7 @@ use tracing::{debug, warn};
 
 pub mod decision_point_eval;
 mod durable_payload;
+pub(crate) mod point;
 mod role;
 mod writer;
 use writer::{RolloutCmd, RolloutWriter};
@@ -30,6 +31,7 @@ pub use role::RolloutMessageRole;
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RolloutItem {
     AgentMachineMeta(AgentMachineMeta),
+    TapeBaseV1 { root: String },
     Message(MessageRecord),
     TurnContext(TurnContextItem),
     CompactionAttempt(CompactionAttemptSnapshot),
@@ -872,7 +874,16 @@ impl RolloutRecorder {
     }
 
     /// Load history from a rollout file
-    pub async fn load_history(path: &PathBuf) -> anyhow::Result<Vec<RolloutItem>> {
+    pub async fn load_history(path: &Path) -> anyhow::Result<Vec<RolloutItem>> {
+        Ok(Self::resolved_history(path).await?.0)
+    }
+
+    pub(crate) async fn resolved_history(
+        path: &Path,
+    ) -> anyhow::Result<(Vec<RolloutItem>, Option<point::Prefix>)> {
+        if path.extension().is_some_and(|ext| ext == "point") {
+            return point::expand(path, Vec::new()).await;
+        }
         let content = fs::read(path).await?;
         let ends_with_record_delimiter = content.ends_with(b"\n");
         let mut items = Vec::new();
@@ -928,7 +939,7 @@ impl RolloutRecorder {
             }
         }
 
-        Ok(items)
+        point::expand(path, items).await
     }
 
     /// Get the path to the rollout file

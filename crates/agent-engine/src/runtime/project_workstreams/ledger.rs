@@ -95,6 +95,9 @@ pub struct WorkstreamRecord {
     /// Immutable lineage only. Source authority never crosses this link.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) forked_from: Option<Box<super::ForkSource>>,
+    /// Verified, immutable read-only Tape cuts in settlement order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) tape_points: Vec<alan_agent_protocol::TapePoint>,
     pub scope: String,
     pub persistence: WorkstreamPersistence,
     pub state: WorkstreamState,
@@ -102,7 +105,7 @@ pub struct WorkstreamRecord {
     pub last_checkpoint_ref: Option<String>,
     /// Current interactive attempt's evidence. Older records have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) checkpoint_evidence: Option<super::checkpoint::CheckpointEvidence>,
+    pub(crate) checkpoint_evidence: Option<Box<super::checkpoint::CheckpointEvidence>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollout_ref: Option<String>,
     #[serde(default)]
@@ -133,6 +136,7 @@ impl WorkstreamRecord {
             name: name.into(),
             display_name: None,
             forked_from: None,
+            tape_points: Vec::new(),
             scope: scope.into(),
             persistence,
             state: WorkstreamState::Running,

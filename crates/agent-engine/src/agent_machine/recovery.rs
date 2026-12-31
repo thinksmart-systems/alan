@@ -1,7 +1,7 @@
 mod action_evidence;
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use alan_agent_protocol::{CompactionAttemptSnapshot, MemoryFlushAttemptSnapshot};
 
@@ -71,6 +71,7 @@ impl AgentMachine {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn rebase_recovered_actions(
         items: &mut [RolloutItem],
         process_path: &str,
@@ -269,7 +270,7 @@ impl AgentMachine {
     /// Load a machine from a rollout file, writing future persistence to a specific rollouts dir.
     #[cfg(test)]
     pub async fn load_from_rollout_in_dir(
-        path: &PathBuf,
+        path: &Path,
         process_path: &str,
         model: &str,
         rollouts_dir: &Path,
@@ -283,18 +284,19 @@ impl AgentMachine {
             true,
         )
         .await
-        .map(|(machine, _)| machine)
+        .map(|(machine, _, _)| machine)
     }
 
     pub(crate) async fn load_from_rollout_with_recorder_options(
-        path: &PathBuf,
+        path: &Path,
         process_path: &str,
         model: &str,
         rollouts_dir: Option<&Path>,
         mut options: RecorderOptions<'_>,
         durability_required: bool,
-    ) -> anyhow::Result<(Self, Option<anyhow::Error>)> {
-        let mut items = RolloutRecorder::load_history(path).await?;
+    ) -> anyhow::Result<(Self, Option<anyhow::Error>, Vec<EventRecord>)> {
+        let (mut items, prefix) = RolloutRecorder::resolved_history(path).await?;
+        let durability_required = durability_required || prefix.is_some();
         let Some(RolloutItem::AgentMachineMeta(meta)) = items.first() else {
             anyhow::bail!("rollout does not begin with current Agent Machine metadata");
         };
@@ -437,6 +439,12 @@ impl AgentMachine {
             machine.user_turn_ordinal = machine.user_turn_ordinal.max(max_effect_turn);
         }
 
+        let actions = event_records
+            .iter()
+            .filter(|event| event.event_type == "agent_action_v1")
+            .cloned()
+            .collect();
+
         // Semantic replay must succeed before creating replacement durable evidence.
         let mut durability_error =
             match Self::new_with_recorder_options(process_path, model, rollouts_dir, options).await
@@ -451,11 +459,23 @@ impl AgentMachine {
             };
 
         if let Some(recorder) = machine.recorder.as_ref() {
+            let mut recovered = Vec::new();
+            // A compacted tail is a replacement. Its retained range may
+            // already exclude the entire inherited prefix.
+            let mut inherited = 0;
+            if recovered_compaction.is_none()
+                && let Some(prefix) = prefix
+            {
+                inherited = prefix.count;
+                if prefix.context_inherited {
+                    recovered_context = None;
+                }
+                recovered.push(RolloutItem::TapeBaseV1 { root: prefix.root });
+            }
             // A torn batch may leave a readable prefix after compaction has
             // dropped the attachment. Persist the restriction before any echo.
-            let mut recovered = Vec::new();
             recovered.extend(machine.observation_marker(&mut event_records));
-            recovered.extend(machine.messages().iter().map(|message| {
+            recovered.extend(machine.messages().iter().skip(inherited).map(|message| {
                 RolloutItem::Message(RolloutRecorder::message_record_from_tape_message(message))
             }));
             recovered.extend(
@@ -492,7 +512,7 @@ impl AgentMachine {
         }
 
         machine.resumed_from_rollout_id = Some(source_id);
-        Ok((machine, durability_error))
+        Ok((machine, durability_error, actions))
     }
 }
 

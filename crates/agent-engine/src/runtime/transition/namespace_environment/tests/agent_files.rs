@@ -510,3 +510,33 @@ async fn expired_action_evidence_stays_expired_across_repeated_recovery() {
         )));
     }
 }
+
+impl NamespaceAgentFiles {
+    pub(crate) async fn restore_actions(
+        &self,
+        path: &std::path::Path,
+    ) -> anyhow::Result<std::collections::HashSet<String>> {
+        use anyhow::Context as _;
+        let mut items = crate::rollout::RolloutRecorder::load_history(path).await?;
+        let pid = self
+            .agent_path
+            .strip_prefix("/agent/")
+            .context("recovered Agent path")?;
+        crate::agent_machine::AgentMachine::rebase_recovered_actions(
+            &mut items,
+            &format!("/proc/{pid}"),
+        )?;
+        let actions = items
+            .into_iter()
+            .filter_map(|item| match item {
+                crate::rollout::RolloutItem::Event(event)
+                    if event.event_type == "agent_action_v1" =>
+                {
+                    Some(event)
+                }
+                _ => None,
+            })
+            .collect();
+        self.publish_recovered_actions(actions).await
+    }
+}

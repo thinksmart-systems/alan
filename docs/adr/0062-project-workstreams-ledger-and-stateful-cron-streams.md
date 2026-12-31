@@ -176,3 +176,8 @@ Cross-project cooperation needs explicit handoff under both owners' policies.
 
 - [Project workstreams OpenSpec proposal](../../openspec/changes/archive/2026-11-25-add-project-workstreams/proposal.md)
 - [Personal daily-use roadmap](../../openspec/changes/qualify-personal-daily-development/roadmap.md)
+
+## Durable continuation
+
+[ADR-0078](0078-recoverable-agent-tape-and-fork.md) distinguishes the Process,
+recoverable Agent Tape, independent branches and result-based work.

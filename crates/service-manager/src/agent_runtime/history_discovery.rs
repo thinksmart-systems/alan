@@ -193,7 +193,7 @@ pub(crate) fn record_rollout_project_index(
             project_cwd: scope.project_cwd.clone(),
             project_label: scope.project_label.clone(),
             project_fingerprint: scope.project_fingerprint.clone(),
-            updated_at: now_rfc3339(),
+            updated_at: chrono::Utc::now().to_rfc3339(),
         },
     );
     while index.entries.len() > MAX_PROJECT_INDEX_ENTRIES {
@@ -536,6 +536,8 @@ fn parse_rollout_file(
                     }
                 }
             }
+            // Catalog counts submissions made on this execution only.
+            RolloutItem::TapeBaseV1 { .. } => {}
             RolloutItem::TurnContext(ctx) => updated_at = Some(ctx.timestamp),
             RolloutItem::CompactionAttempt(attempt) => updated_at = Some(attempt.timestamp),
             RolloutItem::MemoryFlushAttempt(attempt) => updated_at = Some(attempt.timestamp),
@@ -771,10 +773,6 @@ fn derive_project_label(cwd: &str) -> Option<String> {
 fn is_safe_leaf_filename(name: &str) -> bool {
     let mut components = Path::new(name).components();
     matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
-}
-
-fn now_rfc3339() -> String {
-    chrono::Utc::now().to_rfc3339()
 }
 
 fn system_time_to_rfc3339(time: SystemTime) -> String {

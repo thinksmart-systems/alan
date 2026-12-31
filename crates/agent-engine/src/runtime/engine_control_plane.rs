@@ -16,6 +16,7 @@ use crate::agent_machine::{AgentMachine, input_queue::QueuedRuntimeItem};
 
 pub(super) struct AgentMachineStartupOutcome {
     pub(super) machine: AgentMachine,
+    pub(super) actions: Vec<crate::rollout::EventRecord>,
     pub(super) metadata: RuntimeStartupMetadata,
 }
 
@@ -43,22 +44,25 @@ pub(super) async fn initialize_agent_machine(
             .map(crate::rollout::memory_store_id),
     };
 
+    let mut actions = Vec::new();
     let machine = if let Some(path) = recovery_rollout_path {
-        let (machine, durability_error) = AgentMachine::load_from_rollout_with_recorder_options(
-            path,
-            launch.process_path,
-            launch.model,
-            rollouts_dir.map(|dir| dir.as_path()),
-            options,
-            durability_required,
-        )
-        .await
-        .with_context(|| {
-            format!(
-                "Failed to recover selected Agent Machine rollout {}",
-                path.display()
+        let (machine, durability_error, recovered_actions) =
+            AgentMachine::load_from_rollout_with_recorder_options(
+                path,
+                launch.process_path,
+                launch.model,
+                rollouts_dir.map(|dir| dir.as_path()),
+                options,
+                durability_required,
             )
-        })?;
+            .await
+            .with_context(|| {
+                format!(
+                    "Failed to recover selected Agent Machine rollout {}",
+                    path.display()
+                )
+            })?;
+        actions = recovered_actions;
         if let Some(error) = durability_error {
             warnings.push(best_effort_durability_warning(&error));
         }
@@ -104,7 +108,11 @@ pub(super) async fn initialize_agent_machine(
     metadata.effects = machine.effect_reader();
     metadata.recovered_unknown_effects = machine.has_unknown_effects();
     metadata.evaluation_observation = machine.evaluation_observation.clone();
-    Ok(AgentMachineStartupOutcome { metadata, machine })
+    Ok(AgentMachineStartupOutcome {
+        metadata,
+        machine,
+        actions,
+    })
 }
 
 impl RuntimeSubmissionQueues {
