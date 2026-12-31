@@ -46,3 +46,17 @@ Root SHALL retain bounded references to reviewed durable project decisions and r
 - **WHEN** delivery is uncertain, the recording is missing, the owner has no final response or the original project scope can no longer be verified
 - **THEN** the desktop indicates verification is unavailable without showing unverified text or silently repeating the answer
 - **AND** a reused PID or a later reply cannot satisfy the old request
+
+### Requirement: Launch independent project work from Root
+The desktop SHALL offer an explicit reviewed start for a fresh scoped Workstream on a directly bound project at the selected local Host. The Host SHALL narrow the grant to the approved directory and send the exact goal only to that new Process.
+
+#### Scenario: Parallel project goals
+- **WHEN** a user selects and confirms two destinations and goals from Root
+- **THEN** the desktop shows each canonical path and governed read/write access before starting
+- **AND** Root keeps its focus, draft and Tape through both starts, same-title answers and verified replies
+
+#### Scenario: Changed or repeated start
+- **WHEN** the goal changes after review or the selected Host, binding, directory or authority no longer matches
+- **THEN** withhold the old start and require a fresh review
+- **AND** a repeated submission ID cannot launch another Process or repeat work on that boot
+- **AND** an unconfirmed response cannot trigger an automatic retry or a fallback to another destination

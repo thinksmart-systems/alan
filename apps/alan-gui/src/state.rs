@@ -723,6 +723,7 @@ impl Store {
         self.desktop.menu.set(None);
         self.desktop.scope_open.set(false);
         self.desktop.resuming.set(None);
+        self.desktop.dispatch.set(None);
         self.desktop.delegation.set(true);
     }
 

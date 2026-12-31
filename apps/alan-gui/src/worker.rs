@@ -112,6 +112,7 @@ pub enum Intent {
         steer: bool,
         mounts: Vec<MountChip>,
     },
+    StartProject(Box<crate::client::ProjectStart>),
     Respond {
         key: Key,
         agent: String,
@@ -130,6 +131,7 @@ pub enum Intent {
 
 #[derive(Debug)]
 pub enum Update {
+    ProjectStarted(Box<crate::client::ProjectStart>, String),
     Recovered(Vec<crate::submissions::recovery::Recovered>),
     Answered {
         saved: bool,
@@ -300,6 +302,7 @@ async fn run(mut intents: mpsc::UnboundedReceiver<Intent>, updates: mpsc::Unboun
                     | Intent::ObserveAgents { key, .. }
                     | Intent::FocusAgent { key, .. }
                     | Intent::Control { key, .. } => key.clone(),
+                    Intent::StartProject(r) => r.boot_id.clone(),
                     Intent::Browser(cmd) => cmd.key.clone(),
                     Intent::Quartermaster(cmd) => cmd.key.clone(),
                     Intent::Memory(cmd) => cmd.key.clone(),
@@ -340,6 +343,11 @@ fn reject_write(intent: Intent, updates: &mpsc::UnboundedSender<Update>) {
             mounts,
             ..
         } => submit_failed(key, agent, body, mounts, message),
+        Intent::StartProject(r) => Update::Receipt {
+            key: r.boot_id,
+            message,
+            ok: false,
+        },
         Intent::NewAgent { request, .. } => Update::CreationFailed { request, message },
         Intent::Resume { key, .. }
         | Intent::Keep { key, .. }
@@ -641,6 +649,11 @@ async fn refresh_loop(
                     other if last.as_ref().is_some_and(|s|s.child_issue.is_some())=>{
                         reject_write(other,updates);
                     }
+                    Intent::StartProject(request) => {
+                        let update = feeds::start_project(session, agent, request, updates, observers).await;
+                        let _ = updates.send(update);
+                        feeds.refresh(agent);
+                    }
                     other => {
                         let Ok(observer) = crate::submissions::observe_receipt(session,agent,!follows_root,&other).await else {
                             reject_write(other,updates);
@@ -652,24 +665,9 @@ async fn refresh_loop(
                             _ => None,
                         };
                         let update = execute(session, agent, other).await;
-                        let watch = match (&update, observer) {
-                            (Update::Answered{agent,submission,..}, Some((target,tail,partial))) if agent==&target =>
-                                Some((target,tail,partial,submission.clone())),
-                            (Update::InputWritten{write, ..}, Some((target,tail,partial))) if write.agent==target =>
-                                Some((target,tail,partial,write.id.clone())),
-                            _ => None,
-                        };
+                        feeds::watch_receipt(key, &update, observer, steer, updates, observers);
                         let _ = updates.send(update);
                         feeds.refresh(agent);
-                        if let Some((agent,tail,partial,id)) = watch {
-                            let tx = updates.clone();
-                            let key = key.to_owned();
-                            observers.spawn(async move {
-                                if let Some((status, missed)) = crate::submissions::wait_for_receipt(tail, &id,partial).await {
-                                    let _ = tx.send(Update::InputEnded {key, agent, id, status, missed_steer: steer.filter(|_| missed)});
-                                }
-                            });
-                        }
                     }
                 }
             }

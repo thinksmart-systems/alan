@@ -18,6 +18,7 @@ pub(crate) fn select_work(store: Store, item: &Choice) {
     match &item.destination {
         Destination::Focus { path, .. } => store.reveal_process(key, path),
         Destination::Resume(_) | Destination::Fork(_) => {
+            store.desktop.dispatch.set(None);
             store.desktop.resuming.set(Some(item.clone()));
             store.desktop.delegation.set(true);
         }

@@ -931,17 +931,14 @@ impl Store {
                     )));
                 }
             }
+            Update::ProjectStarted(request, agent) => self.project_started(*request, agent),
             Update::Answered {
                 saved,
                 key,
                 agent,
                 submission,
             } => {
-                self.answered.update(|ids| {
-                    ids.retain(|(k, a, _)| k != &key || a != &agent);
-                    ids.insert(0, (key, agent, submission));
-                    ids.truncate(8);
-                });
+                self.follow_reply(key, agent, submission);
                 let message = if saved {
                     "Answer delivered"
                 } else {

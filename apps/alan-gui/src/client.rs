@@ -34,7 +34,7 @@ mod activity;
 use activity::WorkState;
 mod grants;
 mod llm;
-pub use actions::{OpenedSession, close_session_sync, open_session_sync};
+pub use actions::{OpenedSession, ProjectStart, close_session_sync, open_session_sync};
 pub(crate) use actions::{ResumeRejected, ResumeSelection, fresh_uuid_v4, launch_session_sync};
 pub use grants::HostMountGrantItem;
 

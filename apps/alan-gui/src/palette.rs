@@ -126,6 +126,7 @@ pub enum Command {
     Decision(String, String, String),
     Namespace(String),
     ProjectHistory(String),
+    StartProject(String, String, std::path::PathBuf),
     NewView,
     NewAgent,
     Independent,
@@ -355,6 +356,7 @@ pub(crate) fn items_with_work(store: Store, include_work: bool) -> Vec<Item> {
             command: Command::NextYield,
         });
     }
+    let root = crate::desktop::delegation::dispatch::root(store);
     store.projects.with(|list| {
         for p in list {
             let mut state = if let Some(inst) = store.instance_for_project(p) {
@@ -392,6 +394,19 @@ pub(crate) fn items_with_work(store: Store, include_work: bool) -> Vec<Item> {
                 hint: state,
                 command: Command::SelectProject(p.project_key.clone()),
             });
+            if let Some(boot) = &root
+                && p.grant_ref.is_none()
+            {
+                out.push(Item {
+                    label: format!("Start from Root · {}", p.decision_label(list)),
+                    hint: "New work · Review goal and access…".into(),
+                    command: Command::StartProject(
+                        boot.clone(),
+                        p.project_key.clone(),
+                        p.canonical_root_path.clone(),
+                    ),
+                });
+            }
         }
     });
     store.instances.with(|list| {
@@ -555,6 +570,9 @@ pub(crate) fn run(store: Store, command: &Command) {
         Command::Agent(key, path) => store.reveal_process(key, path),
         Command::Work(choice) => crate::desktop::delegation::select_work(store, choice),
         Command::Namespace(path) => store.browse_active(path),
+        Command::StartProject(boot, key, dir) => {
+            crate::desktop::delegation::dispatch::choose(store, boot, key, dir)
+        }
         Command::ProjectHistory(key) => {
             let Some(p) = store
                 .projects
