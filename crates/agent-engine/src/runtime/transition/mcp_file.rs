@@ -191,9 +191,17 @@ where
     let payload = json!({"success":result==Some(true),"status":match result {
         Some(true)=>"succeeded",Some(false)=>"failed",None=>"unconfirmed"
     }});
+    let adapter = state
+        .tool_execution()
+        .execution_binding()
+        .and_then(|binding| binding.adapter());
+    let recorded_arguments = codemode_proposals::project_and_redact_proposal_arguments(
+        &call.arguments,
+        adapter.as_ref(),
+    );
     state.machine.record_tool_call_with_audit(
         &call.name,
-        call.arguments.clone(),
+        recorded_arguments,
         payload.clone(),
         result == Some(true),
         audit.clone(),

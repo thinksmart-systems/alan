@@ -230,6 +230,20 @@ where
         None
     };
 
+    let projection_adapter = runtime
+        .tool_execution
+        .execution_binding()
+        .and_then(|binding| binding.adapter());
+    let recorded_arguments =
+        if super::transition::codemode_proposals::is_staged_codemode_proposal(tool_call) {
+            super::transition::codemode_proposals::project_and_redact_proposal_arguments(
+                tool_arguments,
+                projection_adapter.as_ref(),
+            )
+        } else {
+            tool_arguments.clone()
+        };
+
     let tool_start = Instant::now();
     let tool_result = execute_tool_effect(
         runtime.tool_execution,
@@ -375,7 +389,7 @@ where
             .await;
             runtime.machine.record_tool_call_with_audit(
                 &tool_call.name,
-                tool_arguments.clone(),
+                recorded_arguments,
                 value.clone(),
                 payload_success,
                 tool_audit.clone(),
@@ -433,7 +447,7 @@ where
             .await;
             runtime.machine.record_tool_call_with_audit(
                 &tool_call.name,
-                tool_arguments.clone(),
+                recorded_arguments,
                 error_payload.clone(),
                 false,
                 tool_audit,

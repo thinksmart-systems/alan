@@ -55,7 +55,7 @@ async fn codemode_dispatch_uses_unredacted_side_channel_and_honors_cancel_during
         unredacted: vec![json!({
             "kind": "write_file",
             "path": "/mnt/project/fixture.txt",
-            "content": format!("token={token}")
+            "content": format!("bare {token}")
         })],
         redacted_envelope: json!({
             "success": true,
@@ -64,7 +64,7 @@ async fn codemode_dispatch_uses_unredacted_side_channel_and_honors_cancel_during
             "proposals": [{
                 "kind": "write_file",
                 "path": "/mnt/project/fixture.txt",
-                "content": "token=[REDACTED]"
+                "content": "bare [REDACTED]"
             }],
             "dispatched": false,
             "truncated": false
@@ -108,12 +108,35 @@ async fn codemode_dispatch_uses_unredacted_side_channel_and_honors_cancel_during
     .await
     .unwrap();
     writer.finish().await.unwrap();
-    assert_eq!(*written.lock().unwrap(), vec![format!("token={token}")]);
+    assert_eq!(*written.lock().unwrap(), vec![format!("bare {token}")]);
     let tape_cm = state.machine.tool_payload_by_call_id("cm-redact").unwrap();
     let preview_content = tape_cm["proposals"][0]["content"].as_str().unwrap();
     assert!(
         preview_content.contains("[REDACTED") && !preview_content.contains(token),
         "Tape preview copy must remain redacted: {preview_content}"
+    );
+    // Synthetic Assistant ToolRequest on Tape (and any serialized Tape message forwarded
+    // to subsequent LLM turns via `llm/input_projection.rs`) must also redact secrets.
+    let synthetic_req = state
+        .machine
+        .messages()
+        .iter()
+        .find_map(|msg| match msg {
+            crate::tape::Message::Assistant { tool_requests, .. } => {
+                tool_requests.iter().find(|req| req.id == "cm-redact:p:0")
+            }
+            _ => None,
+        })
+        .expect("synthetic ToolRequest for proposal must exist on Tape");
+    let synthetic_content = synthetic_req.arguments["content"].as_str().unwrap();
+    assert!(
+        synthetic_content.contains("[REDACTED") && !synthetic_content.contains(token),
+        "synthetic Tape ToolRequest must redact secrets independently of execution: {synthetic_content}"
+    );
+    let serialized_tape = serde_json::to_string(state.machine.messages()).unwrap();
+    assert!(
+        !serialized_tape.contains(token),
+        "raw secret token must never appear anywhere on Tape"
     );
 
     // 2. Cancelling while MCP proposal #1 stalls in prepare_effect aborts immediately and

@@ -759,10 +759,10 @@ async fn handle_confirmation_resolution(
             if !unstamped.is_empty() {
                 let requests = unstamped
                     .iter()
-                    .map(|call| crate::tape::ToolRequest {
-                        id: call.id.clone(),
-                        name: call.name.clone(),
-                        arguments: call.arguments.clone(),
+                    .map(|call| {
+                        super::transition::codemode_proposals::redacted_synthetic_tool_request(
+                            call, None,
+                        )
                     })
                     .collect();
                 runtime

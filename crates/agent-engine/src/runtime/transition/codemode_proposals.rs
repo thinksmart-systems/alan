@@ -1,6 +1,8 @@
 //! Governed dispatch for `codemode` `Compute -> Propose` batches (`dispatch_proposals: true`)
 //! and durable restart recovery for paused file-proposal replay batches.
 
+use std::sync::Arc;
+
 use alan_agent_protocol::{Event, ToolCapability};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -149,8 +151,66 @@ fn translate_proposal(call_id: &str, raw: &Value) -> TranslatedProposal {
     }
 }
 
-fn is_staged_codemode_proposal(call: &NormalizedToolCall) -> bool {
+pub(in crate::runtime) fn is_staged_codemode_proposal(call: &NormalizedToolCall) -> bool {
     call.id.contains(":p:") || mcp_file::is_call(call)
+}
+
+/// Project any Host paths and scrub secret tokens from `codemode` proposal arguments
+/// before recording them in synthetic Tape `ToolRequest`s (which `llm/input_projection.rs`
+/// forwards to subsequent model calls) or rollout records, while leaving the executable
+/// `NormalizedToolCall` arguments untouched.
+pub(in crate::runtime) fn project_and_redact_proposal_arguments(
+    arguments: &Value,
+    adapter: Option<&Arc<dyn crate::tools::ToolExecutionAdapter>>,
+) -> Value {
+    let mut out = crate::evidence::redact_evidence_payload(arguments);
+    project_and_scrub_value(&mut out, adapter);
+    out
+}
+
+fn project_and_scrub_value(
+    value: &mut Value,
+    adapter: Option<&Arc<dyn crate::tools::ToolExecutionAdapter>>,
+) {
+    match value {
+        Value::String(text) => {
+            if let Some(adapter) = adapter {
+                *text = adapter.project_text(text);
+            }
+            *text = crate::evidence::redact_secret_tokens(text);
+        }
+        Value::Array(items) => {
+            for item in items {
+                project_and_scrub_value(item, adapter);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                project_and_scrub_value(item, adapter);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(in crate::runtime) fn redacted_synthetic_tool_request(
+    call: &NormalizedToolCall,
+    adapter: Option<&Arc<dyn crate::tools::ToolExecutionAdapter>>,
+) -> ToolRequest {
+    ToolRequest {
+        id: call.id.clone(),
+        name: call.name.clone(),
+        arguments: project_and_redact_proposal_arguments(&call.arguments, adapter),
+    }
+}
+
+fn state_projection_adapter(
+    state: &RuntimeLoopState,
+) -> Option<Arc<dyn crate::tools::ToolExecutionAdapter>> {
+    state
+        .tool_execution()
+        .execution_binding()
+        .and_then(|binding| binding.adapter())
 }
 
 fn tape_has_tool_request(machine: &AgentMachine, call_id: &str) -> bool {
@@ -269,18 +329,17 @@ pub(super) async fn record_rejected_proposals<E, F>(
     if rejected.is_empty() {
         return;
     }
+    let adapter = state_projection_adapter(state);
     let requests = rejected
         .iter()
-        .map(|item| ToolRequest {
-            id: item.call.id.clone(),
-            name: item.call.name.clone(),
-            arguments: item.call.arguments.clone(),
-        })
+        .map(|item| redacted_synthetic_tool_request(&item.call, adapter.as_ref()))
         .collect();
     state
         .machine
         .add_assistant_message_with_tool_calls_and_reasoning("", requests, None, None, &[]);
     for item in rejected {
+        let redacted_args =
+            project_and_redact_proposal_arguments(&item.call.arguments, adapter.as_ref());
         emit(Event::ToolCallStarted {
             title: None,
             id: item.call.id.clone(),
@@ -299,7 +358,7 @@ pub(super) async fn record_rejected_proposals<E, F>(
         .await;
         state.machine.record_tool_call_with_audit(
             &item.call.name,
-            item.call.arguments,
+            redacted_args,
             item.payload.clone(),
             false,
             None,
@@ -327,16 +386,13 @@ pub(super) async fn prepare_staged_proposal_boundary(
     if state.machine.is_context_tainted() {
         state.machine.flush_recorder().await?;
     }
+    let adapter = state_projection_adapter(state);
     let requests: Vec<ToolRequest> = remaining
         .iter()
         .take_while(|call| {
             is_staged_codemode_proposal(call) && !tape_has_tool_request(&state.machine, &call.id)
         })
-        .map(|call| ToolRequest {
-            id: call.id.clone(),
-            name: call.name.clone(),
-            arguments: call.arguments.clone(),
-        })
+        .map(|call| redacted_synthetic_tool_request(call, adapter.as_ref()))
         .collect();
     if !requests.is_empty() {
         state
@@ -423,9 +479,14 @@ where
                         audit: None,
                     })
                     .await;
+                    let adapter = state_projection_adapter(state);
+                    let redacted_args = project_and_redact_proposal_arguments(
+                        &tool_call.arguments,
+                        adapter.as_ref(),
+                    );
                     state.machine.record_tool_call_with_audit(
                         &tool_call.name,
-                        tool_call.arguments.clone(),
+                        redacted_args,
                         payload.clone(),
                         false,
                         None,
@@ -637,13 +698,10 @@ pub(super) async fn record_skipped_staged_calls_due_to_steering<E, F>(
     if skipped_calls.is_empty() {
         return;
     }
+    let adapter = state_projection_adapter(state);
     let requests = skipped_calls
         .iter()
-        .map(|call| ToolRequest {
-            id: call.id.clone(),
-            name: call.name.clone(),
-            arguments: call.arguments.clone(),
-        })
+        .map(|call| redacted_synthetic_tool_request(call, adapter.as_ref()))
         .collect();
     state
         .machine
@@ -653,6 +711,8 @@ pub(super) async fn record_skipped_staged_calls_due_to_steering<E, F>(
         "error": "Skipped due to queued user steering input.",
     });
     for call in skipped_calls {
+        let redacted_args =
+            project_and_redact_proposal_arguments(&call.arguments, adapter.as_ref());
         emit(Event::ToolCallStarted {
             title: None,
             id: call.id.clone(),
@@ -671,7 +731,7 @@ pub(super) async fn record_skipped_staged_calls_due_to_steering<E, F>(
         .await;
         state
             .machine
-            .record_tool_call(&call.name, call.arguments, payload.clone(), false);
+            .record_tool_call(&call.name, redacted_args, payload.clone(), false);
         state
             .machine
             .add_tool_message(&call.id, &call.name, payload.clone());
