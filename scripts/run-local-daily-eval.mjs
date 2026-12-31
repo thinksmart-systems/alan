@@ -200,7 +200,7 @@ export function evaluateAccountPreflight(accountsList, account, nowMs = Date.now
         const detail = String(row.cooldown.reason ?? 'cooldown').trim() || 'cooldown';
         return { available: false, reason: `account_cooldown:${kind}(${detail})` };
       }
-      return { available: true, reason: null, nonQuotaCooldown: kind || 'unknown' };
+      return { available: true, reason: null };
     }
   }
   const quota = row.quota;
@@ -737,11 +737,9 @@ export function runLocalDailyEval(rawOptions = {}, deps = {}) {
 
     // Best-effort upfront account preflight (zero spend when primary is already quota-cooled/exhausted).
     let upfrontFallbackReason = null;
-    let preflightNonQuotaCooldown = null;
     if (fallbackEnabled) {
       const preflight = inspectPrimaryAccount();
       if (preflight && !preflight.available) upfrontFallbackReason = preflight.reason;
-      else if (preflight?.nonQuotaCooldown) preflightNonQuotaCooldown = preflight.nonQuotaCooldown;
     }
 
     const activateFallback = (reason, budgetUsd) => {
@@ -764,8 +762,7 @@ export function runLocalDailyEval(rawOptions = {}, deps = {}) {
         let quotaReason = classifyQuotaFallbackReason({ receipt: runOutcome.receipt, stdout: runOutcome.res.stdout, stderr: runOutcome.res.stderr });
         if (quotaReason && /\baP error:\s*(?:no_access|noaccess)\b/i.test(quotaReason)) {
           const postflight = inspectPrimaryAccount();
-          const activeNonQuota = postflight ? (postflight.nonQuotaCooldown ?? null) : preflightNonQuotaCooldown;
-          if (activeNonQuota) quotaReason = null;
+          if (!postflight || postflight.available) quotaReason = null;
         }
         if (quotaReason) {
           const remainingBudgetUsd = round6(maxBudgetUsd - primaryCostUsd);
