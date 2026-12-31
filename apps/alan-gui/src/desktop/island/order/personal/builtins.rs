@@ -227,3 +227,206 @@ pub(crate) fn observe(store: Store, entries: Memo<Vec<AgentEntry>>) -> Memo<Resu
         })
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::agents_monitor::build_entry;
+    use crate::method::requests::discover;
+    use serde_json::json;
+
+    fn row(outcome: &str) -> AgentEntry {
+        let mut inst =
+            crate::agent_bridge::tests::mock_live_instance("Alpha", "/agent/2", "/agent/1");
+        inst.snap.census_complete = true;
+        inst.snap.observed = Some(std::time::Instant::now());
+        inst.snap.requests_complete = true;
+        let data = json!({
+            "version":1,
+            "runtime":{"boot_id":"Alpha","pid":2,"backend":"local","recovered":false,
+                "effects":{"revision":2,"count":1,"operations":[{"id":"ef-00000000-0000-4000-8000-000000000001","outcome":outcome}]}},
+            "completed":0,"failed":0,"unresolved":0,"has_work":false,"pending":[],
+            "observed_at":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+        });
+        inst.snap.continuity = alan_agent_protocol::continuity::Observation::parse(
+            data.to_string().as_bytes(),
+            "Alpha",
+            "/agent/2",
+        );
+        let mut row = build_entry(&inst, "/agent/2", "");
+        crate::desktop::island::order::modify::observe(&mut row, &inst);
+        row
+    }
+
+    fn keys(value: &Value) -> Vec<&str> {
+        let mut keys = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        keys.sort();
+        keys
+    }
+
+    fn program(input: &str, output: &str, body: Value) -> Program {
+        serde_json::from_value(json!({
+            "definitions":{"test":{"input":input,"output":output,"body":body}},
+            "run":"test"
+        }))
+        .unwrap()
+    }
+
+    fn rows() -> Vec<Sample> {
+        [
+            json!({"state":"Running","unknown":true}),
+            json!({"state":"Idle","unknown":false}),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, value)| Sample {
+            class: false,
+            witness: i.to_string(),
+            value,
+        })
+        .collect()
+    }
+
+    #[test]
+    fn discover_work_contract_matches_real_projections() {
+        let manual = discover();
+        assert!(
+            manual["work"].is_string(),
+            "work must stay a string for existing clients"
+        );
+        let contract = &manual["work_contract"];
+        let fields = contract["fields"].as_object().unwrap();
+        let documented = |value: &Value| {
+            for key in keys(value) {
+                assert!(fields.contains_key(key), "undocumented work field {key}");
+            }
+        };
+
+        let mut entry = row("failed");
+        entry.stream = Some(("Workstream", "Alpha".into(), "release".into()));
+        let sample = super::super::sample(&entry, false).unwrap().value;
+        documented(&sample);
+        assert_eq!(keys(&sample), ["pending", "project", "state", "unknown"]);
+
+        let builtin = inputs(&[entry.clone()]).unwrap();
+        let builtin_value = &builtin[0].value;
+        documented(builtin_value);
+        assert_eq!(
+            keys(builtin_value),
+            ["pending", "project", "source", "state", "unknown"]
+        );
+
+        entry.evidence.complete = false;
+        let incomplete = super::super::sample(&entry, false).unwrap().value;
+        documented(&incomplete);
+        assert!(!incomplete.as_object().unwrap().contains_key("pending"));
+
+        entry.stream = None;
+        let no_project = super::super::sample(&entry, false).unwrap().value;
+        documented(&no_project);
+        assert!(!no_project.as_object().unwrap().contains_key("project"));
+
+        entry.effects = None;
+        assert!(super::super::sample(&entry, false).is_none());
+        let fallback = inputs(&[entry]).unwrap();
+        let fallback_value = &fallback[0].value;
+        documented(fallback_value);
+        assert_eq!(keys(fallback_value), ["source", "state"]);
+
+        let rows = rows();
+        let bool_record = program("record", "bool", json!({"field":"unknown"}));
+        assert_eq!(
+            super::super::output(&bool_record, &rows, true).unwrap(),
+            Output::Report(json!([true, false]))
+        );
+        assert_eq!(
+            super::super::output(&bool_record, &rows, false).unwrap(),
+            Output::Priority(vec![true, false])
+        );
+        let text_record = program("record", "text", json!({"field":"state"}));
+        assert_eq!(
+            super::super::output(&text_record, &rows, true).unwrap(),
+            Output::Report(json!(["Running", "Idle"]))
+        );
+        assert!(super::super::output(&text_record, &rows, false).is_err());
+        let bool_list = program("list", "bool", json!({"gt":["count",{"value":0}]}));
+        assert_eq!(
+            super::super::output(&bool_list, &rows, true).unwrap(),
+            Output::Report(json!(true))
+        );
+        assert_eq!(
+            project(&bool_list, &rows).unwrap(),
+            Output::Report(json!(true))
+        );
+
+        let outputs = contract["outputs"].as_object().unwrap();
+        assert!(
+            outputs["monitor_and_quick_open"]
+                .as_str()
+                .unwrap()
+                .contains("priority")
+        );
+        let saved = outputs["saved_commands"].as_str().unwrap();
+        assert!(saved.contains("per-row report"));
+        assert!(saved.contains("including bool"));
+        let builtins_text = outputs["builtins"].as_str().unwrap();
+        for phrase in [
+            "record input",
+            "bool or text",
+            "non-blank",
+            "160 bytes",
+            "control characters",
+        ] {
+            assert!(
+                builtins_text.contains(phrase),
+                "builtins contract missing {phrase}"
+            );
+        }
+
+        for cmd in ALL {
+            let p = cmd.default_program().unwrap();
+            let def = p.definitions.get(&p.run).unwrap();
+            assert_eq!(def.input, Kind::Record);
+            assert!(matches!(def.output, Kind::Bool | Kind::Text));
+            let example = serde_json::to_value(&p).unwrap();
+            let input = &example["examples"][0]["input"];
+            assert!(input.get("state").is_some());
+            assert!(input.get("source").is_some());
+            let want = &example["examples"][0]["want"];
+            match def.output {
+                Kind::Bool => assert!(want.is_boolean()),
+                Kind::Text => assert!(want.is_string()),
+                _ => unreachable!(),
+            }
+            let rows = inputs(&[row("failed")]).unwrap();
+            let values = rows
+                .iter()
+                .map(|_| match def.output {
+                    Kind::Bool => json!(true),
+                    Kind::Text => json!("Running"),
+                    _ => unreachable!(),
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(values.len(), rows.len());
+            validate(cmd.site, &p, &Output::Report(Value::Array(values))).unwrap();
+        }
+
+        if cfg!(target_os = "macos") {
+            let text = ALL.iter().find(|c| c.kind == Kind::Text).unwrap();
+            let p = text.default_program().unwrap();
+            let report = |values: Vec<Value>| Output::Report(Value::Array(values));
+            assert!(validate(text.site, &p, &report(vec![json!("ok")])).is_ok());
+            assert!(validate(text.site, &p, &report(vec![json!("")])).is_err());
+            assert!(validate(text.site, &p, &report(vec![json!("   ")])).is_err());
+            assert!(validate(text.site, &p, &report(vec![json!("a".repeat(160))])).is_ok());
+            assert!(validate(text.site, &p, &report(vec![json!("a".repeat(161))])).is_err());
+            assert!(validate(text.site, &p, &report(vec![json!("a\nb")])).is_err());
+            assert!(validate(text.site, &p, &report(vec![json!("a\u{7}b")])).is_err());
+        }
+    }
+}
