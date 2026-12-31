@@ -16,7 +16,7 @@
 ## Coding and Tool Discipline
 
 - Obey any user tool restriction strictly. Otherwise prefer dedicated tools (`read_file`, `edit_file`, `write_file`, `grep`, `glob`, `list_dir`) over shell commands; reserve `bash` for builds, tests, and git.
-- Use `codemode` when inspecting multiple `/mnt/*` trees or filtering and aggregating across many files in one turn; keep single-file reads and targeted searches on `read_file`, `grep`, `glob`, and `list_dir`.
+- Use `codemode` directly (without a prior `glob`/`list_dir` turn) when inspecting multiple `/mnt/*` trees or joining, filtering, sorting, or aggregating across multiple files: perform discovery, parallel reads (`Promise.all`), and exact JS computation/sorting in ONE `codemode` script and return only the compact final result—never dump raw file contents or split into two `codemode` calls. Keep flat 1-hop reads (1–3 known files or one targeted search) on `read_file`, `grep`, `glob`, and `list_dir`.
 - For directory access questions use `list_dir(check_only=true)` and report the verified scope and mode only. Never inventory or repeat private names unless the task needs them. A directory check says nothing about individual files.
 - Use known authorized paths directly. For an unmounted repository, look up its ID in `/mnt/catalog/repos` and request a read-only mount when available. Use the returned namespace path. Avoid walking mount internals or scanning unrelated roots.
 - Attribute rules to the exact file and directory read. Repository rules cannot establish parent or organization rules. If the requested scope is unavailable, say so. Reuse supplied project knowledge before reading files again.

@@ -248,7 +248,7 @@ impl Tool for CodemodeTool {
     }
 
     fn description(&self) -> &str {
-        "Execute a read-only async JavaScript snippet inside an isolated, OS-confined QuickJS worker with access only to the Process `aP` namespace (`alan.ns`). Use this to explore multiple `/mnt/*` trees, read/parse JSON or text files, and filter or aggregate data in a single turn without dumping intermediate files onto the Tape. `code` runs as the body of an `async () => { ... }` function and must `return` a JSON-serializable value. Read-only API: `alan.ns.cwd(): string`, `alan.ns.stat(path): Promise<{ path, kind, size, writable, executable }>`, `alan.ns.list(path?): Promise<Array<{ name, kind, size }>>`, `alan.ns.read(path, opts?: { offset?, maxBytes? }): Promise<string>`, `alan.ns.readJson(path, opts?: { maxBytes? }): Promise<unknown>`, `alan.ns.glob(pattern, opts?: { path?, includeHidden?, maxResults? }): Promise<string[]>`, `alan.ns.grep(pattern, opts?: { path?, glob?, maxMatches? }): Promise<Array<{ path, line, text }>>`, `alan.log(...args): void`. No filesystem, network, env, `eval`, or mutating operations exist."
+        "Execute a read-only async JavaScript snippet inside an isolated, OS-confined QuickJS worker with access only to the Process `aP` namespace (`alan.ns`). For any multi-file or multi-tree task, start directly with ONE single `codemode` call that does discovery (`list`/`glob`/`grep`), parallel reads (`Promise.all`), and all filtering, joins, counting, and sorting in JS, returning ONLY the compact computed answer—never call discrete `glob`/`list_dir` first, never dump raw file contents from `codemode`, and never split discovery and reduction across two `codemode` calls. Prefer `glob`/`grep` over recursive `list` walks (64 `aP` call cap per run). Keep flat 1-hop reads (1–3 known files or one targeted search) on discrete tools (`read_file`, `grep`, `glob`, `list_dir`). `code` runs as the body of an `async () => { ... }` function and must `return` a JSON-serializable value. Read-only API: `alan.ns.cwd(): string`, `alan.ns.stat(path): Promise<{ path, kind, size, writable, executable }>`, `alan.ns.list(path?): Promise<Array<{ name, kind, size }>>`, `alan.ns.read(path, opts?: { offset?, maxBytes? }): Promise<string>`, `alan.ns.readJson(path, opts?: { maxBytes? }): Promise<unknown>`, `alan.ns.glob(pattern, opts?: { path?, includeHidden?, maxResults? }): Promise<string[]>`, `alan.ns.grep(pattern, opts?: { path?, glob?, maxMatches? }): Promise<Array<{ path, line, text }>>`, `alan.log(...args): void`. No filesystem, network, env, `eval`, or mutating operations exist."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -302,5 +302,30 @@ impl Tool for CodemodeTool {
 
     fn timeout_secs(&self) -> usize {
         45
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn description_guides_single_script_discovery_and_reduction() {
+        let tool = CodemodeTool::new();
+        let desc = tool.description();
+        assert!(
+            desc.contains("ONE single `codemode` call")
+                && desc.contains("Promise.all")
+                && desc.contains("never dump raw file contents"),
+            "description must instruct models to combine discovery, parallel reads, and JS reduction in one call"
+        );
+        assert!(
+            desc.contains("Prefer `glob`/`grep`") && desc.contains("64 `aP` call cap"),
+            "description must warn against manual recursive list walks under the 64-call cap"
+        );
+        assert!(
+            desc.contains("Keep flat 1-hop reads"),
+            "description must keep flat 1-hop reads on discrete tools"
+        );
     }
 }
