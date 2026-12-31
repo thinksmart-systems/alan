@@ -54,3 +54,49 @@ fn only_the_owners_new_directory_can_accept_requests_and_a_closed_session_cannot
     assert_eq!(request(tmp.path())["error_code"], "workshop");
     assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
 }
+
+#[test]
+fn checked_javascript_command_runs_the_same_source_as_a_one_off() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("work");
+    let mut owner = Command::new(TOOL)
+        .arg("--workshop")
+        .arg(&dir)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !dir.join("ready").is_file() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Same source as codemode's one-off `transform.js` test.
+    let input = json!({
+        "op": "build",
+        "input": [1, 2, 3],
+        "program": {
+            "run": "transform",
+            "definitions": {
+                "transform": {
+                    "input": "list",
+                    "output": "list",
+                    "body": {"javascript": "xs => xs.filter(x => x > 1)"}
+                }
+            },
+            "examples": [{"run": "transform", "input": [1, 2, 3], "want": [2, 3]}]
+        }
+    });
+    let result = Command::new(TOOL)
+        .current_dir(&dir)
+        .arg(input.to_string())
+        .output()
+        .unwrap();
+    owner.kill().unwrap();
+    owner.wait().unwrap();
+    let answer: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(
+        result.status.success(),
+        answer.get("error_code").is_none(),
+        "{answer}"
+    );
+    assert_eq!(answer["result"], json!([2, 3]), "{answer}");
+}

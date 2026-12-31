@@ -19,6 +19,9 @@ use async_trait::async_trait;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
+#[path = "codemode_integration/pure_file.rs"]
+mod pure_file;
+
 #[derive(Clone)]
 enum Node {
     Dir,

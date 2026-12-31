@@ -67,6 +67,10 @@ pub(crate) enum HostToWorker {
         code: String,
         cwd: String,
         limits: WorkerLimits,
+        #[serde(default)]
+        pure: bool,
+        #[serde(default)]
+        input: Value,
     },
     NsResponse {
         id: u64,

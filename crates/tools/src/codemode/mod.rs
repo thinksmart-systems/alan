@@ -16,7 +16,7 @@ pub use sandbox::WORKER_SUBCOMMAND_ARG;
 pub use worker::{maybe_run_worker, run_worker_stdio};
 
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use alan_agent_engine::tools::{Tool, ToolContext, ToolResult};
 use alan_agent_protocol::ToolCapability;
@@ -24,7 +24,9 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::namespace_fs::resolve_namespace_path;
+use crate::namespace_fs::{
+    NamespaceFs, NamespaceReadBudget, is_project_grant, project_source_path, resolve_namespace_path,
+};
 use broker::{finalize_error_envelope, run_codemode};
 use sandbox::WorkerLaunch;
 
@@ -103,6 +105,76 @@ impl CodemodeTool {
             }
         };
 
+        let deadline =
+            tokio::time::Instant::from_std(start) + Duration::from_millis(parsed.limits.timeout_ms);
+
+        let script = match parsed.file {
+            Some(file) => {
+                if cancel.is_cancelled() {
+                    return Ok(finalize_error_envelope(
+                        ctx,
+                        CodemodeErrorCode::Cancelled,
+                        "codemode execution cancelled before launch".to_string(),
+                        Vec::new(),
+                        start,
+                        0,
+                        0,
+                    ));
+                }
+                let source = tokio::select! {
+                    () = cancel.cancelled() => {
+                        return Ok(finalize_error_envelope(
+                            ctx,
+                            CodemodeErrorCode::Cancelled,
+                            "codemode execution cancelled before launch".to_string(),
+                            Vec::new(),
+                            start,
+                            0,
+                            0,
+                        ));
+                    }
+                    res = tokio::time::timeout_at(deadline, load_pure_source(ctx, &file)) => match res {
+                        Ok(Ok(source)) => source,
+                        Ok(Err((error_code, message))) => {
+                            return Ok(finalize_error_envelope(
+                                ctx,
+                                error_code,
+                                message,
+                                Vec::new(),
+                                start,
+                                0,
+                                0,
+                            ));
+                        }
+                        Err(_) => {
+                            return Ok(finalize_error_envelope(
+                                ctx,
+                                CodemodeErrorCode::Timeout,
+                                format!(
+                                    "codemode script exceeded {}ms timeout",
+                                    parsed.limits.timeout_ms
+                                ),
+                                Vec::new(),
+                                start,
+                                0,
+                                0,
+                            ));
+                        }
+                    },
+                };
+                CodemodeScript {
+                    code: source,
+                    pure: true,
+                    input: parsed.input,
+                }
+            }
+            None => CodemodeScript {
+                code: parsed.code,
+                pure: false,
+                input: Value::Null,
+            },
+        };
+
         let launch = match &self.worker_launch {
             Some(launch) => launch.clone(),
             None => match WorkerLaunch::current_exe_default() {
@@ -133,19 +205,28 @@ impl CodemodeTool {
         };
 
         run_codemode(
-            parsed.code,
+            script,
             initial_cwd,
             parsed.limits,
             ctx,
             &launch,
             cancel,
+            deadline,
         )
         .await
     }
 }
 
+pub(super) struct CodemodeScript {
+    pub code: String,
+    pub pure: bool,
+    pub input: Value,
+}
+
 struct ParsedCodemodeArgs {
     code: String,
+    file: Option<String>,
+    input: Value,
     cwd: Option<String>,
     limits: CodemodeLimits,
 }
@@ -164,7 +245,7 @@ fn parse_codemode_args(
     for key in obj.keys() {
         if !matches!(
             key.as_str(),
-            "code" | "cwd" | "timeout_ms" | "max_output_bytes"
+            "code" | "file" | "input" | "cwd" | "timeout_ms" | "max_output_bytes"
         ) {
             return Err((
                 CodemodeErrorCode::InvalidArgs,
@@ -173,31 +254,81 @@ fn parse_codemode_args(
         }
     }
 
-    let code = obj
-        .get("code")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| {
-            (
+    let (code, file, input) = match (obj.get("code"), obj.get("file")) {
+        (Some(_), Some(_)) => {
+            return Err((
                 CodemodeErrorCode::InvalidArgs,
-                "codemode requires a non-empty string `code`".to_string(),
-            )
-        })?;
-    if code.len() > CodemodeLimits::MAX_CODE_BYTES {
-        return Err((
-            CodemodeErrorCode::InvalidArgs,
-            format!(
-                "codemode `code` exceeds {} byte source limit",
-                CodemodeLimits::MAX_CODE_BYTES
-            ),
-        ));
-    }
-    if code.contains('\0') {
-        return Err((
-            CodemodeErrorCode::InvalidArgs,
-            "codemode `code` must not contain NUL bytes".to_string(),
-        ));
-    }
+                "codemode accepts either `code` or `file`, not both".to_string(),
+            ));
+        }
+        (None, None) => {
+            return Err((
+                CodemodeErrorCode::InvalidArgs,
+                "codemode requires a non-empty string `code` or a `file` with `input`".to_string(),
+            ));
+        }
+        (Some(code_value), None) => {
+            if obj.get("input").is_some() {
+                return Err((
+                    CodemodeErrorCode::InvalidArgs,
+                    "codemode `input` is only valid with `file`".to_string(),
+                ));
+            }
+            let code = code_value
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    (
+                        CodemodeErrorCode::InvalidArgs,
+                        "codemode requires a non-empty string `code`".to_string(),
+                    )
+                })?;
+            validate_code(code)?;
+            (code.to_string(), None, Value::Null)
+        }
+        (None, Some(file_value)) => {
+            if obj.get("cwd").is_some_and(|v| !v.is_null()) {
+                return Err((
+                    CodemodeErrorCode::InvalidArgs,
+                    "codemode `file` cannot be combined with `cwd`".to_string(),
+                ));
+            }
+            let file = file_value
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    (
+                        CodemodeErrorCode::InvalidArgs,
+                        "codemode `file` must be a non-empty string".to_string(),
+                    )
+                })?;
+            if !file.ends_with(".js") {
+                return Err((
+                    CodemodeErrorCode::InvalidArgs,
+                    "codemode `file` must be a .js source file".to_string(),
+                ));
+            }
+            if file.contains(['\0', '\n', '\r']) {
+                return Err((
+                    CodemodeErrorCode::InvalidArgs,
+                    "codemode `file` must not contain control characters".to_string(),
+                ));
+            }
+            let input = obj.get("input").cloned().ok_or_else(|| {
+                (
+                    CodemodeErrorCode::InvalidArgs,
+                    "codemode `file` requires `input`".to_string(),
+                )
+            })?;
+            if !precise(&input) {
+                return Err((
+                    CodemodeErrorCode::InvalidArgs,
+                    "codemode `input` must use safe integers".to_string(),
+                ));
+            }
+            (String::new(), Some(file.to_string()), input)
+        }
+    };
 
     let cwd = match obj.get("cwd") {
         None | Some(Value::Null) => None,
@@ -236,10 +367,74 @@ fn parse_codemode_args(
 
     let limits = host_limits.apply_call_overrides(requested_timeout_ms, requested_max_output_bytes);
     Ok(ParsedCodemodeArgs {
-        code: code.to_string(),
+        code,
+        file,
+        input,
         cwd,
         limits,
     })
+}
+
+fn validate_code(code: &str) -> std::result::Result<(), (CodemodeErrorCode, String)> {
+    if code.len() > CodemodeLimits::MAX_CODE_BYTES {
+        return Err((
+            CodemodeErrorCode::InvalidArgs,
+            format!(
+                "codemode source exceeds {} byte source limit",
+                CodemodeLimits::MAX_CODE_BYTES
+            ),
+        ));
+    }
+    if code.contains('\0') {
+        return Err((
+            CodemodeErrorCode::InvalidArgs,
+            "codemode source must not contain NUL bytes".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn precise(v: &Value) -> bool {
+    match v {
+        Value::Array(xs) => xs.iter().all(precise),
+        Value::Object(m) => m.values().all(precise),
+        Value::Number(n) => n.as_i64().is_some_and(|i| i.unsigned_abs() < 1 << 53),
+        _ => true,
+    }
+}
+
+async fn load_pure_source(
+    ctx: &ToolContext,
+    file: &str,
+) -> std::result::Result<String, (CodemodeErrorCode, String)> {
+    if !is_project_grant(&ctx.namespace_cwd) {
+        return Err((
+            CodemodeErrorCode::PathDenied,
+            "Open a project grant before running a file".to_string(),
+        ));
+    }
+    let resolved = project_source_path(&ctx.namespace_cwd, file)
+        .map_err(|err| (CodemodeErrorCode::PathDenied, err.to_string()))?;
+    let transport = ctx.namespace().cloned().ok_or_else(|| {
+        (
+            CodemodeErrorCode::PathDenied,
+            "Need a Process namespace".to_string(),
+        )
+    })?;
+    let fs = NamespaceFs::with_observer(transport, ctx.clone())
+        .with_read_budget(NamespaceReadBudget::new(CodemodeLimits::MAX_CODE_BYTES));
+    let bytes = fs
+        .read_file_bytes(&resolved, CodemodeLimits::MAX_CODE_BYTES)
+        .await
+        .map_err(|err| (CodemodeErrorCode::PathDenied, err.to_string()))?;
+    let source = String::from_utf8(bytes).map_err(|_| {
+        (
+            CodemodeErrorCode::InvalidArgs,
+            "Source file must be UTF-8".to_string(),
+        )
+    })?;
+    validate_code(&source)?;
+    Ok(source)
 }
 
 impl Tool for CodemodeTool {
@@ -248,18 +443,36 @@ impl Tool for CodemodeTool {
     }
 
     fn description(&self) -> &str {
-        "Execute a read-only async JavaScript snippet inside an isolated, OS-confined QuickJS worker with access only to the Process `aP` namespace (`alan.ns`). For any multi-file or multi-tree task, start directly with ONE single `codemode` call that does discovery (`list`/`glob`/`grep`), parallel reads (`Promise.all`), and all filtering, joins, counting, and sorting in JS, returning ONLY the compact computed answer—never call discrete `glob`/`list_dir` first, never dump raw file contents from `codemode`, and never split discovery and reduction across two `codemode` calls. Prefer `glob`/`grep` over recursive `list` walks (64 `aP` call cap per run). Keep flat 1-hop reads (1–3 known files or one targeted search) on discrete tools (`read_file`, `grep`, `glob`, `list_dir`). `code` runs as the body of an `async () => { ... }` function and must `return` a JSON-serializable value. Read-only API: `alan.ns.cwd(): string`, `alan.ns.stat(path): Promise<{ path, kind, size, writable, executable }>`, `alan.ns.list(path?): Promise<Array<{ name, kind, size }>>`, `alan.ns.read(path, opts?: { offset?, maxBytes? }): Promise<string>`, `alan.ns.readJson(path, opts?: { maxBytes? }): Promise<unknown>`, `alan.ns.glob(pattern, opts?: { path?, includeHidden?, maxResults? }): Promise<string[]>`, `alan.ns.grep(pattern, opts?: { path?, glob?, maxMatches? }): Promise<Array<{ path, line, text }>>`, `alan.log(...args): void`. No filesystem, network, env, `eval`, or mutating operations exist."
+        "Execute a read-only async JavaScript snippet inside an isolated, OS-confined QuickJS worker with access only to the Process `aP` namespace (`alan.ns`). For any multi-file or multi-tree task, start directly with ONE single `codemode` call that does discovery (`list`/`glob`/`grep`), parallel reads (`Promise.all`), and all filtering, joins, counting, and sorting in JS, returning ONLY the compact computed answer—never call discrete `glob`/`list_dir` first, never dump raw file contents from `codemode`, and never split discovery and reduction across two `codemode` calls. Prefer `glob`/`grep` over recursive `list` walks (64 `aP` call cap per run). Keep flat 1-hop reads (1–3 known files or one targeted search) on discrete tools (`read_file`, `grep`, `glob`, `list_dir`). `code` runs as the body of an `async () => { ... }` function and must `return` a JSON-serializable value. Read-only API: `alan.ns.cwd(): string`, `alan.ns.stat(path): Promise<{ path, kind, size, writable, executable }>`, `alan.ns.list(path?): Promise<Array<{ name, kind, size }>>`, `alan.ns.read(path, opts?: { offset?, maxBytes? }): Promise<string>`, `alan.ns.readJson(path, opts?: { maxBytes? }): Promise<unknown>`, `alan.ns.glob(pattern, opts?: { path?, includeHidden?, maxResults? }): Promise<string[]>`, `alan.ns.grep(pattern, opts?: { path?, glob?, maxMatches? }): Promise<Array<{ path, line, text }>>`, `alan.log(...args): void`. No filesystem, network, env, `eval`, or mutating operations exist. Alternatively, supply `file` (a `.js` file in the current project grant containing a pure synchronous JS function expression, the same source accepted by `check_command`) and `input` to run it once in a pure confined worker with no namespace, clock or randomness. Reuse the same file in `check_command` with `{file:'...'}` and examples for further composition."
     }
 
     fn parameters_schema(&self) -> Value {
         json!({
             "type": "object",
-            "required": ["code"],
             "additionalProperties": false,
+            "anyOf": [
+                {"required": ["code"]},
+                {"required": ["file", "input"]}
+            ],
             "properties": {
                 "code": {
                     "type": "string",
                     "description": "Async JavaScript function body returning a JSON-serializable value."
+                },
+                "file": {
+                    "type": "string",
+                    "description": "Path to a .js file in the current project grant containing a pure synchronous JS function expression (same source accepted by check_command). Requires `input`."
+                },
+                "input": {
+                    "description": "JSON value passed to the pure function when `file` is supplied. Use safe integers only.",
+                    "anyOf": [
+                        {"type": "null"},
+                        {"type": "array", "items": {}},
+                        {"type": "integer"},
+                        {"type": "boolean"},
+                        {"type": "string"},
+                        {"type": "object"}
+                    ]
                 },
                 "cwd": {
                     "type": "string",
@@ -326,6 +539,97 @@ mod tests {
         assert!(
             desc.contains("Keep flat 1-hop reads"),
             "description must keep flat 1-hop reads on discrete tools"
+        );
+    }
+
+    #[test]
+    fn pure_file_mode_requires_file_input_and_safe_integers() {
+        let limits = CodemodeLimits::default();
+        let parsed = parse_codemode_args(
+            &json!({"file": "transform.js", "input": [1, 2, 3]}),
+            &limits,
+        )
+        .expect("parse file mode");
+        assert_eq!(parsed.file.as_deref(), Some("transform.js"));
+        assert_eq!(parsed.input, json!([1, 2, 3]));
+        assert!(parsed.code.is_empty());
+
+        let code_mode =
+            parse_codemode_args(&json!({"code": "return 1;"}), &limits).expect("parse code mode");
+        assert!(code_mode.file.is_none());
+        assert_eq!(code_mode.code, "return 1;");
+
+        let code_with_cwd = parse_codemode_args(
+            &json!({"code": "return 1;", "cwd": "/mnt/grants/me"}),
+            &limits,
+        )
+        .expect("code mode keeps cwd");
+        assert_eq!(code_with_cwd.cwd.as_deref(), Some("/mnt/grants/me"));
+
+        let safe = parse_codemode_args(
+            &json!({"file": "transform.js", "input": {"nested": [1, 9007199254740991i64]}}),
+            &limits,
+        )
+        .expect("safe nested integers");
+        assert_eq!(safe.input, json!({"nested": [1, 9007199254740991i64]}));
+
+        for args in [
+            json!({"file": "transform.js"}),
+            json!({"file": "transform.js", "input": 1, "code": "return 1;"}),
+            json!({"file": "transform.js", "input": 1, "cwd": "/mnt/grants/me"}),
+            json!({"code": "return 1;", "input": 1}),
+            json!({"file": "transform.txt", "input": 1}),
+            json!({"file": "transform.js", "input": 1.5}),
+            json!({"file": "transform.js", "input": 9007199254740992i64}),
+            json!({"file": "transform.js", "input": {"nested": [1, 9007199254740992i64]}}),
+        ] {
+            assert!(
+                parse_codemode_args(&args, &limits).is_err(),
+                "expected invalid args for {args}"
+            );
+        }
+    }
+
+    #[test]
+    fn precise_rejects_unsafe_nested_numbers() {
+        assert!(precise(&json!({"a": [1, 9007199254740991i64]})));
+        assert!(!precise(&json!({"a": [1, 9007199254740992i64]})));
+        assert!(!precise(&json!([1.5])));
+    }
+
+    #[tokio::test]
+    async fn registry_validation_accepts_explicit_null_input_and_rejects_missing_input() {
+        use std::sync::Arc;
+
+        use alan_agent_engine::Config;
+        use alan_agent_engine::tools::{ToolExecutionBinding, ToolRegistry};
+
+        let mut registry = ToolRegistry::new();
+        registry.register(CodemodeTool::new());
+        let ctx = ToolContext::from_binding(
+            ToolExecutionBinding::awaiting_host_projection(
+                PathBuf::from("/mnt/grants/me"),
+                PathBuf::from("<temp>/scratch"),
+            ),
+            Arc::new(Config::default()),
+        );
+
+        let accepted = registry
+            .execute_with_context("codemode", json!({"file": "probe.js", "input": null}), &ctx)
+            .await
+            .expect("explicit null input must pass schema validation");
+        assert_eq!(accepted["success"], false, "{accepted}");
+        assert_eq!(accepted["error_code"], "CODEMODE_PATH_DENIED", "{accepted}");
+
+        let rejected = registry
+            .execute_with_context("codemode", json!({"file": "probe.js"}), &ctx)
+            .await
+            .expect_err("missing input must fail schema validation");
+        assert!(
+            rejected
+                .to_string()
+                .contains("Tool arguments validation failed"),
+            "{rejected:#}"
         );
     }
 }

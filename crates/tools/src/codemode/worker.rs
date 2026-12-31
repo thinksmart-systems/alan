@@ -123,6 +123,9 @@ const INSTALL_ALAN_API: &str = r#"
 })
 "#;
 
+/// Shared pure function evaluator and value contract with `check_command`.
+const PURE_INVOKE_JS: &str = include_str!("invoke.js");
+
 /// Dispatch `alan __codemode-worker` directly into the stdio worker before CLI/store startup.
 ///
 /// Returns `Ok(true)` if the current invocation ran as a codemode worker and should exit.
@@ -242,8 +245,20 @@ async fn run_worker_async() -> Result<()> {
             Err(FrameReadError::Io(err)) => return Err(err.into()),
         };
 
-    let (code, cwd, limits) = match serde_json::from_slice::<HostToWorker>(&init_line) {
-        Ok(HostToWorker::Init { code, cwd, limits }) => (code, cwd, limits),
+    let script = match serde_json::from_slice::<HostToWorker>(&init_line) {
+        Ok(HostToWorker::Init {
+            code,
+            cwd,
+            limits,
+            pure,
+            input,
+        }) => WorkerScript {
+            code,
+            cwd,
+            limits,
+            pure,
+            input,
+        },
         Ok(HostToWorker::NsResponse { .. }) => {
             let msg = finished_error(
                 CodemodeErrorCode::InvalidArgs,
@@ -266,8 +281,8 @@ async fn run_worker_async() -> Result<()> {
         }
     };
 
-    let max_frame_bytes = limits.max_frame_bytes.max(64 * 1024);
-    let max_message_bytes = limits.max_output_bytes.min(max_frame_bytes / 4);
+    let max_frame_bytes = script.limits.max_frame_bytes.max(64 * 1024);
+    let max_message_bytes = script.limits.max_output_bytes.min(max_frame_bytes / 4);
     let (tx_out, mut rx_out) = mpsc::channel::<WorkerToHost>(64);
     let writer_handle = tokio::task::spawn_local(async move {
         while let Some(frame) = rx_out.recv().await {
@@ -316,11 +331,9 @@ async fn run_worker_async() -> Result<()> {
         }
     });
 
-    let logs = Rc::new(RefCell::new(LogBuffer::new(limits.max_log_bytes)));
+    let logs = Rc::new(RefCell::new(LogBuffer::new(script.limits.max_log_bytes)));
     let outcome = execute_script(
-        &code,
-        &cwd,
-        limits,
+        script,
         tx_out.clone(),
         Rc::clone(&pending),
         Rc::clone(&logs),
@@ -369,15 +382,22 @@ fn finished_error(
     }
 }
 
-async fn execute_script(
-    code: &str,
-    cwd: &str,
+struct WorkerScript {
+    code: String,
+    cwd: String,
     limits: WorkerLimits,
+    pure: bool,
+    input: Value,
+}
+
+async fn execute_script(
+    script: WorkerScript,
     tx_out: mpsc::Sender<WorkerToHost>,
     pending: PendingMap,
     logs: Rc<RefCell<LogBuffer>>,
     cancelled: Arc<AtomicBool>,
 ) -> ScriptOutcome {
+    let limits = script.limits;
     let runtime = match AsyncRuntime::new() {
         Ok(rt) => rt,
         Err(err) => {
@@ -421,9 +441,7 @@ async fn execute_script(
     let exec_fut = context.async_with(async |ctx| {
         run_in_js_context(
             ctx,
-            code,
-            cwd,
-            limits,
+            &script,
             tx_out,
             pending,
             next_id,
@@ -457,9 +475,7 @@ async fn execute_script(
 )]
 async fn run_in_js_context<'js>(
     ctx: Ctx<'js>,
-    code: &str,
-    cwd: &str,
-    limits: WorkerLimits,
+    script: &WorkerScript,
     tx_out: mpsc::Sender<WorkerToHost>,
     pending: PendingMap,
     next_id: Rc<Cell<u64>>,
@@ -467,6 +483,11 @@ async fn run_in_js_context<'js>(
     timed_out: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
 ) -> ScriptOutcome {
+    let code = &script.code;
+    let cwd = &script.cwd;
+    let limits = script.limits;
+    let pure = script.pure;
+    let input = &script.input;
     // Plain Rust string key (never capture a QuickJS handle/Symbol inside a host
     // closure, which would retain a Ctx reference cycle and prevent JS_FreeContext).
     let broker_code_key = format!(
@@ -543,18 +564,74 @@ async fn run_in_js_context<'js>(
         Err(err) => return classify_js_error(&ctx, err, false, None, &timed_out, &cancelled),
     };
 
-    let installer: Function<'js> = match ctx.eval(INSTALL_ALAN_API) {
-        Ok(f) => f,
-        Err(err) => return classify_js_error(&ctx, err, false, None, &timed_out, &cancelled),
-    };
-    if let Err(err) = installer.call::<_, ()>((ns_call_fn, log_push_fn, cwd.to_string())) {
-        return classify_js_error(&ctx, err, false, None, &timed_out, &cancelled);
+    if !pure {
+        let installer: Function<'js> = match ctx.eval(INSTALL_ALAN_API) {
+            Ok(f) => f,
+            Err(err) => return classify_js_error(&ctx, err, false, None, &timed_out, &cancelled),
+        };
+        if let Err(err) = installer.call::<_, ()>((ns_call_fn, log_push_fn, cwd.to_string())) {
+            return classify_js_error(&ctx, err, false, None, &timed_out, &cancelled);
+        }
     }
 
     // Harden built-in prototypes and remove eval/Function constructors BEFORE compiling or
     // evaluating any user code.
     if let Err(err) = ctx.eval::<(), _>(HARDEN_PRELUDE) {
         return classify_js_error(&ctx, err, false, None, &timed_out, &cancelled);
+    }
+
+    if pure {
+        // Keep the saved pure compute free of namespace, clock and randomness.
+        if !super::precise(input) {
+            return ScriptOutcome::Err {
+                error_code: CodemodeErrorCode::InvalidArgs,
+                message: "Pure input must use safe integers".to_string(),
+            };
+        }
+        let invoke: Function<'js> = match ctx.eval(PURE_INVOKE_JS) {
+            Ok(f) => f,
+            Err(err) => return classify_js_error(&ctx, err, false, None, &timed_out, &cancelled),
+        };
+        let no_imports: Function<'js> = match ctx.eval(
+            "() => { throw new TypeError('Imports are not available in a one-off pure run'); }",
+        ) {
+            Ok(f) => f,
+            Err(err) => return classify_js_error(&ctx, err, false, None, &timed_out, &cancelled),
+        };
+        let wrapped = format!("(\n{code}\n)");
+        let object_guard = format!("({{ __alan_pure__: (\n{code}\n) }})");
+        let array_guard = format!("[(\n{code}\n)]");
+        for candidate in [&wrapped, &object_guard, &array_guard] {
+            if let Err(err) = ctx.compile(candidate.as_bytes(), "<codemode>", true) {
+                return classify_js_error(&ctx, err, true, None, &timed_out, &cancelled);
+            }
+        }
+        let mut eval_opts = EvalOptions::default();
+        eval_opts.global = true;
+        eval_opts.strict = true;
+        eval_opts.filename = Some("<codemode>".to_string());
+        let user_fn: Function<'js> = match ctx.eval_with_options(wrapped, eval_opts) {
+            Ok(f) => f,
+            Err(err) => return classify_js_error(&ctx, err, true, None, &timed_out, &cancelled),
+        };
+        let input_json = serde_json::to_string(input).unwrap_or_else(|_| "null".to_string());
+        let encoded: String = match invoke.call((user_fn, input_json, no_imports)) {
+            Ok(s) => s,
+            Err(err) => return classify_js_error(&ctx, err, false, None, &timed_out, &cancelled),
+        };
+        return match serde_json::from_str::<Value>(&encoded) {
+            Ok(value) => {
+                let (bounded, truncated) = bound_value_for_output(value, limits.max_output_bytes);
+                ScriptOutcome::Ok {
+                    value: bounded,
+                    truncated,
+                }
+            }
+            Err(err) => ScriptOutcome::Err {
+                error_code: CodemodeErrorCode::JsRuntimeError,
+                message: format!("failed to parse pure result: {err}"),
+            },
+        };
     }
 
     // Compile-only structural validation across three incompatible surrounding grammars
