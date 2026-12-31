@@ -33,3 +33,8 @@ against a retained legacy rule before adopting a change.
 - **WHEN** the same rule is expressed as an ordinary function
 - **THEN** compare retained examples and current inputs before replacement
 - **AND** reject a mismatch, preserve pins and support undo after a successful change
+
+#### Scenario: Identify a broken source before trying an example
+- **WHEN** a source file cannot be resolved for a named definition
+- **THEN** the author sees the safe failure reason and, when available, the definition and module
+- **AND** the error hides unsafe labels, private paths and raw host diagnostics

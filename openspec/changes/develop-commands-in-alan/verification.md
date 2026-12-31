@@ -73,3 +73,26 @@ type input and from raw Rust source diagnostics. Alan repaired both.
 | --- | --- | --- |
 | Helper | `dc85bb2b29e9131adbb74568af983c94c02d2c5bcb0d2551e17f680f9e3bb659` | `c3f957aa00ad2c20fd01f8779030579fa78ed5005c2987a2a060f31b19628a06` |
 | Diagnostic | `5fcf73b6ebc564612555396eb5e854769097a252f725be4bdf64f78731218ca5` | `9074736d4fcdc541af263d75fc6eb4d2f026dc0bd2b8e416135063a64ce71263` |
+
+## Locate a broken source file
+
+When an author checks a file-backed command, a failure can occur before
+the first example runs. For a missing file or an invalid source choice,
+the checker now identifies the responsible definition and the module,
+when known. This context comes from the failing lookup. It does not
+change grant checks, input validation, file limits or execution.
+
+Run the macOS alan-tools library tests matching `check_command` with
+`alan-tools/codemode` and `alan-llm/all-providers`. Ten passed on the
+candidate. The errors keep a safe reason and omit raw path and platform
+diagnostics. Display labels accept letters, numbers, underscores, hyphens
+and single internal spaces up to 64 bytes. Other names are hidden in the
+diagnostic. This is a display policy, so it cannot reject a valid command.
+
+B developed this follow-up while using the first five changes. A separate
+check found unsafe labels and then over-redaction. B supplied the fixes.
+All six privacy and three multilingual cases passed on C. On 16 unseen
+invalid commands both builds refused all inputs. C named all failing
+definitions and their modules where present. B located none. This is a
+scripted tool comparison. The inputs do not measure a model's ability to
+debug unfamiliar programs. See [the one-off workflow](reuse.md).
