@@ -4,9 +4,10 @@
 
 #![cfg(target_os = "linux")]
 
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::unix::io::OwnedFd;
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
@@ -49,7 +50,7 @@ use smithay::{
     delegate_text_input_manager, delegate_xdg_decoration, delegate_xdg_shell,
 };
 
-use crate::smithay::helpers::clipboard_mimes_indicate_sensitive;
+use crate::smithay::helpers::{clipboard_mimes_indicate_sensitive, write_fd_with_timeout};
 use crate::smithay::state::{ClientState, SmithayCompState, TrackedLayerSurface};
 
 /// Fallback compositor client state returned if a Wayland client lacks attached [`ClientState`].
@@ -307,10 +308,14 @@ impl SelectionHandler for SmithayCompState {
             return;
         }
         // Read clipboard payload off the calloop thread so slow/stalled clients never block rendering.
+        let Ok(permit) = self.clipboard_io_permits.clone().try_acquire_owned() else {
+            return;
+        };
         let backend = Arc::clone(&self.backend);
         let selection_gen = Arc::clone(&self.clipboard_selection_gen);
         let runtime = self.runtime.clone();
         self.runtime.spawn_blocking(move || {
+            let _permit = permit;
             const MAX_CLIPBOARD_BYTES: u64 = 64 * 1024;
             let file = std::fs::File::from(read_fd);
             let mut buf = Vec::new();
@@ -339,9 +344,13 @@ impl SelectionHandler for SmithayCompState {
     ) {
         if ty == SelectionTarget::Clipboard
             && let Some(text) = self.clipboard_text()
+            && let Ok(permit) = self.clipboard_io_permits.clone().try_acquire_owned()
         {
-            let mut file = std::fs::File::from(fd);
-            let _ = file.write_all(text.as_bytes());
+            let bytes = text.as_bytes().to_vec();
+            self.runtime.spawn_blocking(move || {
+                let _permit = permit;
+                write_fd_with_timeout(fd, &bytes, Duration::from_secs(2));
+            });
         }
     }
 }

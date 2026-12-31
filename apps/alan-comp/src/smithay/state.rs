@@ -151,12 +151,16 @@ pub struct SmithayCompState {
     clipboard_text: Option<String>,
     /// Monotonic clipboard selection generation guarding async client clipboard reads.
     pub clipboard_selection_gen: Arc<tokio::sync::Mutex<u64>>,
+    /// Bounded concurrency permit pool for off-thread clipboard pipe reads and writes.
+    pub clipboard_io_permits: Arc<tokio::sync::Semaphore>,
     /// Pending VT switch target requested by `Ctrl+Alt+F1..F12` (consumed by DRM backend).
     pub pending_vt_switch: Option<i32>,
     /// Pending `(output_or_all, dpms_on)` transitions queued from `/mnt/sys/display/ctl`.
     pub pending_dpms_changes: Vec<(String, bool)>,
     /// Pending `(output_name, width, height, refresh_mhz)` mode changes queued from `/mnt/sys/display/ctl`.
     pub pending_mode_changes: Vec<(String, u32, u32, u32)>,
+    /// Pending `(output_name, percent)` brightness updates queued from `/mnt/sys/display/ctl`.
+    pub pending_brightness_changes: Vec<(String, u8)>,
 }
 
 impl SmithayCompState {
@@ -224,9 +228,11 @@ impl SmithayCompState {
             cursor_status: CursorImageStatus::default_named(),
             clipboard_text: None,
             clipboard_selection_gen: Arc::new(tokio::sync::Mutex::new(0)),
+            clipboard_io_permits: Arc::new(tokio::sync::Semaphore::new(16)),
             pending_vt_switch: None,
             pending_dpms_changes: Vec::new(),
             pending_mode_changes: Vec::new(),
+            pending_brightness_changes: Vec::new(),
         }
     }
 
@@ -366,7 +372,8 @@ impl SmithayCompState {
                 self.reconfigure_all_layer_surfaces();
             }
             CompositorCommand::SetBrightness { output, percent } => {
-                tracing::debug!(output, percent, "recorded brightness command");
+                tracing::debug!(output, percent, "queued brightness command");
+                self.pending_brightness_changes.push((output, percent));
             }
             CompositorCommand::ClipboardClear => {
                 let _ = self.bump_clipboard_selection_gen();

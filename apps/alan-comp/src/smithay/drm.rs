@@ -21,9 +21,6 @@ use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements};
 use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEvent, DrmNode};
 use smithay::backend::egl::{EGLContext, EGLDisplay};
-use smithay::backend::input::{
-    Event, InputEvent, KeyboardKeyEvent, PointerButtonEvent, PointerMotionEvent,
-};
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
 use smithay::backend::renderer::element::solid::SolidColorRenderElement;
 use smithay::backend::renderer::element::surface::{
@@ -50,6 +47,9 @@ use smithay::wayland::shell::wlr_layer::Layer;
 use tokio::runtime::Handle;
 
 use crate::layout::OutputConfig;
+use crate::smithay::helpers::{
+    apply_sysfs_backlight_percent, dispatch_libinput_event, rect_intersects_output,
+};
 use crate::smithay::state::{ClientState, SmithayCompState};
 use crate::smithay::{
     SmithayRunOptions, bind_wayland_socket, install_termination_signal, shutdown_sysfs_service,
@@ -311,6 +311,7 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
             state.drain_commands(&mut cmd_rx);
             apply_pending_dpms_changes(&mut gpu, &mut state);
             apply_pending_mode_changes(&mut gpu, &mut state);
+            apply_pending_brightness_changes(&gpu, &mut state);
             state.sync_layout_to_wayland();
 
             if !gpu.session_paused {
@@ -925,38 +926,46 @@ fn apply_pending_mode_changes(gpu: &mut DrmGpuRuntime, state: &mut SmithayCompSt
     }
 }
 
-fn rect_intersects_output(
-    local_x: i32,
-    local_y: i32,
-    width: u32,
-    height: u32,
-    out_w: i32,
-    out_h: i32,
-) -> bool {
-    let right = local_x.saturating_add(width.min(i32::MAX as u32) as i32);
-    let bottom = local_y.saturating_add(height.min(i32::MAX as u32) as i32);
-    local_x < out_w && right > 0 && local_y < out_h && bottom > 0
-}
-
-fn dispatch_libinput_event(state: &mut SmithayCompState, event: InputEvent<LibinputInputBackend>) {
-    match event {
-        InputEvent::Keyboard { event } => {
-            state.handle_keyboard_input(event.key_code(), event.state(), event.time_msec());
+/// Apply queued `/mnt/sys/display/ctl` brightness changes via `/sys/class/backlight/*`.
+///
+/// If no writable hardware backlight exists, clears `brightness_percent` back to `None` so
+/// `/mnt/sys/display` never reports an unapplied brightness value.
+fn apply_pending_brightness_changes(gpu: &DrmGpuRuntime, state: &mut SmithayCompState) {
+    let pending = std::mem::take(&mut state.pending_brightness_changes);
+    for (output_name, percent) in pending {
+        if apply_sysfs_backlight_percent(percent) {
+            continue;
         }
-        InputEvent::PointerMotion { event } => {
-            state.handle_pointer_motion_relative(
-                event.delta(),
-                event.delta_unaccel(),
-                event.time(),
-                event.time_msec(),
-            );
+        tracing::warn!(
+            output = %output_name,
+            percent,
+            "no writable /sys/class/backlight device; clearing reported brightness_percent"
+        );
+        if let Some(active) = gpu
+            .active_crtcs
+            .values()
+            .find(|a| a.output_name == output_name)
+        {
+            let (logical_x, logical_y, scale) = state
+                .outputs
+                .get(&output_name)
+                .map(|out| {
+                    let loc = out.current_location();
+                    (loc.x, loc.y, out.current_scale().fractional_scale() as f32)
+                })
+                .unwrap_or((0, 0, 1.0));
+            state.register_output(OutputConfig {
+                name: output_name,
+                width: active.active_mode.0,
+                height: active.active_mode.1,
+                refresh_mhz: active.active_mode.2,
+                logical_x,
+                logical_y,
+                scale,
+                enabled: true,
+                dpms_on: Some(active.dpms_on),
+                brightness_percent: None,
+            });
         }
-        InputEvent::PointerButton { event } => {
-            state.handle_pointer_button(event.button_code(), event.state(), event.time_msec());
-        }
-        InputEvent::PointerAxis { event } => {
-            state.handle_pointer_axis_event(&event);
-        }
-        _ => {}
     }
 }

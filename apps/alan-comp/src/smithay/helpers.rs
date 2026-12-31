@@ -5,7 +5,11 @@
 #![cfg(target_os = "linux")]
 
 use alan_sysfs::{SysCompositorBackend, WinControlCommand, WindowRect};
-use smithay::backend::input::{Axis, AxisSource, ButtonState, InputBackend, PointerAxisEvent};
+use smithay::backend::input::{
+    Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent, KeyboardKeyEvent,
+    PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+};
+use smithay::backend::libinput::LibinputInputBackend;
 use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
 use smithay::desktop::WindowSurfaceType;
 use smithay::desktop::utils::under_from_surface_tree;
@@ -297,6 +301,117 @@ pub(crate) fn clamp_point_to_output_rects(
         }
     }
     best
+}
+
+/// Return `true` if a local-output rectangle intersects `(0, 0, out_w, out_h)`.
+pub(crate) fn rect_intersects_output(
+    local_x: i32,
+    local_y: i32,
+    width: u32,
+    height: u32,
+    out_w: i32,
+    out_h: i32,
+) -> bool {
+    let right = local_x.saturating_add(width.min(i32::MAX as u32) as i32);
+    let bottom = local_y.saturating_add(height.min(i32::MAX as u32) as i32);
+    local_x < out_w && right > 0 && local_y < out_h && bottom > 0
+}
+
+/// Dispatch a `libinput` HID event into [`SmithayCompState`].
+pub(crate) fn dispatch_libinput_event(
+    state: &mut SmithayCompState,
+    event: InputEvent<LibinputInputBackend>,
+) {
+    match event {
+        InputEvent::Keyboard { event } => {
+            state.handle_keyboard_input(event.key_code(), event.state(), event.time_msec());
+        }
+        InputEvent::PointerMotion { event } => {
+            state.handle_pointer_motion_relative(
+                event.delta(),
+                event.delta_unaccel(),
+                event.time(),
+                event.time_msec(),
+            );
+        }
+        InputEvent::PointerButton { event } => {
+            state.handle_pointer_button(event.button_code(), event.state(), event.time_msec());
+        }
+        InputEvent::PointerAxis { event } => {
+            state.handle_pointer_axis_event(&event);
+        }
+        _ => {}
+    }
+}
+
+/// Apply a `0..=100` brightness percentage to the first writable `/sys/class/backlight/*`
+/// hardware device. Returns `true` if a backlight device was updated, `false` otherwise.
+pub(crate) fn apply_sysfs_backlight_percent(percent: u8) -> bool {
+    let Ok(entries) = std::fs::read_dir("/sys/class/backlight") else {
+        return false;
+    };
+    let clamped = u64::from(percent.min(100));
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let Ok(raw_max) = std::fs::read_to_string(dir.join("max_brightness")) else {
+            continue;
+        };
+        let Ok(max_val) = raw_max.trim().parse::<u64>() else {
+            continue;
+        };
+        if max_val == 0 {
+            continue;
+        }
+        let target = (max_val.saturating_mul(clamped).saturating_add(50)) / 100;
+        if std::fs::write(dir.join("brightness"), format!("{target}\n")).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Write bytes to a non-blocking pipe `OwnedFd` with a strict wall-clock deadline so slow or
+/// stalled Wayland clipboard clients can never block the compositor or leak worker threads.
+pub(crate) fn write_fd_with_timeout(
+    fd: std::os::unix::io::OwnedFd,
+    bytes: &[u8],
+    timeout: std::time::Duration,
+) {
+    use std::io::Write;
+    use std::os::fd::AsFd;
+    use std::time::Instant;
+
+    use smithay::reexports::rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use smithay::reexports::rustix::fs::{OFlags, fcntl_setfl};
+
+    if fcntl_setfl(&fd, OFlags::NONBLOCK).is_err() {
+        return;
+    }
+    let mut file = std::fs::File::from(fd);
+    let deadline = Instant::now() + timeout;
+    let mut written = 0usize;
+    while written < bytes.len() {
+        match file.write(&bytes[written..]) {
+            Ok(0) => break,
+            Ok(n) => written = written.saturating_add(n),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let ts = Timespec {
+                    tv_sec: rem.as_secs() as i64,
+                    tv_nsec: rem.subsec_nanos() as i64,
+                };
+                let mut fds = [PollFd::new(file.as_fd(), PollFlags::OUT)];
+                match poll(&mut fds, Some(&ts)) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => continue,
+                }
+            }
+            Err(_) => break,
+        }
+    }
 }
 
 /// Return `true` if any offered clipboard MIME type signals a password manager or secret payload.

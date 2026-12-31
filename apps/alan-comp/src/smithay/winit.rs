@@ -191,6 +191,7 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
             state.drain_commands(&mut cmd_rx);
             state.pending_dpms_changes.clear();
             state.pending_mode_changes.clear();
+            state.pending_brightness_changes.clear();
             state.sync_layout_to_wayland();
 
             let size = winit_backend.window_size();
