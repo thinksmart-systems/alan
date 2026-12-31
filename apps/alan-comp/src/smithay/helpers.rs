@@ -347,28 +347,55 @@ pub(crate) fn dispatch_libinput_event(
     }
 }
 
-/// Apply a `0..=100` brightness percentage to the first writable `/sys/class/backlight/*`
-/// hardware device. Returns `true` if a backlight device was updated, `false` otherwise.
-pub(crate) fn apply_sysfs_backlight_percent(percent: u8) -> bool {
+fn is_internal_panel_output(output_name: &str) -> bool {
+    output_name.starts_with("eDP-")
+        || output_name.starts_with("LVDS-")
+        || output_name.starts_with("DSI-")
+}
+
+fn write_backlight_dir(dir: &std::path::Path, percent: u8) -> bool {
+    let clamped = u64::from(percent.min(100));
+    let Ok(raw_max) = std::fs::read_to_string(dir.join("max_brightness")) else {
+        return false;
+    };
+    let Ok(max_val) = raw_max.trim().parse::<u64>() else {
+        return false;
+    };
+    if max_val == 0 {
+        return false;
+    }
+    let target = (max_val.saturating_mul(clamped).saturating_add(50)) / 100;
+    std::fs::write(dir.join("brightness"), format!("{target}\n")).is_ok()
+}
+
+/// Apply a `0..=100` brightness percentage to the `/sys/class/backlight/*` device associated with
+/// `output_name`. Matches DRM connector parents (`cardN-<output_name>`), falling back to a single
+/// non-connector platform backlight ONLY for internal panel outputs (`eDP-*`/`LVDS-*`/`DSI-*`).
+/// Never writes to an unrelated backlight for external outputs.
+pub(crate) fn apply_sysfs_backlight_percent(output_name: &str, percent: u8) -> bool {
     let Ok(entries) = std::fs::read_dir("/sys/class/backlight") else {
         return false;
     };
-    let clamped = u64::from(percent.min(100));
+    let suffix = format!("-{output_name}");
+    let mut platform_fallbacks = Vec::new();
     for entry in entries.flatten() {
         let dir = entry.path();
-        let Ok(raw_max) = std::fs::read_to_string(dir.join("max_brightness")) else {
-            continue;
-        };
-        let Ok(max_val) = raw_max.trim().parse::<u64>() else {
-            continue;
-        };
-        if max_val == 0 {
-            continue;
+        let dev_basename = std::fs::canonicalize(dir.join("device"))
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+        if let Some(ref base) = dev_basename {
+            if base.starts_with("card") && base.ends_with(&suffix) {
+                return write_backlight_dir(&dir, percent);
+            }
+            if base.starts_with("card") && base.contains('-') {
+                // Belongs to a different DRM connector; never touch it.
+                continue;
+            }
         }
-        let target = (max_val.saturating_mul(clamped).saturating_add(50)) / 100;
-        if std::fs::write(dir.join("brightness"), format!("{target}\n")).is_ok() {
-            return true;
-        }
+        platform_fallbacks.push(dir);
+    }
+    if is_internal_panel_output(output_name) && platform_fallbacks.len() == 1 {
+        return write_backlight_dir(&platform_fallbacks[0], percent);
     }
     false
 }

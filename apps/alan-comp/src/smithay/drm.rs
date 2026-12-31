@@ -409,7 +409,15 @@ fn sync_drm_connectors(gpu: &mut DrmGpuRuntime, state: &mut SmithayCompState) ->
         let (pref_w, pref_h) = mode.size();
         let pref_refresh_mhz = mode.vrefresh().saturating_mul(1000).max(1);
 
-        // Preserve active mode, scale, and DPMS state for surviving already-active CRTCs.
+        // If this CRTC was previously driving a different connector, tear down the old output first.
+        let crtc_reassigned = gpu.active_crtcs.get(&crtc_handle).is_some_and(|existing| {
+            existing.connector != conn_handle || existing.output_name != name
+        });
+        if crtc_reassigned && let Some(old) = gpu.active_crtcs.remove(&crtc_handle) {
+            state.remove_output(&old.output_name);
+        }
+
+        // Preserve active mode, scale, and DPMS state for surviving same-connector CRTCs.
         let (width, height, refresh_mhz, scale, dpms_on) =
             if let Some(existing) = gpu.active_crtcs.get(&crtc_handle) {
                 let preserved_scale = state
@@ -933,7 +941,7 @@ fn apply_pending_mode_changes(gpu: &mut DrmGpuRuntime, state: &mut SmithayCompSt
 fn apply_pending_brightness_changes(gpu: &DrmGpuRuntime, state: &mut SmithayCompState) {
     let pending = std::mem::take(&mut state.pending_brightness_changes);
     for (output_name, percent) in pending {
-        if apply_sysfs_backlight_percent(percent) {
+        if apply_sysfs_backlight_percent(&output_name, percent) {
             continue;
         }
         tracing::warn!(
