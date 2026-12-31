@@ -153,6 +153,10 @@ pub struct LayoutEngine {
     primary_output: Option<String>,
     windows: BTreeMap<String, WindowMeta>,
     focused_window: Option<String>,
+    /// Columns preserved when the last output disconnects so they reattach on reconnection.
+    detached_columns: Vec<ColumnLayout>,
+    /// Focused window preserved across a zero-output disconnect/reconnect cycle.
+    detached_focused: Option<String>,
 }
 
 impl LayoutEngine {
@@ -164,6 +168,8 @@ impl LayoutEngine {
             primary_output: None,
             windows: BTreeMap::new(),
             focused_window: None,
+            detached_columns: Vec::new(),
+            detached_focused: None,
         }
     }
 
@@ -190,17 +196,41 @@ impl LayoutEngine {
             strip.output = output;
             false
         } else {
-            self.outputs.insert(name.clone(), OutputStrip::new(output));
+            let mut strip = OutputStrip::new(output);
+            if !self.detached_columns.is_empty() {
+                let reattached = std::mem::take(&mut self.detached_columns);
+                for col in reattached {
+                    if let Some(meta) = self.windows.get_mut(&col.window_id) {
+                        meta.output = Some(name.clone());
+                    }
+                    strip.columns.push(col);
+                }
+                let global_reattached = self
+                    .focused_window
+                    .as_ref()
+                    .is_some_and(|id| strip.columns.iter().any(|col| col.window_id == *id));
+                let detached_focus = self.detached_focused.take();
+                strip.focused_window = if global_reattached {
+                    self.focused_window.clone()
+                } else {
+                    detached_focus
+                        .filter(|id| strip.columns.iter().any(|col| col.window_id == *id))
+                        .or_else(|| strip.columns.first().map(|col| col.window_id.clone()))
+                };
+            }
+            self.outputs.insert(name.clone(), strip);
             if self.primary_output.is_none() {
                 self.primary_output = Some(name.clone());
             }
             true
         };
-        self.recompute_output(&name, None);
+        let focused_col_idx = self.focused_column_index_for_output(&name);
+        self.recompute_output(&name, focused_col_idx);
         Ok(added)
     }
 
-    /// Mutate an existing output's configuration and recompute its columns.
+    /// Mutate an existing output's configuration and recompute its columns while keeping the
+    /// focused column visible in the updated viewport.
     pub fn update_output(
         &mut self,
         name: &str,
@@ -209,11 +239,13 @@ impl LayoutEngine {
         let strip = self.outputs.get_mut(name).ok_or(ErrorCode::NotFound)?;
         mutate(strip)?;
         let affected = strip.columns.len();
-        self.recompute_output(name, None);
+        let focused_col_idx = self.focused_column_index_for_output(name);
+        self.recompute_output(name, focused_col_idx);
         Ok(affected)
     }
 
-    /// Remove an output, migrating any hosted columns onto the remaining primary output.
+    /// Remove an output, migrating any hosted columns onto the remaining primary output, or
+    /// retaining them in detached storage when no outputs remain until one reconnects.
     ///
     /// Returns the list of migrated or detached window IDs.
     pub fn remove_output(&mut self, name: &str) -> Result<Vec<String>, ErrorCode> {
@@ -255,12 +287,22 @@ impl LayoutEngine {
             }
             self.recompute_output(&target_name, focused_col_idx);
         } else {
+            let global_focus_detached = self
+                .focused_window
+                .as_ref()
+                .is_some_and(|id| migrated_ids.iter().any(|mid| mid == id));
+            if global_focus_detached {
+                self.detached_focused = self.focused_window.clone();
+            } else if self.detached_focused.is_none() {
+                self.detached_focused = removed.focused_window;
+            }
             for col in removed.columns {
                 if let Some(meta) = self.windows.get_mut(&col.window_id) {
                     meta.output = None;
                     meta.column_index = None;
                     meta.rect = WindowRect::default();
                 }
+                self.detached_columns.push(col);
             }
         }
         Ok(migrated_ids)
@@ -350,6 +392,11 @@ impl LayoutEngine {
         let removed_meta = self.windows.remove(window_id).ok_or(ErrorCode::NotFound)?;
         let mut next_focus_candidate: Option<(String, usize)> = None;
 
+        self.detached_columns.retain(|c| c.window_id != window_id);
+        if self.detached_focused.as_deref() == Some(window_id) {
+            self.detached_focused = self.detached_columns.first().map(|c| c.window_id.clone());
+        }
+
         if let Some(output_name) = removed_meta.output.as_deref()
             && let Some(strip) = self.outputs.get_mut(output_name)
         {
@@ -436,36 +483,36 @@ impl LayoutEngine {
         Ok(())
     }
 
-    /// Shift focus horizontally along the active output strip (`-1` previous, `+1` next).
-    pub fn focus_column_delta(&mut self, delta: i32) -> Result<Option<String>, ErrorCode> {
+    /// Return the window ID that [`Self::focus_column_delta`] would focus without mutating state.
+    pub fn peek_focus_column_delta(&self, delta: i32) -> Option<String> {
         let active_output = self
             .focused_window
             .as_deref()
             .and_then(|id| self.windows.get(id))
             .and_then(|meta| meta.output.clone())
-            .or_else(|| self.primary_output.clone());
-        let Some(output_name) = active_output else {
-            return Ok(None);
+            .or_else(|| self.primary_output.clone())?;
+        let strip = self.outputs.get(&active_output)?;
+        if strip.columns.is_empty() {
+            return None;
+        }
+        let current = self
+            .focused_window
+            .as_deref()
+            .and_then(|id| strip.columns.iter().position(|c| c.window_id == id))
+            .unwrap_or(0);
+        let max_idx = strip.columns.len().saturating_sub(1);
+        let next = if delta < 0 {
+            current.saturating_sub(delta.unsigned_abs() as usize)
+        } else {
+            current.saturating_add(delta as usize).min(max_idx)
         };
-        let target_id = {
-            let Some(strip) = self.outputs.get(&output_name) else {
-                return Ok(None);
-            };
-            if strip.columns.is_empty() {
-                return Ok(None);
-            }
-            let current = self
-                .focused_window
-                .as_deref()
-                .and_then(|id| strip.columns.iter().position(|c| c.window_id == id))
-                .unwrap_or(0);
-            let max_idx = strip.columns.len().saturating_sub(1);
-            let next = if delta < 0 {
-                current.saturating_sub(delta.unsigned_abs() as usize)
-            } else {
-                current.saturating_add(delta as usize).min(max_idx)
-            };
-            strip.columns[next].window_id.clone()
+        Some(strip.columns[next].window_id.clone())
+    }
+
+    /// Shift focus horizontally along the active output strip (`-1` previous, `+1` next).
+    pub fn focus_column_delta(&mut self, delta: i32) -> Result<Option<String>, ErrorCode> {
+        let Some(target_id) = self.peek_focus_column_delta(delta) else {
+            return Ok(None);
         };
         self.focus_window(&target_id)?;
         Ok(Some(target_id))
@@ -641,6 +688,14 @@ impl LayoutEngine {
         self.windows.keys().cloned().collect()
     }
 
+    /// Window IDs currently held in detached storage awaiting output reconnection.
+    pub fn detached_window_ids(&self) -> Vec<String> {
+        self.detached_columns
+            .iter()
+            .map(|c| c.window_id.clone())
+            .collect()
+    }
+
     /// Look up one window's current metadata and computed logical rectangle.
     pub fn window(&self, window_id: &str) -> Option<&WindowMeta> {
         self.windows.get(window_id)
@@ -682,6 +737,19 @@ impl LayoutEngine {
             .columns
             .iter()
             .position(|c| c.window_id == window_id)
+    }
+
+    fn focused_column_index_for_output(&self, output_name: &str) -> Option<usize> {
+        let strip = self.outputs.get(output_name)?;
+        if let Some(global_id) = self.focused_window.as_deref()
+            && let Some(idx) = strip.columns.iter().position(|c| c.window_id == global_id)
+        {
+            return Some(idx);
+        }
+        strip
+            .focused_window
+            .as_deref()
+            .and_then(|local_id| strip.columns.iter().position(|c| c.window_id == local_id))
     }
 
     /// Deterministically recompute column strip positions, viewport `scroll_offset`, and

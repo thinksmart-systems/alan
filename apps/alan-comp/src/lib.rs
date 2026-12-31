@@ -9,10 +9,12 @@
 //!   `/mnt/sys/{win,security,input,clipboard,display}` domains plus typed [`CompositorCommand`]
 //!   notifications for future Wayland/DRM backends.
 
+pub mod command;
 pub mod config;
 pub mod layout;
 pub mod state;
 
+pub use command::{CompositorCommand, CompositorCommandReceiver};
 pub use config::{
     AlanCompConfig, BUILTIN_KEYBINDINGS, BuiltinKeybinding, DEFAULT_SYSTEM_CONFIG_PATH,
     InputConfig, KeyAction, KeyCombo, KeyModifiers, KeybindingsConfig, LayoutConfig,
@@ -20,6 +22,6 @@ pub use config::{
 };
 pub use layout::{ColumnLayout, LayoutEngine, OutputConfig, OutputStrip, WindowInput};
 pub use state::{
-    ALAN_COMP_MVP_SECURE_INPUT_REASON, AlanCompBackend, CompositorCommand, DEFAULT_HEADLESS_HEIGHT,
+    ALAN_COMP_MVP_SECURE_INPUT_REASON, AlanCompBackend, DEFAULT_HEADLESS_HEIGHT,
     DEFAULT_HEADLESS_OUTPUT, DEFAULT_HEADLESS_REFRESH_MHZ, DEFAULT_HEADLESS_WIDTH,
 };

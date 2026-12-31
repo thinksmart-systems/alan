@@ -137,3 +137,116 @@ async fn clamped_focus_column_delta_does_not_emit_spurious_event_or_command() {
     assert_eq!(backend.events(SysDomain::Win).byte_len(), events_before);
     assert!(rx.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn emergency_revoke_preempts_full_queue_and_regular_commands_fail_closed_without_mutation() {
+    let (backend, mut rx) = AlanCompBackend::with_command_channel(AlanCompConfig::default(), 1);
+    backend
+        .register_default_headless_output()
+        .await
+        .unwrap_or_else(|e| panic!("register headless: {e:?}"));
+    backend
+        .add_window(WindowInput {
+            id: "w-1".into(),
+            app_id: "app.one".into(),
+            title: "One".into(),
+            pid: Some(100),
+            cgroup: None,
+            alan_process: None,
+            output: None,
+            width_ratio: None,
+            privacy_shield: PrivacyShieldMode::Normal,
+        })
+        .await
+        .unwrap_or_else(|e| panic!("add w-1: {e:?}"));
+
+    // Fill the capacity-1 regular queue.
+    backend
+        .handle_key_action(KeyAction::SpawnTerminal)
+        .await
+        .unwrap_or_else(|e| panic!("fill queue: {e:?}"));
+
+    // Regular commands fail closed with RateLimited WITHOUT mutating backend state.
+    assert_eq!(
+        backend
+            .display_ctl(DisplayControlCommand::SetBrightness {
+                output: DEFAULT_HEADLESS_OUTPUT.into(),
+                percent: 25,
+            })
+            .await,
+        Err(ErrorCode::RateLimited)
+    );
+    assert_eq!(
+        backend
+            .display_output(DEFAULT_HEADLESS_OUTPUT)
+            .await
+            .unwrap_or_else(|e| panic!("read output: {e:?}"))
+            .brightness_percent,
+        Some(100)
+    );
+    assert_eq!(
+        backend
+            .clipboard_ctl(ClipboardControlCommand::SetText("blocked".into()))
+            .await,
+        Err(ErrorCode::RateLimited)
+    );
+    assert_eq!(
+        backend
+            .clipboard_status()
+            .await
+            .unwrap_or_else(|e| panic!("clip status: {e:?}"))
+            .change_count,
+        0
+    );
+    assert_eq!(
+        backend
+            .win_ctl(WinControlCommand::Close {
+                window_id: "w-1".into()
+            })
+            .await,
+        Err(ErrorCode::RateLimited)
+    );
+    assert!(backend.window_meta("w-1").await.is_ok());
+
+    // Emergency revocation ALWAYS succeeds even when regular queue is full and preempts regular commands.
+    assert_eq!(
+        backend
+            .handle_key_action(KeyAction::EmergencyRevokeAll)
+            .await,
+        Ok(())
+    );
+    assert_eq!(rx.recv().await, Some(CompositorCommand::EmergencyRevokeAll));
+    assert_eq!(
+        rx.try_recv(),
+        Ok(CompositorCommand::SpawnTerminal {
+            argv: vec!["foot".into()]
+        })
+    );
+
+    // Dropping the receiver causes subsequent regular AND emergency commands to report Io without
+    // mutating regular state (while emergency revocation still revokes local state fail-closed).
+    drop(rx);
+    assert_eq!(
+        backend
+            .display_ctl(DisplayControlCommand::Dpms {
+                output: DEFAULT_HEADLESS_OUTPUT.into(),
+                on: false,
+            })
+            .await,
+        Err(ErrorCode::Io)
+    );
+    assert_eq!(
+        backend
+            .display_output(DEFAULT_HEADLESS_OUTPUT)
+            .await
+            .unwrap_or_else(|e| panic!("read output after closed: {e:?}"))
+            .dpms_on,
+        Some(true)
+    );
+    assert_eq!(
+        backend
+            .security_ctl(SecurityControlCommand::RevokeAll)
+            .await,
+        Err(ErrorCode::Io)
+    );
+}

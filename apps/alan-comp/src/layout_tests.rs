@@ -317,3 +317,102 @@ fn privacy_shield_password_input_cannot_be_downgraded_by_shell_ctl() {
         Ok(PrivacyShieldMode::Normal)
     );
 }
+
+#[test]
+fn sole_output_removal_retains_columns_and_reattaches_on_reconnect() {
+    let mut engine = LayoutEngine::new(LayoutConfig {
+        default_column_width: 0.5,
+        gap_px: 8,
+        focus_follows_mouse: false,
+    });
+    engine
+        .register_output(output("DP-1", 0, 1920, 1080, 1.0))
+        .unwrap_or_else(|e| panic!("register DP-1: {e:?}"));
+    engine
+        .add_window(win("w-1", None, Some(0.4)))
+        .unwrap_or_else(|e| panic!("add w-1: {e:?}"));
+    engine
+        .add_window(win("w-2", None, Some(0.6)))
+        .unwrap_or_else(|e| panic!("add w-2: {e:?}"));
+    engine
+        .add_window(win("w-3", None, Some(0.5)))
+        .unwrap_or_else(|e| panic!("add w-3: {e:?}"));
+    assert_eq!(engine.focused_window(), Some("w-3"));
+
+    // Disconnect the sole output: windows detach cleanly and preserve their columns.
+    let detached = engine
+        .remove_output("DP-1")
+        .unwrap_or_else(|e| panic!("remove DP-1: {e:?}"));
+    assert_eq!(detached, vec!["w-1", "w-2", "w-3"]);
+    assert_eq!(engine.detached_window_ids(), vec!["w-1", "w-2", "w-3"]);
+    assert_eq!(
+        engine.window("w-3").unwrap_or_else(|| panic!("w-3")).output,
+        None
+    );
+
+    // Closing a detached window while headless prunes it cleanly.
+    assert!(engine.remove_window("w-2").is_ok());
+    assert_eq!(engine.detached_window_ids(), vec!["w-1", "w-3"]);
+
+    // Reconnecting an output reattaches remaining columns with preserved widths, focus, and layout.
+    assert_eq!(
+        engine.register_output(output("DP-2", 0, 1920, 1080, 1.0)),
+        Ok(true)
+    );
+    assert!(engine.detached_window_ids().is_empty());
+    let w1 = engine.window("w-1").unwrap_or_else(|| panic!("w-1"));
+    let w3 = engine.window("w-3").unwrap_or_else(|| panic!("w-3"));
+    assert_eq!(w1.output.as_deref(), Some("DP-2"));
+    assert_eq!(w1.column_index, Some(0));
+    assert_eq!(w3.output.as_deref(), Some("DP-2"));
+    assert_eq!(w3.column_index, Some(1));
+    assert!(w3.focused);
+    assert!(w3.rect.width > 0);
+    assert!(w3.rect.x >= 0 && w3.rect.x + w3.rect.width as i32 <= 1920);
+    assert_eq!(engine.resize_column("w-3", 0.75), Ok(()));
+}
+
+#[test]
+fn output_scale_and_mode_changes_keep_focused_column_visible() {
+    let mut engine = LayoutEngine::new(LayoutConfig {
+        default_column_width: 0.5,
+        gap_px: 8,
+        focus_follows_mouse: false,
+    });
+    engine
+        .register_output(output("DP-1", 0, 1920, 1080, 1.0))
+        .unwrap_or_else(|e| panic!("register DP-1: {e:?}"));
+    for id in ["w-1", "w-2", "w-3", "w-4"] {
+        engine
+            .add_window(win(id, None, None))
+            .unwrap_or_else(|e| panic!("add {id}: {e:?}"));
+    }
+    assert_eq!(engine.focused_window(), Some("w-4"));
+
+    // Halving scale (1.0 -> 0.5) expands logical viewport to 3840x2160 and doubles column widths;
+    // focused w-4 must remain inside [0, 3840].
+    engine
+        .update_output("DP-1", |strip| {
+            strip.output.scale = 0.5;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("scale 0.5: {e:?}"));
+    let w4_scaled = engine.window("w-4").unwrap_or_else(|| panic!("w-4"));
+    assert!(
+        w4_scaled.rect.x >= 0 && w4_scaled.rect.x + w4_scaled.rect.width as i32 <= 3840,
+        "w-4 escaped viewport after scale 1.0 -> 0.5: {:?}",
+        w4_scaled.rect
+    );
+
+    // Re-registering the output with a narrower mode (1280x720@1.0) also keeps w-4 visible.
+    assert_eq!(
+        engine.register_output(output("DP-1", 0, 1280, 720, 1.0)),
+        Ok(false)
+    );
+    let w4_narrow = engine.window("w-4").unwrap_or_else(|| panic!("w-4"));
+    assert!(
+        w4_narrow.rect.x >= 0 && w4_narrow.rect.x + w4_narrow.rect.width as i32 <= 1280,
+        "w-4 escaped viewport after mode shrink: {:?}",
+        w4_narrow.rect
+    );
+}
