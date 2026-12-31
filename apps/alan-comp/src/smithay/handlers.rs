@@ -5,7 +5,7 @@
 #![cfg(target_os = "linux")]
 
 use std::os::unix::io::OwnedFd;
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use smithay::backend::allocator::dmabuf::Dmabuf;
@@ -15,7 +15,6 @@ use smithay::desktop::{
 };
 use smithay::input::pointer::{CursorImageStatus, Focus};
 use smithay::input::{Seat, SeatHandler, SeatState};
-use smithay::reexports::rustix::pipe::{PipeFlags, pipe_with};
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
@@ -31,7 +30,7 @@ use smithay::wayland::idle_notify::{IdleNotifierHandler, IdleNotifierState};
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::selection::data_device::{
     ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
-    request_data_device_client_selection, set_data_device_focus,
+    set_data_device_focus,
 };
 use smithay::wayland::selection::ext_data_control::{DataControlHandler, DataControlState};
 use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
@@ -49,9 +48,7 @@ use smithay::{
     delegate_text_input_manager, delegate_xdg_decoration, delegate_xdg_shell,
 };
 
-use crate::smithay::helpers::{
-    clipboard_mimes_indicate_sensitive, read_fd_with_timeout_and_cancel, write_fd_with_timeout,
-};
+use crate::smithay::helpers::{clipboard_mimes_indicate_sensitive, write_fd_with_timeout};
 use crate::smithay::state::{ClientState, SmithayCompState, TrackedLayerSurface};
 
 /// Fallback compositor client state returned if a Wayland client lacks attached [`ClientState`].
@@ -83,6 +80,7 @@ impl CompositorHandler for SmithayCompState {
         self.register_or_update_toplevel_on_commit(surface);
         self.reconcile_layer_keyboard_focus();
         self.sync_surface_outputs();
+        self.refresh_pointer_focus();
     }
 }
 
@@ -252,6 +250,7 @@ impl WlrLayerShellHandler for SmithayCompState {
         self.popups.cleanup();
         self.sync_layer_exclusive_zones();
         self.reconcile_layer_keyboard_focus();
+        self.refresh_pointer_focus();
     }
 }
 
@@ -281,12 +280,13 @@ impl SelectionHandler for SmithayCompState {
         &mut self,
         ty: SelectionTarget,
         source: Option<SelectionSource>,
-        seat: Seat<Self>,
+        _seat: Seat<Self>,
     ) {
         if ty != SelectionTarget::Clipboard {
             return;
         }
         let expected_gen = self.bump_clipboard_selection_gen();
+        self.pending_clipboard_read = None;
         let Some(src) = source else {
             self.runtime
                 .block_on(self.backend.update_clipboard(None, None, None, false));
@@ -309,42 +309,9 @@ impl SelectionHandler for SmithayCompState {
                 .block_on(self.backend.update_clipboard(None, None, None, false));
             return;
         };
-        let Ok((read_fd, write_fd)) = pipe_with(PipeFlags::CLOEXEC) else {
-            return;
-        };
-        if request_data_device_client_selection(&seat, mime, write_fd).is_err() {
-            return;
-        }
-        // Read clipboard payload off the calloop thread so slow/stalled clients never block rendering.
-        let Ok(permit) = self.clipboard_io_permits.clone().try_acquire_owned() else {
-            return;
-        };
-        let backend = Arc::clone(&self.backend);
-        let selection_gen = Arc::clone(&self.clipboard_selection_gen);
-        let runtime = self.runtime.clone();
-        self.runtime.spawn_blocking(move || {
-            let _permit = permit;
-            const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
-            let cancel_gen = Arc::clone(&selection_gen);
-            let Some(buf) = read_fd_with_timeout_and_cancel(
-                read_fd,
-                MAX_CLIPBOARD_BYTES,
-                Duration::from_secs(2),
-                move || cancel_gen.try_lock().is_ok_and(|g| *g != expected_gen),
-            ) else {
-                return;
-            };
-            if let Ok(text) = String::from_utf8(buf) {
-                runtime.block_on(async {
-                    let current = selection_gen.lock().await;
-                    if *current == expected_gen {
-                        backend
-                            .update_clipboard(Some(text), None, None, false)
-                            .await;
-                    }
-                });
-            }
-        });
+        // Defer requesting the client selection until after `new_selection` returns and Smithay
+        // has installed the new selection source on the seat.
+        self.pending_clipboard_read = Some((expected_gen, mime));
     }
 
     fn send_selection(

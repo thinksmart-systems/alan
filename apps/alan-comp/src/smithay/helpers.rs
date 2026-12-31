@@ -5,6 +5,8 @@
 #![cfg(target_os = "linux")]
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
 
 use alan_sysfs::{SysCompositorBackend, WinControlCommand, WindowRect};
 use smithay::backend::input::{
@@ -20,12 +22,14 @@ use smithay::input::pointer::{
     AxisFrame, ButtonEvent, CursorImageStatus, MotionEvent, RelativeMotionEvent,
 };
 use smithay::output::Output;
+use smithay::reexports::rustix::pipe::{PipeFlags, pipe_with};
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 use smithay::wayland::compositor::{
     SurfaceAttributes, TraversalAction, get_parent, with_states, with_surface_tree_downward,
 };
+use smithay::wayland::selection::data_device::request_data_device_client_selection;
 use smithay::wayland::shell::wlr_layer::{
     Anchor, ExclusiveZone, KeyboardInteractivity, Layer, LayerSurfaceCachedState,
 };
@@ -93,10 +97,75 @@ impl SmithayCompState {
         }
     }
 
+    /// Re-sync seat pointer focus to whichever surface currently lies beneath `pointer_location`
+    /// without bumping physical idle activity.
+    pub(crate) fn refresh_pointer_focus(&mut self) {
+        let location = self.pointer_location;
+        let under = self.surface_under_pointer(location);
+        let serial = SERIAL_COUNTER.next_serial();
+        let time = self.elapsed_ms();
+        if let Some(pointer) = self.seat.get_pointer() {
+            pointer.motion(
+                self,
+                under,
+                &MotionEvent {
+                    location,
+                    serial,
+                    time,
+                },
+            );
+            pointer.frame(self);
+        }
+    }
+
+    /// Drain a deferred client clipboard read scheduled by `SelectionHandler::new_selection()`
+    /// once Smithay has finished installing the new selection on the seat.
+    pub(crate) fn drain_pending_clipboard_read(&mut self) {
+        let Some((expected_gen, mime)) = self.pending_clipboard_read.take() else {
+            return;
+        };
+        let Ok((read_fd, write_fd)) = pipe_with(PipeFlags::CLOEXEC) else {
+            return;
+        };
+        if request_data_device_client_selection(&self.seat, mime, write_fd).is_err() {
+            return;
+        }
+        let Ok(permit) = self.clipboard_io_permits.clone().try_acquire_owned() else {
+            return;
+        };
+        let backend = Arc::clone(&self.backend);
+        let selection_gen = Arc::clone(&self.clipboard_selection_gen);
+        let runtime = self.runtime.clone();
+        self.runtime.spawn_blocking(move || {
+            let _permit = permit;
+            const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
+            let cancel_gen = Arc::clone(&selection_gen);
+            let Some(buf) = read_fd_with_timeout_and_cancel(
+                read_fd,
+                MAX_CLIPBOARD_BYTES,
+                Duration::from_secs(2),
+                move || cancel_gen.try_lock().is_ok_and(|g| *g != expected_gen),
+            ) else {
+                return;
+            };
+            if let Ok(text) = String::from_utf8(buf) {
+                runtime.block_on(async {
+                    let current = selection_gen.lock().await;
+                    if *current == expected_gen {
+                        backend
+                            .update_clipboard(Some(text), None, None, false)
+                            .await;
+                    }
+                });
+            }
+        });
+    }
+
     /// Process a pointer button event, applying click-to-focus (respecting layer-shell
     /// `KeyboardInteractivity::Exclusive` and `OnDemand`) before forwarding.
     pub fn handle_pointer_button(&mut self, button: u32, state: ButtonState, time: u32) {
         self.record_physical_activity();
+        self.refresh_pointer_focus();
         if state == ButtonState::Pressed && !self.has_exclusive_layer_surface() {
             if let Some(layer_surface) = self.focusable_layer_under_pointer(self.pointer_location) {
                 self.focused_layer_surface = Some(layer_surface.clone());
@@ -195,10 +264,8 @@ impl SmithayCompState {
                 continue;
             };
             let (anchor, zone) = with_states(surf, |states| {
-                let current = states
-                    .cached_state
-                    .get::<LayerSurfaceCachedState>()
-                    .current();
+                let mut cached = states.cached_state.get::<LayerSurfaceCachedState>();
+                let current = cached.current();
                 (current.anchor, current.exclusive_zone)
             });
             if let ExclusiveZone::Exclusive(px) = zone

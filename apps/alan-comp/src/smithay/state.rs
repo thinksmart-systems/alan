@@ -155,6 +155,8 @@ pub struct SmithayCompState {
     spawned_children: Vec<Child>,
     /// Server-side clipboard UTF-8 text set via `/mnt/sys/clipboard/ctl`.
     clipboard_text: Option<String>,
+    /// Pending deferred `(expected_gen, mime)` client clipboard read drained after `new_selection`.
+    pub(crate) pending_clipboard_read: Option<(u64, String)>,
     /// Monotonic clipboard selection generation guarding async client clipboard reads.
     pub clipboard_selection_gen: Arc<tokio::sync::Mutex<u64>>,
     /// Bounded concurrency permit pool for off-thread clipboard pipe reads and writes.
@@ -236,6 +238,7 @@ impl SmithayCompState {
             focused_layer_surface: None,
             spawned_children: Vec::new(),
             clipboard_text: None,
+            pending_clipboard_read: None,
             clipboard_selection_gen: Arc::new(tokio::sync::Mutex::new(0)),
             clipboard_io_permits: Arc::new(tokio::sync::Semaphore::new(16)),
             pending_vt_switch: None,
@@ -307,6 +310,7 @@ impl SmithayCompState {
         }
         self.reconfigure_all_layer_surfaces();
         self.sync_surface_outputs();
+        self.refresh_pointer_focus();
     }
 
     /// Remove an output from both Smithay and [`AlanCompBackend`], clamping the pointer into
@@ -323,11 +327,13 @@ impl SmithayCompState {
             tracing::warn!(output = name, %code, "failed to remove output from AlanCompBackend");
         }
         self.sync_surface_outputs();
+        self.refresh_pointer_focus();
     }
 
     /// Drain all pending [`CompositorCommand`] items and apply them to live Wayland surfaces.
     pub fn drain_commands(&mut self, cmd_rx: &mut CompositorCommandReceiver) {
         self.reap_spawned_children();
+        self.drain_pending_clipboard_read();
         while let Ok(cmd) = cmd_rx.try_recv() {
             self.apply_command(cmd);
         }
@@ -401,11 +407,13 @@ impl SmithayCompState {
             }
             CompositorCommand::ClipboardClear => {
                 let _ = self.bump_clipboard_selection_gen();
+                self.pending_clipboard_read = None;
                 self.clipboard_text = None;
                 clear_data_device_selection(&self.display_handle, &self.seat);
             }
             CompositorCommand::ClipboardSetText { text } => {
                 let _ = self.bump_clipboard_selection_gen();
+                self.pending_clipboard_read = None;
                 self.clipboard_text = Some(text);
                 set_data_device_selection(
                     &self.display_handle,
@@ -529,6 +537,7 @@ impl SmithayCompState {
             }
         }
         self.sync_surface_outputs();
+        self.refresh_pointer_focus();
     }
 
     /// Process a physical keyboard event: update idle state, check VT switch + built-in AlanOS
@@ -947,5 +956,6 @@ impl SmithayCompState {
                 }
             }
         }
+        self.refresh_pointer_focus();
     }
 }
