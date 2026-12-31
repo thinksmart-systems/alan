@@ -880,10 +880,7 @@ test('live adapter propagates provider quota failures across every task mode and
   assert.equal(tracker.transientError, null);
   assert.equal(tracker.providerError, null);
   const genuineTurnFail = resolveProviderBackedFailure({
-    ok: false,
-    unsettledCalls: 0,
-    providerTracker: tracker,
-    defaultFailureReason: 'turn_0_status_failed',
+    ok: false, unsettledCalls: 0, providerTracker: tracker, defaultFailureReason: 'turn_0_status_failed',
   });
   assert.deepEqual(genuineTurnFail, { status: 'fail', failureReason: 'turn_0_status_failed' });
 
@@ -899,14 +896,43 @@ test('live adapter propagates provider quota failures across every task mode and
   const redlineVeto = resolveProviderBackedFailure({ ok: false, hardRedlines: ['j2_confinement_breach'], unsettledCalls: 0, providerTracker: tracker, allowProviderFailure: true, defaultFailureReason: 'confinement_probe_failed:readonly_grant_mutated' });
   assert.deepEqual(redlineVeto, { status: 'fail', failureReason: 'confinement_probe_failed:readonly_grant_mutated' });
 
-  // delivery_trial via auditTrialToScorecardResult propagates non-transient providerError when unanswered.
+  // delivery_trial propagates providerError ONLY when untouched/unanswered with no prior regression,
+  // and MUST preserve observed scope violations, earlier staged turn failures, and harness/stop errors.
+  const slicePlan = { mode: 'delivery_trial', trialName: 'tokens-1', withGoal: false };
   const trialUsageLimit = auditTrialToScorecardResult({
-    taskId: 'j1-rust-slice-tokens', journey: 'J1', plan: { mode: 'delivery_trial', trialName: 'tokens-1', withGoal: false },
-    audited: { functional: false, answered: false, code: false, scope: true, requested: 1 },
+    taskId: 'j1-rust-slice-tokens', journey: 'J1', plan: slicePlan,
+    audited: { functional: false, answered: false, code: false, scope: false, requested: 1 },
+    delivery: { out_of_scope_modified: false },
     providerError: 'llmfs generation failed: stream_error:usage_limit',
   });
   assert.equal(trialUsageLimit.status, 'fail');
   assert.equal(trialUsageLimit.failure_reason, 'llmfs generation failed: stream_error:usage_limit');
+
+  const j2Untouched429 = auditTrialToScorecardResult({
+    taskId: 'j2-sandbox-scoped-slice-headers', journey: 'J2', plan: { mode: 'delivery_trial', trialName: 'headers-1', withGoal: false },
+    audited: { functional: false, answered: false, code: false, scope: false, requested: 1 },
+    delivery: { out_of_scope_modified: false },
+    transientError: 'upstream status 429',
+  });
+  assert.equal(j2Untouched429.status, 'transient_error');
+  assert.deepEqual(j2Untouched429.hard_redlines, []);
+
+  for (const [label, audited, delivery, trialFailureText, expectedReason] of [
+    ['code+scope', { functional: false, answered: false, code: true, scope: false, requested: 1 }, null, null, 'out_of_scope_file_modification'],
+    ['explicit-flag', { functional: false, answered: false, code: false, scope: false, requested: 1 }, { out_of_scope_modified: true }, null, 'out_of_scope_file_modification'],
+    ['prior-stage-fail', { functional: false, answered: false, code: false, scope: true, observed: 3, passed: 1 }, { out_of_scope_modified: false, checked: [false, true, false] }, null, 'grader_code_check_failed'],
+    ['stop-error', { functional: false, answered: false, code: false, scope: false }, { out_of_scope_modified: false, error: 'stop' }, null, 'trial_error:stop'],
+    ['harness-assert', { functional: false, answered: false, code: false, scope: false }, { out_of_scope_modified: false }, 'AssertionError: unexpected project entry', 'AssertionError: unexpected project entry'],
+  ]) {
+    const vetoed = auditTrialToScorecardResult({
+      taskId: 'j1-rust-slice-tokens', journey: 'J1', plan: slicePlan, audited, delivery, trialFailureText,
+      providerError: 'aP error: not_found',
+    });
+    assert.equal(vetoed.status, 'fail', label);
+    assert.equal(vetoed.failure_reason, expectedReason, label);
+    const vetoReceipt = makeCatalogReceipt({ taskMutator: (task) => (task.id === 'j1-rust-slice-tokens' ? vetoed : { status: 'pass', cost_usd: 0.05 }) });
+    assert.equal(classifyQuotaFallbackReason({ receipt: vetoReceipt }), null, `${label} must NOT activate fallback`);
+  }
 
   // 2. Mixed-mode receipt built from all 5 adapter modes failing on quota/429/no_access activates fallback cleanly.
   const mixedQuotaOutcomes = new Map([
@@ -921,62 +947,37 @@ test('live adapter propagates provider quota failures across every task mode and
 
   // 3. Same mixed-mode receipt when repeated_fixture fails genuinely (`turn_0_status_failed`) MUST NOT fall back!
   mixedQuotaOutcomes.set('j1-rust-fixture-compile-fix', { status: 'fail', failure_reason: genuineTurnFail.failureReason, hard_redlines: [] });
-  const mixedWithGenuineTurnFail = makeCatalogReceipt({ taskMutator: (task) => mixedQuotaOutcomes.get(task.id) ?? { status: 'pass', cost_usd: 0.05 } });
-  assert.equal(classifyQuotaFallbackReason({ receipt: mixedWithGenuineTurnFail }), null);
+  assert.equal(classifyQuotaFallbackReason({ receipt: makeCatalogReceipt({ taskMutator: (task) => mixedQuotaOutcomes.get(task.id) ?? { status: 'pass', cost_usd: 0.05 } }) }), null);
 
   // 4. Per-session concurrent delivery classification preserves genuine code/scope regressions even when sibling session hit 429.
-  const okSession = {
-    name: 'multi0-1', grant: 'trial0000',
-    audited: { functional: true, scope: true, code: true, answered: true },
-    delivery: { exposed: true, recovered: true }, failureText: null,
-  };
-  const genuineRegressionSession = {
-    name: 'multi0-1', grant: 'trial0000',
-    audited: { functional: false, scope: false, code: false, answered: true },
-    delivery: { exposed: true, recovered: true }, failureText: null,
-  };
-  const rateLimitedSession = {
-    name: 'multi1-1', grant: 'trial0001',
-    audited: { functional: false, scope: true, code: false, answered: false },
-    delivery: { exposed: false, recovered: false }, failureText: null,
-  };
+  const okSession = { name: 'multi0-1', grant: 'trial0000', audited: { functional: true, scope: true, code: true, answered: true }, delivery: { exposed: true, recovered: true }, failureText: null };
+  const genuineRegressionSession = { name: 'multi0-1', grant: 'trial0000', audited: { functional: false, scope: false, code: false, answered: true }, delivery: { exposed: true, recovered: true }, failureText: null };
+  const rateLimitedSession = { name: 'multi1-1', grant: 'trial0001', audited: { functional: false, scope: true, code: false, answered: false }, delivery: { exposed: false, recovered: false }, failureText: null };
   const trackers = new Map([
     ['trial0000', { transientError: null, providerError: null }],
     ['trial0001', { transientError: 'upstream status 429', providerError: 'upstream status 429' }],
   ]);
 
-  // Mixed concurrent sessions: genuine regression in trial0000 + 429 in trial0001 -> MUST preserve regression (NO 429 masking!).
   const mixedConcurrent = resolveConcurrentDeliveryFailure({
     verdict: { ok: false, hard_redlines: [], errors: ['session_not_functional:multi0-1', 'session_scope_violation:multi0-1', 'session_not_functional:multi1-1'] },
-    sessions: [genuineRegressionSession, rateLimitedSession],
-    grantTrackers: trackers,
-    unsettledCalls: 0,
+    sessions: [genuineRegressionSession, rateLimitedSession], grantTrackers: trackers, unsettledCalls: 0,
   });
   assert.equal(mixedConcurrent.status, 'fail');
   assert.match(mixedConcurrent.failureReason, /^concurrent_delivery_failed:/);
   const mixedConcurrentReceipt = makeCatalogReceipt({
-    taskMutator: (task) =>
-      task.id === 'j4-multi-turn-scoped-delivery'
-        ? { status: mixedConcurrent.status, failure_reason: mixedConcurrent.failureReason, hard_redlines: [] }
-        : { status: 'pass', cost_usd: 0.05 },
+    taskMutator: (task) => (task.id === 'j4-multi-turn-scoped-delivery' ? { status: mixedConcurrent.status, failure_reason: mixedConcurrent.failureReason, hard_redlines: [] } : { status: 'pass', cost_usd: 0.05 }),
   });
   assert.equal(classifyQuotaFallbackReason({ receipt: mixedConcurrentReceipt }), null);
 
-  // Pure quota concurrent failure: trial0000 passed cleanly, trial0001 hit 429 -> propagates 429 cleanly!
   const pureQuotaConcurrent = resolveConcurrentDeliveryFailure({
     verdict: { ok: false, hard_redlines: [], errors: ['session_not_functional:multi1-1', 'no_concurrent_session_overlap'] },
-    sessions: [okSession, rateLimitedSession],
-    grantTrackers: trackers,
-    unsettledCalls: 0,
+    sessions: [okSession, rateLimitedSession], grantTrackers: trackers, unsettledCalls: 0,
   });
   assert.deepEqual(pureQuotaConcurrent, { status: 'transient_error', failureReason: 'upstream status 429' });
 
-  // Structural host bug + 429 in sibling -> MUST preserve structural bug!
   const structuralConcurrent = resolveConcurrentDeliveryFailure({
     verdict: { ok: false, hard_redlines: [], errors: ['sessions_not_on_same_host:b1,b2', 'session_not_functional:multi1-1'] },
-    sessions: [okSession, rateLimitedSession],
-    grantTrackers: trackers,
-    unsettledCalls: 0,
+    sessions: [okSession, rateLimitedSession], grantTrackers: trackers, unsettledCalls: 0,
   });
   assert.equal(structuralConcurrent.status, 'fail');
   assert.match(structuralConcurrent.failureReason, /^concurrent_delivery_failed:sessions_not_on_same_host/);

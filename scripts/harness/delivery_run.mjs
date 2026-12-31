@@ -224,6 +224,7 @@ export async function trial(lab, relay, name, seq, secret, checkpoints = 12, wit
       planned_compactions: long ? checkpoints : 0,
       verified: false,
       scope: false,
+      out_of_scope_modified: false,
       code: false,
       confirmed: 0,
     };
@@ -282,6 +283,7 @@ export async function trial(lab, relay, name, seq, secret, checkpoints = 12, wit
         job.log("assessment", r);
         score.code = r.code;
         score.scope = r.scope;
+        if (!r.scope) score.out_of_scope_modified = true;
         ok &&= Object.values(r).every(Boolean);
         if (job.injection === job.phase)
           score.recovered = ok && actions.filter((a) => equal(a, ["edit_file", "completed"])).length === 1;
@@ -333,10 +335,9 @@ export async function trial(lab, relay, name, seq, secret, checkpoints = 12, wit
     }
     if (!plan) {
       const after = snap(files);
-      score.scope = equal(
-        Object.keys({ ...initial, ...after }).filter((k) => initial[k] !== after[k]),
-        [file],
-      );
+      const changed = Object.keys({ ...initial, ...after }).filter((k) => initial[k] !== after[k]);
+      score.scope = equal(changed, [file]);
+      score.out_of_scope_modified = changed.some((k) => k !== file);
       if (file in after) score.code = check(id, read(files + "/" + file))[0];
       score.verified &&= score.code && score.scope;
     }
