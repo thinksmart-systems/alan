@@ -2,7 +2,7 @@
 use super::*;
 use crate::work::{Choice, Destination, Dispatch, ProjectRoot};
 
-fn peek(store: Store, boot: String, run: Dispatch) -> View {
+pub(super) fn peek(store: Store, boot: String, run: Dispatch) -> View {
     let path = format!("/agent/{}", run.child_pid);
     button_sized(
         format!("Tape · #{} ↗", run.child_pid),
@@ -22,38 +22,6 @@ fn peek(store: Store, boot: String, run: Dispatch) -> View {
             }
         },
     )
-}
-
-pub(super) fn receipt(store: Store, scope: &str, id: &str) -> View {
-    let scope = scope.to_owned();
-    let id = id.to_owned();
-    row().child(each(
-        move || {
-            store
-                .with_focused(|i| {
-                    if tape_scope(i) != scope {
-                        return None;
-                    }
-                    let run = i.snap.dispatches.iter().find(|r| {
-                        r.action_id.as_ref() == Some(&id) && r.receipt(&i.snap).is_some()
-                    })?;
-                    Some((i.key().to_owned(), run.clone(), run.live(&i.snap)))
-                })
-                .flatten()
-                .into_iter()
-                .collect::<Vec<_>>()
-        },
-        content_hash,
-        move |item, _| {
-            let (boot, run, live) = item.get();
-            if live {
-                peek(store, boot, run)
-            } else {
-                let label = run.state.as_deref().unwrap_or("Dispatch");
-                view().child(caption(format!("Child #{} · {label}", run.child_pid)))
-            }
-        },
-    ))
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]

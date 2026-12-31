@@ -17,3 +17,5 @@
 - [x] 3.3 Distinguish result quoting and historical Fork in desktop entry points.
 - [ ] 3.4 Qualify direct Root and temporary Agent Tape selection, preview and comparison.
 - [ ] 3.5 Run Alan Dev native paths, adversarial eval and performance comparisons.
+- [x] 3.6 Show attributed dispatches, replies and verified Fork origins on an Agent's Tape. Check late receipts, a changed run, grouped reads, a waiting member beyond the foreground census and a later Root turn.
+- [x] 3.7 Exercise the desktop point selector, cancellation and branch history against an isolated Host using scripted model responses.
