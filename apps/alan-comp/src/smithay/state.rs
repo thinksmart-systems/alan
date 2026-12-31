@@ -819,41 +819,11 @@ impl SmithayCompState {
         &self,
         location: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
-        // 1. Active popups in front-to-back (descendant-first) order on top of all surfaces.
-        for (surface, rect, owner_output) in self.mapped_popup_render_targets() {
+        for (surface, rect, owner_output) in self.stacked_render_targets() {
             if self.point_in_owning_output(location, owner_output.as_deref())
                 && let Some(hit) = hit_test_surface_tree(&surface, location, rect)
             {
                 return Some(hit);
-            }
-        }
-        let layers = self.mapped_layer_render_targets();
-        // 2. Overlay & Top layer-shell surfaces above regular toplevels.
-        for target_layer in [Layer::Overlay, Layer::Top] {
-            for (surface, rect, layer) in layers.iter().rev() {
-                if *layer == target_layer
-                    && let Some(hit) = hit_test_surface_tree(surface, location, *rect)
-                {
-                    return Some(hit);
-                }
-            }
-        }
-        // 3. Mapped toplevel windows confined to their owning output viewport.
-        for (surface, rect, owner_output) in self.mapped_render_targets() {
-            if self.point_in_owning_output(location, owner_output.as_deref())
-                && let Some(hit) = hit_test_surface_tree(&surface, location, rect)
-            {
-                return Some(hit);
-            }
-        }
-        // 4. Bottom & Background layer-shell surfaces below regular toplevels.
-        for target_layer in [Layer::Bottom, Layer::Background] {
-            for (surface, rect, layer) in layers.iter().rev() {
-                if *layer == target_layer
-                    && let Some(hit) = hit_test_surface_tree(surface, location, *rect)
-                {
-                    return Some(hit);
-                }
             }
         }
         None

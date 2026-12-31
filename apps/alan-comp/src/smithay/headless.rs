@@ -24,7 +24,6 @@ use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::{EventLoop, Interest, Mode, PostAction};
 use smithay::reexports::wayland_server::Display;
 use smithay::utils::{Physical, Rectangle, Size, Transform};
-use smithay::wayland::shell::wlr_layer::Layer;
 use tokio::runtime::Handle;
 
 use crate::layout::OutputConfig;
@@ -104,7 +103,7 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
         .map_err(|err| anyhow::anyhow!("register Wayland display poll source: {err}"))?;
 
     let mut renderer = PixmanRenderer::new().context("initialize Pixman software renderer")?;
-    let target_size: Size<i32, Physical> = (
+    let mut target_size: Size<i32, Physical> = (
         DEFAULT_HEADLESS_WIDTH as i32,
         DEFAULT_HEADLESS_HEIGHT as i32,
     )
@@ -141,7 +140,31 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
                 .context("dispatch Wayland clients")?;
             state.drain_commands(&mut cmd_rx);
             state.pending_dpms_changes.clear();
-            state.pending_mode_changes.clear();
+            for (output_name, width, height, _refresh_mhz) in
+                std::mem::take(&mut state.pending_mode_changes)
+            {
+                if output_name != DEFAULT_HEADLESS_OUTPUT || width == 0 || height == 0 {
+                    continue;
+                }
+                let new_size: Size<i32, Physical> = (width as i32, height as i32).into();
+                if new_size == target_size {
+                    continue;
+                }
+                match renderer.create_buffer(Fourcc::Argb8888, (new_size.w, new_size.h).into()) {
+                    Ok(new_offscreen) => {
+                        offscreen = new_offscreen;
+                        target_size = new_size;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            width,
+                            height,
+                            error = ?err,
+                            "failed to reallocate headless Pixman offscreen buffer"
+                        );
+                    }
+                }
+            }
             state.pending_brightness_changes.clear();
             state.sync_layout_to_wayland();
             render_headless_frame(&mut renderer, &mut offscreen, target_size, &state);
@@ -172,41 +195,9 @@ fn render_headless_frame(
         return;
     };
 
-    // Smithay `draw_render_elements` expects front-to-back order:
-    // popups -> Overlay/Top layers -> toplevels -> Bottom/Background layers.
-    let layers = state.mapped_layer_render_targets();
+    // Smithay `draw_render_elements` expects canonical front-to-back stacking order.
     let mut elements: Vec<WaylandSurfaceRenderElement<PixmanRenderer>> = Vec::new();
-    for (popup_surface, rect, _) in state.mapped_popup_render_targets() {
-        elements.extend(render_elements_from_surface_tree(
-            renderer,
-            &popup_surface,
-            (
-                (f64::from(rect.x) * render_scale).round() as i32,
-                (f64::from(rect.y) * render_scale).round() as i32,
-            ),
-            render_scale,
-            1.0,
-            Kind::Unspecified,
-        ));
-    }
-    for target_layer in [Layer::Overlay, Layer::Top] {
-        for (layer_surface, rect, layer) in layers.iter().rev() {
-            if *layer == target_layer {
-                elements.extend(render_elements_from_surface_tree(
-                    renderer,
-                    layer_surface,
-                    (
-                        (f64::from(rect.x) * render_scale).round() as i32,
-                        (f64::from(rect.y) * render_scale).round() as i32,
-                    ),
-                    render_scale,
-                    1.0,
-                    Kind::Unspecified,
-                ));
-            }
-        }
-    }
-    for (surface, rect, _) in state.mapped_render_targets() {
+    for (surface, rect, _) in state.stacked_render_targets() {
         elements.extend(render_elements_from_surface_tree(
             renderer,
             &surface,
@@ -218,23 +209,6 @@ fn render_headless_frame(
             1.0,
             Kind::Unspecified,
         ));
-    }
-    for target_layer in [Layer::Bottom, Layer::Background] {
-        for (layer_surface, rect, layer) in layers.iter().rev() {
-            if *layer == target_layer {
-                elements.extend(render_elements_from_surface_tree(
-                    renderer,
-                    layer_surface,
-                    (
-                        (f64::from(rect.x) * render_scale).round() as i32,
-                        (f64::from(rect.y) * render_scale).round() as i32,
-                    ),
-                    render_scale,
-                    1.0,
-                    Kind::Unspecified,
-                ));
-            }
-        }
     }
 
     if let Ok(mut frame) = renderer.render(&mut target, size, Transform::Normal) {

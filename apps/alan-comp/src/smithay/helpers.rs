@@ -226,16 +226,41 @@ impl SmithayCompState {
         out
     }
 
-    /// Return tracked `(WlSurface, WindowRect, Option<owning_output>)` tuples for active
-    /// `xdg_popup` surfaces in front-to-back order (descendants before parent within each popup
-    /// tree), accounting for `xdg_surface.set_window_geometry` offsets.
-    pub fn mapped_popup_render_targets(&self) -> Vec<(WlSurface, WindowRect, Option<String>)> {
-        let mut out = Vec::new();
+    /// Return all mapped Wayland surfaces in canonical front-to-back stacking order:
+    /// `Overlay popups -> Overlay layers -> Top popups -> Top layers -> toplevel popups ->
+    /// toplevels -> Bottom popups -> Bottom layers -> Background popups -> Background layers`.
+    pub fn stacked_render_targets(&self) -> Vec<(WlSurface, WindowRect, Option<String>)> {
+        let layers = self.mapped_layer_render_targets();
+        let toplevels = self.mapped_render_targets();
+        let mut out = Vec::with_capacity(layers.len() + toplevels.len());
         for target_layer in [Layer::Overlay, Layer::Top] {
             self.push_layer_popups(&mut out, target_layer);
+            for (layer_surface, rect, layer) in layers.iter().rev() {
+                if *layer == target_layer {
+                    out.push((layer_surface.clone(), *rect, None));
+                }
+            }
         }
-        for (parent_surface, parent_rect, owner_output) in self.mapped_render_targets() {
-            let parent_geom_loc = with_states(&parent_surface, |states| {
+        self.push_toplevel_popups(&mut out, &toplevels);
+        out.extend(toplevels);
+        for target_layer in [Layer::Bottom, Layer::Background] {
+            self.push_layer_popups(&mut out, target_layer);
+            for (layer_surface, rect, layer) in layers.iter().rev() {
+                if *layer == target_layer {
+                    out.push((layer_surface.clone(), *rect, None));
+                }
+            }
+        }
+        out
+    }
+
+    fn push_toplevel_popups(
+        &self,
+        out: &mut Vec<(WlSurface, WindowRect, Option<String>)>,
+        toplevels: &[(WlSurface, WindowRect, Option<String>)],
+    ) {
+        for (parent_surface, parent_rect, owner_output) in toplevels {
+            let parent_geom_loc = with_states(parent_surface, |states| {
                 states
                     .cached_state
                     .get::<SurfaceCachedState>()
@@ -244,7 +269,7 @@ impl SmithayCompState {
                     .map(|g| g.loc)
                     .unwrap_or_default()
             });
-            for (popup, rel_loc) in PopupManager::popups_for_surface(&parent_surface) {
+            for (popup, rel_loc) in PopupManager::popups_for_surface(parent_surface) {
                 let geom = popup.geometry();
                 out.push((
                     popup.wl_surface().clone(),
@@ -266,10 +291,6 @@ impl SmithayCompState {
                 ));
             }
         }
-        for target_layer in [Layer::Bottom, Layer::Background] {
-            self.push_layer_popups(&mut out, target_layer);
-        }
-        out
     }
 
     pub(crate) fn point_in_owning_output(
@@ -315,13 +336,7 @@ impl SmithayCompState {
             })
             .collect();
 
-        for (surface, rect, owner_output) in self.mapped_render_targets() {
-            sync_surface_tree_outputs(&surface, rect, owner_output.as_deref(), &output_bounds);
-        }
-        for (surface, rect, _) in self.mapped_layer_render_targets() {
-            sync_surface_tree_outputs(&surface, rect, None, &output_bounds);
-        }
-        for (surface, rect, owner_output) in self.mapped_popup_render_targets() {
+        for (surface, rect, owner_output) in self.stacked_render_targets() {
             sync_surface_tree_outputs(&surface, rect, owner_output.as_deref(), &output_bounds);
         }
         if let CursorImageStatus::Surface(cursor_surface) = &self.cursor_status {
@@ -344,14 +359,8 @@ impl SmithayCompState {
 
     /// Notify all mapped surfaces that they have left a disconnecting output.
     pub(crate) fn leave_output_for_all_surfaces(&self, output: &Output) {
-        for toplevel in self.mapped_toplevels.values() {
-            leave_surface_tree_output(toplevel.wl_surface(), output);
-        }
-        for layer in &self.layer_surfaces {
-            leave_surface_tree_output(layer.surface.wl_surface(), output);
-        }
-        for (popup, _, _) in self.mapped_popup_render_targets() {
-            leave_surface_tree_output(&popup, output);
+        for (surface, _, _) in self.stacked_render_targets() {
+            leave_surface_tree_output(&surface, output);
         }
         if let CursorImageStatus::Surface(cursor_surface) = &self.cursor_status {
             leave_surface_tree_output(cursor_surface, output);

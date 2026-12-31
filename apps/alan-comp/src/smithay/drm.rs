@@ -43,7 +43,6 @@ use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_server::Display;
 use smithay::utils::{DeviceFd, Rectangle};
 use smithay::wayland::compositor::with_states;
-use smithay::wayland::shell::wlr_layer::Layer;
 use tokio::runtime::Handle;
 
 use crate::layout::OutputConfig;
@@ -547,9 +546,7 @@ fn init_crtc_output(
 }
 
 fn render_drm_outputs(gpu: &mut DrmGpuRuntime, state: &SmithayCompState) {
-    let targets = state.mapped_render_targets();
-    let layers = state.mapped_layer_render_targets();
-    let popups = state.mapped_popup_render_targets();
+    let stacked = state.stacked_render_targets();
     for active in gpu.active_crtcs.values_mut() {
         if !active.dpms_on || active.waiting_for_vblank {
             continue;
@@ -570,8 +567,7 @@ fn render_drm_outputs(gpu: &mut DrmGpuRuntime, state: &SmithayCompState) {
                 None => (0, 0, 1920, 1080, 1.0),
             };
 
-        // Smithay `DrmOutput::render_frame` expects front-to-back order:
-        // cursor -> popups -> Overlay/Top layers -> toplevels -> Bottom/Background layers.
+        // Smithay `DrmOutput::render_frame` expects cursor first, then canonical front-to-back order.
         let mut elements: Vec<DrmRenderElement> = Vec::new();
         append_drm_cursor_elements(
             &mut elements,
@@ -584,43 +580,7 @@ fn render_drm_outputs(gpu: &mut DrmGpuRuntime, state: &SmithayCompState) {
             out_logical_h,
             scale,
         );
-        for (popup_surface, rect, owner_output) in &popups {
-            if owner_output
-                .as_deref()
-                .is_some_and(|owner| owner != active.output_name)
-            {
-                continue;
-            }
-            append_drm_surface_if_visible(
-                &mut elements,
-                &mut gpu.renderer,
-                popup_surface,
-                *rect,
-                out_origin_x,
-                out_origin_y,
-                out_logical_w,
-                out_logical_h,
-                scale,
-            );
-        }
-        for target_layer in [Layer::Overlay, Layer::Top] {
-            for (layer_surface, rect, layer) in layers.iter().rev() {
-                if *layer == target_layer {
-                    append_drm_surface_if_visible(
-                        &mut elements,
-                        &mut gpu.renderer,
-                        layer_surface,
-                        *rect,
-                        out_origin_x,
-                        out_origin_y,
-                        out_logical_w,
-                        out_logical_h,
-                        scale,
-                    );
-                }
-            }
-        }
-        for (surface, rect, owner_output) in &targets {
+        for (surface, rect, owner_output) in &stacked {
             if owner_output
                 .as_deref()
                 .is_some_and(|owner| owner != active.output_name)
@@ -638,23 +598,6 @@ fn render_drm_outputs(gpu: &mut DrmGpuRuntime, state: &SmithayCompState) {
                 out_logical_h,
                 scale,
             );
-        }
-        for target_layer in [Layer::Bottom, Layer::Background] {
-            for (layer_surface, rect, layer) in layers.iter().rev() {
-                if *layer == target_layer {
-                    append_drm_surface_if_visible(
-                        &mut elements,
-                        &mut gpu.renderer,
-                        layer_surface,
-                        *rect,
-                        out_origin_x,
-                        out_origin_y,
-                        out_logical_w,
-                        out_logical_h,
-                        scale,
-                    );
-                }
-            }
         }
 
         match active.drm_output.render_frame(
