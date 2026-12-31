@@ -87,8 +87,7 @@ const fn resolve_policy(read_only: bool, privileged_shell: bool) -> SysMountPoli
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let args = CliArgs::parse();
     if args.print_default_config {
         let mut out = std::io::stdout().lock();
@@ -101,25 +100,32 @@ async fn main() -> Result<()> {
     init_tracing();
 
     let config = AlanCompConfig::load(args.config.as_deref())?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("build tokio runtime")?;
+
     #[cfg(target_os = "linux")]
     {
-        run_linux(args, config).await
+        run_linux(args, config, runtime.handle().clone())
     }
     #[cfg(not(target_os = "linux"))]
     {
-        match args.backend {
-            CompositorBackendKind::Headless => run_headless_non_linux(args, config).await,
-            CompositorBackendKind::Winit => {
-                bail!(
-                    "alan-comp --backend winit requires Linux (Smithay); use --backend headless for virtual /mnt/sys/* operation"
-                );
+        runtime.block_on(async move {
+            match args.backend {
+                CompositorBackendKind::Headless => run_headless_non_linux(args, config).await,
+                CompositorBackendKind::Winit => {
+                    bail!(
+                        "alan-comp --backend winit requires Linux (Smithay); use --backend headless for virtual /mnt/sys/* operation"
+                    );
+                }
+                CompositorBackendKind::Drm => {
+                    bail!(
+                        "alan-comp --backend drm requires Linux (Smithay); use --backend headless for virtual /mnt/sys/* operation"
+                    );
+                }
             }
-            CompositorBackendKind::Drm => {
-                bail!(
-                    "alan-comp --backend drm requires Linux (Smithay); use --backend headless for virtual /mnt/sys/* operation"
-                );
-            }
-        }
+        })
     }
 }
 
@@ -133,7 +139,7 @@ fn init_tracing() {
 }
 
 #[cfg(target_os = "linux")]
-async fn run_linux(args: CliArgs, config: AlanCompConfig) -> Result<()> {
+fn run_linux(args: CliArgs, config: AlanCompConfig, runtime: tokio::runtime::Handle) -> Result<()> {
     use alan_comp::smithay::{BackendKind, SmithayRunOptions, run_backend};
 
     let socket_dir = resolve_socket_dir(args.socket_dir)?;
@@ -149,10 +155,8 @@ async fn run_linux(args: CliArgs, config: AlanCompConfig) -> Result<()> {
         policy,
         wayland_socket: args.wayland_socket,
     };
-    let runtime = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || run_backend(kind, opts, runtime))
-        .await
-        .context("join Smithay compositor thread")?
+    // Run Smithay/Winit directly on the OS main thread (Winit requires main-thread EventLoop).
+    run_backend(kind, opts, runtime)
 }
 
 #[cfg(not(target_os = "linux"))]

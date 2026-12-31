@@ -24,6 +24,7 @@ use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::{EventLoop, Interest, Mode, PostAction};
 use smithay::reexports::wayland_server::Display;
 use smithay::utils::{Physical, Rectangle, Size, Transform};
+use smithay::wayland::shell::wlr_layer::Layer;
 use tokio::runtime::Handle;
 
 use crate::layout::OutputConfig;
@@ -163,7 +164,34 @@ fn render_headless_frame(
         return;
     };
 
+    // Smithay `draw_render_elements` expects front-to-back order:
+    // popups -> Overlay/Top layers -> toplevels -> Bottom/Background layers.
+    let layers = state.mapped_layer_render_targets();
     let mut elements: Vec<WaylandSurfaceRenderElement<PixmanRenderer>> = Vec::new();
+    for (popup_surface, rect) in state.mapped_popup_render_targets().into_iter().rev() {
+        elements.extend(render_elements_from_surface_tree(
+            renderer,
+            &popup_surface,
+            (rect.x, rect.y),
+            1.0,
+            1.0,
+            Kind::Unspecified,
+        ));
+    }
+    for target_layer in [Layer::Overlay, Layer::Top] {
+        for (layer_surface, rect, layer) in layers.iter().rev() {
+            if *layer == target_layer {
+                elements.extend(render_elements_from_surface_tree(
+                    renderer,
+                    layer_surface,
+                    (rect.x, rect.y),
+                    1.0,
+                    1.0,
+                    Kind::Unspecified,
+                ));
+            }
+        }
+    }
     for (surface, rect) in state.mapped_render_targets() {
         elements.extend(render_elements_from_surface_tree(
             renderer,
@@ -174,25 +202,19 @@ fn render_headless_frame(
             Kind::Unspecified,
         ));
     }
-    for (layer_surface, rect, _) in state.mapped_layer_render_targets() {
-        elements.extend(render_elements_from_surface_tree(
-            renderer,
-            &layer_surface,
-            (rect.x, rect.y),
-            1.0,
-            1.0,
-            Kind::Unspecified,
-        ));
-    }
-    for (popup_surface, rect) in state.mapped_popup_render_targets() {
-        elements.extend(render_elements_from_surface_tree(
-            renderer,
-            &popup_surface,
-            (rect.x, rect.y),
-            1.0,
-            1.0,
-            Kind::Unspecified,
-        ));
+    for target_layer in [Layer::Bottom, Layer::Background] {
+        for (layer_surface, rect, layer) in layers.iter().rev() {
+            if *layer == target_layer {
+                elements.extend(render_elements_from_surface_tree(
+                    renderer,
+                    layer_surface,
+                    (rect.x, rect.y),
+                    1.0,
+                    1.0,
+                    Kind::Unspecified,
+                ));
+            }
+        }
     }
 
     if let Ok(mut frame) = renderer.render(&mut target, size, Transform::Normal) {

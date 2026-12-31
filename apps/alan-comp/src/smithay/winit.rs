@@ -28,6 +28,7 @@ use smithay::reexports::calloop::{EventLoop, Interest, Mode, PostAction};
 use smithay::reexports::wayland_server::Display;
 use smithay::reexports::winit::platform::pump_events::PumpStatus;
 use smithay::utils::{Rectangle, Transform};
+use smithay::wayland::shell::wlr_layer::Layer;
 use tokio::runtime::Handle;
 
 use crate::layout::OutputConfig;
@@ -196,7 +197,40 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
                 let (renderer, mut framebuffer) = winit_backend
                     .bind()
                     .map_err(|err| anyhow::anyhow!("bind Winit EGL framebuffer: {err}"))?;
+                // Smithay `draw_render_elements` expects front-to-back order:
+                // popups -> Overlay/Top layers -> toplevels -> Bottom/Background layers.
+                let layers = state.mapped_layer_render_targets();
                 let mut elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = Vec::new();
+                for (popup_surface, rect) in state.mapped_popup_render_targets().into_iter().rev() {
+                    elements.extend(render_elements_from_surface_tree(
+                        renderer,
+                        &popup_surface,
+                        (
+                            (f64::from(rect.x) * current_scale).round() as i32,
+                            (f64::from(rect.y) * current_scale).round() as i32,
+                        ),
+                        current_scale,
+                        1.0,
+                        Kind::Unspecified,
+                    ));
+                }
+                for target_layer in [Layer::Overlay, Layer::Top] {
+                    for (layer_surface, rect, layer) in layers.iter().rev() {
+                        if *layer == target_layer {
+                            elements.extend(render_elements_from_surface_tree(
+                                renderer,
+                                layer_surface,
+                                (
+                                    (f64::from(rect.x) * current_scale).round() as i32,
+                                    (f64::from(rect.y) * current_scale).round() as i32,
+                                ),
+                                current_scale,
+                                1.0,
+                                Kind::Unspecified,
+                            ));
+                        }
+                    }
+                }
                 for (surface, rect) in state.mapped_render_targets() {
                     elements.extend(render_elements_from_surface_tree(
                         renderer,
@@ -210,31 +244,22 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
                         Kind::Unspecified,
                     ));
                 }
-                for (layer_surface, rect, _) in state.mapped_layer_render_targets() {
-                    elements.extend(render_elements_from_surface_tree(
-                        renderer,
-                        &layer_surface,
-                        (
-                            (f64::from(rect.x) * current_scale).round() as i32,
-                            (f64::from(rect.y) * current_scale).round() as i32,
-                        ),
-                        current_scale,
-                        1.0,
-                        Kind::Unspecified,
-                    ));
-                }
-                for (popup_surface, rect) in state.mapped_popup_render_targets() {
-                    elements.extend(render_elements_from_surface_tree(
-                        renderer,
-                        &popup_surface,
-                        (
-                            (f64::from(rect.x) * current_scale).round() as i32,
-                            (f64::from(rect.y) * current_scale).round() as i32,
-                        ),
-                        current_scale,
-                        1.0,
-                        Kind::Unspecified,
-                    ));
+                for target_layer in [Layer::Bottom, Layer::Background] {
+                    for (layer_surface, rect, layer) in layers.iter().rev() {
+                        if *layer == target_layer {
+                            elements.extend(render_elements_from_surface_tree(
+                                renderer,
+                                layer_surface,
+                                (
+                                    (f64::from(rect.x) * current_scale).round() as i32,
+                                    (f64::from(rect.y) * current_scale).round() as i32,
+                                ),
+                                current_scale,
+                                1.0,
+                                Kind::Unspecified,
+                            ));
+                        }
+                    }
                 }
 
                 if let Ok(mut frame) =

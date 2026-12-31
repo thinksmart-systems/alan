@@ -46,6 +46,7 @@ use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_server::Display;
 use smithay::utils::{DeviceFd, Rectangle};
 use smithay::wayland::compositor::with_states;
+use smithay::wayland::shell::wlr_layer::Layer;
 use tokio::runtime::Handle;
 
 use crate::layout::OutputConfig;
@@ -502,6 +503,7 @@ fn init_crtc_output(
 
 fn render_drm_outputs(gpu: &mut DrmGpuRuntime, state: &SmithayCompState) {
     let targets = state.mapped_render_targets();
+    let layers = state.mapped_layer_render_targets();
     let popups = state.mapped_popup_render_targets();
     for active in gpu.active_crtcs.values_mut() {
         if active.waiting_for_vblank {
@@ -523,102 +525,9 @@ fn render_drm_outputs(gpu: &mut DrmGpuRuntime, state: &SmithayCompState) {
                 None => (0, 0, 1920, 1080, 1.0),
             };
 
+        // Smithay `DrmOutput::render_frame` expects front-to-back order:
+        // cursor -> popups -> Overlay/Top layers -> toplevels -> Bottom/Background layers.
         let mut elements: Vec<DrmRenderElement> = Vec::new();
-        for (surface, rect) in &targets {
-            let local_x = rect.x.saturating_sub(out_origin_x);
-            let local_y = rect.y.saturating_sub(out_origin_y);
-            if !rect_intersects_output(
-                local_x,
-                local_y,
-                rect.width,
-                rect.height,
-                out_logical_w,
-                out_logical_h,
-            ) {
-                continue;
-            }
-            let phys_x = (f64::from(local_x) * scale).round() as i32;
-            let phys_y = (f64::from(local_y) * scale).round() as i32;
-            elements.extend(
-                render_elements_from_surface_tree::<
-                    GlesRenderer,
-                    WaylandSurfaceRenderElement<GlesRenderer>,
-                >(
-                    &mut gpu.renderer,
-                    surface,
-                    (phys_x, phys_y),
-                    scale,
-                    1.0,
-                    Kind::Unspecified,
-                )
-                .into_iter()
-                .map(DrmRenderElement::Surface),
-            );
-        }
-        for (layer_surface, rect, _) in state.mapped_layer_render_targets() {
-            let local_x = rect.x.saturating_sub(out_origin_x);
-            let local_y = rect.y.saturating_sub(out_origin_y);
-            if !rect_intersects_output(
-                local_x,
-                local_y,
-                rect.width,
-                rect.height,
-                out_logical_w,
-                out_logical_h,
-            ) {
-                continue;
-            }
-            let phys_x = (f64::from(local_x) * scale).round() as i32;
-            let phys_y = (f64::from(local_y) * scale).round() as i32;
-            elements.extend(
-                render_elements_from_surface_tree::<
-                    GlesRenderer,
-                    WaylandSurfaceRenderElement<GlesRenderer>,
-                >(
-                    &mut gpu.renderer,
-                    &layer_surface,
-                    (phys_x, phys_y),
-                    scale,
-                    1.0,
-                    Kind::Unspecified,
-                )
-                .into_iter()
-                .map(DrmRenderElement::Surface),
-            );
-        }
-        for (popup_surface, rect) in &popups {
-            let local_x = rect.x.saturating_sub(out_origin_x);
-            let local_y = rect.y.saturating_sub(out_origin_y);
-            if !rect_intersects_output(
-                local_x,
-                local_y,
-                rect.width,
-                rect.height,
-                out_logical_w,
-                out_logical_h,
-            ) {
-                continue;
-            }
-            let phys_x = (f64::from(local_x) * scale).round() as i32;
-            let phys_y = (f64::from(local_y) * scale).round() as i32;
-            elements.extend(
-                render_elements_from_surface_tree::<
-                    GlesRenderer,
-                    WaylandSurfaceRenderElement<GlesRenderer>,
-                >(
-                    &mut gpu.renderer,
-                    popup_surface,
-                    (phys_x, phys_y),
-                    scale,
-                    1.0,
-                    Kind::Unspecified,
-                )
-                .into_iter()
-                .map(DrmRenderElement::Surface),
-            );
-        }
-
-        // Render pointer cursor on top of all surfaces for this output.
         append_drm_cursor_elements(
             &mut elements,
             &mut gpu.renderer,
@@ -630,6 +539,66 @@ fn render_drm_outputs(gpu: &mut DrmGpuRuntime, state: &SmithayCompState) {
             out_logical_h,
             scale,
         );
+        for (popup_surface, rect) in popups.iter().rev() {
+            append_drm_surface_if_visible(
+                &mut elements,
+                &mut gpu.renderer,
+                popup_surface,
+                *rect,
+                out_origin_x,
+                out_origin_y,
+                out_logical_w,
+                out_logical_h,
+                scale,
+            );
+        }
+        for target_layer in [Layer::Overlay, Layer::Top] {
+            for (layer_surface, rect, layer) in layers.iter().rev() {
+                if *layer == target_layer {
+                    append_drm_surface_if_visible(
+                        &mut elements,
+                        &mut gpu.renderer,
+                        layer_surface,
+                        *rect,
+                        out_origin_x,
+                        out_origin_y,
+                        out_logical_w,
+                        out_logical_h,
+                        scale,
+                    );
+                }
+            }
+        }
+        for (surface, rect) in &targets {
+            append_drm_surface_if_visible(
+                &mut elements,
+                &mut gpu.renderer,
+                surface,
+                *rect,
+                out_origin_x,
+                out_origin_y,
+                out_logical_w,
+                out_logical_h,
+                scale,
+            );
+        }
+        for target_layer in [Layer::Bottom, Layer::Background] {
+            for (layer_surface, rect, layer) in layers.iter().rev() {
+                if *layer == target_layer {
+                    append_drm_surface_if_visible(
+                        &mut elements,
+                        &mut gpu.renderer,
+                        layer_surface,
+                        *rect,
+                        out_origin_x,
+                        out_origin_y,
+                        out_logical_w,
+                        out_logical_h,
+                        scale,
+                    );
+                }
+            }
+        }
 
         match active.drm_output.render_frame(
             &mut gpu.renderer,
@@ -656,6 +625,49 @@ fn render_drm_outputs(gpu: &mut DrmGpuRuntime, state: &SmithayCompState) {
             }
         }
     }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "DRM surface composition helper takes element list, renderer, surface, rect, and output transform"
+)]
+fn append_drm_surface_if_visible(
+    elements: &mut Vec<DrmRenderElement>,
+    renderer: &mut GlesRenderer,
+    surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    rect: alan_sysfs::WindowRect,
+    out_origin_x: i32,
+    out_origin_y: i32,
+    out_logical_w: i32,
+    out_logical_h: i32,
+    scale: f64,
+) {
+    let local_x = rect.x.saturating_sub(out_origin_x);
+    let local_y = rect.y.saturating_sub(out_origin_y);
+    if !rect_intersects_output(
+        local_x,
+        local_y,
+        rect.width,
+        rect.height,
+        out_logical_w,
+        out_logical_h,
+    ) {
+        return;
+    }
+    let phys_x = (f64::from(local_x) * scale).round() as i32;
+    let phys_y = (f64::from(local_y) * scale).round() as i32;
+    elements.extend(
+        render_elements_from_surface_tree::<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>(
+            renderer,
+            surface,
+            (phys_x, phys_y),
+            scale,
+            1.0,
+            Kind::Unspecified,
+        )
+        .into_iter()
+        .map(DrmRenderElement::Surface),
+    );
 }
 
 #[allow(
