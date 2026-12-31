@@ -48,6 +48,46 @@ search order. The proof stops at the existing evaluator.
 Each milestone requires the preceding proof and its own approved delivery
 scope. Keep failed attempts.
 
+### Order of work
+
+1. **P0 · Identify the author.** Match the running binary to a clean source
+   revision and its build recipe. Preserve the original. Give the foreground
+   author one disposable writable checkout and no verifier or daily stores.
+   Freeze the problem, held-out checks and limits outside its authority.
+   Verify a real failure before editing.
+2. **P0 · Five supervised changes.** Have Alan read its own instructions
+   and source, reproduce, edit, run focused checks, report a diff, address
+   independent review and launch a fresh candidate for each change. Record
+   tool exits, failed attempts, interventions and the artifact identity.
+   External fixes disqualify the attempt. Keep pilots out of the score.
+3. **P0 · Hand over A to B.** Exercise both the user path and the actual
+   Host. Test the candidate beside A with disposable data and independent
+   credentials. Require an owner decision bound to the tested artifact.
+   Recheck permission, drain, checkpoint and retain exactly one writer.
+   Rehearse a failed start, revocation, cancellation and crashes on both
+   sides of the switch. Recover offline without replaying an effect.
+4. **P1 · B develops C.** Start with the accepted B artifact. Give B a new
+   failure encountered in its own development process. B must implement,
+   check, correct and boot C. Repeat the handover and offline recovery.
+   Give B and C the same fresh unseen suite. Compare correct diagnoses,
+   elapsed time, tool calls and interventions. Verify earlier work, examples,
+   incompatible data and unresolved outcomes survive both transitions.
+
+### Five problems to give Alan
+
+| User problem | Independent acceptance |
+| --- | --- |
+| Extracting a helper breaks an otherwise valid batch | Compare inline, imported JS and Rust across 63, 64, 65 and 128 values. Retain bounded work, reject runaway computation and check actual desktop consumers. |
+| A failure does not identify the offending call | Locate the failing definition and example through nested calls. Distinguish budget, type and build failures without disclosing input data. |
+| An author guesses which fields exist | Discover actual command inputs and outputs, including optional fields and incomplete evidence. Compare discovery to real projections. Defer TypeScript emission to upstream. |
+| A useful Code Mode computation has to be written twice | Carry ordinary pure JavaScript from a one-off computation into a saved, replayable command. Never transfer ambient namespace authority. |
+| An old rule still requires the expression interpreter | Move a real legacy use to ordinary source. Replay preserved examples and live inputs, reject mismatches and exercise a pinned predecessor and undo. |
+
+For each run distinguish the proposal from the independent replay and
+user adoption. Keep raw first attempts separate from autonomous repairs.
+Publication of source does not activate a daily installation. See the
+[qualification checklist](tasks.md#2-qualification).
+
 | Milestone | User outcome | Exit evidence |
 | --- | --- | --- |
 | 1 · Inspect | “Why is this job ahead of that one?” | From a native selection, recover the actual sort keys, rule revision and evidence gaps. Refresh and reconnect cannot silently change the explanation. |
@@ -132,15 +172,20 @@ tasks alone scored 18 first and 22 conservatively after repairs. Track
 these separately as the sample grows. Keep signed integer examples exact.
 No new expression variants are needed for JavaScript and typed Rust.
 
-### Experiment · Typed imports before changing engines
+### Runtime choice · Reuse the upstream integration
 
-Study [nshs](https://github.com/longbridge/nshs/tree/78d4b75109a6fed90ef3f0b4e680d519d93ab4a9)
-as an optional evaluator. Expose Rust signatures and allowed imports to
-the author as TypeScript declarations. Use existing commands, with no
-new expression syntax. Compare time to first correct answer, startup,
-batch and per-row calls, memory and diagnostics on the same inputs.
-Check deadlines, grant isolation, integer precision, replay and fallback
-before considering adoption. Keep QuickJS and old revisions usable.
+NSH [main at b1ee2e3](https://github.com/longbridge/nsh/blob/b1ee2e3762246a0f0f47848620d0ae6c70532c2a/Cargo.toml)
+uses QuickJS. Track [nshs integration](https://github.com/longbridge/nshs/blob/b62247ddeae84c9cd6eb843aea05b7ecff09201a/docs/nsh-integration.md).
+Wait for NSH main to adopt it. Then use its module registration and
+[declarations](https://github.com/longbridge/nshs/blob/b62247ddeae84c9cd6eb843aea05b7ecff09201a/crates/nshs/src/vm/declarations.rs)
+directly. Do not maintain a parallel TypeScript runtime, type checker or
+declaration generator. Until then expose actual existing call contracts
+and examples, keep QuickJS working and freeze the expression grammar.
+
+Before switching a caller, replay the same held-out cases on both engines.
+Measure first correct result, startup, per-row and batch cost, memory,
+cancellation, grant isolation, precision and recovery of older revisions.
+A package benchmark cannot establish interactive latency in Alan.
 
 ## Now · 5 · Self-host
 
