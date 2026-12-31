@@ -596,7 +596,8 @@ impl ConnectionService {
                 retried_failed = true;
             }
         }
-        self.refresh().await?;
+        self.refresh_with_active_catalog_retry(retried_failed.then_some(profile_id))
+            .await?;
         if let Some(requested_model) = model {
             let pending_slot = {
                 let callables = self.callables.lock().await;

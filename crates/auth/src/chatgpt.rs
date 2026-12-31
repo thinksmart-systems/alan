@@ -134,6 +134,16 @@ impl std::fmt::Debug for ImportedChatgptTokenBundle {
     }
 }
 
+/// Typed transient failure category for an OAuth token refresh attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatgptTransientRefreshKind {
+    Timeout,
+    Connect,
+    Body,
+    RateLimited,
+    Unavailable,
+}
+
 #[derive(Debug, Error)]
 pub enum ChatgptAuthError {
     #[error(
@@ -153,6 +163,11 @@ pub enum ChatgptAuthError {
     TokenExpired,
     #[error("ChatGPT token refresh failed: {0}")]
     RefreshFailed(String),
+    #[error("ChatGPT token refresh failed: {message}")]
+    RefreshTransient {
+        kind: ChatgptTransientRefreshKind,
+        message: String,
+    },
     #[error("ChatGPT request remained unauthorized after refresh: {0}")]
     UnauthorizedAfterRefresh(String),
     #[error("ChatGPT login failed: {0}")]
@@ -174,6 +189,7 @@ pub enum ChatgptAuthErrorKind {
     WorkspaceMismatch,
     TokenExpired,
     RefreshFailed,
+    RefreshTransient,
     UnauthorizedAfterRefresh,
     LoginFailed,
 }
@@ -186,6 +202,7 @@ impl ChatgptAuthError {
             Self::WorkspaceMismatch { .. } => Some(ChatgptAuthErrorKind::WorkspaceMismatch),
             Self::TokenExpired => Some(ChatgptAuthErrorKind::TokenExpired),
             Self::RefreshFailed(_) => Some(ChatgptAuthErrorKind::RefreshFailed),
+            Self::RefreshTransient { .. } => Some(ChatgptAuthErrorKind::RefreshTransient),
             Self::UnauthorizedAfterRefresh(_) => {
                 Some(ChatgptAuthErrorKind::UnauthorizedAfterRefresh)
             }
@@ -298,6 +315,26 @@ impl ChatgptAuthManager {
         Ok(had_auth)
     }
 
+    /// Return currently stored credentials only when the access token does not
+    /// require a refresh, avoiding destructive single-use `refresh_token` rotation
+    /// during passive background work.
+    pub fn cached_request_auth_for_account(
+        &self,
+        expected_account_id: Option<&str>,
+    ) -> Result<Option<ChatgptRequestAuth>, ChatgptAuthError> {
+        let Some(auth) = self.stored_chatgpt()? else {
+            return Ok(None);
+        };
+        ensure_expected_account_matches(expected_account_id, &auth)?;
+        if auth.should_refresh(Utc::now()) {
+            return Ok(None);
+        }
+        Ok(Some(ChatgptRequestAuth {
+            access_token: auth.tokens.access_token,
+            account_id: auth.account_id,
+        }))
+    }
+
     pub async fn request_auth(&self) -> Result<ChatgptRequestAuth, ChatgptAuthError> {
         self.request_auth_for_account(None).await
     }
@@ -335,7 +372,7 @@ impl ChatgptAuthManager {
     ) -> Result<ChatgptRequestAuth, ChatgptAuthError> {
         self.request_auth_with_mode(
             expected_account_id,
-            RefreshMode::Rejected(rejected_access_token),
+            RefreshMode::Rejected(rejected_access_token.to_string()),
         )
         .await
     }

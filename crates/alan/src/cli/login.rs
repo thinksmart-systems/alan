@@ -7,8 +7,8 @@ use super::connection::{
     validated_profile_id,
 };
 use super::connection_setup::{
-    ApiKeyLoginPreset, load_connections_readonly, prioritize_gcp_projects,
-    vertex_auth_error_guidance,
+    ApiKeyLoginPreset, clear_profile_cooldown_best_effort, load_connections_readonly,
+    prioritize_gcp_projects, vertex_auth_error_guidance,
 };
 use super::login_providers::{login_preset_command, login_typesafe_command};
 use alan_agent_engine::LlmProvider;
@@ -311,6 +311,11 @@ async fn login_vertex_command(profile_id: &str, open_browser: bool) -> Result<()
         record_google_credential(&mut stores, &mut connections, profile_id, &credential_id).await?;
     }
     drop(stores);
+    if let Ok(bindings) =
+        alan_os_host::SystemStorePaths::detect().and_then(|system| system.connection_bindings())
+    {
+        clear_profile_cooldown_best_effort(&bindings, profile_id);
+    }
     super::account::billing::best_effort_post_login_quota_probe(profile_id).await;
     let model = effective_profile_model(&connections, profile_id);
     println!(

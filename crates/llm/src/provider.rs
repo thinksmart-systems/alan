@@ -123,6 +123,12 @@ pub trait LlmProvider: Send + Sync {
         Ok(None)
     }
 
+    /// Fetch account-scoped metadata for passive startup discovery without triggering
+    /// destructive OAuth token refresh on expired managed credentials.
+    async fn passive_model_catalog(&self) -> Result<Option<Vec<ProviderModel>>> {
+        self.model_catalog().await
+    }
+
     /// Get the provider name (for logging/debugging)
     fn provider_name(&self) -> &'static str;
 }
@@ -227,6 +233,10 @@ impl LlmProvider for SharedLlmProvider {
 
     async fn model_catalog(&self) -> Result<Option<Vec<ProviderModel>>> {
         self.inner.lock().await.model_catalog().await
+    }
+
+    async fn passive_model_catalog(&self) -> Result<Option<Vec<ProviderModel>>> {
+        self.inner.lock().await.passive_model_catalog().await
     }
 
     fn provider_name(&self) -> &'static str {

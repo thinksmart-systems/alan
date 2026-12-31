@@ -184,10 +184,13 @@ impl ChatgptResponsesClient {
         );
         let denied = crate::ProviderFailure::from_response(&response);
         drop(response);
-        let auth = self
-            .request_auth(Some(&auth.access_token))
-            .await
-            .context(denied)?;
+        let auth = match self.request_auth(Some(&auth.access_token)).await {
+            Ok(auth) => auth,
+            Err(err) if crate::safe_failure_reason(&err) != "stream_error:authentication" => {
+                return Err(err);
+            }
+            Err(err) => return Err(err.context(denied)),
+        };
         self.authorize(build(), &auth)
             .send()
             .await
@@ -425,7 +428,11 @@ impl LlmProvider for ChatgptResponsesClient {
     }
 
     async fn model_catalog(&self) -> Result<Option<Vec<crate::ProviderModel>>> {
-        self.fetch_model_catalog().await.map(Some)
+        self.fetch_model_catalog(true).await.map(Some)
+    }
+
+    async fn passive_model_catalog(&self) -> Result<Option<Vec<crate::ProviderModel>>> {
+        self.fetch_model_catalog(false).await.map(Some)
     }
 
     async fn generate(&mut self, request: GenerationRequest) -> Result<GenerationResponse> {

@@ -754,3 +754,145 @@ async fn worker_checks_quota_at_start_and_reload_and_skips_missing_credentials()
     }
     service.shutdown_quota_worker().await.unwrap();
 }
+
+#[tokio::test]
+async fn native_login_ready_clears_persisted_and_live_cooldown_for_logged_in_profile_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let bindings = ConnectionStoreBindings::new(temp.path().join("connections.toml")).unwrap();
+    let mut connections = openrouter_connections();
+    connections.profiles.insert(
+        "chatgpt-main".into(),
+        crate::ConnectionProfile {
+            provider: alan_agent_engine::LlmProvider::Chatgpt,
+            label: Some("ChatGPT".into()),
+            credential_id: Some("chatgpt".into()),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            source: "managed".into(),
+            settings: BTreeMap::from([
+                ("base_url".into(), "https://api.openai.com/v1".into()),
+                ("model".into(), "gpt-5.4".into()),
+            ]),
+        },
+    );
+    connections.credentials.insert(
+        "chatgpt".into(),
+        crate::ConnectionCredential {
+            kind: crate::CredentialKind::ManagedOauth,
+            provider_family: alan_agent_engine::LlmProvider::Chatgpt,
+            label: "ChatGPT".into(),
+            backend: crate::default_credential_backend(crate::CredentialKind::ManagedOauth).into(),
+        },
+    );
+    connections.save_to_path(&bindings.metadata_path).unwrap();
+
+    // Seed active 1h auth_failed cooldowns for both profiles before login.
+    let store = store_for(&temp);
+    let now = unix_timestamp();
+    let records = BTreeMap::from([
+        (
+            "chatgpt-main".to_string(),
+            CooldownRecord {
+                kind: "auth_failed".into(),
+                until_unix: now + 3600,
+                reason: "stream_error:authentication".into(),
+            },
+        ),
+        (
+            "openrouter-main".to_string(),
+            CooldownRecord {
+                kind: "rate_limited".into(),
+                until_unix: now + 60,
+                reason: "stream_error:rate_limit".into(),
+            },
+        ),
+    ]);
+    QuotaRefresher::new(Some(store.clone()), Arc::new(alan_llmfs::LlmFs::new()))
+        .persist_cooldowns(&records)
+        .unwrap();
+
+    let service = crate::ConnectionService::open(&bindings).unwrap();
+    let llmfs = Arc::new(alan_llmfs::LlmFs::new());
+    service
+        .attach_callable_registry(
+            llmfs.clone(),
+            Arc::new(MissingQuotaCredential::default()),
+            alan_agent_engine::Config::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    service.shutdown_quota_worker().await.unwrap();
+    assert_eq!(
+        read_llmfs_json(&llmfs, "/mnt/llm/accounts/chatgpt-main/cooldown").await["cooldown"]["active"],
+        true
+    );
+
+    let control = Shell::new(InProcessTransport::new(service.file_server()));
+    // Failed login must preserve the existing cooldown.
+    control
+        .write(
+            "/ctl",
+            br#"{"op":"request_native","request":{"id":"login-fail","profile_id":"chatgpt-main","action":"browser_login"}}"#,
+        )
+        .await
+        .unwrap();
+    control
+        .write(
+            "/native-responses",
+            br#"{"request_id":"login-fail","opaque_credential_ref":null,"status":"failed"}"#,
+        )
+        .await
+        .unwrap();
+    assert!(store.read_cooldowns().contains_key("chatgpt-main"));
+
+    // Successful login clears chatgpt-main from both cooldowns.json and live LlmFs,
+    // leaving unrelated accounts intact.
+    control
+        .write(
+            "/ctl",
+            br#"{"op":"request_native","request":{"id":"login-ok","profile_id":"chatgpt-main","action":"browser_login"}}"#,
+        )
+        .await
+        .unwrap();
+    control
+        .write(
+            "/native-responses",
+            br#"{"request_id":"login-ok","opaque_credential_ref":"host-managed-auth:chatgpt","status":"ready"}"#,
+        )
+        .await
+        .unwrap();
+    let persisted = store.read_cooldowns();
+    assert!(!persisted.contains_key("chatgpt-main"));
+    assert!(persisted.contains_key("openrouter-main"));
+    assert_eq!(
+        read_llmfs_json(&llmfs, "/mnt/llm/accounts/chatgpt-main/cooldown").await["cooldown"]["active"],
+        false
+    );
+
+    // Succeeds cleanly when cooldowns.json is absent.
+    let fresh = tempfile::tempdir().unwrap();
+    let fresh_bindings =
+        ConnectionStoreBindings::new(fresh.path().join("connections.toml")).unwrap();
+    connections
+        .save_to_path(&fresh_bindings.metadata_path)
+        .unwrap();
+    let fresh_service = crate::ConnectionService::open(&fresh_bindings).unwrap();
+    assert!(!store_for(&fresh).cooldowns_path().exists());
+    let fresh_ctl = Shell::new(InProcessTransport::new(fresh_service.file_server()));
+    fresh_ctl
+        .write(
+            "/ctl",
+            br#"{"op":"request_native","request":{"id":"fresh-login","profile_id":"chatgpt-main","action":"browser_login"}}"#,
+        )
+        .await
+        .unwrap();
+    fresh_ctl
+        .write(
+            "/native-responses",
+            br#"{"request_id":"fresh-login","opaque_credential_ref":"host-managed-auth:chatgpt","status":"ready"}"#,
+        )
+        .await
+        .unwrap();
+    assert!(!store_for(&fresh).cooldowns_path().exists());
+}

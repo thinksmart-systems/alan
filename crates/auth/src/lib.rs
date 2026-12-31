@@ -15,8 +15,8 @@ mod token_data;
 pub use chatgpt::{
     BrowserLoginCompletion, BrowserLoginOptions, ChatgptAuthConfig, ChatgptAuthError,
     ChatgptAuthErrorKind, ChatgptAuthManager, ChatgptAuthSnapshot, ChatgptLoginSuccess,
-    ChatgptRequestAuth, ImportedChatgptTokenBundle, PendingBrowserLogin, new_chatgpt_session_id,
-    parse_manual_browser_callback,
+    ChatgptRequestAuth, ChatgptTransientRefreshKind, ImportedChatgptTokenBundle,
+    PendingBrowserLogin, new_chatgpt_session_id, parse_manual_browser_callback,
 };
 pub use storage::{
     ACCESS_TOKEN_REFRESH_WINDOW_SECS, AUTH_STORE_VERSION, AuthStorage, AuthStore,

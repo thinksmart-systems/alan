@@ -255,6 +255,10 @@ impl LlmProvider for ConnectionLlmProvider {
     async fn model_catalog(&self) -> Result<Option<Vec<alan_llm::ProviderModel>>> {
         self.client.model_catalog().await
     }
+
+    async fn passive_model_catalog(&self) -> Result<Option<Vec<alan_llm::ProviderModel>>> {
+        self.client.passive_model_catalog().await
+    }
 }
 
 impl ConnectionService {
@@ -465,6 +469,13 @@ impl ConnectionService {
 
     /// Refresh shared metadata and its callable projection at an operation boundary.
     pub async fn refresh(&self) -> Result<()> {
+        self.refresh_with_active_catalog_retry(None).await
+    }
+
+    pub(super) async fn refresh_with_active_catalog_retry(
+        &self,
+        active_retry_profile: Option<&str>,
+    ) -> Result<()> {
         if let Some(store) = &self.store {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let connections = store.load_aggregate()?;
@@ -472,7 +483,8 @@ impl ConnectionService {
                 state.replace_connections(connections);
             }
         }
-        self.refresh_callables().await;
+        self.refresh_callables_with_active_retry(active_retry_profile)
+            .await;
         Ok(())
     }
 
@@ -600,12 +612,20 @@ impl ConnectionService {
                 "credential response is not an opaque reference"
             );
         }
-        {
+        let cleared_profile = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let request = state
                 .requests
                 .remove(&response.request_id)
                 .context("unknown native request")?;
+            let cleared_profile = (response.status == "ready"
+                && matches!(
+                    request.action,
+                    NativeConnectionAction::BrowserLogin
+                        | NativeConnectionAction::DeviceLogin
+                        | NativeConnectionAction::SecretEntry
+                ))
+            .then(|| request.profile_id.clone());
             state
                 .native_status
                 .insert(request.profile_id, response.status.clone());
@@ -617,9 +637,29 @@ impl ConnectionService {
                     state.responses.remove(&expired);
                 }
             }
+            cleared_profile
+        };
+        if let Some(profile_id) = cleared_profile {
+            self.clear_profile_cooldown(&profile_id).await;
         }
         self.refresh_callables().await;
         Ok(())
+    }
+
+    async fn clear_profile_cooldown(&self, profile_id: &str) {
+        if let Some(store) = &self.store
+            && let Err(error) = store.clear_runtime_cooldowns(&[profile_id.to_string()])
+        {
+            tracing::warn!(
+                profile = %profile_id,
+                %error,
+                "failed to clear persisted cooldown after credential update"
+            );
+        }
+        let callables = self.callables.lock().await;
+        if let Some(registry) = callables.as_ref() {
+            registry.llmfs.clear_cooldown(profile_id);
+        }
     }
 
     async fn apply(&self, command: ConnectionCommand) -> Result<()> {

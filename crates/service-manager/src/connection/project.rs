@@ -162,6 +162,13 @@ pub(super) fn preset_for_provider(provider: ProviderId) -> Option<ProviderPreset
 
 impl ConnectionService {
     pub(super) async fn refresh_callables(&self) {
+        self.refresh_callables_with_active_retry(None).await;
+    }
+
+    pub(super) async fn refresh_callables_with_active_retry(
+        &self,
+        active_retry_profile: Option<&str>,
+    ) {
         let mut callables = self.callables.lock().await;
         let (connections, pending_profiles, native_status) = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -454,7 +461,13 @@ impl ConnectionService {
         drop(callables);
         self.project_pools().await;
         for (profile_id, provider_kind, publication) in catalog_requests {
-            self.spawn_catalog_discovery(profile_id, provider_kind, publication);
+            let allow_auth_refresh = active_retry_profile == Some(profile_id.as_str());
+            self.spawn_catalog_discovery(
+                profile_id,
+                provider_kind,
+                publication,
+                allow_auth_refresh,
+            );
         }
     }
 

@@ -47,14 +47,29 @@ struct ReasoningLevel {
 }
 
 impl ChatgptResponsesClient {
-    pub(super) async fn fetch_model_catalog(&self) -> Result<Vec<ProviderModel>> {
+    pub(super) async fn fetch_model_catalog(
+        &self,
+        allow_refresh: bool,
+    ) -> Result<Vec<ProviderModel>> {
         tokio::time::timeout(Duration::from_secs(15), async {
             let url = reqwest::Url::parse(&format!("{}/models", self.base_url))?;
-            let mut response = self
-                .send_with_auth_retry("request ChatGPT model catalog", || {
+            let mut response = if allow_refresh {
+                self.send_with_auth_retry("request ChatGPT model catalog", || {
                     self.client.get(url.clone())
                 })
-                .await?;
+                .await?
+            } else {
+                let Some(auth) = self
+                    .auth_manager
+                    .cached_request_auth_for_account(self.expected_account_id.as_deref())?
+                else {
+                    return Err(alan_auth::ChatgptAuthError::TokenExpired.into());
+                };
+                self.authorize(self.client.get(url.clone()), &auth)
+                    .send()
+                    .await
+                    .context("Failed to request ChatGPT model catalog")?
+            };
             crate::quota::emit_passive_quota_signal(
                 self.quota_sink.as_ref(),
                 response.status().as_u16(),
