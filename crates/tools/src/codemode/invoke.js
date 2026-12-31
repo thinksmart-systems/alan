@@ -1,4 +1,7 @@
 (() => {
+  delete globalThis.Date;
+  delete Math.random;
+  delete globalThis.performance;
   const {parse, stringify} = JSON;
   const {isSafeInteger} = Number;
   const {isArray} = Array;

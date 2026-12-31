@@ -70,10 +70,6 @@ pub fn worker() {
                 "../../../../crates/tools/src/codemode/harden.js"
             ))
             .ok()?;
-            ctx.eval::<(), _>(
-                "delete globalThis.Date; delete Math.random; delete globalThis.performance;",
-            )
-            .ok()?;
             let import = Function::new(
                 ctx.clone(),
                 |name: String, bytes: String| -> Option<String> {
@@ -83,7 +79,11 @@ pub fn worker() {
                 },
             )
             .ok()?;
-            let invoke: Function = ctx.eval(include_str!("invoke.js")).ok()?;
+            let invoke: Function = ctx
+                .eval(include_str!(
+                    "../../../../crates/tools/src/codemode/invoke.js"
+                ))
+                .ok()?;
             let f: Function = ctx.eval(format!("(\n{code}\n)")).ok()?;
             let answer: String = invoke.call((f, input.to_string(), import)).ok()?;
             serde_json::from_str(&answer).ok()
@@ -218,5 +218,52 @@ fn worker_entry() {
         println!("\nREADY");
         io::stdout().flush().unwrap();
         worker();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rquickjs::{Context, Function, Runtime};
+
+    #[test]
+    fn shared_invoke_enforces_command_value_contract() {
+        let rt = Runtime::new().unwrap();
+        let ctx = Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            let invoke: Function = ctx
+                .eval(include_str!(
+                    "../../../../crates/tools/src/codemode/invoke.js"
+                ))
+                .unwrap();
+            assert_eq!(ctx.eval::<String, _>("typeof Date").unwrap(), "undefined");
+            let request = || {
+                Function::new(ctx.clone(), |_: String, _: String| -> String {
+                    "null".to_string()
+                })
+                .unwrap()
+            };
+            let identity: Function = ctx.eval("x => x").unwrap();
+            let out: String = invoke
+                .call((identity, "[1,2,3]".to_string(), request()))
+                .unwrap();
+            assert_eq!(out, "[1,2,3]");
+
+            let unsafe_number: Function = ctx.eval("x => ({n: 9007199254740992})").unwrap();
+            assert!(
+                invoke
+                    .call::<_, String>((unsafe_number, "null".to_string(), request()))
+                    .is_err()
+            );
+
+            let imported: Function = ctx.eval("(x, call) => call('alias', x)").unwrap();
+            let request = Function::new(ctx.clone(), |name: String, bytes: String| -> String {
+                assert_eq!(name, "alias");
+                assert_eq!(bytes, "7");
+                "42".to_string()
+            })
+            .unwrap();
+            let out: String = invoke.call((imported, "7".to_string(), request)).unwrap();
+            assert_eq!(out, "42");
+        });
     }
 }

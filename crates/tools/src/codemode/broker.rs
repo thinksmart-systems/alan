@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::namespace_fs::{NamespaceFs, NamespaceReadBudget};
 
+use super::CodemodeScript;
 use super::limits::{CodemodeErrorCode, CodemodeLimits};
 use super::ops::execute_ns_op;
 use super::protocol::{
@@ -44,6 +45,7 @@ pub(super) struct BrokerShared {
     pub(super) ctx: ToolContext,
     pub(super) initial_cwd: String,
     pub(super) limits: CodemodeLimits,
+    pure: bool,
     semaphore: Arc<Semaphore>,
     ap_calls: Arc<AtomicUsize>,
     read_budget: NamespaceReadBudget,
@@ -68,12 +70,13 @@ enum BrokerOutcome {
 
 /// Execute a validated `codemode` script via an ephemeral confined worker subprocess.
 pub(super) async fn run_codemode(
-    code: String,
+    script: CodemodeScript,
     initial_cwd: String,
     limits: CodemodeLimits,
     ctx: &ToolContext,
     launch: &WorkerLaunch,
     cancel: CancellationToken,
+    deadline: tokio::time::Instant,
 ) -> Result<Value> {
     let start = Instant::now();
     let Some(transport) = ctx.namespace().cloned() else {
@@ -199,6 +202,7 @@ pub(super) async fn run_codemode(
         ctx: ctx.clone(),
         initial_cwd: initial_cwd.clone(),
         limits,
+        pure: script.pure,
         semaphore: Arc::new(Semaphore::new(limits.max_concurrent_calls)),
         ap_calls: Arc::new(AtomicUsize::new(0)),
         read_budget,
@@ -207,15 +211,17 @@ pub(super) async fn run_codemode(
     };
 
     let init_frame = HostToWorker::Init {
-        code,
+        code: script.code,
         cwd: initial_cwd,
         limits: limits.to_worker_limits(),
+        pure: script.pure,
+        input: script.input,
     };
     let init_sent = tx_worker.send(init_frame).await.is_ok();
 
     let mut stdout_reader = BufReader::new(child_stdout);
     let mut join_set = JoinSet::new();
-    let timeout_sleep = tokio::time::sleep(Duration::from_millis(limits.timeout_ms));
+    let timeout_sleep = tokio::time::sleep_until(deadline);
     tokio::pin!(timeout_sleep);
 
     let mut outcome = if !init_sent {
@@ -243,6 +249,13 @@ pub(super) async fn run_codemode(
                         Ok(Some(line)) => {
                             match serde_json::from_slice::<WorkerToHost>(&line) {
                                 Ok(WorkerToHost::NsRequest { id, op, args }) => {
+                                    if shared.pure {
+                                        break BrokerOutcome::Failed {
+                                            error_code: CodemodeErrorCode::PathDenied,
+                                            message: "pure codemode worker cannot access the namespace"
+                                                .to_string(),
+                                        };
+                                    }
                                     if shared.rejected_limit_calls.load(Ordering::Relaxed)
                                         >= MAX_REJECTED_LIMIT_SPAM
                                     {
