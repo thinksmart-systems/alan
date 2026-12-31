@@ -133,8 +133,9 @@ pub enum Command {
     ToggleDesktop,
     AgentsMonitor,
     InspectOrder,
-    PersonalMethods,
-    RunMethod(String, u64),
+    NewCommand,
+    EditCommand,
+    RunCommand(String, u64),
     Quartermaster,
     Memory,
     OpenProject,
@@ -197,9 +198,9 @@ pub(crate) fn items_with_work(store: Store, include_work: bool) -> Vec<Item> {
             command: Command::AgentsMonitor,
         },
         Item {
-            label: "Personal methods…".into(),
-            hint: "Try a calculation or change work priority".into(),
-            command: Command::PersonalMethods,
+            label: "New command…".into(),
+            hint: "Ask Alan or write a function".into(),
+            command: Command::NewCommand,
         },
         Item {
             label: "Inspect monitor order".into(),
@@ -581,11 +582,17 @@ pub(crate) fn run(store: Store, command: &Command) {
         Command::NewAgent => store.delegate(),
         Command::ToggleDesktop => store.toggle_desktop(),
         Command::AgentsMonitor => store.open_agents_monitor(),
-        Command::RunMethod(site, generation) => {
+        Command::RunCommand(site, generation) => {
             crate::desktop::island::run_method(store, site, *generation);
             return;
         }
-        Command::PersonalMethods => {
+        Command::NewCommand | Command::EditCommand => {
+            if matches!(command, Command::NewCommand) {
+                store
+                    .desktop
+                    .method_from
+                    .set(Some(crate::desktop::island::Origin::new_command()));
+            }
             store.palette_query.set(String::new());
             store.desktop.editing_method.set(true);
             return;

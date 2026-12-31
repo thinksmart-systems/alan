@@ -12,9 +12,13 @@ pub(crate) fn method_items(store: Store, out: &mut Vec<Item>) {
     store.desktop.monitor_rules.with(|book| {
         for (site, name, project) in catalog(&book.rules.library) {
             out.push(Item {
-                label: format!("Run {name}"),
-                hint: format!("Personal method · {}", project.unwrap_or("All projects")),
-                command: Command::RunMethod(site.into(), book.rules.generation),
+                label: name.into(),
+                hint: if builtins::command(site).is_some() {
+                    "Built in".into()
+                } else {
+                    project.unwrap_or("All projects").into()
+                },
+                command: Command::RunCommand(site.into(), book.rules.generation),
             });
         }
     })
@@ -26,14 +30,14 @@ pub(crate) fn run_method(store: Store, site: &str, generation: u64) {
     }) {
         store
             .toast
-            .set(Some(("Method changed. Reopen Quick Open.".into(), false)));
+            .set(Some(("Command changed. Reopen Quick Open.".into(), false)));
         return;
     }
     store.desktop.method_from.set(Some(Origin {
         site: site.into(),
         query: String::new(),
     }));
-    crate::palette::run(store, &Command::PersonalMethods)
+    crate::palette::run(store, &Command::EditCommand)
 }
 
 pub(super) fn scope<'a>(lib: &'a Library, site: &str) -> Option<Option<&'a str>> {
@@ -61,7 +65,7 @@ pub(super) fn inputs(rows: &[Sample]) -> String {
 pub(super) fn result(store: Store, from: Origin, base: std::rc::Rc<Book>) -> View {
     let lib = &base.rules.library;
     let Some(p) = builtins::resolve(lib, &from.site) else {
-        return view().child(caption("Method unavailable"));
+        return view().child(caption("Command unavailable"));
     };
     let scope = scope(lib, &from.site).flatten().unwrap_or("All projects");
     let edit_mode = signal(false);
@@ -74,7 +78,7 @@ pub(super) fn result(store: Store, from: Origin, base: std::rc::Rc<Book>) -> Vie
             inputs(&rows)
         ),
         Some(Err(e)) => format!("Result unavailable · {e}"),
-        None => "Method unavailable".to_owned(),
+        None => "Command unavailable".to_owned(),
     };
     view().child(dynamic(move || {
         if edit_mode.get() {
@@ -98,7 +102,7 @@ pub(super) fn result(store: Store, from: Origin, base: std::rc::Rc<Book>) -> Vie
                     .child(mono_small(result.clone()).selectable(true)),
             )
             .child(button_sized(
-                "Edit method…",
+                "Edit command…",
                 Tone::Plain,
                 BtnSize::Sm,
                 move || edit_mode.set(true),

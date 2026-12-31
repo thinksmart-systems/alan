@@ -6,8 +6,8 @@
 
 ## 2. P1
 
-- [ ] 2.1 Unify command discovery, editing and invocation. Retire the special menu.
-- [ ] 2.2 Replay old definitions before migration. Keep pinned work and recover after a failed change.
+- [x] 2.1 Unify command discovery, editing and invocation. Retire the special menu.
+- [x] 2.2 Replay old definitions before migration. Keep pinned work and recover after a failed change.
 
 ## 3. Qualification
 

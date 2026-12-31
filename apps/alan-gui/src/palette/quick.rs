@@ -41,9 +41,9 @@ impl Command {
             }
             Namespace(_) | OpenMountPicker | ToggleMountFinder => (5, "Files & namespace"),
             Attach(_) | CopyAttach | Scan => (6, "Hosts & terminals"),
-            Stage(_) | Diff(_) | ToggleDesktop | AgentsMonitor | InspectOrder | PersonalMethods
-            | Quartermaster | Memory => (7, "View"),
-            RunMethod(..) => (9, "Personal methods"),
+            Stage(_) | Diff(_) | ToggleDesktop | AgentsMonitor | InspectOrder | Quartermaster
+            | Memory => (7, "View"),
+            NewCommand | EditCommand | RunCommand(..) => (9, "Commands"),
             Models | Accounts | Pools | OpenSettings | CheckUpdates | SetTheme(_) | Stop => {
                 (8, "System")
             }

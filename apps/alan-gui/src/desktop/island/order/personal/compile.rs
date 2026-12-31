@@ -95,10 +95,10 @@ pub(super) fn controls(
         let confirm = signal(false);
         body=body.child(dynamic(move||{
             if !confirm.get(){
-                return view().child(button_sized("Remove Rust methods…",Tone::Plain,BtnSize::Xs,move||confirm.set(true)))
+                return view().child(button_sized("Remove Rust commands…",Tone::Plain,BtnSize::Xs,move||confirm.set(true)))
             }
             let base=base.clone();
-            column().child(caption("Removes Rust methods, dependent methods, their copies and the undo history on this device."))
+            column().child(caption("Removes Rust commands, dependent commands, their copies and the undo history on this device."))
                 .child(button_sized("Remove permanently",Tone::Plain,BtnSize::Xs,move||{
                     if store.desktop.monitor_rules.with_untracked(|b|b==base.as_ref())
                         && let Some(next)=base.revoke(){

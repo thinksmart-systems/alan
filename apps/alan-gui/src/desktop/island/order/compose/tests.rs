@@ -225,7 +225,7 @@ fn personal_methods_preview_in_place_follow_or_pin_and_undo_after_reopen() {
     let open = |h: &mut AgentCoreHarness| {
         h.with_agent(move |_| {
             store.palette_open.set(true);
-            palette::run(store, &Command::PersonalMethods);
+            palette::run(store, &Command::EditCommand);
         });
         h.core_mut().remount();
     };
@@ -351,7 +351,7 @@ fn search_change(proposed: serde_json::Value, expected: &str) {
         let tape=crate::model::parse_tape(format!("{input}\n{reply}").as_bytes(),2);
         s.instances.update(|l|l[0].snap.messages=tape);
         s.palette_open.set(true);
-        palette::run(s,&Command::PersonalMethods);
+        palette::run(s,&Command::EditCommand);
         assert!(s.palette_query.get().is_empty());
     });
     click(&mut h, "Try in Quick Open");
@@ -373,7 +373,7 @@ fn search_change(proposed: serde_json::Value, expected: &str) {
     h.with_agent(move |_| {
         s.desktop.monitor_rules.set(book);
         s.palette_open.set(true);
-        palette::run(s, &Command::PersonalMethods);
+        palette::run(s, &Command::EditCommand);
     });
     click(&mut h, "Undo last change");
     assert_eq!(
@@ -402,7 +402,7 @@ fn personal_methods_accept_only_the_matching_final_reply_and_recheck_before_appl
     let open = |h: &mut AgentCoreHarness| {
         h.with_agent(move |_| {
             store.palette_open.set(true);
-            palette::run(store, &Command::PersonalMethods)
+            palette::run(store, &Command::EditCommand)
         })
     };
     let click = |h: &mut AgentCoreHarness, text: &str| {
@@ -569,7 +569,7 @@ fn personal_methods_commands_reopen_the_exact_project_and_undo_scope_changes() {
     h.core_mut().host_event("inspect", &serde_json::Value::Null);
     h.with_agent(move |_| {
         s.instances.update(|l| l[1].snap.census_complete = false);
-        palette::run(s, &Command::PersonalMethods);
+        palette::run(s, &Command::EditCommand);
     });
     click(&mut h, "Try command · Alpha");
     click(&mut h, "Apply changes");
@@ -580,7 +580,10 @@ fn personal_methods_commands_reopen_the_exact_project_and_undo_scope_changes() {
         h.with_agent(move |_| {
             s.desktop.monitor_rules.set(b);
             s.palette_open.set(true);
-            let matches = palette::filter(palette::items(s), "Run check");
+            let matches = palette::items(s)
+                .into_iter()
+                .filter(|item| item.label == "check")
+                .collect::<Vec<_>>();
             let [item] = matches.as_slice() else {
                 panic!("missing command")
             };
@@ -593,7 +596,7 @@ fn personal_methods_commands_reopen_the_exact_project_and_undo_scope_changes() {
         local.contains("Alpha") && !local.contains("Beta") && local.contains("[false]"),
         "{local}"
     );
-    click(&mut h, "Edit method…");
+    click(&mut h, "Edit command…");
     click(&mut h, "Try command · all projects");
     assert!(panel_text(&mut h, panel).contains("Need live work"));
     click(&mut h, "Close");
@@ -617,7 +620,7 @@ fn personal_methods_commands_reopen_the_exact_project_and_undo_scope_changes() {
         s.focus.set(Some("Alpha".into()));
     });
     assert_eq!(reopen(&mut h), local);
-    click(&mut h, "Edit method…");
+    click(&mut h, "Edit command…");
     click(&mut h, "Try command · all projects");
     click(&mut h, "Apply changes");
     let all = reopen(&mut h);
@@ -627,14 +630,14 @@ fn personal_methods_commands_reopen_the_exact_project_and_undo_scope_changes() {
             && (all.contains("[true,false]") || all.contains("[false,true]")),
         "{all}"
     );
-    click(&mut h, "Edit method…");
+    click(&mut h, "Edit command…");
     click(&mut h, "Undo last change");
     assert_eq!(reopen(&mut h), local);
-    click(&mut h, "Edit method…");
+    click(&mut h, "Edit command…");
     click(&mut h, "Remove command");
     h.with_agent(move |_| {
         assert!(palette::items(s).iter().all(
-            |i| !matches!(&i.command, Command::RunMethod(site, _) if site.starts_with("command/"))
+            |i| !matches!(&i.command, Command::RunCommand(site, _) if site.starts_with("command/"))
         ));
         assert_eq!(s.draft.get(), "keep");
         assert_eq!(s.focus.get().as_deref(), Some("Alpha"));
@@ -685,7 +688,7 @@ fn desktop_admits_a_tested_rust_reply_only_after_review_and_can_undo() {
         press_text(h, label, 0, 1);
     };
     h.core_mut().host_event("inspect", &serde_json::Value::Null);
-    h.with_agent(move |_| palette::run(s, &Command::PersonalMethods));
+    h.with_agent(move |_| palette::run(s, &Command::EditCommand));
     click(&mut h, "Ask Alan…");
     click(&mut h, "Include Monitor values…");
     click(&mut h, "Add to message");
@@ -696,7 +699,7 @@ fn desktop_admits_a_tested_rust_reply_only_after_review_and_can_undo() {
         let tape=crate::model::parse_tape(format!("{input}\n{reply}").as_bytes(),2);
         s.instances.update(|l|l[0].snap.messages=tape);
     });
-    click(&mut h, "Review method…");
+    click(&mut h, "Review command…");
     click(&mut h, "Build Rust and check examples");
     let start = Instant::now();
     loop {
@@ -717,7 +720,7 @@ fn desktop_admits_a_tested_rust_reply_only_after_review_and_can_undo() {
         s.palette_open.set(true);
         let item = palette::items(s)
             .into_iter()
-            .find(|i| matches!(&i.command, Command::RunMethod(site, _) if site.starts_with("command/")))
+            .find(|i| matches!(&i.command, Command::RunCommand(site, _) if site.starts_with("command/")))
             .unwrap();
         palette::run(s, &item.command);
     });
@@ -726,14 +729,13 @@ fn desktop_admits_a_tested_rust_reply_only_after_review_and_can_undo() {
         text.contains("2 items") && !text.contains("unavailable"),
         "{text}"
     );
-    click(&mut h, "Edit method…");
+    click(&mut h, "Edit command…");
     click(&mut h, "Undo last change");
     assert!(!Book::open(Some(path)).rules.library.has_builds());
 }
 
 #[test]
 #[cfg(target_os = "macos")]
-#[ignore = "requires ALAN_TEST_GUI_BIN with the confined worker"]
 fn shipped_commands_reuse_the_editor_preserve_distinct_types_and_restore() {
     use crate::desktop::product_gate::panel_text;
     use nsh_core::element::element_ref;
@@ -756,7 +758,7 @@ fn shipped_commands_reuse_the_editor_preserve_distinct_types_and_restore() {
     });
     h.core_mut().host_event("inspect", &serde_json::Value::Null);
     for name in ["Running filter", "Activity label"] {
-        let title = format!("Run {name}");
+        let title = name;
         h.with_agent(move |_| {
             store.palette_open.set(true);
             let item = palette::items(store)
@@ -767,7 +769,7 @@ fn shipped_commands_reuse_the_editor_preserve_distinct_types_and_restore() {
         });
         assert!(panel_text(&mut h, panel).contains("2 items"));
         h.core_mut().remount();
-        press_text(&mut h, "Edit method…", 0, 1);
+        press_text(&mut h, "Edit command…", 0, 1);
         let text = panel_text(&mut h, panel);
         assert!(text.contains(name) && text.contains("Default"), "{text}");
         h.with_agent(move |_| store.close_palette());
@@ -806,4 +808,65 @@ fn shipped_commands_reuse_the_editor_preserve_distinct_types_and_restore() {
         reload.methods(None).unwrap();
         assert!(Results::run(&Book::open(Some(path)).rules.library,&rows)==before);
     });
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn command_migration_replays_real_work_preserves_pins_and_undo_after_restart() {
+    use crate::method::{program::Program, uses::Library};
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("commands.json");
+    let original:Program=serde_json::from_value(json!({"run":"flag","definitions":{"flag":{"input":"record","output":"bool","body":{"field":"unknown"}}}})).unwrap();
+    let mut lib = Library::default();
+    let site = lib.command(original.clone(), None).unwrap();
+    lib.bind(personal::SEARCH, original.clone(), true).unwrap();
+    let base = Book::open(Some(path.clone())).methods(Some(lib)).unwrap();
+    let initial = base.clone();
+    let (mut h, store) = AgentCoreHarness::mount_with(move || {
+        let s = Store::new();
+        s.desktop.monitor_rules.set(initial);
+        s.instances.set(vec![
+            work("Alpha", "audit", "failed"),
+            work("Beta", "verify", "unknown"),
+        ]);
+        s.focus.set(Some("Alpha".into()));
+        s.palette_open.set(true);
+        (palette::render(s), s)
+    });
+    h.core_mut().host_event("inspect", &serde_json::Value::Null);
+    let old = base.clone();
+    h.with_agent(move |_|{
+        let mut wrong=old.rules.library.clone();
+        let mut doc=json!(original.as_javascript().unwrap());
+        doc["definitions"]["flag"]["body"]["javascript"]=json!("x => true");
+        let site=wrong.command(serde_json::from_value(doc).unwrap(),None).unwrap();
+        // The synthetic example passes. Live work distinguishes the two.
+        assert!(matches!(personal::compare(store,old,wrong,"",&site),Err(s) if s.contains("Migration changed")));
+        let items=palette::items(store);
+        assert!(items.iter().any(|i|i.label=="New command…"));
+        assert!(!items.iter().any(|i|i.label=="Personal methods…"));
+        let c=items.iter().find(|i|i.label=="flag").unwrap();
+        palette::run(store,&c.command);
+    });
+    for action in [
+        "Edit command…",
+        "Try as JavaScript",
+        "Try command · all projects",
+        "Apply changes",
+    ] {
+        assert_eq!(Book::open(Some(path.clone())), base);
+        h.core_mut().remount();
+        press_text(&mut h, action, 0, 1);
+    }
+    let updated = Book::open(Some(path.clone()));
+    let current = updated.rules.library.resolve(&site).unwrap();
+    assert!(json!(current)["definitions"]["flag"]["body"]["javascript"].is_string());
+    assert_eq!(
+        updated.rules.library.resolve(personal::SEARCH),
+        base.rules.library.resolve(personal::SEARCH)
+    );
+    assert!(!json!(current).to_string().contains("Alpha"));
+    updated.methods(None).unwrap();
+    assert_eq!(Book::open(Some(path)).rules.library, base.rules.library);
 }
