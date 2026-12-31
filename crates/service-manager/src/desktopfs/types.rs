@@ -461,46 +461,7 @@ pub struct TakeoverState {
     pub cancelled_actions: u64,
 }
 
-/// Authoritative OS secure-input posture (password fields, PIN prompts, hardware auth modals).
-///
-/// Replaces bare `bool` probes so generic Wayland compositors or unsupported platforms
-/// without password-field attestation never silently impersonate `Inactive`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SecureInputState {
-    /// Platform or compositor positively attests no secure input is active.
-    Inactive,
-    /// Platform or compositor attests secure input is active (hard block).
-    Active,
-    /// Platform cannot observe other clients' password inputs (e.g. generic Wayland / unsupported).
-    #[default]
-    Unverifiable,
-}
-
-impl SecureInputState {
-    /// Convert a positively attested boolean probe (e.g. macOS Carbon or `alan-comp`) into state.
-    pub const fn from_attested_active(active: bool) -> Self {
-        if active { Self::Active } else { Self::Inactive }
-    }
-
-    /// Canonical snake_case wire label used across `/mnt/sys/security/secure_input` and status JSON.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Inactive => "inactive",
-            Self::Active => "active",
-            Self::Unverifiable => "unverifiable",
-        }
-    }
-
-    /// Fail-closed gate for sensitive capture and overlay suspension.
-    pub const fn blocks_sensitive_capture(self, allow_unverified_session_opt_in: bool) -> bool {
-        match self {
-            Self::Inactive => false,
-            Self::Active => true,
-            Self::Unverifiable => !allow_unverified_session_opt_in,
-        }
-    }
-}
+pub use alan_sysfs::SecureInputState;
 
 /// Read-only status document projected at `/mnt/desktop/status`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

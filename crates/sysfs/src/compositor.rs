@@ -7,14 +7,14 @@ use alan_ap::{ErrorCode, FileServer, Stream};
 use async_trait::async_trait;
 use serde::Deserialize;
 
-use super::display::SysDisplayDomain;
-use super::server::{SysDomainFs, SysDomainTree, SysNodeSpec};
-use super::{
+use crate::display::SysDisplayDomain;
+use crate::server::{SysDomainFs, SysDomainTree, SysNodeSpec};
+use crate::util::{encode_pretty_json, join_lines, parse_single_line_ctl};
+use crate::{
     ClipboardStatus, DisplayOutputMeta, DisplayStatus, InputStatus, LockState, OverlayRuntimeState,
     PrivacyShieldMode, SecurityStatus, SysDomain, SysEventLog, SysIdleSource, SysInputAction,
     SysMountPolicy, WinStatus, WindowMeta, valid_sys_entry_id,
 };
-use crate::fileserver_util::{encode_pretty_json, join_lines, parse_single_line_ctl};
 
 /// Top-level or per-window control commands for `/mnt/sys/win`.
 #[derive(Debug, Clone, PartialEq)]
@@ -81,7 +81,7 @@ pub enum DisplayControlCommand {
 
 /// Pluggable compositor backend behind `/mnt/sys/{win,security,input,clipboard,display}`.
 ///
-/// Implemented by [`super::NiriCompositorBackend`] in Step 2 and natively by Smithay `alan-comp`
+/// Implemented by `NiriCompositorBackend` in Step 2 and natively by Smithay `alan-comp`
 /// in Steps 3–4 without changing a single `/mnt/sys/*` path or wire schema.
 #[async_trait]
 pub trait SysCompositorBackend: Send + Sync {
@@ -121,6 +121,7 @@ pub struct CompositorDomainServers {
 }
 
 impl CompositorDomainServers {
+    /// Construct all 5 compositor-domain `FileServer` trees sharing `backend` under `policy`.
     pub fn build<B: SysCompositorBackend + 'static>(
         backend: Arc<B>,
         policy: SysMountPolicy,
@@ -149,6 +150,7 @@ impl CompositorDomainServers {
         }
     }
 
+    /// Construct one dedicated `FileServer` instance for a compositor `domain`.
     pub fn server_for_domain<B: SysCompositorBackend + 'static>(
         domain: SysDomain,
         backend: Arc<B>,
@@ -179,6 +181,7 @@ impl CompositorDomainServers {
         }
     }
 
+    /// Look up the bundled `FileServer` corresponding to `domain`, if compositor-owned.
     pub fn for_domain(&self, domain: SysDomain) -> Option<Arc<dyn FileServer>> {
         match domain {
             SysDomain::Win => Some(Arc::clone(&self.win)),
@@ -195,6 +198,7 @@ impl CompositorDomainServers {
 // 1. /mnt/sys/win
 // ---------------------------------------------------------------------------
 
+/// Virtual node inside `/mnt/sys/win`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum WinNode {
     Root,
@@ -208,11 +212,13 @@ pub enum WinNode {
     WindowCtl(String),
 }
 
+/// [`SysDomainTree`] backing `/mnt/sys/win`.
 pub struct SysWinDomain<B: SysCompositorBackend> {
     backend: Arc<B>,
 }
 
 impl<B: SysCompositorBackend> SysWinDomain<B> {
+    /// Construct `/mnt/sys/win` over `backend`.
     pub fn new(backend: Arc<B>) -> Self {
         Self { backend }
     }
@@ -429,6 +435,7 @@ fn parse_window_ctl(window_id: &str, line: &str) -> Result<WinControlCommand, Er
 // 2. /mnt/sys/security
 // ---------------------------------------------------------------------------
 
+/// Virtual node inside `/mnt/sys/security`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SecurityNode {
     Root,
@@ -440,11 +447,13 @@ pub enum SecurityNode {
     Ctl,
 }
 
+/// [`SysDomainTree`] backing `/mnt/sys/security`.
 pub struct SysSecurityDomain<B: SysCompositorBackend> {
     backend: Arc<B>,
 }
 
 impl<B: SysCompositorBackend> SysSecurityDomain<B> {
+    /// Construct `/mnt/sys/security` over `backend`.
     pub fn new(backend: Arc<B>) -> Self {
         Self { backend }
     }
@@ -579,6 +588,7 @@ impl<B: SysCompositorBackend + 'static> SysDomainTree for SysSecurityDomain<B> {
 // 3. /mnt/sys/input
 // ---------------------------------------------------------------------------
 
+/// Virtual node inside `/mnt/sys/input`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InputNode {
     Root,
@@ -588,11 +598,13 @@ pub enum InputNode {
     Ctl,
 }
 
+/// [`SysDomainTree`] backing `/mnt/sys/input`.
 pub struct SysInputDomain<B: SysCompositorBackend> {
     backend: Arc<B>,
 }
 
 impl<B: SysCompositorBackend> SysInputDomain<B> {
+    /// Construct `/mnt/sys/input` over `backend`.
     pub fn new(backend: Arc<B>) -> Self {
         Self { backend }
     }
@@ -736,6 +748,7 @@ impl<B: SysCompositorBackend + 'static> SysDomainTree for SysInputDomain<B> {
 // 4. /mnt/sys/clipboard
 // ---------------------------------------------------------------------------
 
+/// Virtual node inside `/mnt/sys/clipboard`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ClipboardNode {
     Root,
@@ -746,11 +759,13 @@ pub enum ClipboardNode {
     Ctl,
 }
 
+/// [`SysDomainTree`] backing `/mnt/sys/clipboard`.
 pub struct SysClipboardDomain<B: SysCompositorBackend> {
     backend: Arc<B>,
 }
 
 impl<B: SysCompositorBackend> SysClipboardDomain<B> {
+    /// Construct `/mnt/sys/clipboard` over `backend`.
     pub fn new(backend: Arc<B>) -> Self {
         Self { backend }
     }

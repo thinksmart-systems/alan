@@ -91,7 +91,8 @@ if (!hasObject(base + '^{commit}')) {
 if (hasObject(base + ':' + baseline)) {
   const previous = parseBaseline(execFileSync('git', [...git, 'show', base + ':' + baseline], {encoding: 'utf8'}));
   const exceptions = new Set(['alan|alan-terminal-ui', 'alan-os-host|alan-tools', 'alan-os-host|alan-agent-protocol',
-    'alan-os-host|alan-branchfs', 'alan-app-sdk|alan-ap', 'alan-guest-mount|alan-ap']);
+    'alan-os-host|alan-branchfs', 'alan-app-sdk|alan-ap', 'alan-guest-mount|alan-ap',
+    'alan-sysfs|alan-ap', 'alan-service-manager|alan-sysfs']);
   for (const [pkg, deps] of entries) {
     for (const dep of deps) {
       if (!exceptions.has(pkg + '|' + dep) && !previous.get(pkg)?.includes(dep)) {
