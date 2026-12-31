@@ -183,7 +183,7 @@ pub fn methods(bytes: &[u8]) -> Value {
         Err(f) if f.code == "format" => {
             json!({"error_code":"format","message":"Invalid method document",
                    "failure":f.failure,
-                   "remediation":"Check discover for a function example and try again."})
+                   "remediation":"Use discover for an example. For legacy scripts, check the function as TypeScript and use the typescript body field."})
         }
         Err(f) => {
             let mut reply = json!({

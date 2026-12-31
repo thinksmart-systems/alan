@@ -254,6 +254,12 @@ fn a_new_command_cannot_opt_back_into_javascript() {
     program["definitions"]["ready"]["body"] = json!({"javascript":"x=>x.ready"});
     let rejected = ask(json!({"op":"evaluate","program":program,"input":{"ready":true}}));
     assert_eq!(rejected["error_code"], "format", "{rejected}");
+    assert!(
+        rejected["remediation"]
+            .as_str()
+            .unwrap()
+            .contains("typescript")
+    );
 }
 
 #[cfg(target_os = "macos")]
