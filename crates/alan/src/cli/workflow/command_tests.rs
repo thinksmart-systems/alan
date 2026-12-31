@@ -286,7 +286,7 @@ fn command_dry_run_plan_and_schedule_rendering_match_contract() {
     assert!(cron.contains("0 6 * * * /usr/local/bin/alan workflow run daily-eval"));
 
     // Separate CLI option/value secret args are redacted before joining into target_summary.
-    let secret_cmd = WorkflowCommandSpec {
+    let redaction_fixture = WorkflowCommandSpec {
         program: "/usr/bin/env".to_string(),
         args: vec![
             "--live".to_string(),
@@ -297,15 +297,24 @@ fn command_dry_run_plan_and_schedule_rendering_match_contract() {
             "--token=inline-secret".to_string(),
         ],
     };
-    let display = secret_cmd.display_target();
-    assert!(!display.contains("ordinary-credential"), "{display}");
-    assert!(!display.contains("plain-secret-val"), "{display}");
-    assert!(!display.contains("inline-secret"), "{display}");
+    let rendered_target = redaction_fixture.display_target();
+    for (idx, fixture) in ["ordinary-credential", "plain-secret-val", "inline-secret"]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(
+            !rendered_target.contains(fixture),
+            "redacted argv fixture #{idx} leaked into target_summary"
+        );
+    }
     assert!(
-        display.contains("--live --password [REDACTED] --api-key [REDACTED]"),
-        "{display}"
+        rendered_target.contains("--live --password [REDACTED] --api-key [REDACTED]"),
+        "expected separate sensitive CLI option values to be redacted in target_summary"
     );
-    assert!(display.contains("--token="), "{display}");
+    assert!(
+        rendered_target.contains("--token="),
+        "expected inline token flag prefix to remain visible after redaction"
+    );
 }
 
 #[tokio::test]
