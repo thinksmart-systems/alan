@@ -274,6 +274,9 @@ fn all_scope_host_badges_and_explicit_navigation_widens_scope() {
         store.instances.set(vec![local, vm, remote]);
         store.workstation.update(|w| {
             w.status = Some(WorkstationStatusReport {
+                backend_available: true,
+                state: crate::workstation::WorkstationLifecycleState::Running,
+                endpoint_dir: Some("/test/vm".into()),
                 boot_id: Some("boot-vm".into()),
                 ..Default::default()
             });
@@ -682,32 +685,20 @@ fn canonical_host_focused_project_child_never_reclassifies_personal_root() {
 
         let root_tile = Target::Agent("boot-canon".into(), "/agent/root".into());
         let child_tile = Target::Agent("boot-canon".into(), "/agent/42".into());
-        let personal_scope = scope::NamespaceScope::Domain {
-            host: scope::HostScope::LocalNative,
-            domain: scope::DomainKey::Personal,
-        };
-        let cadio_scope = scope::NamespaceScope::Domain {
-            host: scope::HostScope::LocalNative,
-            domain: scope::DomainKey::Project {
-                key: "proj-cadio".into(),
-                label: "cadio".into(),
-            },
-        };
-
-        assert!(
-            scope::tile_matches_scope(store, &root_tile, &personal_scope),
-            "canonical Personal root must stay in Personal even when a project child is focused"
+        let local = scope::NamespaceScope::Host(scope::HostScope::LocalNative);
+        for target in [root_tile, child_tile] {
+            assert!(scope::tile_matches_scope(store, &target, &local));
+        }
+        assert_eq!(
+            store
+                .project_key_for_scoped_agent("boot-canon", "/agent/42")
+                .as_deref(),
+            Some("proj-cadio")
         );
-        assert!(
-            !scope::tile_matches_scope(store, &root_tile, &cadio_scope),
-            "canonical Personal root must not move into the focused child's project filter"
+        assert_eq!(
+            store.project_key_for_scoped_agent("boot-canon", "/agent/root"),
+            None
         );
-        assert!(scope::tile_matches_scope(store, &child_tile, &cadio_scope));
-        assert!(!scope::tile_matches_scope(
-            store,
-            &child_tile,
-            &personal_scope
-        ));
     });
 }
 
@@ -737,26 +728,16 @@ fn local_vm_project_draft_preserves_scope_and_enforces_vm_placement_on_submit() 
                 ..Default::default()
             });
         });
-        let vm_scope = scope::NamespaceScope::Domain {
-            host: scope::HostScope::LocalVm,
-            domain: scope::DomainKey::Project {
-                key: "proj-alan".into(),
-                label: "alan".into(),
-            },
-        };
+        let vm_scope = scope::NamespaceScope::Host(scope::HostScope::LocalVm);
         store.desktop.scope.set(vm_scope.clone());
 
-        // Cmd+N preserves the Local VM project scope and tags the new draft with the VM host.
-        store.new_view();
-        assert_eq!(
-            store.desktop.scope.get_untracked(),
-            vm_scope,
-            "creating a draft inside a Local VM project scope must not reset scope to All"
-        );
         let vm_env = layout::Environment::Project(
             "proj-alan".into(),
             Some(crate::workstation::WorkstationPlacement::LocalVm),
         );
+        store.open_tile(Target::Blank(vm_env.clone()), true);
+        assert!(store.new_environment().is_err());
+        assert_eq!(store.desktop.scope.get_untracked(), vm_scope);
         assert_eq!(store.active_target(), Some(Target::Blank(vm_env.clone())));
         assert_eq!(
             scope::host_badge_for_target(store, &Target::Blank(vm_env)).as_deref(),
@@ -810,16 +791,16 @@ fn host_native_scoped_draft_preserves_host_native_placement_when_global_is_local
                 ..Default::default()
             });
         });
-        let native_scope = scope::NamespaceScope::Domain {
-            host: scope::HostScope::LocalNative,
-            domain: scope::DomainKey::Project {
-                key: "proj-alan".into(),
-                label: "alan".into(),
-            },
-        };
+        let native_scope = scope::NamespaceScope::Host(scope::HostScope::LocalNative);
         store.desktop.scope.set(native_scope.clone());
 
-        // Cmd+N inside Host-Native project domain stays in scope and pins LocalHostNative.
+        store.open_tile(
+            Target::Blank(layout::Environment::Project(
+                "proj-alan".into(),
+                Some(crate::workstation::WorkstationPlacement::LocalHostNative),
+            )),
+            true,
+        );
         store.new_view();
         assert_eq!(store.desktop.scope.get_untracked(), native_scope);
         let native_env = layout::Environment::Project(

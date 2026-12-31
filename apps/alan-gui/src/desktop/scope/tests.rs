@@ -162,144 +162,37 @@ fn sample_multi_host_snapshot() -> ScopeSnapshot {
 }
 
 #[test]
-fn all_host_and_domain_filtering_preserves_utility_tiles_and_isolates_scopes() {
+fn machine_filter_only_uses_execution_location() {
     let snap = sample_multi_host_snapshot();
-    let alan_agent = Target::Agent("boot-alan".into(), "/agent/1".into());
-    let cadio_scoped = Target::Agent("boot-canon".into(), "/agent/2".into());
-    let personal_root = Target::Agent("boot-canon".into(), "/agent/1".into());
-    let personal_ephemeral = Target::Agent("boot-canon".into(), "/agent/3".into());
-    let term_ns = Target::Namespace("boot-term".into());
-    let vm_agent = Target::Agent("boot-vm".into(), "/agent/1".into());
-    let mini_agent = Target::Agent("boot-mini".into(), "/agent/1".into());
-    let restoring = Target::RestoringSlot("slot-1".into());
-    let blank_home = Target::Blank(Environment::Home(None));
-    let blank_alan = Target::Blank(Environment::Project("proj-alan".into(), None));
-    let blank_vm = Target::Blank(Environment::Boot("boot-vm".into()));
-
-    // All matches every tile.
-    for target in [
-        &alan_agent,
-        &cadio_scoped,
-        &personal_root,
-        &vm_agent,
-        &mini_agent,
-        &restoring,
-        &Target::Settings,
-        &Target::Welcome,
-        &Target::Home,
-    ] {
-        assert!(tile_matches_scope_pure(&snap, target, &NamespaceScope::All));
+    let local = NamespaceScope::Host(HostScope::LocalNative);
+    let vm = NamespaceScope::Host(HostScope::LocalVm);
+    let remote = NamespaceScope::Host(snap.peers[0].host_scope());
+    assert_eq!(count_open_tiles_for_scope(&snap, &local), 5);
+    assert_eq!(count_open_tiles_for_scope(&snap, &vm), 1);
+    assert_eq!(count_open_tiles_for_scope(&snap, &remote), 1);
+    for filter in [&local, &vm, &remote] {
+        assert!(tile_matches_scope_pure(&snap, &Target::Monitor, filter));
+        assert!(tile_matches_scope_pure(&snap, &Target::Settings, filter));
     }
-
-    // Host(LocalNative) keeps local domains + restoring slot + utility tiles, hides VM & remote.
-    let local_host = NamespaceScope::Host(HostScope::LocalNative);
-    assert!(tile_matches_scope_pure(&snap, &alan_agent, &local_host));
-    assert!(tile_matches_scope_pure(&snap, &cadio_scoped, &local_host));
-    assert!(tile_matches_scope_pure(&snap, &personal_root, &local_host));
-    assert!(tile_matches_scope_pure(&snap, &term_ns, &local_host));
-    assert!(tile_matches_scope_pure(&snap, &restoring, &local_host));
-    assert!(tile_matches_scope_pure(&snap, &blank_home, &local_host));
-    assert!(tile_matches_scope_pure(&snap, &blank_alan, &local_host));
-    assert!(!tile_matches_scope_pure(&snap, &vm_agent, &local_host));
-    assert!(!tile_matches_scope_pure(&snap, &blank_vm, &local_host));
-    assert!(!tile_matches_scope_pure(&snap, &mini_agent, &local_host));
-
-    // Utility tiles remain reachable in LocalVm and RemotePeer scopes.
-    let vm_scope = NamespaceScope::Host(HostScope::LocalVm);
-    assert!(tile_matches_scope_pure(&snap, &vm_agent, &vm_scope));
-    assert!(tile_matches_scope_pure(&snap, &blank_vm, &vm_scope));
-    assert!(!tile_matches_scope_pure(&snap, &alan_agent, &vm_scope));
-    assert!(!tile_matches_scope_pure(&snap, &restoring, &vm_scope));
-    assert!(tile_matches_scope_pure(&snap, &Target::Settings, &vm_scope));
-    assert!(tile_matches_scope_pure(&snap, &Target::Welcome, &vm_scope));
-    assert!(tile_matches_scope_pure(&snap, &Target::Home, &vm_scope));
-
-    // Domain(LocalNative, Project(alan)) matches alan agent, diff, project, blank(project), utility.
-    let alan_domain = NamespaceScope::Domain {
-        host: HostScope::LocalNative,
-        domain: DomainKey::Project {
-            key: "proj-alan".into(),
-            label: "alan".into(),
-        },
-    };
-    assert!(tile_matches_scope_pure(&snap, &alan_agent, &alan_domain));
-    assert!(tile_matches_scope_pure(
-        &snap,
-        &Target::Diff("boot-alan".into()),
-        &alan_domain
-    ));
-    assert!(tile_matches_scope_pure(
-        &snap,
-        &Target::Project("proj-alan".into()),
-        &alan_domain
-    ));
-    assert!(tile_matches_scope_pure(&snap, &blank_alan, &alan_domain));
-    assert!(!tile_matches_scope_pure(&snap, &cadio_scoped, &alan_domain));
-    assert!(!tile_matches_scope_pure(
-        &snap,
-        &personal_root,
-        &alan_domain
-    ));
-    assert!(tile_matches_scope_pure(
-        &snap,
-        &Target::Settings,
-        &alan_domain
-    ));
-
-    // Canonical host separates Personal (root + ephemeral) from scoped cadio workstream.
-    let personal_domain = NamespaceScope::Domain {
-        host: HostScope::LocalNative,
-        domain: DomainKey::Personal,
-    };
-    assert!(tile_matches_scope_pure(
-        &snap,
-        &personal_root,
-        &personal_domain
-    ));
-    assert!(tile_matches_scope_pure(
-        &snap,
-        &personal_ephemeral,
-        &personal_domain
-    ));
-    assert!(tile_matches_scope_pure(
-        &snap,
-        &blank_home,
-        &personal_domain
-    ));
-    assert!(!tile_matches_scope_pure(
-        &snap,
-        &cadio_scoped,
-        &personal_domain
-    ));
-    assert!(!tile_matches_scope_pure(
-        &snap,
-        &alan_agent,
-        &personal_domain
-    ));
-
-    // Attached terminal boot appears as Boot domain under LocalNative.
-    let term_domain = NamespaceScope::Domain {
-        host: HostScope::LocalNative,
-        domain: DomainKey::Boot {
-            boot_id: "boot-term".into(),
-            label: "alan · t9a2".into(),
-        },
-    };
-    assert!(tile_matches_scope_pure(&snap, &term_ns, &term_domain));
-    assert!(!tile_matches_scope_pure(&snap, &alan_agent, &term_domain));
-
-    // Remote peer host matches only its boot + utility tiles.
-    let mini_scope = NamespaceScope::Host(HostScope::RemotePeer {
-        peer_id: "peer-mini".into(),
-        label: "Mac Mini".into(),
-    });
-    assert!(tile_matches_scope_pure(&snap, &mini_agent, &mini_scope));
-    assert!(!tile_matches_scope_pure(&snap, &vm_agent, &mini_scope));
-    assert!(tile_matches_scope_pure(
-        &snap,
-        &Target::Settings,
-        &mini_scope
-    ));
+    for tile in [
+        Target::Blank(Environment::Project("a".into(), None)),
+        Target::Blank(Environment::Project("b".into(), None)),
+        Target::Record("boot-canon".into(), "/agent/2".into()),
+        Target::Namespace("boot-canon".into()),
+    ] {
+        assert!(tile_matches_scope_pure(&snap, &tile, &local));
+        assert!(!tile_matches_scope_pure(&snap, &tile, &vm));
+        assert!(!tile_matches_scope_pure(&snap, &tile, &remote));
+    }
+    assert_eq!(
+        capsule_display(&snap, &NamespaceScope::All, 1280.).label,
+        "All Namespaces"
+    );
+    assert_eq!(
+        capsule_display(&snap, &NamespaceScope::All, 720.).label,
+        "All"
+    );
+    assert_eq!(capsule_display(&snap, &local, 1280.).label, "This Mac");
 }
 
 #[test]
@@ -656,116 +549,43 @@ fn popover_tree_omits_closed_history_projects_and_counts_only_owned_tiles() {
 }
 
 #[test]
-fn new_environment_and_preferred_boot_target_active_scope() {
-    let snap = sample_multi_host_snapshot();
-    let fallback = Environment::Boot("boot-alan".into());
-
+fn focused_machine_and_project_do_not_leak_across_hosts() {
+    let mut snap = sample_multi_host_snapshot();
+    let remote = NamespaceScope::Host(snap.peers[0].host_scope());
+    let vm = NamespaceScope::Host(HostScope::LocalVm);
+    let local = NamespaceScope::Host(HostScope::LocalNative);
+    let pinned = Environment::Project("alan".into(), Some(WorkstationPlacement::LocalVm));
     assert_eq!(
-        new_environment_for_scope_pure(&snap, &NamespaceScope::All, fallback.clone()),
-        Ok(fallback.clone())
-    );
-    assert_eq!(
-        new_environment_for_scope_pure(
-            &snap,
-            &NamespaceScope::Domain {
-                host: HostScope::LocalNative,
-                domain: DomainKey::Personal,
-            },
-            fallback.clone(),
-        ),
-        Ok(Environment::Home(Some(
-            WorkstationPlacement::LocalHostNative
-        )))
+        new_environment_for_scope_pure(&snap, &vm, pinned.clone()).unwrap(),
+        pinned
     );
     assert_eq!(
-        new_environment_for_scope_pure(
-            &snap,
-            &NamespaceScope::Domain {
-                host: HostScope::LocalNative,
-                domain: DomainKey::Project {
-                    key: "proj-cadio".into(),
-                    label: "cadio".into(),
-                },
-            },
-            fallback.clone(),
-        ),
-        Ok(Environment::Project(
-            "proj-cadio".into(),
-            Some(WorkstationPlacement::LocalHostNative)
-        ))
+        new_environment_for_scope_pure(&snap, &local, pinned.clone()).unwrap(),
+        Environment::Home(Some(WorkstationPlacement::LocalHostNative))
     );
     assert_eq!(
-        new_environment_for_scope_pure(
-            &snap,
-            &NamespaceScope::Host(HostScope::LocalVm),
-            fallback.clone(),
-        ),
-        Ok(Environment::Home(Some(WorkstationPlacement::LocalVm)))
-    );
-    // Remote peer scopes explicitly reject standalone blank drafts rather than producing
-    // an unsubmittable `Boot(remote)` draft.
-    let attached_remote_err = new_environment_for_scope_pure(
-        &snap,
-        &NamespaceScope::Host(HostScope::RemotePeer {
-            peer_id: "peer-mini".into(),
-            label: "Mac Mini".into(),
-        }),
-        fallback.clone(),
-    )
-    .expect_err("attached remote peer scope must fail closed on standalone Cmd+N");
-    assert!(attached_remote_err.contains("not supported on Mac Mini"));
-    assert!(
-        new_environment_for_scope_pure(
-            &snap,
-            &NamespaceScope::Domain {
-                host: HostScope::RemotePeer {
-                    peer_id: "peer-mini".into(),
-                    label: "Mac Mini".into(),
-                },
-                domain: DomainKey::Boot {
-                    boot_id: "boot-mini".into(),
-                    label: "Root".into(),
-                },
-            },
-            fallback.clone(),
-        )
-        .is_err()
-    );
-    // Detached remote peer and unbooted Local VM fail closed rather than falling back to Home.
-    let detached_remote_err = new_environment_for_scope_pure(
-        &snap,
-        &NamespaceScope::Host(HostScope::RemotePeer {
-            peer_id: "peer-air".into(),
-            label: "MacBook Air".into(),
-        }),
-        fallback.clone(),
-    )
-    .expect_err("detached remote peer must fail closed");
-    assert!(detached_remote_err.contains("is not attached"));
-    let mut unbooted = snap.clone();
-    unbooted.vm.running = false;
-    unbooted.vm.boot_id = None;
-    assert!(
-        new_environment_for_scope_pure(
-            &unbooted,
-            &NamespaceScope::Host(HostScope::LocalVm),
-            fallback,
-        )
-        .is_err()
+        preferred_boot_for_scope_pure(&snap, &vm).as_deref(),
+        Some("boot-vm")
     );
     assert_eq!(
-        preferred_boot_for_scope_pure(
-            &snap,
-            &NamespaceScope::Domain {
-                host: HostScope::LocalNative,
-                domain: DomainKey::Project {
-                    key: "proj-cadio".into(),
-                    label: "cadio".into(),
-                },
-            },
-        ),
-        Some("boot-canon".to_string())
+        preferred_boot_for_scope_pure(&snap, &remote).as_deref(),
+        Some("boot-mini")
     );
+    snap.peers[0].label = "Studio".into();
+    assert!(remote.same_scope(&NamespaceScope::Host(snap.peers[0].host_scope())));
+    for filter in [&remote, &NamespaceScope::All] {
+        assert!(
+            new_environment_for_scope_pure(&snap, filter, Environment::Boot("boot-mini".into()))
+                .is_err()
+        );
+    }
+    snap.vm.running = false;
+    assert!(new_environment_for_scope_pure(&snap, &vm, pinned).is_err());
+    for i in &mut snap.instances {
+        i.is_live = false;
+    }
+    assert_eq!(preferred_boot_for_scope_pure(&snap, &remote), None);
+    assert_eq!(preferred_boot_for_scope_pure(&snap, &local), None);
 }
 
 #[test]
@@ -805,103 +625,28 @@ fn scope_identity_survives_label_refresh_and_retains_selected_empty_domain() {
 }
 
 #[test]
-fn focusing_project_child_on_canonical_host_keeps_personal_root_in_personal_domain() {
-    let mut snap = sample_multi_host_snapshot();
-    // Simulate focusing the project-scoped child `/agent/2` on the canonical boot,
-    // even if a caller populates boot-level `project_key` alongside `is_canonical`.
-    if let Some(canon) = snap
-        .instances
-        .iter_mut()
-        .find(|i| i.boot_id == "boot-canon")
-    {
-        canon.agent_path = "/agent/2".to_string();
-        canon.project_key = Some("proj-cadio".to_string());
-    }
-    let root_tile = Target::Agent("boot-canon".into(), "/agent/root".into());
-    let project_child = Target::Agent("boot-canon".into(), "/agent/2".into());
-    let personal_scope = NamespaceScope::Domain {
-        host: HostScope::LocalNative,
-        domain: DomainKey::Personal,
-    };
-    let cadio_scope = NamespaceScope::Domain {
-        host: HostScope::LocalNative,
-        domain: DomainKey::Project {
-            key: "proj-cadio".into(),
-            label: "cadio".into(),
-        },
-    };
-
-    assert!(tile_matches_scope_pure(&snap, &root_tile, &personal_scope));
-    assert!(!tile_matches_scope_pure(&snap, &root_tile, &cadio_scope));
-    assert!(tile_matches_scope_pure(&snap, &project_child, &cadio_scope));
-    assert!(!tile_matches_scope_pure(
-        &snap,
-        &project_child,
-        &personal_scope
-    ));
-}
-
-#[test]
-fn local_vm_project_scope_preserves_vm_host_on_new_draft_and_badge() {
-    let snap = sample_multi_host_snapshot();
-    let vm_project_scope = NamespaceScope::Domain {
-        host: HostScope::LocalVm,
-        domain: DomainKey::Project {
-            key: "proj-alan".into(),
-            label: "alan".into(),
-        },
-    };
-    let local_project_scope = NamespaceScope::Domain {
-        host: HostScope::LocalNative,
-        domain: DomainKey::Project {
-            key: "proj-alan".into(),
-            label: "alan".into(),
-        },
-    };
-
-    let env = new_environment_for_scope_pure(&snap, &vm_project_scope, Environment::Home(None))
-        .expect("VM project scope should resolve to LocalVm-pinned Project");
-    assert_eq!(
-        env,
-        Environment::Project("proj-alan".into(), Some(WorkstationPlacement::LocalVm))
-    );
-
-    let vm_draft = Target::Blank(env);
-    assert!(tile_matches_scope_pure(&snap, &vm_draft, &vm_project_scope));
-    assert!(tile_matches_scope_pure(
-        &snap,
-        &vm_draft,
-        &NamespaceScope::Host(HostScope::LocalVm)
-    ));
-    assert!(!tile_matches_scope_pure(
-        &snap,
-        &vm_draft,
-        &local_project_scope
-    ));
-    assert!(!tile_matches_scope_pure(
-        &snap,
-        &vm_draft,
-        &NamespaceScope::Host(HostScope::LocalNative)
-    ));
-    assert_eq!(
-        new_environment_for_scope_pure(
-            &snap,
-            &NamespaceScope::Host(HostScope::LocalNative),
-            Environment::Project("proj-alan".into(), Some(WorkstationPlacement::LocalVm)),
-        ),
-        Ok(Environment::Home(Some(
-            WorkstationPlacement::LocalHostNative
-        )))
-    );
-    assert_eq!(
-        new_environment_for_scope_pure(
-            &snap,
-            &NamespaceScope::Host(HostScope::LocalVm),
-            Environment::Project("proj-alan".into(), Some(WorkstationPlacement::LocalVm)),
-        ),
-        Ok(Environment::Project(
-            "proj-alan".into(),
-            Some(WorkstationPlacement::LocalVm)
-        ))
-    );
+fn connected_peer_without_a_known_route_is_not_labelled_direct() {
+    use crate::state::Store;
+    use nsh_core::prelude::*;
+    let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    h.with_agent(move |_| {
+        for (path, label) in [
+            ("other", "Attached"),
+            ("direct", "Direct"),
+            ("relay", "Relay"),
+        ] {
+            store.remote.update(|r| {
+                r.apply_attach_ready(
+                    "peer",
+                    "Mini",
+                    "there".into(),
+                    "lease".into(),
+                    1,
+                    path.into(),
+                )
+            });
+            let snapshot = super::store_bridge::snapshot_from_store(store);
+            assert_eq!(snapshot.peers[0].state.status_label(false), label);
+        }
+    });
 }

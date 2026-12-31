@@ -1,6 +1,5 @@
 //! A blank view carries a reference only. Drafts belong to the tile until the
 //! user explicitly chooses an operation. Neither a PID nor grants are copied.
-use super::scope::{HostScope, NamespaceScope};
 use super::{Id, Store, Target, instance, layout::Environment};
 use crate::{
     components::*,
@@ -32,7 +31,7 @@ pub(super) fn identity(id: Id, env: &Environment) -> Value {
 
 pub(super) fn label(store: Store, env: &Environment) -> String {
     match env {
-        Environment::Home(_) => "Alan".into(),
+        Environment::Home(_) => "Personal".into(),
         Environment::Boot(k) => instance(store, k)
             .map(|i| i.label())
             .unwrap_or_else(|| "Offline".into()),
@@ -55,17 +54,6 @@ impl Store {
                 .as_str()
                 .map(str::to_owned)
         })
-    }
-
-    fn scope_placement(&self) -> Option<WorkstationPlacement> {
-        match self.desktop.scope.get_untracked() {
-            NamespaceScope::Host(h) | NamespaceScope::Domain { host: h, .. } => match h {
-                HostScope::LocalNative => Some(WorkstationPlacement::LocalHostNative),
-                HostScope::LocalVm => Some(WorkstationPlacement::LocalVm),
-                HostScope::RemotePeer { .. } => None,
-            },
-            NamespaceScope::All => None,
-        }
     }
 
     pub(crate) fn new_unbound_view(&self) {
@@ -247,6 +235,12 @@ impl Store {
                     .ok_or("Choose the project again")?,
             ),
             Environment::Boot(key) => {
+                if self
+                    .remote
+                    .with_untracked(|remote| remote.attachment_for_boot(&key).is_some())
+                {
+                    return Err("Standalone chat is unavailable on this machine".into());
+                }
                 let i = instance(*self, &key)
                     .filter(|i| i.link == Link::Live)
                     .ok_or("This environment is offline. Your draft is still here.")?;
@@ -429,14 +423,14 @@ fn draft_project_selector(
         .cursor_pointer()
         .tooltip(super::hint(move || match env() {
             Environment::Home(Some(crate::workstation::WorkstationPlacement::LocalVm)) => {
-                "Temporary workspace · Local VM · click to choose project".into()
+                "Personal · Local VM · click to choose project".into()
             }
-            Environment::Home(_) => "Temporary workspace · click to choose project".into(),
+            Environment::Home(_) => "Personal · click to choose project".into(),
             e
             @ Environment::Project(_, Some(crate::workstation::WorkstationPlacement::LocalVm)) => {
-                format!("{} · Local VM · Project access (RW)", label(store, &e))
+                format!("{} · Local VM · Project", label(store, &e))
             }
-            e => format!("{} · Project access (RW)", label(store, &e)),
+            e => format!("{} · Project", label(store, &e)),
         }))
         .on_press(move || {
             if !starting {
@@ -450,7 +444,7 @@ fn draft_project_selector(
         ))
         .child(
             body(move || match env() {
-                Environment::Home(_) => "Temporary".into(),
+                Environment::Home(_) => "Personal".into(),
                 e => label(store, &e),
             })
             .min_w(px(0.))
@@ -494,7 +488,7 @@ fn draft_project_selector(
                             store.set_draft_home(id);
                             close();
                         })
-                        .child(body("Temporary").flex_1().text_color(if is_temp {
+                        .child(body("Personal").flex_1().text_color(if is_temp {
                             ink::accent
                         } else {
                             ink::text
