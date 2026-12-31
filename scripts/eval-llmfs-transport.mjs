@@ -413,6 +413,7 @@ export async function invokeLlmFsGeneration({
       sock.write(JSON.stringify({ tag, request }) + '\n');
     });
 
+  let submitted = false;
   try {
     // 1. LocalAttachment handshake: 4-byte BE length + {"op":"attach_client"}
     const hsBytes = Buffer.from(JSON.stringify({ op: 'attach_client' }), 'utf8');
@@ -444,6 +445,7 @@ export async function invokeLlmFsGeneration({
       await rpc({ op: 'write', fid: dataFid, offset, data: [...slice] });
     }
     let commitErr = null;
+    submitted = true;
     try {
       await rpc({ op: 'clunk', fid: dataFid });
     } catch (err) {
@@ -502,6 +504,11 @@ export async function invokeLlmFsGeneration({
       throw commitErr;
     }
     return events;
+  } catch (err) {
+    if (err && typeof err === 'object' && !submitted) {
+      err.unbilledPreSubmit = true;
+    }
+    throw err;
   } finally {
     for (const fid of [...openFids].reverse()) {
       try {
@@ -673,6 +680,13 @@ export function createLlmFsChat(
           spendTracker.releaseUnbilled(reserveMicroUsd);
         }
         throw TransientUpstream ? new TransientUpstream(502) : err;
+      }
+      if (
+        spendTracker &&
+        err?.unbilledPreSubmit === true &&
+        ['no_access', 'not_found'].includes(String(code).toLowerCase())
+      ) {
+        spendTracker.releaseUnbilled(reserveMicroUsd);
       }
       throw err;
     }
