@@ -1,5 +1,5 @@
 use super::*;
-use crate::desktop::scope::{HostScope, NamespaceScope};
+use crate::desktop::scope::{HostScope, MachineScope};
 
 #[test]
 fn scope_changes_and_cancelled_setup_never_submit_the_first_task() {
@@ -289,7 +289,7 @@ fn draft_project_toggle_and_mount_forwarding_preserve_staged_mounts() {
 fn changing_scoped_draft_project_reconciles_scope_to_keep_draft_visible() {
     let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
     harness.with_agent(move |_| {
-        let proj_a_scope = crate::desktop::scope::NamespaceScope::Host(
+        let proj_a_scope = crate::desktop::scope::MachineScope::Host(
             crate::desktop::scope::HostScope::LocalNative,
         );
         store.desktop.scope.set(proj_a_scope.clone());
@@ -320,7 +320,7 @@ fn changing_scoped_draft_project_reconciles_scope_to_keep_draft_visible() {
         );
 
         // Switching a project-scoped draft to Temporary also reconciles scope cleanly.
-        let proj_b_scope = crate::desktop::scope::NamespaceScope::Host(
+        let proj_b_scope = crate::desktop::scope::MachineScope::Host(
             crate::desktop::scope::HostScope::LocalNative,
         );
         store.desktop.scope.set(proj_b_scope);
@@ -383,7 +383,7 @@ fn new_view_in_unbooted_local_vm_scope_fails_closed_without_host_native_fallback
             });
         });
         let vm_scope =
-            crate::desktop::scope::NamespaceScope::Host(crate::desktop::scope::HostScope::LocalVm);
+            crate::desktop::scope::MachineScope::Host(crate::desktop::scope::HostScope::LocalVm);
         store.desktop.scope.set(vm_scope.clone());
 
         store.new_view();
@@ -421,7 +421,7 @@ fn unbound_draft_and_vm_temporary_preserve_local_vm_placement_fail_closed() {
         store
             .desktop
             .scope
-            .set(crate::desktop::scope::NamespaceScope::All);
+            .set(crate::desktop::scope::MachineScope::All);
         store.new_unbound_view();
         let unbound_id = store.desktop.board.get().active.expect("unbound draft");
         assert_eq!(
@@ -503,7 +503,7 @@ fn returning_to_all_machines_restores_active_tile_after_closing_scoped_tile() {
 
         // Scope to the VM and close its only tile -> active becomes None while proj-b remains open.
         let scope_a =
-            crate::desktop::scope::NamespaceScope::Host(crate::desktop::scope::HostScope::LocalVm);
+            crate::desktop::scope::MachineScope::Host(crate::desktop::scope::HostScope::LocalVm);
         crate::desktop::scope::select_scope(
             store,
             store.desktop.scope,
@@ -519,7 +519,7 @@ fn returning_to_all_machines_restores_active_tile_after_closing_scoped_tile() {
             store,
             store.desktop.scope,
             store.desktop.scope_open,
-            crate::desktop::scope::NamespaceScope::All,
+            crate::desktop::scope::MachineScope::All,
         );
         assert_eq!(store.desktop.board.get().active, Some(id_b));
     });
@@ -634,7 +634,7 @@ fn files_from_a_project_draft_browses_the_client_without_retargeting_an_agent() 
             });
         });
 
-        let scope_a = crate::desktop::scope::NamespaceScope::Host(
+        let scope_a = crate::desktop::scope::MachineScope::Host(
             crate::desktop::scope::HostScope::LocalNative,
         );
         store.desktop.scope.set(scope_a.clone());
@@ -694,7 +694,7 @@ fn cmd_n_in_attached_remote_peer_scope_blocks_unsubmittable_draft_and_keeps_scop
 
         // 1. Inside an attached remote peer scope, Cmd+N fails closed instead of creating
         // an unsubmittable `Boot(boot-mini)` draft.
-        let remote_scope = crate::desktop::scope::NamespaceScope::Host(
+        let remote_scope = crate::desktop::scope::MachineScope::Host(
             crate::desktop::scope::HostScope::RemotePeer {
                 peer_id: "peer-mini".into(),
                 label: "Mac Mini".into(),
@@ -714,7 +714,7 @@ fn cmd_n_in_attached_remote_peer_scope_blocks_unsubmittable_draft_and_keeps_scop
         }));
 
         store.new_unbound_view();
-        store.desktop.scope.set(NamespaceScope::All);
+        store.desktop.scope.set(MachineScope::All);
         store.new_view();
         store.new_unbound_view();
         assert_eq!(store.desktop.board.get().tiles.len(), tiles_before);
@@ -750,8 +750,8 @@ fn stopped_and_rebooted_local_vm_tiles_retain_vm_host_ownership() {
         });
 
         let tile = Target::Agent("boot-vm-1".into(), "/agent/1".into());
-        let vm_scope = NamespaceScope::Host(HostScope::LocalVm);
-        let native_scope = NamespaceScope::Host(HostScope::LocalNative);
+        let vm_scope = MachineScope::Host(HostScope::LocalVm);
+        let native_scope = MachineScope::Host(HostScope::LocalNative);
 
         // Stop clears `status.boot_id` -> retained VM tile must stay under LocalVm, NOT LocalNative.
         store.workstation.update(|w| {
@@ -830,7 +830,7 @@ fn attaching_new_host_for_project_preserves_machine_filter() {
             unread_inbox_count: 0,
             streams: vec![],
         }]);
-        let project_scope = NamespaceScope::Host(HostScope::LocalNative);
+        let project_scope = MachineScope::Host(HostScope::LocalNative);
         store.desktop.scope.set(project_scope.clone());
 
         // Simulate `spawn_project_host_with_placement` attaching the first canonical host

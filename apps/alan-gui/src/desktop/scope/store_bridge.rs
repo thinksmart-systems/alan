@@ -6,7 +6,7 @@ use super::projection::{
     InstanceFact, PeerFact, ProjectFact, ScopeSnapshot, ScopedAgentFact, VmFact,
     new_environment_for_scope_pure, preferred_boot_for_scope_pure, tile_matches_scope_pure,
 };
-use super::{HostScope, NamespaceScope, PeerConnectionState};
+use super::{HostScope, MachineScope, PeerConnectionState};
 use crate::desktop::layout::Environment;
 use crate::desktop::{Target, current, instance};
 use crate::platform_chrome::PlatformChrome;
@@ -259,7 +259,7 @@ fn snapshot_facts(store: Store, open_targets: Vec<Target>) -> ScopeSnapshot {
 
 /// Pre-snapshotted non-destructive scope predicate safe to evaluate inside `Board` borrows.
 pub(crate) struct ScopeMatcher {
-    scope: NamespaceScope,
+    scope: MachineScope,
     snap: Option<ScopeSnapshot>,
 }
 
@@ -267,8 +267,7 @@ impl ScopeMatcher {
     /// Build a reactive scope matcher tracking `desktop.scope` and backing host/project signals.
     pub(crate) fn for_store(store: Store) -> Self {
         let scope = store.desktop.scope.get();
-        let snap =
-            (!matches!(scope, NamespaceScope::All)).then(|| snapshot_facts(store, Vec::new()));
+        let snap = (!matches!(scope, MachineScope::All)).then(|| snapshot_facts(store, Vec::new()));
         Self { scope, snap }
     }
 
@@ -278,7 +277,7 @@ impl ScopeMatcher {
     }
 
     pub(crate) fn is_filtered(&self) -> bool {
-        !matches!(self.scope, NamespaceScope::All)
+        !matches!(self.scope, MachineScope::All)
     }
 
     pub(crate) fn matches(&self, target: &Target) -> bool {
@@ -290,8 +289,8 @@ impl ScopeMatcher {
 }
 
 /// Non-destructive scope filter over a desktop [`Target`] backed by live [`Store`] signals.
-pub(crate) fn tile_matches_scope(store: Store, target: &Target, scope: &NamespaceScope) -> bool {
-    if matches!(scope, NamespaceScope::All)
+pub(crate) fn tile_matches_scope(store: Store, target: &Target, scope: &MachineScope) -> bool {
+    if matches!(scope, MachineScope::All)
         || matches!(
             target,
             Target::Monitor
@@ -390,7 +389,7 @@ fn focus_fallback_environment(store: Store) -> Environment {
 /// Resolve the [`Environment`] for `⌘N` so new views land inside the active scope.
 pub(crate) fn new_environment_for_scope(
     store: Store,
-    scope: &NamespaceScope,
+    scope: &MachineScope,
 ) -> Result<Environment, String> {
     let fallback = focus_fallback_environment(store);
     let snap = untracked(|| snapshot_facts(store, Vec::new()));
@@ -398,8 +397,8 @@ pub(crate) fn new_environment_for_scope(
 }
 
 /// Store-backed lookup for the preferred live `boot_id` inside `scope`.
-pub(crate) fn preferred_boot_for_scope(store: Store, scope: &NamespaceScope) -> Option<String> {
-    if matches!(scope, NamespaceScope::All) {
+pub(crate) fn preferred_boot_for_scope(store: Store, scope: &MachineScope) -> Option<String> {
+    if matches!(scope, MachineScope::All) {
         return None;
     }
     let snap = untracked(|| snapshot_facts(store, Vec::new()));
@@ -410,9 +409,9 @@ pub(crate) fn preferred_boot_for_scope(store: Store, scope: &NamespaceScope) -> 
 pub(crate) fn active_scope_telemetry(store: Store) -> (&'static str, String) {
     let current = store.desktop.scope.get();
     let kind = match &current {
-        NamespaceScope::All => "all",
-        NamespaceScope::Host(_) => "host",
-        NamespaceScope::Domain { .. } => "domain",
+        MachineScope::All => "all",
+        MachineScope::Host(_) => "host",
+        MachineScope::Domain { .. } => "domain",
     };
     let snap = snapshot_facts(store, Vec::new());
     let label = super::projection::scope_display_label(&snap, &current);
@@ -422,12 +421,12 @@ pub(crate) fn active_scope_telemetry(store: Store) -> (&'static str, String) {
 impl Store {
     pub(in crate::desktop) fn scope_placement(&self) -> Option<WorkstationPlacement> {
         match self.desktop.scope.get_untracked() {
-            NamespaceScope::Host(h) | NamespaceScope::Domain { host: h, .. } => match h {
+            MachineScope::Host(h) | MachineScope::Domain { host: h, .. } => match h {
                 HostScope::LocalNative => Some(WorkstationPlacement::LocalHostNative),
                 HostScope::LocalVm => Some(WorkstationPlacement::LocalVm),
                 HostScope::RemotePeer { .. } => None,
             },
-            NamespaceScope::All => None,
+            MachineScope::All => None,
         }
     }
 

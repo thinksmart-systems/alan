@@ -255,7 +255,7 @@ impl Store {
             || self.desktop.monitor_return.with_untracked(Option::is_some)
             || !matches!(
                 self.desktop.scope.get_untracked(),
-                super::scope::NamespaceScope::All
+                super::scope::MachineScope::All
             )
         {
             return;
@@ -369,7 +369,7 @@ impl Store {
             };
             let source = Target::Agent(key.clone(), agent.clone());
             if !current()
-                || !matches!(d.scope.get_untracked(), super::scope::NamespaceScope::All)
+                || !matches!(d.scope.get_untracked(), super::scope::MachineScope::All)
                 || !d
                     .board
                     .with_untracked(|b| b.tile(id).is_some_and(|t| !t.hidden && t.target == source))

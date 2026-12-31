@@ -164,9 +164,9 @@ fn sample_multi_host_snapshot() -> ScopeSnapshot {
 #[test]
 fn machine_filter_only_uses_execution_location() {
     let snap = sample_multi_host_snapshot();
-    let local = NamespaceScope::Host(HostScope::LocalNative);
-    let vm = NamespaceScope::Host(HostScope::LocalVm);
-    let remote = NamespaceScope::Host(snap.peers[0].host_scope());
+    let local = MachineScope::Host(HostScope::LocalNative);
+    let vm = MachineScope::Host(HostScope::LocalVm);
+    let remote = MachineScope::Host(snap.peers[0].host_scope());
     assert_eq!(count_open_tiles_for_scope(&snap, &local), 5);
     assert_eq!(count_open_tiles_for_scope(&snap, &vm), 1);
     assert_eq!(count_open_tiles_for_scope(&snap, &remote), 1);
@@ -185,77 +185,54 @@ fn machine_filter_only_uses_execution_location() {
         assert!(!tile_matches_scope_pure(&snap, &tile, &remote));
     }
     assert_eq!(
-        capsule_display(&snap, &NamespaceScope::All, 1280.).label,
-        "All Namespaces"
+        capsule_display(&snap, &MachineScope::All, 1280.).label,
+        "All Machines"
     );
     assert_eq!(
-        capsule_display(&snap, &NamespaceScope::All, 720.).label,
+        capsule_display(&snap, &MachineScope::All, 720.).label,
         "All"
     );
     assert_eq!(capsule_display(&snap, &local, 1280.).label, "This Mac");
 }
 
 #[test]
-fn single_host_vs_multi_host_capsule_labels_and_narrow_width_adapt() {
-    let mut single = ScopeSnapshot {
-        local_device_label: "Mac".to_string(),
-        ..Default::default()
-    };
-    let personal = NamespaceScope::Domain {
-        host: HostScope::LocalNative,
-        domain: DomainKey::Personal,
-    };
-    let alan = NamespaceScope::Domain {
-        host: HostScope::LocalNative,
-        domain: DomainKey::Project {
-            key: "proj-alan".into(),
-            label: "alan".into(),
-        },
-    };
-
-    // Adaptive width for All.
+fn focused_machine_and_project_do_not_leak_across_hosts() {
+    let mut snap = sample_multi_host_snapshot();
+    let remote = MachineScope::Host(snap.peers[0].host_scope());
+    let vm = MachineScope::Host(HostScope::LocalVm);
+    let local = MachineScope::Host(HostScope::LocalNative);
+    let pinned = Environment::Project("alan".into(), Some(WorkstationPlacement::LocalVm));
     assert_eq!(
-        capsule_display(&single, &NamespaceScope::All, 1280.0).label,
-        "All Namespaces"
+        new_environment_for_scope_pure(&snap, &vm, pinned.clone()).unwrap(),
+        pinned
     );
     assert_eq!(
-        capsule_display(&single, &NamespaceScope::All, 900.0).label,
-        "All"
-    );
-
-    // Single-host omits host prefix and dot.
-    let p_disp = capsule_display(&single, &personal, 1280.0);
-    assert_eq!(p_disp.label, "Personal");
-    assert_eq!(p_disp.dot, None);
-    let a_disp = capsule_display(&single, &alan, 1280.0);
-    assert_eq!(a_disp.label, "alan");
-    assert_eq!(a_disp.dot, None);
-
-    // Detached paired peer does NOT make LocalNative multi-host yet.
-    single.peers.push(PeerFact {
-        peer_id: "peer-mini".into(),
-        label: "Mac Mini".into(),
-        state: PeerConnectionState::Detached,
-        boot_id: None,
-        lease_id: None,
-        offline_reason: None,
-        inbound_connected: false,
-    });
-    assert!(!has_other_active_host(&single));
-    assert_eq!(capsule_display(&single, &alan, 1280.0).label, "alan");
-
-    // Once a remote peer attaches (or Local VM runs), LocalNative domain shows host prefix.
-    single.peers[0].state = PeerConnectionState::Direct;
-    single.peers[0].boot_id = Some("boot-mini".into());
-    assert!(has_other_active_host(&single));
-    assert_eq!(
-        capsule_display(&single, &alan, 1280.0).label,
-        "This Mac / alan"
+        new_environment_for_scope_pure(&snap, &local, pinned.clone()).unwrap(),
+        Environment::Home(Some(WorkstationPlacement::LocalHostNative))
     );
     assert_eq!(
-        capsule_display(&single, &personal, 1280.0).label,
-        "This Mac / Personal"
+        preferred_boot_for_scope_pure(&snap, &vm).as_deref(),
+        Some("boot-vm")
     );
+    assert_eq!(
+        preferred_boot_for_scope_pure(&snap, &remote).as_deref(),
+        Some("boot-mini")
+    );
+    snap.peers[0].label = "Studio".into();
+    assert!(remote.same_scope(&MachineScope::Host(snap.peers[0].host_scope())));
+    for filter in [&remote, &MachineScope::All] {
+        assert!(
+            new_environment_for_scope_pure(&snap, filter, Environment::Boot("boot-mini".into()))
+                .is_err()
+        );
+    }
+    snap.vm.running = false;
+    assert!(new_environment_for_scope_pure(&snap, &vm, pinned).is_err());
+    for i in &mut snap.instances {
+        i.is_live = false;
+    }
+    assert_eq!(preferred_boot_for_scope_pure(&snap, &remote), None);
+    assert_eq!(preferred_boot_for_scope_pure(&snap, &local), None);
 }
 
 #[test]
@@ -264,17 +241,14 @@ fn local_vm_stopped_running_and_fail_closed_states_project_truthfully() {
         local_device_label: "Mac".to_string(),
         ..Default::default()
     };
-    let vm_scope = NamespaceScope::Host(HostScope::LocalVm);
+    let vm_scope = MachineScope::Host(HostScope::LocalVm);
 
     // Stopped.
     assert_eq!(snap.vm.status_label(), "Stopped");
     let stopped = capsule_display(&snap, &vm_scope, 1280.0);
     assert_eq!(stopped.label, "Local VM");
     assert_eq!(stopped.dot, Some(ScopeDotTone::Muted));
-    assert_eq!(
-        capsule_display(&snap, &NamespaceScope::All, 1280.0).dot,
-        None
-    );
+    assert_eq!(capsule_display(&snap, &MachineScope::All, 1280.0).dot, None);
 
     // Booting.
     snap.vm.busy_label = Some("Booting…");
@@ -306,7 +280,7 @@ fn local_vm_stopped_running_and_fail_closed_states_project_truthfully() {
         Some(ScopeDotTone::Danger)
     );
     assert_eq!(
-        capsule_display(&snap, &NamespaceScope::All, 1280.0).dot,
+        capsule_display(&snap, &MachineScope::All, 1280.0).dot,
         Some(ScopeDotTone::Danger)
     );
 }
@@ -352,7 +326,7 @@ fn remote_peer_statuses_and_boot_mapping_project_cleanly() {
     // Direct -> Run dot.
     let direct = capsule_display(
         &snap,
-        &NamespaceScope::Host(HostScope::RemotePeer {
+        &MachineScope::Host(HostScope::RemotePeer {
             peer_id: "peer-mini".into(),
             label: "Mac Mini".into(),
         }),
@@ -361,23 +335,15 @@ fn remote_peer_statuses_and_boot_mapping_project_cleanly() {
     assert_eq!(direct.label, "Mac Mini");
     assert_eq!(direct.dot, Some(ScopeDotTone::Run));
 
-    // Relay + domain -> Wait dot + "Mac Studio / cadio".
-    let (studio_host, studio_domain) = classify_boot_domain_pure(&snap, "boot-studio", None);
-    let relay_domain = capsule_display(
-        &snap,
-        &NamespaceScope::Domain {
-            host: studio_host,
-            domain: studio_domain,
-        },
-        1280.0,
-    );
-    assert_eq!(relay_domain.label, "Mac Studio / cadio");
-    assert_eq!(relay_domain.dot, Some(ScopeDotTone::Wait));
+    let studio = classify_boot_host_pure(&snap, "boot-studio");
+    let relay = capsule_display(&snap, &MachineScope::Host(studio), 1280.);
+    assert_eq!(relay.label, "Mac Studio");
+    assert_eq!(relay.dot, Some(ScopeDotTone::Wait));
 
     // Reconnecting -> Wait dot.
     let reconn = capsule_display(
         &snap,
-        &NamespaceScope::Host(HostScope::RemotePeer {
+        &MachineScope::Host(HostScope::RemotePeer {
             peer_id: "peer-reconn".into(),
             label: "Linux Box".into(),
         }),
@@ -389,7 +355,7 @@ fn remote_peer_statuses_and_boot_mapping_project_cleanly() {
     // Offline error -> Danger dot.
     let offline = capsule_display(
         &snap,
-        &NamespaceScope::Host(HostScope::RemotePeer {
+        &MachineScope::Host(HostScope::RemotePeer {
             peer_id: "peer-down".into(),
             label: "Office Mac".into(),
         }),
@@ -400,7 +366,7 @@ fn remote_peer_statuses_and_boot_mapping_project_cleanly() {
     // Detached -> Muted dot.
     let detached = capsule_display(
         &snap,
-        &NamespaceScope::Host(HostScope::RemotePeer {
+        &MachineScope::Host(HostScope::RemotePeer {
             peer_id: "peer-air".into(),
             label: "MacBook Air".into(),
         }),
@@ -500,102 +466,13 @@ fn host_badge_is_omitted_for_local_native_and_shown_only_for_vm_and_remote() {
 }
 
 #[test]
-fn popover_tree_omits_closed_history_projects_and_counts_only_owned_tiles() {
-    let snap = sample_multi_host_snapshot();
-
-    // Total includes Settings, whereas per-host counts exclude Settings.
-    assert_eq!(snap.open_targets.len(), 8);
-    assert_eq!(
-        count_open_tiles_for_scope(&snap, &NamespaceScope::Host(HostScope::LocalNative)),
-        5
-    );
-    assert_eq!(
-        count_open_tiles_for_scope(&snap, &NamespaceScope::Host(HostScope::LocalVm)),
-        1
-    );
-
-    let local_domains =
-        collect_active_domains_for_host(&snap, &HostScope::LocalNative, &NamespaceScope::All, true);
-    let local_labels: Vec<&str> = local_domains.iter().map(|(d, _)| d.label()).collect();
-    assert_eq!(
-        local_labels,
-        vec!["Personal", "alan", "cadio", "alan · t9a2"]
-    );
-    assert!(!local_labels.contains(&"archived-repo"));
-
-    // Remote default attachment avoids duplicating "Mac Mini (remote)" under "Mac Mini".
-    let mini_peer = snap
-        .peers
-        .iter()
-        .find(|p| p.peer_id == "peer-mini")
-        .expect("expected peer-mini");
-    let mini_host = mini_peer.host_scope();
-    assert_eq!(
-        count_open_tiles_for_scope(&snap, &NamespaceScope::Host(mini_host.clone())),
-        1
-    );
-    let mini_domains =
-        collect_active_domains_for_host(&snap, &mini_host, &NamespaceScope::All, false);
-    assert_eq!(mini_domains.len(), 1);
-    assert_eq!(mini_domains[0].0.label(), "Root");
-
-    // Detached peer has no active attachment or indented children.
-    let air_peer = snap
-        .peers
-        .iter()
-        .find(|p| p.peer_id == "peer-air")
-        .expect("expected peer-air");
-    assert!(!air_peer.is_active_or_attached());
-}
-
-#[test]
-fn focused_machine_and_project_do_not_leak_across_hosts() {
-    let mut snap = sample_multi_host_snapshot();
-    let remote = NamespaceScope::Host(snap.peers[0].host_scope());
-    let vm = NamespaceScope::Host(HostScope::LocalVm);
-    let local = NamespaceScope::Host(HostScope::LocalNative);
-    let pinned = Environment::Project("alan".into(), Some(WorkstationPlacement::LocalVm));
-    assert_eq!(
-        new_environment_for_scope_pure(&snap, &vm, pinned.clone()).unwrap(),
-        pinned
-    );
-    assert_eq!(
-        new_environment_for_scope_pure(&snap, &local, pinned.clone()).unwrap(),
-        Environment::Home(Some(WorkstationPlacement::LocalHostNative))
-    );
-    assert_eq!(
-        preferred_boot_for_scope_pure(&snap, &vm).as_deref(),
-        Some("boot-vm")
-    );
-    assert_eq!(
-        preferred_boot_for_scope_pure(&snap, &remote).as_deref(),
-        Some("boot-mini")
-    );
-    snap.peers[0].label = "Studio".into();
-    assert!(remote.same_scope(&NamespaceScope::Host(snap.peers[0].host_scope())));
-    for filter in [&remote, &NamespaceScope::All] {
-        assert!(
-            new_environment_for_scope_pure(&snap, filter, Environment::Boot("boot-mini".into()))
-                .is_err()
-        );
-    }
-    snap.vm.running = false;
-    assert!(new_environment_for_scope_pure(&snap, &vm, pinned).is_err());
-    for i in &mut snap.instances {
-        i.is_live = false;
-    }
-    assert_eq!(preferred_boot_for_scope_pure(&snap, &remote), None);
-    assert_eq!(preferred_boot_for_scope_pure(&snap, &local), None);
-}
-
-#[test]
 fn scope_identity_survives_label_refresh_and_retains_selected_empty_domain() {
     let snap = sample_multi_host_snapshot();
-    let old_peer = NamespaceScope::Host(HostScope::RemotePeer {
+    let old_peer = MachineScope::Host(HostScope::RemotePeer {
         peer_id: "peer-mini".into(),
         label: "Old Mini Name".into(),
     });
-    let new_peer = NamespaceScope::Host(HostScope::RemotePeer {
+    let new_peer = MachineScope::Host(HostScope::RemotePeer {
         peer_id: "peer-mini".into(),
         label: "Mac Mini".into(),
     });
@@ -603,7 +480,7 @@ fn scope_identity_survives_label_refresh_and_retains_selected_empty_domain() {
     assert_eq!(capsule_display(&snap, &old_peer, 1280.0).label, "Mac Mini");
 
     // Selecting a project with zero currently open tiles keeps it visible in the tree while active.
-    let empty_selected = NamespaceScope::Domain {
+    let empty_selected = MachineScope::Domain {
         host: HostScope::LocalNative,
         domain: DomainKey::Project {
             key: "proj-closed".into(),
@@ -615,7 +492,7 @@ fn scope_identity_survives_label_refresh_and_retains_selected_empty_domain() {
     let selected_row = local_domains.iter().find(|(d, _)| {
         matches!(
             &empty_selected,
-            NamespaceScope::Domain { domain, .. } if d.same_domain(domain)
+            MachineScope::Domain { domain, .. } if d.same_domain(domain)
         )
     });
     let Some((_, open_tiles)) = selected_row else {

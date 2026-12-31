@@ -76,7 +76,7 @@ impl DomainKey {
 
 /// Active non-destructive scope filter applied to the horizontal workspace and Dock.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) enum NamespaceScope {
+pub(crate) enum MachineScope {
     #[default]
     All,
     Host(HostScope),
@@ -86,7 +86,7 @@ pub(crate) enum NamespaceScope {
     },
 }
 
-impl NamespaceScope {
+impl MachineScope {
     pub(crate) fn same_scope(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::All, Self::All) => true,
@@ -153,11 +153,5 @@ impl PeerConnectionState {
             Self::Detached if inbound_connected => ScopeDotTone::Run,
             Self::Detached => ScopeDotTone::Muted,
         }
-    }
-    pub(crate) fn is_attached_or_linking(self) -> bool {
-        matches!(
-            self,
-            Self::Attached | Self::Direct | Self::Relay | Self::Connecting | Self::Reconnecting
-        )
     }
 }

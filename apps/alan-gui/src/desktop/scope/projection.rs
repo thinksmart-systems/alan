@@ -1,6 +1,6 @@
 //! Pure, deterministic scope classification, filtering, and popover tree projection.
 
-use super::{DomainKey, HostScope, NamespaceScope, PeerConnectionState, ScopeDotTone};
+use super::{DomainKey, HostScope, MachineScope, PeerConnectionState, ScopeDotTone};
 use crate::desktop::Target;
 use crate::desktop::layout::Environment;
 use crate::platform_chrome::PlatformChrome;
@@ -115,10 +115,6 @@ pub(crate) struct PeerFact {
 }
 
 impl PeerFact {
-    pub(crate) fn is_active_or_attached(&self) -> bool {
-        self.state.is_attached_or_linking() || self.boot_id.is_some()
-    }
-
     pub(crate) fn host_scope(&self) -> HostScope {
         HostScope::RemotePeer {
             peer_id: self.peer_id.clone(),
@@ -352,11 +348,11 @@ fn classify_target_pure(snap: &ScopeSnapshot, target: &Target) -> Option<(HostSc
     }
 }
 
-fn scope_matches_classified(scope: &NamespaceScope, host: &HostScope, domain: &DomainKey) -> bool {
+fn scope_matches_classified(scope: &MachineScope, host: &HostScope, domain: &DomainKey) -> bool {
     match scope {
-        NamespaceScope::All => true,
-        NamespaceScope::Host(h) => host.same_host(h),
-        NamespaceScope::Domain {
+        MachineScope::All => true,
+        MachineScope::Host(h) => host.same_host(h),
+        MachineScope::Domain {
             host: sh,
             domain: sd,
         } => host.same_host(sh) && domain.same_domain(sd),
@@ -367,25 +363,25 @@ fn scope_matches_classified(scope: &NamespaceScope, host: &HostScope, domain: &D
 pub(crate) fn tile_matches_scope_pure(
     snap: &ScopeSnapshot,
     target: &Target,
-    scope: &NamespaceScope,
+    scope: &MachineScope,
 ) -> bool {
-    if matches!(scope, NamespaceScope::All) {
+    if matches!(scope, MachineScope::All) {
         return true;
     }
     match target {
         Target::Monitor | Target::Settings | Target::Welcome | Target::Home => true,
-        Target::RestoringSlot(_) => matches!(scope, NamespaceScope::Host(HostScope::LocalNative)),
+        Target::RestoringSlot(_) => matches!(scope, MachineScope::Host(HostScope::LocalNative)),
         _ => classify_target_pure(snap, target)
             .is_some_and(|(host, domain)| scope_matches_classified(scope, &host, &domain)),
     }
 }
 
-fn target_owned_by_scope(snap: &ScopeSnapshot, target: &Target, scope: &NamespaceScope) -> bool {
+fn target_owned_by_scope(snap: &ScopeSnapshot, target: &Target, scope: &MachineScope) -> bool {
     match scope {
-        NamespaceScope::All => true,
+        MachineScope::All => true,
         _ => match target {
             Target::RestoringSlot(_) => {
-                matches!(scope, NamespaceScope::Host(HostScope::LocalNative))
+                matches!(scope, MachineScope::Host(HostScope::LocalNative))
             }
             _ => classify_target_pure(snap, target)
                 .is_some_and(|(host, domain)| scope_matches_classified(scope, &host, &domain)),
@@ -393,37 +389,26 @@ fn target_owned_by_scope(snap: &ScopeSnapshot, target: &Target, scope: &Namespac
     }
 }
 
-/// True when any host other than Local Host-Native is active, selected, or attached.
-pub(crate) fn has_other_active_host(snap: &ScopeSnapshot) -> bool {
-    snap.vm.running
-        || snap.vm.placement == WorkstationPlacement::LocalVm
-        || snap.peers.iter().any(PeerFact::is_active_or_attached)
-}
-
 /// Pure label, tooltip, and status-dot projection for the top-left switcher capsule.
 pub(crate) fn capsule_display(
     snap: &ScopeSnapshot,
-    scope: &NamespaceScope,
+    scope: &MachineScope,
     window_width: f32,
 ) -> CapsuleDisplay {
-    let multi_host = has_other_active_host(snap);
     match scope {
-        NamespaceScope::All => {
+        MachineScope::All => {
             let label = if window_width > 980.0 {
-                "All Namespaces".to_string()
+                "All Machines".to_string()
             } else {
                 "All".to_string()
             };
             let (dot, tooltip) = if snap.vm.fail_closed_blocked {
                 (
                     Some(ScopeDotTone::Danger),
-                    "All Namespaces · Local VM substrate unavailable".to_string(),
+                    "All Machines · Local VM substrate unavailable".to_string(),
                 )
             } else {
-                (
-                    None,
-                    "Switch Namespace or Machine · Showing all open windows".to_string(),
-                )
+                (None, "Show windows from all machines".to_string())
             };
             CapsuleDisplay {
                 label,
@@ -431,11 +416,23 @@ pub(crate) fn capsule_display(
                 dot,
             }
         }
-        NamespaceScope::Host(host) => match host {
+        MachineScope::Domain { host, domain } => {
+            let label = format!(
+                "{} / {}",
+                host.short_label(&snap.local_device_label),
+                domain.label()
+            );
+            CapsuleDisplay {
+                tooltip: label.clone(),
+                label,
+                dot: None,
+            }
+        }
+        MachineScope::Host(host) => match host {
             HostScope::LocalNative => {
                 let label = host.short_label(&snap.local_device_label);
                 CapsuleDisplay {
-                    tooltip: format!("Namespace scope · {label} (Host-Native)"),
+                    tooltip: format!("Machine · {label}"),
                     label,
                     dot: None,
                 }
@@ -444,7 +441,7 @@ pub(crate) fn capsule_display(
                 let status = snap.vm.status_label();
                 CapsuleDisplay {
                     label: "Local VM".to_string(),
-                    tooltip: format!("Namespace scope · Local VM ({}) · {status}", snap.vm.name),
+                    tooltip: format!("Machine · Local VM ({}) · {status}", snap.vm.name),
                     dot: Some(snap.vm.dot_tone()),
                 }
             }
@@ -459,61 +456,17 @@ pub(crate) fn capsule_display(
                     None => (ScopeDotTone::Muted, "Offline"),
                 };
                 CapsuleDisplay {
-                    tooltip: format!("Namespace scope · {live_label} · {status}"),
+                    tooltip: format!("Machine · {live_label} · {status}"),
                     label: live_label,
                     dot: Some(dot),
                 }
             }
         },
-        NamespaceScope::Domain { host, domain } => {
-            let domain_label = domain.label();
-            match host {
-                HostScope::LocalNative => {
-                    let host_short = host.short_label(&snap.local_device_label);
-                    let label = if multi_host {
-                        format!("{host_short} / {domain_label}")
-                    } else {
-                        domain_label.to_string()
-                    };
-                    CapsuleDisplay {
-                        tooltip: format!("Namespace scope · {host_short} / {domain_label}"),
-                        label,
-                        dot: None,
-                    }
-                }
-                HostScope::LocalVm => {
-                    let status = snap.vm.status_label();
-                    CapsuleDisplay {
-                        label: format!("Local VM / {domain_label}"),
-                        tooltip: format!("Namespace scope · Local VM / {domain_label} · {status}"),
-                        dot: Some(snap.vm.dot_tone()),
-                    }
-                }
-                HostScope::RemotePeer { peer_id, label } => {
-                    let peer = snap.peers.iter().find(|p| p.peer_id == *peer_id);
-                    let live_label = peer.map_or_else(|| label.clone(), |p| p.label.clone());
-                    let (dot, status) = match peer {
-                        Some(p) => (
-                            p.state.dot_tone(p.inbound_connected),
-                            p.state.status_label(p.inbound_connected),
-                        ),
-                        None => (ScopeDotTone::Muted, "Offline"),
-                    };
-                    CapsuleDisplay {
-                        label: format!("{live_label} / {domain_label}"),
-                        tooltip: format!(
-                            "Namespace scope · {live_label} / {domain_label} · {status}"
-                        ),
-                        dot: Some(dot),
-                    }
-                }
-            }
-        }
     }
 }
 
 /// Human-readable name for a scope used in empty-scope banners and actions.
-pub(crate) fn scope_display_label(snap: &ScopeSnapshot, scope: &NamespaceScope) -> String {
+pub(crate) fn scope_display_label(snap: &ScopeSnapshot, scope: &MachineScope) -> String {
     capsule_display(snap, scope, 1280.0).label
 }
 
@@ -523,7 +476,7 @@ pub(crate) fn scope_display_label(snap: &ScopeSnapshot, scope: &NamespaceScope) 
 /// has no live boot to target, rather than silently falling back to Host-Native `Home`.
 pub(crate) fn new_environment_for_scope_pure(
     snap: &ScopeSnapshot,
-    scope: &NamespaceScope,
+    scope: &MachineScope,
     fallback_focus_env: Environment,
 ) -> Result<Environment, String> {
     let vm_unavailable = || {
@@ -557,12 +510,12 @@ pub(crate) fn new_environment_for_scope_pure(
         }
     };
     let host = match scope {
-        NamespaceScope::All => match &fallback_focus_env {
+        MachineScope::All => match &fallback_focus_env {
             Environment::Boot(boot) => classify_boot_host_pure(snap, boot),
             _ => return Ok(fallback_focus_env),
         },
-        NamespaceScope::Host(host) => host.clone(),
-        NamespaceScope::Domain { host, domain } => {
+        MachineScope::Host(host) => host.clone(),
+        MachineScope::Domain { host, domain } => {
             let pin = match host {
                 HostScope::LocalNative => WorkstationPlacement::LocalHostNative,
                 HostScope::LocalVm => WorkstationPlacement::LocalVm,
@@ -575,7 +528,7 @@ pub(crate) fn new_environment_for_scope_pure(
                 DomainKey::Project { key, .. } => Environment::Project(key.clone(), Some(pin)),
                 DomainKey::Boot { boot_id, .. } => Environment::Boot(boot_id.clone()),
             };
-            return new_environment_for_scope_pure(snap, &NamespaceScope::Host(host.clone()), env);
+            return new_environment_for_scope_pure(snap, &MachineScope::Host(host.clone()), env);
         }
     };
     let placement = match &host {
@@ -607,20 +560,20 @@ pub(crate) fn new_environment_for_scope_pure(
 
 pub(crate) fn preferred_boot_for_scope_pure(
     snap: &ScopeSnapshot,
-    scope: &NamespaceScope,
+    scope: &MachineScope,
 ) -> Option<String> {
     match scope {
-        NamespaceScope::All => None,
-        NamespaceScope::Host(host) => snap
+        MachineScope::All => None,
+        MachineScope::Host(host) => snap
             .instances
             .iter()
             .find(|i| i.is_live && classify_boot_host_pure(snap, &i.boot_id).same_host(host))
             .map(|i| i.boot_id.clone()),
-        NamespaceScope::Domain {
+        MachineScope::Domain {
             domain: DomainKey::Boot { boot_id, .. },
             ..
         } => Some(boot_id.clone()),
-        NamespaceScope::Domain { host, domain } => {
+        MachineScope::Domain { host, domain } => {
             if let Some(inst) = snap
                 .instances
                 .iter()
@@ -686,7 +639,7 @@ fn sort_domains(domains: &mut [DomainKey]) {
 }
 
 /// Count open workspace tiles belonging to `scope`.
-pub(crate) fn count_open_tiles_for_scope(snap: &ScopeSnapshot, scope: &NamespaceScope) -> usize {
+pub(crate) fn count_open_tiles_for_scope(snap: &ScopeSnapshot, scope: &MachineScope) -> usize {
     snap.open_targets
         .iter()
         .filter(|t| target_owned_by_scope(snap, t, scope))
@@ -697,7 +650,7 @@ pub(crate) fn count_open_tiles_for_scope(snap: &ScopeSnapshot, scope: &Namespace
 pub(crate) fn collect_active_domains_for_host(
     snap: &ScopeSnapshot,
     host: &HostScope,
-    active_scope: &NamespaceScope,
+    active_scope: &MachineScope,
     include_personal: bool,
 ) -> Vec<(DomainKey, usize)> {
     let mut domains = Vec::new();
@@ -736,7 +689,7 @@ pub(crate) fn collect_active_domains_for_host(
         }
     }
 
-    if let NamespaceScope::Domain {
+    if let MachineScope::Domain {
         host: sel_host,
         domain: sel_domain,
     } = active_scope
@@ -750,7 +703,7 @@ pub(crate) fn collect_active_domains_for_host(
     domains
         .into_iter()
         .map(|domain| {
-            let scope = NamespaceScope::Domain {
+            let scope = MachineScope::Domain {
                 host: host.clone(),
                 domain: domain.clone(),
             };

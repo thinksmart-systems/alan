@@ -204,7 +204,7 @@ fn scope_filters_board_and_dock_geometry_non_destructively_and_preserves_drafts(
         store
             .desktop
             .scope
-            .set(scope::NamespaceScope::Host(scope::HostScope::LocalVm));
+            .set(scope::MachineScope::Host(scope::HostScope::LocalVm));
         assert!(store.scoped_has_multiple());
         assert!(store.scoped_extent(false) > vp);
         let original = store.scoped_width(id_vm);
@@ -245,7 +245,7 @@ fn scope_filters_board_and_dock_geometry_non_destructively_and_preserves_drafts(
         assert_eq!(store.desktop.blank_text.get()[&blank_id], "unsent blank");
 
         // Widening back to All restores full multi-tile layout and all drafts.
-        store.desktop.scope.set(scope::NamespaceScope::All);
+        store.desktop.scope.set(scope::MachineScope::All);
         assert!(store.scoped_has_multiple());
         assert!(store.scoped_extent(false) > vp);
         store.activate(id_a);
@@ -324,7 +324,7 @@ fn all_scope_host_badges_and_explicit_navigation_widens_scope() {
         store
             .desktop
             .scope
-            .set(scope::NamespaceScope::Host(scope::HostScope::LocalVm));
+            .set(scope::MachineScope::Host(scope::HostScope::LocalVm));
         assert_eq!(
             store.new_environment(),
             Ok(layout::Environment::Home(Some(
@@ -339,7 +339,7 @@ fn all_scope_host_badges_and_explicit_navigation_widens_scope() {
         ));
         assert_eq!(
             store.desktop.scope.get_untracked(),
-            scope::NamespaceScope::Host(scope::HostScope::LocalVm)
+            scope::MachineScope::Host(scope::HostScope::LocalVm)
         );
 
         // Explicit navigation may widen the scope. The monitor remains on the board.
@@ -350,7 +350,7 @@ fn all_scope_host_badges_and_explicit_navigation_widens_scope() {
         assert!(store.desktop.monitor_open());
         assert_eq!(
             store.desktop.scope.get_untracked(),
-            scope::NamespaceScope::All
+            scope::MachineScope::All
         );
         assert_eq!(store.focus.get_untracked().as_deref(), Some("boot-remote"));
 
@@ -358,11 +358,11 @@ fn all_scope_host_badges_and_explicit_navigation_widens_scope() {
         store
             .desktop
             .scope
-            .set(scope::NamespaceScope::Host(scope::HostScope::LocalVm));
+            .set(scope::MachineScope::Host(scope::HostScope::LocalVm));
         store.reveal_process("boot-local", "/agent/1");
         assert_eq!(
             store.desktop.scope.get_untracked(),
-            scope::NamespaceScope::All
+            scope::MachineScope::All
         );
         assert_eq!(store.focus.get_untracked().as_deref(), Some("boot-local"));
     });
@@ -407,7 +407,7 @@ fn dynamic_island_remains_global_and_surfaces_out_of_scope_yields() {
         store
             .desktop
             .scope
-            .set(scope::NamespaceScope::Host(scope::HostScope::LocalVm));
+            .set(scope::MachineScope::Host(scope::HostScope::LocalVm));
         assert!(store.stage_obscured());
         assert_eq!(store.background_attention().len(), 1);
 
@@ -564,7 +564,7 @@ fn desktop_scope_and_island_disclosures_toggle_on_channel_a_and_deny_channel_b()
         assert_eq!(scope_ctrl.state.get("scope_kind"), Some(&json!("all")));
         assert_eq!(
             scope_ctrl.state.get("scope_label"),
-            Some(&json!("All Namespaces"))
+            Some(&json!("All Machines"))
         );
 
         let island_ctrl = snap
@@ -685,7 +685,7 @@ fn canonical_host_focused_project_child_never_reclassifies_personal_root() {
 
         let root_tile = Target::Agent("boot-canon".into(), "/agent/root".into());
         let child_tile = Target::Agent("boot-canon".into(), "/agent/42".into());
-        let local = scope::NamespaceScope::Host(scope::HostScope::LocalNative);
+        let local = scope::MachineScope::Host(scope::HostScope::LocalNative);
         for target in [root_tile, child_tile] {
             assert!(scope::tile_matches_scope(store, &target, &local));
         }
@@ -728,7 +728,7 @@ fn local_vm_project_draft_preserves_scope_and_enforces_vm_placement_on_submit() 
                 ..Default::default()
             });
         });
-        let vm_scope = scope::NamespaceScope::Host(scope::HostScope::LocalVm);
+        let vm_scope = scope::MachineScope::Host(scope::HostScope::LocalVm);
         store.desktop.scope.set(vm_scope.clone());
 
         let vm_env = layout::Environment::Project(
@@ -791,7 +791,7 @@ fn host_native_scoped_draft_preserves_host_native_placement_when_global_is_local
                 ..Default::default()
             });
         });
-        let native_scope = scope::NamespaceScope::Host(scope::HostScope::LocalNative);
+        let native_scope = scope::MachineScope::Host(scope::HostScope::LocalNative);
         store.desktop.scope.set(native_scope.clone());
 
         store.open_tile(
@@ -849,7 +849,7 @@ fn host_native_scoped_draft_preserves_host_native_placement_when_global_is_local
         }));
 
         // Dropping the project must not move the new draft to a different machine.
-        store.desktop.scope.set(scope::NamespaceScope::All);
+        store.desktop.scope.set(scope::MachineScope::All);
         store.new_unbound_view();
         let blank_id = store.desktop.active_id().expect("unbound draft tile");
         assert_eq!(
@@ -893,7 +893,7 @@ fn selecting_an_empty_machine_never_attaches_or_dispatches_a_hidden_draft() {
                 label: "Mini".into(),
             },
         ] {
-            pick(scope::NamespaceScope::Host(machine));
+            pick(scope::MachineScope::Host(machine));
             assert!(store.active_target().is_none());
             assert!(store.ask_from_view(id).is_err());
             store.new_view();
@@ -903,7 +903,7 @@ fn selecting_an_empty_machine_never_attaches_or_dispatches_a_hidden_draft() {
             assert!(store.workstation.with_untracked(|w| w.in_flight.is_none()));
             assert_eq!(store.desktop.board.with_untracked(|b| b.tiles.len()), 1);
         }
-        pick(scope::NamespaceScope::All);
+        pick(scope::MachineScope::All);
         assert_eq!(store.desktop.active_id(), Some(id));
         assert_eq!(
             store.desktop.blank_text.with_untracked(|m| m[&id].clone()),
@@ -934,7 +934,7 @@ fn hidden_agent_loses_command_focus_but_keeps_its_process_and_draft() {
             store,
             store.desktop.scope,
             store.desktop.scope_open,
-            scope::NamespaceScope::Host(scope::HostScope::LocalVm),
+            scope::MachineScope::Host(scope::HostScope::LocalVm),
         );
     });
     h.with_agent(move |_| {
@@ -953,7 +953,7 @@ fn hidden_agent_loses_command_focus_but_keeps_its_process_and_draft() {
             store,
             store.desktop.scope,
             store.desktop.scope_open,
-            scope::NamespaceScope::All,
+            scope::MachineScope::All,
         );
     });
     h.with_agent(move |_| {

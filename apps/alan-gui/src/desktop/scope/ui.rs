@@ -1,4 +1,4 @@
-//! Top-bar Namespace Switcher capsule and anchored two-level popover.
+//! Top-bar Machine Switcher capsule and anchored popover.
 
 use nsh_core::prelude::*;
 use nsh_ui_sdk::AgentViewExt;
@@ -8,7 +8,7 @@ use super::projection::{
     count_open_tiles_for_scope,
 };
 use super::store_bridge::{ScopeMatcher, snapshot_from_store};
-use super::{DomainKey, HostScope, NamespaceScope, PeerConnectionState, ScopeDotTone};
+use super::{DomainKey, HostScope, MachineScope, PeerConnectionState, ScopeDotTone};
 use crate::components::*;
 use crate::desktop::Target;
 use crate::state::{SettingsTab, Store};
@@ -51,15 +51,20 @@ fn surface_status_color(tone: ScopeDotTone) -> Hsla {
 fn is_utility_target(target: &Target) -> bool {
     matches!(
         target,
-        Target::Monitor | Target::Settings | Target::Welcome | Target::Home
+        Target::Monitor
+            | Target::Settings
+            | Target::Memory
+            | Target::Quartermaster
+            | Target::Welcome
+            | Target::Home
     )
 }
 
 pub(crate) fn select_scope(
     store: Store,
-    scope: Signal<NamespaceScope>,
+    scope: Signal<MachineScope>,
     open: Signal<bool>,
-    next: NamespaceScope,
+    next: MachineScope,
 ) {
     open.set(false);
     scope.set(next);
@@ -105,10 +110,10 @@ pub(crate) fn select_scope(
     store.desktop.reveal.update(|n| *n += 1);
 }
 
-/// Compact top-left Namespace & Machine switcher inside the 40pt System Bar.
+/// Compact top-left Machine switcher inside the 40pt System Bar.
 pub(crate) fn switcher_capsule(
     store: Store,
-    scope: Signal<NamespaceScope>,
+    scope: Signal<MachineScope>,
     open: Signal<bool>,
 ) -> View {
     let d = store.desktop;
@@ -136,7 +141,7 @@ pub(crate) fn switcher_capsule(
         .hover(move |s| s.bg(d.frame_hover()))
         .accessible(true)
         .role(AccessibilityRole::Button)
-        .label(move || format!("Namespace Switcher · {}", display.get().label))
+        .label(move || format!("Machine Switcher · {}", display.get().label))
         .tooltip(crate::desktop::hint(move || display.get().tooltip))
         .on_press(move || {
             let next = !open.get_untracked();
@@ -254,14 +259,14 @@ fn domain_icon_path(domain: &DomainKey) -> &'static str {
 
 fn render_domain_row(
     store: Store,
-    scope: Signal<NamespaceScope>,
+    scope: Signal<MachineScope>,
     open: Signal<bool>,
-    active_scope: &NamespaceScope,
+    active_scope: &MachineScope,
     host: &HostScope,
     domain: DomainKey,
     open_tiles: usize,
 ) -> View {
-    let target_scope = NamespaceScope::Domain {
+    let target_scope = MachineScope::Domain {
         host: host.clone(),
         domain: domain.clone(),
     };
@@ -306,15 +311,15 @@ fn render_domain_row(
 
 fn render_local_native_section(
     store: Store,
-    scope: Signal<NamespaceScope>,
+    scope: Signal<MachineScope>,
     open: Signal<bool>,
-    active_scope: &NamespaceScope,
+    active_scope: &MachineScope,
     heading: String,
     open_tiles: usize,
     domains: Vec<(DomainKey, usize)>,
 ) -> View {
     let local_host = HostScope::LocalNative;
-    let host_scope = NamespaceScope::Host(local_host.clone());
+    let host_scope = MachineScope::Host(local_host.clone());
     let selected = active_scope.same_scope(&host_scope);
     let bg: ColorFn = if selected {
         ink::accent_wash
@@ -367,24 +372,15 @@ fn render_local_native_section(
 
 fn render_peer_row(
     store: Store,
-    scope: Signal<NamespaceScope>,
+    scope: Signal<MachineScope>,
     open: Signal<bool>,
-    active_scope: &NamespaceScope,
+    active_scope: &MachineScope,
     snap: &ScopeSnapshot,
     peer: PeerFact,
 ) -> View {
     let host_scope = peer.host_scope();
-    let target_scope = NamespaceScope::Host(host_scope.clone());
+    let target_scope = MachineScope::Host(host_scope);
     let open_tiles = count_open_tiles_for_scope(snap, &target_scope);
-    let domains = if peer.is_active_or_attached()
-        || matches!(
-            active_scope,
-            NamespaceScope::Domain { host, .. } if host.same_host(&host_scope)
-        ) {
-        collect_active_domains_for_host(snap, &host_scope, active_scope, false)
-    } else {
-        Vec::new()
-    };
     let selected = active_scope.same_scope(&target_scope);
     let bg: ColorFn = if selected {
         ink::accent_wash
@@ -453,48 +449,34 @@ fn render_peer_row(
         }
     };
 
-    let mut section = column().gap(px(2.)).child(
+    column().gap(px(2.)).child(
         row()
             .w_full()
             .gap(px(4.))
             .pr(px(4.))
             .child(selector)
             .child(action_btn),
-    );
-    for (domain, count) in domains {
-        section = section.child(render_domain_row(
-            store,
-            scope,
-            open,
-            active_scope,
-            &host_scope,
-            domain,
-            count,
-        ));
-    }
-    section
+    )
 }
 
-fn render_popover_body(store: Store, scope: Signal<NamespaceScope>, open: Signal<bool>) -> View {
+fn render_popover_body(store: Store, scope: Signal<MachineScope>, open: Signal<bool>) -> View {
     let snap = snapshot_from_store(store);
     let active_scope = scope.get();
     let total_visible_tiles = snap.open_targets.len();
-    let local_native_heading = format!("This {} · Host-Native", snap.local_device_label);
+    let local_native_heading = format!("This {}", snap.local_device_label);
     let local_native_tiles =
-        count_open_tiles_for_scope(&snap, &NamespaceScope::Host(HostScope::LocalNative));
+        count_open_tiles_for_scope(&snap, &MachineScope::Host(HostScope::LocalNative));
     let local_native_domains =
         collect_active_domains_for_host(&snap, &HostScope::LocalNative, &active_scope, true);
     let vm = snap.vm.clone();
     let vm_attached = vm
         .boot_id
         .as_deref()
-        .is_some_and(|b| snap.instances.iter().any(|i| i.boot_id == b));
-    let vm_tiles = count_open_tiles_for_scope(&snap, &NamespaceScope::Host(HostScope::LocalVm));
-    let vm_domains =
-        collect_active_domains_for_host(&snap, &HostScope::LocalVm, &active_scope, false);
+        .is_some_and(|b| snap.instances.iter().any(|i| i.boot_id == b && i.is_live));
+    let vm_tiles = count_open_tiles_for_scope(&snap, &MachineScope::Host(HostScope::LocalVm));
     let peers = snap.peers.clone();
 
-    let all_selected = active_scope.same_scope(&NamespaceScope::All);
+    let all_selected = active_scope.same_scope(&MachineScope::All);
     let all_bg: ColorFn = if all_selected {
         ink::accent_wash
     } else {
@@ -513,8 +495,8 @@ fn render_popover_body(store: Store, scope: Signal<NamespaceScope>, open: Signal
         .hover(|s| s.bg(ink::hover()))
         .accessible(true)
         .role(AccessibilityRole::Button)
-        .label("Show All Namespaces")
-        .on_press(move || select_scope(store, scope, open, NamespaceScope::All))
+        .label("Show All Machines")
+        .on_press(move || select_scope(store, scope, open, MachineScope::All))
         .child(check_slot(all_selected))
         .child(symbol_sized(
             include_str!("../../../assets/iconmcp/layers.path"),
@@ -522,7 +504,7 @@ fn render_popover_body(store: Store, scope: Signal<NamespaceScope>, open: Signal
             all_icon,
         ))
         .child(
-            body("All Namespaces")
+            body("All Machines")
                 .font_weight(FontWeight::MEDIUM)
                 .flex_1()
                 .min_w(px(0.))
@@ -530,7 +512,7 @@ fn render_popover_body(store: Store, scope: Signal<NamespaceScope>, open: Signal
         )
         .child(count_badge(total_visible_tiles));
 
-    let vm_host_scope = NamespaceScope::Host(HostScope::LocalVm);
+    let vm_host_scope = MachineScope::Host(HostScope::LocalVm);
     let vm_selected = active_scope.same_scope(&vm_host_scope);
     let vm_bg: ColorFn = if vm_selected {
         ink::accent_wash
@@ -539,7 +521,7 @@ fn render_popover_body(store: Store, scope: Signal<NamespaceScope>, open: Signal
     };
     let vm_tone = vm.dot_tone();
     let vm_status_text = vm.status_label();
-    let vm_heading = format!("Local VM · {}", vm.name);
+    let vm_heading = "Local VM".to_string();
     let mut vm_selector = row()
         .flex_1()
         .min_w(px(0.))
@@ -589,11 +571,10 @@ fn render_popover_body(store: Store, scope: Signal<NamespaceScope>, open: Signal
                 if let Some(boot) = vm_boot_for_open.as_deref()
                     && vm_attached
                 {
-                    select_scope(store, scope, open, NamespaceScope::Host(HostScope::LocalVm));
+                    select_scope(store, scope, open, MachineScope::Host(HostScope::LocalVm));
                     store.select_instance(boot);
                 } else {
-                    open.set(false);
-                    scope.set(NamespaceScope::Host(HostScope::LocalVm));
+                    select_scope(store, scope, open, MachineScope::Host(HostScope::LocalVm));
                     store.attach_workstation_vm();
                 }
             }))
@@ -607,7 +588,7 @@ fn render_popover_body(store: Store, scope: Signal<NamespaceScope>, open: Signal
                 store.boot_workstation_vm()
             }))
     };
-    let mut vm_section = column().gap(px(2.)).child(
+    let vm_section = column().gap(px(2.)).child(
         row()
             .w_full()
             .gap(px(4.))
@@ -615,18 +596,6 @@ fn render_popover_body(store: Store, scope: Signal<NamespaceScope>, open: Signal
             .child(vm_selector)
             .child(vm_actions),
     );
-    for (domain, count) in vm_domains {
-        vm_section = vm_section.child(render_domain_row(
-            store,
-            scope,
-            open,
-            &active_scope,
-            &HostScope::LocalVm,
-            domain,
-            count,
-        ));
-    }
-
     let mut list = column()
         .gap(px(6.))
         .p(px(6.))
@@ -635,7 +604,6 @@ fn render_popover_body(store: Store, scope: Signal<NamespaceScope>, open: Signal
         .child(
             column()
                 .gap(px(4.))
-                .child(view().px(px(8.)).pt(px(2.)).child(group_label("Local")))
                 .child(render_local_native_section(
                     store,
                     scope,
@@ -646,58 +614,18 @@ fn render_popover_body(store: Store, scope: Signal<NamespaceScope>, open: Signal
                     local_native_domains,
                 ))
                 .child(vm_section),
-        )
-        .child(divider_h());
+        );
 
-    if peers.is_empty() {
-        list = list.child(
-            row()
-                .w_full()
-                .h(px(30.))
-                .px(px(8.))
-                .gap(px(8.))
-                .rounded(px(R_SM))
-                .cursor_pointer()
-                .hover(|s| s.bg(ink::hover()))
-                .accessible(true)
-                .role(AccessibilityRole::Button)
-                .label("Alan Anywhere · Pair another device")
-                .on_press(move || {
-                    open.set(false);
-                    store.open_settings_tab(SettingsTab::Remote);
-                })
-                .child(symbol_sized(
-                    include_str!("../../../assets/iconmcp/globe.path"),
-                    13.,
-                    ink::muted,
-                ))
-                .child(
-                    small("Alan Anywhere · Pair another device…")
-                        .flex_1()
-                        .min_w(px(0.))
-                        .truncate(),
-                ),
-        );
-    } else {
-        let mut remote_section = column().gap(px(4.)).child(
-            view()
-                .px(px(8.))
-                .pt(px(2.))
-                .child(group_label("Alan Anywhere")),
-        );
-        for peer in peers {
-            remote_section = remote_section.child(render_peer_row(
-                store,
-                scope,
-                open,
-                &active_scope,
-                &snap,
-                peer,
-            ));
-        }
-        list = list.child(remote_section);
+    for peer in peers {
+        list = list.child(render_peer_row(
+            store,
+            scope,
+            open,
+            &active_scope,
+            &snap,
+            peer,
+        ));
     }
-
     let footer = row()
         .w_full()
         .px(px(8.))
@@ -713,7 +641,7 @@ fn render_popover_body(store: Store, scope: Signal<NamespaceScope>, open: Signal
                 .hover(|s| s.bg(ink::hover()))
                 .accessible(true)
                 .role(AccessibilityRole::Button)
-                .label("Pair Device")
+                .label("Connect a machine")
                 .on_press(move || {
                     open.set(false);
                     store.open_settings_tab(SettingsTab::Remote);
@@ -724,7 +652,7 @@ fn render_popover_body(store: Store, scope: Signal<NamespaceScope>, open: Signal
                     ink::accent,
                 ))
                 .child(
-                    styled("Pair Device…", ts::SMALL, 17., ink::accent)
+                    styled("Connect a machine…", ts::SMALL, 17., ink::accent)
                         .font_weight(FontWeight::MEDIUM),
                 ),
         )
@@ -739,7 +667,7 @@ fn render_popover_body(store: Store, scope: Signal<NamespaceScope>, open: Signal
                 .hover(|s| s.bg(ink::hover()))
                 .accessible(true)
                 .role(AccessibilityRole::Button)
-                .label("Workstation Settings")
+                .label("Local VM settings")
                 .on_press(move || {
                     open.set(false);
                     store.open_settings_tab(SettingsTab::Workstation);
@@ -749,7 +677,7 @@ fn render_popover_body(store: Store, scope: Signal<NamespaceScope>, open: Signal
                     12.,
                     ink::muted,
                 ))
-                .child(small("Workstation…")),
+                .child(small("Local VM settings…")),
         );
 
     column()
@@ -759,13 +687,13 @@ fn render_popover_body(store: Store, scope: Signal<NamespaceScope>, open: Signal
         .child(footer)
 }
 
-/// Two-level Namespace & Machine switcher popover anchored beneath the top-left capsule.
+/// Machine switcher popover anchored beneath the top-left capsule.
 ///
 /// Safe to mount unconditionally inside the workspace overlay layer: when `open` is `false`,
 /// the wrapper uses `PointerEvents::BoxNone` and intercepts no pointer input.
 pub(crate) fn switcher_popover(
     store: Store,
-    scope: Signal<NamespaceScope>,
+    scope: Signal<MachineScope>,
     open: Signal<bool>,
 ) -> View {
     view()
