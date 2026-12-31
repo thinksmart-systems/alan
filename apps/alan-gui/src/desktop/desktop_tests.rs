@@ -397,6 +397,7 @@ fn monitor_does_not_lose_foreground_or_peer_status_during_focus_transfer() {
             status: "running".into(),
         });
         i.snap.peers.push(Peer {
+            observed_node: None,
             path,
             activity: Activity::Running,
             requests_complete: true,

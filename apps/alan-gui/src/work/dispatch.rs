@@ -51,7 +51,7 @@ impl Dispatch {
                 .filter(|r| r.running == Some(true) && r.child_pid == self.child_pid)
                 .count()
                 == 1
-            && s.processes.iter().any(|p| {
+            && s.observed_processes().any(|p| {
                 p.pid == self.child_pid
                     && p.agent_path == format!("/agent/{}", self.child_pid)
                     && p.parent_pid == Some(self.root_pid)

@@ -317,7 +317,15 @@ impl Session {
         let root = self.root_agent().await?;
         let (processes, coverage) = self.processes(&root).await;
         let mut peers = Vec::new();
-        for p in processes.iter().take(PROCESS_DETAIL_LIMIT) {
+        for (index, p) in processes.iter().enumerate() {
+            // Keep foreground snapshots and transcript previews bounded. The
+            // Host-wide feed still checks ancestry and requests past the first
+            // page so a late coordinator or waiting member cannot disappear.
+            let observed_node = if index >= PROCESS_DETAIL_LIMIT {
+                Some(self.process_node(p.pid, None).await)
+            } else {
+                None
+            };
             let path = &p.agent_path;
             // A decision must not inherit the previous turn's active id.
             // The Host rechecks this request's review token when we answer.
@@ -330,23 +338,28 @@ impl Session {
             } = self.work_state(path).await;
 
             let tape = format!("{path}/machine/tape");
-            let messages = match sh.stat(&tape).await {
-                Ok(stat) if stat.length > 0 => {
-                    let (offset, length) = peer_tape_range(stat.length);
-                    sh.read_range_bounded(
-                        &tape,
-                        offset,
-                        Some(length),
-                        PEER_TAPE_LIMIT,
-                        Duration::from_secs(2),
-                    )
-                    .await
-                    .map(|tape| parse_tape(&tape, 6))
-                    .unwrap_or_default()
+            let messages = if observed_node.is_some() {
+                Vec::new()
+            } else {
+                match sh.stat(&tape).await {
+                    Ok(stat) if stat.length > 0 => {
+                        let (offset, length) = peer_tape_range(stat.length);
+                        sh.read_range_bounded(
+                            &tape,
+                            offset,
+                            Some(length),
+                            PEER_TAPE_LIMIT,
+                            Duration::from_secs(2),
+                        )
+                        .await
+                        .map(|tape| parse_tape(&tape, 6))
+                        .unwrap_or_default()
+                    }
+                    _ => Vec::new(),
                 }
-                _ => Vec::new(),
             };
             peers.push(Peer {
+                observed_node,
                 continuity: sh
                     .cat(&format!("{path}/machine/ui/continuity"))
                     .await
@@ -368,7 +381,7 @@ impl Session {
                 messages,
             });
         }
-        Ok((peers, coverage.complete))
+        Ok((peers, coverage.listed))
     }
 
     async fn processes(&self, root_agent: &str) -> (Vec<ProcessNode>, ProcessCoverage) {
@@ -408,28 +421,32 @@ impl Session {
                 });
                 continue;
             }
-            let base = format!("/proc/{pid}");
-            let status = lossy(self.shell.cat(&format!("{base}/status")).await)
-                .trim()
-                .to_string();
-            let parent_pid = lossy(self.shell.cat(&format!("{base}/parent")).await)
-                .trim()
-                .parse::<u64>()
-                .ok();
-            let title = self.process_title(pid, Some(pid) == root_pid).await;
-            nodes.push(ProcessNode {
-                pid,
-                agent_path: format!("/agent/{pid}"),
-                parent_pid,
-                status: if status.is_empty() {
-                    "unknown".into()
-                } else {
-                    status
-                },
-                title,
-            });
+            nodes.push(self.process_node(pid, root_pid).await);
         }
         (nodes, ProcessCoverage { listed, complete })
+    }
+
+    async fn process_node(&self, pid: u64, root_pid: Option<u64>) -> ProcessNode {
+        let base = format!("/proc/{pid}");
+        let status = lossy(self.shell.cat(&format!("{base}/status")).await)
+            .trim()
+            .to_string();
+        let parent_pid = lossy(self.shell.cat(&format!("{base}/parent")).await)
+            .trim()
+            .parse::<u64>()
+            .ok();
+        let title = self.process_title(pid, Some(pid) == root_pid).await;
+        ProcessNode {
+            pid,
+            agent_path: format!("/agent/{pid}"),
+            parent_pid,
+            status: if status.is_empty() {
+                "unknown".into()
+            } else {
+                status
+            },
+            title,
+        }
     }
 
     async fn routes(&self) -> Vec<RouteEdge> {
@@ -837,6 +854,7 @@ fn peer_tape_range(size: u64) -> (u64, u64) {
 /// Bounded read-only projection for sibling tiles and cross-Agent attention.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Peer {
+    pub observed_node: Option<ProcessNode>,
     pub continuity: Option<alan_agent_protocol::continuity::Observation>,
     pub path: String,
     pub activity: Activity,
@@ -923,6 +941,24 @@ impl Snapshot {
                     .any(|p| p.agent_path == peer.path && p.status != "exited")
             });
         }
+    }
+
+    /// The foreground listing owns membership. Fill only its placeholders
+    /// from the current Host feed, never resurrect an exited or absent PID.
+    pub(crate) fn observed_processes(&self) -> impl Iterator<Item = &ProcessNode> {
+        let fresh = crate::activity::fresh(self.peers_observed);
+        self.processes.iter().map(move |p| {
+            if p.status == "unknown" && fresh {
+                self.peers
+                    .iter()
+                    .find(|peer| peer.path == p.agent_path)
+                    .and_then(|peer| peer.observed_node.as_ref())
+                    .filter(|node| node.pid == p.pid && node.agent_path == p.agent_path)
+                    .unwrap_or(p)
+            } else {
+                p
+            }
+        })
     }
 
     pub(crate) fn siblings(&self) -> impl Iterator<Item = &Peer> {

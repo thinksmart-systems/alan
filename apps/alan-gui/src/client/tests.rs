@@ -13,9 +13,53 @@ async fn an_oversized_listing_preserves_every_target_without_claiming_full_cover
         fs.create(agent, child, &pid.to_string(), FileKind::Dir)
             .await
             .unwrap();
+        if pid == 33 {
+            let mut parent = child;
+            for (id, name) in [(201, "requests"), (202, "r1")] {
+                fs.create(parent, Fid::new(id), name, FileKind::Dir)
+                    .await
+                    .unwrap();
+                parent = Fid::new(id);
+            }
+            for (id, name) in [
+                (203, "status"),
+                (204, "kind"),
+                (205, "prompt"),
+                (206, "options"),
+            ] {
+                fs.create(parent, Fid::new(id), name, FileKind::File)
+                    .await
+                    .unwrap();
+            }
+            for id in 201..=206 {
+                fs.clunk(Fid::new(id)).await.unwrap();
+            }
+        }
         fs.clunk(child).await.unwrap();
     }
     fs.clunk(agent).await.unwrap();
+    for (id, names) in [
+        (210, "mnt/service-manager/units/root-agent/pid"),
+        (220, "proc/33/parent"),
+    ] {
+        let mut parent = Fid::ROOT;
+        for (n, name) in names.split('/').enumerate() {
+            let next = Fid::new(id + n as u64);
+            let kind = if matches!(name, "parent" | "pid") {
+                FileKind::File
+            } else {
+                FileKind::Dir
+            };
+            fs.create(parent, next, name, kind).await.unwrap();
+            parent = next;
+        }
+    }
+    fs.create(Fid::new(221), Fid::new(223), "status", FileKind::File)
+        .await
+        .unwrap();
+    for id in (210..215).chain(220..224) {
+        fs.clunk(Fid::new(id)).await.unwrap();
+    }
     let session = Session {
         shell: Shell::new(InProcessTransport::new(fs)),
         boot_id: "test".into(),
@@ -28,6 +72,35 @@ async fn an_oversized_listing_preserves_every_target_without_claiming_full_cover
     assert_eq!(nodes[0].agent_path, "/agent/34");
     assert_eq!(nodes[33].agent_path, "/agent/33");
     assert_eq!(nodes[33].status, "unknown");
+    for (file, value) in [
+        (ROOT_PID_PATH, "34"),
+        ("/proc/33/parent", "9"),
+        ("/proc/33/status", "running"),
+        ("/agent/33/requests/r1/status", "pending"),
+        ("/agent/33/requests/r1/kind", "confirmation"),
+        ("/agent/33/requests/r1/prompt", "Keep both drafts?"),
+        ("/agent/33/requests/r1/options", "{}"),
+    ] {
+        session.shell.write(file, value.as_bytes()).await.unwrap();
+    }
+    let (peers, listed) = session.process_details().await.unwrap();
+    assert!(listed);
+    let mut snap = Snapshot {
+        processes: nodes,
+        peers,
+        peers_observed: Some(std::time::Instant::now()),
+        ..Default::default()
+    };
+    assert_eq!(snap.peers[33].requests[0].title, "Keep both drafts?");
+    assert_eq!(
+        snap.observed_processes().last().unwrap().parent_pid,
+        Some(9)
+    );
+    snap.peers_observed = None;
+    assert_eq!(snap.observed_processes().last().unwrap().status, "unknown");
+    snap.peers_observed = Some(std::time::Instant::now());
+    snap.processes.pop();
+    assert!(!snap.observed_processes().any(|p| p.pid == 33));
 }
 
 #[tokio::test]

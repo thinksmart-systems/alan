@@ -14,6 +14,7 @@ pub(crate) type ResultPage = Result<Page, String>;
 pub(super) struct Inspection {
     source: Option<(Id, Target)>,
     left: f32,
+    fork: Option<(crate::work::Origin, String)>,
     requests: Vec<Request>,
     busy: bool,
     page: Option<Arc<ResultPage>>,
@@ -33,6 +34,7 @@ impl Board {
             t.record.get_or_insert(Inspection {
                 source,
                 left,
+                fork: None,
                 requests: Vec::new(),
                 busy: false,
                 page: None,
@@ -60,12 +62,26 @@ impl Store {
         let x = d.scroll_x.get_untracked();
         let mut id = 0;
         let mut exists = false;
+        let fork = self.instances.with_untracked(|list| {
+            list.iter()
+                .find(|i| i.key() == key)
+                .and_then(|i| crate::tape_view::branch(i, agent))
+        });
         d.board.update(|b| {
             exists = b.tiles.iter().any(|t| t.target == target);
             let left = b
                 .active
                 .map_or(0., |id| b.start_where(id, |t| scope.matches(&t.target)) - x);
             id = b.inspect(target, left);
+            if !exists
+                && let Some(r) = b
+                    .tiles
+                    .iter_mut()
+                    .find(|t| t.id == id)
+                    .and_then(|t| t.record.as_mut())
+            {
+                r.fork = fork;
+            }
         });
         d.scroll_to(
             d.board
@@ -267,6 +283,21 @@ pub(super) fn render(store: Store, id: Id, boot: String, path: String) -> View {
         .flex_1()
         .min_h(px(0.))
         .child(header)
+        .child(each(
+            move || {
+                store
+                    .desktop
+                    .board
+                    .with(|b| b.tile(id)?.record.as_ref()?.fork.clone())
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            },
+            crate::model::content_hash,
+            move |item, _| {
+                let (origin, title) = item.get();
+                crate::tape_view::fork_header(origin, title)
+            },
+        ))
         .child(navigation(store, id, pinned))
         .child(divider_h())
         .child(when(
