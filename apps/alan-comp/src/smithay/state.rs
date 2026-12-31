@@ -303,12 +303,15 @@ impl SmithayCompState {
             tracing::warn!(%code, "failed to mirror output registration into AlanCompBackend");
         }
         self.reconfigure_all_layer_surfaces();
+        self.sync_surface_outputs();
     }
 
     /// Remove an output from both Smithay and [`AlanCompBackend`], clamping the pointer into
-    /// remaining connected outputs.
+    /// remaining connected outputs and notifying surfaces that left the disconnected output.
     pub fn remove_output(&mut self, name: &str) {
-        self.outputs.remove(name);
+        if let Some(removed) = self.outputs.remove(name) {
+            self.leave_output_for_all_surfaces(&removed);
+        }
         if let Some(global_id) = self.output_globals.remove(name) {
             self.display_handle.remove_global::<Self>(global_id);
         }
@@ -316,6 +319,7 @@ impl SmithayCompState {
         if let Err(code) = self.runtime.block_on(self.backend.remove_output(name)) {
             tracing::warn!(output = name, %code, "failed to remove output from AlanCompBackend");
         }
+        self.sync_surface_outputs();
     }
 
     /// Drain all pending [`CompositorCommand`] items and apply them to live Wayland surfaces.
@@ -508,6 +512,7 @@ impl SmithayCompState {
                 self.last_configured.insert(window_id, desired);
             }
         }
+        self.sync_surface_outputs();
     }
 
     /// Process a physical keyboard event: update idle state, check VT switch + built-in AlanOS
@@ -611,6 +616,24 @@ impl SmithayCompState {
                 )
             })
             .collect()
+    }
+
+    /// Refresh a tracked `wlr-layer-shell-v1` surface's committed [`Layer`] (e.g. after `set_layer`).
+    pub(crate) fn refresh_layer_surface_on_commit(&mut self, surface: &WlSurface) {
+        if let Some(entry) = self
+            .layer_surfaces
+            .iter_mut()
+            .find(|e| e.surface.wl_surface() == surface)
+        {
+            let committed_layer = with_states(surface, |states| {
+                states
+                    .cached_state
+                    .get::<LayerSurfaceCachedState>()
+                    .current()
+                    .layer
+            });
+            entry.layer = committed_layer;
+        }
     }
 
     /// Configure a committed `wlr-layer-shell-v1` surface with its resolved output geometry
@@ -937,6 +960,7 @@ impl SmithayCompState {
 
     pub(crate) fn unmap_window_id(&mut self, window_id: &str) {
         if let Some(toplevel) = self.mapped_toplevels.remove(window_id) {
+            self.leave_all_outputs(toplevel.wl_surface());
             self.surface_to_window.remove(&toplevel.wl_surface().id());
         }
         self.last_configured.remove(window_id);

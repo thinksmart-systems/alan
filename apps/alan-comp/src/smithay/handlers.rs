@@ -77,9 +77,11 @@ impl CompositorHandler for SmithayCompState {
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
         self.popups.commit(surface);
+        self.refresh_layer_surface_on_commit(surface);
         self.configure_layer_surface_if_needed(surface);
         self.register_or_update_toplevel_on_commit(surface);
         self.reconcile_layer_keyboard_focus();
+        self.sync_surface_outputs();
     }
 }
 
@@ -243,6 +245,7 @@ impl WlrLayerShellHandler for SmithayCompState {
     }
 
     fn layer_destroyed(&mut self, surface: LayerSurface) {
+        self.leave_all_outputs(surface.wl_surface());
         self.layer_surfaces
             .retain(|existing| existing.surface.wl_surface() != surface.wl_surface());
         self.popups.cleanup();

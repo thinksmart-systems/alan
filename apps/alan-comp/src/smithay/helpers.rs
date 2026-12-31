@@ -14,7 +14,10 @@ use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
 use smithay::desktop::utils::under_from_surface_tree;
 use smithay::desktop::{PopupManager, WindowSurfaceType};
 use smithay::input::keyboard::{Keysym, ModifiersState, keysyms};
-use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent, RelativeMotionEvent};
+use smithay::input::pointer::{
+    AxisFrame, ButtonEvent, CursorImageStatus, MotionEvent, RelativeMotionEvent,
+};
+use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 use smithay::wayland::compositor::{
@@ -197,6 +200,68 @@ impl SmithayCompState {
         out
     }
 
+    /// Synchronize `wl_surface.enter` / `wl_surface.leave` across all mapped toplevels, layer
+    /// surfaces, popups, and client cursor surfaces so HiDPI clients receive output scale updates.
+    pub(crate) fn sync_surface_outputs(&self) {
+        let output_bounds: Vec<(&Output, i32, i32, i32, i32)> = self
+            .outputs
+            .values()
+            .map(|out| {
+                let origin = out.current_location();
+                let scale = out.current_scale().fractional_scale().max(0.25);
+                let (phys_w, phys_h) = out
+                    .current_mode()
+                    .map(|m| (m.size.w.max(1), m.size.h.max(1)))
+                    .unwrap_or((1920, 1080));
+                let log_w = (f64::from(phys_w) / scale).round().max(1.0) as i32;
+                let log_h = (f64::from(phys_h) / scale).round().max(1.0) as i32;
+                (out, origin.x, origin.y, log_w, log_h)
+            })
+            .collect();
+
+        for (surface, rect) in self.mapped_render_targets() {
+            sync_surface_tree_outputs(&surface, rect, &output_bounds);
+        }
+        for (surface, rect, _) in self.mapped_layer_render_targets() {
+            sync_surface_tree_outputs(&surface, rect, &output_bounds);
+        }
+        for (surface, rect) in self.mapped_popup_render_targets() {
+            sync_surface_tree_outputs(&surface, rect, &output_bounds);
+        }
+        if let CursorImageStatus::Surface(cursor_surface) = &self.cursor_status {
+            let cursor_rect = WindowRect {
+                x: self.pointer_location.x.round() as i32,
+                y: self.pointer_location.y.round() as i32,
+                width: 64,
+                height: 64,
+            };
+            sync_surface_tree_outputs(cursor_surface, cursor_rect, &output_bounds);
+        }
+    }
+
+    /// Notify a surface tree that it has left every registered output (e.g. on unmap).
+    pub(crate) fn leave_all_outputs(&self, surface: &WlSurface) {
+        for output in self.outputs.values() {
+            leave_surface_tree_output(surface, output);
+        }
+    }
+
+    /// Notify all mapped surfaces that they have left a disconnecting output.
+    pub(crate) fn leave_output_for_all_surfaces(&self, output: &Output) {
+        for toplevel in self.mapped_toplevels.values() {
+            leave_surface_tree_output(toplevel.wl_surface(), output);
+        }
+        for layer in &self.layer_surfaces {
+            leave_surface_tree_output(layer.surface.wl_surface(), output);
+        }
+        for (popup, _) in self.mapped_popup_render_targets() {
+            leave_surface_tree_output(&popup, output);
+        }
+        if let CursorImageStatus::Surface(cursor_surface) = &self.cursor_status {
+            leave_surface_tree_output(cursor_surface, output);
+        }
+    }
+
     fn push_layer_popups(&self, out: &mut Vec<(WlSurface, WindowRect)>, target_layer: Layer) {
         for layer in self.layer_surfaces.iter().rev() {
             if layer.layer != target_layer {
@@ -223,6 +288,42 @@ impl SmithayCompState {
             }
         }
     }
+}
+
+fn sync_surface_tree_outputs(
+    surface: &WlSurface,
+    rect: WindowRect,
+    outputs: &[(&Output, i32, i32, i32, i32)],
+) {
+    with_surface_tree_downward(
+        surface,
+        (),
+        |_, _, &()| TraversalAction::DoChildren(()),
+        |surf, _, &()| {
+            for &(output, ox, oy, ow, oh) in outputs {
+                let local_x = rect.x.saturating_sub(ox);
+                let local_y = rect.y.saturating_sub(oy);
+                if rect_intersects_output(local_x, local_y, rect.width, rect.height, ow, oh) {
+                    output.enter(surf);
+                } else {
+                    output.leave(surf);
+                }
+            }
+        },
+        |_, _, &()| true,
+    );
+}
+
+fn leave_surface_tree_output(surface: &WlSurface, output: &Output) {
+    with_surface_tree_downward(
+        surface,
+        (),
+        |_, _, &()| TraversalAction::DoChildren(()),
+        |surf, _, &()| {
+            output.leave(surf);
+        },
+        |_, _, &()| true,
+    );
 }
 
 /// Hit-test a surface tree (including subsurfaces and input regions) at `location`.
