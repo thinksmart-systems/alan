@@ -564,6 +564,9 @@ export function createLlmFsChat(
         }
         throw TransientUpstream ? new TransientUpstream(502) : err;
       }
+      if (spendTracker && ['no_access', 'not_found'].includes(String(code).toLowerCase())) {
+        spendTracker.releaseUnbilled(reserveMicroUsd);
+      }
       throw err;
     }
 

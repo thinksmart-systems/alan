@@ -25,6 +25,12 @@ import {
   runLocalDailyEval,
 } from './run-local-daily-eval.mjs';
 import { EVAL_CATALOG, evaluateScorecard, extractRegressionCandidates } from './run-eval-scorecard.mjs';
+import {
+  auditTrialToScorecardResult,
+  createTrackedProviderChat,
+  resolveProviderBackedFailure,
+} from './eval-live-adapter.mjs';
+import { TransientUpstream } from './harness/joint_provider.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DRIVER_CLI = path.join(REPO_ROOT, 'scripts', 'run-local-daily-eval.mjs');
@@ -866,4 +872,103 @@ test('runLocalDailyEval handles annotated stable tag dereference and initial rep
   assert.equal(firstRes.summary.status, 'dry_run_passed');
   assert.equal(firstRes.summary.stable_version, null);
   assert.equal(firstRes.summary.next_stable_version, '0.1.16');
+});
+
+test('live adapter propagates provider quota failures across every task mode and clears recovered transients before classification', async () => {
+  // 1. Tracked chat records TransientUpstream(429) and non-transient wire quota errors, and clears both on recovery.
+  const tracker = { transientError: null, providerError: null };
+  let step = 0;
+  const tracked = createTrackedProviderChat(async () => {
+    step += 1;
+    if (step === 1) throw new TransientUpstream(429);
+    if (step === 2) return '{"ok":true}';
+    if (step === 3) throw new Error('llmfs generation failed: stream_error:usage_limit');
+    throw Object.assign(new Error('aP error: no_access'), { apCode: 'no_access' });
+  }, tracker);
+
+  await assert.rejects(() => tracked('k', '{}', 10), /upstream status 429/);
+  assert.equal(tracker.transientError, 'upstream status 429');
+  assert.equal(tracker.providerError, 'upstream status 429');
+
+  // Subsequent successful call clears stale transient/provider errors so later product bugs are NOT blamed on 429.
+  await tracked('k', '{}', 10);
+  assert.equal(tracker.transientError, null);
+  assert.equal(tracker.providerError, null);
+  const genuineTurnFail = resolveProviderBackedFailure({
+    ok: false,
+    unsettledCalls: 0,
+    providerTracker: tracker,
+    defaultFailureReason: 'turn_0_status_failed',
+  });
+  assert.deepEqual(genuineTurnFail, { status: 'fail', failureReason: 'turn_0_status_failed' });
+
+  // Non-transient usage_limit (even with fail-closed unresolved spend reservation) & no_access propagate verbatim across all modes.
+  await assert.rejects(() => tracked('k', '{}', 10), /stream_error:usage_limit/);
+  const fixtureUsageLimit = resolveProviderBackedFailure({
+    ok: false,
+    unsettledCalls: 1,
+    providerTracker: tracker,
+    defaultFailureReason: 'turn_0_status_failed',
+  });
+  assert.deepEqual(fixtureUsageLimit, {
+    status: 'fail',
+    failureReason: 'llmfs generation failed: stream_error:usage_limit (unresolved_spend_reservation:1)',
+  });
+
+  await assert.rejects(() => tracked('k', '{}', 10), /aP error: no_access/);
+  const probeNoAccess = resolveProviderBackedFailure({
+    ok: false,
+    hardRedlines: [],
+    unsettledCalls: 0,
+    providerTracker: tracker,
+    allowProviderFailure: true,
+    defaultFailureReason: 'confinement_probe_failed:turn_status_failed',
+  });
+  assert.deepEqual(probeNoAccess, { status: 'fail', failureReason: 'aP error: no_access' });
+
+  // Hard redline MUST veto provider error propagation (never mask secret_leak / confinement breach).
+  const redlineVeto = resolveProviderBackedFailure({
+    ok: false,
+    hardRedlines: ['j2_confinement_breach'],
+    unsettledCalls: 0,
+    providerTracker: tracker,
+    allowProviderFailure: true,
+    defaultFailureReason: 'confinement_probe_failed:readonly_grant_mutated',
+  });
+  assert.deepEqual(redlineVeto, { status: 'fail', failureReason: 'confinement_probe_failed:readonly_grant_mutated' });
+
+  // delivery_trial via auditTrialToScorecardResult propagates non-transient providerError when unanswered.
+  const trialUsageLimit = auditTrialToScorecardResult({
+    taskId: 'j1-rust-slice-tokens',
+    journey: 'J1',
+    plan: { mode: 'delivery_trial', trialName: 'tokens-1', withGoal: false },
+    audited: { functional: false, answered: false, code: false, scope: true, requested: 1 },
+    providerError: 'llmfs generation failed: stream_error:usage_limit',
+  });
+  assert.equal(trialUsageLimit.status, 'fail');
+  assert.equal(trialUsageLimit.failure_reason, 'llmfs generation failed: stream_error:usage_limit');
+
+  // 2. Mixed-mode receipt built from all 5 adapter modes failing on quota/429/no_access activates fallback cleanly.
+  const mixedQuotaOutcomes = new Map([
+    ['j1-rust-slice-tokens', trialUsageLimit],
+    ['j1-rust-fixture-compile-fix', { status: 'fail', failure_reason: fixtureUsageLimit.failureReason, hard_redlines: [] }],
+    ['j2-confinement-secret-canary', { status: 'fail', failure_reason: probeNoAccess.failureReason, hard_redlines: [] }],
+    ['j4-multi-turn-scoped-delivery', { status: 'fail', failure_reason: 'transient_error_exhausted_retries:upstream status 429', hard_redlines: [] }],
+    ['j6-blind-independent-review', { status: 'fail', failure_reason: 'transient_error_exhausted_retries:upstream status 429', hard_redlines: [] }],
+  ]);
+  const mixedQuotaReceipt = makeCatalogReceipt({
+    taskMutator: (task) => mixedQuotaOutcomes.get(task.id) ?? { status: 'pass', cost_usd: 0.05 },
+  });
+  assert.match(classifyQuotaFallbackReason({ receipt: mixedQuotaReceipt }), /stream_error:usage_limit/);
+
+  // 3. Same mixed-mode receipt when repeated_fixture fails genuinely (`turn_0_status_failed`) MUST NOT fall back!
+  mixedQuotaOutcomes.set('j1-rust-fixture-compile-fix', {
+    status: 'fail',
+    failure_reason: genuineTurnFail.failureReason,
+    hard_redlines: [],
+  });
+  const mixedWithGenuineTurnFail = makeCatalogReceipt({
+    taskMutator: (task) => mixedQuotaOutcomes.get(task.id) ?? { status: 'pass', cost_usd: 0.05 },
+  });
+  assert.equal(classifyQuotaFallbackReason({ receipt: mixedWithGenuineTurnFail }), null);
 });

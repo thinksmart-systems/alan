@@ -582,3 +582,24 @@ test('ALAN_EVAL_ACCOUNT resolves llmfs transport, meters spend fail-closed, and 
   const receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8'));
   assert.equal(receipt.summary.total_tasks, 2);
 });
+
+test('createLlmFsChat releases unbilled reservations on local aP no_access and not_found walk rejections', async () => {
+  const tracker = new SpendTracker({ input: 2.5, output: 15.0 }, 10);
+  const { createLlmFsChat } = await import('./eval-llmfs-transport.mjs');
+  for (const apCode of ['no_access', 'not_found']) {
+    const chat = createLlmFsChat(
+      { account: 'chatgpt-main', model: 'gpt-6.3-astra', socketPath: '/tmp/unused.sock', reasoningEffort: null },
+      async () => {
+        throw Object.assign(new Error(`aP error: ${apCode}`), { apCode });
+      },
+      tracker,
+      { TransientUpstream },
+    );
+    await assert.rejects(
+      () => chat('k', JSON.stringify({ messages: [{ role: 'user', content: 'hi' }], max_tokens: 128 }), 10),
+      new RegExp(`aP error: ${apCode}`),
+    );
+    assert.equal(tracker.snapshot().unsettled_calls, 0, `${apCode} must release unbilled spend reservation`);
+    assert.equal(tracker.snapshot().cost_usd, 0);
+  }
+});
