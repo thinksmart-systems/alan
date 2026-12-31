@@ -46,7 +46,7 @@ use smithay::{
     delegate_text_input_manager, delegate_xdg_decoration, delegate_xdg_shell,
 };
 
-use crate::smithay::state::{ClientState, SmithayCompState};
+use crate::smithay::state::{ClientState, SmithayCompState, TrackedLayerSurface};
 
 /// Fallback compositor client state returned if a Wayland client lacks attached [`ClientState`].
 static FALLBACK_CLIENT_STATE: LazyLock<CompositorClientState> =
@@ -183,12 +183,13 @@ impl WlrLayerShellHandler for SmithayCompState {
         &mut self,
         surface: LayerSurface,
         _output: Option<WlOutput>,
-        _layer: Layer,
+        layer: Layer,
         namespace: String,
     ) {
-        tracing::debug!(namespace, "registered wlr-layer-shell surface");
+        tracing::debug!(namespace, ?layer, "registered wlr-layer-shell surface");
         surface.send_configure();
-        self.layer_surfaces.push(surface);
+        self.layer_surfaces
+            .push(TrackedLayerSurface { surface, layer });
     }
 
     fn new_popup(&mut self, _parent: LayerSurface, popup: PopupSurface) {
@@ -200,7 +201,7 @@ impl WlrLayerShellHandler for SmithayCompState {
 
     fn layer_destroyed(&mut self, surface: LayerSurface) {
         self.layer_surfaces
-            .retain(|existing| existing.wl_surface() != surface.wl_surface());
+            .retain(|existing| existing.surface.wl_surface() != surface.wl_surface());
         self.popups.cleanup();
     }
 }

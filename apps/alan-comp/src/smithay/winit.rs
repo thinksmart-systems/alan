@@ -166,6 +166,9 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
                             event.time_msec(),
                         );
                     }
+                    InputEvent::PointerAxis { event } => {
+                        state.handle_pointer_axis_event(&event);
+                    }
                     _ => {}
                 },
                 WinitEvent::CloseRequested => {
@@ -198,17 +201,23 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
                     elements.extend(render_elements_from_surface_tree(
                         renderer,
                         &surface,
-                        (rect.x, rect.y),
+                        (
+                            (f64::from(rect.x) * current_scale).round() as i32,
+                            (f64::from(rect.y) * current_scale).round() as i32,
+                        ),
                         current_scale,
                         1.0,
                         Kind::Unspecified,
                     ));
                 }
-                for layer in &state.layer_surfaces {
+                for (layer_surface, rect, _) in state.mapped_layer_render_targets() {
                     elements.extend(render_elements_from_surface_tree(
                         renderer,
-                        layer.wl_surface(),
-                        (0, 0),
+                        &layer_surface,
+                        (
+                            (f64::from(rect.x) * current_scale).round() as i32,
+                            (f64::from(rect.y) * current_scale).round() as i32,
+                        ),
                         current_scale,
                         1.0,
                         Kind::Unspecified,

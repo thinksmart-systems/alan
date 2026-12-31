@@ -174,11 +174,11 @@ fn render_headless_frame(
             Kind::Unspecified,
         ));
     }
-    for layer in &state.layer_surfaces {
+    for (layer_surface, rect, _) in state.mapped_layer_render_targets() {
         elements.extend(render_elements_from_surface_tree(
             renderer,
-            layer.wl_surface(),
-            (0, 0),
+            &layer_surface,
+            (rect.x, rect.y),
             1.0,
             1.0,
             Kind::Unspecified,

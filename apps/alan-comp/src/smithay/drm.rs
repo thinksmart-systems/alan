@@ -22,8 +22,7 @@ use smithay::backend::drm::output::{DrmOutput, DrmOutputManager, DrmOutputRender
 use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEvent, DrmNode};
 use smithay::backend::egl::{EGLContext, EGLDisplay};
 use smithay::backend::input::{
-    Axis, AxisSource, Event, InputEvent, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
-    PointerMotionEvent,
+    Event, InputEvent, KeyboardKeyEvent, PointerButtonEvent, PointerMotionEvent,
 };
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
 use smithay::backend::renderer::ImportDma;
@@ -35,7 +34,6 @@ use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::backend::udev::{self, UdevBackend, UdevEvent};
-use smithay::input::pointer::AxisFrame;
 use smithay::output::Output;
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::{EventLoop, Interest, Mode, PostAction};
@@ -540,11 +538,13 @@ fn render_drm_outputs(gpu: &mut DrmGpuRuntime, state: &SmithayCompState) {
                 Kind::Unspecified,
             ));
         }
-        for layer in &state.layer_surfaces {
+        for (layer_surface, rect, _) in state.mapped_layer_render_targets() {
+            let phys_x = (f64::from(rect.x) * scale).round() as i32;
+            let phys_y = (f64::from(rect.y) * scale).round() as i32;
             elements.extend(render_elements_from_surface_tree(
                 &mut gpu.renderer,
-                layer.wl_surface(),
-                (0, 0),
+                &layer_surface,
+                (phys_x, phys_y),
                 scale,
                 1.0,
                 Kind::Unspecified,
@@ -632,23 +632,7 @@ fn dispatch_libinput_event(state: &mut SmithayCompState, event: InputEvent<Libin
             state.handle_pointer_button(event.button_code(), event.state(), event.time_msec());
         }
         InputEvent::PointerAxis { event } => {
-            let source = event.source();
-            let mut frame = AxisFrame::new(event.time_msec()).source(source);
-            if let Some(h) = event.amount(Axis::Horizontal) {
-                frame = frame.value(Axis::Horizontal, h);
-            }
-            if let Some(v) = event.amount(Axis::Vertical) {
-                frame = frame.value(Axis::Vertical, v);
-            }
-            if source == AxisSource::Wheel {
-                if let Some(h) = event.amount_v120(Axis::Horizontal) {
-                    frame = frame.v120(Axis::Horizontal, h as i32);
-                }
-                if let Some(v) = event.amount_v120(Axis::Vertical) {
-                    frame = frame.v120(Axis::Vertical, v as i32);
-                }
-            }
-            state.handle_pointer_axis(frame);
+            state.handle_pointer_axis_event(&event);
         }
         _ => {}
     }

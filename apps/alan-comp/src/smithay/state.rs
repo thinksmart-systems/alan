@@ -14,8 +14,10 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Instant;
 
-use alan_sysfs::{PrivacyShieldMode, SysCompositorBackend, WindowRect};
-use smithay::backend::input::{ButtonState, KeyState};
+use alan_sysfs::{PrivacyShieldMode, SysCompositorBackend, WinControlCommand, WindowRect};
+use smithay::backend::input::{
+    Axis, AxisSource, ButtonState, Event, InputBackend, KeyState, PointerAxisEvent,
+};
 use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
 use smithay::desktop::PopupManager;
 use smithay::input::keyboard::{FilterResult, Keycode, Keysym, ModifiersState, XkbConfig, keysyms};
@@ -41,7 +43,9 @@ use smithay::wayland::selection::data_device::{
     DataDeviceState, clear_data_device_selection, set_data_device_focus, set_data_device_selection,
 };
 use smithay::wayland::selection::ext_data_control::DataControlState;
-use smithay::wayland::shell::wlr_layer::{LayerSurface, WlrLayerShellState};
+use smithay::wayland::shell::wlr_layer::{
+    Layer, LayerSurface, LayerSurfaceCachedState, WlrLayerShellState,
+};
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shell::xdg::{ToplevelSurface, XdgShellState, XdgToplevelSurfaceData};
 use smithay::wayland::shm::ShmState;
@@ -68,6 +72,15 @@ impl ClientData for ClientState {
     fn disconnected(&self, client_id: ClientId, reason: DisconnectReason) {
         tracing::debug!(?client_id, ?reason, "wayland client disconnected");
     }
+}
+
+/// Tracked `wlr-layer-shell-v1` surface paired with its assigned compositor [`Layer`].
+#[derive(Debug, Clone)]
+pub struct TrackedLayerSurface {
+    /// Underlying Smithay layer surface handle.
+    pub surface: LayerSurface,
+    /// Protocol layer (`Background`, `Bottom`, `Top`, `Overlay`).
+    pub layer: Layer,
 }
 
 /// Core Smithay Wayland protocol state bridging live Wayland clients and [`AlanCompBackend`].
@@ -120,8 +133,8 @@ pub struct SmithayCompState {
     pub mapped_toplevels: HashMap<String, ToplevelSurface>,
     /// Reverse lookup from `wl_surface` object ID to `/mnt/sys/win` window ID.
     pub surface_to_window: HashMap<ObjectId, String>,
-    /// Tracked `wlr-layer-shell-v1` surfaces.
-    pub layer_surfaces: Vec<LayerSurface>,
+    /// Tracked `wlr-layer-shell-v1` surfaces with their assigned layer ordering.
+    pub layer_surfaces: Vec<TrackedLayerSurface>,
     /// Last configured `(width, height, activated)` per window ID to avoid redundant configures.
     last_configured: HashMap<String, (u32, u32, bool)>,
     /// Last observed `/mnt/sys/win` generation counter.
@@ -547,9 +560,22 @@ impl SmithayCompState {
         }
     }
 
-    /// Process a pointer button event.
+    /// Process a pointer button event, applying click-to-focus on press before forwarding.
     pub fn handle_pointer_button(&mut self, button: u32, state: ButtonState, time: u32) {
         self.record_physical_activity();
+        if state == ButtonState::Pressed
+            && let Some(window_id) = self.window_id_under_pointer(self.pointer_location)
+        {
+            if let Err(code) =
+                self.runtime
+                    .block_on(self.backend.win_ctl(WinControlCommand::Focus {
+                        window_id: window_id.clone(),
+                    }))
+            {
+                tracing::debug!(window_id, %code, "click-to-focus backend update skipped");
+            }
+            self.apply_focus_window(&window_id);
+        }
         let serial = SERIAL_COUNTER.next_serial();
         if let Some(pointer) = self.seat.get_pointer() {
             pointer.button(
@@ -563,6 +589,31 @@ impl SmithayCompState {
             );
             pointer.frame(self);
         }
+    }
+
+    /// Convert a backend pointer-axis event into a Wayland [`AxisFrame`].
+    pub fn handle_pointer_axis_event<B, E>(&mut self, event: &E)
+    where
+        B: InputBackend,
+        E: PointerAxisEvent<B>,
+    {
+        let source = event.source();
+        let mut frame = AxisFrame::new(event.time_msec()).source(source);
+        if let Some(h) = event.amount(Axis::Horizontal) {
+            frame = frame.value(Axis::Horizontal, h);
+        }
+        if let Some(v) = event.amount(Axis::Vertical) {
+            frame = frame.value(Axis::Vertical, v);
+        }
+        if source == AxisSource::Wheel {
+            if let Some(h) = event.amount_v120(Axis::Horizontal) {
+                frame = frame.v120(Axis::Horizontal, h as i32);
+            }
+            if let Some(v) = event.amount_v120(Axis::Vertical) {
+                frame = frame.v120(Axis::Vertical, v as i32);
+            }
+        }
+        self.handle_pointer_axis(frame);
     }
 
     /// Process a pointer scroll axis frame.
@@ -591,7 +642,7 @@ impl SmithayCompState {
             }
         }
         for layer in &self.layer_surfaces {
-            let parent = layer.wl_surface();
+            let parent = layer.surface.wl_surface();
             send_frames_surface_tree(parent, time);
             for (popup, _) in PopupManager::popups_for_surface(parent) {
                 send_frames_surface_tree(popup.wl_surface(), time);
@@ -630,13 +681,14 @@ impl SmithayCompState {
             }
         }
         for layer in &self.layer_surfaces {
-            for (popup, rel_loc) in PopupManager::popups_for_surface(layer.wl_surface()) {
+            let layer_rect = self.layer_surface_rect(&layer.surface);
+            for (popup, rel_loc) in PopupManager::popups_for_surface(layer.surface.wl_surface()) {
                 let geom = popup.geometry();
                 out.push((
                     popup.wl_surface().clone(),
                     WindowRect {
-                        x: rel_loc.x,
-                        y: rel_loc.y,
+                        x: layer_rect.x.saturating_add(rel_loc.x),
+                        y: layer_rect.y.saturating_add(rel_loc.y),
                         width: geom.size.w.max(1) as u32,
                         height: geom.size.h.max(1) as u32,
                     },
@@ -646,19 +698,114 @@ impl SmithayCompState {
         out
     }
 
+    /// Return mapped `wlr-layer-shell-v1` `(WlSurface, WindowRect, Layer)` tuples.
+    pub fn mapped_layer_render_targets(&self) -> Vec<(WlSurface, WindowRect, Layer)> {
+        self.layer_surfaces
+            .iter()
+            .filter(|entry| surface_has_buffer(entry.surface.wl_surface()))
+            .map(|entry| {
+                (
+                    entry.surface.wl_surface().clone(),
+                    self.layer_surface_rect(&entry.surface),
+                    entry.layer,
+                )
+            })
+            .collect()
+    }
+
+    fn layer_surface_rect(&self, layer: &LayerSurface) -> WindowRect {
+        let cached = with_states(layer.wl_surface(), |states| {
+            *states
+                .cached_state
+                .get::<LayerSurfaceCachedState>()
+                .current()
+        });
+        let configured = layer.current_state().size;
+        let (fallback_w, fallback_h) = self
+            .outputs
+            .values()
+            .next()
+            .and_then(|out| out.current_mode())
+            .map(|m| (m.size.w.max(1) as u32, m.size.h.max(1) as u32))
+            .unwrap_or((1920, 1080));
+        let width = if cached.size.w > 0 {
+            cached.size.w as u32
+        } else if let Some(sz) = configured
+            && sz.w > 0
+        {
+            sz.w as u32
+        } else {
+            fallback_w
+        };
+        let height = if cached.size.h > 0 {
+            cached.size.h as u32
+        } else if let Some(sz) = configured
+            && sz.h > 0
+        {
+            sz.h as u32
+        } else {
+            fallback_h
+        };
+        WindowRect {
+            x: cached.margin.left,
+            y: cached.margin.top,
+            width,
+            height,
+        }
+    }
+
+    fn window_id_under_pointer(&self, location: Point<f64, Logical>) -> Option<String> {
+        let (surface, _) = self.surface_under_pointer(location)?;
+        if let Some(id) = self.surface_to_window.get(&surface.id()) {
+            return Some(id.clone());
+        }
+        for (id, toplevel) in &self.mapped_toplevels {
+            for (popup, _) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
+                if popup.wl_surface() == &surface {
+                    return Some(id.clone());
+                }
+            }
+        }
+        None
+    }
+
     fn surface_under_pointer(
         &self,
         location: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
-        // Check active popups first so open menus/popovers intercept pointer events above parents.
+        // 1. Active popups on top of all surfaces.
         for (surface, rect) in self.mapped_popup_render_targets().into_iter().rev() {
             if point_in_rect(location, rect) {
                 return Some((surface, (f64::from(rect.x), f64::from(rect.y)).into()));
             }
         }
+        let layers = self.mapped_layer_render_targets();
+        // 2. Overlay & Top layer-shell surfaces above regular toplevels.
+        for target_layer in [Layer::Overlay, Layer::Top] {
+            for (surface, rect, layer) in layers.iter().rev() {
+                if *layer == target_layer && point_in_rect(location, *rect) {
+                    return Some((
+                        surface.clone(),
+                        (f64::from(rect.x), f64::from(rect.y)).into(),
+                    ));
+                }
+            }
+        }
+        // 3. Mapped toplevel windows.
         for (surface, rect) in self.mapped_render_targets() {
             if point_in_rect(location, rect) {
                 return Some((surface, (f64::from(rect.x), f64::from(rect.y)).into()));
+            }
+        }
+        // 4. Bottom & Background layer-shell surfaces below regular toplevels.
+        for target_layer in [Layer::Bottom, Layer::Background] {
+            for (surface, rect, layer) in layers.iter().rev() {
+                if *layer == target_layer && point_in_rect(location, *rect) {
+                    return Some((
+                        surface.clone(),
+                        (f64::from(rect.x), f64::from(rect.y)).into(),
+                    ));
+                }
             }
         }
         None
