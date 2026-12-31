@@ -894,3 +894,104 @@ fn compact_window_selection_and_brief_promote_exhausted_third_window() {
         "exhausted 3rd window must surface in compact account brief: {brief}"
     );
 }
+
+#[test]
+fn opencode_go_zero_fallback_wallet_stays_neutral_and_leads_with_windows() {
+    let opencode = json!({
+        "id": "opencode_go-main",
+        "provider": "openai_chat_completions_compatible",
+        "preset": "opencode_go",
+        "quota": {
+            "preset": "opencode_go",
+            "captured_at_unix": NOW - 10,
+            "availability": "reported",
+            "source": "active_api",
+            "balance": { "kind": "reported", "amount": 0.0, "currency": "USD" },
+            "balances": [{ "scope": "account", "currency": "USD", "remaining": 0.0 }],
+            "windows": [
+                { "id": "rolling", "label": "Rolling 5h", "unit": "percent", "limit": 100.0, "used": 0.0, "remaining": 100.0, "window_secs": 18000, "resets_at_unix": NOW + 17940, "source": "active_api" },
+                { "id": "weekly", "label": "Weekly", "unit": "percent", "limit": 100.0, "used": 1.0, "remaining": 99.0, "window_secs": 604800, "resets_at_unix": NOW + 334800, "source": "active_api" },
+                { "id": "monthly", "label": "Monthly", "unit": "percent", "limit": 100.0, "used": 0.0, "remaining": 100.0, "window_secs": 2592000, "resets_at_unix": NOW + 946800, "source": "active_api" }
+            ],
+            "meta": { "console_url": "https://opencode.ai/console" }
+        }
+    });
+    let card = QuotaCardModel::from_account_json(&opencode, NOW);
+    assert_eq!(card.tone, QuotaTone::Neutral);
+    assert_eq!(card.balances.len(), 1);
+    assert_eq!(card.balances[0].primary_value, "$0.00 left");
+    assert_eq!(card.balances[0].tone, QuotaTone::Neutral);
+    assert_eq!(
+        card.brief.as_deref(),
+        Some("5h 100% left (4h59m) · 7d 99% left")
+    );
+    let compact = select_compact_windows(&card.windows, 2);
+    assert_eq!(compact[0].id, "rolling");
+    assert_eq!(compact[1].id, "weekly");
+
+    let mut unavailable = opencode;
+    unavailable["quota"]["meta"]["is_available"] = json!(false);
+    assert_eq!(
+        QuotaCardModel::from_account_json(&unavailable, NOW).tone,
+        QuotaTone::Alert
+    );
+
+    let balance_only = json!({
+        "id": "openrouter-empty",
+        "provider": "openrouter",
+        "preset": "openrouter",
+        "quota": {
+            "preset": "openrouter",
+            "captured_at_unix": NOW - 10,
+            "availability": "reported",
+            "source": "active_api",
+            "balance": { "kind": "reported", "amount": 0.0, "currency": "USD" },
+            "balances": [{ "scope": "account", "currency": "USD", "remaining": 0.0 }],
+            "windows": [{ "id": "free_model_daily_requests", "unit": "requests", "limit": 1000.0, "remaining": 1000.0, "source": "active_api" }]
+        }
+    });
+    let empty_card = QuotaCardModel::from_account_json(&balance_only, NOW);
+    assert_eq!(empty_card.tone, QuotaTone::Alert);
+    assert_eq!(empty_card.balances[0].tone, QuotaTone::Alert);
+    assert_eq!(
+        empty_card.brief.as_deref(),
+        Some("$0.00 left · free/day 1000 left")
+    );
+    let mut no_windows = balance_only;
+    no_windows["quota"]["windows"] = json!([]);
+    let plain_empty = QuotaCardModel::from_account_json(&no_windows, NOW);
+    assert_eq!(plain_empty.tone, QuotaTone::Alert);
+    assert_eq!(plain_empty.brief.as_deref(), Some("$0.00 left"));
+}
+
+#[test]
+fn commandcode_currency_window_rounds_high_precision_floats_to_two_decimals() {
+    let cc = json!({
+        "id": "commandcode-main",
+        "provider": "openai_chat_completions_compatible",
+        "preset": "commandcode",
+        "quota": {
+            "preset": "commandcode",
+            "captured_at_unix": NOW - 10,
+            "availability": "reported",
+            "source": "active_api",
+            "balance": { "kind": "reported", "amount": 62.74, "currency": "USD" },
+            "windows": [
+                { "id": "5h", "label": "5-hour window", "unit": "currency", "limit": 14.0, "used": 0.0, "remaining": 14.0, "window_secs": 18000, "source": "active_api" },
+                { "id": "7d", "label": "Weekly window", "unit": "currency", "limit": 35.0, "used": 7.2586825542, "remaining": 27.7413174458, "window_secs": 604800, "resets_at_unix": NOW + 43920, "source": "active_api" }
+            ]
+        }
+    });
+    let card = QuotaCardModel::from_account_json(&cc, NOW);
+    let brief = card.brief.as_deref().expect("brief");
+    assert_eq!(
+        brief,
+        "$62.74 left · 5h $14.00 left · 7d $27.74 left (12h12m)"
+    );
+    assert!(!brief.contains("27.7413"));
+    assert_eq!(card.windows[1].remaining_label, "$27.74 left");
+    assert_eq!(
+        card.windows[1].used_label.as_deref(),
+        Some("$7.26 / $35.00")
+    );
+}

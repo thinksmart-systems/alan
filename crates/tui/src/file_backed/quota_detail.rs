@@ -3,9 +3,10 @@
 use serde_json::Value;
 
 use super::{
-    format_currency_compact, format_currency_labeled, format_freshness, format_relative_reset,
-    format_source_label, format_tokens_compact, is_expired_passive_window, progress_bar,
-    quota_summary_at, short_window_id, window_pace, window_remaining, window_remaining_pct,
+    format_currency_compact, format_currency_labeled, format_currency_window_amount,
+    format_freshness, format_relative_reset, format_source_label, format_tokens_compact,
+    is_expired_passive_window, progress_bar, quota_summary_at, short_window_id, window_pace,
+    window_remaining, window_remaining_pct,
 };
 use crate::file_backed::model::safe;
 use crate::file_backed::routing::{
@@ -278,7 +279,7 @@ pub(in crate::file_backed) fn status_panel_quota_rows(
                     Some("percent") => format!("{rem:.0}%"),
                     Some("tokens") => format!("{} tok", format_tokens_compact(rem.max(0.0) as u64)),
                     Some("requests") => format!("{rem:.0} req"),
-                    Some("currency") => format!("${rem:.2}"),
+                    Some("currency") => format!("${}", format_currency_window_amount(rem)),
                     _ => format!("{rem:.0}"),
                 };
                 let mut item = format!("{id} {amt}");
@@ -398,11 +399,19 @@ fn format_window_detail_row(window: &Value, now_unix: i64, is_dumb: bool, sep: &
                 window.get("limit").and_then(Value::as_f64),
             )
         {
-            parts.push(format!("{rem:.0}/{limit:.0} {unit}"));
+            if unit == "currency" {
+                parts.push(format!(
+                    "{}/{} {unit}",
+                    format_currency_window_amount(rem),
+                    format_currency_window_amount(limit),
+                ));
+            } else {
+                parts.push(format!("{rem:.0}/{limit:.0} {unit}"));
+            }
         }
     } else if let Some(rem) = window_remaining(window) {
         let amt = match unit {
-            "currency" => format!("${rem:.2} left"),
+            "currency" => format!("${} left", format_currency_window_amount(rem)),
             "tokens" => format!("{} tok left", format_tokens_compact(rem.max(0.0) as u64)),
             "requests" => format!("{rem:.0} req left"),
             _ => format!("{rem:.0} {unit} left"),

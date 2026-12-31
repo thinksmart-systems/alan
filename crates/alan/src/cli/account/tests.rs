@@ -515,3 +515,128 @@ fn quota_detail_lines_render_multi_currency_windows_spend_local_usage_and_relati
         "raw Unix timestamp must never appear in CLI output:\n{rendered}"
     );
 }
+
+#[test]
+fn cli_formats_currency_windows_to_two_decimals_and_keeps_tiny_precision() {
+    let now = 1_781_524_800;
+    let resets_7d = now + 12 * 3_600 + 12 * 60;
+    let mut cc = profile(LlmProvider::OpenAiChatCompletionsCompatible);
+    cc.settings.insert("preset".into(), "commandcode".into());
+    let snap = serde_json::json!({
+        "preset": "commandcode",
+        "captured_at_unix": now - 30,
+        "availability": "reported",
+        "source": "active_api",
+        "balance": {"kind": "reported", "amount": 62.74, "currency": "USD"},
+        "balances": [
+            {"scope": "account", "currency": "USD", "remaining": 62.74, "granted": 0.0, "topped_up": 0.0}
+        ],
+        "windows": [
+            {"id": "5h", "unit": "currency", "limit": 14.0, "used": 0.0, "remaining": 14.0, "source": "active_api"},
+            {"id": "7d", "unit": "currency", "limit": 35.0, "used": 7.2586825542, "remaining": 27.7413174458, "resets_at_unix": resets_7d, "source": "active_api"},
+            {"id": "derived", "unit": "currency", "limit": 35.0, "used": 7.2586825542, "source": "active_api"},
+            {"id": "micro", "unit": "currency", "limit": 0.01, "used": 0.006, "remaining": 0.004, "source": "active_api"}
+        ],
+        "meta": {"console_url": "https://commandcode.ai/billing"}
+    });
+
+    let detail = quota_view::format_quota_detail_lines(
+        "commandcode-main",
+        Some(&cc),
+        Some(&snap),
+        None,
+        now,
+    )
+    .join("\n");
+    for expected in [
+        "window 5h: remaining=14.00 used=0.00 limit=14.00 unit=currency reset=unknown source=live",
+        "window 7d: remaining=27.74 used=7.26 limit=35.00 unit=currency reset=in 12h 12m source=live",
+        "window derived: remaining=27.74 used=7.26 limit=35.00 unit=currency reset=unknown source=live",
+        "window micro: remaining=0.004 used=0.006 limit=0.01 unit=currency reset=unknown source=live",
+    ] {
+        assert!(
+            detail.contains(expected),
+            "missing `{expected}` in:\n{detail}"
+        );
+    }
+    assert!(
+        !detail.contains("27.7413174458") && !detail.contains("7.2586825542"),
+        "10-decimal currency precision must not leak into CLI output:\n{detail}"
+    );
+
+    let list = quota_view::quota_list_fields_at(Some(&snap), now);
+    assert!(list.contains("5h 14.00 currency"), "{list}");
+    assert!(list.contains("7d 27.74 currency (in 12h 12m)"), "{list}");
+    assert!(!list.contains("27.7413174458"), "{list}");
+}
+
+#[test]
+fn cli_opencode_go_zero_fallback_wallet_leads_list_with_windows_and_keeps_neutral_detail() {
+    let now = 1_781_524_800;
+    let mut go = profile(LlmProvider::OpenAiChatCompletionsCompatible);
+    go.settings.insert("preset".into(), "opencode_go".into());
+    let snap = serde_json::json!({
+        "preset": "opencode_go",
+        "captured_at_unix": now - 10,
+        "availability": "reported",
+        "source": "active_api",
+        "balance": {"kind": "reported", "amount": 0.0, "currency": "USD"},
+        "balances": [
+            {"scope": "account", "currency": "USD", "remaining": 0.0}
+        ],
+        "windows": [
+            {"id": "rolling", "label": "Rolling 5h", "unit": "percent", "limit": 100.0, "used": 0.0, "remaining": 100.0, "window_secs": 18000, "resets_at_unix": now + 4 * 3600 + 59 * 60, "source": "active_api"},
+            {"id": "weekly", "label": "Weekly", "unit": "percent", "limit": 100.0, "used": 1.0, "remaining": 99.0, "window_secs": 604800, "resets_at_unix": now + 3 * 86400 + 21 * 3600, "source": "active_api"},
+            {"id": "monthly", "label": "Monthly", "unit": "percent", "limit": 100.0, "used": 0.0, "remaining": 100.0, "window_secs": 2592000, "resets_at_unix": now + 10 * 86400 + 23 * 3600, "source": "active_api"}
+        ],
+        "meta": {"console_url": "https://opencode.ai/console"}
+    });
+
+    let list = quota_view::quota_list_fields_at(Some(&snap), now);
+    let win_idx = list.find("windows=").expect("windows field in CLI list");
+    let bal_idx = list
+        .find("balance=$0.00 USD")
+        .expect("neutral balance field");
+    assert!(
+        win_idx < bal_idx,
+        "healthy active windows should precede $0.00 fallback wallet in CLI list: {list}"
+    );
+
+    let detail = quota_view::format_quota_detail_lines(
+        "opencode_go-main",
+        Some(&go),
+        Some(&snap),
+        None,
+        now,
+    )
+    .join("\n");
+    assert!(detail.contains("balance: $0.00 USD"), "{detail}");
+    assert!(
+        detail.contains("window rolling (Rolling 5h): remaining=100"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("window weekly (Weekly): remaining=99"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("window monthly (Monthly): remaining=100"),
+        "{detail}"
+    );
+
+    // Auxiliary OpenRouter `free_model_daily_requests` must NOT push `$0.00` behind windows.
+    let openrouter_zero = serde_json::json!({
+        "preset": "openrouter",
+        "captured_at_unix": now - 10,
+        "availability": "reported",
+        "source": "active_api",
+        "balance": {"kind": "reported", "amount": 0.0, "currency": "USD"},
+        "windows": [
+            {"id": "free_model_daily_requests", "unit": "requests", "limit": 1000.0, "remaining": 1000.0, "source": "active_api"}
+        ]
+    });
+    let or_list = quota_view::quota_list_fields_at(Some(&openrouter_zero), now);
+    let or_bal = or_list.find("balance=$0.00 USD").expect("balance in list");
+    let or_win = or_list.find("windows=").expect("windows in list");
+    assert!(or_bal < or_win, "{or_list}");
+}

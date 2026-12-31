@@ -223,11 +223,7 @@ pub(super) fn format_source_label(source: Option<&str>) -> &'static str {
 }
 
 fn format_currency_compact(amount: f64, currency: Option<&str>) -> String {
-    let num = if amount != 0.0 && amount.abs() < 0.01 {
-        format!("{amount:.4}")
-    } else {
-        format!("{amount:.2}")
-    };
+    let num = format_currency_window_amount(amount);
     match currency.map(|c| safe(c).trim().to_string()) {
         Some(ref c) if c == "USD" => format!("${num}"),
         Some(ref c) if c == "CNY" => format!("¥{num}"),
@@ -237,16 +233,21 @@ fn format_currency_compact(amount: f64, currency: Option<&str>) -> String {
 }
 
 fn format_currency_labeled(amount: f64, currency: Option<&str>) -> String {
-    let num = if amount != 0.0 && amount.abs() < 0.01 {
-        format!("{amount:.4}")
-    } else {
-        format!("{amount:.2}")
-    };
+    let num = format_currency_window_amount(amount);
     match currency.map(|c| safe(c).trim().to_string()) {
         Some(ref c) if c == "USD" => format!("${num} USD"),
         Some(ref c) if c == "CNY" => format!("¥{num} CNY"),
         Some(ref c) if !c.is_empty() => format!("{num} {c}"),
         _ => num,
+    }
+}
+
+pub(super) fn format_currency_window_amount(amount: f64) -> String {
+    let normalized = if amount == 0.0 { 0.0 } else { amount };
+    if normalized != 0.0 && normalized.abs() < 0.01 {
+        format!("{normalized:.4}")
+    } else {
+        format!("{normalized:.2}")
     }
 }
 
@@ -327,6 +328,49 @@ pub(super) fn window_pace(window: &Value, now_unix: i64) -> Option<WindowPace> {
     Some(WindowPace::Normal)
 }
 
+fn window_remaining_for_display(window: &Value) -> Option<f64> {
+    window_remaining(window).or_else(|| {
+        (window.get("unit").and_then(Value::as_str) == Some("percent"))
+            .then(|| window_remaining_pct(window))
+            .flatten()
+    })
+}
+
+fn is_passive_window(body: &Value, window: &Value) -> bool {
+    match window.get("source").and_then(Value::as_str) {
+        Some("passive_headers") => true,
+        Some(_) => false,
+        None => body.get("source").and_then(Value::as_str) == Some("passive_headers"),
+    }
+}
+
+/// Whether non-expired active quota windows still have remaining capacity.
+///
+/// Prevents an empty `$0.00` optional pay-as-you-go fallback wallet (such as
+/// OpenCode Go) from triggering a false critical alarm or crowding out healthy
+/// subscription windows.
+fn has_active_window_capacity(body: &Value, now_unix: i64) -> bool {
+    body.get("windows")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|window| {
+            if is_passive_window(body, window)
+                || window.get("id").and_then(Value::as_str) == Some("free_model_daily_requests")
+            {
+                return false;
+            }
+            if window
+                .get("resets_at_unix")
+                .and_then(Value::as_i64)
+                .is_some_and(|resets| resets <= now_unix)
+            {
+                return false;
+            }
+            window_remaining_for_display(window).is_some_and(|remaining| remaining > 0.0)
+        })
+}
+
 fn is_expired_passive_window(window: &Value, now_unix: i64) -> bool {
     window.get("source").and_then(Value::as_str) == Some("passive_headers")
         && window
@@ -361,6 +405,7 @@ pub(super) fn quota_tone_at(value: &Value, now_unix: i64) -> QuotaTone {
             .get("amount")
             .and_then(Value::as_f64)
             .is_some_and(|amount| amount <= 0.0)
+        && !has_active_window_capacity(body, now_unix)
     {
         return QuotaTone::Critical;
     }
@@ -409,27 +454,38 @@ pub(super) fn progress_bar(remaining_pct: f64, width: usize, is_dumb: bool) -> S
     }
 }
 
+fn short_duration_id(window_secs: u64) -> Option<String> {
+    match window_secs {
+        0 => None,
+        18_000 => Some("5h".to_string()),
+        86_400 => Some("1d".to_string()),
+        604_800 => Some("7d".to_string()),
+        2_592_000 => Some("30d".to_string()),
+        secs if secs >= 86_400 && secs.is_multiple_of(86_400) => {
+            Some(format!("{}d", secs / 86_400))
+        }
+        secs if secs >= 3_600 && secs.is_multiple_of(3_600) => Some(format!("{}h", secs / 3_600)),
+        _ => None,
+    }
+}
+
 /// Compact display id for Phase 1 active/passive window IDs (status bar & status panel).
 fn short_window_id(window: &Value) -> String {
     let raw = window.get("id").and_then(Value::as_str).unwrap_or("?");
+    let window_secs = window.get("window_secs").and_then(Value::as_u64);
     match raw {
-        "codex_primary" | "codex_secondary" => {
-            match window.get("window_secs").and_then(Value::as_u64) {
-                Some(18_000) => "5h".to_string(),
-                Some(86_400) => "1d".to_string(),
-                Some(604_800) => "7d".to_string(),
-                Some(secs) if secs >= 86_400 && secs.is_multiple_of(86_400) => {
-                    format!("{}d", secs / 86_400)
-                }
-                Some(secs) if secs >= 3_600 && secs.is_multiple_of(3_600) => {
-                    format!("{}h", secs / 3_600)
-                }
-                _ if raw == "codex_primary" => "primary".to_string(),
-                _ => "secondary".to_string(),
-            }
-        }
+        "rolling" => window_secs
+            .and_then(short_duration_id)
+            .unwrap_or_else(|| "rolling".to_string()),
+        "codex_primary" => window_secs
+            .and_then(short_duration_id)
+            .unwrap_or_else(|| "primary".to_string()),
+        "codex_secondary" => window_secs
+            .and_then(short_duration_id)
+            .unwrap_or_else(|| "secondary".to_string()),
         "anthropic_5h" => "5h".to_string(),
-        "anthropic_7d" => "7d".to_string(),
+        "anthropic_7d" | "weekly" => "7d".to_string(),
+        "monthly" => "30d".to_string(),
         "anthropic_requests" | "requests" => "req".to_string(),
         "anthropic_tokens" | "tokens" => "tok".to_string(),
         "anthropic_input_tokens" => "in-tok".to_string(),
@@ -449,20 +505,28 @@ pub(super) fn quota_summary(value: &Value) -> String {
 pub(super) fn quota_summary_at(value: &Value, now_unix: i64) -> String {
     let body = value.get("quota").unwrap_or(value);
     let mut parts = Vec::new();
+    let suppress_zero_fallback_balance = body
+        .get("meta")
+        .and_then(|meta| meta.get("is_available"))
+        .and_then(Value::as_bool)
+        != Some(false)
+        && has_active_window_capacity(body, now_unix);
     if let Some(balance) = body.get("balance")
         && balance.get("kind").and_then(Value::as_str) == Some("reported")
         && let Some(amount) = balance.get("amount").and_then(Value::as_f64)
     {
-        let currency = balance
-            .get("currency")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        parts.push(match safe(currency).trim() {
-            "USD" => format!("${amount:.2}"),
-            "CNY" => format!("¥{amount:.2}"),
-            "" => format!("{amount:.2}"),
-            currency => format!("{amount:.2} {currency}"),
-        });
+        if amount > 0.0 || !suppress_zero_fallback_balance {
+            let currency = balance
+                .get("currency")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            parts.push(match safe(currency).trim() {
+                "USD" => format!("${amount:.2}"),
+                "CNY" => format!("¥{amount:.2}"),
+                "" => format!("{amount:.2}"),
+                currency => format!("{amount:.2} {currency}"),
+            });
+        }
     } else if let Some(entry) = body
         .get("balances")
         .and_then(Value::as_array)
@@ -471,6 +535,7 @@ pub(super) fn quota_summary_at(value: &Value, now_unix: i64) -> String {
                 .find(|item| item.get("remaining").and_then(Value::as_f64).is_some())
         })
         && let Some(amount) = entry.get("remaining").and_then(Value::as_f64)
+        && (amount > 0.0 || !suppress_zero_fallback_balance)
     {
         let currency = entry.get("currency").and_then(Value::as_str);
         let scope = entry.get("scope").and_then(Value::as_str);
@@ -491,13 +556,13 @@ pub(super) fn quota_summary_at(value: &Value, now_unix: i64) -> String {
         if is_expired_passive_window(window, now_unix) {
             continue;
         }
-        if let Some(remaining) = window_remaining(window) {
+        if let Some(remaining) = window_remaining_for_display(window) {
             let id = short_window_id(window);
             let amount = match window.get("unit").and_then(Value::as_str) {
                 Some("percent") => format!("{remaining:.0}%"),
                 Some("tokens") => format!("{remaining:.0}t"),
                 Some("requests") => format!("{remaining:.0}r"),
-                Some("currency") => format!("{remaining:.2}"),
+                Some("currency") => format_currency_window_amount(remaining),
                 _ => format!("{remaining:.0}"),
             };
             parts.push(format!("{id} {amount}"));
