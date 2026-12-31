@@ -536,7 +536,7 @@ mechanism and have a bounded, revocable execution lifetime.
 - **THEN** I can see which work it evaluated, inspect the result and revisit the definition without installing a special control
 
 ### Requirement: Reprogrammable commands share a bounded execution contract
-Alan SHALL support offline JavaScript and typed Rust commands over explicit
+Alan SHALL support offline TypeScript and typed Rust commands over explicit
 values, preserve existing command revisions and keep adoption under user
 control. Authoring SHALL use existing grants and require no manually
 provisioned build session.
@@ -558,7 +558,7 @@ provisioned build session.
 ### Requirement: Authors can test a command against its real contract
 Alan SHALL expose actual input and result contracts, including unavailable
 facts. It SHALL support factoring a simple bounded batch through a named
-JavaScript or typed Rust function and identify the failing definition and
+TypeScript or typed Rust function and identify the failing definition and
 example on a failed check without including private values in diagnostics.
 
 #### Scenario: Test a helper on a batch
@@ -575,7 +575,7 @@ example on a failed check without including private values in diagnostics.
 - **THEN** it matches the projected data and describes missing evidence and the expected result
 
 ### Requirement: Authors can reuse ordinary source without acquiring authority
-Alan SHALL let authors check a pure JavaScript computation from Code Mode
+Alan SHALL let authors check a pure TypeScript computation from Code Mode
 as a reusable command over explicit values and compare ordinary source
 against a retained legacy rule before adopting a change.
 
@@ -593,3 +593,18 @@ against a retained legacy rule before adopting a change.
 - **WHEN** a source file cannot be resolved for a named definition
 - **THEN** the author sees the safe failure reason and, when available, the definition and module
 - **AND** the error hides unsafe labels, private paths and raw host diagnostics
+
+### Requirement: Transition script commands as a complete library
+
+The desktop SHALL preserve original data and publish the TypeScript
+library only when every retained program, binding and historical
+snapshot has been verified. New script definitions SHALL be TypeScript.
+
+#### Scenario: An old pin cannot migrate
+- **WHEN** the active source checks but one retained pin or undo entry fails
+- **THEN** the original file remains unchanged and the whole transition stops
+
+#### Scenario: Finish once
+- **WHEN** every retained entry verifies and the source remains current
+- **THEN** a single publication preserves the original and all relationships
+- **AND** reopening and undo use the migrated definitions without executing old script source
