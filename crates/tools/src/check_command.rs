@@ -14,13 +14,13 @@ impl Tool for CheckCommand {
         "check_command"
     }
     fn description(&self) -> &str {
-        "Test a reusable Alan command on explicit input. Start with op discover. Use this for a new or modified command, not one-off inspection. op build checks examples, automatically compiles typed Rust when present and returns a portable proposal. No installation. Try a counterexample. Program can be a JSON object or a JSON file path. A definition body can use {file:'name.js'} or {file:'name.rs'} in your current grant. Optional modules maps aliases to independent programs."
+        "Use this tool to create, change and verify reusable Alan commands. Start with {op: discover} to get the program format. Then supply op build, program and input. Pass input directly, e.g. a list as an array, with no wrapper. Include an example for each definition. Use this for a new or modified command, not one-off inspection. op build checks examples, automatically compiles typed Rust when present and returns a portable proposal. No installation. Try a counterexample. Program can be a JSON object or a JSON file path. A definition body can use {file:'name.js'} or {file:'name.rs'} in your current grant. Optional modules maps aliases to independent programs. For a review request return the tested proposal alone as raw JSON without code fences."
     }
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","required":["op"],"additionalProperties":false,"properties":{
             "op":{"type":"string","enum":["discover","build"]},
-            "program":{"description":"Complete program object or path to its JSON file"},
-            "input":{"description":"One explicit input value"},
+            "program":{"description":"For build only. Program with definitions, run and examples, or project path to its JSON file","anyOf":[{"type":"object"},{"type":"string"}]},
+            "input":{"description":"For build only. The value itself. For list pass [1,2], for int pass 3. Only record takes an object.","anyOf":[{"type":"array","items":{}},{"type":"integer"},{"type":"boolean"},{"type":"string"},{"type":"object"}]},
             "modules":{"type":"object","description":"Optional named imports. Each value is a program object or path."}
         }})
     }
@@ -33,7 +33,9 @@ impl Tool for CheckCommand {
     fn execute(&self, mut args: Value, ctx: &ToolContext) -> ToolResult {
         let ctx = ctx.clone();
         Box::pin(async move {
-            if args == json!({"op":"discover"}) {
+            // Discovery is inert. Some clients supply optional build fields
+            // even when reading the manual. Never open those files here.
+            if args["op"] == "discover" {
                 let mut reply = methods(br#"{"op":"discover"}"#);
                 reply["requests"] = json!(["discover", "build(program,input,modules?)"]);
                 reply["files"] = json!(
@@ -92,6 +94,10 @@ impl Tool for CheckCommand {
             if reply.get("error_code").is_some() {
                 bail!("{reply}");
             }
+            let mut reply = reply;
+            reply["review"] = json!(
+                "After testing a different input, return only the exact proposal object as raw JSON. No Markdown, no envelope, no extra examples unless you check the changed program again."
+            );
             Ok(reply)
         })
     }

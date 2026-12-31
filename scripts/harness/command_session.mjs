@@ -40,7 +40,7 @@ const compose = {
   },
 };
 const actions = [
-  ["check_command", { op: "discover" }],
+  ["check_command", { op: "discover", program: "../unavailable", input: {} }],
   ["check_command", { op: "build", program: "../other/private.json", input: 2 }],
   ["write_file", { path: "a.rs", content: "fn apply(n:i64)->i64{n+1}" }],
   ["write_file", { path: "b.js", content: "x => x+2" }],
@@ -127,14 +127,8 @@ if (import.meta.main) {
   const [alan, gui] = cli([], [], 2)._;
   const trial = await author(alan, "Try these two independent commands and return the comparison.");
   const r = trial.receipts;
-  console.log(
-    trial.names,
-    trial.actions,
-    r.map((x) => x?.result ?? x?.error_code ?? String(x?.message ?? x).slice(0, 100)),
-  );
-  assert(
-    trial.names.includes("check_command") && trial.names.includes("codemode") && trial.names.includes("bash"),
-  );
+  assert.equal(r[0].effect, "pure");
+  assert(["check_command", "codemode", "bash"].every((name) => trial.names.includes(name)));
   assert.equal(r[1].success, false);
   assert.match(r[1].error, /outside the current project/);
   assert.equal(r[4].success, false);
