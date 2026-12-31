@@ -8,5 +8,5 @@
 
 ## 2. Verify
 
-- [ ] 2.1 Review each diff and replay held-out cases on fresh builds.
-- [ ] 2.2 Run repository checks and capture evidence separately from adoption.
+- [x] 2.1 Review each diff and replay held-out cases on fresh builds.
+- [x] 2.2 Run repository checks and capture evidence separately from adoption.
