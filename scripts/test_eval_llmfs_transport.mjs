@@ -760,3 +760,38 @@ test('serve() + Observer.drain() preserves non-transient /mnt/llm account errors
     }
   });
 });
+
+test('eval CLI entrypoints run main() when invoked via file or parent-directory symlinks and format caught main() errors without ReferenceError', (t) => {
+  const dir = makeTempDir(t, 'alan-eval-symlink-');
+  const repoLink = path.join(dir, 'repo-link');
+  fs.symlinkSync(REPO_ROOT, repoLink);
+
+  for (const [scriptName, usageNeedle] of [
+    ['run-local-daily-eval.mjs', 'Usage: node scripts/run-local-daily-eval.mjs'],
+    ['run-eval-scorecard.mjs', 'Usage:'],
+    ['eval-live-adapter.mjs', 'Usage: node scripts/eval-live-adapter.mjs'],
+  ]) {
+    const directLink = path.join(dir, `direct-${scriptName}`);
+    fs.symlinkSync(path.join(REPO_ROOT, 'scripts', scriptName), directLink);
+    for (const [mode, target] of [
+      ['file-symlink', directLink],
+      ['dir-symlink', path.join(repoLink, 'scripts', scriptName)],
+    ]) {
+      const res = spawnSync(process.execPath, [target, '--help'], { encoding: 'utf8', env: CLEAN_ENV });
+      assert.equal(res.status, 0, `${scriptName} (${mode}): ${res.stderr}`);
+      assert.ok(res.stdout.includes(usageNeedle), `${scriptName} (${mode}) must invoke main() and print usage, got: ${JSON.stringify(res.stdout)}`);
+    }
+  }
+
+  // Caught runner error in eval-live-adapter.mjs main() must emit structured JSON payload and set exitCode=1 (no ReferenceError).
+  const adapterRes = spawnSync(
+    process.execPath,
+    [path.join(repoLink, 'scripts', 'eval-live-adapter.mjs'), '--task-id', 'j1-rust-slice-tokens', '--journey', 'J1', '--binary', path.join(dir, 'missing-alan'), '--candidate-sha', SHA_A],
+    { encoding: 'utf8', env: { ...CLEAN_ENV, ALAN_EVAL_ACCOUNT: 'chatgpt-main', ALAN_EVAL_REMAINING_BUDGET_USD: '5' } },
+  );
+  assert.equal(adapterRes.status, 1, adapterRes.stderr);
+  assert.doesNotMatch(adapterRes.stderr, /ReferenceError/);
+  const parsed = JSON.parse(adapterRes.stdout.trim());
+  assert.equal(parsed.status, 'fail');
+  assert.ok(typeof parsed.failure_reason === 'string' && parsed.failure_reason.length > 0);
+});

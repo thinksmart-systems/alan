@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ROOT, scoped, temp, mkdir, write, read, run as runCmd, token, sleep, now } from './harness/common.mjs';
 import { Lab } from './harness/delivery_lab.mjs';
 import { configure, controller, cargoPath } from './harness/joint_recovery.mjs';
@@ -1883,43 +1883,23 @@ async function runRepeatedFixtureTask({ taskId, journey, plan, binaryPath, provi
 
 async function main() {
   const { values } = parseArgs({
-    options: {
-      'task-id': { type: 'string' },
-      journey: { type: 'string' },
-      binary: { type: 'string' },
-      'candidate-sha': { type: 'string' },
-      attempt: { type: 'string', default: '1' },
-      help: { type: 'boolean', default: false },
-    },
+    options: { 'task-id': { type: 'string' }, journey: { type: 'string' }, binary: { type: 'string' }, 'candidate-sha': { type: 'string' }, attempt: { type: 'string', default: '1' }, help: { type: 'boolean', default: false } },
   });
-
   if (values.help) {
-    console.log(
-      'Usage: node scripts/eval-live-adapter.mjs --task-id <id> --journey <J1..J6> --binary <path> --candidate-sha <sha> [--attempt <n>]',
-    );
+    console.log('Usage: node scripts/eval-live-adapter.mjs --task-id <id> --journey <J1..J6> --binary <path> --candidate-sha <sha> [--attempt <n>]');
     return;
   }
-
   const taskId = values['task-id'] || process.env.ALAN_EVAL_TASK_ID;
   const journey = values.journey || process.env.ALAN_EVAL_JOURNEY;
   const binaryPath = values.binary || process.env.ALAN_EVAL_BINARY;
   const remainingBudgetUsd = Number(process.env.ALAN_EVAL_REMAINING_BUDGET_USD ?? '0');
-
-  if (!taskId || !journey || !binaryPath) {
-    throw new Error('eval-live-adapter requires --task-id, --journey, and --binary');
-  }
-  if (!Number.isFinite(remainingBudgetUsd) || remainingBudgetUsd <= 0) {
-    throw new Error(`Invalid ALAN_EVAL_REMAINING_BUDGET_USD: '${process.env.ALAN_EVAL_REMAINING_BUDGET_USD}'`);
-  }
+  if (!taskId || !journey || !binaryPath) throw new Error('eval-live-adapter requires --task-id, --journey, and --binary');
+  if (!Number.isFinite(remainingBudgetUsd) || remainingBudgetUsd <= 0) throw new Error(`Invalid ALAN_EVAL_REMAINING_BUDGET_USD: '${process.env.ALAN_EVAL_REMAINING_BUDGET_USD}'`);
 
   const plan = resolveAdapterPlan(taskId);
   const provider = resolveProviderConfig(process.env);
   const started = performance.now();
-  const meterRef = {
-    observers: [],
-    spendTracker: new SpendTracker(provider.pricing, remainingBudgetUsd),
-  };
-
+  const meterRef = { observers: [], spendTracker: new SpendTracker(provider.pricing, remainingBudgetUsd) };
   const modeRunners = { delivery_trial: runDeliveryTrialTask, concurrent_delivery: runConcurrentDeliveryTask, confinement_probe: runConfinementProbeTask, blind_review: runBlindReviewTask, repeated_fixture: runRepeatedFixtureTask };
   const runCtx = { taskId, journey, plan, binaryPath: path.resolve(binaryPath), provider, remainingBudgetUsd, appBundle: process.env.ALAN_EVAL_APP_BUNDLE?.trim() || null, meterRef };
 
@@ -1927,11 +1907,15 @@ async function main() {
     const result = await (modeRunners[plan.mode] ?? runRepeatedFixtureTask)(runCtx);
     process.stdout.write(JSON.stringify(result) + '\n');
   } catch (err) {
-    process.stdout.write(JSON.stringify(formatAdapterErrorPayload(err, meterRef.observers, performance.now() - started, meterRef.spendTracker)) + '\n');
+    const payload = formatAdapterErrorPayload(err, meterRef.observers, performance.now() - started, meterRef.spendTracker);
+    process.stdout.write(JSON.stringify(payload) + '\n');
     if (payload.status !== 'transient_error') process.exitCode = 1;
   }
 }
 
-if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
-  await main();
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try { return pathToFileURL(fs.realpathSync(process.argv[1])).href === pathToFileURL(fs.realpathSync(fileURLToPath(import.meta.url))).href; }
+  catch { return pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url; }
 }
+if (isMainModule()) await main();
