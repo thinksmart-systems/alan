@@ -17,8 +17,8 @@ pub use format::{
 };
 
 use format::{
-    format_money, human_window_label, opt_f64, source_display_label, title_case_plan,
-    unwrap_quota_body, window_remaining,
+    format_money, has_active_window_capacity, human_window_label, opt_f64, source_display_label,
+    title_case_plan, unwrap_quota_body, window_remaining,
 };
 use serde_json::Value;
 
@@ -215,7 +215,11 @@ impl QuotaCardModel {
             .and_then(validate_https_console_url)
             .or_else(|| fallback_console_url.and_then(validate_https_console_url));
 
-        let balances = body.map(build_balance_rows).unwrap_or_default();
+        let suppress_zero_balance_alert =
+            body.is_some_and(|b| has_active_window_capacity(b, now_unix));
+        let balances = body
+            .map(|b| build_balance_rows(b, suppress_zero_balance_alert))
+            .unwrap_or_default();
         let windows = body
             .map(|b| build_window_rows(b, now_unix))
             .unwrap_or_default();
@@ -278,7 +282,7 @@ impl QuotaCardModel {
     }
 }
 
-fn build_balance_rows(body: &Value) -> Vec<BalanceRow> {
+fn build_balance_rows(body: &Value, suppress_zero_account_alert: bool) -> Vec<BalanceRow> {
     let mut rows = Vec::new();
     let items = body
         .get("balances")
@@ -361,7 +365,7 @@ fn build_balance_rows(body: &Value) -> Vec<BalanceRow> {
         {
             details.push(format!("Resets {period}"));
         }
-        let tone = balance_tone(rem, lim);
+        let tone = balance_tone(rem, lim, suppress_zero_account_alert && scope == "account");
         rows.push(BalanceRow {
             label,
             primary_value,
@@ -380,19 +384,27 @@ fn build_balance_rows(body: &Value) -> Vec<BalanceRow> {
             label: "Account balance".into(),
             primary_value: format!("{} left", format_money(amount, cur, false)),
             detail: None,
-            tone: balance_tone(Some(amount), None),
+            tone: balance_tone(Some(amount), None, suppress_zero_account_alert),
         });
     }
 
     rows
 }
 
-fn balance_tone(remaining: Option<f64>, limit: Option<f64>) -> QuotaTone {
+fn balance_tone(
+    remaining: Option<f64>,
+    limit: Option<f64>,
+    suppress_zero_alert: bool,
+) -> QuotaTone {
     let Some(rem) = remaining else {
         return QuotaTone::Neutral;
     };
     if rem <= 0.0 {
-        return QuotaTone::Alert;
+        return if suppress_zero_alert {
+            QuotaTone::Neutral
+        } else {
+            QuotaTone::Alert
+        };
     }
     if let Some(lim) = limit.filter(|&l| l > 0.0) {
         let pct = rem / lim;
@@ -464,6 +476,7 @@ fn build_window_rows(body: &Value, now_unix: i64) -> Vec<WindowRow> {
         let remaining_label = match (unit, remaining, limit) {
             ("percent", Some(r), _) => format!("{:.0}% left", r.clamp(0.0, 100.0)),
             ("currency", Some(r), _) => format!("{} left", format_money(r, "USD", false)),
+            ("currency", None, Some(l)) => format!("{} limit", format_money(l, "USD", false)),
             ("tokens", Some(r), _) => {
                 format!("{} tok left", format_compact_tokens(r.max(0.0) as u64))
             }
@@ -896,9 +909,13 @@ pub(crate) fn select_compact_windows(windows: &[WindowRow], limit: usize) -> Vec
         b.tone
             .cmp(&a.tone)
             .then_with(|| {
-                let rem_a = a.remaining_pct.unwrap_or(f32::INFINITY);
-                let rem_b = b.remaining_pct.unwrap_or(f32::INFINITY);
-                rem_a.total_cmp(&rem_b)
+                if a.tone != QuotaTone::Neutral {
+                    let rem_a = a.remaining_pct.unwrap_or(f32::INFINITY);
+                    let rem_b = b.remaining_pct.unwrap_or(f32::INFINITY);
+                    rem_a.total_cmp(&rem_b)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
             })
             .then_with(|| idx_a.cmp(idx_b))
     });

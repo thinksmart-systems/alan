@@ -644,3 +644,256 @@ fn expanded_account_detail_scrolls_to_reveal_trailing_rows_on_short_terminals() 
         "scrolling back up must return to top:\n{top_again}"
     );
 }
+
+#[test]
+fn opencode_go_zero_fallback_wallet_stays_neutral_and_leads_with_windows() {
+    let now = 1_767_080_000;
+    let opencode_go = json!({
+        "preset": "opencode_go",
+        "captured_at_unix": now - 15,
+        "availability": "reported",
+        "source": "active_api",
+        "balance": {"kind": "reported", "amount": 0.0, "currency": "USD"},
+        "balances": [
+            {"scope": "account", "currency": "USD", "remaining": 0.0}
+        ],
+        "windows": [
+            {
+                "id": "rolling",
+                "label": "Rolling 5h",
+                "unit": "percent",
+                "limit": 100.0,
+                "used": 0.0,
+                "remaining": 100.0,
+                "window_secs": 18000,
+                "resets_at_unix": now + 4 * 3_600 + 59 * 60,
+                "source": "active_api"
+            },
+            {
+                "id": "weekly",
+                "label": "Weekly",
+                "unit": "percent",
+                "limit": 100.0,
+                "used": 1.0,
+                "remaining": 99.0,
+                "window_secs": 604800,
+                "resets_at_unix": now + 3 * 86_400 + 21 * 3_600,
+                "source": "active_api"
+            },
+            {
+                "id": "monthly",
+                "label": "Monthly",
+                "unit": "percent",
+                "limit": 100.0,
+                "used": 0.0,
+                "remaining": 100.0,
+                "window_secs": 2592000,
+                "resets_at_unix": now + 10 * 86_400 + 23 * 3_600,
+                "source": "active_api"
+            }
+        ],
+        "meta": {"console_url": "https://opencode.ai/console"}
+    });
+
+    // Healthy subscription windows keep tone Neutral and lead compact summaries (no leading $0.00).
+    assert_eq!(
+        super::quota_tone_at(&opencode_go, now),
+        super::QuotaTone::Neutral
+    );
+    assert_eq!(
+        super::quota_summary_at(&opencode_go, now),
+        "quota 5h 100% / 7d 99% / 30d 100%"
+    );
+
+    let account = super::RoutingAccount {
+        id: "opencode_go-main".into(),
+        provider: "opencode_go".into(),
+        model: Some("kimi-k2.5".into()),
+        quota: Some(opencode_go.clone()),
+        cooldown: Some(json!({"active": false})),
+        ..Default::default()
+    };
+    let list_label = super::super::quota_view::account_list_quota_label(&account, now);
+    assert!(
+        list_label.starts_with("quota 5h 100% / 7d 99% / 30d 100%"),
+        "list summary must lead with active windows: {list_label}"
+    );
+    assert!(list_label.contains("resets in 4h 59m"), "{list_label}");
+    assert!(
+        !list_label.contains("$0.00"),
+        "list summary must omit empty fallback wallet: {list_label}"
+    );
+
+    // Detail views keep showing $0.00 USD neutrally alongside the windows.
+    let detail = super::super::quota_view::account_detail_lines(&account, now, false).join("\n");
+    assert!(detail.contains("Balance (account)  $0.00 USD"), "{detail}");
+    assert!(detail.contains("rolling (Rolling 5h)"), "{detail}");
+    assert!(detail.contains("100% left"), "{detail}");
+    assert!(detail.contains("99% left"), "{detail}");
+
+    let mut snap = routing("opencode_go-main");
+    snap.quota = Some(super::quota_summary_at(&opencode_go, now));
+    snap.quota_tone = super::quota_tone_at(&opencode_go, now);
+    snap.quota_raw = Some(opencode_go.clone());
+    let panel_rows = super::super::quota_view::status_panel_quota_rows(&snap, now, false);
+    assert!(
+        panel_rows
+            .iter()
+            .any(|(k, v)| k == "balances" && v.contains("$0.00 USD")),
+        "{panel_rows:?}"
+    );
+    assert!(
+        panel_rows
+            .iter()
+            .any(|(k, v)| k == "windows" && v.contains("5h 100% (resets in 4h 59m)")),
+        "{panel_rows:?}"
+    );
+
+    // Balance-only $0.00 account (no active windows) STILL triggers Critical and displays $0.00.
+    let balance_only_zero = json!({
+        "availability": "reported",
+        "source": "active_api",
+        "balance": {"kind": "reported", "amount": 0.0, "currency": "USD"},
+        "windows": []
+    });
+    assert_eq!(
+        super::quota_tone_at(&balance_only_zero, now),
+        super::QuotaTone::Critical
+    );
+    assert_eq!(
+        super::quota_summary_at(&balance_only_zero, now),
+        "quota $0.00"
+    );
+
+    // Passive-header-only windows do NOT suppress Critical on a $0.00 balance.
+    let zero_with_passive = json!({
+        "availability": "reported",
+        "balance": {"kind": "reported", "amount": 0.0, "currency": "USD"},
+        "windows": [{
+            "id": "requests",
+            "unit": "requests",
+            "limit": 100.0,
+            "remaining": 90.0,
+            "resets_at_unix": now + 60,
+            "source": "passive_headers"
+        }]
+    });
+    assert_eq!(
+        super::quota_tone_at(&zero_with_passive, now),
+        super::QuotaTone::Critical
+    );
+    assert!(
+        super::quota_summary_at(&zero_with_passive, now).contains("$0.00"),
+        "passive headers must not hide $0.00 balance"
+    );
+
+    // Explicit meta.is_available == false STILL triggers Critical and keeps $0.00 visible.
+    let mut unavailable = opencode_go.clone();
+    unavailable["meta"]["is_available"] = json!(false);
+    assert_eq!(
+        super::quota_tone_at(&unavailable, now),
+        super::QuotaTone::Critical
+    );
+    assert!(
+        super::quota_summary_at(&unavailable, now).starts_with("quota $0.00"),
+        "unavailable account must not hide $0.00"
+    );
+
+    // Low active window on $0.00 fallback wallet still raises Warn / Critical properly.
+    let mut low_window = opencode_go.clone();
+    low_window["windows"][0]["used"] = json!(85.0);
+    low_window["windows"][0]["remaining"] = json!(15.0);
+    assert_eq!(
+        super::quota_tone_at(&low_window, now),
+        super::QuotaTone::Warn
+    );
+    let mut crit_window = opencode_go;
+    crit_window["windows"][0]["used"] = json!(95.0);
+    crit_window["windows"][0]["remaining"] = json!(5.0);
+    assert_eq!(
+        super::quota_tone_at(&crit_window, now),
+        super::QuotaTone::Critical
+    );
+
+    // Auxiliary OpenRouter `free_model_daily_requests` must NOT mask a depleted $0.00 balance.
+    let openrouter_zero = json!({
+        "preset": "openrouter",
+        "captured_at_unix": now - 10,
+        "availability": "reported",
+        "source": "active_api",
+        "balance": {"kind": "reported", "amount": 0.0, "currency": "USD"},
+        "windows": [
+            {"id": "free_model_daily_requests", "unit": "requests", "limit": 1000.0, "remaining": 1000.0, "source": "active_api"}
+        ]
+    });
+    assert_eq!(
+        super::quota_tone_at(&openrouter_zero, now),
+        super::QuotaTone::Critical
+    );
+    assert!(
+        super::quota_summary_at(&openrouter_zero, now).starts_with("quota $0.00"),
+        "{}",
+        super::quota_summary_at(&openrouter_zero, now)
+    );
+}
+
+#[test]
+fn commandcode_currency_windows_format_to_two_decimals_in_tui() {
+    let now = 1_767_080_000;
+    let resets_7d = now + 12 * 3_600 + 12 * 60;
+    let commandcode = json!({
+        "preset": "commandcode",
+        "captured_at_unix": now - 20,
+        "availability": "reported",
+        "source": "active_api",
+        "balance": {"kind": "reported", "amount": 62.74, "currency": "USD"},
+        "balances": [
+            {"scope": "account", "currency": "USD", "remaining": 62.74, "granted": 0.0, "topped_up": 0.0}
+        ],
+        "windows": [
+            {"id": "5h", "unit": "currency", "limit": 14.0, "used": 0.0, "remaining": 14.0, "source": "active_api"},
+            {
+                "id": "7d",
+                "unit": "currency",
+                "limit": 35.0,
+                "used": 7.2586825542,
+                "remaining": 27.7413174458,
+                "resets_at_unix": resets_7d,
+                "source": "active_api"
+            }
+        ],
+        "meta": {"console_url": "https://commandcode.ai/billing"}
+    });
+
+    assert_eq!(
+        super::quota_summary_at(&commandcode, now),
+        "quota $62.74 / 5h 14.00 / 7d 27.74"
+    );
+
+    let account = super::RoutingAccount {
+        id: "commandcode-main".into(),
+        provider: "commandcode".into(),
+        model: Some("claude-sonnet-4".into()),
+        quota: Some(commandcode.clone()),
+        cooldown: Some(json!({"active": false})),
+        ..Default::default()
+    };
+    let detail = super::super::quota_view::account_detail_lines(&account, now, false).join("\n");
+    assert!(detail.contains("14.00/14.00 currency"), "{detail}");
+    assert!(detail.contains("27.74/35.00 currency"), "{detail}");
+    assert!(
+        !detail.contains("27.7413") && !detail.contains("28/35"),
+        "currency window must format cleanly to 2 decimals:\n{detail}"
+    );
+
+    let mut snap = routing("commandcode-main");
+    snap.quota = Some(super::quota_summary_at(&commandcode, now));
+    snap.quota_raw = Some(commandcode);
+    let panel_rows = super::super::quota_view::status_panel_quota_rows(&snap, now, false);
+    assert!(
+        panel_rows
+            .iter()
+            .any(|(k, v)| k == "windows" && v.contains("5h $14.00") && v.contains("7d $27.74")),
+        "{panel_rows:?}"
+    );
+}

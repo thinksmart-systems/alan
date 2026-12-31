@@ -429,11 +429,7 @@ pub(crate) fn format_source_label(source: Option<&str>) -> &'static str {
 }
 
 pub(crate) fn format_currency_amount(amount: f64, currency: Option<&str>) -> String {
-    let formatted = if amount != 0.0 && amount.abs() < 0.01 {
-        amount.to_string()
-    } else {
-        format!("{amount:.2}")
-    };
+    let formatted = format_window_number(amount, Some("currency"));
     match currency.map(str::trim).filter(|c| !c.is_empty()) {
         Some("USD") => format!("${formatted} USD"),
         Some("CNY") => format!("¥{formatted} CNY"),
@@ -479,16 +475,28 @@ pub(super) fn quota_windows_at(snapshot: &Value, now_unix: i64) -> impl Iterator
 }
 
 pub(super) fn remaining_quota(window: &Value) -> String {
+    let unit = window.get("unit").and_then(Value::as_str);
     window
         .get("remaining")
         .and_then(Value::as_f64)
-        .map(format_number_clean)
+        .map(|value| format_window_number(value, unit))
         .or_else(|| {
             let limit = window.get("limit")?.as_f64()?;
             let used = window.get("used")?.as_f64()?;
-            Some(format_number_clean((limit - used).max(0.0)))
+            Some(format_window_number((limit - used).max(0.0), unit))
         })
         .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn format_window_number(value: f64, unit: Option<&str>) -> String {
+    let normalized = if value == 0.0 { 0.0 } else { value };
+    if unit == Some("currency") {
+        if normalized != 0.0 && normalized.abs() < 0.01 {
+            return normalized.to_string();
+        }
+        return format!("{normalized:.2}");
+    }
+    format_number_clean(normalized)
 }
 
 fn format_number_clean(value: f64) -> String {
@@ -497,6 +505,58 @@ fn format_number_clean(value: f64) -> String {
     } else {
         value.to_string()
     }
+}
+
+fn is_passive_window(snapshot: &Value, window: &Value) -> bool {
+    match window.get("source").and_then(Value::as_str) {
+        Some("passive_headers") => true,
+        Some(_) => false,
+        None => snapshot.get("source").and_then(Value::as_str) == Some("passive_headers"),
+    }
+}
+
+fn has_active_window_capacity(snapshot: &Value, now_unix: i64) -> bool {
+    snapshot
+        .get("windows")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|window| {
+            let expired = window
+                .get("resets_at_unix")
+                .and_then(Value::as_i64)
+                .is_some_and(|resets| resets <= now_unix);
+            if is_passive_window(snapshot, window)
+                || window.get("id").and_then(Value::as_str) == Some("free_model_daily_requests")
+                || expired
+            {
+                return false;
+            }
+            let remaining = window
+                .get("remaining")
+                .and_then(Value::as_f64)
+                .or_else(|| {
+                    let limit = window.get("limit").and_then(Value::as_f64)?;
+                    let used = window.get("used").and_then(Value::as_f64)?;
+                    Some((limit - used).max(0.0))
+                })
+                .or_else(|| {
+                    (window.get("unit").and_then(Value::as_str) == Some("percent"))
+                        .then(|| window.get("used").and_then(Value::as_f64))
+                        .flatten()
+                        .map(|used| (100.0 - used).max(0.0))
+                });
+            remaining.is_some_and(|rem| rem.is_finite() && rem > 0.0)
+        })
+}
+
+fn reported_balance_is_non_positive(snapshot: &Value) -> bool {
+    snapshot
+        .get("balance")
+        .filter(|b| b.get("kind").and_then(Value::as_str) == Some("reported"))
+        .and_then(|b| b.get("amount"))
+        .and_then(Value::as_f64)
+        .is_some_and(|amount| amount <= 0.0)
 }
 
 pub(super) fn quota_balance(snapshot: &Value) -> Option<String> {
@@ -600,15 +660,15 @@ pub(super) fn quota_list_fields_at(snapshot: Option<&Value>, now_unix: i64) -> S
         {
             fields.push(format!("plan={plan}"));
         }
-        if let Some(balance) = quota_balance(snapshot) {
+        let balance_field = quota_balance(snapshot).map(|balance| {
             if balance == "unknown"
                 && let Some((scope, amount)) = first_breakdown_balance(snapshot)
             {
-                fields.push(format!("balance({scope})={amount}"));
+                format!("balance({scope})={amount}")
             } else {
-                fields.push(format!("balance={balance}"));
+                format!("balance={balance}")
             }
-        }
+        });
         let windows = quota_windows_at(snapshot, now_unix)
             .map(|window| {
                 let id = window.get("id").and_then(Value::as_str).unwrap_or("?");
@@ -623,8 +683,27 @@ pub(super) fn quota_list_fields_at(snapshot: Option<&Value>, now_unix: i64) -> S
                 entry
             })
             .collect::<Vec<_>>();
-        if !windows.is_empty() {
-            fields.push(format!("windows={}", windows.join(", ")));
+        let prefer_windows_first = reported_balance_is_non_positive(snapshot)
+            && snapshot
+                .get("meta")
+                .and_then(|meta| meta.get("is_available"))
+                .and_then(Value::as_bool)
+                != Some(false)
+            && has_active_window_capacity(snapshot, now_unix);
+        if prefer_windows_first {
+            if !windows.is_empty() {
+                fields.push(format!("windows={}", windows.join(", ")));
+            }
+            if let Some(balance_field) = balance_field {
+                fields.push(balance_field);
+            }
+        } else {
+            if let Some(balance_field) = balance_field {
+                fields.push(balance_field);
+            }
+            if !windows.is_empty() {
+                fields.push(format!("windows={}", windows.join(", ")));
+            }
         }
         if let Some(spend) = format_spend_compact(snapshot) {
             fields.push(format!("spend={spend}"));
@@ -733,10 +812,10 @@ pub(super) fn format_quota_detail_lines(
         };
         let mut details = vec![format!("remaining={remaining}")];
         if let Some(used) = window.get("used").and_then(Value::as_f64) {
-            details.push(format!("used={}", format_number_clean(used)));
+            details.push(format!("used={}", format_window_number(used, Some(unit))));
         }
         if let Some(limit) = window.get("limit").and_then(Value::as_f64) {
-            details.push(format!("limit={}", format_number_clean(limit)));
+            details.push(format!("limit={}", format_window_number(limit, Some(unit))));
         }
         details.push(format!("unit={unit}"));
         details.push(format!("reset={reset}"));

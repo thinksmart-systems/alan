@@ -175,6 +175,7 @@ pub fn format_quota_brief(quota: &Value, now_unix: i64) -> Option<String> {
 
     let mut parts = Vec::new();
     let mut has_upstream_metric = false;
+    let active_windows_have_capacity = has_active_window_capacity(body, now_unix);
 
     let balance_items = body
         .get("balances")
@@ -195,29 +196,38 @@ pub fn format_quota_brief(quota: &Value, now_unix: i64) -> Option<String> {
     }
 
     if distinct_currencies.len() > 1 {
-        for b in &account_balances {
-            if let Some(rem) = opt_f64(b, "remaining") {
-                let cur = b.get("currency").and_then(Value::as_str).unwrap_or("");
-                parts.push(format_money(rem, cur, true));
-                has_upstream_metric = true;
+        let any_positive = account_balances
+            .iter()
+            .any(|b| opt_f64(b, "remaining").is_some_and(|r| r > 0.0));
+        if any_positive || !active_windows_have_capacity {
+            for b in &account_balances {
+                if let Some(rem) = opt_f64(b, "remaining") {
+                    let cur = b.get("currency").and_then(Value::as_str).unwrap_or("");
+                    parts.push(format_money(rem, cur, true));
+                    has_upstream_metric = true;
+                }
             }
         }
     } else if let Some(bal) = body.get("balance")
         && bal.get("kind").and_then(Value::as_str) == Some("reported")
         && let Some(amount) = opt_f64(bal, "amount")
     {
-        let cur = bal.get("currency").and_then(Value::as_str).unwrap_or("");
-        parts.push(format!("{} left", format_money(amount, cur, false)));
-        has_upstream_metric = true;
+        if amount > 0.0 || !active_windows_have_capacity {
+            let cur = bal.get("currency").and_then(Value::as_str).unwrap_or("");
+            parts.push(format!("{} left", format_money(amount, cur, false)));
+            has_upstream_metric = true;
+        }
     } else if let Some(first_acc) = account_balances.first()
         && let Some(rem) = opt_f64(first_acc, "remaining")
     {
-        let cur = first_acc
-            .get("currency")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        parts.push(format!("{} left", format_money(rem, cur, false)));
-        has_upstream_metric = true;
+        if rem > 0.0 || !active_windows_have_capacity {
+            let cur = first_acc
+                .get("currency")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            parts.push(format!("{} left", format_money(rem, cur, false)));
+            has_upstream_metric = true;
+        }
     } else if let Some(key_bal) = balance_items
         .iter()
         .find(|b| b.get("scope").and_then(Value::as_str) == Some("api_key"))
@@ -270,7 +280,13 @@ pub fn format_quota_brief(quota: &Value, now_unix: i64) -> Option<String> {
     if candidate_windows.len() > 2 {
         candidate_windows.sort_by(|a, b| {
             b.1.cmp(&a.1)
-                .then_with(|| a.2.total_cmp(&b.2))
+                .then_with(|| {
+                    if a.1 > 0 {
+                        a.2.total_cmp(&b.2)
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
                 .then_with(|| a.0.cmp(&b.0))
         });
         candidate_windows.truncate(2);
@@ -551,6 +567,45 @@ pub(super) fn human_window_label(window: &Value) -> String {
         "free_model_daily_requests" => "Free model daily requests".into(),
         _ => human_reason(id),
     }
+}
+
+/// True when the snapshot has at least one non-expired active subscription
+/// window (`source != "passive_headers"`, excluding auxiliary OpenRouter
+/// `free_model_daily_requests`) with remaining capacity `> 0.0`, and upstream
+/// has not marked `meta.is_available == Some(false)`.
+pub(super) fn has_active_window_capacity(body: &Value, now_unix: i64) -> bool {
+    if body
+        .get("meta")
+        .and_then(|m| m.get("is_available"))
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        return false;
+    }
+    let snapshot_is_passive = body.get("source").and_then(Value::as_str) == Some("passive_headers");
+    body.get("windows")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|w| {
+            let is_passive = match w.get("source").and_then(Value::as_str) {
+                Some("passive_headers") => true,
+                Some(_) => false,
+                None => snapshot_is_passive,
+            };
+            !is_passive
+                && w.get("id").and_then(Value::as_str) != Some("free_model_daily_requests")
+                && w.get("resets_at_unix")
+                    .and_then(Value::as_i64)
+                    .is_none_or(|ts| ts > now_unix)
+                && window_remaining(w)
+                    .or_else(|| {
+                        (w.get("unit").and_then(Value::as_str) == Some("percent"))
+                            .then(|| opt_f64(w, "used").map(|u| (100.0 - u).max(0.0)))
+                            .flatten()
+                    })
+                    .is_some_and(|rem| rem > 0.0)
+        })
 }
 
 pub(super) fn window_remaining(window: &Value) -> Option<f64> {
