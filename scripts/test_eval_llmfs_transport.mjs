@@ -583,15 +583,21 @@ test('ALAN_EVAL_ACCOUNT resolves llmfs transport, meters spend fail-closed, and 
   assert.equal(receipt.summary.total_tasks, 2);
 });
 
-test('createLlmFsChat releases unbilled reservations on local aP no_access and not_found walk rejections', async () => {
-  const tracker = new SpendTracker({ input: 2.5, output: 15.0 }, 10);
+test('createLlmFsChat releases pre-commit aP no_access/not_found reservations and retains post-commit events-walk not_found reservations', async (t) => {
   const { createLlmFsChat } = await import('./eval-llmfs-transport.mjs');
+  const dir = makeTempDir(t, 'alan-llmfs-presubmit-');
+
+  // 1. Pre-commit walk failure on `clone` (no_access & not_found) releases unbilled reservation cleanly.
   for (const apCode of ['no_access', 'not_found']) {
+    const sockPath = path.join(dir, `pre-${apCode}.sock`);
+    await startMockApServer(t, sockPath, ({ request, replyErr }) => {
+      if (request.op === 'walk') replyErr(apCode);
+      else replyErr('io');
+    });
+    const tracker = new SpendTracker({ input: 2.5, output: 15.0 }, 10);
     const chat = createLlmFsChat(
-      { account: 'chatgpt-main', model: 'gpt-6.3-astra', socketPath: '/tmp/unused.sock', reasoningEffort: null },
-      async () => {
-        throw Object.assign(new Error(`aP error: ${apCode}`), { apCode });
-      },
+      { account: 'chatgpt-main', model: 'gpt-6.3-astra', socketPath: sockPath, reasoningEffort: null },
+      invokeLlmFsGeneration,
       tracker,
       { TransientUpstream },
     );
@@ -599,7 +605,45 @@ test('createLlmFsChat releases unbilled reservations on local aP no_access and n
       () => chat('k', JSON.stringify({ messages: [{ role: 'user', content: 'hi' }], max_tokens: 128 }), 10),
       new RegExp(`aP error: ${apCode}`),
     );
-    assert.equal(tracker.snapshot().unsettled_calls, 0, `${apCode} must release unbilled spend reservation`);
+    assert.equal(tracker.snapshot().unsettled_calls, 0, `pre-commit ${apCode} must release unbilled spend reservation`);
     assert.equal(tracker.snapshot().cost_usd, 0);
   }
+
+  // 2. Post-commit failure (data clunk succeeds, then `/events` walk returns `not_found`) MUST retain spend reservation fail-closed!
+  const postSock = path.join(dir, 'post-not-found.sock');
+  await startMockApServer(t, postSock, ({ request, fidKind, replyOk, replyErr }) => {
+    if (request.op === 'walk') {
+      const leaf = request.names.at(-1);
+      if (leaf === 'events') {
+        replyErr('not_found');
+        return;
+      }
+      fidKind.set(request.newfid, leaf);
+      replyOk({ op: 'walk', qids: request.names.map(() => ({ kind: 'file', version: 0, path: 1 })) });
+    } else if (request.op === 'open') {
+      replyOk({ op: 'open', qid: { kind: 'file', version: 0, path: 1 }, iounit: 65536 });
+    } else if (request.op === 'read') {
+      replyOk({ op: 'read', data: [...Buffer.from('gen-1\n', 'utf8')] });
+    } else if (request.op === 'write') {
+      replyOk({ op: 'write', count: request.data.length });
+    } else if (request.op === 'clunk') {
+      fidKind.delete(request.fid);
+      replyOk({ op: 'clunk' });
+    } else {
+      replyErr('io');
+    }
+  });
+  const postTracker = new SpendTracker({ input: 2.5, output: 15.0 }, 10);
+  const postChat = createLlmFsChat(
+    { account: 'chatgpt-main', model: 'gpt-6.3-astra', socketPath: postSock, reasoningEffort: null },
+    invokeLlmFsGeneration,
+    postTracker,
+    { TransientUpstream },
+  );
+  await assert.rejects(
+    () => postChat('k', JSON.stringify({ messages: [{ role: 'user', content: 'hi' }], max_tokens: 128 }), 10),
+    /aP error: not_found/,
+  );
+  assert.equal(postTracker.snapshot().unsettled_calls, 1, 'post-commit events walk not_found must retain spend reservation');
+  assert.ok(postTracker.snapshot().cost_usd > 0, 'post-commit failure must preserve reserved spend');
 });
