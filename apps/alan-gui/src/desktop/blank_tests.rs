@@ -593,7 +593,7 @@ fn finish_blank_migrates_prompt_history_and_drops_draft_chip_scope() {
 }
 
 #[test]
-fn browse_active_from_project_scoped_draft_focuses_project_agent_and_preserves_scope() {
+fn files_from_a_project_draft_browses_the_client_without_retargeting_an_agent() {
     use crate::agent_bridge::tests::mock_live_instance;
     let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
     harness.with_agent(move |_| {
@@ -651,45 +651,31 @@ fn browse_active_from_project_scoped_draft_focuses_project_agent_and_preserves_s
             });
         });
 
-        let scope_a = crate::desktop::scope::NamespaceScope::Domain {
-            host: crate::desktop::scope::HostScope::LocalNative,
-            domain: crate::desktop::scope::DomainKey::Project {
-                key: "proj-a".into(),
-                label: "alpha".into(),
-            },
-        };
+        let scope_a = crate::desktop::scope::NamespaceScope::Host(
+            crate::desktop::scope::HostScope::LocalNative,
+        );
         store.desktop.scope.set(scope_a.clone());
-        store.new_view();
-        assert_eq!(
-            store.active_target(),
-            Some(Target::Blank(Environment::Project(
+        store.open_tile(
+            Target::Blank(Environment::Project(
                 "proj-a".into(),
                 Some(crate::workstation::WorkstationPlacement::LocalHostNative),
-            )))
+            )),
+            true,
         );
-
         let mut rx = store.record_intents();
         store.browse_active("/");
 
-        // Scope must stay on Project A, canonical instance must switch to `/agent/2`,
-        // and FocusAgent must precede the Namespace browse intent.
         assert_eq!(store.desktop.scope.get_untracked(), scope_a);
         assert_eq!(
             store.active_target(),
             Some(Target::Namespace("canonical".into()))
         );
-        assert_eq!(
-            store.instances.with_untracked(|list| list[0].agent_path()),
-            "/agent/2"
-        );
         let intents: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
-        let focus_pos = intents.iter().position(|i| {
-            matches!(
-                i,
-                crate::worker::Intent::FocusAgent { key, agent, .. }
-                    if key == "canonical" && agent == "/agent/2"
-            )
-        });
+        assert!(
+            !intents
+                .iter()
+                .any(|i| matches!(i, crate::worker::Intent::FocusAgent { .. }))
+        );
         let ns_pos = intents.iter().position(|i| {
             matches!(
                 i,
@@ -697,10 +683,7 @@ fn browse_active_from_project_scoped_draft_focuses_project_agent_and_preserves_s
                     if key == "canonical" && path == "/"
             )
         });
-        assert!(
-            matches!((focus_pos, ns_pos), (Some(f), Some(n)) if f < n),
-            "expected FocusAgent(/agent/2) before Namespace(/), got {intents:?}"
-        );
+        assert!(ns_pos.is_some());
     });
 }
 
@@ -757,92 +740,6 @@ fn cmd_n_in_attached_remote_peer_scope_blocks_unsubmittable_draft_and_keeps_scop
         assert_eq!(
             store.active_target(),
             Some(Target::Blank(Environment::Home(None)))
-        );
-    });
-}
-
-#[test]
-fn find_live_scoped_agent_skips_lost_instances_and_exited_agents() {
-    use crate::agent_bridge::tests::mock_live_instance;
-    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
-    harness.with_agent(move |_| {
-        let proj_dir = std::path::PathBuf::from("/tmp/alpha");
-        store
-            .projects
-            .set(vec![crate::cli_bridge::ProjectRecordDto {
-                project_key: "proj-a".into(),
-                canonical_root_path: proj_dir.clone(),
-                grant_ref: None,
-                counts: Default::default(),
-                active_non_archived: 2,
-                unread_inbox_count: 0,
-                streams: Vec::new(),
-            }]);
-
-        let mut live_host = mock_live_instance("boot-live", "/agent/1", "/agent/1");
-        live_host.snap.processes = vec![
-            crate::model::ProcessNode {
-                pid: 2,
-                agent_path: "/agent/2".into(),
-                parent_pid: Some(1),
-                status: "running".into(),
-                title: "live".into(),
-            },
-            crate::model::ProcessNode {
-                pid: 3,
-                agent_path: "/agent/3".into(),
-                parent_pid: Some(1),
-                status: "exited".into(),
-                title: "exited".into(),
-            },
-        ];
-        let mut lost_host = mock_live_instance("boot-lost", "/agent/1", "/agent/1");
-        lost_host.link = Link::Lost("disconnected".into());
-        lost_host.snap.processes = vec![crate::model::ProcessNode {
-            pid: 4,
-            agent_path: "/agent/4".into(),
-            parent_pid: Some(1),
-            status: "running".into(),
-            title: "lost".into(),
-        }];
-        store.instances.set(vec![live_host, lost_host]);
-
-        // Older live workstream followed by an exited agent and a Link::Lost instance.
-        store.scoped_workstreams.with(|list| {
-            list.push(crate::state::ScopedWorkstream {
-                project_grant_ref: None,
-                boot: "boot-live".into(),
-                agent: "/agent/2".into(),
-                dir: proj_dir.clone(),
-                posture: "governed".into(),
-                project_key: Some("proj-a".into()),
-            });
-            list.push(crate::state::ScopedWorkstream {
-                project_grant_ref: None,
-                boot: "boot-live".into(),
-                agent: "/agent/3".into(),
-                dir: proj_dir.clone(),
-                posture: "governed".into(),
-                project_key: Some("proj-a".into()),
-            });
-            list.push(crate::state::ScopedWorkstream {
-                project_grant_ref: None,
-                boot: "boot-lost".into(),
-                agent: "/agent/4".into(),
-                dir: proj_dir.clone(),
-                posture: "governed".into(),
-                project_key: Some("proj-a".into()),
-            });
-        });
-
-        assert_eq!(
-            crate::desktop::scope::find_live_scoped_agent_for_project(
-                store,
-                &HostScope::LocalNative,
-                "proj-a",
-            ),
-            Some(("boot-live".into(), "/agent/2".into())),
-            "recovery must skip Link::Lost boots and exited agents in favor of older live workstreams"
         );
     });
 }

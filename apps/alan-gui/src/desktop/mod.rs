@@ -285,7 +285,7 @@ pub(crate) fn install(store: Store) {
                 if let Some(tile) = b.active.and_then(|id| b.tile(id))
                     && (tile.target == next
                         || (next == Target::Home
-                            && matches!(tile.target, Target::Blank(_) | Target::RestoringSlot(_) | Target::Monitor | Target::Welcome))
+                            && matches!(tile.target, Target::Blank(_) | Target::RestoringSlot(_) | Target::Monitor | Target::Welcome | Target::Quartermaster | Target::Memory | Target::Settings | Target::Record(..)))
                         || matches!(&tile.target, Target::Namespace(k) | Target::Diff(k) if Some(k.as_str()) == next.boot()))
                 {
                     return;
@@ -325,6 +325,7 @@ impl Store {
     pub(crate) fn focus_view(&self) -> serde_json::Value {
         use nsh_ui_sdk::AgentChoice;
         use serde_json::json;
+        let visible = scope::ScopeMatcher::for_store(*self);
         self.desktop.board.with(|board| {
             if board.overview {
                 return json!({"kind":"overview","tile_id":null});
@@ -332,7 +333,7 @@ impl Store {
             let Some(tile) = board
                 .active
                 .and_then(|id| board.tile(id))
-                .filter(|tile| !tile.hidden)
+                .filter(|tile| !tile.hidden && visible.matches(&tile.target))
             else {
                 return json!({"kind":"home","tile_id":null});
             };
@@ -738,13 +739,7 @@ impl Store {
                 }
             }
             Some(Target::Project(key)) => self.select_project(&key),
-            Some(Target::Blank(_)) => {
-                // Clear the fallback project first. A synchronous observer must
-                // never select a project tile between the old Agent and New.
-                self.selected_project.set(None);
-                self.focus.set(None);
-                self.project_inbox.set(crate::store_cli::Inbox::Unavailable);
-            }
+            Some(Target::Blank(_)) => self.release_work_focus(),
             _ => self.clear_focus(),
         }
         if reveal {

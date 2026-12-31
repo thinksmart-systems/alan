@@ -135,12 +135,14 @@ pub(super) fn switch(store: Store, next: &Target) {
                 draft.tape = tape;
             });
         }
-        let (stage, tape) = d.drafts.with_untracked(|m| {
-            m.get(next)
-                .map(|d| (d.stage, d.tape.clone()))
-                .unwrap_or_default()
-        });
-        if prev != Target::Home {
+        let saved = d
+            .drafts
+            .with_untracked(|m| m.get(next).map(|d| (d.stage, d.tape.clone())));
+        // Keep the launch tab only on first entry. An empty machine filter
+        // also visits Home, but a returning tile already owns a tab.
+        let restore_stage = prev != Target::Home || saved.is_some();
+        let (stage, tape) = saved.unwrap_or_default();
+        if restore_stage {
             store.stage_tab.set(stage);
         }
         // An explicit visit carries the reviewed answer to its owner. Monitor

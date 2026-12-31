@@ -275,23 +275,7 @@ impl Store {
                     super::scope::tile_matches_scope(*self, &Target::Namespace(key.clone()), &scope)
                 })
         });
-        let key = if let Some(key) = focused {
-            Some(key)
-        } else if let super::scope::NamespaceScope::Domain {
-            host,
-            domain:
-                super::scope::DomainKey::Project {
-                    key: project_key, ..
-                },
-        } = &scope
-            && let Some((boot, agent)) =
-                super::scope::find_live_scoped_agent_for_project(*self, host, project_key)
-        {
-            self.focus_agent(&boot, agent);
-            Some(boot)
-        } else {
-            super::scope::preferred_boot_for_scope(*self, &scope)
-        };
+        let key = focused.or_else(|| super::scope::preferred_boot_for_scope(*self, &scope));
         if let Some(key) = key {
             self.browse(key, path.into());
         } else {

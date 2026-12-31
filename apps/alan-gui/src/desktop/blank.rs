@@ -69,16 +69,22 @@ impl Store {
     }
 
     pub(crate) fn new_unbound_view(&self) {
-        let pin = self.scope_placement();
-        self.open_tile(Target::Blank(Environment::Home(pin)), true);
+        self.open_draft(
+            self.new_environment()
+                .map(|env| Environment::Home(self.draft_placement(&env))),
+        );
     }
 
-    pub(super) fn new_environment(&self) -> Result<Environment, String> {
+    pub(crate) fn new_environment(&self) -> Result<Environment, String> {
         super::scope::new_environment_for_scope(*self, &self.desktop.scope.get_untracked())
     }
 
     pub(crate) fn new_view(&self) {
-        match self.new_environment() {
+        self.open_draft(self.new_environment());
+    }
+
+    fn open_draft(&self, env: Result<Environment, String>) {
+        match env {
             Ok(env) => self.open_tile(Target::Blank(env), true),
             Err(msg) => self.toast.set(Some((msg, false))),
         }
@@ -187,20 +193,6 @@ impl Store {
         }
     }
 
-    pub(super) fn draft_placement(&self, env: &Environment) -> Option<WorkstationPlacement> {
-        match env {
-            Environment::Home(pin) | Environment::Project(_, pin) => *pin,
-            Environment::Boot(key) => {
-                let is_vm = self.workstation.with_untracked(|w| w.owns_boot(key));
-                Some(if is_vm {
-                    WorkstationPlacement::LocalVm
-                } else {
-                    WorkstationPlacement::LocalHostNative
-                })
-            }
-        }
-    }
-
     pub(super) fn ask_from_view(&self, id: Id) -> Result<(), String> {
         if self.quitting.get_untracked() {
             return Err("Alan is stopping".into());
@@ -219,6 +211,11 @@ impl Store {
                 }
             })
             .ok_or("Select this view before sending")?;
+        if !super::scope::ScopeMatcher::for_store_untracked(*self)
+            .matches(&Target::Blank(env.clone()))
+        {
+            return Err("Select this machine before sending".into());
+        }
         let scope = crate::canvas::draft_scope_key(id);
         let raw_body = d
             .blank_text

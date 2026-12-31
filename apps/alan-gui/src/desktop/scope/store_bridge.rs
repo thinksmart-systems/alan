@@ -6,13 +6,13 @@ use super::projection::{
     InstanceFact, PeerFact, ProjectFact, ScopeSnapshot, ScopedAgentFact, VmFact,
     new_environment_for_scope_pure, preferred_boot_for_scope_pure, tile_matches_scope_pure,
 };
-use super::{HostScope, NamespaceScope, PeerConnectionState};
+use super::{NamespaceScope, PeerConnectionState};
 use crate::desktop::layout::Environment;
 use crate::desktop::{Target, current, instance};
 use crate::platform_chrome::PlatformChrome;
 use crate::remote::{RemoteAttachPhase, RemoteAttachmentEntry, short_node_id};
 use crate::state::{Link, Store, same_dir};
-use crate::workstation::{WorkstationLifecycleState, WorkstationOperation};
+use crate::workstation::{WorkstationLifecycleState, WorkstationOperation, WorkstationPlacement};
 
 fn non_empty_peer_label(device_label: &str, peer_id: &str) -> String {
     let trimmed = device_label.trim();
@@ -434,26 +434,21 @@ pub(crate) fn active_scope_telemetry(store: Store) -> (&'static str, String) {
     (kind, label)
 }
 
-/// Find the newest live scoped workstream `(boot_id, agent_path)` for `project_key`
-/// restricted to `host`.
-pub(crate) fn find_live_scoped_agent_for_project(
-    store: Store,
-    host: &HostScope,
-    project_key: &str,
-) -> Option<(String, String)> {
-    let snap = untracked(|| snapshot_facts(store, Vec::new()));
-    snap.scoped_agents.iter().rev().find_map(|s| {
-        if s.project_key.as_deref() != Some(project_key)
-            || !super::projection::classify_boot_host_pure(&snap, &s.boot_id).same_host(host)
-        {
-            return None;
-        }
-        let live_path = untracked(|| store.live_agent(&s.boot_id, &s.agent_path))?;
-        Some((s.boot_id.clone(), live_path))
-    })
-}
-
 impl Store {
+    pub(crate) fn draft_placement(&self, env: &Environment) -> Option<WorkstationPlacement> {
+        match env {
+            Environment::Home(pin) | Environment::Project(_, pin) => *pin,
+            Environment::Boot(key) => {
+                let is_vm = self.workstation.with_untracked(|w| w.owns_boot(key));
+                Some(if is_vm {
+                    WorkstationPlacement::LocalVm
+                } else {
+                    WorkstationPlacement::LocalHostNative
+                })
+            }
+        }
+    }
+
     pub(in crate::desktop) fn scoped_width(&self, id: u64) -> f32 {
         self.desktop
             .board
