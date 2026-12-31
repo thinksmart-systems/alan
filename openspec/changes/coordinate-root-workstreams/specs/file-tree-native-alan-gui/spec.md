@@ -72,3 +72,17 @@ The desktop SHALL derive user attention from observed requests independently of 
 - **WHEN** the client remains read-only while the Agent issues a real request
 - **THEN** show the pending Agent once across repeated observations and recover the request from its original evidence after a gap
 - **AND** answering clears the pending indication without changing delegation, moving the draft or replaying work
+
+### Requirement: Revalidate unanswered requests against original evidence
+A desktop SHALL use the current Host's confirmed dispatch receipt for live project questions and SHALL NOT send a previous boot's answer to a new Process.
+
+#### Scenario: Same Host, missing desktop association
+- **WHEN** the desktop reconnects during two identically titled requests
+- **THEN** each launch lookup requires its original boot, unique active submission, live grant, project key and directory identity
+- **AND** lookup does not create work, grant access or disclose the goal
+
+#### Scenario: Host replaced with a question outstanding
+- **WHEN** the original scoped recording ends at an unanswered single text question
+- **THEN** verify the recording against today's binding, input and request before offering a continuation
+- **AND** only a fresh reviewed message and new grant may start a Process from that recording
+- **AND** never recover a permission, a previous response or an uncertain delivery as a new decision

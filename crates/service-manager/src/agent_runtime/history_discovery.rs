@@ -5,7 +5,7 @@ mod ownership;
 #[path = "history_discovery/replies.rs"]
 mod replies;
 pub(super) use ownership::{lock_session_source, record_session_scope};
-pub use replies::recorded_project_reply;
+pub use replies::{recorded_project_question, recorded_project_reply};
 #[path = "history_discovery/runtime_binding.rs"]
 mod runtime_binding;
 

@@ -887,6 +887,62 @@ fn reviewed_reply_needs_its_request_content_and_successful_terminal_record() {
         }))
         .unwrap()
     };
+    let ask = json!({"type":"tool_call","name":"request_user_input","timestamp":"now","success":true,
+        "arguments":{"questions":[{"kind":"text","prompt":"Title?"}]},
+        "result":{"status":"pending_structured_input","request_id":"r0"}});
+    let open = [
+        meta_line(&locator.rollout_id, "/", "now"),
+        event(
+            "machine_input_dispatched_v1",
+            json!({"submission_id":"in1"}),
+        ),
+        user_line("goal", "now"),
+        ask.to_string(),
+    ]
+    .join("\n")
+        + "\n";
+    let question = || recorded_project_question(&stores, "original", &locator);
+    fs::write(&path, &open).unwrap();
+    assert_eq!(question().as_deref(), Some("Title?"));
+    let maximum = "x".repeat(1024);
+    fs::write(&path, open.replace("Title?", &maximum)).unwrap();
+    assert_eq!(question(), Some(maximum));
+    assert!(recorded_project_reply(&stores, "original", &locator).is_none());
+    assert!(recorded_project_question(&stores, "rebound", &locator).is_none());
+    for bad in [
+        open.replace("in1", "other"),
+        open.replace("r0", "r9"),
+        open.replace("Title?", " "),
+        open.replace("Title?", &"a".repeat(1025)),
+        open.replace("text", "boolean"),
+        open.replace("true", "false"),
+        open.replace("pending_structured_input", "other"),
+        open.replace("request_user_input", "request_confirmation"),
+        format!("{open}{ask}\n"),
+        format!("{open}{{"),
+        format!(
+            "{open}{}\n",
+            event("decision_resume", json!({"input":"in1","request":"r0"}))
+        ),
+        format!(
+            "{open}{}\n",
+            event(
+                "machine_input_dispatched_v1",
+                json!({"submission_id":"other"})
+            )
+        ),
+        format!("{open}{}\n", user_line("later", "now")),
+        format!(
+            "{open}{}\n",
+            event(
+                "input_terminal",
+                json!({"inputs":["in1"],"status":"cancelled"})
+            )
+        ),
+    ] {
+        fs::write(&path, bad).unwrap();
+        assert!(question().is_none());
+    }
     let text = serde_json::to_string(&RolloutItem::Message(MessageRecord {
         role: RolloutMessageRole::Assistant,
         content: Some("original".into()),
@@ -897,6 +953,16 @@ fn reviewed_reply_needs_its_request_content_and_successful_terminal_record() {
     .unwrap();
     let history = [
         meta_line(&locator.rollout_id, "/", "now"),
+        event(
+            "machine_input_dispatched_v1",
+            json!({"submission_id":"past"}),
+        ),
+        event("decision_resume", json!({"input":"past","request":"r0"})),
+        event(
+            "machine_input_dispatched_v1",
+            json!({"submission_id":"in1"}),
+        ),
+        event("decision_resume", json!({"input":"in1","request":"other"})),
         event("decision_resume", json!({"input":"in1","request":"r0"})),
         text,
         event(

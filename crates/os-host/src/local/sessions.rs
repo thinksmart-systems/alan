@@ -88,7 +88,7 @@ pub struct ResumeSessionRequest {
     pub open: OpenSessionRequest,
 }
 
-/// One confirmed, fresh scoped launch. No mount list, posture or existing
+/// One confirmed scoped launch with a fresh input and grant. No mount list, posture or existing
 /// Process may be supplied by this operation.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -100,32 +100,62 @@ pub(super) struct StartProject {
     device: u64,
     inode: u64,
     goal: String,
+    #[serde(default)]
+    interrupted: Option<(alan_agent_protocol::continuity::DecisionRef, String)>,
 }
 
 impl StartProject {
     fn verify(&self, defaults: &SessionDefaults) -> Result<()> {
+        Self::verify_binding(
+            defaults,
+            &self.directory,
+            &self.project_key,
+            (self.device, self.inode),
+        )
+    }
+
+    fn verify_binding(
+        defaults: &SessionDefaults,
+        dir: &std::path::Path,
+        project_key: &str,
+        identity: (u64, u64),
+    ) -> Result<()> {
         use std::os::unix::fs::MetadataExt;
         let projects = defaults
             .store
             .as_ref()
             .context("No project store")?
             .projects()?;
-        let dir = &self.directory;
         let meta = dir.symlink_metadata()?;
         ensure!(
-            meta.is_dir()
-                && dir.canonicalize()? == *dir
-                && (meta.dev(), meta.ino()) == (self.device, self.inode),
+            meta.is_dir() && dir.canonicalize()? == *dir && (meta.dev(), meta.ino()) == identity,
             "Directory changed. Review the project again."
         );
         let binding = resolve_bound_project(&projects, dir)?.context("Project no longer bound")?;
         ensure!(
-            binding.project_key == self.project_key
+            binding.project_key == project_key
                 && binding.canonical_root_path == *dir
                 && binding.grant_ref.is_none(),
             "Binding or access changed. Review the project again."
         );
         Ok(())
+    }
+
+    // Resume the reviewed recording with a fresh user message. A stopped
+    // Process no longer has a request or an answer capability.
+    fn continuation(&self, defaults: &SessionDefaults) -> Result<Option<(String, String)>> {
+        let Some((reference, prompt)) = &self.interrupted else {
+            return Ok(None);
+        };
+        ensure!(
+            reference.project_key == self.project_key
+                && read_history(defaults, reference, true).as_ref() == Some(prompt),
+            "Interrupted question changed"
+        );
+        Ok(Some((
+            reference.scope.clone(),
+            reference.rollout_id.clone(),
+        )))
     }
 
     fn input(
@@ -141,6 +171,7 @@ impl StartProject {
             matches!(grants, [g] if g.host_path == self.directory && mounts.process_can_write_grant(pid,&g.grant.id)),
             "Reviewed mount unavailable"
         );
+        self.continuation(defaults)?;
         let intent = InputIntent::ForceAgent;
         let mut input = UserInputRecord::new(intent, InputMode::for_send(intent, false), self.goal);
         input.input_source = Some(InputSource::Desktop);
@@ -153,7 +184,9 @@ type Outcome = std::result::Result<OpenedSession, String>;
 #[derive(Default)]
 pub(super) struct SessionOperations {
     resumes: std::collections::HashMap<Uuid, (ResumeSessionRequest, Outcome)>,
-    started: std::collections::HashSet<Uuid>,
+    // None reserves an admitted attempt, including an ambiguous failure.
+    // Keep only the confirmed mount receipt and directory identity, never the goal.
+    started: std::collections::HashMap<Uuid, Option<(OpenedSession, u64, u64)>>,
 }
 
 impl SessionOperations {
@@ -165,6 +198,7 @@ impl SessionOperations {
         r: StartProject,
     ) -> LocalResponse {
         let id = r.submission_id;
+        let identity = (r.device, r.inode);
         let result = async {
             ensure!(
                 r.boot_id == boot && !id.is_nil(),
@@ -177,9 +211,10 @@ impl SessionOperations {
             r.verify(defaults)?;
             ensure!(self.started.len() < 1024, "Project start limit reached");
             ensure!(
-                self.started.insert(id),
+                !self.started.contains_key(&id),
                 "Already requested. Check running Agents."
             );
+            self.started.insert(id, None);
             let request = OpenSessionRequest {
                 trust_posture: Some(TrustPosture::Governed),
                 ephemeral_rollout: Some(false),
@@ -191,12 +226,59 @@ impl SessionOperations {
                 }],
                 ..Default::default()
             };
-            open_session_inner(manager, defaults, boot, request, None, None, Some(r)).await
+            let source = r.continuation(defaults)?;
+            open_session_inner(manager, defaults, boot, request, None, source, Some(r)).await
         }
         .await;
         let mut response = opened_response(boot, result);
+        if let Some(opened) = &response.session {
+            self.started
+                .insert(id, Some((opened.clone(), identity.0, identity.1)));
+        }
         response.operation_id = Some(id);
         response
+    }
+
+    pub(super) fn lookup_start(
+        &self,
+        id: Uuid,
+        expected: Uuid,
+        boot: Uuid,
+        defaults: &SessionDefaults,
+        mounts: &alan_service_manager::HostMountService,
+    ) -> LocalResponse {
+        let mut response = LocalResponse::empty(boot);
+        if expected == boot {
+            response.operation_id = Some(id);
+            response.session = self.confirmed_start(id, boot, defaults, mounts);
+        }
+        response
+    }
+
+    pub(super) fn confirmed_start(
+        &self,
+        id: Uuid,
+        boot: Uuid,
+        defaults: &SessionDefaults,
+        mounts: &alan_service_manager::HostMountService,
+    ) -> Option<OpenedSession> {
+        let (session, device, inode) = self.started.get(&id)?.as_ref()?;
+        let [mount] = session.grants.as_slice() else {
+            return None;
+        };
+        if session.boot_id != boot
+            || !mounts.process_can_write_grant(Pid::new(session.pid), &mount.grant.id)
+        {
+            return None;
+        }
+        StartProject::verify_binding(
+            defaults,
+            &mount.host_path,
+            session.project_key.as_deref()?,
+            (*device, *inode),
+        )
+        .ok()?;
+        Some(session.clone())
     }
 
     pub fn lookup(&self, boot: Uuid, request: ResumeSessionRequest) -> LocalResponse {
@@ -390,20 +472,28 @@ pub(super) async fn history_response(
     boot: Uuid,
     expected: Uuid,
     decision: alan_agent_protocol::continuity::DecisionRef,
+    question: bool,
 ) -> Result<LocalResponse> {
     let mut response = LocalResponse::empty(boot);
     if expected == boot {
-        response.project_reply =
-            tokio::task::spawn_blocking(move || read_reply(&defaults, &decision)).await?;
+        let text =
+            tokio::task::spawn_blocking(move || read_history(&defaults, &decision, question))
+                .await?;
+        if question {
+            response.project_question = text;
+        } else {
+            response.project_reply = text;
+        }
     }
     Ok(response)
 }
 
 /// Local desktop history only. Reconstruct a standard single-project launch
 /// without mounting anything. Additional mounts require a fresh explicit review.
-pub(super) fn read_reply(
+fn read_history(
     defaults: &SessionDefaults,
     decision: &alan_agent_protocol::continuity::DecisionRef,
+    question: bool,
 ) -> Option<String> {
     let projects = defaults.store.as_ref()?.projects().ok()?;
     let current = || {
@@ -432,11 +522,12 @@ pub(super) fn read_reply(
         .ok()
     };
     let key = current()?;
-    let reply = alan_service_manager::recorded_project_reply(
-        defaults.process.store_bindings.as_ref()?,
-        &key,
-        decision,
-    )?;
+    let read = if question {
+        alan_service_manager::recorded_project_question
+    } else {
+        alan_service_manager::recorded_project_reply
+    };
+    let reply = read(defaults.process.store_bindings.as_ref()?, &key, decision)?;
     (current()? == key).then_some(reply)
 }
 
@@ -735,3 +826,6 @@ fn activate(
         host_path: canonical,
     })
 }
+
+#[cfg(test)]
+mod tests;
