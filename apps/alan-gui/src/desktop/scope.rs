@@ -1,8 +1,4 @@
-//! Structured non-destructive Namespace & Machine Switcher (Model A).
-//!
-//! Projects active Local Host-Native, Local VM Workstation, and Alan Anywhere
-//! remote scopes purely from existing [`crate::state::Store`] state with zero
-//! new backend protocol and zero destructive side effects on hidden scopes.
+//! A machine filter for the desktop. Project context stays on the working tile.
 
 mod empty_banner;
 mod projection;
@@ -47,43 +43,12 @@ impl HostScope {
     }
 }
 
-/// Namespace domain within a host.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum DomainKey {
-    Personal,
-    Project { key: String, label: String },
-    Boot { boot_id: String, label: String },
-}
-
-impl DomainKey {
-    /// Identity comparison ignoring refreshed display labels.
-    pub(crate) fn same_domain(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Personal, Self::Personal) => true,
-            (Self::Project { key: a, .. }, Self::Project { key: b, .. }) => a == b,
-            (Self::Boot { boot_id: a, .. }, Self::Boot { boot_id: b, .. }) => a == b,
-            _ => false,
-        }
-    }
-
-    pub(crate) fn label(&self) -> &str {
-        match self {
-            Self::Personal => "Personal",
-            Self::Project { label, .. } | Self::Boot { label, .. } => label.as_str(),
-        }
-    }
-}
-
 /// Active non-destructive scope filter applied to the horizontal workspace and Dock.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum MachineScope {
     #[default]
     All,
     Host(HostScope),
-    Domain {
-        host: HostScope,
-        domain: DomainKey,
-    },
 }
 
 impl MachineScope {
@@ -91,16 +56,6 @@ impl MachineScope {
         match (self, other) {
             (Self::All, Self::All) => true,
             (Self::Host(a), Self::Host(b)) => a.same_host(b),
-            (
-                Self::Domain {
-                    host: ha,
-                    domain: da,
-                },
-                Self::Domain {
-                    host: hb,
-                    domain: db,
-                },
-            ) => ha.same_host(hb) && da.same_domain(db),
             _ => false,
         }
     }

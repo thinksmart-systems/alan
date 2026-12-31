@@ -1,7 +1,7 @@
 //! One bound local project. The Monitor below remains the global, ordered list.
 use super::*;
 use crate::cli_bridge::ProjectRecordDto;
-use crate::desktop::scope::{DomainKey, HostScope, MachineScope};
+use crate::desktop::scope::{HostScope, MachineScope};
 use crate::state::{Attention, Instance, same_dir};
 
 #[derive(Default)]
@@ -125,10 +125,6 @@ fn local_project(store: Store) -> Option<ProjectRecordDto> {
     let project = store.focused_project()?;
     match store.desktop.scope.get() {
         MachineScope::All | MachineScope::Host(HostScope::LocalNative) => {}
-        MachineScope::Domain {
-            host: HostScope::LocalNative,
-            domain: DomainKey::Project { key, .. },
-        } if key == project.project_key => {}
         _ => return None,
     }
     Some(project)

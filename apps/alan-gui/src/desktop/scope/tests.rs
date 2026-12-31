@@ -4,109 +4,23 @@ use crate::desktop::Target;
 use crate::desktop::layout::Environment;
 use crate::workstation::WorkstationPlacement;
 
-fn local_project_instance(boot_id: &str, project_key: &str, name: &str) -> InstanceFact {
-    InstanceFact {
-        boot_id: boot_id.to_string(),
-        short_id: boot_id.chars().take(6).collect(),
-        label: name.to_string(),
-        project_name: Some(name.to_string()),
-        project_key: Some(project_key.to_string()),
-        agent_path: "/agent/1".to_string(),
-        is_live: true,
-        is_managed: true,
-        is_canonical: false,
-        is_scratchpad: false,
-        is_ephemeral_focused: false,
-    }
-}
-
-fn canonical_instance(boot_id: &str) -> InstanceFact {
-    InstanceFact {
-        boot_id: boot_id.to_string(),
-        short_id: "canon1".to_string(),
-        label: "Alan".to_string(),
-        project_name: Some("Alan".to_string()),
-        project_key: None,
-        agent_path: "/agent/1".to_string(),
-        is_live: true,
-        is_managed: true,
-        is_canonical: true,
-        is_scratchpad: false,
-        is_ephemeral_focused: false,
-    }
-}
-
-fn terminal_instance(boot_id: &str, short_id: &str) -> InstanceFact {
-    InstanceFact {
-        boot_id: boot_id.to_string(),
-        short_id: short_id.to_string(),
-        label: format!("alan · {short_id}"),
-        project_name: None,
-        project_key: None,
-        agent_path: "/agent/9".to_string(),
-        is_live: true,
-        is_managed: false,
-        is_canonical: false,
-        is_scratchpad: false,
-        is_ephemeral_focused: false,
-    }
-}
-
-fn remote_instance(boot_id: &str, project_name: &str) -> InstanceFact {
-    InstanceFact {
-        boot_id: boot_id.to_string(),
-        short_id: "rem01".to_string(),
-        label: project_name.to_string(),
-        project_name: Some(project_name.to_string()),
-        project_key: None,
-        agent_path: "/agent/1".to_string(),
-        is_live: true,
-        is_managed: false,
-        is_canonical: false,
-        is_scratchpad: false,
-        is_ephemeral_focused: false,
-    }
-}
-
 fn sample_multi_host_snapshot() -> ScopeSnapshot {
     ScopeSnapshot {
         local_device_label: "Mac".to_string(),
-        projects: vec![
-            ProjectFact {
-                project_key: "proj-alan".to_string(),
-                display_name: "alan".to_string(),
-            },
-            ProjectFact {
-                project_key: "proj-cadio".to_string(),
-                display_name: "cadio".to_string(),
-            },
-            ProjectFact {
-                project_key: "proj-closed".to_string(),
-                display_name: "archived-repo".to_string(),
-            },
-        ],
-        instances: vec![
-            canonical_instance("boot-canon"),
-            local_project_instance("boot-alan", "proj-alan", "alan"),
-            terminal_instance("boot-term", "t9a2"),
-            remote_instance("boot-vm", "Alan"),
-            remote_instance("boot-mini", "Mac Mini (remote)"),
-            remote_instance("boot-studio", "cadio"),
-        ],
-        scoped_agents: vec![
-            ScopedAgentFact {
-                boot_id: "boot-canon".to_string(),
-                agent_path: "/agent/2".to_string(),
-                project_key: Some("proj-cadio".to_string()),
-                ephemeral: false,
-            },
-            ScopedAgentFact {
-                boot_id: "boot-canon".to_string(),
-                agent_path: "/agent/3".to_string(),
-                project_key: None,
-                ephemeral: true,
-            },
-        ],
+        instances: [
+            "boot-canon",
+            "boot-alan",
+            "boot-term",
+            "boot-vm",
+            "boot-mini",
+            "boot-studio",
+        ]
+        .into_iter()
+        .map(|k| InstanceFact {
+            boot_id: k.into(),
+            is_live: true,
+        })
+        .collect(),
         open_targets: vec![
             Target::Agent("boot-canon".into(), "/agent/1".into()),
             Target::Agent("boot-canon".into(), "/agent/2".into()),
@@ -463,42 +377,6 @@ fn host_badge_is_omitted_for_local_native_and_shown_only_for_vm_and_remote() {
             Some("Mac Studio".to_string())
         );
     });
-}
-
-#[test]
-fn scope_identity_survives_label_refresh_and_retains_selected_empty_domain() {
-    let snap = sample_multi_host_snapshot();
-    let old_peer = MachineScope::Host(HostScope::RemotePeer {
-        peer_id: "peer-mini".into(),
-        label: "Old Mini Name".into(),
-    });
-    let new_peer = MachineScope::Host(HostScope::RemotePeer {
-        peer_id: "peer-mini".into(),
-        label: "Mac Mini".into(),
-    });
-    assert!(old_peer.same_scope(&new_peer));
-    assert_eq!(capsule_display(&snap, &old_peer, 1280.0).label, "Mac Mini");
-
-    // Selecting a project with zero currently open tiles keeps it visible in the tree while active.
-    let empty_selected = MachineScope::Domain {
-        host: HostScope::LocalNative,
-        domain: DomainKey::Project {
-            key: "proj-closed".into(),
-            label: "archived-repo".into(),
-        },
-    };
-    let local_domains =
-        collect_active_domains_for_host(&snap, &HostScope::LocalNative, &empty_selected, true);
-    let selected_row = local_domains.iter().find(|(d, _)| {
-        matches!(
-            &empty_selected,
-            MachineScope::Domain { domain, .. } if d.same_domain(domain)
-        )
-    });
-    let Some((_, open_tiles)) = selected_row else {
-        panic!("expected active empty project domain to remain visible in popover");
-    };
-    assert_eq!(*open_tiles, 0);
 }
 
 #[test]
