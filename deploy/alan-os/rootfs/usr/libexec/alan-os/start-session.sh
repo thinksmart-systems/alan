@@ -215,22 +215,8 @@ sysfs_sockets_ready() {
 
 detect_wayland_display() {
   local dir="$1"
-  local preset="$2"
-  local snapshot="$3"
-  local sock_path cand name id
-
-  if [[ -n "$preset" ]]; then
-    sock_path="$preset"
-    if [[ "$preset" != /* ]]; then
-      [[ -n "$dir" ]] || return 1
-      sock_path="${dir}/${preset}"
-    fi
-    if [[ -S "$sock_path" && ! -L "$sock_path" ]]; then
-      printf '%s\n' "$preset"
-      return 0
-    fi
-    return 1
-  fi
+  local snapshot="$2"
+  local cand name id
 
   [[ -n "$dir" && -d "$dir" ]] || return 1
   for cand in "${dir}"/wayland-[0-9]*; do
@@ -250,14 +236,13 @@ bootstrap_alan_comp_session() {
   local comp_pid="$1"
   local runtime_dir="$2"
   local sysfs_dir="$3"
-  local preset_wayland="$4"
-  local pre_win_id="$5"
-  local pre_sec_id="$6"
-  local pre_wayland_snapshot="$7"
-  local systemctl_bin="$8"
-  local dbus_update_bin="$9"
-  local timeout_ms="${10}"
-  local interval_ms="${11}"
+  local pre_win_id="$4"
+  local pre_sec_id="$5"
+  local pre_wayland_snapshot="$6"
+  local systemctl_bin="$7"
+  local dbus_update_bin="$8"
+  local timeout_ms="$9"
+  local interval_ms="${10}"
 
   local sleep_pid=""
   trap 'if [[ -n "${sleep_pid:-}" ]]; then kill "$sleep_pid" 2>/dev/null || true; fi; exit 0' TERM INT
@@ -270,7 +255,7 @@ bootstrap_alan_comp_session() {
   while true; do
     kill -0 "$comp_pid" 2>/dev/null || return 0
     if sysfs_sockets_ready "$sysfs_dir" "$pre_win_id" "$pre_sec_id"; then
-      if detected_wayland="$(detect_wayland_display "$runtime_dir" "$preset_wayland" "$pre_wayland_snapshot")"; then
+      if detected_wayland="$(detect_wayland_display "$runtime_dir" "$pre_wayland_snapshot")"; then
         break
       fi
     fi
@@ -383,19 +368,7 @@ if [[ -n "$resolved_systemctl" && -x "$resolved_systemctl" ]]; then
   "$resolved_systemctl" --user stop alan-sys-compositor.service >/dev/null 2>&1 || true
   "$resolved_systemctl" --user unset-environment NIRI_SOCKET WAYLAND_DISPLAY >/dev/null 2>&1 || true
 fi
-unset NIRI_SOCKET
-
-preset_wayland_display="${WAYLAND_DISPLAY:-}"
-if [[ -n "$preset_wayland_display" ]]; then
-  [[ "$preset_wayland_display" != *$'\n'* && "$preset_wayland_display" != *$'\r'* ]] \
-    || die "WAYLAND_DISPLAY must not contain newlines"
-  if [[ "$preset_wayland_display" == /* ]]; then
-    validate_abs_path "WAYLAND_DISPLAY" "$preset_wayland_display"
-  else
-    [[ "$preset_wayland_display" != */* && "$preset_wayland_display" != "." && "$preset_wayland_display" != ".." ]] \
-      || die "WAYLAND_DISPLAY must be a socket name or absolute path: ${preset_wayland_display}"
-  fi
-fi
+unset NIRI_SOCKET WAYLAND_DISPLAY
 
 runtime_base=""
 if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
@@ -457,12 +430,11 @@ trap 'forward_signal INT' INT
 "$WITH_CRED_BIN" "$resolved_alan_comp" --privileged-shell --config "$ALAN_COMP_CONFIG" &
 comp_pid=$!
 
-if [[ -n "${ALAN_SYSFS_DIR:-}" && ( -n "$runtime_base" || "$preset_wayland_display" == /* ) ]]; then
+if [[ -n "${ALAN_SYSFS_DIR:-}" && -n "$runtime_base" ]]; then
   bootstrap_alan_comp_session \
     "$comp_pid" \
     "$runtime_base" \
     "$ALAN_SYSFS_DIR" \
-    "$preset_wayland_display" \
     "$pre_win_id" \
     "$pre_sec_id" \
     "$pre_wayland_snapshot" \

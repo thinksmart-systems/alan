@@ -1100,7 +1100,7 @@ import net from 'node:net';
 import path from 'node:path';
 const marker = process.env.TEST_BOOTSTRAP_MARKER || '';
 const args = process.argv.slice(2).join(' ');
-console.log(\`COMP_ARGS=\${args}|DESK=\${process.env.XDG_CURRENT_DESKTOP || ''}|TYPE=\${process.env.XDG_SESSION_TYPE || ''}|NIRI=\${process.env.NIRI_SOCKET || ''}|SYSFS=\${process.env.ALAN_SYSFS_DIR || ''}|CRED=\${process.env.ALAN_CREDENTIAL_BACKEND || ''}\`);
+console.log(\`COMP_ARGS=\${args}|DESK=\${process.env.XDG_CURRENT_DESKTOP || ''}|TYPE=\${process.env.XDG_SESSION_TYPE || ''}|WD=\${process.env.WAYLAND_DISPLAY || ''}|NIRI=\${process.env.NIRI_SOCKET || ''}|SYSFS=\${process.env.ALAN_SYSFS_DIR || ''}|CRED=\${process.env.ALAN_CREDENTIAL_BACKEND || ''}\`);
 const servers = [];
 const listen = (p) => new Promise((res, rej) => {
   const s = net.createServer();
@@ -1263,7 +1263,7 @@ exit 0
     {
       XDG_RUNTIME_DIR: runtimeDir,
       NIRI_SOCKET: '/tmp/stale-niri.sock',
-      WAYLAND_DISPLAY: '',
+      WAYLAND_DISPLAY: 'wayland-0',
       ALAN_SYSFS_DIR: '',
       TEST_BOOTSTRAP_MARKER: bootstrapMarker,
     },
@@ -1273,7 +1273,7 @@ exit 0
   assert.equal(modeOf(expectedSysfs), 0o700);
   assert.equal(
     liveComp.stdout.trim(),
-    `COMP_ARGS=--privileged-shell --config ${compConfig}|DESK=AlanOS:alan-comp|TYPE=wayland|NIRI=|SYSFS=${expectedSysfs}|CRED=systemd-creds`,
+    `COMP_ARGS=--privileged-shell --config ${compConfig}|DESK=AlanOS:alan-comp|TYPE=wayland|WD=|NIRI=|SYSFS=${expectedSysfs}|CRED=systemd-creds`,
   );
   const expectedEnvSuffix = `WD=wayland-1|DESK=AlanOS:alan-comp|TYPE=wayland|GDK=wayland|SYSFS=${expectedSysfs}|NIRI=`;
   const sysctlLines = fs.readFileSync(systemctlLog, 'utf8').trim().split(/\r?\n/);
@@ -1306,7 +1306,7 @@ exit 0
       '--dbus-update-bin', fakeDbusUpdate, '--ready-timeout-ms', '5000', '--ready-interval-ms', '25',
       'alan-comp',
     ],
-    { XDG_RUNTIME_DIR: runtimeDir, NIRI_SOCKET: '/tmp/stale-niri.sock', WAYLAND_DISPLAY: '', ALAN_SYSFS_DIR: '' },
+    { XDG_RUNTIME_DIR: runtimeDir, NIRI_SOCKET: '/tmp/stale-niri.sock', WAYLAND_DISPLAY: 'wayland-0', ALAN_SYSFS_DIR: '' },
   );
   assert.equal(failComp.status, 42);
   assert.ok(Date.now() - failStartMs < 3000, 'early-failing alan-comp must not wait for readiness timeout');
