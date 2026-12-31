@@ -4,6 +4,8 @@ pub(crate) mod javascript;
 pub(crate) mod program;
 pub(crate) mod requests;
 pub(crate) mod rust;
+#[cfg(test)]
+pub mod typescript;
 pub(crate) mod uses;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
