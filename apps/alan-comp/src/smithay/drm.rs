@@ -77,6 +77,7 @@ struct ActiveCrtc {
     output_name: String,
     connector: connector::Handle,
     drm_output: GbmDrmOutput,
+    active_mode: (u32, u32, u32),
     dpms_on: bool,
     waiting_for_vblank: bool,
 }
@@ -309,6 +310,7 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
                 .context("dispatch Wayland clients")?;
             state.drain_commands(&mut cmd_rx);
             apply_pending_dpms_changes(&mut gpu, &mut state);
+            apply_pending_mode_changes(&mut gpu, &mut state);
             state.sync_layout_to_wayland();
 
             if !gpu.session_paused {
@@ -431,6 +433,7 @@ fn sync_drm_connectors(gpu: &mut DrmGpuRuntime, state: &mut SmithayCompState) ->
                             output_name: name,
                             connector: conn_handle,
                             drm_output,
+                            active_mode: (u32::from(w).max(1), u32::from(h).max(1), refresh_mhz),
                             dpms_on: true,
                             waiting_for_vblank: false,
                         },
@@ -787,6 +790,110 @@ fn apply_pending_dpms_changes(gpu: &mut DrmGpuRuntime, state: &mut SmithayCompSt
                 }
             }
         }
+    }
+}
+
+/// Apply queued `/mnt/sys/display/ctl` `set-mode` transitions to matching DRM connectors.
+///
+/// If no matching hardware mode exists or `use_mode` fails, re-syncs the output back to its
+/// actual active hardware mode so `/mnt/sys/display` never diverges from the DRM framebuffer.
+fn apply_pending_mode_changes(gpu: &mut DrmGpuRuntime, state: &mut SmithayCompState) {
+    let pending: Vec<(String, u32, u32, u32)> = state.pending_mode_changes.drain(..).collect();
+    let empty_elements: DrmOutputRenderElements<GlesRenderer, DrmRenderElement> =
+        DrmOutputRenderElements::new();
+
+    for (output_name, req_w, req_h, req_refresh_mhz) in pending {
+        let Some(crtc_handle) = gpu
+            .active_crtcs
+            .iter()
+            .find(|(_, active)| active.output_name == output_name)
+            .map(|(h, _)| *h)
+        else {
+            continue;
+        };
+        let (conn_handle, prev_mode) = match gpu.active_crtcs.get(&crtc_handle) {
+            Some(active) => (active.connector, active.active_mode),
+            None => continue,
+        };
+
+        let matched_hw_mode = gpu
+            .output_manager
+            .device()
+            .get_connector(conn_handle, false)
+            .ok()
+            .and_then(|info| {
+                let target_hz = req_refresh_mhz / 1000;
+                info.modes()
+                    .iter()
+                    .filter(|m| {
+                        let (mw, mh) = m.size();
+                        u32::from(mw) == req_w && u32::from(mh) == req_h
+                    })
+                    .min_by_key(|m| m.vrefresh().abs_diff(target_hz))
+                    .copied()
+            });
+
+        let applied = if let Some(hw_mode) = matched_hw_mode
+            && let Some(active) = gpu.active_crtcs.get_mut(&crtc_handle)
+        {
+            match active
+                .drm_output
+                .use_mode(hw_mode, &mut gpu.renderer, &empty_elements)
+            {
+                Ok(()) => {
+                    let (mw, mh) = hw_mode.size();
+                    let actual_refresh = hw_mode.vrefresh().saturating_mul(1000).max(1);
+                    active.active_mode =
+                        (u32::from(mw).max(1), u32::from(mh).max(1), actual_refresh);
+                    active.waiting_for_vblank = false;
+                    Some(active.active_mode)
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        output = %output_name,
+                        error = %err,
+                        "DRM use_mode failed; restoring active mode in /mnt/sys/display"
+                    );
+                    None
+                }
+            }
+        } else {
+            tracing::warn!(
+                output = %output_name,
+                req_w,
+                req_h,
+                req_refresh_mhz,
+                "no matching DRM connector mode found; restoring active mode in /mnt/sys/display"
+            );
+            None
+        };
+
+        let (final_w, final_h, final_refresh) = applied.unwrap_or(prev_mode);
+        let (logical_x, logical_y, scale) = state
+            .outputs
+            .get(&output_name)
+            .map(|out| {
+                let loc = out.current_location();
+                (loc.x, loc.y, out.current_scale().fractional_scale() as f32)
+            })
+            .unwrap_or((0, 0, 1.0));
+        let dpms_on = gpu
+            .active_crtcs
+            .get(&crtc_handle)
+            .map(|a| a.dpms_on)
+            .unwrap_or(true);
+        state.register_output(OutputConfig {
+            name: output_name,
+            width: final_w,
+            height: final_h,
+            refresh_mhz: final_refresh,
+            logical_x,
+            logical_y,
+            scale,
+            enabled: true,
+            dpms_on: Some(dpms_on),
+            brightness_percent: None,
+        });
     }
 }
 

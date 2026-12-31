@@ -4,9 +4,9 @@
 
 #![cfg(target_os = "linux")]
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::io::OwnedFd;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
@@ -15,6 +15,7 @@ use smithay::desktop::{
 };
 use smithay::input::pointer::{CursorImageStatus, Focus};
 use smithay::input::{Seat, SeatHandler, SeatState};
+use smithay::reexports::rustix::pipe::{PipeFlags, pipe_with};
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
@@ -30,7 +31,7 @@ use smithay::wayland::idle_notify::{IdleNotifierHandler, IdleNotifierState};
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::selection::data_device::{
     ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
-    set_data_device_focus,
+    request_data_device_client_selection, set_data_device_focus,
 };
 use smithay::wayland::selection::ext_data_control::{DataControlHandler, DataControlState};
 use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
@@ -48,6 +49,7 @@ use smithay::{
     delegate_text_input_manager, delegate_xdg_decoration, delegate_xdg_shell,
 };
 
+use crate::smithay::helpers::clipboard_mimes_indicate_sensitive;
 use crate::smithay::state::{ClientState, SmithayCompState, TrackedLayerSurface};
 
 /// Fallback compositor client state returned if a Wayland client lacks attached [`ClientState`].
@@ -268,10 +270,54 @@ impl SelectionHandler for SmithayCompState {
 
     fn new_selection(
         &mut self,
-        _ty: SelectionTarget,
-        _source: Option<SelectionSource>,
-        _seat: Seat<Self>,
+        ty: SelectionTarget,
+        source: Option<SelectionSource>,
+        seat: Seat<Self>,
     ) {
+        if ty != SelectionTarget::Clipboard {
+            return;
+        }
+        let Some(src) = source else {
+            self.runtime
+                .block_on(self.backend.update_clipboard(None, None, None, false));
+            return;
+        };
+        let mimes = src.mime_types();
+        if clipboard_mimes_indicate_sensitive(&mimes) {
+            // Sensitive MIME advertised: never transfer payload bytes, scrub plaintext.
+            self.runtime
+                .block_on(self.backend.update_clipboard(None, None, None, true));
+            return;
+        }
+        let preferred_mime = mimes
+            .iter()
+            .find(|m| m.as_str() == "text/plain;charset=utf-8")
+            .or_else(|| mimes.iter().find(|m| m.as_str() == "text/plain"))
+            .cloned();
+        let Some(mime) = preferred_mime else {
+            self.runtime
+                .block_on(self.backend.update_clipboard(None, None, None, false));
+            return;
+        };
+        let Ok((read_fd, write_fd)) = pipe_with(PipeFlags::CLOEXEC) else {
+            return;
+        };
+        if request_data_device_client_selection(&seat, mime, write_fd).is_err() {
+            return;
+        }
+        // Read clipboard payload off the calloop thread so slow/stalled clients never block rendering.
+        let backend = Arc::clone(&self.backend);
+        let runtime = self.runtime.clone();
+        self.runtime.spawn_blocking(move || {
+            const MAX_CLIPBOARD_BYTES: u64 = 64 * 1024;
+            let file = std::fs::File::from(read_fd);
+            let mut buf = Vec::new();
+            if file.take(MAX_CLIPBOARD_BYTES).read_to_end(&mut buf).is_ok()
+                && let Ok(text) = String::from_utf8(buf)
+            {
+                runtime.block_on(backend.update_clipboard(Some(text), None, None, false));
+            }
+        });
     }
 
     fn send_selection(

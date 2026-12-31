@@ -4,19 +4,146 @@
 
 #![cfg(target_os = "linux")]
 
-use alan_sysfs::WindowRect;
+use alan_sysfs::{SysCompositorBackend, WinControlCommand, WindowRect};
+use smithay::backend::input::{Axis, AxisSource, ButtonState, InputBackend, PointerAxisEvent};
 use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
 use smithay::desktop::WindowSurfaceType;
 use smithay::desktop::utils::under_from_surface_tree;
 use smithay::input::keyboard::{Keysym, ModifiersState, keysyms};
+use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent, RelativeMotionEvent};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Logical, Point};
+use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 use smithay::wayland::compositor::{
     SurfaceAttributes, TraversalAction, get_parent, with_states, with_surface_tree_downward,
 };
 use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
 
 use crate::config::{KeyCombo, KeyModifiers};
+use crate::smithay::state::SmithayCompState;
+
+impl SmithayCompState {
+    /// Process an absolute pointer motion event in logical coordinates.
+    pub fn handle_pointer_motion_absolute(&mut self, location: Point<f64, Logical>, time: u32) {
+        self.record_physical_activity();
+        self.pointer_location = location;
+        let serial = SERIAL_COUNTER.next_serial();
+        let under = self.surface_under_pointer(location);
+        if let Some(pointer) = self.seat.get_pointer() {
+            pointer.motion(
+                self,
+                under,
+                &MotionEvent {
+                    location,
+                    serial,
+                    time,
+                },
+            );
+            pointer.frame(self);
+        }
+    }
+
+    /// Process a relative pointer motion delta (used by `libinput` on DRM), clamping the
+    /// resulting location into connected logical output bounds.
+    pub fn handle_pointer_motion_relative(
+        &mut self,
+        delta: Point<f64, Logical>,
+        delta_unaccel: Point<f64, Logical>,
+        utime: u64,
+        time: u32,
+    ) {
+        self.record_physical_activity();
+        let next = self.pointer_location + delta;
+        self.pointer_location = self.clamp_pointer_to_outputs(next);
+        let serial = SERIAL_COUNTER.next_serial();
+        let under = self.surface_under_pointer(self.pointer_location);
+        if let Some(pointer) = self.seat.get_pointer() {
+            pointer.motion(
+                self,
+                under.clone(),
+                &MotionEvent {
+                    location: self.pointer_location,
+                    serial,
+                    time,
+                },
+            );
+            pointer.relative_motion(
+                self,
+                under,
+                &RelativeMotionEvent {
+                    delta,
+                    delta_unaccel,
+                    utime,
+                },
+            );
+            pointer.frame(self);
+        }
+    }
+
+    /// Process a pointer button event, applying click-to-focus on press before forwarding.
+    pub fn handle_pointer_button(&mut self, button: u32, state: ButtonState, time: u32) {
+        self.record_physical_activity();
+        if state == ButtonState::Pressed
+            && let Some(window_id) = self.window_id_under_pointer(self.pointer_location)
+        {
+            if let Err(code) =
+                self.runtime
+                    .block_on(self.backend.win_ctl(WinControlCommand::Focus {
+                        window_id: window_id.clone(),
+                    }))
+            {
+                tracing::debug!(window_id, %code, "click-to-focus backend update skipped");
+            }
+            self.apply_focus_window(&window_id);
+        }
+        let serial = SERIAL_COUNTER.next_serial();
+        if let Some(pointer) = self.seat.get_pointer() {
+            pointer.button(
+                self,
+                &ButtonEvent {
+                    serial,
+                    time,
+                    button,
+                    state,
+                },
+            );
+            pointer.frame(self);
+        }
+    }
+
+    /// Convert a backend pointer-axis event into a Wayland [`AxisFrame`].
+    pub fn handle_pointer_axis_event<B, E>(&mut self, event: &E)
+    where
+        B: InputBackend,
+        E: PointerAxisEvent<B>,
+    {
+        let source = event.source();
+        let mut frame = AxisFrame::new(event.time_msec()).source(source);
+        if let Some(h) = event.amount(Axis::Horizontal) {
+            frame = frame.value(Axis::Horizontal, h);
+        }
+        if let Some(v) = event.amount(Axis::Vertical) {
+            frame = frame.value(Axis::Vertical, v);
+        }
+        if source == AxisSource::Wheel {
+            if let Some(h) = event.amount_v120(Axis::Horizontal) {
+                frame = frame.v120(Axis::Horizontal, h as i32);
+            }
+            if let Some(v) = event.amount_v120(Axis::Vertical) {
+                frame = frame.v120(Axis::Vertical, v as i32);
+            }
+        }
+        self.handle_pointer_axis(frame);
+    }
+
+    /// Process a pointer scroll axis frame.
+    pub fn handle_pointer_axis(&mut self, frame: AxisFrame) {
+        self.record_physical_activity();
+        if let Some(pointer) = self.seat.get_pointer() {
+            pointer.axis(self, frame);
+            pointer.frame(self);
+        }
+    }
+}
 
 /// Hit-test a surface tree (including subsurfaces and input regions) at `location`.
 pub(crate) fn hit_test_surface_tree(
@@ -133,6 +260,53 @@ pub(crate) fn vt_switch_target(modifiers: &ModifiersState, sym: Keysym) -> Optio
         return Some((raw - 0xffbd) as i32);
     }
     None
+}
+
+/// Clamp a logical pointer coordinate into the containing or nearest connected output's bounds.
+pub(crate) fn clamp_point_to_output_rects(
+    loc: Point<f64, Logical>,
+    rects: &[(i32, i32, i32, i32)],
+) -> Point<f64, Logical> {
+    if rects.is_empty() {
+        return (loc.x.max(0.0), loc.y.max(0.0)).into();
+    }
+    for &(rx, ry, rw, rh) in rects {
+        let x0 = f64::from(rx);
+        let y0 = f64::from(ry);
+        let x1 = x0 + f64::from(rw.max(1));
+        let y1 = y0 + f64::from(rh.max(1));
+        if loc.x >= x0 && loc.x < x1 && loc.y >= y0 && loc.y < y1 {
+            return loc;
+        }
+    }
+    let mut best = loc;
+    let mut best_dist_sq = f64::INFINITY;
+    for &(rx, ry, rw, rh) in rects {
+        let x0 = f64::from(rx);
+        let y0 = f64::from(ry);
+        let x_max = x0 + f64::from(rw.saturating_sub(1).max(0));
+        let y_max = y0 + f64::from(rh.saturating_sub(1).max(0));
+        let cx = loc.x.clamp(x0, x_max);
+        let cy = loc.y.clamp(y0, y_max);
+        let dx = loc.x - cx;
+        let dy = loc.y - cy;
+        let dist_sq = dx * dx + dy * dy;
+        if dist_sq < best_dist_sq {
+            best_dist_sq = dist_sq;
+            best = (cx, cy).into();
+        }
+    }
+    best
+}
+
+/// Return `true` if any offered clipboard MIME type signals a password manager or secret payload.
+pub(crate) fn clipboard_mimes_indicate_sensitive(mimes: &[String]) -> bool {
+    mimes.iter().any(|m| {
+        let lower = m.to_ascii_lowercase();
+        lower == "x-kde-passwordmanagerhint"
+            || lower.contains("password")
+            || lower.contains("secret")
+    })
 }
 
 /// Translate a Smithay `(ModifiersState, Keysym)` pair into an AlanOS [`KeyCombo`].

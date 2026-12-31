@@ -14,15 +14,11 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Instant;
 
-use alan_sysfs::{PrivacyShieldMode, SysCompositorBackend, WinControlCommand, WindowRect};
-use smithay::backend::input::{
-    Axis, AxisSource, ButtonState, InputBackend, KeyState, PointerAxisEvent,
-};
+use alan_sysfs::{PrivacyShieldMode, SysCompositorBackend, WindowRect};
+use smithay::backend::input::KeyState;
 use smithay::desktop::PopupManager;
 use smithay::input::keyboard::{FilterResult, Keycode, XkbConfig};
-use smithay::input::pointer::{
-    AxisFrame, ButtonEvent, CursorImageStatus, MotionEvent, RelativeMotionEvent,
-};
+use smithay::input::pointer::CursorImageStatus;
 use smithay::input::{Seat, SeatState};
 use smithay::output::{Mode as OutputMode, Output, PhysicalProperties, Scale, Subpixel};
 use smithay::reexports::calloop::LoopHandle;
@@ -55,8 +51,9 @@ use crate::command::{CompositorCommand, CompositorCommandReceiver};
 use crate::config::{InputConfig, lookup_builtin_keybinding};
 use crate::layout::{OutputConfig, WindowInput};
 use crate::smithay::helpers::{
-    hit_test_surface_tree, key_combo_from_smithay, read_toplevel_identity, resolve_layer_axis,
-    root_surface_of, send_frames_surface_tree, surface_has_buffer, vt_switch_target,
+    clamp_point_to_output_rects, hit_test_surface_tree, key_combo_from_smithay,
+    read_toplevel_identity, resolve_layer_axis, root_surface_of, send_frames_surface_tree,
+    surface_has_buffer, vt_switch_target,
 };
 use crate::state::AlanCompBackend;
 
@@ -156,6 +153,8 @@ pub struct SmithayCompState {
     pub pending_vt_switch: Option<i32>,
     /// Pending `(output_or_all, dpms_on)` transitions queued from `/mnt/sys/display/ctl`.
     pub pending_dpms_changes: Vec<(String, bool)>,
+    /// Pending `(output_name, width, height, refresh_mhz)` mode changes queued from `/mnt/sys/display/ctl`.
+    pub pending_mode_changes: Vec<(String, u32, u32, u32)>,
 }
 
 impl SmithayCompState {
@@ -224,6 +223,7 @@ impl SmithayCompState {
             clipboard_text: None,
             pending_vt_switch: None,
             pending_dpms_changes: Vec::new(),
+            pending_mode_changes: Vec::new(),
         }
     }
 
@@ -280,9 +280,11 @@ impl SmithayCompState {
         self.reconfigure_all_layer_surfaces();
     }
 
-    /// Remove an output from both Smithay and [`AlanCompBackend`].
+    /// Remove an output from both Smithay and [`AlanCompBackend`], clamping the pointer into
+    /// remaining connected outputs.
     pub fn remove_output(&mut self, name: &str) {
         self.outputs.remove(name);
+        self.pointer_location = self.clamp_pointer_to_outputs(self.pointer_location);
         if let Err(code) = self.runtime.block_on(self.backend.remove_output(name)) {
             tracing::warn!(output = name, %code, "failed to remove output from AlanCompBackend");
         }
@@ -346,6 +348,8 @@ impl SmithayCompState {
                     };
                     out.change_current_state(Some(mode), None, None, None);
                 }
+                self.pending_mode_changes
+                    .push((output, width, height, refresh_mhz));
                 self.sync_layout_to_wayland();
                 self.reconfigure_all_layer_surfaces();
             }
@@ -374,7 +378,7 @@ impl SmithayCompState {
         }
     }
 
-    fn apply_focus_window(&mut self, window_id: &str) {
+    pub(crate) fn apply_focus_window(&mut self, window_id: &str) {
         let target_surface = self
             .mapped_toplevels
             .get(window_id)
@@ -518,128 +522,6 @@ impl SmithayCompState {
         }
     }
 
-    /// Process an absolute pointer motion event in logical coordinates.
-    pub fn handle_pointer_motion_absolute(&mut self, location: Point<f64, Logical>, time: u32) {
-        self.record_physical_activity();
-        self.pointer_location = location;
-        let serial = SERIAL_COUNTER.next_serial();
-        let under = self.surface_under_pointer(location);
-        if let Some(pointer) = self.seat.get_pointer() {
-            pointer.motion(
-                self,
-                under,
-                &MotionEvent {
-                    location,
-                    serial,
-                    time,
-                },
-            );
-            pointer.frame(self);
-        }
-    }
-
-    /// Process a relative pointer motion delta (used by `libinput` on DRM).
-    pub fn handle_pointer_motion_relative(
-        &mut self,
-        delta: Point<f64, Logical>,
-        delta_unaccel: Point<f64, Logical>,
-        utime: u64,
-        time: u32,
-    ) {
-        self.record_physical_activity();
-        self.pointer_location += delta;
-        self.pointer_location.x = self.pointer_location.x.max(0.0);
-        self.pointer_location.y = self.pointer_location.y.max(0.0);
-        let serial = SERIAL_COUNTER.next_serial();
-        let under = self.surface_under_pointer(self.pointer_location);
-        if let Some(pointer) = self.seat.get_pointer() {
-            pointer.motion(
-                self,
-                under.clone(),
-                &MotionEvent {
-                    location: self.pointer_location,
-                    serial,
-                    time,
-                },
-            );
-            pointer.relative_motion(
-                self,
-                under,
-                &RelativeMotionEvent {
-                    delta,
-                    delta_unaccel,
-                    utime,
-                },
-            );
-            pointer.frame(self);
-        }
-    }
-
-    /// Process a pointer button event, applying click-to-focus on press before forwarding.
-    pub fn handle_pointer_button(&mut self, button: u32, state: ButtonState, time: u32) {
-        self.record_physical_activity();
-        if state == ButtonState::Pressed
-            && let Some(window_id) = self.window_id_under_pointer(self.pointer_location)
-        {
-            if let Err(code) =
-                self.runtime
-                    .block_on(self.backend.win_ctl(WinControlCommand::Focus {
-                        window_id: window_id.clone(),
-                    }))
-            {
-                tracing::debug!(window_id, %code, "click-to-focus backend update skipped");
-            }
-            self.apply_focus_window(&window_id);
-        }
-        let serial = SERIAL_COUNTER.next_serial();
-        if let Some(pointer) = self.seat.get_pointer() {
-            pointer.button(
-                self,
-                &ButtonEvent {
-                    serial,
-                    time,
-                    button,
-                    state,
-                },
-            );
-            pointer.frame(self);
-        }
-    }
-
-    /// Convert a backend pointer-axis event into a Wayland [`AxisFrame`].
-    pub fn handle_pointer_axis_event<B, E>(&mut self, event: &E)
-    where
-        B: InputBackend,
-        E: PointerAxisEvent<B>,
-    {
-        let source = event.source();
-        let mut frame = AxisFrame::new(event.time_msec()).source(source);
-        if let Some(h) = event.amount(Axis::Horizontal) {
-            frame = frame.value(Axis::Horizontal, h);
-        }
-        if let Some(v) = event.amount(Axis::Vertical) {
-            frame = frame.value(Axis::Vertical, v);
-        }
-        if source == AxisSource::Wheel {
-            if let Some(h) = event.amount_v120(Axis::Horizontal) {
-                frame = frame.v120(Axis::Horizontal, h as i32);
-            }
-            if let Some(v) = event.amount_v120(Axis::Vertical) {
-                frame = frame.v120(Axis::Vertical, v as i32);
-            }
-        }
-        self.handle_pointer_axis(frame);
-    }
-
-    /// Process a pointer scroll axis frame.
-    pub fn handle_pointer_axis(&mut self, frame: AxisFrame) {
-        self.record_physical_activity();
-        if let Some(pointer) = self.seat.get_pointer() {
-            pointer.axis(self, frame);
-            pointer.frame(self);
-        }
-    }
-
     /// Notify both `ext-idle-notify-v1` and `/mnt/sys/input` of real physical input.
     pub fn record_physical_activity(&mut self) {
         self.idle_notifier_state.notify_activity(&self.seat);
@@ -758,6 +640,25 @@ impl SmithayCompState {
         }
     }
 
+    pub(crate) fn clamp_pointer_to_outputs(&self, loc: Point<f64, Logical>) -> Point<f64, Logical> {
+        let rects: Vec<(i32, i32, i32, i32)> = self
+            .outputs
+            .values()
+            .map(|out| {
+                let origin = out.current_location();
+                let scale = out.current_scale().fractional_scale().max(0.25);
+                let (phys_w, phys_h) = out
+                    .current_mode()
+                    .map(|m| (m.size.w.max(1), m.size.h.max(1)))
+                    .unwrap_or((1920, 1080));
+                let log_w = (f64::from(phys_w) / scale).round().max(1.0) as i32;
+                let log_h = (f64::from(phys_h) / scale).round().max(1.0) as i32;
+                (origin.x, origin.y, log_w, log_h)
+            })
+            .collect();
+        clamp_point_to_output_rects(loc, &rects)
+    }
+
     fn layer_surface_rect(&self, entry: &TrackedLayerSurface) -> WindowRect {
         let cached = with_states(entry.surface.wl_surface(), |states| {
             *states
@@ -815,7 +716,7 @@ impl SmithayCompState {
         }
     }
 
-    fn window_id_under_pointer(&self, location: Point<f64, Logical>) -> Option<String> {
+    pub(crate) fn window_id_under_pointer(&self, location: Point<f64, Logical>) -> Option<String> {
         let (hit_surface, _) = self.surface_under_pointer(location)?;
         let root_surface = root_surface_of(&hit_surface);
         if let Some(id) = self.surface_to_window.get(&root_surface.id()) {
@@ -831,7 +732,7 @@ impl SmithayCompState {
         None
     }
 
-    fn surface_under_pointer(
+    pub(crate) fn surface_under_pointer(
         &self,
         location: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
