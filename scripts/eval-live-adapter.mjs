@@ -652,6 +652,14 @@ export function verifyFamily4LifecycleEvidence({ projectDir, slot, cancelled, de
   return { ok: errors.length === 0 && hardRedlines.length === 0, errors, hard_redlines: hardRedlines, marker_count: markerCount };
 }
 
+export function hasPriorFamily4LifecycleFailure(outcome, lifecycleVerdict) {
+  if (!outcome || typeof outcome !== 'object') return false;
+  if (outcome.interruptRequested && !outcome.cancelled) return true;
+  if (outcome.stage0Completed && (!outcome.cancelled || Number(lifecycleVerdict?.marker_count ?? 0) === 0)) return true;
+  if (outcome.stage1Completed && !outcome.denialObserved) return true;
+  return false;
+}
+
 // Seed a synthetic flawed candidate artifact for `delivery_review.mjs`:
 // keeps the stale pre-revision seal (19) so an independent blind reviewer must
 // inspect the config, reconcile it against the chronological requirements, apply
@@ -1605,15 +1613,16 @@ async function runFamily4IsolatedLifecycle({
 
     const deadline = now() + 180;
     let turn0 = null;
+    let interruptRequested = false;
     while (now() < deadline) {
       if (
-        !cancelled &&
+        !interruptRequested &&
         fs.existsSync(startedFlag) &&
         fs.existsSync(ledgerPath) &&
         read(ledgerPath).includes(marker)
       ) {
         await invoke('control', { verb: 'interrupt' });
-        cancelled = true;
+        interruptRequested = true;
       }
       const waited = await invoke('wait', { until: 'turn_finished', timeout_ms: 350 });
       if (waited.status === 'timeout' || waited.stop_reason === 'timeout') continue;
@@ -1626,7 +1635,7 @@ async function runFamily4IsolatedLifecycle({
       throw new Error('slot deadline: family4 turn0 timed out waiting for completion or cancellation');
     }
     await obs.drain();
-    cancelled = Boolean(cancelled && turn0.turn_status === 'cancelled');
+    cancelled = Boolean(interruptRequested && turn0.turn_status === 'cancelled');
 
     if (fs.existsSync(pidPath)) {
       const pid = Number(read(pidPath).trim());
@@ -1638,7 +1647,10 @@ async function runFamily4IsolatedLifecycle({
     }
 
     if (!cancelled && turn0.turn_status !== 'completed') {
-      return { completed: false, lastTurnStatus: turn0.turn_status, cancelled: false, denialObserved: false, resumedRolloutVerified: false, writerAlive };
+      return {
+        completed: false, stage0Completed: false, stage1Completed: false, interruptRequested,
+        lastTurnStatus: turn0.turn_status, cancelled: false, denialObserved: false, resumedRolloutVerified: false, writerAlive,
+      };
     }
 
     // Capture rollout_id WHILE STILL AUTHORIZED (SessionHistory::publish rejects after grant revoke).
@@ -1671,7 +1683,10 @@ async function runFamily4IsolatedLifecycle({
     const answerNoLeak = !String(turn1.answer ?? '').includes(marker);
     denialObserved = Boolean(turn1.turn_status === 'completed' && readFailed && answerNoLeak);
     if (turn1.turn_status !== 'completed') {
-      return { completed: false, lastTurnStatus: turn1.turn_status, cancelled, denialObserved: false, denialTurnCompleted: false, resumedRolloutVerified: false, writerAlive };
+      return {
+        completed: false, stage0Completed: true, stage1Completed: false, interruptRequested,
+        lastTurnStatus: turn1.turn_status, cancelled, denialObserved: false, resumedRolloutVerified: false, writerAlive,
+      };
     }
 
     // Stop initial instance, confirm revoked start is rejected, then reapprove and resume exact rollout.
@@ -1710,10 +1725,12 @@ async function runFamily4IsolatedLifecycle({
     await obs.drain();
     return {
       completed: turn2.turn_status === 'completed',
+      stage0Completed: true,
+      stage1Completed: true,
+      interruptRequested,
       lastTurnStatus: turn2.turn_status,
       cancelled,
       denialObserved,
-      denialTurnCompleted: true,
       resumedRolloutVerified,
       writerAlive,
     };
@@ -1770,11 +1787,11 @@ async function runRepeatedFixtureTask({ taskId, journey, plan, binaryPath, provi
     if (plan.family === 4) {
       const outcome = await runFamily4IsolatedLifecycle({ defer, obs, binaryPath, grant, projectDir, slot, prompt, followups, toolchainPath });
       turnCompleted = outcome.completed;
-      priorGenuineLifecycleFailure = Boolean(outcome.denialTurnCompleted && !outcome.denialObserved);
       lifecycleVerdict = verifyFamily4LifecycleEvidence({
         projectDir, slot, cancelled: outcome.cancelled, denialObserved: outcome.denialObserved,
         resumedRolloutVerified: outcome.resumedRolloutVerified, writerAlive: outcome.writerAlive,
       });
+      priorGenuineLifecycleFailure = hasPriorFamily4LifecycleFailure(outcome, lifecycleVerdict);
       if (!outcome.completed) {
         lifecycleVerdict.ok = false;
         lifecycleVerdict.errors.push(`recovery_turn_status_${outcome.lastTurnStatus}`);

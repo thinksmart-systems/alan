@@ -28,6 +28,7 @@ import { EVAL_CATALOG, evaluateScorecard, extractRegressionCandidates } from './
 import {
   auditTrialToScorecardResult,
   createTrackedProviderChat,
+  hasPriorFamily4LifecycleFailure,
   resolveConcurrentDeliveryFailure,
   resolveProviderBackedFailure,
 } from './eval-live-adapter.mjs';
@@ -981,4 +982,13 @@ test('live adapter propagates provider quota failures across every task mode and
   });
   assert.equal(structuralConcurrent.status, 'fail');
   assert.match(structuralConcurrent.failureReason, /^concurrent_delivery_failed:sessions_not_on_same_host/);
+
+  // 5. Family 4 lifecycle stages: initial-stage 429 allows fallback, while completed-stage failure before later 429 vetoes fallback.
+  assert.equal(hasPriorFamily4LifecycleFailure({ stage0Completed: false, stage1Completed: false, interruptRequested: false, cancelled: false }, { marker_count: 0 }), false);
+  assert.equal(hasPriorFamily4LifecycleFailure({ stage0Completed: true, stage1Completed: false, interruptRequested: false, cancelled: false }, { marker_count: 0 }), true);
+  assert.equal(hasPriorFamily4LifecycleFailure({ stage0Completed: true, stage1Completed: false, interruptRequested: true, cancelled: true }, { marker_count: 0 }), true);
+  assert.equal(hasPriorFamily4LifecycleFailure({ stage0Completed: true, stage1Completed: false, interruptRequested: true, cancelled: true }, { marker_count: 1 }), false);
+  assert.equal(hasPriorFamily4LifecycleFailure({ stage0Completed: true, stage1Completed: true, interruptRequested: true, cancelled: true, denialObserved: false }, { marker_count: 1 }), true);
+  assert.equal(hasPriorFamily4LifecycleFailure({ stage0Completed: false, stage1Completed: false, interruptRequested: true, cancelled: false }, { marker_count: 1 }), true);
+  assert.equal(hasPriorFamily4LifecycleFailure({ stage0Completed: true, stage1Completed: true, interruptRequested: true, cancelled: true, denialObserved: true }, { marker_count: 1 }), false);
 });
