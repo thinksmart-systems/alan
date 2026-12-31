@@ -1,6 +1,6 @@
 # Design · From an observed result to a successor build
 
-The [decision](../../../docs/adr/0077-self-hosting-personal-computing.md)
+The [decision](../../../../docs/adr/0077-self-hosting-personal-computing.md)
 describes the user experience. This design proposes experiments against
 the implementation at `a30737c93`. Names below describe data relationships,
 without defining a wire format, new service or storage location.
@@ -51,8 +51,8 @@ list of prompts compiled into a tile.
    admission and undo where available. The Agent can propose a Rust change
    where necessary. Keep the ordinary local controls usable offline.
 
-Today [file ranges](../../../apps/alan-gui/src/desktop/namespace/reference.rs)
-and [Monitor selections](../../../apps/alan-gui/src/desktop/island/order/reference.rs)
+Today [file ranges](../../../../apps/alan-gui/src/desktop/namespace/reference.rs)
+and [Monitor selections](../../../../apps/alan-gui/src/desktop/island/order/reference.rs)
 already reach the same draft through different paths. A file reference can
 name mutable content. A Monitor attachment carries frozen values for selected
 rows only. Neither supplies arbitrary historical screen state.
@@ -68,7 +68,7 @@ An owner may still need to record facts that cannot be recovered later.
 
 ## One result, two rows
 
-In the native [Monitor](../../../apps/alan-gui/src/desktop/agents_monitor.rs),
+In the native [Monitor](../../../../apps/alan-gui/src/desktop/agents_monitor.rs),
 capture the comparison at the point that orders entries. For two running
 jobs with equal pending counts, “Export” on instance Alpha precedes “Publish”
 on Beta. Show the keys actually compared in order — state rank, descending
@@ -79,7 +79,7 @@ state, equal PIDs on different boots and a disappearing row.
 
 Start without a rule language. Ask to put Publish first because an external
 operation has an unknown outcome. `AgentEntry` lacks this fact.
-[Observation](../../../crates/agent-protocol/src/continuity.rs) covers one
+[Observation](../../../../crates/agent-protocol/src/continuity.rs) covers one
 Process at one observation. Neither its counters nor formatted summaries
 identify the outcome of every operation. **Stop at this gap in Inspect.**
 
@@ -107,20 +107,20 @@ selection to first visible diff and from edit to updated result separately.
   A missing pin, conflict, cycle or incompatible format stops that candidate.
 - Freeze the resolved graph, evaluator build, ordered input identities and
   coverage for a comparison. Enforce size and time bounds. Pure evaluation
-  gets captured values only. Even opening an [aP clone file](../../specs/plan9-kernel-substrate/spec.md)
+  gets captured values only. Even opening an [aP clone file](../../../specs/plan9-kernel-substrate/spec.md)
   allocates resources. Running a new service or model needs separate admission.
 - A draft records its base. Save a revision without activating it. Change
   a binding only if the observed base and binding still match. On conflict
   compare again. Undo restores the previous selection under the same check.
   Revocation still interrupts work. Pins need explicit retention beyond a
-  [live package reference](../../specs/package-management-contract/spec.md#requirement-package-references-are-immutable-process-authority).
+  [live package reference](../../../specs/package-management-contract/spec.md#requirement-package-references-are-immutable-process-authority).
 - Keep minimal examples by consent. Export definitions separately from
   examples and local bindings. Resolve dependencies afresh at import. Verify
   that a recipient without the original project cannot read it or act on it.
 - Before any future effect, revalidate exact inputs as part of the owner's
-  commit or refuse. A [request token](../../../crates/agentfs/src/request_control.rs)
-  alone cannot witness file bytes. The [source-owner check](../../../crates/agent-engine/src/runtime/transition/owner_work.rs)
-  and [artifact checks](../../../crates/service-manager/src/agent_runtime/artifacts.rs)
+  commit or refuse. A [request token](../../../../crates/agentfs/src/request_control.rs)
+  alone cannot witness file bytes. The [source-owner check](../../../../crates/agent-engine/src/runtime/transition/owner_work.rs)
+  and [artifact checks](../../../../crates/service-manager/src/agent_runtime/artifacts.rs)
   illustrate narrower checks. Test a same-path edit, revoked grant and lost
   reply. Block dependent writes while allowing independent work.
 

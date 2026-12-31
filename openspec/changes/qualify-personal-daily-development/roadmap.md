@@ -4,7 +4,7 @@ Accepted 2026-10-14; resequenced 2026-11-19 by
 [ADR-0061](../../../docs/adr/0061-terminal-native-os-boundary-quartermaster-and-first-party-providers.md).
 [ADR-0068](../../../docs/adr/0068-personal-computing-and-composable-intelligence.md#delivery-map)
 owns product delivery order. This change owns personal daily-use qualification.
-The [Alan roadmap](../qualify-alan-self-hosting/roadmap.md) connects these
+The [Alan roadmap](../archive/2026-12-31-qualify-alan-self-hosting/roadmap.md) connects these
 gates to the North Star and separates supervised edits from self-hosting.
 Each linked change owns its behavior. Documentation completion or local branch
 commits do not substitute for PR merge, current-head CI, or measured daily-use
@@ -120,7 +120,8 @@ or substitutes for the minimum two-week measured qualification.
 A supervised self-development milestone is five independently reviewed small Alan
 changes, including correction of review findings. Report it separately; it does
 not prove reliable delegation or unattended general bootstrap. Root fallback cannot
-qualify a failed child. No self-development runs start solely from this plan.
+qualify a failed child. See the [foreground results](../archive/2026-12-31-qualify-alan-self-hosting/verification.md).
+No self-development runs start solely from this plan.
 
 ### Historical scope
 

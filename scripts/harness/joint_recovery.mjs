@@ -161,12 +161,12 @@ export function run(binary, obs, home, scenario, binPath = "/usr/bin:/bin:/usr/s
       }),
     ));
     configure(invoke, port, obs.secret);
-    const launch = () => controller(defer, binary, home, env, true);
+    const launch = (artifact = binary) => controller(defer, artifact, home, env, true);
     if (scenario) await scenario(obs, defer, invoke, launch);
     else await observe(obs, defer, launch()[1], invoke);
   });
 }
-async function observe(obs, defer, call, cli) {
+export async function observe(obs, defer, call, cli) {
   const repo = obs.project,
     [target, before, after] = obs.task,
     text = prompts(obs.task);

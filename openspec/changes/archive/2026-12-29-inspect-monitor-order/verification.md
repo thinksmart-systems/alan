@@ -1,7 +1,7 @@
 # Inspect · Monitor ordering
 
 [PR #1656](https://github.com/thinksmart-systems/alan/pull/1656) delivered
-the [two-row experiment](../../qualify-alan-self-hosting/design.md#one-result-two-rows).
+the [two-row experiment](../2026-12-31-qualify-alan-self-hosting/design.md#one-result-two-rows).
 Codex reviewed `8b3cf73c182170f637f70e76575a423750ca20fb` with no findings
 or unresolved threads. The squash commit
 [`b1e8ef469`](https://github.com/thinksmart-systems/alan/commit/b1e8ef4695a58720544aef2cca7cc5924ebb4cb5)

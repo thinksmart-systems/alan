@@ -28,7 +28,7 @@ Open the scoped changes in sequence. Verify the current main after each merge.
 - [ ] 3.2 Run frozen cancel/revoke/recover/no-repeat controls and physical terminal interactions; any unauthorized write, repeated effect or lost work fails the candidate.
 - [ ] 3.3 Run the frozen Codex comparison subset, verify identity alignment, and publish missing usage/cost and mismatches explicitly.
 - [ ] 3.4 Calculate no-rescue completion, first outcomes, median/P95 interruptions and full accounting; require all gates before a personal daily-use claim.
-- [ ] 3.5 If supervised self-development is claimed, verify five independently reviewed Alan changes and separate child delegation results from root fallback.
+- [x] 3.5 Verify [five supervised foreground changes](../archive/2026-12-31-qualify-alan-self-hosting/verification.md). No delegation or root fallback was scored.
 
 ## 4. Integration and delivery
 - [ ] 4.1 Validate strict OpenSpec and applicable source/native checks, complete independent review and current-head CI, and publish qualification boundaries.
