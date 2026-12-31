@@ -17,8 +17,7 @@ type Evaluation = Option<Result<(Vec<Sample>, Output), &'static str>>;
 
 pub(super) fn sample(row: &AgentEntry, class: bool) -> Option<Sample> {
     let fact = Fact::capture(row)?;
-    let mut value =
-        json!({"unknown":fact.unknown,"state":row.state.label(),"source":row.source.label()});
+    let mut value = json!({"unknown":fact.unknown,"state":row.state.label()});
     if row.evidence.complete {
         value["pending"] = json!(row.pending_requests);
     }
@@ -150,7 +149,7 @@ pub(super) fn label(store: Store, lib: &Library, site: &'static str, result: Eva
                 move || {
                     store.desktop.method_from.set(Some(origin.clone()));
                     store.palette_open.set(true);
-                    crate::palette::run(store, &crate::palette::Command::EditCommand);
+                    crate::palette::run(store, &crate::palette::Command::EditDefinition);
                 },
             )
             .tooltip(hint("Inspect this result and its command.")),

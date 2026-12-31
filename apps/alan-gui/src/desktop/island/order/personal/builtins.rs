@@ -109,11 +109,16 @@ pub(super) fn inputs(rows: &[AgentEntry]) -> Option<Vec<Sample>> {
     Some(
         rows.iter()
             .map(|row| {
-                sample(row, false).unwrap_or_else(|| Sample {
-                    class: false,
-                    witness: row.row_key(),
-                    value: json!({"state":row.state.label(),"source":row.source.label()}),
-                })
+                sample(row, false)
+                    .map(|mut s| {
+                        s.value["source"] = json!(row.source.label());
+                        s
+                    })
+                    .unwrap_or_else(|| Sample {
+                        class: false,
+                        witness: row.row_key(),
+                        value: json!({"state":row.state.label(),"source":row.source.label()}),
+                    })
             })
             .collect(),
     )

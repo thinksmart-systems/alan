@@ -43,7 +43,7 @@ impl Command {
             Attach(_) | CopyAttach | Scan => (6, "Hosts & terminals"),
             Stage(_) | Diff(_) | ToggleDesktop | AgentsMonitor | InspectOrder | Quartermaster
             | Memory => (7, "View"),
-            NewCommand | EditCommand | RunCommand(..) => (9, "Commands"),
+            CreateDefinition | EditDefinition | InvokeDefinition(..) => (9, "Commands"),
             Models | Accounts | Pools | OpenSettings | CheckUpdates | SetTheme(_) | Stop => {
                 (8, "System")
             }

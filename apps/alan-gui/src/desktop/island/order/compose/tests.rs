@@ -225,7 +225,7 @@ fn personal_methods_preview_in_place_follow_or_pin_and_undo_after_reopen() {
     let open = |h: &mut AgentCoreHarness| {
         h.with_agent(move |_| {
             store.palette_open.set(true);
-            palette::run(store, &Command::EditCommand);
+            palette::run(store, &Command::EditDefinition);
         });
         h.core_mut().remount();
     };
@@ -351,7 +351,7 @@ fn search_change(proposed: serde_json::Value, expected: &str) {
         let tape=crate::model::parse_tape(format!("{input}\n{reply}").as_bytes(),2);
         s.instances.update(|l|l[0].snap.messages=tape);
         s.palette_open.set(true);
-        palette::run(s,&Command::EditCommand);
+        palette::run(s,&Command::EditDefinition);
         assert!(s.palette_query.get().is_empty());
     });
     click(&mut h, "Try in Quick Open");
@@ -373,7 +373,7 @@ fn search_change(proposed: serde_json::Value, expected: &str) {
     h.with_agent(move |_| {
         s.desktop.monitor_rules.set(book);
         s.palette_open.set(true);
-        palette::run(s, &Command::EditCommand);
+        palette::run(s, &Command::EditDefinition);
     });
     click(&mut h, "Undo last change");
     assert_eq!(
@@ -402,7 +402,7 @@ fn personal_methods_accept_only_the_matching_final_reply_and_recheck_before_appl
     let open = |h: &mut AgentCoreHarness| {
         h.with_agent(move |_| {
             store.palette_open.set(true);
-            palette::run(store, &Command::EditCommand)
+            palette::run(store, &Command::EditDefinition)
         })
     };
     let click = |h: &mut AgentCoreHarness, text: &str| {
@@ -569,7 +569,7 @@ fn personal_methods_commands_reopen_the_exact_project_and_undo_scope_changes() {
     h.core_mut().host_event("inspect", &serde_json::Value::Null);
     h.with_agent(move |_| {
         s.instances.update(|l| l[1].snap.census_complete = false);
-        palette::run(s, &Command::EditCommand);
+        palette::run(s, &Command::EditDefinition);
     });
     click(&mut h, "Try command · Alpha");
     click(&mut h, "Apply changes");
@@ -637,7 +637,7 @@ fn personal_methods_commands_reopen_the_exact_project_and_undo_scope_changes() {
     click(&mut h, "Remove command");
     h.with_agent(move |_| {
         assert!(palette::items(s).iter().all(
-            |i| !matches!(&i.command, Command::RunCommand(site, _) if site.starts_with("command/"))
+            |i| !matches!(&i.command, Command::InvokeDefinition(site, _) if site.starts_with("command/"))
         ));
         assert_eq!(s.draft.get(), "keep");
         assert_eq!(s.focus.get().as_deref(), Some("Alpha"));
@@ -688,7 +688,7 @@ fn desktop_admits_a_tested_rust_reply_only_after_review_and_can_undo() {
         press_text(h, label, 0, 1);
     };
     h.core_mut().host_event("inspect", &serde_json::Value::Null);
-    h.with_agent(move |_| palette::run(s, &Command::EditCommand));
+    h.with_agent(move |_| palette::run(s, &Command::EditDefinition));
     click(&mut h, "Ask Alan…");
     click(&mut h, "Include Monitor values…");
     click(&mut h, "Add to message");
@@ -720,7 +720,7 @@ fn desktop_admits_a_tested_rust_reply_only_after_review_and_can_undo() {
         s.palette_open.set(true);
         let item = palette::items(s)
             .into_iter()
-            .find(|i| matches!(&i.command, Command::RunCommand(site, _) if site.starts_with("command/")))
+            .find(|i| matches!(&i.command, Command::InvokeDefinition(site, _) if site.starts_with("command/")))
             .unwrap();
         palette::run(s, &item.command);
     });

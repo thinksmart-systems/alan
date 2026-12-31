@@ -18,7 +18,7 @@ pub(crate) fn method_items(store: Store, out: &mut Vec<Item>) {
                 } else {
                     project.unwrap_or("All projects").into()
                 },
-                command: Command::RunCommand(site.into(), book.rules.generation),
+                command: Command::InvokeDefinition(site.into(), book.rules.generation),
             });
         }
     })
@@ -37,7 +37,7 @@ pub(crate) fn run_method(store: Store, site: &str, generation: u64) {
         site: site.into(),
         query: String::new(),
     }));
-    crate::palette::run(store, &Command::EditCommand)
+    crate::palette::run(store, &Command::EditDefinition)
 }
 
 pub(super) fn scope<'a>(lib: &'a Library, site: &str) -> Option<Option<&'a str>> {

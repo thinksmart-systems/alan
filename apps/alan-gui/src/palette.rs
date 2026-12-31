@@ -133,9 +133,9 @@ pub enum Command {
     ToggleDesktop,
     AgentsMonitor,
     InspectOrder,
-    NewCommand,
-    EditCommand,
-    RunCommand(String, u64),
+    CreateDefinition,
+    EditDefinition,
+    InvokeDefinition(String, u64),
     Quartermaster,
     Memory,
     OpenProject,
@@ -200,7 +200,7 @@ pub(crate) fn items_with_work(store: Store, include_work: bool) -> Vec<Item> {
         Item {
             label: "New command…".into(),
             hint: "Ask Alan or write a function".into(),
-            command: Command::NewCommand,
+            command: Command::CreateDefinition,
         },
         Item {
             label: "Inspect monitor order".into(),
@@ -582,12 +582,12 @@ pub(crate) fn run(store: Store, command: &Command) {
         Command::NewAgent => store.delegate(),
         Command::ToggleDesktop => store.toggle_desktop(),
         Command::AgentsMonitor => store.open_agents_monitor(),
-        Command::RunCommand(site, generation) => {
+        Command::InvokeDefinition(site, generation) => {
             crate::desktop::island::run_method(store, site, *generation);
             return;
         }
-        Command::NewCommand | Command::EditCommand => {
-            if matches!(command, Command::NewCommand) {
+        Command::CreateDefinition | Command::EditDefinition => {
+            if matches!(command, Command::CreateDefinition) {
                 store
                     .desktop
                     .method_from

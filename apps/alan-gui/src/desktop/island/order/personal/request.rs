@@ -105,7 +105,7 @@ pub(crate) fn review_action(store: Store, message: &Message) -> Option<View> {
                 && untracked(|| self::answer(store)).as_ref() == Some(&answer)
             {
                 store.palette_open.set(true);
-                crate::palette::run(store, &crate::palette::Command::EditCommand);
+                crate::palette::run(store, &crate::palette::Command::EditDefinition);
             }
         },
     ))
