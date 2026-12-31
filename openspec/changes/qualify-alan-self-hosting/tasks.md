@@ -13,6 +13,8 @@
 
 ## 2. Qualification
 
+- [ ] 2.0 Match A to its source, freeze the [five problems](roadmap.md#five-problems-to-give-alan) and prove separation of the author, verifier and recovery path.
+
 - [ ] 2.1 Link five supervised runs and independent review corrections. Keep daily-use scoring separate.
 - [ ] 2.2 Freeze independent checks and exercise A → B → C from actual foreground binaries. Retain failures, interventions and artifact identities.
 - [ ] 2.3 Verify the development improvement on fresh work and rehearse failed handover, revocation, incompatible data and offline recovery.
