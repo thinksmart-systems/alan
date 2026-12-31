@@ -137,11 +137,13 @@ impl LocalEntryService {
                 Access::ReadWrite,
             );
         }
+        // No /proc/self or writable clone exists for a processless client.
+        // A live spawner here would keep its own mount table alive after disconnect.
         namespace.replace_mount(
             "/proc",
-            alan_ap::InProcessTransport::new(Arc::new(self.procfs.for_live_spawner(
+            alan_ap::InProcessTransport::new(Arc::new(self.procfs.for_spawner(
                 None,
-                namespace.clone(),
+                alan_kernel::Namespace::new(),
                 Credentials::user("alan"),
             ))),
             Access::ReadOnly,
@@ -546,6 +548,33 @@ mod tests {
     use alan_ap::{InProcessTransport, Request, Response};
     use alan_kernel::{Namespace, Status};
     use alan_shell::Shell;
+
+    #[tokio::test]
+    async fn local_client_releases_its_mounts_after_disconnect() {
+        let service = LocalEntryService::new(ProcFs::new(), LiveNamespace::new(Namespace::new()));
+        let mount = Arc::new(alan_ap::reference::MemFs::empty());
+        let lifetime = Arc::downgrade(&mount);
+        service.mount_service(
+            "/mnt/test",
+            InProcessTransport::new(mount),
+            Access::ReadOnly,
+        );
+
+        let client = service.namespace_for_local_client();
+        service.login_namespace().unmount("/mnt/test");
+        let shell = Shell::new(InProcessTransport::new(client));
+        assert!(shell.ls("/mnt/test").await.is_ok());
+        assert_eq!(shell.ls("/proc").await.unwrap(), ["clone"]);
+        assert_eq!(
+            shell.write("/proc/clone", b"spawn").await,
+            Err(ErrorCode::NoAccess)
+        );
+        drop(shell);
+        assert!(
+            lifetime.upgrade().is_none(),
+            "disconnected client retained its mount"
+        );
+    }
 
     #[tokio::test]
     async fn shell_is_child_of_entry_service_and_drain_keeps_agent_child() {
