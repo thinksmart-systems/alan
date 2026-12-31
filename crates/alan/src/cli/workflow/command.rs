@@ -6,7 +6,7 @@ use std::process::Stdio;
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use super::logs::{WorkflowRunLogEntry, scrub_and_bound_text};
+use super::logs::{WorkflowRunLogEntry, is_sensitive_inline_key, scrub_and_bound_text};
 use super::manifest::{WorkflowManifest, WorkflowTrustPosture};
 use super::runner::{CANCELLED_EXIT_CODE, ChildWaitState, TIMEOUT_EXIT_CODE, WorkflowDryRunPlan};
 
@@ -88,9 +88,19 @@ impl WorkflowCommandSpec {
     /// Format a compact, single-line, secret-scrubbed target summary for CLI display.
     pub fn display_target(&self) -> String {
         let mut raw = compact_program_display(&self.program);
+        let mut redact_next = false;
         for arg in &self.args {
             raw.push(' ');
-            raw.push_str(arg);
+            if redact_next {
+                raw.push_str("[REDACTED]");
+                redact_next = false;
+                continue;
+            }
+            if let Some(redacted_flag) = redact_sensitive_flag_arg(arg, &mut redact_next) {
+                raw.push_str(&redacted_flag);
+            } else {
+                raw.push_str(arg);
+            }
         }
         collapse_and_scrub(&raw, MAX_TARGET_SUMMARY_CHARS)
     }
@@ -272,6 +282,29 @@ pub(crate) fn summarize_command_exit(
         };
         ("failed".to_string(), summary)
     }
+}
+
+fn redact_sensitive_flag_arg(arg: &str, redact_next: &mut bool) -> Option<String> {
+    if !arg.starts_with('-') {
+        return None;
+    }
+    let prefix_len = arg.bytes().take_while(|b| *b == b'-').count();
+    let body = &arg[prefix_len..];
+    if body.is_empty() {
+        return None;
+    }
+    if let Some(sep_idx) = body.find(['=', ':']) {
+        let key = &body[..sep_idx];
+        if is_sensitive_inline_key(key) {
+            let sep = &body[sep_idx..=sep_idx];
+            return Some(format!("{}{key}{sep}[REDACTED]", &arg[..prefix_len]));
+        }
+        return None;
+    }
+    if is_sensitive_inline_key(body) {
+        *redact_next = true;
+    }
+    None
 }
 
 fn compact_program_display(program: &str) -> String {

@@ -284,6 +284,28 @@ fn command_dry_run_plan_and_schedule_rendering_match_contract() {
 
     let cron = render_cron_entry(&manifest, Path::new("/usr/local/bin/alan")).unwrap();
     assert!(cron.contains("0 6 * * * /usr/local/bin/alan workflow run daily-eval"));
+
+    // Separate CLI option/value secret args are redacted before joining into target_summary.
+    let secret_cmd = WorkflowCommandSpec {
+        program: "/usr/bin/env".to_string(),
+        args: vec![
+            "--live".to_string(),
+            "--password".to_string(),
+            "ordinary-credential".to_string(),
+            "--api-key".to_string(),
+            "plain-secret-val".to_string(),
+            "--token=inline-secret".to_string(),
+        ],
+    };
+    let display = secret_cmd.display_target();
+    assert!(!display.contains("ordinary-credential"), "{display}");
+    assert!(!display.contains("plain-secret-val"), "{display}");
+    assert!(!display.contains("inline-secret"), "{display}");
+    assert!(
+        display.contains("--live --password [REDACTED] --api-key [REDACTED]"),
+        "{display}"
+    );
+    assert!(display.contains("--token="), "{display}");
 }
 
 #[tokio::test]
