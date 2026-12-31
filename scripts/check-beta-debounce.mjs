@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Debounce guard for scheduled Release Beta runs.
+// Debounce guard for automated (push / schedule) Release Beta runs.
 // Pure Node 24 ESM (node:* built-ins only) so no-op runs skip Cargo compilation,
 // macOS product-gate runners, and Apple notarization completely.
 import fs from 'node:fs';
@@ -7,6 +7,8 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
+
+export const BETA_DEBOUNCED_EVENTS = new Set(['push', 'schedule']);
 
 export const BETA_COMPILED_PREFIXES = [
   'crates/',
@@ -108,10 +110,10 @@ export function evaluateBetaDebounce({
     };
   }
 
-  if (normalizedEvent !== 'schedule') {
+  if (!BETA_DEBOUNCED_EVENTS.has(normalizedEvent)) {
     return {
       should_build: true,
-      reason: 'non_schedule_event',
+      reason: 'non_debounced_event',
       head_sha: normalizedHead,
       previous_beta_sha: previousBetaSha ?? extractBetaCommitSha(previousBetaLatest),
       changed_count: 0,
@@ -204,10 +206,11 @@ export function inspectRepoBetaDebounce({
     manifest = JSON.parse(fs.readFileSync(betaLatestPath, 'utf8'));
   }
 
+  const normalizedEvent = String(eventName ?? '').trim();
   const rawPrev = extractBetaCommitSha(manifest);
-  if (!rawPrev || eventName !== 'schedule') {
+  if (!rawPrev || !BETA_DEBOUNCED_EVENTS.has(normalizedEvent)) {
     return evaluateBetaDebounce({
-      eventName,
+      eventName: normalizedEvent,
       headSha,
       previousBetaLatest: manifest,
       previousBetaSha: rawPrev,
@@ -286,7 +289,7 @@ function main() {
   const { values } = parseArgs({
     options: {
       repo: { type: 'string', default: '.' },
-      event: { type: 'string', default: process.env.EVENT_NAME ?? process.env.GITHUB_EVENT_NAME ?? 'schedule' },
+      event: { type: 'string', default: process.env.EVENT_NAME ?? process.env.GITHUB_EVENT_NAME ?? 'push' },
       'head-ref': { type: 'string', default: process.env.GITHUB_SHA || 'HEAD' },
       'beta-latest': { type: 'string' },
       'github-output': { type: 'string', default: process.env.GITHUB_OUTPUT ?? '' },
@@ -296,7 +299,7 @@ function main() {
 
   if (values.help) {
     console.log(
-      'Usage: node scripts/check-beta-debounce.mjs [--repo DIR] [--event schedule|workflow_dispatch] [--head-ref REF] [--beta-latest PATH] [--github-output PATH]',
+      'Usage: node scripts/check-beta-debounce.mjs [--repo DIR] [--event push|schedule|workflow_dispatch] [--head-ref REF] [--beta-latest PATH] [--github-output PATH]',
     );
     return;
   }

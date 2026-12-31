@@ -1,11 +1,12 @@
 name: Release Beta
 
 on:
-  schedule:
-    # Debounced hourly cadence: batch main commits every hour instead of churning
-    # macOS runners and Apple notarization on every push. Idle hours exit early
-    # on Ubuntu via `check-beta-debounce.mjs` with zero macOS quota spend.
-    - cron: "0 * * * *"
+  push:
+    # Trigger immediately on pushes to `main` while `concurrency` batches bursts
+    # and `check-beta-debounce.mjs` skips non-shippable/same-SHA pushes on Ubuntu
+    # with zero macOS runner or Apple notarization spend.
+    branches:
+      - main
   workflow_dispatch:
     inputs:
       dry_run:
@@ -23,10 +24,12 @@ permissions:
   contents: write
 
 # Never cancel an in-flight Release Beta build or Apple notarization run.
-# Serialize beta runs under one non-cancelling workflow group so an hourly tick
-# waits cleanly (at most one pending run) and re-evaluates `check-beta-debounce.mjs`
-# against the freshly published `beta/latest.json` once the active run completes;
-# final publication also serializes via `release-publish` (`cancel-in-progress: false`,
+# Serialize beta runs under one non-cancelling workflow group so the active run
+# finishes uninterrupted, intermediate `main` pushes queued behind it are
+# automatically coalesced into GitHub Actions' single pending slot, and the
+# pending run re-evaluates `check-beta-debounce.mjs` against the freshly
+# published `beta/latest.json` once the active run completes; final publication
+# also serializes via `release-publish` (`cancel-in-progress: false`,
 # `queue: max`) with `promote-stable.yml`.
 concurrency:
   group: release-beta
@@ -58,7 +61,7 @@ jobs:
       - name: Refresh git tags
         run: git fetch --tags --force
 
-      - name: Check whether scheduled beta build has eligible commits
+      - name: Check whether beta build has eligible commits
         id: debounce
         env:
           GH_TOKEN: ${{ github.token }}
@@ -68,7 +71,7 @@ jobs:
           set -euo pipefail
           beta_latest="$RUNNER_TEMP/beta-latest.json"
           rm -f "$beta_latest"
-          if [ "$EVENT_NAME" = "schedule" ]; then
+          if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
             if probe="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/beta" 2>&1)"; then
               gh release download beta --dir "$RUNNER_TEMP" --pattern latest.json --clobber
               mv "$RUNNER_TEMP/latest.json" "$beta_latest"
@@ -88,7 +91,7 @@ jobs:
             --github-output "$GITHUB_OUTPUT" \
             "${extra_args[@]}"
 
-      - name: Record scheduled no-op summary
+      - name: Record debounced no-op summary
         if: ${{ steps.debounce.outputs.should_build != 'true' }}
         env:
           REASON: ${{ steps.debounce.outputs.reason }}
@@ -96,7 +99,7 @@ jobs:
           PREV_SHA: ${{ steps.debounce.outputs.previous_beta_sha }}
         run: |
           {
-            echo "### Release Beta — Scheduled No-Op"
+            echo "### Release Beta — Debounced No-Op"
             echo ""
             echo "- **Reason**: \`${REASON}\`"
             echo "- **HEAD SHA**: \`${HEAD_SHA}\`"
