@@ -257,11 +257,11 @@ async fn preview_mode_returns_validated_proposals_without_mutating_and_strips_gu
             arguments: {{ body: "ready", issue: 42 }},
             effect_id: "00000000-0000-0000-0000-000000000001"
         }});
-        let frozenErr = null;
+        let frozenErr: string | null = null;
         try {{
-            alan.propose = () => {{}};
+            (alan as any).propose = () => {{}};
         }} catch (err) {{
-            frozenErr = err.name;
+            frozenErr = (err as any).name;
         }}
         return {{
             lengths: [a.length, b.length],
