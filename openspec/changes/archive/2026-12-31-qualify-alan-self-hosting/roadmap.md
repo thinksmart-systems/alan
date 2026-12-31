@@ -220,12 +220,13 @@ runs today. The shipping tools still accept JavaScript.
    migration diagnostic. Accept and reuse one typed function across both
    callers. Verify it under the actual policy for each. A valid compile
    never authorizes adoption or host access.
-4. **Protect earlier work.** Keep the original source and revision
-   identity. Allow read-only replay for existing pins while comparing
-   TypeScript candidates on saved examples and live inputs. New edits
-   must use TypeScript. Require an explicit decision for any differing
-   result, preserve undo across restarts and retire the old evaluator
-   once no retained binding or recovery point still needs it.
+4. **Switch once or stay put.** Use one [checked migration](../../require-typescript-scripts/design.md)
+   for the active library, pinned programs, forks and undo history. Stage
+   everything separately. A missing dependency, type error, differing
+   result or stale generation stops the entire transition. Preserve the
+   exact original data. Publish only a verified whole library. After the
+   switch only TypeScript runs as script source, even on undo. Keep the
+   old data for recovery by the previous build.
 
 ## Verified on macOS · 5 · Supervised self-hosting
 
