@@ -20,6 +20,7 @@ import {
   gitOut,
   isAncestor,
   listUnmergedFiles,
+  pushLinearFastForwardWithAuth,
   resetWorktreeClean,
   resolveMergeBase,
   resolveRepoCommonDir,
@@ -336,15 +337,14 @@ function verifyLinearFastForwardInvariant(worktreeDir, baseSha, candidateSha) {
   }
 }
 
-function pushLinearFastForward(worktreeDir, remote, mainBranch, candidateSha) {
-  // Strictly fast-forward push: NEVER --force, NEVER --force-with-lease, NEVER '+' refspec.
-  const res = runGit(worktreeDir, ['push', remote, `${candidateSha}:refs/heads/${mainBranch}`], {
-    allowFail: true,
+function pushLinearFastForward(worktreeDir, remote, mainBranch, baseSha, candidateSha) {
+  return pushLinearFastForwardWithAuth({
+    worktreeDir,
+    remote,
+    mainBranch,
+    baseSha,
+    candidateSha,
   });
-  if (res.ok) return { ok: true };
-  const combined = `${res.stderr}\n${res.stdout}`;
-  const nonFastForward = /non-fast-forward|fetch first|\[rejected\]/i.test(combined);
-  return { ok: false, nonFastForward, stderr: combined.trim() };
 }
 
 function persistIfReal(ctx) {
@@ -447,7 +447,7 @@ function runBatchWithBisect(items, baseSha, ctx, { skipCombinedCheck = false } =
       };
     }
 
-    const push = pushLinearFastForward(ctx.worktreeDir, ctx.remote, ctx.mainBranch, candidateSha);
+    const push = pushLinearFastForward(ctx.worktreeDir, ctx.remote, ctx.mainBranch, baseSha, candidateSha);
     if (push.ok) {
       markItemsLanded(ctx, appliedResult.applied);
       ctx.lastLandedSha = candidateSha;

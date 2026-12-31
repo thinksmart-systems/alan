@@ -29,6 +29,9 @@ export function defaultAlanApSocketPath(
   if (env.ALAN_EVAL_AP_SOCKET?.trim()) {
     return path.resolve(env.ALAN_EVAL_AP_SOCKET.trim());
   }
+  if (env.ALAN_AP_SOCKET?.trim()) {
+    return path.resolve(env.ALAN_AP_SOCKET.trim());
+  }
   const canonicalRoot =
     platform === 'darwin'
       ? path.join(os.homedir(), 'Library', 'Application Support', 'Alan', 'run')

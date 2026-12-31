@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,6 +16,17 @@ import {
   enqueueItem,
   getQueueStatus,
 } from './merge-queue.mjs';
+import {
+  createGitHubAppJwt,
+  loadMergeQueueAppConfig,
+  mintGitHubAppInstallationToken,
+  mintGitHubAppInstallationTokenSync,
+  parseDotEnv,
+  parseGitHubRemoteUrl,
+  pushLinearFastForwardWithAuth,
+  redactSecrets,
+  withGitAskPass,
+} from './merge-queue/git.mjs';
 import { runBlindReview } from './blind-review.mjs';
 import {
   CLEAN_ENV,
@@ -973,4 +985,358 @@ test('git hook environment overrides, merge commits, and just merge-queue positi
   assert.equal(drnJust.status, 0, drnJust.stdout + drnJust.stderr);
   assert.equal(JSON.parse(drnJust.stdout).landed.length, 1);
   assert.equal(fs.readFileSync(markerFile, 'utf8'), 'multi word arg');
+});
+
+test('GitHub App push auth: env loading, remote parsing, RS256 JWT, token minting, GIT_ASKPASS, and secret redaction', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'alan-mq-ghapp-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+  });
+  const keyPath = path.join(dir, 'merge-queue.pem');
+  fs.writeFileSync(keyPath, privateKey, { mode: 0o600 });
+
+  // 1. parseDotEnv & loadMergeQueueAppConfig precedence + fail-closed partial config
+  assert.deepEqual(
+    parseDotEnv('# comment\nexport MERGE_QUEUE_APP_ID="12345"\nMERGE_QUEUE_APP_PRIVATE_KEY_PATH=\'~/key.pem\'\n'),
+    { MERGE_QUEUE_APP_ID: '12345', MERGE_QUEUE_APP_PRIVATE_KEY_PATH: '~/key.pem' },
+  );
+
+  const envFile = path.join(dir, '.config', 'thinksmart', 'merge-queue.env');
+  fs.mkdirSync(path.dirname(envFile), { recursive: true });
+  fs.writeFileSync(
+    envFile,
+    `MERGE_QUEUE_APP_ID=12345\nMERGE_QUEUE_APP_PRIVATE_KEY_PATH=${JSON.stringify(keyPath)}\n`,
+    'utf8',
+  );
+  const fromFile = loadMergeQueueAppConfig({ HOME: dir });
+  assert.equal(fromFile.appId, '12345');
+  assert.equal(fromFile.privateKeyPath, path.resolve(keyPath));
+  assert.equal(fromFile.installationId, null);
+
+  // Explicit process env overrides file values; MERGE_QUEUE_APP_AUTH=0 disables cleanly
+  const fromEnvOverride = loadMergeQueueAppConfig({
+    HOME: dir,
+    MERGE_QUEUE_APP_ID: '67890',
+    MERGE_QUEUE_APP_INSTALLATION_ID: '999',
+  });
+  assert.equal(fromEnvOverride.appId, '67890');
+  assert.equal(fromEnvOverride.installationId, '999');
+  assert.equal(loadMergeQueueAppConfig({ HOME: dir, MERGE_QUEUE_APP_AUTH: '0' }), null);
+  assert.equal(loadMergeQueueAppConfig({ HOME: dir, MERGE_QUEUE_ENV_FILE: '' }), null);
+  assert.equal(loadMergeQueueAppConfig({ HOME: dir, MERGE_QUEUE_APP_ENV_FILE: '' }), null);
+  assert.equal(loadMergeQueueAppConfig({ HOME: dir, MERGE_QUEUE_APP_ENV_FILE: envFile }).appId, '12345');
+  assert.equal(loadMergeQueueAppConfig({}, { envFile: null }), null);
+
+  assert.throws(
+    () => loadMergeQueueAppConfig({ MERGE_QUEUE_APP_ID: '12345' }, { envFile: null }),
+    /incomplete GitHub App merge-queue config/,
+  );
+  assert.throws(
+    () =>
+      loadMergeQueueAppConfig(
+        { MERGE_QUEUE_APP_ID: '12345', MERGE_QUEUE_APP_PRIVATE_KEY_PATH: path.join(dir, 'missing.pem') },
+        { envFile: null },
+      ),
+    /does not exist/,
+  );
+
+  // 2. parseGitHubRemoteUrl accepts GitHub SSH/HTTPS (stripping userinfo) and rejects local/non-GitHub remotes
+  assert.deepEqual(parseGitHubRemoteUrl('git@github.com:thinksmart-systems/alan.git'), {
+    host: 'github.com',
+    owner: 'thinksmart-systems',
+    repo: 'alan',
+    httpsUrl: 'https://github.com/thinksmart-systems/alan.git',
+  });
+  assert.deepEqual(parseGitHubRemoteUrl('ssh://git@github.com:22/thinksmart-systems/alan'), {
+    host: 'github.com',
+    owner: 'thinksmart-systems',
+    repo: 'alan',
+    httpsUrl: 'https://github.com/thinksmart-systems/alan.git',
+  });
+  assert.deepEqual(parseGitHubRemoteUrl('https://old-user@github.com/thinksmart-systems/alan.git'), {
+    host: 'github.com',
+    owner: 'thinksmart-systems',
+    repo: 'alan',
+    httpsUrl: 'https://github.com/thinksmart-systems/alan.git',
+  });
+  assert.equal(parseGitHubRemoteUrl('/tmp/local-bare-repo.git'), null);
+  assert.equal(parseGitHubRemoteUrl('https://gitlab.com/thinksmart-systems/alan.git'), null);
+
+  // 3. createGitHubAppJwt produces a valid RS256 JWT verifiable against the public key
+  const nowSec = 1_800_000_000;
+  const jwt = createGitHubAppJwt({ appId: '12345', privateKeyPem: privateKey, nowSeconds: nowSec });
+  const [hB64, pB64, sB64] = jwt.split('.');
+  assert.deepEqual(JSON.parse(Buffer.from(hB64, 'base64url').toString('utf8')), { alg: 'RS256', typ: 'JWT' });
+  assert.deepEqual(JSON.parse(Buffer.from(pB64, 'base64url').toString('utf8')), {
+    iat: nowSec - 60,
+    exp: nowSec + 540,
+    iss: '12345',
+  });
+  const verified = crypto
+    .createVerify('RSA-SHA256')
+    .update(`${hB64}.${pB64}`)
+    .end()
+    .verify(publicKey, Buffer.from(sB64, 'base64url'));
+  assert.equal(verified, true);
+
+  // 4. mintGitHubAppInstallationToken exchanges JWT via /repos/.../installation + /app/installations/.../access_tokens
+  const calls = [];
+  const secretToken = 'ghs_SuperSecretInstallToken_9876543210';
+  const mockFetch = async (url, init) => {
+    calls.push({ url, method: init.method, headers: init.headers, body: init.body ? JSON.parse(init.body) : null });
+    assert.match(init.headers.Authorization, /^Bearer [A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
+    if (url.endsWith('/repos/thinksmart-systems/alan/installation')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ id: 424242 }) };
+    }
+    if (url.endsWith('/app/installations/424242/access_tokens')) {
+      return {
+        ok: true,
+        status: 201,
+        text: async () => JSON.stringify({ token: secretToken, expires_at: '2026-12-31T10:00:00Z' }),
+      };
+    }
+    return { ok: false, status: 404, text: async () => 'not found' };
+  };
+
+  const mintedContentsOnly = await mintGitHubAppInstallationToken({
+    appId: '12345',
+    privateKeyPem: privateKey,
+    owner: 'thinksmart-systems',
+    repo: 'alan',
+    needsWorkflowsPermission: false,
+    apiUrl: 'https://api.github.test',
+    fetchImpl: mockFetch,
+    nowSeconds: nowSec,
+  });
+  assert.equal(mintedContentsOnly.token, secretToken);
+  assert.equal(mintedContentsOnly.installation_id, '424242');
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1].body, { repositories: ['alan'], permissions: { contents: 'write' } });
+
+  const mintedWithWorkflows = await mintGitHubAppInstallationToken({
+    appId: '12345',
+    privateKeyPem: privateKey,
+    owner: 'thinksmart-systems',
+    repo: 'alan',
+    installationId: '424242',
+    needsWorkflowsPermission: true,
+    apiUrl: 'https://api.github.test',
+    fetchImpl: mockFetch,
+    nowSeconds: nowSec,
+  });
+  assert.equal(mintedWithWorkflows.token, secretToken);
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls[2].body, {
+    repositories: ['alan'],
+    permissions: { contents: 'write', workflows: 'write' },
+  });
+
+  // Failed API error redacts any echoed JWT
+  await assert.rejects(
+    () =>
+      mintGitHubAppInstallationToken({
+        appId: '12345',
+        privateKeyPem: privateKey,
+        owner: 'thinksmart-systems',
+        repo: 'alan',
+        fetchImpl: async () => ({ ok: false, status: 401, text: async () => `bad jwt ${jwt}` }),
+        nowSeconds: nowSec,
+      }),
+    (err) => !err.message.includes(jwt) && err.message.includes('[REDACTED]'),
+  );
+
+  // 5. withGitAskPass uses 0700/0600 temp files, replies x-access-token / token, and cleans up on return & throw
+  let capturedDir = null;
+  let capturedTokenFile = null;
+  withGitAskPass(secretToken, ({ dir: askDir, askpassPath, tokenFilePath, env: askEnv }) => {
+    capturedDir = askDir;
+    capturedTokenFile = tokenFilePath;
+    assert.equal(fs.statSync(askDir).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(tokenFilePath).mode & 0o777, 0o600);
+    assert.equal(fs.statSync(askpassPath).mode & 0o777, 0o700);
+    assert.equal(Object.values(askEnv).some((v) => String(v).includes(secretToken)), false);
+
+    const userPrompt = spawnSync(askpassPath, ["Username for 'https://github.com': "], {
+      env: { ...CLEAN_ENV, ...askEnv },
+      encoding: 'utf8',
+    });
+    assert.equal(userPrompt.status, 0, userPrompt.stderr);
+    assert.equal(userPrompt.stdout.trim(), 'x-access-token');
+
+    const passPrompt = spawnSync(askpassPath, ["Password for 'https://x-access-token@github.com': "], {
+      env: { ...CLEAN_ENV, ...askEnv },
+      encoding: 'utf8',
+    });
+    assert.equal(passPrompt.status, 0, passPrompt.stderr);
+    assert.equal(passPrompt.stdout.trim(), secretToken);
+
+    const unknownPrompt = spawnSync(askpassPath, ['Passphrase for key:'], {
+      env: { ...CLEAN_ENV, ...askEnv },
+      encoding: 'utf8',
+    });
+    assert.notEqual(unknownPrompt.status, 0);
+  });
+  assert.equal(fs.existsSync(capturedDir), false);
+  assert.equal(fs.existsSync(capturedTokenFile), false);
+
+  let thrownDir = null;
+  assert.throws(() => {
+    withGitAskPass(secretToken, ({ dir: askDir }) => {
+      thrownDir = askDir;
+      throw new Error('simulated push failure');
+    });
+  }, /simulated push failure/);
+  assert.equal(fs.existsSync(thrownDir), false);
+
+  // 6. redactSecrets scrubs both raw and URL-encoded tokens; pushLinearFastForwardWithAuth skips App auth on local bare repo
+  const specialToken = 'ghs_abc/def+ghi=123';
+  const redacted = redactSecrets(
+    `push failed with ${specialToken} and ${encodeURIComponent(specialToken)}`,
+    [specialToken],
+  );
+  assert.equal(redacted, 'push failed with [REDACTED] and [REDACTED]');
+
+  const fx = createRepoFixture(t);
+  const shaLocal = createBranchCommit(fx.work, 'feat/local-auth-skip', { 'docs/local.md': 'ok\n' }, 'local commit');
+  let mintCalled = false;
+  const localPush = pushLinearFastForwardWithAuth({
+    worktreeDir: fx.work,
+    remote: 'origin',
+    mainBranch: 'main',
+    baseSha: fx.initialMainSha,
+    candidateSha: shaLocal,
+    env: { ...CLEAN_ENV, HOME: dir },
+    mintTokenSync: () => {
+      mintCalled = true;
+      return { token: secretToken };
+    },
+  });
+  assert.equal(localPush.ok, true);
+  assert.equal(localPush.authMode, 'default');
+  assert.equal(mintCalled, false);
+
+  // 7. Real subprocess mintGitHubAppInstallationTokenSync against an out-of-process local HTTP GitHub API mock
+  const reqLogPath = path.join(dir, 'gh-api-requests.jsonl');
+  const mockApiScript = `
+    import fs from 'node:fs';
+    import http from 'node:http';
+    const logPath = ${JSON.stringify(reqLogPath)};
+    const secretToken = ${JSON.stringify(secretToken)};
+    const server = http.createServer((req, res) => {
+      let body = '';
+      req.setEncoding('utf8');
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        fs.appendFileSync(logPath, JSON.stringify({
+          method: req.method,
+          url: req.url,
+          auth: req.headers.authorization,
+          body: body ? JSON.parse(body) : null,
+        }) + '\\n');
+        if (req.method === 'GET' && req.url === '/repos/thinksmart-systems/alan/installation') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ id: 777001 }));
+          return;
+        }
+        if (req.method === 'POST' && req.url === '/app/installations/777001/access_tokens') {
+          res.writeHead(201, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ token: secretToken, expires_at: '2026-12-31T11:00:00Z' }));
+          return;
+        }
+        res.writeHead(404);
+        res.end('not found');
+      });
+    });
+    server.listen(0, '127.0.0.1', () => {
+      process.stdout.write(String(server.address().port) + '\\n');
+    });
+    process.on('SIGTERM', () => server.close(() => process.exit(0)));
+  `;
+  const apiChild = spawn(process.execPath, ['--input-type=module', '-e', mockApiScript], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(() => {
+    if (!apiChild.killed) apiChild.kill('SIGTERM');
+  });
+  const port = await new Promise((resolve, reject) => {
+    let out = '';
+    apiChild.stdout.setEncoding('utf8').on('data', (chunk) => {
+      out += chunk;
+      const line = out.split('\n')[0].trim();
+      if (out.includes('\n') && /^\d+$/.test(line)) resolve(Number(line));
+    });
+    apiChild.once('exit', (code) => reject(new Error(`mock GitHub API exited early: ${code}`)));
+  });
+
+  const syncedToken = mintGitHubAppInstallationTokenSync({
+    appId: '12345',
+    privateKeyPath: keyPath,
+    owner: 'thinksmart-systems',
+    repo: 'alan',
+    needsWorkflowsPermission: true,
+    apiUrl: `http://127.0.0.1:${port}`,
+  });
+  apiChild.kill('SIGTERM');
+  await new Promise((resolve) => apiChild.once('exit', resolve));
+
+  const serverRequests = fs
+    .readFileSync(reqLogPath, 'utf8')
+    .trim()
+    .split('\n')
+    .map((l) => JSON.parse(l));
+  assert.equal(syncedToken.token, secretToken);
+  assert.equal(syncedToken.installation_id, '777001');
+  assert.equal(serverRequests.length, 2);
+  assert.deepEqual(serverRequests[1].body, {
+    repositories: ['alan'],
+    permissions: { contents: 'write', workflows: 'write' },
+  });
+
+  // 8. GitHub SSH remote triggers App auth, detects `.github/workflows/` diff, never mutates `.git/config`, and redacts token on push error
+  const shaWf = createBranchCommit(
+    fx.work,
+    'feat/wf-touch',
+    { '.github/workflows/ci.yml': 'name: CI\n' },
+    'touch workflow',
+  );
+  git(fx.work, 'remote', 'add', 'gh-origin', 'git@github.com:thinksmart-systems/alan.git');
+  const seenMintParams = [];
+  const fakePush = pushLinearFastForwardWithAuth({
+    worktreeDir: fx.work,
+    remote: 'gh-origin',
+    mainBranch: 'main',
+    baseSha: fx.initialMainSha,
+    candidateSha: shaWf,
+    env: {
+      ...CLEAN_ENV,
+      HOME: dir,
+      // Point HTTPS proxy to a closed loopback port (and clear NO_PROXY/ALL_PROXY) so git fails
+      // immediately offline without external network access.
+      HTTPS_PROXY: 'http://127.0.0.1:1',
+      https_proxy: 'http://127.0.0.1:1',
+      ALL_PROXY: '',
+      all_proxy: '',
+      NO_PROXY: '',
+      no_proxy: '',
+    },
+    mintTokenSync: (params) => {
+      seenMintParams.push(params);
+      return { token: secretToken };
+    },
+  });
+  assert.equal(fakePush.authMode, 'github-app');
+  assert.equal(fakePush.ok, false);
+  assert.equal(fakePush.stderr.includes(secretToken), false);
+  assert.equal(seenMintParams.length, 1);
+  assert.equal(seenMintParams[0].owner, 'thinksmart-systems');
+  assert.equal(seenMintParams[0].repo, 'alan');
+  assert.equal(seenMintParams[0].needsWorkflowsPermission, true);
+  // `.git/config` must still hold the untouched SSH URL with zero tokens.
+  const gitConfigText = fs.readFileSync(path.join(fx.work, '.git', 'config'), 'utf8');
+  assert.match(gitConfigText, /git@github\.com:thinksmart-systems\/alan\.git/);
+  assert.equal(gitConfigText.includes(secretToken), false);
 });

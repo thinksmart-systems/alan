@@ -242,6 +242,16 @@ jobs:
           path: release-assets/
           if-no-files-found: error
 
+      - name: Mint GitHub App release publish token
+        id: release_app_token
+        if: ${{ !inputs.dry_run && vars.MERGE_QUEUE_APP_ID != '' }}
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ vars.MERGE_QUEUE_APP_ID }}
+          private-key: ${{ secrets.MERGE_QUEUE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-workflows: write
+
       - name: Tag and publish Stable GitHub Release
         if: ${{ !inputs.dry_run }}
         env:
@@ -249,11 +259,12 @@ jobs:
           # `workflows: write`, which GitHub forbids on default `GITHUB_TOKEN`.
           # Keep default `github.token` for release API calls and the initial tag ref
           # attempt so routine promotions do not trigger downstream `push: tags: [v*]`
-          # workflows; fall back to optional `RELEASE_PUBLISH_TOKEN` (`Contents: write`
+          # workflows; fall back to a short-lived GitHub App installation token
+          # (`MERGE_QUEUE_APP_ID`) or optional `RELEASE_PUBLISH_TOKEN` (`Contents: write`
           # + `Workflows: write`) only when GitHub rejects ref creation with a
           # `workflows` permission error (and `release.yml` also skips promoted tags).
           GH_TOKEN: ${{ github.token }}
-          RELEASE_PUBLISH_TOKEN: ${{ secrets.RELEASE_PUBLISH_TOKEN }}
+          RELEASE_PUBLISH_TOKEN: ${{ steps.release_app_token.outputs.token || secrets.RELEASE_PUBLISH_TOKEN }}
           VERSION: ${{ steps.promote.outputs.version }}
           TAG: ${{ steps.promote.outputs.tag }}
           TARGET_SHA: ${{ steps.promote.outputs.target_sha }}
