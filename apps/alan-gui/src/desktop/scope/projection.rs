@@ -539,7 +539,14 @@ pub(crate) fn new_environment_for_scope_pure(
     let remote_unavailable = |peer_id: &str, fallback_label: &str| {
         let peer = snap.peers.iter().find(|p| p.peer_id == peer_id);
         let label = peer.map(|p| p.label.as_str()).unwrap_or(fallback_label);
-        if peer.and_then(|p| p.boot_id.as_deref()).is_some() {
+        if peer.is_some_and(|p| {
+            matches!(
+                p.state,
+                PeerConnectionState::Attached
+                    | PeerConnectionState::Direct
+                    | PeerConnectionState::Relay
+            )
+        }) {
             format!(
                 "New standalone chats are not supported on {label}. Open the attached session on {label} instead."
             )
@@ -549,110 +556,65 @@ pub(crate) fn new_environment_for_scope_pure(
             )
         }
     };
-    match scope {
-        NamespaceScope::All => Ok(fallback_focus_env),
-        NamespaceScope::Host(HostScope::LocalNative) => {
-            let env = match fallback_focus_env {
-                Environment::Home(pin)
-                    if pin.unwrap_or(snap.vm.placement) != WorkstationPlacement::LocalVm =>
-                {
-                    Environment::Home(Some(WorkstationPlacement::LocalHostNative))
+    let host = match scope {
+        NamespaceScope::All => match &fallback_focus_env {
+            Environment::Boot(boot) => classify_boot_host_pure(snap, boot),
+            _ => return Ok(fallback_focus_env),
+        },
+        NamespaceScope::Host(host) => host.clone(),
+        NamespaceScope::Domain { host, domain } => {
+            let pin = match host {
+                HostScope::LocalNative => WorkstationPlacement::LocalHostNative,
+                HostScope::LocalVm => WorkstationPlacement::LocalVm,
+                HostScope::RemotePeer { peer_id, label } => {
+                    return Err(remote_unavailable(peer_id, label));
                 }
-                Environment::Project(k, pin)
-                    if pin.unwrap_or(snap.vm.placement) != WorkstationPlacement::LocalVm =>
-                {
-                    Environment::Project(k, Some(WorkstationPlacement::LocalHostNative))
-                }
-                Environment::Boot(b)
-                    if classify_boot_host_pure(snap, &b) == HostScope::LocalNative =>
-                {
-                    Environment::Boot(b)
-                }
-                _ => Environment::Home(Some(WorkstationPlacement::LocalHostNative)),
             };
-            Ok(env)
+            let env = match domain {
+                DomainKey::Personal => Environment::Home(Some(pin)),
+                DomainKey::Project { key, .. } => Environment::Project(key.clone(), Some(pin)),
+                DomainKey::Boot { boot_id, .. } => Environment::Boot(boot_id.clone()),
+            };
+            return new_environment_for_scope_pure(snap, &NamespaceScope::Host(host.clone()), env);
         }
-        NamespaceScope::Host(HostScope::LocalVm) => match fallback_focus_env {
-            Environment::Project(k, Some(WorkstationPlacement::LocalVm)) => {
-                Ok(Environment::Project(k, Some(WorkstationPlacement::LocalVm)))
-            }
-            Environment::Home(Some(WorkstationPlacement::LocalVm)) => {
-                Ok(Environment::Home(Some(WorkstationPlacement::LocalVm)))
-            }
-            _ => snap
-                .vm
-                .boot_id
-                .as_ref()
-                .map(|_| Environment::Home(Some(WorkstationPlacement::LocalVm)))
-                .ok_or_else(vm_unavailable),
-        },
-        NamespaceScope::Host(HostScope::RemotePeer { peer_id, label })
-        | NamespaceScope::Domain {
-            host: HostScope::RemotePeer { peer_id, label },
-            ..
-        } => Err(remote_unavailable(peer_id, label)),
-        NamespaceScope::Domain { host, domain } => match domain {
-            DomainKey::Personal => match host {
-                HostScope::LocalNative => Ok(Environment::Home(Some(
-                    WorkstationPlacement::LocalHostNative,
-                ))),
-                HostScope::LocalVm => snap
-                    .vm
-                    .boot_id
-                    .as_ref()
-                    .map(|_| Environment::Home(Some(WorkstationPlacement::LocalVm)))
-                    .ok_or_else(vm_unavailable),
-                HostScope::RemotePeer { peer_id, label } => Err(remote_unavailable(peer_id, label)),
-            },
-            DomainKey::Project { key, .. } => match host {
-                HostScope::LocalNative => Ok(Environment::Project(
-                    key.clone(),
-                    Some(WorkstationPlacement::LocalHostNative),
-                )),
-                HostScope::LocalVm => Ok(Environment::Project(
-                    key.clone(),
-                    Some(WorkstationPlacement::LocalVm),
-                )),
-                HostScope::RemotePeer { peer_id, label } => Err(remote_unavailable(peer_id, label)),
-            },
-            DomainKey::Boot { boot_id, .. } => match host {
-                HostScope::LocalNative => Ok(Environment::Boot(boot_id.clone())),
-                HostScope::LocalVm => snap
-                    .vm
-                    .boot_id
-                    .as_ref()
-                    .map(|_| Environment::Home(Some(WorkstationPlacement::LocalVm)))
-                    .ok_or_else(vm_unavailable),
-                HostScope::RemotePeer { peer_id, label } => Err(remote_unavailable(peer_id, label)),
-            },
-        },
-    }
+    };
+    let placement = match &host {
+        HostScope::RemotePeer { peer_id, label } => return Err(remote_unavailable(peer_id, label)),
+        HostScope::LocalVm
+            if !snap.vm.running
+                || snap.vm.fail_closed_blocked
+                || snap.vm.substrate_unavailable
+                || !snap.vm.has_endpoint
+                || snap.vm.boot_id.is_none() =>
+        {
+            return Err(vm_unavailable());
+        }
+        HostScope::LocalVm => WorkstationPlacement::LocalVm,
+        HostScope::LocalNative => WorkstationPlacement::LocalHostNative,
+    };
+    Ok(match fallback_focus_env {
+        Environment::Project(key, pin) if placement_host(pin, snap.vm.placement) == host => {
+            Environment::Project(key, Some(placement))
+        }
+        Environment::Boot(boot)
+            if host == HostScope::LocalNative && classify_boot_host_pure(snap, &boot) == host =>
+        {
+            Environment::Boot(boot)
+        }
+        _ => Environment::Home(Some(placement)),
+    })
 }
 
-/// Resolve a live `boot_id` belonging to `scope` for scoped actions (`⌘⇧B` or host reveal).
 pub(crate) fn preferred_boot_for_scope_pure(
     snap: &ScopeSnapshot,
     scope: &NamespaceScope,
 ) -> Option<String> {
     match scope {
         NamespaceScope::All => None,
-        NamespaceScope::Host(HostScope::LocalVm) => snap.vm.boot_id.clone(),
-        NamespaceScope::Host(HostScope::RemotePeer { peer_id, .. }) => snap
-            .peers
-            .iter()
-            .find(|p| p.peer_id == *peer_id)
-            .and_then(|p| p.boot_id.clone()),
-        NamespaceScope::Host(HostScope::LocalNative) => snap
+        NamespaceScope::Host(host) => snap
             .instances
             .iter()
-            .find(|i| {
-                i.is_live && classify_boot_host_pure(snap, &i.boot_id) == HostScope::LocalNative
-            })
-            .or_else(|| {
-                snap.instances
-                    .iter()
-                    .find(|i| classify_boot_host_pure(snap, &i.boot_id) == HostScope::LocalNative)
-            })
+            .find(|i| i.is_live && classify_boot_host_pure(snap, &i.boot_id).same_host(host))
             .map(|i| i.boot_id.clone()),
         NamespaceScope::Domain {
             domain: DomainKey::Boot { boot_id, .. },

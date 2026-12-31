@@ -303,6 +303,10 @@ impl Store {
     pub(crate) fn independent(&self, resume: Option<(String, String)>) {
         let store = *self;
         store.desktop.menu.set(None);
+        if let Err(reason) = store.new_environment() {
+            store.toast.set(Some((reason, false)));
+            return;
+        }
         if let Some((key, id)) = resume {
             if let Some((dir, selection)) = store.history_selection(&key, &id) {
                 store.launch_independent_in(dir, Some(selection));
@@ -330,6 +334,13 @@ impl Store {
         dir: std::path::PathBuf,
         resume: Option<crate::client::ResumeSelection>,
     ) {
+        let Ok(env) = self.new_environment() else {
+            self.toast.set(Some((
+                "Choose an available machine to start a session.".into(),
+                false,
+            )));
+            return;
+        };
         self.launch_project_session(
             dir,
             LaunchMode::Fresh,
@@ -337,7 +348,7 @@ impl Store {
             vec![],
             None,
             None,
-            None,
+            self.draft_placement(&env),
             resume,
         );
     }

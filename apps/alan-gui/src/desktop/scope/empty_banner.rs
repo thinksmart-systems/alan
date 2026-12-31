@@ -176,7 +176,9 @@ fn empty_scope_content(
                             row().gap(px(8.)).child(show_all),
                         );
                     }
-                    PeerConnectionState::Direct | PeerConnectionState::Relay => {
+                    PeerConnectionState::Attached
+                    | PeerConnectionState::Direct
+                    | PeerConnectionState::Relay => {
                         if let Some(boot_id) = peer.boot_id.clone() {
                             let btn_label = format!("Open {}", peer.label);
                             return empty_banner_shell(

@@ -431,7 +431,8 @@ fn render_peer_row(
         PeerConnectionState::Detached => compact_inline_action("Attach", true, move || {
             store.attach_remote_peer(pid.clone(), lbl.clone(), None);
         }),
-        PeerConnectionState::Direct
+        PeerConnectionState::Attached
+        | PeerConnectionState::Direct
         | PeerConnectionState::Relay
         | PeerConnectionState::Connecting
         | PeerConnectionState::Reconnecting => {

@@ -124,6 +124,7 @@ pub(crate) enum ScopeDotTone {
 pub(crate) enum PeerConnectionState {
     Direct,
     Relay,
+    Attached,
     Connecting,
     Reconnecting,
     Offline,
@@ -134,6 +135,7 @@ impl PeerConnectionState {
     pub(crate) fn status_label(self, inbound_connected: bool) -> &'static str {
         match self {
             Self::Direct => "Direct",
+            Self::Attached => "Attached",
             Self::Relay => "Relay",
             Self::Connecting => "Connecting…",
             Self::Reconnecting => "Reconnecting…",
@@ -145,18 +147,17 @@ impl PeerConnectionState {
 
     pub(crate) fn dot_tone(self, inbound_connected: bool) -> ScopeDotTone {
         match self {
-            Self::Direct => ScopeDotTone::Run,
+            Self::Direct | Self::Attached => ScopeDotTone::Run,
             Self::Relay | Self::Connecting | Self::Reconnecting => ScopeDotTone::Wait,
             Self::Offline => ScopeDotTone::Danger,
             Self::Detached if inbound_connected => ScopeDotTone::Run,
             Self::Detached => ScopeDotTone::Muted,
         }
     }
-
     pub(crate) fn is_attached_or_linking(self) -> bool {
         matches!(
             self,
-            Self::Direct | Self::Relay | Self::Connecting | Self::Reconnecting
+            Self::Attached | Self::Direct | Self::Relay | Self::Connecting | Self::Reconnecting
         )
     }
 }

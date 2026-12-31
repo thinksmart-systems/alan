@@ -6,7 +6,7 @@ use super::projection::{
     InstanceFact, PeerFact, ProjectFact, ScopeSnapshot, ScopedAgentFact, VmFact,
     new_environment_for_scope_pure, preferred_boot_for_scope_pure, tile_matches_scope_pure,
 };
-use super::{NamespaceScope, PeerConnectionState};
+use super::{HostScope, NamespaceScope, PeerConnectionState};
 use crate::desktop::layout::Environment;
 use crate::desktop::{Target, current, instance};
 use crate::platform_chrome::PlatformChrome;
@@ -54,10 +54,10 @@ fn peer_fact_from_attachment(
             transport_path,
             ..
         }) => {
-            let state = if transport_path.trim().to_ascii_lowercase().contains("relay") {
-                PeerConnectionState::Relay
-            } else {
-                PeerConnectionState::Direct
+            let state = match transport_path.trim().to_ascii_lowercase().as_str() {
+                "direct" | "iroh-direct" => PeerConnectionState::Direct,
+                "relay" | "iroh-relay" => PeerConnectionState::Relay,
+                _ => PeerConnectionState::Attached,
             };
             PeerFact {
                 peer_id: peer_id.to_string(),
@@ -343,50 +343,38 @@ fn focus_fallback_environment(store: Store) -> Environment {
     let is_vm_boot = |boot_id: &str| store.workstation.with_untracked(|w| w.owns_boot(boot_id));
     let boot_pin = |boot_id: &str| {
         Some(if is_vm_boot(boot_id) {
-            crate::workstation::WorkstationPlacement::LocalVm
+            WorkstationPlacement::LocalVm
         } else {
-            crate::workstation::WorkstationPlacement::LocalHostNative
+            WorkstationPlacement::LocalHostNative
         })
     };
-    let boot_env = |boot_id: String| {
+    let environment = |boot: String, agent: Option<String>| {
         if store
             .remote
-            .with_untracked(|r| r.attachment_for_boot(&boot_id).is_some())
+            .with_untracked(|r| r.attachment_for_boot(&boot).is_some())
         {
-            Environment::Home(None)
-        } else if is_vm_boot(&boot_id) {
-            Environment::Home(Some(crate::workstation::WorkstationPlacement::LocalVm))
+            return Environment::Boot(boot);
+        }
+        let pin = boot_pin(&boot);
+        let instance = untracked(|| instance(store, &boot));
+        let path = agent.or_else(|| instance.as_ref().map(|i| i.agent_path()));
+        if let Some(path) = path {
+            if let Some(project) = store.project_key_for_scoped_agent(&boot, &path) {
+                return Environment::Project(project, pin);
+            }
+            if store.is_ephemeral_scoped_agent(&boot, &path) {
+                return Environment::Home(pin);
+            }
+        }
+        if is_vm_boot(&boot) || instance.is_some_and(|i| i.project_dir.is_none()) {
+            Environment::Home(pin)
         } else {
-            Environment::Boot(boot_id)
+            Environment::Boot(boot)
         }
     };
     match source {
-        Target::Agent(k, agent) | Target::Record(k, agent) => {
-            if let Some(project_key) = store.project_key_for_scoped_agent(&k, &agent) {
-                Environment::Project(project_key, boot_pin(&k))
-            } else if untracked(|| instance(store, &k)).is_some_and(|i| i.is_scratchpad())
-                || store.is_ephemeral_scoped_agent(&k, &agent)
-            {
-                Environment::Home(boot_pin(&k))
-            } else {
-                boot_env(k)
-            }
-        }
-        Target::Namespace(k) | Target::Diff(k) => {
-            let inst = untracked(|| instance(store, &k));
-            let scoped_key = inst
-                .as_ref()
-                .and_then(|i| store.project_key_for_scoped_agent(&k, &i.agent_path()));
-            if let Some(project_key) = scoped_key {
-                Environment::Project(project_key, boot_pin(&k))
-            } else if inst.is_some_and(|i| {
-                i.is_scratchpad() || store.is_ephemeral_scoped_agent(&k, &i.agent_path())
-            }) {
-                Environment::Home(boot_pin(&k))
-            } else {
-                boot_env(k)
-            }
-        }
+        Target::Agent(k, agent) | Target::Record(k, agent) => environment(k, Some(agent)),
+        Target::Namespace(k) | Target::Diff(k) => environment(k, None),
         Target::Project(k) => Environment::Project(k, None),
         Target::Blank(e) => e,
         Target::Home
@@ -405,9 +393,6 @@ pub(crate) fn new_environment_for_scope(
     scope: &NamespaceScope,
 ) -> Result<Environment, String> {
     let fallback = focus_fallback_environment(store);
-    if matches!(scope, NamespaceScope::All) {
-        return Ok(fallback);
-    }
     let snap = untracked(|| snapshot_facts(store, Vec::new()));
     new_environment_for_scope_pure(&snap, scope, fallback)
 }
@@ -435,6 +420,17 @@ pub(crate) fn active_scope_telemetry(store: Store) -> (&'static str, String) {
 }
 
 impl Store {
+    pub(in crate::desktop) fn scope_placement(&self) -> Option<WorkstationPlacement> {
+        match self.desktop.scope.get_untracked() {
+            NamespaceScope::Host(h) | NamespaceScope::Domain { host: h, .. } => match h {
+                HostScope::LocalNative => Some(WorkstationPlacement::LocalHostNative),
+                HostScope::LocalVm => Some(WorkstationPlacement::LocalVm),
+                HostScope::RemotePeer { .. } => None,
+            },
+            NamespaceScope::All => None,
+        }
+    }
+
     pub(crate) fn draft_placement(&self, env: &Environment) -> Option<WorkstationPlacement> {
         match env {
             Environment::Home(pin) | Environment::Project(_, pin) => *pin,
