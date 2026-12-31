@@ -591,18 +591,6 @@ impl SmithayCompState {
         }
     }
 
-    /// Return mapped `(WlSurface, WindowRect)` pairs for toplevel rendering.
-    pub fn mapped_render_targets(&self) -> Vec<(WlSurface, WindowRect)> {
-        let geometries = self.runtime.block_on(self.backend.window_geometries());
-        let mut out = Vec::with_capacity(geometries.len());
-        for (id, rect, _) in geometries {
-            if let Some(toplevel) = self.mapped_toplevels.get(&id) {
-                out.push((toplevel.wl_surface().clone(), rect));
-            }
-        }
-        out
-    }
-
     /// Return mapped `wlr-layer-shell-v1` `(WlSurface, WindowRect, Layer)` tuples.
     pub fn mapped_layer_render_targets(&self) -> Vec<(WlSurface, WindowRect, Layer)> {
         self.layer_surfaces
@@ -976,7 +964,14 @@ impl SmithayCompState {
             .and_then(|status| status.focused_id);
         match next_focused {
             Some(next_id) => self.apply_focus_window(&next_id),
-            None => self.set_seat_focus(None),
+            None => {
+                if let Some(exclusive_surf) = self.top_exclusive_layer_surface() {
+                    self.exclusive_layer_focused = true;
+                    self.set_seat_focus(Some(exclusive_surf));
+                } else {
+                    self.set_seat_focus(None);
+                }
+            }
         }
     }
 }

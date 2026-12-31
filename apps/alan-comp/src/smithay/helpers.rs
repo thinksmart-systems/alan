@@ -155,6 +155,31 @@ impl SmithayCompState {
         }
     }
 
+    /// Return mapped `(WlSurface, WindowRect)` pairs for toplevel rendering and hit-testing,
+    /// translating each toplevel's surface origin by `-xdg_surface.geometry.loc`.
+    pub fn mapped_render_targets(&self) -> Vec<(WlSurface, WindowRect)> {
+        let geometries = self.runtime.block_on(self.backend.window_geometries());
+        let mut out = Vec::with_capacity(geometries.len());
+        for (id, mut rect, _) in geometries {
+            if let Some(toplevel) = self.mapped_toplevels.get(&id) {
+                let surface = toplevel.wl_surface().clone();
+                let geom_loc = with_states(&surface, |states| {
+                    states
+                        .cached_state
+                        .get::<SurfaceCachedState>()
+                        .current()
+                        .geometry
+                        .map(|g| g.loc)
+                        .unwrap_or_default()
+                });
+                rect.x = rect.x.saturating_sub(geom_loc.x);
+                rect.y = rect.y.saturating_sub(geom_loc.y);
+                out.push((surface, rect));
+            }
+        }
+        out
+    }
+
     /// Return tracked `(WlSurface, WindowRect)` pairs for active `xdg_popup` surfaces in
     /// front-to-back order (descendants before parent within each popup tree), accounting for
     /// `xdg_surface.set_window_geometry` offsets on both parent and popup surfaces.
