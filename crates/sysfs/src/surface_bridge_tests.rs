@@ -1,0 +1,490 @@
+//! Integration & fail-closed security tests for the Shell-only `SCM_RIGHTS` surface bridge.
+
+#![allow(clippy::expect_used, reason = "unit/integration test assertions")]
+
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::fs::PermissionsExt;
+
+use tempfile::TempDir;
+use tokio::net::UnixStream;
+
+use crate::WindowRect;
+use crate::surface_bridge::{
+    CompositorToShellMessage, DmaBufPlane, MAX_ROUTED_TEXT_BYTES, MAX_SURFACE_BRIDGE_FDS,
+    MAX_SURFACE_BRIDGE_MSG_BYTES, MAX_SURFACE_DIMENSION, PopupSurfaceState, RoutedInputEvent,
+    SURFACE_BRIDGE_PROTOCOL_VERSION, SURFACE_BRIDGE_SOCKET_NAME, ShellToCompositorMessage,
+    SurfaceBridgeError, SurfaceBridgeListener, SurfaceBridgeStream, SurfaceBufferKind,
+    SurfaceFrameDescriptor, SurfacePixelFormat,
+};
+
+fn make_short_socket_dir() -> TempDir {
+    tempfile::Builder::new()
+        .prefix("alan-sb-")
+        .tempdir_in("/tmp")
+        .unwrap_or_else(|err| panic!("create short /tmp socket dir: {err}"))
+}
+
+fn is_fd_cloexec(fd: std::os::fd::RawFd) -> bool {
+    // Check via std::process/stat-free POSIX fcntl? Keep tests zero-unsafe by using
+    // a tiny helper or `nix`-free check; wait: `crate::scm_rights` is internal, let's check
+    // via a `pub(crate)` helper on `scm_rights`!
+    crate::scm_rights::is_cloexec(fd).unwrap_or(false)
+}
+
+#[tokio::test]
+async fn shm_frame_round_trip_transfers_real_fd_with_cloexec_and_pixel_bytes() {
+    let dir = make_short_socket_dir();
+    let sock_dir = dir.path().join("sys");
+    let listener = SurfaceBridgeListener::bind(&sock_dir).expect("bind listener");
+
+    // Verify 0700 dir and 0600 socket permissions.
+    let dir_mode = std::fs::metadata(&sock_dir)
+        .expect("dir meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    let sock_mode = std::fs::metadata(listener.socket_path())
+        .expect("sock meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(dir_mode, 0o700);
+    assert_eq!(sock_mode, 0o600);
+    assert_eq!(
+        listener.socket_path().file_name().and_then(|n| n.to_str()),
+        Some(SURFACE_BRIDGE_SOCKET_NAME)
+    );
+
+    let sock_path = listener.socket_path().to_path_buf();
+    let accept_task = tokio::spawn(async move { listener.accept().await });
+    let client = SurfaceBridgeStream::connect(&sock_path)
+        .await
+        .expect("connect client");
+    let (server, server_peer) = accept_task
+        .await
+        .expect("join accept")
+        .expect("accept server");
+    assert_eq!(server_peer.uid, client.peer_credentials().uid);
+
+    // Handshake: Hello -> HelloAck.
+    let hello = ShellToCompositorMessage::Hello {
+        protocol_version: SURFACE_BRIDGE_PROTOCOL_VERSION,
+        shell_name: "alan-gui".to_string(),
+    };
+    client.send_shell_message(&hello).await.expect("send hello");
+    assert_eq!(
+        server.recv_shell_message().await.expect("recv hello"),
+        hello
+    );
+
+    let ack = CompositorToShellMessage::HelloAck {
+        protocol_version: SURFACE_BRIDGE_PROTOCOL_VERSION,
+        compositor: "alan-comp".to_string(),
+    };
+    server
+        .send_compositor_message(&ack, &[])
+        .await
+        .expect("send ack");
+    let (recv_ack, ack_fds) = client.recv_compositor_message().await.expect("recv ack");
+    assert_eq!(recv_ack, ack);
+    assert!(ack_fds.is_empty());
+
+    // Create a real backing file holding 2x2 RGBA pixel bytes (16 bytes).
+    let pixel_bytes: [u8; 16] = [
+        0x11, 0x22, 0x33, 0xff, 0x44, 0x55, 0x66, 0xff, 0x77, 0x88, 0x99, 0xff, 0xaa, 0xbb, 0xcc,
+        0xff,
+    ];
+    let mut backing = tempfile::tempfile().expect("create backing file");
+    backing.write_all(&pixel_bytes).expect("write pixels");
+    backing.flush().expect("flush pixels");
+
+    let frame = CompositorToShellMessage::FrameReady(SurfaceFrameDescriptor {
+        window_id: "w-1".to_string(),
+        seq: 7,
+        width: 2,
+        height: 2,
+        scale: 2.0,
+        format: SurfacePixelFormat::Argb8888,
+        buffer: SurfaceBufferKind::Shm {
+            stride: 8,
+            offset: 0,
+            size: 16,
+        },
+        privacy_redacted: false,
+    });
+    server
+        .send_compositor_message(&frame, &[backing.as_fd()])
+        .await
+        .expect("send shm frame");
+
+    let (recv_frame, recv_fds) = client.recv_compositor_message().await.expect("recv frame");
+    assert_eq!(recv_frame, frame);
+    assert_eq!(recv_fds.len(), 1);
+    assert!(
+        is_fd_cloexec(recv_fds[0].as_raw_fd()),
+        "received SCM_RIGHTS fd must have FD_CLOEXEC set"
+    );
+
+    // Read exact pixel bytes back from the received OwnedFd.
+    let mut received_file = std::fs::File::from(recv_fds.into_iter().next().expect("1 fd"));
+    received_file.seek(SeekFrom::Start(0)).expect("seek 0");
+    let mut got = Vec::new();
+    received_file.read_to_end(&mut got).expect("read pixels");
+    assert_eq!(got, pixel_bytes);
+
+    // PopupAnchor + WindowRemoved round-trip.
+    let popup = CompositorToShellMessage::PopupAnchor(PopupSurfaceState {
+        popup_id: "p-1".to_string(),
+        parent_window_id: "w-1".to_string(),
+        rect: WindowRect {
+            x: 120,
+            y: 80,
+            width: 300,
+            height: 240,
+        },
+        visible: true,
+    });
+    server
+        .send_compositor_message(&popup, &[])
+        .await
+        .expect("send popup");
+    let (recv_popup, popup_fds) = client.recv_compositor_message().await.expect("recv popup");
+    assert_eq!(recv_popup, popup);
+    assert!(popup_fds.is_empty());
+
+    // Shell -> Compositor: SetTileGeometry, RouteInput (all variants), ReleaseFrame.
+    let shell_msgs = vec![
+        ShellToCompositorMessage::SetTileGeometry {
+            window_id: "w-1".to_string(),
+            width: 960,
+            height: 1080,
+            screen_x: 40,
+            screen_y: 0,
+            visible: true,
+            direct_scanout_eligible: true,
+        },
+        ShellToCompositorMessage::RouteInput(RoutedInputEvent::PointerMotion {
+            window_id: "w-1".to_string(),
+            x: 123.5,
+            y: 456.25,
+            time_ms: 1001,
+        }),
+        ShellToCompositorMessage::RouteInput(RoutedInputEvent::PointerButton {
+            window_id: "w-1".to_string(),
+            button: 0x110,
+            pressed: true,
+            time_ms: 1002,
+        }),
+        ShellToCompositorMessage::RouteInput(RoutedInputEvent::PointerAxis {
+            window_id: "w-1".to_string(),
+            dx: 0.0,
+            dy: -15.0,
+            time_ms: 1003,
+        }),
+        ShellToCompositorMessage::RouteInput(RoutedInputEvent::KeyboardFocus {
+            window_id: Some("w-1".to_string()),
+        }),
+        ShellToCompositorMessage::RouteInput(RoutedInputEvent::Key {
+            window_id: "w-1".to_string(),
+            keycode: 28,
+            pressed: true,
+            time_ms: 1004,
+        }),
+        ShellToCompositorMessage::RouteInput(RoutedInputEvent::TextCommit {
+            window_id: "w-1".to_string(),
+            text: "hello alan".to_string(),
+        }),
+        ShellToCompositorMessage::ReleaseFrame {
+            window_id: "w-1".to_string(),
+            seq: 7,
+        },
+    ];
+    for msg in &shell_msgs {
+        client
+            .send_shell_message(msg)
+            .await
+            .expect("send shell msg");
+        assert_eq!(
+            server.recv_shell_message().await.expect("recv shell msg"),
+            *msg
+        );
+    }
+
+    // Drop listener (moved into accept_task) already cleaned up socket file.
+    assert!(
+        !sock_path.exists(),
+        "listener Drop must remove sys-surface-bridge.sock"
+    );
+
+    // Multi-plane DMA-BUF round-trip transfers 2 distinct fds with FD_CLOEXEC.
+    let mut plane0 = tempfile::tempfile().expect("plane0");
+    let mut plane1 = tempfile::tempfile().expect("plane1");
+    plane0.write_all(b"plane-zero-data").expect("write p0");
+    plane1.write_all(b"plane-one-data").expect("write p1");
+    let dmabuf_frame = CompositorToShellMessage::FrameReady(SurfaceFrameDescriptor {
+        window_id: "w-1".to_string(),
+        seq: 8,
+        width: 4,
+        height: 4,
+        scale: 1.0,
+        format: SurfacePixelFormat::Xrgb8888,
+        buffer: SurfaceBufferKind::DmaBuf {
+            fourcc: 0x3432_5258,
+            modifier: 0x0100_0000_0000_0001,
+            planes: vec![
+                DmaBufPlane {
+                    offset: 0,
+                    stride: 16,
+                },
+                DmaBufPlane {
+                    offset: 0,
+                    stride: 16,
+                },
+            ],
+        },
+        privacy_redacted: false,
+    });
+    server
+        .send_compositor_message(&dmabuf_frame, &[plane0.as_fd(), plane1.as_fd()])
+        .await
+        .expect("send 2-plane dmabuf");
+    let (got_dma, dma_fds) = client
+        .recv_compositor_message()
+        .await
+        .expect("recv 2-plane");
+    assert_eq!(got_dma, dmabuf_frame);
+    assert_eq!(dma_fds.len(), 2);
+    assert!(is_fd_cloexec(dma_fds[0].as_raw_fd()));
+    assert!(is_fd_cloexec(dma_fds[1].as_raw_fd()));
+
+    // Closing the server yields clean `SurfaceBridgeError::Closed`.
+    drop(server);
+    assert!(matches!(
+        client.recv_compositor_message().await,
+        Err(SurfaceBridgeError::Closed)
+    ));
+}
+
+#[tokio::test]
+async fn privacy_redacted_frame_forbids_attached_fds_on_send_and_recv() {
+    let (a, b) = UnixStream::pair().expect("unix pair");
+    let server = SurfaceBridgeStream::from_unix_stream(a).expect("server stream");
+    let client = SurfaceBridgeStream::from_unix_stream(b).expect("client stream");
+
+    let dummy = tempfile::tempfile().expect("temp file");
+    let redacted = CompositorToShellMessage::FrameReady(SurfaceFrameDescriptor {
+        window_id: "w-secret".to_string(),
+        seq: 1,
+        width: 100,
+        height: 100,
+        scale: 1.0,
+        format: SurfacePixelFormat::Xrgb8888,
+        buffer: SurfaceBufferKind::DmaBuf {
+            fourcc: 0x3432_5258,
+            modifier: 0,
+            planes: vec![DmaBufPlane {
+                offset: 0,
+                stride: 400,
+            }],
+        },
+        privacy_redacted: true,
+    });
+
+    // Sender refuses attaching an fd to a privacy_redacted frame.
+    let err = server
+        .send_compositor_message(&redacted, &[dummy.as_fd()])
+        .await
+        .expect_err("redacted frame with fd must fail");
+    assert!(matches!(
+        err,
+        SurfaceBridgeError::FdCountMismatch {
+            expected: 0,
+            actual: 1
+        }
+    ));
+
+    // Sending with 0 fds succeeds cleanly.
+    server
+        .send_compositor_message(&redacted, &[])
+        .await
+        .expect("redacted frame with 0 fds succeeds");
+    let (got, fds) = client
+        .recv_compositor_message()
+        .await
+        .expect("recv redacted frame");
+    assert_eq!(got, redacted);
+    assert!(fds.is_empty());
+
+    // Even if a rogue peer bypasses typed send and attaches an fd raw, receiver fails closed.
+    server
+        .send_with_fds(&redacted, &[dummy.as_fd()])
+        .await
+        .expect("raw send");
+    let recv_err = client
+        .recv_compositor_message()
+        .await
+        .expect_err("receiver must reject fd on redacted frame");
+    assert!(matches!(
+        recv_err,
+        SurfaceBridgeError::FdCountMismatch {
+            expected: 0,
+            actual: 1
+        }
+    ));
+}
+
+#[tokio::test]
+async fn validation_bounds_and_fail_closed_guards_reject_malformed_inputs() {
+    let (a, b) = UnixStream::pair().expect("unix pair");
+    let server = SurfaceBridgeStream::from_unix_stream(a).expect("server stream");
+    let client = SurfaceBridgeStream::from_unix_stream(b).expect("client stream");
+
+    // 1. Invalid window_id (path traversal).
+    let bad_id = ShellToCompositorMessage::ReleaseFrame {
+        window_id: "../etc/passwd".to_string(),
+        seq: 1,
+    };
+    assert!(matches!(
+        client.send_shell_message(&bad_id).await,
+        Err(SurfaceBridgeError::InvalidMessage(_))
+    ));
+
+    // 2. Oversized dimension > MAX_SURFACE_DIMENSION.
+    let bad_dim = ShellToCompositorMessage::SetTileGeometry {
+        window_id: "w-1".to_string(),
+        width: MAX_SURFACE_DIMENSION + 1,
+        height: 100,
+        screen_x: 0,
+        screen_y: 0,
+        visible: true,
+        direct_scanout_eligible: false,
+    };
+    assert!(matches!(
+        client.send_shell_message(&bad_dim).await,
+        Err(SurfaceBridgeError::InvalidMessage(_))
+    ));
+
+    // 3. >4 DMA-BUF planes rejected.
+    let too_many_planes = CompositorToShellMessage::FrameReady(SurfaceFrameDescriptor {
+        window_id: "w-1".to_string(),
+        seq: 2,
+        width: 100,
+        height: 100,
+        scale: 1.0,
+        format: SurfacePixelFormat::Argb8888,
+        buffer: SurfaceBufferKind::DmaBuf {
+            fourcc: 0x3432_5241,
+            modifier: 0,
+            planes: vec![
+                DmaBufPlane {
+                    offset: 0,
+                    stride: 400
+                };
+                MAX_SURFACE_BRIDGE_FDS + 1
+            ],
+        },
+        privacy_redacted: false,
+    });
+    assert!(matches!(
+        too_many_planes.validate(),
+        Err(SurfaceBridgeError::InvalidMessage(_))
+    ));
+
+    // 4. Raw send with >MAX_SURFACE_BRIDGE_FDS fds fails closed.
+    let files: Vec<_> = (0..=MAX_SURFACE_BRIDGE_FDS)
+        .map(|_| tempfile::tempfile().expect("tmp"))
+        .collect();
+    let borrowed: Vec<_> = files.iter().map(AsFd::as_fd).collect();
+    assert!(matches!(
+        server
+            .send_with_fds(
+                &CompositorToShellMessage::WindowRemoved {
+                    window_id: "w-1".to_string()
+                },
+                &borrowed
+            )
+            .await,
+        Err(SurfaceBridgeError::TooManyFds { count: 5, max: 4 })
+    ));
+
+    // 5. Oversized payload (>64 KiB) fails closed.
+    let huge_text = "a".repeat(MAX_SURFACE_BRIDGE_MSG_BYTES + 64);
+    assert!(matches!(
+        server.send_with_fds(&huge_text, &[]).await,
+        Err(SurfaceBridgeError::FrameTooLarge { .. })
+    ));
+
+    // 6. TextCommit exceeding MAX_ROUTED_TEXT_BYTES fails closed.
+    let long_commit = ShellToCompositorMessage::RouteInput(RoutedInputEvent::TextCommit {
+        window_id: "w-1".to_string(),
+        text: "x".repeat(MAX_ROUTED_TEXT_BYTES + 1),
+    });
+    assert!(matches!(
+        client.send_shell_message(&long_commit).await,
+        Err(SurfaceBridgeError::InvalidMessage(_))
+    ));
+
+    // 7. Mismatched fd count on multi-plane DMA-BUF fails closed.
+    let two_plane = CompositorToShellMessage::FrameReady(SurfaceFrameDescriptor {
+        window_id: "w-1".to_string(),
+        seq: 3,
+        width: 100,
+        height: 100,
+        scale: 1.0,
+        format: SurfacePixelFormat::Argb8888,
+        buffer: SurfaceBufferKind::DmaBuf {
+            fourcc: 0x3432_5241,
+            modifier: 0,
+            planes: vec![
+                DmaBufPlane {
+                    offset: 0,
+                    stride: 400,
+                },
+                DmaBufPlane {
+                    offset: 0,
+                    stride: 400,
+                },
+            ],
+        },
+        privacy_redacted: false,
+    });
+    assert!(matches!(
+        server
+            .send_compositor_message(&two_plane, &[files[0].as_fd()])
+            .await,
+        Err(SurfaceBridgeError::FdCountMismatch {
+            expected: 2,
+            actual: 1
+        })
+    ));
+}
+
+#[tokio::test]
+async fn listener_rejects_mismatched_peer_uid_and_non_socket_path() {
+    let dir = make_short_socket_dir();
+    let sock_dir = dir.path().join("sys");
+    std::fs::create_dir_all(&sock_dir).expect("mkdir");
+
+    // 1. Existing regular file at sys-surface-bridge.sock must be refused.
+    let regular = sock_dir.join(SURFACE_BRIDGE_SOCKET_NAME);
+    std::fs::write(&regular, b"not a socket").expect("write regular file");
+    assert!(
+        SurfaceBridgeListener::bind(&sock_dir).is_err(),
+        "bind must refuse replacing a non-socket file"
+    );
+    std::fs::remove_file(&regular).expect("remove regular file");
+
+    // 2. Peer UID mismatch fails closed on accept.
+    let mut listener = SurfaceBridgeListener::bind(&sock_dir).expect("bind listener");
+    let sock_path = listener.socket_path().to_path_buf();
+    listener.set_expected_uid_for_test(u32::MAX - 1);
+
+    let accept_task = tokio::spawn(async move { listener.accept().await });
+    let _client = UnixStream::connect(&sock_path).await.expect("raw connect");
+    let res = accept_task.await.expect("join accept");
+    assert!(matches!(
+        res,
+        Err(SurfaceBridgeError::PeerUidMismatch { .. })
+    ));
+}

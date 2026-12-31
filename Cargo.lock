@@ -463,9 +463,11 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror 2.0.26",
  "tokio",
  "tracing",
 ]

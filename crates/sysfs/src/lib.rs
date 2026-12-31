@@ -12,11 +12,16 @@
 
 pub mod compositor;
 pub mod display;
+#[cfg(unix)]
+mod scm_rights;
 pub mod server;
 #[cfg(unix)]
 pub mod service;
+pub mod surface_bridge;
 pub mod util;
 
+#[cfg(all(test, unix))]
+mod surface_bridge_tests;
 #[cfg(test)]
 mod tests;
 
@@ -37,6 +42,14 @@ pub use display::{DisplayNode, SysDisplayDomain};
 pub use server::{MAX_SYSFS_CTL_BYTES, SysDomainFs, SysDomainTree, SysNodeSpec};
 #[cfg(unix)]
 pub use service::AlanSysCompositorService;
+pub use surface_bridge::{
+    CompositorToShellMessage, DmaBufPlane, MAX_ROUTED_TEXT_BYTES, MAX_SURFACE_BRIDGE_FDS,
+    MAX_SURFACE_BRIDGE_MSG_BYTES, MAX_SURFACE_DIMENSION, PopupSurfaceState, RoutedInputEvent,
+    SURFACE_BRIDGE_PROTOCOL_VERSION, SURFACE_BRIDGE_SOCKET_NAME, ShellToCompositorMessage,
+    SurfaceBridgeError, SurfaceBufferKind, SurfaceFrameDescriptor, SurfacePixelFormat,
+};
+#[cfg(unix)]
+pub use surface_bridge::{PeerCredentials, SurfaceBridgeListener, SurfaceBridgeStream};
 
 /// Authoritative OS secure-input posture (password fields, PIN prompts, hardware auth modals).
 ///
