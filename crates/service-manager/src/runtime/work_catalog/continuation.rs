@@ -9,6 +9,7 @@ pub(super) async fn check(
     request: &Value,
     last: &Value,
     file: &std::path::Path,
+    branch: bool,
 ) {
     let name = &last["streams"][0]["name"];
     let read = async || -> Value {
@@ -174,6 +175,70 @@ pub(super) async fn check(
     }
     assert!(updated["checkpoint_evidence"]["sha256"].is_string());
     assert_ne!(updated["checkpoint_evidence"], row["checkpoint_evidence"]);
+
+    if branch {
+        const BRANCH: &str = "/mnt/work/branch";
+        assert_eq!(
+            updated["tape_points"].as_array().map(Vec::len),
+            Some(2),
+            "{updated}"
+        );
+        let mut request = resume;
+        request["id"] = json!(Uuid::new_v4());
+        request["fork_title"] = json!("Historical alternative");
+        request["checkpoint_sha256"] = row["tape_points"][0]["root"].clone();
+        request["task"] = json!("explore the earlier decision");
+        assert!(
+            shell
+                .write(BRANCH, request.to_string().as_bytes())
+                .await
+                .is_err()
+        );
+        request["version"] = json!(2);
+        for path in [RESUME, "/mnt/work/fork"] {
+            assert!(
+                shell
+                    .write(path, request.to_string().as_bytes())
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(
+            agent
+                .write(BRANCH, request.to_string().as_bytes())
+                .await
+                .is_err()
+        );
+        let mut unknown = request.clone();
+        unknown["id"] = json!(Uuid::new_v4());
+        unknown["checkpoint_sha256"] = updated["checkpoint_evidence"]["sha256"].clone();
+        assert_eq!(run(BRANCH, unknown).await, UiInputStatus::Failed);
+        assert_eq!(read().await["streams"], after["streams"]);
+        assert_eq!(run(BRANCH, request.clone()).await, UiInputStatus::Completed);
+        assert_eq!(run(BRANCH, request.clone()).await, UiInputStatus::Completed);
+        let catalog = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+            loop {
+                let v = read().await;
+                if settled(&v, 3) {
+                    break v;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let records = catalog["streams"].as_array().unwrap();
+        assert_eq!(records.len(), 2);
+        assert!(records.contains(updated));
+        let child = records.iter().find(|r| r["name"] != *name).unwrap();
+        assert_eq!(child["forked_from"]["tape"], true);
+        assert_eq!(
+            child["forked_from"]["checkpoint_sha256"],
+            row["tape_points"][0]["root"]
+        );
+        assert_eq!(child["tape_points"].as_array().map(Vec::len), Some(1));
+        return;
+    }
 
     const FORK: &str = "/mnt/work/fork";
     let mut fork = resume;

@@ -1,5 +1,4 @@
-//! A fork starts a new conversation with a quoted result. The source
-//! recorder is never installed as its recovery or approval state.
+//! Legacy result quoting and independent Tape continuations share source checks.
 use super::{
     WORKSTREAM_RECORD_VERSION, WorkstreamPersistence, WorkstreamRecord, WorkstreamState,
     WorkstreamWriteMode, checkpoint::read_revision,
@@ -16,15 +15,12 @@ use std::path::Path;
 pub(crate) struct ForkSource {
     pub stream_name: String,
     pub checkpoint_sha256: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tape: bool,
 }
 
 impl ForkSource {
-    pub(in crate::runtime) async fn context(
-        &self,
-        project: &str,
-        directory: Option<&Path>,
-        source: &WorkstreamRecord,
-    ) -> Result<String> {
+    fn check_scope(&self, source: &WorkstreamRecord) -> Result<()> {
         ensure!(
             source.version == WORKSTREAM_RECORD_VERSION
                 && source.name == self.stream_name
@@ -34,7 +30,38 @@ impl ForkSource {
                     WorkstreamState::Idle | WorkstreamState::Running
                 )
                 && source.write_mode == WorkstreamWriteMode::ReadOnly
-                && source.worktree_ref.is_none()
+                && source.worktree_ref.is_none(),
+            "fork source changed"
+        );
+        Ok(())
+    }
+
+    pub(in crate::runtime) fn tape_path(
+        &self,
+        directory: Option<&Path>,
+        source: &WorkstreamRecord,
+    ) -> Result<std::path::PathBuf> {
+        self.check_scope(source)?;
+        ensure!(
+            self.tape
+                && source
+                    .tape_points
+                    .iter()
+                    .any(|p| p.root == self.checkpoint_sha256),
+            "Tape point unavailable"
+        );
+        crate::rollout::point::path(directory.context("unbound store")?, &self.checkpoint_sha256)
+    }
+
+    pub(in crate::runtime) async fn context(
+        &self,
+        project: &str,
+        directory: Option<&Path>,
+        source: &WorkstreamRecord,
+    ) -> Result<String> {
+        self.check_scope(source)?;
+        ensure!(
+            !self.tape
                 && source.last_checkpoint_ref == source.rollout_ref
                 && source.checkpoint_sha256() == Some(&self.checkpoint_sha256),
             "fork source changed"
@@ -125,6 +152,7 @@ mod tests {
         row.record_checkpoint("a", dir, file.to_str()).await;
         let selection = ForkSource {
             stream_name: "source".into(),
+            tape: false,
             checkpoint_sha256: row.checkpoint_sha256().unwrap().into(),
         };
         let original = row.clone();

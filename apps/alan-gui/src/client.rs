@@ -530,24 +530,31 @@ impl Session {
         Ok(entries)
     }
 
-    /// Bounded 16KB preview for a selected namespace file without reading full file.
-    pub async fn read_preview(&self, path: &str) -> Result<FsPreview> {
-        const MAX_PREVIEW: usize = 16 * 1024;
-        const READ_LIMIT: u64 = (MAX_PREVIEW + 1) as u64;
-        const PREVIEW_TIMEOUT: Duration = Duration::from_secs(3);
+    async fn preview_bytes(&self, path: &str, limit: u64, timeout: Duration) -> Result<Vec<u8>> {
         let bytes = match self
             .shell
-            .read_range_bounded(path, 0, None, READ_LIMIT, PREVIEW_TIMEOUT)
+            .read_range_bounded(path, 0, None, limit, timeout)
             .await
         {
             Ok(bytes) => bytes,
             Err(ErrorCode::BadRequest) => self
                 .shell
-                .read_range_bounded(path, 0, Some(READ_LIMIT), READ_LIMIT, PREVIEW_TIMEOUT)
+                .read_range_bounded(path, 0, Some(limit), limit, timeout)
                 .await
                 .map_err(|e| anyhow!("preview {path}: {e:?}"))?,
             Err(err) => return Err(anyhow!("preview {path}: {err:?}")),
         };
+        Ok(bytes)
+    }
+
+    /// Bounded 16KB preview for a selected namespace file without reading full file.
+    pub async fn read_preview(&self, path: &str) -> Result<FsPreview> {
+        const MAX_PREVIEW: usize = 16 * 1024;
+        const READ_LIMIT: u64 = (MAX_PREVIEW + 1) as u64;
+        const PREVIEW_TIMEOUT: Duration = Duration::from_secs(3);
+        let bytes = self
+            .preview_bytes(path, READ_LIMIT, PREVIEW_TIMEOUT)
+            .await?;
         let truncated = bytes.len() > MAX_PREVIEW;
         let slice = if truncated {
             &bytes[..MAX_PREVIEW]

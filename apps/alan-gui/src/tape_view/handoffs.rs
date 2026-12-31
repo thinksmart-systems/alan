@@ -234,26 +234,36 @@ fn stream(store: Store, s: Stream) -> View {
             .child(small(digest.summary).selectable(true));
     }
     for choice in s.choices {
-        let (action, hash) = match &choice.destination {
+        let (action, detail) = match &choice.destination {
             Destination::Focus { .. } => continue,
             Destination::Inspect(reason) => {
                 body = body.child(caption(reason.clone()));
                 continue;
             }
-            Destination::Resume(h) => ("Continue…", h),
-            Destination::Fork(h) => ("Fork read-only…", h),
+            Destination::Resume(h) => (
+                "Continue…",
+                format!("Checkpoint {}", crate::state::preview(h, 12)),
+            ),
+            Destination::FromResult(h) => (
+                "Start from result…",
+                format!("Result {}", crate::state::preview(h, 12)),
+            ),
+            Destination::Fork(points) => (
+                "Fork Tape…",
+                format!(
+                    "{} saved {}",
+                    points.len(),
+                    if points.len() == 1 { "point" } else { "points" }
+                ),
+            ),
         };
         body = body.child(
             row()
                 .child(
-                    small(format!(
-                        "{} · Checkpoint {}",
-                        choice.title,
-                        crate::state::preview(hash, 12)
-                    ))
-                    .flex_1()
-                    .min_w(px(0.))
-                    .truncate(),
+                    small(format!("{} · {detail}", choice.title))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate(),
                 )
                 .child(button_sized(action, Tone::Plain, BtnSize::Xs, move || {
                     if store.visible_agent().is_some_and(|i| choice.current(&i)) {

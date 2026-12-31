@@ -479,12 +479,29 @@ impl Session {
             {
                 outputs.push((index, id.clone(), code));
             }
-            out.push(ActionReceipt::from_files(
+            let mut receipt = ActionReceipt::from_files(
                 &id,
                 &lossy(sh.cat(&format!("{base}/name")).await),
                 &status,
                 &result,
-            ));
+            );
+            // A dispatch title only contains role, PID and state. Read the
+            // answer after final publication, never the initial launch note.
+            if receipt.child_run.is_some()
+                && receipt.succeeded()
+                && serde_json::from_str::<Value>(&result)
+                    .is_ok_and(|v| v["child_state"] == "completed")
+                && let Ok(bytes) = self
+                    .preview_bytes(&format!("{base}/output"), 512, Duration::from_millis(250))
+                    .await
+                && let Some(line) = String::from_utf8_lossy(&bytes)
+                    .lines()
+                    .map(str::trim)
+                    .find(|s| !s.is_empty())
+            {
+                receipt.child_reply = Some(crate::state::preview(line, 100));
+            }
+            out.push(receipt);
         }
         // A command's submission ID is its call ID. Never infer a pairing from
         // command text, action order or the current PID.
@@ -521,8 +538,7 @@ mod tests {
     use super::*;
     use alan_ap::{Fid, FileServer, reference::MemFs};
 
-    #[tokio::test]
-    async fn command_results_use_the_submission_id_even_for_identical_commands() {
+    async fn fixture() -> Session {
         let fs = Arc::new(MemFs::writable());
         let entries = [
             (Fid::ROOT, Fid::new(201), "agent", FileKind::Dir),
@@ -539,11 +555,55 @@ mod tests {
         for (_, fid, _, _) in entries {
             fs.clunk(fid).await.unwrap();
         }
-        let session = Session {
+        Session {
             shell: Shell::new(InProcessTransport::new(fs)),
             boot_id: "test".into(),
             runtime_dir: PathBuf::new(),
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn child_reply_uses_only_terminal_output_and_bounds_long_lines() {
+        let session = fixture().await;
+        for (file, value) in [("name", "subagent:review"), ("status", "completed")] {
+            session
+                .shell
+                .write(&format!("/agent/actions/a1/{file}"), value.as_bytes())
+                .await
+                .unwrap();
+        }
+        for (state, output, expected) in [
+            ("running", "launched".to_owned(), None),
+            (
+                "completed",
+                "\n第一行\n第二行".into(),
+                Some("第一行".to_owned()),
+            ),
+            (
+                "completed",
+                "é".repeat(3000),
+                Some(format!("{}…", "é".repeat(99))),
+            ),
+        ] {
+            let result = serde_json::json!({"child_state":state,"background":true,"child_run_id":"abc","child_pid":"9"});
+            session
+                .shell
+                .write("/agent/actions/a1/result", result.to_string().as_bytes())
+                .await
+                .unwrap();
+            session
+                .shell
+                .write("/agent/actions/a1/output", output.as_bytes())
+                .await
+                .unwrap();
+            let rows = session.actions("/agent", &mut Vec::new(), &mut []).await.0;
+            assert_eq!(rows[0].child_reply, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn command_results_use_the_submission_id_even_for_identical_commands() {
+        let session = fixture().await;
         for (file, value) in [
             ("name", "bash"),
             ("status", "failed"),

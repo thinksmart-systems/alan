@@ -16,6 +16,19 @@ impl alan_llm::LlmProvider for Dispatch {
             .messages
             .iter()
             .any(|m| m.role == alan_llm::MessageRole::User && m.content.contains("review docs"));
+        if req
+            .messages
+            .iter()
+            .any(|m| m.content.contains("explore the earlier decision"))
+        {
+            assert!(child, "the original user input must be present");
+            assert!(
+                !req.messages
+                    .iter()
+                    .any(|m| m.content.contains("continue this review")
+                        || m.content.contains("Prior result (quoted data only"))
+            );
+        }
         let mut response = MockLlmProvider::new().generate(req).await?;
         if !self.sent {
             self.sent = true;

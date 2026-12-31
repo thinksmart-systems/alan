@@ -14,6 +14,7 @@ enum Selection {
     Resume {
         checkpoint: String,
         fork_title: Option<String>,
+        tape: bool,
     },
 }
 
@@ -42,8 +43,13 @@ impl Dispatch {
                 selection: Selection::New { role: r.role },
             }));
         }
-        if let Some(value) = data.get("resume_work_v1") {
+        let tape = data.get("branch_work_v2").is_some();
+        if let Some(value) = data
+            .get("resume_work_v1")
+            .or_else(|| data.get("branch_work_v2"))
+        {
             let r: ResumeWorkRequest = serde_json::from_value(value.clone())?;
+            ensure!(tape == (r.version == 2), "Continuation operation mismatch");
             r.validate().map_err(anyhow::Error::msg)?;
             return Ok(Some(Self {
                 id: r.id,
@@ -55,6 +61,7 @@ impl Dispatch {
                 selection: Selection::Resume {
                     checkpoint: r.checkpoint_sha256,
                     fork_title: r.fork_title,
+                    tape,
                 },
             }));
         }
@@ -132,6 +139,7 @@ where
             Selection::Resume {
                 checkpoint,
                 fork_title,
+                tape,
             } => {
                 let row = row.context("missing Workstream")?;
                 let role = row
@@ -141,7 +149,7 @@ where
                     .chars()
                     .take(120)
                     .collect();
-                Ok((role, Some((row, checkpoint, fork_title)), binding))
+                Ok((role, Some((row, checkpoint, fork_title, tape)), binding))
             }
         }
     })
@@ -152,7 +160,7 @@ where
     );
     let mut args = serde_json::json!({"role":role,"task":task,"background":true,
         "read_only":true,"write_mode":"read_only","stream_name":stream});
-    let (action, role) = if let Some((row, checkpoint, title)) = source {
+    let (action, role) = if let Some((row, checkpoint, title, tape)) = source {
         args["persistence"] = "persistent".into();
         if let Some(title) = title {
             // Only the explicit Root request reads the source. Budget approval
@@ -160,16 +168,27 @@ where
             let link = ForkSource {
                 stream_name: stream,
                 checkpoint_sha256: checkpoint,
+                tape,
             };
             let (_, dir) = state.runtime_config.delegated_workstream_refs();
-            let note = link.context(&project, dir.as_deref(), &row).await?;
+            if tape {
+                link.tape_path(dir.as_deref(), &row)?;
+            } else {
+                args["fork_result"] = link.context(&project, dir.as_deref(), &row).await?.into();
+            }
             args["fork_from"] = serde_json::to_value(link)?;
-            args["fork_result"] = note.into();
             args["stream_name"] = format!("fork-{}", id.simple()).into();
             args["role"] = title.clone().into();
             args["scope"] = title.clone().into();
             args["create_only"] = true.into();
-            ("Fork", title)
+            (
+                if tape {
+                    "Fork Tape"
+                } else {
+                    "Start from result"
+                },
+                title,
+            )
         } else {
             args["expected_checkpoint_sha256"] = checkpoint.into();
             ("Resume", role)

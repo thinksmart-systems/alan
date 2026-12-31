@@ -645,6 +645,7 @@ mod tests {
         };
         i.snap.project_root = Some(root.clone());
         i.snap.work.push(Choice {
+            origin: None,
             root,
             title: "Readme".into(),
             name: "check-docs".into(),

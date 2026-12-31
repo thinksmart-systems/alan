@@ -137,7 +137,7 @@ pub struct ResumeWorkRequest {
     pub root_pid: u64,
     pub stream_name: String,
     pub checkpoint_sha256: String,
-    /// Only the explicit fork operation supplies a new display name.
+    /// Required for v1 result quoting and v2 Tape branches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_title: Option<String>,
     pub task: String,
@@ -145,7 +145,8 @@ pub struct ResumeWorkRequest {
 
 impl ResumeWorkRequest {
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.version != 1
+        if !matches!(self.version, 1 | 2)
+            || (self.version == 2 && self.fork_title.is_none())
             || self.id.is_nil()
             || self.boot_id.is_nil()
             || self.root_pid == 0
@@ -184,9 +185,11 @@ impl ResumeWorkRequest {
             id: self.id.to_string(),
             intent: crate::InputIntent::ForceAgent,
             op: crate::Op::Input {
-                parts: vec![crate::ContentPart::structured(
-                    serde_json::json!({"resume_work_v1":self}),
-                )],
+                parts: vec![crate::ContentPart::structured(if self.version == 2 {
+                    serde_json::json!({"branch_work_v2":self})
+                } else {
+                    serde_json::json!({"resume_work_v1":self})
+                })],
                 mode: crate::InputMode::FollowUp,
             },
         })
