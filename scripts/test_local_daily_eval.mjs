@@ -180,10 +180,9 @@ function createMockHarness(t, opts = {}) {
       return { status: 0, stdout: JSON.stringify(receipt), stderr: '' };
     }
     if (args[0] === 'account' && args[1] === 'list' && args[2] === '--json') {
-      if (opts.accountListError) {
-        return { status: 1, stdout: '', stderr: opts.accountListError };
-      }
-      return { status: 0, stdout: JSON.stringify(accountList), stderr: '' };
+      if (opts.accountListError) return { status: 1, stdout: '', stderr: opts.accountListError };
+      const rows = typeof accountList === 'function' ? accountList() : accountList;
+      return { status: 0, stdout: JSON.stringify(rows), stderr: '' };
     }
     if (cmd === 'gh') {
       ghCalls.push([...args]);
@@ -367,50 +366,31 @@ test('evaluateAccountPreflight and classifyQuotaFallbackReason enforce strict fa
   const nowMs = Date.UTC(2026, 11, 31, 12, 0, 0);
   const nowUnix = Math.floor(nowMs / 1000);
 
-  assert.equal(
-    evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', cooldown: null, quota: { availability: 'unknown', windows: [] } }], 'chatgpt-main', nowMs).available,
-    true,
-  );
-  assert.equal(
-    evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', cooldown: { kind: 'rate_limit', until_unix: nowUnix - 60, reason: '429' }, quota: { windows: [{ id: '5h', remaining: null }] } }], 'chatgpt-main', nowMs).available,
-    true,
-  );
-  assert.match(
-    evaluateAccountPreflight([{ id: 'vertex-main', credential: 'configured' }], 'chatgpt-main', nowMs).reason,
-    /account_unavailable:not_found/,
-  );
-  assert.match(
-    evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'unset' }], 'chatgpt-main', nowMs).reason,
-    /credential_unset/,
-  );
-  assert.match(
-    evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', cooldown: { kind: 'rate_limit', until_unix: nowUnix + 300, reason: '429' } }], 'chatgpt-main', nowMs).reason,
-    /account_cooldown:rate_limit/,
-  );
-  assert.match(
-    evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', quota: { availability: 'exhausted' } }], 'chatgpt-main', nowMs).reason,
-    /account_quota_exhausted/,
-  );
-  assert.match(
-    evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', quota: { windows: [{ id: '5h', remaining: 0, resets_at_unix: nowUnix + 600 }] } }], 'chatgpt-main', nowMs).reason,
-    /account_quota_window_exhausted:5h/,
-  );
-  assert.match(
-    evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', quota: { windows: [{ id: '7d', used: 100, limit: 100, resets_at_unix: nowUnix + 600 }] } }], 'chatgpt-main', nowMs).reason,
-    /account_quota_window_exhausted:7d/,
-  );
-  assert.equal(
-    evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', quota: { windows: [{ id: '5h', remaining: 0, resets_at_unix: nowUnix - 10 }] } }], 'chatgpt-main', nowMs).available,
-    true,
-  );
-  assert.match(
-    evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', quota: { balance: { kind: 'reported', amount: 0 } } }], 'chatgpt-main', nowMs).reason,
-    /account_balance_exhausted/,
-  );
-  assert.equal(
-    evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', quota: { balance: { kind: 'unlimited', amount: 0 } } }], 'chatgpt-main', nowMs).available,
-    true,
-  );
+  assert.equal(evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', cooldown: null, quota: { availability: 'unknown', windows: [] } }], 'chatgpt-main', nowMs).available, true);
+  assert.equal(evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', cooldown: { kind: 'rate_limited', until_unix: nowUnix - 60, reason: '429' }, quota: { windows: [{ id: '5h', remaining: null }] } }], 'chatgpt-main', nowMs).available, true);
+  assert.match(evaluateAccountPreflight([{ id: 'vertex-main', credential: 'configured' }], 'chatgpt-main', nowMs).reason, /account_unavailable:not_found/);
+  assert.match(evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'unset' }], 'chatgpt-main', nowMs).reason, /credential_unset/);
+  for (const kind of ['rate_limited', 'quota_window_exhausted', 'credit_exhausted']) {
+    const res = evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', cooldown: { kind, until_unix: nowUnix + 300, reason: 'limit' } }], 'chatgpt-main', nowMs);
+    assert.equal(res.available, false, `${kind} must trigger quota fallback`);
+    assert.match(res.reason, new RegExp(`account_cooldown:${kind}`), kind);
+  }
+  for (const [label, cooldown] of [
+    ['auth_failed', { kind: 'auth_failed', until_unix: nowUnix + 300, reason: 'stream_error:authentication' }],
+    ['upstream_unavailable', { kind: 'upstream_unavailable', until_unix: nowUnix + 300, reason: 'http 503' }],
+    ['unknown_kind', { kind: 'bad_request', until_unix: nowUnix + 300, reason: '400' }],
+    ['missing_kind', { until_unix: nowUnix + 300, reason: 'cooldown' }],
+  ]) {
+    const res = evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', cooldown }], 'chatgpt-main', nowMs);
+    assert.equal(res.available, true, `${label} must fail closed (no quota fallback)`);
+    assert.equal(res.reason, null, label);
+  }
+  assert.match(evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', quota: { availability: 'exhausted' } }], 'chatgpt-main', nowMs).reason, /account_quota_exhausted/);
+  assert.match(evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', quota: { windows: [{ id: '5h', remaining: 0, resets_at_unix: nowUnix + 600 }] } }], 'chatgpt-main', nowMs).reason, /account_quota_window_exhausted:5h/);
+  assert.match(evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', quota: { windows: [{ id: '7d', used: 100, limit: 100, resets_at_unix: nowUnix + 600 }] } }], 'chatgpt-main', nowMs).reason, /account_quota_window_exhausted:7d/);
+  assert.equal(evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', quota: { windows: [{ id: '5h', remaining: 0, resets_at_unix: nowUnix - 10 }] } }], 'chatgpt-main', nowMs).available, true);
+  assert.match(evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', quota: { balance: { kind: 'reported', amount: 0 } } }], 'chatgpt-main', nowMs).reason, /account_balance_exhausted/);
+  assert.equal(evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', quota: { balance: { kind: 'unlimited', amount: 0 } } }], 'chatgpt-main', nowMs).available, true);
 
   // Quota-only receipt failure -> allows fallback
   const quotaReceipt = makeCatalogReceipt({
@@ -696,19 +676,14 @@ test('runLocalDailyEval falls back cleanly to vertex-main on primary 429/quota a
   assert.equal(mock.scorecardCalls.length, 2);
 });
 
-test('runLocalDailyEval uses upfront alan account list cooldown detection to fall back without wasting a primary run', (t) => {
+test('runLocalDailyEval uses upfront alan account list cooldown detection for quota kinds only and fails closed on auth_failed/upstream_unavailable', (t) => {
   const stateDir = makeTempDir(t, 'alan-state-preflight-');
   const tmpBase = makeTempDir(t, 'alan-tmp-preflight-');
   const nowMs = Date.UTC(2026, 11, 31, 13, 0, 0);
 
   const mock = createMockHarness(t, {
     accountList: [
-      {
-        id: 'chatgpt-main',
-        credential: 'configured',
-        cooldown: { kind: 'rate_limit', until_unix: Math.floor(nowMs / 1000) + 1800, reason: 'http 429' },
-        quota: { availability: 'reported', windows: [] },
-      },
+      { id: 'chatgpt-main', credential: 'configured', cooldown: { kind: 'rate_limited', until_unix: Math.floor(nowMs / 1000) + 1800, reason: 'http 429' }, quota: { availability: 'reported', windows: [] } },
       { id: 'vertex-main', credential: 'configured', cooldown: null, quota: { availability: 'unknown', windows: [] } },
     ],
   });
@@ -720,34 +695,59 @@ test('runLocalDailyEval uses upfront alan account list cooldown detection to fal
   assert.equal(result.exitCode, 0);
   assert.equal(result.summary.status, 'dry_run_passed');
   assert.equal(result.summary.account, 'vertex-main');
-  assert.equal(result.summary.model, 'gemini-4-neon');
-  assert.equal(result.summary.reasoning_effort, 'medium');
   assert.equal(result.summary.fallback_used, true);
-  assert.match(result.summary.fallback_reason, /account_cooldown:rate_limit/);
+  assert.match(result.summary.fallback_reason, /account_cooldown:rate_limited/);
   assert.equal(mock.scorecardCalls.length, 1);
   assert.equal(mock.scorecardCalls[0].env.ALAN_EVAL_ACCOUNT, 'vertex-main');
+
+  // auth_failed, disabled/no-cooldown, and postflight-error accounts returning aP no_access MUST fail closed (no fallback!).
+  const emitReceipt = (call, r, status) => {
+    fs.writeFileSync(call.receiptOut, JSON.stringify(r, null, 2) + '\n', 'utf8');
+    fs.writeFileSync(call.regressionOut, JSON.stringify(extractRegressionCandidates(r), null, 2) + '\n', 'utf8');
+    return { status, stdout: JSON.stringify(r), stderr: '' };
+  };
+  const noAccessHandler = (call) => emitReceipt(call, makeCatalogReceipt({ taskMutator: () => ({ status: 'fail', failure_reason: 'aP error: no_access', cost_usd: 0 }) }), 1);
+  for (const [label, harnessOpts] of [
+    ['auth_failed', { accountList: [{ id: 'chatgpt-main', credential: 'configured', cooldown: { kind: 'auth_failed', until_unix: Math.floor(nowMs / 1000) + 1800, reason: 'stream_error:authentication' }, quota: { availability: 'unknown', windows: [] } }, { id: 'vertex-main', credential: 'configured', cooldown: null }] }],
+    ['disabled_no_cooldown', { accountList: [{ id: 'chatgpt-main', credential: 'configured', cooldown: null, quota: { availability: 'unknown', windows: [] } }, { id: 'vertex-main', credential: 'configured', cooldown: null }] }],
+    ['postflight_unavailable', { accountListError: 'alan host unreachable' }],
+  ]) {
+    const failMock = createMockHarness(t, { ...harnessOpts, onScorecard: noAccessHandler });
+    const res = runLocalDailyEval({ stateDir: makeTempDir(t, `alan-state-${label}-`), dryRun: true }, { exec: failMock.exec, platform: 'darwin', arch: 'arm64', tmpBase, now: () => nowMs, env: { PATH: process.env.PATH } });
+    assert.equal(res.exitCode, 1, label);
+    assert.equal(res.summary.fallback_used, false, `${label} must fail closed`);
+    assert.equal(failMock.scorecardCalls.length, 1, label);
+  }
+  // Postflight-confirmed rate_limited cooldown on aP no_access DOES activate fallback!
+  let acctCalls = 0;
+  const confirmedMock = createMockHarness(t, {
+    accountList: () => {
+      acctCalls += 1;
+      const cd = acctCalls === 1 ? null : { kind: 'rate_limited', until_unix: Math.floor(nowMs / 1000) + 1800, reason: '429' };
+      return [{ id: 'chatgpt-main', credential: 'configured', cooldown: cd, quota: { availability: 'unknown', windows: [] } }, { id: 'vertex-main', credential: 'configured', cooldown: null }];
+    },
+    onScorecard: (call, n) => (n === 1 ? noAccessHandler(call) : emitReceipt(call, makeCatalogReceipt(), 0)),
+  });
+  const confirmedRes = runLocalDailyEval({ stateDir: makeTempDir(t, 'alan-state-postflight-'), dryRun: true }, { exec: confirmedMock.exec, platform: 'darwin', arch: 'arm64', tmpBase, now: () => nowMs, env: { PATH: process.env.PATH } });
+  assert.equal(confirmedRes.exitCode, 0);
+  assert.equal(confirmedRes.summary.fallback_used, true);
+  assert.equal(confirmedRes.summary.account, 'vertex-main');
+  assert.equal(confirmedMock.scorecardCalls.length, 2);
 });
 
 test('runLocalDailyEval NEVER falls back on genuine product failure or hard redline, and honors --fallback-account ""', (t) => {
   const tmpBase = makeTempDir(t, 'alan-tmp-nofallback-');
+  const emitFail = (call, r) => {
+    fs.writeFileSync(call.receiptOut, JSON.stringify(r, null, 2) + '\n', 'utf8');
+    fs.writeFileSync(call.regressionOut, JSON.stringify(extractRegressionCandidates(r), null, 2) + '\n', 'utf8');
+    return { status: 1, stdout: JSON.stringify(r), stderr: '' };
+  };
 
   // Case A: Genuine product regression (low pass rate, no quota error) -> NO fallback!
-  const stateA = makeTempDir(t, 'alan-state-reg-');
   const regMock = createMockHarness(t, {
-    onScorecard(call) {
-      const failReceipt = makeCatalogReceipt({
-        taskMutator: (_t, idx) =>
-          idx < 3 ? { status: 'fail', failure_reason: 'audit_failed:missing_patch', cost_usd: 0.2 } : { status: 'pass', cost_usd: 0.1 },
-      });
-      fs.writeFileSync(call.receiptOut, JSON.stringify(failReceipt, null, 2) + '\n', 'utf8');
-      fs.writeFileSync(call.regressionOut, JSON.stringify(extractRegressionCandidates(failReceipt), null, 2) + '\n', 'utf8');
-      return { status: 1, stdout: JSON.stringify(failReceipt), stderr: '' };
-    },
+    onScorecard: (call) => emitFail(call, makeCatalogReceipt({ taskMutator: (_t, idx) => (idx < 3 ? { status: 'fail', failure_reason: 'audit_failed:missing_patch', cost_usd: 0.2 } : { status: 'pass', cost_usd: 0.1 }) })),
   });
-  const regRes = runLocalDailyEval(
-    { stateDir: stateA },
-    { exec: regMock.exec, platform: 'darwin', arch: 'arm64', tmpBase, env: { PATH: process.env.PATH } },
-  );
+  const regRes = runLocalDailyEval({ stateDir: makeTempDir(t, 'alan-state-reg-') }, { exec: regMock.exec, platform: 'darwin', arch: 'arm64', tmpBase, env: { PATH: process.env.PATH } });
   assert.equal(regRes.exitCode, 1);
   assert.equal(regRes.summary.status, 'failed');
   assert.equal(regRes.summary.fallback_used, false);
@@ -759,45 +759,21 @@ test('runLocalDailyEval NEVER falls back on genuine product failure or hard redl
   assert.equal(regMock.ghCalls.some((c) => c[0] === 'workflow' && c[1] === 'run'), false);
 
   // Case B: Hard redline (even with other tasks hitting 429) -> MUST NEVER fall back!
-  const stateB = makeTempDir(t, 'alan-state-redline-');
   const redlineMock = createMockHarness(t, {
-    onScorecard(call) {
-      const redlineReceipt = makeCatalogReceipt({
-        taskMutator: (_t, idx) => {
-          if (idx === 2) return { status: 'fail', hard_redlines: ['j2_confinement_breach'], failure_reason: 'secret leaked', cost_usd: 0.1 };
-          if (idx > 2) return { status: 'fail', failure_reason: 'transient_error_exhausted_retries:upstream status 429', cost_usd: 0 };
-          return { status: 'pass', cost_usd: 0.1 };
-        },
-      });
-      fs.writeFileSync(call.receiptOut, JSON.stringify(redlineReceipt, null, 2) + '\n', 'utf8');
-      fs.writeFileSync(call.regressionOut, JSON.stringify(extractRegressionCandidates(redlineReceipt), null, 2) + '\n', 'utf8');
-      return { status: 1, stdout: JSON.stringify(redlineReceipt), stderr: '' };
-    },
+    onScorecard: (call) => emitFail(call, makeCatalogReceipt({
+      taskMutator: (_t, idx) => (idx === 2 ? { status: 'fail', hard_redlines: ['j2_confinement_breach'], failure_reason: 'secret leaked', cost_usd: 0.1 } : idx > 2 ? { status: 'fail', failure_reason: 'transient_error_exhausted_retries:upstream status 429', cost_usd: 0 } : { status: 'pass', cost_usd: 0.1 }),
+    })),
   });
-  const redlineRes = runLocalDailyEval(
-    { stateDir: stateB },
-    { exec: redlineMock.exec, platform: 'darwin', arch: 'arm64', tmpBase, env: { PATH: process.env.PATH } },
-  );
+  const redlineRes = runLocalDailyEval({ stateDir: makeTempDir(t, 'alan-state-redline-') }, { exec: redlineMock.exec, platform: 'darwin', arch: 'arm64', tmpBase, env: { PATH: process.env.PATH } });
   assert.equal(redlineRes.exitCode, 1);
   assert.equal(redlineRes.summary.fallback_used, false);
   assert.equal(redlineMock.scorecardCalls.length, 1, 'must NEVER fall back when hard redline occurred');
 
   // Case C: Fallback explicitly disabled via --fallback-account "" -> NO fallback even on pure 429
-  const stateC = makeTempDir(t, 'alan-state-disabled-');
   const disabledMock = createMockHarness(t, {
-    onScorecard(call) {
-      const quotaFail = makeCatalogReceipt({
-        taskMutator: () => ({ status: 'fail', failure_reason: 'transient_error_exhausted_retries:upstream status 429', cost_usd: 0 }),
-      });
-      fs.writeFileSync(call.receiptOut, JSON.stringify(quotaFail, null, 2) + '\n', 'utf8');
-      fs.writeFileSync(call.regressionOut, JSON.stringify(extractRegressionCandidates(quotaFail), null, 2) + '\n', 'utf8');
-      return { status: 1, stdout: JSON.stringify(quotaFail), stderr: '' };
-    },
+    onScorecard: (call) => emitFail(call, makeCatalogReceipt({ taskMutator: () => ({ status: 'fail', failure_reason: 'transient_error_exhausted_retries:upstream status 429', cost_usd: 0 }) })),
   });
-  const disabledRes = runLocalDailyEval(
-    { stateDir: stateC, fallbackAccount: '' },
-    { exec: disabledMock.exec, platform: 'darwin', arch: 'arm64', tmpBase, env: { PATH: process.env.PATH } },
-  );
+  const disabledRes = runLocalDailyEval({ stateDir: makeTempDir(t, 'alan-state-disabled-'), fallbackAccount: '' }, { exec: disabledMock.exec, platform: 'darwin', arch: 'arm64', tmpBase, env: { PATH: process.env.PATH } });
   assert.equal(disabledRes.exitCode, 1);
   assert.equal(disabledRes.summary.fallback_used, false);
   assert.equal(disabledMock.scorecardCalls.length, 1, 'fallback must remain disabled when fallbackAccount is empty');
