@@ -83,21 +83,24 @@ impl SmithayCompState {
         }
     }
 
-    /// Process a pointer button event, applying click-to-focus on press before forwarding.
+    /// Process a pointer button event, applying click-to-focus (respecting layer-shell
+    /// `KeyboardInteractivity::Exclusive` and `OnDemand`) before forwarding.
     pub fn handle_pointer_button(&mut self, button: u32, state: ButtonState, time: u32) {
         self.record_physical_activity();
-        if state == ButtonState::Pressed
-            && let Some(window_id) = self.window_id_under_pointer(self.pointer_location)
-        {
-            if let Err(code) =
-                self.runtime
-                    .block_on(self.backend.win_ctl(WinControlCommand::Focus {
-                        window_id: window_id.clone(),
-                    }))
-            {
-                tracing::debug!(window_id, %code, "click-to-focus backend update skipped");
+        if state == ButtonState::Pressed && !self.has_exclusive_layer_surface() {
+            if let Some(layer_surface) = self.focusable_layer_under_pointer(self.pointer_location) {
+                self.set_seat_focus(Some(layer_surface));
+            } else if let Some(window_id) = self.window_id_under_pointer(self.pointer_location) {
+                if let Err(code) =
+                    self.runtime
+                        .block_on(self.backend.win_ctl(WinControlCommand::Focus {
+                            window_id: window_id.clone(),
+                        }))
+                {
+                    tracing::debug!(window_id, %code, "click-to-focus backend update skipped");
+                }
+                self.apply_focus_window(&window_id);
             }
-            self.apply_focus_window(&window_id);
         }
         let serial = SERIAL_COUNTER.next_serial();
         if let Some(pointer) = self.seat.get_pointer() {
@@ -379,7 +382,6 @@ pub(crate) fn read_fd_with_timeout_and_cancel(
     is_cancelled: impl Fn() -> bool,
 ) -> Option<Vec<u8>> {
     use std::io::Read;
-    use std::os::fd::AsFd;
     use std::time::{Duration, Instant};
 
     use smithay::reexports::rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -410,7 +412,7 @@ pub(crate) fn read_fd_with_timeout_and_cancel(
                     tv_sec: wait.as_secs() as i64,
                     tv_nsec: wait.subsec_nanos() as i64,
                 };
-                let mut fds = [PollFd::new(file.as_fd(), PollFlags::IN)];
+                let mut fds = [PollFd::new(&file, PollFlags::IN)];
                 match poll(&mut fds, Some(&ts)) {
                     Ok(_) => continue,
                     Err(_) => return None,
@@ -430,7 +432,6 @@ pub(crate) fn write_fd_with_timeout(
     timeout: std::time::Duration,
 ) {
     use std::io::Write;
-    use std::os::fd::AsFd;
     use std::time::Instant;
 
     use smithay::reexports::rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -455,7 +456,7 @@ pub(crate) fn write_fd_with_timeout(
                     tv_sec: rem.as_secs() as i64,
                     tv_nsec: rem.subsec_nanos() as i64,
                 };
-                let mut fds = [PollFd::new(file.as_fd(), PollFlags::OUT)];
+                let mut fds = [PollFd::new(&file, PollFlags::OUT)];
                 match poll(&mut fds, Some(&ts)) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => continue,

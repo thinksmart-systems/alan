@@ -39,7 +39,7 @@ use smithay::wayland::selection::data_device::{
 };
 use smithay::wayland::selection::ext_data_control::DataControlState;
 use smithay::wayland::shell::wlr_layer::{
-    Anchor, Layer, LayerSurface, LayerSurfaceCachedState, WlrLayerShellState,
+    Anchor, KeyboardInteractivity, Layer, LayerSurface, LayerSurfaceCachedState, WlrLayerShellState,
 };
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shell::xdg::{ToplevelSurface, XdgShellState};
@@ -149,6 +149,8 @@ pub struct SmithayCompState {
     pub pointer_location: Point<f64, Logical>,
     /// Current pointer cursor image posture requested by clients.
     pub cursor_status: CursorImageStatus,
+    /// Whether a mapped `wlr-layer-shell-v1` surface currently holds `Exclusive` keyboard focus.
+    exclusive_layer_focused: bool,
     /// Server-side clipboard UTF-8 text set via `/mnt/sys/clipboard/ctl`.
     clipboard_text: Option<String>,
     /// Monotonic clipboard selection generation guarding async client clipboard reads.
@@ -229,6 +231,7 @@ impl SmithayCompState {
             next_window_serial: 1,
             pointer_location: (0.0, 0.0).into(),
             cursor_status: CursorImageStatus::default_named(),
+            exclusive_layer_focused: false,
             clipboard_text: None,
             clipboard_selection_gen: Arc::new(tokio::sync::Mutex::new(0)),
             clipboard_io_permits: Arc::new(tokio::sync::Semaphore::new(16)),
@@ -426,7 +429,7 @@ impl SmithayCompState {
         }
     }
 
-    fn set_seat_focus(&mut self, target_surface: Option<WlSurface>) {
+    pub(crate) fn set_seat_focus(&mut self, target_surface: Option<WlSurface>) {
         let serial = SERIAL_COUNTER.next_serial();
         if let Some(keyboard) = self.seat.get_keyboard() {
             keyboard.set_focus(self, target_surface.clone(), serial);
@@ -572,6 +575,9 @@ impl SmithayCompState {
             for (popup, _) in PopupManager::popups_for_surface(parent) {
                 send_frames_surface_tree(popup.wl_surface(), time);
             }
+        }
+        if let CursorImageStatus::Surface(cursor_surface) = &self.cursor_status {
+            send_frames_surface_tree(cursor_surface, time);
         }
     }
 
@@ -741,6 +747,84 @@ impl SmithayCompState {
             y,
             width,
             height,
+        }
+    }
+
+    /// Return `true` if any mapped layer surface currently requests `KeyboardInteractivity::Exclusive`.
+    pub(crate) fn has_exclusive_layer_surface(&self) -> bool {
+        self.top_exclusive_layer_surface().is_some()
+    }
+
+    fn top_exclusive_layer_surface(&self) -> Option<WlSurface> {
+        for target_layer in [Layer::Overlay, Layer::Top, Layer::Bottom, Layer::Background] {
+            for entry in self.layer_surfaces.iter().rev() {
+                if entry.layer != target_layer {
+                    continue;
+                }
+                let surf = entry.surface.wl_surface();
+                if !surface_has_buffer(surf) {
+                    continue;
+                }
+                let interactivity = with_states(surf, |states| {
+                    states
+                        .cached_state
+                        .get::<LayerSurfaceCachedState>()
+                        .current()
+                        .keyboard_interactivity
+                });
+                if interactivity == KeyboardInteractivity::Exclusive {
+                    return Some(surf.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// Reconcile seat keyboard focus with `wlr-layer-shell-v1` `KeyboardInteractivity::Exclusive`
+    /// surfaces, restoring backend toplevel focus when exclusive layers unmap or clear.
+    pub(crate) fn reconcile_layer_keyboard_focus(&mut self) {
+        if let Some(exclusive_surf) = self.top_exclusive_layer_surface() {
+            self.exclusive_layer_focused = true;
+            self.set_seat_focus(Some(exclusive_surf));
+            return;
+        }
+        if self.exclusive_layer_focused {
+            self.exclusive_layer_focused = false;
+            let next_focused = self
+                .runtime
+                .block_on(self.backend.win_status())
+                .ok()
+                .and_then(|status| status.focused_id);
+            match next_focused {
+                Some(id) => self.apply_focus_window(&id),
+                None => self.set_seat_focus(None),
+            }
+        }
+    }
+
+    /// Return the layer `WlSurface` under `location` if it accepts `OnDemand` or `Exclusive` focus.
+    pub(crate) fn focusable_layer_under_pointer(
+        &self,
+        location: Point<f64, Logical>,
+    ) -> Option<WlSurface> {
+        let (hit_surface, _) = self.surface_under_pointer(location)?;
+        let root_surface = root_surface_of(&hit_surface);
+        let entry = self
+            .layer_surfaces
+            .iter()
+            .find(|e| e.surface.wl_surface() == &root_surface)?;
+        let interactivity = with_states(&root_surface, |states| {
+            states
+                .cached_state
+                .get::<LayerSurfaceCachedState>()
+                .current()
+                .keyboard_interactivity
+        });
+        match interactivity {
+            KeyboardInteractivity::OnDemand | KeyboardInteractivity::Exclusive => {
+                Some(entry.surface.wl_surface().clone())
+            }
+            KeyboardInteractivity::None => None,
         }
     }
 
