@@ -43,12 +43,12 @@ pub(super) fn classify_state(
     fresh: bool,
 ) -> (AgentState, &'static str) {
     use AgentState::*;
+    // "grant" is an available owner action on a read-only connection.
+    // Only a live request requires a decision.
     if !fresh {
         (Unknown, "No usable observation")
     } else if pending > 0 {
         (NeedsYou, "Pending request observed")
-    } else if matches!(delegation, Some(("grant", _))) {
-        (WaitingPermission, "Client write request pending")
     } else if activity == Activity::Running {
         (Running, "Machine reports running")
     } else if queue.is_some_and(|q| !q.active_submission_ids.is_empty() && !q.paused) {
@@ -83,9 +83,9 @@ impl AgentEntry {
         }
         if let Some((state, rev)) = self.delegation {
             let status = match state {
-                "grant" => "requested",
+                "grant" => "read-only",
                 "takeover" => "allowed",
-                "handback" => "read-only",
+                "handback" => "revoked",
                 _ => "unknown",
             };
             text.push_str(&format!("\nClient access · {status} · revision {rev}"));

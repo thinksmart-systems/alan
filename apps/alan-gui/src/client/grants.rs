@@ -32,13 +32,19 @@ impl HostMountGrantItem {
     }
 
     pub fn mode_badge(&self) -> &'static str {
-        if self.is_jit_ro_lease() {
+        let access = Self::access_label(&self.access);
+        if self.is_jit_ro_lease() && access == "RO" {
             "JIT RO"
         } else {
-            match self.access.trim().to_ascii_lowercase().as_str() {
-                "rw" | "read_write" | "read-write" => "RW",
-                _ => "RO",
-            }
+            access
+        }
+    }
+
+    pub(crate) fn access_label(access: &str) -> &'static str {
+        match access.trim().to_ascii_lowercase().as_str() {
+            "rw" | "read_write" | "read-write" => "RW",
+            "ro" | "read_only" | "read-only" => "RO",
+            _ => "Unknown",
         }
     }
 
@@ -196,6 +202,10 @@ mod tests {
         assert_eq!(item.mode_badge(), "JIT RO");
         assert_eq!(item.owner_agent_path().as_deref(), Some("/agent/42"));
         assert_eq!(item.namespace_path, "/mnt/workstation/Developer/alpha");
+
+        let incomplete =
+            parse_grant_record_bytes("hm-11", br#"{"provenance":"jit-ro-lease"}"#).unwrap();
+        assert_eq!(incomplete.mode_badge(), "Unknown");
 
         let revoked = serde_json::to_vec(&serde_json::json!({
             "id": "hm-10",

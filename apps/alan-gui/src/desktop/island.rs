@@ -161,6 +161,16 @@ pub(crate) fn host_label_for_instance(store: Store, boot_id: &str) -> Option<Str
     })
 }
 
+/// Execution machine, independent of the origin of any mounted files.
+pub(crate) fn machine_label(store: Store, boot: &str) -> String {
+    host_label_for_instance(store, boot).unwrap_or_else(|| {
+        format!(
+            "This {}",
+            crate::platform_chrome::PlatformChrome::current().device_label
+        )
+    })
+}
+
 /// Compact `[1/N]` Yield cycling readout.
 pub(crate) fn format_yield_counter(index: usize, total: usize) -> String {
     format!("{}/{}", index + 1, total)

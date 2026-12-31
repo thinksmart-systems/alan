@@ -296,7 +296,8 @@ fn tag(store: Store, id: Id) -> View {
                         Target::Settings => include_str!("../../assets/iconmcp/settings.path"),
                         Target::Quartermaster => include_str!("../../assets/iconmcp/box.path"),
                         Target::Memory => include_str!("../../assets/iconmcp/memory-drawers.path"),
-                        Target::Namespace(_) | Target::Record(..) => {
+                        Target::Namespace(_) => include_str!("../../assets/iconmcp/folder.path"),
+                        Target::Record(..) => {
                             include_str!("../../assets/iconmcp/history.path")
                         }
                         Target::Diff(_) => {
@@ -343,12 +344,9 @@ fn tag(store: Store, id: Id) -> View {
                 .child(
                     body(move || match target(store, id) {
                         Target::Agent(..) => topic(store, &target(store, id)),
-                        Target::Namespace(_) => path(store, &target(store, id))
-                            .rsplit('/')
-                            .next()
-                            .filter(|n| !n.is_empty() && *n != "catalog")
-                            .unwrap_or("Files")
-                            .to_owned(),
+                        Target::Namespace(_) => {
+                            namespace::file_title(&path(store, &target(store, id)))
+                        }
                         Target::Blank(_) => "Alan Agent".to_string(),
                         Target::Diff(_) => format!("Diff  ·  {}", tag_project(store, id)),
                         Target::Project(_) => tag_project(store, id),
