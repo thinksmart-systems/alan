@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 enum Request {
     Discover,
     Build {
+        #[serde(default)]
+        modules: std::collections::BTreeMap<String, Program>,
         program: Program,
         input: Value,
     },
@@ -37,6 +39,7 @@ pub(crate) fn discover() -> Value {
             "run":"ready","examples":[{"run":"ready","input":{"ready":true},"want":true}]},
         "kinds":["bool","text","int","list","record"],
         "javascript":"Offline Code Mode on macOS. Write a synchronous JS function expression. Only explicit values and safe integers. No alan, imports from disk, clock or randomness. Supply a direct example for every function. To reuse another definition include imports in the body as in composition. call(alias, value) invokes it synchronously.",
+        "modules":"Optional map of aliases to independent programs on build. Import each alias to call its entry. Private names are qualified under the alias. Supply examples in each program.",
         "composition":{"javascript":"(xs, call) => xs.filter(x => call('test', x))","imports":{"test":"ready"}},
         "compatibility":"alan-method/1 expression trees are frozen. Preserve existing examples and use JavaScript or typed Rust for new definitions.",
         "work":"list of records with unknown (bool), pending (int), state (text), project (text). Missing fields are errors. Use only supplied facts."
@@ -51,7 +54,12 @@ fn execute(bytes: &[u8]) -> Result<Value, &'static str> {
     let mut budget = Budget::new();
     let (program, input, prior) = match request {
         Request::Discover => return Ok(discover()),
-        Request::Build { mut program, input } => {
+        Request::Build {
+            mut program,
+            input,
+            modules,
+        } => {
+            program.link(modules)?;
             if let Err(message) = program.build() {
                 return Ok(
                     json!({"error_code":"build","message":message,"remediation":"Check Rust diagnostics, macOS sandbox and rustup stable wasm32-unknown-unknown."}),
@@ -125,6 +133,7 @@ pub fn methods(bytes: &[u8]) -> Value {
             "artifact"|"imports"=>"Need a valid self-contained Rust module with no imports",
             "limit"=>"Request, graph, evaluation or output exceeds budget",
             "cycle"=>"A method calls itself through its dependencies",
+            "collision"=>"Duplicate definition after linking. Use a distinct module alias",
             "missing_method"=>"Unknown method name",
             "missing_field"=>"Required field unavailable",
             "type"=>"Input or result has incompatible type",

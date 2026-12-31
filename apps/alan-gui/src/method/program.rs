@@ -1,4 +1,5 @@
 //! Portable pure methods. No ambient catalog, service handles or evaluator callbacks.
+mod link;
 use super::{javascript::Worker, rust};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

@@ -238,3 +238,28 @@ fn offline_javascript_and_rust_agree_and_compose_on_new_inputs() {
     r["program"]["definitions"]["next"]["body"]["imports"] = json!({"twice":"compare"});
     assert_eq!(ask(r)["error_code"], "cycle");
 }
+
+#[test]
+fn modules_bind_private_calls_before_joining_even_if_names_overlap() {
+    let module = |n| {
+        json!({"definitions":{
+        "local":{"input":"int","output":"int","body":{"value":n}},
+        "main":{"input":"int","output":"int","body":{"call":"local"}}
+    },"run":"main","examples":[{"run":"main","input":1,"want":n}]})
+    };
+    let mut r = json!({"op":"build","modules":{"a":module(3),"b":module(9)},"input":1,
+        "program":{"definitions":{"sum":{"input":"int","output":"record",
+             "body":{"record":{"first":{"call":"a"},"second":{"call":"b"}}}}},"run":"sum"}});
+    let out = ask(r.clone());
+    assert_eq!(out["result"], json!({"first":3,"second":9}));
+    assert_eq!(out["catalog"]["b"]["calls"], json!(["b/local"]));
+    assert_eq!(
+        ask(json!({"op":"evaluate","program":out["proposal"],"input":8}))["result"],
+        out["result"]
+    );
+    r["modules"]["b"]["definitions"]["main"]["body"]["call"] = json!("a");
+    assert_eq!(ask(r.clone())["error_code"], "missing_method");
+    r["modules"]["b"] = module(9);
+    r["modules"]["a/local"] = module(0);
+    assert_eq!(ask(r)["error_code"], "collision");
+}

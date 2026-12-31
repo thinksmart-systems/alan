@@ -127,6 +127,14 @@ const INSTALL_ALAN_API: &str = r#"
 ///
 /// Returns `Ok(true)` if the current invocation ran as a codemode worker and should exit.
 pub fn maybe_run_worker() -> Result<bool> {
+    #[cfg(target_os = "macos")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--offline-worker")
+    {
+        personal_method_command::worker();
+        return Ok(true);
+    }
     let is_worker = std::env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == WORKER_SUBCOMMAND_ARG);
