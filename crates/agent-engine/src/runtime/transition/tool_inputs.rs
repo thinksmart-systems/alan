@@ -12,6 +12,10 @@ pub(in crate::runtime) fn tool_authorization_runtime(
     let generation = state.namespace_generation();
     let agent_files = state.agent_files();
     let authority = state.tool_authorization();
+    let projection_adapter = state
+        .tool_execution()
+        .execution_binding()
+        .and_then(|binding| binding.adapter());
     let llm_request_timeout_secs = state.runtime_config.llm_request_timeout_secs;
     crate::runtime::tool_authorization::ToolAuthorizationRuntime::new(
         &mut state.machine,
@@ -26,6 +30,7 @@ pub(in crate::runtime) fn tool_authorization_runtime(
     .with_smart_evaluator_profile(state.runtime_config.smart_evaluator_profile.as_deref())
     .with_guardian_config(state.runtime_config.guardian.clone())
     .with_tool_policy_hook(state.runtime_config.tool_policy_hook.clone())
+    .with_projection_adapter(projection_adapter)
     .with_authority(authority)
 }
 

@@ -71,6 +71,20 @@ where
         cancel,
         task_cancel,
     } = request;
+    let projection_adapter = runtime
+        .tool_execution
+        .execution_binding()
+        .and_then(|binding| binding.adapter());
+    let recorded_arguments =
+        if super::transition::codemode_proposals::is_staged_codemode_proposal(tool_call) {
+            super::transition::codemode_proposals::project_and_redact_proposal_arguments(
+                tool_arguments,
+                projection_adapter.as_ref(),
+            )
+        } else {
+            tool_arguments.clone()
+        };
+
     let effect_lifecycle = ToolEffectLifecycle::for_call(
         runtime.machine,
         &runtime.process_path,
@@ -104,7 +118,7 @@ where
                     "replay_tool_call": {
                         "call_id": tool_call.id,
                         "tool_name": tool_call.name,
-                        "arguments": tool_arguments,
+                        "arguments": recorded_arguments,
                     }
                 }),
                 runtime.machine.active_skills(),
@@ -117,7 +131,7 @@ where
             .await?;
         runtime.machine.record_tool_call_with_audit(
             &tool_call.name,
-            tool_arguments.clone(),
+            recorded_arguments,
             json!({
                 "status": "escalation_required",
                 "reason": escalation_reason,
@@ -167,7 +181,7 @@ where
         .await;
         runtime.machine.record_tool_call_with_audit(
             &tool_call.name,
-            tool_arguments.clone(),
+            recorded_arguments,
             replay_payload.clone(),
             success,
             tool_audit,
@@ -215,7 +229,7 @@ where
                 .await;
                 runtime.machine.record_tool_call_with_audit(
                     &tool_call.name,
-                    tool_arguments.clone(),
+                    recorded_arguments,
                     failure.payload.clone(),
                     false,
                     tool_audit,
@@ -229,20 +243,6 @@ where
     } else {
         None
     };
-
-    let projection_adapter = runtime
-        .tool_execution
-        .execution_binding()
-        .and_then(|binding| binding.adapter());
-    let recorded_arguments =
-        if super::transition::codemode_proposals::is_staged_codemode_proposal(tool_call) {
-            super::transition::codemode_proposals::project_and_redact_proposal_arguments(
-                tool_arguments,
-                projection_adapter.as_ref(),
-            )
-        } else {
-            tool_arguments.clone()
-        };
 
     let tool_start = Instant::now();
     let tool_result = execute_tool_effect(
