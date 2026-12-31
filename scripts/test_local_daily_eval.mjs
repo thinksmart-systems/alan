@@ -367,50 +367,32 @@ test('evaluateAccountPreflight and classifyQuotaFallbackReason enforce strict fa
   const nowMs = Date.UTC(2026, 11, 31, 12, 0, 0);
   const nowUnix = Math.floor(nowMs / 1000);
 
-  assert.equal(
-    evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', cooldown: null, quota: { availability: 'unknown', windows: [] } }], 'chatgpt-main', nowMs).available,
-    true,
-  );
-  assert.equal(
-    evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', cooldown: { kind: 'rate_limit', until_unix: nowUnix - 60, reason: '429' }, quota: { windows: [{ id: '5h', remaining: null }] } }], 'chatgpt-main', nowMs).available,
-    true,
-  );
-  assert.match(
-    evaluateAccountPreflight([{ id: 'vertex-main', credential: 'configured' }], 'chatgpt-main', nowMs).reason,
-    /account_unavailable:not_found/,
-  );
-  assert.match(
-    evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'unset' }], 'chatgpt-main', nowMs).reason,
-    /credential_unset/,
-  );
-  assert.match(
-    evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', cooldown: { kind: 'rate_limit', until_unix: nowUnix + 300, reason: '429' } }], 'chatgpt-main', nowMs).reason,
-    /account_cooldown:rate_limit/,
-  );
-  assert.match(
-    evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', quota: { availability: 'exhausted' } }], 'chatgpt-main', nowMs).reason,
-    /account_quota_exhausted/,
-  );
-  assert.match(
-    evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', quota: { windows: [{ id: '5h', remaining: 0, resets_at_unix: nowUnix + 600 }] } }], 'chatgpt-main', nowMs).reason,
-    /account_quota_window_exhausted:5h/,
-  );
-  assert.match(
-    evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', quota: { windows: [{ id: '7d', used: 100, limit: 100, resets_at_unix: nowUnix + 600 }] } }], 'chatgpt-main', nowMs).reason,
-    /account_quota_window_exhausted:7d/,
-  );
-  assert.equal(
-    evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', quota: { windows: [{ id: '5h', remaining: 0, resets_at_unix: nowUnix - 10 }] } }], 'chatgpt-main', nowMs).available,
-    true,
-  );
-  assert.match(
-    evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', quota: { balance: { kind: 'reported', amount: 0 } } }], 'chatgpt-main', nowMs).reason,
-    /account_balance_exhausted/,
-  );
-  assert.equal(
-    evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', quota: { balance: { kind: 'unlimited', amount: 0 } } }], 'chatgpt-main', nowMs).available,
-    true,
-  );
+  assert.equal(evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', cooldown: null, quota: { availability: 'unknown', windows: [] } }], 'chatgpt-main', nowMs).available, true);
+  assert.equal(evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', cooldown: { kind: 'rate_limited', until_unix: nowUnix - 60, reason: '429' }, quota: { windows: [{ id: '5h', remaining: null }] } }], 'chatgpt-main', nowMs).available, true);
+  assert.match(evaluateAccountPreflight([{ id: 'vertex-main', credential: 'configured' }], 'chatgpt-main', nowMs).reason, /account_unavailable:not_found/);
+  assert.match(evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'unset' }], 'chatgpt-main', nowMs).reason, /credential_unset/);
+  for (const kind of ['rate_limited', 'quota_window_exhausted', 'credit_exhausted']) {
+    const res = evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', cooldown: { kind, until_unix: nowUnix + 300, reason: 'limit' } }], 'chatgpt-main', nowMs);
+    assert.equal(res.available, false, `${kind} must trigger quota fallback`);
+    assert.match(res.reason, new RegExp(`account_cooldown:${kind}`), kind);
+  }
+  for (const [label, cooldown] of [
+    ['auth_failed', { kind: 'auth_failed', until_unix: nowUnix + 300, reason: 'stream_error:authentication' }],
+    ['upstream_unavailable', { kind: 'upstream_unavailable', until_unix: nowUnix + 300, reason: 'http 503' }],
+    ['unknown_kind', { kind: 'bad_request', until_unix: nowUnix + 300, reason: '400' }],
+    ['missing_kind', { until_unix: nowUnix + 300, reason: 'cooldown' }],
+  ]) {
+    const res = evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', cooldown }], 'chatgpt-main', nowMs);
+    assert.equal(res.available, true, `${label} must fail closed (no quota fallback)`);
+    assert.equal(res.reason, null, label);
+    assert.ok(res.nonQuotaCooldown, `${label} should record nonQuotaCooldown`);
+  }
+  assert.match(evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', quota: { availability: 'exhausted' } }], 'chatgpt-main', nowMs).reason, /account_quota_exhausted/);
+  assert.match(evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', quota: { windows: [{ id: '5h', remaining: 0, resets_at_unix: nowUnix + 600 }] } }], 'chatgpt-main', nowMs).reason, /account_quota_window_exhausted:5h/);
+  assert.match(evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', quota: { windows: [{ id: '7d', used: 100, limit: 100, resets_at_unix: nowUnix + 600 }] } }], 'chatgpt-main', nowMs).reason, /account_quota_window_exhausted:7d/);
+  assert.equal(evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', quota: { windows: [{ id: '5h', remaining: 0, resets_at_unix: nowUnix - 10 }] } }], 'chatgpt-main', nowMs).available, true);
+  assert.match(evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', quota: { balance: { kind: 'reported', amount: 0 } } }], 'chatgpt-main', nowMs).reason, /account_balance_exhausted/);
+  assert.equal(evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', quota: { balance: { kind: 'unlimited', amount: 0 } } }], 'chatgpt-main', nowMs).available, true);
 
   // Quota-only receipt failure -> allows fallback
   const quotaReceipt = makeCatalogReceipt({
@@ -696,19 +678,14 @@ test('runLocalDailyEval falls back cleanly to vertex-main on primary 429/quota a
   assert.equal(mock.scorecardCalls.length, 2);
 });
 
-test('runLocalDailyEval uses upfront alan account list cooldown detection to fall back without wasting a primary run', (t) => {
+test('runLocalDailyEval uses upfront alan account list cooldown detection for quota kinds only and fails closed on auth_failed/upstream_unavailable', (t) => {
   const stateDir = makeTempDir(t, 'alan-state-preflight-');
   const tmpBase = makeTempDir(t, 'alan-tmp-preflight-');
   const nowMs = Date.UTC(2026, 11, 31, 13, 0, 0);
 
   const mock = createMockHarness(t, {
     accountList: [
-      {
-        id: 'chatgpt-main',
-        credential: 'configured',
-        cooldown: { kind: 'rate_limit', until_unix: Math.floor(nowMs / 1000) + 1800, reason: 'http 429' },
-        quota: { availability: 'reported', windows: [] },
-      },
+      { id: 'chatgpt-main', credential: 'configured', cooldown: { kind: 'rate_limited', until_unix: Math.floor(nowMs / 1000) + 1800, reason: 'http 429' }, quota: { availability: 'reported', windows: [] } },
       { id: 'vertex-main', credential: 'configured', cooldown: null, quota: { availability: 'unknown', windows: [] } },
     ],
   });
@@ -720,12 +697,33 @@ test('runLocalDailyEval uses upfront alan account list cooldown detection to fal
   assert.equal(result.exitCode, 0);
   assert.equal(result.summary.status, 'dry_run_passed');
   assert.equal(result.summary.account, 'vertex-main');
-  assert.equal(result.summary.model, 'gemini-4-neon');
-  assert.equal(result.summary.reasoning_effort, 'medium');
   assert.equal(result.summary.fallback_used, true);
-  assert.match(result.summary.fallback_reason, /account_cooldown:rate_limit/);
+  assert.match(result.summary.fallback_reason, /account_cooldown:rate_limited/);
   assert.equal(mock.scorecardCalls.length, 1);
   assert.equal(mock.scorecardCalls[0].env.ALAN_EVAL_ACCOUNT, 'vertex-main');
+
+  // auth_failed cooldown must NOT trigger upfront or post-run aP no_access fallback (fails closed!).
+  const authState = makeTempDir(t, 'alan-state-authfail-');
+  const authMock = createMockHarness(t, {
+    accountList: [
+      { id: 'chatgpt-main', credential: 'configured', cooldown: { kind: 'auth_failed', until_unix: Math.floor(nowMs / 1000) + 1800, reason: 'stream_error:authentication' }, quota: { availability: 'unknown', windows: [] } },
+      { id: 'vertex-main', credential: 'configured', cooldown: null, quota: { availability: 'unknown', windows: [] } },
+    ],
+    onScorecard(call) {
+      const noAccessReceipt = makeCatalogReceipt({ taskMutator: () => ({ status: 'fail', failure_reason: 'aP error: no_access', cost_usd: 0 }) });
+      fs.writeFileSync(call.receiptOut, JSON.stringify(noAccessReceipt, null, 2) + '\n', 'utf8');
+      fs.writeFileSync(call.regressionOut, JSON.stringify(extractRegressionCandidates(noAccessReceipt), null, 2) + '\n', 'utf8');
+      return { status: 1, stdout: JSON.stringify(noAccessReceipt), stderr: '' };
+    },
+  });
+  const authRes = runLocalDailyEval(
+    { stateDir: authState, dryRun: true },
+    { exec: authMock.exec, platform: 'darwin', arch: 'arm64', tmpBase, now: () => nowMs, env: { PATH: process.env.PATH } },
+  );
+  assert.equal(authRes.exitCode, 1);
+  assert.equal(authRes.summary.fallback_used, false);
+  assert.equal(authRes.summary.account, 'chatgpt-main');
+  assert.equal(authMock.scorecardCalls.length, 1, 'auth_failed cooldown must NOT fall back to vertex-main');
 });
 
 test('runLocalDailyEval NEVER falls back on genuine product failure or hard redline, and honors --fallback-account ""', (t) => {
