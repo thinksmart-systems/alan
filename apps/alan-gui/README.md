@@ -109,6 +109,9 @@ Recovery requires a running managed project and an attributed rollout. Legacy en
 Find the command by name in Quick Open or choose **New command…**.
 **Running filter**, **External filter** and **Activity label** are built in.
 Run one, choose **Edit command…** and compare the result on current work.
+Edit JavaScript or Rust directly. **Source & examples** shows the complete
+document for changing its name, types, dependencies or tests. A proposal
+from Alan opens with all definitions visible.
 The label supplies the fallback when a real preview is missing. Disconnected
 rows expose only state and source. Review, queue and permission indicators
 stay under desktop control. Use **Restore default** to detach an override.

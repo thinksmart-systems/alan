@@ -563,8 +563,7 @@ fn edit(store: Store, base: std::rc::Rc<Book>, origin: Option<Origin>) -> View {
         .child(row().items_center().child(small(if creating {"New command"}else{"Edit command"})).child(view().flex_1()).child(
             button_sized("Close",Tone::Plain,BtnSize::Xs,move ||store.close_palette())))
         .child(caption("Try a command to save it in Quick Open. In a view, a test puts matches first and a list command shows a result."))
-        .child(input().w_full().text_size(px(ts::SMALL)).value(move ||source.get())
-            .on_change(move |v:&str|{source.set(v.into());review.set(None);message.set(String::new());}))
+        .child(commands::function_editor(source,review,message,answer.is_some()))
         .child(caption("Preview first. Applying updates shared definitions by name. A copy stays fixed. Quick Open previews the original matches or all live work if there was no search. This device only."))
         .child(info).child(controls).child(share(store,source,origin.unwrap_or(Origin{site:MONITOR.into(),query:String::new()}))).child(buttons)
         .child(dynamic(move ||caption(message.get())))

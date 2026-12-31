@@ -772,6 +772,11 @@ fn shipped_commands_reuse_the_editor_preserve_distinct_types_and_restore() {
         press_text(&mut h, "Edit command…", 0, 1);
         let text = panel_text(&mut h, panel);
         assert!(text.contains(name) && text.contains("Default"), "{text}");
+        assert!(text.contains("JavaScript"), "{text}");
+        for action in ["Source & examples", "Edit function"] {
+            h.core_mut().remount();
+            press_text(&mut h, action, 0, 1);
+        }
         h.with_agent(move |_| store.close_palette());
     }
     h.with_agent(move |_|{

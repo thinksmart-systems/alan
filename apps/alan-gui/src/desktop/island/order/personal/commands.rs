@@ -188,3 +188,91 @@ pub(super) fn controls(
     }
     bar
 }
+
+// Ordinary edits touch only function source. Keep the complete document
+// visible first for an incoming proposal, including its other definitions.
+fn function(text: &str) -> Option<(serde_json::Value, String, &'static str)> {
+    if text.len() > LIMIT {
+        return None;
+    }
+    let doc: serde_json::Value = serde_json::from_str(text).ok()?;
+    let name = doc["run"].as_str()?.to_owned();
+    let body = &doc["definitions"][&name]["body"];
+    let key = ["javascript", "rust_fn"]
+        .into_iter()
+        .find(|k| body[*k].is_string())?;
+    Some((doc, name, key))
+}
+
+pub(super) fn function_editor(
+    source: Signal<String>,
+    review: Signal<Option<Review>>,
+    message: Signal<String>,
+    incoming: bool,
+) -> View {
+    let full = signal(incoming);
+    let current = computed(move || function(&source.get()).map(|(_, name, key)| (name, key)));
+    view().child(dynamic(move || {
+        let mut content = column().gap(px(5.));
+        let simple = if let Some((name, key)) = current.get() {
+            let whole = full.get();
+            content = content.child(
+                row()
+                    .items_center()
+                    .child(caption(format!(
+                        "{} · {name}",
+                        if key == "javascript" {
+                            "JavaScript"
+                        } else {
+                            "Rust"
+                        }
+                    )))
+                    .child(view().flex_1())
+                    .child(button_sized(
+                        if whole {
+                            "Edit function"
+                        } else {
+                            "Source & examples"
+                        },
+                        Tone::Plain,
+                        BtnSize::Xs,
+                        move || full.set(!whole),
+                    )),
+            );
+            !whole
+        } else {
+            false
+        };
+        content.child(
+            input()
+                .w_full()
+                .multiline(true)
+                .h(px(92.))
+                .text_size(px(ts::SMALL))
+                .value(move || {
+                    let text = source.get();
+                    if simple && let Some((doc, name, key)) = function(&text) {
+                        return doc["definitions"][&name]["body"][key]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned();
+                    }
+                    text
+                })
+                .on_change(move |v: &str| {
+                    let next = if simple {
+                        let Some((mut doc, name, key)) = function(&source.get_untracked()) else {
+                            return;
+                        };
+                        doc["definitions"][&name]["body"][key] = json!(v);
+                        doc.to_string()
+                    } else {
+                        v.to_owned()
+                    };
+                    source.set(next);
+                    review.set(None);
+                    message.set(String::new());
+                }),
+        )
+    }))
+}
