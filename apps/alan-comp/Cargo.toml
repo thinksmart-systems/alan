@@ -1,0 +1,51 @@
+[package]
+name = "alan-comp"
+description = "AlanOS native Wayland compositor core and /mnt/sys/* aP server (ADR-0076)."
+version = "0.1.0"
+edition = "2024"
+authors = ["Morris Liu"]
+license = "Apache-2.0"
+publish = false
+
+# Deliberately outside Alan's root workspace. Links only `alan-ap` and
+# `alan-sysfs` so compositor binaries never pull in `alan-llm`,
+# `alan-agent-engine`, `alan-kernel`, `alan-service-manager`, `reqwest`, or
+# `zbus`.
+[workspace]
+resolver = "3"
+
+[dependencies]
+alan-ap = { path = "../../crates/ap" }
+alan-sysfs = { path = "../../crates/sysfs" }
+anyhow = "1.0"
+async-trait = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap = { version = "4.6", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.52", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal"] }
+toml = "1.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+allow_attributes_without_reason = "deny"
+undocumented_unsafe_blocks = "deny"
+redundant_clone = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+await_holding_lock = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+print_stdout = "deny"
+print_stderr = "deny"

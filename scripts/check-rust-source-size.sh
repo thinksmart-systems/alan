@@ -19,7 +19,7 @@ if [[ "$base_ref" == "0000000000000000000000000000000000000000" ]]; then
 fi
 
 cd "$ROOT"
-for top in crates apps/alan-gui; do
+for top in crates apps/alan-gui apps/alan-comp; do
     if [[ -d "$top" ]]; then
         find "$top" \( -name .git -o -name target -o -name node_modules \) -prune -o -type f -name "*.rs" -exec wc -l {} +
     fi

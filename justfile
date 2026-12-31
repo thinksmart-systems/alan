@@ -26,12 +26,14 @@ check: quality test
 fmt:
     cargo fmt --all
     cargo fmt --manifest-path apps/alan-gui/Cargo.toml --all
+    cargo fmt --manifest-path apps/alan-comp/Cargo.toml --all
     cargo fmt --manifest-path apps/alan-ios/Cargo.toml --all
 
 # Check formatting
 fmt-check:
     cargo fmt --all -- --check
     cargo fmt --manifest-path apps/alan-gui/Cargo.toml --all -- --check
+    cargo fmt --manifest-path apps/alan-comp/Cargo.toml --all -- --check
     cargo fmt --manifest-path apps/alan-ios/Cargo.toml --all -- --check
 
 # Check Rust source-size ratchet (1,000-line target)
@@ -100,6 +102,7 @@ merge-queue *args:
 deny:
     cargo deny check
     cargo deny --manifest-path apps/alan-gui/Cargo.toml check
+    cargo deny --manifest-path apps/alan-comp/Cargo.toml --config deny.toml check
     cargo deny --manifest-path apps/alan-ios/Cargo.toml --config scripts/alan-ios-deny.toml check
 
 # Run Quint formal specification typecheck, trace tests, and bounded invariant simulation (parallel)
@@ -150,7 +153,7 @@ ast-check:
         exit 1
     fi
     "$AST_GREP" test -c ast-grep/sgconfig.yml
-    "$AST_GREP" scan -c ast-grep/sgconfig.yml crates apps/alan-gui/src apps/alan-ios/src services/apns-wake-bridge/src
+    "$AST_GREP" scan -c ast-grep/sgconfig.yml crates apps/alan-gui/src apps/alan-comp/src apps/alan-ios/src services/apns-wake-bridge/src
 
 # Check standalone fuzz targets compile
 fuzz-check:
@@ -166,6 +169,7 @@ unused-deps:
     fi
     cargo machete
     cargo machete apps/alan-gui
+    cargo machete apps/alan-comp
     cargo machete apps/alan-ios
 
 # Install the versioned git hooks (pre-commit and pre-push) for this checkout

@@ -28,6 +28,7 @@ jobs:
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
       gui: ${{ steps.filter.outputs.gui }}
+      comp: ${{ steps.filter.outputs.comp }}
       ios: ${{ steps.filter.outputs.ios }}
       apns: ${{ steps.filter.outputs.apns }}
       formal: ${{ steps.filter.outputs.formal }}
@@ -54,7 +55,7 @@ jobs:
         run: |
           set -euo pipefail
           fail_closed_all() {
-            printf 'rust=true\ngui=true\nios=true\napns=true\nformal=true\nopenspec=true\n' >> "$GITHUB_OUTPUT"
+            printf 'rust=true\ngui=true\ncomp=true\nios=true\napns=true\nformal=true\nopenspec=true\n' >> "$GITHUB_OUTPUT"
             exit 0
           }
           is_valid_commit() {
@@ -98,6 +99,7 @@ jobs:
           {
             echo "rust=$(match '^(justfile$|ast-grep/|\.cargo/|\.config/|\.githooks/|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|deny\.toml|clippy\.toml|rustfmt\.toml|deploy/|packaging/|crates/|fuzz/|scripts/|\.github/workflows/(ci|_product-gate|promote-stable|_release-build|release|release-beta)\.yml)')"
             echo "gui=$(match '^(Cargo\.toml|Cargo\.lock|\.cargo/|apps/alan-gui/|crates/ap/|crates/shell/|crates/agent-protocol/|rust-toolchain\.toml|\.github/workflows/ci\.yml)')"
+            echo "comp=$(match '^(Cargo\.toml|Cargo\.lock|\.cargo/|apps/alan-comp/|crates/ap/|crates/sysfs/|rust-toolchain\.toml|\.github/workflows/ci\.yml)')"
             echo "ios=$(match '^(Cargo\.toml|Cargo\.lock|\.cargo/|apps/alan-ios/|crates/ap/|crates/shell/|crates/agent-protocol/|rust-toolchain\.toml|\.github/workflows/ci\.yml)')"
             echo "apns=$(match '^(services/apns-wake-bridge/|\.github/workflows/ci\.yml)')"
             echo "formal=$(match '^(formal/|crates/kernel/src/(mountfs|process)|crates/agent-engine/src/(agent_machine/(transition|context_taint)|runtime/transition|policy/taint)|crates/service-manager/src/(remote_access|browserfs|desktopfs|companion_term)/|crates/os-host/src/remote_iroh/|justfile$|\.github/workflows/ci\.yml)')"
@@ -111,7 +113,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
     name: Repository checks
-    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.gui == 'true' || needs.changes.outputs.ios == 'true' || needs.changes.outputs.apns == 'true'
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.gui == 'true' || needs.changes.outputs.comp == 'true' || needs.changes.outputs.ios == 'true' || needs.changes.outputs.apns == 'true'
     needs: [changes]
     runs-on: ubuntu-latest
     steps:
@@ -170,12 +172,12 @@ jobs:
         env:
           ALAN_QUALITY_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
 
-      - if: needs.changes.outputs.rust != 'true' && (needs.changes.outputs.gui == 'true' || needs.changes.outputs.ios == 'true')
-        name: Check dead exports for standalone GUI or iOS changes
+      - if: needs.changes.outputs.rust != 'true' && (needs.changes.outputs.gui == 'true' || needs.changes.outputs.comp == 'true' || needs.changes.outputs.ios == 'true')
+        name: Check dead exports for standalone GUI, Comp, or iOS changes
         run: node scripts/check-dead-exports.mjs
 
-      - if: needs.changes.outputs.rust != 'true' && needs.changes.outputs.gui == 'true'
-        name: Check source sizes for standalone GUI changes
+      - if: needs.changes.outputs.rust != 'true' && (needs.changes.outputs.gui == 'true' || needs.changes.outputs.comp == 'true')
+        name: Check source sizes for standalone GUI or Comp changes
         env:
           ALAN_QUALITY_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
@@ -329,6 +331,49 @@ jobs:
           log="$(mktemp)"
           trap 'rm -f "$log"' EXIT
           cargo test --manifest-path apps/alan-gui/Cargo.toml --locked 2>&1 | tee "$log"
+          node --input-type=module -e 'import fs from "node:fs"; const t = fs.readFileSync(process.argv[1], "utf8").replace(/\x1b\[[0-9;]*[A-Za-z]/g, ""); const n = [...t.matchAll(/test result:\s*ok\.\s*(\d+)\s+passed;/g)].reduce((s, m) => s + Number(m[1]), 0); if (n < 1) { console.error("zero-work guard: cargo test executed 0 tests"); process.exit(1); }' "$log"
+
+  alan-comp-linux:
+    name: Alan Comp Check (ubuntu-latest)
+    needs: [changes]
+    if: needs.changes.outputs.comp == 'true'
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - *node24
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
+        with:
+          components: clippy, rustfmt
+
+      - name: Install cargo-machete and cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-machete, cargo-deny
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: apps/alan-comp
+
+      - name: Format, boundary, unused deps, deny, clippy and test apps/alan-comp
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path apps/alan-comp/Cargo.toml --all -- --check
+          cargo machete apps/alan-comp
+          ./scripts/check-rust-architecture.sh --comp-only
+          cargo deny --manifest-path apps/alan-comp/Cargo.toml --config deny.toml check
+          cargo clippy --manifest-path apps/alan-comp/Cargo.toml --locked --all-targets -- -D warnings
+          log="$(mktemp)"
+          trap 'rm -f "$log"' EXIT
+          cargo test --manifest-path apps/alan-comp/Cargo.toml --locked --all-targets 2>&1 | tee "$log"
           node --input-type=module -e 'import fs from "node:fs"; const t = fs.readFileSync(process.argv[1], "utf8").replace(/\x1b\[[0-9;]*[A-Za-z]/g, ""); const n = [...t.matchAll(/test result:\s*ok\.\s*(\d+)\s+passed;/g)].reduce((s, m) => s + Number(m[1]), 0); if (n < 1) { console.error("zero-work guard: cargo test executed 0 tests"); process.exit(1); }' "$log"
 
   apns-wake-bridge:
@@ -605,7 +650,7 @@ jobs:
   required-quality:
     name: Repository Quality Gate
     if: always()
-    needs: [changes, quality, rust-quality-macos, test, golden-e2e, product, alan-gui-linux, apns-wake-bridge, formal-check, openspec, build]
+    needs: [changes, quality, rust-quality-macos, test, golden-e2e, product, alan-gui-linux, alan-comp-linux, apns-wake-bridge, formal-check, openspec, build]
     runs-on: ubuntu-slim
     steps:
       - name: Require verification and the applicable release builds
@@ -619,16 +664,18 @@ jobs:
             .changes.result == "success" and
             bool_output(.changes.outputs.rust) and
             bool_output(.changes.outputs.gui) and
+            bool_output(.changes.outputs.comp) and
             bool_output(.changes.outputs.ios) and
             bool_output(.changes.outputs.apns) and
             bool_output(.changes.outputs.formal) and
             bool_output(.changes.outputs.openspec) and
-            gate(.changes.outputs.rust == "true" or .changes.outputs.gui == "true" or .changes.outputs.ios == "true" or .changes.outputs.apns == "true"; .quality) and
+            gate(.changes.outputs.rust == "true" or .changes.outputs.gui == "true" or .changes.outputs.comp == "true" or .changes.outputs.ios == "true" or .changes.outputs.apns == "true"; .quality) and
             gate(.changes.outputs.rust == "true" or .changes.outputs.gui == "true" or .changes.outputs.ios == "true"; ."rust-quality-macos") and
             .test.result == "success" and
             gate(.changes.outputs.rust == "true"; ."golden-e2e") and
             gate(.changes.outputs.rust == "true" or .changes.outputs.gui == "true"; .product) and
             gate(.changes.outputs.gui == "true"; ."alan-gui-linux") and
+            gate(.changes.outputs.comp == "true"; ."alan-comp-linux") and
             gate(.changes.outputs.apns == "true"; ."apns-wake-bridge") and
             gate(.changes.outputs.formal == "true"; ."formal-check") and
             gate(.changes.outputs.openspec == "true" or .changes.outputs.rust == "true"; .openspec) and

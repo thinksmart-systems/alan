@@ -172,7 +172,7 @@ export function analyzeWorkspace(root, exceptions) {
       const raw = fs.readFileSync(path.join(root, rel), 'utf8');
       const file = { raw, excluded: [] };
       files.set(rel, file);
-      if (!/^(?:crates\/[^/]+|apps\/alan-(?:gui|ios))\/src\//.test(rel) || !/\bpub\b/.test(raw))
+      if (!/^(?:crates\/[^/]+|apps\/alan-(?:gui|ios|comp))\/src\//.test(rel) || !/\bpub\b/.test(raw))
         continue;
       const code = (file.code = production(raw));
       for (const m of code.matchAll(declaration)) {
