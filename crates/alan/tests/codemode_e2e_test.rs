@@ -1,12 +1,18 @@
-//! Real-binary E2E integration and dynamic taint-to-yield tests for Phase 1
-//! read-only `aP` `codemode`.
+//! Real-binary E2E integration, dynamic taint-to-yield, and deterministic
+//! 10-scenario A/B benchmark tests for Phase 1 read-only `aP` `codemode`.
 #![cfg(unix)]
 #![allow(
     clippy::expect_used,
     clippy::unwrap_used,
-    reason = "real-binary codemode E2E integration tests"
+    reason = "real-binary codemode E2E integration and benchmark tests"
 )]
 
+#[path = "support/codemode_bench.rs"]
+mod codemode_bench;
+#[path = "support/codemode_bench_fixtures.rs"]
+mod codemode_bench_fixtures;
+#[path = "support/codemode_bench_part2.rs"]
+mod codemode_bench_part2;
 #[path = "support/codemode_tree_fs.rs"]
 mod codemode_tree_fs;
 
@@ -28,6 +34,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
+use codemode_bench::{format_benchmark_table, run_all_benchmark_scenarios};
 use codemode_tree_fs::TestTreeFs;
 
 fn alan_bin_path() -> PathBuf {
@@ -86,6 +93,14 @@ fn find_rollout_files(root: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+#[allow(
+    clippy::print_stderr,
+    reason = "A/B benchmark integration test emits a markdown summary table for --nocapture runs"
+)]
+fn print_benchmark_summary(table: &str) {
+    eprintln!("{table}");
 }
 
 #[tokio::test]
@@ -436,5 +451,31 @@ async fn codemode_dynamic_untrusted_read_taints_agent_machine_and_gates_later_eg
     assert!(
         found_durable_taint,
         "AgentMachine rollout must durably persist context_tainted=true with github_mount provenance"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codemode_ab_benchmark_over_multi_tree_ap_namespace() {
+    let report = run_all_benchmark_scenarios(alan_bin_path()).await;
+    let table = format_benchmark_table(&report);
+    print_benchmark_summary(&table);
+
+    assert_eq!(
+        report.exact_parity_count, 10,
+        "all 10 benchmark scenarios must achieve exact answer parity"
+    );
+    assert!(
+        report.turn_reduction_pct >= 70.0,
+        "expected overall turn reduction >= 70% against optimal parallel waves, got {:.1}% ({} -> {})",
+        report.turn_reduction_pct,
+        report.total_baseline_turns,
+        report.total_codemode_turns
+    );
+    assert!(
+        report.byte_reduction_pct >= 65.0,
+        "expected overall request+response Tape byte reduction >= 65%, got {:.1}% ({} -> {})",
+        report.byte_reduction_pct,
+        report.total_baseline_bytes,
+        report.total_codemode_bytes
     );
 }
