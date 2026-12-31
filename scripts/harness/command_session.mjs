@@ -1,9 +1,8 @@
 // One disposable Process and author grant. Withheld inputs stay in the caller.
-// No provider traffic unless the caller supplies an explicit relay and limits.
 import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
-import { cli, mkdir, run, scoped, temp, token } from "./common.mjs";
+import { cli, mkdir, run, scoped, temp } from "./common.mjs";
 import { Lab } from "./delivery_lab.mjs";
 import { configure, controller } from "./joint_recovery.mjs";
 import { Observer, frame, tool, reply, serve } from "./joint_provider.mjs";
@@ -83,7 +82,7 @@ class Session extends Observer {
   }
 }
 
-export async function author(alan, prompt, live) {
+async function author(alan, prompt) {
   return scoped(async (defer) => {
     const dir = temp(defer),
       work = dir + "/author";
@@ -95,8 +94,7 @@ export async function author(alan, prompt, live) {
     const dest = lab.home + "/.rustup/toolchains";
     fs.mkdirSync(dest, { recursive: true });
     fs.symlinkSync(tc, path.join(dest, path.basename(tc)));
-    const obs = new Session(dir, work, "commands", live ? token(16) : null);
-    if (live) Object.assign(obs, live);
+    const obs = new Session(dir, work, "commands", null);
     const port = await serve(defer, obs);
     configure(lab.cli.bind(lab), port, obs.secret);
     lab.cli("host", "grant", "save", "author", work, "--access", "read-write");
@@ -111,24 +109,16 @@ export async function author(alan, prompt, live) {
     lab.cli("host", "grant", "revoke", "author");
     assert.equal(result.turn_status, "completed");
     assert(obs.answer && result.answer.trimEnd().endsWith(obs.answer));
-    return {
-      answer: obs.answer,
-      receipts: [...obs.history.values()],
-      names: obs.names,
-      actions: result.actions.map((a) => [a.name, a.status]),
-      calls: obs.calls,
-      tokens: obs.tokens,
-    };
+    return { receipts: [...obs.history.values()], names: obs.names };
   });
 }
 
 if (import.meta.main) {
   process.umask(0o077);
   const [alan, gui] = cli([], [], 2)._;
-  const trial = await author(alan, "Try these two independent commands and return the comparison.");
-  const r = trial.receipts;
+  const { receipts: r, names } = await author(alan, "Try these two independent commands and return the comparison.");
   assert.equal(r[0].effect, "pure");
-  assert(["check_command", "codemode", "bash"].every((name) => trial.names.includes(name)));
+  assert(["check_command", "codemode", "bash"].every((name) => names.includes(name)));
   assert.equal(r[1].success, false);
   assert.match(r[1].error, /outside the current project/);
   assert.equal(r[4].success, false);

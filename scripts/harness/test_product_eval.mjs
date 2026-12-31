@@ -99,6 +99,17 @@ test("a fresh durable queue can publish an empty pause before admission", async 
   await waitForPausedInput(() => snapshots.shift(), "s", initial);
   await assert.rejects(waitForPausedInput(() => ({ ...held, revision: 3 }), "s", initial), assert.AssertionError);
 });
+test("hand-back can still see the exact empty hold before the input is admitted", async () => {
+  const initial = { ...paused, revision: 2, pending_submission_ids: [] };
+  const snapshots = [initial, { ...paused, revision: 3 }];
+  await waitForPausedInput(() => snapshots.shift(), "s", initial);
+  assert.equal(snapshots.length, 0);
+  for (const change of [{revision: 3}, {paused: false}, {pending_submission_ids: ["other"]}]) {
+    const queue = [{ ...initial, ...change }, paused];
+    await assert.rejects(waitForPausedInput(() => queue.shift(), "s", initial), assert.AssertionError);
+    assert.equal(queue.length, 1);
+  }
+});
 test("hand-back cannot retry past a conflicting disposition", async () => {
   for (const change of [
     { known: false },
