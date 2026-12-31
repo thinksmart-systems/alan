@@ -19,13 +19,7 @@ pub(super) enum McpPendingResolution {
     Cancelled { discard_pending: bool },
 }
 
-/// Collected proposals from one completed `codemode` call with `dispatch_proposals: true`.
-pub(super) struct PendingCodemodeProposalBatch {
-    pub(super) parent_call_id: String,
-    pub(super) proposals: Vec<Value>,
-}
-
-struct RejectedProposalCall {
+pub(super) struct RejectedProposalCall {
     call: NormalizedToolCall,
     payload: Value,
 }
@@ -155,25 +149,29 @@ fn translate_proposal(call_id: &str, raw: &Value) -> TranslatedProposal {
     }
 }
 
-/// Dispatch all validated `codemode` proposals after durably flushing observed taint.
+fn is_staged_codemode_proposal(call: &NormalizedToolCall) -> bool {
+    call.id.contains(":p:") || mcp_file::is_call(call)
+}
+
+fn tape_has_tool_request(machine: &AgentMachine, call_id: &str) -> bool {
+    machine.messages().iter().any(|msg| match msg {
+        crate::tape::Message::Assistant { tool_requests, .. } => {
+            tool_requests.iter().any(|req| req.id == call_id)
+        }
+        _ => false,
+    })
+}
+
+/// Stage validated proposals from one completed `codemode` call (whether final or non-final
+/// in the model's tool batch) without performing remote I/O.
 ///
-/// Returns `Ok(Some(outcome))` when staged proposals ran through `orchestrate_tool_batch_internal`,
-/// or `Ok(None)` when every proposal failed pre-dispatch validation (so the outer batch preserves
-/// its `refresh_context` and runs `loop_guard.after_tool_batch()` once).
-pub(super) async fn dispatch_proposal_batches<E, F>(
-    loop_guard: &mut ToolLoopGuard,
+/// Flushes observed taint durably before staging; file proposals become `NormalizedToolCall`s
+/// and `mcp_call` proposals are staged as `PendingEffect::Deferred` in `McpInbox`.
+pub(super) async fn stage_proposals(
     state: &mut RuntimeLoopState,
-    batches: Vec<PendingCodemodeProposalBatch>,
-    inputs: ToolOrchestratorInputs<'_>,
-    writer: &NamespaceTapeWriter,
-    emit: &mut E,
-) -> Result<Option<ToolBatchOrchestratorOutcome>>
-where
-    E: FnMut(Event) -> F,
-    F: std::future::Future<Output = ()>,
-{
-    // Strict Taint-Flush-Before-Dispatch barrier: every taint provenance observed during
-    // `codemode` execution MUST be durably flushed before preparing or authorizing proposals.
+    parent_call_id: &str,
+    proposals: &[Value],
+) -> Result<(Vec<NormalizedToolCall>, Vec<RejectedProposalCall>)> {
     if state.machine.is_context_tainted() {
         state.machine.flush_recorder().await?;
     }
@@ -181,183 +179,171 @@ where
     let mut rejected: Vec<RejectedProposalCall> = Vec::new();
     let mut staged: Vec<NormalizedToolCall> = Vec::new();
 
-    if inputs.cancel.is_cancelled() {
-        return cancel_during_proposal_preparation(state, &staged, inputs.cancel, emit).await;
-    }
-
-    for batch in batches {
-        for (idx, raw) in batch.proposals.iter().enumerate() {
-            let call_id = format!("{}:p:{idx}", batch.parent_call_id);
-            match translate_proposal(&call_id, raw) {
-                TranslatedProposal::File(call) => staged.push(call),
-                TranslatedProposal::Mcp {
-                    server,
-                    tool,
-                    schema_revision,
-                    arguments,
-                } => {
-                    let canonical_name = canonical_mcp_tool_name(&server, &tool)
-                        .unwrap_or_else(|_| "mcp_call".to_string());
-                    let Some(port) = state.environment.codemode_mcp_proposal_port().cloned() else {
-                        rejected.push(RejectedProposalCall {
-                            call: NormalizedToolCall {
-                                id: call_id,
-                                name: canonical_name,
-                                arguments,
-                            },
-                            payload: json!({
-                                "success": false,
-                                "error_code": "MCP_SERVER_UNAVAILABLE",
-                                "error": format!(
-                                    "MCP server `{server}` is not available for governed proposals in this Process"
-                                ),
-                                "server": server,
-                                "tool": tool,
-                            }),
-                        });
-                        continue;
-                    };
-                    match state.environment.mcp_inbox.stage_deferred_proposal(
-                        port,
-                        server.clone(),
-                        tool.clone(),
-                        schema_revision,
-                        arguments.clone(),
-                    ) {
-                        Ok(call) => staged.push(call),
-                        Err(err) => rejected.push(RejectedProposalCall {
-                            call: NormalizedToolCall {
-                                id: call_id,
-                                name: canonical_name,
-                                arguments,
-                            },
-                            payload: json!({
-                                "success": false,
-                                "error_code": "MCP_PROPOSAL_QUEUE_FULL",
-                                "error": err.to_string(),
-                                "server": server,
-                                "tool": tool,
-                            }),
+    for (idx, raw) in proposals.iter().enumerate() {
+        let call_id = format!("{parent_call_id}:p:{idx}");
+        match translate_proposal(&call_id, raw) {
+            TranslatedProposal::File(call) => staged.push(call),
+            TranslatedProposal::Mcp {
+                server,
+                tool,
+                schema_revision,
+                arguments,
+            } => {
+                let canonical_name = canonical_mcp_tool_name(&server, &tool)
+                    .unwrap_or_else(|_| "mcp_call".to_string());
+                let Some(port) = state.environment.codemode_mcp_proposal_port().cloned() else {
+                    rejected.push(RejectedProposalCall {
+                        call: NormalizedToolCall {
+                            id: call_id,
+                            name: canonical_name,
+                            arguments,
+                        },
+                        payload: json!({
+                            "success": false,
+                            "error_code": "MCP_SERVER_UNAVAILABLE",
+                            "error": format!(
+                                "MCP server `{server}` is not available for governed proposals in this Process"
+                            ),
+                            "server": server,
+                            "tool": tool,
                         }),
-                    }
+                    });
+                    continue;
+                };
+                match state.environment.mcp_inbox.stage_deferred_proposal(
+                    port,
+                    server.clone(),
+                    tool.clone(),
+                    schema_revision,
+                    arguments.clone(),
+                ) {
+                    Ok(call) => staged.push(call),
+                    Err(err) => rejected.push(RejectedProposalCall {
+                        call: NormalizedToolCall {
+                            id: call_id,
+                            name: canonical_name,
+                            arguments,
+                        },
+                        payload: json!({
+                            "success": false,
+                            "error_code": "MCP_PROPOSAL_QUEUE_FULL",
+                            "error": err.to_string(),
+                            "server": server,
+                            "tool": tool,
+                        }),
+                    }),
                 }
-                TranslatedProposal::Invalid {
+            }
+            TranslatedProposal::Invalid {
+                name,
+                arguments,
+                error_code,
+                message,
+            } => rejected.push(RejectedProposalCall {
+                call: NormalizedToolCall {
+                    id: call_id,
                     name,
                     arguments,
-                    error_code,
-                    message,
-                } => rejected.push(RejectedProposalCall {
-                    call: NormalizedToolCall {
-                        id: call_id,
-                        name,
-                        arguments,
-                    },
-                    payload: json!({
-                        "success": false,
-                        "error_code": error_code,
-                        "error": message,
-                    }),
+                },
+                payload: json!({
+                    "success": false,
+                    "error_code": error_code,
+                    "error": message,
                 }),
-            }
+            }),
         }
     }
 
-    if !rejected.is_empty() {
-        let requests = rejected
-            .iter()
-            .map(|item| ToolRequest {
-                id: item.call.id.clone(),
-                name: item.call.name.clone(),
-                arguments: item.call.arguments.clone(),
-            })
-            .collect();
+    Ok((staged, rejected))
+}
+
+/// Record pre-dispatch rejected proposal calls on Tape once all preceding model calls settle.
+pub(super) async fn record_rejected_proposals<E, F>(
+    state: &mut RuntimeLoopState,
+    rejected: Vec<RejectedProposalCall>,
+    emit: &mut E,
+) where
+    E: FnMut(Event) -> F,
+    F: std::future::Future<Output = ()>,
+{
+    if rejected.is_empty() {
+        return;
+    }
+    let requests = rejected
+        .iter()
+        .map(|item| ToolRequest {
+            id: item.call.id.clone(),
+            name: item.call.name.clone(),
+            arguments: item.call.arguments.clone(),
+        })
+        .collect();
+    state
+        .machine
+        .add_assistant_message_with_tool_calls_and_reasoning("", requests, None, None, &[]);
+    for item in rejected {
+        emit(Event::ToolCallStarted {
+            title: None,
+            id: item.call.id.clone(),
+            name: item.call.name.clone(),
+            audit: None,
+        })
+        .await;
+        emit(Event::ToolCallCompleted {
+            presentation: None,
+            id: item.call.id.clone(),
+            name: Some(item.call.name.clone()),
+            success: Some(false),
+            result_preview: tool_result_preview(&item.payload),
+            audit: None,
+        })
+        .await;
+        state.machine.record_tool_call_with_audit(
+            &item.call.name,
+            item.call.arguments,
+            item.payload.clone(),
+            false,
+            None,
+        );
         state
             .machine
-            .add_assistant_message_with_tool_calls_and_reasoning("", requests, None, None, &[]);
-        for item in rejected {
-            emit(Event::ToolCallStarted {
-                title: None,
-                id: item.call.id.clone(),
-                name: item.call.name.clone(),
-                audit: None,
-            })
-            .await;
-            emit(Event::ToolCallCompleted {
-                presentation: None,
-                id: item.call.id.clone(),
-                name: Some(item.call.name.clone()),
-                success: Some(false),
-                result_preview: tool_result_preview(&item.payload),
-                audit: None,
-            })
-            .await;
-            state.machine.record_tool_call_with_audit(
-                &item.call.name,
-                item.call.arguments,
-                item.payload.clone(),
-                false,
-                None,
-            );
-            state
-                .machine
-                .add_tool_message(&item.call.id, &item.call.name, item.payload);
-        }
+            .add_tool_message(&item.call.id, &item.call.name, item.payload);
     }
+}
 
-    if staged.is_empty() {
-        return Ok(None);
+/// Flush taint and emit synthetic assistant `ToolRequest`s on Tape when execution reaches
+/// staged `codemode` proposals whose requests have not yet been appended to Tape.
+pub(super) async fn prepare_staged_proposal_boundary(
+    state: &mut RuntimeLoopState,
+    remaining: &[NormalizedToolCall],
+) -> Result<()> {
+    let Some(first) = remaining.first() else {
+        return Ok(());
+    };
+    if !is_staged_codemode_proposal(first) || tape_has_tool_request(&state.machine, &first.id) {
+        return Ok(());
     }
-
-    let requests = staged
+    // Strict Taint-Flush-Before-Dispatch barrier: flush every taint provenance observed
+    // during `codemode` or any sibling tool call before authorizing staged proposals.
+    if state.machine.is_context_tainted() {
+        state.machine.flush_recorder().await?;
+    }
+    let requests: Vec<ToolRequest> = remaining
         .iter()
+        .take_while(|call| {
+            is_staged_codemode_proposal(call) && !tape_has_tool_request(&state.machine, &call.id)
+        })
         .map(|call| ToolRequest {
             id: call.id.clone(),
             name: call.name.clone(),
             arguments: call.arguments.clone(),
         })
         .collect();
-    state
-        .machine
-        .add_assistant_message_with_tool_calls_and_reasoning("", requests, None, None, &[]);
-
-    match Box::pin(orchestrate_tool_batch_internal(
-        loop_guard,
-        state,
-        &staged,
-        inputs,
-        (None, None),
-        writer,
-        emit,
-    ))
-    .await
-    {
-        Ok(ToolBatchOrchestratorOutcome::EndTurn { surfaces_refreshed }) => {
-            cleanup_unsettled_staged_calls(
-                state,
-                &staged,
-                json!({
-                    "success": false,
-                    "status": "cancelled",
-                    "error": "Proposal execution ended before completion.",
-                }),
-            );
-            Ok(Some(ToolBatchOrchestratorOutcome::EndTurn {
-                surfaces_refreshed,
-            }))
-        }
-        Ok(outcome) => Ok(Some(outcome)),
-        Err(err) => {
-            cleanup_unsettled_staged_calls(
-                state,
-                &staged,
-                json!({
-                    "success": false,
-                    "error": err.to_string(),
-                }),
-            );
-            Err(err)
-        }
+    if !requests.is_empty() {
+        state
+            .machine
+            .add_assistant_message_with_tool_calls_and_reasoning("", requests, None, None, &[]);
     }
+    Ok(())
 }
 
 /// Prepare a deferred `codemode` MCP proposal or revalidate an already-prepared MCP effect
@@ -492,40 +478,133 @@ fn discard_staged_mcp_effects(state: &RuntimeLoopState, staged: &[NormalizedTool
     }
 }
 
-async fn cancel_during_proposal_preparation<E, F>(
+pub(super) fn cleanup_cancelled_batch_calls(
     state: &mut RuntimeLoopState,
-    staged: &[NormalizedToolCall],
+    remaining: &[NormalizedToolCall],
+) {
+    cleanup_unsettled_batch_calls(
+        state,
+        remaining,
+        json!({
+            "success": false,
+            "status": "cancelled",
+            "error": "Proposal execution ended before completion.",
+        }),
+    );
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "steering handler keeps batch cursor, original boundary, and deferred rejected proposals explicit"
+)]
+pub(super) async fn handle_batch_steering<E, F>(
+    state: &mut RuntimeLoopState,
+    writer: &NamespaceTapeWriter,
     cancel: &CancellationToken,
+    steering_broker: Option<&TurnInputBroker>,
+    calls: &[NormalizedToolCall],
+    idx: usize,
+    original_len: usize,
+    deferred_rejected: &mut Vec<RejectedProposalCall>,
     emit: &mut E,
-) -> Result<Option<ToolBatchOrchestratorOutcome>>
+) -> Result<bool>
 where
     E: FnMut(Event) -> F,
     F: std::future::Future<Output = ()>,
 {
-    discard_staged_mcp_effects(state, staged);
-    if !state.machine.submission_was_cancelled() {
-        crate::runtime::turn_support::check_turn_cancelled(
-            &mut state.machine,
-            &state.environment.agent_files(),
-            &state.environment.host_mount_requests(),
-            emit,
-            cancel,
-        )
-        .await?;
+    let direct_remaining = if idx < original_len {
+        &calls[idx..original_len]
+    } else {
+        &calls[idx..]
+    };
+    if !handle_queued_steering_inputs(
+        &mut state.machine,
+        &state.environment,
+        writer,
+        cancel,
+        direct_remaining,
+        steering_broker,
+        emit,
+    )
+    .await?
+    {
+        return Ok(false);
     }
-    Ok(Some(ToolBatchOrchestratorOutcome::EndTurn {
-        surfaces_refreshed: false,
-    }))
+    let rejected = std::mem::take(deferred_rejected);
+    if idx < original_len {
+        record_skipped_staged_calls_due_to_steering(state, &calls[original_len..], rejected, emit)
+            .await;
+    } else if !rejected.is_empty() {
+        record_rejected_proposals(state, rejected, emit).await;
+    }
+    Ok(true)
 }
 
-fn cleanup_unsettled_staged_calls(
+pub(super) async fn handle_batch_pause_turn<E, F>(
     state: &mut RuntimeLoopState,
-    staged: &[NormalizedToolCall],
+    calls: &[NormalizedToolCall],
+    idx: usize,
+    original_len: usize,
+    deferred_rejected: Vec<RejectedProposalCall>,
+    emit: &mut E,
+) where
+    E: FnMut(Event) -> F,
+    F: std::future::Future<Output = ()>,
+{
+    let Some(pending) = state.machine.pending_confirmation() else {
+        return;
+    };
+    if replays_tool_calls(&pending.checkpoint_type) {
+        retain_and_persist_pause_batch(state, &calls[idx..]).await;
+        return;
+    }
+    if idx + 1 >= calls.len() {
+        return;
+    }
+    let direct_end = if idx + 1 < original_len {
+        original_len
+    } else {
+        calls.len()
+    };
+    if pending.checkpoint_type == crate::approval::SERVICE_ACTIVATION_CHECKPOINT_TYPE {
+        crate::runtime::service_activation_tool::record_skipped_trailing_tool_calls(
+            &mut state.machine,
+            &calls[idx + 1..direct_end],
+            emit,
+        )
+        .await;
+    } else if pending.checkpoint_type == crate::approval::PACKAGE_STAGE_CHECKPOINT_TYPE {
+        crate::runtime::package_control_tool::record_skipped_trailing_tool_calls(
+            &mut state.machine,
+            &calls[idx + 1..direct_end],
+            emit,
+        )
+        .await;
+    } else {
+        return;
+    }
+    if direct_end < calls.len() {
+        record_skipped_staged_calls_due_to_steering(
+            state,
+            &calls[direct_end..],
+            deferred_rejected,
+            emit,
+        )
+        .await;
+    }
+}
+
+pub(super) fn cleanup_unsettled_batch_calls(
+    state: &mut RuntimeLoopState,
+    remaining: &[NormalizedToolCall],
     fallback_payload: Value,
 ) {
-    discard_staged_mcp_effects(state, staged);
-    for call in staged {
-        if state.machine.tool_payload_by_call_id(&call.id).is_none() {
+    discard_staged_mcp_effects(state, remaining);
+    for call in remaining {
+        if is_staged_codemode_proposal(call)
+            && tape_has_tool_request(&state.machine, &call.id)
+            && state.machine.tool_payload_by_call_id(&call.id).is_none()
+        {
             state
                 .machine
                 .add_tool_message(&call.id, &call.name, fallback_payload.clone());
@@ -533,44 +612,21 @@ fn cleanup_unsettled_staged_calls(
     }
 }
 
-/// Record explicit skipped proposal outcomes on Tape when queued steering interrupts a
-/// `codemode` call whose proposals were marked `dispatched: true`.
-pub(super) async fn record_skipped_proposals_due_to_steering<E, F>(
+/// Record explicit skipped outcomes on Tape (and discard `McpInbox` entries) for staged
+/// proposals whose synthetic `ToolRequest`s have not yet been emitted when queued steering
+/// or a non-replaying pause interrupts an earlier call in the same batch.
+pub(super) async fn record_skipped_staged_calls_due_to_steering<E, F>(
     state: &mut RuntimeLoopState,
-    batches: Vec<PendingCodemodeProposalBatch>,
+    staged: &[NormalizedToolCall],
+    rejected: Vec<RejectedProposalCall>,
     emit: &mut E,
 ) where
     E: FnMut(Event) -> F,
     F: std::future::Future<Output = ()>,
 {
-    let mut skipped_calls = Vec::new();
-    for batch in batches {
-        for (idx, raw) in batch.proposals.iter().enumerate() {
-            let call_id = format!("{}:p:{idx}", batch.parent_call_id);
-            let call = match translate_proposal(&call_id, raw) {
-                TranslatedProposal::File(call) => call,
-                TranslatedProposal::Mcp {
-                    server,
-                    tool,
-                    arguments,
-                    ..
-                } => NormalizedToolCall {
-                    id: call_id,
-                    name: canonical_mcp_tool_name(&server, &tool)
-                        .unwrap_or_else(|_| "mcp_call".to_string()),
-                    arguments,
-                },
-                TranslatedProposal::Invalid {
-                    name, arguments, ..
-                } => NormalizedToolCall {
-                    id: call_id,
-                    name,
-                    arguments,
-                },
-            };
-            skipped_calls.push(call);
-        }
-    }
+    discard_staged_mcp_effects(state, staged);
+    let mut skipped_calls: Vec<NormalizedToolCall> = staged.to_vec();
+    skipped_calls.extend(rejected.into_iter().map(|item| item.call));
     if skipped_calls.is_empty() {
         return;
     }

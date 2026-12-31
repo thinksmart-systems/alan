@@ -781,21 +781,33 @@ where
     let (approved_unknown_effect_call_index, approved_tool_escalation_call_index) =
         approved_call_indices;
     let mut refresh_context = false;
-    let mut deferred_proposals: Vec<codemode_proposals::PendingCodemodeProposalBatch> = Vec::new();
+    let original_len = tool_calls.len();
+    let mut calls = tool_calls.to_vec();
+    let mut deferred_rejected: Vec<codemode_proposals::RejectedProposalCall> = Vec::new();
 
     let mut idx = 0;
-    while idx < tool_calls.len() {
-        let tool_call = &tool_calls[idx];
+    while idx < calls.len() {
+        if idx == original_len && !deferred_rejected.is_empty() {
+            codemode_proposals::record_rejected_proposals(
+                state,
+                std::mem::take(&mut deferred_rejected),
+                emit,
+            )
+            .await;
+        }
+        codemode_proposals::prepare_staged_proposal_boundary(state, &calls[idx..]).await?;
+
+        let tool_call = calls[idx].clone();
         let allow_approved_unknown_effect_execution =
             approved_unknown_effect_call_index.is_some_and(|approved_index| approved_index == idx);
         let allow_approved_tool_escalation_execution =
             approved_tool_escalation_call_index.is_some_and(|approved_index| approved_index == idx);
         let mut call_proposals = Vec::new();
-        let allow_proposal_dispatch = tool_call.name == "codemode" && idx + 1 == tool_calls.len();
+        let allow_proposal_dispatch = tool_call.name == "codemode";
         let result = Box::pin(orchestrate_tool_call(
             loop_guard,
             state,
-            tool_call,
+            &tool_call,
             inputs,
             allow_approved_unknown_effect_execution,
             allow_approved_tool_escalation_execution,
@@ -809,7 +821,7 @@ where
                 use crate::agent_machine::task_budget::{Exhausted, InheritedExhaustion};
                 if let Some(inherited) = error.downcast_ref::<InheritedExhaustion>() {
                     let remaining =
-                        super::task_budget::unfinished_calls(&state.machine, &tool_calls[idx..]);
+                        super::task_budget::unfinished_calls(&state.machine, &calls[idx..]);
                     let paused = super::task_budget::pause_inherited(
                         state,
                         inherited,
@@ -820,6 +832,9 @@ where
                         emit,
                     )
                     .await?;
+                    if !paused {
+                        codemode_proposals::cleanup_cancelled_batch_calls(state, &calls[idx..]);
+                    }
                     return Ok(if paused {
                         ToolBatchOrchestratorOutcome::PauseTurn
                     } else {
@@ -832,17 +847,25 @@ where
                     if let Some(outcome) = super::task_budget::handle_tool_batch_exhaustion(
                         state,
                         exhausted,
-                        &tool_calls[idx..],
+                        &calls[idx..],
                         !inputs.explicit_command,
                         inputs.cancel,
                         emit,
                     )
                     .await?
                     {
+                        if matches!(outcome, ToolBatchOrchestratorOutcome::EndTurn { .. }) {
+                            codemode_proposals::cleanup_cancelled_batch_calls(state, &calls[idx..]);
+                        }
                         return Ok(outcome);
                     }
                     continue;
                 }
+                codemode_proposals::cleanup_unsettled_batch_calls(
+                    state,
+                    &calls[idx..],
+                    serde_json::json!({ "success": false, "error": error.to_string() }),
+                );
                 return Err(error);
             }
         };
@@ -851,70 +874,46 @@ where
                 refresh_context: call_refresh,
             } => {
                 if !call_proposals.is_empty() {
-                    deferred_proposals.push(codemode_proposals::PendingCodemodeProposalBatch {
-                        parent_call_id: tool_call.id.clone(),
-                        proposals: call_proposals,
-                    });
+                    let (staged, rejected) =
+                        codemode_proposals::stage_proposals(state, &tool_call.id, &call_proposals)
+                            .await?;
+                    calls.extend(staged);
+                    deferred_rejected.extend(rejected);
                 }
                 refresh_context |= call_refresh;
                 idx += 1;
-                if handle_queued_steering_inputs(
-                    &mut state.machine,
-                    &state.environment,
+                if codemode_proposals::handle_batch_steering(
+                    state,
                     writer,
                     inputs.cancel,
-                    &tool_calls[idx..],
                     inputs.steering_broker,
+                    &calls,
+                    idx,
+                    original_len,
+                    &mut deferred_rejected,
                     emit,
                 )
                 .await?
                 {
-                    if !deferred_proposals.is_empty() {
-                        codemode_proposals::record_skipped_proposals_due_to_steering(
-                            state,
-                            deferred_proposals,
-                            emit,
-                        )
-                        .await;
-                    }
                     return Ok(ToolBatchOrchestratorOutcome::ContinueTurnLoop {
                         refresh_context: true,
                     });
                 }
             }
             ToolOrchestratorOutcome::PauseTurn => {
-                if let Some(pending) = state.machine.pending_confirmation() {
-                    if replays_tool_calls(&pending.checkpoint_type) {
-                        codemode_proposals::retain_and_persist_pause_batch(
-                            state,
-                            &tool_calls[idx..],
-                        )
-                        .await;
-                    } else if pending.checkpoint_type
-                        == crate::approval::SERVICE_ACTIVATION_CHECKPOINT_TYPE
-                        && idx + 1 < tool_calls.len()
-                    {
-                        super::service_activation_tool::record_skipped_trailing_tool_calls(
-                            &mut state.machine,
-                            &tool_calls[idx + 1..],
-                            emit,
-                        )
-                        .await;
-                    } else if pending.checkpoint_type
-                        == crate::approval::PACKAGE_STAGE_CHECKPOINT_TYPE
-                        && idx + 1 < tool_calls.len()
-                    {
-                        super::package_control_tool::record_skipped_trailing_tool_calls(
-                            &mut state.machine,
-                            &tool_calls[idx + 1..],
-                            emit,
-                        )
-                        .await;
-                    }
-                }
+                codemode_proposals::handle_batch_pause_turn(
+                    state,
+                    &calls,
+                    idx,
+                    original_len,
+                    deferred_rejected,
+                    emit,
+                )
+                .await;
                 return Ok(ToolBatchOrchestratorOutcome::PauseTurn);
             }
             ToolOrchestratorOutcome::EndTurn => {
+                codemode_proposals::cleanup_cancelled_batch_calls(state, &calls[idx..]);
                 return Ok(ToolBatchOrchestratorOutcome::EndTurn {
                     surfaces_refreshed: false,
                 });
@@ -922,25 +921,8 @@ where
         }
     }
 
-    if !deferred_proposals.is_empty()
-        && let Some(outcome) = codemode_proposals::dispatch_proposal_batches(
-            loop_guard,
-            state,
-            deferred_proposals,
-            inputs,
-            writer,
-            emit,
-        )
-        .await?
-    {
-        return Ok(match outcome {
-            ToolBatchOrchestratorOutcome::ContinueTurnLoop {
-                refresh_context: prop_refresh,
-            } => ToolBatchOrchestratorOutcome::ContinueTurnLoop {
-                refresh_context: refresh_context | prop_refresh,
-            },
-            other => other,
-        });
+    if !deferred_rejected.is_empty() {
+        codemode_proposals::record_rejected_proposals(state, deferred_rejected, emit).await;
     }
 
     if let Some(msg) = loop_guard.after_tool_batch() {

@@ -420,3 +420,153 @@ async fn codemode_mcp_prepare_budget_exhaustion_retains_continuation_and_revalid
         "p0 must not replay and trailing file proposal p2 must execute"
     );
 }
+
+#[tokio::test]
+async fn non_final_codemode_proposals_dispatch_and_survive_sibling_pause() {
+    struct EscalateSiblingWrite;
+    impl ToolPolicyHook for EscalateSiblingWrite {
+        fn evaluate(
+            &self,
+            tool_name: &str,
+            arguments: &Value,
+            _capability: ToolCapability,
+        ) -> HookDecision {
+            if tool_name == "write_file"
+                && arguments.get("path").and_then(Value::as_str) == Some("/mnt/project/sibling.txt")
+            {
+                HookDecision::Escalate("approve sibling write".to_string())
+            } else {
+                HookDecision::Allow
+            }
+        }
+    }
+
+    let cm_calls = Arc::new(AtomicUsize::new(0));
+    let write_calls = Arc::new(AtomicUsize::new(0));
+    let executed_paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut tools = ToolRegistry::new();
+    tools.register(StubCodemodeTool {
+        calls: Arc::clone(&cm_calls),
+        observed_paths: Vec::new(),
+        response: json!({
+            "success": true,
+            "value": "ok",
+            "logs": [],
+            "proposals": [
+                {"kind": "write_file", "path": "/mnt/project/from_codemode.txt", "content": "proposed"}
+            ],
+            "dispatched": false
+        }),
+    });
+    tools.register(RecordingFileTool {
+        name: "write_file",
+        calls: Arc::clone(&write_calls),
+        executed_paths: Arc::clone(&executed_paths),
+    });
+
+    let mut machine = AgentMachine::new();
+    machine.add_user_message("run codemode then sibling write");
+    let cm_call = NormalizedToolCall {
+        id: "cm-non-final".into(),
+        name: "codemode".into(),
+        arguments: json!({"code": "return 1;", "dispatch_proposals": true}),
+    };
+    let sibling_call = NormalizedToolCall {
+        id: "sibling-1".into(),
+        name: "write_file".into(),
+        arguments: json!({"path": "/mnt/project/sibling.txt", "content": "sibling"}),
+    };
+    machine.add_assistant_message_with_tool_calls_and_reasoning(
+        "",
+        vec![
+            crate::tape::ToolRequest {
+                id: cm_call.id.clone(),
+                name: cm_call.name.clone(),
+                arguments: cm_call.arguments.clone(),
+            },
+            crate::tape::ToolRequest {
+                id: sibling_call.id.clone(),
+                name: sibling_call.name.clone(),
+                arguments: sibling_call.arguments.clone(),
+            },
+        ],
+        None,
+        None,
+        &[],
+    );
+    let mut state = create_codemode_proposal_state(
+        machine,
+        tools,
+        None,
+        Some(Arc::new(EscalateSiblingWrite)),
+        "/agent/1",
+    )
+    .await;
+    let cancel = CancellationToken::new();
+    let writer = state.agent_files().begin_tape_generation().await.unwrap();
+    let outcome = orchestrate_tool_batch_internal(
+        &mut ToolLoopGuard::new(None, 5),
+        &mut state,
+        &[cm_call, sibling_call],
+        ToolOrchestratorInputs {
+            explicit_command: false,
+            cancel: &cancel,
+            steering_broker: None,
+        },
+        (None, None),
+        &writer,
+        &mut |_| async {},
+    )
+    .await
+    .unwrap();
+    writer.finish().await.unwrap();
+
+    assert_eq!(outcome, ToolBatchOrchestratorOutcome::PauseTurn);
+    let cm_payload = state
+        .machine
+        .tool_payload_by_call_id("cm-non-final")
+        .unwrap();
+    assert_eq!(
+        cm_payload["dispatched"], true,
+        "non-final opted-in codemode call must mark dispatched: true"
+    );
+    assert!(executed_paths.lock().unwrap().is_empty());
+
+    let request_id = state
+        .machine
+        .pending_request_ids()
+        .into_iter()
+        .next()
+        .expect("sibling write confirmation must be pending");
+    handle_submission_with_cancel(
+        &mut state,
+        Submission::new(Op::Resume {
+            request_id,
+            content: vec![alan_agent_protocol::ContentPart::structured(
+                json!({"choice": "approve"}),
+            )],
+        }),
+        &mut |_| async {},
+        &cancel,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        cm_calls.load(Ordering::SeqCst),
+        1,
+        "codemode must not rerun"
+    );
+    assert_eq!(
+        *executed_paths.lock().unwrap(),
+        vec!["/mnt/project/sibling.txt", "/mnt/project/from_codemode.txt"],
+        "both the paused sibling call and the non-final codemode proposal must execute in order"
+    );
+    assert!(
+        state
+            .machine
+            .tool_payload_by_call_id("cm-non-final:p:0")
+            .is_some(),
+        "non-final codemode proposal must record its tool result on Tape"
+    );
+}
