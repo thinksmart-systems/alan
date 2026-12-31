@@ -6,6 +6,7 @@ use crate::method::{
 };
 use nsh_core::element::input;
 use serde_json::json;
+pub(crate) mod builtins;
 pub(crate) mod commands;
 mod compile;
 mod request;
@@ -16,7 +17,8 @@ type Evaluation = Option<Result<(Vec<Sample>, Output), &'static str>>;
 
 pub(super) fn sample(row: &AgentEntry, class: bool) -> Option<Sample> {
     let fact = Fact::capture(row)?;
-    let mut value = json!({"unknown":fact.unknown,"state":row.state.label()});
+    let mut value =
+        json!({"unknown":fact.unknown,"state":row.state.label(),"source":row.source.label()});
     if row.evidence.complete {
         value["pending"] = json!(row.pending_requests);
     }
@@ -62,7 +64,7 @@ fn output(p: &Program, rows: &[Sample], command: bool) -> Result<Output, &'stati
     project(p, rows)
 }
 pub(super) fn evaluate(lib: &Library, site: &str, rows: Option<Vec<Sample>>) -> Evaluation {
-    let program = lib.resolve(site)?;
+    let program = builtins::resolve(lib, site)?;
     Some(
         rows.ok_or("Need recent evidence for every row")
             .and_then(|rows| {
@@ -181,7 +183,7 @@ pub(super) fn inspection(store: Store) -> Option<View> {
 }
 
 #[derive(Clone, PartialEq)]
-struct Review {
+pub(super) struct Review {
     selected: String,
     query: String,
     base: Book,
@@ -190,7 +192,7 @@ struct Review {
     comparisons: Vec<(String, Vec<Sample>, String)>,
 }
 
-fn compare(
+pub(super) fn compare(
     store: Store,
     base: Book,
     next: Library,
@@ -201,10 +203,10 @@ fn compare(
     let mut comparisons = vec![];
     for site in [MONITOR, SEARCH]
         .into_iter()
-        .chain(next.commands().map(|c| c.0))
+        .chain(commands::catalog(&next).map(|c| c.0))
     {
-        let old = base.rules.library.resolve(site);
-        let new = next.resolve(site);
+        let old = builtins::resolve(&base.rules.library, site);
+        let new = builtins::resolve(&next, site);
         let old_scope = commands::scope(&base.rules.library, site);
         let scope = commands::scope(&next, site);
         // Review the entire document at the edited binding. Other bindings
@@ -236,6 +238,7 @@ fn compare(
             .map(describe)
             .unwrap_or_else(|| "Default or unavailable".into());
         let output = output(&program, &rows, scope.is_some())?;
+        builtins::validate(site, &program, &output)?;
         let mut diff = format!(
             "{site} · {} · {}\n{before} → {}",
             program.run,
@@ -368,7 +371,9 @@ fn edit(store: Store, base: std::rc::Rc<Book>, origin: Option<Origin>) -> View {
         .then(|| untracked(|| request::answer(store)))
         .flatten();
     let origin = origin.or_else(|| answer.as_ref().map(|a| a.2.clone()));
-    let bound = origin.as_ref().and_then(|from| old.resolve(&from.site));
+    let bound = origin
+        .as_ref()
+        .and_then(|from| builtins::resolve(old, &from.site));
     let source = signal(
         answer
             .as_ref()

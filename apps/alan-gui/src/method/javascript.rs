@@ -90,6 +90,12 @@ impl Worker {
         if !cfg!(target_os = "macos") {
             return Err(io::Error::other("No confined JavaScript worker"));
         }
+        #[cfg(test)]
+        let exe = std::path::PathBuf::from(std::env::var_os("ALAN_TEST_GUI_BIN").ok_or(
+            io::Error::other("Set ALAN_TEST_GUI_BIN to run the desktop worker"),
+        )?)
+        .canonicalize()?;
+        #[cfg(not(test))]
         let exe = std::env::current_exe()?.canonicalize()?;
         let (host, guest) = UnixStream::pair()?;
         let mut cmd = Command::new("/usr/bin/sandbox-exec");

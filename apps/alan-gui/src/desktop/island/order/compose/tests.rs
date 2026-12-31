@@ -732,3 +732,71 @@ fn desktop_admits_a_tested_rust_reply_only_after_review_and_can_undo() {
     click(&mut h, "Undo last change");
     assert!(!Book::open(Some(path)).rules.library.has_builds());
 }
+
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "requires ALAN_TEST_GUI_BIN with the confined worker"]
+fn shipped_commands_reuse_the_editor_preserve_distinct_types_and_restore() {
+    use crate::desktop::product_gate::panel_text;
+    use nsh_core::element::element_ref;
+    use personal::builtins::{ACTIVITY, RUNNING, Results};
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("commands.json");
+    let book = Book::open(Some(path.clone()));
+    let (mut h, (store, panel)) = AgentCoreHarness::mount_with(move || {
+        let store = Store::new();
+        store.desktop.monitor_rules.set(book);
+        store.instances.set(vec![
+            work("Alpha", "audit", "failed"),
+            work("Beta", "verify", "unknown"),
+        ]);
+        store.focus.set(Some("Alpha".into()));
+        store.palette_open.set(true);
+        let panel = element_ref();
+        (palette::render(store).element_ref(&panel), (store, panel))
+    });
+    h.core_mut().host_event("inspect", &serde_json::Value::Null);
+    for name in ["Running filter", "Activity label"] {
+        let title = format!("Run {name}");
+        h.with_agent(move |_| {
+            store.palette_open.set(true);
+            let item = palette::items(store)
+                .into_iter()
+                .find(|c| c.label == title)
+                .unwrap();
+            palette::run(store, &item.command);
+        });
+        assert!(panel_text(&mut h, panel).contains("2 items"));
+        h.core_mut().remount();
+        press_text(&mut h, "Edit method…", 0, 1);
+        let text = panel_text(&mut h, panel);
+        assert!(text.contains(name) && text.contains("Default"), "{text}");
+        h.with_agent(move |_| store.close_palette());
+    }
+    h.with_agent(move |_|{
+        let rows=modify::baseline(store);
+        let base=store.desktop.monitor_rules.get_untracked();
+        let before=Results::run(&base.rules.library,&rows);
+        let mut lib=base.rules.library.clone();
+        let change=json!({"run":"Running filter","definitions":{"Running filter":{
+          "input":"record","output":"bool","body":{"javascript":"x => x.unknown"}
+        }},"examples":[{"run":"Running filter","input":{"unknown":true},"want":true}]});
+        lib.bind(RUNNING,serde_json::from_value(change).unwrap(),false).unwrap();
+        let label=json!({"run":"Activity label","definitions":{"Activity label":{
+          "input":"record","output":"text","body":{"javascript":"(x,call) => call('flag',x) ? 'Check' : 'Clear'","imports":{"flag":"Running filter"}}
+        }},"examples":[{"run":"Activity label","input":{"unknown":true},"want":"Check"}]});
+        lib.bind(ACTIVITY,serde_json::from_value(label).unwrap(),false).unwrap();
+        assert!(personal::compare(store,base.clone(),lib.clone(),"",ACTIVITY).is_ok());
+        let saved=base.methods(Some(lib)).unwrap();
+        let reload=Book::open(Some(path.clone()));
+        assert_eq!(saved,reload);
+        let after=Results::run(&reload.rules.library,&rows);
+        for row in &rows {
+            assert_eq!(after.get(RUNNING,row),Some(&json!(row.unknown())));
+            assert_eq!(after.get(ACTIVITY,row),Some(&json!(if row.unknown() {"Check"} else {"Clear"})));
+        }
+        reload.methods(None).unwrap();
+        assert!(Results::run(&Book::open(Some(path)).rules.library,&rows)==before);
+    });
+}

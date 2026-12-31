@@ -3,9 +3,14 @@
 use super::*;
 use crate::palette::{Command, Item};
 
+pub(super) fn catalog(lib: &Library) -> impl Iterator<Item = (&str, &str, Option<&str>)> {
+    lib.commands()
+        .chain(builtins::ALL.iter().map(|c| (c.site, c.name, None)))
+}
+
 pub(crate) fn method_items(store: Store, out: &mut Vec<Item>) {
     store.desktop.monitor_rules.with(|book| {
-        for (site, name, project) in book.rules.library.commands() {
+        for (site, name, project) in catalog(&book.rules.library) {
             out.push(Item {
                 label: format!("Run {name}"),
                 hint: format!("Personal method · {}", project.unwrap_or("All projects")),
@@ -32,12 +37,17 @@ pub(crate) fn run_method(store: Store, site: &str, generation: u64) {
 }
 
 pub(super) fn scope<'a>(lib: &'a Library, site: &str) -> Option<Option<&'a str>> {
-    lib.commands().find(|c| c.0 == site).map(|c| c.2)
+    catalog(lib).find(|c| c.0 == site).map(|c| c.2)
 }
 
 pub(super) fn rows(store: Store, lib: &Library, site: &str) -> Option<Vec<Sample>> {
     let project = scope(lib, site)?;
-    samples(&modify::scoped_baseline(store, project))
+    let entries = modify::scoped_baseline(store, project);
+    if builtins::command(site).is_some() {
+        builtins::inputs(&entries)
+    } else {
+        samples(&entries)
+    }
 }
 
 pub(super) fn inputs(rows: &[Sample]) -> String {
@@ -50,7 +60,7 @@ pub(super) fn inputs(rows: &[Sample]) -> String {
 
 pub(super) fn result(store: Store, from: Origin, base: std::rc::Rc<Book>) -> View {
     let lib = &base.rules.library;
-    let Some(p) = lib.resolve(&from.site) else {
+    let Some(p) = builtins::resolve(lib, &from.site) else {
         return view().child(caption("Method unavailable"));
     };
     let scope = scope(lib, &from.site).flatten().unwrap_or("All projects");
@@ -118,7 +128,8 @@ pub(super) fn controls(
     origin: Option<&Origin>,
 ) -> View {
     let mut bar = row().gap(px(6.));
-    let project = untracked(|| focused_project(store));
+    let slot = origin.and_then(|from| builtins::command(&from.site));
+    let project = untracked(|| focused_project(store)).filter(|_| slot.is_none());
     let query = origin.map(|o| o.query.as_str()).unwrap_or_default();
     for target in std::iter::once(None).chain(project.map(Some)) {
         let query = query.to_owned();
@@ -134,7 +145,12 @@ pub(super) fn controls(
                 }
                 let p = candidate(source, built)?;
                 let mut lib = base.rules.library.clone();
-                let site = lib.command(p, target.clone())?;
+                let site = if let Some(cmd) = slot.filter(|cmd| p.run == cmd.name) {
+                    lib.bind(cmd.site, p, false)?;
+                    cmd.site.to_owned()
+                } else {
+                    lib.command(p, target.clone())?
+                };
                 if lib == base.rules.library {
                     return Err("Already saved in Quick Open");
                 }
@@ -143,10 +159,17 @@ pub(super) fn controls(
             preview(untracked(trial), review, message)
         }));
     }
-    if let Some(origin) = origin.filter(|f| scope(&base.rules.library, &f.site).is_some()) {
+    if let Some(origin) = origin.filter(|f| {
+        scope(&base.rules.library, &f.site).is_some()
+            && base.rules.library.resolve(&f.site).is_some()
+    }) {
         let site = origin.site.clone();
         bar = bar.child(button_sized(
-            "Remove command",
+            if slot.is_some() {
+                "Restore default"
+            } else {
+                "Remove command"
+            },
             Tone::Plain,
             BtnSize::Xs,
             move || {
