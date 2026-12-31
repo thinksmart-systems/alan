@@ -1,9 +1,7 @@
 //! Governed dispatch for `codemode` `Compute -> Propose` batches (`dispatch_proposals: true`)
 //! and durable restart recovery for paused file-proposal replay batches.
 
-use std::sync::Arc;
-
-use alan_agent_protocol::Event;
+use alan_agent_protocol::{Event, ToolCapability};
 use anyhow::Result;
 use serde_json::{Value, json};
 
@@ -11,8 +9,15 @@ use super::*;
 use crate::agent_machine::PendingToolReplayBatch;
 use crate::agent_machine::pending_tool_replay::is_durable_file_replay_batch;
 use crate::runtime::mcp::canonical_mcp_tool_name;
+use crate::runtime::mcp::inbox::{Pending, PendingEffect};
 use crate::runtime::turn_support::tool_result_preview;
 use crate::tape::ToolRequest;
+
+pub(super) enum McpPendingResolution {
+    Ready(ToolCapability),
+    Rejected,
+    Cancelled { discard_pending: bool },
+}
 
 /// Collected proposals from one completed `codemode` call with `dispatch_proposals: true`.
 pub(super) struct PendingCodemodeProposalBatch {
@@ -182,10 +187,6 @@ where
 
     for batch in batches {
         for (idx, raw) in batch.proposals.iter().enumerate() {
-            if inputs.cancel.is_cancelled() {
-                return cancel_during_proposal_preparation(state, &staged, inputs.cancel, emit)
-                    .await;
-            }
             let call_id = format!("{}:p:{idx}", batch.parent_call_id);
             match translate_proposal(&call_id, raw) {
                 TranslatedProposal::File(call) => staged.push(call),
@@ -216,50 +217,14 @@ where
                         });
                         continue;
                     };
-                    let prepared = match prepare_mcp_proposal_cancellable(
-                        state,
-                        &port,
-                        &server,
-                        &tool,
-                        &schema_revision,
+                    match state.environment.mcp_inbox.stage_deferred_proposal(
+                        port,
+                        server.clone(),
+                        tool.clone(),
+                        schema_revision,
                         arguments.clone(),
-                        inputs.cancel,
-                    )
-                    .await
-                    {
-                        Ok(Some(result)) => result,
-                        Ok(None) => {
-                            return cancel_during_proposal_preparation(
-                                state,
-                                &staged,
-                                inputs.cancel,
-                                emit,
-                            )
-                            .await;
-                        }
-                        Err(err) => {
-                            discard_staged_mcp_effects(state, &staged);
-                            return Err(err);
-                        }
-                    };
-                    match prepared {
-                        Ok(effect) => match state.environment.mcp_inbox.stage_for_batch(effect) {
-                            Ok(call) => staged.push(call),
-                            Err(err) => rejected.push(RejectedProposalCall {
-                                call: NormalizedToolCall {
-                                    id: call_id,
-                                    name: canonical_name,
-                                    arguments,
-                                },
-                                payload: json!({
-                                    "success": false,
-                                    "error_code": "MCP_PROPOSAL_QUEUE_FULL",
-                                    "error": err.to_string(),
-                                    "server": server,
-                                    "tool": tool,
-                                }),
-                            }),
-                        },
+                    ) {
+                        Ok(call) => staged.push(call),
                         Err(err) => rejected.push(RejectedProposalCall {
                             call: NormalizedToolCall {
                                 id: call_id,
@@ -268,7 +233,7 @@ where
                             },
                             payload: json!({
                                 "success": false,
-                                "error_code": err.error_code(),
+                                "error_code": "MCP_PROPOSAL_QUEUE_FULL",
                                 "error": err.to_string(),
                                 "server": server,
                                 "tool": tool,
@@ -395,66 +360,134 @@ where
     }
 }
 
-fn discard_staged_mcp_effects(state: &RuntimeLoopState, staged: &[NormalizedToolCall]) {
-    for call in staged {
-        if mcp_file::is_call(call) {
-            state.environment.mcp_inbox.discard(&call.id);
+/// Prepare a deferred `codemode` MCP proposal or revalidate an already-prepared MCP effect
+/// inside the per-tool budget/cancellation wrapper.
+///
+/// When `cancel` fires because of a task-budget stop (`!task_cancel.is_cancelled()`), the
+/// caller keeps the `Pending` entry in `McpInbox` so approving the budget extension replays
+/// the batch and revalidates live grants and `schema_revision`. When `task_cancel` fires,
+/// the caller discards the entry and cancels the turn cleanly.
+pub(super) async fn resolve_or_validate_mcp_pending<E, F>(
+    state: &mut RuntimeLoopState,
+    tool_call: &NormalizedToolCall,
+    pending: &mut Pending,
+    cancel: &CancellationToken,
+    task_cancel: &CancellationToken,
+    emit: &mut E,
+) -> Result<McpPendingResolution>
+where
+    E: FnMut(Event) -> F,
+    F: std::future::Future<Output = ()>,
+{
+    if cancel.is_cancelled() {
+        return handle_mcp_pending_cancelled(state, task_cancel, emit).await;
+    }
+    match &pending.effect {
+        PendingEffect::Prepared(effect) => {
+            let validated = tokio::select! {
+                biased;
+                () = cancel.cancelled() => None,
+                result = effect.validate() => Some(result),
+            };
+            match validated {
+                None => handle_mcp_pending_cancelled(state, task_cancel, emit).await,
+                Some(Ok(())) => Ok(McpPendingResolution::Ready(effect.capability())),
+                Some(Err(err)) => Err(err),
+            }
+        }
+        PendingEffect::Deferred(deferred) => {
+            let prepared = tokio::select! {
+                biased;
+                () = cancel.cancelled() => None,
+                result = deferred.port.prepare_effect(
+                    &deferred.server,
+                    &deferred.tool,
+                    &deferred.schema_revision,
+                    deferred.arguments.clone(),
+                ) => Some(result),
+            };
+            match prepared {
+                None => handle_mcp_pending_cancelled(state, task_cancel, emit).await,
+                Some(Ok(effect)) => {
+                    let capability = effect.capability();
+                    pending.effect = PendingEffect::Prepared(effect);
+                    Ok(McpPendingResolution::Ready(capability))
+                }
+                Some(Err(err)) => {
+                    let payload = json!({
+                        "success": false,
+                        "error_code": err.error_code(),
+                        "error": err.to_string(),
+                        "server": deferred.server,
+                        "tool": deferred.tool,
+                    });
+                    emit(Event::ToolCallStarted {
+                        title: None,
+                        id: tool_call.id.clone(),
+                        name: tool_call.name.clone(),
+                        audit: None,
+                    })
+                    .await;
+                    emit(Event::ToolCallCompleted {
+                        presentation: None,
+                        id: tool_call.id.clone(),
+                        name: Some(tool_call.name.clone()),
+                        success: Some(false),
+                        result_preview: tool_result_preview(&payload),
+                        audit: None,
+                    })
+                    .await;
+                    state.machine.record_tool_call_with_audit(
+                        &tool_call.name,
+                        tool_call.arguments.clone(),
+                        payload.clone(),
+                        false,
+                        None,
+                    );
+                    state
+                        .machine
+                        .add_tool_message(&tool_call.id, &tool_call.name, payload);
+                    Ok(McpPendingResolution::Rejected)
+                }
+            }
         }
     }
 }
 
-async fn prepare_mcp_proposal_cancellable(
-    state: &RuntimeLoopState,
-    port: &Arc<dyn crate::tools::CodemodeMcpProposalPort>,
-    server: &str,
-    tool: &str,
-    schema_revision: &str,
-    arguments: Value,
-    cancel: &CancellationToken,
-) -> Result<
-    Option<
-        std::result::Result<
-            Box<dyn crate::runtime::mcp::McpEffect>,
-            crate::tools::McpProposalError,
-        >,
-    >,
-> {
-    if cancel.is_cancelled() {
-        return Ok(None);
-    }
-    if let Some(budget) = state.machine.task_budget.clone() {
-        let port = Arc::clone(port);
-        let server = server.to_string();
-        let tool = tool.to_string();
-        let schema_revision = schema_revision.to_string();
-        match budget
-            .run(cancel, |stop| async move {
-                tokio::select! {
-                    biased;
-                    () = stop.cancelled() => Ok(None),
-                    result = port.prepare_effect(&server, &tool, &schema_revision, arguments) => {
-                        Ok(Some(result))
-                    }
-                }
-            })
-            .await
-        {
-            Ok(outcome) => Ok(outcome),
-            Err(error)
-                if cancel.is_cancelled()
-                    && error.is::<crate::agent_machine::task_budget::Exhausted>() =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(error),
+async fn handle_mcp_pending_cancelled<E, F>(
+    state: &mut RuntimeLoopState,
+    task_cancel: &CancellationToken,
+    emit: &mut E,
+) -> Result<McpPendingResolution>
+where
+    E: FnMut(Event) -> F,
+    F: std::future::Future<Output = ()>,
+{
+    if task_cancel.is_cancelled() {
+        if !state.machine.submission_was_cancelled() {
+            crate::runtime::turn_support::check_turn_cancelled(
+                &mut state.machine,
+                &state.environment.agent_files(),
+                &state.environment.host_mount_requests(),
+                emit,
+                task_cancel,
+            )
+            .await?;
         }
+        Ok(McpPendingResolution::Cancelled {
+            discard_pending: true,
+        })
     } else {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => Ok(None),
-            result = port.prepare_effect(server, tool, schema_revision, arguments) => {
-                Ok(Some(result))
-            }
+        Ok(McpPendingResolution::Cancelled {
+            discard_pending: false,
+        })
+    }
+}
+
+fn discard_staged_mcp_effects(state: &RuntimeLoopState, staged: &[NormalizedToolCall]) {
+    for call in staged {
+        if mcp_file::is_call(call) {
+            state.environment.mcp_inbox.discard(&call.id);
         }
     }
 }

@@ -168,11 +168,12 @@ where
         audit: audit.clone(),
     })
     .await;
-    let capability = p.effect.capability();
+    let effect = p.into_prepared()?;
+    let capability = effect.capability();
     let outcome = tokio::select! {
         biased;
         _ = cancel.cancelled() => None,
-        result = p.effect.dispatch() => Some(result),
+        result = effect.dispatch() => Some(result),
     };
     let result = match outcome {
         Some(Ok(ok)) => Some(ok),

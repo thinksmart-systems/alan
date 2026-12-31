@@ -864,9 +864,21 @@ async fn codemode_aborted_script_dispatches_zero_proposals_and_drifted_mcp_schem
 
     assert_eq!(prepared.load(Ordering::SeqCst), 0);
     assert_eq!(dispatched.load(Ordering::SeqCst), 0);
+    let drifted_call_id = state
+        .machine
+        .messages()
+        .iter()
+        .find_map(|msg| match msg {
+            crate::tape::Message::Assistant { tool_requests, .. } => tool_requests
+                .iter()
+                .find(|req| req.name == "mcp_github_post_comment")
+                .map(|req| req.id.clone()),
+            _ => None,
+        })
+        .expect("drifted MCP proposal must appear as synthetic ToolRequest on Tape");
     let err_payload = state
         .machine
-        .tool_payload_by_call_id("cm-drift:p:0")
+        .tool_payload_by_call_id(&drifted_call_id)
         .expect("drifted proposal must record structured error on Tape");
     assert_eq!(err_payload["success"], false);
     assert_eq!(err_payload["error_code"], "MCP_SCHEMA_REVISION_DRIFT");

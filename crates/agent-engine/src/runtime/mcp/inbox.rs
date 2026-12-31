@@ -45,9 +45,34 @@ pub trait McpEffect: Send + Sync {
     async fn dispatch(self: Box<Self>) -> Result<bool>;
 }
 
+/// Deferred `codemode` `mcp_call` proposal staged in `McpInbox` without remote I/O so
+/// preparation runs inside the per-tool budget and cancellation wrapper and survives
+/// budget-extension pauses with live schema revalidation on resume.
+pub(crate) struct DeferredProposal {
+    pub(crate) port: Arc<dyn crate::tools::CodemodeMcpProposalPort>,
+    pub(crate) server: String,
+    pub(crate) tool: String,
+    pub(crate) schema_revision: String,
+    pub(crate) arguments: Value,
+}
+
+pub(crate) enum PendingEffect {
+    Prepared(Box<dyn McpEffect>),
+    Deferred(DeferredProposal),
+}
+
+impl PendingEffect {
+    pub(crate) fn arguments(&self) -> &Value {
+        match self {
+            Self::Prepared(effect) => effect.arguments(),
+            Self::Deferred(deferred) => &deferred.arguments,
+        }
+    }
+}
+
 pub(crate) struct Pending {
-    pub effect: Box<dyn McpEffect>,
-    pub name: String,
+    pub(crate) effect: PendingEffect,
+    pub(crate) name: String,
     created: Instant,
     started: bool,
 }
@@ -55,6 +80,15 @@ pub(crate) struct Pending {
 impl Pending {
     fn valid(&self) -> bool {
         self.created.elapsed() < Duration::from_secs(900)
+    }
+
+    pub(crate) fn into_prepared(self) -> Result<Box<dyn McpEffect>> {
+        match self.effect {
+            PendingEffect::Prepared(effect) => Ok(effect),
+            PendingEffect::Deferred(_) => {
+                anyhow::bail!("MCP proposal must be prepared before dispatch")
+            }
+        }
     }
 }
 
@@ -77,7 +111,7 @@ impl McpInbox {
         q.insert(
             id.clone(),
             Pending {
-                effect,
+                effect: PendingEffect::Prepared(effect),
                 name,
                 created: Instant::now(),
                 started: false,
@@ -95,20 +129,22 @@ impl McpInbox {
         Ok(())
     }
 
-    /// Stage a Host-prepared MCP effect directly for an in-process governed tool batch
-    /// (such as `codemode` `dispatch_proposals: true`) without emitting a separate `Submission`.
+    /// Stage a deferred `codemode` `mcp_call` proposal for an in-process governed tool batch
+    /// without performing remote I/O during staging.
     ///
-    /// The returned [`crate::agent_machine::NormalizedToolCall`] uses the canonical
-    /// `mcpfs-<uuid>` call ID and `mcp_<server>_<tool>` policy name with `started: true`,
-    /// routing through the exact same `authorize_tool_call` -> HITE Yield ->
-    /// `mcp_file::dispatch` path as `/mnt/mcp/<server>/call`.
-    pub(crate) fn stage_for_batch(
+    /// Preparation (`port.prepare_effect`) runs inside the per-tool budget/cancellation wrapper
+    /// right before authorization, so budget-extension pauses retain the full proposal batch and
+    /// revalidate live grants and `schema_revision` on resume.
+    pub(crate) fn stage_deferred_proposal(
         &self,
-        effect: Box<dyn McpEffect>,
+        port: Arc<dyn crate::tools::CodemodeMcpProposalPort>,
+        server: String,
+        tool: String,
+        schema_revision: String,
+        arguments: Value,
     ) -> Result<crate::agent_machine::NormalizedToolCall> {
-        let name = super::canonical_mcp_tool_name(effect.server(), effect.tool())?;
-        ensure!(effect.arguments().is_object(), "invalid MCP input");
-        let arguments = effect.arguments().clone();
+        let name = super::canonical_mcp_tool_name(&server, &tool)?;
+        ensure!(arguments.is_object(), "invalid MCP input");
         let id = format!("{PREFIX}{}", uuid::Uuid::new_v4().simple());
         let mut q = self.0.lock().unwrap_or_else(|p| p.into_inner());
         q.retain(|_, v| v.valid());
@@ -116,7 +152,13 @@ impl McpInbox {
         q.insert(
             id.clone(),
             Pending {
-                effect,
+                effect: PendingEffect::Deferred(DeferredProposal {
+                    port,
+                    server,
+                    tool,
+                    schema_revision,
+                    arguments: arguments.clone(),
+                }),
                 name: name.clone(),
                 created: Instant::now(),
                 started: true,

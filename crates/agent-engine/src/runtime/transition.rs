@@ -637,14 +637,36 @@ where
     }
     let inbox = state.environment.mcp_inbox.clone();
     let (mcp_pending, resolved_tool, capability, cwd) = if bridge {
-        let guard = Requeue(
+        let mut guard = Requeue(
             &inbox,
             &tool_call.id,
             Some(inbox.take(&tool_call.id, &tool_call.name, &tool_call.arguments)?),
         );
-        let p = guard.2.as_ref().context("missing pending MCP effect")?;
-        p.effect.validate().await?;
-        let capability = p.effect.capability();
+        let p = guard.2.as_mut().context("missing pending MCP effect")?;
+        let capability = match codemode_proposals::resolve_or_validate_mcp_pending(
+            state,
+            tool_call,
+            p,
+            inputs.cancel,
+            task_cancel,
+            emit,
+        )
+        .await?
+        {
+            codemode_proposals::McpPendingResolution::Ready(cap) => cap,
+            codemode_proposals::McpPendingResolution::Rejected => {
+                guard.2.take();
+                return Ok(ToolOrchestratorOutcome::ContinueToolBatch {
+                    refresh_context: false,
+                });
+            }
+            codemode_proposals::McpPendingResolution::Cancelled { discard_pending } => {
+                if discard_pending {
+                    guard.2.take();
+                }
+                return Ok(ToolOrchestratorOutcome::EndTurn);
+            }
+        };
         (Some(guard), None, capability, None)
     } else {
         let request = ToolResolutionRequest {

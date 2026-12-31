@@ -722,6 +722,11 @@ async fn handle_confirmation_resolution(
     if pending.checkpoint_type == crate::approval::TASK_BUDGET_CHECKPOINT_TYPE && !approved {
         runtime.machine.mark_submission_cancelled();
         if let Some(batch) = replay_tool_batch {
+            for call in &batch.tool_calls {
+                if super::mcp::inbox::is_call(call) {
+                    runtime.mcp_inbox.discard(&call.id);
+                }
+            }
             if !batch.resume_with_generation
                 && let Some(tool_call) = batch.tool_calls.first().cloned()
             {

@@ -141,7 +141,7 @@ async fn codemode_dispatch_uses_unredacted_side_channel_and_honors_cancel_during
                 server: server.to_string(),
                 tool: tool.to_string(),
                 arguments,
-                capability: ToolCapability::Network,
+                capability: ToolCapability::Read,
                 dispatched: Arc::clone(&self.dispatched),
             }))
         }
@@ -232,13 +232,191 @@ async fn codemode_dispatch_uses_unredacted_side_channel_and_honors_cancel_during
         2,
         "proposal #2 must never begin preparing after cancel"
     );
+    assert_eq!(dispatched.load(Ordering::SeqCst), 1);
+    let staged_mcp_reqs: Vec<_> = state
+        .machine
+        .messages()
+        .iter()
+        .flat_map(|msg| match msg {
+            crate::tape::Message::Assistant { tool_requests, .. } => tool_requests
+                .iter()
+                .filter(|req| req.name.starts_with("mcp_"))
+                .cloned()
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+        .collect();
+    assert_eq!(staged_mcp_reqs.len(), 3);
+    for req in &staged_mcp_reqs {
+        assert!(
+            state
+                .environment
+                .mcp_inbox
+                .take(&req.id, &req.name, &req.arguments)
+                .is_err(),
+            "all staged MCP effects ({}) must be cleared from McpInbox on cancel",
+            req.id
+        );
+    }
+}
+
+#[tokio::test]
+async fn codemode_mcp_prepare_budget_exhaustion_retains_continuation_and_revalidates_on_resume() {
+    struct ExhaustFirstPreparePort {
+        attempts: Arc<AtomicUsize>,
+        dispatched: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl CodemodeMcpProposalPort for ExhaustFirstPreparePort {
+        async fn prepare_effect(
+            &self,
+            server: &str,
+            tool: &str,
+            _schema_revision: &str,
+            arguments: Value,
+        ) -> std::result::Result<Box<dyn McpEffect>, McpProposalError> {
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+            if attempt == 0 {
+                std::future::pending::<()>().await;
+            }
+            Ok(Box::new(StubMcpEffect {
+                server: server.to_string(),
+                tool: tool.to_string(),
+                arguments,
+                capability: ToolCapability::Read,
+                dispatched: Arc::clone(&self.dispatched),
+            }))
+        }
+    }
+
+    let cm_calls = Arc::new(AtomicUsize::new(0));
+    let write_calls = Arc::new(AtomicUsize::new(0));
+    let executed_paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let prep_attempts = Arc::new(AtomicUsize::new(0));
+    let dispatched = Arc::new(AtomicUsize::new(0));
+    let rev = "f".repeat(64);
+    let mut tools = ToolRegistry::new();
+    tools.register(StubCodemodeTool {
+        calls: Arc::clone(&cm_calls),
+        observed_paths: Vec::new(),
+        response: json!({
+            "success": true,
+            "value": "ok",
+            "logs": [],
+            "proposals": [
+                {"kind": "write_file", "path": "/mnt/project/p0.txt", "content": "zero"},
+                {"kind": "mcp_call", "server": "github", "tool": "post_comment", "schema_revision": rev, "arguments": {"body": "hi"}},
+                {"kind": "write_file", "path": "/mnt/project/p2.txt", "content": "two"}
+            ],
+            "dispatched": false
+        }),
+    });
+    tools.register(RecordingFileTool {
+        name: "write_file",
+        calls: Arc::clone(&write_calls),
+        executed_paths: Arc::clone(&executed_paths),
+    });
+    let port: Arc<dyn CodemodeMcpProposalPort> = Arc::new(ExhaustFirstPreparePort {
+        attempts: Arc::clone(&prep_attempts),
+        dispatched: Arc::clone(&dispatched),
+    });
+
+    let mut machine = AgentMachine::new();
+    machine.add_user_message("budget pause during mcp proposal prepare");
+    let limits = crate::TaskBudgetLimits {
+        execution_seconds: Some(std::num::NonZeroU64::MIN),
+        ..Default::default()
+    };
+    machine.task_budget = Some(
+        crate::agent_machine::task_budget::TaskBudget::start("task-1".into(), limits, None)
+            .await
+            .unwrap(),
+    );
+    let call = NormalizedToolCall {
+        id: "cm-budget".into(),
+        name: "codemode".into(),
+        arguments: json!({"code": "return 3;", "dispatch_proposals": true}),
+    };
+    machine.add_assistant_message_with_tool_calls_and_reasoning(
+        "",
+        vec![crate::tape::ToolRequest {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            arguments: call.arguments.clone(),
+        }],
+        None,
+        None,
+        &[],
+    );
+    let mut state =
+        create_codemode_proposal_state(machine, tools, Some(port), None, "/agent/1").await;
+    let cancel = CancellationToken::new();
+    let writer = state.agent_files().begin_tape_generation().await.unwrap();
+    let outcome = orchestrate_tool_batch_internal(
+        &mut ToolLoopGuard::new(None, 5),
+        &mut state,
+        std::slice::from_ref(&call),
+        ToolOrchestratorInputs {
+            explicit_command: false,
+            cancel: &cancel,
+            steering_broker: None,
+        },
+        (None, None),
+        &writer,
+        &mut |_| async {},
+    )
+    .await
+    .unwrap();
+    writer.finish().await.unwrap();
+
+    assert_eq!(outcome, ToolBatchOrchestratorOutcome::PauseTurn);
+    assert_eq!(cm_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(*executed_paths.lock().unwrap(), vec!["/mnt/project/p0.txt"]);
+    assert_eq!(prep_attempts.load(Ordering::SeqCst), 1);
     assert_eq!(dispatched.load(Ordering::SeqCst), 0);
-    assert!(
+    let request_id = state
+        .machine
+        .pending_request_ids()
+        .into_iter()
+        .next()
+        .expect("task budget confirmation must be pending");
+    assert_eq!(
         state
-            .environment
-            .mcp_inbox
-            .take("mcp:1", "mcp__github__op1", &json!({"n": 1}))
-            .is_err(),
-        "already-staged MCP effect #0 must be discarded from McpInbox on cancel"
+            .machine
+            .pending_confirmation()
+            .expect("pending budget confirmation")
+            .checkpoint_type,
+        crate::approval::TASK_BUDGET_CHECKPOINT_TYPE
+    );
+
+    handle_submission_with_cancel(
+        &mut state,
+        Submission::new(Op::Resume {
+            request_id,
+            content: vec![alan_agent_protocol::ContentPart::structured(
+                json!({"choice": "approve"}),
+            )],
+        }),
+        &mut |_| async {},
+        &cancel,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        cm_calls.load(Ordering::SeqCst),
+        1,
+        "codemode must not rerun"
+    );
+    assert_eq!(
+        prep_attempts.load(Ordering::SeqCst),
+        2,
+        "MCP proposal must revalidate via prepare_effect on budget resume"
+    );
+    assert_eq!(dispatched.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *executed_paths.lock().unwrap(),
+        vec!["/mnt/project/p0.txt", "/mnt/project/p2.txt"],
+        "p0 must not replay and trailing file proposal p2 must execute"
     );
 }
