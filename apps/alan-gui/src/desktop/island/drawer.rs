@@ -41,7 +41,7 @@ fn filter_tab_label(filter: MonitorFilter, count: usize) -> String {
 
 fn status_dot_color(state: AgentState) -> ColorFn {
     match state {
-        AgentState::NeedsYou | AgentState::WaitingPermission => ink::wait,
+        AgentState::NeedsYou => ink::wait,
         AgentState::Running => ink::run,
         AgentState::Held | AgentState::Paused => ink::accent,
         AgentState::ExternalActive | AgentState::Idle | AgentState::Unknown => ink::muted,
