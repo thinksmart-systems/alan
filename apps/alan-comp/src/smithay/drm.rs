@@ -405,22 +405,50 @@ fn sync_drm_connectors(gpu: &mut DrmGpuRuntime, state: &mut SmithayCompState) ->
         seen_crtcs.insert(crtc_handle);
 
         let name = format!("{}-{}", info.interface().as_str(), info.interface_id());
-        let (w, h) = mode.size();
-        let refresh_mhz = mode.vrefresh().saturating_mul(1000).max(1);
+        let (pref_w, pref_h) = mode.size();
+        let pref_refresh_mhz = mode.vrefresh().saturating_mul(1000).max(1);
+
+        // Preserve active mode, scale, and DPMS state for surviving already-active CRTCs.
+        let (width, height, refresh_mhz, scale, dpms_on) =
+            if let Some(existing) = gpu.active_crtcs.get(&crtc_handle) {
+                let preserved_scale = state
+                    .outputs
+                    .get(&name)
+                    .map(|out| out.current_scale().fractional_scale() as f32)
+                    .unwrap_or(1.0);
+                (
+                    existing.active_mode.0,
+                    existing.active_mode.1,
+                    existing.active_mode.2,
+                    preserved_scale,
+                    existing.dpms_on,
+                )
+            } else {
+                (
+                    u32::from(pref_w).max(1),
+                    u32::from(pref_h).max(1),
+                    pref_refresh_mhz,
+                    1.0,
+                    true,
+                )
+            };
 
         state.register_output(OutputConfig {
             name: name.clone(),
-            width: u32::from(w).max(1),
-            height: u32::from(h).max(1),
+            width,
+            height,
             refresh_mhz,
             logical_x,
             logical_y: 0,
-            scale: 1.0,
+            scale,
             enabled: true,
-            dpms_on: Some(true),
+            dpms_on: Some(dpms_on),
             brightness_percent: None,
         });
-        logical_x = logical_x.saturating_add(i32::from(w));
+        let logical_w = (f64::from(width) / f64::from(scale.max(0.25)))
+            .round()
+            .max(1.0) as i32;
+        logical_x = logical_x.saturating_add(logical_w);
 
         if !gpu.active_crtcs.contains_key(&crtc_handle)
             && let Some(smithay_output) = state.outputs.get(&name).cloned()
@@ -433,8 +461,8 @@ fn sync_drm_connectors(gpu: &mut DrmGpuRuntime, state: &mut SmithayCompState) ->
                             output_name: name,
                             connector: conn_handle,
                             drm_output,
-                            active_mode: (u32::from(w).max(1), u32::from(h).max(1), refresh_mhz),
-                            dpms_on: true,
+                            active_mode: (width, height, refresh_mhz),
+                            dpms_on,
                             waiting_for_vblank: false,
                         },
                     );
@@ -798,7 +826,7 @@ fn apply_pending_dpms_changes(gpu: &mut DrmGpuRuntime, state: &mut SmithayCompSt
 /// If no matching hardware mode exists or `use_mode` fails, re-syncs the output back to its
 /// actual active hardware mode so `/mnt/sys/display` never diverges from the DRM framebuffer.
 fn apply_pending_mode_changes(gpu: &mut DrmGpuRuntime, state: &mut SmithayCompState) {
-    let pending: Vec<(String, u32, u32, u32)> = state.pending_mode_changes.drain(..).collect();
+    let pending = std::mem::take(&mut state.pending_mode_changes);
     let empty_elements: DrmOutputRenderElements<GlesRenderer, DrmRenderElement> =
         DrmOutputRenderElements::new();
 

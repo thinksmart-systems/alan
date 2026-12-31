@@ -277,6 +277,7 @@ impl SelectionHandler for SmithayCompState {
         if ty != SelectionTarget::Clipboard {
             return;
         }
+        let expected_gen = self.bump_clipboard_selection_gen();
         let Some(src) = source else {
             self.runtime
                 .block_on(self.backend.update_clipboard(None, None, None, false));
@@ -307,6 +308,7 @@ impl SelectionHandler for SmithayCompState {
         }
         // Read clipboard payload off the calloop thread so slow/stalled clients never block rendering.
         let backend = Arc::clone(&self.backend);
+        let selection_gen = Arc::clone(&self.clipboard_selection_gen);
         let runtime = self.runtime.clone();
         self.runtime.spawn_blocking(move || {
             const MAX_CLIPBOARD_BYTES: u64 = 64 * 1024;
@@ -315,7 +317,14 @@ impl SelectionHandler for SmithayCompState {
             if file.take(MAX_CLIPBOARD_BYTES).read_to_end(&mut buf).is_ok()
                 && let Ok(text) = String::from_utf8(buf)
             {
-                runtime.block_on(backend.update_clipboard(Some(text), None, None, false));
+                runtime.block_on(async {
+                    let current = selection_gen.lock().await;
+                    if *current == expected_gen {
+                        backend
+                            .update_clipboard(Some(text), None, None, false)
+                            .await;
+                    }
+                });
             }
         });
     }

@@ -149,6 +149,8 @@ pub struct SmithayCompState {
     pub cursor_status: CursorImageStatus,
     /// Server-side clipboard UTF-8 text set via `/mnt/sys/clipboard/ctl`.
     clipboard_text: Option<String>,
+    /// Monotonic clipboard selection generation guarding async client clipboard reads.
+    pub clipboard_selection_gen: Arc<tokio::sync::Mutex<u64>>,
     /// Pending VT switch target requested by `Ctrl+Alt+F1..F12` (consumed by DRM backend).
     pub pending_vt_switch: Option<i32>,
     /// Pending `(output_or_all, dpms_on)` transitions queued from `/mnt/sys/display/ctl`.
@@ -221,6 +223,7 @@ impl SmithayCompState {
             pointer_location: (0.0, 0.0).into(),
             cursor_status: CursorImageStatus::default_named(),
             clipboard_text: None,
+            clipboard_selection_gen: Arc::new(tokio::sync::Mutex::new(0)),
             pending_vt_switch: None,
             pending_dpms_changes: Vec::new(),
             pending_mode_changes: Vec::new(),
@@ -230,6 +233,15 @@ impl SmithayCompState {
     /// Return the current server-set clipboard UTF-8 text, if any.
     pub(crate) fn clipboard_text(&self) -> Option<&str> {
         self.clipboard_text.as_deref()
+    }
+
+    /// Atomically increment and return the clipboard selection generation counter.
+    pub(crate) fn bump_clipboard_selection_gen(&self) -> u64 {
+        self.runtime.block_on(async {
+            let mut gen_guard = self.clipboard_selection_gen.lock().await;
+            *gen_guard = gen_guard.saturating_add(1);
+            *gen_guard
+        })
     }
 
     /// Elapsed compositor uptime in milliseconds (wrapping `u32` per Wayland protocol).
@@ -357,10 +369,12 @@ impl SmithayCompState {
                 tracing::debug!(output, percent, "recorded brightness command");
             }
             CompositorCommand::ClipboardClear => {
+                let _ = self.bump_clipboard_selection_gen();
                 self.clipboard_text = None;
                 clear_data_device_selection(&self.display_handle, &self.seat);
             }
             CompositorCommand::ClipboardSetText { text } => {
+                let _ = self.bump_clipboard_selection_gen();
                 self.clipboard_text = Some(text);
                 set_data_device_selection(
                     &self.display_handle,
