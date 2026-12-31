@@ -132,3 +132,28 @@ test('distribution contract with reported build artifacts', () => {
   assert(args.includes('--release'));
   assert.equal(args[args.indexOf('--target') + 1], 'configured-triple');
 });
+
+test('host variant unifies alan-terminal-ui features only when crates/tui exists', () => {
+  mockCargo();
+  const withoutTui = shell('bash scripts/assemble-cli-release.sh --variant host', {
+    ALAN_RELEASE_VERSION: '0.1.16-beta.1',
+    ALAN_TARGET: 'configured-triple',
+    ALAN_RELEASE_OUT_DIR: root + '/out-no-tui',
+  });
+  assert.equal(withoutTui.status, 0, withoutTui.stdout + withoutTui.stderr);
+  const argsNoTui = JSON.parse(fs.readFileSync(root + '/build-args.json'));
+  assert(argsNoTui.includes('--no-default-features'));
+  assert(!argsNoTui.includes('alan-terminal-ui'));
+
+  fs.mkdirSync(repo + '/crates/tui', { recursive: true });
+  fs.writeFileSync(repo + '/crates/tui/Cargo.toml', '[package]\nname = "alan-terminal-ui"\nversion = "0.1.0"\n');
+  const withTui = shell('bash scripts/assemble-cli-release.sh --variant host', {
+    ALAN_RELEASE_VERSION: '0.1.16-beta.1',
+    ALAN_TARGET: 'configured-triple',
+    ALAN_RELEASE_OUT_DIR: root + '/out-with-tui',
+  });
+  assert.equal(withTui.status, 0, withTui.stdout + withTui.stderr);
+  const argsWithTui = JSON.parse(fs.readFileSync(root + '/build-args.json'));
+  assert(argsWithTui.includes('--no-default-features'));
+  assert.equal(argsWithTui[argsWithTui.lastIndexOf('-p') + 1], 'alan-terminal-ui');
+});

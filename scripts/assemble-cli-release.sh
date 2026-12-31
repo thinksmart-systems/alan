@@ -190,6 +190,12 @@ case "$VARIANT" in
         proof_prefix="signing-proof-host"
         notary_prefix="notary-host"
         cargo_extra_args=(--no-default-features)
+        if [[ -f "$PROJECT_ROOT/crates/tui/Cargo.toml" ]]; then
+            # Unify transitive crate features (mio/rustix/time/derive_more) with the full
+            # `alan` build so `--variant host` reuses compiled workspace crates instead of
+            # recompiling them from scratch; `--bin alan` still excludes `alan-terminal-ui`.
+            cargo_extra_args+=(-p alan-terminal-ui)
+        fi
         ;;
     *)
         fail "invalid --variant '$VARIANT' (expected 'cli' or 'host')"

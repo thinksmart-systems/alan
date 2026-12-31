@@ -147,17 +147,137 @@ test('release-beta.yml uses hourly non-cancelling scheduled cadence + workflow_d
   );
   assert.doesNotMatch(releaseBuildText, /^\s*cancel-in-progress:\s*(?:true|\$\{\{)/m);
 
-  // Early no-op guard invokes check-beta-debounce.mjs and skips product + release when should_build != true.
+  // Early no-op guard invokes check-beta-debounce.mjs and skips the entire release build + parallel product gate when should_build != true.
   assert.match(text, /node scripts\/check-beta-debounce\.mjs/);
   assert.match(text, /should_build:\s*\$\{\{\s*steps\.debounce\.outputs\.should_build\s*\}\}/);
-  assert.match(
+  assert.doesNotMatch(
     text,
-    /product:\n\s+needs:\s*\[prepare\]\n\s+if:\s*\$\{\{\s*needs\.prepare\.outputs\.should_build == 'true'\s*\}\}/,
+    /^\s{2}product:\s*$/m,
+    'release-beta.yml must not run product serially ahead of _release-build.yml',
   );
   assert.match(
     text,
-    /release:\n\s+needs:\s*\[prepare, product\]\n\s+if:\s*\$\{\{\s*success\(\) && needs\.prepare\.outputs\.should_build == 'true'\s*\}\}/,
+    /release:\n\s+needs:\s*\[prepare\]\n\s+if:\s*\$\{\{\s*needs\.prepare\.outputs\.should_build == 'true'\s*\}\}[\s\S]*?uses:\s*\.\/\.github\/workflows\/_release-build\.yml[\s\S]*?run_product_gate:\s*true/,
   );
+});
+
+test('release-beta runs product E2E in parallel with builds while gating publish fail-closed and preserving Stable release.yml', () => {
+  const beta = assertValidWorkflowYaml(WORKFLOW_BETA);
+  const release = assertValidWorkflowYaml(WORKFLOW_RELEASE);
+  const build = assertValidWorkflowYaml(WORKFLOW_RELEASE_BUILD);
+  const productGate = assertValidWorkflowYaml(WORKFLOW_PRODUCT_GATE);
+
+  // _release-build.yml accepts optional run_product_gate (default false) and runs product in parallel with build.
+  assert.match(
+    build,
+    /run_product_gate:\n\s+description:[^\n]+\n\s+type:\s*boolean\n\s+required:\s*false\n\s+default:\s*false/,
+  );
+  const productJobBlock = build.match(/^  product:\n([\s\S]*?)\n  build:/m)?.[1];
+  assert.ok(productJobBlock, 'expected parallel product job before build job in _release-build.yml');
+  assert.match(productJobBlock, /if:\s*\$\{\{\s*inputs\.run_product_gate\s*\}\}/);
+  assert.match(productJobBlock, /uses:\s*\.\/\.github\/workflows\/_product-gate\.yml/);
+  assert.match(productJobBlock, /target_sha:\s*\$\{\{\s*inputs\.target_sha\s*\}\}/);
+  assert.doesNotMatch(productJobBlock, /^\s+needs:/m, 'product job must not wait on build');
+
+  // Final Manifest & Publish Release strictly depends on BOTH build and product and evaluates fail-closed.
+  const publishIfMatch = build.match(
+    /^  release:\n\s+name:\s*Manifest & Publish Release\n\s+needs:\s*\[build, product\]\n\s+if:\s*\$\{\{\s*([^\n]+?)\s*\}\}/m,
+  );
+  assert.ok(publishIfMatch, 'expected fail-closed needs: [build, product] and if: on Manifest & Publish Release');
+  const publishExpr = publishIfMatch[1];
+  assert.match(publishExpr, /\balways\(\)/, 'if: must include always() so Stable (product skipped) can publish');
+  assert.match(publishExpr, /!cancelled\(\)/, 'if: must fail closed on cancelled runs');
+
+  // Evaluate the exact workflow expression across all truth-table outcomes.
+  const evalPublishGate = ({ runProductGate, buildResult, productResult, cancelled = false }) => {
+    const jsExpr = publishExpr
+      .replace(/\balways\(\)/g, 'true')
+      .replace(/\bcancelled\(\)/g, String(cancelled))
+      .replace(/\binputs\.run_product_gate\b/g, String(runProductGate))
+      .replace(/\bneeds\.build\.result\b/g, JSON.stringify(buildResult))
+      .replace(/\bneeds\.product\.result\b/g, JSON.stringify(productResult));
+    assert.match(
+      jsExpr,
+      /^[!&|() '"a-zA-Z=]+$/,
+      `unexpected tokens in translated publish gate expression: ${jsExpr}`,
+    );
+    return Boolean(new Function(`return (${jsExpr});`)());
+  };
+
+  // Beta (run_product_gate = true): ONLY succeeds when BOTH build and product succeed and run is not cancelled.
+  assert.equal(evalPublishGate({ runProductGate: true, buildResult: 'success', productResult: 'success' }), true);
+  for (const badProduct of ['failure', 'cancelled', 'skipped']) {
+    assert.equal(
+      evalPublishGate({ runProductGate: true, buildResult: 'success', productResult: badProduct }),
+      false,
+      `beta publish must fail closed when product=${badProduct}`,
+    );
+  }
+  for (const badBuild of ['failure', 'cancelled', 'skipped']) {
+    assert.equal(
+      evalPublishGate({ runProductGate: true, buildResult: badBuild, productResult: 'success' }),
+      false,
+      `beta publish must fail closed when build=${badBuild}`,
+    );
+  }
+  assert.equal(
+    evalPublishGate({ runProductGate: true, buildResult: 'success', productResult: 'success', cancelled: true }),
+    false,
+    'beta publish must fail closed when cancelled',
+  );
+
+  // Stable (run_product_gate = false): publishes when build succeeds and product is skipped; fails closed otherwise.
+  assert.equal(evalPublishGate({ runProductGate: false, buildResult: 'success', productResult: 'skipped' }), true);
+  for (const badBuild of ['failure', 'cancelled', 'skipped']) {
+    assert.equal(
+      evalPublishGate({ runProductGate: false, buildResult: badBuild, productResult: 'skipped' }),
+      false,
+      `stable publish must fail closed when build=${badBuild}`,
+    );
+  }
+  assert.equal(
+    evalPublishGate({ runProductGate: false, buildResult: 'success', productResult: 'failure' }),
+    false,
+    'stable publish must fail closed if product unexpectedly failed',
+  );
+
+  // Beta-only fast release Cargo profile must run strictly on channel == 'beta' BEFORE Swatinem/rust-cache,
+  // must NOT enable cross-crate `lto=thin` (which is slower than default thin-local LTO), and must not affect release.yml Stable.
+  const betaProfileIdx = build.indexOf('name: Configure beta fast release Cargo profile');
+  const macCacheIdx = build.indexOf('name: Cache Cargo dependencies (macOS CLI + GUI)');
+  assert.ok(betaProfileIdx > 0 && macCacheIdx > betaProfileIdx, 'beta Cargo profile step must precede rust-cache');
+  assert.match(
+    build,
+    /name:\s*Configure beta fast release Cargo profile\n\s+if:\s*inputs\.channel == 'beta'[\s\S]*?CARGO_PROFILE_RELEASE_OPT_LEVEL=2[\s\S]*?CARGO_PROFILE_RELEASE_LTO=off[\s\S]*?CARGO_PROFILE_RELEASE_CODEGEN_UNITS=64/,
+  );
+  const buildNonComment = build
+    .split('\n')
+    .filter((line) => !line.trimStart().startsWith('#'))
+    .join('\n');
+  assert.doesNotMatch(buildNonComment, /CARGO_PROFILE_RELEASE_LTO\s*[:=]\s*["']?thin["']?/);
+  assert.match(release, /channel:\s*stable/);
+  assert.doesNotMatch(release, /CARGO_PROFILE_RELEASE_/);
+  assert.match(beta, /channel:\s*beta/);
+
+  // SHA-pinned Rust toolchain + rust-cache covering BOTH `.` and `apps/alan-gui` on macOS, plus release-tools cache.
+  assert.match(build, /uses:\s*dtolnay\/rust-toolchain@[0-9a-f]{40}/);
+  assert.match(
+    build,
+    /name:\s*Cache Cargo dependencies \(macOS CLI \+ GUI\)\n\s+if:\s*matrix\.target == 'aarch64-apple-darwin'\n\s+uses:\s*Swatinem\/rust-cache@[0-9a-f]{40}[\s\S]*?key:\s*release-\$\{\{\s*inputs\.channel\s*\}\}-\$\{\{\s*matrix\.target\s*\}\}[\s\S]*?workspaces:\s*\|\n\s+\.\n\s+apps\/alan-gui/,
+  );
+  assert.match(
+    build,
+    /name:\s*Cache release-tools Cargo dependencies\n\s+uses:\s*Swatinem\/rust-cache@[0-9a-f]{40}[\s\S]*?shared-key:\s*release-tools[\s\S]*?workspaces:\s*scripts\/release-tools/,
+  );
+  assert.match(
+    beta,
+    /name:\s*Cache release-tools Cargo dependencies\n\s+if:\s*\$\{\{\s*steps\.debounce\.outputs\.should_build == 'true'\s*\}\}\n\s+uses:\s*Swatinem\/rust-cache@[0-9a-f]{40}[\s\S]*?shared-key:\s*release-tools[\s\S]*?workspaces:\s*scripts\/release-tools/,
+  );
+
+  // _product-gate.yml reuses its cached `.` and `apps/alan-gui` targets via prebuilt binary flags.
+  assert.match(productGate, /--prebuilt-bin "\$cli_bin"/);
+  assert.match(productGate, /--prebuilt-gui-bin "\$gui_bin"/);
+  assert.match(productGate, /--prebuilt-gui-tests "\$gui_tests"/);
 });
 
 test('promote-stable.yml preserves manual dispatch, supports workflow_call, and verifies exact-SHA Eval Receipt', () => {

@@ -2,6 +2,12 @@ name: Offline product gate
 
 on:
   workflow_call:
+    inputs:
+      target_sha:
+        description: "Optional Git commit SHA to check out (defaults to workflow checkout ref)"
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -26,18 +32,43 @@ jobs:
           node-version: "24"
       - uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.target_sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          env-vars: MACOSX_DEPLOYMENT_TARGET
           cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' && github.workflow == 'CI' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && (github.workflow == 'CI' || github.workflow == 'Release Beta') }}
           shared-key: product
           workspaces: |
             .
             apps/alan-gui
       - name: Drive isolated desktop, Host, CLI and scripted provider
-        run: node scripts/harness/product_gate.mjs
+        run: |
+          set -euo pipefail
+          extract_bin() {
+            node --input-type=module -e '
+              import { createInterface } from "node:readline";
+              const exes = [];
+              for await (const line of createInterface({ input: process.stdin })) {
+                const m = JSON.parse(line);
+                if (m.reason === "compiler-artifact" && m.executable) exes.push(m.executable);
+              }
+              if (exes.length !== 1) throw new Error("expected 1 executable, got " + exes.length);
+              console.log(exes[0]);
+            '
+          }
+          cli_bin="$(cargo build --locked -p alan --bin alan --message-format=json-render-diagnostics | extract_bin)"
+          gui_bin="$(cd apps/alan-gui && cargo build --locked --bin alan-gui --message-format=json-render-diagnostics | extract_bin)"
+          gui_tests="$(cd apps/alan-gui && cargo test --locked --lib --no-run --message-format=json-render-diagnostics | extract_bin)"
+          test -x "$cli_bin"
+          test -x "$gui_bin"
+          test -x "$gui_tests"
+          node scripts/harness/product_gate.mjs \
+            --prebuilt-bin "$cli_bin" \
+            --prebuilt-gui-bin "$gui_bin" \
+            --prebuilt-gui-tests "$gui_tests"
       - name: Preserve sanitized gate results
         if: always()
         uses: actions/upload-artifact@v7
