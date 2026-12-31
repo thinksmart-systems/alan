@@ -283,7 +283,8 @@ fn quick_open_starts_with_other_work_and_keeps_headers_out_of_keyboard_order() {
         assert!(matches!(found[start].command, Command::NewView));
         store.palette_query.set("new".into());
         let filtered = filter(items(store), "new");
-        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered.len(), 2);
+        assert!(matches!(filtered[1].command, Command::CreateDefinition));
         assert!(matches!(filtered[0].command, Command::NewView));
     });
 }
