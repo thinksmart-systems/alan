@@ -1,0 +1,8 @@
+# Tasks
+
+- [x] 1.1 Create OpenSpec change `add-deterministic-command-workflows` (proposal, design, tasks, and `alan-os-host-lifecycle` delta spec) and pass `just openspec-check`.
+- [x] 1.2 Add `WorkflowCommandSpec` (`crates/alan/src/cli/workflow/command.rs`) and extend `WorkflowManifest` (`manifest.rs`) with strict XOR, `host_account_trusted`, absolute direct-argv, and disallowed-field validation while keeping `schema_version = 1` backward-compatible.
+- [x] 1.3 Update `alan workflow init` (`--command`, repeatable `--command-arg`, optional `--prompt`) and `alan workflow list` (plain & JSON mode + target summary) in `crates/alan/src/cli/workflow.rs`, keeping `alan workflow draft` strictly prompt-only.
+- [x] 1.4 Update `build_dry_run_plan()` and `execute_workflow_run_cancellable()` (`runner.rs`) to plan and execute deterministic `command` workflows directly with timeout (`124`), cancellation (`130`), bounded scrubbed `runs.ndjson` logs (`usage: None`), and Project `inbox/` digests with zero `alan -p` spawn.
+- [x] 1.5 Add unit and CLI integration tests (`crates/alan/src/cli/workflow/command_tests.rs` and `crates/alan/tests/workflow_test.rs`) covering fail-closed validation, legacy manifest compatibility, `--dry-run`, live execution, timeout, secret scrubbing, Project `inbox/` digest, `list`, and `render-schedule --target launchd|cron`.
+- [ ] 1.6 Verify `< 1,000`-line file cap, zero prod `.unwrap()`, `just fast-check`, `just openspec-check`, `cargo test -p alan --lib cli::workflow`, `cargo test -p alan --test workflow_test`, `@verifier` review, and full pre-push / CI / `@codex review` gates.

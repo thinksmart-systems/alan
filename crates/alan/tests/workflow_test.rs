@@ -236,3 +236,299 @@ printf '{"type":"turn_finished","status":"completed","answer":"Brief ready; toke
             .contains("sk-proj-topsecret99887766")
     );
 }
+
+#[test]
+fn cli_workflow_deterministic_command_mode_end_to_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+
+    let ok_script = write_mock_script(
+        tmp.path(),
+        "daily-eval.sh",
+        r#"#!/bin/sh
+printf 'eval ok args=[%s|%s] secret=sk-proj-clicommandsecret123456\n' "$1" "$2"
+"#,
+    );
+    let fail_script = write_mock_script(
+        tmp.path(),
+        "fail-eval.sh",
+        "#!/bin/sh\necho 'eval failed: token=ghp_1234567890abcdef1234567890abcdef' >&2\nexit 5\n",
+    );
+    let slow_script = write_mock_script(tmp.path(), "slow-eval.sh", "#!/bin/sh\nsleep 5\n");
+
+    // 1. Fail-closed rejections via CLI: missing host_account_trusted, both prompt+command,
+    // neither, relative path, and prompt-only flags (--model-profile, --mount, --package).
+    let reject_cases: &[(&str, Vec<String>)] = &[
+        (
+            "missing host_account_trusted",
+            vec![
+                "workflow".into(),
+                "init".into(),
+                "bad-trust".into(),
+                "--schedule".into(),
+                "0 6 * * *".into(),
+                "--command".into(),
+                ok_script.display().to_string(),
+            ],
+        ),
+        (
+            "both prompt and command",
+            vec![
+                "workflow".into(),
+                "init".into(),
+                "bad-both".into(),
+                "--schedule".into(),
+                "0 6 * * *".into(),
+                "--trust".into(),
+                "host_account_trusted".into(),
+                "--prompt".into(),
+                "hi".into(),
+                "--command".into(),
+                ok_script.display().to_string(),
+            ],
+        ),
+        (
+            "neither prompt nor command",
+            vec![
+                "workflow".into(),
+                "init".into(),
+                "bad-neither".into(),
+                "--schedule".into(),
+                "0 6 * * *".into(),
+            ],
+        ),
+        (
+            "relative command path",
+            vec![
+                "workflow".into(),
+                "init".into(),
+                "bad-rel".into(),
+                "--schedule".into(),
+                "0 6 * * *".into(),
+                "--trust".into(),
+                "host_account_trusted".into(),
+                "--command".into(),
+                "./daily-eval.sh".into(),
+            ],
+        ),
+        (
+            "command with model-profile",
+            vec![
+                "workflow".into(),
+                "init".into(),
+                "bad-profile".into(),
+                "--schedule".into(),
+                "0 6 * * *".into(),
+                "--trust".into(),
+                "host_account_trusted".into(),
+                "--command".into(),
+                ok_script.display().to_string(),
+                "--model-profile".into(),
+                "openai-main".into(),
+            ],
+        ),
+        (
+            "command with mount",
+            vec![
+                "workflow".into(),
+                "init".into(),
+                "bad-mount".into(),
+                "--schedule".into(),
+                "0 6 * * *".into(),
+                "--trust".into(),
+                "host_account_trusted".into(),
+                "--command".into(),
+                ok_script.display().to_string(),
+                "--mount".into(),
+                "repo".into(),
+            ],
+        ),
+        (
+            "command with package",
+            vec![
+                "workflow".into(),
+                "init".into(),
+                "bad-pkg".into(),
+                "--schedule".into(),
+                "0 6 * * *".into(),
+                "--trust".into(),
+                "host_account_trusted".into(),
+                "--command".into(),
+                ok_script.display().to_string(),
+                "--package".into(),
+                "github-fileserver".into(),
+            ],
+        ),
+    ];
+    for (label, args) in reject_cases {
+        let out = alan_cmd(&home, &data, tmp.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "expected failure for `{label}`, got stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 2. Register valid deterministic command workflow with hyphen-prefixed `--command-arg`.
+    let init = alan_cmd(&home, &data, tmp.path())
+        .args([
+            "workflow",
+            "init",
+            "daily-eval",
+            "--schedule",
+            "0 6 * * *",
+            "--trust",
+            "host_account_trusted",
+            "--command",
+            &ok_script.display().to_string(),
+            "--command-arg",
+            "--live",
+            "--command-arg",
+            "j1-j6",
+            "--timeout-secs",
+            "30",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    // 3. `list` (plain & JSON) shows `command` mode and target summary.
+    let list_plain = alan_cmd(&home, &data, tmp.path())
+        .args(["workflow", "list"])
+        .output()
+        .unwrap();
+    assert!(list_plain.status.success());
+    let list_text = String::from_utf8_lossy(&list_plain.stdout);
+    assert!(list_text.contains("command"), "{list_text}");
+    assert!(list_text.contains("daily-eval.sh"), "{list_text}");
+
+    let list_json_out = alan_cmd(&home, &data, tmp.path())
+        .args(["workflow", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(list_json_out.status.success());
+    let list_json: serde_json::Value = serde_json::from_slice(&list_json_out.stdout).unwrap();
+    assert_eq!(list_json["workflows"][0]["mode"], "command");
+    assert_eq!(list_json["workflows"][0]["id"], "daily-eval");
+
+    // 4. `--dry-run --json` resolves direct binary/args with `ephemeral: false`, `json_stream: false`.
+    let dry = alan_cmd(&home, &data, tmp.path())
+        .args(["workflow", "run", "daily-eval", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(dry.status.success());
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_json["mode"], "command");
+    assert_eq!(dry_json["binary"], ok_script.display().to_string());
+    assert_eq!(dry_json["args"], serde_json::json!(["--live", "j1-j6"]));
+    assert_eq!(dry_json["ephemeral"], false);
+    assert_eq!(dry_json["json_stream"], false);
+
+    // 5. `render-schedule --target launchd` targets `<alan_bin> workflow run daily-eval`.
+    let plist = alan_cmd(&home, &data, tmp.path())
+        .args([
+            "workflow",
+            "render-schedule",
+            "daily-eval",
+            "--target",
+            "launchd",
+        ])
+        .output()
+        .unwrap();
+    assert!(plist.status.success());
+    let plist_text = String::from_utf8_lossy(&plist.stdout);
+    assert!(plist_text.contains("app.alanworks.workflow.daily-eval"));
+    assert!(plist_text.contains("<string>workflow</string>"));
+    assert!(plist_text.contains("<string>run</string>"));
+    assert!(plist_text.contains("<string>daily-eval</string>"));
+
+    // 6. Live `workflow run` executes directly even when `ALAN_WORKFLOW_ALAN_BIN` points nowhere,
+    // scrubs secrets, and records `usage: null`.
+    let run = alan_cmd(&home, &data, tmp.path())
+        .env("ALAN_WORKFLOW_ALAN_BIN", "/nonexistent/alan-must-not-run")
+        .args(["workflow", "run", "daily-eval", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let run_json: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(run_json["entry"]["exit_code"], 0);
+    assert_eq!(run_json["entry"]["status"], "completed");
+    assert_eq!(run_json["entry"]["ephemeral"], false);
+    assert!(run_json["entry"]["usage"].is_null());
+    let summary = run_json["entry"]["summary"].as_str().unwrap();
+    assert!(summary.contains("eval ok args=[--live|j1-j6]"), "{summary}");
+    assert!(!summary.contains("sk-proj-clicommandsecret123456"));
+    assert!(summary.contains("[REDACTED]"));
+
+    // 7. Non-zero exit and timeout (`124`) return non-zero and record scrubbed logs.
+    let init_fail = alan_cmd(&home, &data, tmp.path())
+        .args([
+            "workflow",
+            "init",
+            "fail-eval",
+            "--schedule",
+            "every 1h",
+            "--trust",
+            "host_account_trusted",
+            "--command",
+            &fail_script.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(init_fail.status.success());
+    let run_fail = alan_cmd(&home, &data, tmp.path())
+        .args(["workflow", "run", "fail-eval", "--json"])
+        .output()
+        .unwrap();
+    assert!(!run_fail.status.success());
+    let fail_json: serde_json::Value = serde_json::from_slice(&run_fail.stdout).unwrap();
+    assert_eq!(fail_json["entry"]["exit_code"], 5);
+    assert_eq!(fail_json["entry"]["status"], "failed");
+    assert!(
+        !fail_json["entry"]["stderr_excerpt"]
+            .as_str()
+            .unwrap()
+            .contains("ghp_1234567890abcdef1234567890abcdef")
+    );
+
+    let init_slow = alan_cmd(&home, &data, tmp.path())
+        .args([
+            "workflow",
+            "init",
+            "slow-eval",
+            "--schedule",
+            "every 1h",
+            "--trust",
+            "host_account_trusted",
+            "--command",
+            &slow_script.display().to_string(),
+            "--timeout-secs",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(init_slow.status.success());
+    let run_slow = alan_cmd(&home, &data, tmp.path())
+        .args(["workflow", "run", "slow-eval", "--json"])
+        .output()
+        .unwrap();
+    assert!(!run_slow.status.success());
+    let slow_json: serde_json::Value = serde_json::from_slice(&run_slow.stdout).unwrap();
+    assert_eq!(slow_json["entry"]["exit_code"], 124);
+    assert_eq!(slow_json["entry"]["status"], "timed_out");
+}

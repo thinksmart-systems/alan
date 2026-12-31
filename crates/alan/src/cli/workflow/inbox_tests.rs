@@ -66,7 +66,9 @@ printf '{{"type":"turn_finished","status":"completed","answer":"Checked repo; le
             action: WorkflowAction::Init {
                 id: "proj-ok".to_string(),
                 schedule: "every 1h".to_string(),
-                prompt: "Check project".to_string(),
+                prompt: Some("Check project".to_string()),
+                command: None,
+                command_args: vec![],
                 model_profile: None,
                 project_key: Some(binding.project_key.clone()),
                 mounts: vec![],
@@ -130,6 +132,7 @@ exit 2
         id: "proj-fail".to_string(),
         schedule: "every 1h".to_string(),
         prompt: "Failing check".to_string(),
+        command: None,
         model_profile: None,
         project_key: Some(binding.project_key.clone()),
         mounts: vec![],

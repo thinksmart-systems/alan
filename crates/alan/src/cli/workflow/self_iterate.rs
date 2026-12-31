@@ -117,6 +117,7 @@ pub fn build_self_iterate_manifest(args: &InitSelfIterateArgs) -> Result<Workflo
         id: args.id.clone(),
         schedule: args.schedule.trim().to_string(),
         prompt,
+        command: None,
         model_profile: normalize_model_profile(args.model_profile.clone()),
         project_key: None,
         mounts: args.mounts.clone(),
