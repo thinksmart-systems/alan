@@ -294,3 +294,97 @@ fn http_failure_retains_only_status_and_numeric_retry_hint() {
         assert!(!format!("{err:#?}").contains("private-body"));
     }
 }
+
+#[cfg(feature = "provider-openai")]
+#[tokio::test]
+async fn chatgpt_auth_failure_classification_separates_transient_refresh_from_permanent_lockout() {
+    use alan_auth::{ChatgptAuthError, ChatgptTransientRefreshKind};
+
+    // Permanent auth / grant rejections must classify as authentication (1h lockout).
+    for permanent in [
+        ChatgptAuthError::NotLoggedIn,
+        ChatgptAuthError::MissingAccountIdentity,
+        ChatgptAuthError::TokenExpired,
+        ChatgptAuthError::WorkspaceMismatch {
+            expected: "acct-a".into(),
+            actual: Some("acct-b".into()),
+        },
+        ChatgptAuthError::RefreshFailed(
+            "ChatGPT rejected this session (invalid_grant). Sign in again with `alan connection login <profile-id>`.".into(),
+        ),
+        ChatgptAuthError::UnauthorizedAfterRefresh("HTTP 401".into()),
+        ChatgptAuthError::LoginFailed("denied".into()),
+    ] {
+        let err = anyhow::Error::new(permanent);
+        let reason = safe_failure_reason(&err);
+        assert_eq!(reason, "stream_error:authentication");
+        assert_eq!(
+            crate::ProviderFailureKind::from_safe_failure_reason(reason),
+            Some(crate::ProviderFailureKind::AuthFailed)
+        );
+    }
+
+    // Transient refresh failures must NOT trigger 1h AuthFailed lockout.
+    for (kind, expected_reason, expected_kind) in [
+        (
+            ChatgptTransientRefreshKind::Timeout,
+            "stream_error:timeout",
+            crate::ProviderFailureKind::TimedOut,
+        ),
+        (
+            ChatgptTransientRefreshKind::Connect,
+            "stream_error:connect",
+            crate::ProviderFailureKind::UpstreamUnavailable,
+        ),
+        (
+            ChatgptTransientRefreshKind::Body,
+            "stream_error:body",
+            crate::ProviderFailureKind::MidStreamError,
+        ),
+        (
+            ChatgptTransientRefreshKind::RateLimited,
+            "stream_error:rate_limit",
+            crate::ProviderFailureKind::RateLimited,
+        ),
+        (
+            ChatgptTransientRefreshKind::Unavailable,
+            "stream_error:unavailable",
+            crate::ProviderFailureKind::UpstreamUnavailable,
+        ),
+    ] {
+        let err = anyhow::Error::new(ChatgptAuthError::RefreshTransient {
+            kind,
+            message: "transient".into(),
+        });
+        let reason = safe_failure_reason(&err);
+        assert_eq!(reason, expected_reason);
+        assert_eq!(
+            crate::ProviderFailureKind::from_safe_failure_reason(reason),
+            Some(expected_kind)
+        );
+        assert_ne!(expected_kind, crate::ProviderFailureKind::AuthFailed);
+    }
+
+    // `#[error(transparent)]` reqwest::Error wrapped in ChatgptAuthError::Http must retain
+    // its typed transport category instead of falling through to auth or unknown.
+    let decode_err = reqwest::Response::from(
+        axum::http::Response::builder()
+            .status(200)
+            .body("not-json")
+            .unwrap(),
+    )
+    .json::<serde_json::Value>()
+    .await
+    .unwrap_err();
+    let wrapped_http = anyhow::Error::new(ChatgptAuthError::Http(decode_err));
+    assert_eq!(safe_failure_reason(&wrapped_http), "stream_error:body");
+
+    let wrapped_timeout_io = anyhow::Error::new(ChatgptAuthError::Io(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "timed out",
+    )));
+    assert_eq!(
+        safe_failure_reason(&wrapped_timeout_io),
+        "stream_error:timeout"
+    );
+}

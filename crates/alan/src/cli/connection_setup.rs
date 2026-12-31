@@ -161,6 +161,22 @@ pub(crate) fn fresh_login_profile_id(connections: &ConnectionsFile, prefix: &str
         .unwrap_or_else(|| format!("{prefix}-main"))
 }
 
+/// Best-effort clear of any persisted runtime cooldown for `profile_id` after a
+/// successful login or credential update. Never fails login when `cooldowns.json`
+/// is absent or cannot be updated.
+pub(crate) fn clear_profile_cooldown_best_effort(
+    bindings: &ConnectionStoreBindings,
+    profile_id: &str,
+) {
+    if let Err(error) = bindings.clear_runtime_cooldowns(&[profile_id.to_string()]) {
+        tracing::warn!(
+            profile = %profile_id,
+            %error,
+            "failed to clear persisted cooldown after login"
+        );
+    }
+}
+
 /// Persist a preset login through the Connection Service and Host credential store.
 pub(crate) async fn save_preset_login(
     login: ApiKeyLoginPreset,
@@ -168,7 +184,8 @@ pub(crate) async fn save_preset_login(
     allow_overwrite: bool,
     api_key: &str,
 ) -> Result<(String, Option<String>)> {
-    let (shell, connections) = connection_metadata().await?;
+    let bindings = SystemStorePaths::detect()?.connection_bindings()?;
+    let (shell, connections) = connection_metadata_at(&bindings).await?;
     let preset = login.preset;
     let profile_id = match requested_profile {
         Some(id) => super::connection::validated_profile_id(id)?,
@@ -202,6 +219,7 @@ pub(crate) async fn save_preset_login(
         true,
     )
     .await?;
+    clear_profile_cooldown_best_effort(&bindings, &profile_id);
     Ok((profile_id, model))
 }
 
@@ -239,8 +257,9 @@ pub(crate) async fn atomic_upsert_profile(
     overrides: BTreeMap<String, String>,
     set_default: bool,
 ) -> Result<Option<String>> {
-    persist_profile(
-        connection_metadata().await?,
+    let bindings = SystemStorePaths::detect()?.connection_bindings()?;
+    let model = persist_profile(
+        connection_metadata_at(&bindings).await?,
         profile_id,
         provider,
         credential_id,
@@ -248,7 +267,9 @@ pub(crate) async fn atomic_upsert_profile(
         overrides,
         set_default,
     )
-    .await
+    .await?;
+    clear_profile_cooldown_best_effort(&bindings, profile_id);
+    Ok(model)
 }
 
 async fn connection_metadata() -> Result<(Shell, ConnectionsFile)> {

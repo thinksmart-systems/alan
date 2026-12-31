@@ -6,8 +6,8 @@ use super::connection::{
     validated_profile_id,
 };
 use super::connection_setup::{
-    ApiKeyLoginPreset, connection_metadata_at, env_key, fresh_login_profile_id, persist_profile,
-    save_preset_login, secret_login_credential_id,
+    ApiKeyLoginPreset, clear_profile_cooldown_best_effort, connection_metadata_at, env_key,
+    fresh_login_profile_id, persist_profile, save_preset_login, secret_login_credential_id,
 };
 use super::login::{login_oauth_credential_id, prompt_line, prompt_yes_no};
 use alan_agent_engine::LlmProvider;
@@ -207,7 +207,10 @@ impl OpenCodeLogin {
         )
         .await;
         match result {
-            Ok(model) => Ok((self.profile, model)),
+            Ok(model) => {
+                clear_profile_cooldown_best_effort(&self.bindings, &self.profile);
+                Ok((self.profile, model))
+            }
             Err(error) => {
                 // A write may report an error after the account reached disk.
                 if let Ok(Some(connections)) = self
@@ -470,6 +473,7 @@ async fn save_typesafe_at(
         false,
     )
     .await?;
+    clear_profile_cooldown_best_effort(&store.bindings, &profile);
 
     let message = apply_typesafe_system1_action(store, &profile, action)?;
     Ok((profile, message))

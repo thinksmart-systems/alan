@@ -772,3 +772,189 @@ async fn close_ephemeral_during_inflight_discovery_does_not_recreate_temporary_s
         "detached background discovery must not recreate closed temporary store"
     );
 }
+
+#[derive(Debug, Default)]
+struct PassiveAwareCatalogFactory {
+    passive_calls: Arc<AtomicUsize>,
+    active_calls: Arc<AtomicUsize>,
+    passive_gate: Option<Arc<tokio::sync::Semaphore>>,
+    passive_started: Arc<tokio::sync::Notify>,
+}
+
+impl LlmClientFactory for PassiveAwareCatalogFactory {
+    fn create(
+        &self,
+        _base: &Config,
+        _selected: Option<&str>,
+        _connections: &ConnectionsFile,
+    ) -> Result<LlmClient> {
+        Ok(LlmClient::new(PassiveAwareCatalogClient {
+            passive_calls: self.passive_calls.clone(),
+            active_calls: self.active_calls.clone(),
+            passive_gate: self.passive_gate.clone(),
+            passive_started: self.passive_started.clone(),
+            mock: MockLlmProvider::new(),
+        }))
+    }
+}
+
+struct PassiveAwareCatalogClient {
+    passive_calls: Arc<AtomicUsize>,
+    active_calls: Arc<AtomicUsize>,
+    passive_gate: Option<Arc<tokio::sync::Semaphore>>,
+    passive_started: Arc<tokio::sync::Notify>,
+    mock: MockLlmProvider,
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for PassiveAwareCatalogClient {
+    fn account_identity(&self) -> Option<&str> {
+        Some("acct-passive")
+    }
+
+    async fn passive_model_catalog(&self) -> Result<Option<Vec<ProviderModel>>> {
+        self.passive_calls.fetch_add(1, Ordering::SeqCst);
+        self.passive_started.notify_waiters();
+        if let Some(gate) = &self.passive_gate {
+            gate.acquire().await.unwrap().forget();
+        }
+        anyhow::bail!("expired token skipped during passive startup discovery")
+    }
+
+    async fn model_catalog(&self) -> Result<Option<Vec<ProviderModel>>> {
+        self.active_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(Some(vec![
+            sample_model("gpt-5.3-codex"),
+            sample_model("gpt-5.5-live"),
+        ]))
+    }
+
+    async fn generate(&mut self, request: GenerationRequest) -> Result<GenerationResponse> {
+        self.mock.generate(request).await
+    }
+
+    async fn chat(&mut self, system: Option<&str>, user: &str) -> Result<String> {
+        self.mock.chat(system, user).await
+    }
+
+    async fn generate_stream(
+        &mut self,
+        request: GenerationRequest,
+    ) -> Result<tokio::sync::mpsc::Receiver<StreamChunk>> {
+        self.mock.generate_stream(request).await
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "chatgpt"
+    }
+}
+
+#[tokio::test]
+async fn boot_catalog_discovery_uses_passive_mode_and_explicit_retry_uses_active_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn_path = dir.path().join("connections.toml");
+    write_two_profile_connections(&conn_path);
+
+    let factory = Arc::new(PassiveAwareCatalogFactory::default());
+    let service = ConnectionService::open(&ConnectionStoreBindings {
+        metadata_path: conn_path,
+    })
+    .unwrap();
+    service
+        .attach_callable_registry(
+            Arc::new(alan_llmfs::LlmFs::new()),
+            factory.clone(),
+            Config::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    service.wait_for_catalog_discovery().await;
+
+    // Startup background discovery for both profiles must stay passive (zero active calls).
+    assert_eq!(factory.passive_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(factory.active_calls.load(Ordering::SeqCst), 0);
+
+    // Explicit model selection on chatgpt-main retries live discovery in active mode.
+    let authority = ProcessConnection {
+        service: service.clone(),
+        profile: "chatgpt-main".into(),
+        namespace: alan_kernel::LiveNamespace::new(alan_kernel::Namespace::new()),
+        role_mounts: None,
+        evaluator: None,
+        guardian_profile: None,
+        smart_evaluator_profile: None,
+        allow_profile_switch: false,
+        selected_profile: std::sync::Mutex::new(None),
+    };
+    let captured = authority.capture(Some("gpt-5.5-live")).await.unwrap();
+    assert_eq!(captured.identity.model, "gpt-5.5-live");
+    assert_eq!(factory.active_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn explicit_selection_during_pending_passive_discovery_retries_active_when_passive_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn_path = dir.path().join("connections.toml");
+    write_two_profile_connections(&conn_path);
+
+    let passive_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let factory = Arc::new(PassiveAwareCatalogFactory {
+        passive_gate: Some(passive_gate.clone()),
+        ..Default::default()
+    });
+    let service = ConnectionService::open(&ConnectionStoreBindings {
+        metadata_path: conn_path,
+    })
+    .unwrap();
+    let started = factory.passive_started.notified();
+    tokio::pin!(started);
+    started.as_mut().enable();
+    service
+        .attach_callable_registry(
+            Arc::new(alan_llmfs::LlmFs::new()),
+            factory.clone(),
+            Config::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), started)
+        .await
+        .unwrap();
+
+    // Launch two concurrent explicit model selections while passive startup discovery is still
+    // pending. Neither should fail on the first attempt once passive discovery fails, and active
+    // discovery should run once rather than duplicating.
+    let make_authority = || ProcessConnection {
+        service: service.clone(),
+        profile: "chatgpt-main".into(),
+        namespace: alan_kernel::LiveNamespace::new(alan_kernel::Namespace::new()),
+        role_mounts: None,
+        evaluator: None,
+        guardian_profile: None,
+        smart_evaluator_profile: None,
+        allow_profile_switch: false,
+        selected_profile: std::sync::Mutex::new(None),
+    };
+    let auth_a = make_authority();
+    let auth_b = make_authority();
+    let task_a = tokio::spawn(async move { auth_a.capture(Some("gpt-5.5-live")).await });
+    let task_b = tokio::spawn(async move { auth_b.capture(Some("gpt-5.5-live")).await });
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!task_a.is_finished() && !task_b.is_finished());
+    assert_eq!(factory.active_calls.load(Ordering::SeqCst), 0);
+
+    // Let passive discovery finish and fail; both in-flight explicit selections must escalate to
+    // active discovery and succeed on this same call.
+    passive_gate.add_permits(2);
+    let (res_a, res_b) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(task_a, task_b)
+    })
+    .await
+    .unwrap();
+    assert_eq!(res_a.unwrap().unwrap().identity.model, "gpt-5.5-live");
+    assert_eq!(res_b.unwrap().unwrap().identity.model, "gpt-5.5-live");
+    assert_eq!(factory.active_calls.load(Ordering::SeqCst), 1);
+}

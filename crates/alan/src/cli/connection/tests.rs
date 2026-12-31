@@ -186,3 +186,108 @@ auth_mode = "bearer_api_key"
         );
     }
 }
+
+#[tokio::test]
+async fn connection_login_native_ready_and_best_effort_clear_remove_stale_cooldowns() {
+    let temp = tempfile::tempdir().unwrap();
+    let bindings =
+        alan_service_manager::ConnectionStoreBindings::new(temp.path().join("connections.toml"))
+            .unwrap();
+    let mut connections = ConnectionsFile::default();
+    let now = Utc::now();
+    connections.credentials.insert(
+        "chatgpt".into(),
+        ConnectionCredential {
+            kind: CredentialKind::ManagedOauth,
+            provider_family: LlmProvider::Chatgpt,
+            label: "ChatGPT".into(),
+            backend: default_credential_backend(CredentialKind::ManagedOauth).into(),
+        },
+    );
+    connections.profiles.insert(
+        "chatgpt-main".into(),
+        ConnectionProfile {
+            provider: LlmProvider::Chatgpt,
+            label: Some("ChatGPT".into()),
+            credential_id: Some("chatgpt".into()),
+            created_at: now,
+            updated_at: now,
+            source: "managed".into(),
+            settings: normalize_profile_settings(LlmProvider::Chatgpt, &BTreeMap::new()),
+        },
+    );
+    connections.save_to_path(&bindings.metadata_path).unwrap();
+
+    // Seed a stale persisted cooldown as written by a prior 1h auth_failed lockout.
+    let runtime_dir = bindings.directory().unwrap().join("runtime");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    let cooldowns_path = runtime_dir.join("cooldowns.json");
+    let until = Utc::now().timestamp() + 3600;
+    std::fs::write(
+        &cooldowns_path,
+        serde_json::to_vec(&serde_json::json!({
+            "chatgpt-main": {
+                "kind": "auth_failed",
+                "until_unix": until,
+                "reason": "stream_error:authentication"
+            },
+            "other-profile": {
+                "kind": "rate_limited",
+                "until_unix": until,
+                "reason": "stream_error:rate_limit"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Exercise the exact /mnt/connections native login handshake used by run_connection_login.
+    let shell = crate::cli::connection_setup::open_connection_shell(&bindings).unwrap();
+    let request_id = "cli-login-test";
+    shell
+        .write(
+            "/mnt/connections/ctl",
+            &serde_json::to_vec(&serde_json::json!({
+                "op": "request_native",
+                "request": {
+                    "id": request_id,
+                    "profile_id": "chatgpt-main",
+                    "action": "browser_login"
+                }
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    respond_native(
+        &shell,
+        request_id,
+        Some("host-managed-auth:chatgpt".into()),
+        "ready",
+    )
+    .await
+    .unwrap();
+
+    let after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cooldowns_path).unwrap()).unwrap();
+    assert!(after.get("chatgpt-main").is_none(), "{after}");
+    assert!(after.get("other-profile").is_some(), "{after}");
+
+    // Best-effort clear helper succeeds silently when cooldowns.json is absent.
+    let empty_temp = tempfile::tempdir().unwrap();
+    let empty_bindings = alan_service_manager::ConnectionStoreBindings::new(
+        empty_temp.path().join("connections.toml"),
+    )
+    .unwrap();
+    crate::cli::connection_setup::clear_profile_cooldown_best_effort(
+        &empty_bindings,
+        "chatgpt-main",
+    );
+    assert!(
+        !empty_bindings
+            .directory()
+            .unwrap()
+            .join("runtime/cooldowns.json")
+            .exists()
+    );
+}

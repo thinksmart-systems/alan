@@ -439,3 +439,113 @@ async fn refresh_rejections_explain_recovery_without_leaking_or_replacing_creden
         assert!(manager.stored_chatgpt().unwrap() == before);
     }
 }
+
+#[tokio::test]
+async fn refresh_distinguishes_transient_http_errors_from_permanent_grant_rejection() {
+    use crate::test_http::{listener, read_request, send_json};
+
+    for (status, body, expected_transient_kind, expected_kind) in [
+        (
+            "400 Bad Request",
+            json!({"error": "invalid_grant"}),
+            None,
+            Some(ChatgptAuthErrorKind::RefreshFailed),
+        ),
+        (
+            "401 Unauthorized",
+            json!({"error": "unauthorized"}),
+            None,
+            Some(ChatgptAuthErrorKind::RefreshFailed),
+        ),
+        (
+            "403 Forbidden",
+            json!({"error": "forbidden"}),
+            None,
+            Some(ChatgptAuthErrorKind::RefreshFailed),
+        ),
+        (
+            "408 Request Timeout",
+            json!({"error": "timeout"}),
+            Some(ChatgptTransientRefreshKind::Timeout),
+            Some(ChatgptAuthErrorKind::RefreshTransient),
+        ),
+        (
+            "429 Too Many Requests",
+            json!({"error": "rate_limit"}),
+            Some(ChatgptTransientRefreshKind::RateLimited),
+            Some(ChatgptAuthErrorKind::RefreshTransient),
+        ),
+        (
+            "503 Service Unavailable",
+            json!({"error": "upstream_down"}),
+            Some(ChatgptTransientRefreshKind::Unavailable),
+            Some(ChatgptAuthErrorKind::RefreshTransient),
+        ),
+    ] {
+        let (issuer, socket) = listener().await;
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = socket.accept().await.unwrap();
+            read_request(&mut stream).await;
+            send_json(&mut stream, status, body).await;
+        });
+        let temp = TempDir::new().unwrap();
+        let manager = manager_for(&temp, &issuer);
+        seed(&manager, access_token(1, "expired"));
+        let err = manager.request_auth().await.unwrap_err();
+        server.await.unwrap();
+        assert_eq!(err.kind(), expected_kind, "{status}: {err}");
+        let actual_transient = match &err {
+            ChatgptAuthError::RefreshTransient { kind, .. } => Some(*kind),
+            _ => None,
+        };
+        assert_eq!(actual_transient, expected_transient_kind, "{status}: {err}");
+    }
+}
+
+#[test]
+fn cached_request_auth_returns_only_non_expiring_tokens_without_refreshing() {
+    let temp = TempDir::new().unwrap();
+    let manager = manager_for(&temp, "http://127.0.0.1:1");
+
+    assert!(
+        manager
+            .cached_request_auth_for_account(None)
+            .unwrap()
+            .is_none()
+    );
+
+    // Expired or inside the 5-minute refresh window -> None (no refresh triggered).
+    seed(&manager, access_token(1, "expired"));
+    assert!(
+        manager
+            .cached_request_auth_for_account(Some("acct-test"))
+            .unwrap()
+            .is_none()
+    );
+    seed(
+        &manager,
+        access_token(Utc::now().timestamp() + 60, "near-expiry"),
+    );
+    assert!(
+        manager
+            .cached_request_auth_for_account(Some("acct-test"))
+            .unwrap()
+            .is_none()
+    );
+
+    // Fresh token outside the refresh window -> returned directly.
+    let fresh = access_token(far_future(), "fresh");
+    seed(&manager, fresh.clone());
+    let cached = manager
+        .cached_request_auth_for_account(Some("acct-test"))
+        .unwrap()
+        .expect("fresh token should be returned without refresh");
+    assert_eq!(cached.access_token, fresh);
+    assert_eq!(cached.account_id, "acct-test");
+
+    // Bound account mismatch still fails closed.
+    assert!(matches!(
+        manager.cached_request_auth_for_account(Some("acct-other")),
+        Err(ChatgptAuthError::WorkspaceMismatch { .. })
+    ));
+}

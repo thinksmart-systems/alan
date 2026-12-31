@@ -6,7 +6,7 @@
 ))]
 use crate::StreamChunk;
 #[cfg(feature = "provider-openai")]
-use alan_auth::{ChatgptAuthError, ChatgptAuthErrorKind};
+use alan_auth::{ChatgptAuthError, ChatgptTransientRefreshKind};
 #[cfg(any(
     feature = "provider-openai",
     feature = "provider-vertex",
@@ -80,34 +80,60 @@ pub fn safe_failure_reason(error: &anyhow::Error) -> &'static str {
         }
         #[cfg(feature = "provider-openai")]
         if let Some(auth) = source.downcast_ref::<ChatgptAuthError>() {
-            match auth.kind() {
-                Some(
-                    ChatgptAuthErrorKind::NotLoggedIn
-                    | ChatgptAuthErrorKind::TokenExpired
-                    | ChatgptAuthErrorKind::UnauthorizedAfterRefresh,
-                ) => return "stream_error:authentication",
-                Some(_) => return "stream_error:authentication",
-                None => {}
-            }
+            return chatgpt_auth_failure_reason(auth);
         }
-        if let Some(http) = source.downcast_ref::<reqwest::Error>() {
-            if http.is_timeout() {
-                return "stream_error:timeout";
-            }
-            if http.is_connect() {
-                return "stream_error:connect";
-            }
-            // Reqwest reports response-byte transport failures (including a
-            // truncated Content-Length) as Decode, distinct from request Body.
-            if http.is_body() || http.is_decode() {
-                return "stream_error:body";
-            }
-            if let Some(status) = http.status() {
-                return http_failure_reason(status.as_u16());
-            }
+        if let Some(http) = source.downcast_ref::<reqwest::Error>()
+            && let Some(reason) = reqwest_failure_reason(http)
+        {
+            return reason;
         }
     }
     "stream_error:unknown"
+}
+
+fn reqwest_failure_reason(http: &reqwest::Error) -> Option<&'static str> {
+    if http.is_timeout() {
+        return Some("stream_error:timeout");
+    }
+    if http.is_connect() {
+        return Some("stream_error:connect");
+    }
+    // Reqwest reports response-byte transport failures (including a
+    // truncated Content-Length) as Decode, distinct from request Body.
+    if http.is_body() || http.is_decode() {
+        return Some("stream_error:body");
+    }
+    http.status()
+        .map(|status| http_failure_reason(status.as_u16()))
+}
+
+#[cfg(feature = "provider-openai")]
+fn chatgpt_auth_failure_reason(auth: &ChatgptAuthError) -> &'static str {
+    match auth {
+        ChatgptAuthError::NotLoggedIn
+        | ChatgptAuthError::MissingAccountIdentity
+        | ChatgptAuthError::WorkspaceMismatch { .. }
+        | ChatgptAuthError::TokenExpired
+        | ChatgptAuthError::RefreshFailed(_)
+        | ChatgptAuthError::UnauthorizedAfterRefresh(_)
+        | ChatgptAuthError::LoginFailed(_) => "stream_error:authentication",
+        ChatgptAuthError::RefreshTransient { kind, .. } => match kind {
+            ChatgptTransientRefreshKind::Timeout => "stream_error:timeout",
+            ChatgptTransientRefreshKind::Connect => "stream_error:connect",
+            ChatgptTransientRefreshKind::Body => "stream_error:body",
+            ChatgptTransientRefreshKind::RateLimited => "stream_error:rate_limit",
+            ChatgptTransientRefreshKind::Unavailable => "stream_error:unavailable",
+        },
+        ChatgptAuthError::Http(http) => {
+            reqwest_failure_reason(http).unwrap_or("stream_error:unavailable")
+        }
+        ChatgptAuthError::Json(_) => "stream_error:parse",
+        ChatgptAuthError::Io(io_err) if io_err.kind() == std::io::ErrorKind::TimedOut => {
+            "stream_error:timeout"
+        }
+        ChatgptAuthError::Io(_) => "stream_error:unavailable",
+        ChatgptAuthError::Url(_) => "stream_error:bad_request",
+    }
 }
 
 fn http_failure_reason(status: u16) -> &'static str {

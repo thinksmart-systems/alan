@@ -106,6 +106,11 @@ impl LlmClient {
         self.provider.model_catalog().await
     }
 
+    /// Read provider-owned model metadata passively without triggering OAuth token refresh.
+    pub async fn passive_model_catalog(&self) -> Result<Option<Vec<alan_llm::ProviderModel>>> {
+        self.provider.passive_model_catalog().await
+    }
+
     /// Create a new LLM client from any provider implementing `LlmProvider`.
     pub fn new<P>(provider: P) -> Self
     where

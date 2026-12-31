@@ -174,3 +174,116 @@ async fn stalled_refresh_times_out_and_releases_the_store_lock() {
         "old-refresh"
     );
 }
+
+#[tokio::test]
+async fn caller_cancellation_mid_refresh_persists_rotated_token_and_deduplicates_followers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncReadExt;
+
+    let temp = TempDir::new().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = ChatgptAuthConfig {
+        storage_path: temp.path().join("auth.json"),
+        issuer: format!("http://{}", listener.local_addr().unwrap()),
+        resource: "https://api.openai.com/v1".to_string(),
+        agent_name_hint: "Alan".to_string(),
+        browser_callback_port: 1455,
+    };
+    let make_manager = || {
+        let mut manager = ChatgptAuthManager::new(config.clone()).unwrap();
+        std::sync::Arc::get_mut(&mut manager.inner).unwrap().client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        manager
+    };
+    let cancelled_caller = make_manager();
+    let follower = make_manager();
+    let later_caller = make_manager();
+    cancelled_caller
+        .import_token_bundle(ImportedChatgptTokenBundle {
+            id_token: build_jwt(
+                json!({"https://api.openai.com/auth": {"chatgpt_account_id": "acct-test"}}),
+            ),
+            access_token: build_jwt(json!({"exp": 1})),
+            refresh_token: "single-use-refresh-1".into(),
+            client_id: "oaiapp_test".into(),
+            scopes: vec!["chatgpt.tokens.use.direct".into()],
+        })
+        .unwrap();
+
+    let requests = Arc::new(AtomicUsize::new(0));
+    let requests_server = requests.clone();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let rotated_access = build_jwt(json!({"exp": 4_102_444_800_i64, "token": "after-cancel"}));
+    let response_body = json!({
+        "access_token": rotated_access,
+        "refresh_token": "single-use-refresh-2",
+    })
+    .to_string();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        requests_server.fetch_add(1, Ordering::SeqCst);
+        let mut buf = [0; 2048];
+        let _ = stream.read(&mut buf).await.unwrap();
+        started_tx.send(()).unwrap();
+        release_rx.await.unwrap();
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response_body.len(),
+                    response_body
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    });
+
+    // Caller 1 starts the refresh, reaches the token endpoint, and is cancelled by an outer
+    // timeout (simulating catalog discovery timeout or `tokio::select!` abort).
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let cancelled = tokio::spawn(async move {
+        tokio::select! {
+            _ = cancel_rx => Err("cancelled"),
+            res = cancelled_caller.request_auth() => Ok(res),
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), started_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    cancel_tx.send(()).unwrap();
+    assert!(matches!(cancelled.await.unwrap(), Err("cancelled")));
+
+    // Caller 2 joins the same in-flight detached refresh without sending a second POST.
+    let follower_task = tokio::spawn(async move { follower.request_auth().await });
+    tokio::task::yield_now().await;
+    release_tx.send(()).unwrap();
+
+    let follower_auth = tokio::time::timeout(Duration::from_secs(3), follower_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    server.await.unwrap();
+
+    assert_eq!(follower_auth.access_token, rotated_access);
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+    let stored = AuthStorage::new(config.storage_path)
+        .unwrap()
+        .default_chatgpt_auth()
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.tokens.refresh_token, "single-use-refresh-2");
+    assert_eq!(stored.tokens.access_token, rotated_access);
+
+    // Subsequent requests use the persisted fresh token without hitting the OAuth endpoint.
+    let reused = later_caller.request_auth().await.unwrap();
+    assert_eq!(reused.access_token, rotated_access);
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+}

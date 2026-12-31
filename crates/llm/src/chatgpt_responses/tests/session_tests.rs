@@ -377,3 +377,261 @@ async fn concurrent_requests_share_one_refresh() {
         );
     }
 }
+
+#[tokio::test]
+async fn select_cancel_mid_generate_stream_refresh_still_persists_rotated_token() {
+    use axum::routing::get;
+
+    let temp = TempDir::new().unwrap();
+    let path = seed_chatgpt_auth(
+        temp.path().join("auth.json"),
+        token_expiring_in(-60),
+        "single-use-1",
+    );
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+    let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+    let refreshes_clone = refreshes.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new()
+        .route(
+            "/api/accounts/oauth/token",
+            post(move || {
+                let refreshes = refreshes_clone.clone();
+                let started_tx = started_tx.clone();
+                let release_rx = release_rx.clone();
+                async move {
+                    let count = refreshes.fetch_add(1, Ordering::SeqCst) + 1;
+                    if let Some(tx) = started_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release_rx.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                    Json(serde_json::json!({
+                        "id_token": build_jwt(serde_json::json!({
+                            "https://api.openai.com/auth": {"chatgpt_account_id": "acct_123"}
+                        })),
+                        "access_token": refreshed_token(count),
+                        "refresh_token": format!("rotated-after-select-cancel-{count}"),
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/responses",
+            post(|| async {
+                let event = serde_json::json!({
+                    "type": "response.completed",
+                    "sequence_number": 0,
+                    "response": completed("ok-after-cancel")
+                });
+                (
+                    StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    format!("data: {event}\n\n"),
+                )
+            }),
+        )
+        .route(
+            "/models",
+            get(|| async { Json(serde_json::json!({"models": []})) }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut client = test_client(&url, path.clone());
+    let (abort_tx, abort_rx) = tokio::sync::oneshot::channel::<()>();
+    let stream_task = tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            _ = abort_rx => Err("aborted"),
+            res = client.generate_stream(user("hello")) => Ok(res),
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), started_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    abort_tx.send(()).unwrap();
+    assert!(matches!(stream_task.await.unwrap(), Err("aborted")));
+
+    release_tx.send(()).unwrap();
+    // Wait until the detached refresh persists the rotated token to disk.
+    let persisted = tokio::time::timeout(Duration::from_secs(2), async {
+        let storage = AuthStorage::new(path.clone()).unwrap();
+        loop {
+            if let Some(auth) = storage.default_chatgpt_auth().unwrap()
+                && auth.tokens.refresh_token == "rotated-after-select-cancel-1"
+            {
+                return auth;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("detached refresh must persist rotated token after tokio::select! cancel");
+    assert_eq!(persisted.tokens.access_token, refreshed_token(1));
+    assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+
+    // Next turn succeeds using the persisted token with zero additional OAuth refreshes.
+    let mut next_client = test_client(&url, path);
+    let mut rx = next_client
+        .generate_stream(user("follow-up"))
+        .await
+        .unwrap();
+    while rx.recv().await.is_some() {}
+    assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn passive_model_catalog_skips_oauth_refresh_on_expired_or_401_and_uses_valid_token() {
+    use axum::routing::get;
+
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let model_hits = Arc::new(AtomicUsize::new(0));
+    let reject_models = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let refreshes_clone = refreshes.clone();
+    let model_hits_clone = model_hits.clone();
+    let reject_models_clone = reject_models.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new()
+        .route(
+            "/api/accounts/oauth/token",
+            post(move || {
+                let refreshes = refreshes_clone.clone();
+                async move {
+                    let count = refreshes.fetch_add(1, Ordering::SeqCst) + 1;
+                    Json(serde_json::json!({
+                        "id_token": build_jwt(serde_json::json!({
+                            "https://api.openai.com/auth": {"chatgpt_account_id": "acct_123"}
+                        })),
+                        "access_token": refreshed_token(count),
+                        "refresh_token": format!("rotated-{count}"),
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/models",
+            get(move || {
+                let hits = model_hits_clone.clone();
+                let reject = reject_models_clone.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    if reject.load(Ordering::SeqCst) {
+                        return (StatusCode::UNAUTHORIZED, "expired").into_response();
+                    }
+                    Json(serde_json::json!({
+                        "models": [{"slug": "gpt-5.4", "visibility": "list", "priority": 1}]
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    // 1. Expired token: passive discovery must NOT hit /oauth/token or /models.
+    let temp = TempDir::new().unwrap();
+    let path = seed_chatgpt_auth(
+        temp.path().join("auth.json"),
+        token_expiring_in(-60),
+        "untouched-refresh",
+    );
+    let client = test_client(&url, path.clone());
+    let err = client.passive_model_catalog().await.unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<ChatgptAuthError>(),
+        Some(ChatgptAuthError::TokenExpired)
+    ));
+    assert_eq!(refreshes.load(Ordering::SeqCst), 0);
+    assert_eq!(model_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        AuthStorage::new(path.clone())
+            .unwrap()
+            .default_chatgpt_auth()
+            .unwrap()
+            .unwrap()
+            .tokens
+            .refresh_token,
+        "untouched-refresh"
+    );
+
+    // 2. Explicit model_catalog() DOES refresh and return live models.
+    let explicit = client.model_catalog().await.unwrap().unwrap();
+    assert_eq!(explicit[0].slug, "gpt-5.4");
+    assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+    assert_eq!(model_hits.load(Ordering::SeqCst), 1);
+
+    // 3. Valid cached token: passive discovery succeeds without refreshing.
+    let passive = client.passive_model_catalog().await.unwrap().unwrap();
+    assert_eq!(passive[0].slug, "gpt-5.4");
+    assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+    assert_eq!(model_hits.load(Ordering::SeqCst), 2);
+
+    // 4. Valid cached token receiving 401: passive discovery fails without refreshing.
+    reject_models.store(true, Ordering::SeqCst);
+    assert!(client.passive_model_catalog().await.is_err());
+    assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+    assert_eq!(model_hits.load(Ordering::SeqCst), 3);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn unauthorized_followed_by_transient_refresh_503_does_not_classify_as_auth_failed() {
+    for (token_status, token_body, expected_reason, expected_kind) in [
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({"error": "upstream_unavailable"}),
+            "stream_error:unavailable",
+            crate::ProviderFailureKind::UpstreamUnavailable,
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"error": "invalid_grant"}),
+            "stream_error:authentication",
+            crate::ProviderFailureKind::AuthFailed,
+        ),
+    ] {
+        let temp = TempDir::new().unwrap();
+        let path = seed_chatgpt_auth(
+            temp.path().join("auth.json"),
+            token_expiring_in(3600),
+            "refresh-token",
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route(
+                "/api/accounts/oauth/token",
+                post(move || {
+                    let body = token_body.clone();
+                    async move { (token_status, Json(body)) }
+                }),
+            )
+            .route(
+                "/responses",
+                post(|| async { (StatusCode::UNAUTHORIZED, "stale access token") }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let err = plain_request(&test_client(&url, path)).await.unwrap_err();
+        let reason = crate::safe_failure_reason(&err);
+        assert_eq!(reason, expected_reason, "{token_status}: {err:#}");
+        assert_eq!(
+            crate::ProviderFailureKind::from_safe_failure_reason(reason),
+            Some(expected_kind)
+        );
+        if expected_kind == crate::ProviderFailureKind::AuthFailed {
+            assert!(format!("{err:#}").contains("alan connection login"));
+        }
+        server.abort();
+    }
+}

@@ -446,6 +446,20 @@ impl AuthStorage {
         Ok(lock)
     }
 
+    fn refresh_lock_name(provider: &'static str, id: &str) -> String {
+        format!("{provider}.{}.refresh.lock", credential_file_key(id))
+    }
+
+    pub(crate) fn refresh_lock_path(
+        &self,
+        provider: &'static str,
+        id: &str,
+    ) -> io::Result<PathBuf> {
+        Ok(self
+            .resolve_root_dir()?
+            .join(Self::refresh_lock_name(provider, id)))
+    }
+
     // Installation migration takes the global lock exclusively. Refreshes share it
     // and serialize only requests for the same provider and credential.
     pub(crate) async fn lock_refresh(
@@ -457,7 +471,7 @@ impl AuthStorage {
         use tokio::sync::Mutex as AsyncMutex;
         static IN_FLIGHT: LazyLock<Mutex<BTreeMap<PathBuf, Weak<AsyncMutex<()>>>>> =
             LazyLock::new(Mutex::default);
-        let name = format!("{provider}.{}.refresh.lock", credential_file_key(id));
+        let name = Self::refresh_lock_name(provider, id);
         let path = self.resolve_root_dir()?.join(&name);
         let lock = {
             let mut locks = IN_FLIGHT.lock().unwrap_or_else(|err| err.into_inner());

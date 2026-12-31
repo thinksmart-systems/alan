@@ -65,19 +65,25 @@ struct CatalogSlotState {
 /// followed by non-blocking background live discovery and pointer-checked replacement.
 pub(crate) struct CatalogSlot {
     state: Mutex<CatalogSlotState>,
+    allow_auth_refresh: bool,
     settled: tokio::sync::Notify,
 }
 
 impl CatalogSlot {
-    pub(crate) fn new(initial: Option<PublishedCatalog>) -> Arc<Self> {
+    pub(crate) fn new(initial: Option<PublishedCatalog>, allow_auth_refresh: bool) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(CatalogSlotState {
                 published: initial,
                 live_settled: false,
                 live_succeeded: false,
             }),
+            allow_auth_refresh,
             settled: tokio::sync::Notify::new(),
         })
+    }
+
+    pub(crate) fn allows_auth_refresh(&self) -> bool {
+        self.allow_auth_refresh
     }
 
     pub(crate) fn published(&self) -> Option<PublishedCatalog> {
@@ -230,8 +236,22 @@ impl ConnectionService {
         publication: ModelCatalogPublication,
     ) {
         let ctx = self.discovery_context();
+        let allow_auth_refresh = publication.allows_auth_refresh();
+        let timeout = if allow_auth_refresh {
+            EXPLICIT_CATALOG_DISCOVERY_TIMEOUT
+        } else {
+            CATALOG_DISCOVERY_TIMEOUT
+        };
         tokio::spawn(async move {
-            discover_catalog_with_context(ctx, &profile_id, provider_kind, &publication).await;
+            discover_catalog(
+                ctx,
+                &profile_id,
+                provider_kind,
+                &publication,
+                timeout,
+                allow_auth_refresh,
+            )
+            .await;
         });
     }
 
@@ -252,31 +272,28 @@ impl ConnectionService {
 }
 
 const CATALOG_DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const EXPLICIT_CATALOG_DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// Discover a live provider model catalog off-lock and publish it atomically to
-/// `published_catalogs`, `llmfs` (`/mnt/llm/connections/<profile>/models`), and disk cache.
-pub(super) async fn discover_catalog_with_context(
-    ctx: CatalogDiscoveryContext,
-    profile_id: &str,
-    provider_kind: LlmProvider,
-    publication: &ModelCatalogPublication,
-) {
-    discover_catalog_with_timeout(
-        ctx,
-        profile_id,
-        provider_kind,
-        publication,
-        CATALOG_DISCOVERY_TIMEOUT,
-    )
-    .await;
-}
-
+#[cfg(test)]
 pub(super) async fn discover_catalog_with_timeout(
     ctx: CatalogDiscoveryContext,
     profile_id: &str,
     provider_kind: LlmProvider,
     publication: &ModelCatalogPublication,
     timeout: std::time::Duration,
+) {
+    discover_catalog(ctx, profile_id, provider_kind, publication, timeout, false).await;
+}
+
+/// Discover a live provider model catalog off-lock and publish it atomically to
+/// `published_catalogs`, `llmfs` (`/mnt/llm/connections/<profile>/models`), and disk cache.
+async fn discover_catalog(
+    ctx: CatalogDiscoveryContext,
+    profile_id: &str,
+    provider_kind: LlmProvider,
+    publication: &ModelCatalogPublication,
+    timeout: std::time::Duration,
+    allow_auth_refresh: bool,
 ) {
     let discovery = async {
         let (client, base_catalog, profile_snapshot, account_identity, hydrated) = {
@@ -349,7 +366,16 @@ pub(super) async fn discover_catalog_with_timeout(
         };
         // Never hold the global callable lock across provider IO. The publication
         // slot is detached on replacement, so late results cannot authorize it.
-        let models = tokio::time::timeout(timeout, client.model_catalog())
+        // Passive startup discovery skips destructive OAuth token refresh on expired
+        // managed credentials; explicit model selection retry opts back in.
+        let fetch = async {
+            if allow_auth_refresh {
+                client.model_catalog().await
+            } else {
+                client.passive_model_catalog().await
+            }
+        };
+        let models = tokio::time::timeout(timeout, fetch)
             .await
             .context("model catalog discovery timed out")??
             .context("model catalog unavailable")?;

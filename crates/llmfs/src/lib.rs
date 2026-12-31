@@ -798,6 +798,11 @@ impl LlmFs {
             .cooldowns
             .record(account, kind, duration, reason);
     }
+
+    /// Clear any active cooldown for an account and record an explicit clear cutoff.
+    pub fn clear_cooldown(&self, account: &str) {
+        self.shared.cooldowns.clear_explicitly(account);
+    }
 }
 
 /// The stat length for a node: for `events` the caller awaits `Stream::len`.

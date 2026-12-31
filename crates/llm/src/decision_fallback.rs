@@ -157,6 +157,10 @@ impl<P: LlmProvider> LlmProvider for FallbackDecisionEvaluator<P> {
         self.inner.model_catalog().await
     }
 
+    async fn passive_model_catalog(&self) -> Result<Option<Vec<ProviderModel>>> {
+        self.inner.passive_model_catalog().await
+    }
+
     fn provider_name(&self) -> &'static str {
         self.inner.provider_name()
     }
