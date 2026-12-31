@@ -210,7 +210,9 @@ pub(crate) fn quick_open(store: Store) -> (Memo<Vec<Item>>, View) {
                 return view();
             }
             if book.unavailable {
-                return panel.child(caption("Search order · local rules unavailable"));
+                return panel.child(caption(
+                    "Local commands unavailable. Try your previous Alan version.",
+                ));
             }
             let status = frame.project(active).1;
             let mut line = row()

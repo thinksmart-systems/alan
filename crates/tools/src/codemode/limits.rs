@@ -173,10 +173,13 @@ pub enum CodemodeErrorCode {
     /// Script exceeded per-file or cumulative `aP` byte read limits.
     #[serde(rename = "CODEMODE_READ_LIMIT")]
     ReadLimit,
-    /// Script failed to parse as valid strict async JavaScript.
+    /// The upstream TypeScript checker rejected the program before execution.
+    #[serde(rename = "CODEMODE_TYPE_ERROR")]
+    TypeError,
+    /// Script failed to parse as valid strict async TypeScript.
     #[serde(rename = "CODEMODE_JS_SYNTAX_ERROR")]
     JsSyntaxError,
-    /// Script threw an uncaught JavaScript runtime exception.
+    /// Script threw an uncaught TypeScript runtime exception.
     #[serde(rename = "CODEMODE_JS_RUNTIME_ERROR")]
     JsRuntimeError,
     /// Worker subprocess crashed or closed its protocol pipe unexpectedly.
@@ -212,6 +215,7 @@ impl CodemodeErrorCode {
             Self::MemoryLimit => "CODEMODE_MEMORY_LIMIT",
             Self::CallLimit => "CODEMODE_CALL_LIMIT",
             Self::ReadLimit => "CODEMODE_READ_LIMIT",
+            Self::TypeError => "CODEMODE_TYPE_ERROR",
             Self::JsSyntaxError => "CODEMODE_JS_SYNTAX_ERROR",
             Self::JsRuntimeError => "CODEMODE_JS_RUNTIME_ERROR",
             Self::WorkerCrashed => "CODEMODE_WORKER_CRASHED",
@@ -254,11 +258,14 @@ impl CodemodeErrorCode {
             Self::ReadLimit => Some(
                 "Use `alan.ns.grep`, `alan.ns.glob`, or `alan.ns.read(path, { offset, maxBytes })` to stay within the read byte budget.",
             ),
+            Self::TypeError => Some(
+                "Check the TypeScript types at the reported location. File input expects a synchronous function and code expects an async body.",
+            ),
             Self::JsSyntaxError => Some(
-                "Fix the JavaScript syntax error in `code` and retry. Note that `code` executes as the body of an async function.",
+                "Fix the TypeScript syntax error in `code` and retry. Note that `code` executes as the body of an async function.",
             ),
             Self::JsRuntimeError => Some(
-                "Inspect the JavaScript runtime error message and verify target paths with `alan.ns.list` or `alan.ns.stat`.",
+                "Inspect the TypeScript runtime error message and verify target paths with `alan.ns.list` or `alan.ns.stat`.",
             ),
             Self::WorkerCrashed => Some(
                 "Retry with a smaller script or fall back to `read_file`/`list_dir`/`glob`/`grep`.",

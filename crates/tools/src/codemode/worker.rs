@@ -1,4 +1,4 @@
-//! Ephemeral QuickJS worker process executing untrusted read-only JavaScript over stdio.
+//! Ephemeral QuickJS worker process executing untrusted read-only TypeScript over stdio.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use personal_method_command::{ScriptInput, compile_script};
 use rquickjs::context::EvalOptions;
 use rquickjs::prelude::Async;
 use rquickjs::{
@@ -483,7 +484,6 @@ async fn run_in_js_context<'js>(
     timed_out: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
 ) -> ScriptOutcome {
-    let code = &script.code;
     let cwd = &script.cwd;
     let limits = script.limits;
     let pure = script.pure;
@@ -580,6 +580,34 @@ async fn run_in_js_context<'js>(
         return classify_js_error(&ctx, err, false, None, &timed_out, &cancelled);
     }
 
+    // Both paths evaluate only the single checked function emitted in this
+    // confined worker. No namespace operation can precede this check.
+    let form = if pure {
+        ScriptInput::PureFunction
+    } else {
+        ScriptInput::AsyncBody
+    };
+    let checked = match compile_script(form, &script.code) {
+        Ok(function) => function,
+        Err(error) => {
+            return ScriptOutcome::Err {
+                error_code: if error.code.starts_with("NSHS2") {
+                    CodemodeErrorCode::TypeError
+                } else {
+                    CodemodeErrorCode::JsSyntaxError
+                },
+                message: error.to_string(),
+            };
+        }
+    };
+    let mut eval_opts = EvalOptions::default();
+    eval_opts.global = true;
+    eval_opts.strict = true;
+    eval_opts.filename = Some("<codemode>".to_string());
+    let user_fn: Function<'js> = match ctx.eval_with_options(checked, eval_opts) {
+        Ok(f) => f,
+        Err(err) => return classify_js_error(&ctx, err, true, None, &timed_out, &cancelled),
+    };
     if pure {
         // Keep the saved pure compute free of namespace, clock and randomness.
         if !super::precise(input) {
@@ -597,22 +625,6 @@ async fn run_in_js_context<'js>(
         ) {
             Ok(f) => f,
             Err(err) => return classify_js_error(&ctx, err, false, None, &timed_out, &cancelled),
-        };
-        let wrapped = format!("(\n{code}\n)");
-        let object_guard = format!("({{ __alan_pure__: (\n{code}\n) }})");
-        let array_guard = format!("[(\n{code}\n)]");
-        for candidate in [&wrapped, &object_guard, &array_guard] {
-            if let Err(err) = ctx.compile(candidate.as_bytes(), "<codemode>", true) {
-                return classify_js_error(&ctx, err, true, None, &timed_out, &cancelled);
-            }
-        }
-        let mut eval_opts = EvalOptions::default();
-        eval_opts.global = true;
-        eval_opts.strict = true;
-        eval_opts.filename = Some("<codemode>".to_string());
-        let user_fn: Function<'js> = match ctx.eval_with_options(wrapped, eval_opts) {
-            Ok(f) => f,
-            Err(err) => return classify_js_error(&ctx, err, true, None, &timed_out, &cancelled),
         };
         let input_json = serde_json::to_string(input).unwrap_or_else(|_| "null".to_string());
         let encoded: String = match invoke.call((user_fn, input_json, no_imports)) {
@@ -633,28 +645,6 @@ async fn run_in_js_context<'js>(
             },
         };
     }
-
-    // Compile-only structural validation across three incompatible surrounding grammars
-    // (parenthesized arrow, class method, object method). Any premature `}` closing the
-    // function body has an empty intersection of valid follow tokens across all three
-    // contexts, preventing wrapper breakouts without executing any code.
-    let wrapped = format!("(async () => {{\n{code}\n}})");
-    let class_guard = format!("class __AlanCodemodeGuard {{ async __m__() {{\n{code}\n}} }}");
-    let object_guard = format!("({{ async __m__() {{\n{code}\n}} }})");
-    for candidate in [&wrapped, &class_guard, &object_guard] {
-        if let Err(err) = ctx.compile(candidate.as_bytes(), "<codemode>", true) {
-            return classify_js_error(&ctx, err, true, None, &timed_out, &cancelled);
-        }
-    }
-
-    let mut eval_opts = EvalOptions::default();
-    eval_opts.global = true;
-    eval_opts.strict = true;
-    eval_opts.filename = Some("<codemode>".to_string());
-    let user_fn: Function<'js> = match ctx.eval_with_options(wrapped, eval_opts) {
-        Ok(f) => f,
-        Err(err) => return classify_js_error(&ctx, err, true, None, &timed_out, &cancelled),
-    };
 
     let promise: Promise<'js> = match user_fn.call(()) {
         Ok(p) => p,
@@ -767,7 +757,7 @@ fn classify_js_error<'js>(
     match CaughtError::catch(ctx, Err::<(), _>(err)) {
         Ok(()) => ScriptOutcome::Err {
             error_code: CodemodeErrorCode::JsRuntimeError,
-            message: "unknown JavaScript error".to_string(),
+            message: "unknown script error".to_string(),
         },
         Err(CaughtError::Error(JsError::Allocation)) => ScriptOutcome::Err {
             error_code: CodemodeErrorCode::MemoryLimit,
@@ -845,7 +835,7 @@ fn classify_js_error<'js>(
                 .ok()
                 .flatten()
                 .and_then(|s| s.to_string().ok())
-                .unwrap_or_else(|| "JavaScript threw a non-Error value".to_string());
+                .unwrap_or_else(|| "Script threw a non-Error value".to_string());
             let error_code = if is_oom_message(&message) {
                 CodemodeErrorCode::MemoryLimit
             } else {

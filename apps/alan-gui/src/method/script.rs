@@ -1,6 +1,9 @@
 //! Offline Code Mode. Only explicit, revision-checked imports cross the
-//! worker channel. No namespace client, wall clock or persistent JS state.
-use super::program::LIMIT;
+//! worker channel. No namespace client, wall clock or persistent TypeScript state.
+use super::{
+    program::{Kind, LIMIT},
+    typescript::{ScriptInput, compile_script},
+};
 use serde_json::{Value, json};
 use std::{
     cell::Cell,
@@ -13,7 +16,7 @@ use std::{
 type Result<T> = std::result::Result<T, &'static str>;
 const FRAME: usize = LIMIT * 3;
 // The engine polls the interrupt handler once per fixed slice of bytecode, so
-// counting polls bounds executed JavaScript work instead of wall time. A loaded
+// counting polls bounds executed TypeScript work instead of wall time. A loaded
 // machine descheduling the worker cannot consume a script's budget, while a
 // pure busy loop still stops after a bounded amount of work.
 const TICKS: u32 = 10_000;
@@ -27,7 +30,7 @@ fn io_error(e: &io::Error) -> &'static str {
     ) {
         "limit"
     } else {
-        "javascript"
+        "typescript"
     }
 }
 
@@ -38,7 +41,7 @@ fn line(input: impl BufRead) -> Result<String> {
         .read_line(&mut s)
         .map_err(|e| io_error(&e))?;
     if !s.ends_with('\n') {
-        return Err("javascript");
+        return Err("typescript");
     }
     Ok(s)
 }
@@ -55,7 +58,7 @@ pub fn worker() {
         let rt = Runtime::new().ok()?;
         rt.set_memory_limit(8 << 20);
         rt.set_max_stack_size(256 << 10);
-        // Only executed JavaScript counts against the per-script interrupt
+        // Only executed TypeScript counts against the per-script interrupt
         // budget. Time blocked waiting for an allowed nested helper is charged
         // to the aggregate deadline on the host side instead.
         let ticks = Cell::new(0u32);
@@ -84,16 +87,38 @@ pub fn worker() {
                     "../../../../crates/tools/src/codemode/invoke.js"
                 ))
                 .ok()?;
-            let f: Function = ctx.eval(format!("(\n{code}\n)")).ok()?;
+            let f: Function = ctx.eval(code).ok()?;
             let answer: String = invoke.call((f, input.to_string(), import)).ok()?;
             serde_json::from_str(&answer).ok()
         })
     }
+    // The budget owns this worker. Keep only checked code across rows,
+    // never QuickJS objects, inputs, bindings, or a live execution context.
+    let mut cache = std::collections::HashMap::new();
     while let Ok(request) = line(io::stdin().lock()) {
-        let Ok((code, input)) = serde_json::from_str::<(String, Value)>(&request) else {
+        let Ok((source, kinds, input)) =
+            serde_json::from_str::<(String, (Kind, Kind), Value)>(&request)
+        else {
             break;
         };
-        let Some(result) = run(&code, &input) else {
+        let key = (source, kinds);
+        let code = match cache.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let form = ScriptInput::Command {
+                    input: kinds.0,
+                    output: kinds.1,
+                };
+                match compile_script(form, &e.key().0) {
+                    Ok(checked) => e.insert(checked),
+                    Err(err) => {
+                        let _ = reply(&json!({"line":err.line, "column":err.column}));
+                        break;
+                    }
+                }
+            }
+        };
+        let Some(result) = run(code, &input) else {
             break;
         };
         if reply(&json!({"result":result})).is_none() {
@@ -102,9 +127,9 @@ pub fn worker() {
     }
 }
 
-// One process per active JS frame, reused across rows within one budget.
+// One process per active TypeScript frame, reused across rows within one budget.
 // A fresh VM per invocation prevents prototypes or globals carrying over.
-pub(super) struct Worker(Child, BufReader<UnixStream>);
+pub(super) struct Worker(Child, BufReader<UnixStream>, Option<(u32, u32)>);
 impl Drop for Worker {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -114,7 +139,7 @@ impl Drop for Worker {
 impl Worker {
     pub fn start() -> io::Result<Self> {
         if !cfg!(target_os = "macos") {
-            return Err(io::Error::other("No confined JavaScript worker"));
+            return Err(io::Error::other("No confined TypeScript worker"));
         }
         let exe = std::env::current_exe()?.canonicalize()?;
         #[cfg(test)]
@@ -141,11 +166,11 @@ impl Worker {
                 "--ignored",
                 "--nocapture",
                 "--test-threads=1",
-                "javascript::worker_entry",
+                "script::worker_entry",
             ])
             .env("ALAN_TEST_WORKER", "1");
             host.set_read_timeout(Some(std::time::Duration::from_secs(1)))?;
-            let mut w = Self(cmd.spawn()?, BufReader::new(host));
+            let mut w = Self(cmd.spawn()?, BufReader::new(host), None);
             for _ in 0..8 {
                 if line(&mut w.1).map_err(io::Error::other)?.trim() == "READY" {
                     return Ok(w);
@@ -156,17 +181,22 @@ impl Worker {
         Ok(Self(
             cmd.arg("--offline-worker").spawn()?,
             BufReader::new(host),
+            None,
         ))
     }
 
+    pub fn position(&self) -> Option<(u32, u32)> {
+        self.2
+    }
     pub fn run(
         &mut self,
         code: &str,
+        kinds: (Kind, Kind),
         input: &Value,
         deadline: Instant,
         mut call: impl FnMut(&str, &Value) -> Result<Value>,
     ) -> Result<Value> {
-        let mut send = json!([code, input]);
+        let mut send = json!([code, kinds, input]);
         loop {
             if !precise(&send) {
                 return Err("precision");
@@ -180,26 +210,33 @@ impl Worker {
             let socket = self.1.get_mut();
             socket
                 .set_write_timeout(Some(time))
-                .map_err(|_| "javascript")?;
+                .map_err(|_| "typescript")?;
             socket
                 .set_read_timeout(Some(time))
-                .map_err(|_| "javascript")?;
+                .map_err(|_| "typescript")?;
             let msg = send.to_string();
             if msg.len() >= FRAME {
                 return Err("limit");
             }
             writeln!(socket, "{msg}").map_err(|e| io_error(&e))?;
             let mut frame: Value =
-                serde_json::from_str(&line(&mut self.1)?).map_err(|_| "javascript")?;
+                serde_json::from_str(&line(&mut self.1)?).map_err(|_| "typescript")?;
+            if let (Some(line), Some(column)) = (frame["line"].as_u64(), frame["column"].as_u64()) {
+                self.2 = Some((
+                    u32::try_from(line).map_err(|_| "typescript")?,
+                    u32::try_from(column).map_err(|_| "typescript")?,
+                ));
+                return Err("typescript");
+            }
             if let Some(out) = frame.get_mut("result") {
                 return Ok(out.take());
             }
-            send = call(frame["call"].as_str().ok_or("javascript")?, &frame["input"])?;
+            send = call(frame["call"].as_str().ok_or("typescript")?, &frame["input"])?;
         }
     }
 }
 
-// JSON numbers enter JavaScript only if they survive the round trip.
+// JSON numbers enter TypeScript only if they survive the round trip.
 fn precise(v: &Value) -> bool {
     match v {
         Value::Array(xs) => xs.iter().all(precise),
