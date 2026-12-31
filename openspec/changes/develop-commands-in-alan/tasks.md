@@ -4,7 +4,7 @@
 - [ ] 1.2 Identify a failing call and example without echoing data.
 - [x] 1.3 Verify discovered contracts against real use sites.
 - [ ] 1.4 Reuse a pure one-off computation and test denial of ambient access.
-- [ ] 1.5 Compare a legacy rule and check pin, rejection and undo.
+- [x] 1.5 Compare a legacy rule and check pin, rejection and undo.
 
 ## 2. Verify
 

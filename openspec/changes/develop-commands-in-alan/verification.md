@@ -4,6 +4,24 @@ This change tracks product behavior. The [self-hosting qualification](../qualify
 also requires running two generations, recovery and independent review.
 A local check here cannot establish that claim.
 
+## Move an existing rule to ordinary source
+
+The migration offered for supported legacy field projections now emits
+ordinary JavaScript. It also handles nested paths and checks missing and
+mistyped values. Retain the existing interpreter for old revisions and
+unsupported rules. The comparison and owner decision stay in front of
+any change to a live binding.
+
+A separate build replayed 80 observations against the old evaluator and
+the actual migrated JavaScript. All 30 successes and 50 refusals agreed.
+Desktop tests covered nested data, live inputs, changed examples, a pinned
+predecessor, review and undo. The first translation carried over a second
+expression evaluator. Alan removed it on review. The score covers the
+tested subset only.
+
+- Reviewed diff SHA-256 `0ea070035f23c3e378395f1ca483da1a2775a44153ccea6cc518864989753d7d`
+- Author's personal-method SHA-256 `9269731e7a42c031b4478ba2f139cf745251dd553f30d9683fa89879a226600d`
+
 ## Discover the contract
 
 A fresh foreground Alan built from `c76ca8bf52e841c0c8c8b3cc368cfc3b892c5b29`

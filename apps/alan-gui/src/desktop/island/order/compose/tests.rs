@@ -876,3 +876,72 @@ fn command_migration_replays_real_work_preserves_pins_and_undo_after_restart() {
     updated.methods(None).unwrap();
     assert_eq!(Book::open(Some(path)).rules.library, base.rules.library);
 }
+
+#[test]
+#[cfg(target_os = "macos")]
+fn filter_migration_replays_real_work_preserves_pins_and_undo_after_restart() {
+    use crate::method::{program::Program, uses::Library};
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("commands.json");
+    let original: Program = serde_json::from_value(json!({"run":"selected","definitions":{
+        "selected":{"input":"list","output":"list","body":{"filter":{"field":"unknown"}}}
+    }}))
+    .unwrap();
+    let mut lib = Library::default();
+    let site = lib.command(original.clone(), None).unwrap();
+    lib.bind(personal::SEARCH, original.clone(), true).unwrap();
+    let base = Book::open(Some(path.clone())).methods(Some(lib)).unwrap();
+    let initial = base.clone();
+    let (mut h, store) = AgentCoreHarness::mount_with(move || {
+        let s = Store::new();
+        s.desktop.monitor_rules.set(initial);
+        s.instances.set(vec![
+            work("Alpha", "audit", "failed"),
+            work("Beta", "verify", "unknown"),
+        ]);
+        s.focus.set(Some("Alpha".into()));
+        s.palette_open.set(true);
+        (palette::render(s), s)
+    });
+    h.core_mut().host_event("inspect", &serde_json::Value::Null);
+    let old = base.clone();
+    h.with_agent(move |_| {
+        let mut wrong = old.rules.library.clone();
+        let mut doc = json!(original.as_javascript().unwrap());
+        doc["definitions"]["selected"]["body"]["javascript"] =
+            json!("xs => xs.filter(x => x.unknown).map(x => ({unknown: x.unknown}))");
+        let site = wrong
+            .command(serde_json::from_value(doc).unwrap(), None)
+            .unwrap();
+        // The synthetic example passes. Live work distinguishes the two.
+        assert!(
+            matches!(personal::compare(store, old, wrong, "", &site), Err(s) if s.contains("Migration changed"))
+        );
+        let items = palette::items(store);
+        assert!(items.iter().any(|i| i.label == "New command…"));
+        assert!(!items.iter().any(|i| i.label == "Personal methods…"));
+        let c = items.iter().find(|i| i.label == "selected").unwrap();
+        palette::run(store, &c.command);
+    });
+    for action in [
+        "Edit command…",
+        "Try as JavaScript",
+        "Try command · all projects",
+        "Apply changes",
+    ] {
+        assert_eq!(Book::open(Some(path.clone())), base);
+        h.core_mut().remount();
+        press_text(&mut h, action, 0, 1);
+    }
+    let updated = Book::open(Some(path.clone()));
+    let current = updated.rules.library.resolve(&site).unwrap();
+    assert!(json!(current)["definitions"]["selected"]["body"]["javascript"].is_string());
+    assert_eq!(
+        updated.rules.library.resolve(personal::SEARCH),
+        base.rules.library.resolve(personal::SEARCH)
+    );
+    assert!(!json!(current).to_string().contains("Alpha"));
+    updated.methods(None).unwrap();
+    assert_eq!(Book::open(Some(path)).rules.library, base.rules.library);
+}
