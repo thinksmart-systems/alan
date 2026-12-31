@@ -89,9 +89,49 @@ struct OpenedSessionDto {
 
 #[derive(Debug, Deserialize)]
 struct OpenSessionWireResponse {
+    operation_id: Option<String>,
     boot_id: Option<String>,
     session: Option<OpenedSessionDto>,
     error: Option<String>,
+}
+
+/// The desktop confirms exactly one new governed session, never a name lookup.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ProjectStart {
+    pub boot_id: String,
+    pub project_key: String,
+    pub directory: PathBuf,
+    pub device: u64,
+    pub inode: u64,
+    pub submission_id: String,
+    pub goal: String,
+}
+
+impl ProjectStart {
+    pub(crate) async fn launch(&self, host: &Session) -> Result<String> {
+        ensure!(self.boot_id == host.boot_id, "Host changed");
+        let mut request = serde_json::to_value(self)?;
+        request["op"] = "start_project".into();
+        let response: OpenSessionWireResponse = host.local_query(&request).await?;
+        ensure!(
+            response.boot_id.as_ref() == Some(&self.boot_id)
+                && response.operation_id.as_ref() == Some(&self.submission_id),
+            "Unconfirmed Host response"
+        );
+        if let Some(error) = response.error {
+            bail!("{error}")
+        }
+        let opened = response.session.context("Missing project receipt")?;
+        ensure!(
+            opened.boot_id == self.boot_id
+                && opened.project_key.as_ref() == Some(&self.project_key)
+                && opened.project_grant_ref.is_none()
+                && opened.agent_path == format!("/agent/{}", opened.pid)
+                && matches!(&opened.grants[..], [g] if g.host_path==self.directory),
+            "Unexpected project receipt"
+        );
+        Ok(opened.agent_path)
+    }
 }
 
 fn trust_posture_wire(posture: Posture) -> &'static str {

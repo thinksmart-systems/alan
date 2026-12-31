@@ -11,6 +11,7 @@ A user should be able to delegate two goals, discuss a third topic, and return o
 3. Keep planning, verification, resumption and factual handoff with the Workstream. A worker's reply cannot establish delivery.
 4. React to changes without a continuous inference loop. Aggregate normal progress quietly and escalate an unresolved decision at its owner.
 5. Let the user answer from the Root conversation and keep Monitor available for inspection and direct takeover.
+6. Start independent project work from the same conversation after the user reviews a specific binding, access and goal.
 
 ## Impact
 

@@ -26,3 +26,7 @@ See the [local evaluation](evaluation.md) for scenarios, measurements, fixes and
 - [x] Verify real Host and native desktop restarts, ambiguous outcomes, revoked identity, dismissal and no replay.
 
 See [P4–P7 delivery sequence](design.md#p4p7-delivery-sequence) for subsequent work.
+
+## 9. P5 · Start work from Root
+- [x] Review a fresh destination and exact goal in Root. Validate binding, directory, authority and submission before dispatch.
+- [x] Exercise two starts, answers and receipts with the native desktop and actual Host. Reject stale review and duplicate delivery.

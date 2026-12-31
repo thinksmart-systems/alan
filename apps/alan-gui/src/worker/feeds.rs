@@ -8,6 +8,89 @@ pub(super) struct Route {
     pub ticket: Option<u64>,
 }
 
+pub(super) async fn start_project(
+    session: &Session,
+    agent: &str,
+    mut request: Box<crate::client::ProjectStart>,
+    updates: &mpsc::UnboundedSender<Update>,
+    observers: &mut tokio::task::JoinSet<()>,
+) -> Update {
+    if session.root_agent().await.as_deref().ok() != Some(agent) {
+        return Update::Receipt {
+            key: request.boot_id,
+            message: "Root changed. Review the destination again.".into(),
+            ok: false,
+        };
+    }
+    match request.launch(session).await {
+        Ok(target) => {
+            // A new Process has no earlier submissions. Catch even a completion
+            // that arrived before the Host returned the launch receipt.
+            let key = request.boot_id.clone();
+            request.goal.clear();
+            let update = Update::ProjectStarted(request, target.clone());
+            if let Ok(tail) = session
+                .shell
+                .tail_from(&format!("{target}/machine/ui/events"), 0)
+                .await
+            {
+                watch_receipt(
+                    &key,
+                    &update,
+                    Some((target, tail, false)),
+                    None,
+                    updates,
+                    observers,
+                );
+            }
+            update
+        }
+        Err(e) => Update::Receipt {
+            key: request.boot_id,
+            message: format!("Start unconfirmed · {e:#} · Check running Agents before retrying"),
+            ok: false,
+        },
+    }
+}
+
+pub(super) fn watch_receipt(
+    key: &str,
+    update: &Update,
+    observer: Option<(String, alan_shell::Tail, bool)>,
+    steer: Option<String>,
+    updates: &mpsc::UnboundedSender<Update>,
+    observers: &mut tokio::task::JoinSet<()>,
+) {
+    let Some((agent, tail, partial)) = observer else {
+        return;
+    };
+    let id = match update {
+        Update::ProjectStarted(r, target) if target == &agent => r.submission_id.clone(),
+        Update::Answered {
+            agent: target,
+            submission,
+            ..
+        } if target == &agent => submission.clone(),
+        Update::InputWritten { write, .. } if write.agent == agent => write.id.clone(),
+        _ => return,
+    };
+    let tx = updates.clone();
+    let key = key.to_owned();
+    observers.spawn(async move {
+        if let Some((status, missed)) =
+            crate::submissions::wait_for_receipt(tail, &id, partial).await
+        {
+            let _ = tx.send(Update::InputEnded {
+                key,
+                agent,
+                id,
+                status,
+                missed_steer: steer.filter(|_| missed),
+            });
+        }
+    });
+}
+
 type Observation = Option<(u64, Result<Snapshot, String>)>;
 
 struct Stream {

@@ -72,6 +72,7 @@ enum LocalRequest {
         directory: PathBuf,
         request: sessions::OpenSessionRequest,
     },
+    StartProject(sessions::StartProject),
     ResumeSession(sessions::ResumeSessionRequest),
     LookupResume(sessions::ResumeSessionRequest),
     ReadProjectReply {
@@ -322,9 +323,7 @@ impl AlanOsHost {
         let mut connections = JoinSet::new();
         let service_manager = Arc::new(self.service_manager);
         let session_defaults = Arc::new(self.session_defaults);
-        let resumes = Arc::new(tokio::sync::Mutex::new(
-            sessions::ResumeOperations::default(),
-        ));
+        let operations = Arc::<tokio::sync::Mutex<sessions::SessionOperations>>::default();
         let project_operations = Arc::new(std::sync::Mutex::new(
             project_mount::ProjectOperations::default(),
         ));
@@ -357,7 +356,7 @@ impl AlanOsHost {
                     let connection = service_manager.connection();
                     let root_pid = service_manager.root_pid();
                     let boot_id = self.status.boot_id;
-                    let resumes = resumes.clone();
+                    let operations = operations.clone();
                     let project_operations = project_operations.clone();
                     let cow_runtime = self.cow_runtime.clone();
                     let remote_server = Arc::clone(&remote_server);
@@ -453,11 +452,15 @@ impl AlanOsHost {
                                 write_local_response(&mut write, response).await
                             }
                             LocalRequest::LookupResume(request) => {
-                                let response = resumes.lock().await.lookup(boot_id, request);
+                                let response = operations.lock().await.lookup(boot_id, request);
                                 write_local_response(&mut write, response).await
                             }
                             LocalRequest::ResumeSession(request) => {
-                                let response = resumes.lock().await.handle(&service_manager, &session_defaults, boot_id, request).await;
+                                let response = operations.lock().await.handle(&service_manager, &session_defaults, boot_id, request).await;
+                                write_local_response(&mut write, response).await
+                            }
+                            LocalRequest::StartProject(request) => {
+                                let response = operations.lock().await.start(&service_manager, &session_defaults, boot_id, request).await;
                                 write_local_response(&mut write, response).await
                             }
                             LocalRequest::OpenProjectSession { directory, request } => {
@@ -465,10 +468,7 @@ impl AlanOsHost {
                                 write_local_response(&mut write, response).await
                             }
                             LocalRequest::ReadProjectReply { boot_id: expected, decision } => {
-                                let mut response = LocalResponse::empty(boot_id);
-                                if expected == boot_id {
-                                    response.project_reply = tokio::task::spawn_blocking(move || sessions::read_reply(&session_defaults, &decision)).await?;
-                                }
+                                let response = sessions::history_response(session_defaults, boot_id, expected, decision).await?;
                                 write_local_response(&mut write, response).await
                             }
                             LocalRequest::OpenSession(request) => {

@@ -35,7 +35,7 @@ impl Command {
             Agent(..) | Window(_) | Work(_) | Focus(_) => (1, "Open now"),
             ProjectHistory(_) => (2, "Saved work"),
             Namespace(path) if path == crate::desktop::HISTORY => (2, "Saved work"),
-            SelectProject(_) => (3, "Projects"),
+            SelectProject(_) | StartProject(..) => (3, "Projects"),
             NewView | OpenProject | UnboundView | NewWorkstream | NewAgent | Independent => {
                 (4, "Start")
             }

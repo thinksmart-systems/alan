@@ -46,9 +46,10 @@ class Decisions extends Offline {
 export async function attention(cli, tests, root) {
   mkdir(root);
   const inline = await exercise(cli, tests, root + "/inline", "inline");
+  const direct = await exercise(cli, tests, root + "/direct", "direct");
   const noFinal = await exercise(cli, tests, root + "/no-final", "no-final");
   const unbound = await exercise(cli, tests, root + "/unbound", "unbound");
-  return { ...await exercise(cli, tests, root + "/monitor"), inline, unbound, noFinal };
+  return { ...await exercise(cli, tests, root + "/monitor"), inline, direct, unbound, noFinal };
 }
 
 function exercise(cli, tests, root, inline) {
@@ -64,8 +65,8 @@ function exercise(cli, tests, root, inline) {
     const unread = (name) =>
       JSON.parse(lab.cli("project", "inbox", "--path", lab.home + "/" + name, "--json")).unread_count;
     for (const name of ["alpha", "beta"]) {
-      const dir = lab.home + "/" + name;
-      mkdir(dir);
+      const dir = lab.home + "/" + name + (inline === "direct" ? "/shared" : "");
+      fs.mkdirSync(dir, { recursive: true });
       const { project_key } = JSON.parse(lab.cli("project", "bind", dir, "--json"));
       if (inline) continue;
       lab.cli("workflow", "init", name, "--project-key", project_key,
@@ -77,6 +78,10 @@ function exercise(cli, tests, root, inline) {
     }
     await exec(tests, ["--ignored", "--exact", "desktop::product_gate::attention::project_decisions"], opts);
     await provider.drain();
+    if (inline === "direct") {
+      assert.equal(provider.decisions, 0);
+      return { boot: lab.boot_id, total_calls: provider.calls };
+    }
     if (inline === "unbound") {
       assert.deepEqual(provider.received, []);
       assert.equal(provider.decisions, 2);

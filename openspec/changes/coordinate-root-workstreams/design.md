@@ -49,7 +49,7 @@ The native Root surface follows verified live Process links or a known same-boot
 Keep the same three owners. The Host records what happened, a Workstream Agent
 owns its goal and the Root Agent is the user's entry point. Giving the human
 a view of evidence does not add that evidence to another model's context.
-P4 is the current implementation boundary. P5–P7 require separate changes.
+P4 and P5 cover explicit user actions. P6 and P7 require separate changes.
 
 | Phase | User journey | Acceptance and stop conditions |
 | --- | --- | --- |
@@ -73,3 +73,23 @@ ambiguous matches, incomplete recordings and scans beyond the history limits.
 A user can dismiss a reference without deleting the recording. A failed save
 does not undo delivery. Reconnect to check an outcome that was still pending
 at attach. No recovery step resends an answer or starts a project Process.
+
+### P5 · Start work from Root
+
+Quick Open offers a separate start action per direct local project. Show the
+canonical path, governed access and editable goal. Every edit invalidates
+review. Starting creates a fresh scoped project Agent, leaving existing
+Workstreams, the Root draft and the selected tile alone. Choosing an existing
+named Workstream or resuming a recording still uses its own review path.
+
+The same-user local Host operation binds one submission ID to one reviewed
+start per boot. It accepts neither a PID nor a client-selected mount list.
+Recheck boot, exact project binding, directory identity and the single active
+read/write projection. Use the new session's own namespace to write literal
+Agent input. Keep a bounded set of consumed IDs without retaining goal text.
+Unknown delivery requires inspection. Never retry automatically or fall back
+to foreground submission, saved grants, a different Host or VM placement.
+
+Measure two starts, two answers and two verified replies. Count every change
+of the focused Agent including automatic changes. Compare against the three
+changes for Root → first project → second project → Root in P4.

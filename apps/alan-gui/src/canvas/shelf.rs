@@ -457,6 +457,13 @@ fn strip(store: Store, open: Signal<Option<Panel>>) -> impl IntoElement {
         })
     });
     let has_decision = move || decision.with(Option::is_some);
+    let start = move || {
+        store.desktop.reading_tile.is_none()
+            && crate::desktop::delegation::dispatch::root(store).is_some()
+            && store
+                .projects
+                .with(|list| list.iter().any(|p| p.grant_ref.is_none()))
+    };
     let has_agents = move || summary.with(Option::is_some);
     let has_plan = move || !steps.with(Vec::is_empty);
     let has_diff = move || diff.with(Option::is_some);
@@ -515,7 +522,7 @@ fn strip(store: Store, open: Signal<Option<Panel>>) -> impl IntoElement {
     let anchor = element_ref();
     let compact = signal(false);
     when(
-        move || has_decision() || has_agents() || has_plan() || has_diff() || more(),
+        move || has_decision() || has_agents() || has_plan() || has_diff() || more() || start(),
         move || {
             // The inset sides meet the Composer on its 14 pt corner arcs.
             // Extend the paint behind both curves without moving the controls.
@@ -576,6 +583,15 @@ fn strip(store: Store, open: Signal<Option<Panel>>) -> impl IntoElement {
                     )
                     .child(dropdown_chevron(true))
                 }))
+                .child(when(
+                    move || start() && !(compact.get() && has_decision()),
+                    move || {
+                        button_sized("Start project…", Tone::Quiet, BtnSize::Xs, move || {
+                            store.quick("Start from Root ")
+                        })
+                        .test_id("alan.root.start")
+                    },
+                ))
                 .child(when(has_agents, move || {
                     trigger(store, open, Panel::Agents, move || {
                         format!("Show local agents · {}", summary.get().unwrap_or_default())

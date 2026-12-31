@@ -88,16 +88,120 @@ pub struct ResumeSessionRequest {
     pub open: OpenSessionRequest,
 }
 
+/// One confirmed, fresh scoped launch. No mount list, posture or existing
+/// Process may be supplied by this operation.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StartProject {
+    boot_id: Uuid,
+    submission_id: Uuid,
+    directory: PathBuf,
+    project_key: String,
+    device: u64,
+    inode: u64,
+    goal: String,
+}
+
+impl StartProject {
+    fn verify(&self, defaults: &SessionDefaults) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let projects = defaults
+            .store
+            .as_ref()
+            .context("No project store")?
+            .projects()?;
+        let dir = &self.directory;
+        let meta = dir.symlink_metadata()?;
+        ensure!(
+            meta.is_dir()
+                && dir.canonicalize()? == *dir
+                && (meta.dev(), meta.ino()) == (self.device, self.inode),
+            "Directory changed. Review the project again."
+        );
+        let binding = resolve_bound_project(&projects, dir)?.context("Project no longer bound")?;
+        ensure!(
+            binding.project_key == self.project_key
+                && binding.canonical_root_path == *dir
+                && binding.grant_ref.is_none(),
+            "Binding or access changed. Review the project again."
+        );
+        Ok(())
+    }
+
+    fn input(
+        self,
+        defaults: &SessionDefaults,
+        mounts: &alan_service_manager::HostMountService,
+        pid: Pid,
+        grants: &[HostProjectMount],
+    ) -> Result<Vec<u8>> {
+        use alan_agent_protocol::{InputIntent, InputMode, InputSource, UserInputRecord};
+        self.verify(defaults)?;
+        ensure!(
+            matches!(grants, [g] if g.host_path == self.directory && mounts.process_can_write_grant(pid,&g.grant.id)),
+            "Reviewed mount unavailable"
+        );
+        let intent = InputIntent::ForceAgent;
+        let mut input = UserInputRecord::new(intent, InputMode::for_send(intent, false), self.goal);
+        input.input_source = Some(InputSource::Desktop);
+        input.submission_id = self.submission_id.to_string();
+        Ok(input.encode_payload()?)
+    }
+}
+
 type Outcome = std::result::Result<OpenedSession, String>;
 #[derive(Default)]
-pub(super) struct ResumeOperations(
-    std::collections::HashMap<Uuid, (ResumeSessionRequest, Outcome)>,
-);
+pub(super) struct SessionOperations {
+    resumes: std::collections::HashMap<Uuid, (ResumeSessionRequest, Outcome)>,
+    started: std::collections::HashSet<Uuid>,
+}
 
-impl ResumeOperations {
+impl SessionOperations {
+    pub async fn start(
+        &mut self,
+        manager: &Arc<ServiceManager>,
+        defaults: &SessionDefaults,
+        boot: Uuid,
+        r: StartProject,
+    ) -> LocalResponse {
+        let id = r.submission_id;
+        let result = async {
+            ensure!(
+                r.boot_id == boot && !id.is_nil(),
+                "Host changed or missing submission"
+            );
+            ensure!(
+                !r.goal.trim().is_empty() && r.goal.len() <= 4096,
+                "Enter a goal up to 4096 bytes"
+            );
+            r.verify(defaults)?;
+            ensure!(self.started.len() < 1024, "Project start limit reached");
+            ensure!(
+                self.started.insert(id),
+                "Already requested. Check running Agents."
+            );
+            let request = OpenSessionRequest {
+                trust_posture: Some(TrustPosture::Governed),
+                ephemeral_rollout: Some(false),
+                host_mounts: vec![SessionMountSpec {
+                    host_path: r.directory.clone(),
+                    access: HostMountAccess::ReadWrite,
+                    saved_grant_id: None,
+                    saved_grant_revision: None,
+                }],
+                ..Default::default()
+            };
+            open_session_inner(manager, defaults, boot, request, None, None, Some(r)).await
+        }
+        .await;
+        let mut response = opened_response(boot, result);
+        response.operation_id = Some(id);
+        response
+    }
+
     pub fn lookup(&self, boot: Uuid, request: ResumeSessionRequest) -> LocalResponse {
         let mut response = LocalResponse::empty(boot);
-        match self.0.get(&request.request_id) {
+        match self.resumes.get(&request.request_id) {
             Some((prior, Ok(session))) if prior == &request && request.boot_id == boot => {
                 response.session = Some(session.clone())
             }
@@ -118,13 +222,13 @@ impl ResumeOperations {
             || request.open.host_mounts.is_empty()
         {
             Err("resume requires this boot and a durable mounted project".into())
-        } else if let Some((prior, result)) = self.0.get(&request.request_id) {
+        } else if let Some((prior, result)) = self.resumes.get(&request.request_id) {
             if prior == &request {
                 result.clone()
             } else {
                 Err("resume request changed".into())
             }
-        } else if self.0.len() >= 1024 {
+        } else if self.resumes.len() >= 1024 {
             Err("Host resume request capacity reached".into())
         } else {
             let selection = (
@@ -138,10 +242,12 @@ impl ResumeOperations {
                 request.open.clone(),
                 None,
                 Some(selection),
+                None,
             )
             .await
             .map_err(|error| format!("{error:#}"));
-            self.0.insert(request.request_id, (request, result.clone()));
+            self.resumes
+                .insert(request.request_id, (request, result.clone()));
             result
         };
         let mut response = LocalResponse::empty(boot);
@@ -222,8 +328,20 @@ pub(super) async fn handle_open_session(
     request: OpenSessionRequest,
     directory: Option<PathBuf>,
 ) -> LocalResponse {
-    let result =
-        open_session_inner(service_manager, defaults, boot_id, request, directory, None).await;
+    let result = open_session_inner(
+        service_manager,
+        defaults,
+        boot_id,
+        request,
+        directory,
+        None,
+        None,
+    )
+    .await;
+    opened_response(boot_id, result)
+}
+
+fn opened_response(boot_id: Uuid, result: Result<OpenedSession>) -> LocalResponse {
     match result {
         Ok(session) => LocalResponse {
             session: Some(session),
@@ -265,6 +383,20 @@ fn session_identity(
         Some(grant) => serde_json::to_string(&(key, cwd, project, grant))?,
         None => serde_json::to_string(&(key, cwd, project))?,
     })
+}
+
+pub(super) async fn history_response(
+    defaults: Arc<SessionDefaults>,
+    boot: Uuid,
+    expected: Uuid,
+    decision: alan_agent_protocol::continuity::DecisionRef,
+) -> Result<LocalResponse> {
+    let mut response = LocalResponse::empty(boot);
+    if expected == boot {
+        response.project_reply =
+            tokio::task::spawn_blocking(move || read_reply(&defaults, &decision)).await?;
+    }
+    Ok(response)
 }
 
 /// Local desktop history only. Reconstruct a standard single-project launch
@@ -315,6 +447,7 @@ async fn open_session_inner(
     request: OpenSessionRequest,
     directory: Option<PathBuf>,
     selection: Option<(String, String)>,
+    start: Option<StartProject>,
 ) -> Result<OpenedSession> {
     let mut options = SessionLaunchOptions::default();
     let mut process = defaults.process.clone();
@@ -437,6 +570,17 @@ async fn open_session_inner(
             None,
         )
     };
+    let reviewed = if let Some(r) = &start {
+        ensure!(
+            project_key.as_ref() == Some(&r.project_key)
+                && project_grant_ref.is_none()
+                && selected.as_ref() == Some(&r.directory),
+            "Project changed before launch"
+        );
+        Some((r.device, r.inode))
+    } else {
+        None
+    };
     options = options.with_session_memory(mount, backing);
     let host_mount = service_manager.host_mount();
     let grants = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -457,6 +601,10 @@ async fn open_session_inner(
                 let mut mounted = Vec::new();
                 for (canonical, access, saved) in specs.clone() {
                     let meta = canonical.metadata()?;
+                    ensure!(
+                        reviewed.is_none_or(|id| id == (meta.dev(), meta.ino())),
+                        "Reviewed directory changed"
+                    );
                     key.push(mount_identity(&canonical, &meta, access, saved.clone()));
                     let grant = activate(&mounts, pid, canonical.clone(), access, saved)?;
                     let after = canonical.metadata()?;
@@ -498,6 +646,9 @@ async fn open_session_inner(
         }
     }
 
+    if start.is_some() {
+        deferred_cwd = grants.first().map(|g| g.grant.namespace_path.clone());
+    }
     if let Some(cwd) = deferred_cwd {
         let selector = serde_json::json!({"id": Uuid::new_v4().to_string(), "path": cwd});
         let shell = alan_shell::Shell::new(session.namespace.clone());
@@ -511,6 +662,24 @@ async fn open_session_inner(
             let _ = session.close().await;
             anyhow::bail!("select scoped project directory: {error:?}");
         }
+    }
+    if let Some(start) = start {
+        let payload = match start.input(defaults, &host_mount, session.pid, &grants) {
+            Ok(payload) => payload,
+            Err(error) => {
+                let _ = session.close().await;
+                return Err(error);
+            }
+        };
+        // A lost write acknowledgement cannot justify closing or repeating the work.
+        alan_shell::Shell::new(session.namespace.clone())
+            .write(&format!("{}/io/input", session.agent_path), &payload)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Project input unconfirmed ({e:?}). Check running Agents before retrying."
+                )
+            })?;
     }
     Ok(OpenedSession {
         boot_id,

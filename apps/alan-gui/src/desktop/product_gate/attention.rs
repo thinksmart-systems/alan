@@ -114,9 +114,22 @@ fn project_decisions() -> anyhow::Result<()> {
         store.start();
         store.attach(host);
         on_host_event("inspect", move |_| store.open_agents_monitor());
+        on_host_event("start", move |key| {
+            let item = crate::palette::items(store)
+                .into_iter()
+                .find(|i| matches!(&i.command, crate::palette::Command::StartProject(_,k,_) if Some(k.as_str())==key.as_str()))
+                .expect("Start from Root");
+            crate::palette::run(store, &item.command);
+        });
         let screen = element_ref();
         (
-            crate::desktop::render(store).element_ref(&screen),
+            crate::desktop::render(store)
+                .element_ref(&screen)
+                .child(crate::overlay(
+                    store,
+                    move || store.desktop.delegation.get(),
+                    crate::desktop::delegation::render,
+                )),
             (store, screen),
         )
     });
@@ -173,9 +186,29 @@ fn project_decisions() -> anyhow::Result<()> {
         assert_eq!(before, rt.block_on(session.snapshot(&root))?.tape_hash);
         return Ok(());
     }
+    let direct = std::env::var("ALAN_INLINE_FIXTURE").as_deref() == Ok("direct");
+    let from_root = direct || std::env::var("ALAN_INLINE_FIXTURE").as_deref() == Ok("inline");
+    let mut early_trigger = None;
     let mut projects = Vec::new();
+    let original = h.with_agent(move |_| store.desktop.active_id());
+    if from_root {
+        h.with_agent(move |_| {
+            store.draft.set("Unsent personal note".into());
+            let owner = store.desktop.owner.get();
+            effect(move || {
+                assert!(store.desktop.owner.get() == owner && !store.desktop.monitor_open());
+                assert_eq!(store.desktop.active_id(), original);
+                assert_eq!(store.draft.get(), "Unsent personal note");
+            });
+        });
+    }
     for name in ["alpha", "beta"] {
-        let path = home.join(name);
+        let dir = if direct {
+            home.join(name).join("shared")
+        } else {
+            home.join(name)
+        };
+        let path = dir.clone();
         let key = wait(&mut h, store, name, move |s| {
             s.projects.with(|ps| {
                 ps.iter()
@@ -183,6 +216,145 @@ fn project_decisions() -> anyhow::Result<()> {
                     .map(|p| p.project_key.clone())
             })
         });
+        if from_root {
+            h.core_mut().host_event("start", &serde_json::json!(key));
+            let body = if direct {
+                format!("!digest-for-{name}")
+            } else {
+                format!("text-for-{name}")
+            };
+            let core = h.core_mut();
+            let frame = core.commit().expect("project goal editor");
+            let review = frame
+                .items
+                .iter()
+                .find_map(|x| match x {
+                    MountItem::ViewProps { id, props }
+                        if props.test_id.as_deref() == Some("alan.root.review") =>
+                    {
+                        Some(*id)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let mut edits = frame.items.iter().filter_map(|m| match m {
+                MountItem::Create { id, .. } if core.listens(*id, EventKind::ChangeText) => {
+                    Some(*id)
+                }
+                _ => None,
+            });
+            let editor = edits.next().unwrap();
+            assert!(edits.next().is_none());
+            let mut request = h.with_agent(move |_| store.desktop.dispatch.get().unwrap());
+            assert_eq!(request.directory, dir);
+            let before_agents = rt.block_on(session.shell.ls("/agent")).unwrap();
+            if direct {
+                let stale = home.join("stale");
+                std::fs::create_dir_all(&stale)?;
+                let old = crate::cli_bridge::bind_project_sync(&stale, None)?;
+                use std::os::unix::fs::MetadataExt;
+                let meta = stale.metadata()?;
+                let review = crate::client::ProjectStart {
+                    boot_id: request.boot_id.clone(),
+                    submission_id: request.submission_id.clone(),
+                    directory: stale.clone(),
+                    device: meta.dev(),
+                    inode: meta.ino(),
+                    project_key: old.project_key,
+                    goal: "revoked".into(),
+                };
+                crate::cli_bridge::unbind_project_sync(&review.project_key)?;
+                let replacement = crate::cli_bridge::bind_project_sync(&stale, None)?;
+                assert_ne!(replacement.project_key, review.project_key);
+                assert!(rt.block_on(review.launch(&session)).is_err());
+                crate::cli_bridge::unbind_project_sync(&replacement.project_key)?;
+            }
+            for mismatch in 0..2 {
+                let mut bad = request.clone();
+                bad.goal = "wrong project".into();
+                if mismatch == 0 {
+                    bad.project_key.push('x');
+                } else {
+                    bad.inode ^= 1;
+                }
+                assert!(rt.block_on(bad.launch(&session)).is_err());
+            }
+            assert_eq!(
+                rt.block_on(session.shell.ls("/agent")).unwrap(),
+                before_agents
+            );
+            let change = |h: &mut AgentCoreHarness, text: String| {
+                assert!(h.core_mut().component_event(
+                    editor,
+                    EventKind::ChangeText,
+                    &EventPayload::Text { text, count: 1 }
+                ));
+            };
+            change(&mut h, "outdated".into());
+            assert!(
+                h.core_mut()
+                    .component_event(review, EventKind::Press, &EventPayload::None)
+            );
+            let confirm = h
+                .core_mut()
+                .commit()
+                .unwrap()
+                .items
+                .into_iter()
+                .find_map(|x| match x {
+                    MountItem::ViewProps { id, props }
+                        if props.test_id.as_deref() == Some("alan.root.confirm") =>
+                    {
+                        Some(id)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            change(&mut h, body.clone());
+            // Simulate a late press against an obsolete review before repaint.
+            let _ = h
+                .core_mut()
+                .component_event(confirm, EventKind::Press, &EventPayload::None);
+            press_id(&mut h, "alan.root.review");
+            press_id(&mut h, "alan.root.confirm");
+            if direct {
+                let id = request.submission_id;
+                let expected = format!("{} · ", dir.display());
+                let peer = wait(&mut h, store, "same-name project reply", move |s| {
+                    s.root_replies()
+                        .into_iter()
+                        .find_map(|((_, agent, submission), label)| {
+                            (submission == id
+                                && label.starts_with(&expected)
+                                && label.ends_with(&format!("Receipt {name}")))
+                            .then_some(agent)
+                        })
+                });
+                let snap = rt.block_on(session.snapshot(&peer))?;
+                assert!(snap.messages.iter().any(|m| m.text == body));
+                continue;
+            }
+            if early_trigger.is_none() {
+                early_trigger = Some(decision_trigger(&mut h));
+            }
+            let project = key.clone();
+            let a = wait(&mut h, store, "project request in Root", move |s| {
+                assert_eq!(s.desktop.active_id(), original);
+                assert_eq!(s.draft.get(), "Unsent personal note");
+                assert!(!s.desktop.monitor_open());
+                s.inline_attention().into_iter().find(|a| {
+                    s.project_key_for_scoped_agent(&a.key, &a.agent).as_ref() == Some(&project)
+                })
+            });
+            let snap = rt.block_on(session.snapshot(&a.agent))?;
+            assert!(snap.messages.iter().any(
+                |m| m.text == body && m.submission_id.as_ref() == Some(&request.submission_id)
+            ));
+            request.goal = body;
+            assert!(rt.block_on(request.launch(&session)).is_err());
+            projects.push((name, key, a));
+            continue;
+        }
         let project = key.clone();
         h.with_agent(move |_| {
             let command = crate::palette::Command::SelectProject(project);
@@ -214,12 +386,19 @@ fn project_decisions() -> anyhow::Result<()> {
         assert_eq!(snap.requests[0].id, a.request.id);
         projects.push((name, key, a));
     }
+    if direct {
+        assert_eq!(before, rt.block_on(session.snapshot(&root))?.tape_hash);
+        h.with_agent(move |_| assert_eq!(store.root_replies().len(), 2));
+        return Ok(());
+    }
     assert_ne!(projects[0].1, projects[1].1);
     assert_ne!(projects[0].2.agent, projects[1].2.agent);
 
     if inline {
         let target = Target::Agent(boot, root.clone());
-        h.with_agent(move |_| store.open_tile(target, false));
+        if !from_root {
+            h.with_agent(move |_| store.open_tile(target, false));
+        }
         if std::env::var("ALAN_INLINE_FIXTURE")? == "unbound" {
             wait(&mut h, store, "unverified project notice", |s| {
                 (s.unverified_project_pending() && s.attention().len() == 2).then_some(())
@@ -229,7 +408,7 @@ fn project_decisions() -> anyhow::Result<()> {
             assert!(text.contains("Project not verified"), "{text}");
             return Ok(());
         }
-        let trigger = decision_trigger(&mut h);
+        let trigger = early_trigger.unwrap_or_else(|| decision_trigger(&mut h));
         let original = wait(&mut h, store, "both pending in Root", |s| {
             (s.inline_attention().len() == 2).then(|| s.desktop.active_id().unwrap())
         });
