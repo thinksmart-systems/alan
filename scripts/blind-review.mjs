@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 // Local flagship heterogeneous blind review policy, prompt builder, receipt
-// verifier, and bounded CLI runner (Phase 1.1).
+// verifier, and Alan-native tool-free `/mnt/llm` (`llmfs`) runner (Engine A).
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -14,6 +13,7 @@ import {
   buildLlmFsRequestDoc,
   defaultAlanApSocketPath,
   invokeLlmFsGeneration,
+  readLlmFsAccountJson,
 } from './eval-llmfs-transport.mjs';
 
 export const SCHEMA_VERSION = 1;
@@ -21,8 +21,30 @@ export const MAX_REVIEW_ROUNDS = 2;
 export const DEFAULT_DIFF_CONTEXT_LINES = 8;
 export const DEFAULT_LLMFS_MAX_TOKENS = 16384;
 export const DEFAULT_LLMFS_TIMEOUT_SECONDS = 180;
+export const DEFAULT_PRIMARY_ACCOUNT = 'chatgpt-main';
+export const DEFAULT_FALLBACK_ACCOUNT = 'vertex-main';
+export const DEFAULT_FALLBACK_MODEL = 'gemini-4-neon';
+export const DEFAULT_FALLBACK_REASONING_EFFORT = 'medium';
 export const VALID_REASONING_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh']);
-export const VALID_ISOLATION_BACKENDS = Object.freeze(['seatbelt', 'bwrap', 'node-permission', 'llmfs-tool-free']);
+export const VALID_ISOLATION_BACKENDS = Object.freeze(['llmfs-tool-free']);
+
+const DEFAULT_ACCOUNT_BY_FAMILY = Object.freeze({
+  openai: DEFAULT_PRIMARY_ACCOUNT,
+  gemini: DEFAULT_FALLBACK_ACCOUNT,
+});
+const DEFAULT_FAMILY_BY_ACCOUNT = Object.freeze({
+  [DEFAULT_PRIMARY_ACCOUNT]: 'openai',
+  [DEFAULT_FALLBACK_ACCOUNT]: 'gemini',
+});
+const DEFAULT_MODEL_BY_ACCOUNT = Object.freeze({
+  [DEFAULT_PRIMARY_ACCOUNT]: 'gpt-6.3-astra',
+  [DEFAULT_FALLBACK_ACCOUNT]: DEFAULT_FALLBACK_MODEL,
+});
+const QUOTA_ERROR_RE =
+  /(?:stream_error:(?:rate_limit|usage_limit|credit_exhausted)|\b429\b|rate[-_ ]?limit|too many requests|insufficient[_ ]quota|quota[-_ ]?(?:exceeded|window[-_ ]?exhausted)|credit[-_ ]?exhausted|usage[-_ ]?limit)/i;
+const QUOTA_COOLDOWN_KINDS = Object.freeze(
+  new Set(['rate_limited', 'quota_window_exhausted', 'credit_exhausted']),
+);
 
 const journey = (id, name, entrypoint, contract) => Object.freeze({ id, name, entrypoint, contract });
 export const GOLDEN_JOURNEYS = Object.freeze({
@@ -224,8 +246,8 @@ export function loadFlagshipAllowlist({ configPath, env = process.env } = {}) {
   return list;
 }
 
-const resolveEffectiveAllowlist = (allowlist) =>
-  allowlist === undefined ? loadFlagshipAllowlist() : normalizeAllowlistEntries(allowlist);
+const resolveEffectiveAllowlist = (allowlist, env = process.env) =>
+  allowlist === undefined ? loadFlagshipAllowlist({ env }) : normalizeAllowlistEntries(allowlist);
 
 function lookupFlagshipEntry(modelId, allowlist) {
   const parsed = parseModelId(modelId);
@@ -401,16 +423,14 @@ export function verifyBlindReviewReceipt(receipt, expectedHeadSha, { allowlist }
   if (receipt.created_at !== undefined && (typeof receipt.created_at !== 'string' || Number.isNaN(Date.parse(receipt.created_at)))) {
     errors.push(`receipt created_at must be a valid ISO timestamp (got ${JSON.stringify(receipt.created_at)})`);
   }
-  if (receipt.isolation !== undefined) {
-    if (
-      !isPlainObject(receipt.isolation) ||
-      receipt.isolation.mode !== 'ro' ||
-      !VALID_ISOLATION_BACKENDS.includes(receipt.isolation.backend)
-    ) {
-      errors.push(
-        `receipt isolation must declare mode "ro" and an enforced backend (${VALID_ISOLATION_BACKENDS.join('|')})`,
-      );
-    }
+  if (
+    !isPlainObject(receipt.isolation) ||
+    receipt.isolation.mode !== 'ro' ||
+    !VALID_ISOLATION_BACKENDS.includes(receipt.isolation.backend)
+  ) {
+    errors.push(
+      `receipt isolation must declare mode "ro" and an enforced backend (${VALID_ISOLATION_BACKENDS.join('|')})`,
+    );
   }
 
   return { ok: errors.length === 0, errors, receipt: errors.length === 0 ? receipt : null };
@@ -645,457 +665,14 @@ function writeJsonAtomic(filePath, data) {
   fs.renameSync(tempPath, resolved);
 }
 
-const FORBIDDEN_PASS_ENV_RE = /^(?:NODE_OPTIONS|NODE_EXTRA_CA_CERTS|GIT_|LD_|DYLD_|HOME|TMPDIR|TEMP|TMP|PWD|PATH|ALAN_REVIEW_|BASH_ENV|ENV|SHELLOPTS)$/i;
-const SHELL_OPERATOR_TOKENS = new Set(['|', '||', '&', '&&', ';', '>', '>>', '<', '<<', '2>', '2>&1', '&>']);
-
-function isSubpath(parent, child) {
-  const rel = path.relative(parent, child);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
-}
-
-function pathsOverlap(a, b) {
-  return isSubpath(a, b) || isSubpath(b, a);
-}
-
-function assertCleanPath(p, label) {
-  if (typeof p !== 'string' || !p.trim() || /[\0\r\n]/.test(p)) {
-    throw new Error(`${label} contains invalid path characters`);
-  }
-}
-
-export function parseRunnerCommand(command) {
-  if (typeof command !== 'string' || !command.trim()) {
-    throw new Error('runner command must be a non-empty string');
-  }
-  if (/[\0\r\n]/.test(command)) {
-    throw new Error('runner command must not contain newlines or NUL bytes');
-  }
-  const tokens = [];
-  let current = '';
-  let quote = null;
-  let hasToken = false;
-  for (let i = 0; i < command.length; i++) {
-    const ch = command[i];
-    if (quote === "'") {
-      if (ch === "'") quote = null;
-      else current += ch;
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === '"') quote = null;
-      else if (ch === '\\' && i + 1 < command.length && ['"', '\\', '$', '`'].includes(command[i + 1])) {
-        current += command[++i];
-      } else if (ch === '`' || (ch === '$' && command[i + 1] === '(')) {
-        throw new Error('runner command must not use shell command substitution; pass direct executable and args');
-      } else {
-        current += ch;
-      }
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      if (hasToken) {
-        tokens.push(current);
-        current = '';
-        hasToken = false;
-      }
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      hasToken = true;
-      continue;
-    }
-    if (ch === '\\' && i + 1 < command.length) {
-      current += command[++i];
-      hasToken = true;
-      continue;
-    }
-    if (['|', '&', ';', '<', '>', '`'].includes(ch) || (ch === '$' && command[i + 1] === '(')) {
-      throw new Error(`runner command must not contain shell metacharacter "${ch}"; pass direct executable and args`);
-    }
-    current += ch;
-    hasToken = true;
-  }
-  if (quote) throw new Error('runner command has an unterminated quote');
-  if (hasToken) tokens.push(current);
-  if (!tokens.length) throw new Error('runner command must specify an executable');
-  if (tokens.some((tok) => SHELL_OPERATOR_TOKENS.has(tok))) {
-    throw new Error('runner command must not contain shell operators');
-  }
-  return tokens;
-}
-
-function resolveExecutablePath(exe, cwd, realNode) {
-  assertCleanPath(exe, 'runner executable');
-  if (exe === 'node') return realNode;
-  const candidates = [];
-  if (exe.includes('/') || path.isAbsolute(exe)) {
-    candidates.push(path.resolve(cwd, exe));
-  } else {
-    for (const dir of (process.env.PATH || '').split(path.delimiter).filter(Boolean)) {
-      candidates.push(path.join(dir, exe));
-    }
-  }
-  for (const candidate of candidates) {
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK);
-      const real = fs.realpathSync(candidate);
-      if (fs.statSync(real).isFile()) return real;
-    } catch {
-      // try next candidate
-    }
-  }
-  throw new Error(`runner executable "${exe}" not found or not executable`);
-}
-
-function resolveRepoIsolationRoots(repo) {
-  const repoReal = fs.realpathSync(path.resolve(repo));
-  let gitCommonReal = repoReal;
-  try {
-    const rawCommon = runGit(repo, ['rev-parse', '--git-common-dir']).trim();
-    if (rawCommon) gitCommonReal = fs.realpathSync(path.resolve(repoReal, rawCommon));
-  } catch {
-    // non-git or already covered by repoReal
-  }
-  return { repoReal, gitCommonReal };
-}
-
-function assertNotExposingForbiddenRoots(realTarget, label, { repoReal, gitCommonReal, homeReal }) {
-  assertCleanPath(realTarget, label);
-  if (pathsOverlap(realTarget, repoReal) || pathsOverlap(realTarget, gitCommonReal)) {
-    throw new Error(`blind review isolation violation: ${label} (${realTarget}) overlaps repository or .git`);
-  }
-  if (realTarget === '/' || (homeReal && realTarget === homeReal)) {
-    throw new Error(`blind review isolation violation: ${label} (${realTarget}) is too broad`);
-  }
-}
-
-function normalizeGrantRoPaths(grantRo, cwd, roots) {
-  const list = Array.isArray(grantRo) ? grantRo : grantRo ? [grantRo] : [];
-  const resolved = [];
-  const seen = new Set();
-  for (const raw of list) {
-    assertCleanPath(raw, '--grant-ro');
-    const abs = path.resolve(cwd, raw.trim());
-    let real;
-    try {
-      real = fs.realpathSync(abs);
-    } catch (error) {
-      throw new Error(`--grant-ro path "${raw}" does not exist: ${error.message}`);
-    }
-    assertNotExposingForbiddenRoots(real, '--grant-ro', roots);
-    if (!seen.has(real)) {
-      seen.add(real);
-      resolved.push(real);
-    }
-  }
-  return resolved;
-}
-
-let cachedBwrapPath;
-function detectWorkingBwrap() {
-  if (cachedBwrapPath !== undefined) return cachedBwrapPath;
-  for (const dir of (process.env.PATH || '/usr/bin:/bin').split(path.delimiter).filter(Boolean)) {
-    const candidate = path.join(dir, 'bwrap');
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK);
-      const probe = spawnSync(candidate, ['--ro-bind', '/', '/', '--', '/bin/true'], {
-        stdio: 'ignore',
-        timeout: 5000,
-      });
-      if (!probe.error && probe.status === 0) {
-        cachedBwrapPath = fs.realpathSync(candidate);
-        return cachedBwrapPath;
-      }
-    } catch {
-      // continue searching
-    }
-  }
-  cachedBwrapPath = null;
-  return null;
-}
-
-function safeRuntimePrefix(realExe, roots) {
-  if (path.basename(path.dirname(realExe)) !== 'bin') return null;
-  const prefix = path.dirname(path.dirname(realExe));
-  const blocked = new Set(['/', '/usr', '/bin', '/sbin', '/opt', '/var', '/tmp', '/private/tmp', '/private/var', roots.homeReal, roots.tmpReal]);
-  if (!prefix || blocked.has(prefix)) return null;
-  if (pathsOverlap(prefix, roots.repoReal) || pathsOverlap(prefix, roots.gitCommonReal)) return null;
-  if (roots.tmpReal && pathsOverlap(prefix, roots.tmpReal)) return null;
-  if (roots.homeReal && isSubpath(prefix, roots.homeReal)) return null;
-  return prefix;
-}
-
-function buildSeatbeltProfile({ workdir, realExe, runtimePrefix, scriptPath, grantRoPaths, allowNetwork, roots }) {
-  const readRules = [
-    '(literal "/")',
-    '(subpath "/usr")',
-    '(subpath "/bin")',
-    '(subpath "/System")',
-    '(subpath "/Library/Frameworks")',
-    '(subpath "/Library/Keychains")',
-    '(subpath "/private/etc")',
-    '(subpath "/etc")',
-    '(subpath "/opt/homebrew")',
-    '(literal "/dev/urandom")',
-    '(literal "/dev/random")',
-    '(literal "/dev/null")',
-    `(subpath ${JSON.stringify(workdir)})`,
-    `(literal ${JSON.stringify(realExe)})`,
-  ];
-  if (runtimePrefix) readRules.push(`(subpath ${JSON.stringify(runtimePrefix)})`);
-  if (scriptPath) readRules.push(`(literal ${JSON.stringify(scriptPath)})`);
-  for (const grant of grantRoPaths) {
-    const stat = fs.statSync(grant);
-    readRules.push(stat.isDirectory() ? `(subpath ${JSON.stringify(grant)})` : `(literal ${JSON.stringify(grant)})`);
-  }
-  const lines = [
-    '(version 1)',
-    '(deny default)',
-    '(allow process-exec process-fork sysctl-read file-read-metadata file-map-executable)',
-    '(allow signal (target self))',
-    `(allow file-read* ${readRules.join(' ')})`,
-    '(allow file-write* (literal "/dev/null"))',
-  ];
-  if (allowNetwork) {
-    lines.push(
-      '(allow network-outbound)',
-      '(allow mach-lookup (global-name "com.apple.SystemConfiguration.configd") (global-name "com.apple.TrustEvaluationAgent") (global-name "com.apple.SecurityServer") (global-name "com.apple.networkd") (global-name "com.apple.mDNSResponder"))',
-    );
-  }
-  // Last-match-wins hard deny on repository and .git common dir.
-  lines.push(`(deny file-read* file-write* (subpath ${JSON.stringify(roots.repoReal)}))`);
-  if (roots.gitCommonReal !== roots.repoReal) {
-    lines.push(`(deny file-read* file-write* (subpath ${JSON.stringify(roots.gitCommonReal)}))`);
-  }
-  return lines.join('\n');
-}
-
-function buildBwrapArgs({ workdir, realExe, runtimePrefix, scriptPath, grantRoPaths, allowNetwork, innerCommand, innerArgs }) {
-  const args = ['--die-with-parent', '--unshare-pid'];
-  if (!allowNetwork) args.push('--unshare-net');
-  for (const sysDir of ['/usr', '/lib', '/lib64', '/bin', '/sbin', '/etc']) {
-    let lstat;
-    try {
-      lstat = fs.lstatSync(sysDir);
-    } catch {
-      continue;
-    }
-    if (lstat.isSymbolicLink()) {
-      args.push('--symlink', fs.readlinkSync(sysDir), sysDir);
-    } else {
-      args.push('--ro-bind', sysDir, sysDir);
-    }
-  }
-  args.push('--proc', '/proc', '--dev', '/dev');
-  const bound = [];
-  for (const p of [runtimePrefix, realExe, scriptPath, ...grantRoPaths].filter(Boolean)) {
-    if (bound.some((existing) => isSubpath(existing, p))) continue;
-    bound.push(p);
-    args.push('--ro-bind', p, p);
-  }
-  args.push('--ro-bind', workdir, workdir, '--chdir', workdir, '--', innerCommand, ...innerArgs);
-  return args;
-}
-
-export function buildIsolatedRunnerPlan({
-  runner,
-  repo,
-  workdir,
-  grantRo = [],
-  allowNetwork = false,
-  cwd = process.cwd(),
-  platform = process.platform,
-  sandboxExecPath = '/usr/bin/sandbox-exec',
-  bwrapPath,
-  nodeSupportsAllowNet = process.allowedNodeEnvironmentFlags.has('--allow-net'),
-} = {}) {
-  const tokens = parseRunnerCommand(runner);
-  const realNode = fs.realpathSync(process.execPath);
-  const homeReal = (() => {
-    try {
-      return fs.realpathSync(os.homedir());
-    } catch {
-      return null;
-    }
-  })();
-  const tmpReal = (() => {
-    try {
-      return fs.realpathSync(os.tmpdir());
-    } catch {
-      return null;
-    }
-  })();
-  const roots = { ...resolveRepoIsolationRoots(repo), homeReal, tmpReal };
-  const grantRoPaths = normalizeGrantRoPaths(grantRo, cwd, roots);
-  const realExe = resolveExecutablePath(tokens[0], cwd, realNode);
-  assertNotExposingForbiddenRoots(realExe, 'runner executable', roots);
-
-  const isNodeRunner = realExe === realNode;
-  let scriptPath = null;
-  let innerCommand = realExe;
-  let innerArgs = tokens.slice(1);
-
-  if (isNodeRunner) {
-    if (!tokens[1] || tokens[1].startsWith('-')) {
-      throw new Error(
-        'Node blind review runner must specify a script file path (flags such as -e/--require/--allow-fs-write are forbidden)',
-      );
-    }
-    const resolvedScript = path.resolve(cwd, tokens[1]);
-    try {
-      scriptPath = fs.realpathSync(resolvedScript);
-    } catch (error) {
-      throw new Error(`Node runner script "${tokens[1]}" not found: ${error.message}`);
-    }
-    if (!fs.statSync(scriptPath).isFile()) {
-      throw new Error(`Node runner script "${tokens[1]}" must be a regular file`);
-    }
-    assertNotExposingForbiddenRoots(scriptPath, 'runner script', roots);
-    const readGrants = [scriptPath, ...grantRoPaths];
-    innerArgs = [
-      '--permission',
-      ...(allowNetwork && nodeSupportsAllowNet ? ['--allow-net'] : []),
-      ...readGrants.map((p) => `--allow-fs-read=${p}`),
-      scriptPath,
-      ...tokens.slice(2),
-    ];
-  }
-
-  const runtimePrefix = safeRuntimePrefix(realExe, roots);
-
-  if (platform === 'darwin') {
-    let hasSeatbelt = false;
-    try {
-      fs.accessSync(sandboxExecPath, fs.constants.X_OK);
-      hasSeatbelt = true;
-    } catch {
-      hasSeatbelt = false;
-    }
-    if (!hasSeatbelt) {
-      throw new Error(
-        `read-only OS sandbox unavailable: ${sandboxExecPath} is missing or not executable (fail-closed)`,
-      );
-    }
-    const policy = buildSeatbeltProfile({
-      workdir,
-      realExe,
-      runtimePrefix,
-      scriptPath,
-      grantRoPaths,
-      allowNetwork,
-      roots,
-    });
-    return {
-      backend: 'seatbelt',
-      command: sandboxExecPath,
-      args: ['-p', policy, innerCommand, ...innerArgs],
-      grantRoPaths,
-    };
-  }
-
-  if (platform === 'linux') {
-    const resolvedBwrap = bwrapPath !== undefined ? bwrapPath : detectWorkingBwrap();
-    if (resolvedBwrap) {
-      return {
-        backend: 'bwrap',
-        command: resolvedBwrap,
-        args: buildBwrapArgs({
-          workdir,
-          realExe,
-          runtimePrefix,
-          scriptPath,
-          grantRoPaths,
-          allowNetwork,
-          innerCommand,
-          innerArgs,
-        }),
-        grantRoPaths,
-      };
-    }
-    if (isNodeRunner) {
-      return {
-        backend: 'node-permission',
-        command: innerCommand,
-        args: innerArgs,
-        grantRoPaths,
-      };
-    }
-  }
-
-  throw new Error(
-    `read-only sandbox isolation unavailable for runner "${tokens[0]}" on ${platform}: requires /usr/bin/sandbox-exec (macOS), functional bwrap (Linux), or a Node.js script runner under --permission (fail-closed)`,
-  );
-}
-
-function buildSanitizedRunnerEnv({ workdir, reviewVars, passEnv = [] }) {
-  const env = {
-    PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
-    HOME: workdir,
-    TMPDIR: workdir,
-    OPENSSL_CONF: '/dev/null',
-    LANG: process.env.LANG || 'C.UTF-8',
-    LC_ALL: process.env.LC_ALL || 'C.UTF-8',
-    NO_COLOR: '1',
-    ...reviewVars,
-  };
-  const allowNames = Array.isArray(passEnv) ? passEnv : passEnv ? [passEnv] : [];
-  for (const rawName of allowNames) {
-    const name = String(rawName).trim();
-    if (!name) continue;
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || FORBIDDEN_PASS_ENV_RE.test(name)) {
-      throw new Error(`--pass-env "${name}" is not permitted inside read-only review sandbox`);
-    }
-    if (process.env[name] !== undefined) env[name] = process.env[name];
-  }
-  return env;
-}
-
-function invokeIsolatedRunner({ runner, repo, prompt, reviewVars, grantRo, allowNetwork, passEnv, cwd, isolationOptions }) {
-  const workdir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'alan-blind-review-ro-')));
-  try {
-    fs.chmodSync(workdir, 0o500);
-    const plan = buildIsolatedRunnerPlan({
-      runner,
-      repo,
-      workdir,
-      grantRo,
-      allowNetwork,
-      cwd,
-      ...isolationOptions,
-    });
-    const env = buildSanitizedRunnerEnv({
-      workdir,
-      reviewVars: { ...reviewVars, ALAN_REVIEW_ISOLATION_BACKEND: plan.backend },
-      passEnv,
-    });
-    const result = spawnSync(plan.command, plan.args, {
-      cwd: workdir,
-      env,
-      input: prompt,
-      encoding: 'utf8',
-      maxBuffer: 64 * 1024 ** 2,
-    });
-    if (result.error) throw result.error;
-    if (result.status !== 0) {
-      throw new Error(
-        `blind review runner failed under ${plan.backend} sandbox (exit ${result.status}): ${(result.stderr || result.stdout || `exit code ${result.status}`).trim()}`,
-      );
-    }
-    return { stdout: result.stdout, backend: plan.backend };
-  } finally {
-    try {
-      fs.chmodSync(workdir, 0o700);
-    } catch {
-      // best effort
-    }
-    fs.rmSync(workdir, { recursive: true, force: true });
-  }
-}
-
 const LLMFS_REVIEW_SYSTEM_PROMPT =
   'You are a strictly read-only heterogeneous code reviewer. You have zero tools and zero filesystem access. ' +
   'Inspect ONLY the unified diff provided in the user message and reply with a single JSON object matching the exact schema requested.';
+
+export function resolveDefaultAccountForFamily(family) {
+  const normalized = typeof family === 'string' ? family.trim().toLowerCase() : '';
+  return DEFAULT_ACCOUNT_BY_FAMILY[normalized] ?? null;
+}
 
 export function resolveLlmFsReasoningEffort(reviewerModel, explicitEffort) {
   if (explicitEffort !== undefined && explicitEffort !== null && String(explicitEffort).trim() !== '') {
@@ -1108,6 +685,7 @@ export function resolveLlmFsReasoningEffort(reviewerModel, explicitEffort) {
     return normalized;
   }
   const parsed = parseModelId(reviewerModel);
+  if (parsed?.baseId === 'gpt-6.3-astra') return 'high';
   if (parsed?.baseId === 'gemini-4-neon') return 'medium';
   return null;
 }
@@ -1137,6 +715,47 @@ export function resolveBlindReviewApSocketPath(
   const cleanEnv = { ...(env || {}) };
   delete cleanEnv.ALAN_EVAL_AP_SOCKET;
   return defaultAlanApSocketPath(cleanEnv, platform, uid);
+}
+
+export function isQuotaOrRateLimitError(error) {
+  if (!error) return false;
+  if (error.llmfsRefusal === true) return false;
+  if (error.transientStatus === 429 || error.httpStatus === 429) return true;
+  const message = typeof error === 'string' ? error : String(error.message || '');
+  return QUOTA_ERROR_RE.test(message);
+}
+
+function isAmbiguousLlmFsRefusal(error) {
+  if (!error || typeof error !== 'object') return false;
+  if (error.llmfsRefusal === true) return true;
+  const apCode = typeof error.apCode === 'string' ? error.apCode.trim().toLowerCase() : '';
+  if (apCode === 'noaccess' || apCode === 'no_access') return true;
+  const message = String(error.message || '');
+  return /aP error:\s*(?:noaccess|no_access)\b/i.test(message);
+}
+
+async function confirmQuotaCooldownOverAp({
+  socketPath,
+  account,
+  timeoutSeconds = 5,
+  readAccountJsonImpl = readLlmFsAccountJson,
+}) {
+  try {
+    const [infoDoc, cooldownDoc] = await Promise.all([
+      readAccountJsonImpl({ socketPath, account, file: 'info', timeoutSeconds: Math.min(5, timeoutSeconds) }),
+      readAccountJsonImpl({ socketPath, account, file: 'cooldown', timeoutSeconds: Math.min(5, timeoutSeconds) }),
+    ]);
+    // Disabled / revoked accounts must fail closed, never silently switch providers.
+    if (!isPlainObject(infoDoc) || infoDoc.enabled !== true) return null;
+    const cooldown = cooldownDoc?.cooldown;
+    if (!isPlainObject(cooldown) || cooldown.active !== true) return null;
+    const kind = typeof cooldown.kind === 'string' ? cooldown.kind.trim().toLowerCase() : '';
+    if (!QUOTA_COOLDOWN_KINDS.has(kind)) return null;
+    const detail = typeof cooldown.reason === 'string' && cooldown.reason.trim() ? `: ${cooldown.reason.trim()}` : '';
+    return `account "${account}" active quota cooldown (${kind}${detail})`;
+  } catch {
+    return null;
+  }
 }
 
 export function buildLlmFsReviewDoc({
@@ -1191,9 +810,18 @@ export async function invokeLlmFsReview({
     doc,
     timeoutSeconds,
   });
+  const wasRejectedEvent = Array.isArray(events) && events.some((ev) => isPlainObject(ev) && ev.rejected === true);
   const assembled = assembleOpenAiResponseFromLlmFsEvents(events, { stream: false, model: llmfsModel });
   if (!assembled.ok) {
-    throw new Error(`blind review llmfs generation failed: ${assembled.error}`);
+    if (wasRejectedEvent || assembled.error === 'llmfs generation rejected') {
+      throw Object.assign(new Error(`blind review llmfs generation failed: ${assembled.error}`), {
+        transientStatus: null,
+        llmfsRefusal: true,
+      });
+    }
+    throw Object.assign(new Error(`blind review llmfs generation failed: ${assembled.error}`), {
+      transientStatus: assembled.transientStatus ?? null,
+    });
   }
   let payload;
   try {
@@ -1224,76 +852,98 @@ export async function invokeLlmFsReview({
   };
 }
 
-function resolveReviewTransport({
-  runner,
-  account,
-  apSocket,
-  reasoningEffort,
-  timeoutSeconds = DEFAULT_LLMFS_TIMEOUT_SECONDS,
-  maxTokens = DEFAULT_LLMFS_MAX_TOKENS,
-  grantRo = [],
-  passEnv = [],
-  allowNetwork = false,
-  reviewerModel,
-  dryRun = false,
+function resolveFallbackPlan({
+  builderModel,
+  primaryAccount,
+  primaryModel,
+  primaryFamily,
+  fallbackAccount,
+  fallbackModel,
+  fallbackReasoningEffort,
+  allowlist,
   env = process.env,
 }) {
-  const explicitRunner = typeof runner === 'string' ? runner.trim() : '';
-  const explicitAccount = typeof account === 'string' ? account.trim() : '';
-  const explicitRunnerIsLlmFs = explicitRunner.toLowerCase() === 'llmfs';
-  const envRunner = typeof env?.ALAN_BLIND_REVIEW_RUNNER === 'string' ? env.ALAN_BLIND_REVIEW_RUNNER.trim() : '';
-  const envAccount = typeof env?.ALAN_BLIND_REVIEW_ACCOUNT === 'string' ? env.ALAN_BLIND_REVIEW_ACCOUNT.trim() : '';
+  const hasExplicitAccount = fallbackAccount !== undefined && fallbackAccount !== null;
+  const hasEnvAccount = !hasExplicitAccount && env && Object.hasOwn(env, 'ALAN_BLIND_REVIEW_FALLBACK_ACCOUNT');
+  const rawAccount = hasExplicitAccount
+    ? String(fallbackAccount).trim()
+    : hasEnvAccount
+      ? String(env.ALAN_BLIND_REVIEW_FALLBACK_ACCOUNT ?? '').trim()
+      : null;
 
-  if (explicitAccount && explicitRunner && !explicitRunnerIsLlmFs) {
-    throw new Error(
-      `cannot combine --account "${explicitAccount}" with external --runner "${explicitRunner}"; omit --runner or pass --runner llmfs`,
-    );
+  // Explicit empty string (`--fallback-account ""` or `ALAN_BLIND_REVIEW_FALLBACK_ACCOUNT=""`) disables fallback.
+  if (rawAccount === '') {
+    return { configured: false, eligible: false, reason: 'fallback disabled' };
   }
 
-  const useLlmFs =
-    Boolean(explicitAccount) ||
-    explicitRunnerIsLlmFs ||
-    (!explicitRunner && (envRunner.toLowerCase() === 'llmfs' || Boolean(envAccount)));
+  const hasExplicitFallbackModel =
+    fallbackModel !== undefined && fallbackModel !== null && String(fallbackModel).trim() !== '';
+  const envFallbackModel = env?.ALAN_BLIND_REVIEW_FALLBACK_MODEL?.trim() || '';
+  const isAutomaticFallback = rawAccount === null && !hasExplicitFallbackModel && !envFallbackModel;
 
-  if (useLlmFs) {
-    const resolvedAccount = explicitAccount || envAccount;
-    if (!resolvedAccount) {
-      throw new Error('--runner llmfs requires --account <account> (or ALAN_BLIND_REVIEW_ACCOUNT env)');
+  let resolvedAccount = rawAccount;
+  if (resolvedAccount === null) {
+    // Default quota-only fallback: chatgpt-main (openai) -> vertex-main (gemini-4-neon@medium).
+    if (primaryAccount !== DEFAULT_PRIMARY_ACCOUNT || primaryFamily !== 'openai') {
+      if (hasExplicitFallbackModel) {
+        throw new Error(
+          `--fallback-account is required when --fallback-model is specified with primary account "${primaryAccount}"`,
+        );
+      }
+      return { configured: false, eligible: false, reason: 'no default fallback for non-chatgpt primary account' };
     }
-    const safeAccount = assertSafeApWalkComponent('account', resolvedAccount);
-    const hasGrantRo = Array.isArray(grantRo) ? grantRo.length > 0 : Boolean(grantRo);
-    const hasPassEnv = Array.isArray(passEnv) ? passEnv.length > 0 : Boolean(passEnv);
-    if (hasGrantRo || hasPassEnv || allowNetwork) {
-      throw new Error(
-        '--grant-ro, --pass-env, and --allow-network apply only to external subprocess runners, not tool-free llmfs',
-      );
-    }
-    const rawEffort =
-      reasoningEffort !== undefined && reasoningEffort !== null && String(reasoningEffort).trim() !== ''
-        ? reasoningEffort
-        : env?.ALAN_BLIND_REVIEW_REASONING_EFFORT;
-    const resolvedEffort = resolveLlmFsReasoningEffort(reviewerModel, rawEffort);
-    if (typeof timeoutSeconds !== 'number' || !Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0) {
-      throw new Error(`--timeout-seconds must be a positive number (got ${timeoutSeconds})`);
-    }
+    resolvedAccount = DEFAULT_FALLBACK_ACCOUNT;
+  }
+
+  const safeAccount = assertSafeApWalkComponent('fallback-account', resolvedAccount);
+  const rawModel = hasExplicitFallbackModel
+    ? String(fallbackModel).trim()
+    : envFallbackModel || DEFAULT_MODEL_BY_ACCOUNT[safeAccount] || '';
+
+  if (!rawModel) {
+    throw new Error(`--fallback-model is required for custom --fallback-account "${safeAccount}"`);
+  }
+
+  const llmfsModel = resolveLlmFsModelId(rawModel);
+  const rawEffort =
+    fallbackReasoningEffort !== undefined && fallbackReasoningEffort !== null && String(fallbackReasoningEffort).trim() !== ''
+      ? fallbackReasoningEffort
+      : env?.ALAN_BLIND_REVIEW_FALLBACK_REASONING_EFFORT;
+  const resolvedEffort = resolveLlmFsReasoningEffort(rawModel, rawEffort);
+  const policy = validateReviewerPolicy({ builderModel, reviewerModel: rawModel, allowlist });
+
+  // Explicitly configured non-flagship fallback models fail closed upfront (no downgrade allowed).
+  // Automatic default fallback excluded by a replacement allowlist is marked ineligible so valid
+  // primary reviews still run, while quota fallback still fails closed without calling it.
+  if (!policy.reviewer_flagship && !isAutomaticFallback) {
+    throw new Error(`invalid fallback reviewer "${rawModel}": ${policy.errors.join('; ')}`);
+  }
+
+  if (safeAccount === primaryAccount && llmfsModel === primaryModel) {
+    return { configured: false, eligible: false, reason: 'fallback matches primary target' };
+  }
+
+  if (!policy.ok) {
     return {
-      kind: 'llmfs',
+      configured: true,
+      eligible: false,
       account: safeAccount,
-      llmfsModel: resolveLlmFsModelId(reviewerModel),
-      socketPath: resolveBlindReviewApSocketPath(apSocket, env),
+      model: llmfsModel,
       reasoningEffort: resolvedEffort,
-      timeoutSeconds,
-      maxTokens,
+      policy,
+      ineligibleReason: policy.errors.join('; '),
     };
   }
 
-  const effectiveRunner = explicitRunner || envRunner;
-  if (!dryRun && !effectiveRunner) {
-    throw new Error(
-      'missing --runner <cmd> or --account <account> (or ALAN_BLIND_REVIEW_RUNNER / ALAN_BLIND_REVIEW_ACCOUNT env); refusing to silently invoke a model or fake approval',
-    );
-  }
-  return { kind: 'subprocess', runner: effectiveRunner };
+  return {
+    configured: true,
+    eligible: true,
+    account: safeAccount,
+    model: llmfsModel,
+    reasoningEffort: resolvedEffort,
+    policy,
+    ineligibleReason: null,
+  };
 }
 
 function prepareBlindReview(options) {
@@ -1307,16 +957,15 @@ function prepareBlindReview(options) {
     designPrinciples,
     journeys,
     maxRounds = MAX_REVIEW_ROUNDS,
-    runner,
     account,
     apSocket,
     reasoningEffort,
+    fallbackAccount,
+    fallbackModel,
+    fallbackReasoningEffort,
     timeoutSeconds = DEFAULT_LLMFS_TIMEOUT_SECONDS,
     maxTokens = DEFAULT_LLMFS_MAX_TOKENS,
     allowlist,
-    grantRo = [],
-    passEnv = [],
-    allowNetwork = false,
     dryRun = false,
     env = process.env,
   } = options;
@@ -1327,31 +976,58 @@ function prepareBlindReview(options) {
   if (!Number.isInteger(maxRounds) || maxRounds < 1 || maxRounds > MAX_REVIEW_ROUNDS) {
     throw new Error(`--max-rounds must be an integer between 1 and ${MAX_REVIEW_ROUNDS} (got ${maxRounds})`);
   }
+  if (typeof timeoutSeconds !== 'number' || !Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0) {
+    throw new Error(`--timeout-seconds must be a positive number (got ${timeoutSeconds})`);
+  }
 
-  const effectiveAllowlist = resolveEffectiveAllowlist(allowlist);
+  const effectiveAllowlist = resolveEffectiveAllowlist(allowlist, env);
   const journeyIds = normalizeJourneys(journeys);
+  const explicitAccount =
+    typeof account === 'string' && account.trim()
+      ? account.trim()
+      : typeof env?.ALAN_BLIND_REVIEW_ACCOUNT === 'string' && env.ALAN_BLIND_REVIEW_ACCOUNT.trim()
+        ? env.ALAN_BLIND_REVIEW_ACCOUNT.trim()
+        : '';
+
+  const preferredFamily =
+    !reviewerModel && explicitAccount && DEFAULT_FAMILY_BY_ACCOUNT[explicitAccount]
+      ? DEFAULT_FAMILY_BY_ACCOUNT[explicitAccount]
+      : undefined;
+
   const selectedReviewer =
     reviewerModel && String(reviewerModel).trim()
       ? String(reviewerModel).trim()
-      : selectFlagshipReviewer({ builderModel, allowlist: effectiveAllowlist }).id;
+      : selectFlagshipReviewer({ builderModel, allowlist: effectiveAllowlist, preferredFamily }).id;
 
   const policy = validateReviewerPolicy({ builderModel, reviewerModel: selectedReviewer, allowlist: effectiveAllowlist });
   if (!policy.ok) {
     return { rejectedPolicy: { ok: false, exitCode: 1, errors: policy.errors, policy, receipt: null } };
   }
 
-  const transport = resolveReviewTransport({
-    runner,
-    account,
-    apSocket,
-    reasoningEffort,
-    timeoutSeconds,
-    maxTokens,
-    grantRo,
-    passEnv,
-    allowNetwork,
-    reviewerModel: selectedReviewer,
-    dryRun,
+  const resolvedAccount = explicitAccount || resolveDefaultAccountForFamily(policy.reviewer_family);
+  if (!resolvedAccount) {
+    throw new Error(
+      `--account <id> (or ALAN_BLIND_REVIEW_ACCOUNT env) is required for reviewer family "${policy.reviewer_family}"`,
+    );
+  }
+  const safeAccount = assertSafeApWalkComponent('account', resolvedAccount);
+  const llmfsModel = resolveLlmFsModelId(selectedReviewer);
+  const rawEffort =
+    reasoningEffort !== undefined && reasoningEffort !== null && String(reasoningEffort).trim() !== ''
+      ? reasoningEffort
+      : env?.ALAN_BLIND_REVIEW_REASONING_EFFORT;
+  const resolvedEffort = resolveLlmFsReasoningEffort(selectedReviewer, rawEffort);
+  const socketPath = resolveBlindReviewApSocketPath(apSocket, env);
+
+  const fallback = resolveFallbackPlan({
+    builderModel,
+    primaryAccount: safeAccount,
+    primaryModel: llmfsModel,
+    primaryFamily: policy.reviewer_family,
+    fallbackAccount,
+    fallbackModel,
+    fallbackReasoningEffort,
+    allowlist: effectiveAllowlist,
     env,
   });
 
@@ -1365,44 +1041,63 @@ function prepareBlindReview(options) {
   const effectiveGoal =
     goal && String(goal).trim() ? String(goal).trim() : deriveDefaultGoal(repo, mergeBase, headSha);
 
+  const llmfs = {
+    account: safeAccount,
+    model: llmfsModel,
+    socket_path: socketPath,
+    reasoning_effort: resolvedEffort,
+    timeout_seconds: timeoutSeconds,
+    fallback: fallback.configured
+      ? {
+          account: fallback.account,
+          model: fallback.model,
+          reasoning_effort: fallback.reasoningEffort,
+          eligible: fallback.eligible,
+          ...(fallback.ineligibleReason ? { reason: fallback.ineligibleReason } : {}),
+        }
+      : null,
+  };
+
   if (dryRun) {
-    const preview = {
-      ok: true,
-      exitCode: 0,
-      dry_run: true,
-      policy,
-      base_sha: mergeBase,
-      merge_base: mergeBase,
-      head_sha: headSha,
-      max_rounds: maxRounds,
-      journeys: journeyIds,
-      prompt_preview: buildBlindReviewPrompt({
-        diff,
-        goal: effectiveGoal,
-        designPrinciples,
+    return {
+      dryRunResult: {
+        ok: true,
+        exitCode: 0,
+        dry_run: true,
+        policy,
+        base_sha: mergeBase,
+        merge_base: mergeBase,
+        head_sha: headSha,
+        max_rounds: maxRounds,
         journeys: journeyIds,
-        round: 1,
-        maxRounds,
-      }),
-      receipt: null,
+        llmfs,
+        prompt_preview: buildBlindReviewPrompt({
+          diff,
+          goal: effectiveGoal,
+          designPrinciples,
+          journeys: journeyIds,
+          round: 1,
+          maxRounds,
+        }),
+        receipt: null,
+      },
     };
-    if (transport.kind === 'llmfs') {
-      preview.llmfs = {
-        account: transport.account,
-        model: transport.llmfsModel,
-        socket_path: transport.socketPath,
-        reasoning_effort: transport.reasoningEffort,
-        timeout_seconds: transport.timeoutSeconds,
-      };
-    }
-    return { dryRunResult: preview };
   }
 
   return {
     effectiveAllowlist,
     journeyIds,
     policy,
-    transport,
+    primary: {
+      account: safeAccount,
+      model: llmfsModel,
+      reasoningEffort: resolvedEffort,
+      policy,
+    },
+    fallback,
+    socketPath,
+    timeoutSeconds,
+    maxTokens,
     baseRefSha,
     headSha,
     mergeBase,
@@ -1420,6 +1115,7 @@ function finalizeBlindReview({
   completedRounds,
   maxRounds,
   finalVerdict,
+  fallbackUsed,
   effectiveAllowlist,
   receiptOut,
 }) {
@@ -1438,6 +1134,7 @@ function finalizeBlindReview({
     max_rounds: maxRounds,
     decision: approved ? 'approve' : 'reject',
     findings: finalVerdict?.findings ?? [],
+    ...(fallbackUsed ? { fallback: fallbackUsed } : {}),
     created_at: new Date().toISOString(),
   };
 
@@ -1462,12 +1159,12 @@ function settleRoundVerdict(stdout) {
   if (verdict.decision === 'approve' && unresolved.length === 0) {
     return { approved: true, finalVerdict: verdict, nextPreviousFindings: [] };
   }
-  // Fail closed if runner claimed approve while still reporting unresolved blockers.
+  // Fail closed if reviewer claimed approve while still reporting unresolved blockers.
   const finalVerdict =
     verdict.decision === 'approve' && unresolved.length > 0
       ? {
           decision: 'reject',
-          summary: verdict.summary || 'Runner returned approve with unresolved blockers; failing closed.',
+          summary: verdict.summary || 'Reviewer returned approve with unresolved blockers; failing closed.',
           findings: verdict.findings,
         }
       : verdict;
@@ -1478,103 +1175,10 @@ function settleRoundVerdict(stdout) {
   };
 }
 
-function runSubprocessBlindReview(prep, options) {
-  const {
-    repo = process.cwd(),
-    head,
-    designPrinciples,
-    receiptOut,
-    grantRo = [],
-    allowNetwork = false,
-    passEnv = [],
-    cwd = process.cwd(),
-    isolationOptions = {},
-  } = options;
-
-  let { headSha, mergeBase, diff } = prep;
-  let previousFindings = [];
-  let finalVerdict = null;
-  let completedRounds = 0;
-  let isolationBackend = null;
-
-  for (let round = 1; round <= prep.maxRounds; round++) {
-    completedRounds = round;
-    if (round > 1) {
-      headSha = resolveGitCommit(repo, head);
-      mergeBase = resolveMergeBase(repo, prep.baseRefSha, headSha);
-      diff = readGitDiff(repo, mergeBase, headSha);
-      if (!diff.trim()) {
-        throw new Error(`empty diff on round ${round} between merge-base ${mergeBase} and ${headSha}`);
-      }
-    }
-    const prompt = buildBlindReviewPrompt({
-      diff,
-      goal: prep.effectiveGoal,
-      designPrinciples,
-      journeys: prep.journeyIds,
-      round,
-      maxRounds: prep.maxRounds,
-      previousFindings,
-    });
-    const runResult = invokeIsolatedRunner({
-      runner: prep.transport.runner,
-      repo,
-      prompt,
-      cwd,
-      grantRo,
-      allowNetwork,
-      passEnv,
-      isolationOptions,
-      reviewVars: {
-        ALAN_REVIEW_MODE: 'ro',
-        ALAN_REVIEW_ROUND: String(round),
-        ALAN_REVIEW_MAX_ROUNDS: String(prep.maxRounds),
-        ALAN_REVIEW_BUILDER_MODEL: prep.policy.builder_model,
-        ALAN_REVIEW_BUILDER_FAMILY: prep.policy.builder_family,
-        ALAN_REVIEW_REVIEWER_MODEL: prep.policy.reviewer_model,
-        ALAN_REVIEW_REVIEWER_FAMILY: prep.policy.reviewer_family,
-        ALAN_REVIEW_BASE_SHA: mergeBase,
-        ALAN_REVIEW_HEAD_SHA: headSha,
-        ALAN_REVIEW_JOURNEYS: prep.journeyIds.join(','),
-      },
-    });
-    isolationBackend = runResult.backend;
-    const settled = settleRoundVerdict(runResult.stdout);
-    finalVerdict = settled.finalVerdict;
-    if (settled.approved) break;
-    previousFindings = settled.nextPreviousFindings;
-  }
-
-  return finalizeBlindReview({
-    headSha,
-    mergeBase,
-    policy: prep.policy,
-    isolationBackend,
-    completedRounds,
-    maxRounds: prep.maxRounds,
-    finalVerdict,
-    effectiveAllowlist: prep.effectiveAllowlist,
-    receiptOut,
-  });
-}
-
-export function runBlindReview(options = {}) {
+export async function runBlindReview(options = {}) {
   const prep = prepareBlindReview(options);
   if (prep.rejectedPolicy) return prep.rejectedPolicy;
   if (prep.dryRunResult) return prep.dryRunResult;
-  if (prep.transport.kind === 'llmfs') {
-    throw new Error('llmfs blind review requires asynchronous execution; call await runBlindReviewAsync(...)');
-  }
-  return runSubprocessBlindReview(prep, options);
-}
-
-export async function runBlindReviewAsync(options = {}) {
-  const prep = prepareBlindReview(options);
-  if (prep.rejectedPolicy) return prep.rejectedPolicy;
-  if (prep.dryRunResult) return prep.dryRunResult;
-  if (prep.transport.kind === 'subprocess') {
-    return runSubprocessBlindReview(prep, options);
-  }
 
   const {
     repo = process.cwd(),
@@ -1582,6 +1186,7 @@ export async function runBlindReviewAsync(options = {}) {
     designPrinciples,
     receiptOut,
     llmfsInvokeImpl = invokeLlmFsGeneration,
+    readAccountJsonImpl = readLlmFsAccountJson,
     env = process.env,
   } = options;
 
@@ -1589,7 +1194,9 @@ export async function runBlindReviewAsync(options = {}) {
   let previousFindings = [];
   let finalVerdict = null;
   let completedRounds = 0;
-  let isolationBackend = null;
+  let isolationBackend = 'llmfs-tool-free';
+  let active = prep.primary;
+  let fallbackUsed = null;
 
   for (let round = 1; round <= prep.maxRounds; round++) {
     completedRounds = round;
@@ -1610,17 +1217,81 @@ export async function runBlindReviewAsync(options = {}) {
       maxRounds: prep.maxRounds,
       previousFindings,
     });
-    const runResult = await invokeLlmFsReview({
-      account: prep.transport.account,
-      reviewerModel: prep.transport.llmfsModel,
-      prompt,
-      socketPath: prep.transport.socketPath,
-      reasoningEffort: prep.transport.reasoningEffort,
-      timeoutSeconds: prep.transport.timeoutSeconds,
-      maxTokens: prep.transport.maxTokens,
-      invokeImpl: llmfsInvokeImpl,
-      env,
-    });
+
+    let runResult;
+    try {
+      runResult = await invokeLlmFsReview({
+        account: active.account,
+        reviewerModel: active.model,
+        prompt,
+        socketPath: prep.socketPath,
+        reasoningEffort: active.reasoningEffort,
+        timeoutSeconds: prep.timeoutSeconds,
+        maxTokens: prep.maxTokens,
+        invokeImpl: llmfsInvokeImpl,
+        env,
+      });
+    } catch (primaryErr) {
+      if (fallbackUsed) {
+        throw primaryErr;
+      }
+      let quotaReason = isQuotaOrRateLimitError(primaryErr) ? primaryErr.message : null;
+      if (!quotaReason && isAmbiguousLlmFsRefusal(primaryErr)) {
+        quotaReason = await confirmQuotaCooldownOverAp({
+          socketPath: prep.socketPath,
+          account: active.account,
+          timeoutSeconds: prep.timeoutSeconds,
+          readAccountJsonImpl,
+        });
+      }
+      if (!quotaReason) {
+        throw primaryErr;
+      }
+      if (!prep.fallback.configured) {
+        throw primaryErr;
+      }
+      // Enforce strict heterogeneity + flagship policy right before invoking fallback (NO self-review ever).
+      const recheck = validateReviewerPolicy({
+        builderModel: prep.primary.policy.builder_model,
+        reviewerModel: prep.fallback.model,
+        allowlist: prep.effectiveAllowlist,
+      });
+      if (!prep.fallback.eligible || !recheck.ok) {
+        const reason = prep.fallback.ineligibleReason || recheck.errors.join('; ');
+        throw new Error(
+          `primary reviewer "${active.account}/${active.model}" hit quota/rate-limit (${quotaReason}), ` +
+            `and fallback "${prep.fallback.account}/${prep.fallback.model}" was refused fail-closed: ${reason}`,
+        );
+      }
+      const fromAccount = active.account;
+      const fromModel = active.model;
+      active = {
+        account: prep.fallback.account,
+        model: prep.fallback.model,
+        reasoningEffort: prep.fallback.reasoningEffort,
+        policy: recheck,
+      };
+      fallbackUsed = {
+        used: true,
+        from_account: fromAccount,
+        from_model: fromModel,
+        to_account: active.account,
+        to_model: active.model,
+        reason: quotaReason,
+      };
+      runResult = await invokeLlmFsReview({
+        account: active.account,
+        reviewerModel: active.model,
+        prompt,
+        socketPath: prep.socketPath,
+        reasoningEffort: active.reasoningEffort,
+        timeoutSeconds: prep.timeoutSeconds,
+        maxTokens: prep.maxTokens,
+        invokeImpl: llmfsInvokeImpl,
+        env,
+      });
+    }
+
     isolationBackend = runResult.backend;
     const settled = settleRoundVerdict(runResult.stdout);
     finalVerdict = settled.finalVerdict;
@@ -1631,15 +1302,18 @@ export async function runBlindReviewAsync(options = {}) {
   return finalizeBlindReview({
     headSha,
     mergeBase,
-    policy: prep.policy,
+    policy: active.policy,
     isolationBackend,
     completedRounds,
     maxRounds: prep.maxRounds,
     finalVerdict,
+    fallbackUsed,
     effectiveAllowlist: prep.effectiveAllowlist,
     receiptOut,
   });
 }
+
+export const runBlindReviewAsync = runBlindReview;
 
 function printHelp() {
   console.log([
@@ -1650,9 +1324,10 @@ function printHelp() {
     '  verify-receipt --receipt <path> --head-sha <sha> [--allowlist <path>]',
     '  review         --base <ref> --head <ref> --builder-model <id>',
     '                 [--reviewer-model <id>] [--goal <text>] [--journeys J1,J2]',
-    '                 [--design-principles <text>] [--max-rounds 2] [--runner <cmd|llmfs>]',
+    '                 [--design-principles <text>] [--max-rounds 2]',
     '                 [--account <id>] [--ap-socket <path>] [--reasoning-effort <low|medium|high|xhigh>]',
-    '                 [--timeout-seconds <n>] [--grant-ro <path>] [--pass-env <VAR>] [--allow-network]',
+    '                 [--fallback-account <id|"">] [--fallback-model <id>]',
+    '                 [--fallback-reasoning-effort <low|medium|high|xhigh>] [--timeout-seconds <n>]',
     '                 [--receipt-out <path>] [--repo <path>] [--allowlist <path>] [--dry-run]',
   ].join('\n'));
 }
@@ -1724,11 +1399,10 @@ async function main(argv = process.argv.slice(2)) {
         base: { type: 'string' }, head: { type: 'string' }, 'builder-model': { type: 'string' },
         'reviewer-model': { type: 'string' }, goal: { type: 'string' },
         'design-principles': { type: 'string', multiple: true }, journeys: { type: 'string' },
-        'max-rounds': { type: 'string' }, runner: { type: 'string' }, 'receipt-out': { type: 'string' },
+        'max-rounds': { type: 'string' }, 'receipt-out': { type: 'string' },
         account: { type: 'string' }, 'ap-socket': { type: 'string' }, 'reasoning-effort': { type: 'string' },
-        'timeout-seconds': { type: 'string' },
-        'grant-ro': { type: 'string', multiple: true }, 'pass-env': { type: 'string', multiple: true },
-        'allow-network': { type: 'boolean' },
+        'fallback-account': { type: 'string' }, 'fallback-model': { type: 'string' },
+        'fallback-reasoning-effort': { type: 'string' }, 'timeout-seconds': { type: 'string' },
         repo: { type: 'string' }, allowlist: { type: 'string' }, 'dry-run': { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
       },
@@ -1740,13 +1414,14 @@ async function main(argv = process.argv.slice(2)) {
         ? parseIntStrict(values['timeout-seconds'], '--timeout-seconds')
         : DEFAULT_LLMFS_TIMEOUT_SECONDS;
     const allowlist = loadFlagshipAllowlist({ configPath: values.allowlist });
-    const result = await runBlindReviewAsync({
+    const result = await runBlindReview({
       repo: values.repo || process.cwd(), base: values.base, head: values.head,
       builderModel: values['builder-model'], reviewerModel: values['reviewer-model'],
       goal: values.goal, designPrinciples: values['design-principles'], journeys: values.journeys,
-      maxRounds, runner: values.runner, account: values.account, apSocket: values['ap-socket'],
-      reasoningEffort: values['reasoning-effort'], timeoutSeconds, receiptOut: values['receipt-out'],
-      grantRo: values['grant-ro'], allowNetwork: Boolean(values['allow-network']), passEnv: values['pass-env'],
+      maxRounds, account: values.account, apSocket: values['ap-socket'],
+      reasoningEffort: values['reasoning-effort'], fallbackAccount: values['fallback-account'],
+      fallbackModel: values['fallback-model'], fallbackReasoningEffort: values['fallback-reasoning-effort'],
+      timeoutSeconds, receiptOut: values['receipt-out'],
       allowlist, dryRun: Boolean(values['dry-run']),
     });
     if (result.dry_run) return console.log(JSON.stringify(result, null, 2));

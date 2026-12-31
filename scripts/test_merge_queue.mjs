@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -47,6 +47,27 @@ import {
 
 process.env.GIT_CONFIG_NOSYSTEM = '1';
 process.env.GIT_CONFIG_GLOBAL = '/dev/null';
+
+const savedAmbientEnv = new Map();
+before(() => {
+  for (const key of Object.keys(process.env)) {
+    if (
+      key.startsWith('ALAN_BLIND_REVIEW_') ||
+      key === 'ALAN_AP_SOCKET' ||
+      key === 'ALAN_EVAL_AP_SOCKET'
+    ) {
+      savedAmbientEnv.set(key, process.env[key]);
+      delete process.env[key];
+    }
+  }
+});
+after(() => {
+  for (const [key, val] of savedAmbientEnv) {
+    if (val === undefined) delete process.env[key];
+    else process.env[key] = val;
+  }
+  savedAmbientEnv.clear();
+});
 
 test('core-path solo classification isolates core prefixes, exact files, and renames', (t) => {
   const coreSamples = [
@@ -104,7 +125,7 @@ test('core-path solo classification isolates core prefixes, exact files, and ren
   assert.deepEqual(moveRes.core_paths, ['crates/kernel/src/lib.rs']);
 });
 
-test('admission rejects missing, forged, SHA-mismatched, same-family, and partial-range receipts fail-closed', (t) => {
+test('admission rejects missing, forged, SHA-mismatched, same-family, and partial-range receipts fail-closed', async (t) => {
   const fx = createRepoFixture(t);
   const shaA = createBranchCommit(fx.work, 'feat/a', { 'docs/a.md': 'A\n' }, 'feat A');
   const shaB = createBranchCommit(fx.work, 'feat/b', { 'docs/b.md': 'B\n' }, 'feat B');
@@ -200,25 +221,25 @@ test('admission rejects missing, forged, SHA-mismatched, same-family, and partia
   assert.equal(fullEnq.action, 'enqueued');
   assert.deepEqual(fullEnq.item.commit_shas, [stackA, stackB]);
 
-  // Real receipt generated end-to-end by blind-review.mjs is accepted & deduplicated.
+  // Real receipt generated end-to-end by blind-review.mjs (tool-free llmfs) is accepted & deduplicated.
   const liveReceiptPath = path.join(fx.receiptsDir, 'live-blind-review.json');
-  const stubRunnerPath = path.join(fx.base, 'stub-blind-reviewer.mjs');
-  fs.writeFileSync(
-    stubRunnerPath,
-    'process.stdout.write(JSON.stringify({ decision: "approve", summary: "ok", findings: [] }));\n',
-    { encoding: 'utf8', mode: 0o755 },
-  );
-  const reviewRes = runBlindReview({
+  const reviewRes = await runBlindReview({
     repo: fx.work,
     base: fx.initialMainSha,
     head: 'feat/a',
     builderModel: 'gemini-3.1-pro',
-    reviewerModel: 'gpt-5.4',
-    runner: `${JSON.stringify(process.execPath)} ${JSON.stringify(stubRunnerPath)}`,
+    reviewerModel: 'gpt-6.3-astra',
+    account: 'chatgpt-main',
+    apSocket: '/tmp/mock-mq-ap.sock',
     receiptOut: liveReceiptPath,
+    env: CLEAN_ENV,
+    llmfsInvokeImpl: async () => [
+      { text: JSON.stringify({ decision: 'approve', summary: 'ok', findings: [] }), finish_reason: 'stop' },
+      { done: true, usage: { prompt_tokens: 120, completion_tokens: 20 } },
+    ],
   });
   assert.equal(reviewRes.ok, true);
-  assert.equal(reviewRes.receipt.isolation?.mode, 'ro');
+  assert.deepEqual(reviewRes.receipt.isolation, { mode: 'ro', backend: 'llmfs-tool-free' });
 
   const first = enqueueItem({
     repo: fx.work,

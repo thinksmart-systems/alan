@@ -9,7 +9,10 @@ export const SCRIPT_PATH = fileURLToPath(new URL('../merge-queue.mjs', import.me
 export const CLEAN_ENV = {
   ...Object.fromEntries(
     Object.entries(process.env).filter(
-      ([key]) => !key.startsWith('GIT_') && !key.startsWith('MERGE_QUEUE_'),
+      ([key]) =>
+        !key.startsWith('GIT_') &&
+        !key.startsWith('MERGE_QUEUE_') &&
+        !key.startsWith('ALAN_BLIND_REVIEW_'),
     ),
   ),
   GIT_CONFIG_NOSYSTEM: '1',
@@ -95,9 +98,10 @@ export function writeReceipt(receiptsDir, name, headSha, baseSha, overrides = {}
     base_sha: baseSha,
     builder_model: 'gemini-3.1-pro',
     builder_family: 'gemini',
-    reviewer_model: 'gpt-5.4',
+    reviewer_model: 'gpt-6.3-astra',
     reviewer_family: 'openai',
     reviewer_flagship: true,
+    isolation: { mode: 'ro', backend: 'llmfs-tool-free' },
     rounds: 1,
     max_rounds: 2,
     decision: 'approve',
