@@ -384,11 +384,23 @@ test('evaluateAccountPreflight and classifyQuotaFallbackReason enforce strict fa
     /account_quota_exhausted/,
   );
   assert.match(
-    evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', quota: { windows: [{ id: '5h', remaining: 0, reset_at: nowUnix + 600 }] } }], 'chatgpt-main', nowMs).reason,
+    evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', quota: { windows: [{ id: '5h', remaining: 0, resets_at_unix: nowUnix + 600 }] } }], 'chatgpt-main', nowMs).reason,
     /account_quota_window_exhausted:5h/,
   );
+  assert.match(
+    evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', quota: { windows: [{ id: '7d', used: 100, limit: 100, resets_at_unix: nowUnix + 600 }] } }], 'chatgpt-main', nowMs).reason,
+    /account_quota_window_exhausted:7d/,
+  );
   assert.equal(
-    evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', quota: { windows: [{ id: '5h', remaining: 0, reset_at: nowUnix - 10 }] } }], 'chatgpt-main', nowMs).available,
+    evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', quota: { windows: [{ id: '5h', remaining: 0, resets_at_unix: nowUnix - 10 }] } }], 'chatgpt-main', nowMs).available,
+    true,
+  );
+  assert.match(
+    evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', quota: { balance: { kind: 'reported', amount: 0 } } }], 'chatgpt-main', nowMs).reason,
+    /account_balance_exhausted/,
+  );
+  assert.equal(
+    evaluateAccountPreflight([{ id: 'chatgpt-main', credential: 'configured', quota: { balance: { kind: 'unlimited', amount: 0 } } }], 'chatgpt-main', nowMs).available,
     true,
   );
 

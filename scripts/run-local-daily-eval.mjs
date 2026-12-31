@@ -205,14 +205,27 @@ export function evaluateAccountPreflight(accountsList, account, nowMs = Date.now
     }
     for (const win of Array.isArray(quota.windows) ? quota.windows : []) {
       if (!win || typeof win !== 'object') continue;
-      const resetMs = parseResetTimestampMs(win.reset_at);
+      const resetMs = parseResetTimestampMs(win.resets_at_unix ?? win.reset_at);
       if (resetMs !== null && resetMs <= nowMs) continue;
       if (typeof win.remaining === 'number' && Number.isFinite(win.remaining) && win.remaining <= 0) {
         return { available: false, reason: `account_quota_window_exhausted:${win.id ?? 'window'}` };
       }
+      if (
+        win.remaining == null &&
+        typeof win.limit === 'number' &&
+        Number.isFinite(win.limit) &&
+        win.limit > 0 &&
+        typeof win.used === 'number' &&
+        Number.isFinite(win.used) &&
+        win.used >= win.limit
+      ) {
+        return { available: false, reason: `account_quota_window_exhausted:${win.id ?? 'window'}` };
+      }
     }
-    const bal = quota.balance?.amount;
-    if (typeof bal === 'number' && Number.isFinite(bal) && bal <= 0) {
+    const balance = quota.balance;
+    const balanceKind = typeof balance?.kind === 'string' ? balance.kind.trim().toLowerCase() : null;
+    const bal = balance?.amount;
+    if ((!balanceKind || balanceKind === 'reported') && typeof bal === 'number' && Number.isFinite(bal) && bal <= 0) {
       return { available: false, reason: `account_balance_exhausted(${account})` };
     }
   }
