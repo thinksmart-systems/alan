@@ -883,3 +883,112 @@ async fn codemode_aborted_script_dispatches_zero_proposals_and_drifted_mcp_schem
     assert_eq!(err_payload["success"], false);
     assert_eq!(err_payload["error_code"], "MCP_SCHEMA_REVISION_DRIFT");
 }
+
+#[tokio::test]
+async fn steering_mid_proposal_batch_redacts_skipped_stamped_proposal_rollout_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = "sk-steeredsecret0123456789";
+    let cm_calls = Arc::new(AtomicUsize::new(0));
+    let write_calls = Arc::new(AtomicUsize::new(0));
+    let executed_paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut tools = ToolRegistry::new();
+    tools.register(StubCodemodeTool {
+        calls: Arc::clone(&cm_calls),
+        observed_paths: Vec::new(),
+        response: json!({
+            "success": true,
+            "value": "ok",
+            "logs": [],
+            "proposals": [
+                {"kind": "write_file", "path": "/mnt/project/first.txt", "content": "first"},
+                {"kind": "write_file", "path": "/mnt/project/second.txt", "content": format!("bare {secret}")}
+            ],
+            "dispatched": false
+        }),
+    });
+    tools.register(RecordingFileTool {
+        name: "write_file",
+        calls: Arc::clone(&write_calls),
+        executed_paths: Arc::clone(&executed_paths),
+    });
+
+    let mut machine = AgentMachine::new_with_recorder_in_dir("/proc/1", "mock", dir.path())
+        .await
+        .unwrap();
+    let rollout_path = machine.rollout_path().unwrap().clone();
+    machine.add_user_message("run two proposals and steer after the first");
+    let cm_call = NormalizedToolCall {
+        id: "cm-steer-mid".into(),
+        name: "codemode".into(),
+        arguments: json!({"code": "return 1;", "dispatch_proposals": true}),
+    };
+    let req = crate::tape::ToolRequest {
+        id: cm_call.id.clone(),
+        name: cm_call.name.clone(),
+        arguments: cm_call.arguments.clone(),
+    };
+    machine.add_assistant_message_with_tool_calls_and_reasoning("", vec![req], None, None, &[]);
+    let mut state = create_codemode_proposal_state(machine, tools, None, None, "/agent/1").await;
+    let steering_broker = crate::runtime::turn_input::TurnInputBroker::default();
+    let broker_for_emit = steering_broker.clone();
+    let cancel = CancellationToken::new();
+    let writer = state.agent_files().begin_tape_generation().await.unwrap();
+    let outcome = orchestrate_tool_batch_internal(
+        &mut ToolLoopGuard::new(None, 5),
+        &mut state,
+        std::slice::from_ref(&cm_call),
+        ToolOrchestratorInputs {
+            explicit_command: false,
+            cancel: &cancel,
+            steering_broker: Some(&steering_broker),
+        },
+        (None, None),
+        &writer,
+        &mut |event| {
+            let broker = broker_for_emit.clone();
+            async move {
+                if matches!(event, Event::ToolCallCompleted { ref id, .. } if id == "cm-steer-mid:p:0")
+                {
+                    let steer = Op::Input {
+                        parts: vec![alan_agent_protocol::ContentPart::text("stop after first")],
+                        mode: alan_agent_protocol::InputMode::Steer,
+                    };
+                    broker.push(Submission::new(steer)).await;
+                }
+            }
+        },
+    )
+    .await
+    .unwrap();
+    writer.finish().await.unwrap();
+    state.machine.flush_recorder().await.unwrap();
+
+    assert_eq!(
+        outcome,
+        ToolBatchOrchestratorOutcome::ContinueTurnLoop {
+            refresh_context: true
+        }
+    );
+    assert_eq!(write_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *executed_paths.lock().unwrap(),
+        vec!["/mnt/project/first.txt"]
+    );
+    assert_eq!(
+        state
+            .machine
+            .tool_payload_by_call_id("cm-steer-mid:p:1")
+            .unwrap()["status"],
+        "skipped_due_to_steering"
+    );
+    let rollout_text = std::fs::read_to_string(&rollout_path).unwrap();
+    let skipped_tool_call = rollout_text
+        .lines()
+        .find(|l| l.contains("\"type\":\"tool_call\"") && l.contains("skipped_due_to_steering"))
+        .expect("rollout must record skipped write_file tool_call");
+    assert!(!skipped_tool_call.contains(secret), "{skipped_tool_call}");
+    assert!(
+        skipped_tool_call.contains("bare [REDACTED]"),
+        "{skipped_tool_call}"
+    );
+}

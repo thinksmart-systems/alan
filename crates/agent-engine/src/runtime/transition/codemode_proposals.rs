@@ -567,6 +567,26 @@ pub(in crate::runtime) fn split_unstamped_proposals<'a>(
     trailing.split_at(split_at)
 }
 
+fn redact_skipped_proposal_calls(
+    calls: &[NormalizedToolCall],
+    adapter: Option<&Arc<dyn crate::tools::ToolExecutionAdapter>>,
+) -> Vec<NormalizedToolCall> {
+    calls
+        .iter()
+        .map(|call| {
+            if is_staged_codemode_proposal(call) {
+                NormalizedToolCall {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    arguments: project_and_redact_proposal_arguments(&call.arguments, adapter),
+                }
+            } else {
+                call.clone()
+            }
+        })
+        .collect()
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "steering handler keeps writer, cancel, broker, trailing calls, and deferred rejections explicit"
@@ -586,12 +606,14 @@ where
 {
     let (stamped_remaining, unstamped_proposals) =
         split_unstamped_proposals(&state.machine, remaining);
+    let adapter = state_projection_adapter(state);
+    let redacted_stamped = redact_skipped_proposal_calls(stamped_remaining, adapter.as_ref());
     if !handle_queued_steering_inputs(
         &mut state.machine,
         &state.environment,
         writer,
         cancel,
-        stamped_remaining,
+        &redacted_stamped,
         steering_broker,
         emit,
     )
@@ -630,20 +652,22 @@ pub(super) async fn handle_batch_pause_turn<E, F>(
     }
     let (stamped_trailing, unstamped_proposals) =
         split_unstamped_proposals(&state.machine, trailing);
+    let adapter = state_projection_adapter(state);
+    let redacted_stamped = redact_skipped_proposal_calls(stamped_trailing, adapter.as_ref());
     if pending.checkpoint_type == crate::approval::SERVICE_ACTIVATION_CHECKPOINT_TYPE {
-        if !stamped_trailing.is_empty() {
+        if !redacted_stamped.is_empty() {
             crate::runtime::service_activation_tool::record_skipped_trailing_tool_calls(
                 &mut state.machine,
-                stamped_trailing,
+                &redacted_stamped,
                 emit,
             )
             .await;
         }
     } else if pending.checkpoint_type == crate::approval::PACKAGE_STAGE_CHECKPOINT_TYPE {
-        if !stamped_trailing.is_empty() {
+        if !redacted_stamped.is_empty() {
             crate::runtime::package_control_tool::record_skipped_trailing_tool_calls(
                 &mut state.machine,
-                stamped_trailing,
+                &redacted_stamped,
                 emit,
             )
             .await;
