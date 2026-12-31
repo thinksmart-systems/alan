@@ -18,13 +18,16 @@ import {
 } from './merge-queue.mjs';
 import {
   createGitHubAppJwt,
+  decodeGitHubAppPrivateKeyPem,
   loadMergeQueueAppConfig,
   mintGitHubAppInstallationToken,
   mintGitHubAppInstallationTokenSync,
   parseDotEnv,
   parseGitHubRemoteUrl,
   pushLinearFastForwardWithAuth,
+  readGitHubAppPrivateKeyFromKeychain,
   redactSecrets,
+  resolveGitHubAppPrivateKeyPem,
   withGitAskPass,
 } from './merge-queue/git.mjs';
 import { runBlindReview } from './blind-review.mjs';
@@ -1339,4 +1342,227 @@ test('GitHub App push auth: env loading, remote parsing, RS256 JWT, token mintin
   const gitConfigText = fs.readFileSync(path.join(fx.work, '.git', 'config'), 'utf8');
   assert.match(gitConfigText, /git@github\.com:thinksmart-systems\/alan\.git/);
   assert.equal(gitConfigText.includes(secretToken), false);
+});
+
+test('GitHub App macOS Keychain auth: config precedence, base64/raw PEM decode, stub security lookup, fail-closed guards, and secret redaction', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'alan-mq-keychain-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const { privateKey: rsaPem, publicKey: rsaPub } = crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+  });
+  const { privateKey: ecPem } = crypto.generateKeyPairSync('ec', {
+    namedCurve: 'prime256v1',
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+  });
+  const rsaBase64 = Buffer.from(rsaPem, 'utf8').toString('base64');
+  const keyFile = path.join(dir, 'explicit.pem');
+  fs.writeFileSync(keyFile, rsaPem, { mode: 0o600 });
+
+  // 1. Config loading: Keychain service + default account=appId, explicit account, file > keychain precedence, non-darwin fail-closed
+  const envFile = path.join(dir, '.config', 'thinksmart', 'merge-queue.env');
+  fs.mkdirSync(path.dirname(envFile), { recursive: true });
+  fs.writeFileSync(
+    envFile,
+    'MERGE_QUEUE_APP_ID=6476349\nMERGE_QUEUE_APP_KEYCHAIN_SERVICE=thinksmart-merge-queue-app\n',
+    'utf8',
+  );
+  const kcDefaultAcct = loadMergeQueueAppConfig({ HOME: dir }, { platform: 'darwin' });
+  assert.equal(kcDefaultAcct.keySource, 'keychain');
+  assert.equal(kcDefaultAcct.privateKeyPath, null);
+  assert.equal(kcDefaultAcct.keychainService, 'thinksmart-merge-queue-app');
+  assert.equal(kcDefaultAcct.keychainAccount, '6476349');
+
+  const kcCustomAcct = loadMergeQueueAppConfig(
+    { HOME: dir, MERGE_QUEUE_APP_KEYCHAIN_ACCOUNT: 'custom-acct' },
+    { platform: 'darwin' },
+  );
+  assert.equal(kcCustomAcct.keychainAccount, 'custom-acct');
+
+  // Explicit MERGE_QUEUE_APP_PRIVATE_KEY_PATH takes precedence over MERGE_QUEUE_APP_KEYCHAIN_SERVICE
+  const fileOverridesKc = loadMergeQueueAppConfig(
+    { HOME: dir, MERGE_QUEUE_APP_PRIVATE_KEY_PATH: keyFile },
+    { platform: 'linux' },
+  );
+  assert.equal(fileOverridesKc.keySource, 'file');
+  assert.equal(fileOverridesKc.privateKeyPath, path.resolve(keyFile));
+  assert.equal(fileOverridesKc.keychainService, null);
+
+  // Non-macOS platform fails closed when only MERGE_QUEUE_APP_KEYCHAIN_SERVICE is configured
+  assert.throws(
+    () => loadMergeQueueAppConfig({ HOME: dir }, { platform: 'linux' }),
+    /only supported on macOS/,
+  );
+
+  // Partial config (keychain service without APP_ID, or flag-like service name) fails closed
+  assert.throws(
+    () => loadMergeQueueAppConfig({ MERGE_QUEUE_APP_KEYCHAIN_SERVICE: 'svc' }, { envFile: null, platform: 'darwin' }),
+    /MERGE_QUEUE_APP_ID must be set/,
+  );
+  assert.throws(
+    () =>
+      loadMergeQueueAppConfig(
+        { MERGE_QUEUE_APP_ID: '6476349', MERGE_QUEUE_APP_KEYCHAIN_SERVICE: '-evil' },
+        { envFile: null, platform: 'darwin' },
+      ),
+    /invalid MERGE_QUEUE_APP_KEYCHAIN_SERVICE/,
+  );
+
+  // 2. decodeGitHubAppPrivateKeyPem accepts single-line base64 PEM and raw PEM, rejects non-RSA/garbage without echoing secrets
+  assert.equal(decodeGitHubAppPrivateKeyPem(rsaBase64).trim(), rsaPem.trim());
+  assert.equal(decodeGitHubAppPrivateKeyPem(rsaPem).trim(), rsaPem.trim());
+  assert.throws(() => decodeGitHubAppPrivateKeyPem(ecPem), /expected RSA private key/);
+  const fakeGarbage = 'SUPER_SECRET_INVALID_BLOB_XYZ123';
+  assert.throws(
+    () => decodeGitHubAppPrivateKeyPem(fakeGarbage),
+    (err) => !err.message.includes(fakeGarbage),
+  );
+  const fakeBase64NonPem = Buffer.from('SECRET_NON_PEM_PAYLOAD_999', 'utf8').toString('base64');
+  assert.throws(
+    () => decodeGitHubAppPrivateKeyPem(fakeBase64NonPem),
+    (err) => !err.message.includes(fakeBase64NonPem) && !err.message.includes('SECRET_NON_PEM_PAYLOAD_999'),
+  );
+
+  // 3. Stub `security` binary on PATH exercises readGitHubAppPrivateKeyFromKeychain + subprocess minting without touching host Keychain
+  const stubBinDir = path.join(dir, 'bin');
+  fs.mkdirSync(stubBinDir, { recursive: true });
+  const stubSecurityPath = path.join(stubBinDir, 'security');
+  const stubPayloadFile = path.join(dir, 'stub-kc-secret.txt');
+  fs.writeFileSync(stubPayloadFile, `${rsaBase64}\n`, { mode: 0o600 });
+  fs.writeFileSync(
+    stubSecurityPath,
+    [
+      '#!/bin/sh',
+      'if [ "$1" = "find-generic-password" ] && [ "$2" = "-s" ] && [ "$3" = "thinksmart-merge-queue-app" ] && [ "$4" = "-a" ] && [ "$5" = "6476349" ] && [ "$6" = "-w" ]; then',
+      '  if [ "${STUB_KC_FAIL:-0}" = "1" ]; then',
+      '    echo "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain." >&2',
+      '    exit 44',
+      '  fi',
+      '  cat "$STUB_KC_PAYLOAD_FILE"',
+      '  exit 0',
+      'fi',
+      'echo "unexpected security args: $*" >&2',
+      'exit 2',
+      '',
+    ].join('\n'),
+    { mode: 0o755 },
+  );
+
+  const stubEnv = {
+    ...CLEAN_ENV,
+    PATH: `${stubBinDir}:${CLEAN_ENV.PATH ?? '/usr/bin:/bin'}`,
+    STUB_KC_PAYLOAD_FILE: stubPayloadFile,
+  };
+
+  // Base64 Keychain item decodes to valid RSA PEM and signs verifiable JWT
+  const loadedPem = readGitHubAppPrivateKeyFromKeychain({
+    service: 'thinksmart-merge-queue-app',
+    account: '6476349',
+    platform: 'darwin',
+    env: stubEnv,
+  });
+  const jwt = createGitHubAppJwt({ appId: '6476349', privateKeyPem: loadedPem, nowSeconds: 1_800_000_000 });
+  const [hB64, pB64, sB64] = jwt.split('.');
+  assert.equal(
+    crypto.createVerify('RSA-SHA256').update(`${hB64}.${pB64}`).end().verify(rsaPub, Buffer.from(sB64, 'base64url')),
+    true,
+  );
+
+  // Missing Keychain item fails closed; non-darwin fails closed; corrupted Keychain payload fails closed without leaking secret
+  assert.throws(
+    () =>
+      readGitHubAppPrivateKeyFromKeychain({
+        service: 'thinksmart-merge-queue-app',
+        account: '6476349',
+        platform: 'darwin',
+        env: { ...stubEnv, STUB_KC_FAIL: '1' },
+      }),
+    /Keychain item not found or inaccessible/,
+  );
+  assert.throws(
+    () =>
+      readGitHubAppPrivateKeyFromKeychain({
+        service: 'thinksmart-merge-queue-app',
+        account: '6476349',
+        platform: 'linux',
+        env: stubEnv,
+      }),
+    /unsupported on platform linux/,
+  );
+
+  const corruptFile = path.join(dir, 'corrupt-kc.txt');
+  const corruptSecret = 'LEAK_CHECK_SECRET_BLOB_424242';
+  fs.writeFileSync(corruptFile, `${corruptSecret}\n`, { mode: 0o600 });
+  assert.throws(
+    () =>
+      readGitHubAppPrivateKeyFromKeychain({
+        service: 'thinksmart-merge-queue-app',
+        account: '6476349',
+        platform: 'darwin',
+        env: { ...stubEnv, STUB_KC_PAYLOAD_FILE: corruptFile },
+      }),
+    (err) => err.message.includes('invalid private key stored in macOS Keychain') && !err.message.includes(corruptSecret),
+  );
+
+  // resolveGitHubAppPrivateKeyPem handles both file and keychain, and fails closed when neither provided
+  assert.equal(
+    resolveGitHubAppPrivateKeyPem({ keychainService: 'thinksmart-merge-queue-app', keychainAccount: '6476349', platform: 'darwin', env: stubEnv }).trim(),
+    rsaPem.trim(),
+  );
+  assert.throws(() => resolveGitHubAppPrivateKeyPem({}), /missing GitHub App private key source/);
+
+  // 4. End-to-end subprocess mintGitHubAppInstallationTokenSync with remoteUrl + Keychain stub on PATH
+  const secretToken = 'ghs_KeychainMintedToken_123456';
+  const mockApiScript = `
+    import http from 'node:http';
+    const token = ${JSON.stringify(secretToken)};
+    const server = http.createServer((req, res) => {
+      if (req.method === 'GET' && req.url === '/repos/thinksmart-systems/alan/installation') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ id: 888999 }));
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/app/installations/888999/access_tokens') {
+        res.writeHead(201, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ token, expires_at: '2026-12-31T12:00:00Z' }));
+        return;
+      }
+      res.writeHead(404);
+      res.end('not found');
+    });
+    server.listen(0, '127.0.0.1', () => process.stdout.write(String(server.address().port) + '\\n'));
+    process.on('SIGTERM', () => server.close(() => process.exit(0)));
+  `;
+  const apiChild = spawn(process.execPath, ['--input-type=module', '-e', mockApiScript], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(() => {
+    if (!apiChild.killed) apiChild.kill('SIGTERM');
+  });
+  const port = await new Promise((resolve, reject) => {
+    let out = '';
+    apiChild.stdout.setEncoding('utf8').on('data', (chunk) => {
+      out += chunk;
+      const line = out.split('\n')[0].trim();
+      if (out.includes('\n') && /^\d+$/.test(line)) resolve(Number(line));
+    });
+    apiChild.once('exit', (code) => reject(new Error(`mock API exited early: ${code}`)));
+  });
+
+  const kcMinted = mintGitHubAppInstallationTokenSync(
+    {
+      ...kcDefaultAcct,
+      platform: 'darwin',
+      remoteUrl: 'https://github.com/thinksmart-systems/alan.git',
+      apiUrl: `http://127.0.0.1:${port}`,
+    },
+    { env: stubEnv },
+  );
+  apiChild.kill('SIGTERM');
+  await new Promise((resolve) => apiChild.once('exit', resolve));
+  assert.equal(kcMinted.token, secretToken);
+  assert.equal(kcMinted.installation_id, '888999');
 });

@@ -305,19 +305,50 @@ export function loadMergeQueueAppConfig(env = process.env, options = {}) {
 
   const appId = pick('MERGE_QUEUE_APP_ID');
   const rawKeyPath = pick('MERGE_QUEUE_APP_PRIVATE_KEY_PATH');
-  if (!appId && !rawKeyPath) return null;
-  if (!appId || !rawKeyPath) {
+  const rawKeychainService = pick('MERGE_QUEUE_APP_KEYCHAIN_SERVICE');
+  const rawKeychainAccount = pick('MERGE_QUEUE_APP_KEYCHAIN_ACCOUNT');
+  if (!appId && !rawKeyPath && !rawKeychainService && !rawKeychainAccount) return null;
+  if (!appId) {
     throw new Error(
-      'incomplete GitHub App merge-queue config: both MERGE_QUEUE_APP_ID and MERGE_QUEUE_APP_PRIVATE_KEY_PATH must be set',
+      'incomplete GitHub App merge-queue config: MERGE_QUEUE_APP_ID must be set when private key or keychain auth is configured',
+    );
+  }
+  if (!rawKeyPath && !rawKeychainService) {
+    throw new Error(
+      'incomplete GitHub App merge-queue config: MERGE_QUEUE_APP_ID requires MERGE_QUEUE_APP_PRIVATE_KEY_PATH or MERGE_QUEUE_APP_KEYCHAIN_SERVICE',
     );
   }
   if (!/^[A-Za-z0-9._-]+$/.test(appId)) {
     throw new Error(`invalid MERGE_QUEUE_APP_ID: ${JSON.stringify(appId)}`);
   }
 
-  const privateKeyPath = path.resolve(expandLeadingTilde(rawKeyPath, homeDir));
-  if (!fs.existsSync(privateKeyPath) || !fs.statSync(privateKeyPath).isFile()) {
-    throw new Error(`MERGE_QUEUE_APP_PRIVATE_KEY_PATH does not exist or is not a file: ${privateKeyPath}`);
+  let keySource = 'file';
+  let privateKeyPath = null;
+  let keychainService = null;
+  let keychainAccount = null;
+
+  if (rawKeyPath) {
+    privateKeyPath = path.resolve(expandLeadingTilde(rawKeyPath, homeDir));
+    if (!fs.existsSync(privateKeyPath) || !fs.statSync(privateKeyPath).isFile()) {
+      throw new Error(`MERGE_QUEUE_APP_PRIVATE_KEY_PATH does not exist or is not a file: ${privateKeyPath}`);
+    }
+  } else {
+    const platform = options.platform ?? process.platform;
+    if (platform !== 'darwin') {
+      throw new Error(
+        `MERGE_QUEUE_APP_KEYCHAIN_SERVICE is only supported on macOS (darwin), not ${platform}; configure MERGE_QUEUE_APP_PRIVATE_KEY_PATH instead`,
+      );
+    }
+    if (/[\0\r\n]/.test(rawKeychainService) || rawKeychainService.startsWith('-')) {
+      throw new Error(`invalid MERGE_QUEUE_APP_KEYCHAIN_SERVICE: ${JSON.stringify(rawKeychainService)}`);
+    }
+    const resolvedAccount = rawKeychainAccount || appId;
+    if (/[\0\r\n]/.test(resolvedAccount) || resolvedAccount.startsWith('-')) {
+      throw new Error(`invalid MERGE_QUEUE_APP_KEYCHAIN_ACCOUNT: ${JSON.stringify(resolvedAccount)}`);
+    }
+    keySource = 'keychain';
+    keychainService = rawKeychainService;
+    keychainAccount = resolvedAccount;
   }
 
   const installationId = pick('MERGE_QUEUE_APP_INSTALLATION_ID') || null;
@@ -328,11 +359,135 @@ export function loadMergeQueueAppConfig(env = process.env, options = {}) {
   const apiUrl = (pick('MERGE_QUEUE_GITHUB_API_URL') || DEFAULT_GITHUB_API_URL).replace(/\/+$/, '');
   return {
     appId,
+    keySource,
     privateKeyPath,
+    keychainService,
+    keychainAccount,
     installationId,
     apiUrl,
     envFilePath,
   };
+}
+
+export function decodeGitHubAppPrivateKeyPem(rawMaterial) {
+  const trimmed = typeof rawMaterial === 'string' ? rawMaterial.trim() : '';
+  if (!trimmed) {
+    throw new Error('GitHub App private key material is empty');
+  }
+
+  let pem;
+  if (trimmed.includes('-----BEGIN ') && trimmed.includes('PRIVATE KEY-----')) {
+    pem = trimmed.replace(/\r\n/g, '\n');
+  } else {
+    const compact = trimmed.replace(/\s+/g, '');
+    if (!/^[A-Za-z0-9+/]+=*$/.test(compact) || compact.length % 4 === 1) {
+      throw new Error('GitHub App private key material is neither raw PEM nor valid base64-encoded PEM');
+    }
+    const decoded = Buffer.from(compact, 'base64').toString('utf8').trim().replace(/\r\n/g, '\n');
+    if (!decoded.includes('-----BEGIN ') || !decoded.includes('PRIVATE KEY-----')) {
+      throw new Error('decoded GitHub App private key material is not a valid PEM private key');
+    }
+    pem = decoded;
+  }
+
+  let keyObj;
+  try {
+    keyObj = crypto.createPrivateKey(pem);
+  } catch {
+    throw new Error('invalid GitHub App private key PEM: failed to parse private key');
+  }
+  if (keyObj.asymmetricKeyType !== 'rsa') {
+    throw new Error(
+      `invalid GitHub App private key PEM: expected RSA private key, got ${keyObj.asymmetricKeyType ?? 'unknown'}`,
+    );
+  }
+  return pem;
+}
+
+export function readGitHubAppPrivateKeyFromKeychain({
+  service,
+  account,
+  platform = process.platform,
+  env = process.env,
+  securityBin = 'security',
+}) {
+  if (platform !== 'darwin') {
+    throw new Error(
+      `macOS Keychain lookup for MERGE_QUEUE_APP_KEYCHAIN_SERVICE is unsupported on platform ${platform}`,
+    );
+  }
+  const safeService = typeof service === 'string' ? service.trim() : '';
+  const safeAccount = typeof account === 'string' ? account.trim() : '';
+  if (!safeService || /[\0\r\n]/.test(safeService) || safeService.startsWith('-')) {
+    throw new Error(`invalid Keychain service name: ${JSON.stringify(service)}`);
+  }
+  if (!safeAccount || /[\0\r\n]/.test(safeAccount) || safeAccount.startsWith('-')) {
+    throw new Error(`invalid Keychain account name: ${JSON.stringify(account)}`);
+  }
+
+  const res = spawnSync(
+    securityBin,
+    ['find-generic-password', '-s', safeService, '-a', safeAccount, '-w'],
+    {
+      env,
+      encoding: 'utf8',
+      timeout: 15_000,
+      maxBuffer: 1024 * 1024,
+    },
+  );
+  if (res.error) {
+    throw new Error(
+      `failed to invoke macOS Keychain (${securityBin}) for service '${safeService}' account '${safeAccount}': ${res.error.message}`,
+    );
+  }
+  const rawStdout = (res.stdout ?? '').trim();
+  if (res.status !== 0) {
+    const safeStderr = redactSecrets((res.stderr ?? '').trim(), [rawStdout]).slice(0, 200);
+    throw new Error(
+      `macOS Keychain item not found or inaccessible for service '${safeService}' account '${safeAccount}' (exit ${res.status})${safeStderr ? `: ${safeStderr}` : ''}`,
+    );
+  }
+  try {
+    return decodeGitHubAppPrivateKeyPem(rawStdout);
+  } catch (err) {
+    const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err), [rawStdout]);
+    throw new Error(
+      `invalid private key stored in macOS Keychain service '${safeService}' account '${safeAccount}': ${safeMsg}`,
+    );
+  }
+}
+
+export function resolveGitHubAppPrivateKeyPem({
+  privateKeyPath = null,
+  keychainService = null,
+  keychainAccount = null,
+  platform = process.platform,
+  env = process.env,
+  securityBin = 'security',
+}) {
+  if (typeof privateKeyPath === 'string' && privateKeyPath.trim()) {
+    const resolved = path.resolve(privateKeyPath.trim());
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+      throw new Error(`GitHub App private key file does not exist or is not a file: ${resolved}`);
+    }
+    const raw = fs.readFileSync(resolved, 'utf8');
+    try {
+      return decodeGitHubAppPrivateKeyPem(raw);
+    } catch (err) {
+      const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err), [raw.trim()]);
+      throw new Error(`invalid GitHub App private key file ${resolved}: ${safeMsg}`);
+    }
+  }
+  if (typeof keychainService === 'string' && keychainService.trim()) {
+    return readGitHubAppPrivateKeyFromKeychain({
+      service: keychainService,
+      account: keychainAccount,
+      platform,
+      env,
+      securityBin,
+    });
+  }
+  throw new Error('missing GitHub App private key source (provide privateKeyPath or keychainService)');
 }
 
 export function parseGitHubRemoteUrl(remoteUrl, { allowedHosts = ['github.com'] } = {}) {
@@ -500,9 +655,19 @@ export async function mintGitHubAppInstallationToken({
   };
 }
 
-export function mintGitHubAppInstallationTokenSync(params) {
+export function mintGitHubAppInstallationTokenSync(params, { env = process.env } = {}) {
+  const payload = { ...params };
+  if ((!payload.owner || !payload.repo) && payload.remoteUrl) {
+    const parsedRemote = parseGitHubRemoteUrl(payload.remoteUrl);
+    if (!parsedRemote) {
+      throw new Error(`mintGitHubAppInstallationTokenSync invalid remoteUrl: ${JSON.stringify(payload.remoteUrl)}`);
+    }
+    payload.owner = parsedRemote.owner;
+    payload.repo = parsedRemote.repo;
+  }
   const result = spawnSync(process.execPath, [GIT_MODULE_PATH, '--mint-github-app-token'], {
-    input: JSON.stringify(params),
+    input: JSON.stringify(payload),
+    env,
     encoding: 'utf8',
     timeout: 30_000,
     maxBuffer: 1024 * 1024,
@@ -608,15 +773,21 @@ export function pushLinearFastForwardWithAuth({
     }
   }
 
-  const minted = mintTokenSync({
+  const mintReq = {
     appId: appConfig.appId,
     privateKeyPath: appConfig.privateKeyPath,
+    keychainService: appConfig.keychainService,
+    keychainAccount: appConfig.keychainAccount,
     owner: ghRemote.owner,
     repo: ghRemote.repo,
     installationId: appConfig.installationId,
     needsWorkflowsPermission,
     apiUrl: appConfig.apiUrl,
-  });
+  };
+  const minted =
+    mintTokenSync === mintGitHubAppInstallationTokenSync
+      ? mintGitHubAppInstallationTokenSync(mintReq, { env })
+      : mintTokenSync(mintReq);
 
   // Never put the token in `.git/config`, argv, or logs; clear credential helpers for this
   // single push so cached personal credentials cannot override the Merge Queue App token.
@@ -667,7 +838,12 @@ if (
   (async () => {
     const raw = fs.readFileSync(0, 'utf8');
     const req = JSON.parse(raw);
-    const privateKeyPem = fs.readFileSync(req.privateKeyPath, 'utf8');
+    const privateKeyPem = resolveGitHubAppPrivateKeyPem({
+      privateKeyPath: req.privateKeyPath ?? null,
+      keychainService: req.keychainService ?? null,
+      keychainAccount: req.keychainAccount || req.appId || null,
+      platform: req.platform ?? process.platform,
+    });
     const minted = await mintGitHubAppInstallationToken({
       appId: req.appId,
       privateKeyPem,
