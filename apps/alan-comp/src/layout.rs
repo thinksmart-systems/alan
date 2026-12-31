@@ -68,6 +68,16 @@ impl OutputConfig {
         let height = (f64::from(self.height) / scale).round().max(1.0) as u32;
         (width, height)
     }
+
+    fn geometry_key(&self) -> (u32, u32, i32, i32, u32) {
+        (
+            self.width,
+            self.height,
+            self.logical_x,
+            self.logical_y,
+            self.scale.to_bits(),
+        )
+    }
 }
 
 /// Metadata required when registering a new window with [`LayoutEngine`].
@@ -195,9 +205,10 @@ impl LayoutEngine {
             return Err(ErrorCode::BadRequest);
         }
         let name = output.name.clone();
-        let added = if let Some(strip) = self.outputs.get_mut(&name) {
+        let (added, needs_recompute) = if let Some(strip) = self.outputs.get_mut(&name) {
+            let prev_geom = strip.output.geometry_key();
             strip.output = output;
-            false
+            (false, strip.output.geometry_key() != prev_geom)
         } else {
             let mut strip = OutputStrip::new(output);
             if !self.detached_columns.is_empty() {
@@ -225,22 +236,31 @@ impl LayoutEngine {
             if self.primary_output.is_none() {
                 self.primary_output = Some(name.clone());
             }
-            true
+            (true, true)
         };
-        let focused_col_idx = self.focused_column_index_for_output(&name);
-        self.recompute_output(&name, focused_col_idx);
+        if needs_recompute {
+            let focused_col_idx = self.focused_column_index_for_output(&name);
+            self.recompute_output(&name, focused_col_idx);
+        }
         Ok(added)
     }
 
-    /// Mutate an existing output's configuration and recompute its columns while keeping the
-    /// focused column visible in the updated viewport.
+    /// Mutate an existing output's configuration and recompute its columns only when output
+    /// geometry (`width`, `height`, `logical_x`, `logical_y`, `scale`) actually changed.
+    ///
+    /// Preserves the caller's explicit viewport scroll offset during non-geometry updates such as
+    /// brightness, DPMS, or refresh-rate-only changes.
     pub fn update_output(
         &mut self,
         name: &str,
         mutate: impl FnOnce(&mut OutputStrip) -> Result<(), ErrorCode>,
     ) -> Result<usize, ErrorCode> {
         let strip = self.outputs.get_mut(name).ok_or(ErrorCode::NotFound)?;
+        let prev_geom = strip.output.geometry_key();
         mutate(strip)?;
+        if strip.output.geometry_key() == prev_geom {
+            return Ok(0);
+        }
         let affected = strip.columns.len();
         let focused_col_idx = self.focused_column_index_for_output(name);
         self.recompute_output(name, focused_col_idx);

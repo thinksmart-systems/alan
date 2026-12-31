@@ -382,3 +382,92 @@ async fn concurrent_mutations_preserve_strict_state_to_command_linearization() {
     assert_eq!(last_clip, final_clip);
     assert_eq!(last_brightness, final_brightness);
 }
+
+#[tokio::test]
+async fn non_geometry_display_updates_preserve_explicit_scroll_viewport_and_win_gen() {
+    let backend = AlanCompBackend::new(AlanCompConfig::default());
+    backend
+        .register_default_headless_output()
+        .await
+        .unwrap_or_else(|e| panic!("register headless: {e:?}"));
+
+    for id in ["w-1", "w-2", "w-3", "w-4"] {
+        backend
+            .add_window(WindowInput {
+                id: id.into(),
+                app_id: format!("app.{id}"),
+                title: format!("Window {id}"),
+                pid: Some(300),
+                cgroup: None,
+                alan_process: None,
+                output: None,
+                width_ratio: None,
+                privacy_shield: PrivacyShieldMode::Normal,
+            })
+            .await
+            .unwrap_or_else(|e| panic!("add {id}: {e:?}"));
+    }
+
+    // Focus stays on w-4, while explicit scroll-to brings w-1 to the left edge (offset 0).
+    backend
+        .win_ctl(WinControlCommand::ScrollTo {
+            window_id: "w-1".into(),
+        })
+        .await
+        .unwrap_or_else(|e| panic!("scroll-to w-1: {e:?}"));
+    let scroll_before = backend.output_scroll_offset(DEFAULT_HEADLESS_OUTPUT).await;
+    assert_eq!(scroll_before, Some(0));
+    let w1_before = backend
+        .window_meta("w-1")
+        .await
+        .unwrap_or_else(|e| panic!("w-1 before: {e:?}"));
+    let win_gen_before = backend
+        .win_status()
+        .await
+        .unwrap_or_else(|e| panic!("win status before: {e:?}"))
+        .generation;
+
+    // Brightness, DPMS, and refresh-rate-only mode changes must NOT snap the viewport or bump win_gen.
+    backend
+        .display_ctl(DisplayControlCommand::SetBrightness {
+            output: DEFAULT_HEADLESS_OUTPUT.into(),
+            percent: 50,
+        })
+        .await
+        .unwrap_or_else(|e| panic!("set brightness: {e:?}"));
+    backend
+        .display_ctl(DisplayControlCommand::Dpms {
+            output: DEFAULT_HEADLESS_OUTPUT.into(),
+            on: false,
+        })
+        .await
+        .unwrap_or_else(|e| panic!("set dpms: {e:?}"));
+    backend
+        .display_ctl(DisplayControlCommand::SetMode {
+            output: DEFAULT_HEADLESS_OUTPUT.into(),
+            mode: "1920x1080@120Hz".into(),
+        })
+        .await
+        .unwrap_or_else(|e| panic!("refresh-only mode: {e:?}"));
+
+    assert_eq!(
+        backend.output_scroll_offset(DEFAULT_HEADLESS_OUTPUT).await,
+        scroll_before
+    );
+    assert_eq!(
+        backend
+            .window_meta("w-1")
+            .await
+            .unwrap_or_else(|e| panic!("w-1 after: {e:?}"))
+            .rect,
+        w1_before.rect
+    );
+    assert_eq!(
+        backend
+            .win_status()
+            .await
+            .unwrap_or_else(|e| panic!("win status after: {e:?}"))
+            .generation,
+        win_gen_before
+    );
+}
