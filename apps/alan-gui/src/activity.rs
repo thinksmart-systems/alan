@@ -616,6 +616,7 @@ mod tests {
         ];
         inst.snap.peers = vec![
             Peer {
+                observed_node: None,
                 continuity: None,
                 external_progress: None,
                 path: "/agent/12".into(),
@@ -632,6 +633,7 @@ mod tests {
                 delegation: None,
             },
             Peer {
+                observed_node: None,
                 continuity: None,
                 external_progress: None,
                 path: "/agent/13".into(),

@@ -252,6 +252,7 @@ fn idle_blockers_fail_closed_across_all_owner_backed_conditions() {
                 ..Default::default()
             };
             l[0].snap.peers.push(crate::client::Peer {
+                observed_node: None,
                 continuity: None,
                 external_progress: None,
                 path: "/agent/10".into(),
