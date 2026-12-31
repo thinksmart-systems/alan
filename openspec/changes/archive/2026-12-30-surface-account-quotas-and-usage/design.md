@@ -1,6 +1,6 @@
 ## Context
 
-Alan's file-native provider architecture ([ADR-0065](../../../docs/adr/0065-file-native-provider-accounts-quotas-and-routing.md))
+Alan's file-native provider architecture ([ADR-0065](../../../../docs/adr/0065-file-native-provider-accounts-quotas-and-routing.md))
 already separates pure wire drivers from first-party `ProviderPreset`s and
 serves per-account snapshots at `/mnt/llm/accounts/<account>/quota` backed by
 `<system-store>/connections/runtime/quotas.json`. However, the current

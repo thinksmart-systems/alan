@@ -1,6 +1,6 @@
 ## Why
 
-[ADR-0065](../../../docs/adr/0065-file-native-provider-accounts-quotas-and-routing.md)
+[ADR-0065](../../../../docs/adr/0065-file-native-provider-accounts-quotas-and-routing.md)
 introduced `AccountQuotaSnapshot`, `/mnt/llm/accounts/<account>/quota`, and
 `runtime/quotas.json`, yet operators still encounter blind spots, stale data,
 and silent degradation across providers and surfaces:
