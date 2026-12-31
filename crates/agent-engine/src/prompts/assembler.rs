@@ -172,4 +172,19 @@ mod tests {
             "prompt should instruct agent to use project name or repo-relative paths"
         );
     }
+
+    #[test]
+    fn default_prompt_guides_single_script_codemode_reduction() {
+        let prompt = build_agent_system_prompt(&Config::default(), "");
+        assert!(
+            prompt.contains("ONE `codemode` script")
+                && prompt.contains("Promise.all")
+                && prompt.contains("never dump raw file contents"),
+            "prompt should guide models to combine discovery, parallel reads, and JS reduction in one codemode script"
+        );
+        assert!(
+            prompt.contains("flat 1-hop reads"),
+            "prompt should preserve discrete tools for flat 1-hop reads"
+        );
+    }
 }
