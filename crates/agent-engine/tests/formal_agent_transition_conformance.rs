@@ -8,6 +8,9 @@
 //! `monotonicTapeSeq`, `boundedMidTurnCompaction`, `compactionContinuity`)
 //! against live AgentFS surfaces and durable `RolloutRecorder` JSONL evidence.
 
+#[path = "formal_agent_transition_conformance/queue.rs"]
+mod queue;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -549,28 +552,6 @@ impl LiveTransitionHarness {
         }
     }
 
-    async fn cancel_and_resume_queue(&self, sub_id: &str) {
-        self.controller
-            .handle
-            .submission_tx
-            .send(Submission::new(Op::Interrupt))
-            .await
-            .expect("send interrupt");
-        let _ = self.wait_for_settlement(sub_id).await;
-        assert!(
-            self.pending_request_ids().await.is_empty(),
-            "cancel must clear pending yields"
-        );
-        // Op::Interrupt pauses the outer follow-up queue; ContinueQueue returns activity to Idle.
-        self.controller
-            .handle
-            .submission_tx
-            .send(Submission::new(Op::ContinueQueue))
-            .await
-            .expect("continue queue");
-        self.wait_for_activity(UiActivityState::Idle).await;
-    }
-
     async fn next_llm_call(&mut self) -> PendingLlmCall {
         match tokio::time::timeout(Duration::from_secs(5), self.llm_rx.recv()).await {
             Ok(Some(call)) => call,
@@ -771,8 +752,9 @@ proptest! {
                     TurnAction::CancelTurn if state != UiActivityState::Idle => {
                         let sub_id = active_sub.take().expect("sub id");
                         active_yield = None;
-                        waiting.take();
+                        // Dropping the responder early races the interrupt with a provider failure.
                         h.cancel_and_resume_queue(&sub_id).await;
+                        waiting.take();
                         state = UiActivityState::Idle;
                     }
                     _ => continue,
@@ -781,9 +763,9 @@ proptest! {
             }
 
             if state != UiActivityState::Idle {
-                waiting.take();
                 if let Some(sub_id) = active_sub.take() {
                     h.cancel_and_resume_queue(&sub_id).await;
+                    waiting.take();
                 }
                 assert_agent_transition_invariants(&h, UiActivityState::Idle, &mut ghost).await;
             }

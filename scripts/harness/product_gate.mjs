@@ -371,7 +371,7 @@ async function main() {
   await scoped(async (defer) => {
     const root = temp(defer, "alan-eval-", cache);
     await stage("grader", () => {
-      run(process.execPath, ["--test", "test_product_eval.mjs", "reference_eval.test.mjs"], {
+      run(process.execPath, ["--test", "test_product_eval.mjs", "reference_eval.test.mjs", "test_command_blind.mjs"], {
         cwd: import.meta.dirname,
         stdio: "inherit",
       });

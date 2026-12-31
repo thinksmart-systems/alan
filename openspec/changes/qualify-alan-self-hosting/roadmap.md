@@ -100,11 +100,13 @@ Save a command for one project or all visible work. Find it by name,
 inspect its result and open the definition again. This is a local command
 over a fresh snapshot, with no extra grants.
 
-## Now · 4.5 · Change an ordinary command
+## Verified on macOS · 4.5 · Change an ordinary command
 
-[Delivery](../unify-programmable-commands/tasks.md). Point at a result, ask
-Alan to change how it was computed, compare on the same work and decide
-whether to keep it. A second command can use the first by name.
+[Evidence and limits](../archive/2026-12-31-unify-programmable-commands/verification.md).
+Find a command by name, inspect it and ask Alan to change it. Compare on
+the same work before deciding whether to keep it. A second command can
+use the first by name. Running, External and the activity fallback are the
+first editable desktop uses. Other use sites still need a typed contract.
 
 1. **P0 · Write ordinary functions.** Reuse Code Mode JavaScript offline
    and pass typed values to Rust. Freeze the expression language. Compare
@@ -123,7 +125,24 @@ success, 90% after independent repair and at most 10% unnecessary extensions.
 Report all interventions. No outside implementation, unauthorized adoption
 or lost work qualifies.
 
-## Next · 5 · Self-host
+The initial panel fell short. On thirty fresh tasks the audited score
+reached 24 first and 28 after repairs counting one unstable result as
+a failure. All six one-time answers avoided extension. The 24 programming
+tasks alone scored 18 first and 22 conservatively after repairs. Track
+these separately as the sample grows. Keep signed integer examples exact.
+No new expression variants are needed for JavaScript and typed Rust.
+
+### Experiment · Typed imports before changing engines
+
+Study [nshs](https://github.com/longbridge/nshs/tree/78d4b75109a6fed90ef3f0b4e680d519d93ab4a9)
+as an optional evaluator. Expose Rust signatures and allowed imports to
+the author as TypeScript declarations. Use existing commands, with no
+new expression syntax. Compare time to first correct answer, startup,
+batch and per-row calls, memory and diagnostics on the same inputs.
+Check deadlines, grant isolation, integer precision, replay and fallback
+before considering adoption. Keep QuickJS and old revisions usable.
+
+## Now · 5 · Self-host
 
 Start with a limitation encountered while developing Alan inside Alan.
 Keep the current installation usable. Give the author an isolated checkout,
@@ -134,6 +153,7 @@ work from the first handover and the original remains recoverable.
 | Milestone | User outcome | Exit evidence |
 | --- | --- | --- |
 | 4 · Extend | “I need a condition the editor cannot express.” | Alan builds a bounded Rust extension, compares old and new on examples and rejects a faulty version. Verify compatibility, lease lifetime and revocation in the actual caller. |
+| 4.5 · Change a command | “I want to change this tool while using it.” | Use ordinary JavaScript or typed Rust in a project grant, import existing work, compare a built-in on the same rows and recover the previous version. |
 | 5 · Self-host | “Fix this limitation in Alan itself.” | Complete the [five supervised changes](../qualify-personal-daily-development/roadmap.md#supervised-self-development) including review corrections. Apply the [handover protocol](design.md#candidate-handover) twice. A produces and boots B, then B develops and boots C without outside rescue. Prove recovery offline. |
 | 6 · Evolve | “Now improve the tool that helped make that fix.” | Target a development limitation in the second transition or a later one. Use the resulting tool on a fresh case, compare effort and correctness and retain earlier examples. Apply the [full claim criteria](specs/alan-interaction-model/spec.md). |
 
