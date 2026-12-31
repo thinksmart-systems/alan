@@ -1,0 +1,93 @@
+use super::*;
+
+#[tokio::test]
+async fn backend_emits_commands_and_enforces_honest_step3_posture() {
+    let (backend, mut rx) = AlanCompBackend::with_command_channel(AlanCompConfig::default(), 32);
+    backend
+        .register_default_headless_output()
+        .await
+        .unwrap_or_else(|e| panic!("register headless: {e:?}"));
+
+    let sec = backend
+        .security_status()
+        .await
+        .unwrap_or_else(|e| panic!("sec status: {e:?}"));
+    assert_eq!(sec.compositor, "alan-comp");
+    assert!(sec.backend_connected);
+    assert_eq!(sec.secure_input, SecureInputState::Unverifiable);
+    assert_eq!(sec.secure_input_reason, ALAN_COMP_MVP_SECURE_INPUT_REASON);
+    assert!(!sec.privacy_shield_enforced);
+    assert!(!sec.native_overlay_supported);
+
+    let inp = backend
+        .input_status()
+        .await
+        .unwrap_or_else(|e| panic!("input status: {e:?}"));
+    assert!(!inp.virtual_seat_supported);
+
+    backend
+        .handle_key_action(KeyAction::SpawnTerminal)
+        .await
+        .unwrap_or_else(|e| panic!("spawn terminal: {e:?}"));
+    assert_eq!(
+        rx.try_recv(),
+        Ok(CompositorCommand::SpawnTerminal {
+            argv: vec!["foot".into()]
+        })
+    );
+
+    backend
+        .handle_key_action(KeyAction::EmergencyRevokeAll)
+        .await
+        .unwrap_or_else(|e| panic!("revoke all: {e:?}"));
+    assert_eq!(rx.try_recv(), Ok(CompositorCommand::EmergencyRevokeAll));
+}
+
+#[tokio::test]
+async fn display_mode_scale_dpms_and_brightness_mutations_emit_commands() {
+    let (backend, mut rx) = AlanCompBackend::with_command_channel(AlanCompConfig::default(), 32);
+    backend
+        .register_default_headless_output()
+        .await
+        .unwrap_or_else(|e| panic!("register headless: {e:?}"));
+
+    backend
+        .display_ctl(DisplayControlCommand::SetMode {
+            output: DEFAULT_HEADLESS_OUTPUT.into(),
+            mode: "2560x1440@120Hz".into(),
+        })
+        .await
+        .unwrap_or_else(|e| panic!("set mode: {e:?}"));
+    let out = backend
+        .display_output(DEFAULT_HEADLESS_OUTPUT)
+        .await
+        .unwrap_or_else(|e| panic!("display output: {e:?}"));
+    assert_eq!(out.width, 2560);
+    assert_eq!(out.height, 1440);
+    assert_eq!(out.refresh_mhz, 120_000);
+    assert_eq!(
+        rx.try_recv(),
+        Ok(CompositorCommand::SetMode {
+            output: DEFAULT_HEADLESS_OUTPUT.into(),
+            width: 2560,
+            height: 1440,
+            refresh_mhz: 120_000,
+            mode: "2560x1440@120Hz".into(),
+        })
+    );
+
+    backend
+        .display_ctl(DisplayControlCommand::SetMode {
+            output: DEFAULT_HEADLESS_OUTPUT.into(),
+            mode: "auto".into(),
+        })
+        .await
+        .unwrap_or_else(|e| panic!("auto mode: {e:?}"));
+    let reset = backend
+        .display_output(DEFAULT_HEADLESS_OUTPUT)
+        .await
+        .unwrap_or_else(|e| panic!("display output: {e:?}"));
+    assert_eq!(reset.width, DEFAULT_HEADLESS_WIDTH);
+    assert_eq!(reset.height, DEFAULT_HEADLESS_HEIGHT);
+    assert_eq!(reset.refresh_mhz, DEFAULT_HEADLESS_REFRESH_MHZ);
+}

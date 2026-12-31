@@ -43,6 +43,12 @@ function checkGui() {
   const pkg = metadata(manifest).packages.find(p => p.name === 'alan-gui');
   compare('alan-gui', pkg, 'alan-agent-protocol alan-ap alan-shell');
 }
+function checkComp() {
+  const manifest = 'apps/alan-comp/Cargo.toml';
+  if (!fs.existsSync(manifest)) return;
+  const pkg = metadata(manifest).packages.find(p => p.name === 'alan-comp');
+  compare('alan-comp', pkg, 'alan-ap alan-sysfs');
+}
 
 function parseBaseline(text) {
   const entries = new Map();
@@ -75,6 +81,12 @@ if (mode === '--gui-only') {
   checkGui();
   stopOnFailure();
   console.log('Rust architecture dependency gate passed (alan-gui).');
+  process.exit(0);
+}
+if (mode === '--comp-only') {
+  checkComp();
+  stopOnFailure();
+  console.log('Rust architecture dependency gate passed (alan-comp).');
   process.exit(0);
 }
 
@@ -133,6 +145,7 @@ if (hits.length) {
   err('alan-kernel source references a forbidden runtime or renderer concept');
 }
 checkGui();
+checkComp();
 stopOnFailure();
 console.log('Rust architecture dependency gate passed.');
 JS

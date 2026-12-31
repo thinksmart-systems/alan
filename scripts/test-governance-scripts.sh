@@ -273,6 +273,65 @@ EOF
 expect_fail "architecture alan-gui forbidden dep" "alan-gui normal Alan dependencies" \
     bash "$arch_gui_forbidden/scripts/check-rust-architecture.sh" --gui-only
 
+make_comp_arch_case() {
+    local dir="$tmp_root/arch-comp-$1"
+    mkdir -p "$dir/scripts" "$dir/crates/ap/src" "$dir/crates/sysfs/src" \
+        "$dir/crates/llm/src" "$dir/apps/alan-comp/src"
+    cp "$repo_root/scripts/check-rust-architecture.sh" "$dir/scripts/"
+    cat > "$dir/crates/ap/Cargo.toml" <<'EOF'
+[package]
+name = "alan-ap"
+version = "0.1.0"
+edition = "2024"
+EOF
+    printf 'pub fn ap_ok() {}\n' > "$dir/crates/ap/src/lib.rs"
+    cat > "$dir/crates/sysfs/Cargo.toml" <<'EOF'
+[package]
+name = "alan-sysfs"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+alan-ap = { path = "../ap" }
+EOF
+    printf 'pub fn sysfs_ok() {}\n' > "$dir/crates/sysfs/src/lib.rs"
+    cat > "$dir/crates/llm/Cargo.toml" <<'EOF'
+[package]
+name = "alan-llm"
+version = "0.1.0"
+edition = "2024"
+EOF
+    printf 'pub fn llm_ok() {}\n' > "$dir/crates/llm/src/lib.rs"
+    cat > "$dir/apps/alan-comp/Cargo.toml" <<'EOF'
+[package]
+name = "alan-comp"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+resolver = "3"
+
+[dependencies]
+alan-ap = { path = "../../crates/ap" }
+alan-sysfs = { path = "../../crates/sysfs" }
+EOF
+    printf 'pub fn comp_ok() {}\n' > "$dir/apps/alan-comp/src/lib.rs"
+    (cd "$dir/apps/alan-comp" && cargo generate-lockfile --offline >/dev/null 2>&1)
+    printf '%s' "$dir"
+}
+
+arch_comp_clean="$(make_comp_arch_case clean)"
+expect_pass "architecture alan-comp clean" \
+    bash "$arch_comp_clean/scripts/check-rust-architecture.sh" --comp-only
+
+arch_comp_forbidden="$(make_comp_arch_case forbidden)"
+cat >> "$arch_comp_forbidden/apps/alan-comp/Cargo.toml" <<'EOF'
+alan-llm = { path = "../../crates/llm" }
+EOF
+(cd "$arch_comp_forbidden/apps/alan-comp" && cargo generate-lockfile --offline >/dev/null 2>&1)
+expect_fail "architecture alan-comp forbidden dep" "alan-comp normal Alan dependencies" \
+    bash "$arch_comp_forbidden/scripts/check-rust-architecture.sh" --comp-only
+
 # ---------------------------------------------------------------------------
 # 3. check-host-source-boundaries.sh
 # ---------------------------------------------------------------------------

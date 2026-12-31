@@ -12,6 +12,7 @@ fi
 if [[ "${ALAN_RUST_QUALITY_SKIP_FMT:-0}" != "1" ]]; then
     cargo fmt --all -- --check
     cargo fmt --manifest-path apps/alan-gui/Cargo.toml --all -- --check
+    cargo fmt --manifest-path apps/alan-comp/Cargo.toml --all -- --check
 fi
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo clippy --locked -p alan --no-default-features --lib --bins -- -D warnings

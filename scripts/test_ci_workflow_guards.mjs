@@ -14,7 +14,7 @@ const cleanEnv = Object.fromEntries(
   Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')),
 );
 
-const ALL_OUTPUT_KEYS = ['rust', 'gui', 'ios', 'apns', 'formal', 'openspec'];
+const ALL_OUTPUT_KEYS = ['rust', 'gui', 'comp', 'ios', 'apns', 'formal', 'openspec'];
 const ALL_TRUE = Object.fromEntries(ALL_OUTPUT_KEYS.map((key) => [key, 'true']));
 const ALL_FALSE = Object.fromEntries(ALL_OUTPUT_KEYS.map((key) => [key, 'false']));
 
@@ -382,18 +382,19 @@ test('Classify changed paths handles single-commit and multi-commit linear push 
     gui: 'true',
   });
 
-  // Shared protocol crate + openspec in one multi-commit push fans out to rust, gui, ios, openspec.
+  // Shared protocol crate + openspec in one multi-commit push fans out to rust, gui, comp, ios, openspec.
   commitFiles(repo, { 'crates/ap/src/lib.rs': 'pub fn ap() {}\n' }, 'mq commit 4: shared ap');
   const mqTip2 = commitFiles(repo, { 'openspec/changes/x/tasks.md': '- [x] done\n' }, 'mq commit 5: openspec');
   assert.deepEqual(runClassify(repo, { eventName: 'push', baseSha: mqTip, headSha: mqTip2 }), {
     ...ALL_FALSE,
     rust: 'true',
     gui: 'true',
+    comp: 'true',
     ios: 'true',
     openspec: 'true',
   });
 
-  // Renaming a shared Rust file to docs/ must still trigger rust, gui, and ios (--no-renames).
+  // Renaming a shared Rust file to docs/ must still trigger rust, gui, comp, and ios (--no-renames).
   git(repo, 'mv', 'crates/ap/src/lib.rs', 'docs/moved_ap.md');
   git(repo, 'commit', '-qm', 'rename ap out to docs');
   const mqRenamed = git(repo, 'rev-parse', 'HEAD');
@@ -401,7 +402,21 @@ test('Classify changed paths handles single-commit and multi-commit linear push 
     ...ALL_FALSE,
     rust: 'true',
     gui: 'true',
+    comp: 'true',
     ios: 'true',
+  });
+
+  // Standalone alan-comp change triggers comp only; shared crates/sysfs triggers rust and comp.
+  const cComp = commitFiles(repo, { 'apps/alan-comp/src/main.rs': 'fn main() {}\n' }, 'comp only');
+  assert.deepEqual(runClassify(repo, { eventName: 'push', baseSha: mqRenamed, headSha: cComp }), {
+    ...ALL_FALSE,
+    comp: 'true',
+  });
+  const cSysfs = commitFiles(repo, { 'crates/sysfs/src/lib.rs': 'pub fn sysfs() {}\n' }, 'sysfs shared');
+  assert.deepEqual(runClassify(repo, { eventName: 'push', baseSha: cComp, headSha: cSysfs }), {
+    ...ALL_FALSE,
+    rust: 'true',
+    comp: 'true',
   });
 });
 
@@ -496,6 +511,7 @@ test('Repository Quality Gate jq expression enforces strict boolean change outpu
     'golden-e2e': { result: 'skipped' },
     product: { result: 'skipped' },
     'alan-gui-linux': { result: 'skipped' },
+    'alan-comp-linux': { result: 'skipped' },
     'apns-wake-bridge': { result: 'skipped' },
     'formal-check': { result: 'skipped' },
     openspec: { result: 'skipped' },
@@ -562,4 +578,30 @@ test('Repository Quality Gate jq expression enforces strict boolean change outpu
     0,
   );
   assert.notEqual(evalGate(makePayload(ALL_FALSE, { test: { result: 'failure' } })).status, 0);
+
+  // Active comp-only change requires quality + alan-comp-linux and fails closed if alan-comp-linux skips.
+  assert.equal(
+    evalGate(
+      makePayload(
+        { ...ALL_FALSE, comp: 'true' },
+        {
+          quality: { result: 'success' },
+          'alan-comp-linux': { result: 'success' },
+        },
+      ),
+    ).status,
+    0,
+  );
+  assert.notEqual(
+    evalGate(
+      makePayload(
+        { ...ALL_FALSE, comp: 'true' },
+        {
+          quality: { result: 'success' },
+          'alan-comp-linux': { result: 'skipped' },
+        },
+      ),
+    ).status,
+    0,
+  );
 });
