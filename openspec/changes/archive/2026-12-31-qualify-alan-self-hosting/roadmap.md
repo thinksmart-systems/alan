@@ -191,23 +191,41 @@ precision, record validation, resource limits, cancellation, isolation and
 rollback. Measure startup, per-row cost and batch cost in the actual caller.
 Only expand adoption where the caller can meet those obligations.
 
-### New commands · TypeScript first
+### Target · One script language, including Code Mode
 
-The author should be able to write an ordinary `.ts` file, run it, read a
-type error at the source, repair it and reuse the checked export. Use the
-upstream test host today for trusted development. Prefer TypeScript for
-new scripts where it runs directly. Keep JavaScript files usable without
-a forced migration. Use Rust for native capabilities and tight loops.
+TypeScript is the only target for new scripts. An inline Code Mode body,
+a project `.ts` file and a saved command should use the same language,
+diagnostics and source locations. Keep Rust for native extensions. Replace
+hand-written expression operators with ordinary functions where examples
+agree. The trusted [developer exercise](verification.md#alan-wrote-and-ran-a-typed-module)
+runs today. The shipping tools still accept JavaScript.
 
-For the first bounded caller, start from the actual Rust input and output
-types. Supply the module and declarations through the upstream facilities.
-Show an author which fields are optional. Keep validation of external data
-at the boundary. Return type diagnostics to the same edit and test loop.
-Qualify a project function as both a one-off and a reusable definition
-with the same source, checked examples and a separate adoption decision.
-Compare old and new versions on saved inputs and test rollback. Until the
-worker meets these gates, a passing NSH test only qualifies the trusted
-developer path.
+1. **Check the same source that will run.** Use upstream
+   [nshs](https://github.com/longbridge/nshs/blob/5cf893be5c61e5748df6ca1f0def9f1b07aa0ad0/crates/nshs/Cargo.toml)
+   in the confined worker. Start with the interpreter (`vm` only, default
+   features off). Expose actual Rust contracts through registered modules
+   and upstream declarations. Return a useful type error before any host
+   call. A simple expression that also parses as JavaScript remains valid
+   TypeScript if it type-checks. Avoid filename-only checks, syntax
+   stripping, a second language switch and automatic untyped retries.
+2. **Separate authority from language.** Keep the existing read-only
+   broker for async Code Mode. An extracted pure function has only its
+   input, including explicit null. Validate incoming data at runtime.
+   Preserve precision, time, memory, cancellation and response limits.
+   Prove that a type error, denied read or exhausted budget cannot cause
+   the worker to try a more permissive route.
+3. **Switch authors together.** Cover the inline tool, file resolver,
+   checker, saved definitions, imports, examples, editor and Agent
+   guidance. Reject a new `.js` file or JavaScript body tag with a
+   migration diagnostic. Accept and reuse one typed function across both
+   callers. Verify it under the actual policy for each. A valid compile
+   never authorizes adoption or host access.
+4. **Protect earlier work.** Keep the original source and revision
+   identity. Allow read-only replay for existing pins while comparing
+   TypeScript candidates on saved examples and live inputs. New edits
+   must use TypeScript. Require an explicit decision for any differing
+   result, preserve undo across restarts and retire the old evaluator
+   once no retained binding or recovery point still needs it.
 
 ## Verified on macOS · 5 · Supervised self-hosting
 
@@ -240,8 +258,8 @@ product reliability and autonomous promotion remain separate decisions.
 
 Continue moving supported legacy rules to ordinary source after comparison
 and explicit adoption. Retain the old reader while any saved revision needs
-it. Extend the upstream comparison to one more real command before
-considering a runtime change.
+it. Apply the [TypeScript transition](#target--one-script-language-including-code-mode) to
+the bounded callers before retiring their JavaScript authoring paths.
 
 | Milestone | User outcome | Exit evidence |
 | --- | --- | --- |
