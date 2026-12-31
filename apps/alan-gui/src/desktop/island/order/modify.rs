@@ -180,7 +180,7 @@ pub(in crate::desktop::island) fn binding(store: Store, rows: Memo<Vec<AgentEntr
         }
         if book.unavailable {
             return view().child(caption(
-                "Built-in · local preferences unavailable or incompatible",
+                "Local commands unavailable. Open the original in your previous Alan version.",
             ));
         }
         if !rules.active && rules.prior.is_none() {

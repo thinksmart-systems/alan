@@ -11,7 +11,7 @@ import { Lab, Offline, smoke } from "./delivery_lab.mjs";
 import { frame, reply, tool } from "./joint_provider.mjs";
 import { evaluate } from "./product_eval.mjs";
 import { transfer } from "./product_transfer.mjs";
-import { attention } from "./product_attention.mjs";
+import { attention, quietStart } from "./product_attention.mjs";
 
 const GUI = ROOT + "/apps/alan-gui",
   REPORT = ROOT + "/target/harness/product/report.json";
@@ -413,7 +413,10 @@ async function main() {
     await stage("cold-launch", () => coldLaunchNoAmbientDaemon(cli, app, root));
     await stage("view-transitions", () => journeys(tests));
     await stage("scoped-launch", () => launch(cli, tests, root));
-    await stage("project-attention", () => attention(cli, tests, root + "/attention"));
+    await stage("project-attention", async () => ({
+      ...await attention(cli, tests, root + "/attention"),
+      restarts: await quietStart(cli, app, root + "/quiet"),
+    }));
     for (const mode of ["known", "unknown"])
       await stage("transfer-" + mode, () => transfer(cli, tests, root + "/" + mode, mode === "known"));
     mkdir(root + "/native");

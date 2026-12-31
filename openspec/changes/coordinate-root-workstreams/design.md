@@ -49,7 +49,7 @@ The native Root surface follows verified live Process links or a known same-boot
 Keep the same three owners. The Host records what happened, a Workstream Agent
 owns its goal and the Root Agent is the user's entry point. Giving the human
 a view of evidence does not add that evidence to another model's context.
-P4 and P5 cover explicit user actions. P6 and P7 require separate changes.
+P4 and P5 cover explicit user actions. P6 filters attention without initiating work. P7 covers delegation policy.
 
 | Phase | User journey | Acceptance and stop conditions |
 | --- | --- | --- |
@@ -93,3 +93,38 @@ to foreground submission, saved grants, a different Host or VM placement.
 Measure two starts, two answers and two verified replies. Count every change
 of the focused Agent including automatic changes. Compare against the three
 changes for Root → first project → second project → Root in P4.
+
+### P6 · Decide when to interrupt
+
+Separate connection authority, task activity and human decisions. AgentFS
+`waiting` describes a connection on which the owner can grant writes. It
+contains no request. Keep Allow writes in the External detail view. Authority
+changes still use the connection revision. Derive attention from observed
+pending requests on each live Agent. A request keeps its original boot, Agent,
+request path and review evidence across repeated observations. A missing
+listing is a gap. Re-read the source before acting. No second queue, polling
+model or notification side effect is needed.
+
+Use a read-only replay to compare the previous rule with a queued runner, a
+failed job, a gap, a recovered decision, duplicate observations and completion.
+Check false positives, missed decisions, repeated interruptions, delay from
+the first available request, emitted work and focus changes. Exercise the
+same projection through live clients across desktop and Host restarts.
+
+### P7 · Routing proposal, not shipped
+
+The Root Agent owns the user interaction. For a question it can answer
+directly, stay in Root. For project work, first match an authorized owner
+and goal. Continue the right Workstream when possible. Start separate work
+for independent goals, asking only for missing authority or ambiguous targets.
+A user may explicitly request delegation via a proposed `/delegate <goal>`.
+It would use the same selection and review path, with no extra authority.
+
+Keep a single writer by default. Independent read-only checks can share a
+verified revision. For concurrent edits or a separate branch, choose an
+isolated Git worktree only when its base, repository, writable scope and
+cleanup authority are established. A worktree neither defines a Workstream
+nor grants access. Keep worker writes disabled until qualified separately.
+The owner reconciles original evidence and returns the result or the
+unresolved decision to Root. Remove only clean, inactive owned outputs after
+verified integration. Preserve dirty work and unknown outcomes.

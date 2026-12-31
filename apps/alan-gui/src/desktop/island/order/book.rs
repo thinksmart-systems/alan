@@ -126,19 +126,32 @@ pub(super) fn check_size(lib: &Library) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn read(path: &Path) -> Option<Rules> {
-    let file = match File::open(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Rules::default()),
-        other => other.ok()?,
-    };
-    let mut bytes = Vec::new();
-    file.take(BOOK_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() > BOOK_BYTES {
+mod transition;
+
+fn bytes(path: &Path) -> Option<Vec<u8>> {
+    if !path.symlink_metadata().ok()?.is_file() {
         return None;
     }
-    let rules: Rules = serde_json::from_slice(&bytes).ok()?;
+    let mut bytes = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(BOOK_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() <= BOOK_BYTES).then_some(bytes)
+}
+
+fn read(path: &Path) -> Option<Rules> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Rules::default()),
+        _ => transition::load(path, &bytes(path)?),
+    }
+}
+
+fn validate(rules: Rules) -> Option<Rules> {
+    if rules.evaluator != *ORDER_REVISION || rules.examples.len() > 4 || rules.generation == 0 {
+        return None;
+    }
     for lib in std::iter::once(&rules.library).chain(&rules.undo) {
         check_size(lib).ok()?;
         if let Some(p) = &lib.source {
@@ -150,8 +163,25 @@ fn read(path: &Path) -> Option<Rules> {
             lib.resolve(site)?.check().ok()?;
         }
     }
-    (rules.evaluator == *ORDER_REVISION && rules.examples.len() <= 4 && rules.generation > 0)
-        .then_some(rules)
+    Some(rules)
+}
+
+fn encode(rules: &Rules) -> Option<Vec<u8>> {
+    let bytes = serde_json::to_vec(rules).ok()?;
+    (bytes.len() <= BOOK_BYTES).then_some(bytes)
+}
+
+fn publish(path: &Path, encoded: &[u8], expected: Option<&[u8]>) -> Option<()> {
+    let mut temp = tempfile::NamedTempFile::new_in(path.parent()?).ok()?;
+    temp.write_all(encoded).ok()?;
+    temp.as_file().sync_all().ok()?;
+    if let Some(original) = expected
+        && bytes(path)? != original
+    {
+        return None;
+    }
+    temp.persist(path).ok()?;
+    Some(())
 }
 
 struct WriteLock(File);
@@ -231,24 +261,7 @@ impl Book {
         if self.unavailable || read(path)? != self.rules {
             return None;
         }
-        let bytes = serde_json::to_vec(&next.rules).ok()?;
-        if bytes.len() > BOOK_BYTES {
-            return None;
-        }
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_nanos();
-        let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), stamp));
-        let mut f = File::create_new(&temp).ok()?;
-        if f.write_all(&bytes)
-            .and_then(|_| f.sync_all())
-            .and_then(|_| fs::rename(&temp, path))
-            .is_err()
-        {
-            let _ = fs::remove_file(temp);
-            return None;
-        }
+        publish(path, &encode(&next.rules)?, None)?;
         Some(next)
     }
 }

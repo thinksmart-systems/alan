@@ -377,6 +377,7 @@ fn register_session_focus(store: Store) {
             map.insert(
                 "monitor".into(),
                 serde_json::json!({
+                    "open": store.desktop.monitor_open(),
                     "live": monitor.total,
                     "external": monitor.external,
                     "needs_you": monitor.needs_you,

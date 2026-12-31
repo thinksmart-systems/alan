@@ -491,7 +491,7 @@ async fn s03_package_capability_lock_audit(ctx: &ToolContext, cm: &CodemodeTool)
                 sha_prefix: lock.packages[man.id].tree_sha256.slice(0, 8),
             };
         }));
-        return rows.filter(Boolean).sort((a, b) => a.id.localeCompare(b.id));
+        return rows.filter(Boolean).sort((a, b) => a!.id.localeCompare(b!.id));
     "#;
     let mut b = BaselineRunner::new(ctx);
     b.next_wave();
@@ -551,7 +551,7 @@ async fn s04_metrics_rollout_error_correlation(
         const rollouts = await Promise.all(
             entries.map(e => alan.ns.readJson(summary.rollouts_dir + "/" + e.name))
         );
-        const byModel = {};
+        const byModel: Record<string, { count: number; total_tokens: number; max_latency_ms: number }> = {};
         const failed = [];
         for (const r of rollouts) {
             const m = byModel[r.model] || { count: 0, total_tokens: 0, max_latency_ms: 0 };

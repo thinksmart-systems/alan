@@ -1,4 +1,4 @@
-//! Regression: helper calls from JavaScript and typed Rust must fit the
+//! Regression: helper calls from TypeScript and typed Rust must fit the
 //! desktop's 128-row bound while runaway work stays bounded.
 use serde_json::{Value, json};
 use std::process::Command;
@@ -115,13 +115,13 @@ fn legacy_maps_preserve_exact_output_for_large_lists() {
 }
 
 #[cfg(target_os = "macos")]
-fn js_helper_program() -> Value {
+fn ts_helper_program() -> Value {
     json!({
         "run": "transform",
         "definitions": {
-            "step": {"input":"int","output":"int","body":{"javascript":"x => x + 1"}},
+            "step": {"input":"int","output":"int","body":{"typescript":"x => x + 1"}},
             "transform": {"input":"list","output":"list","body":{
-                "javascript":"(xs, call) => xs.map(x => call('step', x))",
+                "typescript":"(xs, call) => xs.map(x => call('step', x))",
                 "imports":{"step":"step"}
             }}
         },
@@ -139,7 +139,7 @@ fn rust_helper_program() -> Value {
         "definitions": {
             "step": {"input":"int","output":"int","body":{"rust_fn":"fn apply(x: i64) -> i64 { x + 1 }"}},
             "transform": {"input":"list","output":"list","body":{
-                "javascript":"(xs, call) => xs.map(x => call('step', x))",
+                "typescript":"(xs, call) => xs.map(x => call('step', x))",
                 "imports":{"step":"step"}
             }}
         },
@@ -151,13 +151,13 @@ fn rust_helper_program() -> Value {
 }
 
 #[cfg(target_os = "macos")]
-fn runaway_js_program() -> Value {
+fn runaway_ts_program() -> Value {
     json!({
         "run": "transform",
         "definitions": {
-            "step": {"input":"int","output":"int","body":{"javascript":"x => x + 1"}},
+            "step": {"input":"int","output":"int","body":{"typescript":"x => x + 1"}},
             "transform": {"input":"list","output":"list","body":{
-                "javascript":"(xs, call) => Array(xs[0]).fill(1).map(x => call('step', x))",
+                "typescript":"(xs, call) => Array(xs[0]).fill(1).map(x => call('step', x))",
                 "imports":{"step":"step"}
             }}
         },
@@ -170,13 +170,13 @@ fn runaway_js_program() -> Value {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn javascript_helpers_compose_within_desktop_rows() {
+fn typescript_helpers_compose_within_desktop_rows() {
     let workshop = Workshop::start();
     for n in [63, 64, 65, 128] {
         let input: Vec<i64> = (0..n).collect();
         let want: Vec<i64> = (1..=n).collect();
-        let reply = workshop.ask(json!({"op":"build","program":js_helper_program(),"input":input}));
-        assert_eq!(reply["result"], json!(want), "js n={n} {reply}");
+        let reply = workshop.ask(json!({"op":"build","program":ts_helper_program(),"input":input}));
+        assert_eq!(reply["result"], json!(want), "ts n={n} {reply}");
     }
 }
 
@@ -195,17 +195,17 @@ fn typed_rust_helpers_compose_within_desktop_rows() {
 }
 
 #[cfg(target_os = "macos")]
-fn nested_js_helper_program() -> Value {
+fn nested_ts_helper_program() -> Value {
     json!({
         "run": "transform",
         "definitions": {
-            "leaf": {"input":"int","output":"int","body":{"javascript":"x => x + 1"}},
+            "leaf": {"input":"int","output":"int","body":{"typescript":"x => x + 1"}},
             "step": {"input":"int","output":"int","body":{
-                "javascript":"(x, call) => { let s = x; for (let i = 0; i < 4; i++) s = call('leaf', s); return s; }",
+                "typescript":"(x, call) => { let s = x; for (let i = 0; i < 4; i++) s = call('leaf', s); return s; }",
                 "imports":{"leaf":"leaf"}
             }},
             "transform": {"input":"list","output":"list","body":{
-                "javascript":"(xs, call) => xs.map(x => call('step', x))",
+                "typescript":"(xs, call) => xs.map(x => call('step', x))",
                 "imports":{"step":"step"}
             }}
         },
@@ -219,7 +219,7 @@ fn nested_js_helper_program() -> Value {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn javascript_helpers_waiting_on_nested_calls_are_not_interrupted() {
+fn typescript_helpers_waiting_on_nested_calls_are_not_interrupted() {
     let workshop = Workshop::start();
     // A small multi-level workload exercises nested IPC without timing throughput.
     let n = 8;
@@ -227,7 +227,7 @@ fn javascript_helpers_waiting_on_nested_calls_are_not_interrupted() {
     let want: Vec<i64> = (0..n).map(|x| x + 4).collect();
     let reply = workshop.ask(json!({
         "op":"build",
-        "program":nested_js_helper_program(),
+        "program":nested_ts_helper_program(),
         "input":input
     }));
     assert_eq!(reply["result"], json!(want), "{reply}");
@@ -235,12 +235,43 @@ fn javascript_helpers_waiting_on_nested_calls_are_not_interrupted() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn runaway_javascript_helper_calls_stay_bounded() {
+fn runaway_typescript_helper_calls_stay_bounded() {
     let workshop = Workshop::start();
     let reply = workshop.ask_raw(json!({
         "op":"evaluate",
-        "program":runaway_js_program(),
+        "program":runaway_ts_program(),
         "input":[100000]
     }));
     assert_eq!(reply["error_code"], "limit", "{reply}");
+}
+
+#[test]
+fn a_new_command_cannot_opt_back_into_javascript() {
+    let doc = ask(json!({"op":"discover"}));
+    assert!(doc.get("javascript").is_none());
+    assert!(doc["typescript"].is_string(), "{doc}");
+    let mut program = doc["program"].clone();
+    program["definitions"]["ready"]["body"] = json!({"javascript":"x=>x.ready"});
+    let rejected = ask(json!({"op":"evaluate","program":program,"input":{"ready":true}}));
+    assert_eq!(rejected["error_code"], "format", "{rejected}");
+    assert!(
+        rejected["remediation"]
+            .as_str()
+            .unwrap()
+            .contains("typescript")
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn report_the_location_of_a_nested_script_error_without_the_source() {
+    let mut p = ts_helper_program();
+    p["definitions"]["step"]["body"]["typescript"] =
+        json!("(x:number) => {\n const private_marker: string = x; return x; }");
+    let rejected = ask(json!({"op":"evaluate","program":p,"input":[4]}));
+    assert_eq!(rejected["error_code"], "typescript", "{rejected}");
+    assert_eq!(rejected["definition"], "step");
+    assert_eq!(rejected["line"], 2);
+    assert!(rejected["column"].as_u64().unwrap() > 1);
+    assert!(!rejected.to_string().contains("private_marker"));
 }

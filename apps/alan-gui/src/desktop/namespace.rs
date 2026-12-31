@@ -401,6 +401,8 @@ impl Store {
 
 fn inspect_agent(store: Store, key: String, path: String) -> View {
     let dest = Target::Agent(key.clone(), path.clone());
+    let resource_key = key.clone();
+    let resource_agent = path.clone();
     let enter = move |tab: StageTab| {
         if store.live_agent(&key, &path).is_none() {
             store
@@ -442,6 +444,9 @@ fn inspect_agent(store: Store, key: String, path: String) -> View {
                 })),
         )
         .child(view().h(px(18.)))
+        .child(button("Resources ↗", Tone::Quiet, move || {
+            store.agent_resources(&resource_key, &resource_agent)
+        }))
         .child(divider_h())
         .child(
             row()
@@ -496,6 +501,18 @@ impl Page {
 
 mod floating_ask;
 pub(super) mod reference;
+mod resources;
+
+pub(super) fn file_title(path: &str) -> String {
+    if let Some(pid) = resources::process(path) {
+        return format!("Resources · #{pid}");
+    }
+    path.rsplit('/')
+        .next()
+        .filter(|n| !n.is_empty() && *n != "catalog")
+        .unwrap_or("Files")
+        .into()
+}
 
 pub(super) fn render(store: Store, id: u64, key: String) -> View {
     let k = key.clone();
@@ -547,6 +564,12 @@ pub(super) fn render(store: Store, id: u64, key: String) -> View {
                     floating_ask::error_with_lines(store, key, p.seq)
                 }
                 PageContent::Error(e) => column().p(px(18.)).child(body(e).text_color(ink::danger)),
+                PageContent::File(f)
+                    if p.lines.is_none()
+                        && let Some(pid) = resources::process(&f.path) =>
+                {
+                    resources::render(store, key, p.seq, pid, f)
+                }
                 PageContent::File(f) => floating_ask::file_preview(store, key, p.seq, f),
                 PageContent::Directory(entries) => {
                     let mut list = column().gap(px(0.));
@@ -565,6 +588,11 @@ pub(super) fn render(store: Store, id: u64, key: String) -> View {
                                     .py(px(12.))
                                     .child(group_label("Agent files")),
                             );
+                    }
+                    if p.path == "/" {
+                        list = list.child(view().px(px(18.)).py(px(8.)).child(caption(
+                            "Client files · Check Agent Resources for process access.",
+                        )));
                     }
                     if entries.is_empty() {
                         list = list.p(px(18.)).child(small("Empty directory"));
