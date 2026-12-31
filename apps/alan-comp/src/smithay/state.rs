@@ -154,6 +154,8 @@ pub struct SmithayCompState {
     clipboard_text: Option<String>,
     /// Pending VT switch target requested by `Ctrl+Alt+F1..F12` (consumed by DRM backend).
     pub pending_vt_switch: Option<i32>,
+    /// Pending `(output_or_all, dpms_on)` transitions queued from `/mnt/sys/display/ctl`.
+    pub pending_dpms_changes: Vec<(String, bool)>,
 }
 
 impl SmithayCompState {
@@ -221,6 +223,7 @@ impl SmithayCompState {
             cursor_status: CursorImageStatus::default_named(),
             clipboard_text: None,
             pending_vt_switch: None,
+            pending_dpms_changes: Vec::new(),
         }
     }
 
@@ -274,6 +277,7 @@ impl SmithayCompState {
         if let Err(code) = self.runtime.block_on(self.backend.register_output(cfg)) {
             tracing::warn!(%code, "failed to mirror output registration into AlanCompBackend");
         }
+        self.reconfigure_all_layer_surfaces();
     }
 
     /// Remove an output from both Smithay and [`AlanCompBackend`].
@@ -313,7 +317,8 @@ impl SmithayCompState {
                 tracing::info!("applied EmergencyRevokeAll to Smithay seat grabs");
             }
             CompositorCommand::Dpms { output, on } => {
-                tracing::debug!(output, on, "recorded DPMS command");
+                tracing::debug!(output, on, "queued DPMS command");
+                self.pending_dpms_changes.push((output, on));
             }
             CompositorCommand::SetScale { output, scale } => {
                 if let Some(out) = self.outputs.get(&output) {
@@ -325,6 +330,7 @@ impl SmithayCompState {
                     );
                 }
                 self.sync_layout_to_wayland();
+                self.reconfigure_all_layer_surfaces();
             }
             CompositorCommand::SetMode {
                 output,
@@ -341,6 +347,7 @@ impl SmithayCompState {
                     out.change_current_state(Some(mode), None, None, None);
                 }
                 self.sync_layout_to_wayland();
+                self.reconfigure_all_layer_surfaces();
             }
             CompositorCommand::SetBrightness { output, percent } => {
                 tracing::debug!(output, percent, "recorded brightness command");
@@ -719,6 +726,36 @@ impl SmithayCompState {
                 )
             })
             .collect()
+    }
+
+    /// Configure a committed `wlr-layer-shell-v1` surface with its resolved output geometry
+    /// whenever its resolved size differs from its last configured size.
+    pub(crate) fn configure_layer_surface_if_needed(&self, surface: &WlSurface) {
+        if let Some(entry) = self
+            .layer_surfaces
+            .iter()
+            .find(|e| e.surface.wl_surface() == surface)
+        {
+            self.configure_layer_entry(entry);
+        }
+    }
+
+    /// Reconfigure all tracked `wlr-layer-shell-v1` surfaces after output geometry changes.
+    pub(crate) fn reconfigure_all_layer_surfaces(&self) {
+        for entry in &self.layer_surfaces {
+            self.configure_layer_entry(entry);
+        }
+    }
+
+    fn configure_layer_entry(&self, entry: &TrackedLayerSurface) {
+        let rect = self.layer_surface_rect(entry);
+        let desired = Size::from((rect.width as i32, rect.height as i32));
+        if entry.surface.current_state().size != Some(desired) {
+            entry.surface.with_pending_state(|st| {
+                st.size = Some(desired);
+            });
+            entry.surface.send_configure();
+        }
     }
 
     fn layer_surface_rect(&self, entry: &TrackedLayerSurface) -> WindowRect {

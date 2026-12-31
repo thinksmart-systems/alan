@@ -75,7 +75,9 @@ render_elements! {
 
 struct ActiveCrtc {
     output_name: String,
+    connector: connector::Handle,
     drm_output: GbmDrmOutput,
+    dpms_on: bool,
     waiting_for_vblank: bool,
 }
 
@@ -306,6 +308,7 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
                 .dispatch_clients(&mut state)
                 .context("dispatch Wayland clients")?;
             state.drain_commands(&mut cmd_rx);
+            apply_pending_dpms_changes(&mut gpu, &mut state);
             state.sync_layout_to_wayland();
 
             if !gpu.session_paused {
@@ -426,7 +429,9 @@ fn sync_drm_connectors(gpu: &mut DrmGpuRuntime, state: &mut SmithayCompState) ->
                         crtc_handle,
                         ActiveCrtc {
                             output_name: name,
+                            connector: conn_handle,
                             drm_output,
+                            dpms_on: true,
                             waiting_for_vblank: false,
                         },
                     );
@@ -506,7 +511,7 @@ fn render_drm_outputs(gpu: &mut DrmGpuRuntime, state: &SmithayCompState) {
     let layers = state.mapped_layer_render_targets();
     let popups = state.mapped_popup_render_targets();
     for active in gpu.active_crtcs.values_mut() {
-        if active.waiting_for_vblank {
+        if !active.dpms_on || active.waiting_for_vblank {
             continue;
         }
         let (out_origin_x, out_origin_y, out_logical_w, out_logical_h, scale) =
@@ -735,6 +740,51 @@ fn append_drm_cursor_elements(
                     Color32F::new(0.95, 0.96, 0.98, 1.0),
                     Kind::Cursor,
                 )));
+            }
+        }
+    }
+}
+
+/// Apply queued `/mnt/sys/display/ctl` DPMS transitions to matching DRM connectors.
+fn apply_pending_dpms_changes(gpu: &mut DrmGpuRuntime, state: &mut SmithayCompState) {
+    const DRM_MODE_DPMS_ON: u64 = 0;
+    const DRM_MODE_DPMS_OFF: u64 = 3;
+
+    for (target, on) in state.pending_dpms_changes.drain(..) {
+        let mut updated_connectors = Vec::new();
+        for active in gpu.active_crtcs.values_mut() {
+            if target == "all" || active.output_name == target {
+                let was_off = !active.dpms_on;
+                active.dpms_on = on;
+                if on && was_off {
+                    active.waiting_for_vblank = false;
+                }
+                updated_connectors.push((active.output_name.clone(), active.connector));
+            }
+        }
+        let dpms_val = if on {
+            DRM_MODE_DPMS_ON
+        } else {
+            DRM_MODE_DPMS_OFF
+        };
+        let device = gpu.output_manager.device();
+        for (output_name, conn_handle) in updated_connectors {
+            if let Ok(props) = device.get_properties(conn_handle) {
+                for &prop_handle in props.as_props_and_values().0 {
+                    if let Ok(info) = device.get_property(prop_handle)
+                        && info.name().to_str() == Ok("DPMS")
+                    {
+                        if let Err(err) = device.set_property(conn_handle, prop_handle, dpms_val) {
+                            tracing::warn!(
+                                output = %output_name,
+                                on,
+                                error = %err,
+                                "failed to set DRM connector DPMS property"
+                            );
+                        }
+                        break;
+                    }
+                }
             }
         }
     }

@@ -10,8 +10,10 @@ use std::sync::LazyLock;
 
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
-use smithay::desktop::PopupKind;
-use smithay::input::pointer::CursorImageStatus;
+use smithay::desktop::{
+    PopupKeyboardGrab, PopupKind, PopupPointerGrab, PopupUngrabStrategy, find_popup_root_surface,
+};
+use smithay::input::pointer::{CursorImageStatus, Focus};
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
@@ -71,6 +73,7 @@ impl CompositorHandler for SmithayCompState {
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
         self.popups.commit(surface);
+        self.configure_layer_surface_if_needed(surface);
         self.register_or_update_toplevel_on_commit(surface);
     }
 }
@@ -119,7 +122,38 @@ impl XdgShellHandler for SmithayCompState {
         let _ = surface.send_configure();
     }
 
-    fn grab(&mut self, _surface: PopupSurface, _seat: WlSeat, _serial: Serial) {}
+    fn grab(&mut self, surface: PopupSurface, seat: WlSeat, serial: Serial) {
+        let Some(seat) = Seat::<Self>::from_resource(&seat) else {
+            return;
+        };
+        let popup = PopupKind::Xdg(surface);
+        let Ok(root) = find_popup_root_surface(&popup) else {
+            return;
+        };
+        if let Ok(mut grab) = self.popups.grab_popup(root, popup, &seat, serial) {
+            if let Some(keyboard) = seat.get_keyboard() {
+                if keyboard.is_grabbed()
+                    && !(keyboard.has_grab(serial)
+                        || grab.previous_serial().is_some_and(|s| keyboard.has_grab(s)))
+                {
+                    grab.ungrab(PopupUngrabStrategy::All);
+                    return;
+                }
+                keyboard.set_focus(self, grab.current_grab(), serial);
+                keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
+            }
+            if let Some(pointer) = seat.get_pointer() {
+                if pointer.is_grabbed()
+                    && !(pointer.has_grab(serial)
+                        || grab.previous_serial().is_some_and(|s| pointer.has_grab(s)))
+                {
+                    grab.ungrab(PopupUngrabStrategy::All);
+                    return;
+                }
+                pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Clear);
+            }
+        }
+    }
 
     fn reposition_request(
         &mut self,
@@ -187,12 +221,13 @@ impl WlrLayerShellHandler for SmithayCompState {
         namespace: String,
     ) {
         tracing::debug!(namespace, ?layer, "registered wlr-layer-shell surface");
-        surface.send_configure();
+        let wl_surface = surface.wl_surface().clone();
         self.layer_surfaces.push(TrackedLayerSurface {
             surface,
             layer,
             output,
         });
+        self.configure_layer_surface_if_needed(&wl_surface);
     }
 
     fn new_popup(&mut self, _parent: LayerSurface, popup: PopupSurface) {
