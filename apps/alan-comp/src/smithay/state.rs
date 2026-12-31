@@ -593,42 +593,6 @@ impl SmithayCompState {
         out
     }
 
-    /// Return tracked `(WlSurface, WindowRect)` pairs for active `xdg_popup` surfaces positioned
-    /// relative to their parent toplevel or layer surface.
-    pub fn mapped_popup_render_targets(&self) -> Vec<(WlSurface, WindowRect)> {
-        let mut out = Vec::new();
-        for (parent_surface, parent_rect) in self.mapped_render_targets() {
-            for (popup, rel_loc) in PopupManager::popups_for_surface(&parent_surface) {
-                let geom = popup.geometry();
-                out.push((
-                    popup.wl_surface().clone(),
-                    WindowRect {
-                        x: parent_rect.x.saturating_add(rel_loc.x),
-                        y: parent_rect.y.saturating_add(rel_loc.y),
-                        width: geom.size.w.max(1) as u32,
-                        height: geom.size.h.max(1) as u32,
-                    },
-                ));
-            }
-        }
-        for layer in &self.layer_surfaces {
-            let layer_rect = self.layer_surface_rect(layer);
-            for (popup, rel_loc) in PopupManager::popups_for_surface(layer.surface.wl_surface()) {
-                let geom = popup.geometry();
-                out.push((
-                    popup.wl_surface().clone(),
-                    WindowRect {
-                        x: layer_rect.x.saturating_add(rel_loc.x),
-                        y: layer_rect.y.saturating_add(rel_loc.y),
-                        width: geom.size.w.max(1) as u32,
-                        height: geom.size.h.max(1) as u32,
-                    },
-                ));
-            }
-        }
-        out
-    }
-
     /// Return mapped `wlr-layer-shell-v1` `(WlSurface, WindowRect, Layer)` tuples.
     pub fn mapped_layer_render_targets(&self) -> Vec<(WlSurface, WindowRect, Layer)> {
         self.layer_surfaces
@@ -693,7 +657,7 @@ impl SmithayCompState {
         clamp_point_to_output_rects(loc, &rects)
     }
 
-    fn layer_surface_rect(&self, entry: &TrackedLayerSurface) -> WindowRect {
+    pub(crate) fn layer_surface_rect(&self, entry: &TrackedLayerSurface) -> WindowRect {
         let cached = with_states(entry.surface.wl_surface(), |states| {
             *states
                 .cached_state
@@ -848,8 +812,8 @@ impl SmithayCompState {
         &self,
         location: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
-        // 1. Active popups on top of all surfaces.
-        for (surface, rect) in self.mapped_popup_render_targets().into_iter().rev() {
+        // 1. Active popups in front-to-back (descendant-first) order on top of all surfaces.
+        for (surface, rect) in self.mapped_popup_render_targets() {
             if let Some(hit) = hit_test_surface_tree(&surface, location, rect) {
                 return Some(hit);
             }

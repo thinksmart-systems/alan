@@ -584,7 +584,7 @@ fn render_drm_outputs(gpu: &mut DrmGpuRuntime, state: &SmithayCompState) {
             out_logical_h,
             scale,
         );
-        for (popup_surface, rect) in popups.iter().rev() {
+        for (popup_surface, rect) in &popups {
             append_drm_surface_if_visible(
                 &mut elements,
                 &mut gpu.renderer,

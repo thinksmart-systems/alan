@@ -11,8 +11,8 @@ use smithay::backend::input::{
 };
 use smithay::backend::libinput::LibinputInputBackend;
 use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
-use smithay::desktop::WindowSurfaceType;
 use smithay::desktop::utils::under_from_surface_tree;
+use smithay::desktop::{PopupManager, WindowSurfaceType};
 use smithay::input::keyboard::{Keysym, ModifiersState, keysyms};
 use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent, RelativeMotionEvent};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -20,7 +20,8 @@ use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 use smithay::wayland::compositor::{
     SurfaceAttributes, TraversalAction, get_parent, with_states, with_surface_tree_downward,
 };
-use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
+use smithay::wayland::shell::wlr_layer::Layer;
+use smithay::wayland::shell::xdg::{SurfaceCachedState, XdgToplevelSurfaceData};
 
 use crate::config::{KeyCombo, KeyModifiers};
 use crate::smithay::state::SmithayCompState;
@@ -148,6 +149,78 @@ impl SmithayCompState {
         if let Some(pointer) = self.seat.get_pointer() {
             pointer.axis(self, frame);
             pointer.frame(self);
+        }
+    }
+
+    /// Return tracked `(WlSurface, WindowRect)` pairs for active `xdg_popup` surfaces in
+    /// front-to-back order (descendants before parent within each popup tree), accounting for
+    /// `xdg_surface.set_window_geometry` offsets on both parent and popup surfaces.
+    pub fn mapped_popup_render_targets(&self) -> Vec<(WlSurface, WindowRect)> {
+        let mut out = Vec::new();
+        for target_layer in [Layer::Overlay, Layer::Top] {
+            self.push_layer_popups(&mut out, target_layer);
+        }
+        for (parent_surface, parent_rect) in self.mapped_render_targets() {
+            let parent_geom_loc = with_states(&parent_surface, |states| {
+                states
+                    .cached_state
+                    .get::<SurfaceCachedState>()
+                    .current()
+                    .geometry
+                    .map(|g| g.loc)
+                    .unwrap_or_default()
+            });
+            for (popup, rel_loc) in PopupManager::popups_for_surface(&parent_surface) {
+                let geom = popup.geometry();
+                out.push((
+                    popup.wl_surface().clone(),
+                    WindowRect {
+                        x: parent_rect
+                            .x
+                            .saturating_add(parent_geom_loc.x)
+                            .saturating_add(rel_loc.x)
+                            .saturating_sub(geom.loc.x),
+                        y: parent_rect
+                            .y
+                            .saturating_add(parent_geom_loc.y)
+                            .saturating_add(rel_loc.y)
+                            .saturating_sub(geom.loc.y),
+                        width: geom.size.w.max(1) as u32,
+                        height: geom.size.h.max(1) as u32,
+                    },
+                ));
+            }
+        }
+        for target_layer in [Layer::Bottom, Layer::Background] {
+            self.push_layer_popups(&mut out, target_layer);
+        }
+        out
+    }
+
+    fn push_layer_popups(&self, out: &mut Vec<(WlSurface, WindowRect)>, target_layer: Layer) {
+        for layer in self.layer_surfaces.iter().rev() {
+            if layer.layer != target_layer {
+                continue;
+            }
+            let layer_rect = self.layer_surface_rect(layer);
+            for (popup, rel_loc) in PopupManager::popups_for_surface(layer.surface.wl_surface()) {
+                let geom = popup.geometry();
+                out.push((
+                    popup.wl_surface().clone(),
+                    WindowRect {
+                        x: layer_rect
+                            .x
+                            .saturating_add(rel_loc.x)
+                            .saturating_sub(geom.loc.x),
+                        y: layer_rect
+                            .y
+                            .saturating_add(rel_loc.y)
+                            .saturating_sub(geom.loc.y),
+                        width: geom.size.w.max(1) as u32,
+                        height: geom.size.h.max(1) as u32,
+                    },
+                ));
+            }
         }
     }
 }
