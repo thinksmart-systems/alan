@@ -23,12 +23,14 @@ use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::utils::draw_render_elements;
 use smithay::backend::renderer::{Color32F, Frame, Renderer};
 use smithay::backend::winit::{self, WinitEvent};
+use smithay::input::pointer::{CursorImageStatus, CursorImageSurfaceData};
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::{EventLoop, Interest, Mode, PostAction};
 use smithay::reexports::wayland_server::Display;
 use smithay::reexports::winit::dpi::PhysicalSize;
 use smithay::reexports::winit::platform::pump_events::PumpStatus;
 use smithay::utils::{Rectangle, Transform};
+use smithay::wayland::compositor::with_states;
 use tokio::runtime::Handle;
 
 use crate::layout::OutputConfig;
@@ -236,14 +238,42 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
                 .get(WINIT_OUTPUT_NAME)
                 .map(|o| o.current_scale().fractional_scale().max(0.25))
                 .unwrap_or(host_scale);
+            match &state.cursor_status {
+                CursorImageStatus::Named(_) => winit_backend.window().set_cursor_visible(true),
+                CursorImageStatus::Hidden | CursorImageStatus::Surface(_) => {
+                    winit_backend.window().set_cursor_visible(false);
+                }
+            }
             let size = winit_backend.window_size();
             let damage = Rectangle::from_size(size);
             {
                 let (renderer, mut framebuffer) = winit_backend
                     .bind()
                     .map_err(|err| anyhow::anyhow!("bind Winit EGL framebuffer: {err}"))?;
-                // Smithay `draw_render_elements` expects canonical front-to-back stacking order.
+                // Smithay `draw_render_elements` expects cursor first, then canonical front-to-back order.
                 let mut elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = Vec::new();
+                if let CursorImageStatus::Surface(cursor_surface) = &state.cursor_status {
+                    let hotspot = with_states(cursor_surface, |states| {
+                        states
+                            .data_map
+                            .get::<CursorImageSurfaceData>()
+                            .and_then(|mutex| mutex.lock().ok())
+                            .map(|attrs| attrs.hotspot)
+                            .unwrap_or_default()
+                    });
+                    let cx = ((state.pointer_location.x - f64::from(hotspot.x)) * render_scale)
+                        .round() as i32;
+                    let cy = ((state.pointer_location.y - f64::from(hotspot.y)) * render_scale)
+                        .round() as i32;
+                    elements.extend(render_elements_from_surface_tree(
+                        renderer,
+                        cursor_surface,
+                        (cx, cy),
+                        render_scale,
+                        1.0,
+                        Kind::Unspecified,
+                    ));
+                }
                 for (surface, rect, _) in state.stacked_render_targets() {
                     elements.extend(render_elements_from_surface_tree(
                         renderer,

@@ -477,6 +477,7 @@ fn sync_drm_connectors(gpu: &mut DrmGpuRuntime, state: &mut SmithayCompState) ->
                 }
                 Err(err) => {
                     tracing::warn!(output = %name, error = %err, "failed to initialize DRM CRTC output");
+                    state.remove_output(&name);
                 }
             }
         }
