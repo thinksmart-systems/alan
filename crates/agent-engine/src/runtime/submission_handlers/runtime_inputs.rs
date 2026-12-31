@@ -22,6 +22,7 @@ pub(crate) struct SubmissionRuntime<'a> {
     pub(super) host_mount_requests: NamespaceHostMountRequests,
     pub(super) service_activation: Option<Arc<dyn ServiceActivationAuthority>>,
     pub(in crate::runtime) package_control: Option<Arc<dyn PackageControlAuthority>>,
+    pub(super) mcp_inbox: crate::runtime::mcp::McpInbox,
     pub(super) smart_auto_extensions: bool,
 }
 
@@ -37,6 +38,7 @@ impl<'a> SubmissionRuntime<'a> {
             host_mount_requests,
             service_activation: None,
             package_control: None,
+            mcp_inbox: Default::default(),
             smart_auto_extensions: false,
         }
     }
@@ -54,6 +56,11 @@ impl<'a> SubmissionRuntime<'a> {
         package_control: Option<Arc<dyn PackageControlAuthority>>,
     ) -> Self {
         self.package_control = package_control;
+        self
+    }
+
+    pub(crate) fn with_mcp_inbox(mut self, mcp_inbox: crate::runtime::mcp::McpInbox) -> Self {
+        self.mcp_inbox = mcp_inbox;
         self
     }
 

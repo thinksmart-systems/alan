@@ -635,6 +635,7 @@ async fn handle_confirmation_resolution(
         });
     }
 
+    let had_durable_replay_wait = runtime.machine.pending_tool_replay_wait.is_some();
     let replay_tool_batch = if replays_tool_calls(&pending.checkpoint_type) {
         runtime
             .machine
@@ -642,6 +643,12 @@ async fn handle_confirmation_resolution(
     } else {
         None
     };
+    if had_durable_replay_wait
+        && runtime.machine.pending_tool_replay_wait.is_none()
+        && let Err(error) = runtime.machine.flush_recorder().await
+    {
+        tracing::warn!(%error, "Failed to flush cleared pending_tool_replay_batch_v1 event");
+    }
 
     let mut payload = json!({
         "checkpoint_id": pending.checkpoint_id,
@@ -739,16 +746,20 @@ async fn handle_confirmation_resolution(
         .await?;
         return Ok(RuntimeOpAction::NoTurn);
     }
-    if !approved
-        && let Some(batch) = replay_tool_batch.as_ref()
-        && !batch.resume_with_generation
-    {
-        let tool_call = batch
-            .tool_calls
-            .first()
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("explicit command has no pending Tool call"))?;
-        return Ok(RuntimeOpAction::FinishRejectedExplicitCommand { tool_call });
+    if !approved && let Some(batch) = replay_tool_batch.as_ref() {
+        for call in &batch.tool_calls {
+            if super::mcp::inbox::is_call(call) {
+                runtime.mcp_inbox.discard(&call.id);
+            }
+        }
+        if !batch.resume_with_generation {
+            let tool_call = batch
+                .tool_calls
+                .first()
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("explicit command has no pending Tool call"))?;
+            return Ok(RuntimeOpAction::FinishRejectedExplicitCommand { tool_call });
+        }
     }
     if replays_tool_calls(&pending.checkpoint_type)
         && approved

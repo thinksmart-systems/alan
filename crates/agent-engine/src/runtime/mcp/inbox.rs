@@ -95,6 +95,40 @@ impl McpInbox {
         Ok(())
     }
 
+    /// Stage a Host-prepared MCP effect directly for an in-process governed tool batch
+    /// (such as `codemode` `dispatch_proposals: true`) without emitting a separate `Submission`.
+    ///
+    /// The returned [`crate::agent_machine::NormalizedToolCall`] uses the canonical
+    /// `mcpfs-<uuid>` call ID and `mcp_<server>_<tool>` policy name with `started: true`,
+    /// routing through the exact same `authorize_tool_call` -> HITE Yield ->
+    /// `mcp_file::dispatch` path as `/mnt/mcp/<server>/call`.
+    pub(crate) fn stage_for_batch(
+        &self,
+        effect: Box<dyn McpEffect>,
+    ) -> Result<crate::agent_machine::NormalizedToolCall> {
+        let name = super::canonical_mcp_tool_name(effect.server(), effect.tool())?;
+        ensure!(effect.arguments().is_object(), "invalid MCP input");
+        let arguments = effect.arguments().clone();
+        let id = format!("{PREFIX}{}", uuid::Uuid::new_v4().simple());
+        let mut q = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        q.retain(|_, v| v.valid());
+        ensure!(q.len() < 16 && !q.contains_key(&id), "MCP queue full");
+        q.insert(
+            id.clone(),
+            Pending {
+                effect,
+                name: name.clone(),
+                created: Instant::now(),
+                started: true,
+            },
+        );
+        Ok(crate::agent_machine::NormalizedToolCall {
+            id,
+            name,
+            arguments,
+        })
+    }
+
     pub(crate) fn contains(&self, id: &str) -> bool {
         self.0
             .lock()

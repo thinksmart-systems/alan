@@ -331,10 +331,27 @@ where
     }
 
     match tool_result {
-        Ok((value, observed_read_paths)) => {
+        Ok((mut value, observed_read_paths)) => {
             // `Ok` is only the transport result — the Tool may report a logical
             // failure in its payload. Derive effect and completion status from it.
             let payload_success = value.get("success").and_then(Value::as_bool) != Some(false);
+            if tool_call.name == "codemode"
+                && payload_success
+                && tool_arguments
+                    .get("dispatch_proposals")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                && let Some(out) = runtime.codemode_proposals_out
+                && let Some(proposals) = value
+                    .get("proposals")
+                    .and_then(Value::as_array)
+                    .filter(|items| !items.is_empty())
+            {
+                *out = proposals.clone();
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("dispatched".to_string(), Value::Bool(true));
+                }
+            }
             let tape_value = tool_payload_for_tape(&runtime.agent_files, &value).await;
             emit(Event::ToolCallCompleted {
                 presentation: super::tool_presentation::tool_presentation(

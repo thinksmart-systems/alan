@@ -228,6 +228,7 @@ pub struct NamespaceRuntimeEnvironment {
     async_workstreams: super::super::async_workstreams::AsyncWorkstreamRegistry,
     write_isolation_queue: super::super::write_isolation::SharedWriteQueueRegistry,
     pub(super) mcp_inbox: crate::runtime::mcp::McpInbox,
+    codemode_mcp_proposal_port: Option<Arc<dyn crate::tools::CodemodeMcpProposalPort>>,
     workspace_isolation: Option<Arc<dyn super::super::write_isolation::WorkspaceIsolationPort>>,
     pub(crate) model_bindings:
         Arc<tokio::sync::Mutex<super::super::model_binding::ProcessBindings>>,
@@ -489,6 +490,7 @@ impl NamespaceRuntimeEnvironment {
             async_workstreams: super::super::async_workstreams::AsyncWorkstreamRegistry::new(),
             write_isolation_queue: super::super::write_isolation::SharedWriteQueueRegistry::new(),
             mcp_inbox: Default::default(),
+            codemode_mcp_proposal_port: None,
             workspace_isolation: None,
         }
     }
@@ -834,6 +836,22 @@ impl NamespaceRuntimeEnvironment {
     /// The Host may wire a file bridge to this Process only.
     pub fn mcp_inbox(&self) -> crate::runtime::mcp::McpInbox {
         self.mcp_inbox.clone()
+    }
+
+    /// Attach the Process-scoped `mcp2fs` proposal preparation port for `codemode` `mcp_call`
+    /// proposals (Host-minted `Uuid` `effect_id` and `schema_revision` validation).
+    pub fn with_codemode_mcp_proposal_port(
+        mut self,
+        port: Arc<dyn crate::tools::CodemodeMcpProposalPort>,
+    ) -> Self {
+        self.codemode_mcp_proposal_port = Some(port);
+        self
+    }
+
+    pub(crate) fn codemode_mcp_proposal_port(
+        &self,
+    ) -> Option<&Arc<dyn crate::tools::CodemodeMcpProposalPort>> {
+        self.codemode_mcp_proposal_port.as_ref()
     }
 
     /// Attach a nonblocking Host observer to this Process before launch.

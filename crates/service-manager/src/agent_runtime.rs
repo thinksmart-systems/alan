@@ -675,7 +675,10 @@ impl AgentRuntimeService {
             },
         ))
         .with_namespace_cwd(&launch.template.launch_context.cwd)
-        .with_tool_process_context(pid.as_u64(), self.tool_runner.clone());
+        .with_tool_process_context(pid.as_u64(), self.tool_runner.clone())
+        .with_codemode_mcp_proposal_port(crate::mcpfs::binding::proposal_port(
+            &launch.template.launch_context.mcp_mounts,
+        ));
         if launch.is_primary_root
             && !launch.template.ephemeral_rollout
             && !launch.template.process.ephemeral_context

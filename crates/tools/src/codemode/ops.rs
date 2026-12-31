@@ -40,6 +40,10 @@ pub(super) async fn execute_ns_op(
         NsOp::Read => handle_read(shared, &args).await,
         NsOp::Glob => handle_glob(shared, &args).await,
         NsOp::Grep => handle_grep(shared, &args).await,
+        NsOp::Propose => Err(ProtocolError {
+            error_code: CodemodeErrorCode::InvalidArgs,
+            message: "propose operations are handled inline by the Host broker".to_string(),
+        }),
     }
 }
 

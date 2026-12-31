@@ -46,3 +46,65 @@ pub(in crate::runtime) fn tool_execution_runtime(
     )
     .with_async_workstreams(async_workstreams)
 }
+
+pub(super) fn submission_runtime(
+    state: &mut RuntimeLoopState,
+) -> crate::runtime::submission_handlers::SubmissionRuntime<'_> {
+    let smart = state.runtime_config.trust_posture == crate::policy::TrustPosture::ConfinedSmart;
+    let agent_files = state.environment.agent_files();
+    let host_mount_requests = state.environment.host_mount_requests();
+    let service_activation = state.environment.service_activation().cloned();
+    let package_control = state.environment.package_control().cloned();
+    let mcp_inbox = state.environment.mcp_inbox();
+    crate::runtime::submission_handlers::SubmissionRuntime::new(
+        &mut state.machine,
+        agent_files,
+        host_mount_requests,
+    )
+    .with_service_activation(service_activation)
+    .with_package_control(package_control)
+    .with_mcp_inbox(mcp_inbox)
+    .with_smart_auto_extensions(smart)
+}
+
+pub(super) async fn finish_loop_guard_end_turn<E, F>(
+    state: &mut RuntimeLoopState,
+    msg: String,
+    emit: &mut E,
+) -> anyhow::Result<crate::runtime::tool_batch::ToolBatchOrchestratorOutcome>
+where
+    E: FnMut(alan_agent_protocol::Event) -> F,
+    F: std::future::Future<Output = ()>,
+{
+    crate::runtime::ui_surfaces::error_notice(&state.agent_files(), &msg).await?;
+    emit(alan_agent_protocol::Event::Error {
+        message: msg.clone(),
+        recoverable: true,
+    })
+    .await;
+    emit(alan_agent_protocol::Event::TextDelta {
+        chunk: msg,
+        is_final: true,
+    })
+    .await;
+    let memory_dir = state
+        .runtime_config
+        .writable_memory_dir(&state.core_config.memory);
+    let process_path = state.process_path();
+    crate::runtime::memory_surfaces::refresh_active_turn_memory_surfaces_best_effort(
+        &state.machine,
+        memory_dir,
+        &process_path,
+        "tool-loop-guard-ended-turn",
+    )
+    .await;
+    emit(alan_agent_protocol::Event::TurnCompleted {
+        summary: Some("Tool loop stopped by loop guard".to_string()),
+    })
+    .await;
+    Ok(
+        crate::runtime::tool_batch::ToolBatchOrchestratorOutcome::EndTurn {
+            surfaces_refreshed: true,
+        },
+    )
+}

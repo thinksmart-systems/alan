@@ -416,6 +416,21 @@ where
                         }
                     },
                     Err(err) => {
+                        for call in &tool_calls {
+                            if mcp_file::is_call(call) {
+                                state.environment.mcp_inbox.discard(&call.id);
+                                if state.machine.tool_payload_by_call_id(&call.id).is_none() {
+                                    state.machine.add_tool_message(
+                                        &call.id,
+                                        &call.name,
+                                        serde_json::json!({
+                                            "success": false,
+                                            "error": err.to_string(),
+                                        }),
+                                    );
+                                }
+                            }
+                        }
                         state.machine.set_turn_activity(TurnActivityState::Idle);
                         return Err(err);
                     }

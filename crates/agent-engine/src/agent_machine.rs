@@ -18,6 +18,7 @@ pub(crate) mod input_queue;
 mod observations;
 pub(crate) mod owner_work;
 pub(crate) mod pending_resume;
+pub(crate) mod pending_tool_replay;
 mod recovery;
 mod runtime_control;
 mod session_allowlist;
@@ -77,6 +78,8 @@ pub(crate) struct AgentMachine {
     pub(crate) inherited_budget_wait: Option<task_budget::waiting::InheritedWait>,
     /// Delegated children paused on an ancestor-owned budget, oldest first.
     pub(crate) pending_delegated_resumes: Vec<pending_resume::PendingResume>,
+    /// Durable paused file-proposal replay batch awaiting human confirmation across restart.
+    pub(crate) pending_tool_replay_wait: Option<pending_tool_replay::DurablePendingToolReplay>,
     /// Whether the current automatic compaction cycle already attempted a silent memory flush.
     auto_memory_flush_attempted_in_cycle: bool,
     /// Responses API continuation state, used when chaining via `previous_response_id`.
@@ -116,6 +119,7 @@ impl AgentMachine {
             task_budget_wait: None,
             inherited_budget_wait: None,
             pending_delegated_resumes: Vec::new(),
+            pending_tool_replay_wait: None,
             auto_memory_flush_attempted_in_cycle: false,
             responses_continuation: None,
             active_turn_response_schema: None,

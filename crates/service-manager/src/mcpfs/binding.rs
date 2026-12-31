@@ -8,10 +8,14 @@ use crate::{
     PackageService, ProcessLaunchContext, RootBindingMode, RootPackageBinding,
     temporary_store::TemporaryStore,
 };
-use alan_agent_engine::tools::{Sandbox, SandboxSpec, ToolSecretResolver};
+use alan_agent_engine::runtime::mcp::McpEffect;
+use alan_agent_engine::tools::{
+    CodemodeMcpProposalPort, McpProposalError, Sandbox, SandboxSpec, ToolSecretResolver,
+};
 use alan_ap::InProcessTransport;
 use alan_kernel::{Access, Namespace, Resolved};
 use anyhow::{Context, Result, ensure};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -23,6 +27,7 @@ pub(crate) struct Bridge {
     export: McpPackageExport,
     allow_network: bool,
     secret_resolver: Option<Arc<dyn ToolSecretResolver>>,
+    server: Option<Arc<McpFileServer>>,
     endpoint: Option<InProcessTransport>,
     slot: Option<Slot>,
 }
@@ -65,10 +70,11 @@ impl Bridge {
 
     pub(crate) fn discovery_only(&mut self) {
         self.slot = None;
+        self.server = None;
         self.endpoint = None;
     }
 
-    fn fresh(&self) -> Result<InProcessTransport> {
+    fn fresh(&self) -> Result<(Arc<McpFileServer>, InProcessTransport)> {
         let scratch = TemporaryStore::new("mcp-discovery")?;
         let config = super::server_config(
             &self.lease,
@@ -103,14 +109,15 @@ impl Bridge {
                 current: valid.clone(),
             })
         });
-        Ok(InProcessTransport::new(Arc::new(
-            McpFileServer::configured(config, sandbox, valid, port),
-        )))
+        let server = Arc::new(McpFileServer::configured(config, sandbox, valid, port));
+        let transport = InProcessTransport::new(server.clone());
+        Ok((server, transport))
     }
 
     pub(crate) fn mount(&mut self, namespace: &mut Namespace, path: &str) -> Result<()> {
-        let transport = self.fresh()?;
+        let (server, transport) = self.fresh()?;
         namespace.mount(path, transport.clone(), self.access());
+        self.server = Some(server);
         self.endpoint = Some(transport);
         Ok(())
     }
@@ -147,7 +154,7 @@ pub(crate) fn stage(
             system.union_at(&path).is_empty() && !context.mcp_mounts.contains_key(&path),
             "duplicate MCP server mount `{path}`"
         );
-        let bridge = Bridge {
+        let mut bridge = Bridge {
             binding: durable_binding.clone(),
             package_id: binding.package_id.clone(),
             service: service.clone(),
@@ -155,11 +162,13 @@ pub(crate) fn stage(
             export,
             allow_network: svc.allow_network && binding.allow_network,
             secret_resolver: context.tool_secret_resolver.clone(),
+            server: None,
             endpoint: None,
             slot: allow_calls.then(Slot::default),
         };
         ensure!(bridge.current(), "MCP authorization changed");
-        let client = bridge.fresh()?;
+        let (server, client) = bridge.fresh()?;
+        bridge.server = Some(server);
         pending.push((path, bridge, client));
     }
     for (path, bridge, client) in pending {
@@ -195,6 +204,7 @@ pub(crate) fn mount_readonly_on_context(
             export,
             allow_network: svc.allow_network && allow_network,
             secret_resolver: context.tool_secret_resolver.clone(),
+            server: None,
             endpoint: None,
             slot: None,
         };
@@ -226,6 +236,25 @@ pub(crate) fn attach(
     inbox: alan_agent_engine::runtime::mcp::McpInbox,
     handle: &alan_agent_engine::runtime::RuntimeHandle,
 ) {
+    attach_sender(context, process, inbox, handle.submission_tx.downgrade());
+}
+
+#[cfg(test)]
+pub(crate) fn attach_tx_for_test(
+    context: &ProcessLaunchContext,
+    process: &alan_agent_engine::AgentProcessConfig,
+    inbox: alan_agent_engine::runtime::mcp::McpInbox,
+    tx: &tokio::sync::mpsc::Sender<alan_agent_engine::Submission>,
+) {
+    attach_sender(context, process, inbox, tx.downgrade());
+}
+
+fn attach_sender(
+    context: &ProcessLaunchContext,
+    process: &alan_agent_engine::AgentProcessConfig,
+    inbox: alan_agent_engine::runtime::mcp::McpInbox,
+    tx: tokio::sync::mpsc::WeakSender<alan_agent_engine::Submission>,
+) {
     let Some(stores) = process.store_bindings.as_ref() else {
         return;
     };
@@ -236,9 +265,46 @@ pub(crate) fn attach(
         store: project.store.clone(),
         metadata: stores.metadata.clone(),
         inbox,
-        tx: handle.submission_tx.downgrade(),
+        tx,
     });
     for slot in context.mcp_mounts.values().filter_map(|b| b.slot.as_ref()) {
         *slot.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(owner.clone());
     }
+}
+
+struct McpfsProposalPort {
+    servers: BTreeMap<String, Arc<McpFileServer>>,
+}
+
+#[async_trait::async_trait]
+impl CodemodeMcpProposalPort for McpfsProposalPort {
+    async fn prepare_effect(
+        &self,
+        server: &str,
+        tool: &str,
+        schema_revision: &str,
+        arguments: serde_json::Value,
+    ) -> Result<Box<dyn McpEffect>, McpProposalError> {
+        let Some(mcp_server) = self.servers.get(server) else {
+            return Err(McpProposalError::ServerUnavailable {
+                server: server.to_string(),
+                detail: format!("`/mnt/mcp/{server}` is not mounted in this Process namespace"),
+            });
+        };
+        mcp_server
+            .prepare_proposal_effect(tool, schema_revision, arguments)
+            .await
+    }
+}
+
+/// Build the Process-scoped [`CodemodeMcpProposalPort`] over the calling Process's live
+/// mounted `mcp2fs` servers.
+pub(crate) fn proposal_port(mounts: &BTreeMap<String, Bridge>) -> Arc<dyn CodemodeMcpProposalPort> {
+    let mut servers = BTreeMap::new();
+    for bridge in mounts.values() {
+        if let Some(server) = bridge.server.as_ref() {
+            servers.insert(bridge.export.server_id.clone(), server.clone());
+        }
+    }
+    Arc::new(McpfsProposalPort { servers })
 }

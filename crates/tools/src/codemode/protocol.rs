@@ -17,7 +17,7 @@ pub(crate) struct WorkerLimits {
     pub(crate) max_frame_bytes: usize,
 }
 
-/// Read-only `aP` namespace operations exposed to the guest JS runtime.
+/// Read-only `aP` namespace and non-mutating proposal operations exposed to the guest JS runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum NsOp {
@@ -26,6 +26,7 @@ pub(crate) enum NsOp {
     Read,
     Glob,
     Grep,
+    Propose,
 }
 
 impl NsOp {
@@ -37,6 +38,7 @@ impl NsOp {
             "read" => Some(Self::Read),
             "glob" => Some(Self::Glob),
             "grep" => Some(Self::Grep),
+            "propose" => Some(Self::Propose),
             _ => None,
         }
     }

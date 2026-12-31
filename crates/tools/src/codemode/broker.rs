@@ -21,6 +21,7 @@ use crate::namespace_fs::{NamespaceFs, NamespaceReadBudget};
 use super::CodemodeScript;
 use super::limits::{CodemodeErrorCode, CodemodeLimits};
 use super::ops::execute_ns_op;
+use super::propose::ProposalLedger;
 use super::protocol::{
     FrameReadError, FrameWriteError, HostToWorker, NsOp, NsResponsePayload, ProtocolError,
     WorkerToHost, bound_error_message, bound_logs, bound_value_for_output, read_bounded_line,
@@ -212,13 +213,15 @@ pub(super) async fn run_codemode(
 
     let init_frame = HostToWorker::Init {
         code: script.code,
-        cwd: initial_cwd,
+        cwd: initial_cwd.clone(),
         limits: limits.to_worker_limits(),
         pure: script.pure,
         input: script.input,
     };
     let init_sent = tx_worker.send(init_frame).await.is_ok();
 
+    let mut proposals = ProposalLedger::new(initial_cwd, limits.max_proposals);
+    let mut rejected_proposal_limit_calls = 0usize;
     let mut stdout_reader = BufReader::new(child_stdout);
     let mut join_set = JoinSet::new();
     let timeout_sleep = tokio::time::sleep_until(deadline);
@@ -248,6 +251,48 @@ pub(super) async fn run_codemode(
                     match line_res {
                         Ok(Some(line)) => {
                             match serde_json::from_slice::<WorkerToHost>(&line) {
+                                Ok(WorkerToHost::NsRequest {
+                                    id,
+                                    op: NsOp::Propose,
+                                    args,
+                                }) => {
+                                    if shared.pure {
+                                        break BrokerOutcome::Failed {
+                                            error_code: CodemodeErrorCode::PathDenied,
+                                            message: "pure codemode worker cannot emit proposals"
+                                                .to_string(),
+                                        };
+                                    }
+                                    if rejected_proposal_limit_calls >= MAX_REJECTED_LIMIT_SPAM {
+                                        break BrokerOutcome::Failed {
+                                            error_code: CodemodeErrorCode::ProposalLimit,
+                                            message: "worker repeatedly exceeded proposal limit"
+                                                .to_string(),
+                                        };
+                                    }
+                                    let response = match proposals.record(&args) {
+                                        Ok(ack) => HostToWorker::NsResponse {
+                                            id,
+                                            result: NsResponsePayload::Ok(ack),
+                                        },
+                                        Err(err) => {
+                                            if err.error_code == CodemodeErrorCode::ProposalLimit {
+                                                rejected_proposal_limit_calls += 1;
+                                            }
+                                            HostToWorker::NsResponse {
+                                                id,
+                                                result: NsResponsePayload::Error(err),
+                                            }
+                                        }
+                                    };
+                                    if tx_worker.send(response).await.is_err() {
+                                        break BrokerOutcome::Failed {
+                                            error_code: CodemodeErrorCode::WorkerCrashed,
+                                            message: "failed to deliver proposal response to worker"
+                                                .to_string(),
+                                        };
+                                    }
+                                }
                                 Ok(WorkerToHost::NsRequest { id, op, args }) => {
                                     if shared.pure {
                                         break BrokerOutcome::Failed {
@@ -388,10 +433,13 @@ pub(super) async fn run_codemode(
             let (bounded_value, host_truncated) =
                 bound_value_for_output(value, limits.max_output_bytes);
             let bounded_logs = bound_logs(logs, limits.max_log_bytes);
+            let collected_proposals = proposals.into_json_values();
             let mut env = json!({
                 "success": true,
                 "value": bounded_value,
                 "logs": bounded_logs,
+                "proposals": collected_proposals,
+                "dispatched": false,
                 "truncated": truncated || host_truncated,
                 "stats": {
                     "elapsed_ms": start.elapsed().as_millis() as u64,
@@ -409,6 +457,8 @@ pub(super) async fn run_codemode(
             logs,
             ..
         } => {
+            // Abort-discard guarantee: drop all collected proposals on script failure.
+            drop(proposals);
             let code = error_code.unwrap_or(CodemodeErrorCode::JsRuntimeError);
             let msg = bound_error_message(
                 message.unwrap_or_else(|| code.as_str().to_string()),
@@ -428,15 +478,19 @@ pub(super) async fn run_codemode(
         BrokerOutcome::Failed {
             error_code,
             message,
-        } => finalize_error_envelope(
-            ctx,
-            error_code,
-            message,
-            Vec::new(),
-            start,
-            total_calls,
-            total_bytes,
-        ),
+        } => {
+            // Abort-discard guarantee: drop all collected proposals on timeout/OOM/cancel/crash.
+            drop(proposals);
+            finalize_error_envelope(
+                ctx,
+                error_code,
+                message,
+                Vec::new(),
+                start,
+                total_calls,
+                total_bytes,
+            )
+        }
     };
 
     Ok(envelope)

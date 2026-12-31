@@ -35,6 +35,8 @@ pub struct McpFileServer {
     generation: AtomicU32,
     session: watch::Sender<Option<Arc<Session>>>,
     snapshot: watch::Sender<Option<Arc<Tree>>>,
+    port: Option<Arc<invoke::Port>>,
+    journal: journal::Journal,
     actor: ActorFileServer,
     calls: bool,
 }
@@ -59,7 +61,11 @@ impl McpFileServer {
         let (snapshot, rx) = watch::channel(None);
         let (session, clients) = watch::channel(None);
         let calls = port.is_some();
-        let (actor, _) = ActorFileServer::spawn(actor::Discovery::new(rx, clients, port), 64);
+        let journal = journal::Journal::default();
+        let (actor, _) = ActorFileServer::spawn(
+            actor::Discovery::new(rx, clients, port.clone(), journal.clone()),
+            64,
+        );
         Self {
             config,
             sandbox,
@@ -70,6 +76,8 @@ impl McpFileServer {
             session,
             calls,
             snapshot,
+            port,
+            journal,
             actor,
         }
     }
@@ -97,11 +105,11 @@ impl McpFileServer {
         Ok(())
     }
 
-    async fn connect(&self) -> Result<Arc<McpClient>, ErrorCode> {
+    async fn connect_session(&self) -> Result<Arc<Session>, ErrorCode> {
         let cached = self.session.borrow().clone();
         if let Some(session) = cached {
             if session.connected.elapsed() < Duration::from_secs(60) {
-                return Ok(session.client.clone());
+                return Ok(session);
             }
             self.invalidate().await;
         }
@@ -110,11 +118,66 @@ impl McpFileServer {
                 .await
                 .map_err(|_| ErrorCode::Io)?,
         );
-        self.session.send_replace(Some(Arc::new(Session {
-            client: client.clone(),
+        let session = Arc::new(Session {
+            client,
             connected: Instant::now(),
-        })));
-        Ok(client)
+        });
+        self.session.send_replace(Some(session.clone()));
+        Ok(session)
+    }
+
+    async fn connect(&self) -> Result<Arc<McpClient>, ErrorCode> {
+        Ok(self.connect_session().await?.client.clone())
+    }
+
+    /// Prepare a Host-validated, Host-`effect_id`-minted [`alan_agent_engine::runtime::mcp::McpEffect`]
+    /// for a `codemode` `mcp_call` proposal through this server's canonical `mcpfs/invoke.rs` port.
+    pub(crate) async fn prepare_proposal_effect(
+        &self,
+        tool: &str,
+        schema_revision: &str,
+        arguments: serde_json::Value,
+    ) -> Result<
+        Box<dyn alan_agent_engine::runtime::mcp::McpEffect>,
+        alan_agent_engine::tools::McpProposalError,
+    > {
+        use alan_agent_engine::tools::McpProposalError;
+        let server = self.config.server_id.clone();
+        if let Err(code) = self.check().await {
+            return Err(McpProposalError::ServerUnavailable {
+                server,
+                detail: format!("MCP grant is no longer active ({code})"),
+            });
+        }
+        let Some(port) = self.port.as_ref() else {
+            return Err(McpProposalError::ServerUnavailable {
+                server,
+                detail: "MCP mount is discovery-only (ReadOnly); governed call writes require ReadWrite binding".to_string(),
+            });
+        };
+        let Some(owner) = port.owner_arc() else {
+            return Err(McpProposalError::ServerUnavailable {
+                server,
+                detail: "Root Process MCP owner is not attached".to_string(),
+            });
+        };
+        let session = self
+            .connect_session()
+            .await
+            .map_err(|code| McpProposalError::Internal {
+                server: server.clone(),
+                tool: tool.to_string(),
+                detail: format!("failed to connect MCP server session ({code})"),
+            })?;
+        port.prepare_effect(
+            owner,
+            &session,
+            self.journal.clone(),
+            tool,
+            schema_revision,
+            arguments,
+        )
+        .await
     }
 
     // Only one discovery in flight, so an older response cannot replace a

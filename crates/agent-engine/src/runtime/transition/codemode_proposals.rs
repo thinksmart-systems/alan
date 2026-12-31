@@ -1,0 +1,407 @@
+//! Governed dispatch for `codemode` `Compute -> Propose` batches (`dispatch_proposals: true`)
+//! and durable restart recovery for paused file-proposal replay batches.
+
+use alan_agent_protocol::Event;
+use anyhow::Result;
+use serde_json::{Value, json};
+
+use super::*;
+use crate::agent_machine::PendingToolReplayBatch;
+use crate::agent_machine::pending_tool_replay::is_durable_file_replay_batch;
+use crate::runtime::mcp::canonical_mcp_tool_name;
+use crate::runtime::turn_support::tool_result_preview;
+use crate::tape::ToolRequest;
+
+/// Collected proposals from one completed `codemode` call with `dispatch_proposals: true`.
+pub(super) struct PendingCodemodeProposalBatch {
+    pub(super) parent_call_id: String,
+    pub(super) proposals: Vec<Value>,
+}
+
+struct RejectedProposalCall {
+    call: NormalizedToolCall,
+    payload: Value,
+}
+
+enum TranslatedProposal {
+    File(NormalizedToolCall),
+    Mcp {
+        server: String,
+        tool: String,
+        schema_revision: String,
+        arguments: Value,
+    },
+    Invalid {
+        name: String,
+        arguments: Value,
+        error_code: &'static str,
+        message: String,
+    },
+}
+
+fn translate_proposal(call_id: &str, raw: &Value) -> TranslatedProposal {
+    let Some(obj) = raw.as_object() else {
+        return TranslatedProposal::Invalid {
+            name: "codemode_proposal".to_string(),
+            arguments: json!({}),
+            error_code: "CODEMODE_PROPOSAL_INVALID",
+            message: "proposal entry must be a JSON object".to_string(),
+        };
+    };
+    let kind = obj.get("kind").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "edit_file" => {
+            let path = obj.get("path").and_then(Value::as_str);
+            let old_string = obj.get("old_string").and_then(Value::as_str);
+            let new_string = obj.get("new_string").and_then(Value::as_str);
+            let replace_all = obj
+                .get("replace_all")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            match (path, old_string, new_string) {
+                (Some(path), Some(old_string), Some(new_string))
+                    if !path.trim().is_empty() && !old_string.is_empty() =>
+                {
+                    let mut arguments = json!({
+                        "path": path,
+                        "old_string": old_string,
+                        "new_string": new_string,
+                    });
+                    if replace_all {
+                        arguments["replace_all"] = Value::Bool(true);
+                    }
+                    TranslatedProposal::File(NormalizedToolCall {
+                        id: call_id.to_string(),
+                        name: "edit_file".to_string(),
+                        arguments,
+                    })
+                }
+                _ => TranslatedProposal::Invalid {
+                    name: "edit_file".to_string(),
+                    arguments: json!({}),
+                    error_code: "CODEMODE_PROPOSAL_INVALID",
+                    message: "edit_file proposal requires non-empty `path`, non-empty `old_string`, and string `new_string`".to_string(),
+                },
+            }
+        }
+        "write_file" => {
+            let path = obj.get("path").and_then(Value::as_str);
+            let content = obj.get("content").and_then(Value::as_str);
+            match (path, content) {
+                (Some(path), Some(content)) if !path.trim().is_empty() => {
+                    TranslatedProposal::File(NormalizedToolCall {
+                        id: call_id.to_string(),
+                        name: "write_file".to_string(),
+                        arguments: json!({
+                            "path": path,
+                            "content": content,
+                        }),
+                    })
+                }
+                _ => TranslatedProposal::Invalid {
+                    name: "write_file".to_string(),
+                    arguments: json!({}),
+                    error_code: "CODEMODE_PROPOSAL_INVALID",
+                    message: "write_file proposal requires non-empty `path` and string `content`"
+                        .to_string(),
+                },
+            }
+        }
+        "mcp_call" => {
+            // Guest-supplied `effect_id` / `effectId` fields are never read or forwarded;
+            // Host `mcpfs/invoke.rs` always mints a fresh Host-owned `Uuid`.
+            let server = obj.get("server").and_then(Value::as_str);
+            let tool = obj.get("tool").and_then(Value::as_str);
+            let schema_revision = obj.get("schema_revision").and_then(Value::as_str);
+            let arguments = obj.get("arguments").filter(|v| v.is_object()).cloned();
+            match (server, tool, schema_revision, arguments) {
+                (Some(server), Some(tool), Some(schema_revision), Some(arguments))
+                    if !server.trim().is_empty()
+                        && !tool.trim().is_empty()
+                        && !schema_revision.trim().is_empty() =>
+                {
+                    TranslatedProposal::Mcp {
+                        server: server.to_string(),
+                        tool: tool.to_string(),
+                        schema_revision: schema_revision.to_string(),
+                        arguments,
+                    }
+                }
+                _ => TranslatedProposal::Invalid {
+                    name: "mcp_call".to_string(),
+                    arguments: json!({}),
+                    error_code: "CODEMODE_PROPOSAL_INVALID",
+                    message: "mcp_call proposal requires `server`, `tool`, `schema_revision`, and object `arguments`".to_string(),
+                },
+            }
+        }
+        other => TranslatedProposal::Invalid {
+            name: if other.is_empty() {
+                "codemode_proposal".to_string()
+            } else {
+                other.to_string()
+            },
+            arguments: json!({}),
+            error_code: "CODEMODE_PROPOSAL_INVALID",
+            message: format!("unsupported codemode proposal kind `{other}`"),
+        },
+    }
+}
+
+/// Dispatch all validated `codemode` proposals after durably flushing observed taint.
+///
+/// Appends matching synthetic assistant `ToolRequest` messages before recording failed
+/// preparations or handing staged `NormalizedToolCall`s to `orchestrate_tool_batch_internal`,
+/// guaranteeing valid Tape pairing, taint-gated HITE Yield, `PendingToolReplayBatch`,
+/// `ToolEffectLifecycle`, and `mcpfs/invoke.rs` `effect_id`/`schema_revision` barriers.
+pub(super) async fn dispatch_proposal_batches<E, F>(
+    loop_guard: &mut ToolLoopGuard,
+    state: &mut RuntimeLoopState,
+    batches: Vec<PendingCodemodeProposalBatch>,
+    inputs: ToolOrchestratorInputs<'_>,
+    writer: &NamespaceTapeWriter,
+    emit: &mut E,
+) -> Result<ToolBatchOrchestratorOutcome>
+where
+    E: FnMut(Event) -> F,
+    F: std::future::Future<Output = ()>,
+{
+    // Strict Taint-Flush-Before-Dispatch barrier: every taint provenance observed during
+    // `codemode` execution MUST be durably flushed before preparing or authorizing proposals.
+    if state.machine.is_context_tainted() {
+        state.machine.flush_recorder().await?;
+    }
+
+    let mut rejected: Vec<RejectedProposalCall> = Vec::new();
+    let mut staged: Vec<NormalizedToolCall> = Vec::new();
+
+    for batch in batches {
+        for (idx, raw) in batch.proposals.iter().enumerate() {
+            let call_id = format!("{}:p:{idx}", batch.parent_call_id);
+            match translate_proposal(&call_id, raw) {
+                TranslatedProposal::File(call) => staged.push(call),
+                TranslatedProposal::Mcp {
+                    server,
+                    tool,
+                    schema_revision,
+                    arguments,
+                } => {
+                    let canonical_name = canonical_mcp_tool_name(&server, &tool)
+                        .unwrap_or_else(|_| "mcp_call".to_string());
+                    let Some(port) = state.environment.codemode_mcp_proposal_port().cloned() else {
+                        rejected.push(RejectedProposalCall {
+                            call: NormalizedToolCall {
+                                id: call_id,
+                                name: canonical_name,
+                                arguments,
+                            },
+                            payload: json!({
+                                "success": false,
+                                "error_code": "MCP_SERVER_UNAVAILABLE",
+                                "error": format!(
+                                    "MCP server `{server}` is not available for governed proposals in this Process"
+                                ),
+                                "server": server,
+                                "tool": tool,
+                            }),
+                        });
+                        continue;
+                    };
+                    match port
+                        .prepare_effect(&server, &tool, &schema_revision, arguments.clone())
+                        .await
+                    {
+                        Ok(effect) => match state.environment.mcp_inbox.stage_for_batch(effect) {
+                            Ok(call) => staged.push(call),
+                            Err(err) => rejected.push(RejectedProposalCall {
+                                call: NormalizedToolCall {
+                                    id: call_id,
+                                    name: canonical_name,
+                                    arguments,
+                                },
+                                payload: json!({
+                                    "success": false,
+                                    "error_code": "MCP_PROPOSAL_QUEUE_FULL",
+                                    "error": err.to_string(),
+                                    "server": server,
+                                    "tool": tool,
+                                }),
+                            }),
+                        },
+                        Err(err) => rejected.push(RejectedProposalCall {
+                            call: NormalizedToolCall {
+                                id: call_id,
+                                name: canonical_name,
+                                arguments,
+                            },
+                            payload: json!({
+                                "success": false,
+                                "error_code": err.error_code(),
+                                "error": err.to_string(),
+                                "server": server,
+                                "tool": tool,
+                            }),
+                        }),
+                    }
+                }
+                TranslatedProposal::Invalid {
+                    name,
+                    arguments,
+                    error_code,
+                    message,
+                } => rejected.push(RejectedProposalCall {
+                    call: NormalizedToolCall {
+                        id: call_id,
+                        name,
+                        arguments,
+                    },
+                    payload: json!({
+                        "success": false,
+                        "error_code": error_code,
+                        "error": message,
+                    }),
+                }),
+            }
+        }
+    }
+
+    if !rejected.is_empty() {
+        let requests = rejected
+            .iter()
+            .map(|item| ToolRequest {
+                id: item.call.id.clone(),
+                name: item.call.name.clone(),
+                arguments: item.call.arguments.clone(),
+            })
+            .collect();
+        state
+            .machine
+            .add_assistant_message_with_tool_calls_and_reasoning("", requests, None, None, &[]);
+        for item in rejected {
+            emit(Event::ToolCallStarted {
+                title: None,
+                id: item.call.id.clone(),
+                name: item.call.name.clone(),
+                audit: None,
+            })
+            .await;
+            emit(Event::ToolCallCompleted {
+                presentation: None,
+                id: item.call.id.clone(),
+                name: Some(item.call.name.clone()),
+                success: Some(false),
+                result_preview: tool_result_preview(&item.payload),
+                audit: None,
+            })
+            .await;
+            state.machine.record_tool_call_with_audit(
+                &item.call.name,
+                item.call.arguments,
+                item.payload.clone(),
+                false,
+                None,
+            );
+            state
+                .machine
+                .add_tool_message(&item.call.id, &item.call.name, item.payload);
+        }
+    }
+
+    if staged.is_empty() {
+        return Ok(ToolBatchOrchestratorOutcome::ContinueTurnLoop {
+            refresh_context: false,
+        });
+    }
+
+    let requests = staged
+        .iter()
+        .map(|call| ToolRequest {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            arguments: call.arguments.clone(),
+        })
+        .collect();
+    state
+        .machine
+        .add_assistant_message_with_tool_calls_and_reasoning("", requests, None, None, &[]);
+
+    Box::pin(orchestrate_tool_batch_internal(
+        loop_guard,
+        state,
+        &staged,
+        inputs,
+        (None, None),
+        writer,
+        emit,
+    ))
+    .await
+}
+
+/// Retain a paused tool batch in memory and persist `pending_tool_replay_batch_v1` durably
+/// when all remaining calls are file proposals (`edit_file` / `write_file`).
+pub(super) async fn retain_and_persist_pause_batch(
+    state: &mut RuntimeLoopState,
+    remaining_calls: &[NormalizedToolCall],
+) {
+    if let Some(pending) = state.machine.pending_confirmation()
+        && replays_tool_calls(&pending.checkpoint_type)
+    {
+        let batch = PendingToolReplayBatch {
+            tool_calls: remaining_calls.to_vec(),
+            resume_with_generation: true,
+        };
+        state.machine.set_tool_replay_batch(
+            pending.checkpoint_id.clone(),
+            batch.tool_calls.clone(),
+            batch.resume_with_generation,
+        );
+        state
+            .machine
+            .persist_pending_tool_replay_batch(pending, batch)
+            .await;
+    }
+}
+
+/// Republish a recovered durable file-proposal replay wait into the new Process's AgentFS.
+///
+/// Mirrors `task_budget::publish_wait`: live waits retain their ID, non-file or MCP calls
+/// fail closed, and only one pending interaction is published at a time.
+pub(crate) async fn publish_pending_tool_replay_wait(
+    state: &mut RuntimeLoopState,
+) -> Result<Option<String>> {
+    let Some(wait) = state.machine.pending_tool_replay_wait.clone() else {
+        return Ok(None);
+    };
+    if state
+        .machine
+        .pending_confirmation()
+        .is_some_and(|pending| pending.checkpoint_id == wait.checkpoint.checkpoint_id)
+    {
+        return Ok(None);
+    }
+    if state.machine.has_pending_interaction() {
+        state
+            .machine
+            .clear_pending_tool_replay_wait(Some(&wait.checkpoint.checkpoint_id), "superseded");
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        is_durable_file_replay_batch(&wait.checkpoint, &wait.batch),
+        "recovered pending_tool_replay_batch_v1 is not a valid file proposal batch"
+    );
+    let request_id = state
+        .agent_files()
+        .write_confirmation_request(&wait.checkpoint)
+        .await?;
+    state
+        .machine
+        .set_confirmation_for_request(request_id.clone(), wait.checkpoint.clone());
+    state.machine.set_tool_replay_batch(
+        wait.checkpoint.checkpoint_id,
+        wait.batch.tool_calls,
+        wait.batch.resume_with_generation,
+    );
+    state.machine.set_turn_activity(TurnActivityState::Paused);
+    crate::runtime::ui_surfaces::paused(&state.agent_files(), Some(&state.machine)).await?;
+    Ok(Some(request_id))
+}

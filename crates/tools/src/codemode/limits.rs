@@ -32,6 +32,8 @@ pub struct CodemodeLimits {
     pub max_per_file_bytes: usize,
     /// Maximum NDJSON wire frame size between Host and worker.
     pub max_frame_bytes: usize,
+    /// Maximum validated proposals collected via `alan.propose(action)` per run (narrowing-only).
+    pub max_proposals: usize,
 }
 
 impl CodemodeLimits {
@@ -67,6 +69,10 @@ impl CodemodeLimits {
     pub const DEFAULT_MAX_PER_FILE_BYTES: usize = 2 * 1024 * 1024;
     /// Default maximum NDJSON wire frame size (4 MiB).
     pub const DEFAULT_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+    /// Default maximum `alan.propose(action)` proposals per run.
+    pub const DEFAULT_MAX_PROPOSALS: usize = 16;
+    /// Hard Host ceiling for `max_proposals`.
+    pub const MAX_PROPOSALS_CEILING: usize = 32;
     /// Maximum accepted source length for `code` (256 KiB).
     pub const MAX_CODE_BYTES: usize = 256 * 1024;
 
@@ -75,6 +81,7 @@ impl CodemodeLimits {
         &self,
         requested_timeout_ms: Option<u64>,
         requested_max_output_bytes: Option<usize>,
+        requested_max_proposals: Option<usize>,
     ) -> Self {
         let timeout_ceiling = self
             .max_timeout_ms
@@ -100,6 +107,9 @@ impl CodemodeLimits {
         let stack_bytes = self.stack_bytes.clamp(64 * 1024, Self::DEFAULT_STACK_BYTES);
         let max_concurrent_calls = self.max_concurrent_calls.max(1);
         let max_frame_bytes = self.max_frame_bytes.max(64 * 1024);
+        let proposals_ceiling = self.max_proposals.min(Self::MAX_PROPOSALS_CEILING);
+        let max_proposals =
+            requested_max_proposals.map_or(proposals_ceiling, |req| req.min(proposals_ceiling));
 
         Self {
             memory_bytes,
@@ -114,6 +124,7 @@ impl CodemodeLimits {
             max_total_read_bytes: self.max_total_read_bytes,
             max_per_file_bytes: self.max_per_file_bytes,
             max_frame_bytes,
+            max_proposals,
         }
     }
 
@@ -145,6 +156,7 @@ impl Default for CodemodeLimits {
             max_total_read_bytes: Self::DEFAULT_MAX_TOTAL_READ_BYTES,
             max_per_file_bytes: Self::DEFAULT_MAX_PER_FILE_BYTES,
             max_frame_bytes: Self::DEFAULT_MAX_FRAME_BYTES,
+            max_proposals: Self::DEFAULT_MAX_PROPOSALS,
         }
     }
 }
@@ -188,6 +200,9 @@ pub enum CodemodeErrorCode {
     /// Path escaped root, referenced an unmounted/inaccessible path, or targeted a stream/clone node.
     #[serde(rename = "CODEMODE_PATH_DENIED")]
     PathDenied,
+    /// Script exceeded the maximum number or cumulative payload size of `alan.propose` actions.
+    #[serde(rename = "CODEMODE_PROPOSAL_LIMIT")]
+    ProposalLimit,
 }
 
 const ALL_ERROR_CODES: &[CodemodeErrorCode] = &[
@@ -202,6 +217,7 @@ const ALL_ERROR_CODES: &[CodemodeErrorCode] = &[
     CodemodeErrorCode::JsRuntimeError,
     CodemodeErrorCode::WorkerCrashed,
     CodemodeErrorCode::PathDenied,
+    CodemodeErrorCode::ProposalLimit,
 ];
 
 impl CodemodeErrorCode {
@@ -220,6 +236,7 @@ impl CodemodeErrorCode {
             Self::JsRuntimeError => "CODEMODE_JS_RUNTIME_ERROR",
             Self::WorkerCrashed => "CODEMODE_WORKER_CRASHED",
             Self::PathDenied => "CODEMODE_PATH_DENIED",
+            Self::ProposalLimit => "CODEMODE_PROPOSAL_LIMIT",
         }
     }
 
@@ -240,7 +257,7 @@ impl CodemodeErrorCode {
     pub const fn remediation(&self) -> Option<&'static str> {
         match self {
             Self::InvalidArgs => Some(
-                "Provide a non-empty `code` string and valid optional `cwd`, `timeout_ms` (500..=30000), and `max_output_bytes` (1024..=65536) parameters.",
+                "Provide a non-empty `code` string and valid optional `cwd`, `timeout_ms` (500..=30000), `max_output_bytes` (1024..=65536), `dispatch_proposals` (boolean), and `max_proposals` (0..=32) parameters.",
             ),
             Self::SandboxUnavailable => Some(
                 "OS confinement for the codemode worker is unavailable on this host. Use `read_file`/`list_dir`/`glob`/`grep`, or run on a supported macOS Seatbelt or Linux Landlock kernel.",
@@ -273,6 +290,9 @@ impl CodemodeErrorCode {
             Self::PathDenied => Some(
                 "Verify the path exists inside mounted namespaces, avoids `..` escapes, and does not target a stream or clone control file.",
             ),
+            Self::ProposalLimit => Some(
+                "Reduce the number or size of `alan.propose(action)` calls to stay within `max_proposals` (default 16, hard cap 32).",
+            ),
         }
     }
 }
@@ -290,19 +310,24 @@ mod tests {
     #[test]
     fn overrides_only_narrow_within_host_ceilings() {
         let defaults = CodemodeLimits::default();
-        let widened = defaults.apply_call_overrides(Some(120_000), Some(1_000_000));
+        let widened = defaults.apply_call_overrides(Some(120_000), Some(1_000_000), Some(100));
         assert_eq!(widened.timeout_ms, CodemodeLimits::MAX_TIMEOUT_MS);
         assert_eq!(
             widened.max_output_bytes,
             CodemodeLimits::MAX_OUTPUT_BYTES_CEILING
         );
+        assert_eq!(widened.max_proposals, CodemodeLimits::DEFAULT_MAX_PROPOSALS);
 
-        let too_small = defaults.apply_call_overrides(Some(1), Some(10));
+        let too_small = defaults.apply_call_overrides(Some(1), Some(10), Some(0));
         assert_eq!(too_small.timeout_ms, CodemodeLimits::MIN_TIMEOUT_MS);
         assert_eq!(
             too_small.max_output_bytes,
             CodemodeLimits::MIN_MAX_OUTPUT_BYTES
         );
+        assert_eq!(too_small.max_proposals, 0);
+
+        let narrowed = defaults.apply_call_overrides(None, None, Some(5));
+        assert_eq!(narrowed.max_proposals, 5);
 
         let tight_host = CodemodeLimits {
             timeout_ms: 2_000,
@@ -310,17 +335,26 @@ mod tests {
             max_output_bytes: 2_048,
             max_output_bytes_ceiling: 4_096,
             memory_bytes: 512 * 1024 * 1024,
+            max_proposals: 3,
             ..CodemodeLimits::default()
         };
-        let resolved = tight_host.apply_call_overrides(Some(20_000), Some(32_768));
+        let resolved = tight_host.apply_call_overrides(Some(20_000), Some(32_768), Some(20));
         assert_eq!(resolved.timeout_ms, 3_000);
         assert_eq!(resolved.max_output_bytes, 4_096);
         assert_eq!(resolved.memory_bytes, CodemodeLimits::MAX_MEMORY_BYTES);
+        assert_eq!(resolved.max_proposals, 3);
+
+        let oversized_host = CodemodeLimits {
+            max_proposals: 999,
+            ..CodemodeLimits::default()
+        };
+        let capped = oversized_host.apply_call_overrides(None, None, Some(999));
+        assert_eq!(capped.max_proposals, CodemodeLimits::MAX_PROPOSALS_CEILING);
     }
 
     #[test]
     fn error_code_catalog_round_trips_and_matches_serde() {
-        assert_eq!(CodemodeErrorCode::all().len(), 11);
+        assert_eq!(CodemodeErrorCode::all().len(), 12);
         for &code in CodemodeErrorCode::all() {
             let text = code.as_str();
             assert!(text.starts_with("CODEMODE_"));

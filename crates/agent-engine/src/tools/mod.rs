@@ -4,6 +4,7 @@
 //! and `Sandbox` abstractions. Concrete tool implementations live in the
 //! `alan-tools` crate.
 
+mod codemode_ports;
 mod context;
 mod registry;
 mod reified_namespace;
@@ -12,6 +13,7 @@ mod sandbox_backend;
 
 pub use alan_agent_protocol::ToolCapability;
 pub use alan_ap;
+pub use codemode_ports::{CodemodeMcpProposalPort, McpProposalError};
 
 /// System and control-plane namespace prefixes clamped to read-only in a Tool's
 /// least-privilege namespace view. Explicitly granted data mounts (Host Mounts,
