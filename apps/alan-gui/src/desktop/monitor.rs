@@ -3,7 +3,7 @@ use super::{
     Desktop, Target,
     agents_monitor::{MonitorFilter, summarize},
     layout::Id,
-    scope::{NamespaceScope, ScopeMatcher},
+    scope::{MachineScope, ScopeMatcher},
     surface,
 };
 use crate::{components::*, state::Store};
@@ -14,7 +14,7 @@ pub(super) struct ReturnTo {
     active: Option<Id>,
     left: f32,
     viewport: f32,
-    scope: NamespaceScope,
+    scope: MachineScope,
     opened: bool,
     owner: Target,
     temporary: bool,

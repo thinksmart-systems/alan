@@ -74,7 +74,7 @@ pub(crate) struct Desktop {
     first_census: Stored<bool>,
     scroll_request: Stored<Option<f32>>,
     pub monitor_filter: Signal<agents_monitor::MonitorFilter>,
-    pub scope: Signal<scope::NamespaceScope>,
+    pub scope: Signal<scope::MachineScope>,
     pub scope_open: Signal<bool>,
     pub resuming: Signal<Option<crate::work::Choice>>,
     pub failed_creations: Signal<Vec<alan_agent_protocol::NewAgentRequest>>,
@@ -172,7 +172,7 @@ impl Desktop {
             first_census: stored(true),
             scroll_request: stored(None),
             monitor_filter: signal(agents_monitor::MonitorFilter::All),
-            scope: signal(scope::NamespaceScope::All),
+            scope: signal(scope::MachineScope::All),
             scope_open: signal(false),
             resuming: signal(None),
             failed_creations: signal(vec![]),
@@ -657,11 +657,11 @@ impl Store {
     }
     pub(crate) fn ensure_target_in_scope(&self, target: &Target) {
         let current_scope = self.desktop.scope.get_untracked();
-        if matches!(current_scope, scope::NamespaceScope::All) {
+        if matches!(current_scope, scope::MachineScope::All) {
             return;
         }
         if !untracked(|| scope::tile_matches_scope(*self, target, &current_scope)) {
-            self.desktop.scope.set(scope::NamespaceScope::All);
+            self.desktop.scope.set(scope::MachineScope::All);
         }
     }
     pub(crate) fn open_tile(&self, target: Target, another: bool) {

@@ -441,8 +441,8 @@ mod tests {
                 store,
             )
         });
-        use crate::desktop::scope::{HostScope, NamespaceScope};
-        let local = || NamespaceScope::Host(HostScope::LocalNative);
+        use crate::desktop::scope::{HostScope, MachineScope};
+        let local = || MachineScope::Host(HostScope::LocalNative);
         harness.with_agent(move |_| {
             store.desktop.scope.set(local());
             store.show_monitor(NeedsYou);

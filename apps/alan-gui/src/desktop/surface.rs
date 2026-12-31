@@ -315,7 +315,7 @@ fn tag(store: Store, id: Id) -> View {
         )
         .child(when(
             move || {
-                matches!(d.scope.get(), super::scope::NamespaceScope::All)
+                matches!(d.scope.get(), super::scope::MachineScope::All)
                     && super::scope::host_badge_for_target(store, &target(store, id)).is_some()
             },
             move || {
@@ -708,7 +708,7 @@ pub(crate) fn render(store: Store) -> View {
             move || !d.board.with(|b| b.overview) && !available(),
             move || {
                 when(
-                    move || !matches!(d.scope.get(), super::scope::NamespaceScope::All),
+                    move || !matches!(d.scope.get(), super::scope::MachineScope::All),
                     move || super::scope::empty_scope_banner(store, d.scope),
                 )
                 .otherwise(move || {

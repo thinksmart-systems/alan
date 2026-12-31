@@ -270,7 +270,7 @@ impl Store {
         self.desktop.scope_open.set(false);
         let scope = self.desktop.scope.get_untracked();
         let focused = self.focus.get_untracked().filter(|key| {
-            matches!(scope, super::scope::NamespaceScope::All)
+            matches!(scope, super::scope::MachineScope::All)
                 || untracked(|| {
                     super::scope::tile_matches_scope(*self, &Target::Namespace(key.clone()), &scope)
                 })
