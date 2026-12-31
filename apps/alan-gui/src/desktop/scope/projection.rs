@@ -1,6 +1,6 @@
-//! Pure, deterministic scope classification, filtering, and popover tree projection.
+//! Pure, deterministic scope classification, filtering, and machine picker projection.
 
-use super::{DomainKey, HostScope, MachineScope, PeerConnectionState, ScopeDotTone};
+use super::{HostScope, MachineScope, PeerConnectionState, ScopeDotTone};
 use crate::desktop::Target;
 use crate::desktop::layout::Environment;
 use crate::platform_chrome::PlatformChrome;
@@ -10,32 +10,7 @@ use crate::workstation::WorkstationPlacement;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct InstanceFact {
     pub boot_id: String,
-    pub short_id: String,
-    pub label: String,
-    pub project_name: Option<String>,
-    pub project_key: Option<String>,
-    pub agent_path: String,
     pub is_live: bool,
-    pub is_managed: bool,
-    pub is_canonical: bool,
-    pub is_scratchpad: bool,
-    pub is_ephemeral_focused: bool,
-}
-
-/// Plain snapshot of one known bound project.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ProjectFact {
-    pub project_key: String,
-    pub display_name: String,
-}
-
-/// Plain snapshot of one scoped workstream / ephemeral agent inside a shared host.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ScopedAgentFact {
-    pub boot_id: String,
-    pub agent_path: String,
-    pub project_key: Option<String>,
-    pub ephemeral: bool,
 }
 
 /// Plain snapshot of Local Persistent VM Workstation state.
@@ -128,8 +103,6 @@ impl PeerFact {
 pub(crate) struct ScopeSnapshot {
     pub local_device_label: String,
     pub instances: Vec<InstanceFact>,
-    pub projects: Vec<ProjectFact>,
-    pub scoped_agents: Vec<ScopedAgentFact>,
     pub open_targets: Vec<Target>,
     pub vm: VmFact,
     pub peers: Vec<PeerFact>,
@@ -140,8 +113,6 @@ impl Default for ScopeSnapshot {
         Self {
             local_device_label: PlatformChrome::current().device_label.to_string(),
             instances: Vec::new(),
-            projects: Vec::new(),
-            scoped_agents: Vec::new(),
             open_targets: Vec::new(),
             vm: VmFact::default(),
             peers: Vec::new(),
@@ -172,138 +143,6 @@ pub(crate) fn classify_boot_host_pure(snap: &ScopeSnapshot, boot_id: &str) -> Ho
     HostScope::LocalNative
 }
 
-fn project_label_in(snap: &ScopeSnapshot, key: &str) -> String {
-    snap.projects
-        .iter()
-        .find(|p| p.project_key == key)
-        .map(|p| p.display_name.clone())
-        .unwrap_or_else(|| key.to_string())
-}
-
-fn remote_or_vm_boot_label(host: &HostScope, inst: Option<&InstanceFact>, boot_id: &str) -> String {
-    if let Some(inst) = inst {
-        if let Some(raw_name) = inst.project_name.as_deref() {
-            let cleaned = raw_name
-                .strip_suffix(" (remote)")
-                .unwrap_or(raw_name)
-                .trim();
-            let same_as_host = match host {
-                HostScope::RemotePeer { label, .. } => cleaned.eq_ignore_ascii_case(label),
-                HostScope::LocalVm => {
-                    cleaned.eq_ignore_ascii_case("Local VM") || cleaned.eq_ignore_ascii_case("Alan")
-                }
-                HostScope::LocalNative => false,
-            };
-            if !cleaned.is_empty() && !same_as_host {
-                return cleaned.to_string();
-            }
-            return "Root".to_string();
-        }
-        if !inst.short_id.is_empty() {
-            return format!("alan · {}", inst.short_id);
-        }
-    }
-    let short: String = boot_id.chars().take(6).collect();
-    if short.is_empty() {
-        "Root".to_string()
-    } else {
-        format!("alan · {short}")
-    }
-}
-
-/// Classify a `(boot_id, optional_agent_path)` into `(HostScope, DomainKey)`.
-pub(crate) fn classify_boot_domain_pure(
-    snap: &ScopeSnapshot,
-    boot_id: &str,
-    agent_path: Option<&str>,
-) -> (HostScope, DomainKey) {
-    let host = classify_boot_host_pure(snap, boot_id);
-    let inst = snap.instances.iter().find(|i| i.boot_id == boot_id);
-    let effective_agent = agent_path.or_else(|| inst.map(|i| i.agent_path.as_str()));
-
-    if let Some(agent) = effective_agent
-        && let Some(scoped) = snap
-            .scoped_agents
-            .iter()
-            .find(|s| s.boot_id == boot_id && s.agent_path == agent)
-    {
-        if let Some(pk) = &scoped.project_key {
-            return (
-                host,
-                DomainKey::Project {
-                    key: pk.clone(),
-                    label: project_label_in(snap, pk),
-                },
-            );
-        }
-        if scoped.ephemeral {
-            return (host, DomainKey::Personal);
-        }
-    }
-
-    match &host {
-        HostScope::LocalNative => {
-            if let Some(inst) = inst {
-                if inst.is_scratchpad || (agent_path.is_none() && inst.is_ephemeral_focused) {
-                    return (host, DomainKey::Personal);
-                }
-                if inst.is_canonical {
-                    return (host, DomainKey::Personal);
-                }
-                if let Some(pk) = &inst.project_key {
-                    return (
-                        host,
-                        DomainKey::Project {
-                            key: pk.clone(),
-                            label: project_label_in(snap, pk),
-                        },
-                    );
-                }
-                if inst.is_managed && inst.project_name.as_deref() == Some("Alan") {
-                    return (host, DomainKey::Personal);
-                }
-                return (
-                    host,
-                    DomainKey::Boot {
-                        boot_id: boot_id.to_string(),
-                        label: inst.label.clone(),
-                    },
-                );
-            }
-            let short: String = boot_id.chars().take(6).collect();
-            (
-                host,
-                DomainKey::Boot {
-                    boot_id: boot_id.to_string(),
-                    label: format!("alan · {short}"),
-                },
-            )
-        }
-        HostScope::LocalVm | HostScope::RemotePeer { .. } => {
-            if let Some(inst) = inst
-                && let Some(pk) = &inst.project_key
-            {
-                let label = project_label_in(snap, pk);
-                return (
-                    host,
-                    DomainKey::Project {
-                        key: pk.clone(),
-                        label,
-                    },
-                );
-            }
-            let label = remote_or_vm_boot_label(&host, inst, boot_id);
-            (
-                host,
-                DomainKey::Boot {
-                    boot_id: boot_id.to_string(),
-                    label,
-                },
-            )
-        }
-    }
-}
-
 fn placement_host(pin: Option<WorkstationPlacement>, global: WorkstationPlacement) -> HostScope {
     if pin.unwrap_or(global) == WorkstationPlacement::LocalVm {
         HostScope::LocalVm
@@ -312,80 +151,36 @@ fn placement_host(pin: Option<WorkstationPlacement>, global: WorkstationPlacemen
     }
 }
 
-fn classify_target_pure(snap: &ScopeSnapshot, target: &Target) -> Option<(HostScope, DomainKey)> {
+pub(super) fn target_host(snap: &ScopeSnapshot, target: &Target) -> Option<HostScope> {
     match target {
         Target::Monitor
         | Target::Settings
         | Target::Quartermaster
         | Target::Memory
         | Target::Welcome
-        | Target::Home
-        | Target::RestoringSlot(_) => None,
-        Target::Agent(boot, agent) | Target::Record(boot, agent) => {
-            Some(classify_boot_domain_pure(snap, boot, Some(agent)))
+        | Target::Home => None,
+        Target::Agent(boot, _)
+        | Target::Record(boot, _)
+        | Target::Namespace(boot)
+        | Target::Diff(boot)
+        | Target::Blank(Environment::Boot(boot)) => Some(classify_boot_host_pure(snap, boot)),
+        Target::Project(_) | Target::RestoringSlot(_) => Some(HostScope::LocalNative),
+        Target::Blank(Environment::Home(pin) | Environment::Project(_, pin)) => {
+            Some(placement_host(*pin, snap.vm.placement))
         }
-        Target::Namespace(boot) | Target::Diff(boot) => {
-            Some(classify_boot_domain_pure(snap, boot, None))
-        }
-        Target::Project(pk) => Some((
-            HostScope::LocalNative,
-            DomainKey::Project {
-                key: pk.clone(),
-                label: project_label_in(snap, pk),
-            },
-        )),
-        Target::Blank(Environment::Project(pk, pin)) => Some((
-            placement_host(*pin, snap.vm.placement),
-            DomainKey::Project {
-                key: pk.clone(),
-                label: project_label_in(snap, pk),
-            },
-        )),
-        Target::Blank(Environment::Home(pin)) => {
-            Some((placement_host(*pin, snap.vm.placement), DomainKey::Personal))
-        }
-        Target::Blank(Environment::Boot(boot)) => Some(classify_boot_domain_pure(snap, boot, None)),
     }
 }
 
-fn scope_matches_classified(scope: &MachineScope, host: &HostScope, domain: &DomainKey) -> bool {
-    match scope {
-        MachineScope::All => true,
-        MachineScope::Host(h) => host.same_host(h),
-        MachineScope::Domain {
-            host: sh,
-            domain: sd,
-        } => host.same_host(sh) && domain.same_domain(sd),
-    }
-}
-
-/// Pure, testable scope filter over any desktop [`Target`].
 pub(crate) fn tile_matches_scope_pure(
     snap: &ScopeSnapshot,
     target: &Target,
     scope: &MachineScope,
 ) -> bool {
-    if matches!(scope, MachineScope::All) {
-        return true;
-    }
-    match target {
-        Target::Monitor | Target::Settings | Target::Welcome | Target::Home => true,
-        Target::RestoringSlot(_) => matches!(scope, MachineScope::Host(HostScope::LocalNative)),
-        _ => classify_target_pure(snap, target)
-            .is_some_and(|(host, domain)| scope_matches_classified(scope, &host, &domain)),
-    }
-}
-
-fn target_owned_by_scope(snap: &ScopeSnapshot, target: &Target, scope: &MachineScope) -> bool {
     match scope {
         MachineScope::All => true,
-        _ => match target {
-            Target::RestoringSlot(_) => {
-                matches!(scope, MachineScope::Host(HostScope::LocalNative))
-            }
-            _ => classify_target_pure(snap, target)
-                .is_some_and(|(host, domain)| scope_matches_classified(scope, &host, &domain)),
-        },
+        MachineScope::Host(host) => {
+            target_host(snap, target).is_none_or(|owner| owner.same_host(host))
+        }
     }
 }
 
@@ -414,18 +209,6 @@ pub(crate) fn capsule_display(
                 label,
                 tooltip,
                 dot,
-            }
-        }
-        MachineScope::Domain { host, domain } => {
-            let label = format!(
-                "{} / {}",
-                host.short_label(&snap.local_device_label),
-                domain.label()
-            );
-            CapsuleDisplay {
-                tooltip: label.clone(),
-                label,
-                dot: None,
             }
         }
         MachineScope::Host(host) => match host {
@@ -515,21 +298,6 @@ pub(crate) fn new_environment_for_scope_pure(
             _ => return Ok(fallback_focus_env),
         },
         MachineScope::Host(host) => host.clone(),
-        MachineScope::Domain { host, domain } => {
-            let pin = match host {
-                HostScope::LocalNative => WorkstationPlacement::LocalHostNative,
-                HostScope::LocalVm => WorkstationPlacement::LocalVm,
-                HostScope::RemotePeer { peer_id, label } => {
-                    return Err(remote_unavailable(peer_id, label));
-                }
-            };
-            let env = match domain {
-                DomainKey::Personal => Environment::Home(Some(pin)),
-                DomainKey::Project { key, .. } => Environment::Project(key.clone(), Some(pin)),
-                DomainKey::Boot { boot_id, .. } => Environment::Boot(boot_id.clone()),
-            };
-            return new_environment_for_scope_pure(snap, &MachineScope::Host(host.clone()), env);
-        }
     };
     let placement = match &host {
         HostScope::RemotePeer { peer_id, label } => return Err(remote_unavailable(peer_id, label)),
@@ -562,153 +330,23 @@ pub(crate) fn preferred_boot_for_scope_pure(
     snap: &ScopeSnapshot,
     scope: &MachineScope,
 ) -> Option<String> {
-    match scope {
-        MachineScope::All => None,
-        MachineScope::Host(host) => snap
-            .instances
-            .iter()
-            .find(|i| i.is_live && classify_boot_host_pure(snap, &i.boot_id).same_host(host))
-            .map(|i| i.boot_id.clone()),
-        MachineScope::Domain {
-            domain: DomainKey::Boot { boot_id, .. },
-            ..
-        } => Some(boot_id.clone()),
-        MachineScope::Domain { host, domain } => {
-            if let Some(inst) = snap
-                .instances
-                .iter()
-                .find(|i| {
-                    i.is_live && {
-                        let (h, d) =
-                            classify_boot_domain_pure(snap, &i.boot_id, Some(&i.agent_path));
-                        h.same_host(host) && d.same_domain(domain)
-                    }
-                })
-                .or_else(|| {
-                    snap.instances.iter().find(|i| {
-                        let (h, d) =
-                            classify_boot_domain_pure(snap, &i.boot_id, Some(&i.agent_path));
-                        h.same_host(host) && d.same_domain(domain)
-                    })
-                })
-            {
-                return Some(inst.boot_id.clone());
-            }
-            if let DomainKey::Project { key, .. } = domain
-                && let Some(scoped) = snap.scoped_agents.iter().find(|s| {
-                    s.project_key.as_deref() == Some(key.as_str())
-                        && snap
-                            .instances
-                            .iter()
-                            .any(|i| i.boot_id == s.boot_id && i.is_live)
-                        && classify_boot_host_pure(snap, &s.boot_id).same_host(host)
-                })
-            {
-                return Some(scoped.boot_id.clone());
-            }
-            match host {
-                HostScope::LocalVm => snap.vm.boot_id.clone(),
-                HostScope::RemotePeer { peer_id, .. } => snap
-                    .peers
-                    .iter()
-                    .find(|p| p.peer_id == *peer_id)
-                    .and_then(|p| p.boot_id.clone()),
-                HostScope::LocalNative => None,
-            }
-        }
-    }
+    let MachineScope::Host(host) = scope else {
+        return None;
+    };
+    snap.instances
+        .iter()
+        .find(|i| i.is_live && classify_boot_host_pure(snap, &i.boot_id).same_host(host))
+        .map(|i| i.boot_id.clone())
 }
 
-fn push_domain_unique(domains: &mut Vec<DomainKey>, candidate: DomainKey) {
-    if !domains.iter().any(|d| d.same_domain(&candidate)) {
-        domains.push(candidate);
-    }
-}
-
-fn sort_domains(domains: &mut [DomainKey]) {
-    domains.sort_by(|a, b| {
-        let rank = |d: &DomainKey| match d {
-            DomainKey::Personal => 0u8,
-            DomainKey::Project { .. } => 1u8,
-            DomainKey::Boot { .. } => 2u8,
-        };
-        rank(a)
-            .cmp(&rank(b))
-            .then_with(|| a.label().to_lowercase().cmp(&b.label().to_lowercase()))
-    });
-}
-
-/// Count open workspace tiles belonging to `scope`.
 pub(crate) fn count_open_tiles_for_scope(snap: &ScopeSnapshot, scope: &MachineScope) -> usize {
     snap.open_targets
         .iter()
-        .filter(|t| target_owned_by_scope(snap, t, scope))
-        .count()
-}
-
-/// Active domain rows `(domain, open_tile_count)` for a single host section.
-pub(crate) fn collect_active_domains_for_host(
-    snap: &ScopeSnapshot,
-    host: &HostScope,
-    active_scope: &MachineScope,
-    include_personal: bool,
-) -> Vec<(DomainKey, usize)> {
-    let mut domains = Vec::new();
-    if include_personal {
-        domains.push(DomainKey::Personal);
-    }
-
-    for target in &snap.open_targets {
-        if let Some((t_host, t_domain)) = classify_target_pure(snap, target)
-            && t_host.same_host(host)
-        {
-            push_domain_unique(&mut domains, t_domain);
-        }
-    }
-
-    for scoped in &snap.scoped_agents {
-        if let Some(pk) = &scoped.project_key
-            && snap.instances.iter().any(|i| i.boot_id == scoped.boot_id)
-            && classify_boot_host_pure(snap, &scoped.boot_id).same_host(host)
-        {
-            push_domain_unique(
-                &mut domains,
-                DomainKey::Project {
-                    key: pk.clone(),
-                    label: project_label_in(snap, pk),
-                },
-            );
-        }
-    }
-
-    for inst in &snap.instances {
-        let (i_host, i_domain) =
-            classify_boot_domain_pure(snap, &inst.boot_id, Some(&inst.agent_path));
-        if i_host.same_host(host) {
-            push_domain_unique(&mut domains, i_domain);
-        }
-    }
-
-    if let MachineScope::Domain {
-        host: sel_host,
-        domain: sel_domain,
-    } = active_scope
-        && sel_host.same_host(host)
-    {
-        push_domain_unique(&mut domains, sel_domain.clone());
-    }
-
-    sort_domains(&mut domains);
-
-    domains
-        .into_iter()
-        .map(|domain| {
-            let scope = MachineScope::Domain {
-                host: host.clone(),
-                domain: domain.clone(),
-            };
-            let open_tiles = count_open_tiles_for_scope(snap, &scope);
-            (domain, open_tiles)
+        .filter(|t| match scope {
+            MachineScope::All => true,
+            MachineScope::Host(host) => {
+                target_host(snap, t).is_some_and(|owner| owner.same_host(host))
+            }
         })
-        .collect()
+        .count()
 }

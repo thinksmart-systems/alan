@@ -63,11 +63,7 @@ fn empty_scope_content(
     });
 
     match &current {
-        MachineScope::Host(HostScope::LocalVm)
-        | MachineScope::Domain {
-            host: HostScope::LocalVm,
-            ..
-        } if !snap.vm.running => {
+        MachineScope::Host(HostScope::LocalVm) if !snap.vm.running => {
             let (subtitle, primary) = if snap.vm.fail_closed_blocked
                 || snap.vm.substrate_unavailable
             {
@@ -96,16 +92,13 @@ fn empty_scope_content(
             )
         }
         MachineScope::Host(HostScope::LocalVm)
-        | MachineScope::Domain {
-            host: HostScope::LocalVm,
-            ..
-        } if snap.vm.running
-            && snap.vm.has_endpoint
-            && snap
-                .vm
-                .boot_id
-                .as_deref()
-                .is_none_or(|b| !snap.instances.iter().any(|i| i.boot_id == b)) =>
+            if snap.vm.running
+                && snap.vm.has_endpoint
+                && snap
+                    .vm
+                    .boot_id
+                    .as_deref()
+                    .is_none_or(|b| !snap.instances.iter().any(|i| i.boot_id == b)) =>
         {
             empty_banner_shell(
                 format!("No open windows in {label}"),
@@ -118,11 +111,7 @@ fn empty_scope_content(
                     .child(show_all),
             )
         }
-        MachineScope::Host(HostScope::RemotePeer { peer_id, .. })
-        | MachineScope::Domain {
-            host: HostScope::RemotePeer { peer_id, .. },
-            ..
-        } => {
+        MachineScope::Host(HostScope::RemotePeer { peer_id, .. }) => {
             if let Some(peer) = snap.peers.iter().find(|p| p.peer_id == *peer_id) {
                 match peer.state {
                     PeerConnectionState::Detached => {
@@ -131,7 +120,7 @@ fn empty_scope_content(
                         let btn_label = format!("Attach {}", peer.label);
                         return empty_banner_shell(
                             format!("No open windows in {label}"),
-                            "Other machines continue running safely while you attach.".to_string(),
+                            "Attach to see work on this machine.".to_string(),
                             row()
                                 .gap(px(8.))
                                 .child(button(btn_label, Tone::Primary, move || {
@@ -171,7 +160,7 @@ fn empty_scope_content(
                     PeerConnectionState::Connecting | PeerConnectionState::Reconnecting => {
                         return empty_banner_shell(
                             format!("Connecting to {label}…"),
-                            "Other machines remain active in the background.".to_string(),
+                            "Work on other machines stays open.".to_string(),
                             row().gap(px(8.)).child(show_all),
                         );
                     }
@@ -182,8 +171,7 @@ fn empty_scope_content(
                             let btn_label = format!("Open {}", peer.label);
                             return empty_banner_shell(
                                 format!("No open windows in {label}"),
-                                "Other machines continue running safely in the background."
-                                    .to_string(),
+                                "Work on other machines stays open.".to_string(),
                                 row()
                                     .gap(px(8.))
                                     .child(button(btn_label, Tone::Primary, move || {
@@ -197,13 +185,13 @@ fn empty_scope_content(
             }
             empty_banner_shell(
                 format!("No open windows in {label}"),
-                "Other machines continue running safely in the background.".to_string(),
+                "Work on other machines stays open.".to_string(),
                 row().gap(px(8.)).child(show_all),
             )
         }
         _ => empty_banner_shell(
             format!("No open windows in {label}"),
-            "Open chats in other namespaces are still running safely.".to_string(),
+            "Work on other machines stays open.".to_string(),
             new_chat_and_show_all(store, &label, current, show_all),
         ),
     }

@@ -3,12 +3,9 @@
 use nsh_core::prelude::*;
 use nsh_ui_sdk::AgentViewExt;
 
-use super::projection::{
-    PeerFact, ScopeSnapshot, capsule_display, collect_active_domains_for_host,
-    count_open_tiles_for_scope,
-};
+use super::projection::{PeerFact, ScopeSnapshot, capsule_display, count_open_tiles_for_scope};
 use super::store_bridge::{ScopeMatcher, snapshot_from_store};
-use super::{DomainKey, HostScope, MachineScope, PeerConnectionState, ScopeDotTone};
+use super::{HostScope, MachineScope, PeerConnectionState, ScopeDotTone};
 use crate::components::*;
 use crate::desktop::Target;
 use crate::state::{SettingsTab, Store};
@@ -249,66 +246,6 @@ fn compact_inline_action(
         .child(styled(label, ts::CAPTION, 15., fg).font_weight(FontWeight::MEDIUM))
 }
 
-fn domain_icon_path(domain: &DomainKey) -> &'static str {
-    match domain {
-        DomainKey::Personal => include_str!("../../../assets/iconmcp/user.path"),
-        DomainKey::Project { .. } => include_str!("../../../assets/iconmcp/folder.path"),
-        DomainKey::Boot { .. } => include_str!("../../../assets/iconmcp/terminal.path"),
-    }
-}
-
-fn render_domain_row(
-    store: Store,
-    scope: Signal<MachineScope>,
-    open: Signal<bool>,
-    active_scope: &MachineScope,
-    host: &HostScope,
-    domain: DomainKey,
-    open_tiles: usize,
-) -> View {
-    let target_scope = MachineScope::Domain {
-        host: host.clone(),
-        domain: domain.clone(),
-    };
-    let selected = active_scope.same_scope(&target_scope);
-    let bg: ColorFn = if selected {
-        ink::accent_wash
-    } else {
-        ink::clear
-    };
-    let icon_fg: ColorFn = if selected { ink::accent } else { ink::muted };
-    let label = domain.label().to_string();
-    let icon = domain_icon_path(&domain);
-    row()
-        .w_full()
-        .h(px(28.))
-        .pl(px(22.))
-        .pr(px(8.))
-        .gap(px(7.))
-        .rounded(px(R_SM))
-        .cursor_pointer()
-        .bg(bg)
-        .hover(|s| s.bg(ink::hover()))
-        .accessible(true)
-        .role(AccessibilityRole::Button)
-        .label(format!("Switch to {label}"))
-        .on_press(move || select_scope(store, scope, open, target_scope.clone()))
-        .child(check_slot(selected))
-        .child(symbol_sized(icon, 13., icon_fg))
-        .child(
-            body(label)
-                .font_weight(if selected {
-                    FontWeight::MEDIUM
-                } else {
-                    FontWeight::NORMAL
-                })
-                .flex_1()
-                .min_w(px(0.))
-                .truncate(),
-        )
-        .child(count_badge(open_tiles))
-}
-
 fn render_local_native_section(
     store: Store,
     scope: Signal<MachineScope>,
@@ -316,10 +253,8 @@ fn render_local_native_section(
     active_scope: &MachineScope,
     heading: String,
     open_tiles: usize,
-    domains: Vec<(DomainKey, usize)>,
 ) -> View {
-    let local_host = HostScope::LocalNative;
-    let host_scope = MachineScope::Host(local_host.clone());
+    let host_scope = MachineScope::Host(HostScope::LocalNative);
     let selected = active_scope.same_scope(&host_scope);
     let bg: ColorFn = if selected {
         ink::accent_wash
@@ -327,7 +262,7 @@ fn render_local_native_section(
         ink::clear
     };
     let icon_fg: ColorFn = if selected { ink::accent } else { ink::text };
-    let mut section = column().gap(px(2.)).child(
+    column().gap(px(2.)).child(
         row()
             .w_full()
             .h(px(30.))
@@ -355,19 +290,7 @@ fn render_local_native_section(
                     .truncate(),
             )
             .child(count_badge(open_tiles)),
-    );
-    for (domain, count) in domains {
-        section = section.child(render_domain_row(
-            store,
-            scope,
-            open,
-            active_scope,
-            &local_host,
-            domain,
-            count,
-        ));
-    }
-    section
+    )
 }
 
 fn render_peer_row(
@@ -466,8 +389,6 @@ fn render_popover_body(store: Store, scope: Signal<MachineScope>, open: Signal<b
     let local_native_heading = format!("This {}", snap.local_device_label);
     let local_native_tiles =
         count_open_tiles_for_scope(&snap, &MachineScope::Host(HostScope::LocalNative));
-    let local_native_domains =
-        collect_active_domains_for_host(&snap, &HostScope::LocalNative, &active_scope, true);
     let vm = snap.vm.clone();
     let vm_attached = vm
         .boot_id
@@ -611,7 +532,6 @@ fn render_popover_body(store: Store, scope: Signal<MachineScope>, open: Signal<b
                     &active_scope,
                     local_native_heading,
                     local_native_tiles,
-                    local_native_domains,
                 ))
                 .child(vm_section),
         );

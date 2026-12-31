@@ -3,15 +3,15 @@
 use nsh_core::prelude::untracked;
 
 use super::projection::{
-    InstanceFact, PeerFact, ProjectFact, ScopeSnapshot, ScopedAgentFact, VmFact,
-    new_environment_for_scope_pure, preferred_boot_for_scope_pure, tile_matches_scope_pure,
+    InstanceFact, PeerFact, ScopeSnapshot, VmFact, new_environment_for_scope_pure,
+    preferred_boot_for_scope_pure, tile_matches_scope_pure,
 };
 use super::{HostScope, MachineScope, PeerConnectionState};
 use crate::desktop::layout::Environment;
 use crate::desktop::{Target, current, instance};
 use crate::platform_chrome::PlatformChrome;
 use crate::remote::{RemoteAttachPhase, RemoteAttachmentEntry, short_node_id};
-use crate::state::{Link, Store, same_dir};
+use crate::state::{Link, Store};
 use crate::workstation::{WorkstationLifecycleState, WorkstationOperation, WorkstationPlacement};
 
 fn non_empty_peer_label(device_label: &str, peer_id: &str) -> String {
@@ -104,78 +104,11 @@ pub(crate) fn snapshot_from_store(store: Store) -> ScopeSnapshot {
 }
 
 fn snapshot_facts(store: Store, open_targets: Vec<Target>) -> ScopeSnapshot {
-    let projects: Vec<(String, std::path::PathBuf, String)> = store.projects.with(|list| {
+    let instances = store.instances.with(|list| {
         list.iter()
-            .map(|p| {
-                (
-                    p.project_key.clone(),
-                    p.canonical_root_path.clone(),
-                    p.display_name(),
-                )
-            })
-            .collect()
-    });
-    let project_key_for_dir = |dir: &std::path::Path| -> Option<String> {
-        projects
-            .iter()
-            .find(|(_, root, _)| same_dir(root, dir))
-            .map(|(k, _, _)| k.clone())
-    };
-
-    let mut scoped_agents: Vec<ScopedAgentFact> = store.scoped_workstreams.with(|list| {
-        list.iter()
-            .map(|s| ScopedAgentFact {
-                boot_id: s.boot.clone(),
-                agent_path: s.agent.clone(),
-                project_key: store
-                    .projects
-                    .with(|ps| s.project(ps).map(|p| p.project_key.clone())),
-                ephemeral: false,
-            })
-            .collect()
-    });
-    store.ephemeral_scoped_agents.with(|list| {
-        for (boot_id, agent_path) in list {
-            if let Some(existing) = scoped_agents
-                .iter_mut()
-                .find(|s| s.boot_id == *boot_id && s.agent_path == *agent_path)
-            {
-                existing.ephemeral = true;
-            } else {
-                scoped_agents.push(ScopedAgentFact {
-                    boot_id: boot_id.clone(),
-                    agent_path: agent_path.clone(),
-                    project_key: None,
-                    ephemeral: true,
-                });
-            }
-        }
-    });
-
-    let instances: Vec<InstanceFact> = store.instances.with(|list| {
-        list.iter()
-            .map(|inst| {
-                let agent_path = inst.agent_path();
-                // Keep boot-level project ownership separate from child workstream
-                // entries in `scoped_agents` so focusing a project child inside the
-                // canonical host never reclassifies the Personal root or sibling agents.
-                let project_key = inst.project_dir.as_deref().and_then(project_key_for_dir);
-                let is_ephemeral_focused = scoped_agents
-                    .iter()
-                    .any(|s| s.boot_id == inst.key() && s.agent_path == agent_path && s.ephemeral);
-                InstanceFact {
-                    boot_id: inst.key().to_string(),
-                    short_id: inst.candidate.short_id(),
-                    label: inst.label(),
-                    project_name: inst.project_name.clone(),
-                    project_key,
-                    agent_path,
-                    is_live: inst.link == Link::Live,
-                    is_managed: inst.managed,
-                    is_canonical: inst.candidate.is_canonical(),
-                    is_scratchpad: inst.is_scratchpad(),
-                    is_ephemeral_focused,
-                }
+            .map(|inst| InstanceFact {
+                boot_id: inst.key().to_string(),
+                is_live: inst.link == Link::Live,
             })
             .collect()
     });
@@ -243,14 +176,6 @@ fn snapshot_facts(store: Store, open_targets: Vec<Target>) -> ScopeSnapshot {
     ScopeSnapshot {
         local_device_label: PlatformChrome::current().device_label.to_string(),
         instances,
-        projects: projects
-            .into_iter()
-            .map(|(project_key, _, display_name)| ProjectFact {
-                project_key,
-                display_name,
-            })
-            .collect(),
-        scoped_agents,
         open_targets,
         vm,
         peers,
@@ -264,7 +189,7 @@ pub(crate) struct ScopeMatcher {
 }
 
 impl ScopeMatcher {
-    /// Build a reactive scope matcher tracking `desktop.scope` and backing host/project signals.
+    /// Build a reactive scope matcher tracking `desktop.scope` and backing machine signals.
     pub(crate) fn for_store(store: Store) -> Self {
         let scope = store.desktop.scope.get();
         let snap = (!matches!(scope, MachineScope::All)).then(|| snapshot_facts(store, Vec::new()));
@@ -278,6 +203,15 @@ impl ScopeMatcher {
 
     pub(crate) fn is_filtered(&self) -> bool {
         !matches!(self.scope, MachineScope::All)
+    }
+
+    pub(crate) fn matches_boot(&self, boot: &str) -> bool {
+        match (&self.scope, &self.snap) {
+            (MachineScope::Host(host), Some(snap)) => {
+                super::projection::classify_boot_host_pure(snap, boot).same_host(host)
+            }
+            _ => true,
+        }
     }
 
     pub(crate) fn matches(&self, target: &Target) -> bool {
@@ -312,8 +246,7 @@ pub(crate) fn host_badge_for_target(store: Store, target: &Target) -> Option<Str
     match target {
         Target::Blank(Environment::Home(pin) | Environment::Project(_, pin)) => {
             let effective = pin.unwrap_or_else(|| store.workstation.with(|w| w.placement));
-            (effective == crate::workstation::WorkstationPlacement::LocalVm)
-                .then(|| "Local VM".to_string())
+            (effective == WorkstationPlacement::LocalVm).then(|| "Local VM".to_string())
         }
         Target::Agent(b, _)
         | Target::Record(b, _)
@@ -411,7 +344,6 @@ pub(crate) fn active_scope_telemetry(store: Store) -> (&'static str, String) {
     let kind = match &current {
         MachineScope::All => "all",
         MachineScope::Host(_) => "host",
-        MachineScope::Domain { .. } => "domain",
     };
     let snap = snapshot_facts(store, Vec::new());
     let label = super::projection::scope_display_label(&snap, &current);
@@ -421,7 +353,7 @@ pub(crate) fn active_scope_telemetry(store: Store) -> (&'static str, String) {
 impl Store {
     pub(in crate::desktop) fn scope_placement(&self) -> Option<WorkstationPlacement> {
         match self.desktop.scope.get_untracked() {
-            MachineScope::Host(h) | MachineScope::Domain { host: h, .. } => match h {
+            MachineScope::Host(h) => match h {
                 HostScope::LocalNative => Some(WorkstationPlacement::LocalHostNative),
                 HostScope::LocalVm => Some(WorkstationPlacement::LocalVm),
                 HostScope::RemotePeer { .. } => None,
