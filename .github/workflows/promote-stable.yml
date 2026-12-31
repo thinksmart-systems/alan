@@ -28,6 +28,16 @@ on:
         type: string
         required: false
         default: ""
+      eval_receipt_release_asset:
+        description: "Optional Eval Receipt asset filename (eval-receipt-<40-hex-sha>.json) uploaded to the rolling beta Release"
+        type: string
+        required: false
+        default: ""
+      eval_receipt_sha256:
+        description: "Optional pinned lowercase 64-hex SHA-256 of eval_receipt_release_asset"
+        type: string
+        required: false
+        default: ""
       require_eval_receipt:
         description: "Fail closed unless a passing exact-SHA Eval Receipt matches beta/latest.json"
         type: boolean
@@ -59,6 +69,16 @@ on:
         type: string
         required: false
         default: ""
+      eval_receipt_release_asset:
+        description: "Optional Eval Receipt asset filename (eval-receipt-<40-hex-sha>.json) uploaded to the rolling beta Release"
+        type: string
+        required: false
+        default: ""
+      eval_receipt_sha256:
+        description: "Optional pinned lowercase 64-hex SHA-256 of eval_receipt_release_asset"
+        type: string
+        required: false
+        default: ""
       require_eval_receipt:
         description: "Fail closed unless a passing exact-SHA Eval Receipt matches beta/latest.json"
         type: boolean
@@ -86,7 +106,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - if: ${{ inputs.require_eval_receipt || inputs.eval_receipt_artifact != '' }}
+      - if: ${{ inputs.require_eval_receipt || inputs.eval_receipt_artifact != '' || inputs.eval_receipt_release_asset != '' || inputs.eval_receipt_sha256 != '' }}
         uses: actions/setup-node@v7
         with:
           node-version: "24"
@@ -158,28 +178,113 @@ jobs:
           path: ${{ runner.temp }}/alan-promote/eval-receipt
 
       - name: Verify exact-SHA Eval Receipt
-        if: ${{ inputs.require_eval_receipt || inputs.eval_receipt_artifact != '' }}
+        if: ${{ inputs.require_eval_receipt || inputs.eval_receipt_artifact != '' || inputs.eval_receipt_release_asset != '' || inputs.eval_receipt_sha256 != '' }}
         env:
+          GH_TOKEN: ${{ github.token }}
           INPUT_EVAL_RECEIPT_ARTIFACT: ${{ inputs.eval_receipt_artifact }}
+          INPUT_EVAL_RECEIPT_RUN_ID: ${{ inputs.eval_receipt_run_id }}
+          INPUT_EVAL_RECEIPT_RELEASE_ASSET: ${{ inputs.eval_receipt_release_asset }}
+          INPUT_EVAL_RECEIPT_SHA256: ${{ inputs.eval_receipt_sha256 }}
           INPUT_REQUIRE_EVAL_RECEIPT: ${{ inputs.require_eval_receipt }}
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/alan-promote"
-          receipt="$work/eval-receipt/eval-receipt.json"
-          if [ -z "${INPUT_EVAL_RECEIPT_ARTIFACT:-}" ]; then
-            echo "error: require_eval_receipt=true requires eval_receipt_artifact" >&2
-            exit 1
-          fi
-          if [ ! -f "$receipt" ]; then
-            echo "error: missing eval-receipt.json inside artifact '${INPUT_EVAL_RECEIPT_ARTIFACT}'" >&2
-            exit 1
-          fi
-          beta_sha="$(jq -er '.target_sha' "$work/beta-assets/latest.json")"
-          beta_ver="$(jq -er '.version' "$work/beta-assets/latest.json")"
-          node scripts/run-eval-scorecard.mjs verify-receipt \
-            --receipt "$receipt" \
-            --expected-sha "$beta_sha" \
-            --expected-beta-version "$beta_ver"
+
+          sha256_file() {
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$1" | awk '{print $1}' | tr '[:upper:]' '[:lower:]'
+            else
+              shasum -a 256 "$1" | awk '{print $1}' | tr '[:upper:]' '[:lower:]'
+            fi
+          }
+
+          verify_cross_os_ci_green() {
+            local target_sha="$1"
+            local ci_runs ci_green
+            ci_runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=${target_sha}&event=push&per_page=20")"
+            ci_green="$(jq -r --arg sha "$target_sha" '
+              [(.workflow_runs // [])[] | select(((.head_sha // "") | ascii_downcase) == $sha and .head_branch == "main" and .event == "push" and .status == "completed" and .conclusion == "success")]
+              | if length > 0 then "true" else "false" end
+            ' <<< "$ci_runs")"
+            if [ "$ci_green" != "true" ]; then
+              echo "error: cross-OS CI (ci.yml, event=push, head_branch=main) has no completed successful run on candidate SHA ${target_sha}" >&2
+              return 1
+            fi
+          }
+
+          verify_eval_receipt_gate() {
+            local beta_sha beta_ver receipt asset_sha actual_sha asset_dir
+            beta_sha="$(jq -er '.target_sha' "$work/beta-assets/latest.json" | tr '[:upper:]' '[:lower:]')"
+            beta_ver="$(jq -er '.version' "$work/beta-assets/latest.json")"
+            if [[ ! "$beta_sha" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "error: invalid beta latest.json target_sha: '$beta_sha'" >&2
+              return 1
+            fi
+
+            if [ -n "${INPUT_EVAL_RECEIPT_ARTIFACT:-}" ] && [ -n "${INPUT_EVAL_RECEIPT_RELEASE_ASSET:-}" ]; then
+              echo "error: specify only one of eval_receipt_artifact or eval_receipt_release_asset" >&2
+              return 1
+            fi
+            if [ -n "${INPUT_EVAL_RECEIPT_SHA256:-}" ] && [ -z "${INPUT_EVAL_RECEIPT_RELEASE_ASSET:-}" ]; then
+              echo "error: eval_receipt_sha256 requires eval_receipt_release_asset" >&2
+              return 1
+            fi
+            if [ -n "${INPUT_EVAL_RECEIPT_RUN_ID:-}" ] && [ -z "${INPUT_EVAL_RECEIPT_ARTIFACT:-}" ]; then
+              echo "error: eval_receipt_run_id requires eval_receipt_artifact" >&2
+              return 1
+            fi
+            if [ -z "${INPUT_EVAL_RECEIPT_ARTIFACT:-}" ] && [ -z "${INPUT_EVAL_RECEIPT_RELEASE_ASSET:-}" ]; then
+              echo "error: require_eval_receipt=true requires eval_receipt_artifact or eval_receipt_release_asset" >&2
+              return 1
+            fi
+
+            if [ -n "${INPUT_EVAL_RECEIPT_RELEASE_ASSET:-}" ]; then
+              if [[ ! "$INPUT_EVAL_RECEIPT_RELEASE_ASSET" =~ ^eval-receipt-([0-9a-f]{40})\.json$ ]]; then
+                echo "error: invalid eval_receipt_release_asset '${INPUT_EVAL_RECEIPT_RELEASE_ASSET}' (expected ^eval-receipt-[0-9a-f]{40}\\.json\$)" >&2
+                return 1
+              fi
+              asset_sha="${BASH_REMATCH[1]}"
+              if [ "$asset_sha" != "$beta_sha" ]; then
+                echo "error: eval_receipt_release_asset SHA (${asset_sha}) does not match beta latest.json target_sha (${beta_sha})" >&2
+                return 1
+              fi
+              asset_dir="$work/eval-receipt-asset"
+              rm -rf "$asset_dir"
+              mkdir -p "$asset_dir"
+              gh release download beta --dir "$asset_dir" --pattern "$INPUT_EVAL_RECEIPT_RELEASE_ASSET" --clobber
+              receipt="$asset_dir/$INPUT_EVAL_RECEIPT_RELEASE_ASSET"
+              if [ ! -f "$receipt" ] || [ -L "$receipt" ]; then
+                echo "error: missing downloaded release asset '${INPUT_EVAL_RECEIPT_RELEASE_ASSET}'" >&2
+                return 1
+              fi
+              if [ -n "${INPUT_EVAL_RECEIPT_SHA256:-}" ]; then
+                if [[ ! "$INPUT_EVAL_RECEIPT_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+                  echo "error: invalid eval_receipt_sha256 '${INPUT_EVAL_RECEIPT_SHA256}' (expected lowercase 64-hex SHA-256)" >&2
+                  return 1
+                fi
+                actual_sha="$(sha256_file "$receipt")"
+                if [ "$actual_sha" != "$INPUT_EVAL_RECEIPT_SHA256" ]; then
+                  echo "error: eval_receipt_release_asset SHA-256 (${actual_sha}) does not match pinned eval_receipt_sha256 (${INPUT_EVAL_RECEIPT_SHA256})" >&2
+                  return 1
+                fi
+              fi
+            else
+              receipt="$work/eval-receipt/eval-receipt.json"
+              if [ ! -f "$receipt" ] || [ -L "$receipt" ]; then
+                echo "error: missing eval-receipt.json inside artifact '${INPUT_EVAL_RECEIPT_ARTIFACT}'" >&2
+                return 1
+              fi
+            fi
+
+            node scripts/run-eval-scorecard.mjs verify-receipt \
+              --receipt "$receipt" \
+              --expected-sha "$beta_sha" \
+              --expected-beta-version "$beta_ver"
+
+            verify_cross_os_ci_green "$beta_sha"
+          }
+
+          verify_eval_receipt_gate
 
       - name: Verify provenance and repack Stable release bundle
         id: promote

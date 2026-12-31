@@ -1,9 +1,12 @@
 name: Daily Eval & Promote Stable
 
 on:
-  schedule:
-    # Run daily at 06:00 UTC after overnight debounced beta packaging settles.
-    - cron: "0 6 * * *"
+  # Daily live Eval runs from the maintainer's local Mac / Mac mini `launchd`
+  # schedule via `scripts/run-local-daily-eval.mjs` + Alan `/mnt/llm` (avoiding
+  # public-repo self-hosted runner RCE and GitHub LLM API key secrets).
+  # Keep `workflow_dispatch` intact for manual/cloud runs.
+  # schedule:
+  #   - cron: "0 6 * * *"
   workflow_dispatch:
     inputs:
       dry_run:

@@ -166,18 +166,181 @@ test('promote-stable.yml preserves manual dispatch, supports workflow_call, and 
   assert.match(text, /^\s{2}workflow_dispatch:\s*$/m);
   assert.match(text, /^\s{2}workflow_call:\s*$/m);
   assert.match(text, /eval_receipt_artifact:/);
+  assert.match(text, /eval_receipt_release_asset:/);
+  assert.match(text, /eval_receipt_sha256:/);
+  assert.equal((text.match(/^\s{6}eval_receipt_release_asset:\s*$/gm) ?? []).length, 2, 'eval_receipt_release_asset must exist on workflow_dispatch and workflow_call');
+  assert.equal((text.match(/^\s{6}eval_receipt_sha256:\s*$/gm) ?? []).length, 2, 'eval_receipt_sha256 must exist on workflow_dispatch and workflow_call');
   assert.match(text, /require_eval_receipt:/);
+  assert.match(text, /inputs\.eval_receipt_release_asset != ''/);
   assert.match(text, /group:\s*release-publish/);
   assert.match(text, /cancel-in-progress:\s*false/);
   assert.match(text, /node scripts\/run-eval-scorecard\.mjs verify-receipt/);
   assert.match(text, /--expected-sha "\$beta_sha"/);
   assert.match(text, /--expected-beta-version "\$beta_ver"/);
+  assert.match(text, /actions\/workflows\/ci\.yml\/runs\?head_sha=\$\{target_sha\}&event=push/);
 });
 
-test('daily-eval-promote.yml enforces no-op short-circuit, green cross-OS push CI, exact-SHA Eval, and auto-patch promotion', () => {
+test('promote-stable.yml verify_eval_receipt_gate enforces release-asset regex, SHA binding, SHA-256 pin, verify-receipt, and green main push ci.yml', (t) => {
+  const promote = assertValidWorkflowYaml(WORKFLOW_PROMOTE);
+  const sha256Fn = promote.match(/sha256_file\(\) \{[\s\S]*?\n          \}/)?.[0];
+  const ciFn = promote.match(/verify_cross_os_ci_green\(\) \{[\s\S]*?\n          \}/)?.[0];
+  const gateFn = promote.match(/verify_eval_receipt_gate\(\) \{[\s\S]*?\n          \}/)?.[0];
+  assert.ok(sha256Fn, 'expected sha256_file() in promote-stable.yml');
+  assert.ok(ciFn, 'expected verify_cross_os_ci_green() in promote-stable.yml');
+  assert.ok(gateFn, 'expected verify_eval_receipt_gate() in promote-stable.yml');
+
+  const dir = makeTempDir(t, 'alan-promote-receipt-gate-');
+  const betaSha = 'e'.repeat(40);
+  const otherSha = 'f'.repeat(40);
+  const betaVersion = '0.1.16-beta.20261231.7';
+  const assetName = `eval-receipt-${betaSha}.json`;
+
+  const binPath = path.join(dir, 'alan');
+  fs.writeFileSync(binPath, `#!/bin/sh\necho "alan ${betaVersion} (${betaSha.slice(0, 7)})"\n`, { mode: 0o755 });
+  const binSha = createHash('sha256').update(fs.readFileSync(binPath)).digest('hex');
+  fs.writeFileSync(
+    path.join(dir, 'manifest.json'),
+    JSON.stringify({ version: betaVersion, commit: betaSha.slice(0, 7), target_sha: betaSha, binary_sha256: binSha }),
+  );
+  const stub = path.join(dir, 'pass-runner.mjs');
+  fs.writeFileSync(stub, 'console.log(JSON.stringify({ status: "pass", cost_usd: 0.01, tool_steps: 2 }));\n');
+  const validReceiptPath = path.join(dir, assetName);
+  const genRes = spawnSync(
+    process.execPath,
+    [SCORECARD_CLI, '--candidate-sha', betaSha, '--binary', binPath, '--beta-version', betaVersion, '--runner', `${process.execPath} ${stub}`, '--receipt-out', validReceiptPath],
+    { encoding: 'utf8' },
+  );
+  assert.equal(genRes.status, 0, genRes.stderr);
+  const validReceiptBytes = fs.readFileSync(validReceiptPath);
+  const validReceiptSha256 = createHash('sha256').update(validReceiptBytes).digest('hex');
+
+  const runGate = ({
+    artifact = '', runId = '', releaseAsset = '', receiptSha256 = '', requireReceipt = 'true',
+    receiptContent = validReceiptBytes,
+    ciRuns = [{ head_sha: betaSha, head_branch: 'main', event: 'push', status: 'completed', conclusion: 'success' }],
+    seedArtifact = false,
+  } = {}) => {
+    const runnerTemp = makeTempDir(t, 'alan-promote-runner-');
+    const work = path.join(runnerTemp, 'alan-promote');
+    fs.mkdirSync(path.join(work, 'beta-assets'), { recursive: true });
+    fs.writeFileSync(path.join(work, 'beta-assets', 'latest.json'), JSON.stringify({ target_sha: betaSha, version: betaVersion }));
+    const assetSource = path.join(runnerTemp, 'remote-asset.json');
+    fs.writeFileSync(assetSource, receiptContent);
+    if (seedArtifact) {
+      fs.mkdirSync(path.join(work, 'eval-receipt'), { recursive: true });
+      fs.writeFileSync(path.join(work, 'eval-receipt', 'eval-receipt.json'), receiptContent);
+    }
+    const callLog = path.join(runnerTemp, 'gh-calls.log');
+    const res = spawnSync(
+      'bash',
+      ['-euo', 'pipefail', '-c', `
+        work="$RUNNER_TEMP/alan-promote"
+        gh() {
+          printf 'GH:%s\\n' "$*" >> "$CALL_LOG"
+          if [ "$1" = "release" ] && [ "$2" = "download" ] && [ "$3" = "beta" ]; then
+            local out_dir="" pat=""; shift 3
+            while [ "$#" -gt 0 ]; do
+              case "$1" in --dir) out_dir="$2"; shift 2 ;; --pattern) pat="$2"; shift 2 ;; *) shift ;; esac
+            done
+            cp "$ASSET_SOURCE" "$out_dir/$pat"; return 0
+          fi
+          if [ "$1" = "api" ]; then printf '%s' "$CI_RUNS_JSON"; return 0; fi
+          return 99
+        }
+        ${sha256Fn}
+        ${ciFn}
+        ${gateFn}
+        verify_eval_receipt_gate
+      `],
+      {
+        cwd: REPO_ROOT,
+        env: {
+          ...CLEAN_ENV, RUNNER_TEMP: runnerTemp, GITHUB_REPOSITORY: 'thinksmart-systems/alan', GH_TOKEN: 'test-token',
+          CALL_LOG: callLog, ASSET_SOURCE: assetSource, CI_RUNS_JSON: JSON.stringify({ workflow_runs: ciRuns }),
+          INPUT_EVAL_RECEIPT_ARTIFACT: artifact, INPUT_EVAL_RECEIPT_RUN_ID: runId,
+          INPUT_EVAL_RECEIPT_RELEASE_ASSET: releaseAsset, INPUT_EVAL_RECEIPT_SHA256: receiptSha256,
+          INPUT_REQUIRE_EVAL_RECEIPT: requireReceipt,
+        },
+        encoding: 'utf8',
+      },
+    );
+    return { ...res, calls: fs.existsSync(callLog) ? fs.readFileSync(callLog, 'utf8') : '' };
+  };
+
+  // 1. Valid release asset + matching SHA-256 + green main push ci.yml -> PASS
+  const okPinned = runGate({ releaseAsset: assetName, receiptSha256: validReceiptSha256 });
+  assert.equal(okPinned.status, 0, okPinned.stderr);
+  assert.match(okPinned.calls, new RegExp(`GH:release download beta --dir .* --pattern ${assetName} --clobber`));
+  assert.match(okPinned.calls, new RegExp(`GH:api repos/thinksmart-systems/alan/actions/workflows/ci\\.yml/runs\\?head_sha=${betaSha}&event=push`));
+
+  // 2. Valid release asset without optional eval_receipt_sha256 -> PASS
+  const okUnpinned = runGate({ releaseAsset: assetName });
+  assert.equal(okUnpinned.status, 0, okUnpinned.stderr);
+
+  // 3. Invalid asset filename (glob / traversal / uppercase) -> FAIL CLOSED before gh release download
+  for (const badAsset of ['../eval-receipt.json', 'eval-receipt-*.json', `eval-receipt-${'E'.repeat(40)}.json`, 'eval-receipt-short.json']) {
+    const bad = runGate({ releaseAsset: badAsset });
+    assert.notEqual(bad.status, 0, `expected failure for bad asset ${badAsset}`);
+    assert.doesNotMatch(bad.calls, /GH:release download/);
+  }
+
+  // 4. Embedded asset SHA != beta/latest.json target_sha -> FAIL CLOSED before download
+  const wrongSha = runGate({ releaseAsset: `eval-receipt-${otherSha}.json` });
+  assert.notEqual(wrongSha.status, 0);
+  assert.match(wrongSha.stderr, /does not match beta latest\.json target_sha/);
+  assert.doesNotMatch(wrongSha.calls, /GH:release download/);
+
+  // 5. Mismatched or uppercase eval_receipt_sha256 -> FAIL CLOSED
+  const badHash = runGate({ releaseAsset: assetName, receiptSha256: '0'.repeat(64) });
+  assert.notEqual(badHash.status, 0);
+  assert.match(badHash.stderr, /does not match pinned eval_receipt_sha256/);
+  const upperHash = runGate({ releaseAsset: assetName, receiptSha256: validReceiptSha256.toUpperCase() });
+  assert.notEqual(upperHash.status, 0);
+  assert.match(upperHash.stderr, /expected lowercase 64-hex/);
+
+  // 6. Red / non-main / PR-only ci.yml -> FAIL CLOSED even when receipt itself passed!
+  const redCi = runGate({
+    releaseAsset: assetName,
+    receiptSha256: validReceiptSha256,
+    ciRuns: [{ head_sha: betaSha, head_branch: 'main', event: 'push', status: 'completed', conclusion: 'failure' }],
+  });
+  assert.notEqual(redCi.status, 0);
+  assert.match(redCi.stderr, /cross-OS CI.*has no completed successful run/);
+
+  const wrongBranchCi = runGate({
+    releaseAsset: assetName,
+    receiptSha256: validReceiptSha256,
+    ciRuns: [{ head_sha: betaSha, head_branch: 'feat/other', event: 'push', status: 'completed', conclusion: 'success' }],
+  });
+  assert.notEqual(wrongBranchCi.status, 0);
+
+  // 7. Mutual exclusion & missing source fail closed
+  const both = runGate({ artifact: `eval-receipt-${betaSha}`, releaseAsset: assetName, seedArtifact: true });
+  assert.notEqual(both.status, 0);
+  assert.match(both.stderr, /specify only one of eval_receipt_artifact or eval_receipt_release_asset/);
+
+  const shaWithoutAsset = runGate({ artifact: `eval-receipt-${betaSha}`, receiptSha256: validReceiptSha256, seedArtifact: true });
+  assert.notEqual(shaWithoutAsset.status, 0);
+  assert.match(shaWithoutAsset.stderr, /eval_receipt_sha256 requires eval_receipt_release_asset/);
+
+  const missingBoth = runGate({ requireReceipt: 'true' });
+  assert.notEqual(missingBoth.status, 0);
+  assert.match(missingBoth.stderr, /requires eval_receipt_artifact or eval_receipt_release_asset/);
+
+  // 8. Existing workflow_call eval_receipt_artifact path still passes with green ci.yml
+  const okArtifact = runGate({ artifact: `eval-receipt-${betaSha}`, seedArtifact: true });
+  assert.equal(okArtifact.status, 0, okArtifact.stderr);
+});
+
+test('daily-eval-promote.yml comments out schedule for local launchd driver while keeping workflow_dispatch and all safety gates intact', () => {
   const text = assertValidWorkflowYaml(WORKFLOW_DAILY);
 
-  assert.match(text, /^\s{2}schedule:\s*$/m);
+  assert.doesNotMatch(text, /^\s{2}schedule:\s*$/m, 'cron schedule must be commented out in favor of local launchd driver');
+  assert.match(text, /#\s*schedule:/);
+  assert.match(text, /#\s*-\s*cron:\s*"0 6 \* \* \*"/);
+  assert.match(text, /scripts\/run-local-daily-eval\.mjs/);
+  assert.match(text, /launchd/);
+  assert.match(text, /\/mnt\/llm/);
   assert.match(text, /^\s{2}workflow_dispatch:\s*$/m);
   assert.match(text, /dry_run:[\s\S]*?default:\s*true/);
   // No-op short-circuit when candidate_sha == stable_sha
