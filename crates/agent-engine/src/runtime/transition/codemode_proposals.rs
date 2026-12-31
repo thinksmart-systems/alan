@@ -1,6 +1,8 @@
 //! Governed dispatch for `codemode` `Compute -> Propose` batches (`dispatch_proposals: true`)
 //! and durable restart recovery for paused file-proposal replay batches.
 
+use std::sync::Arc;
+
 use alan_agent_protocol::Event;
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -174,8 +176,16 @@ where
     let mut rejected: Vec<RejectedProposalCall> = Vec::new();
     let mut staged: Vec<NormalizedToolCall> = Vec::new();
 
+    if inputs.cancel.is_cancelled() {
+        return cancel_during_proposal_preparation(state, &staged, inputs.cancel, emit).await;
+    }
+
     for batch in batches {
         for (idx, raw) in batch.proposals.iter().enumerate() {
+            if inputs.cancel.is_cancelled() {
+                return cancel_during_proposal_preparation(state, &staged, inputs.cancel, emit)
+                    .await;
+            }
             let call_id = format!("{}:p:{idx}", batch.parent_call_id);
             match translate_proposal(&call_id, raw) {
                 TranslatedProposal::File(call) => staged.push(call),
@@ -206,10 +216,33 @@ where
                         });
                         continue;
                     };
-                    match port
-                        .prepare_effect(&server, &tool, &schema_revision, arguments.clone())
-                        .await
+                    let prepared = match prepare_mcp_proposal_cancellable(
+                        state,
+                        &port,
+                        &server,
+                        &tool,
+                        &schema_revision,
+                        arguments.clone(),
+                        inputs.cancel,
+                    )
+                    .await
                     {
+                        Ok(Some(result)) => result,
+                        Ok(None) => {
+                            return cancel_during_proposal_preparation(
+                                state,
+                                &staged,
+                                inputs.cancel,
+                                emit,
+                            )
+                            .await;
+                        }
+                        Err(err) => {
+                            discard_staged_mcp_effects(state, &staged);
+                            return Err(err);
+                        }
+                    };
+                    match prepared {
                         Ok(effect) => match state.environment.mcp_inbox.stage_for_batch(effect) {
                             Ok(call) => staged.push(call),
                             Err(err) => rejected.push(RejectedProposalCall {
@@ -362,15 +395,103 @@ where
     }
 }
 
+fn discard_staged_mcp_effects(state: &RuntimeLoopState, staged: &[NormalizedToolCall]) {
+    for call in staged {
+        if mcp_file::is_call(call) {
+            state.environment.mcp_inbox.discard(&call.id);
+        }
+    }
+}
+
+async fn prepare_mcp_proposal_cancellable(
+    state: &RuntimeLoopState,
+    port: &Arc<dyn crate::tools::CodemodeMcpProposalPort>,
+    server: &str,
+    tool: &str,
+    schema_revision: &str,
+    arguments: Value,
+    cancel: &CancellationToken,
+) -> Result<
+    Option<
+        std::result::Result<
+            Box<dyn crate::runtime::mcp::McpEffect>,
+            crate::tools::McpProposalError,
+        >,
+    >,
+> {
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
+    if let Some(budget) = state.machine.task_budget.clone() {
+        let port = Arc::clone(port);
+        let server = server.to_string();
+        let tool = tool.to_string();
+        let schema_revision = schema_revision.to_string();
+        match budget
+            .run(cancel, |stop| async move {
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => Ok(None),
+                    result = port.prepare_effect(&server, &tool, &schema_revision, arguments) => {
+                        Ok(Some(result))
+                    }
+                }
+            })
+            .await
+        {
+            Ok(outcome) => Ok(outcome),
+            Err(error)
+                if cancel.is_cancelled()
+                    && error.is::<crate::agent_machine::task_budget::Exhausted>() =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    } else {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Ok(None),
+            result = port.prepare_effect(server, tool, schema_revision, arguments) => {
+                Ok(Some(result))
+            }
+        }
+    }
+}
+
+async fn cancel_during_proposal_preparation<E, F>(
+    state: &mut RuntimeLoopState,
+    staged: &[NormalizedToolCall],
+    cancel: &CancellationToken,
+    emit: &mut E,
+) -> Result<Option<ToolBatchOrchestratorOutcome>>
+where
+    E: FnMut(Event) -> F,
+    F: std::future::Future<Output = ()>,
+{
+    discard_staged_mcp_effects(state, staged);
+    if !state.machine.submission_was_cancelled() {
+        crate::runtime::turn_support::check_turn_cancelled(
+            &mut state.machine,
+            &state.environment.agent_files(),
+            &state.environment.host_mount_requests(),
+            emit,
+            cancel,
+        )
+        .await?;
+    }
+    Ok(Some(ToolBatchOrchestratorOutcome::EndTurn {
+        surfaces_refreshed: false,
+    }))
+}
+
 fn cleanup_unsettled_staged_calls(
     state: &mut RuntimeLoopState,
     staged: &[NormalizedToolCall],
     fallback_payload: Value,
 ) {
+    discard_staged_mcp_effects(state, staged);
     for call in staged {
-        if mcp_file::is_call(call) {
-            state.environment.mcp_inbox.discard(&call.id);
-        }
         if state.machine.tool_payload_by_call_id(&call.id).is_none() {
             state
                 .machine

@@ -470,3 +470,60 @@ async fn aborted_script_discards_proposals_and_disallows_bash_and_path_escape() 
         "{escape_res}"
     );
 }
+
+#[tokio::test]
+async fn executable_proposals_stay_unredacted_while_preview_envelope_redacts_secrets() {
+    let (ctx, _) = proposal_context();
+    let token_fixture = "sk-testfixture0123456789";
+    let res = worker_tool()
+        .execute(
+            json!({
+                "code": format!(
+                    r#"
+                    await alan.propose({{
+                        kind: "write_file",
+                        path: "fixture.txt",
+                        content: "token={token_fixture}"
+                    }});
+                    await alan.propose({{
+                        kind: "edit_file",
+                        path: "fixture.txt",
+                        old_string: "token={token_fixture}",
+                        new_string: "token=replaced"
+                    }});
+                    return "ok";
+                    "#
+                )
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(res["success"], true, "{res}");
+    let preview = res["proposals"].as_array().expect("preview proposals");
+    assert_eq!(preview.len(), 2);
+    assert!(
+        !preview[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains(token_fixture),
+        "preview envelope must redact token-shaped text: {preview:?}"
+    );
+    assert!(
+        !preview[1]["old_string"]
+            .as_str()
+            .unwrap()
+            .contains(token_fixture),
+        "preview edit_file old_string must be redacted: {preview:?}"
+    );
+
+    let executable = ctx.codemode_proposals();
+    assert_eq!(executable.len(), 2);
+    assert_eq!(executable[0]["content"], format!("token={token_fixture}"));
+    assert_eq!(
+        executable[1]["old_string"],
+        format!("token={token_fixture}")
+    );
+    assert_eq!(executable[1]["new_string"], "token=replaced");
+}

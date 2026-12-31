@@ -33,6 +33,7 @@ struct ToolProcessRunnerInner {
     process_tools: Mutex<ProcessToolsMap>,
     read_only_receipts: Mutex<BTreeMap<u64, (u64, String, String)>>,
     observed_reads: Mutex<BTreeMap<u64, (u64, Vec<String>)>>,
+    codemode_proposals: Mutex<BTreeMap<u64, (u64, Vec<Value>)>>,
     active_observations: Mutex<HashMap<u64, Arc<Mutex<ToolExecutionObservations>>>>,
     progress_sinks:
         Mutex<HashMap<u64, crate::tools::sandbox::command_process::OutputProgressCallback>>,
@@ -47,12 +48,16 @@ struct ObservedReadsFlushGuard {
 
 impl Drop for ObservedReadsFlushGuard {
     fn drop(&mut self) {
-        let paths = self
-            .observations
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .read_paths()
-            .to_vec();
+        let (paths, proposals) = {
+            let guard = self
+                .observations
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                guard.read_paths().to_vec(),
+                guard.codemode_proposals().to_vec(),
+            )
+        };
         if !paths.is_empty() {
             let mut observed = self
                 .inner
@@ -62,6 +67,17 @@ impl Drop for ObservedReadsFlushGuard {
             observed.insert(self.pid, (self.authority_pid, paths));
             while observed.len() > 256 {
                 observed.pop_first();
+            }
+        }
+        if !proposals.is_empty() {
+            let mut recorded = self
+                .inner
+                .codemode_proposals
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            recorded.insert(self.pid, (self.authority_pid, proposals));
+            while recorded.len() > 256 {
+                recorded.pop_first();
             }
         }
         self.inner
@@ -112,6 +128,7 @@ impl ToolProcessRunner {
                 process_tools: Mutex::new(HashMap::new()),
                 read_only_receipts: Mutex::new(BTreeMap::new()),
                 observed_reads: Mutex::new(BTreeMap::new()),
+                codemode_proposals: Mutex::new(BTreeMap::new()),
                 active_observations: Mutex::new(HashMap::new()),
                 progress_sinks: Mutex::new(HashMap::new()),
             }),
@@ -283,6 +300,37 @@ impl ToolProcessRunner {
             }
         }
         paths
+    }
+
+    pub(crate) fn take_codemode_proposals(&self, pid: u64) -> Vec<Value> {
+        // Check active observations BEFORE removing flushed proposals so a concurrent
+        // Drop guard that flushes then removes from `active_observations` cannot be missed.
+        let active = self
+            .inner
+            .active_observations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&pid)
+            .cloned();
+        let live = active.map(|observations| {
+            observations
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .codemode_proposals()
+                .to_vec()
+        });
+        let flushed = self
+            .inner
+            .codemode_proposals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&pid)
+            .map(|(_, proposals)| proposals);
+        match (flushed, live) {
+            (Some(proposals), _) if !proposals.is_empty() => proposals,
+            (_, Some(proposals)) => proposals,
+            _ => Vec::new(),
+        }
     }
 
     /// Install a late-bound authority resolver for one Agent Process.

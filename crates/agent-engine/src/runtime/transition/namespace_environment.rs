@@ -192,6 +192,7 @@ pub struct NamespaceToolActionOutput {
     pub output: String,
     pub exit_code: i32,
     pub observed_read_paths: Vec<String>,
+    pub codemode_proposals: Vec<serde_json::Value>,
 }
 
 /// Namespace-backed environment for an Agent Process.

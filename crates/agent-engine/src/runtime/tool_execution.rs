@@ -262,7 +262,7 @@ where
         // On failure the in-memory index and initial durable checkpoint remain Unknown.
         runtime.machine.flush_recorder().await?;
     }
-    if let Ok((value, _)) = &tool_result
+    if let Ok((value, _, _)) = &tool_result
         && let (Some(effect), Some(started)) = (effect_lifecycle.as_ref(), effect_start.as_ref())
     {
         let success = value.get("success").and_then(Value::as_bool) != Some(false);
@@ -277,7 +277,7 @@ where
     // Preserve the spawned Process before cancellation resets transition state.
     if task_cancel.is_cancelled() {
         let (payload, payload_success, observed_read_paths) = match &tool_result {
-            Ok((value, observed_read_paths)) => (
+            Ok((value, observed_read_paths, _)) => (
                 Some(tool_payload_for_tape(&runtime.agent_files, value).await),
                 value.get("success").and_then(Value::as_bool) != Some(false),
                 observed_read_paths.as_slice(),
@@ -296,7 +296,7 @@ where
         };
         if let Some(payload) = payload {
             let taint_payload = match &tool_result {
-                Ok((value, _)) => value,
+                Ok((value, _, _)) => value,
                 Err(_) => &payload,
             };
             runtime
@@ -331,7 +331,7 @@ where
     }
 
     match tool_result {
-        Ok((mut value, observed_read_paths)) => {
+        Ok((mut value, observed_read_paths, observed_proposals)) => {
             // `Ok` is only the transport result — the Tool may report a logical
             // failure in its payload. Derive effect and completion status from it.
             let payload_success = value.get("success").and_then(Value::as_bool) != Some(false);
@@ -342,14 +342,21 @@ where
                     .and_then(Value::as_bool)
                     == Some(true)
                 && let Some(out) = runtime.codemode_proposals_out
-                && let Some(proposals) = value
-                    .get("proposals")
-                    .and_then(Value::as_array)
-                    .filter(|items| !items.is_empty())
             {
-                *out = proposals.clone();
-                if let Some(obj) = value.as_object_mut() {
-                    obj.insert("dispatched".to_string(), Value::Bool(true));
+                let executable_proposals = if !observed_proposals.is_empty() {
+                    observed_proposals
+                } else {
+                    value
+                        .get("proposals")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                if !executable_proposals.is_empty() {
+                    *out = executable_proposals;
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert("dispatched".to_string(), Value::Bool(true));
+                    }
                 }
             }
             let tape_value = tool_payload_for_tape(&runtime.agent_files, &value).await;
@@ -686,7 +693,7 @@ pub(super) async fn execute_tool_effect(
     tool_arguments: Value,
     cancel: &CancellationToken,
     timeout_secs: usize,
-) -> Result<(Value, Vec<String>)> {
+) -> Result<(Value, Vec<String>, Vec<Value>)> {
     let executable = format!("/bin/{tool_name}");
     let arguments_doc =
         serde_json::to_string(&tool_arguments).context("serialize tool arguments")?;
@@ -701,8 +708,9 @@ pub(super) async fn execute_tool_effect(
         )
         .await?;
     let observed_read_paths = std::mem::take(&mut tool.observed_read_paths);
+    let codemode_proposals = std::mem::take(&mut tool.codemode_proposals);
     let payload = namespace_tool_payload(tool)?;
-    Ok((payload, observed_read_paths))
+    Ok((payload, observed_read_paths, codemode_proposals))
 }
 
 #[cfg(test)]

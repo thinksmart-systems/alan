@@ -21,6 +21,7 @@ struct PreparedToolAction {
     output: String,
     exit_code: i32,
     observed_read_paths: Vec<String>,
+    codemode_proposals: Vec<serde_json::Value>,
     action_record: NamespaceActionRecord,
     taint_provenance: Option<crate::agent_machine::TaintProvenance>,
 }
@@ -38,6 +39,16 @@ impl NamespaceToolExecution {
             return Vec::new();
         };
         context.tool_runner.take_observed_reads(numeric_pid)
+    }
+
+    fn take_codemode_proposals(&self, pid: &str) -> Vec<serde_json::Value> {
+        let Some(context) = self.tool_process_context.as_ref() else {
+            return Vec::new();
+        };
+        let Ok(numeric_pid) = pid.parse::<u64>() else {
+            return Vec::new();
+        };
+        context.tool_runner.take_codemode_proposals(numeric_pid)
     }
 
     pub(crate) fn execution_binding(&self) -> Option<crate::tools::ToolExecutionBinding> {
@@ -253,6 +264,7 @@ impl NamespaceToolExecution {
                     output: prepared.output,
                     exit_code: prepared.exit_code,
                     observed_read_paths: prepared.observed_read_paths,
+                    codemode_proposals: prepared.codemode_proposals,
                 })
             }
             (Some(stream), Err(err)) => {
@@ -419,6 +431,7 @@ impl NamespaceToolExecution {
                 Err(error) => {
                     let cleanup = operation.retire().await;
                     let observed_read_paths = self.take_observed_reads(&pid);
+                    let _ = self.take_codemode_proposals(&pid);
                     let error = error.context(NamespaceToolProcessError {
                         category,
                         pid,
@@ -453,6 +466,7 @@ impl NamespaceToolExecution {
             Err(category) => {
                 let cleanup = operation.retire().await;
                 let observed_read_paths = self.take_observed_reads(&pid);
+                let _ = self.take_codemode_proposals(&pid);
                 let error = anyhow::Error::new(NamespaceToolProcessError {
                     category,
                     pid,
@@ -467,6 +481,7 @@ impl NamespaceToolExecution {
         };
         operation.settled();
         let observed_read_paths = self.take_observed_reads(&pid);
+        let codemode_proposals = self.take_codemode_proposals(&pid);
         let action_exit_code = logical_tool_action_exit_code(&result);
         let native_receipt = self.tool_process_context.as_ref().and_then(|context| {
             context
@@ -492,6 +507,7 @@ impl NamespaceToolExecution {
                     output: result.output.clone(),
                     exit_code: action_exit_code,
                     observed_read_paths: Vec::new(),
+                    codemode_proposals: Vec::new(),
                 },
             )?;
             crate::runtime::tool_presentation::write_action_metadata(
@@ -544,6 +560,7 @@ impl NamespaceToolExecution {
             output: result.output,
             exit_code: action_exit_code,
             observed_read_paths,
+            codemode_proposals,
             action_record,
             taint_provenance,
         })
@@ -568,6 +585,7 @@ impl NamespaceToolExecution {
             output: prepared.output,
             exit_code: prepared.exit_code,
             observed_read_paths: prepared.observed_read_paths,
+            codemode_proposals: prepared.codemode_proposals,
         })
     }
 }

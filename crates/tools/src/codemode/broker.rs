@@ -429,6 +429,11 @@ pub(super) async fn run_codemode(
                 bound_value_for_output(value, limits.max_output_bytes);
             let bounded_logs = bound_logs(logs, limits.max_log_bytes);
             let collected_proposals = proposals.into_json_values();
+            if !collected_proposals.is_empty() {
+                // Keep the validated executable proposals on the Host-owned side-channel
+                // before presentation projection/redaction mutates the preview/evidence copy.
+                ctx.record_codemode_proposals(collected_proposals.clone());
+            }
             let mut env = json!({
                 "success": true,
                 "value": bounded_value,
