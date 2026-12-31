@@ -716,12 +716,15 @@ fn opencode_go_zero_fallback_wallet_stays_neutral_and_leads_with_windows() {
     let list_label = super::super::quota_view::account_list_quota_label(&account, now);
     assert!(
         list_label.starts_with("quota 5h 100% / 7d 99% / 30d 100%"),
-        "list summary must lead with active windows: {list_label}"
+        "list summary must lead with active windows"
     );
-    assert!(list_label.contains("resets in 4h 59m"), "{list_label}");
+    assert!(
+        list_label.contains("resets in 4h 59m"),
+        "list summary must include primary reset countdown"
+    );
     assert!(
         !list_label.contains("$0.00"),
-        "list summary must omit empty fallback wallet: {list_label}"
+        "list summary must omit empty fallback wallet"
     );
 
     // Detail views keep showing $0.00 USD neutrally alongside the windows.
