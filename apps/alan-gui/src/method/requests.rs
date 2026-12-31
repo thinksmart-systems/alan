@@ -1,5 +1,5 @@
 //! Stateless document exchange. The caller owns source, examples and acceptance.
-use super::program::{Budget, LIMIT, Program};
+use super::program::{Budget, Failure, LIMIT, Program};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -67,11 +67,12 @@ pub(crate) fn discover() -> Value {
     })
 }
 
-fn execute(bytes: &[u8]) -> Result<Value, &'static str> {
+fn execute(bytes: &[u8]) -> Result<Value, Failure> {
     if bytes.len() > LIMIT {
-        return Err("limit");
+        return Err(Failure::new("limit", "request"));
     }
-    let request: Request = serde_json::from_slice(bytes).map_err(|_| "format")?;
+    let request: Request =
+        serde_json::from_slice(bytes).map_err(|_| Failure::new("format", "request"))?;
     let mut budget = Budget::new();
     let (program, input, prior) = match request {
         Request::Discover => return Ok(discover()),
@@ -80,21 +81,35 @@ fn execute(bytes: &[u8]) -> Result<Value, &'static str> {
             input,
             modules,
         } => {
-            program.link(modules)?;
-            if let Err(message) = program.build() {
-                return Ok(
-                    json!({"error_code":"build","message":message,"remediation":"Check Rust diagnostics, macOS sandbox and rustup stable wasm32-unknown-unknown."}),
-                );
+            program
+                .link(modules)
+                .map_err(|code| Failure::new(code, "graph"))?;
+            if let Err(f) = program.building() {
+                let message = if f.safe {
+                    f.message
+                } else {
+                    "Rust build failed".to_owned()
+                };
+                let mut reply = json!({
+                    "error_code":"build",
+                    "message":message,
+                    "failure":"build",
+                    "remediation":"Check Rust diagnostics, macOS sandbox and rustup stable wasm32-unknown-unknown."
+                });
+                if let Some(definition) = f.definition {
+                    reply["definition"] = json!(definition);
+                }
+                return Ok(reply);
             }
-            let catalog = program.check()?;
-            let result = program.evaluate(&input, &mut budget)?;
+            let catalog = program.checking()?;
+            let result = program.evaluating(&input, &mut budget)?;
             return Ok(
-                json!({"catalog":catalog,"revision":program.revision()?,"result":result,"proposal":program}),
+                json!({"catalog":catalog,"revision":program.revision().map_err(|code| Failure::new(code, "definition"))?,"result":result,"proposal":program}),
             );
         }
         Request::Inspect { program } => {
             return Ok(
-                json!({"catalog":program.check()?,"revision":program.revision()?,"program":program}),
+                json!({"catalog":program.checking()?,"revision":program.revision().map_err(|code| Failure::new(code, "definition"))?,"program":program}),
             );
         }
         Request::Evaluate { program, input } => (program, input, None),
@@ -104,63 +119,87 @@ fn execute(bytes: &[u8]) -> Result<Value, &'static str> {
             base,
             if_revision,
         } => {
-            if base.revision()? != if_revision {
-                return Err("stale");
+            if base
+                .revision()
+                .map_err(|code| Failure::new(code, "definition"))?
+                != if_revision
+            {
+                return Err(Failure::new("stale", "request"));
             }
-            base.check()?;
+            base.checking()?;
             if !program.retains(&base) {
-                return Err("example");
+                return Err(Failure::new("example", "example"));
             }
-            let before = base.evaluate(&input, &mut budget)?;
+            let before = base.evaluating(&input, &mut budget)?;
             (program, input, Some((before, if_revision)))
         }
     };
-    program.check()?;
-    let result = program.evaluate(&input, &mut budget)?;
-    let mut reply = json!({"result":result,"revision":program.revision()?});
+    program.checking()?;
+    let result = program.evaluating(&input, &mut budget)?;
+    let mut reply = json!({"result":result,"revision":program.revision().map_err(|code| Failure::new(code, "definition"))?});
     if let Some((before, revision)) = prior {
         reply["before"] = before;
         reply["base_revision"] = json!(revision);
-        reply["proposal"] = serde_json::to_value(program).map_err(|_| "format")?;
+        reply["proposal"] =
+            serde_json::to_value(program).map_err(|_| Failure::new("format", "request"))?;
     }
     Ok(reply)
+}
+
+fn message(code: &'static str) -> &'static str {
+    match code {
+        "unbuilt" => "Use build with this program and explicit input to compile Rust",
+        "precision" => "Use typed Rust for integers outside the safe JavaScript range",
+        "javascript" => {
+            "Check synchronous JavaScript, input shape and compute limits. Requires macOS confinement."
+        }
+        "js_example" => "Include a direct example for every JavaScript function",
+        "rust_example" => "Add an example that calls each Rust definition directly",
+        "rust_definition" => "Use Rust only as the entire body of a named definition",
+        "trap" => "The Rust call trapped or exhausted its compute or memory budget",
+        "artifact" | "imports" => "Need a valid self-contained Rust module with no imports",
+        "limit" => "Request, graph, evaluation or output exceeds budget",
+        "cycle" => "A method calls itself through its dependencies",
+        "collision" => "Duplicate definition after linking. Use a distinct module alias",
+        "missing_method" => "Unknown method name",
+        "missing_field" => "Required field unavailable",
+        "type" => "Input or result has incompatible type",
+        "example" => "Retain and satisfy the examples",
+        "stale" => "Base revision changed",
+        _ => "Invalid method document",
+    }
 }
 
 /// Read one bounded JSON request. No GUI initialization, private preferences or service calls.
 pub fn methods(bytes: &[u8]) -> Value {
     match execute(bytes).and_then(|reply| {
         if reply.to_string().len() > LIMIT {
-            Err("limit")
+            Err(Failure::new("limit", "request"))
         } else {
             Ok(reply)
         }
     }) {
         Ok(reply) => reply,
-        Err("format") => {
-            let reason = serde_json::from_slice::<Request>(bytes)
-                .err()
-                .map(|e| e.to_string().chars().take(180).collect::<String>());
-            json!({"error_code":"format","message":"Invalid method document","detail":reason,
+        Err(f) if f.code == "format" => {
+            json!({"error_code":"format","message":"Invalid method document",
+                   "failure":f.failure,
                    "remediation":"Check discover for a function example and try again."})
         }
-        Err(code) => json!({"error_code":code,"message":match code{
-            "unbuilt"=>"Use build with this program and explicit input to compile Rust",
-            "precision"=>"Use typed Rust for integers outside the safe JavaScript range",
-            "javascript"=>"Check synchronous JavaScript, input shape and compute limits. Requires macOS confinement.",
-            "js_example"=>"Include a direct example for every JavaScript function",
-            "rust_example"=>"Add an example that calls each Rust definition directly",
-            "rust_definition"=>"Use Rust only as the entire body of a named definition",
-            "trap"=>"The Rust call trapped or exhausted its compute or memory budget",
-            "artifact"|"imports"=>"Need a valid self-contained Rust module with no imports",
-            "limit"=>"Request, graph, evaluation or output exceeds budget",
-            "cycle"=>"A method calls itself through its dependencies",
-            "collision"=>"Duplicate definition after linking. Use a distinct module alias",
-            "missing_method"=>"Unknown method name",
-            "missing_field"=>"Required field unavailable",
-            "type"=>"Input or result has incompatible type",
-            "example"=>"Retain and satisfy the examples",
-            "stale"=>"Base revision changed",
-            _=>"Invalid method document"
-        },"remediation":"Inspect the base and its examples. Use discover for syntax and retry with a smaller explicit input."}),
+        Err(f) => {
+            let mut reply = json!({
+                "error_code":f.code,
+                "message":message(f.code),
+                "failure":f.failure,
+                "remediation":"Inspect the base and its examples. Use discover for syntax and retry with a smaller explicit input."
+            });
+            if let Some(definition) = f.definition {
+                reply["definition"] = json!(definition);
+            }
+            if let Some(example) = f.example {
+                // Zero-based index into the program's examples.
+                reply["example"] = json!(example);
+            }
+            reply
+        }
     }
 }

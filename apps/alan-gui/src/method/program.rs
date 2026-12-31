@@ -9,7 +9,65 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 pub const LIMIT: usize = 32768;
+// Desktop lists are bounded to 128 rows. Allow nested helper calls per row
+// while still bounding total work and wall time for an interactive user.
+const ROWS: usize = 128;
+const CALLS: usize = ROWS * 4;
+const DEADLINE: Duration = Duration::from_secs(3);
 type Result<T> = std::result::Result<T, &'static str>;
+type Checked<T> = std::result::Result<T, Failure>;
+
+// Names and positions only. Never inputs, expected values, source or compiler text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Failure {
+    pub code: &'static str,
+    pub failure: &'static str,
+    pub definition: Option<String>,
+    /// Zero-based index into the program's examples.
+    pub example: Option<usize>,
+}
+
+impl Failure {
+    pub(crate) fn new(code: &'static str, failure: &'static str) -> Self {
+        Self {
+            code,
+            failure,
+            definition: None,
+            example: None,
+        }
+    }
+    fn at(mut self, name: &str) -> Self {
+        if self.definition.is_none() {
+            self.definition = Some(name.to_owned());
+        }
+        self
+    }
+    fn in_example(mut self, index: usize) -> Self {
+        self.example = Some(index);
+        self
+    }
+}
+
+fn fail(code: &'static str) -> Failure {
+    Failure::new(
+        code,
+        match code {
+            "type" => "type",
+            "limit" => "budget",
+            "example" => "example",
+            "cycle" | "missing_method" | "collision" => "graph",
+            _ => "definition",
+        },
+    )
+}
+
+pub(crate) struct BuildFailure {
+    /// Detailed compiler output, kept local to the developer editor.
+    pub message: String,
+    pub definition: Option<String>,
+    /// Whether `message` is safe to echo in a structured reply.
+    pub safe: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -253,40 +311,51 @@ impl Program {
         name: &str,
         path: &mut Vec<String>,
         catalog: &mut BTreeMap<String, Value>,
-    ) -> Result<()> {
+    ) -> Checked<()> {
         if catalog.contains_key(name) {
             return Ok(());
         }
         if path.iter().any(|n| n == name) {
-            return Err("cycle");
+            return Err(fail("cycle").at(name));
         }
         if path.len() >= 32 {
-            return Err("limit");
+            return Err(Failure::new("limit", "graph").at(name));
         }
-        let def = self.definitions.get(name).ok_or("missing_method")?;
+        let def = self
+            .definitions
+            .get(name)
+            .ok_or_else(|| fail("missing_method").at(name))?;
         if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
-            return Err("format");
+            return Err(fail("format").at(name));
         }
         let mut deps = BTreeSet::new();
         let build = if let Some(source) = def.body.source() {
             if !self.examples.iter().any(|e| e.run == name) {
-                return Err("rust_example");
+                return Err(fail("rust_example").at(name));
             }
-            Some(self.builds.get(&source.id()).ok_or("unbuilt")?.receipt())
+            Some(
+                self.builds
+                    .get(&source.id())
+                    .ok_or_else(|| fail("unbuilt").at(name))?
+                    .receipt(),
+            )
         } else {
             if let Body::Script { .. } = &def.body
                 && !self.examples.iter().any(|e| e.run == name)
             {
-                return Err("js_example");
+                return Err(fail("js_example").at(name));
             }
             if let Body::Legacy(expr) = &def.body
                 && self
-                    .infer(expr, Some(def.input))?
+                    .infer(expr, Some(def.input))
+                    .map_err(|c| fail(c).at(name))?
                     .is_some_and(|ty| ty != def.output)
             {
-                return Err("type");
+                return Err(fail("type").at(name));
             }
-            def.body.references(&mut deps)?;
+            def.body
+                .references(&mut deps)
+                .map_err(|c| fail(c).at(name))?;
             None
         };
         path.push(name.into());
@@ -297,19 +366,23 @@ impl Program {
         }
         let revision = if let Some(b) = &build {
             digest((
-                def.body.source().ok_or("format")?.abi(),
+                def.body
+                    .source()
+                    .ok_or_else(|| fail("format").at(name))?
+                    .abi(),
                 name,
                 def,
                 &hashes,
                 b,
-            ))?
+            ))
+            .map_err(|c| fail(c).at(name))?
         } else {
             let version = if matches!(def.body, Body::Script { .. }) {
                 "codemode-pure/1"
             } else {
                 "alan-method/1"
             };
-            digest((version, name, def, &hashes))?
+            digest((version, name, def, &hashes)).map_err(|c| fail(c).at(name))?
         };
         catalog.insert(
             name.into(),
@@ -317,7 +390,9 @@ impl Program {
             "revision":revision,"calls":hashes.keys().collect::<Vec<_>>()}),
         );
         if let Some(b) = build {
-            catalog.get_mut(name).ok_or("missing_method")?["build"] = b;
+            catalog
+                .get_mut(name)
+                .ok_or_else(|| fail("missing_method").at(name))?["build"] = b;
         }
         path.pop();
         Ok(())
@@ -379,21 +454,42 @@ impl Program {
         self.definitions.values().filter_map(|d| d.body.source())
     }
     pub(crate) fn build(&mut self) -> std::result::Result<(), String> {
-        self.revision()?;
+        self.building().map_err(|f| f.message)
+    }
+    pub(crate) fn building(&mut self) -> std::result::Result<(), BuildFailure> {
+        self.revision().map_err(|code| BuildFailure {
+            message: code.into(),
+            definition: None,
+            safe: true,
+        })?;
         let sources = self
             .definitions
             .values()
             .filter_map(|d| d.body.source())
             .collect::<BTreeSet<_>>();
         if sources.len() > 4 {
-            return Err("At most four distinct Rust sources".into());
+            return Err(BuildFailure {
+                message: "At most four distinct Rust sources".into(),
+                definition: None,
+                safe: true,
+            });
         }
         for source in sources {
-            if let std::collections::btree_map::Entry::Vacant(entry) =
-                self.builds.entry(source.id())
-            {
-                entry.insert(rust::Build::compile(source)?);
+            if self.builds.contains_key(&source.id()) {
+                continue;
             }
+            let definition = self.definitions.iter().find_map(|(name, d)| {
+                d.body
+                    .source()
+                    .filter(|s| s.id() == source.id())
+                    .map(|_| name.clone())
+            });
+            let build = rust::Build::compile(source).map_err(|message| BuildFailure {
+                message,
+                definition,
+                safe: false,
+            })?;
+            self.builds.insert(source.id(), build);
         }
         Ok(())
     }
@@ -407,13 +503,17 @@ impl Program {
 
     pub(crate) fn entry_revision(&self) -> Result<Value> {
         let mut catalog = BTreeMap::new();
-        self.resolve(&self.run, &mut vec![], &mut catalog)?;
+        self.resolve(&self.run, &mut vec![], &mut catalog)
+            .map_err(|f| f.code)?;
         Ok(catalog[&self.run]["revision"].clone())
     }
     pub fn check(&self) -> Result<BTreeMap<String, Value>> {
-        self.revision()?;
+        self.checking().map_err(|f| f.code)
+    }
+    pub(crate) fn checking(&self) -> Checked<BTreeMap<String, Value>> {
+        self.revision().map_err(fail)?;
         if self.definitions.len() > 64 || self.examples.len() > 32 {
-            return Err("limit");
+            return Err(Failure::new("limit", "graph"));
         }
         let mut catalog = BTreeMap::new();
         self.resolve(&self.run, &mut vec![], &mut catalog)?;
@@ -421,31 +521,43 @@ impl Program {
             self.resolve(name, &mut vec![], &mut catalog)?;
         }
         let mut budget = Budget::new();
-        for e in &self.examples {
-            if self.call(&e.run, &e.input, 0, &mut budget)? != e.want {
-                return Err("example");
+        for (index, e) in self.examples.iter().enumerate() {
+            let value = self
+                .call(&e.run, &e.input, 0, &mut budget)
+                .map_err(|f| f.in_example(index))?;
+            if value != e.want {
+                return Err(Failure::new("example", "example")
+                    .at(&e.run)
+                    .in_example(index));
             }
         }
         Ok(catalog)
     }
 
-    fn call(&self, name: &str, input: &Value, depth: usize, budget: &mut Budget) -> Result<Value> {
-        let d = self.definitions.get(name).ok_or("missing_method")?;
-        if Kind::of(input)? != d.input {
-            return Err("type");
+    fn call(&self, name: &str, input: &Value, depth: usize, budget: &mut Budget) -> Checked<Value> {
+        let d = self
+            .definitions
+            .get(name)
+            .ok_or_else(|| fail("missing_method").at(name))?;
+        if Kind::of(input).map_err(|c| fail(c).at(name))? != d.input {
+            return Err(fail("type").at(name));
         }
         let output = if let Some(source) = d.body.source() {
             if depth >= 32 {
-                return Err("limit");
+                return Err(fail("limit").at(name));
             }
-            budget.spend(input)?;
-            budget.calls = budget.calls.checked_sub(1).ok_or("limit")?;
+            budget.spend(input).map_err(|c| fail(c).at(name))?;
+            budget.calls = budget
+                .calls
+                .checked_sub(1)
+                .ok_or_else(|| fail("limit").at(name))?;
             let value = self
                 .builds
                 .get(&source.id())
-                .ok_or("unbuilt")?
-                .eval(input, source.typed)?;
-            budget.spend(&value)?;
+                .ok_or_else(|| fail("unbuilt").at(name))?
+                .eval(input, source.typed)
+                .map_err(|c| fail(c).at(name))?;
+            budget.spend(&value).map_err(|c| fail(c).at(name))?;
             value
         } else if let Body::Script {
             javascript,
@@ -453,36 +565,51 @@ impl Program {
         } = &d.body
         {
             if depth >= 32 {
-                return Err("limit");
+                return Err(fail("limit").at(name));
             }
-            budget.spend(input)?;
-            budget.calls = budget.calls.checked_sub(1).ok_or("limit")?;
+            budget.spend(input).map_err(|c| fail(c).at(name))?;
+            budget.calls = budget
+                .calls
+                .checked_sub(1)
+                .ok_or_else(|| fail("limit").at(name))?;
             // Compilation and human review are outside the evaluation deadline.
             let end = *budget
                 .deadline
-                .get_or_insert_with(|| Instant::now() + Duration::from_millis(750));
+                .get_or_insert_with(|| Instant::now() + DEADLINE);
             if Instant::now() >= end {
-                return Err("limit");
+                return Err(fail("limit").at(name));
             }
             let mut worker = match budget.workers.pop() {
                 Some(w) => w,
-                None => Worker::start().map_err(|_| "javascript")?,
+                None => Worker::start().map_err(|_| fail("javascript").at(name))?,
             };
+            let mut nested = None;
             let value = worker.run(javascript, input, end, |alias, x| {
                 let target = imports.get(alias).ok_or("missing_method")?;
-                self.call(target, x, depth + 1, budget)
-            })?;
+                match self.call(target, x, depth + 1, budget) {
+                    Ok(value) => Ok(value),
+                    Err(f) => {
+                        nested = Some(f);
+                        Err("nested")
+                    }
+                }
+            });
+            let value = match value {
+                Ok(value) => value,
+                Err(code) => return Err(nested.unwrap_or_else(|| fail(code).at(name))),
+            };
             budget.workers.push(worker);
-            budget.spend(&value)?;
+            budget.spend(&value).map_err(|c| fail(c).at(name))?;
             value
         } else {
             let Body::Legacy(expr) = &d.body else {
-                return Err("format");
+                return Err(fail("format").at(name));
             };
-            self.eval(expr, input, depth, budget)?
+            self.eval(expr, input, depth, budget)
+                .map_err(|f| f.at(name))?
         };
-        if Kind::of(&output)? != d.output {
-            return Err("type");
+        if Kind::of(&output).map_err(|c| fail(c).at(name))? != d.output {
+            return Err(fail("type").at(name));
         }
         Ok(output)
     }
@@ -522,7 +649,7 @@ impl Budget {
     pub fn new() -> Self {
         Self {
             bytes: 2_000_000,
-            calls: 64,
+            calls: CALLS,
             workers: vec![],
             deadline: None,
         }
@@ -552,21 +679,33 @@ fn boolean(v: Value) -> Result<bool> {
 
 impl Program {
     pub fn evaluate(&self, input: &Value, budget: &mut Budget) -> Result<Value> {
-        budget.spend(input)?;
+        self.evaluating(input, budget).map_err(|f| f.code)
+    }
+    pub(crate) fn evaluating(&self, input: &Value, budget: &mut Budget) -> Checked<Value> {
+        budget.spend(input).map_err(|c| fail(c).at(&self.run))?;
         self.call(&self.run, input, 0, budget)
     }
 
-    fn eval(&self, expr: &Expr, input: &Value, depth: usize, budget: &mut Budget) -> Result<Value> {
+    fn eval(
+        &self,
+        expr: &Expr,
+        input: &Value,
+        depth: usize,
+        budget: &mut Budget,
+    ) -> Checked<Value> {
         if depth >= 32 {
-            return Err("limit");
+            return Err(fail("limit"));
         }
-        budget.spend(input)?;
+        budget.spend(input).map_err(fail)?;
         let mut sub = |e: &Expr, x: &Value| self.eval(e, x, depth + 1, budget);
         let v = match expr {
-            Expr::Rust(_) => return Err("rust_definition"),
+            Expr::Rust(_) => return Err(fail("rust_definition")),
             Expr::It => input.clone(),
-            Expr::Count => json!(input.as_array().ok_or("type")?.len()),
-            Expr::Field(field) => input.get(field).ok_or("missing_field")?.clone(),
+            Expr::Count => json!(input.as_array().ok_or_else(|| fail("type"))?.len()),
+            Expr::Field(field) => input
+                .get(field)
+                .ok_or_else(|| fail("missing_field"))?
+                .clone(),
             Expr::Value(value) => value.clone(),
             Expr::Call(name) => self.call(name, input, depth + 1, budget)?,
             Expr::Pipe(steps) => {
@@ -583,28 +722,28 @@ impl Program {
                 }
                 Value::Object(map)
             }
-            Expr::Not(e) => json!(!boolean(sub(e, input)?)?),
+            Expr::Not(e) => json!(!boolean(sub(e, input)?).map_err(fail)?),
             Expr::All(list) => {
                 let mut yes = true;
                 for e in list {
-                    yes &= boolean(sub(e, input)?)?;
+                    yes &= boolean(sub(e, input)?).map_err(fail)?;
                 }
                 json!(yes)
             }
             Expr::Eq(pair) | Expr::Gt(pair) => {
                 let a = sub(&pair[0], input)?;
                 let b = sub(&pair[1], input)?;
-                if Kind::of(&a)? != Kind::of(&b)? {
-                    return Err("type");
+                if Kind::of(&a).map_err(fail)? != Kind::of(&b).map_err(fail)? {
+                    return Err(fail("type"));
                 }
                 json!(if matches!(expr, Expr::Eq(_)) {
                     a == b
                 } else {
-                    key(&a)? > key(&b)?
+                    key(&a).map_err(fail)? > key(&b).map_err(fail)?
                 })
             }
             Expr::Filter(e) | Expr::Map(e) | Expr::Group(e) | Expr::Sort(e) => {
-                let list = input.as_array().ok_or("type")?;
+                let list = input.as_array().ok_or_else(|| fail("type"))?;
                 let mut out = vec![];
                 let mut groups = BTreeMap::<Key, (Value, Vec<Value>)>::new();
                 let mut kind = None;
@@ -612,18 +751,18 @@ impl Program {
                     let value = sub(e, item)?;
                     match expr {
                         Expr::Filter(_) => {
-                            if boolean(value)? {
+                            if boolean(value).map_err(fail)? {
                                 out.push(item.clone());
                             }
                         }
                         Expr::Map(_) => out.push(value),
                         _ => {
-                            let k = Kind::of(&value)?;
+                            let k = Kind::of(&value).map_err(fail)?;
                             if kind.replace(k).is_some_and(|prev| prev != k) {
-                                return Err("type");
+                                return Err(fail("type"));
                             }
                             groups
-                                .entry(key(&value)?)
+                                .entry(key(&value).map_err(fail)?)
                                 .or_insert_with(|| (value, vec![]))
                                 .1
                                 .push(item.clone());
@@ -640,7 +779,7 @@ impl Program {
                 Value::Array(out)
             }
         };
-        budget.spend(&v)?;
+        budget.spend(&v).map_err(fail)?;
         Ok(v)
     }
 }

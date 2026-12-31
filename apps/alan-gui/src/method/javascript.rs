@@ -3,21 +3,40 @@
 use super::program::LIMIT;
 use serde_json::{Value, json};
 use std::{
+    cell::Cell,
     io::{self, BufRead, BufReader, Write},
     os::unix::net::UnixStream,
     process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 type Result<T> = std::result::Result<T, &'static str>;
 const FRAME: usize = LIMIT * 3;
+// The engine polls the interrupt handler once per fixed slice of bytecode, so
+// counting polls bounds executed JavaScript work instead of wall time. A loaded
+// machine descheduling the worker cannot consume a script's budget, while a
+// pure busy loop still stops after a bounded amount of work.
+const TICKS: u32 = 10_000;
+
+// A socket timeout means the shared evaluation deadline expired, not a
+// malformed script; keep the two outcomes distinguishable.
+fn io_error(e: &io::Error) -> &'static str {
+    if matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    ) {
+        "limit"
+    } else {
+        "javascript"
+    }
+}
 
 fn line(input: impl BufRead) -> Result<String> {
     let mut s = String::new();
     input
         .take(FRAME as u64)
         .read_line(&mut s)
-        .map_err(|_| "javascript")?;
+        .map_err(|e| io_error(&e))?;
     if !s.ends_with('\n') {
         return Err("javascript");
     }
@@ -36,8 +55,15 @@ pub fn worker() {
         let rt = Runtime::new().ok()?;
         rt.set_memory_limit(8 << 20);
         rt.set_max_stack_size(256 << 10);
-        let end = Instant::now() + Duration::from_millis(100);
-        rt.set_interrupt_handler(Some(Box::new(move || Instant::now() >= end)));
+        // Only executed JavaScript counts against the per-script interrupt
+        // budget. Time blocked waiting for an allowed nested helper is charged
+        // to the aggregate deadline on the host side instead.
+        let ticks = Cell::new(0u32);
+        rt.set_interrupt_handler(Some(Box::new(move || {
+            let n = ticks.get() + 1;
+            ticks.set(n);
+            n > TICKS
+        })));
         let ctx = Context::full(&rt).ok()?;
         ctx.with(|ctx| {
             ctx.eval::<(), _>(include_str!(
@@ -118,7 +144,7 @@ impl Worker {
                 "javascript::worker_entry",
             ])
             .env("ALAN_TEST_WORKER", "1");
-            host.set_read_timeout(Some(Duration::from_secs(1)))?;
+            host.set_read_timeout(Some(std::time::Duration::from_secs(1)))?;
             let mut w = Self(cmd.spawn()?, BufReader::new(host));
             for _ in 0..8 {
                 if line(&mut w.1).map_err(io::Error::other)?.trim() == "READY" {
@@ -148,6 +174,9 @@ impl Worker {
             let time = deadline
                 .checked_duration_since(Instant::now())
                 .ok_or("limit")?;
+            if time.is_zero() {
+                return Err("limit");
+            }
             let socket = self.1.get_mut();
             socket
                 .set_write_timeout(Some(time))
@@ -159,7 +188,7 @@ impl Worker {
             if msg.len() >= FRAME {
                 return Err("limit");
             }
-            writeln!(socket, "{msg}").map_err(|_| "javascript")?;
+            writeln!(socket, "{msg}").map_err(|e| io_error(&e))?;
             let mut frame: Value =
                 serde_json::from_str(&line(&mut self.1)?).map_err(|_| "javascript")?;
             if let Some(out) = frame.get_mut("result") {
