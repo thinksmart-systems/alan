@@ -126,6 +126,7 @@ function runCliAsync(args, { env = CLEAN_ENV, cwd = process.cwd() } = {}) {
 function startMockApLlmFsServer(t, sockPath, handlers) {
   const onGeneration = typeof handlers === 'function' ? handlers : handlers.onGeneration;
   const onClone = typeof handlers === 'object' ? handlers.onClone : null;
+  const getAccountState = typeof handlers === 'object' ? handlers.getAccountState : null;
   let genSeq = 0;
   const server = net.createServer((conn) => {
     let handshakeDone = false;
@@ -156,6 +157,11 @@ function startMockApLlmFsServer(t, sockPath, handlers) {
         if (request.op === 'walk') {
           const kind = request.names.at(-1);
           const account = request.names[3];
+          if (request.names.length === 5 && (kind === 'info' || kind === 'cooldown')) {
+            fidInfo.set(request.newfid, { kind, account, docSent: false });
+            replyOk({ qids: [] });
+            continue;
+          }
           const encodedModel = request.names[5];
           const genId = kind === 'clone' ? null : request.names[6];
           if (kind === 'clone' && onClone) {
@@ -191,7 +197,19 @@ function startMockApLlmFsServer(t, sockPath, handlers) {
           replyOk({});
         } else if (request.op === 'read') {
           const info = fidInfo.get(request.fid);
-          if (info.kind === 'clone') {
+          if (info.kind === 'info' || info.kind === 'cooldown') {
+            if (!info.docSent) {
+              info.docSent = true;
+              const state = getAccountState ? getAccountState(info.account) : { enabled: true, cooldown: { active: false } };
+              const doc =
+                info.kind === 'info'
+                  ? { version: 1, account: info.account, enabled: state?.enabled !== false }
+                  : { version: 1, account: info.account, cooldown: state?.cooldown ?? { active: false } };
+              replyOk({ data: [...Buffer.from(JSON.stringify(doc) + '\n', 'utf8')] });
+            } else {
+              replyOk({ data: [] });
+            }
+          } else if (info.kind === 'clone') {
             const genId = `gen-${++genSeq}`;
             generations.set(genId, { docChunks: [], doc: null, events: [] });
             replyOk({ data: [...Buffer.from(`${genId}\n`, 'utf8')] });
@@ -451,18 +469,17 @@ test('Engine A llmfs helpers calibrate defaults, strip tools, classify quota err
     path.join('/tmp/xdg-rt', 'alan', 'run', 'namespace.ap.sock'),
   );
 
-  // Quota / rate-limit / 429 / cooldown classification (strictly scoped).
-  assert.equal(isQuotaOrRateLimitError(Object.assign(new Error('rejected'), { transientStatus: 429 })), true);
-  assert.equal(isQuotaOrRateLimitError(Object.assign(new Error('aP error: NoAccess'), { apCode: 'NoAccess' })), true);
-  assert.equal(isQuotaOrRateLimitError(Object.assign(new Error('aP error: no_access'), { apCode: 'no_access' })), true);
-  assert.equal(isQuotaOrRateLimitError(new Error('aP error: no_access')), true);
+  // Explicit quota/rate-limit classification (ambiguous refusals require /mnt/llm account state confirmation).
+  assert.equal(isQuotaOrRateLimitError(Object.assign(new Error('429'), { transientStatus: 429 })), true);
   assert.equal(isQuotaOrRateLimitError(new Error('blind review llmfs generation failed: stream_error:rate_limit')), true);
   assert.equal(isQuotaOrRateLimitError(new Error('blind review llmfs generation failed: stream_error:usage_limit')), true);
   assert.equal(isQuotaOrRateLimitError(new Error('blind review llmfs generation failed: stream_error:credit_exhausted')), true);
-  assert.equal(isQuotaOrRateLimitError(new Error('blind review llmfs generation failed: llmfs generation rejected')), true);
   assert.equal(isQuotaOrRateLimitError(new Error('HTTP 429 Too Many Requests')), true);
-  assert.equal(isQuotaOrRateLimitError(new Error('account cooldown active')), true);
 
+  assert.equal(isQuotaOrRateLimitError(Object.assign(new Error('blind review llmfs generation failed: llmfs generation rejected'), { llmfsRefusal: true })), false);
+  assert.equal(isQuotaOrRateLimitError(new Error('blind review llmfs generation failed: llmfs generation rejected')), false);
+  assert.equal(isQuotaOrRateLimitError(Object.assign(new Error('aP error: no_access'), { apCode: 'no_access' })), false);
+  assert.equal(isQuotaOrRateLimitError(Object.assign(new Error('aP error: NoAccess'), { apCode: 'NoAccess' })), false);
   assert.equal(isQuotaOrRateLimitError(new Error('blind review llmfs generation failed: stream_error:authentication')), false);
   assert.equal(isQuotaOrRateLimitError(new Error('blind review llmfs generation failed: stream_error:bad_request')), false);
   assert.equal(isQuotaOrRateLimitError(new Error('blind review llmfs generation failed: stream_error:context_length_exceeded')), false);
@@ -966,7 +983,9 @@ test('Quota/429/cooldown fallback routes chatgpt-main -> vertex-main and records
   const seen = [];
   let chatgptBehavior = 'rate_limit';
   let cloneErr = null;
+  let chatgptAccountState = { enabled: true, cooldown: { active: false } };
   await startMockApLlmFsServer(t, sockPath, {
+    getAccountState: (account) => (account === 'chatgpt-main' ? chatgptAccountState : { enabled: true, cooldown: { active: false } }),
     onClone: ({ account, encodedModel }) => {
       if (account === 'chatgpt-main' && cloneErr) {
         seen.push({ phase: 'clone', account, encodedModel, err: cloneErr });
@@ -1006,13 +1025,14 @@ test('Quota/429/cooldown fallback routes chatgpt-main -> vertex-main and records
     },
   });
 
-  // 1. All quota/rate-limit/cooldown triggers succeed via vertex-main (gemini-4-neon@medium).
+  // 1. Explicit stream quota errors and confirmed active quota cooldowns succeed via vertex-main (gemini-4-neon@medium).
   for (const [label, setup] of [
-    ['stream_error:rate_limit', () => { cloneErr = null; chatgptBehavior = 'rate_limit'; }],
-    ['stream_error:usage_limit', () => { cloneErr = null; chatgptBehavior = 'usage_limit'; }],
-    ['stream_error:credit_exhausted', () => { cloneErr = null; chatgptBehavior = 'credit_exhausted'; }],
-    ['ev.rejected (429)', () => { cloneErr = null; chatgptBehavior = 'rejected'; }],
-    ['aP no_access cooldown', () => { cloneErr = 'no_access'; chatgptBehavior = 'rate_limit'; }],
+    ['stream_error:rate_limit', () => { cloneErr = null; chatgptBehavior = 'rate_limit'; chatgptAccountState = { enabled: true, cooldown: { active: false } }; }],
+    ['stream_error:usage_limit', () => { cloneErr = null; chatgptBehavior = 'usage_limit'; chatgptAccountState = { enabled: true, cooldown: { active: false } }; }],
+    ['stream_error:credit_exhausted', () => { cloneErr = null; chatgptBehavior = 'credit_exhausted'; chatgptAccountState = { enabled: true, cooldown: { active: false } }; }],
+    ['ev.rejected + confirmed quota_window_exhausted cooldown', () => { cloneErr = null; chatgptBehavior = 'rejected'; chatgptAccountState = { enabled: true, cooldown: { active: true, kind: 'quota_window_exhausted', reason: 'stream_error:usage_limit' } }; }],
+    ['aP no_access + confirmed rate_limited cooldown', () => { cloneErr = 'no_access'; chatgptBehavior = 'rate_limit'; chatgptAccountState = { enabled: true, cooldown: { active: true, kind: 'rate_limited', reason: 'stream_error:rate_limit' } }; }],
+    ['aP no_access + confirmed credit_exhausted cooldown', () => { cloneErr = 'no_access'; chatgptBehavior = 'rate_limit'; chatgptAccountState = { enabled: true, cooldown: { active: true, kind: 'credit_exhausted', reason: 'stream_error:credit_exhausted' } }; }],
   ]) {
     seen.length = 0;
     setup();
@@ -1085,7 +1105,9 @@ test('Fallback guardrails fail closed: NEVER fallback on reject/parse/non-stop/a
   const seen = [];
   let behavior = 'rate_limit';
   let cloneErr = null;
+  let chatgptAccountState = { enabled: true, cooldown: { active: false } };
   await startMockApLlmFsServer(t, sockPath, {
+    getAccountState: (account) => (account === 'chatgpt-main' ? chatgptAccountState : { enabled: true, cooldown: { active: false } }),
     onClone: ({ account }) => {
       if (account === 'chatgpt-main' && cloneErr) {
         seen.push({ phase: 'clone', account, err: cloneErr });
@@ -1099,6 +1121,7 @@ test('Fallback guardrails fail closed: NEVER fallback on reject/parse/non-stop/a
         throw new Error(`fallback account ${account} must NEVER have been called`);
       }
       if (behavior === 'rate_limit') return [{ error: 'stream_error:rate_limit' }];
+      if (behavior === 'rejected') return [{ rejected: true }];
       if (behavior === 'reject-verdict') {
         return [
           {
@@ -1119,17 +1142,24 @@ test('Fallback guardrails fail closed: NEVER fallback on reject/parse/non-stop/a
     },
   });
 
-  // 1. NEVER fallback on genuine reject verdict, malformed JSON, MAX_TOKENS, auth error, or aP NotFound.
-  for (const [label, b, cErr, expectedExit] of [
-    ['genuine reject', 'reject-verdict', null, 1],
-    ['bad JSON', 'bad-json', null, 2],
-    ['finish_reason=MAX_TOKENS', 'max-tokens', null, 2],
-    ['stream_error:authentication', 'auth-error', null, 2],
-    ['aP NotFound', 'rate_limit', 'NotFound', 2],
+  // 1. NEVER fallback on genuine reject, malformed JSON, MAX_TOKENS, auth error, NotFound,
+  // validation/schema `rejected`, disabled/revoked account, or non-quota (`auth_failed`/`upstream_unavailable`) cooldown.
+  for (const [label, b, cErr, acctState, expectedExit] of [
+    ['genuine reject', 'reject-verdict', null, { enabled: true, cooldown: { active: false } }, 1],
+    ['bad JSON', 'bad-json', null, { enabled: true, cooldown: { active: false } }, 2],
+    ['finish_reason=MAX_TOKENS', 'max-tokens', null, { enabled: true, cooldown: { active: false } }, 2],
+    ['stream_error:authentication', 'auth-error', null, { enabled: true, cooldown: { active: false } }, 2],
+    ['aP NotFound', 'rate_limit', 'NotFound', { enabled: true, cooldown: { active: false } }, 2],
+    ['validation rejected without cooldown', 'rejected', null, { enabled: true, cooldown: { active: false } }, 2],
+    ['disabled account no_access (even with cooldown)', 'rate_limit', 'no_access', { enabled: false, cooldown: { active: true, kind: 'rate_limited' } }, 2],
+    ['disabled account rejected', 'rejected', null, { enabled: false, cooldown: { active: false } }, 2],
+    ['auth_failed cooldown no_access', 'rate_limit', 'no_access', { enabled: true, cooldown: { active: true, kind: 'auth_failed', reason: 'stream_error:authentication' } }, 2],
+    ['upstream_unavailable cooldown no_access', 'rate_limit', 'no_access', { enabled: true, cooldown: { active: true, kind: 'upstream_unavailable', reason: 'stream_error:unavailable' } }, 2],
   ]) {
     seen.length = 0;
     behavior = b;
     cloneErr = cErr;
+    chatgptAccountState = acctState;
     const res = await runCliAsync([
       'review', '--repo', dir, '--base', 'main', '--head', 'feat/change',
       '--builder-model', 'deepseek/deepseek-v4.1-flash', '--max-rounds', '1', '--ap-socket', sockPath,
@@ -1138,6 +1168,7 @@ test('Fallback guardrails fail closed: NEVER fallback on reject/parse/non-stop/a
     assert.equal(seen.length, 1, `${label}: must call primary once and NEVER invoke fallback`);
     assert.equal(seen[0].account, 'chatgpt-main', label);
   }
+  chatgptAccountState = { enabled: true, cooldown: { active: false } };
 
   // 2. Strict NO-SELF-REVIEW: Gemini builder + chatgpt-main quota hit refuses vertex-main (0 calls to vertex-main).
   seen.length = 0;

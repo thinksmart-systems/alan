@@ -520,6 +520,116 @@ export async function invokeLlmFsGeneration({
   }
 }
 
+// Read one small non-secret JSON document from `/mnt/llm/accounts/<account>/<file>`
+// (e.g. `info`, `cooldown`, `quota`) over the local `aP` Unix domain socket.
+export async function readLlmFsAccountJson({
+  socketPath,
+  account,
+  file,
+  timeoutSeconds = 5,
+  maxBytes = 65536,
+}) {
+  const safeAccount = assertSafeApWalkComponent('account', account);
+  const safeFile = assertSafeApWalkComponent('file', file);
+  const deadlineMs = Date.now() + Math.max(1_000, Math.ceil(timeoutSeconds * 1000));
+  const remainingMs = () => Math.max(100, deadlineMs - Date.now());
+
+  const sock = net.createConnection(socketPath);
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      sock.destroy();
+      reject(Object.assign(new Error(`aP socket connect timeout: ${socketPath}`), { code: 'ETIMEDOUT' }));
+    }, Math.min(2_000, remainingMs()));
+    sock.once('connect', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    sock.once('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+
+  const rl = readline.createInterface({ input: sock });
+  const pending = new Map();
+  let nextTag = 1;
+  let openFid = null;
+
+  const failPending = (err) => {
+    for (const [, entry] of pending) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+    }
+    pending.clear();
+  };
+
+  rl.on('line', (line) => {
+    if (!line.trim()) return;
+    let frame;
+    try {
+      frame = JSON.parse(line);
+    } catch (err) {
+      failPending(new Error(`Malformed aP wire frame: ${err.message}`));
+      return;
+    }
+    const entry = pending.get(frame.tag);
+    if (!entry) return;
+    pending.delete(frame.tag);
+    clearTimeout(entry.timer);
+    if (frame.status === 'ok') entry.resolve(frame.response);
+    else entry.reject(Object.assign(new Error(`aP error: ${frame.code}`), { apCode: frame.code }));
+  });
+  sock.on('error', (err) => failPending(err));
+  sock.on('close', () => failPending(Object.assign(new Error('aP socket closed'), { code: 'ECONNRESET' })));
+
+  const rpc = (request) =>
+    new Promise((resolve, reject) => {
+      if (Date.now() >= deadlineMs) {
+        reject(Object.assign(new Error('llmfs account read timed out'), { name: 'TimeoutError' }));
+        return;
+      }
+      const tag = nextTag++;
+      const timer = setTimeout(() => {
+        pending.delete(tag);
+        reject(Object.assign(new Error(`aP request timed out on ${request.op}`), { name: 'TimeoutError' }));
+      }, remainingMs());
+      pending.set(tag, { resolve, reject, timer });
+      sock.write(JSON.stringify({ tag, request }) + '\n');
+    });
+
+  try {
+    const hsBytes = Buffer.from(JSON.stringify({ op: 'attach_client' }), 'utf8');
+    const lenPrefix = Buffer.alloc(4);
+    lenPrefix.writeUInt32BE(hsBytes.length, 0);
+    sock.write(Buffer.concat([lenPrefix, hsBytes]));
+
+    const fid = 1;
+    await rpc({ op: 'walk', fid: 0, newfid: fid, names: ['mnt', 'llm', 'accounts', safeAccount, safeFile] });
+    openFid = fid;
+    await rpc({ op: 'open', fid, mode: 'read' });
+
+    const chunks = [];
+    let offset = 0;
+    while (offset < maxBytes) {
+      const res = await rpc({ op: 'read', fid, offset, count: Math.min(65536, maxBytes - offset) });
+      if (!Array.isArray(res.data) || res.data.length === 0) break;
+      chunks.push(Buffer.from(res.data));
+      offset += res.data.length;
+    }
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } finally {
+    if (openFid !== null && !sock.destroyed && sock.writable) {
+      try {
+        await Promise.race([rpc({ op: 'clunk', fid: openFid }), new Promise((r) => setTimeout(r, 300))]);
+      } catch {
+        // Best-effort cleanup on socket teardown.
+      }
+    }
+    rl.close();
+    sock.destroy();
+  }
+}
+
 export function createLlmFsChat(
   { account, model, socketPath, reasoningEffort },
   invokeImpl = invokeLlmFsGeneration,

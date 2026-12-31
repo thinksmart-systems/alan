@@ -13,6 +13,7 @@ import {
   buildLlmFsRequestDoc,
   defaultAlanApSocketPath,
   invokeLlmFsGeneration,
+  readLlmFsAccountJson,
 } from './eval-llmfs-transport.mjs';
 
 export const SCHEMA_VERSION = 1;
@@ -40,7 +41,10 @@ const DEFAULT_MODEL_BY_ACCOUNT = Object.freeze({
   [DEFAULT_FALLBACK_ACCOUNT]: DEFAULT_FALLBACK_MODEL,
 });
 const QUOTA_ERROR_RE =
-  /(?:stream_error:(?:rate_limit|usage_limit|credit_exhausted)|llmfs generation rejected|aP error:\s*(?:noaccess|no_access)\b|\b429\b|rate[-_ ]?limit|too many requests|insufficient[_ ]quota|quota[-_ ]?exceeded|credit[-_ ]?exhausted|usage[-_ ]?limit|cooldown)/i;
+  /(?:stream_error:(?:rate_limit|usage_limit|credit_exhausted)|\b429\b|rate[-_ ]?limit|too many requests|insufficient[_ ]quota|quota[-_ ]?(?:exceeded|window[-_ ]?exhausted)|credit[-_ ]?exhausted|usage[-_ ]?limit)/i;
+const QUOTA_COOLDOWN_KINDS = Object.freeze(
+  new Set(['rate_limited', 'quota_window_exhausted', 'credit_exhausted']),
+);
 
 const journey = (id, name, entrypoint, contract) => Object.freeze({ id, name, entrypoint, contract });
 export const GOLDEN_JOURNEYS = Object.freeze({
@@ -715,11 +719,43 @@ export function resolveBlindReviewApSocketPath(
 
 export function isQuotaOrRateLimitError(error) {
   if (!error) return false;
+  if (error.llmfsRefusal === true) return false;
   if (error.transientStatus === 429 || error.httpStatus === 429) return true;
-  const apCode = typeof error.apCode === 'string' ? error.apCode.trim().toLowerCase() : '';
-  if (apCode === 'noaccess' || apCode === 'no_access') return true;
   const message = typeof error === 'string' ? error : String(error.message || '');
   return QUOTA_ERROR_RE.test(message);
+}
+
+function isAmbiguousLlmFsRefusal(error) {
+  if (!error || typeof error !== 'object') return false;
+  if (error.llmfsRefusal === true) return true;
+  const apCode = typeof error.apCode === 'string' ? error.apCode.trim().toLowerCase() : '';
+  if (apCode === 'noaccess' || apCode === 'no_access') return true;
+  const message = String(error.message || '');
+  return /aP error:\s*(?:noaccess|no_access)\b/i.test(message);
+}
+
+async function confirmQuotaCooldownOverAp({
+  socketPath,
+  account,
+  timeoutSeconds = 5,
+  readAccountJsonImpl = readLlmFsAccountJson,
+}) {
+  try {
+    const [infoDoc, cooldownDoc] = await Promise.all([
+      readAccountJsonImpl({ socketPath, account, file: 'info', timeoutSeconds: Math.min(5, timeoutSeconds) }),
+      readAccountJsonImpl({ socketPath, account, file: 'cooldown', timeoutSeconds: Math.min(5, timeoutSeconds) }),
+    ]);
+    // Disabled / revoked accounts must fail closed, never silently switch providers.
+    if (!isPlainObject(infoDoc) || infoDoc.enabled !== true) return null;
+    const cooldown = cooldownDoc?.cooldown;
+    if (!isPlainObject(cooldown) || cooldown.active !== true) return null;
+    const kind = typeof cooldown.kind === 'string' ? cooldown.kind.trim().toLowerCase() : '';
+    if (!QUOTA_COOLDOWN_KINDS.has(kind)) return null;
+    const detail = typeof cooldown.reason === 'string' && cooldown.reason.trim() ? `: ${cooldown.reason.trim()}` : '';
+    return `account "${account}" active quota cooldown (${kind}${detail})`;
+  } catch {
+    return null;
+  }
 }
 
 export function buildLlmFsReviewDoc({
@@ -774,8 +810,15 @@ export async function invokeLlmFsReview({
     doc,
     timeoutSeconds,
   });
+  const wasRejectedEvent = Array.isArray(events) && events.some((ev) => isPlainObject(ev) && ev.rejected === true);
   const assembled = assembleOpenAiResponseFromLlmFsEvents(events, { stream: false, model: llmfsModel });
   if (!assembled.ok) {
+    if (wasRejectedEvent || assembled.error === 'llmfs generation rejected') {
+      throw Object.assign(new Error(`blind review llmfs generation failed: ${assembled.error}`), {
+        transientStatus: null,
+        llmfsRefusal: true,
+      });
+    }
     throw Object.assign(new Error(`blind review llmfs generation failed: ${assembled.error}`), {
       transientStatus: assembled.transientStatus ?? null,
     });
@@ -1143,6 +1186,7 @@ export async function runBlindReview(options = {}) {
     designPrinciples,
     receiptOut,
     llmfsInvokeImpl = invokeLlmFsGeneration,
+    readAccountJsonImpl = readLlmFsAccountJson,
     env = process.env,
   } = options;
 
@@ -1188,7 +1232,19 @@ export async function runBlindReview(options = {}) {
         env,
       });
     } catch (primaryErr) {
-      if (fallbackUsed || !isQuotaOrRateLimitError(primaryErr)) {
+      if (fallbackUsed) {
+        throw primaryErr;
+      }
+      let quotaReason = isQuotaOrRateLimitError(primaryErr) ? primaryErr.message : null;
+      if (!quotaReason && isAmbiguousLlmFsRefusal(primaryErr)) {
+        quotaReason = await confirmQuotaCooldownOverAp({
+          socketPath: prep.socketPath,
+          account: active.account,
+          timeoutSeconds: prep.timeoutSeconds,
+          readAccountJsonImpl,
+        });
+      }
+      if (!quotaReason) {
         throw primaryErr;
       }
       if (!prep.fallback.configured) {
@@ -1203,7 +1259,7 @@ export async function runBlindReview(options = {}) {
       if (!prep.fallback.eligible || !recheck.ok) {
         const reason = prep.fallback.ineligibleReason || recheck.errors.join('; ');
         throw new Error(
-          `primary reviewer "${active.account}/${active.model}" hit quota/rate-limit (${primaryErr.message}), ` +
+          `primary reviewer "${active.account}/${active.model}" hit quota/rate-limit (${quotaReason}), ` +
             `and fallback "${prep.fallback.account}/${prep.fallback.model}" was refused fail-closed: ${reason}`,
         );
       }
@@ -1221,7 +1277,7 @@ export async function runBlindReview(options = {}) {
         from_model: fromModel,
         to_account: active.account,
         to_model: active.model,
-        reason: primaryErr.message,
+        reason: quotaReason,
       };
       runResult = await invokeLlmFsReview({
         account: active.account,
