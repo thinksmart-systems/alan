@@ -174,22 +174,32 @@ impl AlanCompBackend {
         .await
     }
 
-    /// Register or update a logical output and emit `output_added` / `output_changed`.
+    /// Register or update a logical output and emit `output_added` / `output_changed`
+    /// (plus `layout_changed` for any reattached or geometry-recomputed windows).
     pub async fn register_output(&self, output: OutputConfig) -> Result<(), ErrorCode> {
         let name = output.name.clone();
+        let next_geom = output.geometry_key();
         let meta = output.to_display_meta();
-        let (added, reattached) = {
+        let (added, layout_affected) = {
             let mut st = self.state.lock().await;
+            let prev_geom = st
+                .layout
+                .output_strip(&name)
+                .map(|strip| strip.output.geometry_key());
             let detached_before = st.layout.detached_window_ids();
             let added = st.layout.register_output(output)?;
             st.display_gen = st.display_gen.saturating_add(1);
-            let reattached = if added && !detached_before.is_empty() {
-                st.win_gen = st.win_gen.saturating_add(1);
+            let layout_affected = if added {
                 detached_before
+            } else if prev_geom != Some(next_geom) {
+                st.layout.output_window_ids(&name)
             } else {
                 Vec::new()
             };
-            (added, reattached)
+            if !layout_affected.is_empty() {
+                st.win_gen = st.win_gen.saturating_add(1);
+            }
+            (added, layout_affected)
         };
         if added {
             self.display_events
@@ -207,7 +217,7 @@ impl AlanCompBackend {
                 }),
             );
         }
-        for id in reattached {
+        for id in layout_affected {
             self.win_events
                 .emit("layout_changed", json!({ "window_id": id }));
         }
@@ -841,7 +851,7 @@ impl SysCompositorBackend for AlanCompBackend {
                 if !scale.is_finite() || !(0.25..=4.0).contains(&scale) {
                     return Err(ErrorCode::BadRequest);
                 }
-                {
+                let layout_affected = {
                     let mut st = self.state.lock().await;
                     if st.layout.output_strip(&output).is_none() {
                         return Err(ErrorCode::NotFound);
@@ -852,9 +862,12 @@ impl SysCompositorBackend for AlanCompBackend {
                         Ok(())
                     })?;
                     st.display_gen = st.display_gen.saturating_add(1);
-                    if affected > 0 {
+                    let layout_affected = if affected > 0 {
                         st.win_gen = st.win_gen.saturating_add(1);
-                    }
+                        st.layout.output_window_ids(&output)
+                    } else {
+                        Vec::new()
+                    };
                     Self::commit_command(
                         permit,
                         CompositorCommand::SetScale {
@@ -862,16 +875,21 @@ impl SysCompositorBackend for AlanCompBackend {
                             scale,
                         },
                     );
-                }
+                    layout_affected
+                };
                 self.display_events.emit(
                     "output_changed",
                     json!({ "output": output, "scale": scale }),
                 );
+                for id in layout_affected {
+                    self.win_events
+                        .emit("layout_changed", json!({ "window_id": id }));
+                }
                 Ok(())
             }
             DisplayControlCommand::SetMode { output, mode } => {
                 let parsed = parse_display_mode(&mode)?;
-                let (width, height, refresh_mhz) = {
+                let (width, height, refresh_mhz, layout_affected) = {
                     let mut st = self.state.lock().await;
                     if st.layout.output_strip(&output).is_none() {
                         return Err(ErrorCode::NotFound);
@@ -902,9 +920,12 @@ impl SysCompositorBackend for AlanCompBackend {
                         Ok(())
                     })?;
                     st.display_gen = st.display_gen.saturating_add(1);
-                    if affected > 0 {
+                    let layout_affected = if affected > 0 {
                         st.win_gen = st.win_gen.saturating_add(1);
-                    }
+                        st.layout.output_window_ids(&output)
+                    } else {
+                        Vec::new()
+                    };
                     Self::commit_command(
                         permit,
                         CompositorCommand::SetMode {
@@ -915,7 +936,7 @@ impl SysCompositorBackend for AlanCompBackend {
                             mode: mode.clone(),
                         },
                     );
-                    resolved
+                    (resolved.0, resolved.1, resolved.2, layout_affected)
                 };
                 self.display_events.emit(
                     "output_changed",
@@ -927,6 +948,10 @@ impl SysCompositorBackend for AlanCompBackend {
                         "mode": mode,
                     }),
                 );
+                for id in layout_affected {
+                    self.win_events
+                        .emit("layout_changed", json!({ "window_id": id }));
+                }
                 Ok(())
             }
             DisplayControlCommand::SetBrightness { output, percent } => {

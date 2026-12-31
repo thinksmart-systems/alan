@@ -69,7 +69,7 @@ impl OutputConfig {
         (width, height)
     }
 
-    fn geometry_key(&self) -> (u32, u32, i32, i32, u32) {
+    pub(crate) fn geometry_key(&self) -> (u32, u32, i32, i32, u32) {
         (
             self.width,
             self.height,
@@ -734,6 +734,14 @@ impl LayoutEngine {
             .iter()
             .map(|c| c.window_id.clone())
             .collect()
+    }
+
+    /// Window IDs currently hosted on `output_name` in strip order.
+    pub fn output_window_ids(&self, output_name: &str) -> Vec<String> {
+        self.outputs
+            .get(output_name)
+            .map(|strip| strip.columns.iter().map(|c| c.window_id.clone()).collect())
+            .unwrap_or_default()
     }
 
     /// Look up one window's current metadata and computed logical rectangle.

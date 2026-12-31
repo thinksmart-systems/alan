@@ -471,3 +471,126 @@ async fn non_geometry_display_updates_preserve_explicit_scroll_viewport_and_win_
         win_gen_before
     );
 }
+
+#[tokio::test]
+async fn output_geometry_changes_bump_win_gen_and_emit_layout_changed_events() {
+    let backend = AlanCompBackend::new(AlanCompConfig::default());
+    backend
+        .register_default_headless_output()
+        .await
+        .unwrap_or_else(|e| panic!("register headless: {e:?}"));
+    backend
+        .add_window(WindowInput {
+            id: "w-1".into(),
+            app_id: "app.one".into(),
+            title: "One".into(),
+            pid: Some(400),
+            cgroup: None,
+            alan_process: None,
+            output: None,
+            width_ratio: None,
+            privacy_shield: PrivacyShieldMode::Normal,
+        })
+        .await
+        .unwrap_or_else(|e| panic!("add w-1: {e:?}"));
+
+    let win_log = backend.events(SysDomain::Win);
+    let mut ev_offset = win_log.byte_len();
+    let mut win_gen = backend
+        .win_status()
+        .await
+        .unwrap_or_else(|e| panic!("win status: {e:?}"))
+        .generation;
+
+    // 1. Non-geometry register_output update (refresh/brightness only) leaves win_gen & events untouched.
+    backend
+        .register_output(OutputConfig {
+            name: DEFAULT_HEADLESS_OUTPUT.into(),
+            width: DEFAULT_HEADLESS_WIDTH,
+            height: DEFAULT_HEADLESS_HEIGHT,
+            refresh_mhz: 120_000,
+            logical_x: 0,
+            logical_y: 0,
+            scale: 1.0,
+            enabled: true,
+            dpms_on: Some(true),
+            brightness_percent: Some(40),
+        })
+        .await
+        .unwrap_or_else(|e| panic!("non-geometry register_output: {e:?}"));
+    assert_eq!(
+        backend
+            .win_status()
+            .await
+            .unwrap_or_else(|e| panic!("win status: {e:?}"))
+            .generation,
+        win_gen
+    );
+    assert_eq!(win_log.byte_len(), ev_offset);
+
+    // 2. Geometry-changing register_output update bumps win_gen and emits layout_changed.
+    backend
+        .register_output(OutputConfig {
+            name: DEFAULT_HEADLESS_OUTPUT.into(),
+            width: 2560,
+            height: 1440,
+            refresh_mhz: 120_000,
+            logical_x: 100,
+            logical_y: 0,
+            scale: 1.0,
+            enabled: true,
+            dpms_on: Some(true),
+            brightness_percent: Some(40),
+        })
+        .await
+        .unwrap_or_else(|e| panic!("geometry register_output: {e:?}"));
+    let next_gen = backend
+        .win_status()
+        .await
+        .unwrap_or_else(|e| panic!("win status: {e:?}"))
+        .generation;
+    assert_eq!(next_gen, win_gen + 1);
+    win_gen = next_gen;
+    let chunk = win_log.stream().read(ev_offset, 4096).await;
+    let text = String::from_utf8(chunk.clone()).unwrap_or_else(|e| panic!("utf8: {e}"));
+    assert!(text.contains("\"kind\":\"layout_changed\""), "{text}");
+    assert!(text.contains("\"window_id\":\"w-1\""), "{text}");
+    ev_offset = ev_offset.saturating_add(chunk.len() as u64);
+
+    // 3. display_ctl(SetScale) and display_ctl(SetMode) also bump win_gen and emit layout_changed.
+    backend
+        .display_ctl(DisplayControlCommand::SetScale {
+            output: DEFAULT_HEADLESS_OUTPUT.into(),
+            scale: 2.0,
+        })
+        .await
+        .unwrap_or_else(|e| panic!("set scale: {e:?}"));
+    let next_gen = backend
+        .win_status()
+        .await
+        .unwrap_or_else(|e| panic!("win status: {e:?}"))
+        .generation;
+    assert_eq!(next_gen, win_gen + 1);
+    win_gen = next_gen;
+    let chunk = win_log.stream().read(ev_offset, 4096).await;
+    let text = String::from_utf8(chunk.clone()).unwrap_or_else(|e| panic!("utf8: {e}"));
+    assert!(text.contains("\"kind\":\"layout_changed\""), "{text}");
+    ev_offset = ev_offset.saturating_add(chunk.len() as u64);
+
+    backend
+        .display_ctl(DisplayControlCommand::SetMode {
+            output: DEFAULT_HEADLESS_OUTPUT.into(),
+            mode: "1920x1080@60Hz".into(),
+        })
+        .await
+        .unwrap_or_else(|e| panic!("set mode: {e:?}"));
+    let next_gen = backend
+        .win_status()
+        .await
+        .unwrap_or_else(|e| panic!("win status: {e:?}"))
+        .generation;
+    assert_eq!(next_gen, win_gen + 1);
+    let chunk = win_log.stream().read(ev_offset, 4096).await;
+    let text = String::from_utf8(chunk).unwrap_or_else(|e| panic!("utf8: {e}"));
+    assert!(text.contains("\"kind\":\"layout_changed\""), "{text}");
+}
