@@ -157,9 +157,12 @@ fn agent_detail(store: Store, entry: AgentEntry, label: Option<String>) -> impl 
     } else {
         None
     };
-    let host = host_label_for_instance(store, &entry.instance_key)
-        .unwrap_or_else(|| entry.source.label().into());
-    let mut location = format!("{host} · {}", entry.instance_label);
+    let host = super::machine_label(store, &entry.instance_key);
+    let mut location = format!(
+        "{host} · {} · {}",
+        entry.source.label(),
+        entry.instance_label
+    );
     if !location.ends_with(&entry.short_id) {
         location.push_str(&format!(" · {}", entry.short_id));
     }
@@ -186,6 +189,14 @@ fn agent_detail(store: Store, entry: AgentEntry, label: Option<String>) -> impl 
     if let Some((path, _)) = &entry.parent {
         nav = nav.child(visit("Go to parent ↗", "alan.monitor.parent", path.clone()));
     }
+    let resource_boot = entry.instance_key.clone();
+    let resource_path = entry.agent_path.clone();
+    nav = nav.child(button_sized(
+        "Resources ↗",
+        Tone::Plain,
+        BtnSize::Xs,
+        move || store.agent_resources(&resource_boot, &resource_path),
+    ));
     let key = entry.instance_key.clone();
     let path = entry.agent_path.clone();
     nav = nav.child(

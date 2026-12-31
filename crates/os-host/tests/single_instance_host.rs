@@ -688,7 +688,9 @@ async fn independent_history_recovers_only_the_selected_project_in_a_new_process
         lines[1].contains("0 actions completed") && lines[1].contains("recovered"),
         "{lines:?}"
     );
-    assert!(lines[2].contains("1 mount"), "{lines:?}");
+    let before: serde_json::Value = serde_json::from_slice(&observation).unwrap();
+    assert_eq!(before["runtime"]["mounts"], 1);
+    assert!(lines[2].contains("1 Host mount"), "{lines:?}");
     assert!(
         alan_agent_protocol::continuity::Observation::parse(
             &observation,
@@ -718,6 +720,7 @@ async fn independent_history_recovers_only_the_selected_project_in_a_new_process
     )
     .unwrap();
     assert!(!parsed.same_source(&revoked));
+    assert!(revoked.summary(true, Some(&[]))[2].contains("0 Host mounts"));
     for pid in [b.pid, sibling.pid, resumed.pid] {
         client.close_session(pid).await.unwrap();
     }

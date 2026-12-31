@@ -242,12 +242,12 @@ impl Observation {
             if r.recovered { " · recovered" } else { "" }
         );
         let mounts = r.mounts.map_or_else(
-            || "mounts unknown".into(),
+            || "Host mounts unknown".into(),
             |n| {
                 if n == 1 {
-                    "1 mount".into()
+                    "1 Host mount".into()
                 } else {
-                    format!("{n} mounts")
+                    format!("{n} Host mounts")
                 }
             },
         );
@@ -376,6 +376,7 @@ mod tests {
         assert!(Observation::parse(&bytes, "today", "/agent/7").is_none());
         assert!(Observation::parse(&bytes, "yesterday", "/agent/8").is_none());
         let obs = Observation::parse(&bytes, "yesterday", "/agent/7").unwrap();
+        assert!(obs.summary(true, None)[2].contains("1 Host mount"));
         assert_eq!(obs.evidence(), "/agent/7/actions/a12/result");
         assert_eq!(obs.needs_verification(), Some(true));
         assert!(obs.summary(true, Some(&["r2"]))[3].contains("Unconfirmed"));

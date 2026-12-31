@@ -135,7 +135,7 @@ fn settings_tile_persists_when_another_tile_is_focused_and_closes_explicitly() {
     });
 }
 
-fn live_root_instance(boot: &str, label: &str) -> Instance {
+pub(super) fn live_root_instance(boot: &str, label: &str) -> Instance {
     let mut i = mock_live_instance(boot, "/agent/1", "/agent/1");
     i.project_name = Some(label.into());
     i.snap.observed = Some(std::time::Instant::now());
