@@ -29,7 +29,7 @@ confidence-threshold = 0.8
 # The workspace accepts ISC. Only the pinned upstream TypeScript emitter
 # dependency needs it in the standalone desktop workspace.
 [[licenses.exceptions]]
-crate = "hmac-sha1-compact@=1.1.10"
+crate = "hmac-sha1-compact@1.1.10"
 allow = ["ISC"]
 
 [bans]
