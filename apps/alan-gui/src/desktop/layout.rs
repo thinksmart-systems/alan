@@ -64,6 +64,8 @@ pub(super) struct Tile {
 pub(super) struct Board {
     pub tiles: Vec<Tile>,
     pub active: Option<Id>,
+    /// Navigation bookmark for an empty filter. Never a command target.
+    pub filtered_from: Option<Id>,
     pub overview: bool,
     pub viewport: f32,
     pub look: crate::prefs::Look,
@@ -75,6 +77,7 @@ impl Default for Board {
         Self {
             tiles: vec![],
             active: None,
+            filtered_from: None,
             overview: false,
             viewport: 1280.,
             look: Default::default(),
@@ -226,6 +229,7 @@ impl Board {
     pub fn select(&mut self, id: Id) {
         if let Some(tile) = self.tiles.iter_mut().find(|t| t.id == id) {
             tile.hidden = false;
+            self.filtered_from = None;
             self.active = Some(id);
             self.overview = false;
         }

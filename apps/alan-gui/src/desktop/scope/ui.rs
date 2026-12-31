@@ -7,10 +7,7 @@ use super::projection::{
     PeerFact, ScopeSnapshot, capsule_display, collect_active_domains_for_host,
     count_open_tiles_for_scope,
 };
-use super::store_bridge::{
-    find_live_scoped_agent_for_project, preferred_boot_for_scope, snapshot_from_store,
-    tile_matches_scope,
-};
+use super::store_bridge::{ScopeMatcher, snapshot_from_store};
 use super::{DomainKey, HostScope, NamespaceScope, PeerConnectionState, ScopeDotTone};
 use crate::components::*;
 use crate::desktop::Target;
@@ -65,80 +62,44 @@ pub(crate) fn select_scope(
     next: NamespaceScope,
 ) {
     open.set(false);
-    scope.set(next.clone());
+    scope.set(next);
     store.desktop.menu.set(None);
 
-    if matches!(next, NamespaceScope::All) {
-        let restore_id = store.desktop.board.with_untracked(|b| {
-            if b.active.is_some() {
-                None
-            } else {
-                b.visible()
-                    .find(|t| !is_utility_target(&t.target))
-                    .or_else(|| b.visible().next())
-                    .map(|t| t.id)
-            }
-        });
-        if let Some(id) = restore_id {
-            store.activate(id);
+    // Filtering never starts, attaches or selects an arbitrary process.
+    let matcher = ScopeMatcher::for_store_untracked(store);
+    let next_id = store.desktop.board.with_untracked(|b| {
+        let visible = |t: &crate::desktop::layout::Tile| !t.hidden && matcher.matches(&t.target);
+        if b.active.and_then(|id| b.tile(id)).is_some_and(|t| {
+            visible(t) && (!matcher.is_filtered() || !is_utility_target(&t.target))
+        }) {
+            return None;
         }
-    } else {
-        let board = store.desktop.board;
-        let current_matches = board.with_untracked(|b| {
-            b.active
-                .and_then(|id| b.tile(id))
-                .filter(|t| !t.hidden && !is_utility_target(&t.target))
-                .is_some_and(|t| untracked(|| tile_matches_scope(store, &t.target, &next)))
-        });
-        if !current_matches {
-            let matching_id = board.with_untracked(|b| {
+        b.filtered_from
+            .and_then(|id| b.tile(id))
+            .filter(|t| visible(t))
+            .or_else(|| {
                 b.visible()
-                    .find(|t| {
-                        !is_utility_target(&t.target)
-                            && untracked(|| tile_matches_scope(store, &t.target, &next))
-                    })
-                    .map(|t| t.id)
-            });
-            if let Some(id) = matching_id {
-                store.activate(id);
-            } else if matches!(next, NamespaceScope::Host(HostScope::LocalVm)) {
-                let (running, vm_boot) = store.workstation.with_untracked(|w| {
-                    (
-                        w.is_vm_running(),
-                        w.status.as_ref().and_then(|s| s.boot_id.clone()),
-                    )
-                });
-                let attached = vm_boot.as_deref().is_some_and(|b| {
-                    store
-                        .instances
-                        .with_untracked(|list| list.iter().any(|i| i.key() == b))
-                });
-                if let Some(boot) = vm_boot
-                    && attached
-                {
-                    store.select_instance(&boot);
-                } else if running {
-                    store.attach_workstation_vm();
-                }
-            } else if let NamespaceScope::Domain {
-                host,
-                domain: DomainKey::Project { key, .. },
-            } = &next
-                && let Some((boot, agent)) = find_live_scoped_agent_for_project(store, host, key)
+                    .find(|t| !is_utility_target(&t.target) && visible(t))
+            })
+            .or_else(|| b.visible().find(|t| visible(t)))
+            .map(|t| t.id)
+    });
+    if let Some(id) = next_id {
+        store.activate(id);
+    }
+    // Empty filters and shared utilities have no authority over the old
+    // machine. Keep its processes and drafts, release only command focus.
+    if matcher.is_filtered() {
+        store.desktop.board.update(|b| {
+            if b.active
+                .and_then(|id| b.tile(id))
+                .is_some_and(|t| !matcher.matches(&t.target))
             {
-                store.open_agent(boot, agent);
-            } else if let Some(boot) = preferred_boot_for_scope(store, &next)
-                && let Some(agent) = store.instances.with_untracked(|list| {
-                    list.iter()
-                        .find(|i| i.key() == boot)
-                        .map(|i| i.agent_path())
-                })
-                && untracked(|| {
-                    tile_matches_scope(store, &Target::Agent(boot.clone(), agent), &next)
-                })
-            {
-                store.select_instance(&boot);
+                b.filtered_from = b.active.take();
             }
+        });
+        if !matcher.matches(&untracked(|| crate::desktop::current(store))) {
+            store.release_work_focus();
         }
     }
     store.desktop.reveal.update(|n| *n += 1);

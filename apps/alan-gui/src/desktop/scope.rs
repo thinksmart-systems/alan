@@ -13,8 +13,8 @@ mod ui;
 
 pub(crate) use empty_banner::empty_scope_banner;
 pub(crate) use store_bridge::{
-    ScopeMatcher, active_scope_telemetry, find_live_scoped_agent_for_project,
-    host_badge_for_target, new_environment_for_scope, preferred_boot_for_scope, tile_matches_scope,
+    ScopeMatcher, active_scope_telemetry, host_badge_for_target, new_environment_for_scope,
+    preferred_boot_for_scope, tile_matches_scope,
 };
 #[cfg(test)]
 pub(crate) use ui::select_scope;

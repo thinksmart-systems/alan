@@ -676,6 +676,11 @@ pub(crate) fn render(store: Store) -> View {
                 .horizontal()
                 .scrollbar(nsh_core::ScrollbarSetting::Hidden)
                 .element_ref(&belt)
+                // Empty filters remove the belt. A reveal while it is absent
+                // has already positioned the Dock. Restore that same offset.
+                .on_layout(move |_: &Bounds<Points>| {
+                    belt.scroll_to(point(px(x.get_untracked()), px(0.)), false);
+                })
                 .flex_1()
                 .min_w(px(0.))
                 .on_scroll(move |e: &ScrollEvent| x.set(e.offset.x.0))
