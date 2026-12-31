@@ -18,6 +18,13 @@ impl AlanCompBackend {
         self.state.lock().await.layout.window_geometries()
     }
 
+    /// Snapshot `(window_id, owning_output, rect, focused)` for every mapped window.
+    pub async fn window_render_geometries(
+        &self,
+    ) -> Vec<(String, Option<String>, WindowRect, bool)> {
+        self.state.lock().await.layout.window_render_geometries()
+    }
+
     /// Update `app_id` and/or `title` on a mapped window without altering layout order.
     pub async fn update_window_identity(
         &self,

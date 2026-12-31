@@ -824,6 +824,17 @@ impl LayoutEngine {
             .collect()
     }
 
+    /// Snapshot `(window_id, owning_output, rect, focused)` for every mapped window.
+    pub fn window_render_geometries(&self) -> Vec<(String, Option<String>, WindowRect, bool)> {
+        self.windows
+            .iter()
+            .map(|(id, meta)| {
+                let focused = self.focused_window.as_deref() == Some(id.as_str());
+                (id.clone(), meta.output.clone(), meta.rect, focused)
+            })
+            .collect()
+    }
+
     fn focused_column_index_for_output(&self, output_name: &str) -> Option<usize> {
         let strip = self.outputs.get(output_name)?;
         if let Some(global_id) = self.focused_window.as_deref()

@@ -171,7 +171,7 @@ fn render_headless_frame(
     // popups -> Overlay/Top layers -> toplevels -> Bottom/Background layers.
     let layers = state.mapped_layer_render_targets();
     let mut elements: Vec<WaylandSurfaceRenderElement<PixmanRenderer>> = Vec::new();
-    for (popup_surface, rect) in state.mapped_popup_render_targets() {
+    for (popup_surface, rect, _) in state.mapped_popup_render_targets() {
         elements.extend(render_elements_from_surface_tree(
             renderer,
             &popup_surface,
@@ -195,7 +195,7 @@ fn render_headless_frame(
             }
         }
     }
-    for (surface, rect) in state.mapped_render_targets() {
+    for (surface, rect, _) in state.mapped_render_targets() {
         elements.extend(render_elements_from_surface_tree(
             renderer,
             &surface,

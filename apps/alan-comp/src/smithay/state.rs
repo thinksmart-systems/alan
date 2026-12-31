@@ -829,8 +829,10 @@ impl SmithayCompState {
         location: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
         // 1. Active popups in front-to-back (descendant-first) order on top of all surfaces.
-        for (surface, rect) in self.mapped_popup_render_targets() {
-            if let Some(hit) = hit_test_surface_tree(&surface, location, rect) {
+        for (surface, rect, owner_output) in self.mapped_popup_render_targets() {
+            if self.point_in_owning_output(location, owner_output.as_deref())
+                && let Some(hit) = hit_test_surface_tree(&surface, location, rect)
+            {
                 return Some(hit);
             }
         }
@@ -845,9 +847,11 @@ impl SmithayCompState {
                 }
             }
         }
-        // 3. Mapped toplevel windows (including subsurfaces and input regions).
-        for (surface, rect) in self.mapped_render_targets() {
-            if let Some(hit) = hit_test_surface_tree(&surface, location, rect) {
+        // 3. Mapped toplevel windows confined to their owning output viewport.
+        for (surface, rect, owner_output) in self.mapped_render_targets() {
+            if self.point_in_owning_output(location, owner_output.as_deref())
+                && let Some(hit) = hit_test_surface_tree(&surface, location, rect)
+            {
                 return Some(hit);
             }
         }

@@ -155,12 +155,14 @@ impl SmithayCompState {
         }
     }
 
-    /// Return mapped `(WlSurface, WindowRect)` pairs for toplevel rendering and hit-testing,
-    /// translating each toplevel's surface origin by `-xdg_surface.geometry.loc`.
-    pub fn mapped_render_targets(&self) -> Vec<(WlSurface, WindowRect)> {
-        let geometries = self.runtime.block_on(self.backend.window_geometries());
+    /// Return mapped `(WlSurface, WindowRect, Option<owning_output>)` tuples for toplevel rendering
+    /// and hit-testing, translating each toplevel's surface origin by `-xdg_surface.geometry.loc`.
+    pub fn mapped_render_targets(&self) -> Vec<(WlSurface, WindowRect, Option<String>)> {
+        let geometries = self
+            .runtime
+            .block_on(self.backend.window_render_geometries());
         let mut out = Vec::with_capacity(geometries.len());
-        for (id, mut rect, _) in geometries {
+        for (id, output_name, mut rect, _) in geometries {
             if let Some(toplevel) = self.mapped_toplevels.get(&id) {
                 let surface = toplevel.wl_surface().clone();
                 let geom_loc = with_states(&surface, |states| {
@@ -174,21 +176,21 @@ impl SmithayCompState {
                 });
                 rect.x = rect.x.saturating_sub(geom_loc.x);
                 rect.y = rect.y.saturating_sub(geom_loc.y);
-                out.push((surface, rect));
+                out.push((surface, rect, output_name));
             }
         }
         out
     }
 
-    /// Return tracked `(WlSurface, WindowRect)` pairs for active `xdg_popup` surfaces in
-    /// front-to-back order (descendants before parent within each popup tree), accounting for
-    /// `xdg_surface.set_window_geometry` offsets on both parent and popup surfaces.
-    pub fn mapped_popup_render_targets(&self) -> Vec<(WlSurface, WindowRect)> {
+    /// Return tracked `(WlSurface, WindowRect, Option<owning_output>)` tuples for active
+    /// `xdg_popup` surfaces in front-to-back order (descendants before parent within each popup
+    /// tree), accounting for `xdg_surface.set_window_geometry` offsets.
+    pub fn mapped_popup_render_targets(&self) -> Vec<(WlSurface, WindowRect, Option<String>)> {
         let mut out = Vec::new();
         for target_layer in [Layer::Overlay, Layer::Top] {
             self.push_layer_popups(&mut out, target_layer);
         }
-        for (parent_surface, parent_rect) in self.mapped_render_targets() {
+        for (parent_surface, parent_rect, owner_output) in self.mapped_render_targets() {
             let parent_geom_loc = with_states(&parent_surface, |states| {
                 states
                     .cached_state
@@ -216,6 +218,7 @@ impl SmithayCompState {
                         width: geom.size.w.max(1) as u32,
                         height: geom.size.h.max(1) as u32,
                     },
+                    owner_output.clone(),
                 ));
             }
         }
@@ -223,6 +226,30 @@ impl SmithayCompState {
             self.push_layer_popups(&mut out, target_layer);
         }
         out
+    }
+
+    pub(crate) fn point_in_owning_output(
+        &self,
+        location: Point<f64, Logical>,
+        owner_output: Option<&str>,
+    ) -> bool {
+        let Some(name) = owner_output else {
+            return true;
+        };
+        let Some(out) = self.outputs.get(name) else {
+            return false;
+        };
+        let origin = out.current_location();
+        let scale = out.current_scale().fractional_scale().max(0.25);
+        let (phys_w, phys_h) = out
+            .current_mode()
+            .map(|m| (m.size.w.max(1), m.size.h.max(1)))
+            .unwrap_or((1920, 1080));
+        let log_w = (f64::from(phys_w) / scale).round().max(1.0);
+        let log_h = (f64::from(phys_h) / scale).round().max(1.0);
+        let x0 = f64::from(origin.x);
+        let y0 = f64::from(origin.y);
+        location.x >= x0 && location.x < x0 + log_w && location.y >= y0 && location.y < y0 + log_h
     }
 
     /// Synchronize `wl_surface.enter` / `wl_surface.leave` across all mapped toplevels, layer
@@ -244,14 +271,14 @@ impl SmithayCompState {
             })
             .collect();
 
-        for (surface, rect) in self.mapped_render_targets() {
-            sync_surface_tree_outputs(&surface, rect, &output_bounds);
+        for (surface, rect, owner_output) in self.mapped_render_targets() {
+            sync_surface_tree_outputs(&surface, rect, owner_output.as_deref(), &output_bounds);
         }
         for (surface, rect, _) in self.mapped_layer_render_targets() {
-            sync_surface_tree_outputs(&surface, rect, &output_bounds);
+            sync_surface_tree_outputs(&surface, rect, None, &output_bounds);
         }
-        for (surface, rect) in self.mapped_popup_render_targets() {
-            sync_surface_tree_outputs(&surface, rect, &output_bounds);
+        for (surface, rect, owner_output) in self.mapped_popup_render_targets() {
+            sync_surface_tree_outputs(&surface, rect, owner_output.as_deref(), &output_bounds);
         }
         if let CursorImageStatus::Surface(cursor_surface) = &self.cursor_status {
             let cursor_rect = WindowRect {
@@ -260,7 +287,7 @@ impl SmithayCompState {
                 width: 64,
                 height: 64,
             };
-            sync_surface_tree_outputs(cursor_surface, cursor_rect, &output_bounds);
+            sync_surface_tree_outputs(cursor_surface, cursor_rect, None, &output_bounds);
         }
     }
 
@@ -279,7 +306,7 @@ impl SmithayCompState {
         for layer in &self.layer_surfaces {
             leave_surface_tree_output(layer.surface.wl_surface(), output);
         }
-        for (popup, _) in self.mapped_popup_render_targets() {
+        for (popup, _, _) in self.mapped_popup_render_targets() {
             leave_surface_tree_output(&popup, output);
         }
         if let CursorImageStatus::Surface(cursor_surface) = &self.cursor_status {
@@ -287,12 +314,21 @@ impl SmithayCompState {
         }
     }
 
-    fn push_layer_popups(&self, out: &mut Vec<(WlSurface, WindowRect)>, target_layer: Layer) {
+    fn push_layer_popups(
+        &self,
+        out: &mut Vec<(WlSurface, WindowRect, Option<String>)>,
+        target_layer: Layer,
+    ) {
         for layer in self.layer_surfaces.iter().rev() {
             if layer.layer != target_layer {
                 continue;
             }
             let layer_rect = self.layer_surface_rect(layer);
+            let owner_output = layer
+                .output
+                .as_ref()
+                .and_then(Output::from_resource)
+                .map(|o| o.name());
             for (popup, rel_loc) in PopupManager::popups_for_surface(layer.surface.wl_surface()) {
                 let geom = popup.geometry();
                 out.push((
@@ -309,6 +345,7 @@ impl SmithayCompState {
                         width: geom.size.w.max(1) as u32,
                         height: geom.size.h.max(1) as u32,
                     },
+                    owner_output.clone(),
                 ));
             }
         }
@@ -318,6 +355,7 @@ impl SmithayCompState {
 fn sync_surface_tree_outputs(
     surface: &WlSurface,
     rect: WindowRect,
+    owner_output: Option<&str>,
     outputs: &[(&Output, i32, i32, i32, i32)],
 ) {
     with_surface_tree_downward(
@@ -326,6 +364,10 @@ fn sync_surface_tree_outputs(
         |_, _, &()| TraversalAction::DoChildren(()),
         |surf, _, &()| {
             for &(output, ox, oy, ow, oh) in outputs {
+                if owner_output.is_some_and(|owner| owner != output.name()) {
+                    output.leave(surf);
+                    continue;
+                }
                 let local_x = rect.x.saturating_sub(ox);
                 let local_y = rect.y.saturating_sub(oy);
                 if rect_intersects_output(local_x, local_y, rect.width, rect.height, ow, oh) {

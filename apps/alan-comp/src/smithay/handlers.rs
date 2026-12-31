@@ -191,7 +191,7 @@ impl XdgShellHandler for SmithayCompState {
 impl XdgDecorationHandler for SmithayCompState {
     fn new_decoration(&mut self, toplevel: ToplevelSurface) {
         toplevel.with_pending_state(|st| {
-            st.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+            st.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ClientSide);
         });
         toplevel.send_configure();
     }
@@ -202,14 +202,14 @@ impl XdgDecorationHandler for SmithayCompState {
         _mode: zxdg_toplevel_decoration_v1::Mode,
     ) {
         toplevel.with_pending_state(|st| {
-            st.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+            st.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ClientSide);
         });
         toplevel.send_configure();
     }
 
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
         toplevel.with_pending_state(|st| {
-            st.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+            st.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ClientSide);
         });
         toplevel.send_configure();
     }

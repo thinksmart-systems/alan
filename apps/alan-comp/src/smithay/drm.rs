@@ -584,7 +584,13 @@ fn render_drm_outputs(gpu: &mut DrmGpuRuntime, state: &SmithayCompState) {
             out_logical_h,
             scale,
         );
-        for (popup_surface, rect) in &popups {
+        for (popup_surface, rect, owner_output) in &popups {
+            if owner_output
+                .as_deref()
+                .is_some_and(|owner| owner != active.output_name)
+            {
+                continue;
+            }
             append_drm_surface_if_visible(
                 &mut elements,
                 &mut gpu.renderer,
@@ -614,7 +620,13 @@ fn render_drm_outputs(gpu: &mut DrmGpuRuntime, state: &SmithayCompState) {
                 }
             }
         }
-        for (surface, rect) in &targets {
+        for (surface, rect, owner_output) in &targets {
+            if owner_output
+                .as_deref()
+                .is_some_and(|owner| owner != active.output_name)
+            {
+                continue;
+            }
             append_drm_surface_if_visible(
                 &mut elements,
                 &mut gpu.renderer,
