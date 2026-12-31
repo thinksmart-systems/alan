@@ -80,7 +80,7 @@ Imagine pointing to two jobs in the Monitor and saying “I want this one
 first.” You can inspect the rule, try a change on those jobs and keep it
 for tomorrow. If the rule cannot express what you mean, you can use Alan
 to extend it. The version you build can then help you improve the next one.
-The [roadmap](openspec/changes/qualify-alan-self-hosting/roadmap.md)
+The [roadmap](openspec/changes/archive/2026-12-31-qualify-alan-self-hosting/roadmap.md)
 sets out how we intend to prove that works.
 
 That requires being able to **change models and keep your work**. Start

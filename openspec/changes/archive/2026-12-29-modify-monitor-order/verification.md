@@ -1,7 +1,7 @@
 # Modify · Local Monitor order
 
 [ADR-0077](../../../../docs/adr/0077-self-hosting-personal-computing.md)
-and the [roadmap](../../qualify-alan-self-hosting/roadmap.md) call for a
+and the [roadmap](../2026-12-31-qualify-alan-self-hosting/roadmap.md) call for a
 change that can be tried, checked and undone where the work is visible.
 
 ## What to try
@@ -59,4 +59,4 @@ Tests reopened the saved file, rejected stale writers and incompatible
 data, restored the prior binding and exercised missing census coverage.
 No manual visual sign-off, physical scroll measurement, OS process relaunch,
 live model, arbitrary rule language or global point-and-ask support is claimed.
-See the [next experiment](../../qualify-alan-self-hosting/design.md#let-me-point-before-i-know-the-question).
+See the [next experiment](../2026-12-31-qualify-alan-self-hosting/design.md#let-me-point-before-i-know-the-question).

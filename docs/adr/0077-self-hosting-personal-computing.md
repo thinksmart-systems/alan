@@ -3,7 +3,7 @@
 Accepted direction, 2026-12-28. This sets the product North Star and extends
 [ADR-0068](0068-personal-computing-and-composable-intelligence.md#delivery-map).
 Its delivery order and the current OpenSpec contracts remain in force.
-The [roadmap](../../openspec/changes/qualify-alan-self-hosting/roadmap.md)
+The [roadmap](../../openspec/changes/archive/2026-12-31-qualify-alan-self-hosting/roadmap.md)
 describes the evidence still needed.
 
 ## North Star
@@ -284,7 +284,7 @@ A small change should be possible where its need first appears. A deep change
 should be possible entirely through Alan's own development workflow. A broken
 change should leave the user able to work and investigate the failure.
 
-The [first experiment and handover design](../../openspec/changes/qualify-alan-self-hosting/design.md)
+The [first experiment and handover design](../../openspec/changes/archive/2026-12-31-qualify-alan-self-hosting/design.md)
 make each claim falsifiable. A demo, a successful build and even one reviewed
 self-edit each leave the most important question open. Can the resulting
 Alan make and verify the next improvement?

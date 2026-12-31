@@ -88,7 +88,7 @@ keeps that path separate from evaluating Alan as the primary Agent.
 ## Delivery map
 
 [ADR-0077](0077-self-hosting-personal-computing.md) sets the longer-term
-North Star. Its [roadmap](../../openspec/changes/qualify-alan-self-hosting/roadmap.md)
+North Star. Its [roadmap](../../openspec/changes/archive/2026-12-31-qualify-alan-self-hosting/roadmap.md)
 tracks how using Alan can lead to developing Alan. The readiness gates
 and deferred work below still govern sequencing.
 

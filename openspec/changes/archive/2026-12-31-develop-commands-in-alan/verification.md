@@ -1,6 +1,6 @@
 # Checks on Alan-authored commands
 
-This change tracks product behavior. The [self-hosting qualification](../qualify-alan-self-hosting/roadmap.md#order-of-work)
+This change tracks product behavior. The [self-hosting qualification](../2026-12-31-qualify-alan-self-hosting/roadmap.md#order-of-work)
 also requires running two generations, recovery and independent review.
 A local check here cannot establish that claim.
 

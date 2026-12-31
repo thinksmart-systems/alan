@@ -22,5 +22,5 @@ A command author also needs the fields available at the actual use site.
 
 The shared evaluator, authoring tools and consuming clients. Keep all
 previous revisions readable. No new syntax, runtime, installation rights
-or automatic adoption. The [qualification plan](../qualify-alan-self-hosting/roadmap.md#five-problems-to-give-alan)
+or automatic adoption. The [qualification plan](../2026-12-31-qualify-alan-self-hosting/roadmap.md#five-problems-to-give-alan)
 owns the separate claim about who produced the changes.

@@ -7,7 +7,7 @@ successor and recover if the change breaks the development tools?
 
 ## What Changes
 
-- Track the [North Star](../../../docs/adr/0077-self-hosting-personal-computing.md)
+- Track the [North Star](../../../../docs/adr/0077-self-hosting-personal-computing.md)
   through [six observable milestones](roadmap.md).
 - Propose evidence for a self-hosting claim beyond supervised development.
   Use a bounded [Monitor experiment and candidate rehearsal](design.md).
@@ -20,6 +20,6 @@ successor and recover if the change breaks the development tools?
 
 ## Impact
 
-Planning only. No runtime, store, API, release or qualification status changes.
-Each implementation needs a scoped change in the owning capability. No existing
-change is superseded, resumed or authorized by this proposal.
+The command changes shipped separately. This change records the
+qualification criteria and [tested scope](verification.md). The replay
+harness runs on disposable data and grants no activation rights.
