@@ -224,6 +224,45 @@ async fn desktop_fileserver_package_and_unix_nsh_agent_bridge_over_framed_ap() {
         "target_ref": "alan.composer.submit"
     }))
     .unwrap();
+    // A visible macOS authentication sheet preempts the renderer guard. Verify
+    // the real renderer independently, then correlate any earlier denial with
+    // the system surface actually visible before the write.
+    #[cfg(target_os = "macos")]
+    let auth_denials = {
+        use alan_service_manager::desktopfs::{OverlayState, default_platform};
+        let platform = default_platform();
+        let error = platform
+            .sync_overlay(&OverlayState {
+                visible: true,
+                ..Default::default()
+            })
+            .await
+            .expect_err("standalone desktop must not render a presence overlay");
+        assert_eq!(error.code, ErrorCode::NoAccess);
+        assert!(error.message.contains("overlay"));
+        platform
+            .list_windows()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|w| {
+                w.visible
+                    && matches!(
+                        w.app_id.to_ascii_lowercase().as_str(),
+                        "com.apple.coreservices.uiagent"
+                            | "com.apple.securityagent"
+                            | "com.apple.localauthenticationuiagent"
+                            | "com.apple.coreauthentication"
+                    )
+            })
+            .map(|w| {
+                format!(
+                    "actuation blocked while elevated OS auth prompt `{}` is visible",
+                    w.app_id
+                )
+            })
+            .collect::<Vec<_>>()
+    };
     let act_err = live_shell
         .write("/mnt/desktop/apps/alan-gui/act", &act_body)
         .await
@@ -240,9 +279,14 @@ async fn desktop_fileserver_package_and_unix_nsh_agent_bridge_over_framed_ap() {
     )
     .unwrap();
     assert_eq!(live_receipt.outcome, DesktopActionOutcome::Denied);
+    #[cfg(target_os = "macos")]
+    let auth_blocked =
+        act_err == ErrorCode::NoAccess && auth_denials.contains(&live_receipt.message);
+    #[cfg(not(target_os = "macos"))]
+    let auth_blocked = false;
     assert!(
-        live_receipt.message.contains("overlay"),
-        "expected missing overlay renderer explanation: {}",
+        auth_blocked || live_receipt.message.contains("overlay"),
+        "unexpected reason for denying headless actuation: {}",
         live_receipt.message
     );
     let post_act_status: DesktopStatusSnapshot =

@@ -128,3 +128,9 @@ nor grants access. Keep worker writes disabled until qualified separately.
 The owner reconciles original evidence and returns the result or the
 unresolved decision to Root. Remove only clean, inactive owned outputs after
 verified integration. Preserve dirty work and unknown outcomes.
+
+### Recover before routing
+
+A GUI restart can lose a local association while its owner remains live. Use the Host's bounded dispatch record, current grant and directory identity. Scope lookup by boot and active submission. Keep the goal out of the lookup table.
+
+A Host restart ends that conversation's live requests. A Process number may be reused. Resolve an interrupted single-field text form against its scoped recording and current binding. A continuation takes a fresh user message, fresh mount review and the selected source recording. Never replay the goal, an old response or a permission. If evidence is missing, use history for inspection. Do not infer permission from a bookmark.

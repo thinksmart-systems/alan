@@ -19,6 +19,7 @@ mod engine;
 pub mod executable_arena;
 mod guardian;
 mod interaction_tools;
+pub use interaction_tools::parse_structured_user_input_request;
 mod launch_config;
 mod loop_guard;
 pub mod mcp;
