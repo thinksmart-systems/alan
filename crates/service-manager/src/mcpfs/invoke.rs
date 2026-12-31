@@ -3,6 +3,7 @@
 //! reserve immediately before remote I/O.
 use super::journal::Journal;
 use alan_agent_engine::runtime::mcp::{McpClient, McpEffect, McpInbox, canonical_mcp_tool_name};
+use alan_agent_engine::tools::McpProposalError;
 use alan_agent_engine::{Submission, tools::ToolCapability};
 use alan_ap::ErrorCode;
 use anyhow::{Context, Result, ensure};
@@ -244,6 +245,59 @@ impl Port {
         let slot = self.owner.0.lock().unwrap_or_else(|e| e.into_inner());
         slot.as_ref().map(Arc::downgrade).ok_or(ErrorCode::NoAccess)
     }
+
+    pub(super) fn owner_arc(&self) -> Option<Arc<Owner>> {
+        self.owner
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Prepare a single-use `mcp2fs` [`Operation`] for a `codemode` `mcp_call` proposal.
+    ///
+    /// Always mints a fresh Host-owned `Uuid::new_v4()` `effect_id` and validates exact
+    /// tool existence, `schema_revision`, and JSON-schema arguments before staging or
+    /// reserving any effect.
+    pub(super) async fn prepare_effect(
+        self: &Arc<Self>,
+        owner: Arc<Owner>,
+        session: &Arc<super::Session>,
+        journal: Journal,
+        tool: &str,
+        schema_revision: &str,
+        mut arguments: Value,
+    ) -> Result<Box<dyn McpEffect>, McpProposalError> {
+        arguments.sort_all_objects();
+        let call = Call {
+            version: 1,
+            effect_id: Uuid::new_v4(),
+            tool: tool.to_string(),
+            schema_revision: schema_revision.to_string(),
+            arguments,
+        };
+        call.validate()
+            .map_err(|err| McpProposalError::ValidationFailed {
+                server: self.server.clone(),
+                tool: tool.to_string(),
+                detail: err.to_string(),
+            })?;
+        let mut op = Operation {
+            owner: Arc::downgrade(&owner),
+            port: Arc::downgrade(self),
+            server: self.server.clone(),
+            capability: self.capability,
+            call: Arc::new(call),
+            client: session.client.clone(),
+            session: Arc::downgrade(session),
+            journal,
+            status: None,
+        };
+        op.check_classified().await?;
+        op.status = Some("not_dispatched");
+        Ok(Box::new(op))
+    }
+
     pub fn submit(
         self: &Arc<Self>,
         pinned: Weak<Owner>,
@@ -324,22 +378,100 @@ impl Operation {
         Ok((port, owner))
     }
 
-    async fn check(&self) -> Result<()> {
-        let (port, _) = self.current().await?;
-        let expected = canonical_mcp_tool_name(&self.server, &self.call.tool)?;
-        let tools = tokio::time::timeout(port.timeout, self.client.list_tools()).await??;
+    async fn check_classified(&self) -> Result<(), McpProposalError> {
+        let (port, _) =
+            self.current()
+                .await
+                .map_err(|err| McpProposalError::ServerUnavailable {
+                    server: self.server.clone(),
+                    detail: err.to_string(),
+                })?;
+        let expected = canonical_mcp_tool_name(&self.server, &self.call.tool).map_err(|err| {
+            McpProposalError::ValidationFailed {
+                server: self.server.clone(),
+                tool: self.call.tool.clone(),
+                detail: err.to_string(),
+            }
+        })?;
+        let tools = tokio::time::timeout(port.timeout, self.client.list_tools())
+            .await
+            .map_err(|_| McpProposalError::Internal {
+                server: self.server.clone(),
+                tool: self.call.tool.clone(),
+                detail: "MCP tools/list timed out".to_string(),
+            })?
+            .map_err(|err| McpProposalError::Internal {
+                server: self.server.clone(),
+                tool: self.call.tool.clone(),
+                detail: err.to_string(),
+            })?;
         let mut matching = tools.into_iter().filter(|tool| {
             canonical_mcp_tool_name(&self.server, &tool.name).is_ok_and(|name| name == expected)
         });
-        let tool = matching.next().context("MCP tool unavailable")?;
-        ensure!(matching.next().is_none(), "ambiguous MCP policy identity");
+        let tool = matching
+            .next()
+            .ok_or_else(|| McpProposalError::ValidationFailed {
+                server: self.server.clone(),
+                tool: self.call.tool.clone(),
+                detail: "MCP tool unavailable".to_string(),
+            })?;
+        if matching.next().is_some() {
+            return Err(McpProposalError::ValidationFailed {
+                server: self.server.clone(),
+                tool: self.call.tool.clone(),
+                detail: "ambiguous MCP policy identity".to_string(),
+            });
+        }
+        if tool.name != self.call.tool {
+            return Err(McpProposalError::ValidationFailed {
+                server: self.server.clone(),
+                tool: self.call.tool.clone(),
+                detail: "MCP tool name mismatch".to_string(),
+            });
+        }
+        let actual_revision = tool
+            .schema_revision()
+            .map_err(|err| McpProposalError::Internal {
+                server: self.server.clone(),
+                tool: self.call.tool.clone(),
+                detail: err.to_string(),
+            })?;
+        if actual_revision != self.call.schema_revision {
+            return Err(McpProposalError::SchemaDrift {
+                server: self.server.clone(),
+                tool: self.call.tool.clone(),
+                detail: format!(
+                    "MCP tool schema_revision drifted (live `{actual_revision}`, proposed `{}`)",
+                    self.call.schema_revision
+                ),
+            });
+        }
         let call = self.call.clone();
         tokio::task::spawn_blocking(move || {
             tool.validate_invocation(&call.tool, &call.schema_revision, &call.arguments)
         })
-        .await??;
-        self.current().await?;
+        .await
+        .map_err(|err| McpProposalError::Internal {
+            server: self.server.clone(),
+            tool: self.call.tool.clone(),
+            detail: err.to_string(),
+        })?
+        .map_err(|err| McpProposalError::ValidationFailed {
+            server: self.server.clone(),
+            tool: self.call.tool.clone(),
+            detail: err.to_string(),
+        })?;
+        self.current()
+            .await
+            .map_err(|err| McpProposalError::ServerUnavailable {
+                server: self.server.clone(),
+                detail: err.to_string(),
+            })?;
         Ok(())
+    }
+
+    async fn check(&self) -> Result<()> {
+        self.check_classified().await.map_err(anyhow::Error::from)
     }
 }
 

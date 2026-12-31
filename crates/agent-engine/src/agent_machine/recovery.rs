@@ -411,6 +411,8 @@ impl AgentMachine {
             recovered_budget.as_ref(),
         )?;
         machine.pending_delegated_resumes = super::pending_resume::recover(&event_records)?;
+        machine.pending_tool_replay_wait =
+            super::pending_tool_replay::recover(&event_records, path.parent())?;
         machine.task_budget_wait =
             super::task_budget::waiting::recover(&event_records, recovered_budget.as_ref())?;
         if let Some(work) = machine.owner_work.clone()

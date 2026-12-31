@@ -35,13 +35,14 @@ impl Discovery {
         snapshot: watch::Receiver<Option<Arc<Tree>>>,
         clients: watch::Receiver<Option<Arc<Session>>>,
         port: Option<Arc<Port>>,
+        journal: Journal,
     ) -> Self {
         Self {
             snapshot,
             handles: Default::default(),
             clients,
             port,
-            journal: Journal::default(),
+            journal,
         }
     }
 
@@ -267,6 +268,7 @@ mod tests {
             watch::channel(Some(Arc::new(tree))).1,
             watch::channel(None).1,
             None,
+            Journal::default(),
         )
     }
 

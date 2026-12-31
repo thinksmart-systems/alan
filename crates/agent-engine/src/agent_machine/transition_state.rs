@@ -311,6 +311,7 @@ impl AgentMachine {
         }
         self.transition_state.pending.clear();
         self.transition_state.pending_tool_replay_batches.clear();
+        self.clear_pending_tool_replay_wait(None, "turn_reset");
         self.transition_state.pending_order.clear();
         self.transition_state.turn_activity = TurnActivityState::Idle;
         self.transition_state
@@ -856,6 +857,7 @@ impl AgentMachine {
         &mut self,
         checkpoint_id: &str,
     ) -> Option<PendingToolReplayBatch> {
+        self.clear_pending_tool_replay_wait(Some(checkpoint_id), "batch_taken");
         self.transition_state
             .pending_tool_replay_batches
             .remove(checkpoint_id)

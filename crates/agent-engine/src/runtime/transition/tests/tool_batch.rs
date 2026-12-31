@@ -19,3 +19,5 @@ include!("tool_batch/explicit_command.inc.rs");
 include!("tool_batch/read_only_metadata.inc.rs");
 include!("tool_batch/guard_output.inc.rs");
 include!("tool_batch/mcp_file.inc.rs");
+include!("tool_batch/codemode_proposals.inc.rs");
+include!("tool_batch/codemode_proposals_cancel_redact.inc.rs");

@@ -14,6 +14,7 @@ pub(crate) struct ToolExecutionRuntime<'a> {
     pub(super) tool_execution: NamespaceToolExecution,
     pub(super) process_path: String,
     pub(super) async_workstreams: Option<AsyncWorkstreamRegistry>,
+    pub(super) codemode_proposals_out: Option<&'a mut Vec<serde_json::Value>>,
 }
 
 impl<'a> ToolExecutionRuntime<'a> {
@@ -31,6 +32,7 @@ impl<'a> ToolExecutionRuntime<'a> {
             tool_execution,
             process_path,
             async_workstreams: None,
+            codemode_proposals_out: None,
         }
     }
 
@@ -39,6 +41,14 @@ impl<'a> ToolExecutionRuntime<'a> {
         async_workstreams: AsyncWorkstreamRegistry,
     ) -> Self {
         self.async_workstreams = Some(async_workstreams);
+        self
+    }
+
+    pub(crate) fn with_codemode_proposals_out(
+        mut self,
+        out: &'a mut Vec<serde_json::Value>,
+    ) -> Self {
+        self.codemode_proposals_out = Some(out);
         self
     }
 }

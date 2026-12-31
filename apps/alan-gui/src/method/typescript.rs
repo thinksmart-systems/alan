@@ -72,13 +72,18 @@ interface AlanNs {
   glob(query: string, options?: AlanGlob): Promise<string[]>;
   grep(query: string, options?: AlanGrep): Promise<AlanMatch[]>;
 }
+interface AlanProposalReceipt { accepted: boolean; index: number; kind: string; }
 interface AlanConsole {
   log(...args: any[]): void;
   warn(...args: any[]): void;
   error(...args: any[]): void;
   info(...args: any[]): void;
 }
-declare const alan: { ns: AlanNs; log: (...args: any[]) => void };
+declare const alan: {
+  ns: AlanNs;
+  log: (...args: any[]) => void;
+  propose: (action: Record<string, any>) => Promise<AlanProposalReceipt>;
+};
 declare const console: AlanConsole;
 "#;
 
@@ -280,5 +285,18 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.line, 2);
         assert!(!err.to_string().contains("private"));
+    }
+
+    #[test]
+    fn compiles_alan_propose_in_async_body_and_rejects_non_object_argument() {
+        let code = compile_script(
+            ScriptInput::AsyncBody,
+            r#"const ack = await alan.propose({ kind: "write_file", path: "a.txt", content: "ok" }); return ack.accepted;"#,
+        )
+        .unwrap();
+        assert!(code.contains("alan.propose"));
+
+        let err = compile_script(ScriptInput::AsyncBody, "await alan.propose(42);").unwrap_err();
+        assert_eq!(err.code, "NSHS2001");
     }
 }

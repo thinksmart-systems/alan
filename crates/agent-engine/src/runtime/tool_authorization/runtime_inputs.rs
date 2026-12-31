@@ -19,6 +19,7 @@ pub(crate) struct ToolAuthorizationRuntime<'a> {
     pub(crate) guardian_config: GuardianConfig,
     pub(crate) authority: Option<NamespaceToolAuthorization>,
     pub(crate) tool_policy_hook: Option<std::sync::Arc<dyn crate::runtime::ToolPolicyHook>>,
+    pub(crate) projection_adapter: Option<std::sync::Arc<dyn crate::tools::ToolExecutionAdapter>>,
 }
 
 impl<'a> ToolAuthorizationRuntime<'a> {
@@ -43,6 +44,7 @@ impl<'a> ToolAuthorizationRuntime<'a> {
             guardian_config: GuardianConfig::default(),
             authority: None,
             tool_policy_hook: None,
+            projection_adapter: None,
         }
     }
 
@@ -79,6 +81,14 @@ impl<'a> ToolAuthorizationRuntime<'a> {
         hook: Option<std::sync::Arc<dyn crate::runtime::ToolPolicyHook>>,
     ) -> Self {
         self.tool_policy_hook = hook;
+        self
+    }
+
+    pub(crate) fn with_projection_adapter(
+        mut self,
+        adapter: Option<std::sync::Arc<dyn crate::tools::ToolExecutionAdapter>>,
+    ) -> Self {
+        self.projection_adapter = adapter;
         self
     }
 }
