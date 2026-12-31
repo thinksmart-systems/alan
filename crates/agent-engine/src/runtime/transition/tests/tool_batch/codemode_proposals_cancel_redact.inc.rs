@@ -814,3 +814,129 @@ async fn declined_budget_wait_records_synthetic_requests_for_unstamped_codemode_
         }
     }
 }
+
+#[tokio::test]
+async fn budget_expiry_during_codemode_finalization_retains_collected_proposals() {
+    let cm_calls = Arc::new(AtomicUsize::new(0));
+    let write_calls = Arc::new(AtomicUsize::new(0));
+    let executed_paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut tools = ToolRegistry::new();
+    tools.register(StubCodemodeTool {
+        calls: Arc::clone(&cm_calls),
+        observed_paths: Vec::new(),
+        response: json!({
+            "success": true,
+            "value": "ok",
+            "logs": [],
+            "proposals": [
+                {"kind": "write_file", "path": "/mnt/project/after_budget_finalize.txt", "content": "kept"}
+            ],
+            "dispatched": false
+        }),
+    });
+    tools.register(RecordingFileTool {
+        name: "write_file",
+        calls: Arc::clone(&write_calls),
+        executed_paths: Arc::clone(&executed_paths),
+    });
+
+    let mut machine = AgentMachine::new();
+    machine.add_user_message("budget expires during codemode completion emit");
+    let limits = crate::TaskBudgetLimits {
+        execution_seconds: Some(std::num::NonZeroU64::MIN),
+        ..Default::default()
+    };
+    machine.task_budget = Some(
+        crate::agent_machine::task_budget::TaskBudget::start("task-finalize".into(), limits, None)
+            .await
+            .unwrap(),
+    );
+    let cm_call = NormalizedToolCall {
+        id: "cm-finalize-budget".into(),
+        name: "codemode".into(),
+        arguments: json!({"code": "return 1;", "dispatch_proposals": true}),
+    };
+    machine.add_assistant_message_with_tool_calls_and_reasoning(
+        "",
+        vec![crate::tape::ToolRequest {
+            id: cm_call.id.clone(),
+            name: cm_call.name.clone(),
+            arguments: cm_call.arguments.clone(),
+        }],
+        None,
+        None,
+        &[],
+    );
+    let mut state = create_codemode_proposal_state(machine, tools, None, None, "/agent/1").await;
+    let cancel = CancellationToken::new();
+    let writer = state.agent_files().begin_tape_generation().await.unwrap();
+    // Delay inside the `ToolCallCompleted` emit callback so the 1s task deadline expires
+    // AFTER `codemode` finishes and populates `call_proposals` (with `dispatched: true`),
+    // causing `TaskBudget::run` to return `Err(Exhausted)` once `execute_allowed_tool_call` ends.
+    let outcome = orchestrate_tool_batch_internal(
+        &mut ToolLoopGuard::new(None, 5),
+        &mut state,
+        std::slice::from_ref(&cm_call),
+        ToolOrchestratorInputs {
+            explicit_command: false,
+            cancel: &cancel,
+            steering_broker: None,
+        },
+        (None, None),
+        &writer,
+        &mut |event| async move {
+            if matches!(
+                event,
+                Event::ToolCallCompleted {
+                    name: Some(ref name),
+                    ..
+                } if name == "codemode"
+            ) {
+                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            }
+        },
+    )
+    .await
+    .unwrap();
+    writer.finish().await.unwrap();
+
+    assert_eq!(outcome, ToolBatchOrchestratorOutcome::PauseTurn);
+    assert_eq!(cm_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(write_calls.load(Ordering::SeqCst), 0);
+    let cm_payload = state
+        .machine
+        .tool_payload_by_call_id("cm-finalize-budget")
+        .expect("codemode result must be on Tape");
+    assert_eq!(cm_payload["dispatched"], true);
+
+    let request_id = state
+        .machine
+        .pending_request_ids()
+        .into_iter()
+        .next()
+        .expect("task budget confirmation must be pending");
+    handle_submission_with_cancel(
+        &mut state,
+        Submission::new(Op::Resume {
+            request_id,
+            content: vec![alan_agent_protocol::ContentPart::structured(
+                json!({"choice": "approve"}),
+            )],
+        }),
+        &mut |_| async {},
+        &cancel,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        cm_calls.load(Ordering::SeqCst),
+        1,
+        "codemode must not rerun"
+    );
+    assert_eq!(
+        *executed_paths.lock().unwrap(),
+        vec!["/mnt/project/after_budget_finalize.txt"],
+        "collected proposal must execute after approving the budget extension"
+    );
+}

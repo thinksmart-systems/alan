@@ -815,6 +815,12 @@ where
             emit,
         ))
         .await;
+        if !call_proposals.is_empty() {
+            let (staged, rejected) =
+                codemode_proposals::stage_proposals(state, &tool_call.id, &call_proposals).await?;
+            calls.extend(staged);
+            deferred_rejected.extend(rejected);
+        }
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -859,6 +865,13 @@ where
                         }
                         return Ok(outcome);
                     }
+                    if state
+                        .machine
+                        .tool_payload_by_call_id(&tool_call.id)
+                        .is_some()
+                    {
+                        idx += 1;
+                    }
                     continue;
                 }
                 codemode_proposals::cleanup_unsettled_batch_calls(
@@ -873,13 +886,6 @@ where
             ToolOrchestratorOutcome::ContinueToolBatch {
                 refresh_context: call_refresh,
             } => {
-                if !call_proposals.is_empty() {
-                    let (staged, rejected) =
-                        codemode_proposals::stage_proposals(state, &tool_call.id, &call_proposals)
-                            .await?;
-                    calls.extend(staged);
-                    deferred_rejected.extend(rejected);
-                }
                 refresh_context |= call_refresh;
                 idx += 1;
                 if codemode_proposals::handle_batch_steering(
