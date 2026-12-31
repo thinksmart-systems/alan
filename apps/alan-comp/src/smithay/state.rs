@@ -908,7 +908,6 @@ impl SmithayCompState {
                 } else {
                     self.apply_focus_window(&window_id);
                 }
-                self.last_win_gen = self.runtime.block_on(self.backend.win_generation());
             }
             Err(code) => {
                 tracing::warn!(window_id, %code, "failed to register Wayland toplevel in AlanCompBackend");
