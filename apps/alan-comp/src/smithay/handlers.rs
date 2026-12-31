@@ -182,14 +182,17 @@ impl WlrLayerShellHandler for SmithayCompState {
     fn new_layer_surface(
         &mut self,
         surface: LayerSurface,
-        _output: Option<WlOutput>,
+        output: Option<WlOutput>,
         layer: Layer,
         namespace: String,
     ) {
         tracing::debug!(namespace, ?layer, "registered wlr-layer-shell surface");
         surface.send_configure();
-        self.layer_surfaces
-            .push(TrackedLayerSurface { surface, layer });
+        self.layer_surfaces.push(TrackedLayerSurface {
+            surface,
+            layer,
+            output,
+        });
     }
 
     fn new_popup(&mut self, _parent: LayerSurface, popup: PopupSurface) {
@@ -220,7 +223,9 @@ impl SeatHandler for SmithayCompState {
         set_data_device_focus(&self.display_handle, seat, client);
     }
 
-    fn cursor_image(&mut self, _seat: &Seat<Self>, _image: CursorImageStatus) {}
+    fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        self.cursor_status = image;
+    }
 }
 
 impl SelectionHandler for SmithayCompState {

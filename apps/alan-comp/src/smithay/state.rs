@@ -16,12 +16,13 @@ use std::time::Instant;
 
 use alan_sysfs::{PrivacyShieldMode, SysCompositorBackend, WinControlCommand, WindowRect};
 use smithay::backend::input::{
-    Axis, AxisSource, ButtonState, Event, InputBackend, KeyState, PointerAxisEvent,
+    Axis, AxisSource, ButtonState, InputBackend, KeyState, PointerAxisEvent,
 };
-use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
 use smithay::desktop::PopupManager;
-use smithay::input::keyboard::{FilterResult, Keycode, Keysym, ModifiersState, XkbConfig, keysyms};
-use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent, RelativeMotionEvent};
+use smithay::input::keyboard::{FilterResult, Keycode, XkbConfig};
+use smithay::input::pointer::{
+    AxisFrame, ButtonEvent, CursorImageStatus, MotionEvent, RelativeMotionEvent,
+};
 use smithay::input::{Seat, SeatState};
 use smithay::output::{Mode as OutputMode, Output, PhysicalProperties, Scale, Subpixel};
 use smithay::reexports::calloop::LoopHandle;
@@ -29,13 +30,11 @@ use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::backend::{
     ClientData, ClientId, DisconnectReason, ObjectId,
 };
+use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{DisplayHandle, Resource};
 use smithay::utils::{Logical, Point, SERIAL_COUNTER, Size, Transform};
-use smithay::wayland::compositor::{
-    CompositorClientState, CompositorState, SurfaceAttributes, TraversalAction, with_states,
-    with_surface_tree_downward,
-};
+use smithay::wayland::compositor::{CompositorClientState, CompositorState, with_states};
 use smithay::wayland::dmabuf::{DmabufGlobal, DmabufState};
 use smithay::wayland::idle_notify::IdleNotifierState;
 use smithay::wayland::output::OutputManagerState;
@@ -44,17 +43,21 @@ use smithay::wayland::selection::data_device::{
 };
 use smithay::wayland::selection::ext_data_control::DataControlState;
 use smithay::wayland::shell::wlr_layer::{
-    Layer, LayerSurface, LayerSurfaceCachedState, WlrLayerShellState,
+    Anchor, Layer, LayerSurface, LayerSurfaceCachedState, WlrLayerShellState,
 };
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
-use smithay::wayland::shell::xdg::{ToplevelSurface, XdgShellState, XdgToplevelSurfaceData};
+use smithay::wayland::shell::xdg::{ToplevelSurface, XdgShellState};
 use smithay::wayland::shm::ShmState;
 use smithay::wayland::text_input::TextInputManagerState;
 use tokio::runtime::Handle;
 
 use crate::command::{CompositorCommand, CompositorCommandReceiver};
-use crate::config::{InputConfig, KeyCombo, KeyModifiers, lookup_builtin_keybinding};
+use crate::config::{InputConfig, lookup_builtin_keybinding};
 use crate::layout::{OutputConfig, WindowInput};
+use crate::smithay::helpers::{
+    hit_test_surface_tree, key_combo_from_smithay, read_toplevel_identity, resolve_layer_axis,
+    root_surface_of, send_frames_surface_tree, surface_has_buffer, vt_switch_target,
+};
 use crate::state::AlanCompBackend;
 
 /// Per-client Wayland state attached when inserting an accepted Unix stream.
@@ -74,13 +77,15 @@ impl ClientData for ClientState {
     }
 }
 
-/// Tracked `wlr-layer-shell-v1` surface paired with its assigned compositor [`Layer`].
+/// Tracked `wlr-layer-shell-v1` surface paired with its assigned compositor [`Layer`] and output.
 #[derive(Debug, Clone)]
 pub struct TrackedLayerSurface {
     /// Underlying Smithay layer surface handle.
     pub surface: LayerSurface,
     /// Protocol layer (`Background`, `Bottom`, `Top`, `Overlay`).
     pub layer: Layer,
+    /// Optional target `wl_output` requested by the client (`None` defaults to primary output).
+    pub output: Option<WlOutput>,
 }
 
 /// Core Smithay Wayland protocol state bridging live Wayland clients and [`AlanCompBackend`].
@@ -143,6 +148,8 @@ pub struct SmithayCompState {
     next_window_serial: u64,
     /// Current pointer location in logical coordinates.
     pub pointer_location: Point<f64, Logical>,
+    /// Current pointer cursor image posture requested by clients.
+    pub cursor_status: CursorImageStatus,
     /// Server-side clipboard UTF-8 text set via `/mnt/sys/clipboard/ctl`.
     clipboard_text: Option<String>,
     /// Pending VT switch target requested by `Ctrl+Alt+F1..F12` (consumed by DRM backend).
@@ -211,6 +218,7 @@ impl SmithayCompState {
             last_win_gen: 0,
             next_window_serial: 1,
             pointer_location: (0.0, 0.0).into(),
+            cursor_status: CursorImageStatus::default_named(),
             clipboard_text: None,
             pending_vt_switch: None,
         }
@@ -681,7 +689,7 @@ impl SmithayCompState {
             }
         }
         for layer in &self.layer_surfaces {
-            let layer_rect = self.layer_surface_rect(&layer.surface);
+            let layer_rect = self.layer_surface_rect(layer);
             for (popup, rel_loc) in PopupManager::popups_for_surface(layer.surface.wl_surface()) {
                 let geom = popup.geometry();
                 out.push((
@@ -706,62 +714,79 @@ impl SmithayCompState {
             .map(|entry| {
                 (
                     entry.surface.wl_surface().clone(),
-                    self.layer_surface_rect(&entry.surface),
+                    self.layer_surface_rect(entry),
                     entry.layer,
                 )
             })
             .collect()
     }
 
-    fn layer_surface_rect(&self, layer: &LayerSurface) -> WindowRect {
-        let cached = with_states(layer.wl_surface(), |states| {
+    fn layer_surface_rect(&self, entry: &TrackedLayerSurface) -> WindowRect {
+        let cached = with_states(entry.surface.wl_surface(), |states| {
             *states
                 .cached_state
                 .get::<LayerSurfaceCachedState>()
                 .current()
         });
-        let configured = layer.current_state().size;
-        let (fallback_w, fallback_h) = self
-            .outputs
-            .values()
-            .next()
-            .and_then(|out| out.current_mode())
-            .map(|m| (m.size.w.max(1) as u32, m.size.h.max(1) as u32))
-            .unwrap_or((1920, 1080));
-        let width = if cached.size.w > 0 {
-            cached.size.w as u32
-        } else if let Some(sz) = configured
-            && sz.w > 0
-        {
-            sz.w as u32
-        } else {
-            fallback_w
+        let configured = entry.surface.current_state().size;
+        let output = entry
+            .output
+            .as_ref()
+            .and_then(Output::from_resource)
+            .or_else(|| self.outputs.values().next().cloned());
+
+        let (out_x, out_y, out_w, out_h) = match output {
+            Some(out) => {
+                let loc = out.current_location();
+                let scale = out.current_scale().fractional_scale().max(0.25);
+                let (phys_w, phys_h) = out
+                    .current_mode()
+                    .map(|m| (m.size.w.max(1), m.size.h.max(1)))
+                    .unwrap_or((1920, 1080));
+                let log_w = (f64::from(phys_w) / scale).round().max(1.0) as i32;
+                let log_h = (f64::from(phys_h) / scale).round().max(1.0) as i32;
+                (loc.x, loc.y, log_w, log_h)
+            }
+            None => (0, 0, 1920, 1080),
         };
-        let height = if cached.size.h > 0 {
-            cached.size.h as u32
-        } else if let Some(sz) = configured
-            && sz.h > 0
-        {
-            sz.h as u32
-        } else {
-            fallback_h
-        };
+
+        let (x, width) = resolve_layer_axis(
+            out_x,
+            out_w,
+            cached.anchor.contains(Anchor::LEFT),
+            cached.anchor.contains(Anchor::RIGHT),
+            cached.margin.left,
+            cached.margin.right,
+            cached.size.w,
+            configured.map(|s| s.w),
+        );
+        let (y, height) = resolve_layer_axis(
+            out_y,
+            out_h,
+            cached.anchor.contains(Anchor::TOP),
+            cached.anchor.contains(Anchor::BOTTOM),
+            cached.margin.top,
+            cached.margin.bottom,
+            cached.size.h,
+            configured.map(|s| s.h),
+        );
         WindowRect {
-            x: cached.margin.left,
-            y: cached.margin.top,
+            x,
+            y,
             width,
             height,
         }
     }
 
     fn window_id_under_pointer(&self, location: Point<f64, Logical>) -> Option<String> {
-        let (surface, _) = self.surface_under_pointer(location)?;
-        if let Some(id) = self.surface_to_window.get(&surface.id()) {
+        let (hit_surface, _) = self.surface_under_pointer(location)?;
+        let root_surface = root_surface_of(&hit_surface);
+        if let Some(id) = self.surface_to_window.get(&root_surface.id()) {
             return Some(id.clone());
         }
         for (id, toplevel) in &self.mapped_toplevels {
             for (popup, _) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
-                if popup.wl_surface() == &surface {
+                if popup.wl_surface() == &root_surface {
                     return Some(id.clone());
                 }
             }
@@ -775,36 +800,34 @@ impl SmithayCompState {
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
         // 1. Active popups on top of all surfaces.
         for (surface, rect) in self.mapped_popup_render_targets().into_iter().rev() {
-            if point_in_rect(location, rect) {
-                return Some((surface, (f64::from(rect.x), f64::from(rect.y)).into()));
+            if let Some(hit) = hit_test_surface_tree(&surface, location, rect) {
+                return Some(hit);
             }
         }
         let layers = self.mapped_layer_render_targets();
         // 2. Overlay & Top layer-shell surfaces above regular toplevels.
         for target_layer in [Layer::Overlay, Layer::Top] {
             for (surface, rect, layer) in layers.iter().rev() {
-                if *layer == target_layer && point_in_rect(location, *rect) {
-                    return Some((
-                        surface.clone(),
-                        (f64::from(rect.x), f64::from(rect.y)).into(),
-                    ));
+                if *layer == target_layer
+                    && let Some(hit) = hit_test_surface_tree(surface, location, *rect)
+                {
+                    return Some(hit);
                 }
             }
         }
-        // 3. Mapped toplevel windows.
+        // 3. Mapped toplevel windows (including subsurfaces and input regions).
         for (surface, rect) in self.mapped_render_targets() {
-            if point_in_rect(location, rect) {
-                return Some((surface, (f64::from(rect.x), f64::from(rect.y)).into()));
+            if let Some(hit) = hit_test_surface_tree(&surface, location, rect) {
+                return Some(hit);
             }
         }
         // 4. Bottom & Background layer-shell surfaces below regular toplevels.
         for target_layer in [Layer::Bottom, Layer::Background] {
             for (surface, rect, layer) in layers.iter().rev() {
-                if *layer == target_layer && point_in_rect(location, *rect) {
-                    return Some((
-                        surface.clone(),
-                        (f64::from(rect.x), f64::from(rect.y)).into(),
-                    ));
+                if *layer == target_layer
+                    && let Some(hit) = hit_test_surface_tree(surface, location, *rect)
+                {
+                    return Some(hit);
                 }
             }
         }
@@ -913,85 +936,4 @@ impl SmithayCompState {
             None => self.set_seat_focus(None),
         }
     }
-}
-
-fn point_in_rect(location: Point<f64, Logical>, rect: WindowRect) -> bool {
-    let x = f64::from(rect.x);
-    let y = f64::from(rect.y);
-    let w = f64::from(rect.width);
-    let h = f64::from(rect.height);
-    location.x >= x && location.x < x + w && location.y >= y && location.y < y + h
-}
-
-fn surface_has_buffer(surface: &WlSurface) -> bool {
-    with_states(surface, |states| {
-        states
-            .data_map
-            .get::<RendererSurfaceStateUserData>()
-            .and_then(|mutex| mutex.lock().ok())
-            .is_some_and(|data| data.buffer().is_some())
-    })
-}
-
-fn read_toplevel_identity(surface: &WlSurface) -> (Option<String>, Option<String>) {
-    with_states(surface, |states| {
-        states
-            .data_map
-            .get::<XdgToplevelSurfaceData>()
-            .and_then(|mutex| mutex.lock().ok())
-            .map(|data| (data.app_id.clone(), data.title.clone()))
-            .unwrap_or((None, None))
-    })
-}
-
-fn send_frames_surface_tree(surface: &WlSurface, time: u32) {
-    with_surface_tree_downward(
-        surface,
-        (),
-        |_, _, &()| TraversalAction::DoChildren(()),
-        |_surf, states, &()| {
-            for callback in states
-                .cached_state
-                .get::<SurfaceAttributes>()
-                .current()
-                .frame_callbacks
-                .drain(..)
-            {
-                callback.done(time);
-            }
-        },
-        |_, _, &()| true,
-    );
-}
-
-fn vt_switch_target(modifiers: &ModifiersState, sym: Keysym) -> Option<i32> {
-    let raw = sym.raw();
-    if (0x1008_fe01..=0x1008_fe0c).contains(&raw) {
-        return Some((raw - 0x1008_fe00) as i32);
-    }
-    if modifiers.ctrl && modifiers.alt && (0xffbe..=0xffc9).contains(&raw) {
-        return Some((raw - 0xffbd) as i32);
-    }
-    None
-}
-
-fn key_combo_from_smithay(modifiers: &ModifiersState, sym: Keysym) -> Option<KeyCombo> {
-    let key: &'static str = match sym.raw() {
-        keysyms::KEY_Return => "Return",
-        keysyms::KEY_Escape => "Escape",
-        keysyms::KEY_q | keysyms::KEY_Q => "Q",
-        keysyms::KEY_h | keysyms::KEY_H => "H",
-        keysyms::KEY_l | keysyms::KEY_L => "L",
-        keysyms::KEY_f | keysyms::KEY_F => "F",
-        _ => return None,
-    };
-    Some(KeyCombo {
-        modifiers: KeyModifiers {
-            super_key: modifiers.logo,
-            shift: modifiers.shift,
-            ctrl: modifiers.ctrl,
-            alt: modifiers.alt,
-        },
-        key,
-    })
 }

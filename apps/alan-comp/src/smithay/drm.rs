@@ -25,15 +25,18 @@ use smithay::backend::input::{
     Event, InputEvent, KeyboardKeyEvent, PointerButtonEvent, PointerMotionEvent,
 };
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
-use smithay::backend::renderer::ImportDma;
-use smithay::backend::renderer::element::Kind;
+use smithay::backend::renderer::element::solid::SolidColorRenderElement;
 use smithay::backend::renderer::element::surface::{
     WaylandSurfaceRenderElement, render_elements_from_surface_tree,
 };
+use smithay::backend::renderer::element::{Id, Kind, render_elements};
 use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::renderer::utils::CommitCounter;
+use smithay::backend::renderer::{Color32F, ImportDma};
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::backend::udev::{self, UdevBackend, UdevEvent};
+use smithay::input::pointer::{CursorImageStatus, CursorImageSurfaceData};
 use smithay::output::Output;
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::{EventLoop, Interest, Mode, PostAction};
@@ -41,7 +44,8 @@ use smithay::reexports::drm::control::{Device as ControlDevice, connector, crtc}
 use smithay::reexports::input::Libinput;
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_server::Display;
-use smithay::utils::DeviceFd;
+use smithay::utils::{DeviceFd, Rectangle};
+use smithay::wayland::compositor::with_states;
 use tokio::runtime::Handle;
 
 use crate::layout::OutputConfig;
@@ -62,6 +66,12 @@ type GbmDrmOutput =
 
 const SUPPORTED_COLOR_FORMATS: [Fourcc; 2] = [Fourcc::Argb8888, Fourcc::Xrgb8888];
 
+render_elements! {
+    DrmRenderElement<=GlesRenderer>;
+    Surface=WaylandSurfaceRenderElement<GlesRenderer>,
+    Cursor=SolidColorRenderElement,
+}
+
 struct ActiveCrtc {
     output_name: String,
     drm_output: GbmDrmOutput,
@@ -72,6 +82,7 @@ struct DrmGpuRuntime {
     output_manager: GbmDrmOutputManager,
     renderer: GlesRenderer,
     active_crtcs: HashMap<crtc::Handle, ActiveCrtc>,
+    cursor_element_id: Id,
     session_paused: bool,
 }
 
@@ -143,6 +154,7 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
         output_manager,
         renderer,
         active_crtcs: HashMap::new(),
+        cursor_element_id: Id::new(),
         session_paused: false,
     };
 
@@ -473,10 +485,8 @@ fn init_crtc_output(
     connector: connector::Handle,
     output: &Output,
 ) -> Result<GbmDrmOutput> {
-    let empty_elements: DrmOutputRenderElements<
-        GlesRenderer,
-        WaylandSurfaceRenderElement<GlesRenderer>,
-    > = DrmOutputRenderElements::new();
+    let empty_elements: DrmOutputRenderElements<GlesRenderer, DrmRenderElement> =
+        DrmOutputRenderElements::new();
     gpu.output_manager
         .initialize_output(
             crtc_handle,
@@ -513,7 +523,7 @@ fn render_drm_outputs(gpu: &mut DrmGpuRuntime, state: &SmithayCompState) {
                 None => (0, 0, 1920, 1080, 1.0),
             };
 
-        let mut elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = Vec::new();
+        let mut elements: Vec<DrmRenderElement> = Vec::new();
         for (surface, rect) in &targets {
             let local_x = rect.x.saturating_sub(out_origin_x);
             let local_y = rect.y.saturating_sub(out_origin_y);
@@ -529,26 +539,52 @@ fn render_drm_outputs(gpu: &mut DrmGpuRuntime, state: &SmithayCompState) {
             }
             let phys_x = (f64::from(local_x) * scale).round() as i32;
             let phys_y = (f64::from(local_y) * scale).round() as i32;
-            elements.extend(render_elements_from_surface_tree(
-                &mut gpu.renderer,
-                surface,
-                (phys_x, phys_y),
-                scale,
-                1.0,
-                Kind::Unspecified,
-            ));
+            elements.extend(
+                render_elements_from_surface_tree::<
+                    GlesRenderer,
+                    WaylandSurfaceRenderElement<GlesRenderer>,
+                >(
+                    &mut gpu.renderer,
+                    surface,
+                    (phys_x, phys_y),
+                    scale,
+                    1.0,
+                    Kind::Unspecified,
+                )
+                .into_iter()
+                .map(DrmRenderElement::Surface),
+            );
         }
         for (layer_surface, rect, _) in state.mapped_layer_render_targets() {
-            let phys_x = (f64::from(rect.x) * scale).round() as i32;
-            let phys_y = (f64::from(rect.y) * scale).round() as i32;
-            elements.extend(render_elements_from_surface_tree(
-                &mut gpu.renderer,
-                &layer_surface,
-                (phys_x, phys_y),
-                scale,
-                1.0,
-                Kind::Unspecified,
-            ));
+            let local_x = rect.x.saturating_sub(out_origin_x);
+            let local_y = rect.y.saturating_sub(out_origin_y);
+            if !rect_intersects_output(
+                local_x,
+                local_y,
+                rect.width,
+                rect.height,
+                out_logical_w,
+                out_logical_h,
+            ) {
+                continue;
+            }
+            let phys_x = (f64::from(local_x) * scale).round() as i32;
+            let phys_y = (f64::from(local_y) * scale).round() as i32;
+            elements.extend(
+                render_elements_from_surface_tree::<
+                    GlesRenderer,
+                    WaylandSurfaceRenderElement<GlesRenderer>,
+                >(
+                    &mut gpu.renderer,
+                    &layer_surface,
+                    (phys_x, phys_y),
+                    scale,
+                    1.0,
+                    Kind::Unspecified,
+                )
+                .into_iter()
+                .map(DrmRenderElement::Surface),
+            );
         }
         for (popup_surface, rect) in &popups {
             let local_x = rect.x.saturating_sub(out_origin_x);
@@ -565,15 +601,35 @@ fn render_drm_outputs(gpu: &mut DrmGpuRuntime, state: &SmithayCompState) {
             }
             let phys_x = (f64::from(local_x) * scale).round() as i32;
             let phys_y = (f64::from(local_y) * scale).round() as i32;
-            elements.extend(render_elements_from_surface_tree(
-                &mut gpu.renderer,
-                popup_surface,
-                (phys_x, phys_y),
-                scale,
-                1.0,
-                Kind::Unspecified,
-            ));
+            elements.extend(
+                render_elements_from_surface_tree::<
+                    GlesRenderer,
+                    WaylandSurfaceRenderElement<GlesRenderer>,
+                >(
+                    &mut gpu.renderer,
+                    popup_surface,
+                    (phys_x, phys_y),
+                    scale,
+                    1.0,
+                    Kind::Unspecified,
+                )
+                .into_iter()
+                .map(DrmRenderElement::Surface),
+            );
         }
+
+        // Render pointer cursor on top of all surfaces for this output.
+        append_drm_cursor_elements(
+            &mut elements,
+            &mut gpu.renderer,
+            &gpu.cursor_element_id,
+            state,
+            out_origin_x,
+            out_origin_y,
+            out_logical_w,
+            out_logical_h,
+            scale,
+        );
 
         match active.drm_output.render_frame(
             &mut gpu.renderer,
@@ -597,6 +653,76 @@ fn render_drm_outputs(gpu: &mut DrmGpuRuntime, state: &SmithayCompState) {
                     error = %err,
                     "DRM render_frame failed"
                 );
+            }
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "DRM cursor composition requires output origin, extent, scale, renderer, and cursor state"
+)]
+fn append_drm_cursor_elements(
+    elements: &mut Vec<DrmRenderElement>,
+    renderer: &mut GlesRenderer,
+    cursor_id: &Id,
+    state: &SmithayCompState,
+    out_origin_x: i32,
+    out_origin_y: i32,
+    out_logical_w: i32,
+    out_logical_h: i32,
+    scale: f64,
+) {
+    let local_x = state.pointer_location.x - f64::from(out_origin_x);
+    let local_y = state.pointer_location.y - f64::from(out_origin_y);
+    match &state.cursor_status {
+        CursorImageStatus::Hidden => {}
+        CursorImageStatus::Surface(cursor_surface) => {
+            let hotspot = with_states(cursor_surface, |states| {
+                states
+                    .data_map
+                    .get::<CursorImageSurfaceData>()
+                    .and_then(|mutex| mutex.lock().ok())
+                    .map(|attrs| attrs.hotspot)
+                    .unwrap_or_default()
+            });
+            let cx = (local_x - f64::from(hotspot.x)).round() as i32;
+            let cy = (local_y - f64::from(hotspot.y)).round() as i32;
+            if rect_intersects_output(cx, cy, 64, 64, out_logical_w, out_logical_h) {
+                let phys_x = (f64::from(cx) * scale).round() as i32;
+                let phys_y = (f64::from(cy) * scale).round() as i32;
+                elements.extend(
+                    render_elements_from_surface_tree::<
+                        GlesRenderer,
+                        WaylandSurfaceRenderElement<GlesRenderer>,
+                    >(
+                        renderer,
+                        cursor_surface,
+                        (phys_x, phys_y),
+                        scale,
+                        1.0,
+                        Kind::Cursor,
+                    )
+                    .into_iter()
+                    .map(DrmRenderElement::Surface),
+                );
+            }
+        }
+        CursorImageStatus::Named(_) => {
+            let cx = local_x.round() as i32;
+            let cy = local_y.round() as i32;
+            if rect_intersects_output(cx, cy, 12, 12, out_logical_w, out_logical_h) {
+                let phys_x = (local_x * scale).round() as i32;
+                let phys_y = (local_y * scale).round() as i32;
+                let size = (12.0 * scale).round().max(4.0) as i32;
+                let geom = Rectangle::new((phys_x, phys_y).into(), (size, size).into());
+                elements.push(DrmRenderElement::Cursor(SolidColorRenderElement::new(
+                    cursor_id.clone(),
+                    geom,
+                    CommitCounter::default(),
+                    Color32F::new(0.95, 0.96, 0.98, 1.0),
+                    Kind::Cursor,
+                )));
             }
         }
     }
