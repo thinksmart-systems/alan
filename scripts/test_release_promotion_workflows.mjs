@@ -115,21 +115,20 @@ test('emergency rebuild preserves tagged Intel releases while rolling Beta can a
   assert.equal(probe('beta', intel), 0);
 });
 
-test('release-beta.yml uses hourly non-cancelling scheduled cadence + workflow_dispatch with early no-op guard skipping product & release', () => {
+test('release-beta.yml uses non-cancelling push: main + workflow_dispatch with early no-op guard skipping product & release', () => {
   const text = assertValidWorkflowYaml(WORKFLOW_BETA);
   const productGateText = assertValidWorkflowYaml(WORKFLOW_PRODUCT_GATE);
   const releaseBuildText = assertValidWorkflowYaml(WORKFLOW_RELEASE_BUILD);
 
-  // Must NOT trigger on push: main anymore (debounced instead of push-storm).
-  assert.doesNotMatch(text, /^\s{2}push:\s*$/m);
-  assert.match(text, /^\s{2}schedule:\s*$/m);
-  assert.match(text, /cron:\s*["']0 \* \* \* \*["']/);
-  assert.doesNotMatch(text, /cron:\s*["']0 \*\/3 \* \* \*["']/);
+  // Trigger immediately on push to main (coalesced by non-cancelling concurrency + debounce), not cron schedule.
+  assert.match(text, /^\s{2}push:\n(?:\s+#.*\n)*\s{4}branches:\n\s{6}- main\s*$/m);
+  assert.doesNotMatch(text, /^\s{2}schedule:\s*$/m);
+  assert.doesNotMatch(text, /^\s+-\s*cron:/m);
   assert.match(text, /^\s{2}workflow_dispatch:\s*$/m);
   assert.match(text, /^\s{6}dry_run:\s*$/m);
   assert.match(text, /^\s{6}sign_macos:\s*$/m);
 
-  // Hourly beta runs and their reusable product-gate/build/publish jobs must NEVER cancel an in-flight run.
+  // Beta runs and their reusable product-gate/build/publish jobs must NEVER cancel an in-flight run.
   assert.match(text, /^concurrency:\n\s+group:\s*release-beta\n\s+cancel-in-progress:\s*false\s*$/m);
   assert.doesNotMatch(text, /^\s*cancel-in-progress:\s*(?:true|\$\{\{)/m);
   assert.match(
@@ -147,7 +146,10 @@ test('release-beta.yml uses hourly non-cancelling scheduled cadence + workflow_d
   );
   assert.doesNotMatch(releaseBuildText, /^\s*cancel-in-progress:\s*(?:true|\$\{\{)/m);
 
-  // Early no-op guard invokes check-beta-debounce.mjs and skips the entire release build + parallel product gate when should_build != true.
+  // Early no-op guard downloads beta/latest.json on non-manual events, invokes check-beta-debounce.mjs,
+  // records Debounced No-Op summary, and skips the entire release build + parallel product gate when should_build != true.
+  assert.match(text, /if \[ "\$EVENT_NAME" != "workflow_dispatch" \]; then/);
+  assert.match(text, /Release Beta — Debounced No-Op/);
   assert.match(text, /node scripts\/check-beta-debounce\.mjs/);
   assert.match(text, /should_build:\s*\$\{\{\s*steps\.debounce\.outputs\.should_build\s*\}\}/);
   assert.doesNotMatch(
@@ -550,21 +552,23 @@ test('isIgnoredBetaPath and extractBetaCommitSha handle ignored paths and target
   assert.equal(extractBetaCommitSha(null), null);
 });
 
-test('scheduled beta debounce skips same SHA and ignored-only commits, builds eligible commits and manual dispatch', (t) => {
+test('push and schedule beta debounce skip same SHA and ignored-only commits, catch intermediate code commits under docs HEAD, and honor manual dispatch', (t) => {
   const repo = initFixtureRepo(t);
   const baseSha = git(repo, 'rev-parse', 'HEAD');
   const betaLatestPath = path.join(makeTempDir(t), 'beta-latest.json');
   fs.writeFileSync(betaLatestPath, JSON.stringify({ target_sha: baseSha, version: '0.1.15-beta.1' }));
 
-  // 1. Same SHA on schedule -> NO-OP
-  const sameSha = inspectRepoBetaDebounce({
-    repoRoot: repo,
-    eventName: 'schedule',
-    headRef: 'HEAD',
-    betaLatestPath,
-  });
-  assert.equal(sameSha.should_build, false);
-  assert.equal(sameSha.reason, 'same_sha');
+  // 1. Same SHA on both push and schedule -> NO-OP
+  for (const eventName of ['push', 'schedule']) {
+    const sameSha = inspectRepoBetaDebounce({
+      repoRoot: repo,
+      eventName,
+      headRef: 'HEAD',
+      betaLatestPath,
+    });
+    assert.equal(sameSha.should_build, false, `${eventName} same SHA must skip`);
+    assert.equal(sameSha.reason, 'same_sha');
+  }
 
   // 2. Manual dispatch on same SHA -> ALWAYS builds
   const manual = inspectRepoBetaDebounce({
@@ -576,21 +580,23 @@ test('scheduled beta debounce skips same SHA and ignored-only commits, builds el
   assert.equal(manual.should_build, true);
   assert.equal(manual.reason, 'manual_dispatch');
 
-  // 3. Docs/OpenSpec/markdown/iOS-only commits on schedule -> NO-OP
+  // 3. Docs/OpenSpec/markdown/iOS-only commits on push & schedule -> NO-OP
   commitFile(repo, 'docs/notes.md', '# notes\n', 'docs only');
   commitFile(repo, 'openspec/changes/x/tasks.md', '- [x] done\n', 'openspec only');
   commitFile(repo, 'apps/alan-ios/src/lib.rs', 'pub fn ios() {}\n', 'ios only');
-  const ignoredOnly = inspectRepoBetaDebounce({
-    repoRoot: repo,
-    eventName: 'schedule',
-    headRef: 'HEAD',
-    betaLatestPath,
-  });
-  assert.equal(ignoredOnly.should_build, false);
-  assert.equal(ignoredOnly.reason, 'only_ignored_paths');
-  assert.equal(ignoredOnly.changed_count, 3);
+  for (const eventName of ['push', 'schedule']) {
+    const ignoredOnly = inspectRepoBetaDebounce({
+      repoRoot: repo,
+      eventName,
+      headRef: 'HEAD',
+      betaLatestPath,
+    });
+    assert.equal(ignoredOnly.should_build, false, `${eventName} ignored-only must skip`);
+    assert.equal(ignoredOnly.reason, 'only_ignored_paths');
+    assert.equal(ignoredOnly.changed_count, 3);
+  }
 
-  // Verify CLI writes GITHUB_OUTPUT cleanly on no-op
+  // Verify CLI writes GITHUB_OUTPUT cleanly on push no-op
   const ghOut = path.join(makeTempDir(t), 'github-output.txt');
   const cliSkip = spawnSync(
     process.execPath,
@@ -599,7 +605,7 @@ test('scheduled beta debounce skips same SHA and ignored-only commits, builds el
       '--repo',
       repo,
       '--event',
-      'schedule',
+      'push',
       '--head-ref',
       'HEAD',
       '--beta-latest',
@@ -614,55 +620,88 @@ test('scheduled beta debounce skips same SHA and ignored-only commits, builds el
   assert.match(outText, /^should_build=false$/m);
   assert.match(outText, /^reason=only_ignored_paths$/m);
 
-  // 4. Compiled prompt markdown under crates/ triggers scheduled beta build!
+  // 4. Compiled prompt markdown under crates/ triggers debounced beta build on push & schedule!
   const promptSha = commitFile(
     repo,
     'crates/agent-engine/prompts/system.md',
     '# updated compiled system prompt\n',
     'update compiled prompt',
   );
-  const compiledMd = inspectRepoBetaDebounce({
-    repoRoot: repo,
-    eventName: 'schedule',
-    headRef: 'HEAD',
-    betaLatestPath,
-  });
-  assert.equal(compiledMd.should_build, true);
-  assert.equal(compiledMd.reason, 'eligible_changes');
-  assert.deepEqual(compiledMd.eligible_files, ['crates/agent-engine/prompts/system.md']);
+  for (const eventName of ['push', 'schedule']) {
+    const compiledMd = inspectRepoBetaDebounce({
+      repoRoot: repo,
+      eventName,
+      headRef: 'HEAD',
+      betaLatestPath,
+    });
+    assert.equal(compiledMd.should_build, true, `${eventName} compiled prompt must build`);
+    assert.equal(compiledMd.reason, 'eligible_changes');
+    assert.deepEqual(compiledMd.eligible_files, ['crates/agent-engine/prompts/system.md']);
+  }
 
-  // Advance beta manifest to promptSha, then land an eligible Rust commit -> builds!
+  // 5. Intermediate eligible code commit followed by a docs-only HEAD commit inside previous_beta_sha..HEAD
+  // MUST still build on push (crucial when GitHub concurrency coalesces intermediate pushes!).
   fs.writeFileSync(betaLatestPath, JSON.stringify({ target_sha: promptSha, version: '0.1.15-beta.2' }));
   commitFile(repo, 'crates/alan/src/main.rs', 'fn main() { println!("v2"); }\n', 'real code change');
-  const eligible = inspectRepoBetaDebounce({
+  commitFile(repo, 'docs/changelog.md', '# latest docs commit\n', 'docs follow-up on HEAD');
+  const coalescedPush = inspectRepoBetaDebounce({
     repoRoot: repo,
-    eventName: 'schedule',
+    eventName: 'push',
     headRef: 'HEAD',
     betaLatestPath,
   });
-  assert.equal(eligible.should_build, true);
-  assert.equal(eligible.reason, 'eligible_changes');
-  assert.deepEqual(eligible.eligible_files, ['crates/alan/src/main.rs']);
+  assert.equal(coalescedPush.should_build, true);
+  assert.equal(coalescedPush.reason, 'eligible_changes');
+  assert.equal(coalescedPush.changed_count, 2);
+  assert.deepEqual(coalescedPush.eligible_files, ['crates/alan/src/main.rs']);
 
-  // 5. No previous beta manifest -> schedule builds
-  const noPrior = inspectRepoBetaDebounce({
-    repoRoot: repo,
-    eventName: 'schedule',
-    headRef: 'HEAD',
-    betaLatestPath: null,
-  });
-  assert.equal(noPrior.should_build, true);
-  assert.equal(noPrior.reason, 'no_previous_beta');
+  // Verify CLI writes should_build=true on coalesced push
+  const ghOutBuild = path.join(makeTempDir(t), 'github-output-build.txt');
+  const cliBuild = spawnSync(
+    process.execPath,
+    [
+      DEBOUNCE_CLI,
+      '--repo',
+      repo,
+      '--event',
+      'push',
+      '--head-ref',
+      'HEAD',
+      '--beta-latest',
+      betaLatestPath,
+      '--github-output',
+      ghOutBuild,
+    ],
+    { encoding: 'utf8' },
+  );
+  assert.equal(cliBuild.status, 0, cliBuild.stderr);
+  const buildOutText = fs.readFileSync(ghOutBuild, 'utf8');
+  assert.match(buildOutText, /^should_build=true$/m);
+  assert.match(buildOutText, /^reason=eligible_changes$/m);
 
-  // 6. Unknown / non-ancestor previous SHA -> fail-open to build fresh beta
-  const nonAncestor = evaluateBetaDebounce({
-    eventName: 'schedule',
-    headSha: baseSha,
-    previousBetaSha: 'f'.repeat(40),
-    isAncestor: false,
-  });
-  assert.equal(nonAncestor.should_build, true);
-  assert.equal(nonAncestor.reason, 'previous_beta_not_ancestor');
+  // 6. No previous beta manifest -> push & schedule build
+  for (const eventName of ['push', 'schedule']) {
+    const noPrior = inspectRepoBetaDebounce({
+      repoRoot: repo,
+      eventName,
+      headRef: 'HEAD',
+      betaLatestPath: null,
+    });
+    assert.equal(noPrior.should_build, true);
+    assert.equal(noPrior.reason, 'no_previous_beta');
+  }
+
+  // 7. Unknown / non-ancestor previous SHA -> fail-open to build fresh beta
+  for (const eventName of ['push', 'schedule']) {
+    const nonAncestor = evaluateBetaDebounce({
+      eventName,
+      headSha: baseSha,
+      previousBetaSha: 'f'.repeat(40),
+      isAncestor: false,
+    });
+    assert.equal(nonAncestor.should_build, true);
+    assert.equal(nonAncestor.reason, 'previous_beta_not_ancestor');
+  }
 });
 
 test('daily-eval -> promote-stable handoff verifies exact-SHA Eval Receipt and auto-incremented patch SemVer', (t) => {
