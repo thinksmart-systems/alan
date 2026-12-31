@@ -5,7 +5,6 @@ impl AgentState {
     pub(crate) fn priority_rank(self) -> u8 {
         match self {
             Self::NeedsYou => 0,
-            Self::WaitingPermission => 1,
             Self::Running => 2,
             Self::ExternalActive => 3,
             Self::Held => 4,

@@ -227,7 +227,6 @@ impl Session {
             completed,
             work,
             root_known,
-            census_listed: root_known && coverage.listed,
             census_complete: root_known && coverage.complete,
             queue,
             delegation,
@@ -299,7 +298,6 @@ impl Session {
             root_agent,
             root_known: true,
             processes,
-            census_listed: coverage.listed,
             census_complete: coverage.complete,
             child_issue: Some(if exited {
                 ChildIssue::Exited
@@ -884,8 +882,6 @@ pub struct Snapshot {
     pub child_issue: Option<ChildIssue>,
     /// Host-wide summaries. Use siblings() when also counting the primary snapshot.
     pub peers: Vec<Peer>,
-    /// A successful Agent listing can exceed the per-process detail budget.
-    pub census_listed: bool,
     pub census_complete: bool,
     pub observed: Option<std::time::Instant>,
     pub peers_observed: Option<std::time::Instant>,

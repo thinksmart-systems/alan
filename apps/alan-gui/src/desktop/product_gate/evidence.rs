@@ -36,7 +36,6 @@ fn verify_opens_the_peers_own_sources_and_tracks_resolution() {
             let mut i =
                 crate::agent_bridge::tests::mock_live_instance("boot", "/agent/2", "/agent/2");
             i.snap.root_known = true;
-            i.snap.census_listed = true;
             i.snap.census_complete = true;
             i.snap.requests_complete = true;
             i.snap.observed = Some(Instant::now());

@@ -214,16 +214,20 @@ async fn missing_child_tape_does_not_disconnect_a_live_sibling() {
     use crate::client::ChildIssue;
     let session = test_session().await;
     let sh = &session.shell;
-    sh.write("/mnt/service-manager/units/root-agent/pid", b"7")
-        .await
-        .unwrap();
+    let pid = "/mnt/service-manager/units/root-agent/pid";
+    sh.write(pid, b"?").await.unwrap();
+    let uncertain = session.snapshot("/agent/7").await.unwrap();
+    assert!(!uncertain.root_known && !uncertain.census_complete);
+    sh.write(pid, b"7").await.unwrap();
     sh.write("/proc/8/status", b"running").await.unwrap();
     sh.write("/proc/7/isolation", br#"{"required":"microvm","actual":"apple-microvm","workspace":"disposable CoW","services":[]}"#).await.unwrap();
     let root = session.snapshot("/agent/7").await.unwrap();
+    assert!(root.root_known && root.census_complete);
     assert_eq!(root.command.unwrap().actual, "apple-microvm");
     let child = "/agent/8";
     let snap = session.snapshot(child).await.unwrap();
     assert_eq!(snap.child_issue, Some(ChildIssue::Unavailable));
+    assert!(snap.census_complete);
     assert!(snap.command.is_none());
     assert!(snap.processes.iter().any(|p| p.pid == 7));
     sh.write("/proc/8/status", b"exited").await.unwrap();

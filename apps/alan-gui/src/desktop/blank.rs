@@ -279,8 +279,6 @@ impl Store {
             std::fs::create_dir(&dir).map_err(|e| format!("Cannot start chat: {e}"))?;
             (dir, LaunchMode::Ephemeral)
         };
-        // A submitted draft owns the layout even if the first census arrives after binding.
-        d.first_census.replace(false);
         d.board.update(|b| {
             if let Some(t) = b.tiles.iter_mut().find(|t| t.id == id) {
                 t.starting = true

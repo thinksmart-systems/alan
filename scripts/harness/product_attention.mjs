@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { exec, mkdir, scoped } from "./common.mjs";
+import { controller } from "./joint_recovery.mjs";
 import { Lab, Offline } from "./delivery_lab.mjs";
 import { frame, reply, tool } from "./joint_provider.mjs";
 
@@ -131,5 +132,58 @@ function exercise(cli, tests, root, inline) {
     assert.equal(unread("beta"), 1);
     return { decisions: provider.received, acknowledged: 1, boot: lab.boot_id,
       decision_calls: provider.decisions, total_calls: provider.calls };
+  });
+}
+
+// Real app processes. Reopening a desktop is not permission to redirect the user.
+export function quietStart(cli, app, root) {
+  return scoped(async (defer) => {
+    mkdir(root);
+    const lab = new Lab(defer, cli, root, app);
+    const provider = new Decisions(root, root);
+    await lab.boot(provider);
+    const initial = lab.boot_id;
+    for (const pass of ["first", "rebooted"]) {
+      const agents = lab.cli("ns", "ls", "/agent").split("\n").filter((id) => /^\d+$/.test(id));
+      assert.equal(agents.length, 1);
+      const rootAgent = "/agent/" + agents[0];
+      const [, call] = controller(defer, cli, lab.home, lab.env);
+      const { target, instance_id, delegation_state, boot_id } = await call("start", {});
+      assert.equal(boot_id, lab.boot_id);
+      assert.equal(delegation_state, "waiting");
+      const check = async (name, pending, waitForChange = false) => {
+        const m = await lab.monitor(name, (summary, s) => summary.external === 1
+          && summary.live === 2 && s.link_state === "live"
+          && s.agent_path === rootAgent && s.view?.kind === "agent" && s.view.path === rootAgent
+          && (!waitForChange || summary.needs_you === pending));
+        assert.equal(m.needs_you, pending);
+        assert.equal(m.open, false);
+      };
+      await check("attached", 0);
+      assert((await call("submit", { instance_id, prompt: "blocked" })).isError);
+      // Only the owner submits. The observing client never receives a grant.
+      lab.cli("ns", "write", target + "/io/input", { input: "text-for-alpha" });
+      await check("real question", 1, true);
+      await lab.stopGui();
+      await lab.launchGui(["--attach", lab.runtime]);
+      await check("reopened with pending decision", 1);
+      lab.cli("ns", "write", target + "/requests/r0/response", { input: '{"title":"Pine17"}' });
+      await check("answered", 0, true);
+      await lab.stopGui();
+      await lab.launchGui(["--attach", lab.runtime]);
+      await check("reopened after answer", 0);
+      assert.equal(lab.cli("ns", "cat", target + "/machine/delegation").split(" ")[0], "waiting");
+      assert((await call("stop", { instance_id })).stopped);
+      if (pass === "first") {
+        await lab.stopGui();
+        await lab.stopHost();
+        await lab.launch({ durable: false, guiArgs: ["--attach", lab.runtime] });
+        assert.notEqual(lab.boot_id, initial);
+      }
+    }
+    await provider.drain();
+    assert.equal(provider.decisions, 4);
+    assert.deepEqual(provider.received, [["alpha", "Pine17"], ["alpha", "Pine17"]]);
+    return { initial, reboot: lab.boot_id, answered: provider.received.length };
   });
 }
