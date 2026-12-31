@@ -22,6 +22,12 @@ In Alan, use short summaries to allocate attention and pass references to verify
 
 Require an explicit gap if the output was not retained. A process exit, status field and model summary cannot stand in for the original output. An action's retained output is still a report from that action. It cannot prove a file, CI status or remote effect that needs independent inspection. An evidence reference conveys no rights. When the owner cannot authorize the relevant evidence, stop or request a scoped review.
 
+### Verifier handoff in P7
+
+A coordinator may ask a second Worker to check the first Worker's observation. Record the run, action and digest of its redacted output on completion. Check the bytes actually read from AgentFS before giving them to the verifier. The coordinator lease already limits launches to four. It owns these receipts and drops them on exit. A repeated completion cannot replace the first observation.
+
+A matching digest proves which observation was read. The owner must still compare the observed file or commit revision with the goal before claiming the artifact is current. A failed check, missing original, changed grant or stale plan requires fresh evidence or a decision.
+
 ## Operating limits
 
 Root receives at most eight rows and 4,096 escaped UTF-8 row bytes per source for the Project Ledger, workflow Inbox and local async registry. Headers and explicit omission counts are separate. Scope and digest previews use at most 240 and 320 characters plus an ellipsis. Prefer errors and warnings to normal activity. Count a repeated name once for presentation, retain run IDs for inspection, and retire a terminal PID only if it still owns that name. On a binding change drop the old view. No other project's transcripts are added to the Root Agent’s model input. An incomplete view requires inspection of the original records.

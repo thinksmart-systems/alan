@@ -570,6 +570,7 @@ impl AsyncWorkstreamRegistry {
                 None
             };
             let (output_reference, _) = finalize_action_record(
+                None,
                 &parent_agent_files,
                 action_id.as_deref(),
                 &kind,

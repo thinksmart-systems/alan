@@ -626,6 +626,7 @@ where
                 )
                 .await;
                 finalize_action_record(
+                    None,
                     &runtime.agent_files,
                     slot.action_id.as_deref(),
                     &slot.kind,
@@ -638,6 +639,7 @@ where
             }
 
             let (output_reference, memory_commit) = finalize_action_record(
+                Some(runtime.budget_binding()),
                 &runtime.agent_files,
                 slot.action_id.as_deref(),
                 &slot.kind,
@@ -741,6 +743,7 @@ where
             failed_child.status = super::super::delegated_child_run::ChildRuntimeStatus::Failed;
             failed_child.error_message = Some(summary.clone());
             let (output_reference, memory_commit) = finalize_action_record(
+                None,
                 &runtime.agent_files,
                 slot.action_id.as_deref(),
                 &slot.kind,
@@ -790,6 +793,7 @@ where
             let (output_reference, memory_commit) =
                 if let Some(action_id) = slot.action_id.as_deref() {
                     finalize_action_record(
+                        None,
                         &runtime.agent_files,
                         Some(action_id),
                         &slot.kind,

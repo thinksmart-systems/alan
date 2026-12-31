@@ -95,6 +95,7 @@ async fn commit_workstream_memory(
 }
 
 pub(in crate::runtime) async fn finalize_action_record(
+    coordinator: Option<&crate::TaskBudgetBinding>,
     agent_files: &NamespaceAgentFiles,
     action_id: Option<&str>,
     kind: &PreparedSubagent,
@@ -162,7 +163,15 @@ pub(in crate::runtime) async fn finalize_action_record(
     if !result.process_path.is_empty() {
         record = record.with_process(result.process_path.clone());
     }
-    let _ = agent_files.finish_action(action_id, record).await;
+    let published = agent_files.finish_action(action_id, record).await;
+    if let (Ok(()), ChildRuntimeStatus::Completed, Some(binding), Some(run)) = (
+        published,
+        &result.status,
+        coordinator,
+        result.child_run_id.as_deref(),
+    ) {
+        binding.record_worker_output(run, action_id, &redacted.text);
+    }
     let output_reference = if !result.output_text.trim().is_empty()
         && result.requires_output_reference(redacted.text.chars().count())
     {

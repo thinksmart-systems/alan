@@ -899,6 +899,7 @@ async fn tainted_child_action_evidence_persists_across_reset_taint_and_rollout_r
         child_run: None,
     };
     let _ = finalize_action_record(
+        None,
         &env_1.agent_files(),
         Some(&action_id),
         &kind,

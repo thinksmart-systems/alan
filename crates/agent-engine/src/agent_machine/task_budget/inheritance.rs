@@ -22,6 +22,14 @@ impl Drop for DescendantLease {
     }
 }
 
+// Only completed Workers are eligible for a second opinion. These small
+// receipts share one coordinator lease and expire with it.
+#[derive(Debug, PartialEq, Eq)]
+struct WorkerEvidence {
+    action: String,
+    digest: [u8; 32],
+}
+
 type WorkerSlots = Arc<Mutex<Vec<Option<[u8; 32]>>>>;
 
 /// Only the trusted Root may mint coordinator authority when admitting an
@@ -36,6 +44,7 @@ enum Delegation {
         // One slot per launch attempt for this Process. Consumed slots stay
         // spent, even when a Worker fails or an inherited budget is extended.
         workers: WorkerSlots,
+        evidence: Arc<Mutex<HashMap<String, WorkerEvidence>>>,
     },
     Worker,
 }
@@ -134,6 +143,7 @@ impl TaskBudgetBinding {
                 stream: name.to_owned(),
                 objective,
                 workers: Default::default(),
+                evidence: Default::default(),
             }
         });
         self.authorized_workstreams
@@ -178,6 +188,34 @@ impl TaskBudgetBinding {
             Delegation::Coordinator { objective, .. } => objective.as_deref(),
             _ => None,
         }
+    }
+
+    /// Record the revision written to AgentFS, never a preview or model summary.
+    /// A repeated completion cannot overwrite the original receipt.
+    pub(crate) fn record_worker_output(&self, run: &str, action: &str, output: &str) {
+        if let Delegation::Coordinator { evidence, .. } = &self.delegation {
+            let mut receipts = evidence.lock().unwrap_or_else(|e| e.into_inner());
+            receipts
+                .entry(run.to_owned())
+                .or_insert_with(|| WorkerEvidence {
+                    action: action.to_owned(),
+                    digest: Sha256::digest(output.as_bytes()).into(),
+                });
+        }
+    }
+
+    pub(crate) fn accepts_worker_output(&self, run: &str, action: &str, bytes: &[u8]) -> bool {
+        let Delegation::Coordinator { evidence, .. } = &self.delegation else {
+            return !self.is_worker();
+        };
+        if self.process_stop.is_cancelled() {
+            return false;
+        }
+        let receipts = evidence.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(original) = receipts.get(run) else {
+            return false;
+        };
+        original.action == action && original.digest == <[u8; 32]>::from(Sha256::digest(bytes))
     }
 
     /// A terminal delegation level. No further Agent launch is permitted.

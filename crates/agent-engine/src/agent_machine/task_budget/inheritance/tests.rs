@@ -563,6 +563,14 @@ async fn coordinator_worker_is_bound_to_one_launch_and_charged_to_the_workstream
     let budget = start(&owner, "stream", limits(10, 8, 2)).await;
     assert!(owner.child().is_err());
     assert!(owner.authorize_async_workstream(None).await.is_err());
+    assert!(root.accepts_worker_output("a", "action", b"first"));
+    assert!(!owner.accepts_worker_output("a", "action", b"first"));
+    owner.record_worker_output("a", "action", "first");
+    owner.record_worker_output("a", "action", "replaced");
+    assert!(owner.clone().accepts_worker_output("a", "action", b"first"));
+    assert!(!owner.accepts_worker_output("a", "action", b"replaced"));
+    assert!(!owner.accepts_worker_output("b", "action", b"first"));
+    assert!(!owner.accepts_worker_output("a", "other", b"first"));
     let exec = b"read-only linked Worker";
     assert!(root.child_for_worker(exec).is_err());
     owner.authorize_worker(exec).unwrap();
@@ -570,6 +578,7 @@ async fn coordinator_worker_is_bound_to_one_launch_and_charged_to_the_workstream
     let leaf = owner.child_for_worker(exec).unwrap();
     assert!(owner.child_for_worker(exec).is_err());
     assert!(leaf.is_worker() && leaf.coordinator().is_none());
+    assert!(!leaf.accepts_worker_output("a", "action", b"first"));
     let worker = start(&leaf, "check", limits(10, 8, 8)).await;
     assert!(leaf.child().is_err());
     assert!(leaf.authorize_worker(exec).is_err());
@@ -593,6 +602,7 @@ async fn coordinator_worker_is_bound_to_one_launch_and_charged_to_the_workstream
     );
     assert_eq!(worker.snapshot().await.model_calls, 1);
     root.process_exited();
+    assert!(!owner.accepts_worker_output("a", "action", b"first"));
     assert!(leaf.process_stop.is_cancelled());
     assert!(worker.reserve(Admission::Tool).await.is_err());
 }
