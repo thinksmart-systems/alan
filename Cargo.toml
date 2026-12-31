@@ -13,6 +13,7 @@ members = [
     "crates/routefs",
     "crates/editfs",
     "crates/branchfs",
+    "crates/sysfs",
     "crates/agent-protocol",
     "crates/llm",
     "crates/llmfs",
@@ -140,6 +141,7 @@ alan-knowledge = { path = "crates/knowledge" }
 alan-hostfs = { path = "crates/hostfs" }
 alan-routefs = { path = "crates/routefs" }
 alan-service-manager = { path = "crates/service-manager" }
+alan-sysfs = { path = "crates/sysfs" }
 alan-os-host = { path = "crates/os-host" }
 alan-swebench-tooling = { path = "crates/agent-engine/skills/swebench/tooling" }
 alan-tools = { path = "crates/tools" }

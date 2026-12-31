@@ -5,20 +5,17 @@ use async_trait::async_trait;
 use serde_json::json;
 use tokio::sync::Mutex;
 
-use super::compositor::{
+use crate::compositor::{
     ClipboardControlCommand, CompositorDomainServers, DisplayControlCommand, InputControlCommand,
     SecurityControlCommand, SysCompositorBackend, WinControlCommand,
 };
-use super::{
+use crate::{
     ClipboardStatus, DisplayOutputMeta, DisplayStatus, InputStatus, LockState, OverlayRuntimeState,
     PrivacyShieldMode, SecureInputState, SecurityStatus, SysDomain, SysEventLog, SysIdleSource,
     SysMountPolicy, WinStatus, WindowMeta, WindowRect,
 };
 
-pub(super) async fn ap_read_all(
-    server: &dyn FileServer,
-    parts: &[&str],
-) -> Result<Vec<u8>, ErrorCode> {
+async fn ap_read_all(server: &dyn FileServer, parts: &[&str]) -> Result<Vec<u8>, ErrorCode> {
     let fid = Fid::fresh();
     let names: Vec<String> = parts.iter().map(|s| (*s).to_string()).collect();
     server.walk(Fid::ROOT, fid, &names).await?;
@@ -45,7 +42,7 @@ pub(super) async fn ap_read_all(
     Ok(out)
 }
 
-pub(super) async fn ap_write_ctl(
+async fn ap_write_ctl(
     server: &dyn FileServer,
     parts: &[&str],
     payload: &str,
@@ -425,4 +422,131 @@ async fn privacy_shield_and_secure_input_return_secret_redacted_while_upgrading_
         ap_write_ctl(shell.input.as_ref(), &["ctl"], "cancel-all").await,
         Ok(())
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn compositor_service_binds_0700_0600_serves_concurrent_clients_and_cancels_on_shutdown() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    use alan_ap::ImportedFileServer;
+    use tokio::io::BufReader;
+    use tokio::net::UnixStream;
+
+    use crate::AlanSysCompositorService;
+
+    let temp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let sock_dir = temp.path().join("sys");
+    let backend = Arc::new(MockAlanCompBackend::new());
+
+    let svc = AlanSysCompositorService::bind(
+        sock_dir.clone(),
+        Arc::clone(&backend),
+        SysMountPolicy::privileged_shell(),
+    )
+    .unwrap_or_else(|e| panic!("bind compositor service: {e}"));
+
+    // 1. Verify 0700 socket dir and 0600 permissions on all 5 compositor sockets.
+    let dir_mode = std::fs::metadata(&sock_dir)
+        .unwrap_or_else(|e| panic!("stat dir: {e}"))
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(dir_mode, 0o700);
+    for domain in SysDomain::COMPOSITOR_DOMAINS {
+        let path = svc.socket_path(domain);
+        let mode = std::fs::symlink_metadata(&path)
+            .unwrap_or_else(|e| panic!("stat {}: {e}", path.display()))
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "socket {} must be 0600", path.display());
+    }
+
+    // 2. Two concurrent Unix clients can use identical fid numbers without colliding.
+    let win_sock = svc.socket_path(SysDomain::Win);
+    let (s1, s2) = tokio::try_join!(
+        UnixStream::connect(&win_sock),
+        UnixStream::connect(&win_sock)
+    )
+    .unwrap_or_else(|e| panic!("connect win sock: {e}"));
+    let (r1, w1) = s1.into_split();
+    let (r2, w2) = s2.into_split();
+    let client1 = ImportedFileServer::new(BufReader::new(r1), w1);
+    let client2 = ImportedFileServer::new(BufReader::new(r2), w2);
+
+    let shared_fid = Fid::new(77);
+    client1
+        .walk(Fid::ROOT, shared_fid, &["status".into()])
+        .await
+        .unwrap_or_else(|e| panic!("client1 walk: {e:?}"));
+    client2
+        .walk(Fid::ROOT, shared_fid, &["status".into()])
+        .await
+        .unwrap_or_else(|e| panic!("client2 walk: {e:?}"));
+    client1
+        .open(shared_fid, OpenMode::Read)
+        .await
+        .unwrap_or_else(|e| panic!("client1 open: {e:?}"));
+    client2
+        .open(shared_fid, OpenMode::Read)
+        .await
+        .unwrap_or_else(|e| panic!("client2 open: {e:?}"));
+    let body1 = client1
+        .read(shared_fid, 0, 4096)
+        .await
+        .unwrap_or_else(|e| panic!("client1 read: {e:?}"));
+    let body2 = client2
+        .read(shared_fid, 0, 4096)
+        .await
+        .unwrap_or_else(|e| panic!("client2 read: {e:?}"));
+    let parsed1: WinStatus =
+        serde_json::from_slice(&body1).unwrap_or_else(|e| panic!("parse status1: {e}"));
+    let parsed2: WinStatus =
+        serde_json::from_slice(&body2).unwrap_or_else(|e| panic!("parse status2: {e}"));
+    assert_eq!(parsed1.compositor, "alan-comp");
+    assert_eq!(parsed2.compositor, "alan-comp");
+
+    // 3. Open a blocked `events` stream reader on `sys-security.sock`, then verify `shutdown()`
+    //    cancels/drains the active client task promptly and removes all 5 socket files.
+    let sec_sock = svc.socket_path(SysDomain::Security);
+    let sec_stream = UnixStream::connect(&sec_sock)
+        .await
+        .unwrap_or_else(|e| panic!("connect sec sock: {e}"));
+    let (sr, sw) = sec_stream.into_split();
+    let sec_client = Arc::new(ImportedFileServer::new(BufReader::new(sr), sw));
+    let ev_fid = Fid::new(9);
+    sec_client
+        .walk(Fid::ROOT, ev_fid, &["events".into()])
+        .await
+        .unwrap_or_else(|e| panic!("walk events: {e:?}"));
+    sec_client
+        .open(ev_fid, OpenMode::Read)
+        .await
+        .unwrap_or_else(|e| panic!("open events: {e:?}"));
+    let blocked_reader = {
+        let client = Arc::clone(&sec_client);
+        tokio::spawn(async move { client.read(ev_fid, 0, 4096).await })
+    };
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    tokio::time::timeout(Duration::from_secs(3), svc.shutdown())
+        .await
+        .unwrap_or_else(|_| panic!("shutdown timed out with active blocked stream client"));
+
+    // Blocked reader unblocks with IO/EOF after shutdown cancels its server task.
+    let reader_res = tokio::time::timeout(Duration::from_secs(2), blocked_reader)
+        .await
+        .unwrap_or_else(|_| panic!("blocked reader did not unblock after shutdown"))
+        .unwrap_or_else(|e| panic!("join blocked reader: {e}"));
+    assert!(reader_res.is_err());
+
+    for domain in SysDomain::COMPOSITOR_DOMAINS {
+        assert!(
+            !sock_dir.join(domain.socket_filename()).exists(),
+            "socket {} should be removed on shutdown",
+            domain.socket_filename()
+        );
+    }
 }

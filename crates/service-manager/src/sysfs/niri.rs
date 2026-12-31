@@ -1,5 +1,4 @@
-//! `niri` IPC adapter (`NiriCompositorBackend`) and multi-socket `aP` exporter
-//! (`AlanSysCompositorService`) backing `/srv/sys-{win,security,input,clipboard,display}`.
+//! `niri` IPC adapter (`NiriCompositorBackend`) backing `/srv/sys-{win,security,input,clipboard,display}`.
 //!
 //! Speaks `niri`'s line-delimited JSON Unix-socket IPC (`$NIRI_SOCKET`) with strict wall-clock
 //! timeouts and fail-closed capability reporting: under generic Wayland `niri`, `secure_input`
@@ -11,21 +10,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use alan_ap::{ErrorCode, export_file_server};
-use anyhow::{Context, Result};
+use alan_ap::ErrorCode;
 use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::{Value, json};
-#[cfg(unix)]
-use tokio::io::BufReader;
-#[cfg(unix)]
-use tokio::net::UnixListener;
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
+#[cfg(unix)]
+pub use alan_sysfs::AlanSysCompositorService;
+
 use super::compositor::{
-    ClipboardControlCommand, CompositorDomainServers, DisplayControlCommand, InputControlCommand,
-    SecurityControlCommand, SysCompositorBackend, WinControlCommand,
+    ClipboardControlCommand, DisplayControlCommand, InputControlCommand, SecurityControlCommand,
+    SysCompositorBackend, WinControlCommand,
 };
 use super::niri_ipc::{
     niri_ipc_request, parse_niri_mode_to_set, parse_niri_window_id,
@@ -35,7 +32,7 @@ pub use super::niri_ipc::{parse_niri_outputs_reply, parse_niri_windows_reply};
 use super::{
     ClipboardStatus, DisplayOutputMeta, DisplayStatus, InputStatus, LockState, OverlayRuntimeState,
     PrivacyShieldMode, SecureInputState, SecurityStatus, SysDomain, SysEventLog, SysIdleSource,
-    SysMountPolicy, WinStatus, WindowMeta,
+    WinStatus, WindowMeta,
 };
 
 const NIRI_SECURE_INPUT_REASON: &str = "generic_wayland_no_text_input_attestation";
@@ -795,134 +792,5 @@ impl SysCompositorBackend for NiriCompositorBackend {
             // Hardware backlight control is served by `alan-sys-hostd` / `alan-comp`, not `niri` IPC.
             DisplayControlCommand::SetBrightness { .. } => Err(ErrorCode::Unsupported),
         }
-    }
-}
-
-/// Live Unix-socket `aP` service exporting all 5 compositor domains (`sys-win.sock`,
-/// `sys-security.sock`, `sys-input.sock`, `sys-clipboard.sock`, `sys-display.sock`).
-#[cfg(unix)]
-pub struct AlanSysCompositorService {
-    socket_dir: PathBuf,
-    shutdown_tx: watch::Sender<bool>,
-    accept_tasks: Vec<JoinHandle<()>>,
-}
-
-#[cfg(unix)]
-impl AlanSysCompositorService {
-    /// Bind all 5 compositor-domain `aP` Unix sockets (`0600`) inside `socket_dir`.
-    pub fn bind<B: SysCompositorBackend + 'static>(
-        socket_dir: PathBuf,
-        backend: Arc<B>,
-        policy: SysMountPolicy,
-    ) -> Result<Self> {
-        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-
-        if let Ok(meta) = std::fs::symlink_metadata(&socket_dir) {
-            anyhow::ensure!(
-                meta.file_type().is_dir(),
-                "refusing to bind sysfs sockets in non-directory {}",
-                socket_dir.display()
-            );
-        } else {
-            std::fs::create_dir_all(&socket_dir)
-                .with_context(|| format!("create sysfs socket dir {}", socket_dir.display()))?;
-        }
-        std::fs::set_permissions(&socket_dir, std::fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("chmod 0700 {}", socket_dir.display()))?;
-
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let mut accept_tasks = Vec::with_capacity(SysDomain::COMPOSITOR_DOMAINS.len());
-
-        for domain in SysDomain::COMPOSITOR_DOMAINS {
-            let sock_path = socket_dir.join(domain.socket_filename());
-            if let Ok(meta) = std::fs::symlink_metadata(&sock_path) {
-                anyhow::ensure!(
-                    meta.file_type().is_socket(),
-                    "refusing to replace non-socket path {}",
-                    sock_path.display()
-                );
-                std::fs::remove_file(&sock_path)?;
-            }
-            let listener = UnixListener::bind(&sock_path)
-                .with_context(|| format!("bind {}", sock_path.display()))?;
-            std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
-                .with_context(|| format!("chmod 0600 {}", sock_path.display()))?;
-            let mut rx = shutdown_rx.clone();
-            let domain_backend = Arc::clone(&backend);
-            let task = tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = rx.changed() => {
-                            if *rx.borrow() {
-                                break;
-                            }
-                        }
-                        accepted = listener.accept() => {
-                            let (stream, _) = match accepted {
-                                Ok(conn) => conn,
-                                Err(_) => {
-                                    tokio::time::sleep(Duration::from_millis(25)).await;
-                                    continue;
-                                }
-                            };
-                            // Allocate a dedicated `SysDomainFs` per Unix client so concurrent
-                            // sessions never collide on `aP` fid namespaces while sharing one backend.
-                            let Some(srv) = CompositorDomainServers::server_for_domain(
-                                domain,
-                                Arc::clone(&domain_backend),
-                                policy,
-                            ) else {
-                                continue;
-                            };
-                            tokio::spawn(async move {
-                                let (read_half, write_half) = stream.into_split();
-                                let _ = export_file_server(srv, BufReader::new(read_half), write_half).await;
-                            });
-                        }
-                    }
-                }
-            });
-            accept_tasks.push(task);
-        }
-
-        Ok(Self {
-            socket_dir,
-            shutdown_tx,
-            accept_tasks,
-        })
-    }
-
-    pub fn socket_path(&self, domain: SysDomain) -> PathBuf {
-        self.socket_dir.join(domain.socket_filename())
-    }
-
-    /// Gracefully stop all socket acceptors and remove the exported socket files.
-    pub async fn shutdown(mut self) {
-        let _ = self.shutdown_tx.send(true);
-        for task in self.accept_tasks.drain(..) {
-            let _ = task.await;
-        }
-        self.cleanup_sockets();
-    }
-
-    fn cleanup_sockets(&self) {
-        use std::os::unix::fs::FileTypeExt;
-        for domain in SysDomain::COMPOSITOR_DOMAINS {
-            let path = self.socket_path(domain);
-            if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_socket()) {
-                let _ = std::fs::remove_file(path);
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for AlanSysCompositorService {
-    fn drop(&mut self) {
-        let _ = self.shutdown_tx.send(true);
-        for task in &self.accept_tasks {
-            task.abort();
-        }
-        self.cleanup_sockets();
     }
 }

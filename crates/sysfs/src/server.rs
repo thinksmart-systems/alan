@@ -15,8 +15,8 @@ use alan_ap::{
 use async_trait::async_trait;
 use tokio::sync::Mutex;
 
-use super::SysMountPolicy;
-use crate::fileserver_util::{buffer_write, node_identity, slice_bytes};
+use crate::SysMountPolicy;
+use crate::util::{buffer_write, node_identity, slice_bytes};
 
 /// Maximum commit-on-clunk payload size accepted by any `/mnt/sys/*/ctl` file (`16 KiB`).
 pub const MAX_SYSFS_CTL_BYTES: usize = 16 * 1024;
@@ -34,6 +34,7 @@ pub struct SysNodeSpec {
 }
 
 impl SysNodeSpec {
+    /// Directory node (`readdir`-able, non-writable).
     pub const fn dir() -> Self {
         Self {
             kind: FileKind::Dir,
@@ -43,6 +44,7 @@ impl SysNodeSpec {
         }
     }
 
+    /// Static read-only file node whose `stat()` reports actual serialized length.
     pub const fn read_only_file() -> Self {
         Self {
             kind: FileKind::File,
@@ -52,6 +54,7 @@ impl SysNodeSpec {
         }
     }
 
+    /// Dynamic read-only file node whose `stat()` reports length `0` without reading.
     pub const fn dynamic_read_only_file() -> Self {
         Self {
             kind: FileKind::File,
@@ -61,6 +64,7 @@ impl SysNodeSpec {
         }
     }
 
+    /// Offset-readable NDJSON event stream node (`FileKind::Stream`).
     pub const fn event_stream() -> Self {
         Self {
             kind: FileKind::Stream,
@@ -70,6 +74,7 @@ impl SysNodeSpec {
         }
     }
 
+    /// Write-only commit-on-clunk control node (`ctl`).
     pub const fn write_only_ctl() -> Self {
         Self {
             kind: FileKind::File,
@@ -139,6 +144,7 @@ pub struct SysDomainFs<T: SysDomainTree> {
 }
 
 impl<T: SysDomainTree> SysDomainFs<T> {
+    /// Wrap `tree` in an `aP` [`FileServer`] enforcing `policy`.
     pub fn new(tree: Arc<T>, policy: SysMountPolicy) -> Self {
         Self {
             tree,
@@ -148,6 +154,7 @@ impl<T: SysDomainTree> SysDomainFs<T> {
         }
     }
 
+    /// Return the mount policy enforced by this [`SysDomainFs`].
     pub fn policy(&self) -> SysMountPolicy {
         self.policy
     }

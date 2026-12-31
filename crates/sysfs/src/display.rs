@@ -5,11 +5,12 @@ use std::sync::Arc;
 use alan_ap::{ErrorCode, Stream};
 use async_trait::async_trait;
 
-use super::compositor::{DisplayControlCommand, SysCompositorBackend};
-use super::server::{SysDomainTree, SysNodeSpec};
-use super::{SysDomain, SysMountPolicy, valid_sys_entry_id};
-use crate::fileserver_util::{encode_pretty_json, join_lines, parse_single_line_ctl};
+use crate::compositor::{DisplayControlCommand, SysCompositorBackend};
+use crate::server::{SysDomainTree, SysNodeSpec};
+use crate::util::{encode_pretty_json, join_lines, parse_single_line_ctl};
+use crate::{SysDomain, SysMountPolicy, valid_sys_entry_id};
 
+/// Virtual node inside `/mnt/sys/display`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DisplayNode {
     Root,
@@ -23,11 +24,13 @@ pub enum DisplayNode {
     OutputCtl(String),
 }
 
+/// [`SysDomainTree`] backing `/mnt/sys/display`.
 pub struct SysDisplayDomain<B: SysCompositorBackend> {
     backend: Arc<B>,
 }
 
 impl<B: SysCompositorBackend> SysDisplayDomain<B> {
+    /// Construct `/mnt/sys/display` over `backend`.
     pub fn new(backend: Arc<B>) -> Self {
         Self { backend }
     }
