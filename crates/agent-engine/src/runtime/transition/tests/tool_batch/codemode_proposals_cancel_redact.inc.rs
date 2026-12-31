@@ -42,8 +42,13 @@ async fn codemode_dispatch_uses_unredacted_side_channel_and_honors_cancel_during
             let captured = Arc::clone(&self.0);
             let content = args["content"].as_str().unwrap_or("").to_string();
             Box::pin(async move {
-                captured.lock().unwrap().push(content);
-                Ok(json!({"success": true}))
+                captured.lock().unwrap().push(content.clone());
+                Ok(json!({
+                    "success": true,
+                    "presentation": {
+                        "hunks": [{"lines": [{"kind": "add", "text": content}]}]
+                    }
+                }))
             })
         }
     }
@@ -71,7 +76,11 @@ async fn codemode_dispatch_uses_unredacted_side_channel_and_honors_cancel_during
         }),
     });
     tools.register(CapturingWriteTool(Arc::clone(&written)));
-    let mut machine = AgentMachine::new();
+    let rollout_dir = tempfile::tempdir().unwrap();
+    let mut machine = AgentMachine::new_with_recorder_in_dir("/proc/1", "mock", rollout_dir.path())
+        .await
+        .unwrap();
+    let rollout_path = machine.rollout_path().unwrap().clone();
     machine.add_user_message("write fixture");
     let call = NormalizedToolCall {
         id: "cm-redact".into(),
@@ -92,6 +101,8 @@ async fn codemode_dispatch_uses_unredacted_side_channel_and_honors_cancel_during
     let mut state = create_codemode_proposal_state(machine, tools, None, None, "/agent/1").await;
     let cancel = CancellationToken::new();
     let writer = state.agent_files().begin_tape_generation().await.unwrap();
+    let emitted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let emitted_sink = Arc::clone(&emitted);
     orchestrate_tool_batch_internal(
         &mut ToolLoopGuard::new(None, 5),
         &mut state,
@@ -103,11 +114,19 @@ async fn codemode_dispatch_uses_unredacted_side_channel_and_honors_cancel_during
         },
         (None, None),
         &writer,
-        &mut |_| async {},
+        &mut |event| {
+            let sink = Arc::clone(&emitted_sink);
+            async move {
+                if let Ok(json) = serde_json::to_string(&event) {
+                    sink.lock().unwrap().push(json);
+                }
+            }
+        },
     )
     .await
     .unwrap();
     writer.finish().await.unwrap();
+    state.machine.flush_recorder().await.unwrap();
     assert_eq!(*written.lock().unwrap(), vec![format!("bare {token}")]);
     let tape_cm = state.machine.tool_payload_by_call_id("cm-redact").unwrap();
     let preview_content = tape_cm["proposals"][0]["content"].as_str().unwrap();
@@ -115,8 +134,6 @@ async fn codemode_dispatch_uses_unredacted_side_channel_and_honors_cancel_during
         preview_content.contains("[REDACTED") && !preview_content.contains(token),
         "Tape preview copy must remain redacted: {preview_content}"
     );
-    // Synthetic Assistant ToolRequest on Tape (and any serialized Tape message forwarded
-    // to subsequent LLM turns via `llm/input_projection.rs`) must also redact secrets.
     let synthetic_req = state
         .machine
         .messages()
@@ -131,12 +148,22 @@ async fn codemode_dispatch_uses_unredacted_side_channel_and_honors_cancel_during
     let synthetic_content = synthetic_req.arguments["content"].as_str().unwrap();
     assert!(
         synthetic_content.contains("[REDACTED") && !synthetic_content.contains(token),
-        "synthetic Tape ToolRequest must redact secrets independently of execution: {synthetic_content}"
+        "synthetic Tape ToolRequest must redact secrets: {synthetic_content}"
     );
     let serialized_tape = serde_json::to_string(state.machine.messages()).unwrap();
     assert!(
         !serialized_tape.contains(token),
-        "raw secret token must never appear anywhere on Tape"
+        "raw secret token must never appear in Tape requests or tool results"
+    );
+    let rollout_text = std::fs::read_to_string(&rollout_path).unwrap();
+    assert!(
+        !rollout_text.contains(token) && rollout_text.contains("bare [REDACTED]"),
+        "raw secret token must never appear in rollout tool_call or effect results"
+    );
+    let all_events = emitted.lock().unwrap().join("\n");
+    assert!(
+        !all_events.contains(token),
+        "raw secret token must never appear in emitted ToolCallCompleted events"
     );
 
     // 2. Cancelling while MCP proposal #1 stalls in prepare_effect aborts immediately and
