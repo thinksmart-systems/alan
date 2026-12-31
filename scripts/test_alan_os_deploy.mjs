@@ -2038,7 +2038,7 @@ printf 'NIRI_ARGS=%s|DESK=%s|TYPE=%s|CRED=%s\\n' \
 `,
   );
 
-  // 1. --compositor alan-comp + --local-alan-comp-bin installs /usr/local/bin/alan-comp, updates greetd --cmd, and removes legacy alan-sys-compositor.service wants symlink
+  // 1. --compositor alan-comp + --local-alan-comp-bin installs immutable /usr/bin/alan-comp, updates greetd --cmd from SSOT template, and removes legacy alan-sys-compositor.service wants symlink
   const compRoot = path.join(tmp, 'desktop-comp');
   const legacyWantsDir = path.join(compRoot, 'etc/systemd/user/graphical-session.target.wants');
   fs.mkdirSync(legacyWantsDir, { recursive: true });
@@ -2065,7 +2065,12 @@ printf 'NIRI_ARGS=%s|DESK=%s|TYPE=%s|CRED=%s\\n' \
     fakeComp,
   ]);
   assert.equal(asmComp.status, 0, asmComp.stdout + asmComp.stderr);
-  assert.equal(fs.statSync(path.join(compRoot, 'usr/local/bin/alan-comp')).mode & 0o777, 0o755);
+  assert.equal(fs.statSync(path.join(compRoot, 'usr/bin/alan-comp')).mode & 0o777, 0o755);
+  assert.equal(
+    fs.existsSync(path.join(compRoot, 'usr/local/bin/alan-comp')),
+    false,
+    'bootc immutable install must place alan-comp in /usr/bin/alan-comp, not /usr/local/bin',
+  );
   assert.equal(
     fs.existsSync(path.join(legacyWantsDir, 'alan-sys-compositor.service')),
     false,
@@ -2114,6 +2119,27 @@ printf 'NIRI_ARGS=%s|DESK=%s|TYPE=%s|CRED=%s\\n' \
     'FAIL',
   );
 
+  // 1b. Symlinked etc/greetd/config.toml fails closed during assembly
+  const symGreetdRoot = path.join(tmp, 'desktop-sym-greetd');
+  fs.mkdirSync(path.join(symGreetdRoot, 'etc/greetd'), { recursive: true });
+  const outsideGreetd = path.join(tmp, 'outside-greetd.toml');
+  fs.writeFileSync(outsideGreetd, 'untouched\n');
+  fs.symlinkSync(outsideGreetd, path.join(symGreetdRoot, 'etc/greetd/config.toml'));
+  const symGreetdRes = runBash(assembleScript, [
+    '--sku',
+    'desktop',
+    '--mode',
+    'image',
+    '--compositor',
+    'alan-comp',
+    '--root',
+    symGreetdRoot,
+    '--skip-packages',
+  ]);
+  assert.notEqual(symGreetdRes.status, 0, 'symlinked etc/greetd/config.toml must fail closed');
+  assert.match(symGreetdRes.stderr, /symlinked greetd config/);
+  assert.equal(fs.readFileSync(outsideGreetd, 'utf8'), 'untouched\n');
+
   // 2. Invalid --compositor fails closed; workstation ignores --local-alan-comp-bin
   const badComp = runBash(assembleScript, [
     '--sku',
@@ -2143,6 +2169,7 @@ printf 'NIRI_ARGS=%s|DESK=%s|TYPE=%s|CRED=%s\\n' \
     fakeComp,
   ]);
   assert.equal(wsRes.status, 0, wsRes.stdout + wsRes.stderr);
+  assert.equal(fs.existsSync(path.join(wsRoot, 'usr/bin/alan-comp')), false);
   assert.equal(fs.existsSync(path.join(wsRoot, 'usr/local/bin/alan-comp')), false);
 
   // 3. start-session.sh runtime behavior

@@ -72,13 +72,14 @@ podman build -f deploy/alan-os/Containerfile \
   `graphical-session.target.wants/` (nor pulled by `Wants=` from `alan-host.service`
   or `alan-gui.service`). On `AlanOS (alan-comp)` login, `start-session.sh alan-comp`
   stops any lingering `alan-sys-compositor.service`, unsets `NIRI_SOCKET`, ensures
-  `0700` `$XDG_RUNTIME_DIR/alan/sys`, and execs `/usr/local/bin/alan-comp --privileged-shell --config /etc/alan-os/alan-comp.toml`
-  (failing closed with a clear message if `alan-comp` is not yet installed).
+  `0700` `$XDG_RUNTIME_DIR/alan/sys`, and execs `/usr/bin/alan-comp --privileged-shell --config /etc/alan-os/alan-comp.toml`
+  (falling back to `/usr/local/bin/alan-comp` for local dev builds, and failing
+  closed with a clear message if `alan-comp` is not yet installed).
   `alan-sys-host.service`, `alan-host.service`, and `alan-gui.service` remain
   100% identical across both compositors.
 - **Bundling `alan-comp`**: pass `--local-alan-comp-bin /path/to/alan-comp` to
   `assemble-alan-os.sh` (or place an executable binary at `deploy/alan-os/bin/alan-comp`
-  before `podman build`) to install `/usr/local/bin/alan-comp`.
+  before `podman build`) to install immutable `/usr/bin/alan-comp`.
 
 > **Security invariant:** `--mode image` never bakes a static `secrets.key` into
 > container layers. On first boot, `alan-os-enroll-creds.service` runs

@@ -319,28 +319,24 @@ else
   install_file 0644 "${ROOTFS_DIR}/usr/lib/systemd/user/alan-host.service" "usr/lib/systemd/user/alan-host.service"
   install_file 0644 "${ROOTFS_DIR}/usr/lib/systemd/user/alan-gui.service" "usr/lib/systemd/user/alan-gui.service"
 
-  # Render /etc/greetd/config.toml exposing both Wayland sessions via --sessions while
-  # pinning the initial default compositor via --cmd (tuigreet precedence:
-  # manual F2/F3 selection > --remember-session > --cmd default > alphabetical .desktop).
-  GREETD_CONFIG_BODY="$(cat <<EOF
-# AlanOS greetd display manager configuration (ADR-0076).
-# Exposes both AlanOS (niri) and AlanOS (alan-comp) via /usr/share/wayland-sessions.
-# Precedence in tuigreet: manual session menu selection > --remember-session > --cmd default.
-
-[terminal]
-vt = 1
-
-[default_session]
-command = "tuigreet --time --remember --remember-session --asterisks --sessions /usr/share/wayland-sessions --cmd '/usr/libexec/alan-os/start-session.sh ${DEFAULT_COMPOSITOR}'"
-user = "greeter"
-EOF
-)"
+  # Render /etc/greetd/config.toml directly from SSOT rootfs template, pinning the initial
+  # default compositor via --cmd (tuigreet precedence: manual F2/F3 > --remember-session > --cmd).
+  greetd_src="${ROOTFS_DIR}/etc/greetd/config.toml"
+  greetd_dst="${ROOT_DIR}/etc/greetd/config.toml"
+  [[ -f "$greetd_src" && ! -L "$greetd_src" ]] || die "missing greetd template: ${greetd_src}"
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    printf '[dry-run] would write 0644 %s/etc/greetd/config.toml (default_compositor=%s)\n' "${ROOT_DIR}" "$DEFAULT_COMPOSITOR"
+    printf '[dry-run] install -m 0644 %s -> %s (default_compositor=%s)\n' "$greetd_src" "$greetd_dst" "$DEFAULT_COMPOSITOR"
   else
-    install -d -m 0755 "${ROOT_DIR}/etc/greetd"
-    printf '%s\n' "$GREETD_CONFIG_BODY" >"${ROOT_DIR}/etc/greetd/config.toml"
-    chmod 0644 "${ROOT_DIR}/etc/greetd/config.toml"
+    greetd_dir="$(dirname "$greetd_dst")"
+    [[ ! -L "$greetd_dir" ]] || die "refusing to write greetd config inside symlinked directory: ${greetd_dir}"
+    [[ ! -L "$greetd_dst" ]] || die "refusing to overwrite symlinked greetd config: ${greetd_dst}"
+    install -d -m 0755 "$greetd_dir"
+    tmp_greetd="$(mktemp "${greetd_dir}/.config.toml.XXXXXX")"
+    trap 'rm -f "${tmp_greetd:-}"' EXIT
+    sed "s|start-session\.sh niri|start-session.sh ${DEFAULT_COMPOSITOR}|g" "$greetd_src" >"$tmp_greetd"
+    chmod 0644 "$tmp_greetd"
+    mv "$tmp_greetd" "$greetd_dst"
+    trap - EXIT
   fi
 
   # Pre-populate /etc/skel so newly created desktop accounts allowlist ~/Projects, ~/Documents, ~/Notes.
@@ -420,7 +416,7 @@ if [[ -n "$LOCAL_ALAN_COMP_BIN" ]]; then
   if [[ "$SKU" != "desktop" ]]; then
     printf 'Note: ignoring --local-alan-comp-bin for headless workstation SKU.\n'
   else
-    install_file 0755 "$LOCAL_ALAN_COMP_BIN" "usr/local/bin/alan-comp"
+    install_file 0755 "$LOCAL_ALAN_COMP_BIN" "usr/bin/alan-comp"
   fi
 fi
 

@@ -11,9 +11,9 @@ set -euo pipefail
 #   - `alan-comp`: prevents same-boot `niri -> alan-comp` socket races by stopping any lingering
 #                  `alan-sys-compositor.service` and unsetting `NIRI_SOCKET` in `systemd --user`,
 #                  ensures `0700` `$XDG_RUNTIME_DIR/alan/sys`, loads enrolled credential env via
-#                  `with-credential-env.sh`, and execs
-#                  `/usr/local/bin/alan-comp --privileged-shell --config /etc/alan-os/alan-comp.toml`
-#                  (failing closed with a clear diagnostic if `alan-comp` is not yet installed).
+#                  `with-credential-env.sh`, and execs `alan-comp --privileged-shell --config /etc/alan-os/alan-comp.toml`
+#                  (resolving immutable `/usr/bin/alan-comp` first, falling back to `/usr/local/bin/alan-comp`,
+#                  and failing closed with a clear diagnostic if neither is installed).
 #
 # Usage:
 #   start-session.sh \
@@ -29,7 +29,7 @@ set -euo pipefail
 DRY_RUN=0
 NIRI_BIN="/usr/bin/niri"
 NIRI_CONFIG="/etc/alan-os/niri/config.kdl"
-ALAN_COMP_BIN="/usr/local/bin/alan-comp"
+ALAN_COMP_BIN=""
 ALAN_COMP_CONFIG="/etc/alan-os/alan-comp.toml"
 WITH_CRED_BIN="/usr/libexec/alan-os/with-credential-env.sh"
 SYSTEMCTL_BIN=""
@@ -121,7 +121,9 @@ esac
 
 validate_abs_path "--niri-bin" "$NIRI_BIN"
 validate_abs_path "--niri-config" "$NIRI_CONFIG"
-validate_abs_path "--alan-comp-bin" "$ALAN_COMP_BIN"
+if [[ -n "$ALAN_COMP_BIN" ]]; then
+  validate_abs_path "--alan-comp-bin" "$ALAN_COMP_BIN"
+fi
 validate_abs_path "--alan-comp-config" "$ALAN_COMP_CONFIG"
 validate_abs_path "--with-cred-bin" "$WITH_CRED_BIN"
 if [[ -n "$SYSTEMCTL_BIN" ]]; then
@@ -150,12 +152,22 @@ if [[ "$SESSION" == "niri" ]]; then
   exec "$WITH_CRED_BIN" "$NIRI_BIN" --config "$NIRI_CONFIG"
 fi
 
-# alan-comp session path: fail closed cleanly if binary is absent.
-if [[ ! -e "$ALAN_COMP_BIN" ]]; then
-  die "alan-comp binary is not installed at ${ALAN_COMP_BIN}; install apps/alan-comp (e.g. assemble-alan-os.sh --local-alan-comp-bin /path/to/alan-comp) or select 'AlanOS (niri)' in tuigreet"
+# alan-comp session path: prefer immutable /usr/bin/alan-comp, fall back to
+# /usr/local/bin/alan-comp for local dev installs, and fail closed cleanly if absent.
+resolved_alan_comp="$ALAN_COMP_BIN"
+if [[ -z "$resolved_alan_comp" ]]; then
+  if [[ -e "/usr/bin/alan-comp" || -L "/usr/bin/alan-comp" ]]; then
+    resolved_alan_comp="/usr/bin/alan-comp"
+  elif [[ -e "/usr/local/bin/alan-comp" || -L "/usr/local/bin/alan-comp" ]]; then
+    resolved_alan_comp="/usr/local/bin/alan-comp"
+  else
+    die "alan-comp binary is not installed at /usr/bin/alan-comp (or /usr/local/bin/alan-comp); install apps/alan-comp (e.g. assemble-alan-os.sh --local-alan-comp-bin /path/to/alan-comp) or select 'AlanOS (niri)' in tuigreet"
+  fi
+elif [[ ! -e "$resolved_alan_comp" && ! -L "$resolved_alan_comp" ]]; then
+  die "alan-comp binary is not installed at ${resolved_alan_comp}; install apps/alan-comp (e.g. assemble-alan-os.sh --local-alan-comp-bin /path/to/alan-comp) or select 'AlanOS (niri)' in tuigreet"
 fi
-if [[ -L "$ALAN_COMP_BIN" || ! -f "$ALAN_COMP_BIN" || ! -x "$ALAN_COMP_BIN" ]]; then
-  die "alan-comp binary must be an executable non-symlink regular file: ${ALAN_COMP_BIN}"
+if [[ -L "$resolved_alan_comp" || ! -f "$resolved_alan_comp" || ! -x "$resolved_alan_comp" ]]; then
+  die "alan-comp binary must be an executable non-symlink regular file: ${resolved_alan_comp}"
 fi
 
 if [[ "$DRY_RUN" -eq 0 ]]; then
@@ -171,7 +183,7 @@ fi
 if [[ "$DRY_RUN" -eq 1 ]]; then
   printf '[dry-run] session=alan-comp preflight: systemctl --user stop alan-sys-compositor.service; systemctl --user unset-environment NIRI_SOCKET\n'
   printf '[dry-run] session=alan-comp exec: %q %q --privileged-shell --config %q\n' \
-    "$WITH_CRED_BIN" "$ALAN_COMP_BIN" "$ALAN_COMP_CONFIG"
+    "$WITH_CRED_BIN" "$resolved_alan_comp" "$ALAN_COMP_CONFIG"
   exit 0
 fi
 
@@ -195,4 +207,4 @@ fi
 export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP="AlanOS:alan-comp"
 export GDK_BACKEND=wayland
-exec "$WITH_CRED_BIN" "$ALAN_COMP_BIN" --privileged-shell --config "$ALAN_COMP_CONFIG"
+exec "$WITH_CRED_BIN" "$resolved_alan_comp" --privileged-shell --config "$ALAN_COMP_CONFIG"
