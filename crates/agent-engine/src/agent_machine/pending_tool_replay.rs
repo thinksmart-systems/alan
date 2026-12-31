@@ -185,7 +185,7 @@ fn write_protected_payload(
 fn read_protected_payload(
     rollout_dir: &Path,
     payload_ref: &ReplayPayloadRef,
-) -> Result<(PendingToolReplayBatch, PathBuf)> {
+) -> Result<PendingToolReplayBatch> {
     ensure!(
         is_valid_hex_id(&payload_ref.id, 32),
         "invalid replay payload id"
@@ -229,7 +229,7 @@ fn read_protected_payload(
     );
     let batch: PendingToolReplayBatch =
         serde_json::from_slice(&bytes).context("corrupt protected replay payload")?;
-    Ok((batch, path))
+    Ok(batch)
 }
 
 fn remove_protected_payload_best_effort(path: Option<PathBuf>) {
@@ -415,12 +415,12 @@ pub(crate) fn recover(
     let Some(entry) = active else {
         return Ok(None);
     };
-    let (batch, payload_path) = match entry.payload_ref {
+    let batch = match entry.payload_ref {
         Some(ref_info) => {
             let Some(dir) = rollout_dir else {
                 bail!("pending_tool_replay_batch_v1 requires rollout directory for payload_ref");
             };
-            let (exec_batch, path) = read_protected_payload(dir, &ref_info)?;
+            let exec_batch = read_protected_payload(dir, &ref_info)?;
             ensure!(
                 is_durable_file_replay_batch(&entry.checkpoint, &exec_batch)
                     && exec_batch.resume_with_generation
@@ -433,15 +433,18 @@ pub(crate) fn recover(
                         .all(|(exec, ev)| exec.id == ev.id && exec.name == ev.name),
                 "protected replay payload does not match rollout evidence batch"
             );
-            (exec_batch, Some(path))
+            exec_batch
         }
-        None => (entry.evidence_batch, None),
+        None => entry.evidence_batch,
     };
 
+    // Recovered waits borrow the source rollout's protected payload read-only: the source
+    // rollout remains immutable history referencing `payload_ref`, so clearing or replacing
+    // the wait in a resumed rollout must never delete the source rollout's payload file.
     Ok(Some(DurablePendingToolReplay {
         checkpoint: entry.checkpoint,
         batch,
-        payload_path,
+        payload_path: None,
     }))
 }
 
@@ -598,19 +601,77 @@ mod tests {
         );
         fs::write(&payload_file, saved_bytes).unwrap();
 
-        // Clearing the wait must retain the protected payload file until `flush_recorder()`
-        // durably acknowledges the `Clear` event, then delete it.
+        // Clearing the wait in a resumed rollout records `Clear` in the resumed rollout while
+        // retaining the source rollout's protected payload so explicit resume of the source
+        // rollout continues to succeed.
+        let recovered_rollout_path = recovered.rollout_path().unwrap().clone();
         assert!(
             recovered.clear_pending_tool_replay_wait(Some("tool_escalation_cm:p:1"), "batch_taken")
         );
+        recovered.flush_recorder().await.unwrap();
         assert!(
             payload_file.exists(),
-            "protected payload file must remain until Clear event is durably flushed"
+            "resumed rollout clear must retain protected payload referenced by immutable source rollout"
+        );
+        let reloaded_resumed = AgentMachine::load_from_rollout_in_dir(
+            &recovered_rollout_path,
+            "/proc/4",
+            "mock",
+            dir.path(),
+        )
+        .await
+        .unwrap();
+        assert!(reloaded_resumed.pending_tool_replay_wait.is_none());
+
+        let reloaded_source =
+            AgentMachine::load_from_rollout_in_dir(&rollout_path, "/proc/5", "mock", dir.path())
+                .await
+                .unwrap();
+        assert_eq!(
+            reloaded_source
+                .pending_tool_replay_wait
+                .as_ref()
+                .expect("source rollout must remain recoverable after resumed rollout clears")
+                .batch
+                .tool_calls[0]
+                .arguments["old_string"],
+            format!("bare {secret}")
+        );
+
+        // Clearing a wait owned by the current rollout retains its payload until `flush_recorder()`
+        // durably acknowledges the `Clear` event, then deletes it.
+        let owned_cp = sample_checkpoint("tool_escalation_cm:p:2");
+        let owned_batch = PendingToolReplayBatch {
+            tool_calls: vec![NormalizedToolCall {
+                id: "cm:p:2".to_string(),
+                name: "write_file".to_string(),
+                arguments: json!({
+                    "path": "/mnt/project/owned.txt",
+                    "content": format!("owned {secret}"),
+                }),
+            }],
+            resume_with_generation: true,
+        };
+        recovered
+            .persist_pending_tool_replay_batch(owned_cp, owned_batch)
+            .await;
+        let owned_payload_file = recovered
+            .pending_tool_replay_wait
+            .as_ref()
+            .and_then(|wait| wait.payload_path.clone())
+            .expect("owned protected payload file must be recorded");
+        assert!(owned_payload_file.is_file());
+        assert!(
+            recovered.clear_pending_tool_replay_wait(Some("tool_escalation_cm:p:2"), "batch_taken")
+        );
+        assert!(
+            owned_payload_file.exists(),
+            "owned protected payload file must remain until Clear event is durably flushed"
         );
         recovered.flush_recorder().await.unwrap();
         assert!(
-            !payload_file.exists(),
-            "flushing Clear event must delete protected payload file"
+            !owned_payload_file.exists(),
+            "flushing owned Clear event must delete its protected payload file"
         );
     }
 }
