@@ -1,6 +1,9 @@
 //! Scheduled personal workflows (`alan workflow init|init-self-iterate|init-release-prep|evaluate-trigger|check-release-gate|list|run|render-schedule|logs`)
-//! executed via bounded, ephemeral `alan -p --ephemeral --json` invocations.
+//! executed via bounded, ephemeral `alan -p --ephemeral --json` turns or deterministic host commands.
 
+mod command;
+#[cfg(test)]
+mod command_tests;
 #[cfg(test)]
 mod cron_stream_tests;
 mod draft;
@@ -23,6 +26,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand};
 use serde::Serialize;
 
+pub use command::WorkflowCommandSpec;
 #[allow(
     unused_imports,
     reason = "re-exported for alan library callers; main.rs includes cli privately"
@@ -91,9 +95,20 @@ pub enum WorkflowAction {
         /// Schedule expression: 5-field cron (`"0 9 * * 1-5"`) or interval (`"every 30m"`, `"1h"`)
         #[arg(long)]
         schedule: String,
-        /// Task prompt executed on each scheduled run
-        #[arg(long)]
-        prompt: String,
+        /// Task prompt executed on each scheduled run (mutually exclusive with `--command`)
+        #[arg(long, conflicts_with = "command")]
+        prompt: Option<String>,
+        /// Direct absolute executable path for a deterministic command workflow (requires `--trust host_account_trusted`)
+        #[arg(long, value_name = "PROGRAM", conflicts_with = "prompt")]
+        command: Option<String>,
+        /// Literal argument passed to `--command` (repeatable, requires `--command`)
+        #[arg(
+            long = "command-arg",
+            value_name = "ARG",
+            requires = "command",
+            allow_hyphen_values = true
+        )]
+        command_args: Vec<String>,
         /// Optional Connection Service profile id (`connection_profile`)
         #[arg(long = "model-profile", alias = "profile")]
         model_profile: Option<String>,
@@ -139,7 +154,7 @@ pub enum WorkflowAction {
         #[arg(long)]
         json: bool,
     },
-    /// Execute one bounded workflow run via `alan -p --ephemeral --json`
+    /// Execute one bounded workflow run (`alan -p --ephemeral --json` or deterministic `command`)
     Run {
         /// Registered workflow identifier
         id: String,
@@ -210,6 +225,8 @@ pub enum WorkflowAction {
 
 #[derive(Debug, Serialize)]
 struct WorkflowListItem {
+    mode: &'static str,
+    target_summary: String,
     #[serde(flatten)]
     manifest: WorkflowManifest,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -269,6 +286,8 @@ pub async fn run_with_store(
             id,
             schedule,
             prompt,
+            command,
+            command_args,
             model_profile,
             project_key,
             mounts,
@@ -280,19 +299,30 @@ pub async fn run_with_store(
             force,
             json,
         } => {
+            let command_spec = command.map(|program| WorkflowCommandSpec {
+                program,
+                args: command_args,
+            });
+            let is_command = command_spec.is_some();
+            if is_command && model_profile.is_some() {
+                bail!(
+                    "workflow `model_profile` is not allowed on deterministic `command` workflows"
+                );
+            }
             let (packages, fileservers) = parse_workflow_package_inputs(&packages, &fileservers)?;
             let manifest = WorkflowManifest {
                 schema_version: manifest::SUPPORTED_MANIFEST_VERSION,
                 id,
                 schedule: schedule.trim().to_string(),
-                prompt,
+                prompt: prompt.unwrap_or_default(),
+                command: command_spec,
                 model_profile: normalize_model_profile(model_profile),
                 project_key: project_key.map(|key| key.trim().to_string()),
                 mounts,
                 packages,
                 fileservers,
                 trust,
-                json: !no_stream_json,
+                json: if is_command { false } else { !no_stream_json },
                 timeout_secs,
                 trigger_allowlist: None,
                 release_gate: None,
@@ -315,7 +345,11 @@ pub async fn run_with_store(
             let mut items = Vec::with_capacity(manifests.len());
             for m in manifests {
                 let last_run = logs::latest_run_log(store, &m.id)?;
+                let mode = m.mode_str();
+                let target_summary = m.target_summary();
                 items.push(WorkflowListItem {
+                    mode,
+                    target_summary,
                     manifest: m,
                     last_run,
                 });
@@ -331,15 +365,10 @@ pub async fn run_with_store(
                 return Ok(("No workflows registered.\n".to_string(), None));
             }
             let mut lines = vec![format!(
-                "{:<22} {:<18} {:<16} {:<16} LAST RUN",
-                "ID", "SCHEDULE", "TRUST", "MOUNTS"
+                "{:<22} {:<8} {:<16} {:<20} {:<32} LAST RUN",
+                "ID", "MODE", "SCHEDULE", "TRUST", "TARGET"
             )];
             for item in &items {
-                let mounts = if item.manifest.mounts.is_empty() {
-                    "-".to_string()
-                } else {
-                    item.manifest.mounts.join(",")
-                };
                 let last = match &item.last_run {
                     Some(entry) => format!(
                         "{} (exit {}, {}ms)",
@@ -348,11 +377,12 @@ pub async fn run_with_store(
                     None => "never".to_string(),
                 };
                 lines.push(format!(
-                    "{:<22} {:<18} {:<16} {:<16} {}",
+                    "{:<22} {:<8} {:<16} {:<20} {:<32} {}",
                     item.manifest.id,
+                    item.mode,
                     item.manifest.schedule,
                     item.manifest.trust.as_str(),
-                    mounts,
+                    item.target_summary,
                     last
                 ));
             }
@@ -366,20 +396,33 @@ pub async fn run_with_store(
                 let out = if json {
                     format!("{}\n", serde_json::to_string_pretty(&plan)?)
                 } else {
-                    let mut text = format!(
-                        "dry-run workflow `{}`\n  binary: {}\n  args: {}\n  trust: {}\n  mounts: {}\n  model_profile: {}\n  timeout_secs: {}\n",
-                        plan.workflow_id,
-                        plan.binary.display(),
-                        plan.args.join(" "),
-                        plan.trust,
-                        if plan.mounts.is_empty() {
-                            "none".to_string()
-                        } else {
-                            plan.mounts.join(", ")
-                        },
-                        plan.model_profile.as_deref().unwrap_or("default"),
-                        plan.timeout_secs
-                    );
+                    let mut text = if plan.mode == "command" {
+                        format!(
+                            "dry-run workflow `{}`\n  mode: {}\n  binary: {}\n  args: {}\n  trust: {}\n  timeout_secs: {}\n",
+                            plan.workflow_id,
+                            plan.mode,
+                            plan.binary.display(),
+                            plan.args.join(" "),
+                            plan.trust,
+                            plan.timeout_secs
+                        )
+                    } else {
+                        format!(
+                            "dry-run workflow `{}`\n  mode: {}\n  binary: {}\n  args: {}\n  trust: {}\n  mounts: {}\n  model_profile: {}\n  timeout_secs: {}\n",
+                            plan.workflow_id,
+                            plan.mode,
+                            plan.binary.display(),
+                            plan.args.join(" "),
+                            plan.trust,
+                            if plan.mounts.is_empty() {
+                                "none".to_string()
+                            } else {
+                                plan.mounts.join(", ")
+                            },
+                            plan.model_profile.as_deref().unwrap_or("default"),
+                            plan.timeout_secs
+                        )
+                    };
                     if let Some(allowlist) = &plan.trigger_allowlist {
                         text.push_str(&format!(
                             "  trigger_repo: {} (actors: {}, labels: {})\n",
@@ -570,18 +613,31 @@ fn save_and_format_init_manifest(
             }))?
         )
     } else {
-        let mut text = format!(
-            "initialized workflow `{}` at {}\n  schedule: {}\n  trust: {}\n  mounts: {}\n",
-            manifest.id,
-            path.display(),
-            manifest.schedule,
-            manifest.trust.as_str(),
-            if manifest.mounts.is_empty() {
-                "none".to_string()
-            } else {
-                manifest.mounts.join(", ")
-            }
-        );
+        let mut text = if manifest.command.is_some() {
+            format!(
+                "initialized workflow `{}` at {}\n  mode: {}\n  schedule: {}\n  trust: {}\n  command: {}\n",
+                manifest.id,
+                path.display(),
+                manifest.mode_str(),
+                manifest.schedule,
+                manifest.trust.as_str(),
+                manifest.target_summary()
+            )
+        } else {
+            format!(
+                "initialized workflow `{}` at {}\n  mode: {}\n  schedule: {}\n  trust: {}\n  mounts: {}\n",
+                manifest.id,
+                path.display(),
+                manifest.mode_str(),
+                manifest.schedule,
+                manifest.trust.as_str(),
+                if manifest.mounts.is_empty() {
+                    "none".to_string()
+                } else {
+                    manifest.mounts.join(", ")
+                }
+            )
+        };
         if let Some(allowlist) = &manifest.trigger_allowlist {
             text.push_str(&format_allowlist_line(allowlist));
         }

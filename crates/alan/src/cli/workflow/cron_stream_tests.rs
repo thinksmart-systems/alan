@@ -263,6 +263,7 @@ printf '{"type":"turn_finished","status":"completed","answer":"Cron stream passe
         id: "nightly-ci".to_string(),
         schedule: "every 1h".to_string(),
         prompt: "Check CI telemetry".to_string(),
+        command: None,
         model_profile: None,
         project_key: Some(binding.project_key.clone()),
         mounts: vec!["repo-rw".to_string()],

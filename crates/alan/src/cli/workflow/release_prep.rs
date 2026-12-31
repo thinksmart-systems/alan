@@ -283,6 +283,7 @@ pub fn build_release_prep_manifest(args: &InitReleasePrepArgs) -> Result<Workflo
         id: args.id.clone(),
         schedule: args.schedule.trim().to_string(),
         prompt,
+        command: None,
         model_profile: normalize_model_profile(args.model_profile.clone()),
         project_key: None,
         mounts: args.mounts.clone(),

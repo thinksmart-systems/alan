@@ -8,6 +8,10 @@ use alan_os_host::SystemStorePaths;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
+use super::command::{
+    WorkflowCommandSpec, format_manifest_target_summary, validate_command_manifest,
+};
+
 pub(crate) const SUPPORTED_MANIFEST_VERSION: u16 = 1;
 pub(crate) const DEFAULT_TIMEOUT_SECS: u64 = 300;
 pub(crate) const MAX_TIMEOUT_SECS: u64 = 86_400;
@@ -223,8 +227,12 @@ pub struct WorkflowManifest {
     pub id: String,
     /// Cron (5-field) or interval expression (`every 30m`, `1h`, `60s`, etc.).
     pub schedule: String,
-    /// Non-empty task prompt submitted via `alan -p --ephemeral`.
+    /// Non-empty task prompt submitted via `alan -p --ephemeral` (mutually exclusive with `command`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub prompt: String,
+    /// Direct host executable invoked deterministically without an LLM turn (mutually exclusive with `prompt`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<WorkflowCommandSpec>,
     /// Optional Connection Service profile id (`connection_profile`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_profile: Option<String>,
@@ -269,6 +277,20 @@ const fn default_true() -> bool {
 }
 
 impl WorkflowManifest {
+    /// Execution mode identifier (`"command"` or `"prompt"`).
+    pub const fn mode_str(&self) -> &'static str {
+        if self.command.is_some() {
+            "command"
+        } else {
+            "prompt"
+        }
+    }
+
+    /// Compact single-line target summary suitable for `alan workflow list`.
+    pub fn target_summary(&self) -> String {
+        format_manifest_target_summary(self)
+    }
+
     /// Effective timeout in seconds (`timeout_secs` or `DEFAULT_TIMEOUT_SECS`).
     pub fn effective_timeout_secs(&self) -> u64 {
         self.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS)
@@ -284,15 +306,19 @@ impl WorkflowManifest {
         validate_workflow_id(&self.id)?;
         super::schedule::parse_schedule(&self.schedule)?;
 
-        let trimmed_prompt = self.prompt.trim();
-        ensure!(
-            !trimmed_prompt.is_empty(),
-            "workflow prompt must not be empty"
-        );
-        ensure!(
-            self.prompt.len() <= MAX_PROMPT_BYTES,
-            "workflow prompt exceeds {MAX_PROMPT_BYTES} bytes"
-        );
+        if let Some(cmd) = &self.command {
+            validate_command_manifest(self, cmd)?;
+        } else {
+            let trimmed_prompt = self.prompt.trim();
+            ensure!(
+                !trimmed_prompt.is_empty(),
+                "workflow manifest must specify either a non-empty `prompt` or a `command`"
+            );
+            ensure!(
+                self.prompt.len() <= MAX_PROMPT_BYTES,
+                "workflow prompt exceeds {MAX_PROMPT_BYTES} bytes"
+            );
+        }
 
         if let Some(profile) = self.model_profile.as_deref() {
             let trimmed = profile.trim();

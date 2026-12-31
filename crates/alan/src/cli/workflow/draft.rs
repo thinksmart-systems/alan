@@ -197,6 +197,7 @@ pub fn draft_workflow_from_natural_language(
         id,
         schedule,
         prompt: desc.to_string(),
+        command: None,
         model_profile: None,
         project_key,
         mounts,
