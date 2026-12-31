@@ -288,6 +288,17 @@ pub(crate) fn advance_accepted_submission<'a>(
             };
             if let Err(error) = state.agent_files().append_ui_event(&event).await {
                 result = Err(error.context("publish input completion"));
+            } else if state.machine.resumed_decision()
+                && let UiEvent::InputCompleted {
+                    submission_ids,
+                    status,
+                    ..
+                } = &event
+            {
+                state.machine.record_event(
+                    "input_terminal",
+                    serde_json::json!({"inputs":submission_ids, "status":status}),
+                );
             }
         }
 

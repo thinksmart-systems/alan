@@ -135,6 +135,44 @@ fn project_decisions() -> anyhow::Result<()> {
         let text = panel_text(&mut h, screen);
         assert!(!text.contains("Status incomplete"), "{text}");
     }
+    if let Ok(stage) = std::env::var("ALAN_REPLY_RESTART") {
+        let expected = if stage == "dismissed" { 1 } else { 2 };
+        let rows = wait(&mut h, store, "restored Root decisions", move |s| {
+            let rows = s.root_replies();
+            (rows.len() == expected && s.projects.with(|ps| ps.len() == 2)).then_some(rows)
+        });
+        let text = panel_text(&mut h, screen);
+        let verified = stage != "no-final";
+        assert_eq!(
+            text.contains("alpha · History  alpha received Pine17"),
+            verified && stage == "inline",
+            "{stage}: {text}"
+        );
+        assert_eq!(
+            text.contains("beta · History  beta received Lake26"),
+            verified,
+            "{stage}: {text}"
+        );
+        assert_eq!(
+            text.matches("Unverified · check project history").count(),
+            match stage.as_str() {
+                "no-final" => 2,
+                "rebound" | "uncertain" => 1,
+                _ => 0,
+            },
+            "{stage}: {text}"
+        );
+        assert!(!text.contains("History  Preparing "));
+        if stage == "rebound" {
+            let (key, _) = rows
+                .into_iter()
+                .find(|(_, s)| s.contains("Unverified"))
+                .unwrap();
+            h.with_agent(move |_| store.dismiss_reply(&key));
+        }
+        assert_eq!(before, rt.block_on(session.snapshot(&root))?.tape_hash);
+        return Ok(());
+    }
     let mut projects = Vec::new();
     for name in ["alpha", "beta"] {
         let path = home.join(name);

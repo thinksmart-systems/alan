@@ -6,6 +6,7 @@
 //! Package Service lifecycle.
 
 mod agent_runtime;
+pub use agent_runtime::recorded_project_reply;
 mod agent_work;
 mod boot_unit;
 pub mod browserfs;

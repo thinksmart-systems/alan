@@ -313,6 +313,7 @@ pub struct Store {
     pub recent_mount_grants: Signal<Vec<String>>,
     pub saved_grants: Signal<Vec<SavedGrantDto>>,
     pub(crate) yield_selection: Signal<Option<Attention>>,
+    pub(crate) recovered: Signal<Vec<crate::submissions::recovery::Recovered>>,
     pub(crate) answered: Signal<Vec<crate::submissions::ReplyKey>>,
     pub yield_inspect_open: Signal<bool>,
     pub(crate) receipts: Signal<Vec<crate::submissions::ChildReceipt>>,
@@ -322,9 +323,7 @@ pub struct Store {
     pub details_open: Signal<Option<String>>,
     /// Appearance preference (`System` follows macOS).
     pub theme: Signal<ThemeMode>,
-    /// Live root window width in points.
     pub window_width: Signal<f32>,
-    /// Live root window height in points.
     pub window_height: Signal<f32>,
     /// Launch options sheet for a picked folder: (dir, mode, posture).
     pub open_prompt: Signal<Option<(PathBuf, LaunchMode, Posture)>>,
@@ -440,6 +439,7 @@ impl Store {
             saved_grants: signal(Vec::new()),
             yield_selection: signal(None),
             answered: signal(Vec::new()),
+            recovered: signal(Vec::new()),
             yield_inspect_open: signal(false),
             receipts: signal(Vec::new()),
             toast: signal(None),

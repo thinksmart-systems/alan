@@ -366,6 +366,7 @@ where
                         }
                     }
                     runtime.machine.take_pending(&request_id);
+                    runtime.machine.record_decision_resume(&request_id);
                     return handle_confirmation_resolution(
                         &mut runtime,
                         pending,
@@ -377,6 +378,7 @@ where
                 Some(PendingYield::StructuredInput(pending)) => {
                     *tape_writer = Some(runtime.agent_files.begin_tape_generation().await?);
                     runtime.machine.take_pending(&request_id);
+                    runtime.machine.record_decision_resume(&request_id);
                     runtime.machine.add_tool_message(
                         &pending.request_id,
                         "request_user_input",

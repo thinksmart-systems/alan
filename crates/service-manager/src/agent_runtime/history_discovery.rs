@@ -2,7 +2,10 @@
 
 #[path = "history_discovery/ownership.rs"]
 mod ownership;
+#[path = "history_discovery/replies.rs"]
+mod replies;
 pub(super) use ownership::{lock_session_source, record_session_scope};
+pub use replies::recorded_project_reply;
 #[path = "history_discovery/runtime_binding.rs"]
 mod runtime_binding;
 
@@ -64,6 +67,10 @@ impl HistoryProjectScope {
     pub(super) fn bound(mut self, key: &str) -> Self {
         self.project_fingerprint = Some(format!("bound-{}", fingerprint_project_boundary(key)));
         self
+    }
+
+    pub(super) fn session(self, key: &str) -> Self {
+        self.bound(&format!("session-v2:{key}"))
     }
 
     pub(crate) fn with_fingerprint(mut self, fingerprint: Option<String>) -> Self {

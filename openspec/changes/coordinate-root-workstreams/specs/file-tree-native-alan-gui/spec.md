@@ -31,3 +31,18 @@ The desktop SHALL surface a pending decision within Root without a new user turn
 #### Scenario: Host and desktop use different project stores
 - **WHEN** the Host cannot confirm the desktop's project binding for a pending scoped session
 - **THEN** Root withholds inline review and replies and directs the user to Monitor without exposing the prompt
+
+### Requirement: Recover reviewed project replies without replay
+Root SHALL retain bounded references to reviewed durable project decisions and recheck the original recording under the current binding before displaying a historical result.
+
+#### Scenario: Desktop and Host restart
+- **WHEN** the user has answered two same-title requests from independently bound projects in Root and the desktop reopens with the same or a restarted Host
+- **THEN** Root identifies each historical result by the authorized project scope, original recording and submission
+- **AND** only a confirmed answer, successful completion and matching final response can establish a reply
+- **AND** recovered items cannot issue writes, start work, resume a Process or invoke a model
+- **AND** a dismissed item stays dismissed on the next launch
+
+#### Scenario: Interrupted or unverifiable work
+- **WHEN** delivery is uncertain, the recording is missing, the owner has no final response or the original project scope can no longer be verified
+- **THEN** the desktop indicates verification is unavailable without showing unverified text or silently repeating the answer
+- **AND** a reused PID or a later reply cannot satisfy the old request

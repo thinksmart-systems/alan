@@ -1,5 +1,6 @@
 //! Ephemeral hints for writes whose disposition has not yet reached the client.
 //! Only the Machine queue can establish current admission. Tape replaces previews.
+pub(crate) mod recovery;
 use crate::{
     client::Snapshot,
     components::*,

@@ -661,26 +661,7 @@ impl Session {
             "host_path": host_path,
             "access": if read_write { "read_write" } else { "read_only" },
         });
-        let req_bytes = serde_json::to_vec(&req)?;
-        let sock_path = socket_path(&self.runtime_dir);
-        let resp: LocalMountResponse = tokio::time::timeout(CONNECT_TIMEOUT, async {
-            let mut stream = UnixStream::connect(&sock_path)
-                .await
-                .context("connect to Host socket for mount")?;
-            stream.write_u32(req_bytes.len() as u32).await?;
-            stream.write_all(&req_bytes).await?;
-            let len = stream.read_u32().await? as usize;
-            ensure!(
-                len <= MAX_LOCAL_RESPONSE_BYTES,
-                "Host mount response too large"
-            );
-            let mut buf = vec![0u8; len];
-            stream.read_exact(&mut buf).await?;
-            serde_json::from_slice(&buf).context("decode Host mount response")
-        })
-        .await
-        .context("timed out waiting for Host Mount Service")??;
-
+        let resp: LocalMountResponse = self.local_query(&req).await?;
         ensure!(
             resp.boot_id == self.boot_id && resp.operation_id.as_deref() == Some(op_id.as_str()),
             "Host mount response belongs to another boot or operation"

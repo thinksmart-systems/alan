@@ -86,6 +86,7 @@ pub(crate) enum DeferredRuntimeAction {
 pub(super) struct MachineTransitionState {
     /// Identifier of the submission currently accepted by this Machine.
     current_submission_id: Option<String>,
+    resumed_decision: bool,
     pub(super) input_source: Option<alan_agent_protocol::InputOrigin>,
     related_submission_ids: Vec<String>,
     /// Cancellation performed by the transition, independent of later control signals.
@@ -138,6 +139,7 @@ impl AgentMachine {
     pub(crate) fn accept_submission(&mut self, submission_id: impl Into<String>) {
         self.transition_state.input_source = None;
         self.transition_state.current_submission_id = Some(submission_id.into());
+        self.transition_state.resumed_decision = false;
         self.transition_state.submission_cancelled = false;
         self.input_queue()
             .lock()
@@ -150,6 +152,18 @@ impl AgentMachine {
     pub(crate) fn accept_input(&mut self, input: &alan_agent_protocol::Submission) {
         self.accept_submission(input.id.clone());
         self.transition_state.input_source = input.input_source;
+    }
+
+    pub(crate) fn record_decision_resume(&mut self, request: &str) {
+        self.transition_state.resumed_decision = true;
+        self.record_event(
+            "decision_resume",
+            serde_json::json!({"input": self.current_submission_id(), "request": request}),
+        );
+    }
+
+    pub(crate) fn resumed_decision(&self) -> bool {
+        self.transition_state.resumed_decision && self.current_submission_id().is_some()
     }
 
     pub(crate) fn finish_submission(&mut self) {

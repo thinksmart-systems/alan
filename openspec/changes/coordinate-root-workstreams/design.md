@@ -43,3 +43,33 @@ A single-use Workstream lease authorizes the coordinator. Worker admission is bo
 Use up to four references. Require nonblank UTF-8 retained output with at most 4,000 characters per reference and 12,000 combined. A pinned objective contains at most 4,096 characters. Reject oversize input before execution. A missing observation is an evidence gap even when the Process exited normally. The recipient sees the authorized text and provenance at dispatch time. This is a bounded projection, with no permanent access to the originating Agent or private store.
 
 The native Root surface follows verified live Process links or a known same-boot project launch. It groups activity, highlights blocked or uncertain observations and requires explicit selection to answer. Revalidate the request, review token, owner and session when sending. Drop a stale answer draft on replacement. Keep the user's unrelated conversation draft. Alerts use existing snapshots and never schedule an inference. Decisions in Monitor remain available separately. A textual report of a blocker does not automatically become a permission request.
+
+## P4–P7 delivery sequence
+
+Keep the same three owners. The Host records what happened, a Workstream Agent
+owns its goal and the Root Agent is the user's entry point. Giving the human
+a view of evidence does not add that evidence to another model's context.
+P4 is the current implementation boundary. P5–P7 require separate changes.
+
+| Phase | User journey | Acceptance and stop conditions |
+| --- | --- | --- |
+| P4 · Return to a decision | Answer two identically titled requests in Root. Quit the desktop or restart the Host. Read the two original results in Root. | Keep bounded references, recheck scope and match durable evidence. An uncertain delivery, missing final reply or changed binding cannot become success. No replay, new grants or model turns. |
+| P5 · Start work from Root | Choose two projects and goals in Root. Inspect the proposed destinations before dispatch. | Revalidate project, Workstream, grants and goal revision at dispatch. Resolve ambiguity before sending. Compare the same six interactions against the per-project baseline, targeting zero Agent switches and zero misroutes. |
+| P6 · Decide when to interrupt | A runner stays queued for an hour, then fails. Waiting stays quiet. A new decision appears once. | First replay a fixed event trace in read-only shadow mode. Compare missed decisions, repeat alerts, idle inference, time to receipt and focus changes. No higher miss rate or automated effects. Recover gaps from original requests. |
+| P7 · Coordinate within a Workstream | An existing owner delegates independent checks and reconciles evidence against the goal. Only cross-project conflicts, exhausted authority and unresolved decisions reach Root. | Keep leases, depth, cancellation, taint and budgets. No permanent model per stream. Verify revocation, stale plans, interrupted handoff and duplicate delivery. Check exact artifact revision before accepting work. |
+
+A decision has three separately observable facts. The user selected an original
+request, its owner accepted an answer, and a particular input produced a final
+reply. A reply is evidence of what was said. Verification of an external effect
+still belongs to the Workstream. Persist no answer draft, review capability or
+transcript in desktop recovery state. A stale PID, project label, path or latest
+message cannot identify the original execution. Reconciliation is read-only.
+
+P4 supports a single directly mounted, durably bound project on the selected
+local Host. The desktop retains up to eight references and shows a 180-character
+preview. On attach, the Host reconstructs the mount identity and checks the
+recorded request, submission, final text digest and completion. It rejects
+ambiguous matches, incomplete recordings and scans beyond the history limits.
+A user can dismiss a reference without deleting the recording. A failed save
+does not undo delivery. Reconnect to check an outcome that was still pending
+at attach. No recovery step resends an answer or starts a project Process.

@@ -2,6 +2,16 @@
 //! Process at a single observation. No inference from an assistant message.
 use serde::{Deserialize, Serialize};
 
+/// Read-only locator for one reviewed project decision. Never an answer capability.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+pub struct DecisionRef {
+    pub project_key: String,
+    pub scope: String,
+    pub rollout_id: String,
+    pub submission: String,
+    pub request: String,
+}
+
 /// Status of the latest checkpoint for one tracked Tool operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
