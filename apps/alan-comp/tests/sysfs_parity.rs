@@ -105,15 +105,15 @@ async fn unix_socket_parity_layout_security_clipboard_display_events_and_shutdow
         .await
         .unwrap_or_else(|e| panic!("register default output: {e:?}"));
     backend
-        .add_window(sample_window("w-1", "TOP_SECRET_WINDOW_TITLE_1"))
+        .add_window(sample_window("w-1", "SENTINEL_WINDOW_TITLE_1"))
         .await
         .unwrap_or_else(|e| panic!("add w-1: {e:?}"));
     backend
-        .add_window(sample_window("w-2", "TOP_SECRET_WINDOW_TITLE_2"))
+        .add_window(sample_window("w-2", "SENTINEL_WINDOW_TITLE_2"))
         .await
         .unwrap_or_else(|e| panic!("add w-2: {e:?}"));
     backend
-        .add_window(sample_window("w-3", "TOP_SECRET_WINDOW_TITLE_3"))
+        .add_window(sample_window("w-3", "SENTINEL_WINDOW_TITLE_3"))
         .await
         .unwrap_or_else(|e| panic!("add w-3: {e:?}"));
 
@@ -252,15 +252,20 @@ async fn unix_socket_parity_layout_security_clipboard_display_events_and_shutdow
 
     // 5. Clipboard protection: SecretRedacted under Unverifiable secure_input & sensitive_hint,
     //    and ZERO plaintext ever written to `/mnt/sys/clipboard/events`.
-    let secret_payload = "SUPER_SECRET_CLIPBOARD_TOKEN_987654";
+    let sentinel_clipboard_text = "SENTINEL_CLIPBOARD_PAYLOAD_987654";
     assert_eq!(
-        ap_write_ctl(&clip, &["ctl"], &format!("set-text \"{secret_payload}\"")).await,
+        ap_write_ctl(
+            &clip,
+            &["ctl"],
+            &format!("set-text \"{sentinel_clipboard_text}\"")
+        )
+        .await,
         Ok(())
     );
     assert_eq!(
         cmd_rx.try_recv(),
         Ok(CompositorCommand::ClipboardSetText {
-            text: secret_payload.into()
+            text: sentinel_clipboard_text.into()
         })
     );
     // Reading text fails closed with SecretRedacted because secure_input is Unverifiable.
@@ -305,7 +310,7 @@ async fn unix_socket_parity_layout_security_clipboard_display_events_and_shutdow
         .await
         .unwrap_or_else(|e| panic!("read clip/events: {e:?}"));
     let text1 = String::from_utf8(chunk1.clone()).unwrap_or_else(|e| panic!("utf8: {e}"));
-    assert!(!text1.contains(secret_payload));
+    assert!(!text1.contains(sentinel_clipboard_text));
     assert!(!text1.contains("never-stored"));
     let parsed_events: Vec<SysEvent> = text1
         .lines()
@@ -347,7 +352,7 @@ async fn unix_socket_parity_layout_security_clipboard_display_events_and_shutdow
         .await
         .unwrap_or_else(|e| panic!("read win/events: {e:?}"));
     let win_ev_text = String::from_utf8(win_ev_bytes).unwrap_or_else(|e| panic!("utf8: {e}"));
-    assert!(!win_ev_text.contains("TOP_SECRET_WINDOW_TITLE"));
+    assert!(!win_ev_text.contains("SENTINEL_WINDOW_TITLE"));
     win.clunk(win_ev_fid)
         .await
         .unwrap_or_else(|e| panic!("clunk win/events: {e:?}"));
@@ -510,9 +515,15 @@ fn cli_prints_valid_default_config_and_fails_closed_for_slice8_backends() {
         .unwrap_or_else(|e| panic!("parse printed config: {e}"));
     assert_eq!(parsed, AlanCompConfig::default());
 
+    let temp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let cfg_path = temp.path().join("alan-comp.toml");
+    std::fs::write(&cfg_path, AlanCompConfig::default_toml())
+        .unwrap_or_else(|e| panic!("write temp config: {e}"));
+
     for backend in ["drm", "winit"] {
         let out = Command::new(bin)
-            .args(["--backend", backend])
+            .args(["--backend", backend, "--config"])
+            .arg(&cfg_path)
             .output()
             .unwrap_or_else(|e| panic!("run --backend {backend}: {e}"));
         assert!(

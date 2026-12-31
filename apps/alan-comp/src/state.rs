@@ -422,16 +422,18 @@ impl AlanCompBackend {
     }
 
     async fn shift_focus_column(&self, delta: i32) -> Result<(), ErrorCode> {
-        let next = {
+        let changed_to = {
             let mut st = self.state.lock().await;
             let prev = st.layout.focused_window().map(str::to_string);
             let next = st.layout.focus_column_delta(delta)?;
             if next != prev {
                 st.win_gen = st.win_gen.saturating_add(1);
+                next
+            } else {
+                None
             }
-            next
         };
-        if let Some(window_id) = next {
+        if let Some(window_id) = changed_to {
             self.win_events
                 .emit("focus_changed", json!({ "window_id": window_id }));
             self.emit_command(CompositorCommand::FocusWindow { window_id });
@@ -939,7 +941,11 @@ fn parse_display_mode(mode: &str) -> Result<ParsedDisplayMode, ErrorCode> {
             if !hz.is_finite() || hz <= 0.0 || hz > 1000.0 {
                 return Err(ErrorCode::BadRequest);
             }
-            Some((hz * 1000.0).round() as u32)
+            let mhz = (hz * 1000.0).round() as u32;
+            if mhz == 0 {
+                return Err(ErrorCode::BadRequest);
+            }
+            Some(mhz)
         }
         None => None,
     };

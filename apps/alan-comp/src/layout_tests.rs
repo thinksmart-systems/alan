@@ -248,23 +248,35 @@ fn multi_output_logical_origins_scale_and_output_removal_migration() {
             height: 880,
         }
     );
+    // Add a second wide column on eDP-1 so migrating a focused window onto eDP-1 must scroll.
+    engine
+        .add_window(win("w-edp-2", Some("eDP-1"), Some(0.6)))
+        .unwrap_or_else(|e| panic!("add w-edp-2: {e:?}"));
 
-    // DP-1 starts at logical_x = 1440 -> x = 1440 + 10 = 1450.
+    // DP-1 starts at logical_x = 1440 -> x = 1440 + 10 = 1450; w-dp becomes globally focused.
     let w2 = engine
         .add_window(win("w-dp", Some("DP-1"), None))
         .unwrap_or_else(|e| panic!("add w-dp: {e:?}"));
     assert_eq!(w2.rect.x, 1450);
     assert_eq!(w2.rect.width, 950);
 
-    // Removing DP-1 migrates w-dp onto remaining output eDP-1.
+    // Removing DP-1 migrates focused w-dp onto eDP-1, updates eDP-1 focused_window, and scrolls
+    // the viewport so w-dp is visible within eDP-1's [0, 1440] logical bounds.
     let migrated = engine
         .remove_output("DP-1")
         .unwrap_or_else(|e| panic!("remove DP-1: {e:?}"));
     assert_eq!(migrated, vec!["w-dp"]);
     let moved = engine.window("w-dp").unwrap_or_else(|| panic!("w-dp"));
     assert_eq!(moved.output.as_deref(), Some("eDP-1"));
-    assert_eq!(moved.column_index, Some(1));
+    assert_eq!(moved.column_index, Some(2));
     assert_eq!(moved.rect.width, 710);
+    assert!(moved.rect.x >= 0);
+    assert!(moved.rect.x + moved.rect.width as i32 <= 1440);
+    let edp_strip = engine
+        .output_strip("eDP-1")
+        .unwrap_or_else(|| panic!("eDP-1 strip"));
+    assert_eq!(edp_strip.focused_window.as_deref(), Some("w-dp"));
+    assert!(edp_strip.scroll_offset > 0);
 }
 
 #[test]
@@ -280,6 +292,11 @@ fn privacy_shield_password_input_cannot_be_downgraded_by_shell_ctl() {
     assert_eq!(
         engine.set_privacy_shield("w-1", PrivacyShieldMode::Sensitive),
         Ok(())
+    );
+    // Direct callers cannot forge PasswordInput via shell privacy ctl.
+    assert_eq!(
+        engine.set_privacy_shield("w-1", PrivacyShieldMode::PasswordInput),
+        Err(ErrorCode::BadRequest)
     );
     assert_eq!(
         engine.set_compositor_password_input("w-1", true),

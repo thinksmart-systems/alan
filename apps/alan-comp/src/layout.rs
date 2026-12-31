@@ -227,6 +227,7 @@ impl LayoutEngine {
             .map(|c| c.window_id.clone())
             .collect();
         if let Some(target_name) = self.primary_output.clone() {
+            let mut focused_col_idx = None;
             if let Some(target) = self.outputs.get_mut(&target_name) {
                 for col in removed.columns {
                     if let Some(meta) = self.windows.get_mut(&col.window_id) {
@@ -234,8 +235,25 @@ impl LayoutEngine {
                     }
                     target.columns.push(col);
                 }
+                let global_focus_migrated = self
+                    .focused_window
+                    .as_ref()
+                    .is_some_and(|id| migrated_ids.iter().any(|mid| mid == id));
+                if global_focus_migrated {
+                    target.focused_window = self.focused_window.clone();
+                } else if target.focused_window.is_none() {
+                    target.focused_window = removed
+                        .focused_window
+                        .or_else(|| target.columns.first().map(|c| c.window_id.clone()));
+                }
+                focused_col_idx = target.focused_window.as_deref().and_then(|focused_id| {
+                    target
+                        .columns
+                        .iter()
+                        .position(|c| c.window_id == focused_id)
+                });
             }
-            self.recompute_output(&target_name, None);
+            self.recompute_output(&target_name, focused_col_idx);
         } else {
             for col in removed.columns {
                 if let Some(meta) = self.windows.get_mut(&col.window_id) {
@@ -572,12 +590,16 @@ impl LayoutEngine {
             .map_or(0, |s| s.scroll_offset))
     }
 
-    /// Update a window's Privacy Shield posture via shell `ctl`, rejecting `PasswordInput` downgrades.
+    /// Update a window's Privacy Shield posture via shell `ctl`, rejecting `PasswordInput`
+    /// forgery and `PasswordInput` downgrades.
     pub fn set_privacy_shield(
         &mut self,
         window_id: &str,
         mode: PrivacyShieldMode,
     ) -> Result<(), ErrorCode> {
+        if mode == PrivacyShieldMode::PasswordInput {
+            return Err(ErrorCode::BadRequest);
+        }
         let meta = self.windows.get_mut(window_id).ok_or(ErrorCode::NotFound)?;
         if meta.privacy_shield == PrivacyShieldMode::PasswordInput {
             return Err(ErrorCode::NoAccess);

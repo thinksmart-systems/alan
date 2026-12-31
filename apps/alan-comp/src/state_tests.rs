@@ -90,4 +90,50 @@ async fn display_mode_scale_dpms_and_brightness_mutations_emit_commands() {
     assert_eq!(reset.width, DEFAULT_HEADLESS_WIDTH);
     assert_eq!(reset.height, DEFAULT_HEADLESS_HEIGHT);
     assert_eq!(reset.refresh_mhz, DEFAULT_HEADLESS_REFRESH_MHZ);
+
+    // Sub-millihertz refresh rates that round to 0 mHz must fail closed.
+    assert_eq!(
+        backend
+            .display_ctl(DisplayControlCommand::SetMode {
+                output: DEFAULT_HEADLESS_OUTPUT.into(),
+                mode: "1920x1080@0.0001Hz".into(),
+            })
+            .await,
+        Err(ErrorCode::BadRequest)
+    );
+}
+
+#[tokio::test]
+async fn clamped_focus_column_delta_does_not_emit_spurious_event_or_command() {
+    let (backend, mut rx) = AlanCompBackend::with_command_channel(AlanCompConfig::default(), 32);
+    backend
+        .register_default_headless_output()
+        .await
+        .unwrap_or_else(|e| panic!("register headless: {e:?}"));
+    backend
+        .add_window(WindowInput {
+            id: "w-1".into(),
+            app_id: "app.one".into(),
+            title: "One".into(),
+            pid: Some(100),
+            cgroup: None,
+            alan_process: None,
+            output: None,
+            width_ratio: None,
+            privacy_shield: PrivacyShieldMode::Normal,
+        })
+        .await
+        .unwrap_or_else(|e| panic!("add w-1: {e:?}"));
+
+    let events_before = backend.events(SysDomain::Win).byte_len();
+    backend
+        .handle_key_action(KeyAction::FocusColumnPrev)
+        .await
+        .unwrap_or_else(|e| panic!("clamped prev: {e:?}"));
+    backend
+        .handle_key_action(KeyAction::FocusColumnNext)
+        .await
+        .unwrap_or_else(|e| panic!("clamped next: {e:?}"));
+    assert_eq!(backend.events(SysDomain::Win).byte_len(), events_before);
+    assert!(rx.try_recv().is_err());
 }
