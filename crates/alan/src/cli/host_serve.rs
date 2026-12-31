@@ -691,6 +691,7 @@ where
         Err(error) => {
             let _ = shutdown_tx.send(());
             let _ = server.await;
+            drain_in_flight_auth_refreshes().await;
             cleanup_temp_runtime_dir(&runtime_dir, remove_runtime_dir);
             return Err(error);
         }
@@ -723,6 +724,7 @@ where
         let _ = unmount_reified_handle(&mut reified_handle).await;
         let _ = shutdown_tx.send(());
         let _ = server.await;
+        drain_in_flight_auth_refreshes().await;
         cleanup_temp_runtime_dir(&runtime_dir, remove_runtime_dir);
         return Err(error).context("write instance_ready line to stdout");
     }
@@ -748,11 +750,22 @@ where
         Some(res) => res,
         None => server.await.context("Alan OS host serve task failed")?,
     };
+    drain_in_flight_auth_refreshes().await;
     cleanup_temp_runtime_dir(&runtime_dir, remove_runtime_dir);
 
     unmount_result?;
     server_result?;
     Ok(())
+}
+
+async fn drain_in_flight_auth_refreshes() {
+    const REFRESH_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+    if !alan_auth::wait_for_in_flight_chatgpt_refreshes(REFRESH_DRAIN_TIMEOUT).await {
+        tracing::warn!(
+            timeout_secs = REFRESH_DRAIN_TIMEOUT.as_secs(),
+            "timed out waiting for in-flight ChatGPT token refresh before host shutdown"
+        );
+    }
 }
 
 async fn mount_reified_ro_if_requested(
