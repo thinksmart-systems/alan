@@ -1,8 +1,9 @@
 // One disposable Process and author grant. Withheld inputs stay in the caller.
+// No provider traffic unless the caller supplies an explicit relay and limits.
 import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
-import { cli, mkdir, run, scoped, temp } from "./common.mjs";
+import { cli, mkdir, run, scoped, temp, token } from "./common.mjs";
 import { Lab } from "./delivery_lab.mjs";
 import { configure, controller } from "./joint_recovery.mjs";
 import { Observer, frame, tool, reply, serve } from "./joint_provider.mjs";
@@ -52,6 +53,10 @@ const actions = [
 class Session extends Observer {
   checkContext() {}
   history = new Map();
+  builds = new Map();
+  attempts() {
+    return Array.from(this.builds, ([id, input]) => ({ input, ...this.history.get(id) }));
+  }
   onFinal(text) {
     this.answer = text;
   }
@@ -59,6 +64,16 @@ class Session extends Observer {
     if (input.tools?.length) {
       this.names = input.tools.map((t) => t.function.name);
       for (const msg of input.messages) {
+        for (const call of msg.tool_calls ?? []) {
+          if (call.function.name !== "check_command") continue;
+          let args;
+          try {
+            args = JSON.parse(call.function.arguments);
+          } catch {
+            args = {};
+          }
+          if (args.op !== "discover") this.builds.set(call.id, args.input);
+        }
         if (msg.role === "tool" && msg.tool_call_id) {
           let receipt;
           try {
@@ -82,7 +97,7 @@ class Session extends Observer {
   }
 }
 
-async function author(alan, prompt) {
+export async function author(alan, prompt, live) {
   return scoped(async (defer) => {
     const dir = temp(defer),
       work = dir + "/author";
@@ -94,7 +109,28 @@ async function author(alan, prompt) {
     const dest = lab.home + "/.rustup/toolchains";
     fs.mkdirSync(dest, { recursive: true });
     fs.symlinkSync(tc, path.join(dest, path.basename(tc)));
-    const obs = new Session(dir, work, "commands", null);
+    const obs = new Session(dir, work, "commands", live ? token(16) : null);
+    if (live) {
+      Object.assign(obs, live);
+      obs.until = obs.started + obs.limits.seconds;
+      defer(() =>
+        live.onEnd?.({
+          calls: obs.calls,
+          tokens: obs.tokens,
+          attempts: obs.builds.size,
+          blocked: !!obs.error,
+          errors: obs.attempts().filter((x) => !x.proposal).length,
+          codes: obs.attempts().map((x) => {
+            if (x.proposal) return "ok";
+            try {
+              return JSON.parse(x.error).error_code ?? "invalid";
+            } catch {
+              return "invalid";
+            }
+          }),
+        }),
+      );
+    }
     const port = await serve(defer, obs);
     configure(lab.cli.bind(lab), port, obs.secret);
     lab.cli("host", "grant", "save", "author", work, "--access", "read-write");
@@ -109,16 +145,27 @@ async function author(alan, prompt) {
     lab.cli("host", "grant", "revoke", "author");
     assert.equal(result.turn_status, "completed");
     assert(obs.answer && result.answer.trimEnd().endsWith(obs.answer));
-    return { receipts: [...obs.history.values()], names: obs.names };
+    return {
+      answer: obs.answer,
+      attempts: obs.attempts(),
+      receipts: [...obs.history.values()],
+      names: obs.names,
+      actions: result.actions.map((a) => [a.name, a.status]),
+      calls: obs.calls,
+      tokens: obs.tokens,
+    };
   });
 }
 
 if (import.meta.main) {
   process.umask(0o077);
   const [alan, gui] = cli([], [], 2)._;
-  const { receipts: r, names } = await author(alan, "Try these two independent commands and return the comparison.");
+  const trial = await author(alan, "Try these two independent commands and return the comparison.");
+  const r = trial.receipts;
   assert.equal(r[0].effect, "pure");
-  assert(["check_command", "codemode", "bash"].every((name) => names.includes(name)));
+  assert(["check_command", "codemode", "bash"].every((name) => trial.names.includes(name)));
+  assert.equal(trial.attempts.length, 4);
+  assert.equal(trial.attempts[3].input, -3);
   assert.equal(r[1].success, false);
   assert.match(r[1].error, /outside the current project/);
   assert.equal(r[4].success, false);
