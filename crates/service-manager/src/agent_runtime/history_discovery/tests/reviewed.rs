@@ -46,6 +46,34 @@ fn reviewed_reply_needs_its_request_content_and_successful_terminal_record() {
     let question = || recorded_project_question(&stores, "original", &locator);
     fs::write(&path, &open).unwrap();
     assert_eq!(question().as_deref(), Some("Title?"));
+    let single = event(
+        "machine_input_dispatched_v1",
+        json!({"submission_id":"in1"}),
+    );
+    let batch = |ids| {
+        event(
+            "machine_inputs_dispatched_v1",
+            json!({"submission_ids":ids}),
+        )
+    };
+    for ids in [json!(["in1", "also"]), json!(["also", "in1"])] {
+        let grouped = open.replace(&single, &batch(ids));
+        fs::write(&path, &grouped).unwrap();
+        assert_eq!(question().as_deref(), Some("Title?"));
+        let resumed = event("decision_resume", json!({"input":"also","request":"r0"}));
+        fs::write(&path, format!("{grouped}{resumed}\n")).unwrap();
+        assert!(question().is_none());
+    }
+    for unrelated in [json!(["else", "other"]), json!(["in1", 42]), json!(null)] {
+        fs::write(&path, open.replace(&single, &batch(unrelated))).unwrap();
+        assert!(question().is_none());
+    }
+    fs::write(
+        &path,
+        format!("{open}{}\n", batch(json!(["other", "else"]))),
+    )
+    .unwrap();
+    assert!(question().is_none());
     // A tool can omit kind. The recorded arguments have not been normalized.
     let mut implicit = ask.clone();
     implicit["arguments"]["questions"][0]

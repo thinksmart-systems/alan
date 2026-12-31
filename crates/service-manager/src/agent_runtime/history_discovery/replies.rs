@@ -119,12 +119,23 @@ fn recorded(
                 let p = event.payload;
                 let same = p["input"] == target.submission;
                 match event.event_type.as_str() {
-                    "machine_input_dispatched_v1" if question => {
+                    "machine_input_dispatched_v1" | "machine_inputs_dispatched_v1" if question => {
                         if dispatched {
                             return None;
                         }
-                        dispatched = p["submission_id"] == target.submission;
+                        // begin_turn_dispatch can join queued inputs to the explicit
+                        // one. A later dispatch ends this window for every member.
+                        dispatched = if event.event_type == "machine_inputs_dispatched_v1" {
+                            let ids: Vec<String> =
+                                serde_json::from_value(p.get("submission_ids")?.clone()).ok()?;
+                            ids.contains(&target.submission)
+                        } else {
+                            p["submission_id"] == target.submission
+                        };
                     }
+                    // The recorded resume names the primary input, even when the
+                    // selected submission was another member of the same batch.
+                    "decision_resume" if pending.is_some() => return None,
                     "decision_resume" if same && p["request"] == target.request => {
                         if question || resumed || completed {
                             return None;
