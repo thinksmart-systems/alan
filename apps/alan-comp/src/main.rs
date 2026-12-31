@@ -1,7 +1,7 @@
 //! `alan-comp` CLI entrypoint (ADR-0076, Step 3).
 //!
 //! Exports `/srv/sys-{win,security,input,clipboard,display}` over `0700`/`0600` Unix-socket `aP`
-//! directly from the in-process [`AlanCompBackend`]. On Linux, runs the native Smithay Wayland
+//! directly from the in-process [`alan_comp::AlanCompBackend`]. On Linux, runs the native Smithay Wayland
 //! compositor (`headless`/Pixman, `winit`/GLES, or `drm`/KMS + `libinput` + `libseat`); on
 //! non-Linux hosts, `--backend headless` serves virtual `/mnt/sys/*` while `winit`/`drm` fail
 //! closed cleanly.
@@ -15,9 +15,7 @@ use std::sync::Arc;
 use alan_comp::AlanCompBackend;
 use alan_comp::AlanCompConfig;
 use alan_sysfs::SysMountPolicy;
-#[cfg(not(target_os = "linux"))]
-use anyhow::bail;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
 
 /// Environment variable overriding the sysfs Unix socket directory.

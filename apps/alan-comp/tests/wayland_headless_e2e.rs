@@ -404,12 +404,21 @@ async fn live_headless_wayland_toplevel_layer_shell_and_sysfs_win_parity() {
         "expected zwlr_layer_surface_v1 configure"
     );
 
-    // 2. Create real xdg_toplevel with wl_shm buffer.
+    // 2. Create real xdg_toplevel: initial bufferless commit -> wait for xdg_surface configure ->
+    // attach wl_shm buffer and commit (per xdg_shell protocol).
     let wl_surface = compositor.create_surface(&qh, ());
     let xdg_surface = wm_base.get_xdg_surface(&wl_surface, &qh, ());
     let xdg_toplevel = xdg_surface.get_toplevel(&qh, ());
     xdg_toplevel.set_app_id("org.alan.test".to_string());
     xdg_toplevel.set_title("Live Wayland Window".to_string());
+    wl_surface.commit();
+
+    assert!(
+        pump_wayland_until(&mut queue, &mut app, Duration::from_secs(5), |a| {
+            a.xdg_surface_configured
+        }),
+        "expected initial xdg_surface configure before attaching buffer"
+    );
 
     let mut shm_file = must(tempfile::tempfile(), "create wl_shm backing file");
     let width: i32 = 64;
@@ -429,9 +438,9 @@ async fn live_headless_wayland_toplevel_layer_shell_and_sysfs_win_parity() {
 
     assert!(
         pump_wayland_until(&mut queue, &mut app, Duration::from_secs(5), |a| {
-            a.xdg_surface_configured && !a.toplevel_sizes.is_empty()
+            !a.toplevel_sizes.is_empty()
         }),
-        "expected initial xdg_toplevel configure with layout dimensions"
+        "expected xdg_toplevel configure with layout dimensions"
     );
     let initial_size = *app
         .toplevel_sizes
@@ -462,9 +471,9 @@ async fn live_headless_wayland_toplevel_layer_shell_and_sysfs_win_parity() {
     assert_eq!(initial_size.0 as u32, meta.rect.width);
     assert_eq!(initial_size.1 as u32, meta.rect.height);
 
-    // 4. Resize via /mnt/sys/win/ctl -> live xdg_toplevel::Configure with updated width.
+    // 4. Resize via /mnt/sys/win/windows/<id>/ctl -> live xdg_toplevel::Configure with updated width.
     must(
-        ap_write_ctl(&win_client, &["ctl"], &format!("resize {window_id} 0.75")).await,
+        ap_write_ctl(&win_client, &["windows", &window_id, "ctl"], "resize 0.75").await,
         "write resize ctl",
     );
     let resized_meta_bytes = must(

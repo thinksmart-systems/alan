@@ -483,7 +483,7 @@ impl SmithayCompState {
                     return FilterResult::Intercept(());
                 }
                 if let Some(combo) = key_combo_from_smithay(modifiers, sym)
-                    && let Some(action) = lookup_builtin_keybinding(combo)
+                    && let Some(action) = lookup_builtin_keybinding(combo.modifiers, combo.key)
                 {
                     matched_action = Some(action);
                     return FilterResult::Intercept(());
