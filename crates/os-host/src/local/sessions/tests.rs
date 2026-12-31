@@ -99,7 +99,7 @@ async fn only_a_confirmed_current_project_launch_can_be_rediscovered() {
     let lines = [
         json!({"type":"agent_machine_meta","rollout_id":recording,"process_path":"/agent/9","started_at":"now","cwd":"/","model":"mock"}),
         json!({"type":"event","event_type":"machine_input_dispatched_v1","payload":{"submission_id":"input"},"timestamp":"now"}),
-        json!({"type":"tool_call","name":"request_user_input","arguments":{"questions":[{"kind":"text","prompt":"Title?"}]},"result":{"request_id":"r0","status":"pending_structured_input"},"success":true,"timestamp":"now"}),
+        json!({"type":"tool_call","name":"request_user_input","arguments":{"title":"Review","prompt":"Details","questions":[{"id":"title","label":"Title","prompt":"Title?"}]},"result":{"request_id":"r0","status":"pending_structured_input"},"success":true,"timestamp":"now"}),
     ];
     std::fs::write(
         &path,

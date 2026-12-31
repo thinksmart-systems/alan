@@ -79,31 +79,36 @@ fn recorded(
             }
             RolloutItem::AgentMachineMeta(_) => return None,
             _ if n == 0 => return None,
-            RolloutItem::ToolCall(t)
-                if question && dispatched && t.name == "request_user_input" =>
-            {
-                let [field] = t.arguments["questions"].as_array()?.as_slice() else {
-                    return None;
-                };
-                if !t.success
-                    || t.redaction.is_some()
-                    || t.result["request_id"] != target.request
-                    || t.result["status"] != "pending_structured_input"
-                    || field["kind"] != "text"
-                    || pending.is_some()
-                {
-                    return None;
-                }
-                let prompt = field["prompt"].as_str()?.trim();
-                if prompt.is_empty() || prompt.len() > 1024 {
-                    return None;
-                }
-                pending = Some(prompt.to_owned());
-            }
             RolloutItem::Message(_) | RolloutItem::ToolCall(_) | RolloutItem::Effect(_)
                 if pending.is_some() =>
             {
                 return None;
+            }
+            RolloutItem::ToolCall(t)
+                if question
+                    && dispatched
+                    && t.name == "request_user_input"
+                    && t.result["request_id"] == target.request =>
+            {
+                if !t.success
+                    || t.redaction.is_some()
+                    || t.result["status"] != "pending_structured_input"
+                {
+                    return None;
+                }
+                let form = alan_agent_engine::runtime::parse_structured_user_input_request(
+                    &target.request,
+                    &t.arguments,
+                )?;
+                let [field] = form.questions.as_slice() else {
+                    return None;
+                };
+                if field.kind != alan_agent_engine::StructuredInputKind::Text
+                    || field.prompt.len() > 1024
+                {
+                    return None;
+                }
+                pending = Some(field.prompt.clone());
             }
             RolloutItem::Message(m) => {
                 last = m

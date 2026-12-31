@@ -373,7 +373,8 @@ pub(super) fn parse_confirmation_request(
     })
 }
 
-pub(super) fn parse_structured_user_input_request(
+/// Interpret the original tool arguments identically for live and recorded forms.
+pub fn parse_structured_user_input_request(
     tool_call_id: &str,
     arguments: &serde_json::Value,
 ) -> Option<crate::approval::PendingStructuredInputRequest> {
