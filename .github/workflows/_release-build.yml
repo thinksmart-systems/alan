@@ -33,6 +33,11 @@ on:
         description: "Whether to Apple Developer ID sign and notarize macOS binaries"
         type: boolean
         required: true
+      run_product_gate:
+        description: "Run offline Desktop E2E product gate in parallel with builds and require it before publishing"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -42,6 +47,14 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  product:
+    if: ${{ inputs.run_product_gate }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/_product-gate.yml
+    with:
+      target_sha: ${{ inputs.target_sha }}
+
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
@@ -116,14 +129,40 @@ jobs:
           fi
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.101.0
+        uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
         with:
           targets: ${{ matrix.target }}
 
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+      - name: Configure beta fast release Cargo profile
+        if: inputs.channel == 'beta'
+        run: |
+          # Cargo's default `[profile.release]` uses opt-level=3 + thin-local LTO + 16 CGUs
+          # (note: `CARGO_PROFILE_RELEASE_LTO=thin` enables cross-crate ThinLTO and is slower).
+          # Beta builds use production -O2 with thin-local LTO disabled and 64 CGUs for faster
+          # workspace codegen; emergency Stable (`release.yml`) leaves release defaults untouched.
+          # Must run before `Swatinem/rust-cache` so its default `CARGO` env prefix hashes the
+          # active beta profile into the cache key.
+          {
+            echo "CARGO_PROFILE_RELEASE_OPT_LEVEL=2"
+            echo "CARGO_PROFILE_RELEASE_LTO=off"
+            echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=64"
+          } >> "$GITHUB_ENV"
+
+      - name: Cache Cargo dependencies (macOS CLI + GUI)
+        if: matrix.target == 'aarch64-apple-darwin'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: release-${{ matrix.target }}
+          key: release-${{ inputs.channel }}-${{ matrix.target }}
+          cache-bin: false
+          workspaces: |
+            .
+            apps/alan-gui
+
+      - name: Cache Cargo dependencies (Linux CLI)
+        if: matrix.target != 'aarch64-apple-darwin'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-${{ inputs.channel }}-${{ matrix.target }}
           cache-bin: false
 
       - name: Install Linux ARM64 cross-compiler
@@ -404,7 +443,8 @@ jobs:
 
   release:
     name: Manifest & Publish Release
-    needs: [build]
+    needs: [build, product]
+    if: ${{ always() && !cancelled() && needs.build.result == 'success' && (inputs.run_product_gate && needs.product.result == 'success' || !inputs.run_product_gate && needs.product.result == 'skipped') }}
     runs-on: ubuntu-latest
     # Serialize release asset publication with promote-stable.yml so a rolling
     # beta --clobber upload cannot race with a stable promotion's digest snapshot,
@@ -424,6 +464,13 @@ jobs:
           pattern: dist-*
           path: release-assets
           merge-multiple: true
+
+      - name: Cache release-tools Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-tools
+          cache-bin: false
+          workspaces: scripts/release-tools
 
       - name: Generate latest.json and checksums.txt
         env:
@@ -446,8 +493,8 @@ jobs:
           if [ -n "${TARGET_SHA:-}" ]; then
             extra_flags+=(--target-sha "$TARGET_SHA")
           fi
-          cargo build --locked --manifest-path scripts/release-tools/Cargo.toml --target-dir "$RUNNER_TEMP/alan-release-tools"
-          "$RUNNER_TEMP/alan-release-tools/debug/alan-release" manifest \
+          cargo build --locked --manifest-path scripts/release-tools/Cargo.toml --target-dir scripts/release-tools/target
+          scripts/release-tools/target/debug/alan-release manifest \
             --assets-dir release-assets \
             --version "$VERSION" \
             --tag "$TAG" \
@@ -556,7 +603,7 @@ jobs:
 
           verify_payload() {
             gh api "repos/$GITHUB_REPOSITORY/releases/tags/$1" |
-              "$RUNNER_TEMP/alan-release-tools/debug/alan-release" verify-payload "${payload_assets[@]}"
+              scripts/release-tools/target/debug/alan-release verify-payload "${payload_assets[@]}"
           }
 
           update_beta_tag() {
@@ -641,7 +688,7 @@ jobs:
 
             old_assets="$readback_dir/old-beta-assets"
             gh release view beta --json assets |
-              "$RUNNER_TEMP/alan-release-tools/debug/alan-release" old-beta-assets "$VERSION" > "$old_assets"
+              scripts/release-tools/target/debug/alan-release old-beta-assets "$VERSION" > "$old_assets"
             while IFS= read -r name; do
               echo "Pruning old beta asset: $name"
               gh release delete-asset beta "$name" --yes

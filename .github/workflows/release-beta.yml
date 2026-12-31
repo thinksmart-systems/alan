@@ -104,6 +104,14 @@ jobs:
             echo "- **Action**: Skipped \`product\` and \`release\` jobs (zero macOS/notarization quota used)."
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Cache release-tools Cargo dependencies
+        if: ${{ steps.debounce.outputs.should_build == 'true' }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-tools
+          cache-bin: false
+          workspaces: scripts/release-tools
+
       - name: Resolve beta version and build metadata
         id: meta
         if: ${{ steps.debounce.outputs.should_build == 'true' }}
@@ -116,20 +124,15 @@ jobs:
         run: |
           cargo run --quiet --locked --manifest-path scripts/release-tools/Cargo.toml -- prepare beta
 
-  product:
+  release:
     needs: [prepare]
     if: ${{ needs.prepare.outputs.should_build == 'true' }}
-    permissions:
-      contents: read
-    uses: ./.github/workflows/_product-gate.yml
-
-  release:
-    needs: [prepare, product]
-    if: ${{ success() && needs.prepare.outputs.should_build == 'true' }}
     uses: ./.github/workflows/_release-build.yml
     # Inherits Apple signing/notarization secrets plus optional `RELEASE_PUBLISH_TOKEN`
     # (`Contents: write` + `Workflows: write`) for advancing rolling tag `beta` across
     # `.github/workflows/*` changes (falls back to `github.token` when unset).
+    # `run_product_gate: true` runs `_product-gate.yml` in parallel with all target builds
+    # while gating final `Manifest & Publish Release` fail-closed on both `build` and `product`.
     secrets: inherit
     with:
       version: ${{ needs.prepare.outputs.version }}
@@ -139,3 +142,4 @@ jobs:
       target_sha: ${{ needs.prepare.outputs.target_sha }}
       should_publish: ${{ needs.prepare.outputs.should_publish == 'true' }}
       should_sign_macos: ${{ needs.prepare.outputs.should_sign_macos == 'true' }}
+      run_product_gate: true
