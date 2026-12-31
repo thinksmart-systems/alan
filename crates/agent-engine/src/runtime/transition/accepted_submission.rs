@@ -436,7 +436,7 @@ where
                 next_submission.id.clone(),
                 next_submission.input_source,
             ),
-            Op::Resume { ref request_id, .. } => state.machine.record_decision_resume(request_id),
+            Op::Resume { .. } => {}
             _ => state.machine.accept_input(&next_submission),
         }
         Box::pin(handle_submission_with_cancel_and_steering(
