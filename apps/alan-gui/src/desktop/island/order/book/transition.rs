@@ -118,6 +118,9 @@ impl<'de> Deserialize<'de> for Unique {
             fn visit_u64<E>(self, v: u64) -> Result<Unique, E> {
                 Ok(Unique(v.into()))
             }
+            fn visit_f64<E>(self, v: f64) -> Result<Unique, E> {
+                Ok(Unique(v.into()))
+            }
             fn visit_i64<E>(self, v: i64) -> Result<Unique, E> {
                 Ok(Unique(v.into()))
             }
@@ -130,6 +133,12 @@ impl<'de> Deserialize<'de> for Unique {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn duplicate_check_preserves_json_before_command_type_checks() {
+        let raw = r#"{"ratio":0.5,"series":[1.25,2]}"#;
+        let parsed = serde_json::from_str::<Unique>(raw).unwrap().0;
+        assert_eq!(parsed, json!({"ratio":0.5,"series":[1.25,2]}));
+    }
     fn legacy() -> Value {
         let p = json!({
             "definitions":{"next":{"input":"int","output":"int","body":{"javascript":"x => x+1"}}},
