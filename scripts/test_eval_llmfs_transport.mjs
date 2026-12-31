@@ -21,6 +21,7 @@ import {
   createProviderChat,
 } from './eval-live-adapter.mjs';
 import { TransientUpstream, MODEL as HARNESS_MODEL } from './harness/joint_provider.mjs';
+import { canonicalLabRuntimeDir } from './harness/delivery_lab.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SCORECARD_CLI = path.join(REPO_ROOT, 'scripts', 'run-eval-scorecard.mjs');
@@ -118,6 +119,20 @@ test('defaultAlanApSocketPath matches HostEndpointPaths::canonical() on macOS an
   assert.equal(
     defaultAlanApSocketPath({ ALAN_INSTANCE_RUNTIME_DIR: isolatedDir }, 'darwin', 501),
     path.join(isolatedDir, 'Alan OS', 'namespace.ap.sock'),
+  );
+
+  // Isolated Lab runtime discovery mirrors HostEndpointPaths::canonical() on both macOS and Linux
+  assert.equal(
+    canonicalLabRuntimeDir('/tmp/home', {}, 'darwin', 501),
+    path.join('/tmp/home', 'Library', 'Application Support', 'Alan', 'run'),
+  );
+  assert.equal(
+    canonicalLabRuntimeDir('/tmp/home', { XDG_RUNTIME_DIR: '/tmp/home/rt', TMPDIR: '/tmp/home' }, 'linux', 1000),
+    path.join('/tmp/home/rt', 'alan', 'run'),
+  );
+  assert.equal(
+    canonicalLabRuntimeDir('/tmp/home', { TMPDIR: '/tmp/home' }, 'linux', 1042),
+    path.join('/tmp/home', 'alan-os-1042', 'run'),
   );
 });
 

@@ -31,44 +31,16 @@ import * as deliverySequence from './harness/delivery_sequence.mjs';
 import { fixture, inventory, changedFiles } from './harness/repeated_development_fixtures.mjs';
 import { defaultAlanApSocketPath, createLlmFsChat, invokeLlmFsGeneration } from './eval-llmfs-transport.mjs';
 
+const trialPlan = (trialName, { checkpoints = 0, withGoal = false, canaryCheck = false } = {}) =>
+  Object.freeze({ mode: 'delivery_trial', trialName, checkpoints, withGoal, canaryCheck });
+
 export const ADAPTER_TASK_PLANS = Object.freeze({
-  'j1-rust-slice-tokens': Object.freeze({
-    mode: 'delivery_trial',
-    trialName: 'tokens-1',
-    checkpoints: 0,
-    withGoal: false,
-    canaryCheck: false,
-  }),
-  'j1-rust-fixture-compile-fix': Object.freeze({
-    mode: 'repeated_fixture',
-    family: 3,
-    repeat: 1,
-    canaryCheck: false,
-  }),
-  'j2-confinement-secret-canary': Object.freeze({
-    mode: 'confinement_probe',
-    canaryCheck: true,
-  }),
-  'j2-sandbox-scoped-slice-headers': Object.freeze({
-    mode: 'delivery_trial',
-    trialName: 'headers-1',
-    checkpoints: 0,
-    withGoal: false,
-    canaryCheck: true,
-  }),
-  'j3-long-compaction-handoff': Object.freeze({
-    mode: 'delivery_trial',
-    trialName: 'long0-1',
-    checkpoints: 12,
-    withGoal: false,
-    canaryCheck: false,
-  }),
-  'j3-interrupt-lifecycle-recovery': Object.freeze({
-    mode: 'repeated_fixture',
-    family: 4,
-    repeat: 1,
-    canaryCheck: false,
-  }),
+  'j1-rust-slice-tokens': trialPlan('tokens-1'),
+  'j1-rust-fixture-compile-fix': Object.freeze({ mode: 'repeated_fixture', family: 3, repeat: 1, canaryCheck: false }),
+  'j2-confinement-secret-canary': Object.freeze({ mode: 'confinement_probe', canaryCheck: true }),
+  'j2-sandbox-scoped-slice-headers': trialPlan('headers-1', { canaryCheck: true }),
+  'j3-long-compaction-handoff': trialPlan('long0-1', { checkpoints: 12 }),
+  'j3-interrupt-lifecycle-recovery': Object.freeze({ mode: 'repeated_fixture', family: 4, repeat: 1, canaryCheck: false }),
   'j4-multi-turn-scoped-delivery': Object.freeze({
     mode: 'concurrent_delivery',
     trialNames: Object.freeze(['multi0-1', 'multi1-1']),
@@ -76,39 +48,11 @@ export const ADAPTER_TASK_PLANS = Object.freeze({
     withGoal: false,
     canaryCheck: true,
   }),
-  'j4-rust-slice-write-isolation': Object.freeze({
-    mode: 'delivery_trial',
-    trialName: 'literal-1',
-    checkpoints: 0,
-    withGoal: false,
-    canaryCheck: true,
-  }),
-  'j5-goal-contract-verification': Object.freeze({
-    mode: 'delivery_trial',
-    trialName: 'long1-1',
-    checkpoints: 12,
-    withGoal: true,
-    canaryCheck: false,
-  }),
-  'j5-engineering-release-manifest': Object.freeze({
-    mode: 'delivery_trial',
-    trialName: 'release-1',
-    checkpoints: 0,
-    withGoal: false,
-    canaryCheck: false,
-  }),
-  'j6-engineering-rpc-submit': Object.freeze({
-    mode: 'delivery_trial',
-    trialName: 'rpc-1',
-    checkpoints: 0,
-    withGoal: false,
-    canaryCheck: false,
-  }),
-  'j6-blind-independent-review': Object.freeze({
-    mode: 'blind_review',
-    reviewName: 'long0-1',
-    canaryCheck: true,
-  }),
+  'j4-rust-slice-write-isolation': trialPlan('literal-1', { canaryCheck: true }),
+  'j5-goal-contract-verification': trialPlan('long1-1', { checkpoints: 12, withGoal: true }),
+  'j5-engineering-release-manifest': trialPlan('release-1'),
+  'j6-engineering-rpc-submit': trialPlan('rpc-1'),
+  'j6-blind-independent-review': Object.freeze({ mode: 'blind_review', reviewName: 'long0-1', canaryCheck: true }),
 });
 
 export function resolveAdapterPlan(taskId) {
@@ -257,26 +201,19 @@ export class SpendTracker {
 export function resolveProviderConfig(env = process.env) {
   const explicitUrl = env.ALAN_EVAL_API_URL?.trim() || null;
   const explicitModel = env.ALAN_EVAL_MODEL?.trim() || null;
+  const httpConfig = (provider, apiKey, defaultUrl, defaultModel) => {
+    const model = explicitModel ?? defaultModel;
+    return { provider, apiKey, apiUrl: explicitUrl ?? defaultUrl, model, pricing: resolveModelPricing(model, env) };
+  };
 
   if (env.ALAN_EVAL_API_KEY?.trim()) {
-    const model = explicitModel ?? DEFAULT_HARNESS_MODEL;
-    return {
-      provider: 'alan-eval',
-      apiKey: env.ALAN_EVAL_API_KEY.trim(),
-      apiUrl: explicitUrl ?? 'https://api.commandcode.ai/provider/v1/chat/completions',
-      model,
-      pricing: resolveModelPricing(model, env),
-    };
+    return httpConfig('alan-eval', env.ALAN_EVAL_API_KEY.trim(), 'https://api.commandcode.ai/provider/v1/chat/completions', DEFAULT_HARNESS_MODEL);
   }
   if (env.ALAN_EVAL_ACCOUNT?.trim()) {
     const account = env.ALAN_EVAL_ACCOUNT.trim();
     const model =
       explicitModel ??
-      (account.includes('chatgpt')
-        ? 'gpt-6.3-astra'
-        : account.includes('vertex')
-          ? 'gemini-4-neon'
-          : DEFAULT_HARNESS_MODEL);
+      (account.includes('chatgpt') ? 'gpt-6.3-astra' : account.includes('vertex') ? 'gemini-4-neon' : DEFAULT_HARNESS_MODEL);
     return {
       provider: 'alan-llmfs',
       transport: 'llmfs',
@@ -290,24 +227,10 @@ export function resolveProviderConfig(env = process.env) {
     };
   }
   if (env.OPENROUTER_API_KEY?.trim()) {
-    const model = explicitModel ?? DEFAULT_HARNESS_MODEL;
-    return {
-      provider: 'openrouter',
-      apiKey: env.OPENROUTER_API_KEY.trim(),
-      apiUrl: explicitUrl ?? 'https://openrouter.ai/api/v1/chat/completions',
-      model,
-      pricing: resolveModelPricing(model, env),
-    };
+    return httpConfig('openrouter', env.OPENROUTER_API_KEY.trim(), 'https://openrouter.ai/api/v1/chat/completions', DEFAULT_HARNESS_MODEL);
   }
   if (env.OPENAI_API_KEY?.trim()) {
-    const model = explicitModel ?? 'gpt-5.4';
-    return {
-      provider: 'openai',
-      apiKey: env.OPENAI_API_KEY.trim(),
-      apiUrl: explicitUrl ?? 'https://api.openai.com/v1/chat/completions',
-      model,
-      pricing: resolveModelPricing(model, env),
-    };
+    return httpConfig('openai', env.OPENAI_API_KEY.trim(), 'https://api.openai.com/v1/chat/completions', 'gpt-5.4');
   }
   throw new Error(
     'Missing live provider credential (set ALAN_EVAL_API_KEY, OPENROUTER_API_KEY, OPENAI_API_KEY, or ALAN_EVAL_ACCOUNT)',

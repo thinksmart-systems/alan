@@ -51,6 +51,22 @@ async function focus(path) {
     s.destroy();
   }
 }
+export function canonicalLabRuntimeDir(
+  home,
+  env = {},
+  platform = process.platform,
+  uid = typeof process.getuid === "function" ? process.getuid() : 0,
+) {
+  if (platform === "darwin") {
+    return path.join(home, "Library", "Application Support", "Alan", "run");
+  }
+  if (env?.XDG_RUNTIME_DIR?.trim()) {
+    return path.join(env.XDG_RUNTIME_DIR.trim(), "alan", "run");
+  }
+  const tmp = env?.TMPDIR?.trim() || home;
+  return path.join(tmp, `alan-os-${uid ?? 0}`, "run");
+}
+
 export class Lab {
   constructor(defer, binary, root, gui) {
     const cache = os.homedir() + "/.cache";
@@ -71,7 +87,12 @@ export class Lab {
       ALAN_GUI_VIEWPORT_SOCKET: home + "/viewport.sock",
       ALAN_BIN: binary,
     };
-    this.runtime = home + "/Library/Application Support/Alan/run";
+    if (process.platform !== "darwin") {
+      const xdgRuntime = path.join(home, "rt");
+      fs.mkdirSync(xdgRuntime, { recursive: true, mode: 0o700 });
+      this.env.XDG_RUNTIME_DIR = xdgRuntime;
+    }
+    this.runtime = canonicalLabRuntimeDir(home, this.env);
   }
   cli(...args) {
     const { input = "" } = typeof args.at(-1) === "object" ? args.pop() : {};
