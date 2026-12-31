@@ -17,29 +17,33 @@ pub(super) struct Command {
     want: fn() -> Value,
 }
 
-pub(super) const ALL: &[Command] = &[
-    Command {
-        site: RUNNING,
-        name: "Running filter",
-        kind: Kind::Bool,
-        source: "x => x.state === 'Running'",
-        want: || json!(true),
-    },
-    Command {
-        site: EXTERNAL,
-        name: "External filter",
-        kind: Kind::Bool,
-        source: "x => x.source === 'External'",
-        want: || json!(false),
-    },
-    Command {
-        site: ACTIVITY,
-        name: "Activity label",
-        kind: Kind::Text,
-        source: "x => x.source === 'Managed' || x.state === 'Client connected' ? x.state : x.state + ' · ' + x.source",
-        want: || json!("Running · Terminal"),
-    },
-];
+pub(super) const ALL: &[Command] = if !cfg!(target_os = "macos") {
+    &[]
+} else {
+    &[
+        Command {
+            site: RUNNING,
+            name: "Running filter",
+            kind: Kind::Bool,
+            source: "x => x.state === 'Running'",
+            want: || json!(true),
+        },
+        Command {
+            site: EXTERNAL,
+            name: "External filter",
+            kind: Kind::Bool,
+            source: "x => x.source === 'External'",
+            want: || json!(false),
+        },
+        Command {
+            site: ACTIVITY,
+            name: "Activity label",
+            kind: Kind::Text,
+            source: "x => x.source === 'Managed' || x.state === 'Client connected' ? x.state : x.state + ' · ' + x.source",
+            want: || json!("Running · Terminal"),
+        },
+    ]
+};
 
 pub(super) fn command(site: &str) -> Option<&'static Command> {
     ALL.iter().find(|c| c.site == site)
@@ -57,6 +61,22 @@ impl Command {
 pub(super) fn resolve(lib: &Library, site: &str) -> Option<Program> {
     lib.resolve(site)
         .or_else(|| command(site)?.default_program())
+}
+
+pub(in crate::desktop) fn imports(lib: &Library, p: &mut Program, pin: bool) {
+    for cmd in ALL {
+        if !pin
+            && lib
+                .source
+                .as_ref()
+                .is_some_and(|s| s.definitions.contains_key(cmd.name))
+        {
+            continue;
+        }
+        if let Some(default) = cmd.default_program() {
+            p.import_default(&default);
+        }
+    }
 }
 
 pub(super) fn validate(site: &str, p: &Program, out: &Output) -> Result<(), &'static str> {
@@ -109,10 +129,20 @@ impl Results {
             .get(&(e.instance_key.clone(), e.agent_path.clone()))
     }
 
+    #[cfg(all(test, target_os = "macos"))]
     pub(in crate::desktop) fn run(lib: &Library, entries: &[AgentEntry]) -> Self {
-        let Some(rows) = inputs(entries) else {
-            return Self::default();
-        };
+        Self::evaluate(lib, &snapshot(entries))
+    }
+
+    fn evaluate(lib: &Library, data: &Snapshot) -> Self {
+        let rows = data
+            .iter()
+            .map(|(key, value)| Sample {
+                witness: key.1.clone(),
+                value: value.clone(),
+                class: false,
+            })
+            .collect::<Vec<_>>();
         let mut values = BTreeMap::new();
         for cmd in ALL {
             let Some(p) = resolve(lib, cmd.site) else {
@@ -127,9 +157,8 @@ impl Results {
             if let Output::Report(Value::Array(result)) = out {
                 values.insert(
                     cmd.site,
-                    entries
-                        .iter()
-                        .map(|e| (e.instance_key.clone(), e.agent_path.clone()))
+                    data.iter()
+                        .map(|(key, _)| key.clone())
                         .zip(result)
                         .collect(),
                 );
@@ -139,41 +168,56 @@ impl Results {
     }
 }
 
-// Keep native fallbacks visible while a worker runs. The current snapshot
-// must match both the reviewed bindings and the exact consumer input.
+type Snapshot = Vec<((String, String), Value)>;
+fn snapshot(entries: &[AgentEntry]) -> Snapshot {
+    let Some(rows) = inputs(entries) else {
+        return vec![];
+    };
+    entries
+        .iter()
+        .zip(rows)
+        .map(|(e, s)| ((e.instance_key.clone(), e.agent_path.clone()), s.value))
+        .collect()
+}
+
+// Coalesce refreshes while a worker runs. Changes to preview text alone
+// don't affect these commands. Only an exact input and binding match can
+// replace the native fallback.
 pub(crate) fn observe(store: Store, entries: Memo<Vec<AgentEntry>>) -> Memo<Results> {
-    let generation = computed(move || store.desktop.monitor_rules.with(|b| b.rules.generation));
-    let results = signal(None::<(u64, Vec<AgentEntry>, Results)>);
+    let key = computed(move || {
+        (
+            store.desktop.monitor_rules.with(|b| b.rules.generation),
+            entries.with(|e| snapshot(e)),
+        )
+    });
+    let results = signal(None::<((u64, Snapshot), Results)>);
+    let busy = signal(false);
     effect(move || {
-        let id = generation.get();
-        let rows = entries.get();
-        if rows.is_empty() || !cfg!(target_os = "macos") {
+        let next = key.get();
+        if ALL.is_empty()
+            || next.1.is_empty()
+            || busy.get()
+            || results.with_untracked(|r| r.as_ref().is_some_and(|(k, _)| k == &next))
+        {
             return;
         }
         let lib = store
             .desktop
             .monitor_rules
             .with_untracked(|b| b.rules.library.clone());
+        busy.set(true);
         drop(spawn(async move {
-            if let Ok((rows, output)) = blocking(move || {
-                let output = Results::run(&lib, &rows);
-                (rows, output)
-            })
-            .await
-                && generation.get_untracked() == id
-                && entries.with_untracked(|current| *current == rows)
-            {
-                results.set(Some((id, rows, output)));
-            }
+            let rows = next.1.clone();
+            let output = blocking(move || Results::evaluate(&lib, &rows))
+                .await
+                .unwrap_or_default();
+            results.set(Some((next, output)));
+            busy.set(false);
         }));
     });
     computed(move || {
         results.with(|r| match r {
-            Some((id, rows, out))
-                if *id == generation.get() && entries.with(|list| list == rows) =>
-            {
-                out.clone()
-            }
+            Some((k, out)) if key.with(|current| current == k) => out.clone(),
             _ => Results::default(),
         })
     })

@@ -633,11 +633,9 @@ fn personal_methods_commands_reopen_the_exact_project_and_undo_scope_changes() {
     click(&mut h, "Edit method…");
     click(&mut h, "Remove command");
     h.with_agent(move |_| {
-        assert!(
-            palette::items(s)
-                .iter()
-                .all(|i| !matches!(i.command, Command::RunMethod(..)))
-        );
+        assert!(palette::items(s).iter().all(
+            |i| !matches!(&i.command, Command::RunMethod(site, _) if site.starts_with("command/"))
+        ));
         assert_eq!(s.draft.get(), "keep");
         assert_eq!(s.focus.get().as_deref(), Some("Alpha"));
     });
@@ -719,7 +717,7 @@ fn desktop_admits_a_tested_rust_reply_only_after_review_and_can_undo() {
         s.palette_open.set(true);
         let item = palette::items(s)
             .into_iter()
-            .find(|i| matches!(i.command, Command::RunMethod(..)))
+            .find(|i| matches!(&i.command, Command::RunMethod(site, _) if site.starts_with("command/")))
             .unwrap();
         palette::run(s, &item.command);
     });
@@ -779,10 +777,19 @@ fn shipped_commands_reuse_the_editor_preserve_distinct_types_and_restore() {
         let base=store.desktop.monitor_rules.get_untracked();
         let before=Results::run(&base.rules.library,&rows);
         let mut lib=base.rules.library.clone();
+        let wrapper=json!({"run":"wrap","definitions":{"wrap":{
+          "input":"record","output":"bool","body":{"javascript":"(x,call) => call('f',x)","imports":{"f":"Running filter"}}
+        }},"examples":[{"run":"wrap","input":{"state":"Running"},"want":true}]});
+        let mut copy=serde_json::from_value(wrapper).unwrap();
+        personal::builtins::imports(&lib,&mut copy,false);
+        copy.check().unwrap();
         let change=json!({"run":"Running filter","definitions":{"Running filter":{
           "input":"record","output":"bool","body":{"javascript":"x => x.unknown"}
         }},"examples":[{"run":"Running filter","input":{"unknown":true},"want":true}]});
-        lib.bind(RUNNING,serde_json::from_value(change).unwrap(),false).unwrap();
+        let changed:crate::method::program::Program=serde_json::from_value(change).unwrap();
+        lib.command(changed.clone(),None).unwrap();
+        assert!(Results::run(&lib,&rows)==before);
+        lib.bind(RUNNING,changed,false).unwrap();
         let label=json!({"run":"Activity label","definitions":{"Activity label":{
           "input":"record","output":"text","body":{"javascript":"(x,call) => call('flag',x) ? 'Check' : 'Clear'","imports":{"flag":"Running filter"}}
         }},"examples":[{"run":"Activity label","input":{"unknown":true},"want":"Check"}]});

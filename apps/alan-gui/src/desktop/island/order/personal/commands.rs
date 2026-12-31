@@ -143,7 +143,8 @@ pub(super) fn controls(
                 if target.is_some() && target != focused_project(store) {
                     return Err("Project changed. Reopen Quick Open.");
                 }
-                let p = candidate(source, built)?;
+                let mut p = candidate(source, built)?;
+                builtins::imports(&base.rules.library, &mut p, false);
                 let mut lib = base.rules.library.clone();
                 let site = if let Some(cmd) = slot.filter(|cmd| p.run == cmd.name) {
                     lib.bind(cmd.site, p, false)?;

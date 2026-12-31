@@ -67,6 +67,7 @@ pub(super) fn controls(
                 editor.run(|| {
                     drop(spawn(async move {
                         let result = blocking(move || {
+                            builtins::imports(&lib, &mut p, false);
                             p.build()?;
                             lib.check_candidate(&p).map_err(str::to_owned)?;
                             Ok::<_, String>(p)

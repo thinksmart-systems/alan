@@ -337,6 +337,19 @@ impl Program {
         }
     }
 
+    // Resolve only explicitly imported definitions. A local name always
+    // wins over a shipped one, and importing never binds a desktop site.
+    pub(crate) fn import_default(&mut self, default: &Self) {
+        if !self.definitions.contains_key(&default.run)
+            && self.definitions.values().any(|d| {
+                matches!(&d.body,
+                Body::Script{imports,..} if imports.values().any(|name|name==&default.run))
+            })
+        {
+            self.extend_from(default);
+        }
+    }
+
     // Drop the reverse dependency closure, including examples. Keep every
     // unrelated definition, even in a pinned copy.
     pub(super) fn remove_rust(&mut self) -> bool {

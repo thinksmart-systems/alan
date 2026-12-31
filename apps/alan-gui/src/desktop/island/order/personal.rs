@@ -473,7 +473,8 @@ fn edit(store: Store, base: std::rc::Rc<Book>, origin: Option<Origin>) -> View {
                 BtnSize::Xs,
                 move || {
                     let trial = || {
-                        let p = candidate(source, built)?;
+                        let mut p = candidate(source, built)?;
+                        builtins::imports(&base.rules.library, &mut p, pin);
                         let mut lib = base.rules.library.clone();
                         lib.bind(site, p, pin)?;
                         if lib == base.rules.library {
