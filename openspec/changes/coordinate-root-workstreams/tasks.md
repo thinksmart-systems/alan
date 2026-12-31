@@ -38,4 +38,4 @@ See [P4–P7 delivery sequence](design.md#p4p7-delivery-sequence) for subsequent
 
 ## 11. P7 · Recover the question before routing new work
 - [x] Verify current dispatch receipts and interrupted text questions against Host-owned records. Bind a reviewed continuation to the selected recording.
-- [ ] Reconnect the native desktop and exercise both recovery paths through Root, including a changed binding and duplicate delivery.
+- [x] Reconnect the native desktop and exercise both recovery paths through Root, including a changed binding and duplicate delivery.

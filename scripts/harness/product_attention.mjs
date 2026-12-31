@@ -20,13 +20,20 @@ class Decisions extends Offline {
       || messages.includes("text-for-" + name) || messages.includes("follow-up-for-" + name));
     assert.equal(projects.length, 1, "request crossed projects");
     const [name] = projects;
+    if (messages.includes("fresh-for-alpha")) {
+      assert.equal(name, "alpha");
+      assert(messages.includes("text-for-alpha"));
+      return frame(data, phase, reply("Continued alpha"));
+    }
     const followUp = messages.includes("follow-up-for-" + name);
     const id = followUp ? "follow-" + name : name;
     const result = data.messages.find((m) => m.role === "tool" && m.tool_call_id === id);
     if (messages.includes("text-for-" + name)) {
       if (!result) return frame(data, phase, { ...tool(id, "request_user_input", {
         title: "Title", prompt: "Same title?", questions: [
-          { id: "title", label: "Title", prompt: "Title?", kind: "text", required: true },
+          // The recording keeps the original arguments, including an omitted kind.
+          { id: "title", label: "Title", prompt: "Title?", required: true,
+            ...(name === "alpha" ? {} : { kind: "text" }) },
         ],
       }), content: "Preparing " + name });
       const { title } = JSON.parse(result.content);
@@ -44,13 +51,19 @@ class Decisions extends Offline {
   }
 }
 
+export async function recoverQuestions(cli, tests, root) {
+  const inline = await exercise(cli, tests, root + "/inline", "inline");
+  const interrupted = await exercise(cli, tests, root + "/interrupted", "interrupted");
+  const direct = await exercise(cli, tests, root + "/direct", "direct");
+  return { inline, interrupted, direct };
+}
+
 export async function attention(cli, tests, root) {
   mkdir(root);
-  const inline = await exercise(cli, tests, root + "/inline", "inline");
-  const direct = await exercise(cli, tests, root + "/direct", "direct");
+  const { inline, interrupted, direct } = await recoverQuestions(cli, tests, root);
   const noFinal = await exercise(cli, tests, root + "/no-final", "no-final");
   const unbound = await exercise(cli, tests, root + "/unbound", "unbound");
-  return { ...await exercise(cli, tests, root + "/monitor"), inline, direct, unbound, noFinal };
+  return { ...await exercise(cli, tests, root + "/monitor"), inline, direct, unbound, noFinal, interrupted };
 }
 
 function exercise(cli, tests, root, inline) {
@@ -77,7 +90,39 @@ function exercise(cli, tests, root, inline) {
       for (let i = 0; i < count; i++) await exec(cli, ["workflow", "run", name], opts);
       assert.equal(unread(name), count);
     }
-    await exec(tests, ["--ignored", "--exact", "desktop::product_gate::attention::project_decisions"], opts);
+    const scenario = ["--ignored", "--exact", "desktop::product_gate::attention::project_decisions"];
+    if (inline === "interrupted" || inline === "inline") {
+      env.ALAN_INLINE_FIXTURE = "inline";
+      await exec(tests, scenario, { ...opts, env: { ...env, ALAN_PENDING_STAGE: "leave" } });
+      await provider.drain();
+      assert.equal(provider.decisions, 2);
+      assert.deepEqual(provider.received, []);
+      if (inline === "interrupted") {
+        const old = lab.boot_id;
+        const file = lab.home + "/Library/Application Support/systems.thinksmart.alan/reviewed-decisions.json";
+        const pins = fs.readFileSync(file, "utf8");
+        assert.equal(JSON.parse(pins).filter((p) => p.pending && !p.delivered).length, 2);
+        assert.doesNotMatch(pins, /Title|text-for-|Preparing|Same title|Unsent personal note/);
+        await lab.stopHost();
+        await lab.launch({ durable: true });
+        assert.notEqual(lab.boot_id, old);
+        const dir = lab.home + "/beta";
+        lab.cli("project", "unbind", dir, "--json");
+        lab.cli("project", "bind", dir, "--json");
+        await exec(tests, scenario, { ...opts, env: {
+          ...env, ALAN_FIXTURE_BOOT: lab.boot_id, ALAN_PENDING_STAGE: "resume",
+        } });
+        await provider.drain();
+        assert.equal(provider.decisions, 3, "only one reviewed continuation");
+        assert.deepEqual(provider.received, [], "no old request was answered");
+        return { old, restarted: lab.boot_id, reviewed: 1, rebound: 1 };
+      }
+      const before = lab.cli("ns", "ls", "/agent");
+      await exec(tests, scenario, { ...opts, env: { ...env, ALAN_PENDING_STAGE: "answer" } });
+      assert.equal(lab.cli("ns", "ls", "/agent"), before, "answer through the original processes");
+    } else {
+      await exec(tests, scenario, opts);
+    }
     await provider.drain();
     if (inline === "direct") {
       assert.equal(provider.decisions, 0);

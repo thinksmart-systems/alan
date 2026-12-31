@@ -117,7 +117,7 @@ pub enum Intent {
         key: Key,
         agent: String,
         request_id: String,
-        follow: Option<(String, Option<String>)>,
+        follow: Option<crate::submissions::recovery::Follow>,
         bytes: Vec<u8>,
     },
     RevokeHostGrant {
@@ -138,6 +138,7 @@ pub enum Update {
         key: Key,
         agent: String,
         submission: String,
+        origin: Option<(String, std::path::PathBuf)>,
     },
     TileSnapshot {
         key: Key,
@@ -909,11 +910,12 @@ async fn execute(session: &Session, agent: &str, command: Intent) -> Update {
             .await;
             match outcome {
                 Ok(saved) => match follow {
-                    Some((submission, _)) => Update::Answered {
+                    Some(follow) => Update::Answered {
                         saved,
                         key,
                         agent: target_agent,
-                        submission,
+                        submission: follow.submission,
+                        origin: follow.origin,
                     },
                     None => Update::Receipt {
                         key,

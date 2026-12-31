@@ -377,6 +377,8 @@ pub(super) fn render(store: Store) -> impl IntoElement {
                     |(key, _)| key.clone(),
                     move |item, _| {
                         let key = item.get_untracked().0;
+                        let pending = key.clone();
+                        let action = key.clone();
                         row()
                             .gap(px(6.))
                             .px(px(10.))
@@ -386,6 +388,19 @@ pub(super) fn render(store: Store) -> impl IntoElement {
                                     .min_w(px(0.))
                                     .child(small(move || item.get().1)),
                             )
+                            .child(when(
+                                move || store.interrupted(&pending).is_some(),
+                                move || {
+                                    let selected = action.clone();
+                                    button_sized(
+                                        "Continue…",
+                                        Tone::Quiet,
+                                        BtnSize::Xs,
+                                        move || store.revisit(&selected),
+                                    )
+                                    .test_id("alan.root.continue")
+                                },
+                            ))
                             .child(button_sized(
                                 "Dismiss",
                                 Tone::Quiet,
@@ -795,6 +810,7 @@ mod tests {
                         status: "running".into(),
                     });
                     inst.snap.peers.push(Peer {
+                        pending_origin: None,
                         observed_node: None,
                         continuity: None,
                         external_progress: None,

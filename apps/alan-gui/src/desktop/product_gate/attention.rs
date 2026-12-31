@@ -63,6 +63,10 @@ fn wait<T: 'static>(
 }
 
 fn decision_trigger(h: &mut AgentCoreHarness) -> u32 {
+    wait_button(h, "alan.chat.decisions")
+}
+
+fn wait_button(h: &mut AgentCoreHarness, expected: &str) -> u32 {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let core = h.core_mut();
@@ -70,7 +74,7 @@ fn decision_trigger(h: &mut AgentCoreHarness) -> u32 {
         if let Some(id) = core.commit().and_then(|frame| {
             let mut cards = frame.items.into_iter().filter_map(|item| match item {
                 MountItem::ViewProps { id, props }
-                    if props.test_id.as_deref() == Some("alan.chat.decisions") =>
+                    if props.test_id.as_deref() == Some(expected) =>
                 {
                     Some(id)
                 }
@@ -86,10 +90,7 @@ fn decision_trigger(h: &mut AgentCoreHarness) -> u32 {
         }) {
             break id;
         }
-        assert!(
-            Instant::now() < deadline,
-            "no proactive request in Root chat"
-        );
+        assert!(Instant::now() < deadline, "no {expected} in Root chat");
         std::thread::sleep(Duration::from_millis(25));
     }
 }
@@ -135,6 +136,9 @@ fn project_decisions() -> anyhow::Result<()> {
     });
 
     let inline = std::env::var_os("ALAN_INLINE_FIXTURE").is_some();
+    let reopen = std::env::var("ALAN_PENDING_STAGE").unwrap_or_default();
+    let resume = (reopen == "resume").then(|| wait_button(&mut h, "alan.root.continue"));
+    let mut early_trigger = (reopen == "answer").then(|| decision_trigger(&mut h));
     let root = rt.block_on(session.root_agent())?;
     let before = rt.block_on(session.snapshot(&root))?.tape_hash;
     if inline {
@@ -188,7 +192,6 @@ fn project_decisions() -> anyhow::Result<()> {
     }
     let direct = std::env::var("ALAN_INLINE_FIXTURE").as_deref() == Ok("direct");
     let from_root = direct || std::env::var("ALAN_INLINE_FIXTURE").as_deref() == Ok("inline");
-    let mut early_trigger = None;
     let mut projects = Vec::new();
     let original = h.with_agent(move |_| store.desktop.active_id());
     if from_root {
@@ -216,9 +219,56 @@ fn project_decisions() -> anyhow::Result<()> {
                     .map(|p| p.project_key.clone())
             })
         });
+        if reopen == "answer" {
+            let project = key.clone();
+            let a = wait(&mut h, store, "reconnected pending owner", move |s| {
+                s.inline_attention().into_iter().find(|a| {
+                    s.focused().is_some_and(|i| {
+                        i.snap.siblings().any(|p| {
+                            p.path == a.agent
+                                && p.pending_origin
+                                    .as_ref()
+                                    .is_some_and(|(k, _)| *k == project)
+                        })
+                    })
+                })
+            });
+            let snap = rt.block_on(session.snapshot(&a.agent))?;
+            assert_eq!(snap.requests, std::slice::from_ref(&a.request));
+            assert!(
+                snap.messages
+                    .iter()
+                    .any(|m| m.text == format!("text-for-{name}"))
+            );
+            projects.push((name, key, a));
+            continue;
+        }
         if from_root {
-            h.core_mut().host_event("start", &serde_json::json!(key));
-            let body = if direct {
+            if let Some(button) = resume {
+                assert_eq!(name, "alpha");
+                h.with_agent(move |_| {
+                    let rows = store.root_replies();
+                    assert_eq!(rows.len(), 1);
+                    assert!(
+                        rows[0]
+                            .1
+                            .contains("alpha · Interrupted · unanswered  Title?"),
+                        "{rows:?}"
+                    );
+                    assert!(store.inline_attention().is_empty());
+                    assert!(!store.desktop.monitor_open());
+                });
+                assert!(h.core_mut().component_event(
+                    button,
+                    EventKind::Press,
+                    &EventPayload::None
+                ));
+            } else {
+                h.core_mut().host_event("start", &serde_json::json!(key));
+            }
+            let body = if resume.is_some() {
+                "fresh-for-alpha".to_owned()
+            } else if direct {
                 format!("!digest-for-{name}")
             } else {
                 format!("text-for-{name}")
@@ -262,6 +312,7 @@ fn project_decisions() -> anyhow::Result<()> {
                     inode: meta.ino(),
                     project_key: old.project_key,
                     goal: "revoked".into(),
+                    interrupted: None,
                 };
                 crate::cli_bridge::unbind_project_sync(&review.project_key)?;
                 let replacement = crate::cli_bridge::bind_project_sync(&stale, None)?;
@@ -269,7 +320,7 @@ fn project_decisions() -> anyhow::Result<()> {
                 assert!(rt.block_on(review.launch(&session)).is_err());
                 crate::cli_bridge::unbind_project_sync(&replacement.project_key)?;
             }
-            for mismatch in 0..2 {
+            for mismatch in (0..2).filter(|_| resume.is_none()) {
                 let mut bad = request.clone();
                 bad.goal = "wrong project".into();
                 if mismatch == 0 {
@@ -317,6 +368,37 @@ fn project_decisions() -> anyhow::Result<()> {
                 .component_event(confirm, EventKind::Press, &EventPayload::None);
             press_id(&mut h, "alan.root.review");
             press_id(&mut h, "alan.root.confirm");
+            if resume.is_some() {
+                let id = request.submission_id.clone();
+                let peer = wait(
+                    &mut h,
+                    store,
+                    "new message on the reviewed recording",
+                    move |s| {
+                        assert_eq!(s.draft.get(), "Unsent personal note");
+                        assert!(!s.desktop.monitor_open());
+                        s.root_replies()
+                            .into_iter()
+                            .find_map(|((_, agent, input), reply)| {
+                                (input == id && reply.ends_with("Continued alpha")).then_some(agent)
+                            })
+                    },
+                );
+                h.with_agent(move |_| assert_eq!(store.root_replies().len(), 1));
+                request.goal = body;
+                assert!(rt.block_on(request.launch(&session)).is_err());
+                let receipt = rt
+                    .block_on(crate::session_snapshot::read_history_continuity(
+                        &session, &peer, false,
+                    ))
+                    .unwrap();
+                assert_eq!(
+                    receipt.source_rollout_id,
+                    Some(request.interrupted.unwrap().0.rollout_id)
+                );
+                assert_eq!(before, rt.block_on(session.snapshot(&root))?.tape_hash);
+                return Ok(());
+            }
             if direct {
                 let id = request.submission_id;
                 let expected = format!("{} · ", dir.display());
@@ -406,6 +488,10 @@ fn project_decisions() -> anyhow::Result<()> {
             h.with_agent(move |_| assert!(store.inline_attention().is_empty()));
             let text = panel_text(&mut h, screen);
             assert!(text.contains("Project not verified"), "{text}");
+            return Ok(());
+        }
+        if reopen == "leave" {
+            assert_eq!(before, rt.block_on(session.snapshot(&root))?.tape_hash);
             return Ok(());
         }
         let trigger = early_trigger.unwrap_or_else(|| decision_trigger(&mut h));
@@ -709,5 +795,28 @@ fn project_decisions() -> anyhow::Result<()> {
         });
     }
     assert_eq!(before, rt.block_on(session.snapshot(&root))?.tape_hash);
+    Ok(())
+}
+
+// Replay the product journey against this exact desktop test executable.
+// Useful when iterating on the client while holding the Host build fixed.
+#[test]
+#[ignore = "requires ALAN_PRODUCT_CLI built from the matching Host and Node"]
+fn root_recovery_contract() -> anyhow::Result<()> {
+    let cli = std::env::var("ALAN_PRODUCT_CLI")?;
+    let root = tempfile::tempdir()?;
+    let status = std::process::Command::new("node")
+        .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .args([
+            "--input-type=module",
+            "-e",
+            r#"import {recoverQuestions} from "./scripts/harness/product_attention.mjs";
+              await recoverQuestions(...process.argv.slice(1));"#,
+        ])
+        .arg(cli)
+        .arg(std::env::current_exe()?)
+        .arg(root.path())
+        .status()?;
+    assert!(status.success(), "{status}");
     Ok(())
 }

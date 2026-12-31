@@ -238,6 +238,13 @@ impl Store {
             }) {
                 return label;
             }
+            let peer = i.snap.siblings().find(|p| p.path == node.agent_path);
+            if let Some((key, dir)) = peer.and_then(|p| p.pending_origin.as_ref()) {
+                return self.projects.with(|ps| {
+                    crate::client::ProjectStart::bound_project(key, dir, ps)
+                        .map(|p| p.decision_label(ps))
+                });
+            }
             let pid = node.parent_pid?;
             if format!("/agent/{pid}") == i.snap.root_agent {
                 return Some(match node.title.trim() {
@@ -616,6 +623,7 @@ mod tests {
         ];
         inst.snap.peers = vec![
             Peer {
+                pending_origin: None,
                 observed_node: None,
                 continuity: None,
                 external_progress: None,
@@ -633,6 +641,7 @@ mod tests {
                 delegation: None,
             },
             Peer {
+                pending_origin: None,
                 observed_node: None,
                 continuity: None,
                 external_progress: None,

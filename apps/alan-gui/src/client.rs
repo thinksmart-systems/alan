@@ -35,7 +35,9 @@ use activity::WorkState;
 mod grants;
 mod llm;
 pub use actions::{OpenedSession, ProjectStart, close_session_sync, open_session_sync};
-pub(crate) use actions::{ResumeRejected, ResumeSelection, fresh_uuid_v4, launch_session_sync};
+pub(crate) use actions::{
+    ResumeRejected, ResumeSelection, active_input, fresh_uuid_v4, launch_session_sync,
+};
 pub use grants::HostMountGrantItem;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -356,7 +358,12 @@ impl Session {
                     _ => Vec::new(),
                 }
             };
+            let pending_origin = match (requests_complete, requests.as_slice()) {
+                (true, [request]) => self.pending_origin(path, &queue, request).await,
+                _ => None,
+            };
             peers.push(Peer {
+                pending_origin,
                 observed_node,
                 continuity: sh
                     .cat(&format!("{path}/machine/ui/continuity"))
@@ -852,6 +859,7 @@ fn peer_tape_range(size: u64) -> (u64, u64) {
 /// Bounded read-only projection for sibling tiles and cross-Agent attention.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Peer {
+    pub pending_origin: Option<(String, PathBuf)>,
     pub observed_node: Option<ProcessNode>,
     pub continuity: Option<alan_agent_protocol::continuity::Observation>,
     pub path: String,
