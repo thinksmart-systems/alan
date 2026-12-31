@@ -157,6 +157,8 @@ pub struct LayoutEngine {
     detached_columns: Vec<ColumnLayout>,
     /// Focused window preserved across a zero-output disconnect/reconnect cycle.
     detached_focused: Option<String>,
+    /// Explicit non-password Privacy Shield posture restored after compositor password input ends.
+    explicit_privacy: BTreeMap<String, PrivacyShieldMode>,
 }
 
 impl LayoutEngine {
@@ -170,6 +172,7 @@ impl LayoutEngine {
             focused_window: None,
             detached_columns: Vec::new(),
             detached_focused: None,
+            explicit_privacy: BTreeMap::new(),
         }
     }
 
@@ -364,6 +367,11 @@ impl LayoutEngine {
             prev.focused = false;
         }
 
+        let base_privacy = if input.privacy_shield == PrivacyShieldMode::PasswordInput {
+            PrivacyShieldMode::Normal
+        } else {
+            input.privacy_shield
+        };
         let meta = WindowMeta {
             id: input.id.clone(),
             app_id: input.app_id,
@@ -377,6 +385,7 @@ impl LayoutEngine {
             focused: true,
             privacy_shield: input.privacy_shield,
         };
+        self.explicit_privacy.insert(input.id.clone(), base_privacy);
         self.windows.insert(input.id.clone(), meta);
         self.recompute_output(&target_output, Some(insert_idx));
         self.windows
@@ -390,6 +399,7 @@ impl LayoutEngine {
     /// Returns the newly focused window ID (if focus changed or remained on another window).
     pub fn remove_window(&mut self, window_id: &str) -> Result<Option<String>, ErrorCode> {
         let removed_meta = self.windows.remove(window_id).ok_or(ErrorCode::NotFound)?;
+        self.explicit_privacy.remove(window_id);
         let mut next_focus_candidate: Option<(String, usize)> = None;
 
         self.detached_columns.retain(|c| c.window_id != window_id);
@@ -414,7 +424,8 @@ impl LayoutEngine {
                     next_focus_candidate = Some((output_name.to_string(), i));
                 }
             }
-            self.recompute_output(output_name, None);
+            let focused_col_idx = self.focused_column_index_for_output(output_name);
+            self.recompute_output(output_name, focused_col_idx);
         }
 
         if self.focused_window.as_deref() == Some(window_id) {
@@ -652,21 +663,30 @@ impl LayoutEngine {
             return Err(ErrorCode::NoAccess);
         }
         meta.privacy_shield = mode;
+        self.explicit_privacy.insert(window_id.to_string(), mode);
         Ok(())
     }
 
     /// Compositor-owned hook entering or leaving `PrivacyShieldMode::PasswordInput` (e.g. from
     /// `zwp_text_input_v3` content-purpose attestation in Step 4).
+    ///
+    /// When `active` transitions to `false`, restores the window's prior explicit privacy posture
+    /// (`Sensitive` or `Normal`) rather than silently downgrading `Sensitive` to `Normal`.
     pub fn set_compositor_password_input(
         &mut self,
         window_id: &str,
         active: bool,
     ) -> Result<PrivacyShieldMode, ErrorCode> {
+        let restored = self
+            .explicit_privacy
+            .get(window_id)
+            .copied()
+            .unwrap_or(PrivacyShieldMode::Normal);
         let meta = self.windows.get_mut(window_id).ok_or(ErrorCode::NotFound)?;
         meta.privacy_shield = if active {
             PrivacyShieldMode::PasswordInput
         } else if meta.privacy_shield == PrivacyShieldMode::PasswordInput {
-            PrivacyShieldMode::Normal
+            restored
         } else {
             meta.privacy_shield
         };

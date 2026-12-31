@@ -311,9 +311,29 @@ fn privacy_shield_password_input_cannot_be_downgraded_by_shell_ctl() {
         Err(ErrorCode::NoAccess)
     );
 
-    // Only compositor attestation can clear PasswordInput.
+    // Only compositor attestation can clear PasswordInput, restoring prior explicit Sensitive posture.
     assert_eq!(
         engine.set_compositor_password_input("w-1", false),
+        Ok(PrivacyShieldMode::Sensitive)
+    );
+    assert_eq!(
+        engine
+            .window("w-1")
+            .unwrap_or_else(|| panic!("w-1"))
+            .privacy_shield,
+        PrivacyShieldMode::Sensitive
+    );
+
+    // A Normal window entering and leaving PasswordInput restores Normal.
+    engine
+        .add_window(win("w-2", None, None))
+        .unwrap_or_else(|e| panic!("add w-2: {e:?}"));
+    assert_eq!(
+        engine.set_compositor_password_input("w-2", true),
+        Ok(PrivacyShieldMode::PasswordInput)
+    );
+    assert_eq!(
+        engine.set_compositor_password_input("w-2", false),
         Ok(PrivacyShieldMode::Normal)
     );
 }
@@ -414,5 +434,37 @@ fn output_scale_and_mode_changes_keep_focused_column_visible() {
         w4_narrow.rect.x >= 0 && w4_narrow.rect.x + w4_narrow.rect.width as i32 <= 1280,
         "w-4 escaped viewport after mode shrink: {:?}",
         w4_narrow.rect
+    );
+}
+
+#[test]
+fn removing_earlier_non_focused_window_keeps_focused_column_visible() {
+    let mut engine = LayoutEngine::new(LayoutConfig {
+        default_column_width: 0.5,
+        gap_px: 8,
+        focus_follows_mouse: false,
+    });
+    engine
+        .register_output(output("DP-1", 0, 1920, 1080, 1.0))
+        .unwrap_or_else(|e| panic!("register DP-1: {e:?}"));
+    for id in ["w-1", "w-2", "w-3", "w-4", "w-5", "w-6"] {
+        engine
+            .add_window(win(id, None, None))
+            .unwrap_or_else(|e| panic!("add {id}: {e:?}"));
+    }
+    assert_eq!(engine.focus_window("w-4"), Ok(()));
+    assert_eq!(engine.focused_window(), Some("w-4"));
+
+    // Remove the 1st (non-focused) window to the left of w-4; w-4 must stay focused and visible.
+    let next_focus = engine
+        .remove_window("w-1")
+        .unwrap_or_else(|e| panic!("remove w-1: {e:?}"));
+    assert_eq!(next_focus.as_deref(), Some("w-4"));
+    let w4 = engine.window("w-4").unwrap_or_else(|| panic!("w-4"));
+    assert!(w4.focused);
+    assert!(
+        w4.rect.x >= 0 && w4.rect.x + w4.rect.width as i32 <= 1920,
+        "w-4 escaped viewport after removing w-1: {:?}",
+        w4.rect
     );
 }
