@@ -1,0 +1,13 @@
+schema_version = 1
+
+[layout]
+default_column_width = 0.5
+gap_px = 8
+focus_follows_mouse = false
+
+[input]
+repeat_delay_ms = 250
+repeat_rate = 30
+
+[keybindings]
+spawn_terminal = ["foot"]

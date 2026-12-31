@@ -9,16 +9,16 @@ and live Fedora Minimal / Apple Silicon M1 Pro Fedora Asahi Minimal hosts.
 | Path | Role |
 | --- | --- |
 | `packages/workstation.txt` | Shared base RPM manifest (Btrfs, LUKS2/TPM2, `libkrun` + `libkrunfw`, KVM, `podman`, `bubblewrap`, NetworkManager, UPower, PipeWire/WirePlumber) |
-| `packages/desktop.txt` | Desktop SKU overlay (`greetd`, `tuigreet`, `niri`, `gtk4`, `wl-clipboard`, portals, `foot`) |
+| `packages/desktop.txt` | Desktop SKU overlay (`greetd`, `tuigreet`, `niri`, `alan-comp` runtime libs `libseat`/`libinput`/`libdrm`/`mesa-libgbm`/`mesa-libEGL`/`pixman`, `gtk4`, `wl-clipboard`, portals, `foot`) |
 | `rootfs/usr/lib/bootc/kargs.d/10-alan-os-security.toml` | Immutable `bootc` kernel-args drop-in ensuring Landlock LSM (`lsm=landlock,lockdown,yama,integrity,selinux,bpf`) stays active across updates |
 | `rootfs/etc/alan-os/storage-layout.toml` & `bootc-image-builder.toml` | Declarative Btrfs (`compress=zstd:1,noatime`, `@`/`@home`/`@var-lib-alan` shared superblock for `FICLONE`) + LUKS2 (`--recovery-key` + TPM2 PCR 7) substrate & image-builder blueprint |
 | `rootfs/usr/lib/systemd/system/alan-os-enroll-creds.service` | First-boot oneshot unit running `enroll-disk-and-creds.sh` before `alan-workstation.service` / `display-manager.service` |
 | `rootfs/usr/lib/systemd/system/alan-workstation.service` | Headless remote `alan host serve` service (`0700` dirs, fail-closed `Requires=alan-os-enroll-creds.service` + `EnvironmentFile=/etc/alan-os/credential.env`) |
-| `rootfs/usr/lib/systemd/user/alan-sys-compositor.service` | Compositor fault-domain FileServer (`alan __fileserver-sys-compositor --privileged-shell`) |
+| `rootfs/usr/lib/systemd/user/alan-sys-compositor.service` | Compositor fault-domain FileServer for `niri` sessions (`ConditionEnvironment=NIRI_SOCKET`; started explicitly by `niri/config.kdl` so `alan-comp`'s in-process `/srv/sys-*.sock` sockets are never clobbered) |
 | `rootfs/usr/lib/systemd/user/alan-sys-host.service` | System-host fault-domain FileServer (`alan __fileserver-sys-host --privileged-shell`) |
 | `rootfs/usr/lib/systemd/user/alan-host.service` | Independent canonical desktop `alan host serve` (supervises Workstreams separately from `alan-gui`; initializes `Host Store/workstation.toml`) |
 | `rootfs/usr/lib/systemd/user/alan-gui.service` | Isolated desktop shell (`Restart=on-failure`, waits for `/mnt/sys/*` sockets via `wait-for-sysfs-ready.sh`, attaches non-owning to `alan-host.service`) |
-| `rootfs/etc/greetd/config.toml` & `rootfs/etc/alan-os/niri/config.kdl` | `greetd` + continuous horizontal tiling `niri` session exporting `WAYLAND_DISPLAY`/`NIRI_SOCKET` to `systemd --user` |
+| `rootfs/etc/greetd/config.toml`, `rootfs/etc/alan-os/niri/config.kdl`, `rootfs/etc/alan-os/alan-comp.toml`, `rootfs/usr/share/wayland-sessions/alan-os-{niri,comp}.desktop`, & `rootfs/usr/libexec/alan-os/start-session.sh` | Dual-session `greetd`/`tuigreet` configuration offering `AlanOS (niri)` and `AlanOS (alan-comp)` via `/usr/share/wayland-sessions` with shared credential propagation and zero socket clobbering |
 | `rootfs/etc/alan-os/{workstation-defaults.toml,skel-workstation.toml}` | Reference `/mnt/workstation` policy + `/etc/skel/.local/share/Alan/Host Store/workstation.toml` structurally allowlisting `["Projects", "Documents", "Notes"]` (never `$HOME`) |
 | `rootfs/usr/lib/tmpfiles.d/alan-os.conf` & `sysusers.d/alan-os.conf` | `0700` Host state directories and non-root `alan` system account (`m alan kvm` for `/dev/kvm`) |
 | `rootfs/usr/libexec/alan-os/enroll-disk-and-creds.sh` | Fail-closed LUKS2 + TPM2 (`HardwareSealed`) vs No-TPM2 (`SessionEnvelope`) enrollment helper (supports optional `--unlock-key-file` for non-interactive provisioning) |
@@ -35,9 +35,9 @@ capability packages and `.nshpkg` Live Apps.
 
 ## 1. Dual-SKU `fedora-bootc` Build, Switch & Rollback
 
-Place prebuilt Linux `alan` (and `alan-gui` for desktop) binaries under
-`deploy/alan-os/bin/` (ignored by git) if bundling binaries into the image, then
-build either target from the `deploy/alan-os` build context:
+Place prebuilt Linux `alan` (and `alan-gui` / `alan-comp` for desktop) binaries
+under `deploy/alan-os/bin/` (ignored by git) if bundling binaries into the
+image, then build either target from the `deploy/alan-os` build context:
 
 ```bash
 # Headless workstation SKU
@@ -46,12 +46,48 @@ podman build -f deploy/alan-os/Containerfile \
   -t ghcr.io/thinksmart-systems/alan-os-workstation:latest \
   deploy/alan-os
 
-# Desktop SKU (greetd + niri + alan-gui + /mnt/sys/*)
+# Desktop SKU (dual-session greetd: AlanOS (niri) + AlanOS (alan-comp) + alan-gui + /mnt/sys/*)
+# Pass --build-arg ALAN_DEFAULT_COMPOSITOR=alan-comp to make alan-comp the initial default.
 podman build -f deploy/alan-os/Containerfile \
   --target alan-os-desktop \
   -t ghcr.io/thinksmart-systems/alan-os-desktop:latest \
   deploy/alan-os
 ```
+
+### Dual-Session Compositor Switching (`niri` & `alan-comp`)
+
+`alan-os-desktop` ships both `/usr/share/wayland-sessions/alan-os-niri.desktop`
+(`AlanOS (niri)`) and `/usr/share/wayland-sessions/alan-os-comp.desktop`
+(`AlanOS (alan-comp)`), both launching via `/usr/libexec/alan-os/start-session.sh`:
+
+- **Build / host default (`--compositor niri|alan-comp`)**: `assemble-alan-os.sh`
+  sets `ALAN_OS_DEFAULT_COMPOSITOR` in `/etc/alan-os/assembly.env` and renders
+  `tuigreet --sessions /usr/share/wayland-sessions --remember-session --cmd '/usr/libexec/alan-os/start-session.sh <default>'`.
+  In `tuigreet`, precedence is: manual `F2`/`F3` session menu selection >
+  `--remember-session` (last chosen session) > `--cmd` initial default (so
+  fresh boots always honor `--compositor` regardless of alphabetical `.desktop`
+  filename sorting).
+- **Zero socket clobbering across session switches**: `alan-sys-compositor.service`
+  is gated on `ConditionEnvironment=NIRI_SOCKET` and is NOT globally enabled in
+  `graphical-session.target.wants/` (nor pulled by `Wants=` from `alan-host.service`
+  or `alan-gui.service`). On `AlanOS (alan-comp)` login, `start-session.sh alan-comp`
+  stops any lingering `alan-sys-compositor.service`, unsets `NIRI_SOCKET` and
+  `WAYLAND_DISPLAY` in `systemd --user`, ensures `0700` `$XDG_RUNTIME_DIR/alan/sys`,
+  and supervises `/usr/bin/alan-comp --privileged-shell --config /etc/alan-os/alan-comp.toml`
+  (falling back to `/usr/local/bin/alan-comp` for local dev builds, and failing
+  closed with a clear message if `alan-comp` is not yet installed). Once
+  `sys-win.sock`, `sys-security.sock`, and `alan-comp`'s Wayland socket bind,
+  `start-session.sh` imports `WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP`,
+  `XDG_SESSION_TYPE`, `GDK_BACKEND`, and `ALAN_SYSFS_DIR` into `systemd --user`
+  (and D-Bus activation when present) and starts `alan-sys-host.service`,
+  `alan-host.service`, and `alan-gui.service` (never `alan-sys-compositor.service`).
+  If `alan-comp` exits early, no user units are started and `start-session.sh`
+  returns `alan-comp`'s exact exit code. `alan-sys-host.service`,
+  `alan-host.service`, and `alan-gui.service` remain 100% identical across both
+  compositors.
+- **Bundling `alan-comp`**: pass `--local-alan-comp-bin /path/to/alan-comp` to
+  `assemble-alan-os.sh` (or place an executable binary at `deploy/alan-os/bin/alan-comp`
+  before `podman build`) to install immutable `/usr/bin/alan-comp`.
 
 > **Security invariant:** `--mode image` never bakes a static `secrets.key` into
 > container layers. On first boot, `alan-os-enroll-creds.service` runs

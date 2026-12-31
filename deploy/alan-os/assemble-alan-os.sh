@@ -10,10 +10,12 @@ set -euo pipefail
 #     --sku workstation|desktop \
 #     --mode image|host \
 #     [--tpm2 auto|required|disabled] \
+#     [--compositor niri|alan-comp] \
 #     [--root <dir>] \
 #     [--skip-packages] \
 #     [--local-alan-bin /path/to/alan] \
 #     [--local-alan-gui-bin /path/to/alan-gui] \
+#     [--local-alan-comp-bin /path/to/alan-comp] \
 #     [--dry-run]
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,14 +25,16 @@ ROOTFS_DIR="${SCRIPT_DIR}/rootfs"
 SKU="workstation"
 MODE=""
 TPM2_MODE="auto"
+DEFAULT_COMPOSITOR="niri"
 ROOT_DIR=""
 SKIP_PACKAGES=0
 LOCAL_ALAN_BIN=""
 LOCAL_ALAN_GUI_BIN=""
+LOCAL_ALAN_COMP_BIN=""
 DRY_RUN=0
 
 usage() {
-  sed -n '3,16p' "$0"
+  sed -n '3,18p' "$0"
 }
 
 die() {
@@ -103,6 +107,10 @@ while [[ $# -gt 0 ]]; do
       TPM2_MODE="${2:?missing value for --tpm2}"
       shift 2
       ;;
+    --compositor)
+      DEFAULT_COMPOSITOR="${2:?missing value for --compositor}"
+      shift 2
+      ;;
     --root)
       ROOT_DIR="${2:?missing value for --root}"
       shift 2
@@ -117,6 +125,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --local-alan-gui-bin)
       LOCAL_ALAN_GUI_BIN="${2:?missing value for --local-alan-gui-bin}"
+      shift 2
+      ;;
+    --local-alan-comp-bin)
+      LOCAL_ALAN_COMP_BIN="${2:?missing value for --local-alan-comp-bin}"
       shift 2
       ;;
     --dry-run)
@@ -148,6 +160,11 @@ case "$TPM2_MODE" in
   *) die "invalid --tpm2 '$TPM2_MODE' (expected auto, required, or disabled)" ;;
 esac
 
+case "$DEFAULT_COMPOSITOR" in
+  niri|alan-comp) ;;
+  *) die "invalid --compositor '$DEFAULT_COMPOSITOR' (expected niri or alan-comp)" ;;
+esac
+
 if [[ -n "$ROOT_DIR" ]]; then
   validate_abs_path "--root" "$ROOT_DIR"
   ROOT_DIR="${ROOT_DIR%/}"
@@ -158,6 +175,9 @@ if [[ -n "$LOCAL_ALAN_BIN" ]]; then
 fi
 if [[ -n "$LOCAL_ALAN_GUI_BIN" ]]; then
   validate_local_bin "--local-alan-gui-bin" "$LOCAL_ALAN_GUI_BIN"
+fi
+if [[ -n "$LOCAL_ALAN_COMP_BIN" ]]; then
+  validate_local_bin "--local-alan-comp-bin" "$LOCAL_ALAN_COMP_BIN"
 fi
 
 # Detect architecture, host page size (16384 vs 4096), TPM2, and Apple Silicon Asahi stack.
@@ -287,14 +307,37 @@ enable alan-workstation.service
 EOF
   fi
 else
-  # Desktop SKU: install greetd + niri + isolated user units + /etc/skel workstation config;
-  # disable headless workstation default.
-  install_file 0644 "${ROOTFS_DIR}/etc/greetd/config.toml" "etc/greetd/config.toml"
+  # Desktop SKU: install dual-session greetd + niri + alan-comp config/sessions +
+  # isolated user units + /etc/skel workstation config; disable headless workstation default.
   install_file 0644 "${ROOTFS_DIR}/etc/alan-os/niri/config.kdl" "etc/alan-os/niri/config.kdl"
+  install_file 0644 "${ROOTFS_DIR}/etc/alan-os/alan-comp.toml" "etc/alan-os/alan-comp.toml"
+  install_file 0755 "${ROOTFS_DIR}/usr/libexec/alan-os/start-session.sh" "usr/libexec/alan-os/start-session.sh"
+  install_file 0644 "${ROOTFS_DIR}/usr/share/wayland-sessions/alan-os-niri.desktop" "usr/share/wayland-sessions/alan-os-niri.desktop"
+  install_file 0644 "${ROOTFS_DIR}/usr/share/wayland-sessions/alan-os-comp.desktop" "usr/share/wayland-sessions/alan-os-comp.desktop"
   install_file 0644 "${ROOTFS_DIR}/usr/lib/systemd/user/alan-sys-compositor.service" "usr/lib/systemd/user/alan-sys-compositor.service"
   install_file 0644 "${ROOTFS_DIR}/usr/lib/systemd/user/alan-sys-host.service" "usr/lib/systemd/user/alan-sys-host.service"
   install_file 0644 "${ROOTFS_DIR}/usr/lib/systemd/user/alan-host.service" "usr/lib/systemd/user/alan-host.service"
   install_file 0644 "${ROOTFS_DIR}/usr/lib/systemd/user/alan-gui.service" "usr/lib/systemd/user/alan-gui.service"
+
+  # Render /etc/greetd/config.toml directly from SSOT rootfs template, pinning the initial
+  # default compositor via --cmd (tuigreet precedence: manual F2/F3 > --remember-session > --cmd).
+  greetd_src="${ROOTFS_DIR}/etc/greetd/config.toml"
+  greetd_dst="${ROOT_DIR}/etc/greetd/config.toml"
+  [[ -f "$greetd_src" && ! -L "$greetd_src" ]] || die "missing greetd template: ${greetd_src}"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    printf '[dry-run] install -m 0644 %s -> %s (default_compositor=%s)\n' "$greetd_src" "$greetd_dst" "$DEFAULT_COMPOSITOR"
+  else
+    greetd_dir="$(dirname "$greetd_dst")"
+    [[ ! -L "$greetd_dir" ]] || die "refusing to write greetd config inside symlinked directory: ${greetd_dir}"
+    [[ ! -L "$greetd_dst" ]] || die "refusing to overwrite symlinked greetd config: ${greetd_dst}"
+    install -d -m 0755 "$greetd_dir"
+    tmp_greetd="$(mktemp "${greetd_dir}/.config.toml.XXXXXX")"
+    trap 'rm -f "${tmp_greetd:-}"' EXIT
+    sed "s|start-session\.sh niri|start-session.sh ${DEFAULT_COMPOSITOR}|g" "$greetd_src" >"$tmp_greetd"
+    chmod 0644 "$tmp_greetd"
+    mv "$tmp_greetd" "$greetd_dst"
+    trap - EXIT
+  fi
 
   # Pre-populate /etc/skel so newly created desktop accounts allowlist ~/Projects, ~/Documents, ~/Notes.
   if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -318,16 +361,18 @@ else
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
     printf '[dry-run] rm -f %s/etc/systemd/system/multi-user.target.wants/alan-workstation.service\n' "${ROOT_DIR}"
+    printf '[dry-run] rm -f %s/etc/systemd/user/graphical-session.target.wants/alan-sys-compositor.service\n' "${ROOT_DIR}"
   else
     rm -f "${ROOT_DIR}/etc/systemd/system/multi-user.target.wants/alan-workstation.service"
+    # Do not auto-enable alan-sys-compositor.service globally; niri/config.kdl starts it
+    # explicitly for niri sessions so alan-comp's in-process /srv/sys-*.sock sockets are never clobbered.
+    rm -f "${ROOT_DIR}/etc/systemd/user/graphical-session.target.wants/alan-sys-compositor.service"
   fi
 
   link_unit "/usr/lib/systemd/system/greetd.service" \
     "etc/systemd/system/display-manager.service"
   link_unit "/usr/lib/systemd/system/graphical.target" \
     "etc/systemd/system/default.target"
-  link_unit "/usr/lib/systemd/user/alan-sys-compositor.service" \
-    "etc/systemd/user/graphical-session.target.wants/alan-sys-compositor.service"
   link_unit "/usr/lib/systemd/user/alan-sys-host.service" \
     "etc/systemd/user/graphical-session.target.wants/alan-sys-host.service"
   link_unit "/usr/lib/systemd/user/alan-host.service" \
@@ -348,7 +393,7 @@ EOF
     cat >"${ROOT_DIR}/usr/lib/systemd/user-preset/80-alan-os.preset" <<'EOF'
 enable pipewire.service
 enable wireplumber.service
-enable alan-sys-compositor.service
+disable alan-sys-compositor.service
 enable alan-sys-host.service
 enable alan-host.service
 enable alan-gui.service
@@ -356,7 +401,7 @@ EOF
   fi
 fi
 
-# 4. Install optional local binaries into immutable /usr/bin paths.
+# 4. Install optional local binaries into immutable /usr paths.
 if [[ -n "$LOCAL_ALAN_BIN" ]]; then
   install_file 0755 "$LOCAL_ALAN_BIN" "usr/bin/alan"
 fi
@@ -365,6 +410,13 @@ if [[ -n "$LOCAL_ALAN_GUI_BIN" ]]; then
     printf 'Note: ignoring --local-alan-gui-bin for headless workstation SKU.\n'
   else
     install_file 0755 "$LOCAL_ALAN_GUI_BIN" "usr/bin/alan-gui"
+  fi
+fi
+if [[ -n "$LOCAL_ALAN_COMP_BIN" ]]; then
+  if [[ "$SKU" != "desktop" ]]; then
+    printf 'Note: ignoring --local-alan-comp-bin for headless workstation SKU.\n'
+  else
+    install_file 0755 "$LOCAL_ALAN_COMP_BIN" "usr/bin/alan-comp"
   fi
 fi
 
@@ -376,6 +428,7 @@ ALAN_OS_ASSEMBLY_MODE=${MODE}
 ALAN_OS_ARCH=${ARCH}
 ALAN_OS_PAGESIZE=${PAGESIZE}
 ALAN_OS_TPM2_POLICY=${TPM2_MODE}
+ALAN_OS_DEFAULT_COMPOSITOR=${DEFAULT_COMPOSITOR}
 ALAN_OS_ASAHI_PRESERVED=${ASAHI_PRESERVED}
 EOF
 )"

@@ -3,6 +3,7 @@ Description=AlanOS Compositor System FileServer (/mnt/sys/{win,security,input,cl
 Documentation=https://github.com/thinksmart-systems/alan
 PartOf=graphical-session.target
 After=graphical-session.target
+ConditionEnvironment=NIRI_SOCKET
 
 [Service]
 Type=simple

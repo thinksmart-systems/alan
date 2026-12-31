@@ -6,7 +6,7 @@ Documentation=https://github.com/thinksmart-systems/alan
 # Wayland windows and active alan9 Workstreams.
 PartOf=graphical-session.target
 After=graphical-session.target alan-sys-compositor.service alan-sys-host.service
-Wants=alan-sys-compositor.service alan-sys-host.service
+Wants=alan-sys-host.service
 
 [Service]
 Type=simple

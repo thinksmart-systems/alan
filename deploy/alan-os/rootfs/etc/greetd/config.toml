@@ -1,9 +1,10 @@
 # AlanOS greetd display manager configuration (ADR-0076).
-# Launches niri with the AlanOS continuous horizontal tiling profile.
+# Exposes both AlanOS (niri) and AlanOS (alan-comp) via /usr/share/wayland-sessions.
+# Precedence in tuigreet: manual session menu selection > --remember-session > --cmd default.
 
 [terminal]
 vt = 1
 
 [default_session]
-command = "tuigreet --time --remember --asterisks --cmd '/usr/libexec/alan-os/with-credential-env.sh /usr/bin/niri --config /etc/alan-os/niri/config.kdl'"
+command = "tuigreet --time --remember --remember-session --asterisks --sessions /usr/share/wayland-sessions --cmd '/usr/libexec/alan-os/start-session.sh niri'"
 user = "greeter"

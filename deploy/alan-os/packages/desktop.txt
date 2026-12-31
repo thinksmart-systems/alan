@@ -1,10 +1,18 @@
 # AlanOS desktop SKU package overlay (SSOT for both fedora-bootc and Fedora Minimal / Asahi Minimal).
 # Installed in addition to `workstation.txt` for the `alan-os-desktop` SKU.
 
-# Display manager and pluggable Wayland compositor (Step 2: niri; Steps 3-4: alan-comp)
+# Display manager and pluggable Wayland compositors (Step 2: niri; Steps 3-4: alan-comp)
 greetd
 tuigreet
 niri
+
+# Native Smithay compositor runtime libraries for alan-comp (explicit for install_weak_deps=False)
+libseat
+libinput
+libdrm
+mesa-libgbm
+mesa-libEGL
+pixman
 
 # GTK4 / Wayland client, portals, clipboard, and desktop audio bridges
 gtk4
