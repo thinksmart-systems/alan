@@ -35,13 +35,13 @@ pub(crate) fn discover() -> Value {
         "rust":"Use a named body {rust_fn: source} for typed Rust 2024. Define fn apply(xs: Vec<i64>) -> i64 or another combination of i64, String, bool, Vec<T> or Value (Bool, Int, Text, List, Record). Values cross directly. std only, no Cargo, imports or effects. Include a direct example for each Rust function and test with build. Old {rust: source} reads and writes JSON strings.",
         "requests":["build(program,input) explicitly compiles Rust using rustup stable with wasm32-unknown-unknown on macOS. Runs examples and evaluates, returns the catalog and result. No install.","inspect(program)", "evaluate(program,input)",
             "propose(program,input,base,if_revision) compares the whole base revision and returns a portable candidate. No writes."],
-        "program":{"definitions":{"ready":{"input":"record","output":"bool","body":{"javascript":"x => x.ready"}}},
+        "program":{"definitions":{"ready":{"input":"record","output":"bool","body":{"typescript":"(x: {ready: boolean}): boolean => x.ready"}}},
             "run":"ready","examples":[{"run":"ready","input":{"ready":true},"want":true}]},
         "kinds":["bool","text","int","list","record"],
-        "javascript":"Offline Code Mode on macOS. Write a synchronous JS function expression. Only explicit values and safe integers. No alan, imports from disk, clock or randomness. Supply a direct example for every function. To reuse another definition include imports in the body as in composition. call(alias, value) invokes it synchronously.",
+        "typescript":"Offline Code Mode on macOS. Write a synchronous TypeScript function expression. Declared input and output kinds supply context. Annotate record fields and list elements for precise checks. Only explicit values and safe integers. No alan, imports from disk, clock or randomness. Supply a direct example for every function. To reuse another definition include imports in the body as in composition. call(alias, value) invokes it synchronously.",
         "modules":"Optional map of aliases to independent programs on build. Import each alias to call its entry. Private names are qualified under the alias. Supply examples in each program.",
-        "composition":{"javascript":"(xs, call) => xs.filter(x => call('test', x))","imports":{"test":"ready"}},
-        "compatibility":"alan-method/1 expression trees are frozen. Preserve existing examples and use JavaScript or typed Rust for new definitions.",
+        "composition":{"typescript":"(xs, call) => xs.filter(x => call('test', x))","imports":{"test":"ready"}},
+        "compatibility":"alan-method/1 expression trees are frozen. Preserve existing examples and use TypeScript or typed Rust for new definitions.",
         "inputs":"The input field on build, evaluate and propose is the value itself, matching the definition's declared input kind: bool, int, text, list (array) or record (object). No wrapper. Work rows use the shapes under work_contract.",
         "work":"list of records with state (text), unknown (bool, optional), pending (int, optional), project (text, optional), source (text, built-in commands only). Missing optional fields are absent, not null. Use only supplied facts. See work_contract for shapes and outputs.",
         "work_contract":{
@@ -149,11 +149,11 @@ fn execute(bytes: &[u8]) -> Result<Value, Failure> {
 fn message(code: &'static str) -> &'static str {
     match code {
         "unbuilt" => "Use build with this program and explicit input to compile Rust",
-        "precision" => "Use typed Rust for integers outside the safe JavaScript range",
-        "javascript" => {
-            "Check synchronous JavaScript, input shape and compute limits. Requires macOS confinement."
+        "precision" => "Use typed Rust for integers outside the safe integer range",
+        "typescript" => {
+            "Check synchronous TypeScript, input shape and compute limits. Requires macOS confinement."
         }
-        "js_example" => "Include a direct example for every JavaScript function",
+        "ts_example" => "Include a direct example for every TypeScript function",
         "rust_example" => "Add an example that calls each Rust definition directly",
         "rust_definition" => "Use Rust only as the entire body of a named definition",
         "trap" => "The Rust call trapped or exhausted its compute or memory budget",
@@ -194,6 +194,10 @@ pub fn methods(bytes: &[u8]) -> Value {
             });
             if let Some(definition) = f.definition {
                 reply["definition"] = json!(definition);
+            }
+            if let Some((line, column)) = f.position {
+                reply["line"] = json!(line);
+                reply["column"] = json!(column);
             }
             if let Some(example) = f.example {
                 // Zero-based index into the program's examples.

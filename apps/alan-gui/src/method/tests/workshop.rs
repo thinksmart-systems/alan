@@ -56,7 +56,7 @@ fn only_the_owners_new_directory_can_accept_requests_and_a_closed_session_cannot
 }
 
 #[test]
-fn checked_javascript_command_runs_the_same_source_as_a_one_off() {
+fn checked_typescript_command_runs_the_same_source_as_a_one_off() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("work");
     let mut owner = Command::new(TOOL)
@@ -69,7 +69,7 @@ fn checked_javascript_command_runs_the_same_source_as_a_one_off() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(10));
     }
-    // Same source as codemode's one-off `transform.js` test.
+    // Same source as codemode's one-off `transform.ts` test.
     let input = json!({
         "op": "build",
         "input": [1, 2, 3],
@@ -79,7 +79,7 @@ fn checked_javascript_command_runs_the_same_source_as_a_one_off() {
                 "transform": {
                     "input": "list",
                     "output": "list",
-                    "body": {"javascript": "xs => xs.filter(x => x > 1)"}
+                    "body": {"typescript": "xs => xs.filter(x => x > 1)"}
                 }
             },
             "examples": [{"run": "transform", "input": [1, 2, 3], "want": [2, 3]}]

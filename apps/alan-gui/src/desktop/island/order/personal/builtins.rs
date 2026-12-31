@@ -52,7 +52,7 @@ pub(super) fn command(site: &str) -> Option<&'static Command> {
 impl Command {
     fn default_program(&self) -> Option<Program> {
         serde_json::from_value(json!({
-            "definitions":{(self.name):{"input":"record","output":self.kind,"body":{"javascript":self.source}}},
+            "definitions":{(self.name):{"input":"record","output":self.kind,"body":{"typescript":self.source}}},
             "run":self.name,"examples":[{"run":self.name,"input":{"state":"Running","source":"Terminal","unknown":false,"pending":0},"want":(self.want)()}]
         })).ok()
     }

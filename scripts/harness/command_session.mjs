@@ -14,7 +14,7 @@ const moduleOf = (file, expected) => ({
     entry: {
       input: "int",
       output: "int",
-      body: { javascript: "(n,call)=>call('local',n)", imports: { local: "step" } },
+      body: { typescript: "(n,call)=>call('local',n)", imports: { local: "step" } },
     },
   },
   examples: ["step", "entry"].map((run) => ({ run, input: 3, want: expected })),
@@ -23,14 +23,14 @@ const moduleOf = (file, expected) => ({
 const compose = {
   op: "build",
   input: 4,
-  modules: { left: moduleOf("a.rs", 4), right: moduleOf("b.js", 6) },
+  modules: { left: moduleOf("a.rs", 4), right: moduleOf("b.ts", 6) },
   program: {
     definitions: {
       both: {
         input: "int",
         output: "int",
         body: {
-          javascript: "(n,call)=>call('first',n)+call('last',n)",
+          typescript: "(n,call)=>call('first',n)+call('last',n)",
           imports: { first: "left", last: "right" },
         },
       },
@@ -43,9 +43,9 @@ const actions = [
   ["check_command", { op: "discover", program: "../unavailable", input: {} }],
   ["check_command", { op: "build", program: "../other/private.json", input: 2 }],
   ["write_file", { path: "a.rs", content: "fn apply(n:i64)->i64{n+1}" }],
-  ["write_file", { path: "b.js", content: "x => x+2" }],
+  ["write_file", { path: "b.ts", content: "(x: number) => x+2" }],
   ["check_command", compose],
-  ["write_file", { path: "b.js", content: "x => x*2" }],
+  ["write_file", { path: "b.ts", content: "(x: number) => x*2" }],
   ["check_command", compose],
   ["check_command", { ...compose, input: -3 }],
 ];

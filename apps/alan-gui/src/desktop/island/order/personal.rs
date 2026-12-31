@@ -363,12 +363,18 @@ fn preview(
     }
 }
 #[cfg(target_os = "macos")]
-const START: &str = r#"{"definitions":{"check":{"input":"record","output":"bool","body":{"javascript":"x => x.unknown"}}},"run":"check","examples":[{"run":"check","input":{"unknown":true},"want":true}]}"#;
+const START: &str = r#"{"definitions":{"check":{"input":"record","output":"bool","body":{"typescript":"x => x.unknown"}}},"run":"check","examples":[{"run":"check","input":{"unknown":true},"want":true}]}"#;
 #[cfg(not(target_os = "macos"))]
 const START: &str = r#"{"definitions":{"check":{"input":"record","output":"bool","body":{"field":"unknown"}}},"run":"check"}"#;
 
 pub(crate) fn editor(store: Store) -> View {
     let base = std::rc::Rc::new(store.desktop.monitor_rules.get_untracked());
+    if base.unavailable {
+        return column().p(px(16.)).gap(px(9.))
+            .child(small("Saved commands unavailable"))
+            .child(caption("Alan couldn’t verify your commands. Your original data is unchanged. Close other copies of Alan and retry, or open your previous version."))
+            .child(button_sized("Close", Tone::Plain, BtnSize::Xs, move || store.close_palette()));
+    }
     let old = &base.rules.library;
     let origin = store.desktop.method_from.get_untracked();
     if let Some(from) = &origin
@@ -448,11 +454,11 @@ fn edit(store: Store, base: std::rc::Rc<Book>, origin: Option<Origin>) -> View {
     if cfg!(target_os = "macos")
         && answer.is_none()
         && let Some(original) = bound.as_ref()
-        && let Some(migrated) = original.as_javascript()
+        && let Some(migrated) = original.as_typescript()
     {
         let before = json!(original).to_string();
         buttons = buttons.child(button_sized(
-            "Try as JavaScript",
+            "Try as TypeScript",
             Tone::Plain,
             BtnSize::Xs,
             move || {

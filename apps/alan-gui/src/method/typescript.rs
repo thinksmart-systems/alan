@@ -23,6 +23,7 @@ pub enum ScriptInput {
     /// Inline async Code Mode function body with typed `alan` globals.
     AsyncBody,
     /// Synchronous pure function expression; no `alan` globals.
+    #[allow(dead_code, reason = "Only the Code Mode library runs one-off files")]
     PureFunction,
     /// A saved function with a declared boundary.
     Command { input: Kind, output: Kind },

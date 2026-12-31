@@ -773,7 +773,7 @@ fn shipped_commands_reuse_the_editor_preserve_distinct_types_and_restore() {
         press_text(&mut h, "Edit command…", 0, 1);
         let text = panel_text(&mut h, panel);
         assert!(text.contains(name) && text.contains("Default"), "{text}");
-        assert!(text.contains("JavaScript"), "{text}");
+        assert!(text.contains("TypeScript"), "{text}");
         for action in ["Source & examples", "Edit function"] {
             h.core_mut().remount();
             press_text(&mut h, action, 0, 1);
@@ -786,20 +786,20 @@ fn shipped_commands_reuse_the_editor_preserve_distinct_types_and_restore() {
         let before=Results::run(&base.rules.library,&rows);
         let mut lib=base.rules.library.clone();
         let wrapper=json!({"run":"wrap","definitions":{"wrap":{
-          "input":"record","output":"bool","body":{"javascript":"(x,call) => call('f',x)","imports":{"f":"Running filter"}}
+          "input":"record","output":"bool","body":{"typescript":"(x,call) => call('f',x)","imports":{"f":"Running filter"}}
         }},"examples":[{"run":"wrap","input":{"state":"Running"},"want":true}]});
         let mut copy=serde_json::from_value(wrapper).unwrap();
         personal::builtins::imports(&lib,&mut copy,false);
         copy.check().unwrap();
         let change=json!({"run":"Running filter","definitions":{"Running filter":{
-          "input":"record","output":"bool","body":{"javascript":"x => x.unknown"}
+          "input":"record","output":"bool","body":{"typescript":"x => x.unknown"}
         }},"examples":[{"run":"Running filter","input":{"unknown":true},"want":true}]});
         let changed:crate::method::program::Program=serde_json::from_value(change).unwrap();
         lib.command(changed.clone(),None).unwrap();
         assert!(Results::run(&lib,&rows)==before);
         lib.bind(RUNNING,changed,false).unwrap();
         let label=json!({"run":"Activity label","definitions":{"Activity label":{
-          "input":"record","output":"text","body":{"javascript":"(x,call) => call('flag',x) ? 'Check' : 'Clear'","imports":{"flag":"Running filter"}}
+          "input":"record","output":"text","body":{"typescript":"(x,call) => call('flag',x) ? 'Check' : 'Clear'","imports":{"flag":"Running filter"}}
         }},"examples":[{"run":"Activity label","input":{"unknown":true},"want":"Check"}]});
         lib.bind(ACTIVITY,serde_json::from_value(label).unwrap(),false).unwrap();
         assert!(personal::compare(store,base.clone(),lib.clone(),"",ACTIVITY).is_ok());
@@ -844,8 +844,8 @@ fn command_migration_replays_real_work_preserves_pins_and_undo_after_restart() {
     let old = base.clone();
     h.with_agent(move |_|{
         let mut wrong=old.rules.library.clone();
-        let mut doc=json!(original.as_javascript().unwrap());
-        doc["definitions"]["flag"]["body"]["javascript"]=json!("x => true");
+        let mut doc=json!(original.as_typescript().unwrap());
+        doc["definitions"]["flag"]["body"]["typescript"]=json!("x => true");
         let site=wrong.command(serde_json::from_value(doc).unwrap(),None).unwrap();
         // The synthetic example passes. Live work distinguishes the two.
         assert!(matches!(personal::compare(store,old,wrong,"",&site),Err(s) if s.contains("Migration changed")));
@@ -857,7 +857,7 @@ fn command_migration_replays_real_work_preserves_pins_and_undo_after_restart() {
     });
     for action in [
         "Edit command…",
-        "Try as JavaScript",
+        "Try as TypeScript",
         "Try command · all projects",
         "Apply changes",
     ] {
@@ -867,7 +867,7 @@ fn command_migration_replays_real_work_preserves_pins_and_undo_after_restart() {
     }
     let updated = Book::open(Some(path.clone()));
     let current = updated.rules.library.resolve(&site).unwrap();
-    assert!(json!(current)["definitions"]["flag"]["body"]["javascript"].is_string());
+    assert!(json!(current)["definitions"]["flag"]["body"]["typescript"].is_string());
     assert_eq!(
         updated.rules.library.resolve(personal::SEARCH),
         base.rules.library.resolve(personal::SEARCH)
@@ -908,8 +908,8 @@ fn filter_migration_replays_real_work_preserves_pins_and_undo_after_restart() {
     let old = base.clone();
     h.with_agent(move |_| {
         let mut wrong = old.rules.library.clone();
-        let mut doc = json!(original.as_javascript().unwrap());
-        doc["definitions"]["selected"]["body"]["javascript"] =
+        let mut doc = json!(original.as_typescript().unwrap());
+        doc["definitions"]["selected"]["body"]["typescript"] =
             json!("xs => xs.filter(x => x.unknown).map(x => ({unknown: x.unknown}))");
         let site = wrong
             .command(serde_json::from_value(doc).unwrap(), None)
@@ -926,7 +926,7 @@ fn filter_migration_replays_real_work_preserves_pins_and_undo_after_restart() {
     });
     for action in [
         "Edit command…",
-        "Try as JavaScript",
+        "Try as TypeScript",
         "Try command · all projects",
         "Apply changes",
     ] {
@@ -936,7 +936,7 @@ fn filter_migration_replays_real_work_preserves_pins_and_undo_after_restart() {
     }
     let updated = Book::open(Some(path.clone()));
     let current = updated.rules.library.resolve(&site).unwrap();
-    assert!(json!(current)["definitions"]["selected"]["body"]["javascript"].is_string());
+    assert!(json!(current)["definitions"]["selected"]["body"]["typescript"].is_string());
     assert_eq!(
         updated.rules.library.resolve(personal::SEARCH),
         base.rules.library.resolve(personal::SEARCH)

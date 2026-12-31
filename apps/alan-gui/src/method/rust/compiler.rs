@@ -148,3 +148,19 @@ fn run(source: super::Source<'_>) -> std::io::Result<(Vec<u8>, String)> {
     }
     Ok((bytes, version))
 }
+
+#[test]
+#[ignore = "needs rustup stable with wasm32-unknown-unknown and a real macOS sandbox"]
+fn compiler_reports_the_os_denial_locally() {
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    let code = format!(
+        "fn apply(_:&str)->String{{include_str!({:?}).to_owned()}}",
+        outside.path()
+    );
+    let detail = compile(super::Source {
+        code: &code,
+        typed: false,
+    })
+    .unwrap_err();
+    assert!(detail.contains("Operation not permitted"), "{detail}");
+}

@@ -198,7 +198,7 @@ fn function(text: &str) -> Option<(serde_json::Value, String, &'static str)> {
     let doc: serde_json::Value = serde_json::from_str(text).ok()?;
     let name = doc["run"].as_str()?.to_owned();
     let body = &doc["definitions"][&name]["body"];
-    let key = ["javascript", "rust_fn"]
+    let key = ["typescript", "rust_fn"]
         .into_iter()
         .find(|k| body[*k].is_string())?;
     Some((doc, name, key))
@@ -221,8 +221,8 @@ pub(super) fn function_editor(
                     .items_center()
                     .child(caption(format!(
                         "{} · {name}",
-                        if key == "javascript" {
-                            "JavaScript"
+                        if key == "typescript" {
+                            "TypeScript"
                         } else {
                             "Rust"
                         }

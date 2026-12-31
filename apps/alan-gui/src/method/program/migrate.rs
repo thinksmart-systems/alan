@@ -3,8 +3,8 @@
 use super::*;
 
 // Field lookup is defined only on records. Arrays expose `length` and strings
-// expose properties in JavaScript, so check the record shape and own key.
-const FIELD: &str = "const field = (v, k) => { if (v === null || typeof v !== \"object\" || Array.isArray(v) || !Object.hasOwn(v, k)) throw new TypeError(\"missing_field\"); return v[k]; };";
+// expose properties in TypeScript, so check the record shape and own key.
+const FIELD: &str = "const field = (v: any, k: string) => { if (v === null || typeof v !== \"object\" || Array.isArray(v) || !Object.hasOwn(v, k)) throw new TypeError(\"missing_field\"); return v[k]; };";
 
 impl Program {
     // A projection is a field or a pipe of fields, e.g. x.a.b.
@@ -44,7 +44,7 @@ impl Program {
             })
     }
 
-    pub(crate) fn as_javascript(&self) -> Option<Self> {
+    pub(crate) fn as_typescript(&self) -> Option<Self> {
         let mut p = self.clone();
         let def = p.definitions.get_mut(&p.run)?;
         let Body::Legacy(expr) = &def.body else {
@@ -58,7 +58,7 @@ impl Program {
             Kind::Text => json!("sample"),
         };
         let mut imports = BTreeMap::new();
-        let (javascript, input) = match expr {
+        let (typescript, input) = match expr {
             Expr::It => ("x => x".to_owned(), sample(def.input)),
             Expr::Count => ("xs => xs.length".to_owned(), json!([1, 2])),
             Expr::Field(key) => (
@@ -84,7 +84,7 @@ impl Program {
                 } else {
                     let keys = Self::path(inner)?;
                     let read = Self::read(&keys, "x");
-                    let javascript = if matches!(expr, Expr::Filter(_)) {
+                    let typescript = if matches!(expr, Expr::Filter(_)) {
                         format!(
                             "xs => {{ {FIELD} return xs.filter(x => {{ const v = {read}; if (typeof v !== \"boolean\") throw new TypeError(\"type\"); return v; }}); }}"
                         )
@@ -92,7 +92,7 @@ impl Program {
                         format!("xs => {{ {FIELD} return xs.map(x => {read}); }}")
                     };
                     (
-                        javascript,
+                        typescript,
                         json!([
                             Self::nested(&keys, json!(true)),
                             Self::nested(&keys, json!(false))
@@ -110,7 +110,7 @@ impl Program {
             _ => return None,
         };
         def.body = Body::Script {
-            javascript,
+            typescript,
             imports,
         };
         if !p.examples.iter().any(|e| e.run == p.run) {
@@ -138,19 +138,19 @@ mod tests {
     }
 
     fn script(p: &Program) -> &str {
-        let Body::Script { javascript, .. } = &p.definitions["selected"].body else {
+        let Body::Script { typescript, .. } = &p.definitions["selected"].body else {
             panic!("expected a script body");
         };
-        javascript
+        typescript
     }
 
     #[test]
     fn field_migration_checks_records_and_keeps_a_synthetic_example() {
         let old = legacy(json!({"field": "unknown"}), Kind::Record, Kind::Bool);
-        let new = old.as_javascript().unwrap();
-        let js = script(&new);
-        assert!(js.contains("Array.isArray"));
-        assert!(js.contains("Object.hasOwn"));
+        let new = old.as_typescript().unwrap();
+        let ts = script(&new);
+        assert!(ts.contains("Array.isArray"));
+        assert!(ts.contains("Object.hasOwn"));
         assert_eq!(
             json!(new)["examples"],
             json!([{"run": "selected", "input": {"unknown": true}, "want": true}])
@@ -186,7 +186,7 @@ mod tests {
             Kind::List,
             Kind::List,
         );
-        let new = filter.as_javascript().unwrap();
+        let new = filter.as_typescript().unwrap();
         assert_eq!(
             json!(new)["examples"],
             json!([{
@@ -197,12 +197,12 @@ mod tests {
         );
 
         let map = legacy(json!({"map": {"field": "unknown"}}), Kind::List, Kind::List);
-        let new = map.as_javascript().unwrap();
+        let new = map.as_typescript().unwrap();
         assert_eq!(json!(new)["examples"][0]["want"], json!([true, false]));
 
         let nested = json!({"pipe": [{"field": "a"}, {"field": "b"}]});
         let filter = legacy(json!({"filter": nested}), Kind::List, Kind::List);
-        let new = filter.as_javascript().unwrap();
+        let new = filter.as_typescript().unwrap();
         assert!(script(&new).contains("field(field(x, \"a\"), \"b\")"));
         assert_eq!(
             json!(new)["examples"],
@@ -214,7 +214,7 @@ mod tests {
         );
 
         let top = legacy(nested, Kind::Record, Kind::Bool);
-        let new = top.as_javascript().unwrap();
+        let new = top.as_typescript().unwrap();
         assert_eq!(
             json!(new)["examples"],
             json!([{"run": "selected", "input": {"a": {"b": true}}, "want": true}])
@@ -255,7 +255,7 @@ mod tests {
                 Kind::Bool,
             ),
         ] {
-            assert!(legacy(body, input, output).as_javascript().is_none());
+            assert!(legacy(body, input, output).as_typescript().is_none());
         }
     }
 }
