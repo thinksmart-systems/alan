@@ -167,7 +167,7 @@ if (import.meta.main) {
   assert.equal(trial.attempts.length, 4);
   assert.equal(trial.attempts[3].input, -3);
   assert.equal(r[1].success, false);
-  assert.match(r[1].error, /outside the current project/);
+  assert.equal(r[1].error, "program: Source path must be a relative path inside the current project");
   assert.equal(r[4].success, false);
   assert.equal(JSON.parse(r[4].error).error_code, "example");
   assert.equal(r[6].result, 13);
