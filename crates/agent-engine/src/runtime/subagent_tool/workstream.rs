@@ -821,9 +821,22 @@ pub(in crate::runtime) async fn finalize_tracked_workstream(
             record.persistence == tracked.persistence && record.state == WorkstreamState::Running,
             "workstream changed while running"
         );
-        record
-            .record_checkpoint(&store.project_key, rollouts_dir, checkpoint_ref.as_deref())
-            .await;
+        if result.status == ChildRuntimeStatus::Completed
+            && record.write_mode == WorkstreamWriteMode::ReadOnly
+            && record.worktree_ref.is_none()
+        {
+            record
+                .record_closed_checkpoint(
+                    &store.project_key,
+                    rollouts_dir,
+                    checkpoint_ref.as_deref(),
+                )
+                .await;
+        } else {
+            record
+                .record_checkpoint(&store.project_key, rollouts_dir, checkpoint_ref.as_deref())
+                .await;
+        }
         if has_checkpoint {
             record.last_checkpoint_ref = checkpoint_ref;
         }

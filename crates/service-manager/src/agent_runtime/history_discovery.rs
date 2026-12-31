@@ -536,6 +536,8 @@ fn parse_rollout_file(
                     }
                 }
             }
+            // Catalog counts submissions made on this execution only.
+            RolloutItem::TapeBaseV1 { .. } => {}
             RolloutItem::TurnContext(ctx) => updated_at = Some(ctx.timestamp),
             RolloutItem::CompactionAttempt(attempt) => updated_at = Some(attempt.timestamp),
             RolloutItem::MemoryFlushAttempt(attempt) => updated_at = Some(attempt.timestamp),

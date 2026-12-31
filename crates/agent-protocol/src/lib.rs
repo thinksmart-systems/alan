@@ -79,7 +79,7 @@ pub use ui_surface::{
     UiSystem1Calibration, UiSystem1Snapshot, UiThinkingSnapshot, UiThinkingState, UiUsageSnapshot,
 };
 
-pub use new_agent::{NewAgentRequest, PromoteAgentRequest, ResumeWorkRequest};
+pub use new_agent::{NewAgentRequest, PromoteAgentRequest, ResumeWorkRequest, TapePoint};
 pub use owner_work::{OwnerCandidate, OwnerSourceRange, OwnerWorkControl, OwnerWorkRequest};
 pub use user_input::{
     FROZEN_REFERENCES_HEADER, InputClient, InputIntent, InputOrigin, InputSource, UserInputRecord,

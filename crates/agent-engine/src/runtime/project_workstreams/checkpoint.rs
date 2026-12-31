@@ -22,16 +22,45 @@ impl WorkstreamRecord {
         directory: Option<&Path>,
         checkpoint: Option<&str>,
     ) {
-        self.checkpoint_evidence = Some(
+        self.checkpoint_evidence = Some(Box::new(
             revision(project, &self.name, directory, checkpoint)
                 .await
                 .map(CheckpointEvidence::Sha256)
                 .unwrap_or(CheckpointEvidence::Unavailable),
-        );
+        ));
+    }
+
+    /// Use one descriptor for the revision and eligible prefix. Preserve
+    /// streaming verification for large or otherwise unsupported records.
+    pub(in crate::runtime) async fn record_closed_checkpoint(
+        &mut self,
+        project: &str,
+        directory: Option<&Path>,
+        checkpoint: Option<&str>,
+    ) {
+        let (Some(dir), Some((revision, bytes))) = (
+            directory,
+            read_revision(project, &self.name, directory, checkpoint, true).await,
+        ) else {
+            self.record_checkpoint(project, directory, checkpoint).await;
+            return;
+        };
+        self.checkpoint_evidence = Some(Box::new(CheckpointEvidence::Sha256(revision)));
+        let previous = self.tape_points.last().map(|p| p.root.clone());
+        let dir = dir.to_owned();
+        match tokio::task::spawn_blocking(move || {
+            crate::rollout::point::seal(&dir, &bytes, previous.as_deref())
+        })
+        .await
+        {
+            Ok(Ok(root)) => self.tape_points.push(root),
+            Ok(Err(error)) => tracing::debug!(%error, "No recoverable Tape point"),
+            Err(error) => tracing::warn!(%error, "Tape publication failed"),
+        }
     }
 
     pub(in crate::runtime) fn checkpoint_sha256(&self) -> Option<&str> {
-        match self.checkpoint_evidence.as_ref()? {
+        match self.checkpoint_evidence.as_deref()? {
             CheckpointEvidence::Sha256(hash) => Some(hash),
             CheckpointEvidence::Unavailable => None,
         }
@@ -40,7 +69,7 @@ impl WorkstreamRecord {
     /// Check a selected checkpoint under the current stream lease before
     /// allocating an isolated workspace or transitioning the record.
     pub async fn verify_checkpoint(&self, project: &str, directory: Option<&Path>) -> Result<()> {
-        let Some(CheckpointEvidence::Sha256(expected)) = &self.checkpoint_evidence else {
+        let Some(CheckpointEvidence::Sha256(expected)) = self.checkpoint_evidence.as_deref() else {
             anyhow::bail!("no verified checkpoint for this workstream");
         };
         let observed = revision(

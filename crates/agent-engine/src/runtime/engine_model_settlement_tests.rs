@@ -19,10 +19,9 @@ async fn assert_excluded(
             _ => None,
         })
         .collect::<Vec<_>>();
-    let recovered =
-        AgentMachine::load_from_rollout_in_dir(&path.to_path_buf(), "/agent/2", "test", dir)
-            .await
-            .unwrap();
+    let recovered = AgentMachine::load_from_rollout_in_dir(path, "/agent/2", "test", dir)
+        .await
+        .unwrap();
     let durable = recovered
         .input_queue()
         .lock()
@@ -45,7 +44,7 @@ async fn assert_excluded(
     );
     assert!(machine.messages().is_empty());
     assert!(queues.active_turn_broker.drain().await.is_empty());
-    let history = crate::rollout::RolloutRecorder::load_history(&path.to_path_buf())
+    let history = crate::rollout::RolloutRecorder::load_history(path)
         .await
         .unwrap();
     assert!(history.iter().any(|item| matches!(item, crate::rollout::RolloutItem::Event(e) if e.event_type == "machine_inputs_removed_v1" && e.payload["submission_ids"] == serde_json::json!([id]))));

@@ -116,6 +116,15 @@ impl PromoteAgentRequest {
     }
 }
 
+/// A catalog entry reveals the position, without copying conversation
+/// text or exposing a recorder path. Selection still requires authorization.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TapePoint {
+    pub root: String,
+    pub through_turn: usize,
+    pub recorded_at: String,
+}
+
 /// Resume one explicitly selected, read-only workstream at the revision the
 /// caller saw. A checkpoint digest is a precondition, never a path or grant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

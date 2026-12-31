@@ -21,6 +21,7 @@ pub(crate) mod pending_resume;
 mod recovery;
 mod runtime_control;
 mod session_allowlist;
+mod tape_point;
 pub(crate) mod task_budget;
 mod transition_state;
 

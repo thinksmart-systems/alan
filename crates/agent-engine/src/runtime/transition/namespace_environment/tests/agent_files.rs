@@ -514,7 +514,7 @@ async fn expired_action_evidence_stays_expired_across_repeated_recovery() {
 impl NamespaceAgentFiles {
     pub(crate) async fn restore_actions(
         &self,
-        path: &std::path::PathBuf,
+        path: &std::path::Path,
     ) -> anyhow::Result<std::collections::HashSet<String>> {
         use anyhow::Context as _;
         let mut items = crate::rollout::RolloutRecorder::load_history(path).await?;

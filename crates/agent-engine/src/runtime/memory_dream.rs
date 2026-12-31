@@ -599,7 +599,7 @@ pub async fn export_finished_rollout(path: &Path) -> Result<Option<ExportedRollo
     if is_rollout_writer_locked(path)? {
         return Ok(None);
     }
-    let items = RolloutRecorder::load_history(&path.to_path_buf()).await?;
+    let items = RolloutRecorder::load_history(path).await?;
     Ok(render_rollout_items(path, &items))
 }
 
@@ -739,7 +739,8 @@ fn render_rollout_items(path: &Path, items: &[RolloutItem]) -> Option<ExportedRo
                 tool_call_count += 1;
                 blocks.push(render_tool_call_block(record));
             }
-            RolloutItem::TurnContext(_)
+            RolloutItem::TapeBaseV1 { .. }
+            | RolloutItem::TurnContext(_)
             | RolloutItem::CompactionAttempt(_)
             | RolloutItem::MemoryFlushAttempt(_)
             | RolloutItem::Compacted(_)

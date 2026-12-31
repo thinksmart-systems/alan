@@ -91,8 +91,7 @@ pub(crate) async fn persist_input_removals(
         recorder: &crate::rollout::RolloutRecorder,
         ids: &[String],
     ) -> anyhow::Result<bool> {
-        let items =
-            crate::rollout::RolloutRecorder::load_history(&recorder.path().to_path_buf()).await?;
+        let items = crate::rollout::RolloutRecorder::load_history(recorder.path()).await?;
         Ok(items.into_iter().any(|item| {
             matches!(item, crate::rollout::RolloutItem::Event(event)
                 if event.event_type == "machine_inputs_removed_v1"
