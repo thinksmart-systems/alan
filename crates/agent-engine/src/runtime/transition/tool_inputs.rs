@@ -47,24 +47,53 @@ pub(in crate::runtime) fn tool_execution_runtime(
     .with_async_workstreams(async_workstreams)
 }
 
-pub(super) fn submission_runtime(
+pub(in crate::runtime) fn compaction_runtime(
     state: &mut RuntimeLoopState,
-) -> crate::runtime::submission_handlers::SubmissionRuntime<'_> {
-    let smart = state.runtime_config.trust_posture == crate::policy::TrustPosture::ConfinedSmart;
-    let agent_files = state.environment.agent_files();
-    let host_mount_requests = state.environment.host_mount_requests();
-    let service_activation = state.environment.service_activation().cloned();
-    let package_control = state.environment.package_control().cloned();
-    let mcp_inbox = state.environment.mcp_inbox();
-    crate::runtime::submission_handlers::SubmissionRuntime::new(
-        &mut state.machine,
-        agent_files,
-        host_mount_requests,
+) -> crate::runtime::compaction::CompactionRuntime<'_> {
+    let generation = state.namespace_generation();
+    let agent_files = state.agent_files();
+    let process_path = state.process_path();
+    let (provider, model) = state.active_provider_and_model();
+    let settings = crate::runtime::compaction::CompactionSettings::new(
+        state.runtime_config.compaction_trigger_messages,
+        state.runtime_config.compaction_keep_last,
+        state.context_window_tokens(),
+        state.runtime_config.compaction_soft_trigger_ratio,
+        state.runtime_config.compaction_hard_trigger_ratio,
     )
-    .with_service_activation(service_activation)
-    .with_package_control(package_control)
-    .with_mcp_inbox(mcp_inbox)
-    .with_smart_auto_extensions(smart)
+    .with_generation_limits(
+        state.runtime_config.max_tokens,
+        alan_llm::supports_non_reasoning_checkpoint(&provider, &model),
+    );
+    let memory = crate::runtime::compaction::CompactionMemory::new(
+        state.core_config.memory.enabled,
+        state
+            .runtime_config
+            .writable_memory_dir(&state.core_config.memory)
+            .map(ToOwned::to_owned),
+        process_path,
+    );
+    crate::runtime::compaction::CompactionRuntime::new(
+        &mut state.machine,
+        generation,
+        agent_files,
+        settings,
+        memory,
+    )
+}
+
+pub(in crate::runtime) fn service_activation_runtime(
+    state: &mut RuntimeLoopState,
+) -> Option<crate::runtime::service_activation_tool::ServiceActivationRuntime<'_>> {
+    let authority = state.environment.service_activation().cloned()?;
+    let agent_files = state.agent_files();
+    Some(
+        crate::runtime::service_activation_tool::ServiceActivationRuntime::new(
+            &mut state.machine,
+            agent_files,
+            authority,
+        ),
+    )
 }
 
 pub(super) async fn finish_loop_guard_end_turn<E, F>(

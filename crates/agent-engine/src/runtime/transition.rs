@@ -204,39 +204,24 @@ impl RuntimeLoopState {
     }
 }
 
-pub(super) fn compaction_runtime(
+pub(super) fn submission_runtime(
     state: &mut RuntimeLoopState,
-) -> super::compaction::CompactionRuntime<'_> {
-    let generation = state.namespace_generation();
-    let agent_files = state.agent_files();
-    let process_path = state.process_path();
-    let (provider, model) = state.active_provider_and_model();
-    let settings = super::compaction::CompactionSettings::new(
-        state.runtime_config.compaction_trigger_messages,
-        state.runtime_config.compaction_keep_last,
-        state.context_window_tokens(),
-        state.runtime_config.compaction_soft_trigger_ratio,
-        state.runtime_config.compaction_hard_trigger_ratio,
-    )
-    .with_generation_limits(
-        state.runtime_config.max_tokens,
-        alan_llm::supports_non_reasoning_checkpoint(&provider, &model),
-    );
-    let memory = super::compaction::CompactionMemory::new(
-        state.core_config.memory.enabled,
-        state
-            .runtime_config
-            .writable_memory_dir(&state.core_config.memory)
-            .map(ToOwned::to_owned),
-        process_path,
-    );
-    super::compaction::CompactionRuntime::new(
+) -> super::submission_handlers::SubmissionRuntime<'_> {
+    let smart = state.runtime_config.trust_posture == crate::policy::TrustPosture::ConfinedSmart;
+    let agent_files = state.environment.agent_files();
+    let host_mount_requests = state.environment.host_mount_requests();
+    let service_activation = state.environment.service_activation().cloned();
+    let package_control = state.environment.package_control().cloned();
+    let mcp_inbox = state.environment.mcp_inbox();
+    super::submission_handlers::SubmissionRuntime::new(
         &mut state.machine,
-        generation,
         agent_files,
-        settings,
-        memory,
+        host_mount_requests,
     )
+    .with_service_activation(service_activation)
+    .with_package_control(package_control)
+    .with_mcp_inbox(mcp_inbox)
+    .with_smart_auto_extensions(smart)
 }
 
 pub(super) fn delegated_skill_runtime(
@@ -317,20 +302,6 @@ pub(super) fn agent_interaction_runtime(
     super::interaction_tools::AgentInteractionRuntime::new(&mut state.machine, agent_files)
 }
 
-pub(super) fn service_activation_runtime(
-    state: &mut RuntimeLoopState,
-) -> Option<super::service_activation_tool::ServiceActivationRuntime<'_>> {
-    let authority = state.environment.service_activation().cloned()?;
-    let agent_files = state.agent_files();
-    Some(
-        super::service_activation_tool::ServiceActivationRuntime::new(
-            &mut state.machine,
-            agent_files,
-            authority,
-        ),
-    )
-}
-
 pub(super) async fn dispatch_virtual_tool_call<E, F>(
     state: &mut RuntimeLoopState,
     tool_call: &NormalizedToolCall,
@@ -357,9 +328,10 @@ where
 }
 
 mod tool_inputs;
-use tool_inputs::{finish_loop_guard_end_turn, submission_runtime};
+use tool_inputs::finish_loop_guard_end_turn;
 pub(super) use tool_inputs::{
-    tool_authorization_runtime, tool_execution_runtime, tool_resolution_runtime,
+    compaction_runtime, service_activation_runtime, tool_authorization_runtime,
+    tool_execution_runtime, tool_resolution_runtime,
 };
 
 pub(super) fn turn_memory_runtime(
