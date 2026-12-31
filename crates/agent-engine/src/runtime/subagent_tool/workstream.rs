@@ -532,7 +532,28 @@ pub(super) async fn prepare_workstream_launch(
         .isolated_workspace
         .as_ref()
         .map(|ctx| ctx.allocation.workspace_ref.clone());
+    let mut checkpoint_resume = None;
     if let LaunchGuard::Fork(Some(link)) = guard {
+        if link.tape {
+            // Recheck membership after admission, including approval retries.
+            let invalid = || prelaunch_err("checkpoint_unavailable", "Tape point unavailable.");
+            let source =
+                load_workstream_record(&store.projects_root, &store.project_key, &link.stream_name)
+                    .ok()
+                    .flatten()
+                    .ok_or_else(invalid)?;
+            let path = link
+                .tape_path(runtime.rollouts_dir(), &source)
+                .map_err(|_| invalid())?;
+            crate::rollout::RolloutRecorder::load_history(&path)
+                .await
+                .map_err(|_| invalid())?;
+            checkpoint_resume = Some(ResumeTarget {
+                request_id: String::new(),
+                child_pid: None,
+                rollout_path: Some(path.to_str().ok_or_else(invalid)?.to_owned()),
+            });
+        }
         record.display_name = Some(request.role.clone());
         record.forked_from = Some(Box::new(link.clone()));
     }
@@ -558,7 +579,7 @@ pub(super) async fn prepare_workstream_launch(
             persistence,
             lease: Some(lease),
         }),
-        checkpoint_resume: None,
+        checkpoint_resume,
         isolation: request.isolation,
         effective_model: request.model.clone(),
         write_isolation,

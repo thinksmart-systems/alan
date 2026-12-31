@@ -5,10 +5,18 @@ use crate::{
     client::Session,
     state::{Instance, Link},
 };
-use alan_agent_protocol::ResumeWorkRequest;
+use alan_agent_protocol::{ResumeWorkRequest, TapePoint};
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Origin {
+    pub stream: String,
+    pub title: String,
+    pub point: TapePoint,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Choice {
+    pub origin: Option<Origin>,
     pub root: ProjectRoot,
     pub name: String,
     pub title: String,
@@ -20,8 +28,16 @@ pub struct Choice {
 pub enum Destination {
     Focus { path: String, run: String },
     Resume(String),
-    Fork(String),
+    FromResult(String),
+    Fork(Vec<TapePoint>),
     Inspect(String),
+}
+
+fn valid_digest(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 impl Catalog {
@@ -46,10 +62,46 @@ impl Catalog {
                     .or_insert(Some(child));
             }
         }
+        // A quote also carries forked_from. Only a v2 link to exactly one
+        // retained point in this same catalog establishes shared history.
+        let origin = |name: &str, row: &serde_json::Value| -> Option<Origin> {
+            let link = &row["forked_from"];
+            let stream = link["stream_name"].as_str()?;
+            let source = streams.get(stream).copied().flatten()?;
+            let root = link["checkpoint_sha256"].as_str()?;
+            if stream == name
+                || link["tape"] != true
+                || row["version"] != 1
+                || source["version"] != 1
+                || !valid_digest(root)
+            {
+                return None;
+            }
+            let mut points = source["tape_points"]
+                .as_array()?
+                .iter()
+                .filter(|p| p["root"] == root);
+            let point: TapePoint = serde_json::from_value(points.next()?.clone()).ok()?;
+            if points.next().is_some()
+                || point.through_turn == 0
+                || chrono::DateTime::parse_from_rfc3339(&point.recorded_at).is_err()
+            {
+                return None;
+            }
+            let title = source["display_name"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
+                .unwrap_or(stream);
+            Some(Origin {
+                stream: stream.into(),
+                title: title.into(),
+                point,
+            })
+        };
         let mut forks = vec![];
         let mut items: Vec<_> = streams
-            .into_iter()
-            .filter_map(|(name, record)| {
+            .iter()
+            .filter_map(|(&name, &record)| {
                 let record = record?;
                 let lease = &self.leases[name];
                 let title = record["display_name"]
@@ -57,6 +109,7 @@ impl Catalog {
                     .filter(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
                     .unwrap_or(name);
                 let mut item = Choice {
+                    origin: origin(name, record),
                     persistent: match record["persistence"].as_str() {
                         Some("persistent") => Some(true),
                         Some("one_off") => Some(false),
@@ -67,27 +120,39 @@ impl Catalog {
                     title: title.into(),
                     destination: Destination::Inspect("Inspect".into()),
                 };
+                let readable = record["version"] == 1
+                    && record["persistence"] == "persistent"
+                    && record["write_mode"] == "read_only"
+                    && record["worktree_ref"].is_null();
                 let checkpoint = record["checkpoint_evidence"]["sha256"]
                     .as_str()
                     .filter(|hash| {
-                        record["version"] == 1
-                            && record["persistence"] == "persistent"
-                            && record["write_mode"] == "read_only"
-                            && record["worktree_ref"].is_null()
+                        readable
                             && record["rollout_ref"].is_string()
                             && record["last_checkpoint_ref"] == record["rollout_ref"]
-                            && hash.len() == 64
-                            && hash
-                                .bytes()
-                                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                            && valid_digest(hash)
                     });
-                if let Some(hash) = checkpoint
-                    && matches!(record["state"].as_str(), Some("idle" | "running"))
-                {
-                    forks.push(Choice {
-                        destination: Destination::Fork(hash.into()),
-                        ..item.clone()
-                    });
+                if readable && matches!(record["state"].as_str(), Some("idle" | "running")) {
+                    if let Ok(points) =
+                        serde_json::from_value::<Vec<TapePoint>>(record["tape_points"].clone())
+                        && !points.is_empty()
+                        && points.iter().all(|p| {
+                            p.through_turn > 0
+                                && chrono::DateTime::parse_from_rfc3339(&p.recorded_at).is_ok()
+                                && valid_digest(&p.root)
+                        })
+                    {
+                        forks.push(Choice {
+                            destination: Destination::Fork(points),
+                            ..item.clone()
+                        });
+                    }
+                    if let Some(hash) = checkpoint {
+                        forks.push(Choice {
+                            destination: Destination::FromResult(hash.into()),
+                            ..item.clone()
+                        });
+                    }
                 }
                 if let Some(owner) = live.get(name) {
                     if let Some(c) = owner
@@ -141,8 +206,12 @@ impl Choice {
             && self.root.root_pid == request.root_pid
             && self.name == request.stream_name
             && match (&self.destination, &request.fork_title) {
-                (Destination::Resume(hash), None) | (Destination::Fork(hash), Some(_)) => {
-                    hash == &request.checkpoint_sha256
+                (Destination::Resume(hash), None) | (Destination::FromResult(hash), Some(_)) => {
+                    request.version == 1 && hash == &request.checkpoint_sha256
+                }
+                (Destination::Fork(points), Some(_)) => {
+                    request.version == 2
+                        && points.iter().any(|p| p.root == request.checkpoint_sha256)
                 }
                 _ => false,
             }
@@ -160,12 +229,15 @@ impl Choice {
         &self,
         task: &str,
         fork_title: Option<String>,
+        point: usize,
     ) -> Option<ResumeWorkRequest> {
-        let (Destination::Resume(hash) | Destination::Fork(hash)) = &self.destination else {
-            return None;
+        let (version, hash) = match &self.destination {
+            Destination::Resume(hash) | Destination::FromResult(hash) => (1, hash),
+            Destination::Fork(points) => (2, &points.get(point)?.root),
+            _ => return None,
         };
         let req = ResumeWorkRequest {
-            version: 1,
+            version,
             id: crate::client::fresh_uuid_v4().parse().ok()?,
             boot_id: self.root.boot_id.parse().ok()?,
             root_pid: self.root.root_pid,
@@ -192,8 +264,10 @@ impl Session {
             "Work changed. Select the current checkpoint."
         );
         req.validate().map_err(anyhow::Error::msg)?;
-        let (path, verb) = if req.fork_title.is_some() {
-            ("/mnt/work/fork", "Fork")
+        let (path, verb) = if req.version == 2 {
+            ("/mnt/work/branch", "Fork Tape")
+        } else if req.fork_title.is_some() {
+            ("/mnt/work/fork", "Start from result")
         } else {
             ("/mnt/work/resume", "Resume")
         };
@@ -209,6 +283,36 @@ impl Session {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn only_unique_v2_points_expose_a_fork_after_the_source_advances() {
+        let h = "e".repeat(64);
+        let source = json!({"name":"original","display_name":"Review","version":1,
+            "persistence":"persistent","state":"idle","tape_points":[
+            {"root":h,"through_turn":2,"recorded_at":"2026-12-31T01:00:00Z"},
+            {"root":"f".repeat(64),"through_turn":5,"recorded_at":"2026-12-31T03:00:00Z"}]});
+        let mut child = json!({"name":"explore","version":1,"persistence":"persistent",
+            "state":"idle","forked_from":{"tape":true,"stream_name":"original","checkpoint_sha256":h}});
+        let origin = |streams: serde_json::Value| {
+            let c: Catalog = serde_json::from_value(json!({"version":1,"boot_id":"A","root_pid":8,
+                "project_key":"p","active":[],"streams":streams}))
+            .unwrap();
+            c.choices(&[])
+                .into_iter()
+                .find(|w| w.name == "explore")
+                .unwrap()
+                .origin
+        };
+        let cut = origin(json!([source, child])).unwrap();
+        assert_eq!(cut.title, "Review");
+        assert_eq!(cut.point.through_turn, 2);
+        assert_eq!(origin(json!([child])), None);
+        assert_eq!(origin(json!([source, source, child])), None);
+        child["forked_from"]["tape"] = json!(false);
+        assert_eq!(origin(json!([source, child])), None);
+        child["forked_from"]["tape"] = json!(true);
+        child["forked_from"]["checkpoint_sha256"] = json!("a".repeat(64));
+        assert_eq!(origin(json!([source, child])), None);
+    }
     #[test]
     fn search_prefers_one_live_dispatch_and_requires_verified_idle_work() {
         let boot = crate::client::fresh_uuid_v4();
@@ -231,16 +335,46 @@ mod tests {
         let choice = choices(&data).remove(0);
         assert!(matches!(
             choices(&data)[1].destination,
-            Destination::Fork(_)
+            Destination::FromResult(_)
         ));
         assert_eq!(choice.title, "Design review");
-        let req = choice.request("next", None).unwrap();
+        let req = choice.request("next", None, 0).unwrap();
         assert_eq!(req.stream_name, "review");
         assert_eq!(req.checkpoint_sha256, hash);
         let resume = req;
+        let mut historical = data.clone();
+        historical["streams"][0]["tape_points"] = json!([
+            {"root":"1".repeat(64), "through_turn":1, "recorded_at":"2026-12-31T10:09:00Z"},
+            {"root":"2".repeat(64), "through_turn":2, "recorded_at":"2026-12-31T10:10:00Z"}
+        ]);
+        let selection = choices(&historical).remove(1);
+        let early = selection
+            .request("next", Some("Earlier".into()), 0)
+            .unwrap();
+        assert_eq!(early.version, 2);
+        assert_eq!(early.checkpoint_sha256, "1".repeat(64));
+        assert!(
+            selection
+                .request("next", Some("Missing".into()), 2)
+                .is_none()
+        );
+        assert!(selection.matches_continuation(&early));
+        historical["streams"][0]["checkpoint_evidence"] = json!("unavailable");
+        assert!(
+            choices(&historical)
+                .iter()
+                .any(|item| item.matches_continuation(&early))
+        );
+        assert!(
+            !choices(&data)
+                .iter()
+                .any(|choice| choice.matches_continuation(&early))
+        );
         let fork_choice = choices(&data).remove(1);
-        assert!(fork_choice.request("next", None).is_none());
-        let fork = fork_choice.request("next", Some("Branch".into())).unwrap();
+        assert!(fork_choice.request("next", None, 0).is_none());
+        let fork = fork_choice
+            .request("next", Some("Branch".into()), 0)
+            .unwrap();
         assert!(!choice.matches_continuation(&fork));
         assert!(!fork_choice.matches_continuation(&resume));
         for (item, action) in [(&choice, resume), (&fork_choice, fork)] {
@@ -260,7 +394,7 @@ mod tests {
         ] {
             let mut broken = data.clone();
             broken["streams"][0][key] = json!(null);
-            assert!(choices(&broken)[0].request("next", None).is_none());
+            assert!(choices(&broken)[0].request("next", None, 0).is_none());
         }
         data["leases"]["review"] = json!({"state":"held","holder_hint":"cron"});
         assert_eq!(
@@ -270,7 +404,7 @@ mod tests {
         let child = json!({"stream_name":"review","root_pid":8,"child_pid":9,"child_run_id":"r","running":true,"role":"reviewer"});
         data["active"] = json!([child]);
         data["streams"][0]["state"] = json!("running");
-        assert_eq!(choices(&data)[1].destination, Destination::Fork(hash));
+        assert_eq!(choices(&data)[1].destination, Destination::FromResult(hash));
         assert_eq!(
             choices(&data)[0].destination,
             Destination::Focus {

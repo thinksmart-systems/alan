@@ -99,7 +99,10 @@ For agents:
 - **Cheap forking of thought** (Venti idea). Tape states are content-addressed
   snapshots; a checkpoint is a root hash; forking is nearly free — speculative
   and branching execution (tree search over agent states) becomes a first-class
-  operation. This is the map's most beyond-convention capability.
+  operation. [ADR-0078](0078-recoverable-agent-tape-and-fork.md) scopes this
+  cost claim to referencing an existing verified prefix. Reading that
+  prefix and preparing the next model request still cost work proportional
+  to the selected history.
 - **Decoupled communication** (Plumber idea). An agent emits "a patch" /
   "a task to approve"; `cat`-able rule files route it to a review agent, an
   apply tool, or the human inbox. Handoff stops being a hardcoded "call agent

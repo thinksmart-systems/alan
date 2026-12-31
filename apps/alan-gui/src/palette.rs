@@ -284,7 +284,10 @@ pub(crate) fn items_with_work(store: Store, include_work: bool) -> Vec<Item> {
                             format!("Focus Agent · {path} · {}", i.agent_status(path))
                         }
                         Destination::Resume(_) => "Resume…".into(),
-                        Destination::Fork(_) => "Fork…".into(),
+                        Destination::FromResult(_) => "Start from result…".into(),
+                        Destination::Fork(points) => {
+                            format!("Fork Tape · {} points…", points.len())
+                        }
                         Destination::Inspect(status) => status.clone(),
                     };
                     desktop.push(Item {

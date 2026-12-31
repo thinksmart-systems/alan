@@ -133,10 +133,14 @@ impl FlatFileService for WorkCatalog {
             ("promote", true),
             ("resume", true),
             ("fork", true),
+            ("branch", true),
         ]
     }
 
     async fn read(&self, name: &str) -> Result<Vec<u8>, ErrorCode> {
+        if name == "branch" {
+            return Ok(b"Fork a verified Tape point as independent read-only work. Supply version 2, the selected tape_points entry root as checkpoint_sha256 and fork_title.\n".to_vec());
+        }
         if name == "fork" {
             return Ok(
                 b"Start independent read-only work from the selected result. Supply fork_title.\n"
@@ -207,10 +211,12 @@ impl FlatFileService for WorkCatalog {
                     r.into_submission(),
                 )
             }
-            "resume" | "fork" => {
+            "resume" | "fork" | "branch" => {
                 let r: alan_agent_engine::ResumeWorkRequest =
                     serde_json::from_slice(bytes).map_err(|_| ErrorCode::BadRequest)?;
-                if r.fork_title.is_some() != (name == "fork") {
+                if (r.version == 2) != (name == "branch")
+                    || r.fork_title.is_some() != (name != "resume")
+                {
                     return Err(ErrorCode::BadRequest);
                 }
                 (
@@ -351,15 +357,21 @@ mod tests {
         check_one_off(Case::Promote).await;
     }
 
+    #[tokio::test]
+    async fn fork_tape_uses_selected_history_after_resume() {
+        check_one_off(Case::Branch).await;
+    }
+
     enum Case {
+        Branch,
         New,
         LastAttempt,
         Promote,
     }
 
     async fn check_one_off(case: Case) {
-        let promote = matches!(case, Case::Promote);
-        let wait_for_answer = !matches!(case, Case::LastAttempt);
+        let promote = matches!(case, Case::Promote | Case::Branch);
+        let wait_for_answer = matches!(case, Case::New | Case::Promote);
         let projects = tempfile::tempdir().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let binding = bind_project_dir(projects.path(), dir.path(), None).unwrap();
@@ -368,7 +380,7 @@ mod tests {
             ProjectStartupContext::load_read_only(projects.path(), &binding).unwrap(),
         ));
         process.agent_config.core_config.memory.enabled = false;
-        if !wait_for_answer {
+        if matches!(case, Case::LastAttempt) {
             process.agent_config.core_config.task_budget.tool_calls =
                 std::num::NonZeroU64::new(1).unwrap();
         }
@@ -521,6 +533,7 @@ mod tests {
                 &request,
                 &last,
                 std::path::Path::new(&file),
+                matches!(case, Case::Branch),
             )
             .await;
         } else {

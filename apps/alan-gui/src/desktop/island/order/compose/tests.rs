@@ -16,6 +16,7 @@ fn work(key: &str, title: &str, outcome: &str) -> Instance {
     let s = &mut i.snap;
     s.project_root = Some(root.clone());
     s.work.push(Choice {
+        origin: None,
         root,
         name: title.into(),
         title: title.into(),

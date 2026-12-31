@@ -17,7 +17,7 @@ pub(crate) fn select_work(store: Store, item: &Choice) {
     let key = &item.root.boot_id;
     match &item.destination {
         Destination::Focus { path, .. } => store.reveal_process(key, path),
-        Destination::Resume(_) | Destination::Fork(_) => {
+        Destination::Resume(_) | Destination::FromResult(_) | Destination::Fork(_) => {
             store.desktop.dispatch.set(None);
             store.desktop.resuming.set(Some(item.clone()));
             store.desktop.delegation.set(true);
@@ -29,7 +29,33 @@ pub(crate) fn select_work(store: Store, item: &Choice) {
 pub(super) fn render(store: Store, item: Choice) -> View {
     let open = store.desktop.delegation;
     let close = move || open.set(false);
-    let fork = matches!(item.destination, Destination::Fork(_));
+    let (heading, action, hint) = match &item.destination {
+        Destination::Fork(_) => (
+            "Fork Tape",
+            "Fork",
+            "Continues through the selected point with current read-only files. Later messages and approvals stay with the original.",
+        ),
+        Destination::FromResult(_) => (
+            "Start from result",
+            "Create",
+            "Starts new read-only work quoting only the last result.",
+        ),
+        _ => (
+            "Resume work",
+            "Resume",
+            "Continues the original work at its latest checkpoint.",
+        ),
+    };
+    let points = match &item.destination {
+        Destination::Fork(points) => points.clone(),
+        _ => Vec::new(),
+    };
+    let count = points.len();
+    let selected = signal(count.saturating_sub(1));
+    let fork = matches!(
+        item.destination,
+        Destination::Fork(_) | Destination::FromResult(_)
+    );
     let task = signal(String::new());
     let name = signal(String::new());
     let error = signal(String::new());
@@ -48,7 +74,9 @@ pub(super) fn render(store: Store, item: Choice) -> View {
             return;
         }
         let fork_title = fork.then(|| name.get_untracked().trim().to_owned());
-        let Some(request) = item.request(&task.get_untracked(), fork_title) else {
+        let Some(request) =
+            item.request(&task.get_untracked(), fork_title, selected.get_untracked())
+        else {
             error.set(
                 if fork {
                     "Enter a name (1–120 characters) and a task (1–1,000 characters)."
@@ -90,6 +118,10 @@ pub(super) fn render(store: Store, item: Choice) -> View {
         .child(title(title_text))
         .child(mono_small(identity).truncate())
         .child(when(
+            move || count > 0,
+            move || point_selector(points.clone(), selected),
+        ))
+        .child(when(
             move || fork,
             move || field(error, true, name, "New work name", false, send_name.clone()),
         ))
@@ -104,7 +136,7 @@ pub(super) fn render(store: Store, item: Choice) -> View {
             )
             .h(px(94.)),
         )
-        .child(small(if fork {"Starts independent read-only work with the last result as context. Approvals stay with the original."} else {"Starts a read-only Agent from the selected checkpoint."}))
+        .child(small(hint))
         .child(when(
             move || !error.get().is_empty(),
             move || small(move || error.get()).text_color(ink::danger),
@@ -113,9 +145,48 @@ pub(super) fn render(store: Store, item: Choice) -> View {
             row()
                 .justify_end()
                 .child(button("Cancel", Tone::Quiet, close))
-                .child(button(if fork {"Fork"}else{"Resume"}, Tone::Primary, send)),
+                .child(button(action, Tone::Primary, send)),
         );
-    super::panel(if fork { "Fork work" } else { "Resume work" }, form, close)
+    super::panel(heading, form, close)
+}
+
+const EARLIER: &str = "tape.fork.earlier";
+const LATER: &str = "tape.fork.later";
+
+fn point_selector(points: Vec<alan_agent_protocol::TapePoint>, selected: Signal<usize>) -> View {
+    use nsh_ui_sdk::{ButtonPartsConfig, use_button_parts};
+    let count = points.len();
+    let position = small(move || {
+        let point = &points[selected.get()];
+        let recorded = chrono::DateTime::parse_from_rfc3339(&point.recorded_at)
+            .map(|t| {
+                t.with_timezone(&chrono::Local)
+                    .format("%b %d %H:%M")
+                    .to_string()
+            })
+            .unwrap_or_default();
+        format!("Through turn {} · {recorded}", point.through_turn)
+    });
+    if count == 1 {
+        return row().child(position);
+    }
+    let step = |id: &'static str, label: &'static str, offset: isize| {
+        let target = move |i: usize| i.saturating_add_signed(offset).min(count - 1);
+        let parts = use_button_parts(
+            ButtonPartsConfig::new(id, label, move || {
+                selected.update(|i| *i = target(*i));
+                Ok(())
+            })
+            .section("Tape")
+            .disabled_fn(move || target(selected.get()) == selected.get()),
+        );
+        parts.bind_trigger(button_sized_view(label, Tone::Quiet, BtnSize::Xs))
+    };
+    row()
+        .gap(px(8.))
+        .child(step(EARLIER, "Earlier", -1))
+        .child(position)
+        .child(step(LATER, "Later", 1))
 }
 
 #[cfg(test)]
@@ -126,6 +197,27 @@ mod tests {
         palette::{self, Command},
         work::ProjectRoot,
     };
+    #[test]
+    fn select_an_earlier_tape_point_then_return_to_the_latest() {
+        use nsh_ui_sdk::nsh_ui_agent::AgentStep;
+        let (mut harness, selected) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let selected = signal(1usize);
+            let points = (1..=2)
+                .map(|n| alan_agent_protocol::TapePoint {
+                    root: n.to_string().repeat(64),
+                    through_turn: n,
+                    recorded_at: "2026-12-31T10:09:00Z".into(),
+                })
+                .collect();
+            (point_selector(points, selected), selected)
+        });
+        for (id, index) in [(EARLIER, 0), (LATER, 1)] {
+            let result = harness.act(&[AgentStep::new(id, "press")]);
+            assert!(result.first().is_some_and(|r| r.ok), "{result:?}");
+            harness.with_agent(move |_| assert_eq!(selected.get_untracked(), index));
+        }
+    }
+
     #[test]
     fn work_results_do_not_retarget_after_boot_or_revision_changes() {
         let (mut harness, store) =
@@ -142,6 +234,7 @@ mod tests {
                 i.snap.project_root = Some(root.clone());
                 i.snap.observed = Some(std::time::Instant::now());
                 i.snap.work.push(Choice {
+                    origin: None,
                     persistent: Some(true),
                     root,
                     name: "docs".into(),

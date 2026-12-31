@@ -6,7 +6,7 @@ use serde::Deserialize;
 mod keep;
 mod search;
 pub use keep::Completion;
-pub use search::{Choice, Destination};
+pub use search::{Choice, Destination, Origin};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize)]
 pub struct ProjectRoot {

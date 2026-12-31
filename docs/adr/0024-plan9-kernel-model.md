@@ -52,9 +52,11 @@ file server translates that provider-agnostic structure into OpenAI / Anthropic 
 OpenRouter wire formats. Consequences: changing context = changing the namespace;
 changing provider = rebinding the mount; an agent's model-callable tools = the
 visible `/bin` Tool entries (those with a manifest; Agent Executables in the
-`/bin` union are spawn targets, not tools). Tape compaction is a *view/projection* over
-`machine/tape` (`machine/tape` is truth; the context-window view is what gets
-sent), not a special runtime step.
+`/bin` union are spawn targets, not tools). The durable boundary is refined by
+[ADR-0078](0078-recoverable-agent-tape-and-fork.md). AgentFS exposes a Tape
+projection. The Machine records changes to the effective conversation,
+including compaction boundaries, in durable execution evidence. A model
+request projects the resulting context under the current namespace.
 
 ### D3. The kernel has only one process category
 
