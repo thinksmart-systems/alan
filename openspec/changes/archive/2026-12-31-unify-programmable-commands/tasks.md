@@ -12,4 +12,4 @@
 ## 3. Qualification
 
 - [x] 3.1 Exercise real Alan and the native desktop. Freeze the product before drawing at least 30 unseen tasks. Record first answers, repairs, route choices and interventions.
-- [ ] 3.2 Verify boundaries, current reviews and CI. Link evidence and archive only on acceptance.
+- [x] 3.2 Verify boundaries, current reviews and CI. Link evidence and archive only on acceptance.

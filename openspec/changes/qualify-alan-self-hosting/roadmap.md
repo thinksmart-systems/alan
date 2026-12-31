@@ -102,7 +102,7 @@ over a fresh snapshot, with no extra grants.
 
 ## Verified on macOS · 4.5 · Change an ordinary command
 
-[Evidence and limits](../unify-programmable-commands/verification.md).
+[Evidence and limits](../archive/2026-12-31-unify-programmable-commands/verification.md).
 Find a command by name, inspect it and ask Alan to change it. Compare on
 the same work before deciding whether to keep it. A second command can
 use the first by name. Running, External and the activity fallback are the

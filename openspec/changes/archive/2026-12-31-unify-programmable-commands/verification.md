@@ -18,6 +18,24 @@ wasm32-unknown-unknown target. The checker cannot adopt a result.
 Old expression and Rust JSON revisions stay readable. This evidence
 covers synchronous commands on macOS. It does not qualify self-hosting.
 
+## Delivery and test boundaries
+
+[Typed Rust](https://github.com/thinksmart-systems/alan/pull/1761),
+[offline JavaScript and project checks](https://github.com/thinksmart-systems/alan/pull/1766)
+and [desktop editing](https://github.com/thinksmart-systems/alan/pull/1771)
+landed separately. Check each PR for current-head review and runner status.
+
+The ten-stage native gate used isolated work. It first exposed a stale
+empty queue read during hand-back. Wait only through the exact initial
+hold and reject a later conflict. A separate transition test raced
+cancellation with dropping the provider. Preserve the reply channel,
+check cancellation and require a newer resumed queue after the pause.
+Both seeds passed twelve consecutive suites. The five affected crates
+passed 3,847 tests including the previously intermittent session reset.
+A concurrent compiler fork could keep the command book locked across
+edits. Release it explicitly on drop. Exercise a duplicate descriptor
+and repeat all 24 mounted journeys in parallel after the fix.
+
 ## Dogfooding before the freeze
 
 One disposable Alan project combined JavaScript and Rust files with the
