@@ -246,12 +246,40 @@ fn remove_protected_payload_best_effort(path: Option<PathBuf>) {
 }
 
 impl AgentMachine {
+    pub(crate) fn retire_replay_payload_path(&self, path: Option<PathBuf>) {
+        let Some(path) = path else {
+            return;
+        };
+        if self.recorder.is_some() {
+            self.retired_replay_payloads
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(path);
+        } else {
+            remove_protected_payload_best_effort(Some(path));
+        }
+    }
+
+    pub(crate) fn cleanup_retired_replay_payloads(&self) {
+        let paths = {
+            let mut guard = self
+                .retired_replay_payloads
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for path in paths {
+            remove_protected_payload_best_effort(Some(path));
+        }
+    }
+
     /// Persist a durable `pending_tool_replay_batch_v1` event if the paused batch consists
     /// exclusively of file proposals (`edit_file` / `write_file`).
     ///
     /// Writes unredacted executable arguments to a protected (`0600`) payload file beside
     /// the rollout and records only a secret-redacted evidence copy plus a content-addressed
-    /// `payload_ref` in the rollout JSONL.
+    /// `payload_ref` in the rollout JSONL. Any replaced payload file is retired and unlinked
+    /// strictly after the replacement `Set` event is durably flushed.
     pub(crate) async fn persist_pending_tool_replay_batch(
         &mut self,
         checkpoint: PendingConfirmation,
@@ -297,15 +325,17 @@ impl AgentMachine {
                 batch,
                 payload_path,
             });
-        remove_protected_payload_best_effort(previous.and_then(|wait| wait.payload_path));
+        self.retire_replay_payload_path(previous.and_then(|wait| wait.payload_path));
         if let Err(error) = self.flush_recorder().await {
             tracing::warn!(%error, "Failed to flush pending_tool_replay_batch_v1 event");
         }
     }
 
     /// Clear any durable pending tool-replay wait matching `checkpoint_id` (or unconditionally
-    /// when `checkpoint_id` is `None`), delete its protected payload file, and record a `Clear`
-    /// event.
+    /// when `checkpoint_id` is `None`) and record a `Clear` event.
+    ///
+    /// When a rollout recorder is attached, the protected payload file is retired and unlinked
+    /// only after `flush_recorder()` durably acknowledges the `Clear` event.
     pub(crate) fn clear_pending_tool_replay_wait(
         &mut self,
         checkpoint_id: Option<&str>,
@@ -322,7 +352,6 @@ impl AgentMachine {
         let cleared_id = taken
             .as_ref()
             .map(|wait| wait.checkpoint.checkpoint_id.clone());
-        remove_protected_payload_best_effort(taken.and_then(|wait| wait.payload_path));
         self.record_event(
             PENDING_TOOL_REPLAY_BATCH_EVENT_TYPE,
             json!({
@@ -331,6 +360,7 @@ impl AgentMachine {
                 "reason": reason,
             }),
         );
+        self.retire_replay_payload_path(taken.and_then(|wait| wait.payload_path));
         true
     }
 }
@@ -568,13 +598,19 @@ mod tests {
         );
         fs::write(&payload_file, saved_bytes).unwrap();
 
-        // Clearing the wait deletes the protected payload file.
+        // Clearing the wait must retain the protected payload file until `flush_recorder()`
+        // durably acknowledges the `Clear` event, then delete it.
         assert!(
             recovered.clear_pending_tool_replay_wait(Some("tool_escalation_cm:p:1"), "batch_taken")
         );
         assert!(
+            payload_file.exists(),
+            "protected payload file must remain until Clear event is durably flushed"
+        );
+        recovered.flush_recorder().await.unwrap();
+        assert!(
             !payload_file.exists(),
-            "clearing replay wait must delete protected payload file"
+            "flushing Clear event must delete protected payload file"
         );
     }
 }

@@ -784,6 +784,9 @@ pub(crate) async fn publish_pending_tool_replay_wait(
         state
             .machine
             .clear_pending_tool_replay_wait(Some(&wait.checkpoint.checkpoint_id), "superseded");
+        if let Err(error) = state.machine.flush_recorder().await {
+            tracing::warn!(%error, "Failed to flush superseded pending_tool_replay_batch_v1 event");
+        }
         return Ok(None);
     }
     anyhow::ensure!(
