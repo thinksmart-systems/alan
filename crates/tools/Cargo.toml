@@ -12,7 +12,7 @@ required-features = ["codemode"]
 
 [features]
 default = []
-codemode = ["dep:rquickjs", "dep:serde", "dep:tokio-util"]
+codemode = ["dep:personal-method-command", "dep:rquickjs", "dep:serde", "dep:tokio-util"]
 
 [dependencies]
 alan-agent-engine.workspace = true
@@ -24,6 +24,9 @@ serde_json.workspace = true
 tokio.workspace = true
 tokio-util = { workspace = true, optional = true }
 regex.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+personal-method-command = { path = "../../apps/alan-gui/src/method", optional = true }
 
 [dev-dependencies]
 alan-ap = { path = "../ap" }

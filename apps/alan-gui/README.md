@@ -116,12 +116,42 @@ removes dependent copies and clears undo history.
 For a local trial use `alan-gui --methods --json` with one request on stdin.
 Start with `{"op":"discover"}`. The explicit `build` request compiles source
 with rustup stable and the installed `wasm32-unknown-unknown` target.
-A named Rust definition implements `fn apply(input: &str) -> String` over
-one compact JSON value in each direction. Supply a direct example.
+Supply a direct example for each function. On macOS use
+`{"javascript":"xs => xs.filter(x => x.pending > 0)"}` as a definition body.
+Use `{"javascript":"(xs, call) => call('keep', xs).length","imports":{"keep":"pending"}}`
+to call the definition named `pending`. Offline functions run synchronously
+in fresh Code Mode QuickJS contexts in a confined child, with explicit
+values, safe integers, no namespace or clock, and a shared time budget.
+The old expression grammar is frozen.
+
+A `rust_fn` body contains Rust source such as
+`fn apply(xs: Vec<i64>) -> i64 { xs.into_iter().sum() }`.
+Use i64, bool, String, Vec or Value for nested records. Old `rust`
+definitions keep their JSON ABI and revision.
 Execution has no imports. Each call gets fresh memory, at most 4 MiB and
 one million units of interpreter fuel. A single evaluation allows 64 calls.
 
 ### Let an Agent test its own changes
+
+On macOS open the project you want Alan to work in and ask for a reusable
+command. The built-in `check_command` tool validates explicit examples and
+returns source for review. Use `write_file` and `edit_file` in the active
+grant. Set a definition body to `{"file":"step.rs"}` or
+`{"file":"main.js","imports":{"f":"step"}}`. The program itself can also
+be a project-relative JSON file. Every path resolves from the working
+directory. No paths or build artifacts go into a portable proposal.
+
+To import separate programs, pass `modules` on build. For example,
+`{"left":"a.json","right":"b.json"}` exposes their entries as `left` and
+`right`. Internal names are qualified, so either program can have its own
+`step`. Existing references and examples move together. Conflicting aliases,
+undeclared dependencies and out-of-scope reads fail before adoption.
+
+### Compatibility with the earlier package
+
+Earlier Hosts need the optional Quartermaster package for Rust trials.
+This compatibility route predates offline JavaScript. The current built-in
+does not use a workshop or require package installation.
 
 Build the optional Quartermaster package from the repository root. Use an
 unused output directory. The package refers to the operator's Rust toolchain.

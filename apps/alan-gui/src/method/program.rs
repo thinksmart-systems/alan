@@ -1,9 +1,11 @@
 //! Portable pure methods. No ambient catalog, service handles or evaluator callbacks.
-use super::rust;
+mod link;
+use super::{javascript::Worker, rust};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 pub const LIMIT: usize = 32768;
 type Result<T> = std::result::Result<T, &'static str>;
@@ -42,11 +44,28 @@ pub struct Definition {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Body {
-    Function { rust_fn: String },
+    Script {
+        javascript: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        imports: BTreeMap<String, String>,
+    },
+    Function {
+        rust_fn: String,
+    },
     Legacy(Expr),
 }
 
 impl Body {
+    fn references<'a>(&'a self, out: &mut BTreeSet<&'a str>) -> Result<()> {
+        match self {
+            Self::Legacy(expr) => expr.references(out),
+            Self::Function { .. } => Err("rust_definition"),
+            Self::Script { imports, .. } => {
+                out.extend(imports.values().map(String::as_str));
+                Ok(())
+            }
+        }
+    }
     fn source(&self) -> Option<rust::Source<'_>> {
         match self {
             Self::Function { rust_fn } => Some(rust::Source {
@@ -254,16 +273,19 @@ impl Program {
             }
             Some(self.builds.get(&source.id()).ok_or("unbuilt")?.receipt())
         } else {
-            let Body::Legacy(expr) = &def.body else {
-                return Err("format");
-            };
-            if self
-                .infer(expr, Some(def.input))?
-                .is_some_and(|ty| ty != def.output)
+            if let Body::Script { .. } = &def.body
+                && !self.examples.iter().any(|e| e.run == name)
+            {
+                return Err("js_example");
+            }
+            if let Body::Legacy(expr) = &def.body
+                && self
+                    .infer(expr, Some(def.input))?
+                    .is_some_and(|ty| ty != def.output)
             {
                 return Err("type");
             }
-            expr.references(&mut deps)?;
+            def.body.references(&mut deps)?;
             None
         };
         path.push(name.into());
@@ -281,7 +303,12 @@ impl Program {
                 b,
             ))?
         } else {
-            digest(("alan-method/1", name, def, &hashes))?
+            let version = if matches!(def.body, Body::Script { .. }) {
+                "codemode-pure/1"
+            } else {
+                "alan-method/1"
+            };
+            digest((version, name, def, &hashes))?
         };
         catalog.insert(
             name.into(),
@@ -317,8 +344,7 @@ impl Program {
             let known = self.definitions.keys().cloned().collect::<BTreeSet<_>>();
             self.definitions.retain(|_, d| {
                 let mut deps = BTreeSet::new();
-                matches!(&d.body, Body::Legacy(expr) if expr.references(&mut deps).is_ok())
-                    && deps.iter().all(|n| known.contains(*n))
+                d.body.references(&mut deps).is_ok() && deps.iter().all(|n| known.contains(*n))
             });
             if known.len() == self.definitions.len() {
                 break;
@@ -399,12 +425,40 @@ impl Program {
                 return Err("limit");
             }
             budget.spend(input)?;
-            budget.1 = budget.1.checked_sub(1).ok_or("limit")?;
+            budget.calls = budget.calls.checked_sub(1).ok_or("limit")?;
             let value = self
                 .builds
                 .get(&source.id())
                 .ok_or("unbuilt")?
                 .eval(input, source.typed)?;
+            budget.spend(&value)?;
+            value
+        } else if let Body::Script {
+            javascript,
+            imports,
+        } = &d.body
+        {
+            if depth >= 32 {
+                return Err("limit");
+            }
+            budget.spend(input)?;
+            budget.calls = budget.calls.checked_sub(1).ok_or("limit")?;
+            // Compilation and human review are outside the evaluation deadline.
+            let end = *budget
+                .deadline
+                .get_or_insert_with(|| Instant::now() + Duration::from_millis(750));
+            if Instant::now() >= end {
+                return Err("limit");
+            }
+            let mut worker = match budget.workers.pop() {
+                Some(w) => w,
+                None => Worker::start().map_err(|_| "javascript")?,
+            };
+            let value = worker.run(javascript, input, end, |alias, x| {
+                let target = imports.get(alias).ok_or("missing_method")?;
+                self.call(target, x, depth + 1, budget)
+            })?;
+            budget.workers.push(worker);
             budget.spend(&value)?;
             value
         } else {
@@ -444,13 +498,23 @@ fn measure(v: &Value, depth: usize) -> Result<usize> {
     Ok(n)
 }
 
-pub struct Budget(usize, usize);
+pub struct Budget {
+    bytes: usize,
+    calls: usize,
+    workers: Vec<Worker>,
+    deadline: Option<Instant>,
+}
 impl Budget {
     pub fn new() -> Self {
-        Self(2_000_000, 64)
+        Self {
+            bytes: 2_000_000,
+            calls: 64,
+            workers: vec![],
+            deadline: None,
+        }
     }
     fn spend(&mut self, v: &Value) -> Result<()> {
-        self.0 = self.0.checked_sub(measure(v, 0)?).ok_or("limit")?;
+        self.bytes = self.bytes.checked_sub(measure(v, 0)?).ok_or("limit")?;
         Ok(())
     }
 }

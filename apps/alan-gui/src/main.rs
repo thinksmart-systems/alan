@@ -100,6 +100,10 @@ const APP_BACKGROUND_ENV: &str = "ALAN_GUI_BACKGROUND";
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[allow(clippy::print_stderr, reason = "CLI usage error output")]
 fn main() -> std::process::ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("--offline-worker") {
+        alan_gui::offline_worker();
+        return std::process::ExitCode::SUCCESS;
+    }
     if std::env::args().nth(1).as_deref() == Some("--methods") {
         use std::io::{Read, Write};
         let mut bytes = vec![];

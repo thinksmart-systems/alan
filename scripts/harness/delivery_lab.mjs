@@ -202,10 +202,11 @@ export async function waitForPausedInput(readQueue, submissionId, initial) {
   // observed empty baseline and its immediate pause, never a later disposition.
   const q = await until(() => {
     const snapshot = readQueue();
-    if (initial?.known && initial.revision > 0 && !initial.paused &&
+    if (initial?.known && initial.revision > 0 &&
         !initial.deferred && !initial.pending_submission_ids.length &&
         !initial.active_submission_ids.length && !initial.uncertain_submission_ids.length &&
-        snapshot.revision === initial.revision + Number(snapshot.paused)) {
+        (initial.paused ? snapshot.paused && snapshot.revision === initial.revision
+                        : snapshot.revision === initial.revision + Number(snapshot.paused))) {
       assert.deepEqual(snapshot, { ...initial, paused: snapshot.paused, revision: snapshot.revision });
       return false;
     }

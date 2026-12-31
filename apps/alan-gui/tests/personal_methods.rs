@@ -179,3 +179,87 @@ fn typed_functions_use_exact_values_and_reject_shape_changes() {
         "format"
     );
 }
+
+#[cfg(target_os = "macos")]
+fn javascript(code: &str) -> Value {
+    json!({"op":"evaluate","input":4,"program":{"run":"next",
+      "definitions":{"next":{"input":"int","output":"int","body":{"javascript":code}}},
+      "examples":[{"run":"next","input":1,"want":2}]}})
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn offline_functions_have_fresh_globals_precise_numbers_and_no_ambient_inputs() {
+    let mut request = javascript("x => (globalThis.n = (globalThis.n || 0) + 1) + x");
+    assert_eq!(ask(request.clone())["result"], 5);
+    request["input"] = json!(i64::MAX);
+    assert_eq!(ask(request)["error_code"], "precision");
+    for code in [
+        "x => Date.now()",
+        "x => Math.random()",
+        "x => alan.read('file')",
+        "x => eval('1')",
+        "x => { while(true) {} }",
+        "x => 2 ** 53",
+        "async x => x",
+        "x => x.missing",
+    ] {
+        let r = ask(javascript(code));
+        assert_eq!(r["error_code"], "javascript", "{code} {r}");
+    }
+    assert_eq!(
+        ask(javascript("(x,c) => c('other',x)"))["error_code"],
+        "missing_method"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires sandboxed wasm32 compiler"]
+fn offline_javascript_and_rust_agree_and_compose_on_new_inputs() {
+    let mut r = javascript("(x, call) => call('twice', x) / 2 + 1");
+    r["op"] = json!("build");
+    let p = &mut r["program"];
+    p["definitions"]["next"]["body"]["imports"] = json!({"twice":"double"});
+    p["definitions"]["double"] =
+        json!({"input":"int","output":"int","body":{"rust_fn":"fn apply(x:i64)->i64 { x*2 }"}});
+
+    p["definitions"]["compare"] = json!({"input":"list","output":"list","body":{
+        "javascript":"(xs, call) => xs.map(x => [call('f',x),x+1])","imports":{"f":"next"}}});
+    p["examples"] = json!([{"run":"next","input":1,"want":2},{"run":"double","input":-1,"want":-2},{"run":"compare","input":[1],"want":[[2,2]]}]);
+    p["run"] = json!("compare");
+    r["input"] = json!([-20, -9, 0, 3, 40]);
+    let out = ask(r.clone());
+    assert_eq!(
+        out["result"],
+        json!([[-19, -19], [-8, -8], [1, 1], [4, 4], [41, 41]]),
+        "{out}"
+    );
+    r["program"]["definitions"]["next"]["body"]["imports"] = json!({"twice":"compare"});
+    assert_eq!(ask(r)["error_code"], "cycle");
+}
+
+#[test]
+fn modules_bind_private_calls_before_joining_even_if_names_overlap() {
+    let module = |n| {
+        json!({"definitions":{
+        "local":{"input":"int","output":"int","body":{"value":n}},
+        "main":{"input":"int","output":"int","body":{"call":"local"}}
+    },"run":"main","examples":[{"run":"main","input":1,"want":n}]})
+    };
+    let mut r = json!({"op":"build","modules":{"a":module(3),"b":module(9)},"input":1,
+        "program":{"definitions":{"sum":{"input":"int","output":"record",
+             "body":{"record":{"first":{"call":"a"},"second":{"call":"b"}}}}},"run":"sum"}});
+    let out = ask(r.clone());
+    assert_eq!(out["result"], json!({"first":3,"second":9}));
+    assert_eq!(out["catalog"]["b"]["calls"], json!(["b/local"]));
+    assert_eq!(
+        ask(json!({"op":"evaluate","program":out["proposal"],"input":8}))["result"],
+        out["result"]
+    );
+    r["modules"]["b"]["definitions"]["main"]["body"]["call"] = json!("a");
+    assert_eq!(ask(r.clone())["error_code"], "missing_method");
+    r["modules"]["b"] = module(9);
+    r["modules"]["a/local"] = module(0);
+    assert_eq!(ask(r)["error_code"], "collision");
+}

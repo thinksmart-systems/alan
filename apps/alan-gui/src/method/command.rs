@@ -1,4 +1,5 @@
 //! Quartermaster json_first_arg entry. Same modules as the desktop, no UI runtime.
+mod javascript;
 #[allow(
     dead_code,
     reason = "Library bindings are used only by desktop consumers"
@@ -15,6 +16,10 @@ fn main() -> std::process::ExitCode {
     let Some(data) = args.next() else {
         return ExitCode::FAILURE;
     };
+    if data == "--offline-worker" {
+        javascript::worker();
+        return ExitCode::SUCCESS;
+    }
     if data == "--workshop"
         && let Some(dir) = args.next()
         && args.next().is_none()

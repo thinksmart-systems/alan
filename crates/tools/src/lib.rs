@@ -9,6 +9,8 @@
 //! - All: core + read-only exploration tools
 
 mod bash_classifier;
+#[cfg(all(feature = "codemode", target_os = "macos"))]
+mod check_command;
 #[cfg(feature = "codemode")]
 pub mod codemode;
 mod execution_adapter;
@@ -293,6 +295,8 @@ fn register_builtin_tool_factories(registry: &mut ToolRegistry) {
     registry.register_tool_factory("list_dir", || Box::new(ListDirTool::new()));
     #[cfg(feature = "codemode")]
     registry.register_tool_factory("codemode", || Box::new(CodemodeTool::new()));
+    #[cfg(all(feature = "codemode", target_os = "macos"))]
+    registry.register_tool_factory("check_command", || Box::new(check_command::CheckCommand));
 }
 
 /// Register the built-in tool catalog on an existing registry.
@@ -332,7 +336,7 @@ pub fn create_read_only_tools() -> Vec<Box<dyn Tool>> {
     ]
 }
 
-/// Create all built-in tools (8 with `codemode` enabled, 7 otherwise).
+/// Create all built-in tools.
 pub fn create_all_tools() -> Vec<Box<dyn Tool>> {
     let mut tools = create_core_tools();
     tools.push(Box::new(GrepTool::new()));
@@ -340,6 +344,8 @@ pub fn create_all_tools() -> Vec<Box<dyn Tool>> {
     tools.push(Box::new(ListDirTool::new()));
     #[cfg(feature = "codemode")]
     tools.push(Box::new(CodemodeTool::new()));
+    #[cfg(all(feature = "codemode", target_os = "macos"))]
+    tools.push(Box::new(check_command::CheckCommand));
     tools
 }
 
@@ -375,7 +381,7 @@ pub fn create_tool_registry_with_read_only_tools(host_root: std::path::PathBuf) 
     registry
 }
 
-/// Create a ToolRegistry with all built-in tools pre-registered (8 with `codemode` enabled, 7 otherwise).
+/// Create a ToolRegistry with all built-in tools pre-registered.
 pub fn create_tool_registry_with_all_tools(host_root: std::path::PathBuf) -> ToolRegistry {
     let mut registry = ToolRegistry::new();
     register_builtin_tool_catalog(&mut registry);
@@ -655,7 +661,9 @@ mod tests {
     #[test]
     fn test_create_all_tools() {
         let tools = create_all_tools();
-        let expected = if cfg!(feature = "codemode") { 8 } else { 7 };
+        let expected = 7
+            + usize::from(cfg!(feature = "codemode"))
+            + usize::from(cfg!(all(feature = "codemode", target_os = "macos")));
         assert_eq!(tools.len(), expected);
     }
 

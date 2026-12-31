@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 enum Request {
     Discover,
     Build {
+        #[serde(default)]
+        modules: std::collections::BTreeMap<String, Program>,
         program: Program,
         input: Value,
     },
@@ -33,14 +35,13 @@ pub(crate) fn discover() -> Value {
         "rust":"Use a named body {rust_fn: source} for typed Rust 2024. Define fn apply(xs: Vec<i64>) -> i64 or another combination of i64, String, bool, Vec<T> or Value (Bool, Int, Text, List, Record). Values cross directly. std only, no Cargo, imports or effects. Include a direct example for each Rust function and test with build. Old {rust: source} reads and writes JSON strings.",
         "requests":["build(program,input) explicitly compiles Rust using rustup stable with wasm32-unknown-unknown on macOS. Runs examples and evaluates, returns the catalog and result. No install.","inspect(program)", "evaluate(program,input)",
             "propose(program,input,base,if_revision) compares the whole base revision and returns a portable candidate. No writes."],
-        "program":{"definitions":{"name":{"input":"record","output":"bool","body":{"field":"ready"}}},
-            "run":"name","examples":[{"run":"name","input":{"ready":true},"want":true}]},
+        "program":{"definitions":{"ready":{"input":"record","output":"bool","body":{"javascript":"x => x.ready"}}},
+            "run":"ready","examples":[{"run":"ready","input":{"ready":true},"want":true}]},
         "kinds":["bool","text","int","list","record"],
-        "syntax":"Every expression runs on its input. it and count are bare JSON strings. count takes the length of the current list. pipe passes each result to the next expression.",
-        "expressions":["it","count",{"field":"key"},{"call":"name"},{"value":"literal JSON"},
-            {"pipe":["expr","then expr"]},{"record":{"key":"expr"}},{"all":["bool expr"]},{"not":"bool expr"},
-            {"eq":["expr","expr"]},{"gt":["expr","expr"]},{"map":"item expr"},{"filter":"item bool expr"},
-            {"sort":"scalar item key, stable ascending"},{"group":"scalar item key, returns sorted [{key,items}]"}],
+        "javascript":"Offline Code Mode on macOS. Write a synchronous JS function expression. Only explicit values and safe integers. No alan, imports from disk, clock or randomness. Supply a direct example for every function. To reuse another definition include imports in the body as in composition. call(alias, value) invokes it synchronously.",
+        "modules":"Optional map of aliases to independent programs on build. Import each alias to call its entry. Private names are qualified under the alias. Supply examples in each program.",
+        "composition":{"javascript":"(xs, call) => xs.filter(x => call('test', x))","imports":{"test":"ready"}},
+        "compatibility":"alan-method/1 expression trees are frozen. Preserve existing examples and use JavaScript or typed Rust for new definitions.",
         "work":"list of records with unknown (bool), pending (int), state (text), project (text). Missing fields are errors. Use only supplied facts."
     })
 }
@@ -53,7 +54,12 @@ fn execute(bytes: &[u8]) -> Result<Value, &'static str> {
     let mut budget = Budget::new();
     let (program, input, prior) = match request {
         Request::Discover => return Ok(discover()),
-        Request::Build { mut program, input } => {
+        Request::Build {
+            mut program,
+            input,
+            modules,
+        } => {
+            program.link(modules)?;
             if let Err(message) = program.build() {
                 return Ok(
                     json!({"error_code":"build","message":message,"remediation":"Check Rust diagnostics, macOS sandbox and rustup stable wasm32-unknown-unknown."}),
@@ -114,16 +120,20 @@ pub fn methods(bytes: &[u8]) -> Value {
                 .err()
                 .map(|e| e.to_string().chars().take(180).collect::<String>());
             json!({"error_code":"format","message":"Invalid method document","detail":reason,
-                   "remediation":"Check discover for the expression syntax and try again."})
+                   "remediation":"Check discover for a function example and try again."})
         }
         Err(code) => json!({"error_code":code,"message":match code{
             "unbuilt"=>"Use build with this program and explicit input to compile Rust",
+            "precision"=>"Use typed Rust for integers outside the safe JavaScript range",
+            "javascript"=>"Check synchronous JavaScript, input shape and compute limits. Requires macOS confinement.",
+            "js_example"=>"Include a direct example for every JavaScript function",
             "rust_example"=>"Add an example that calls each Rust definition directly",
             "rust_definition"=>"Use Rust only as the entire body of a named definition",
             "trap"=>"The Rust call trapped or exhausted its compute or memory budget",
             "artifact"|"imports"=>"Need a valid self-contained Rust module with no imports",
             "limit"=>"Request, graph, evaluation or output exceeds budget",
             "cycle"=>"A method calls itself through its dependencies",
+            "collision"=>"Duplicate definition after linking. Use a distinct module alias",
             "missing_method"=>"Unknown method name",
             "missing_field"=>"Required field unavailable",
             "type"=>"Input or result has incompatible type",

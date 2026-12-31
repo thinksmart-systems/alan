@@ -52,6 +52,7 @@ fn product_root_agent_has_all_builtin_tools() {
     ]
     .into_iter()
     .chain(cfg!(feature = "codemode").then_some("codemode"))
+    .chain(cfg!(all(feature = "codemode", target_os = "macos")).then_some("check_command"))
     .map(str::to_string)
     .collect();
     assert_eq!(names, expected);
