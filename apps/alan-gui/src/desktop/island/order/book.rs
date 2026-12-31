@@ -154,6 +154,29 @@ fn read(path: &Path) -> Option<Rules> {
         .then_some(rules)
 }
 
+struct WriteLock(File);
+
+impl WriteLock {
+    fn acquire(path: &Path) -> Option<Self> {
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)
+            .ok()?;
+        lock.try_lock().ok()?;
+        Some(Self(lock))
+    }
+}
+
+impl Drop for WriteLock {
+    fn drop(&mut self) {
+        // A concurrently forked compiler can still hold a duplicate until exec.
+        // Closing just our descriptor would leave the next edit locked out.
+        let _ = self.0.unlock();
+    }
+}
+
 impl Book {
     pub(crate) fn load() -> Self {
         let path = if cfg!(test) {
@@ -204,13 +227,7 @@ impl Book {
         check_size(&next.rules.library).ok()?;
         let path = self.path.as_ref()?;
         fs::create_dir_all(path.parent()?).ok()?;
-        let lock = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path.with_extension("lock"))
-            .ok()?;
-        lock.try_lock().ok()?;
+        let _lock = WriteLock::acquire(&path.with_extension("lock"))?;
         if self.unavailable || read(path)? != self.rules {
             return None;
         }
@@ -239,6 +256,20 @@ impl Book {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn next_edit_does_not_wait_for_a_forked_child_to_exec() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.lock");
+        let writer = WriteLock::acquire(&path).unwrap();
+        let inherited = writer.0.try_clone().unwrap();
+        assert!(WriteLock::acquire(&path).is_none());
+        drop(writer);
+        let _next = WriteLock::acquire(&path).unwrap();
+        drop(inherited);
+    }
+
     #[test]
     fn a_full_library_fails_before_replacing_the_previous_revision() {
         let dir = tempfile::tempdir().unwrap();
