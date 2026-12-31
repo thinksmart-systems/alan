@@ -243,10 +243,10 @@ The Composer SHALL present one primary action and keep interruption accessible. 
 - **AND** Escape dismisses higher layers and request details before returning to work without interrupting an Agent
 
 #### Scenario: Start with concurrent work
-- **WHEN** there is no saved layout and the first live inventory has several Agents
-- **THEN** place an automatic Monitor (20% of the usable viewport, bounded to 244–320 pt) to the left of the untouched conversation or draft. Use the remaining width for work, keeping the text and composer within a centered reading measure
-- **AND** below the threshold for both columns and a 672 pt work tile, reveal the complete work tile with the Monitor accessible to the left
-- **AND** later activity only updates the monitor and global counts. It cannot reopen a dismissed Tile or move the viewport
+- **WHEN** several Agents are present at launch, reconnect or later in a session
+- **THEN** update the global counts without opening the Monitor, changing focus or moving the viewport
+- **AND** only user action or opt-in restoration of a visible Monitor can reveal it. Restore hidden layouts as hidden
+- **AND** keep clients awaiting delegation in External. Count an Agent in Needs You only for a live pending request, independent of client write access
 - **AND** opening Files reclaims automatic first-screen margins before budgeting a readable pair. Keep the Monitor beside that pair when at least 512 pt remains for Files. Preserve manually chosen or restored sizes
 
 #### Scenario: Scan and inspect

@@ -52,10 +52,7 @@ impl MonitorFilter {
     pub(crate) fn matches(self, entry: &AgentEntry) -> bool {
         match self {
             Self::All => true,
-            Self::NeedsYou => matches!(
-                entry.state,
-                AgentState::NeedsYou | AgentState::WaitingPermission
-            ),
+            Self::NeedsYou => entry.state == AgentState::NeedsYou,
             Self::External => entry.source == AgentSource::External,
             // An external client may stay connected between turns.
             Self::Running => entry.state == AgentState::Running,
@@ -83,7 +80,6 @@ impl AgentSource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AgentState {
     NeedsYou,
-    WaitingPermission,
     Running,
     ExternalActive,
     Held,
@@ -96,7 +92,6 @@ impl AgentState {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::NeedsYou => "Needs You",
-            Self::WaitingPermission => "Waiting for permission",
             Self::Running => "Running",
             Self::ExternalActive => "Client connected",
             Self::Held => "Client read-only",
@@ -461,7 +456,7 @@ pub(super) fn build_entry(inst: &Instance, agent_path: &str, proc_title: &str) -
         {
             format!("External · {}", preview(text, 76))
         }
-        _ => build_preview(requests, delegation, actions, messages, proc_title),
+        _ => build_preview(requests, actions, messages, proc_title),
     };
 
     AgentEntry {
@@ -516,16 +511,12 @@ pub(super) fn build_entry(inst: &Instance, agent_path: &str, proc_title: &str) -
 
 fn build_preview(
     requests: &[PendingRequest],
-    delegation: Option<(&'static str, u64)>,
     actions: &[ActionReceipt],
     messages: &[Message],
     proc_title: &str,
 ) -> String {
     if let Some(req) = requests.first() {
         return format!("Needs you: {}", preview(&req.title, 76));
-    }
-    if matches!(delegation, Some(("grant", _))) {
-        return "External client requests write access".into();
     }
     if let Some(action) = actions.iter().rev().find(|a| a.in_current_turn) {
         let label = if action.title.trim().is_empty() {
@@ -714,9 +705,9 @@ mod tests {
         let mut running = make_instance("b-run", "gamma", true);
         running.snap.activity = Activity::Running;
 
-        let mut waiting_perm = make_instance("b-wait", "delta", false);
-        waiting_perm.snap.activity = Activity::Idle;
-        waiting_perm.snap.delegation = parse_control(b"waiting 7");
+        let mut observer = make_instance("b-wait", "delta", false);
+        observer.snap.activity = Activity::Idle;
+        observer.snap.delegation = parse_control(b"waiting 7");
 
         let mut needs_you = make_instance("b-needs", "epsilon", true);
         needs_you.snap.activity = Activity::Paused;
@@ -731,7 +722,7 @@ mod tests {
         ext_active.snap.activity = Activity::Idle;
         ext_active.snap.delegation = parse_control(b"active 9");
 
-        let entries = project_agents(&[idle, held, running, waiting_perm, needs_you, ext_active]);
+        let entries = project_agents(&[idle, held, running, observer, needs_you, ext_active]);
         assert!(entries[0].state_evidence().contains("First request · r1"));
         assert!(!entries[0].state_evidence().contains("Approve patch?"));
         let states: Vec<AgentState> = entries.iter().map(|e| e.state).collect();
@@ -739,10 +730,10 @@ mod tests {
             states,
             vec![
                 AgentState::NeedsYou,
-                AgentState::WaitingPermission,
                 AgentState::Running,
                 AgentState::ExternalActive,
                 AgentState::Held,
+                AgentState::Idle,
                 AgentState::Idle,
             ]
         );
@@ -777,13 +768,17 @@ mod tests {
 
         let entries = project_agents(&[root_with_child, ext_waiting, ext_active]);
         assert_eq!(filter_agents(&entries, MonitorFilter::All).len(), 4);
-        assert_eq!(filter_agents(&entries, MonitorFilter::NeedsYou).len(), 2);
+        let pending = filter_agents(&entries, MonitorFilter::NeedsYou);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].agent_path, "/agent/9");
+        assert_eq!(pending[0].preview, "Needs you: Continue?");
+        assert_eq!(pending[0].state.label(), "Needs You");
         assert_eq!(filter_agents(&entries, MonitorFilter::External).len(), 2);
         assert_eq!(filter_agents(&entries, MonitorFilter::Running).len(), 1);
 
         let summary = MonitorSummary::from_entries(&entries);
         assert_eq!(summary.count_for(MonitorFilter::All), 4);
-        assert_eq!(summary.count_for(MonitorFilter::NeedsYou), 2);
+        assert_eq!(summary.count_for(MonitorFilter::NeedsYou), 1);
         assert_eq!(summary.count_for(MonitorFilter::External), 2);
         assert_eq!(summary.count_for(MonitorFilter::Running), 1);
     }
@@ -793,9 +788,11 @@ mod tests {
         let mut client = make_instance("external", "codex", false);
         client.snap.delegation = parse_control(b"active 5");
         client.snap.external_progress = Some("Tests passed".into());
-        assert_eq!(
-            project_agents(std::slice::from_ref(&client))[0].preview,
-            "External · Tests passed"
+        let row = &project_agents(std::slice::from_ref(&client))[0];
+        assert_eq!(row.preview, "External · Tests passed");
+        assert!(
+            row.state_evidence()
+                .contains("Client access · allowed · revision 5")
         );
         for (activity, running, paused) in [
             (Activity::Running, 1, 0),
@@ -979,7 +976,7 @@ mod tests {
         assert_eq!(held.state, AgentState::Held);
         assert!(
             held.state_evidence()
-                .contains("Client access · read-only · revision 6")
+                .contains("Client access · revoked · revision 6")
         );
     }
 

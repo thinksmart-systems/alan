@@ -393,6 +393,7 @@ pub fn render(store: Store) -> View {
 
     let reachability_group = column()
         .gap(px(0.0))
+        .child(small("Attach to work on a machine. Mount brings a resource here. Export shares one with a peer. Each needs its own access.").text_color(ink::muted))
         .child(section_head(
             "Remote Reachability",
             Some("Opt-in · Iroh QUIC aP"),

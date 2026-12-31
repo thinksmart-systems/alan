@@ -527,3 +527,50 @@ fn connected_peer_without_a_known_route_is_not_labelled_direct() {
         }
     });
 }
+
+#[test]
+fn client_files_cannot_mask_denied_process_access_or_revive_an_exited_agent() {
+    use crate::{
+        desktop::{install, namespace::PageContent, tests::live_root_instance},
+        state::Store,
+        worker::Intent,
+    };
+    use nsh_core::prelude::*;
+    let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        install(store);
+        (view(), store)
+    });
+    h.with_agent(move |_| {
+        let mut intents = store.record_intents();
+        store
+            .instances
+            .set(vec![live_root_instance("here", "local")]);
+        store.open_agent("here".into(), "/agent/1".into());
+        store.browse_active("/");
+        assert!(matches!(intents.try_recv(), Ok(Intent::Namespace { path, .. }) if path == "/"));
+        let seq = store.desktop.pages.with_untracked(|p| p["here"].seq);
+        store.apply_page("here".into(), seq, PageContent::Directory(vec![]));
+        store.agent_resources("here", "/agent/root");
+        let Ok(Intent::Namespace { path, .. }) = intents.try_recv() else {
+            panic!("missing process read");
+        };
+        assert_eq!(path, "/proc/1/namespace");
+        store.apply_page("here".into(), seq, PageContent::Directory(vec![]));
+        let content = || {
+            store
+                .desktop
+                .pages
+                .with_untracked(|p| p["here"].content.clone())
+        };
+        assert_eq!(content(), PageContent::Loading);
+        let denied = PageContent::Error("permission denied".into());
+        store.apply_page("here".into(), seq + 1, denied.clone());
+        assert_eq!(content(), denied);
+        store
+            .instances
+            .update(|list| list[0].snap.processes[0].status = "exited".into());
+        store.agent_resources("here", "/agent/1");
+        assert!(intents.try_recv().is_err());
+    });
+}

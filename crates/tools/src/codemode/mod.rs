@@ -1,6 +1,6 @@
 //! Read-only `aP` codemode tool (`codemode`).
 //!
-//! Runs model-authored async JavaScript inside an ephemeral, zero-authority,
+//! Runs model-authored async TypeScript inside an ephemeral, zero-authority,
 //! OS-confined QuickJS worker subprocess (`quickjs-jit`, interpreter-only) that
 //! communicates solely with the Host `aP` broker over framed `stdin`/`stdout`.
 
@@ -30,7 +30,7 @@ use crate::namespace_fs::{
 use broker::{finalize_error_envelope, run_codemode};
 use sandbox::WorkerLaunch;
 
-/// `codemode` — execute read-only async JavaScript over the Process `aP` namespace.
+/// `codemode` — execute read-only async TypeScript over the Process `aP` namespace.
 #[derive(Debug, Clone, Default)]
 pub struct CodemodeTool {
     worker_launch: Option<WorkerLaunch>,
@@ -302,10 +302,10 @@ fn parse_codemode_args(
                         "codemode `file` must be a non-empty string".to_string(),
                     )
                 })?;
-            if !file.ends_with(".js") {
+            if !file.ends_with(".ts") {
                 return Err((
                     CodemodeErrorCode::InvalidArgs,
-                    "codemode `file` must be a .js source file".to_string(),
+                    "codemode `file` must be a .ts source file".to_string(),
                 ));
             }
             if file.contains(['\0', '\n', '\r']) {
@@ -443,7 +443,7 @@ impl Tool for CodemodeTool {
     }
 
     fn description(&self) -> &str {
-        "Execute a read-only async JavaScript snippet inside an isolated, OS-confined QuickJS worker with access only to the Process `aP` namespace (`alan.ns`). For any multi-file or multi-tree task, start directly with ONE single `codemode` call that does discovery (`list`/`glob`/`grep`), parallel reads (`Promise.all`), and all filtering, joins, counting, and sorting in JS, returning ONLY the compact computed answer—never call discrete `glob`/`list_dir` first, never dump raw file contents from `codemode`, and never split discovery and reduction across two `codemode` calls. Prefer `glob`/`grep` over recursive `list` walks (64 `aP` call cap per run). Keep flat 1-hop reads (1–3 known files or one targeted search) on discrete tools (`read_file`, `grep`, `glob`, `list_dir`). `code` runs as the body of an `async () => { ... }` function and must `return` a JSON-serializable value. Read-only API: `alan.ns.cwd(): string`, `alan.ns.stat(path): Promise<{ path, kind, size, writable, executable }>`, `alan.ns.list(path?): Promise<Array<{ name, kind, size }>>`, `alan.ns.read(path, opts?: { offset?, maxBytes? }): Promise<string>`, `alan.ns.readJson(path, opts?: { maxBytes? }): Promise<unknown>`, `alan.ns.glob(pattern, opts?: { path?, includeHidden?, maxResults? }): Promise<string[]>`, `alan.ns.grep(pattern, opts?: { path?, glob?, maxMatches? }): Promise<Array<{ path, line, text }>>`, `alan.log(...args): void`. No filesystem, network, env, `eval`, or mutating operations exist. Alternatively, supply `file` (a `.js` file in the current project grant containing a pure synchronous JS function expression, the same source accepted by `check_command`) and `input` to run it once in a pure confined worker with no namespace, clock or randomness. Reuse the same file in `check_command` with `{file:'...'}` and examples for further composition."
+        "Execute a read-only async TypeScript snippet inside an isolated, OS-confined QuickJS worker with access only to the Process `aP` namespace (`alan.ns`). For any multi-file or multi-tree task, start directly with ONE single `codemode` call that does discovery (`list`/`glob`/`grep`), parallel reads (`Promise.all`), and all filtering, joins, counting, and sorting in TypeScript, returning ONLY the compact computed answer—never call discrete `glob`/`list_dir` first, never dump raw file contents from `codemode`, and never split discovery and reduction across two `codemode` calls. Prefer `glob`/`grep` over recursive `list` walks (64 `aP` call cap per run). Keep flat 1-hop reads (1–3 known files or one targeted search) on discrete tools (`read_file`, `grep`, `glob`, `list_dir`). `code` runs as the body of an `async () => { ... }` function and must `return` a JSON-serializable value. Read-only API: `alan.ns.cwd(): string`, `alan.ns.stat(path): Promise<{ path, kind, size, writable, executable }>`, `alan.ns.list(path?): Promise<Array<{ name, kind, size }>>`, `alan.ns.read(path, opts?: { offset?, maxBytes? }): Promise<string>`, `alan.ns.readJson(path, opts?: { maxBytes? }): Promise<unknown>`, `alan.ns.glob(pattern, opts?: { path?, includeHidden?, maxResults? }): Promise<string[]>`, `alan.ns.grep(pattern, opts?: { path?, glob?, maxMatches? }): Promise<Array<{ path, line, text }>>`, `alan.log(...args): void`. No filesystem, network, env, `eval`, or mutating operations exist. Alternatively, supply `file` (a `.ts` file in the current project grant containing a pure synchronous TypeScript function expression, the same source accepted by `check_command`) and `input` to run it once in a pure confined worker with no namespace, clock or randomness. Reuse the same file in `check_command` with `{file:'...'}` and examples for further composition."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -457,11 +457,11 @@ impl Tool for CodemodeTool {
             "properties": {
                 "code": {
                     "type": "string",
-                    "description": "Async JavaScript function body returning a JSON-serializable value."
+                    "description": "Async TypeScript function body returning a JSON-serializable value."
                 },
                 "file": {
                     "type": "string",
-                    "description": "Path to a .js file in the current project grant containing a pure synchronous JS function expression (same source accepted by check_command). Requires `input`."
+                    "description": "Path to a .ts file in the current project grant containing a pure synchronous TypeScript function expression (same source accepted by check_command). Requires `input`."
                 },
                 "input": {
                     "description": "JSON value passed to the pure function when `file` is supplied. Use safe integers only.",
@@ -526,11 +526,12 @@ mod tests {
     fn description_guides_single_script_discovery_and_reduction() {
         let tool = CodemodeTool::new();
         let desc = tool.description();
+        assert!(desc.contains("`.ts`") && !desc.contains("`.js`"));
         assert!(
             desc.contains("ONE single `codemode` call")
                 && desc.contains("Promise.all")
                 && desc.contains("never dump raw file contents"),
-            "description must instruct models to combine discovery, parallel reads, and JS reduction in one call"
+            "description must instruct models to combine discovery, parallel reads, and TypeScript reduction in one call"
         );
         assert!(
             desc.contains("Prefer `glob`/`grep`") && desc.contains("64 `aP` call cap"),
@@ -546,11 +547,11 @@ mod tests {
     fn pure_file_mode_requires_file_input_and_safe_integers() {
         let limits = CodemodeLimits::default();
         let parsed = parse_codemode_args(
-            &json!({"file": "transform.js", "input": [1, 2, 3]}),
+            &json!({"file": "transform.ts", "input": [1, 2, 3]}),
             &limits,
         )
         .expect("parse file mode");
-        assert_eq!(parsed.file.as_deref(), Some("transform.js"));
+        assert_eq!(parsed.file.as_deref(), Some("transform.ts"));
         assert_eq!(parsed.input, json!([1, 2, 3]));
         assert!(parsed.code.is_empty());
 
@@ -567,21 +568,21 @@ mod tests {
         assert_eq!(code_with_cwd.cwd.as_deref(), Some("/mnt/grants/me"));
 
         let safe = parse_codemode_args(
-            &json!({"file": "transform.js", "input": {"nested": [1, 9007199254740991i64]}}),
+            &json!({"file": "transform.ts", "input": {"nested": [1, 9007199254740991i64]}}),
             &limits,
         )
         .expect("safe nested integers");
         assert_eq!(safe.input, json!({"nested": [1, 9007199254740991i64]}));
 
         for args in [
-            json!({"file": "transform.js"}),
-            json!({"file": "transform.js", "input": 1, "code": "return 1;"}),
-            json!({"file": "transform.js", "input": 1, "cwd": "/mnt/grants/me"}),
+            json!({"file": "transform.ts"}),
+            json!({"file": "transform.ts", "input": 1, "code": "return 1;"}),
+            json!({"file": "transform.ts", "input": 1, "cwd": "/mnt/grants/me"}),
             json!({"code": "return 1;", "input": 1}),
             json!({"file": "transform.txt", "input": 1}),
-            json!({"file": "transform.js", "input": 1.5}),
-            json!({"file": "transform.js", "input": 9007199254740992i64}),
-            json!({"file": "transform.js", "input": {"nested": [1, 9007199254740992i64]}}),
+            json!({"file": "transform.ts", "input": 1.5}),
+            json!({"file": "transform.ts", "input": 9007199254740992i64}),
+            json!({"file": "transform.ts", "input": {"nested": [1, 9007199254740992i64]}}),
         ] {
             assert!(
                 parse_codemode_args(&args, &limits).is_err(),
@@ -615,14 +616,14 @@ mod tests {
         );
 
         let accepted = registry
-            .execute_with_context("codemode", json!({"file": "probe.js", "input": null}), &ctx)
+            .execute_with_context("codemode", json!({"file": "probe.ts", "input": null}), &ctx)
             .await
             .expect("explicit null input must pass schema validation");
         assert_eq!(accepted["success"], false, "{accepted}");
         assert_eq!(accepted["error_code"], "CODEMODE_PATH_DENIED", "{accepted}");
 
         let rejected = registry
-            .execute_with_context("codemode", json!({"file": "probe.js"}), &ctx)
+            .execute_with_context("codemode", json!({"file": "probe.ts"}), &ctx)
             .await
             .expect_err("missing input must fail schema validation");
         assert!(

@@ -18,7 +18,7 @@ impl Tool for CheckCommand {
         "check_command"
     }
     fn description(&self) -> &str {
-        "Use this tool to create, change and verify reusable Alan commands. Start with {op: discover} to get the program format. Then supply op build, program and input. Pass input directly, e.g. a list as an array, with no wrapper. Include an example for each definition. Use this for a new or modified command, not one-off inspection. op build checks examples, automatically compiles typed Rust when present and returns a portable proposal. No installation. Try a counterexample. Program can be a JSON object or a JSON file path. A definition body can use {file:'name.js'} or {file:'name.rs'} in your current grant. Use the same .js file you ran once with codemode as a definition body {file:'name.js'}. Optional modules maps aliases to independent programs. For a review request return the tested proposal alone as raw JSON without code fences."
+        "Use this tool to create, change and verify reusable Alan commands. Start with {op: discover} to get the program format. Then supply op build, program and input. Pass input directly, e.g. a list as an array, with no wrapper. Include an example for each definition. Use this for a new or modified command, not one-off inspection. op build checks examples, automatically compiles typed Rust when present and returns a portable proposal. No installation. Try a counterexample. Program can be a JSON object or a JSON file path. A definition body can use {file:'name.ts'} or {file:'name.rs'} in your current grant. Use the same .ts file you ran once with codemode as a definition body {file:'name.ts'}. Optional modules maps aliases to independent programs. For a review request return the tested proposal alone as raw JSON without code fences."
     }
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","required":["op"],"additionalProperties":false,"properties":{
@@ -43,7 +43,7 @@ impl Tool for CheckCommand {
                 let mut reply = methods(br#"{"op":"discover"}"#);
                 reply["requests"] = json!(["discover", "build(program,input,modules?)"]);
                 reply["files"] = json!(
-                    "Use write_file and edit_file for .js function expressions and .rs source. Use body {file:'relative/path.js',imports:{...}} or {file:'relative/path.rs'} in place of inline code. Use paths relative to the active project for all files. The same .js file can be run once with codemode {file:'relative/path.js',input:...} and reused here."
+                    "Use write_file and edit_file for .ts function expressions and .rs source. Use body {file:'relative/path.ts',imports:{...}} or {file:'relative/path.rs'} in place of inline code. Use paths relative to the active project for all files. The same .ts file can be run once with codemode {file:'relative/path.ts',input:...} and reused here."
                 );
                 return Ok(reply);
             }
@@ -228,16 +228,16 @@ async fn hydrate(
             .as_str()
             .ok_or_else(|| located(owner, Some(name), "Need a source path"))?
             .to_string();
-        let field = if file.ends_with(".js") {
-            "javascript"
+        let field = if file.ends_with(".ts") {
+            "typescript"
         } else if file.ends_with(".rs") {
             "rust_fn"
         } else {
-            return Err(located(owner, Some(name), "Need .js or .rs source"));
+            return Err(located(owner, Some(name), "Need .ts or .rs source"));
         };
         if !body
             .keys()
-            .all(|key| key == "imports" && field == "javascript")
+            .all(|key| key == "imports" && field == "typescript")
         {
             return Err(located(owner, Some(name), "Choose file or inline source"));
         }
@@ -278,9 +278,9 @@ mod tests {
             "/mnt/grants/me/a.rs"
         );
         for path in [
-            "../other/a.js",
+            "../other/a.ts",
             "/agent/1/tape",
-            "/mnt/grants/me2/a.js",
+            "/mnt/grants/me2/a.ts",
             "/etc/hosts",
             "",
         ] {
@@ -309,7 +309,7 @@ mod tests {
         let cwd = Path::new("/mnt/grants/me");
         let mut program = json!({
             "definitions": {
-                "helper": {"body": {"file": "secret/helper.js", "javascript": "inline"}}
+                "helper": {"body": {"file": "secret/helper.ts", "typescript": "inline"}}
             }
         });
         let err = hydrate(&fs, cwd, &mut program, &SourceOwner::Module("tools"))
@@ -329,7 +329,7 @@ mod tests {
         let cwd = Path::new("/mnt/grants/me");
         let mut program = json!({
             "definitions": {
-                "helper": {"body": {"file": "secret/helper.js"}}
+                "helper": {"body": {"file": "secret/helper.ts"}}
             }
         });
         let err = hydrate(&fs, cwd, &mut program, &SourceOwner::Module("tools"))
@@ -350,7 +350,7 @@ mod tests {
         let fs = namespace(&[]);
         let cwd = Path::new("/mnt/grants/me");
         let long = "a".repeat(200);
-        for alias in ["bad\nmodule", "/mnt/grants/secret/mod.js", long.as_str()] {
+        for alias in ["bad\nmodule", "/mnt/grants/secret/mod.ts", long.as_str()] {
             let mut program = json!({});
             let err = hydrate(&fs, cwd, &mut program, &SourceOwner::Module(alias))
                 .await
@@ -368,7 +368,7 @@ mod tests {
         let fs = namespace(&[]);
         let cwd = Path::new("/mnt/grants/me");
         let long = "a".repeat(200);
-        for name in ["bad\nname", "/mnt/grants/secret/def.js", long.as_str()] {
+        for name in ["bad\nname", "/mnt/grants/secret/def.ts", long.as_str()] {
             let mut definitions = serde_json::Map::new();
             definitions.insert(name.to_string(), json!({"body": {"file": "x.txt"}}));
             let mut program = json!({"definitions": definitions});
@@ -377,7 +377,7 @@ mod tests {
                 .unwrap_err();
             let text = format!("{err:#}");
             assert!(text.contains("definition"), "{text}");
-            assert!(text.contains("Need .js or .rs source"), "{text}");
+            assert!(text.contains("Need .ts or .rs source"), "{text}");
             assert!(!text.contains(name), "{text}");
             assert!(!text.contains("secret"), "{text}");
         }
@@ -387,7 +387,7 @@ mod tests {
     async fn rejected_project_path_keeps_safe_reason() {
         let fs = namespace(&[]);
         let cwd = Path::new("/mnt/grants/me");
-        let mut program = json!("../other/secret.js");
+        let mut program = json!("../other/secret.ts");
         let err = hydrate(&fs, cwd, &mut program, &SourceOwner::Program)
             .await
             .unwrap_err();
@@ -406,7 +406,7 @@ mod tests {
         for name in [
             "bad\nname",
             "\u{202e}evil",
-            "/mnt/grants/secret/def.js",
+            "/mnt/grants/secret/def.ts",
             long.as_str(),
             "a;b",
             " leading",
@@ -435,23 +435,34 @@ mod tests {
             .unwrap_err();
         let text = format!("{err:#}");
         assert!(text.contains("definition '工作清单'"), "{text}");
-        assert!(text.contains("Need .js or .rs source"), "{text}");
+        assert!(text.contains("Need .ts or .rs source"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn reject_a_legacy_file_before_opening_it() {
+        let fs = namespace(&[]);
+        let cwd = Path::new("/mnt/grants/me");
+        let mut p = json!({"definitions": {"helper": {"body":{"file":"old.js"}}}});
+        let err = hydrate(&fs, cwd, &mut p, &SourceOwner::Program)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Need .ts or .rs source"), "{err}");
     }
 
     #[tokio::test]
     async fn file_backed_definition_inlines_source() {
-        let fs = namespace(&[("src/helper.js", "() => 1")]);
+        let fs = namespace(&[("src/helper.ts", "() => 1")]);
         let cwd = Path::new("/mnt/grants/me");
         let mut program = json!({
             "definitions": {
-                "helper": {"body": {"file": "src/helper.js"}}
+                "helper": {"body": {"file": "src/helper.ts"}}
             }
         });
         hydrate(&fs, cwd, &mut program, &SourceOwner::Program)
             .await
             .unwrap();
         assert_eq!(
-            program["definitions"]["helper"]["body"]["javascript"],
+            program["definitions"]["helper"]["body"]["typescript"],
             "() => 1"
         );
     }

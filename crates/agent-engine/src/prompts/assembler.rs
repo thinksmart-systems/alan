@@ -180,7 +180,7 @@ mod tests {
             prompt.contains("ONE `codemode` script")
                 && prompt.contains("Promise.all")
                 && prompt.contains("never dump raw file contents"),
-            "prompt should guide models to combine discovery, parallel reads, and JS reduction in one codemode script"
+            "prompt should guide models to combine discovery, parallel reads, and TypeScript reduction in one codemode script"
         );
         assert!(
             prompt.contains("flat 1-hop reads"),

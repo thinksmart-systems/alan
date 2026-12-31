@@ -30,3 +30,8 @@ See [P4–P7 delivery sequence](design.md#p4p7-delivery-sequence) for subsequent
 ## 9. P5 · Start work from Root
 - [x] Review a fresh destination and exact goal in Root. Validate binding, directory, authority and submission before dispatch.
 - [x] Exercise two starts, answers and receipts with the native desktop and actual Host. Reject stale review and duplicate delivery.
+
+## 10. P6 · Decide when to interrupt
+- [x] Separate passive client access from pending requests and preserve explicit Monitor layout choices.
+- [x] Replay a queued job, observation gap and decision without inference or focus changes.
+- [x] Verify read-only clients and genuine decisions across native desktop and actual Host restarts.

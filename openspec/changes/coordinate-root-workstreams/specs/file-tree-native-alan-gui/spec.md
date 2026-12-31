@@ -60,3 +60,15 @@ The desktop SHALL offer an explicit reviewed start for a fresh scoped Workstream
 - **THEN** withhold the old start and require a fresh review
 - **AND** a repeated submission ID cannot launch another Process or repeat work on that boot
 - **AND** an unconfirmed response cannot trigger an automatic retry or a fallback to another destination
+
+### Requirement: Root attention reflects pending decisions
+The desktop SHALL derive user attention from observed requests independently of external client access and preserve the selected work during inventory changes.
+
+#### Scenario: A read-only client is present at restart
+- **WHEN** a live external attachment is waiting for write delegation and no request exists
+- **THEN** the client remains discoverable with its owner controls, contributes no pending decision and does not reveal Monitor
+
+#### Scenario: A question appears on an observed Agent
+- **WHEN** the client remains read-only while the Agent issues a real request
+- **THEN** show the pending Agent once across repeated observations and recover the request from its original evidence after a gap
+- **AND** answering clears the pending indication without changing delegation, moving the draft or replaying work
