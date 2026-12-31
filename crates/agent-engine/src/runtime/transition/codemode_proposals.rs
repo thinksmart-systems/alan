@@ -493,18 +493,29 @@ pub(super) fn cleanup_cancelled_batch_calls(
     );
 }
 
+fn split_unstamped_proposals<'a>(
+    machine: &AgentMachine,
+    trailing: &'a [NormalizedToolCall],
+) -> (&'a [NormalizedToolCall], &'a [NormalizedToolCall]) {
+    let split_at = trailing
+        .iter()
+        .position(|call| {
+            is_staged_codemode_proposal(call) && !tape_has_tool_request(machine, &call.id)
+        })
+        .unwrap_or(trailing.len());
+    trailing.split_at(split_at)
+}
+
 #[allow(
     clippy::too_many_arguments,
-    reason = "steering handler keeps batch cursor, original boundary, and deferred rejected proposals explicit"
+    reason = "steering handler keeps writer, cancel, broker, trailing calls, and deferred rejections explicit"
 )]
 pub(super) async fn handle_batch_steering<E, F>(
     state: &mut RuntimeLoopState,
     writer: &NamespaceTapeWriter,
     cancel: &CancellationToken,
     steering_broker: Option<&TurnInputBroker>,
-    calls: &[NormalizedToolCall],
-    idx: usize,
-    original_len: usize,
+    remaining: &[NormalizedToolCall],
     deferred_rejected: &mut Vec<RejectedProposalCall>,
     emit: &mut E,
 ) -> Result<bool>
@@ -512,17 +523,14 @@ where
     E: FnMut(Event) -> F,
     F: std::future::Future<Output = ()>,
 {
-    let direct_remaining = if idx < original_len {
-        &calls[idx..original_len]
-    } else {
-        &calls[idx..]
-    };
+    let (stamped_remaining, unstamped_proposals) =
+        split_unstamped_proposals(&state.machine, remaining);
     if !handle_queued_steering_inputs(
         &mut state.machine,
         &state.environment,
         writer,
         cancel,
-        direct_remaining,
+        stamped_remaining,
         steering_broker,
         emit,
     )
@@ -531,11 +539,9 @@ where
         return Ok(false);
     }
     let rejected = std::mem::take(deferred_rejected);
-    if idx < original_len {
-        record_skipped_staged_calls_due_to_steering(state, &calls[original_len..], rejected, emit)
+    if !unstamped_proposals.is_empty() || !rejected.is_empty() {
+        record_skipped_staged_calls_due_to_steering(state, unstamped_proposals, rejected, emit)
             .await;
-    } else if !rejected.is_empty() {
-        record_rejected_proposals(state, rejected, emit).await;
     }
     Ok(true)
 }
@@ -544,7 +550,6 @@ pub(super) async fn handle_batch_pause_turn<E, F>(
     state: &mut RuntimeLoopState,
     calls: &[NormalizedToolCall],
     idx: usize,
-    original_len: usize,
     deferred_rejected: Vec<RejectedProposalCall>,
     emit: &mut E,
 ) where
@@ -558,35 +563,37 @@ pub(super) async fn handle_batch_pause_turn<E, F>(
         retain_and_persist_pause_batch(state, &calls[idx..]).await;
         return;
     }
-    if idx + 1 >= calls.len() {
+    let trailing = calls.get(idx + 1..).unwrap_or(&[]);
+    if trailing.is_empty() && deferred_rejected.is_empty() {
         return;
     }
-    let direct_end = if idx + 1 < original_len {
-        original_len
-    } else {
-        calls.len()
-    };
+    let (stamped_trailing, unstamped_proposals) =
+        split_unstamped_proposals(&state.machine, trailing);
     if pending.checkpoint_type == crate::approval::SERVICE_ACTIVATION_CHECKPOINT_TYPE {
-        crate::runtime::service_activation_tool::record_skipped_trailing_tool_calls(
-            &mut state.machine,
-            &calls[idx + 1..direct_end],
-            emit,
-        )
-        .await;
+        if !stamped_trailing.is_empty() {
+            crate::runtime::service_activation_tool::record_skipped_trailing_tool_calls(
+                &mut state.machine,
+                stamped_trailing,
+                emit,
+            )
+            .await;
+        }
     } else if pending.checkpoint_type == crate::approval::PACKAGE_STAGE_CHECKPOINT_TYPE {
-        crate::runtime::package_control_tool::record_skipped_trailing_tool_calls(
-            &mut state.machine,
-            &calls[idx + 1..direct_end],
-            emit,
-        )
-        .await;
+        if !stamped_trailing.is_empty() {
+            crate::runtime::package_control_tool::record_skipped_trailing_tool_calls(
+                &mut state.machine,
+                stamped_trailing,
+                emit,
+            )
+            .await;
+        }
     } else {
         return;
     }
-    if direct_end < calls.len() {
+    if !unstamped_proposals.is_empty() || !deferred_rejected.is_empty() {
         record_skipped_staged_calls_due_to_steering(
             state,
-            &calls[direct_end..],
+            unstamped_proposals,
             deferred_rejected,
             emit,
         )

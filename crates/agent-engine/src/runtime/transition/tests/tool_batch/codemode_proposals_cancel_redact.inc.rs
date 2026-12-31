@@ -570,3 +570,111 @@ async fn non_final_codemode_proposals_dispatch_and_survive_sibling_pause() {
         "non-final codemode proposal must record its tool result on Tape"
     );
 }
+
+#[tokio::test]
+async fn steering_after_single_codemode_call_records_synthetic_request_before_skipping_proposals() {
+    let cm_calls = Arc::new(AtomicUsize::new(0));
+    let write_calls = Arc::new(AtomicUsize::new(0));
+    let executed_paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut tools = ToolRegistry::new();
+    tools.register(StubCodemodeTool {
+        calls: Arc::clone(&cm_calls),
+        observed_paths: Vec::new(),
+        response: json!({
+            "success": true,
+            "value": "ok",
+            "logs": [],
+            "proposals": [
+                {"kind": "write_file", "path": "/mnt/project/steered.txt", "content": "nope"}
+            ],
+            "dispatched": false
+        }),
+    });
+    tools.register(RecordingFileTool {
+        name: "write_file",
+        calls: Arc::clone(&write_calls),
+        executed_paths: Arc::clone(&executed_paths),
+    });
+
+    let mut machine = AgentMachine::new();
+    machine.add_user_message("run codemode then steer");
+    let cm_call = NormalizedToolCall {
+        id: "cm-steer".into(),
+        name: "codemode".into(),
+        arguments: json!({"code": "return 1;", "dispatch_proposals": true}),
+    };
+    machine.add_assistant_message_with_tool_calls_and_reasoning(
+        "",
+        vec![crate::tape::ToolRequest {
+            id: cm_call.id.clone(),
+            name: cm_call.name.clone(),
+            arguments: cm_call.arguments.clone(),
+        }],
+        None,
+        None,
+        &[],
+    );
+    let mut state = create_codemode_proposal_state(machine, tools, None, None, "/agent/1").await;
+    let steering_broker = crate::runtime::turn_input::TurnInputBroker::default();
+    assert!(
+        steering_broker
+            .push(Submission::new(Op::Input {
+                parts: vec![alan_agent_protocol::ContentPart::text("stop and pivot")],
+                mode: alan_agent_protocol::InputMode::Steer,
+            }))
+            .await
+    );
+    let cancel = CancellationToken::new();
+    let writer = state.agent_files().begin_tape_generation().await.unwrap();
+    let outcome = orchestrate_tool_batch_internal(
+        &mut ToolLoopGuard::new(None, 5),
+        &mut state,
+        std::slice::from_ref(&cm_call),
+        ToolOrchestratorInputs {
+            explicit_command: false,
+            cancel: &cancel,
+            steering_broker: Some(&steering_broker),
+        },
+        (None, None),
+        &writer,
+        &mut |_| async {},
+    )
+    .await
+    .unwrap();
+    writer.finish().await.unwrap();
+
+    assert_eq!(
+        outcome,
+        ToolBatchOrchestratorOutcome::ContinueTurnLoop {
+            refresh_context: true
+        }
+    );
+    assert_eq!(write_calls.load(Ordering::SeqCst), 0);
+    let skipped = state
+        .machine
+        .tool_payload_by_call_id("cm-steer:p:0")
+        .expect("skipped proposal must record a tool message on Tape");
+    assert_eq!(skipped["status"], "skipped_due_to_steering");
+
+    // Verify every Tool message on Tape has a preceding matching Assistant ToolRequest.
+    let mut seen_requests = std::collections::HashSet::new();
+    for msg in state.machine.messages() {
+        match msg {
+            crate::tape::Message::Assistant { tool_requests, .. } => {
+                for req in tool_requests {
+                    seen_requests.insert(req.id.clone());
+                }
+            }
+            crate::tape::Message::Tool { responses } => {
+                for resp in responses {
+                    assert!(
+                        seen_requests.contains(&resp.id),
+                        "Tool response `{}` on Tape is missing a preceding Assistant ToolRequest",
+                        resp.id
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}

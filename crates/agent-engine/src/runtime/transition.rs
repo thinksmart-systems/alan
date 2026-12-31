@@ -887,9 +887,7 @@ where
                     writer,
                     inputs.cancel,
                     inputs.steering_broker,
-                    &calls,
-                    idx,
-                    original_len,
+                    &calls[idx..],
                     &mut deferred_rejected,
                     emit,
                 )
@@ -905,7 +903,6 @@ where
                     state,
                     &calls,
                     idx,
-                    original_len,
                     deferred_rejected,
                     emit,
                 )
