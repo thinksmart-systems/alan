@@ -182,31 +182,29 @@ Keep NSH responsible for compiling TypeScript, modules and declarations.
 Keep Alan responsible for grants, examples, source identity, adoption and
 recovery. Do not build a second toolchain or add expression variants.
 
-Alan's desktop uses the Rust NSH 0.11 crates. Code Mode runs JavaScript
-in a bounded worker. A TypeScript test host can run some of the same
-functions, but cannot replace that worker. In particular the experimental
-engine does not import existing `.js` modules. Preserve existing revisions.
-Before switching any caller, replay unseen examples on both engines. Check
-precision, record validation, resource limits, cancellation, isolation and
-rollback. Measure startup, per-row cost and batch cost in the actual caller.
-Only expand adoption where the caller can meet those obligations.
+The desktop renderer and the language are independent dependencies.
+The renderer stays on the existing NSH crates. For scripts we use
+the upstream `nshs` compiler directly. The current workers enforce
+resource limits and permissions around its checked output.
 
-### Target · One script language, including Code Mode
+### Verified on macOS · One script language, including Code Mode
 
-TypeScript is the only target for new scripts. An inline Code Mode body,
-a project `.ts` file and a saved command should use the same language,
-diagnostics and source locations. Keep Rust for native extensions. Replace
-hand-written expression operators with ordinary functions where examples
-agree. The trusted [developer exercise](verification.md#alan-wrote-and-ran-a-typed-module)
-runs today. The shipping tools still accept JavaScript.
+TypeScript is the authoring language for an inline Code Mode body, a
+project `.ts` file and a saved command. Keep Rust for native extensions.
+Replace hand-written expression operators with ordinary functions where
+examples agree. The [trusted developer exercise](verification.md#alan-wrote-and-ran-a-typed-module)
+led to [the command and Code Mode transition](../2027-01-01-require-typescript-scripts/verification.md).
+The live batch passed 27 of 30 on the first proposal and all 30 after
+correction. The 24 reusable tasks scored 21 first and 24 final. Treat
+this as one batch with different tasks from earlier trials.
 
 1. **Check the same source that will run.** Use upstream
-   [nshs](https://github.com/longbridge/nshs/blob/5cf893be5c61e5748df6ca1f0def9f1b07aa0ad0/crates/nshs/Cargo.toml)
-   in the confined worker. Start with the interpreter (`vm` only, default
-   features off). Expose actual Rust contracts through registered modules
-   and upstream declarations. Return a useful type error before any host
-   call. A simple expression that also parses as JavaScript remains valid
-   TypeScript if it type-checks. Avoid filename-only checks, syntax
+   [nshs](https://crates.io/crates/nshs/0.0.2) in the confined worker.
+   The `js` feature checks and emits code for the existing QuickJS
+   runtime. Keep the declarations aligned with Rust broker methods.
+   Report type errors before any host call. A simple expression that
+   also parses as JavaScript remains valid TypeScript if it type-checks.
+   Avoid filename-only checks, syntax
    stripping, a second language switch and automatic untyped retries.
 2. **Separate authority from language.** Keep the existing read-only
    broker for async Code Mode. An extracted pure function has only its
@@ -220,7 +218,7 @@ runs today. The shipping tools still accept JavaScript.
    migration diagnostic. Accept and reuse one typed function across both
    callers. Verify it under the actual policy for each. A valid compile
    never authorizes adoption or host access.
-4. **Switch once or stay put.** Use one [checked migration](../../require-typescript-scripts/design.md)
+4. **Switch once or stay put.** Use one [checked migration](../2027-01-01-require-typescript-scripts/design.md)
    for the active library, pinned programs, forks and undo history. Stage
    everything separately. A missing dependency, type error, differing
    result or stale generation stops the entire transition. Preserve the
@@ -259,13 +257,13 @@ product reliability and autonomous promotion remain separate decisions.
 
 Continue moving supported legacy rules to ordinary source after comparison
 and explicit adoption. Retain the old reader while any saved revision needs
-it. Apply the [TypeScript transition](#target--one-script-language-including-code-mode) to
-the bounded callers before retiring their JavaScript authoring paths.
+it. Keep testing dynamic data, typed module boundaries, startup cost
+and rollback across upstream compiler upgrades.
 
 | Milestone | User outcome | Exit evidence |
 | --- | --- | --- |
 | 4 · Extend | “I need a condition the editor cannot express.” | Alan builds a bounded Rust extension, compares old and new on examples and rejects a faulty version. Verify compatibility, lease lifetime and revocation in the actual caller. |
-| 4.5 · Change a command | “I want to change this tool while using it.” | Use ordinary JavaScript or typed Rust in a project grant, import existing work, compare a built-in on the same rows and recover the previous version. |
+| 4.5 · Change a command | “I want to change this tool while using it.” | Use TypeScript or typed Rust in a project grant, import existing work, compare a built-in on the same rows and recover the previous version. |
 | 5 · Self-host | “Fix this limitation in Alan itself.” | Complete the [five supervised changes](../../qualify-personal-daily-development/roadmap.md#supervised-self-development) including review corrections. Apply the [handover protocol](design.md#candidate-handover) twice. A produces and boots B, then B develops and boots C without outside rescue. Prove recovery offline. |
 | 6 · Evolve | “Now improve the tool that helped make that fix.” | Target a development limitation in the second transition or a later one. Use the resulting tool on a fresh case, compare effort and correctness and retain earlier examples. Apply the [full claim criteria](specs/alan-interaction-model/spec.md). |
 
