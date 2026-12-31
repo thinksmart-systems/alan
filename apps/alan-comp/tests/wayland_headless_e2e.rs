@@ -198,9 +198,8 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for ClientApp {
                 if width > 0 && height > 0 {
                     state.toplevel_sizes.push((width, height));
                 }
-                let activated = states.chunks_exact(4).any(|chunk| {
-                    let raw = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                    raw == xdg_toplevel::State::Activated as u32
+                let activated = states.as_chunks::<4>().0.iter().any(|&chunk| {
+                    u32::from_ne_bytes(chunk) == xdg_toplevel::State::Activated as u32
                 });
                 state.toplevel_activated = activated;
             }
