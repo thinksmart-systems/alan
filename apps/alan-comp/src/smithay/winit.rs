@@ -133,6 +133,11 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
             let status = winit_loop.dispatch_new_events(|event| match event {
                 WinitEvent::Resized { size, scale_factor } => {
                     host_scale = scale_factor;
+                    let current_scale = state
+                        .outputs
+                        .get(WINIT_OUTPUT_NAME)
+                        .map(|o| o.current_scale().fractional_scale().max(0.25) as f32)
+                        .unwrap_or(scale_factor as f32);
                     state.register_output(OutputConfig {
                         name: WINIT_OUTPUT_NAME.to_string(),
                         width: size.w.max(1) as u32,
@@ -140,7 +145,7 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
                         refresh_mhz: WINIT_REFRESH_MHZ,
                         logical_x: 0,
                         logical_y: 0,
-                        scale: scale_factor as f32,
+                        scale: current_scale,
                         enabled: true,
                         dpms_on: Some(true),
                         brightness_percent: Some(100),

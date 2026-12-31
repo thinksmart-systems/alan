@@ -16,7 +16,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
-use smithay::backend::drm::compositor::FrameFlags;
+use smithay::backend::drm::compositor::{FrameFlags, PrimaryPlaneElement};
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements};
 use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEvent, DrmNode};
@@ -606,16 +606,28 @@ fn render_drm_outputs(gpu: &mut DrmGpuRuntime, state: &SmithayCompState) {
             [0.06, 0.07, 0.09, 1.0],
             FrameFlags::DEFAULT,
         ) {
-            Ok(_) => match active.drm_output.queue_frame(()) {
-                Ok(()) => active.waiting_for_vblank = true,
-                Err(err) => {
+            Ok(render_result) => {
+                if render_result.needs_sync()
+                    && let PrimaryPlaneElement::Swapchain(elem) = render_result.primary_element
+                    && let Err(err) = elem.sync.wait()
+                {
                     tracing::debug!(
                         output = %active.output_name,
-                        error = %err,
-                        "DRM queue_frame skipped"
+                        error = ?err,
+                        "DRM primary plane sync wait interrupted"
                     );
                 }
-            },
+                match active.drm_output.queue_frame(()) {
+                    Ok(()) => active.waiting_for_vblank = true,
+                    Err(err) => {
+                        tracing::debug!(
+                            output = %active.output_name,
+                            error = %err,
+                            "DRM queue_frame skipped"
+                        );
+                    }
+                }
+            }
             Err(err) => {
                 tracing::debug!(
                     output = %active.output_name,
