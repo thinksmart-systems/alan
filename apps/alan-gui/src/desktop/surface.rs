@@ -49,6 +49,10 @@ fn scroll_edge_overlay(
 }
 fn project(store: Store, target: &Target) -> String {
     match target {
+        Target::Agent(boot, agent) | Target::Record(boot, agent) => store
+            .agent_project_label(boot, agent)
+            .or_else(|| instance(store, boot).map(|i| i.label()))
+            .unwrap_or_default(),
         Target::Blank(env) => super::blank::label(store, env),
         Target::Project(key) => store.projects.with(|p| {
             p.iter()

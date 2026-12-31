@@ -302,6 +302,19 @@ _Avoid_: Host path binding, Permission ID
 
 ## Personal computing (ADR-0068 direction)
 
+**Machine** — The desktop execution location for a boot (this device, its
+Local VM or a remote peer). A machine filter only changes what the desktop
+shows and the default destination of supported creation commands.
+_Avoid_: Active Namespace, implicit sharing
+
+**Project** — The work context identified by a project binding. Several
+projects may share one Host. Each tile derives context from its target.
+_Avoid_: Global active project, one Host per project
+
+**Process namespace** — The individual Process's file-server mounts and
+capabilities. Client browsing and Host grant records have separate scopes.
+_Avoid_: Project tree, pooled access across a desktop
+
 **Personal** — The default environment for work without a selected project.
 Its visible Memory Stores and services determine what it can access.
 _Avoid_: Global Root, implicit access to every project

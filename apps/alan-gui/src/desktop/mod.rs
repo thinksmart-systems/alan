@@ -934,9 +934,12 @@ fn instance(store: Store, key: &str) -> Option<Instance> {
 }
 
 pub(crate) fn window_commands(store: Store) -> Vec<(Id, String, bool, bool)> {
+    let searching = store.palette_query.with(|q| !q.trim().is_empty());
+    let visible = scope::ScopeMatcher::for_store(store);
     store.desktop.board.with(|b| {
         b.tiles
             .iter()
+            .filter(|tile| searching || visible.matches(&tile.target))
             .map(|tile| {
                 (
                     tile.id,

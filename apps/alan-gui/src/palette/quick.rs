@@ -34,12 +34,12 @@ impl Command {
             }
             Agent(..) | Window(_) | Work(_) | Focus(_) => (1, "Open now"),
             ProjectHistory(_) => (2, "Saved work"),
-            Namespace(path) if path == crate::desktop::HISTORY => (2, "Saved work"),
+            Files { path, .. } if path == crate::desktop::HISTORY => (2, "Saved work"),
             SelectProject(_) | StartProject(..) => (3, "Projects"),
             NewView | OpenProject | UnboundView | NewWorkstream | NewAgent | Independent => {
                 (4, "Start")
             }
-            Namespace(_) | OpenMountPicker | ToggleMountFinder => (5, "Files & namespace"),
+            Files { .. } | OpenMountPicker | ToggleMountFinder => (5, "Files & resources"),
             Attach(_) | CopyAttach | Scan => (6, "Hosts & terminals"),
             Stage(_) | Diff(_) | ToggleDesktop | AgentsMonitor | InspectOrder | Quartermaster
             | Memory => (7, "View"),

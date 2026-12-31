@@ -54,7 +54,7 @@ Submitting a prompt from the Composer SHALL immediately render the user's messag
 - **AND** once the snapshot contains the echoed message, the optimistic copy reconciles cleanly without duplication
 
 ### Requirement: Alan OS Spatial Shell SHALL unify chrome, adaptive tiling, pure visual Dock minimap, Settings tile, and 4-group Slash Commands
-`Alan.app` SHALL present a 3-part OS shell (a three-zone 40 pt System Bar with Namespace Switcher, centered `Alan` Dynamic Island, and right safety/utility zone; horizontal Tile + Scroll workspace with 33 pt / 29 pt single-row title bars; and a 40 pt scope-filtered zero-text Spatial Dock), open Settings as a desktop tile, report global Agent activity in the Dynamic Island, and provide a 4-group `AutocompleteParts` slash command palette.
+`Alan.app` SHALL present a 3-part OS shell (a three-zone 40 pt System Bar with Machine Switcher, centered `Alan` Dynamic Island, and right safety/utility zone; horizontal Tile + Scroll workspace with 33 pt / 29 pt single-row title bars; and a 40 pt scope-filtered zero-text Spatial Dock), open Settings as a desktop tile, report global Agent activity in the Dynamic Island, and provide a 4-group `AutocompleteParts` slash command palette.
 
 #### Scenario: Closing a live Agent tile preserves background execution
 - **WHEN** the user clicks `Close` on a live Agent tile's title bar
@@ -85,7 +85,7 @@ Submitting a prompt from the Composer SHALL immediately render the user's messag
 #### Scenario: Controls change during handoff
 - **WHEN** the single-row tag needs more space than the default or dragged width
 - **THEN** the tile grows to fit the controls and the desktop scrolls to reveal the active tile
-- **AND** the Dock tracks the actual widths of tiles in the active Namespace scope and the tile returns to its preferred width when space permits
+- **AND** the Dock tracks the actual widths of tiles in the selected machine scope and the tile returns to its preferred width when space permits
 
 ### Requirement: Desktop surfaces SHALL distinguish the shared workspace, windows and controls
 All `apps/alan-gui` surfaces SHALL use a single inset desktop with separate flat windows, rounded controls and a centered `Alan` Dynamic Island, keep internal runtime jargon out of primary chrome, prefill and focus Composer when clicking Starter Prompts, and update theme colors reactively without remounting the view tree.
@@ -191,28 +191,27 @@ The Composer SHALL present one primary action and keep interruption accessible. 
 - **AND** Return defaults to immediate guidance, Command-Return to Queue and Shift-Return to a new line
 - **AND** General keyboard shortcuts can swap the two send shortcuts without changing the buttons or idle submission
 
-### Requirement: Top-left Namespace Switcher SHALL filter workspaces non-destructively across local and remote Hosts
-`Alan.app` SHALL place a compact Namespace Switcher at the top-left of the 40 pt System Bar defaulting to `All Namespaces` (`All` on narrow widths) and opening a two-level Host-to-Namespace popover (`This Mac · Host-Native`, `Local VM · default`, and `Alan Anywhere` peers) that absorbs the `Local VM` top-bar pill and filters workspace tiles and the Dock non-destructively without stopping Agents or losing drafts.
+### Requirement: Machine Switcher filters the desktop by execution location
 
-#### Scenario: Filter workspace non-destructively by Host and Namespace
-- **WHEN** the user selects a specific Host or Namespace (such as `Local VM` or a paired remote peer's project domain) in the top-left Namespace Switcher
-- **THEN** only matching workspace tiles plus utility tiles (`Settings` and `Welcome`) appear in the horizontal workspace and Spatial Dock minimap
-- **AND** Agents running in hidden scopes continue executing and unsent drafts in hidden scopes are preserved intact
-- **AND** when no tiles match the selected scope, an empty-scope prompt offers starting a new chat in that scope or returning to `All Namespaces`
+The top-left control SHALL default to `All Machines` (`All` at narrow widths). It SHALL offer one level of machines with explicit lifecycle and pairing actions. It SHALL NOT offer project, Personal, Workstream, process or resource nodes.
 
-#### Scenario: Manage Local VM and Alan Anywhere peers inline from the switcher
-- **WHEN** the user opens the Namespace Switcher popover
-- **THEN** each Host groups only `Personal` and active/open project domains (never a second full project sidebar), and the switcher compacts `All Namespaces` to `All` on narrow widths
-- **AND** `Local VM · default` displays its truthful lifecycle state (`Running`, `Stopped`, or `Unavailable`) with inline `Boot` or stop/open controls without a separate right-side `Local VM` top-bar pill
-- **AND** paired `Alan Anywhere` peers display truthful connection indicators (`Direct`, `Relay`, `Reconnecting`, or `Offline`) with inline `Attach` or `Disconnect` controls and active namespaces when attached
-- **AND** the popover footer links directly to device pairing and workstation settings
+#### Scenario: Filter work without mutating it
+- **WHEN** the user chooses a machine
+- **THEN** the workspace and Dock show its work and shared utilities, preserving hidden work, drafts, identity, grants and mounts
+- **AND** the user can reveal all machines again, including from an empty selection
+- **AND** filtering alone never boots, attaches, disconnects, mounts or exports
 
-#### Scenario: Scope-aware creation and selective host badges
-- **WHEN** a specific Host or Namespace is selected and the user invokes `⌘N` or `⌘⇧B` (`Files`)
-- **THEN** the new draft or `Files` tile targets that selected Host/Namespace
-- **WHEN** `All Namespaces` is active
-- **THEN** `⌘N` opens a Blank Draft with explicit target disclosure/selection
-- **AND** only tiles belonging to `Local VM` or `Alan Anywhere` remote peers show a lightweight host badge in their title bar while local Host-Native tiles omit it
+#### Scenario: Manage a machine explicitly
+- **WHEN** the picker opens
+- **THEN** Local VM shows lifecycle and availability, with explicit Boot, Open or Stop actions as applicable
+- **AND** peer state distinguishes unattached, connecting, direct, relay, reconnecting and offline evidence, with explicit attachment, reconnection and disconnection actions
+- **AND** the picker offers pairing and VM settings, and VM and peer work tiles identify their machine
+
+#### Scenario: Create in the intended context
+- **WHEN** the user starts a draft
+- **THEN** it inherits a compatible focused binding, allows selecting another project or Personal on that draft and respects the selected execution machine
+- **AND** an unsupported peer or unavailable VM cannot silently launch a local session
+- **AND** Files targets the selected connection without selecting a different Agent on the basis of a project directory
 
 ### Requirement: Centered Alan Dynamic Island SHALL unify global agent telemetry, Alan menu, and Yield triage
 `Alan.app` SHALL center a flat Swiss Plan 9 `Alan` Dynamic Island in the 40 pt System Bar between dual window-drag spacers (no hardware notch; honoring Light, Dark, Klein Blue, and Reduce Motion), locking the `Alan` wordmark at `0 pt` horizontal drift across states and transitions. Globally scoped, it SHALL show graphic-first wings (glyph + count), opening the Alan menu on the wordmark and the Agents Monitor Tile on the wings.
@@ -220,10 +219,10 @@ The Composer SHALL present one primary action and keep interruption accessible. 
 #### Scenario: Dynamic Island reflects global state with graphic-first wings and stationary wordmark
 - **WHEN** zero Agents are running or paused and zero Yields are pending
 - **THEN** the centered Dynamic Island renders only the pure flat `Alan` wordmark without capsule border, fill, or hardware notch styling, and the retired top-left `Agents Monitor` button, top-left floating `yield_notification` card, and disconnected centered `Agents Monitor` modal are absent
-- **WHEN** one or more Agents run or pause in any Host or Namespace (even one currently hidden by the Namespace Switcher)
+- **WHEN** one or more Agents run or pause in any machine (even one currently hidden by the Machine Switcher)
 - **THEN** a right wing expands smoothly via spring transition (reduced under macOS Reduce Motion, with zero timers when idle) displaying a compact vector activity or pause glyph and tabular numeral with no verbose text labels or chevrons on the bar, while full descriptive copy remains in the tooltip and accessibility label
-- **WHEN** any attached Agent in any Host or Namespace emits a blocking Yield
-- **THEN** a left amber wing expands smoothly with an attention glyph and global pending count directly on the System Bar regardless of the active Namespace filter
+- **WHEN** any attached Agent in any machine emits a blocking Yield
+- **THEN** a left amber wing expands smoothly with an attention glyph and global pending count directly on the System Bar regardless of the active machine filter
 - **AND** the wordmark and counts have no enclosing border or fill. Hover and selection affect only the individual control
 - **AND** across Quiet, Running/Paused, Needs You, Needs You + Running, and every animation frame, the `Alan` wordmark stays locked at `0 pt` horizontal drift from the window midpoint
 
@@ -231,7 +230,7 @@ The Composer SHALL present one primary action and keep interruption accessible. 
 - **WHEN** the user clicks the wordmark, the pending count, the activity bars or the pause glyph
 - **THEN** the wordmark opens the Alan menu. The other targets reveal the same global monitor Tile with Needs you, Running or All selected respectively
 - **AND** External includes idle externally controlled Agents. Running counts only active work
-- **AND** repeated entry changes the filter in place, preserving the Namespace, active conversation, draft and sending target
+- **AND** repeated entry changes the filter in place, preserving the machine selection, active conversation, draft and sending target
 - **AND** the Tile can be moved, resized, filled, hidden and located through the Dock
 - **AND** after a deliberate visit to another Agent, Back returns to the previous work and restores its sending target and horizontal position
 

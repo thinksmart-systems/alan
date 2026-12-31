@@ -16,7 +16,8 @@ at exactly the point where the user needs to trust the system.
 1. **One personal environment, bounded execution.** Start in Personal or
    restore the last environment. Personal can hold explicitly shared preferences,
    tools and knowledge. It has no implicit project mounts, summaries or credentials.
-   Retain separate project Hosts for independent grants, failure and lifetime.
+   ADR-0072 permits several projects on one Host. An explicitly independent
+   Host remains an option for a separate lifetime or failure boundary.
    Each boot has its own ordinary Root. Users can ask Alan to coordinate work
    without choosing a Root or granting a supervisor machine-wide access.
 2. **Views are disposable.** The desktop owns placement and attention. New
@@ -198,3 +199,17 @@ Phases 6–8. Existing scoped file access and explicit commands remain usable.
 Apply the [architecture review rules](../../AGENTS.md#architecture-review-for-every-pr)
 to each slice, including previously prototyped work. A third app must serve
 a user need in its own right. The two planned starters do not qualify plumbing.
+
+## Desktop navigation clarification (ADRs 0072, 0073 and 0078)
+
+The desktop projects execution location, project binding, durable work and
+process relationships independently. Filter windows by machine. Resolve a
+new draft from the focused target and its placement. Keep project selection
+on the draft. Count observed live processes in Monitor and discover saved
+work from its catalog, including when no worker survives. Parentage describes
+delegation. A Tape fork describes shared history at a recorded point.
+
+Identify a process by boot and agent path. Inspect its mounts through procfs.
+Reading a client tree, switching windows or attaching a peer conveys no new
+resource authority. Importing a peer export, reverse exporting a leased tree
+and activating an Owner Companion remain separate explicit operations.
