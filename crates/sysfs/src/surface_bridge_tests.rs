@@ -486,3 +486,93 @@ async fn listener_rejects_mismatched_peer_uid_and_non_socket_path() {
         Err(SurfaceBridgeError::PeerUidMismatch { .. })
     ));
 }
+
+#[tokio::test]
+async fn second_listener_bind_fails_closed_with_addr_in_use_without_clobbering_live_socket() {
+    let dir = make_short_socket_dir();
+    let sock_dir = dir.path().join("sys");
+    let listener1 = SurfaceBridgeListener::bind(&sock_dir).expect("bind first listener");
+    let sock_path = listener1.socket_path().to_path_buf();
+
+    // A second listener on the same socket_dir must fail closed with AddrInUse.
+    let err = match SurfaceBridgeListener::bind(&sock_dir) {
+        Ok(_) => panic!("second bind must fail while first listener is alive"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(&err, SurfaceBridgeError::Io(io_err) if io_err.kind() == std::io::ErrorKind::AddrInUse),
+        "expected AddrInUse, got {err:?}"
+    );
+
+    // The first listener must still be live and accept connections cleanly.
+    let accept_task = tokio::spawn(async move {
+        let (_server, _creds) = listener1.accept().await.expect("accept on listener1");
+        listener1
+    });
+    let _client = SurfaceBridgeStream::connect(&sock_path)
+        .await
+        .expect("connect to live listener1");
+    let listener1 = accept_task.await.expect("join accept");
+
+    // After dropping listener1, binding a fresh listener succeeds cleanly.
+    drop(listener1);
+    assert!(!sock_path.exists());
+    let listener2 = SurfaceBridgeListener::bind(&sock_dir).expect("bind after drop");
+    assert!(listener2.socket_path().exists());
+}
+
+#[tokio::test]
+async fn cancelled_mid_frame_recv_poisons_stream_fail_closed_while_idle_cancel_stays_reusable() {
+    use tokio::io::AsyncWriteExt;
+
+    let (mut raw_peer, local) = UnixStream::pair().expect("unix pair");
+    let stream = SurfaceBridgeStream::from_unix_stream(local).expect("wrap stream");
+
+    // 1. Cancelling an idle recv before any byte arrives does NOT poison the stream.
+    let idle_res = tokio::time::timeout(
+        std::time::Duration::from_millis(30),
+        stream.recv_shell_message(),
+    )
+    .await;
+    assert!(idle_res.is_err(), "idle recv should time out cleanly");
+
+    // Subsequent valid frame still succeeds.
+    let hello = ShellToCompositorMessage::Hello {
+        protocol_version: SURFACE_BRIDGE_PROTOCOL_VERSION,
+        shell_name: "alan-gui".to_string(),
+    };
+    let payload = serde_json::to_vec(&hello).expect("serialize");
+    raw_peer
+        .write_all(&(payload.len() as u32).to_be_bytes())
+        .await
+        .expect("write len");
+    raw_peer.write_all(&payload).await.expect("write payload");
+    assert_eq!(
+        stream
+            .recv_shell_message()
+            .await
+            .expect("recv after idle cancel"),
+        hello
+    );
+
+    // 2. Cancelling mid-frame (after 2 header bytes are consumed) poisons the receive stream.
+    raw_peer
+        .write_all(&[0, 0])
+        .await
+        .expect("write partial header");
+    let mid_res = tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        stream.recv_shell_message(),
+    )
+    .await;
+    assert!(mid_res.is_err(), "partial header recv should time out");
+
+    let poisoned_err = stream
+        .recv_shell_message()
+        .await
+        .expect_err("subsequent recv after mid-frame cancel must fail closed");
+    assert!(
+        matches!(&poisoned_err, SurfaceBridgeError::Io(io_err) if io_err.kind() == std::io::ErrorKind::BrokenPipe),
+        "expected BrokenPipe on poisoned stream, got {poisoned_err:?}"
+    );
+}

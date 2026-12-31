@@ -18,9 +18,11 @@ use serde::de::DeserializeOwned;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 #[cfg(unix)]
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 #[cfg(unix)]
@@ -28,7 +30,8 @@ use tokio::sync::Mutex;
 
 #[cfg(unix)]
 use crate::scm_rights::{
-    current_effective_uid, recv_framed_with_fds, send_framed_with_fds, verify_peer_uid,
+    current_effective_uid, recv_framed_with_fds, send_framed_with_fds,
+    try_lock_exclusive_nonblocking, verify_peer_uid,
 };
 
 /// Canonical Shell-only Unix socket filename inside `$XDG_RUNTIME_DIR/alan/sys/`.
@@ -453,13 +456,17 @@ fn validate_label(field: &str, value: &str) -> Result<(), SurfaceBridgeError> {
 
 /// Shell-only Unix socket listener bound at `<socket_dir>/sys-surface-bridge.sock` (`0700`/`0600`).
 ///
-/// Refuses symlinked directories or non-socket files, verifies same-UID peer credentials on every
-/// accepted connection, and removes the socket file on [`Drop`].
+/// Acquires an exclusive non-blocking `flock` on `sys-surface-bridge.sock.lock` (`0600`) so a
+/// second listener in the same directory fails closed with `AddrInUse` instead of unlinking a live
+/// listener's socket, verifies same-UID peer credentials on every accepted connection, and removes
+/// the socket file on [`Drop`] only if its `(dev, ino)` still matches.
 #[cfg(unix)]
 pub struct SurfaceBridgeListener {
     socket_path: PathBuf,
+    socket_identity: (u64, u64),
     listener: UnixListener,
     expected_uid: u32,
+    _lock_file: std::fs::File,
 }
 
 #[cfg(unix)]
@@ -482,6 +489,37 @@ impl SurfaceBridgeListener {
         }
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
 
+        let lock_path = dir.join(format!("{SURFACE_BRIDGE_SOCKET_NAME}.lock"));
+        if let Ok(meta) = std::fs::symlink_metadata(&lock_path)
+            && !meta.file_type().is_file()
+        {
+            return Err(SurfaceBridgeError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to use non-regular lock path {}",
+                    lock_path.display()
+                ),
+            )));
+        }
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&lock_path)?;
+        std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600))?;
+        if !try_lock_exclusive_nonblocking(lock_file.as_raw_fd())? {
+            return Err(SurfaceBridgeError::Io(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                format!(
+                    "surface bridge socket already owned by a live listener in {}",
+                    dir.display()
+                ),
+            )));
+        }
+
         let socket_path = dir.join(SURFACE_BRIDGE_SOCKET_NAME);
         if let Ok(meta) = std::fs::symlink_metadata(&socket_path) {
             if !meta.file_type().is_socket() {
@@ -498,11 +536,15 @@ impl SurfaceBridgeListener {
 
         let listener = UnixListener::bind(&socket_path)?;
         std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
+        let bound_meta = std::fs::symlink_metadata(&socket_path)?;
+        let socket_identity = (bound_meta.dev(), bound_meta.ino());
 
         Ok(Self {
             socket_path,
+            socket_identity,
             listener,
             expected_uid: current_effective_uid(),
+            _lock_file: lock_file,
         })
     }
 
@@ -530,8 +572,9 @@ impl SurfaceBridgeListener {
 #[cfg(unix)]
 impl Drop for SurfaceBridgeListener {
     fn drop(&mut self) {
-        if std::fs::symlink_metadata(&self.socket_path)
-            .is_ok_and(|meta| meta.file_type().is_socket())
+        if let Ok(meta) = std::fs::symlink_metadata(&self.socket_path)
+            && meta.file_type().is_socket()
+            && (meta.dev(), meta.ino()) == self.socket_identity
         {
             let _ = std::fs::remove_file(&self.socket_path);
         }
@@ -542,12 +585,15 @@ impl Drop for SurfaceBridgeListener {
 ///
 /// Uses independent send and receive locks so an `Arc<SurfaceBridgeStream>` supports full-duplex
 /// concurrent send + receive while preventing same-direction frame or `SCM_RIGHTS` interleaving.
+/// Cancelling a send or receive mid-frame poisons that direction fail-closed (`BrokenPipe`).
 #[cfg(unix)]
 pub struct SurfaceBridgeStream {
     stream: UnixStream,
     creds: PeerCredentials,
     send_lock: Mutex<()>,
     recv_lock: Mutex<()>,
+    send_poisoned: AtomicBool,
+    recv_poisoned: AtomicBool,
 }
 
 #[cfg(unix)]
@@ -558,6 +604,8 @@ impl SurfaceBridgeStream {
             creds,
             send_lock: Mutex::new(()),
             recv_lock: Mutex::new(()),
+            send_poisoned: AtomicBool::new(false),
+            recv_poisoned: AtomicBool::new(false),
         }
     }
 
@@ -594,7 +642,13 @@ impl SurfaceBridgeStream {
     ) -> Result<(), SurfaceBridgeError> {
         let payload = serde_json::to_vec(msg)?;
         let _guard = self.send_lock.lock().await;
-        send_framed_with_fds(&self.stream, &payload, fds).await
+        if self.send_poisoned.load(Ordering::Acquire) {
+            return Err(SurfaceBridgeError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "surface bridge send stream poisoned after incomplete or cancelled write",
+            )));
+        }
+        send_framed_with_fds(&self.stream, &payload, fds, &self.send_poisoned).await
     }
 
     /// Receive an arbitrary JSON-deserializable message plus any `SCM_RIGHTS` [`OwnedFd`]s.
@@ -603,7 +657,13 @@ impl SurfaceBridgeStream {
     ) -> Result<(T, Vec<OwnedFd>), SurfaceBridgeError> {
         let (payload, fds) = {
             let _guard = self.recv_lock.lock().await;
-            recv_framed_with_fds(&self.stream).await?
+            if self.recv_poisoned.load(Ordering::Acquire) {
+                return Err(SurfaceBridgeError::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "surface bridge receive stream poisoned after incomplete or cancelled read",
+                )));
+            }
+            recv_framed_with_fds(&self.stream, &self.recv_poisoned).await?
         };
         let msg = serde_json::from_slice(&payload)?;
         Ok((msg, fds))

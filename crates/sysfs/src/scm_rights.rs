@@ -11,6 +11,7 @@ use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr::copy_nonoverlapping;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::io::Interest;
 use tokio::net::UnixStream;
@@ -301,11 +302,64 @@ fn recvmsg_once(
     Ok(n)
 }
 
+/// Attempt to acquire a non-blocking exclusive `flock` on `fd`.
+///
+/// Returns `Ok(true)` if the lock was acquired, `Ok(false)` if another live process holds it.
+pub(crate) fn try_lock_exclusive_nonblocking(fd: RawFd) -> io::Result<bool> {
+    loop {
+        // SAFETY: `flock` on an open file descriptor has no memory safety hazards.
+        let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == io::ErrorKind::WouldBlock {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+}
+
+/// RAII guard that poisons an [`AtomicBool`] if dropped while armed (e.g. mid-frame cancellation).
+struct PoisonGuard<'a> {
+    flag: &'a AtomicBool,
+    armed: bool,
+}
+
+impl<'a> PoisonGuard<'a> {
+    const fn unarmed(flag: &'a AtomicBool) -> Self {
+        Self { flag, armed: false }
+    }
+
+    fn arm(&mut self) {
+        self.armed = true;
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PoisonGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::Release);
+        }
+    }
+}
+
 /// Send a 4-byte length-prefixed payload with `0..=MAX_SURFACE_BRIDGE_FDS` ancillary fds.
+///
+/// Poisons `send_poisoned` if cancelled or interrupted after writing at least one byte so
+/// subsequent calls fail closed instead of interleaving a corrupted frame.
 pub(crate) async fn send_framed_with_fds(
     stream: &UnixStream,
     payload: &[u8],
     fds: &[BorrowedFd<'_>],
+    send_poisoned: &AtomicBool,
 ) -> Result<(), SurfaceBridgeError> {
     if payload.is_empty() {
         return Err(SurfaceBridgeError::EmptyFrame);
@@ -333,6 +387,7 @@ pub(crate) async fn send_framed_with_fds(
 
     let mut written = 0usize;
     let mut fds_sent = false;
+    let mut poison = PoisonGuard::unarmed(send_poisoned);
     while written < frame.len() {
         stream.writable().await?;
         let chunk = &frame[written..];
@@ -347,6 +402,7 @@ pub(crate) async fn send_framed_with_fds(
                 )));
             }
             Ok(n) => {
+                poison.arm();
                 written += n;
                 fds_sent = true;
             }
@@ -354,16 +410,22 @@ pub(crate) async fn send_framed_with_fds(
             Err(err) => return Err(SurfaceBridgeError::Io(err)),
         }
     }
+    poison.disarm();
     Ok(())
 }
 
 /// Receive one 4-byte length-prefixed payload plus any `SCM_RIGHTS` [`OwnedFd`]s.
+///
+/// Remains cancellation-safe while idle before the first byte of a frame arrives, and poisons
+/// `recv_poisoned` if cancelled or failed after consuming any bytes/fds of a frame.
 pub(crate) async fn recv_framed_with_fds(
     stream: &UnixStream,
+    recv_poisoned: &AtomicBool,
 ) -> Result<(Vec<u8>, Vec<OwnedFd>), SurfaceBridgeError> {
     let mut header = [0u8; 4];
     let mut header_read = 0usize;
     let mut fds = Vec::new();
+    let mut poison = PoisonGuard::unarmed(recv_poisoned);
 
     while header_read < header.len() {
         stream.readable().await?;
@@ -378,6 +440,9 @@ pub(crate) async fn recv_framed_with_fds(
                 }
             }
         });
+        if !fds.is_empty() {
+            poison.arm();
+        }
         if let Some(err) = inner_err {
             return Err(err);
         }
@@ -389,7 +454,10 @@ pub(crate) async fn recv_framed_with_fds(
                     "unexpected EOF reading surface bridge frame header",
                 )));
             }
-            Ok(n) => header_read += n,
+            Ok(n) => {
+                poison.arm();
+                header_read += n;
+            }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
             Err(err) => return Err(SurfaceBridgeError::Io(err)),
         }
@@ -437,5 +505,6 @@ pub(crate) async fn recv_framed_with_fds(
         }
     }
 
+    poison.disarm();
     Ok((payload, fds))
 }

@@ -71,7 +71,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
- "thiserror",
+ "thiserror 2.0.28",
  "tokio",
  "tracing",
 ]
