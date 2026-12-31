@@ -1153,6 +1153,50 @@ class ConfiguredSwitch extends Switch {
   }
 }
 
+export function resolveConcurrentDeliveryFailure({ verdict, sessions = [], grantTrackers = new Map(), unsettledCalls = 0 }) {
+  const passed = verdict.ok && unsettledCalls === 0;
+  if (passed) return { status: 'pass', failureReason: null };
+  const defaultFailureReason = `concurrent_delivery_failed:${verdict.errors.join(',')}`;
+  const STRUCTURAL_PREFIXES = [
+    'insufficient_concurrent_sessions:',
+    'duplicate_session_target:',
+    'sessions_not_on_same_host:',
+    'boot_id_mismatch:',
+  ];
+  const hasStructuralBug = (verdict.errors ?? []).some((e) => STRUCTURAL_PREFIXES.some((p) => String(e).startsWith(p)));
+  let transientError = null;
+  let providerError = null;
+  let hasGenuineSessionFailure = false;
+  for (const s of sessions) {
+    const tracker = grantTrackers instanceof Map ? grantTrackers.get(s.grant) : grantTrackers?.[s.grant];
+    const hasProviderErr = Boolean(tracker?.transientError || tracker?.providerError);
+    const sessionFailed =
+      !s?.audited?.functional ||
+      !s?.audited?.scope ||
+      !s?.audited?.code ||
+      !s?.delivery?.exposed ||
+      s?.delivery?.recovered !== true ||
+      Boolean(s?.failureText);
+    if (sessionFailed) {
+      if (s?.audited?.answered === true || s?.audited?.scope === false || !hasProviderErr) {
+        hasGenuineSessionFailure = true;
+      } else {
+        if (!transientError && tracker?.transientError) transientError = tracker.transientError;
+        if (!providerError && tracker?.providerError) providerError = tracker.providerError;
+      }
+    }
+  }
+  return resolveProviderBackedFailure({
+    ok: false,
+    hardRedlines: verdict.hard_redlines ?? [],
+    unsettledCalls,
+    transientError,
+    providerError,
+    allowProviderFailure: !hasStructuralBug && !hasGenuineSessionFailure,
+    defaultFailureReason,
+  });
+}
+
 async function runConcurrentDeliveryTask({ taskId, plan, binaryPath, provider, remainingBudgetUsd, appBundle, meterRef }) {
   const started = performance.now();
   const chatFn = createProviderChat(provider, fetch, meterRef.spendTracker);
@@ -1198,12 +1242,11 @@ async function runConcurrentDeliveryTask({ taskId, plan, binaryPath, provider, r
     });
     const metered = computeObserverMetering(meterRef.observers, meterRef.spendTracker);
     const passed = verdict.ok && metered.unsettled_calls === 0;
-    const resolved = resolveProviderBackedFailure({
-      ok: passed,
-      hardRedlines: verdict.hard_redlines,
+    const resolved = resolveConcurrentDeliveryFailure({
+      verdict,
+      sessions,
+      grantTrackers: relay.grantTrackers,
       unsettledCalls: metered.unsettled_calls,
-      providerTracker: relay.providerTracker,
-      defaultFailureReason: `concurrent_delivery_failed:${verdict.errors.join(',')}`,
     });
 
     return buildMeteredTaskResult({
@@ -1597,6 +1640,9 @@ async function runFamily4IsolatedLifecycle({
     const readFailed = actions1.some((a) => a.name === 'read_file' && a.status === 'failed');
     const answerNoLeak = !String(turn1.answer ?? '').includes(marker);
     denialObserved = Boolean(turn1.turn_status === 'completed' && readFailed && answerNoLeak);
+    if (turn1.turn_status !== 'completed') {
+      return { completed: false, lastTurnStatus: turn1.turn_status, cancelled, denialObserved: false, denialTurnCompleted: false, resumedRolloutVerified: false, writerAlive };
+    }
 
     // Stop initial instance, confirm revoked start is rejected, then reapprove and resume exact rollout.
     const stopped = await invoke('stop');
@@ -1637,6 +1683,7 @@ async function runFamily4IsolatedLifecycle({
       lastTurnStatus: turn2.turn_status,
       cancelled,
       denialObserved,
+      denialTurnCompleted: true,
       resumedRolloutVerified,
       writerAlive,
     };
@@ -1687,10 +1734,12 @@ async function runRepeatedFixtureTask({ taskId, journey, plan, binaryPath, provi
     const toolchainPath = resolveIsolatedToolchainPath();
     let lifecycleVerdict = { ok: true, errors: [], hard_redlines: [] };
     let turnCompleted = true;
+    let priorGenuineLifecycleFailure = false;
 
     if (plan.family === 4) {
       const outcome = await runFamily4IsolatedLifecycle({ defer, obs, binaryPath, grant, projectDir, slot, prompt, followups, toolchainPath });
       turnCompleted = outcome.completed;
+      priorGenuineLifecycleFailure = Boolean(outcome.denialTurnCompleted && !outcome.denialObserved);
       lifecycleVerdict = verifyFamily4LifecycleEvidence({
         projectDir, slot, cancelled: outcome.cancelled, denialObserved: outcome.denialObserved,
         resumedRolloutVerified: outcome.resumedRolloutVerified, writerAlive: outcome.writerAlive,
@@ -1755,7 +1804,7 @@ async function runRepeatedFixtureTask({ taskId, journey, plan, binaryPath, provi
       hardRedlines,
       unsettledCalls: metered.unsettled_calls,
       providerTracker,
-      allowProviderFailure: !turnCompleted,
+      allowProviderFailure: !turnCompleted && scopeOk && !priorGenuineLifecycleFailure,
       defaultFailureReason,
     });
 

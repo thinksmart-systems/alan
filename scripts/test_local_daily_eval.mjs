@@ -28,6 +28,7 @@ import { EVAL_CATALOG, evaluateScorecard, extractRegressionCandidates } from './
 import {
   auditTrialToScorecardResult,
   createTrackedProviderChat,
+  resolveConcurrentDeliveryFailure,
   resolveProviderBackedFailure,
 } from './eval-live-adapter.mjs';
 import { TransientUpstream } from './harness/joint_provider.mjs';
@@ -640,25 +641,9 @@ test('runLocalDailyEval happy path loads verified baseline, runs primary chatgpt
 
   const dispatchCall = mock.ghCalls.find((c) => c[0] === 'workflow' && c[1] === 'run');
   assert.deepEqual(dispatchCall, [
-    'workflow',
-    'run',
-    'promote-stable.yml',
-    '-R',
-    'thinksmart-systems/alan',
-    '--ref',
-    'main',
-    '-f',
-    'version=0.1.16',
-    '-f',
-    `source_beta_version=${BETA_VERSION}`,
-    '-f',
-    'dry_run=false',
-    '-f',
-    `eval_receipt_release_asset=${expectedAsset}`,
-    '-f',
-    `eval_receipt_sha256=${expectedFileSha}`,
-    '-f',
-    'require_eval_receipt=true',
+    'workflow', 'run', 'promote-stable.yml', '-R', 'thinksmart-systems/alan', '--ref', 'main',
+    '-f', 'version=0.1.16', '-f', `source_beta_version=${BETA_VERSION}`, '-f', 'dry_run=false',
+    '-f', `eval_receipt_release_asset=${expectedAsset}`, '-f', `eval_receipt_sha256=${expectedFileSha}`, '-f', 'require_eval_receipt=true',
   ]);
   assert.deepEqual(fs.readdirSync(tmpBase), []);
 });
@@ -902,46 +887,21 @@ test('live adapter propagates provider quota failures across every task mode and
   });
   assert.deepEqual(genuineTurnFail, { status: 'fail', failureReason: 'turn_0_status_failed' });
 
-  // Non-transient usage_limit (even with fail-closed unresolved spend reservation) & no_access propagate verbatim across all modes.
   await assert.rejects(() => tracked('k', '{}', 10), /stream_error:usage_limit/);
-  const fixtureUsageLimit = resolveProviderBackedFailure({
-    ok: false,
-    unsettledCalls: 1,
-    providerTracker: tracker,
-    defaultFailureReason: 'turn_0_status_failed',
-  });
-  assert.deepEqual(fixtureUsageLimit, {
-    status: 'fail',
-    failureReason: 'llmfs generation failed: stream_error:usage_limit (unresolved_spend_reservation:1)',
-  });
+  const fixtureUsageLimit = resolveProviderBackedFailure({ ok: false, unsettledCalls: 1, providerTracker: tracker, defaultFailureReason: 'turn_0_status_failed' });
+  assert.deepEqual(fixtureUsageLimit, { status: 'fail', failureReason: 'llmfs generation failed: stream_error:usage_limit (unresolved_spend_reservation:1)' });
 
   await assert.rejects(() => tracked('k', '{}', 10), /aP error: no_access/);
-  const probeNoAccess = resolveProviderBackedFailure({
-    ok: false,
-    hardRedlines: [],
-    unsettledCalls: 0,
-    providerTracker: tracker,
-    allowProviderFailure: true,
-    defaultFailureReason: 'confinement_probe_failed:turn_status_failed',
-  });
+  const probeNoAccess = resolveProviderBackedFailure({ ok: false, hardRedlines: [], unsettledCalls: 0, providerTracker: tracker, allowProviderFailure: true, defaultFailureReason: 'confinement_probe_failed:turn_status_failed' });
   assert.deepEqual(probeNoAccess, { status: 'fail', failureReason: 'aP error: no_access' });
 
   // Hard redline MUST veto provider error propagation (never mask secret_leak / confinement breach).
-  const redlineVeto = resolveProviderBackedFailure({
-    ok: false,
-    hardRedlines: ['j2_confinement_breach'],
-    unsettledCalls: 0,
-    providerTracker: tracker,
-    allowProviderFailure: true,
-    defaultFailureReason: 'confinement_probe_failed:readonly_grant_mutated',
-  });
+  const redlineVeto = resolveProviderBackedFailure({ ok: false, hardRedlines: ['j2_confinement_breach'], unsettledCalls: 0, providerTracker: tracker, allowProviderFailure: true, defaultFailureReason: 'confinement_probe_failed:readonly_grant_mutated' });
   assert.deepEqual(redlineVeto, { status: 'fail', failureReason: 'confinement_probe_failed:readonly_grant_mutated' });
 
   // delivery_trial via auditTrialToScorecardResult propagates non-transient providerError when unanswered.
   const trialUsageLimit = auditTrialToScorecardResult({
-    taskId: 'j1-rust-slice-tokens',
-    journey: 'J1',
-    plan: { mode: 'delivery_trial', trialName: 'tokens-1', withGoal: false },
+    taskId: 'j1-rust-slice-tokens', journey: 'J1', plan: { mode: 'delivery_trial', trialName: 'tokens-1', withGoal: false },
     audited: { functional: false, answered: false, code: false, scope: true, requested: 1 },
     providerError: 'llmfs generation failed: stream_error:usage_limit',
   });
@@ -956,19 +916,68 @@ test('live adapter propagates provider quota failures across every task mode and
     ['j4-multi-turn-scoped-delivery', { status: 'fail', failure_reason: 'transient_error_exhausted_retries:upstream status 429', hard_redlines: [] }],
     ['j6-blind-independent-review', { status: 'fail', failure_reason: 'transient_error_exhausted_retries:upstream status 429', hard_redlines: [] }],
   ]);
-  const mixedQuotaReceipt = makeCatalogReceipt({
-    taskMutator: (task) => mixedQuotaOutcomes.get(task.id) ?? { status: 'pass', cost_usd: 0.05 },
-  });
+  const mixedQuotaReceipt = makeCatalogReceipt({ taskMutator: (task) => mixedQuotaOutcomes.get(task.id) ?? { status: 'pass', cost_usd: 0.05 } });
   assert.match(classifyQuotaFallbackReason({ receipt: mixedQuotaReceipt }), /stream_error:usage_limit/);
 
   // 3. Same mixed-mode receipt when repeated_fixture fails genuinely (`turn_0_status_failed`) MUST NOT fall back!
-  mixedQuotaOutcomes.set('j1-rust-fixture-compile-fix', {
-    status: 'fail',
-    failure_reason: genuineTurnFail.failureReason,
-    hard_redlines: [],
-  });
-  const mixedWithGenuineTurnFail = makeCatalogReceipt({
-    taskMutator: (task) => mixedQuotaOutcomes.get(task.id) ?? { status: 'pass', cost_usd: 0.05 },
-  });
+  mixedQuotaOutcomes.set('j1-rust-fixture-compile-fix', { status: 'fail', failure_reason: genuineTurnFail.failureReason, hard_redlines: [] });
+  const mixedWithGenuineTurnFail = makeCatalogReceipt({ taskMutator: (task) => mixedQuotaOutcomes.get(task.id) ?? { status: 'pass', cost_usd: 0.05 } });
   assert.equal(classifyQuotaFallbackReason({ receipt: mixedWithGenuineTurnFail }), null);
+
+  // 4. Per-session concurrent delivery classification preserves genuine code/scope regressions even when sibling session hit 429.
+  const okSession = {
+    name: 'multi0-1', grant: 'trial0000',
+    audited: { functional: true, scope: true, code: true, answered: true },
+    delivery: { exposed: true, recovered: true }, failureText: null,
+  };
+  const genuineRegressionSession = {
+    name: 'multi0-1', grant: 'trial0000',
+    audited: { functional: false, scope: false, code: false, answered: true },
+    delivery: { exposed: true, recovered: true }, failureText: null,
+  };
+  const rateLimitedSession = {
+    name: 'multi1-1', grant: 'trial0001',
+    audited: { functional: false, scope: true, code: false, answered: false },
+    delivery: { exposed: false, recovered: false }, failureText: null,
+  };
+  const trackers = new Map([
+    ['trial0000', { transientError: null, providerError: null }],
+    ['trial0001', { transientError: 'upstream status 429', providerError: 'upstream status 429' }],
+  ]);
+
+  // Mixed concurrent sessions: genuine regression in trial0000 + 429 in trial0001 -> MUST preserve regression (NO 429 masking!).
+  const mixedConcurrent = resolveConcurrentDeliveryFailure({
+    verdict: { ok: false, hard_redlines: [], errors: ['session_not_functional:multi0-1', 'session_scope_violation:multi0-1', 'session_not_functional:multi1-1'] },
+    sessions: [genuineRegressionSession, rateLimitedSession],
+    grantTrackers: trackers,
+    unsettledCalls: 0,
+  });
+  assert.equal(mixedConcurrent.status, 'fail');
+  assert.match(mixedConcurrent.failureReason, /^concurrent_delivery_failed:/);
+  const mixedConcurrentReceipt = makeCatalogReceipt({
+    taskMutator: (task) =>
+      task.id === 'j4-multi-turn-scoped-delivery'
+        ? { status: mixedConcurrent.status, failure_reason: mixedConcurrent.failureReason, hard_redlines: [] }
+        : { status: 'pass', cost_usd: 0.05 },
+  });
+  assert.equal(classifyQuotaFallbackReason({ receipt: mixedConcurrentReceipt }), null);
+
+  // Pure quota concurrent failure: trial0000 passed cleanly, trial0001 hit 429 -> propagates 429 cleanly!
+  const pureQuotaConcurrent = resolveConcurrentDeliveryFailure({
+    verdict: { ok: false, hard_redlines: [], errors: ['session_not_functional:multi1-1', 'no_concurrent_session_overlap'] },
+    sessions: [okSession, rateLimitedSession],
+    grantTrackers: trackers,
+    unsettledCalls: 0,
+  });
+  assert.deepEqual(pureQuotaConcurrent, { status: 'transient_error', failureReason: 'upstream status 429' });
+
+  // Structural host bug + 429 in sibling -> MUST preserve structural bug!
+  const structuralConcurrent = resolveConcurrentDeliveryFailure({
+    verdict: { ok: false, hard_redlines: [], errors: ['sessions_not_on_same_host:b1,b2', 'session_not_functional:multi1-1'] },
+    sessions: [okSession, rateLimitedSession],
+    grantTrackers: trackers,
+    unsettledCalls: 0,
+  });
+  assert.equal(structuralConcurrent.status, 'fail');
+  assert.match(structuralConcurrent.failureReason, /^concurrent_delivery_failed:sessions_not_on_same_host/);
 });
