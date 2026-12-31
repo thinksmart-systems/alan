@@ -205,24 +205,21 @@ impl SmithayCompState {
     {
         let source = event.source();
         let mut frame = AxisFrame::new(event.time_msec()).source(source);
-        if let Some(h) = event.amount(Axis::Horizontal) {
-            frame = frame.value(Axis::Horizontal, h);
-            if source == AxisSource::Finger && h == 0.0 {
-                frame = frame.stop(Axis::Horizontal);
+        for axis in [Axis::Horizontal, Axis::Vertical] {
+            let v120 = event.amount_v120(axis);
+            let value = event
+                .amount(axis)
+                .or_else(|| v120.map(|steps| steps * 15.0 / 120.0));
+            if let Some(amount) = value {
+                frame = frame.value(axis, amount);
+                if source == AxisSource::Finger && amount == 0.0 {
+                    frame = frame.stop(axis);
+                }
             }
-        }
-        if let Some(v) = event.amount(Axis::Vertical) {
-            frame = frame.value(Axis::Vertical, v);
-            if source == AxisSource::Finger && v == 0.0 {
-                frame = frame.stop(Axis::Vertical);
-            }
-        }
-        if source == AxisSource::Wheel {
-            if let Some(h) = event.amount_v120(Axis::Horizontal) {
-                frame = frame.v120(Axis::Horizontal, h as i32);
-            }
-            if let Some(v) = event.amount_v120(Axis::Vertical) {
-                frame = frame.v120(Axis::Vertical, v as i32);
+            if source == AxisSource::Wheel
+                && let Some(steps) = v120
+            {
+                frame = frame.v120(axis, steps as i32);
             }
         }
         self.handle_pointer_axis(frame);
