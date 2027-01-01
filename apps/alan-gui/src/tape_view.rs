@@ -184,7 +184,7 @@ fn edit_command(store: Store, scope: &str, index: usize) -> Result<(), &'static 
 pub(crate) fn history_button(store: Store) -> View {
     button_sized("Browse history ↗", Tone::Quiet, BtnSize::Xs, move || {
         if let Some(i) = store.visible_agent() {
-            store.inspect_tape(i.key(), &i.snap.agent);
+            store.open_record(i.key(), &i.snap.agent, true);
         } else {
             store.toast.set(Some((
                 "Select a live Agent to browse history.".into(),
@@ -194,7 +194,38 @@ pub(crate) fn history_button(store: Store) -> View {
     })
 }
 
+// A side reader contributes evidence only. Route navigation through the
+// desktop that owns the tiles, never through its currently focused Agent.
+#[derive(Clone, Copy)]
+struct Source {
+    reader: Store,
+    host: Store,
+}
+
+impl Source {
+    fn current(self) -> Option<crate::state::Instance> {
+        if self.reader.desktop.reading_tile.is_none() {
+            return self.reader.visible_agent();
+        }
+        self.reader.focused().filter(|i| {
+            i.link == crate::state::Link::Live
+                && i.snap.child_issue.is_none()
+                && crate::activity::fresh(i.snap.observed)
+                && self.host.live_agent(i.key(), &i.snap.agent).is_some()
+        })
+    }
+}
+
 pub fn render(store: Store) -> View {
+    render_in(store, store)
+}
+
+pub(crate) fn render_in(store: Store, host: Store) -> View {
+    let source = Source {
+        reader: store,
+        host,
+    };
+    let readonly = store.desktop.reading_tile.is_some();
     let filter_parts = store
         .desktop
         .reading_tile
@@ -289,13 +320,16 @@ pub fn render(store: Store) -> View {
 
     let wide = signal(false);
     let work_open = signal(false);
-    let controls = row()
-        .gap(px(10.0))
-        .flex_wrap().child(history_button(store))
-        .child(filter_bar)
-        .child(handoffs::toggle(store,work_open))
-        .child(view().flex_1())
-        .child(when(move || can_undo.get(), {
+    let mut controls = row().gap(px(10.)).flex_wrap();
+    if !readonly {
+        controls = controls.child(history_button(store));
+    }
+    controls = controls.child(filter_bar);
+    if !readonly {
+        controls = controls.child(handoffs::toggle(store, work_open));
+    }
+    let controls = controls.child(view().flex_1())
+        .child(when(move || !readonly && can_undo.get(), {
             let id_undo = rollback_confirm_id.clone();
             move || {
                 let rb = rollback_parts.clone();
@@ -588,7 +622,7 @@ pub fn render(store: Store) -> View {
                         content_hash,
                         move |item, _| {
                             let (scope, steps, compact) = item.get();
-                            flow::render(store, &scope, steps, compact)
+                            flow::render(source, &scope, steps, compact)
                         },
                     ))
                     .child(divider_h())
@@ -599,7 +633,7 @@ pub fn render(store: Store) -> View {
             content_hash,
             move |item, _| {
                 let (scope, cp_turns, frame, linked) = item.get();
-                let actions = flow::render(store, &scope, linked, true);
+                let actions = flow::render(source, &scope, linked, true);
                 column()
                     .gap(px(0.0))
                     .child(frame_row(
@@ -730,7 +764,10 @@ fn frame_row(
             expanded.update(|cur| {
                 *cur = if *cur == Some(idx) { None } else { Some(idx) };
             });
-            if is_checkpoint && let Some(turns) = cp_turns {
+            if is_checkpoint
+                && store.desktop.reading_tile.is_none()
+                && let Some(turns) = cp_turns
+            {
                 selected_checkpoint.update(|cur| {
                     *cur = if cur.is_some_and(|p| p.frame_index == idx) {
                         None
@@ -762,7 +799,7 @@ fn frame_row(
             .truncate(),
         );
 
-    if is_checkpoint {
+    if is_checkpoint && store.desktop.reading_tile.is_none() {
         if let Some(turns) = cp_turns {
             head = head
                 .child(

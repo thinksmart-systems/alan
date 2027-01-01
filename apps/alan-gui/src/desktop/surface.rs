@@ -121,10 +121,26 @@ pub(super) fn topic(store: Store, t: &Target) -> String {
     match t {
         Target::Agent(k, p) => super::feeds::input_title(&agent_messages(store, t))
             .or_else(|| store.agent_project_label(k, p))
-            .unwrap_or_else(|| "Alan Agent".into()),
+            .unwrap_or_else(|| {
+                if instance(store, k).is_some_and(|i| i.snap.root_known && i.snap.root_agent == *p)
+                {
+                    "Root Agent".into()
+                } else {
+                    "Alan Agent".into()
+                }
+            }),
         Target::Namespace(_) => "Files".into(),
         Target::Diff(_) => "Diff".into(),
-        Target::Record(_, p) => format!("Tape · {p}"),
+        Target::Record(boot, p) => {
+            let name = instance(store, boot).and_then(|i| {
+                if i.snap.root_known && p == &i.snap.root_agent {
+                    Some("Root".to_owned())
+                } else {
+                    store.peer_label(&i, p)
+                }
+            });
+            name.map_or_else(|| format!("Tape · {p}"), |n| format!("Tape · {n}"))
+        }
         Target::Project(_) => "Project".into(),
         Target::Blank(_) => "Draft".into(),
         Target::RestoringSlot(_) => "Session recovery".into(),
@@ -381,12 +397,19 @@ fn tag(store: Store, id: Id) -> View {
             stage_tabs = stage_tabs.agent_presence_target(ids::STAGE_TAB);
             for (label, tab) in [
                 ("Chat", StageTab::Conversation),
-                ("Tape", StageTab::Tape),
+                ("Tape ↗", StageTab::Tape),
                 ("Context", StageTab::Context),
                 ("Usage", StageTab::Usage),
             ] {
                 let selected = move || super::presentation::stage(store, &target(store, id)) == tab;
                 stage_tabs = stage_tabs.child(tag_tab(label, selected, move || {
+                    if tab == StageTab::Tape
+                        && let Target::Agent(key, path) = target(store, id)
+                    {
+                        store.activate(id);
+                        store.inspect_tape(&key, &path);
+                        return;
+                    }
                     store.activate_tab(id, tab);
                     if tab == StageTab::Context
                         && let Some(p) = store.focused_project()
@@ -415,6 +438,9 @@ fn tag(store: Store, id: Id) -> View {
             }
         }
         bar = bar.child(stage_tabs);
+    }
+    if matches!(initial, Target::Record(..)) {
+        bar = bar.child(super::records::controls(store, id));
     }
     let leading = bar;
     let chrome = crate::platform_chrome::PlatformChrome::current();

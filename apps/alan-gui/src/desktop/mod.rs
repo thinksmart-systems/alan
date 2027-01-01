@@ -881,7 +881,7 @@ impl Store {
         }
     }
     // Receipts, Quick Open and Namespace pages can outlive the observed Process.
-    pub(super) fn live_agent(&self, key: &str, path: &str) -> Option<String> {
+    pub(crate) fn live_agent(&self, key: &str, path: &str) -> Option<String> {
         self.instances.with(|list| {
             let i = list
                 .iter()

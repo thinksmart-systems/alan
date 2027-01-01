@@ -23,7 +23,7 @@ pub(super) fn stage(store: Store, target: &Target) -> StageTab {
     }
 }
 
-fn observed(
+pub(super) fn observed(
     store: Store,
     target: &Target,
     snap: Option<std::sync::Arc<Snapshot>>,

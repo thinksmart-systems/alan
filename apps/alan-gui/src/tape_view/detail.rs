@@ -85,7 +85,9 @@ pub(super) fn render(store: Store, scope: String, frame: TapeFrame, split: bool)
                 .unwrap_or_default();
             format!("Through #{idx} · {later} later records")
         }));
-    if matches!(frame.kind, TapeKind::Input | TapeKind::Output) {
+    if store.desktop.reading_tile.is_none()
+        && matches!(frame.kind, TapeKind::Input | TapeKind::Output)
+    {
         let target = scope.clone();
         detail = detail.child(button_sized(
             "Show in Chat ↗",
@@ -109,7 +111,7 @@ pub(super) fn render(store: Store, scope: String, frame: TapeFrame, split: bool)
             }
         }
     }
-    if frame.is_command {
+    if frame.is_command && store.desktop.reading_tile.is_none() {
         detail = detail.child(button_sized(
             "Edit in Composer",
             Tone::Quiet,

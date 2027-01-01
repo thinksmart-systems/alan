@@ -11,25 +11,25 @@ pub(super) fn partition(
         .partition(|r| r.input_number.is_some_and(|n| inputs.contains(&n)))
 }
 
-pub(super) fn receipt(store: Store, scope: String, a: ActionReceipt) -> View {
+pub(super) fn receipt(store: Source, scope: String, a: ActionReceipt) -> View {
     let link = |label: &'static str, file: &'static str| {
         let scope = scope.clone();
         let id = a.id.clone();
         let run = a.child_run.clone();
         button_sized(label, Tone::Quiet, BtnSize::Xs, move || {
-            if let Some(i) = store.visible_agent().filter(|i| {
+            if let Some(i) = store.current().filter(|i| {
                 tape_scope(i) == scope
                     && i.snap
                         .actions
                         .iter()
                         .any(|r| r.id == id && r.child_run == run)
             }) {
-                store.browse(
+                store.host.browse(
                     i.key().to_owned(),
                     format!("{}/actions/{id}/{file}", i.snap.agent),
                 );
             } else {
-                store.toast.set(Some((
+                store.host.toast.set(Some((
                     "Action source changed. Select it again.".into(),
                     false,
                 )));
