@@ -1,6 +1,25 @@
 use super::*;
 
 impl HostCommandPlane {
+    pub(super) async fn call(&self, request: LocalRequest) -> Result<LocalResponse> {
+        let status = self.paths.read_status()?;
+        ensure!(
+            status.readiness == HostReadiness::Ready,
+            "Alan OS Host is not ready"
+        );
+        let mut stream = UnixStream::connect(&self.paths.socket).await?;
+        write_local_request(&mut stream, &request).await?;
+        let response = read_local_response(&mut stream).await?;
+        ensure!(
+            response.boot_id == status.boot_id,
+            "Host command response belongs to another boot"
+        );
+        if let Some(error) = response.error.as_deref() {
+            anyhow::bail!("{error}");
+        }
+        Ok(response)
+    }
+
     /// Ask the running Alan OS Host to reload Connection metadata and rebuild callables/catalogs.
     pub async fn reload_connections(&self) -> Result<()> {
         self.call(LocalRequest::ReloadConnections).await?;

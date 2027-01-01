@@ -14,23 +14,90 @@ const LIVE_OUTPUT_FLUSH_INTERVAL: Duration = Duration::from_millis(80);
 /// Callback invoked incrementally while a command runs with `(stdout_tail, stderr_tail, truncated)`.
 pub type OutputProgressCallback = Arc<dyn Fn(&str, &str, bool) + Send + Sync>;
 
-#[cfg(unix)]
-struct ProcessGroup(u32);
+/// One Host export's command lifetime. Sandbox copies retain the same revocation
+/// signal. Only a spawned command holds a receiver, until its group is stopped.
+#[derive(Debug, Clone)]
+pub struct HostCommandLease(tokio::sync::watch::Sender<CommandState>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommandState {
+    Active,
+    Revoked,
+    ShutdownUnconfirmed,
+}
+
+impl Default for HostCommandLease {
+    fn default() -> Self {
+        Self(tokio::sync::watch::channel(CommandState::Active).0)
+    }
+}
+
+impl HostCommandLease {
+    /// Close admission and notify every command holding this export.
+    pub fn revoke(&self) {
+        self.0.send_modify(|state| {
+            if *state == CommandState::Active {
+                *state = CommandState::Revoked;
+            }
+        });
+    }
+
+    /// Wait until all command groups have released this grant.
+    pub async fn drained(&self) -> Result<()> {
+        self.0.closed().await;
+        anyhow::ensure!(
+            *self.0.borrow() != CommandState::ShutdownUnconfirmed,
+            "native command shutdown unconfirmed"
+        );
+        Ok(())
+    }
+
+    pub(super) fn is_revoked(&self) -> bool {
+        *self.0.borrow() != CommandState::Active
+    }
+
+    pub(super) fn same_export(&self, other: &Self) -> bool {
+        self.0.same_channel(&other.0)
+    }
+}
 
 #[cfg(unix)]
-impl Drop for ProcessGroup {
+struct ProcessGroup<'a> {
+    pid: Option<u32>,
+    leases: &'a [HostCommandLease],
+}
+
+#[cfg(unix)]
+impl ProcessGroup<'_> {
     #[allow(
         unsafe_code,
         reason = "POSIX libc::kill(SIGKILL) on child-owned process group"
     )]
-    fn drop(&mut self) {
-        // The command owns this fresh process group; cancellation must also stop
-        // descendants that inherited its IO or could still write project files.
-        // SAFETY: kill takes integer IDs only; the negative PID selects our child group.
-        let result = unsafe { libc::kill(-(self.0 as i32), libc::SIGKILL) };
+    fn stop(&mut self) {
+        let Some(pid) = self.pid.take() else { return };
+        // SAFETY: the negative PID selects only this child's fresh process group.
+        let result = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
         if result != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
-            tracing::warn!(pid = self.0, error = %std::io::Error::last_os_error(), "failed to stop native command group");
+            tracing::warn!(pid, error = %std::io::Error::last_os_error(), "failed to stop native command group");
+            // Preserve the failed acknowledgement across retries, without
+            // changing any unrelated, still active authority.
+            for lease in self.leases {
+                lease.0.send_if_modified(|state| {
+                    if *state != CommandState::Revoked {
+                        return false;
+                    }
+                    *state = CommandState::ShutdownUnconfirmed;
+                    true
+                });
+            }
         }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroup<'_> {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -40,23 +107,7 @@ pub(in crate::tools) async fn output(
     command: Command,
     timeout: Option<Duration>,
 ) -> Result<Output> {
-    output_with_progress(command, timeout, None, None).await
-}
-
-/// Capture caller-provided pipe readers when the child must inherit named pipes.
-#[cfg_attr(
-    not(target_os = "linux"),
-    allow(
-        dead_code,
-        reason = "Named-pipe capture is used by Linux reified execution and tests"
-    )
-)]
-pub(in crate::tools) async fn output_with_capture(
-    command: Command,
-    timeout: Option<Duration>,
-    capture: Option<(std::fs::File, std::fs::File)>,
-) -> Result<Output> {
-    output_with_progress(command, timeout, capture, None).await
+    output_with_progress(command, timeout, None, None, &[]).await
 }
 
 /// Execute a command, optionally streaming incremental stdout/stderr tail snapshots.
@@ -65,6 +116,7 @@ pub(in crate::tools) async fn output_with_progress(
     timeout: Option<Duration>,
     capture: Option<(std::fs::File, std::fs::File)>,
     progress: Option<OutputProgressCallback>,
+    leases: &[HostCommandLease],
 ) -> Result<Output> {
     // Nested shells must not re-import functions or startup hooks after the outer
     // shell has been checked. Keep ordinary Host environment/PATH values intact.
@@ -84,13 +136,24 @@ pub(in crate::tools) async fn output_with_progress(
     command.kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
-    let mut child = command.spawn().context("Failed to execute command")?;
+    let mut tickets: Vec<_> = leases.iter().map(|lease| lease.0.subscribe()).collect();
+    let mut child = {
+        // A short read lock makes spawn and revocation mutually exclusive.
+        // Never hold a watch borrow across an await.
+        let admission: Vec<_> = tickets.iter().map(|ticket| ticket.borrow()).collect();
+        anyhow::ensure!(
+            admission
+                .iter()
+                .all(|state| **state == CommandState::Active),
+            "Host Mount grant was revoked"
+        );
+        command.spawn().context("Failed to execute command")?
+    };
     #[cfg(unix)]
-    let _group = ProcessGroup(
-        child
-            .id()
-            .ok_or_else(|| anyhow::anyhow!("spawned child missing PID"))?,
-    );
+    let mut group = ProcessGroup {
+        pid: Some(child.id().context("spawned child missing PID")?),
+        leases,
+    };
     if let Some((stdout, stderr)) = capture {
         child.stdout = Some(tokio::process::ChildStdout::from_std(
             std::os::fd::OwnedFd::from(stdout).into(),
@@ -110,11 +173,30 @@ pub(in crate::tools) async fn output_with_progress(
                 .context("read command output")
         }
     };
-    match timeout {
-        Some(limit) => tokio::time::timeout(limit, wait)
-            .await
-            .with_context(|| format!("Command execution timed out after {}s", limit.as_secs()))?,
-        None => wait.await,
+    let execution = async {
+        match timeout {
+            Some(limit) => tokio::time::timeout(limit, wait).await.with_context(|| {
+                format!("Command execution timed out after {}s", limit.as_secs())
+            })?,
+            None => wait.await,
+        }
+    };
+    if tickets.is_empty() {
+        return execution.await;
+    }
+    tokio::pin!(execution);
+    let revoked =
+        futures::future::select_all(tickets.iter_mut().map(|ticket| Box::pin(ticket.changed())));
+    tokio::select! {
+        biased;
+        _ = revoked => {
+            #[cfg(unix)]
+            group.stop();
+            // Hold the tickets until the child and inherited pipes have closed.
+            let _ = execution.await;
+            anyhow::bail!("Host Mount grant was revoked during command execution")
+        }
+        result = &mut execution => result,
     }
 }
 
@@ -209,31 +291,55 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn dropped_execution_kills_shell_and_descendant() {
+        check_group_shutdown(None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn revocation_ends_the_owned_group_and_denies_a_late_spawn() {
+        let lease = HostCommandLease::default();
+        check_group_shutdown(Some(lease.clone())).await.unwrap();
+        let stale = Command::new("true");
+        let error = output_with_progress(stale, None, None, None, &[lease])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("revoked"));
+    }
+
     #[allow(
         unsafe_code,
         reason = "POSIX libc::kill(-pid, 0) probes test-owned process group"
     )]
-    async fn dropped_execution_kills_shell_and_descendant() {
-        let dir = tempfile::tempdir().unwrap();
+    async fn check_group_shutdown(lease: Option<HostCommandLease>) -> Result<()> {
+        let dir = tempfile::tempdir()?;
         let mut command = Command::new("sh");
         command
             .current_dir(dir.path())
             .args(["-c", "echo $$ > shell; sleep 30 & echo $! > child; wait"]);
-        let task = tokio::spawn(output(command, None));
+        let leases = lease.clone();
+        let task = tokio::spawn(async move {
+            match leases {
+                Some(lease) => output_with_progress(command, None, None, None, &[lease]).await,
+                None => output(command, None).await,
+            }
+        });
         tokio::time::timeout(Duration::from_secs(5), async {
             while !dir.path().join("child").exists() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
-        .await
-        .unwrap();
-        let pid = std::fs::read_to_string(dir.path().join("shell"))
-            .unwrap()
+        .await?;
+        let pid = std::fs::read_to_string(dir.path().join("shell"))?
             .trim()
-            .parse::<i32>()
-            .unwrap();
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
+            .parse::<i32>()?;
+        if let Some(lease) = lease {
+            lease.revoke();
+            tokio::time::timeout(Duration::from_secs(5), lease.drained()).await??;
+            assert!(task.await?.unwrap_err().to_string().contains("revoked"));
+        } else {
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        }
         tokio::time::timeout(Duration::from_secs(5), async {
             // SAFETY: signal zero probes the test-owned group without changing it.
             while unsafe { libc::kill(-pid, 0) } == 0 {
@@ -241,7 +347,8 @@ mod tests {
             }
         })
         .await
-        .expect("native command process group survived cancellation");
+        .context("native command process group survived cancellation")?;
+        Ok(())
     }
 
     #[tokio::test]
@@ -261,9 +368,10 @@ mod tests {
             ])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        let output = output_with_progress(command, Some(Duration::from_secs(5)), None, Some(cb))
-            .await
-            .unwrap();
+        let output =
+            output_with_progress(command, Some(Duration::from_secs(5)), None, Some(cb), &[])
+                .await
+                .unwrap();
         assert!(output.status.success());
         assert_eq!(String::from_utf8_lossy(&output.stdout), "first\nsecond\n");
         assert_eq!(String::from_utf8_lossy(&output.stderr), "err\n");

@@ -235,6 +235,7 @@ impl Tool for GrepTool {
                         )
                         .await?;
                     }
+                    sandbox.require_live_mounts()?;
                 }
                 Err(host_err) => {
                     let Some(ns_resolved) = ns_target else {
@@ -600,6 +601,7 @@ impl Tool for GlobTool {
                         ctx.record_observed_read_path(matched);
                     }
 
+                    sandbox.require_live_mounts()?;
                     Ok(json!({
                         "matches": matches,
                         "total": matches.len(),
@@ -863,6 +865,7 @@ impl Tool for ListDirTool {
                 }
             });
 
+            sandbox.require_live_mounts()?;
             Ok(json!({
                 "path": visible_path,
                 "entries": items,

@@ -854,12 +854,28 @@ async fn user_revocation_parent_revocation_and_workstream_exit_immediately_inval
     )
     .await
     .unwrap();
-    assert!(host_mount.grant_record(&lease_c).unwrap().active);
+    let active = host_mount.grant_record(&lease_c).unwrap();
+    assert!(active.active);
+    let adapter = host_mount
+        .reconcile(
+            ws_a.pid,
+            ToolExecutionBinding::awaiting_host_projection(
+                PathBuf::from(&active.namespace_path),
+                scratch_a.path().to_owned(),
+            ),
+        )
+        .unwrap()
+        .adapter()
+        .unwrap();
+    let sandbox = adapter.shell_sandbox().unwrap();
+    let file = adapter.cwd().unwrap().join("index.js");
+    assert!(!sandbox.read(&file).await.unwrap().is_empty());
     command_plane
         .revoke_host_mount(WORKSTATION_GRANT_ID)
         .await
         .unwrap();
     assert!(!host_mount.grant_record(&lease_c).unwrap().active);
+    assert!(sandbox.read(&file).await.is_err());
 
     command_plane.close_session(ws_a.pid).await.unwrap();
     shutdown.cancel();

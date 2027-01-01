@@ -27,7 +27,7 @@ async fn linux_runner_reports_non_linux_unavailable_without_ambient_execution() 
 
     let error = runner.run(&plan).unwrap_err();
     assert_eq!(
-        runner.run_cancellable(&plan, None).await.unwrap_err(),
+        runner.run_cancellable(&plan, None, &[]).await.unwrap_err(),
         error
     );
 
@@ -757,7 +757,7 @@ async fn linux_runner_cancellation_stops_user_command_after_setup() {
     )
     .unwrap();
     let output = runner
-        .run_cancellable(&capture, Some(Duration::from_secs(5)))
+        .run_cancellable(&capture, Some(Duration::from_secs(5)), &[])
         .await
         .unwrap();
     assert_eq!(output.stdout, "beforeaftertail");
@@ -772,7 +772,7 @@ async fn linux_runner_cancellation_stops_user_command_after_setup() {
     let mut large = capture.clone();
     *large.argv.last_mut().unwrap() = "printf '%0200000d' 0 > /dev/stdout".into();
     let output = runner
-        .run_cancellable(&large, Some(Duration::from_secs(5)))
+        .run_cancellable(&large, Some(Duration::from_secs(5)), &[])
         .await
         .unwrap();
     assert_eq!(output.stdout, "0".repeat(200_000));
@@ -783,7 +783,7 @@ async fn linux_runner_cancellation_stops_user_command_after_setup() {
              "printf cache > \"$CARGO_HOME/marker\"; printf started > /mnt/source/started; (sleep 1; printf leaked > \"$CARGO_HOME/later\"; printf leaked > /mnt/source/leaked) & wait".into()],
         NetworkPosture::Deny,
     ).unwrap();
-    let execution = tokio::spawn(async move { runner.run_cancellable(&plan, None).await });
+    let execution = tokio::spawn(async move { runner.run_cancellable(&plan, None, &[]).await });
     tokio::time::timeout(Duration::from_secs(5), async {
         while !mount.path().join("started").exists() {
             assert!(

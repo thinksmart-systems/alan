@@ -90,13 +90,15 @@ impl LinuxReifiedNamespaceRunner {
         &self,
         plan: &ReifiedNamespacePlan,
         timeout: Option<Duration>,
+        leases: &[super::HostCommandLease],
     ) -> Result<ExecResult, ReifiedNamespaceRunError> {
         #[cfg(target_os = "linux")]
         {
-            self.run_async_inner(plan, timeout).await
+            self.run_async_inner(plan, timeout, leases).await
         }
         #[cfg(not(target_os = "linux"))]
         {
+            let _ = leases;
             self.run_inner(plan, timeout)
         }
     }

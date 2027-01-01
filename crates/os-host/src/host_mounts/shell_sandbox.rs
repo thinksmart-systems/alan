@@ -141,6 +141,7 @@ pub(super) fn validate_package_script_projections(
             .any(|existing: &NativeToolMount| existing.host_path == canonical)
         {
             validated.push(NativeToolMount {
+                commands: Default::default(),
                 namespace_path: ns.clone(),
                 host_path: canonical,
                 access: HostMountAccess::ReadOnly,
@@ -222,28 +223,20 @@ pub(super) fn build_shell_sandbox_for_mount(
     extra_read_denylist: &[PathBuf],
     selected: &NativeToolMount,
 ) -> Sandbox {
-    let sandbox_mounts = sandbox_host_mounts(mounts);
     // Keep the cwd grant first for command/runtime inspection. Omit the broad
     // `workstation_read_root` (`$HOME` / `/mnt/workstation`) from sibling
     // shell mounts when `selected` is a narrower project mount; Personal Root
     // still reads `/mnt/workstation` through `HostDirFs` without expanding
     // every project `bash` sandbox to `$HOME`.
-    let mut shell_mounts: Vec<_> = sandbox_mounts
-        .iter()
-        .filter(|mount| mount.namespace_path == selected.namespace_path)
+    let projected: Vec<_> = std::iter::once(selected)
+        .chain(mounts.iter().filter(|mount| {
+            mount.access == HostMountAccess::ReadOnly
+                && mount.namespace_path != selected.namespace_path
+                && !mount.workstation_read_root
+        }))
         .cloned()
         .collect();
-    shell_mounts.extend(
-        mounts
-            .iter()
-            .zip(sandbox_mounts.iter())
-            .filter(|(native, mount)| {
-                mount.access == ReifiedMountAccess::ReadOnly
-                    && mount.namespace_path != selected.namespace_path
-                    && !native.workstation_read_root
-            })
-            .map(|(_, mount)| mount.clone()),
-    );
+    let mut shell_mounts = sandbox_host_mounts(&projected);
     let mut package_script_roots = Vec::with_capacity(package_scripts.len());
     for script_mount in package_scripts {
         if !shell_mounts
@@ -279,6 +272,7 @@ pub(super) fn build_shell_sandbox_for_mount(
     append_extra_read_denylist(&mut spec, mounts);
     append_extra_denylist_paths(&mut spec, extra_read_denylist);
     Sandbox::from_spec(spec)
+        .with_command_leases(projected.iter().map(|mount| mount.commands.clone()))
         .with_excluded_host_roots(excluded_roots)
         .with_package_script_roots(package_script_roots)
         .with_staged_workspace_roots(staged_workspace_roots)
@@ -319,8 +313,9 @@ pub(super) fn build_adapter_sandboxes(
         .filter(|mount| mount.staged_workspace)
         .map(|mount| mount.host_path.clone())
         .collect::<Vec<_>>();
-    let sandbox =
-        Sandbox::from_spec(sandbox_spec).with_staged_workspace_roots(staged_workspace_roots);
+    let sandbox = Sandbox::from_spec(sandbox_spec)
+        .with_command_leases(mounts.iter().map(|mount| mount.commands.clone()))
+        .with_staged_workspace_roots(staged_workspace_roots);
     if let Some(path) = cwd.as_deref() {
         check_cwd_policy(&sandbox, path)?;
     }

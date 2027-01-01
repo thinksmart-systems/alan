@@ -230,6 +230,7 @@ pub(super) fn native_export_with_denylist(
         Vec::new()
     };
     Ok(Arc::new(NativeHostMountExport {
+        commands: Default::default(),
         tree,
         host_path,
         maximum_access: access,

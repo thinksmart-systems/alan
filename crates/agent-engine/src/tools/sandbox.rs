@@ -24,7 +24,7 @@ mod sandbox_spec;
 pub(in crate::tools) mod secret_rules;
 mod shell_syntax;
 
-pub use command_process::OutputProgressCallback;
+pub use command_process::{HostCommandLease, OutputProgressCallback};
 #[cfg(any(target_os = "linux", all(test, unix)))]
 pub(in crate::tools) use command_wrappers::command_and_args;
 pub use path_safety::PROTECTED_SUBPATHS;
@@ -70,6 +70,7 @@ pub struct ExecResult {
 /// Simple host_mount-only sandbox
 #[derive(Debug, Clone)]
 pub struct Sandbox {
+    command_leases: Vec<HostCommandLease>,
     spec: SandboxSpec,
     excluded_host_roots: Vec<PathBuf>,
     /// Read-only native `scripts/` directories belonging to active packages on this Process.
@@ -97,6 +98,7 @@ impl Sandbox {
         );
         Self {
             spec,
+            command_leases: Vec::new(),
             excluded_host_roots: Vec::new(),
             package_script_roots: Vec::new(),
             staged_workspace_roots: Vec::new(),
@@ -128,12 +130,39 @@ impl Sandbox {
         );
         Self {
             spec,
+            command_leases: Vec::new(),
             excluded_host_roots: Vec::new(),
             package_script_roots: Vec::new(),
             staged_workspace_roots: Vec::new(),
             backend_override: Some(backend),
             trust_posture: crate::policy::TrustPosture::Governed,
         }
+    }
+
+    /// Attach the lifetimes of only the Host exports projected to the command.
+    pub fn with_command_leases(
+        mut self,
+        leases: impl IntoIterator<Item = HostCommandLease>,
+    ) -> Self {
+        for lease in leases {
+            if !self
+                .command_leases
+                .iter()
+                .any(|old| old.same_export(&lease))
+            {
+                self.command_leases.push(lease);
+            }
+        }
+        self
+    }
+
+    /// Verify that the projected grants still cover the pending result.
+    pub fn require_live_mounts(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.command_leases.iter().any(HostCommandLease::is_revoked),
+            "Host Mount grant was revoked"
+        );
+        Ok(())
     }
 
     /// Return the underlying projected confinement spec.
@@ -364,6 +393,7 @@ impl Sandbox {
     }
 
     fn authorize_file_read(&self, path: &Path) -> Result<()> {
+        self.require_live_mounts()?;
         if !self.is_readable(path) {
             return Err(anyhow!(
                 "Path outside host_mount roots: {} (allowed roots: {})",
@@ -384,15 +414,18 @@ impl Sandbox {
         let file = tokio::fs::File::open(path)
             .await
             .map_err(|e| anyhow!("Failed to read file: {}", e))?;
+        self.require_live_mounts()?;
         Ok(tokio::io::BufReader::with_capacity(64 * 1024, file))
     }
 
     /// Read a file within the host_mount
     pub async fn read(&self, path: &Path) -> Result<Vec<u8>> {
         self.authorize_file_read(path)?;
-        tokio::fs::read(path)
+        let bytes = tokio::fs::read(path)
             .await
-            .map_err(|e| anyhow!("Failed to read file: {}", e))
+            .map_err(|e| anyhow!("Failed to read file: {}", e))?;
+        self.require_live_mounts()?;
+        Ok(bytes)
     }
 
     /// Read file as string
@@ -402,6 +435,7 @@ impl Sandbox {
     }
 
     fn authorize_file_write(&self, path: &Path) -> Result<()> {
+        self.require_live_mounts()?;
         if !self.is_writable(path) {
             return Err(anyhow!(
                 "Path outside host_mount roots: {} (allowed roots: {})",
@@ -437,6 +471,7 @@ impl Sandbox {
         file.try_lock_shared()
             .map_err(|err| anyhow!("Write conflict: {err}"))?;
         let mut file = tokio::fs::File::from_std(file);
+        self.require_live_mounts()?;
         file.set_len(0).await?;
         file.write_all(content).await?;
         file.flush().await?;
@@ -482,6 +517,7 @@ impl Sandbox {
         capability: Option<alan_agent_protocol::ToolCapability>,
         progress: Option<command_process::OutputProgressCallback>,
     ) -> Result<ExecResult> {
+        self.require_live_mounts()?;
         if self.trust_posture.is_unsandboxed_host_account() {
             let mut command = tokio::process::Command::new("/bin/sh");
             command.arg("-p").arg("-c").arg(cmd);
@@ -491,8 +527,14 @@ impl Sandbox {
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
-            let output =
-                command_process::output_with_progress(command, timeout, None, progress).await?;
+            let output = command_process::output_with_progress(
+                command,
+                timeout,
+                None,
+                progress,
+                &self.command_leases,
+            )
+            .await?;
             return Ok(ExecResult {
                 isolation: alan_agent_protocol::CommandIsolation {
                     required: None,
@@ -585,8 +627,14 @@ impl Sandbox {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        let output =
-            command_process::output_with_progress(command, timeout, None, progress).await?;
+        let output = command_process::output_with_progress(
+            command,
+            timeout,
+            None,
+            progress,
+            &self.command_leases,
+        )
+        .await?;
 
         Ok(ExecResult {
             isolation: alan_agent_protocol::CommandIsolation {
@@ -662,7 +710,7 @@ impl Sandbox {
             super::sandbox_backend::detect_projection_backend(),
         );
         runner
-            .run_cancellable(&plan, timeout)
+            .run_cancellable(&plan, timeout, &self.command_leases)
             .await
             .map_err(anyhow::Error::from)
     }
@@ -749,8 +797,9 @@ impl Sandbox {
 
     /// Verify directory readability without returning any entry names.
     pub async fn check_directory(&self, path: &Path) -> Result<()> {
+        self.require_live_mounts()?;
         self.open_directory(path).await?.next_entry().await?;
-        Ok(())
+        self.require_live_mounts()
     }
 
     /// Yield authorised entries in filename order. Keep the unchecked names
@@ -760,11 +809,13 @@ impl Sandbox {
         &'a self,
         path: &Path,
     ) -> Result<impl Iterator<Item = tokio::fs::DirEntry> + use<'a>> {
+        self.require_live_mounts()?;
         let mut dir = self.open_directory(path).await?;
         let mut entries = Vec::new();
         while let Some(entry) = dir.next_entry().await? {
             entries.push(entry);
         }
+        self.require_live_mounts()?;
         entries.sort_by_cached_key(tokio::fs::DirEntry::file_name);
         Ok(entries.into_iter().filter(|entry| {
             self.ensure_path_not_read_denied(&entry.path(), "list directory")
@@ -774,7 +825,9 @@ impl Sandbox {
 
     /// List all readable entries in filename order.
     pub async fn list_dir(&self, path: &Path) -> Result<Vec<tokio::fs::DirEntry>> {
-        Ok(self.sorted_entries(path).await?.collect())
+        let entries = self.sorted_entries(path).await?.collect();
+        self.require_live_mounts()?;
+        Ok(entries)
     }
 
     fn canonicalize(&self, path: &Path) -> Result<PathBuf> {

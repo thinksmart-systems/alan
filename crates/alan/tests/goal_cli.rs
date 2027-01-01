@@ -6,7 +6,8 @@ use std::process::{Command, Stdio};
 
 #[test]
 fn new_process_rechecks_bytes_and_rejects_stale_evidence() {
-    let dir = tempfile::tempdir().unwrap();
+    // Keep the isolated canonical Host socket within sockaddr_un on macOS.
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
     let project = dir.path().join("work");
     std::fs::create_dir(&project).unwrap();
     let invoke = |args: &[&str], input: Value, ok: bool| {
@@ -16,6 +17,7 @@ fn new_process_rechecks_bytes_and_rejects_stale_evidence() {
             .env_clear()
             .env("HOME", dir.path())
             .env("XDG_DATA_HOME", dir.path().join("xdg"))
+            .env("XDG_RUNTIME_DIR", dir.path())
             .env("PATH", "/usr/bin:/bin")
             .env("ALAN_NO_UPDATE_CHECK", "1")
             .stdin(Stdio::piped())
