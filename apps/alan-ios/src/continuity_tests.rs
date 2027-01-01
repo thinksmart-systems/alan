@@ -200,20 +200,28 @@ async fn cancelling_a_reboot_snapshot_does_not_publish_or_reuse_partial_state() 
             }
         } => fid,
     };
-    let (tag, cleanup) = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        read_tagged_request_frame(&mut reader),
-    )
+    // The root, agent list and boot identity are fetched concurrently.
+    // Drain sibling frames and require Discard for the outstanding Walk,
+    // independent of the order in which their responses were scheduled.
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let mut discarded = false;
+        while let Some((tag, request)) = read_tagged_request_frame(&mut reader).await.unwrap() {
+            let releases_held = matches!(request, Request::Discard { fid } if fid == held);
+            assert!(!matches!(request, Request::Clunk { fid } if fid == held));
+            let response = transport.call(request).await;
+            if releases_held {
+                assert!(!discarded);
+                assert!(response.is_ok());
+                discarded = true;
+            }
+            write_tagged_response_frame(&mut tx, tag, &response)
+                .await
+                .unwrap();
+        }
+        assert!(discarded);
+    })
     .await
-    .expect("cancelled walk must release its bound fid")
-    .unwrap()
-    .unwrap();
-    assert_eq!(cleanup, Request::Discard { fid: held });
-    let released = transport.call(cleanup).await;
-    assert!(released.is_ok());
-    write_tagged_response_frame(&mut tx, tag, &released)
-        .await
-        .unwrap();
+    .expect("cancelled walks must release their bound fids and finish the attachment");
     assert!(host.inner.fs.stat(held).await.is_err());
     assert_eq!(c.ui_state().tape_by_agent, old.tape_by_agent);
     assert_eq!(c.session().stream_offsets, old_offsets);
