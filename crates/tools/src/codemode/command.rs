@@ -129,9 +129,9 @@ pub(super) async fn keep(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (request, limits, cancel, deadline);
-        return Err(refuse(
+        Err(refuse(
             "codemode `keep_command` requires macOS command checking",
-        ));
+        ))
     }
     #[cfg(target_os = "macos")]
     {
