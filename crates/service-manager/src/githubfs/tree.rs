@@ -75,7 +75,7 @@ pub(super) struct GithubFid {
     pub(super) node: Node,
     pub(super) mode: Option<OpenMode>,
     pub(super) document: alan_ap::Document,
-    pub(super) read_snapshot: Option<Vec<u8>>,
+    pub(super) read_snapshot: Option<alan_ap::FidBuffer>,
 }
 
 impl GithubFid {

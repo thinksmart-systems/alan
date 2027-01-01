@@ -621,7 +621,7 @@ impl<B: BrowserBackend + 'static> FileServer for BrowserFs<B> {
             let mut state = self.state.lock().await;
             let version = state.qid(&node).version;
             if let Some(f) = state.fids.get_mut(&fid) {
-                f.read_snapshot = Some(bytes);
+                alan_ap::FidBuffer::refresh(&mut f.read_snapshot, bytes)?;
                 f.read_snapshot_version = version;
             } else {
                 return Err(ErrorCode::NotFound);

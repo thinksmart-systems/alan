@@ -162,7 +162,7 @@ impl Node {
 struct FidState {
     node: Node,
     mode: Option<OpenMode>,
-    read_buf: Vec<u8>,
+    read_buf: alan_ap::FidBuffer,
     document: alan_ap::Document,
 }
 
@@ -171,7 +171,7 @@ impl FidState {
         Self {
             node,
             mode: None,
-            read_buf: Vec::new(),
+            read_buf: Default::default(),
             document: Default::default(),
         }
     }
@@ -533,8 +533,8 @@ impl FileServer for PackageFs {
             if state.mode.is_some() {
                 return Err(ErrorCode::BadRequest);
             }
+            state.read_buf = alan_ap::FidBuffer::new(read_buf)?;
             state.mode = Some(mode);
-            state.read_buf = read_buf;
         }
         Ok(qid(&node))
     }
@@ -553,7 +553,7 @@ impl FileServer for PackageFs {
             if state.node == Node::Events {
                 None
             } else {
-                Some(alan_ap::slice_bytes(&state.read_buf, offset, count))
+                Some(state.read_buf.read(offset, count))
             }
         };
         if let Some(chunk) = stream_check {

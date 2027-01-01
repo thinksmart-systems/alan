@@ -801,7 +801,7 @@ impl RemoteAccessService {
         &self,
         bootstrap_id: &str,
         caller_peer_id: Option<&str>,
-    ) -> Result<RemoteHandoffReceipt, ErrorCode> {
+    ) -> Result<alan_ap::FidBuffer, ErrorCode> {
         let mut rx = {
             let state = self.state.lock().await;
             let entry = state
@@ -830,17 +830,17 @@ impl RemoteAccessService {
                         .bootstraps
                         .get_mut(bootstrap_id)
                         .ok_or(ErrorCode::NotFound)?;
-                    match std::mem::replace(&mut entry.phase, BootstrapPhase::Consumed) {
-                        BootstrapPhase::Ready(receipt) => {
-                            entry.terminal_at = Some(Instant::now());
-                            let _ = entry.phase_tx.send_replace(BootstrapPhase::Consumed);
-                            return Ok(receipt);
-                        }
-                        other => {
-                            entry.phase = other;
-                            return Err(ErrorCode::NoAccess);
-                        }
-                    }
+                    let BootstrapPhase::Ready(receipt) = &entry.phase else {
+                        return Err(ErrorCode::NoAccess);
+                    };
+                    // A quota refusal must leave this one-shot receipt available.
+                    let mut bytes = serde_json::to_vec(receipt).map_err(|_| ErrorCode::Io)?;
+                    bytes.push(b'\n');
+                    let page = alan_ap::FidBuffer::new(bytes)?;
+                    entry.phase = BootstrapPhase::Consumed;
+                    entry.terminal_at = Some(Instant::now());
+                    let _ = entry.phase_tx.send_replace(BootstrapPhase::Consumed);
+                    return Ok(page);
                 }
                 BootstrapPhase::Consumed => return Err(ErrorCode::NoAccess),
                 BootstrapPhase::Cancelled | BootstrapPhase::Failed(_) => {

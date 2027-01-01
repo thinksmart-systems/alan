@@ -38,7 +38,22 @@ pub struct FidBuffer {
     bytes_held: Option<OwnedSemaphorePermit>,
 }
 
+impl std::ops::Deref for FidBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 impl FidBuffer {
+    /// Retire a stale snapshot before reserving its replacement, so an
+    /// offset-zero refresh can reuse the same quota even at the limit.
+    pub fn refresh(slot: &mut Option<Self>, bytes: Vec<u8>) -> Result<&Self, ErrorCode> {
+        *slot = None;
+        Ok(slot.insert(Self::new(bytes)?))
+    }
+
     /// Reserve the entire snapshot before installing it in the open file.
     pub fn new(bytes: Vec<u8>) -> Result<Self, ErrorCode> {
         let mut buffer = Self::default();
@@ -168,6 +183,28 @@ fn put(buf: &mut Vec<u8>, range: std::ops::Range<usize>, data: &[u8]) -> u32 {
     }
     buf[range].copy_from_slice(data);
     data.len() as u32
+}
+
+#[tokio::test]
+async fn refresh_reuses_full_quota_and_retires_stale_pages_on_failure() {
+    let budget = Arc::new(Semaphore::new(4));
+    BUFFER_BUDGET
+        .scope(budget.clone(), async {
+            let mut cache = Some(FidBuffer::new(vec![0; 4]).unwrap());
+            let page = FidBuffer::refresh(&mut cache, b"abcd".to_vec()).unwrap();
+            assert_eq!(page.read(1, 2), b"bc");
+            assert_eq!(budget.available_permits(), 0);
+            assert_eq!(
+                FidBuffer::refresh(&mut cache, vec![0; 5]).unwrap_err(),
+                ErrorCode::RateLimited
+            );
+            assert!(cache.is_none());
+            assert_eq!(budget.available_permits(), 4);
+            FidBuffer::refresh(&mut cache, vec![0; 3]).unwrap();
+            assert_eq!(budget.available_permits(), 1);
+        })
+        .await;
+    assert_eq!(budget.available_permits(), 4);
 }
 
 #[tokio::test]
