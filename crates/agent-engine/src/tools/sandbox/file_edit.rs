@@ -33,7 +33,7 @@ impl Sandbox {
                 before.is_file() && before.nlink() == 1,
                 "Not a regular single-link file"
             );
-            let original = read_bounded(&mut file, limit)?;
+            let original = read_bounded(&mut file, before.len(), limit)?;
             Ok::<_, anyhow::Error>((file, before, original))
         })
         .await??;
@@ -53,7 +53,7 @@ impl Sandbox {
             staged.as_file().sync_all()?;
             file.rewind()?;
             ensure!(
-                read_bounded(&mut file, limit)? == original,
+                read_bounded(&mut file, before.len(), limit)? == original,
                 "Edit conflict: content changed"
             );
             Ok::<_, anyhow::Error>((file, identity(&before), staged))
@@ -69,7 +69,12 @@ impl Sandbox {
     }
 }
 
-fn read_bounded(file: &mut std::fs::File, limit: usize) -> Result<Vec<u8>> {
+fn read_bounded(file: &mut std::fs::File, initial_len: u64, limit: usize) -> Result<Vec<u8>> {
+    ensure!(
+        initial_len <= limit as u64,
+        "File exceeds {limit} byte read limit"
+    );
+    // The file may grow after stat or report zero for dynamic contents.
     let mut bytes = Vec::new();
     file.take((limit as u64).saturating_add(1))
         .read_to_end(&mut bytes)?;
@@ -84,4 +89,22 @@ fn identity(metadata: &std::fs::Metadata) -> (u64, u64, i64, i64) {
         metadata.ctime(),
         metadata.ctime_nsec(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_edit_skips_known_bytes_and_still_bounds_unknown_lengths() -> Result<()> {
+        let mut file = tempfile::tempfile()?;
+        file.write_all(b"abcd")?;
+        file.rewind()?;
+        assert!(read_bounded(&mut file, 4, 3).is_err());
+        assert_eq!(file.stream_position()?, 0);
+        assert_eq!(read_bounded(&mut file, 0, 4)?, b"abcd");
+        file.rewind()?;
+        assert!(read_bounded(&mut file, 0, 3).is_err());
+        Ok(())
+    }
 }
