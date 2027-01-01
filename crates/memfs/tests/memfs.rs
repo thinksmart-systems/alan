@@ -384,3 +384,16 @@ impl ReadOnlyRootHelper for alan_memfs::ReadOnlyMemFs {
         self.read(Fid::ROOT, 0, 4096).await.unwrap()
     }
 }
+
+#[tokio::test]
+async fn discarded_writes_preserve_created_memory_file_and_its_content() {
+    let fs = MemFs::new();
+    let fid = Fid::fresh();
+    create_file(&fs, "notes.md", fid, b"original").await;
+    fs.walk(Fid::ROOT, fid, &["notes.md".into()]).await.unwrap();
+    fs.open(fid, OpenMode::Write).await.unwrap();
+    fs.write(fid, 0, b"valid").await.unwrap();
+    fs.discard(fid).await.unwrap();
+    assert_eq!(fs.clunk(fid).await, Err(ErrorCode::NotFound));
+    assert_eq!(fs.materialize("notes.md").await.unwrap(), b"original");
+}

@@ -349,6 +349,16 @@ impl FileServer for LlmFs {
         Err(ErrorCode::Unsupported)
     }
 
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        if fid != Fid::ROOT {
+            crate::lock_unpoisoned(&self.state)
+                .fids
+                .remove(&(self.view_id, fid))
+                .ok_or(ErrorCode::NotFound)?;
+        }
+        Ok(())
+    }
+
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
         if fid == Fid::ROOT {
             return Ok(());

@@ -276,6 +276,10 @@ impl FileServer for RouteFs {
         self.server.remove(fid).await
     }
 
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.server.discard(fid).await
+    }
+
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
         self.server.clunk(fid).await
     }

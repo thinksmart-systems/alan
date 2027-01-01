@@ -712,6 +712,18 @@ impl FileServer for MemFs {
         Ok(())
     }
 
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        if fid != Fid::ROOT {
+            self.state
+                .lock()
+                .await
+                .fids
+                .remove(&fid)
+                .ok_or(ErrorCode::NotFound)?;
+        }
+        Ok(())
+    }
+
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
         if fid == Fid::ROOT {
             return Ok(());
@@ -839,6 +851,10 @@ impl FileServer for ReadOnlyMemFs {
     }
 
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.discard(fid).await
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
         if fid == Fid::ROOT {
             return Ok(());
         }

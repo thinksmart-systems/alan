@@ -816,3 +816,20 @@ async fn host_dir_policy_blocks_protected_subpath_writes_while_allowing_reads() 
         ErrorCode::NoAccess
     );
 }
+
+#[tokio::test]
+async fn discarded_host_write_preserves_original_file_and_releases_fid() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("notes.txt");
+    std::fs::write(&target, "original").unwrap();
+    let fs = HostDirFs::new(temp.path(), HostDirAccess::ReadWrite).unwrap();
+    let fid = Fid::fresh();
+    fs.walk(Fid::ROOT, fid, &["notes.txt".into()])
+        .await
+        .unwrap();
+    fs.open(fid, OpenMode::Write).await.unwrap();
+    fs.write(fid, 0, b"valid").await.unwrap();
+    fs.discard(fid).await.unwrap();
+    assert_eq!(fs.clunk(fid).await, Err(ErrorCode::NotFound));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+}

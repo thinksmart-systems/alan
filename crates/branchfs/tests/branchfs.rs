@@ -617,7 +617,7 @@ async fn workspace_port_leaking_host_path_is_rejected_and_purged() {
 }
 
 #[tokio::test]
-async fn failed_document_does_not_publish_a_valid_prefix() {
+async fn failed_or_discarded_document_does_not_publish_a_valid_prefix() {
     let fs = BranchFs::new();
     fs.install_base_branch("base", [b"seed".to_vec()])
         .await
@@ -633,6 +633,10 @@ async fn failed_document_does_not_publish_a_valid_prefix() {
     );
     assert_eq!(fs.write(fid, 0, fork).await, Err(ErrorCode::BadRequest));
     assert_eq!(fs.clunk(fid).await, Err(ErrorCode::BadRequest));
+    fs.walk(Fid::ROOT, fid, &["ctl".into()]).await.unwrap();
+    fs.open(fid, OpenMode::Write).await.unwrap();
+    fs.write(fid, 0, fork).await.unwrap();
+    fs.discard(fid).await.unwrap();
     assert_eq!(
         read_text(&fs, &["branches"], Fid::fresh()).await.trim(),
         "base"

@@ -885,3 +885,32 @@ async fn a_stream_error_finish_reason_is_terminal_error_not_done() {
     assert!(acc.contains("stream_error"));
     assert_eq!(status_of(&fs, &g, Fid::new(4)).await, "error");
 }
+
+#[tokio::test]
+async fn discarded_generation_data_never_starts_a_request_or_changes_status() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let fs = llmfs_with(RecordingProvider {
+        requests: Arc::clone(&requests),
+    });
+    let g = clone_gen(&fs, Fid::fresh()).await;
+    let initial = status_of(&fs, &g, Fid::fresh()).await;
+    let data = Fid::fresh();
+    fs.walk(
+        Fid::ROOT,
+        data,
+        &[
+            "connections".into(),
+            "default".into(),
+            g.clone(),
+            "data".into(),
+        ],
+    )
+    .await
+    .unwrap();
+    fs.open(data, OpenMode::Write).await.unwrap();
+    fs.write(data, 0, SIMPLE_REQUEST).await.unwrap();
+    fs.discard(data).await.unwrap();
+    assert_eq!(fs.clunk(data).await, Err(ErrorCode::NotFound));
+    assert_eq!(status_of(&fs, &g, Fid::fresh()).await, initial);
+    assert!(requests.lock().unwrap().is_empty());
+}

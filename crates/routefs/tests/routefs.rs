@@ -662,6 +662,12 @@ async fn assert_document_failure(fs: &dyn FileServer) {
     let mut message = message("patch", "valid prefix");
     // JSON whitespace makes every wire chunk after the first independently safe to stop at.
     let prefix_len = message.len();
+    fs.walk(Fid::ROOT, id, &["send".into()]).await.unwrap();
+    fs.open(id, OpenMode::Write).await.unwrap();
+    fs.write(id, 0, &message).await.unwrap();
+    fs.discard(id).await.unwrap();
+    assert_eq!(fs.clunk(id).await, Err(ErrorCode::NotFound));
+    assert_eq!(fs.stat(log).await.unwrap().length, 0);
     message.resize(1 << 20, b' ');
     for fail in [true, false] {
         fs.walk(Fid::ROOT, id, &["send".into()]).await.unwrap();
@@ -720,6 +726,10 @@ async fn rejected_rule_releases_its_reserved_name_without_installing_it() {
         Err(ErrorCode::BadRequest)
     );
     fs.clunk(id).await.unwrap();
+    fs.create(dir, id, "pending", FileKind::File).await.unwrap();
+    fs.open(id, OpenMode::Write).await.unwrap();
+    fs.write(id, 0, rule).await.unwrap();
+    fs.discard(id).await.unwrap();
     fs.create(dir, id, "pending", FileKind::File).await.unwrap();
     fs.clunk(id).await.unwrap();
     fs.clunk(dir).await.unwrap();

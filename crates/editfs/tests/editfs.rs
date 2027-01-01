@@ -299,7 +299,7 @@ async fn event_read_blocks_until_activity_is_appended() {
 }
 
 #[tokio::test]
-async fn failed_document_does_not_publish_a_valid_prefix() {
+async fn failed_or_discarded_document_does_not_publish_a_valid_prefix() {
     let fs = EditFs::new();
     write_doc(&fs, &["body"], Fid::fresh(), b"original")
         .await
@@ -314,6 +314,10 @@ async fn failed_document_does_not_publish_a_valid_prefix() {
         Err(ErrorCode::BadRequest)
     );
     assert_eq!(fs.clunk(fid).await, Err(ErrorCode::BadRequest));
+    fs.walk(Fid::ROOT, fid, &["body".into()]).await.unwrap();
+    fs.open(fid, OpenMode::ReadWrite).await.unwrap();
+    fs.write(fid, 0, b"edited").await.unwrap();
+    fs.discard(fid).await.unwrap();
     assert_eq!(read_text(&fs, &["body"], Fid::fresh()).await, "original");
     assert_eq!(event_len(&fs, Fid::fresh()).await, before);
 }

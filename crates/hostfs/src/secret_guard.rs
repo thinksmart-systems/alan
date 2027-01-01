@@ -265,7 +265,11 @@ impl FileServer for HostDirFs {
     }
 
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
-        self.clunk_for_caller(None, fid).await
+        self.release_for_caller(None, fid, true)
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.release_for_caller(None, fid, false)
     }
 }
 
@@ -318,7 +322,13 @@ impl FileServer for ScopedHostDirFs {
     }
 
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
-        self.inner.clunk_for_caller(Some(self.caller_id), fid).await
+        self.inner
+            .release_for_caller(Some(self.caller_id), fid, true)
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.inner
+            .release_for_caller(Some(self.caller_id), fid, false)
     }
 }
 

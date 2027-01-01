@@ -508,6 +508,18 @@ impl FileServerActor for RouteFsActor {
         Ok(())
     }
 
+    fn discard(&mut self, fid: Fid) -> Result<(), ErrorCode> {
+        if fid != Fid::ROOT {
+            let f = self.fids.remove(&fid).ok_or(ErrorCode::NotFound)?;
+            if f.pending_rule_create
+                && let Node::Rule(name) = f.node
+            {
+                self.abandon_pending_rule(&name);
+            }
+        }
+        Ok(())
+    }
+
     fn clunk(&mut self, fid: Fid) -> Result<(), ErrorCode> {
         if fid == Fid::ROOT {
             return Ok(());

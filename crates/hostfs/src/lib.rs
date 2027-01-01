@@ -604,31 +604,29 @@ impl HostDirFs {
         Ok(())
     }
 
-    pub(crate) async fn clunk_for_caller(
+    pub(crate) fn release_for_caller(
         &self,
         caller_id: Option<u64>,
         fid: Fid,
+        commit: bool,
     ) -> Result<(), ErrorCode> {
         let mut state = self.live_state()?;
         if fid == Fid::ROOT {
             return Ok(());
         }
-        let fids = &mut state.fids;
-        let fid_state = fids.remove(&(caller_id, fid)).ok_or(ErrorCode::NotFound)?;
-        if fid_state.wrote && !fid_state.write_failed {
-            self.policy.check_write(&fid_state.rel)?;
+        let file = state
+            .fids
+            .remove(&(caller_id, fid))
+            .ok_or(ErrorCode::NotFound)?;
+        if commit && file.wrote && !file.write_failed {
+            self.policy.check_write(&file.rel)?;
             debug_assert_ne!(
-                self.policy.classify_path(&fid_state.rel),
+                self.policy.classify_path(&file.rel),
                 PathClass::Layer2Secret,
                 "Layer 2 secret path must never commit buffered write on clunk"
             );
-            let identity = fid_state.write_identity.ok_or(ErrorCode::BadRequest)?;
-            atomic_replace_file(
-                &self.root_dir,
-                &fid_state.rel,
-                identity,
-                &fid_state.write_buf,
-            )?;
+            let identity = file.write_identity.ok_or(ErrorCode::BadRequest)?;
+            atomic_replace_file(&self.root_dir, &file.rel, identity, &file.write_buf)?;
         }
         Ok(())
     }

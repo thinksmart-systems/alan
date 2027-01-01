@@ -83,7 +83,7 @@ impl SubtreeFs {
             }
         }
         if result.is_ok() {
-            let _ = self.inner.clunk(inner).await;
+            let _ = self.inner.discard(inner).await;
         }
         Err(ErrorCode::NotFound)
     }
@@ -140,6 +140,14 @@ impl FileServer for SubtreeFs {
             Some((inner, true)) => self.inner.remove(inner).await,
             _ => Err(ErrorCode::NotFound),
         }
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        let entry = self.fids.lock().await.remove(&fid);
+        if let Some((inner, true)) = entry {
+            self.inner.discard(inner).await?;
+        }
+        Ok(())
     }
 
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
