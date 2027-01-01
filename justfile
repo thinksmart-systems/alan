@@ -122,7 +122,7 @@ formal-check:
         const spec = 'formal/' + name + '.qnt';
         try {
             await run('quint', ['typecheck', spec]);
-            if (name !== 'mountfs_lifecycle') await run('quint', ['test', '--backend=typescript', spec]);
+            await run('quint', ['test', '--backend=typescript', spec]);
             await run('quint', ['run', '--backend=typescript', '--invariant=safetyInv', '--max-samples=1000', '--max-steps=50', spec]);
         } catch (error) {
             console.error('=== FAILED: ' + spec + ' (exit ' + error.code + ') ===', error.stdout, error.stderr);

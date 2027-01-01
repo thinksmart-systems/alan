@@ -37,6 +37,9 @@ module mountfs_lifecycle {
   var outerFids: int -> FidEntry
   var backingFids: Set[int]
   var reservations: Set[int]
+  // A backing operation can finish inside a poll while clunk concurrently
+  // discards its fid. Remember the response, never a second live binding.
+  var lateReplies: int -> int
 
   // ProcessTable state + history ghost variables for monotonicity invariants.
   var procs: int -> ProcEntry
@@ -71,6 +74,7 @@ module mountfs_lifecycle {
     outerFids' = OUTER_FIDS.mapBy(_ => { state: "Free", backingFid: NO_FID }),
     backingFids' = Set(),
     reservations' = Set(),
+    lateReplies' = BACKING_FIDS.mapBy(_ => NO_FID),
     procs' = PIDS.mapBy(pid =>
       if (pid == ROOT_PID) {
         { status: "Running", parent: NO_PARENT, linkParent: false, exitReason: "None" }
@@ -93,26 +97,38 @@ module mountfs_lifecycle {
     bfid.in(BACKING_FIDS),
     outerFids.get(ofid).state == "Free",
     not(bfid.in(backingFids)),
+    lateReplies.get(bfid) == NO_FID,
     outerFids' = outerFids.set(ofid, { state: "Reserved", backingFid: bfid }),
     backingFids' = backingFids.union(Set(bfid)),
     reservations' = reservations.union(Set(ofid)),
+    lateReplies' = lateReplies,
     procs' = procs,
     everExited' = everExited,
     recordedExitReason' = recordedExitReason,
   }
 
-  // Commit a completed PendingBinding: transfer backing fid ownership to the outer
-  // namespace table (Reserved -> Bound).
-  action publish(ofid: int, bfid: int): bool = all {
-    ofid.in(reservations),
-    outerFids.get(ofid).backingFid == bfid,
-    outerFids.get(ofid).state == "Reserved",
-    outerFids' = outerFids.set(
-      ofid,
-      { state: "Bound", backingFid: outerFids.get(ofid).backingFid }
-    ),
+  // A successful reply can publish only its own reservation. A stale reply
+  // finishes the old operation without touching a replacement binding.
+  action complete(ofid: int, bfid: int): bool = all {
+    ofid.in(OUTER_FIDS),
+    bfid.in(BACKING_FIDS),
+    val current = outerFids.get(ofid)
+    if (current.backingFid == bfid) {
+      all {
+        current.state == "Reserved",
+        outerFids' = outerFids.set(ofid, { state: "Bound", backingFid: bfid }),
+        reservations' = reservations.exclude(Set(ofid)),
+        lateReplies' = lateReplies,
+      }
+    } else {
+      all {
+        lateReplies.get(bfid) == ofid,
+        outerFids' = outerFids,
+        reservations' = reservations,
+        lateReplies' = lateReplies.set(bfid, NO_FID),
+      }
+    },
     backingFids' = backingFids,
-    reservations' = reservations.exclude(Set(ofid)),
     procs' = procs,
     everExited' = everExited,
     recordedExitReason' = recordedExitReason,
@@ -120,7 +136,7 @@ module mountfs_lifecycle {
 
   // Cancel or drop an in-flight PendingBinding: remove the reserved outer fid and
   // discard its backing fid so no backing fid leaks.
-  action cancel(ofid: int): bool = all {
+  action cancel(ofid: int, replyInFlight: bool): bool = all {
     ofid.in(reservations),
     outerFids.get(ofid).state == "Reserved",
     val bfid = outerFids.get(ofid).backingFid
@@ -128,6 +144,7 @@ module mountfs_lifecycle {
       outerFids' = outerFids.set(ofid, { state: "Free", backingFid: NO_FID }),
       backingFids' = backingFids.exclude(Set(bfid)),
       reservations' = reservations.exclude(Set(ofid)),
+      lateReplies' = if (replyInFlight) lateReplies.set(bfid, ofid) else lateReplies,
     },
     procs' = procs,
     everExited' = everExited,
@@ -140,6 +157,7 @@ module mountfs_lifecycle {
     outerFids' = outerFids.set(ofid, { state: "Opened", backingFid: outerFids.get(ofid).backingFid }),
     backingFids' = backingFids,
     reservations' = reservations,
+    lateReplies' = lateReplies,
     procs' = procs,
     everExited' = everExited,
     recordedExitReason' = recordedExitReason,
@@ -154,6 +172,7 @@ module mountfs_lifecycle {
       outerFids' = outerFids.set(ofid, { state: "Free", backingFid: NO_FID }),
       backingFids' = backingFids.exclude(Set(bfid)),
       reservations' = reservations,
+      lateReplies' = lateReplies,
     },
     procs' = procs,
     everExited' = everExited,
@@ -180,6 +199,7 @@ module mountfs_lifecycle {
     outerFids' = outerFids,
     backingFids' = backingFids,
     reservations' = reservations,
+    lateReplies' = lateReplies,
     everExited' = everExited,
     recordedExitReason' = recordedExitReason,
   }
@@ -197,6 +217,7 @@ module mountfs_lifecycle {
     outerFids' = outerFids,
     backingFids' = backingFids,
     reservations' = reservations,
+    lateReplies' = lateReplies,
     everExited' = everExited,
     recordedExitReason' = recordedExitReason,
   }
@@ -239,6 +260,7 @@ module mountfs_lifecycle {
       outerFids' = outerFids,
       backingFids' = backingFids,
       reservations' = reservations,
+      lateReplies' = lateReplies,
     }
   }
 
@@ -282,6 +304,7 @@ module mountfs_lifecycle {
       outerFids' = outerFids,
       backingFids' = backingFids,
       reservations' = reservations,
+      lateReplies' = lateReplies,
     }
   }
 
@@ -292,13 +315,14 @@ module mountfs_lifecycle {
 
     nondet ofid = OUTER_FIDS.oneOf()
     nondet bfid = BACKING_FIDS.oneOf()
-    publish(ofid, bfid),
+    complete(ofid, bfid),
 
     nondet ofid = OUTER_FIDS.oneOf()
     openOnce(ofid),
 
     nondet ofid = OUTER_FIDS.oneOf()
-    cancel(ofid),
+    nondet replyInFlight = Set(true, false).oneOf()
+    cancel(ofid, replyInFlight),
 
     nondet ofid = OUTER_FIDS.oneOf()
     release(ofid),
@@ -326,6 +350,9 @@ module mountfs_lifecycle {
   // 1. No leaked backing fids: every live backing fid is uniquely owned by a
   //    Reserved or Bound outer fid, and every Free outer fid holds NO_FID.
   val noLeakedFids: bool = all {
+    BACKING_FIDS.forall(bf =>
+      (lateReplies.get(bf) != NO_FID) implies not(bf.in(backingFids))
+    ),
     backingFids.forall(bf =>
       OUTER_FIDS.exists(ofid =>
         outerFids.get(ofid).state != "Free" and outerFids.get(ofid).backingFid == bf
@@ -377,4 +404,14 @@ module mountfs_lifecycle {
     noRunningLinkedChildAfterParentExit,
     monotonicProcessState,
   }
+
+  run lateReplyAfterReuseTest =
+    init
+      .then(reserve(1, 10))
+      .then(cancel(1, true))
+      .then(reserve(1, 11))
+      .then(complete(1, 10))
+      .expect(safetyInv and outerFids.get(1) == { state: "Reserved", backingFid: 11 })
+      .then(complete(1, 11))
+      .expect(safetyInv and outerFids.get(1) == { state: "Bound", backingFid: 11 })
 }
