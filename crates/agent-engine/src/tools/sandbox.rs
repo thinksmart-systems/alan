@@ -16,6 +16,7 @@ mod command_interpreters;
 pub(in crate::tools) mod command_options;
 pub(in crate::tools) mod command_process;
 pub(in crate::tools) mod command_wrappers;
+mod file_edit;
 mod path_literals;
 mod path_safety;
 mod program_command;
@@ -354,8 +355,7 @@ impl Sandbox {
         resolved.starts_with(&canonical_root) || normalized_resolved.starts_with(&normalized_root)
     }
 
-    /// Read a file within the host_mount
-    pub async fn read(&self, path: &Path) -> Result<Vec<u8>> {
+    fn authorize_file_read(&self, path: &Path) -> Result<()> {
         if !self.is_readable(path) {
             return Err(anyhow!(
                 "Path outside host_mount roots: {} (allowed roots: {})",
@@ -364,8 +364,12 @@ impl Sandbox {
             ));
         }
         self.ensure_path_not_read_denied(path, "read")?;
-        self.ensure_path_not_layer2_secret(path, "read")?;
+        self.ensure_path_not_layer2_secret(path, "read")
+    }
 
+    /// Read a file within the host_mount
+    pub async fn read(&self, path: &Path) -> Result<Vec<u8>> {
+        self.authorize_file_read(path)?;
         tokio::fs::read(path)
             .await
             .map_err(|e| anyhow!("Failed to read file: {}", e))
@@ -377,8 +381,7 @@ impl Sandbox {
         String::from_utf8(bytes).map_err(|e| anyhow!("Invalid UTF-8: {}", e))
     }
 
-    /// Write a file within the host_mount
-    pub async fn write(&self, path: &Path, content: &[u8]) -> Result<()> {
+    fn authorize_file_write(&self, path: &Path) -> Result<()> {
         if !self.is_writable(path) {
             return Err(anyhow!(
                 "Path outside host_mount roots: {} (allowed roots: {})",
@@ -389,16 +392,35 @@ impl Sandbox {
         self.ensure_path_not_read_denied(path, "write")?;
         self.ensure_path_not_layer2_secret(path, "write")?;
         self.ensure_path_not_protected(path, "write")?;
-        self.ensure_path_not_multiply_linked(path, "write")?;
+        self.ensure_path_not_multiply_linked(path, "write")
+    }
+
+    /// Write a file within the host_mount
+    pub async fn write(&self, path: &Path, content: &[u8]) -> Result<()> {
+        use tokio::io::AsyncWriteExt as _;
+        self.authorize_file_write(path)?;
 
         // Create parent directories if needed
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
 
-        tokio::fs::write(path, content)
-            .await
-            .map_err(|e| anyhow!("Failed to write file: {}", e))
+        // Do not truncate before coordinating with an exclusive edit.
+        let file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(path)
+            .await?
+            .into_std()
+            .await;
+        file.try_lock_shared()
+            .map_err(|err| anyhow!("Write conflict: {err}"))?;
+        let mut file = tokio::fs::File::from_std(file);
+        file.set_len(0).await?;
+        file.write_all(content).await?;
+        file.flush().await?;
+        Ok(())
     }
 
     /// Execute a command within the host_mount

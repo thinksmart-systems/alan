@@ -543,3 +543,57 @@ fn test_edit_file_tool_metadata() {
         alan_agent_protocol::ToolCapability::Write
     );
 }
+
+#[tokio::test]
+async fn native_edit_holds_original_lease_observes_failed_matches_and_preserves_mode() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let temp = TempDir::new().unwrap();
+    let file = temp.path().join("script");
+    std::fs::write(&file, "old").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o751)).unwrap();
+    let before = file.metadata().unwrap().ino();
+    let ctx = tool_context_with_root(
+        temp.path().into(),
+        temp.path().join("tmp"),
+        Arc::new(Config::default()),
+    )
+    .with_observations(Default::default());
+    let tool = EditFileTool::new();
+    let request = |old: &str| json!({"path":"script", "old_string":old, "new_string":"new"});
+    let locked = std::fs::File::open(&file).unwrap();
+    locked.try_lock().unwrap();
+    assert!(tool.execute(request("old"), &ctx).await.is_err());
+    assert!(ctx.observed_read_paths().is_empty());
+    assert!(ctx.sandbox().unwrap().write(&file, b"busy").await.is_err());
+    drop(locked);
+    assert!(tool.execute(request("missing"), &ctx).await.is_err());
+    assert_eq!(ctx.observed_read_paths(), ["/mnt/source/script"]);
+    assert_eq!(file.metadata().unwrap().ino(), before);
+    tool.execute(request("old"), &ctx).await.unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), b"new");
+    assert_ne!(file.metadata().unwrap().ino(), before);
+    assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o751);
+
+    let sandbox = ctx.sandbox().unwrap();
+    let conflict = sandbox
+        .edit_file(&file, 50, |_| {
+            std::fs::write(&file, "ext")?;
+            Ok(("bad".into(), ()))
+        })
+        .await
+        .unwrap_err();
+    assert!(conflict.to_string().contains("conflict"));
+    assert_eq!(std::fs::read(&file).unwrap(), b"ext");
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn edit_rejects_oversized_expansion_before_allocating_output() {
+    let large = "x".repeat(4096);
+    assert!(
+        apply_edit(&large, "input", "x", &large, true)
+            .unwrap_err()
+            .to_string()
+            .contains("byte limit")
+    );
+}
