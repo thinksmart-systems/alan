@@ -70,3 +70,104 @@ Operated runtime: macOS arm64 and APFS, local direct and framed Rust fixtures, t
 This test-only follow-up to `6a6486dd7` waits until the fixture receives a read before closing the attachment. A subsequent release must invalidate the handle even when the peer is gone. The reader sees an IO error and the forgotten node is reclaimed. The mounted variant requires the same IO error, a joined session and no remaining view reference.
 
 With Rust 1.101.0 targeting `aarch64-unknown-linux-musl`, the release test executable ran as UID 65534 in a read-only, disconnected Linux arm64 container without capabilities. Four tests passed, zero failed, one kernel mount test ignored. The interrupted read passed 25 further repetitions. Target-specific Clippy passed for all Guest helper targets. The compiled test executable had SHA-256 `b551a1654745b7f739f46bef5091dad03692a269a39857386e7c73534af40f44`. Neither this fixture nor the disconnected root filesystem check establishes an actual FUSE mount.
+
+## #1847 integrated checks on `0edfd6da4`
+
+Commit `0edfd6da46a6136cd67ce070f4d25b99f856177c` has tree `d506700a21f0a5331d86947bc5b8281e5933550e`. Its mainline base is `241446052`. A local merge-tree check against `6551967a6` succeeded. That merge tree has no test result.
+
+### Executable identity
+
+The first complete macOS run at `6a6486dd7` reported six successful journeys with counts 3, 6, 3, 9, 4 and 2. During that run the top-level Cargo output changed from SHA-256 `06a9b2c9…` to `ec3d614f…` after J1. A unit fixture reproduced how later steps could receive different bytes. The new runner snapshots each build output in the run's temporary directory, records its SHA-256 and removes the copies on exit. This binds the programs passed via prebuilt arguments. Cargo-managed tests still build their own executables.
+
+The warm cache also reused an incompatible protocol library in an earlier attempt. For the repeat we selected a separate profile with `CARGO_PROFILE_DEV_DEBUG=limited CARGO_PROFILE_TEST_DEBUG=limited CARGO_INCREMENTAL=0` and checked the snapshot hashes. The macOS debug CLI links with a warning about the size of the unwind table. Release performance was not measured.
+
+| Check | Result |
+| --- | --- |
+| Static and formal | Seven fast suites, 106 OpenSpec items, 35 strict changes and five Quint models passed. Formal runs are bounded. |
+| Harness and dependencies | 46 Node cases passed without a skip. Four cargo-deny invocations passed with the existing warnings above. |
+| Linux cross-check | Zig 0.17.1 and cargo-zigbuild 0.23.0. `cargo-zigbuild clippy --locked --target aarch64-unknown-linux-gnu --workspace --all-targets --all-features --keep-going -- -D warnings` passed with the Rust cache wrapper unset. The Linux build exposed a macOS-only import and a disallowed expect in a Linux fixture. Both were corrected. |
+| Memory and clients | Eight CLI/RPC cases passed over 52 documents. Eleven headless GUI Memory tests and the separate VM evidence selection test passed using the captured executables. Zero ignored. |
+| Guest inputs | The existing pinned amd64 archive above ran as the only root again. One offline test ran and passed. The archive was reused. |
+| Eval | The CLI digest matched `87196e635baed17c861bf269a2626e248764c8cc2f808532abd5085f4eb25ff0`. The dry run listed 12 tasks. With the real CI status set to false, the bound receipt failed closed for `ci_not_green` and `zero_tasks_executed`. Zero cost. No paid comparison or pass rate. |
+
+### Platform limits
+
+- macOS App checks cover the recorded subprocesses, offline CLI and client fixtures. The simulated workstation is separate from Apple Container.
+- Linux App qualification first checks native builds on the namespace-enabled runner, independently of KVM detection. The one parent test requires two child cases. Each compares its selected backend with a fresh CLI doctor. The unsupported PATH case also checks the exact fallback command and a refusal before effects. One batch of kernel probes applies only to the supported child process. Host Git prepares the fixture. A real runner with unavailable kernel support remains outstanding.
+- The mounted FUSE check requires a usable device. The OCI and KVM jobs exercise one promotion test each, with a nested Rust test, an unprovisioned workload and a bad digest. A minimal Guest can boot without the optional Rust package. The build must then fail in the Guest. The checks share a runner and prepared Guest inputs. Do not count workflow installation or startup as a successful workload.
+- Release packaging uses the helper, BusyBox and pinned digest. Installing a private Rust archive is a separate step. No evidence of a delivered AlanOS boot or runtime is implied.
+
+### Five offline cases outside default Nextest selection
+
+The root workspace listed 5,960 cases with 27 ignored by default on macOS. The following five distinct ignored cases were selected by exact name from the corresponding test executables. Each invocation required one passed, zero failed and zero ignored. We checked that the executable digests stayed unchanged. These eight runs are separate from the default run.
+
+| Fixture | Runs | Observation |
+| --- | ---: | --- |
+| Offline memory routing | 1 | 24 cases. Recall@32 reached 18/18. BM25 Recall@4 reached 11/18, Precision@4 11/35 and F1 41.5%. Correct abstentions remained 2/6. |
+| Seatbelt selected helpers | 1 | pnpm 12.29.0 used the fixture's v11 store. sccache returned 0.23.0. No network install or cache hit claimed. |
+| Production search | 2 | All eight filtered late-hit samples had 413 operations, three stat calls and 1,815 reply bytes. See the earlier paired measurements for A. |
+| Binary read | 2 | 10 reads and 26 frames, 1,873,777 bytes and a maximum frame of 234,043 bytes. The two local samples took 195 and 226 ms. With 5 ms delay they took 440 and 406 ms. |
+| Linked workspace | 2 | Both rounds ran fallback, native, native, fallback in each file-count group. See medians below. |
+
+| Files | Fallback clone / usable (ms) | APFS clone / usable (ms) |
+| ---: | ---: | ---: |
+| 1 | 316.59 / 343.97 | 516.97 / 550.70 |
+| 2,048 | 5656.40 / 5691.50 | 712.47 / 743.81 |
+
+All 16 samples reported 1,060,864 bytes of process disk writes. The file-copy counter excluded shared extents in the native arm. These are elapsed times on a busy machine with concurrent builds. The many-file improvement is reproducible on this fixture. Single-file latency increased. Physical writes and loaded-run tail latency remain unqualified.
+
+### Reconciliation of the two test runs
+
+At `0edfd6da4` the revised macOS Golden E2E receipt passed 11 of 11 checks with no scoped skips. Per-journey counts were 3, 6, 3, 9, 4 and 2. The runner counts a successful Node harness once. The total of 27 is separate from the Nextest count of the same number of ignored tests.
+
+The broader verify-fast run stopped at a stale source assertion, with 4,966 passed, one failed, 966 unexecuted and 27 skipped. The assertion required the previous Root-specific walk error text. It missed the shared clone helper introduced for #1834. Test correction `17ee94d10` now checks that launch calls the shared opener, the opener guards the fid, walks the clone and opens for read/write, and the launch passes ownership to the explicit commit. No production source changed in that revision.
+
+## Qualification at `17ee94d10`
+
+Commit `17ee94d10fbc9af7cc68c6be8cfb097f982e9bf2` has tree `039cc387522004c34731397bf98b125b3b54ddf2`. The only change since `0edfd6da4` was in the Root ownership test. Its direct regression and its Cargo-built test both passed. Against upstream `6551967a6` the local merge-tree check succeeded. The tested tree is still based on `241446052`.
+
+- All seven fast suites, 106 OpenSpec items and 35 strict changes, five Quint models, four dependency checks, 46 Node tests and Linux arm64 workspace Clippy passed again.
+- The macOS Golden E2E receipt reported J1 to J6 counts of 3, 6, 3, 9, 4 and 2. All eleven checks passed. No OS-scoped skip. Each count is a test or a successful harness invocation. No model call was necessary.
+- The CLI and GUI test files used for the supplemental client fixtures matched the Golden receipt by SHA-256. Twelve headless client cases passed, including eleven Memory tests and the simulated VM selection test. Eight CLI/RPC comparisons passed with 52 documents. The mock only saw one catalog request. No install or visual review of the application took place.
+- The CLI digest matched the bound Eval dry run. The task catalog contained 12 entries. The explicit CI flag remained false. The gate returned `ci_not_green` and `zero_tasks_executed`, zero cost and no live comparison.
+- The pinned Linux archive ran one test successfully as the entire read-only root. Five ignored offline cases ran separately in eight invocations and passed. The root workspace selection remained 5,933 tests, 27 ignored by default.
+
+| Golden artifact | SHA-256 |
+| --- | --- |
+| CLI | `87196e635baed17c861bf269a2626e248764c8cc2f808532abd5085f4eb25ff0` |
+| GUI | `6b73a6323c55400f6ce7aec06d602097a026144b65724a06af0b684816731477` |
+| GUI tests | `1bb44bea5b68fa7542ec200e1d368038363545471e626e75347a18cfeb0c3e93` |
+
+### Offline repeats
+
+Automatic recall stayed at 18/18 for the first 32 candidates, 11/18 for the first four final selections, and 2/6 correct abstentions. No claim of better ranking. The filtered namespace case again used 413 requests, three stats and 1,815 reply bytes in eight samples. The paired reference counts are in the search evidence. For the 512 KiB plus seven byte file, both trials recorded 10 reads, 26 frames and 1,873,777 bytes. With 5 ms delay the wall times were 209.3 and 209.6 ms. At zero added delay they were 122.3 and 124.3 ms.
+
+Two more linked workspace ABBA trials gave the following medians. The timings vary substantially with other builds. These trials agree on which workloads benefit from native APFS cloning.
+
+| Cache files | Fallback clone / usable (ms) | Native clone / usable (ms) |
+| ---: | ---: | ---: |
+| 1 | 216.64 / 239.43 | 336.51 / 361.32 |
+| 2,048 | 4625.77 / 4644.90 | 294.69 / 314.06 |
+
+### Terminal environment
+
+The first complete Nextest run with fail-fast disabled ran all 5,933 selected root tests. 5,926 passed. Seven TUI PTY cases failed in an inherited `TERM=dumb` and `NO_COLOR=1` environment. The captured frames showed ASCII output where the tests expected a styled terminal. The seven cases covered the startup frame, issue draft, editor, two quit paths, transcript and welcome. All seven passed on the same executables with `NO_COLOR` removed, `TERM=xterm-256color` and `COLORTERM=truecolor`. The draft preview may also be sensitive to partial frames. We did not change product rendering or remove the explicit dumb-terminal tests.
+
+The complete rerun passed with the following command from the qualification worktree.
+
+```sh
+env -u NO_COLOR TERM=xterm-256color COLORTERM=truecolor \
+  CARGO_PROFILE_DEV_DEBUG=limited CARGO_PROFILE_TEST_DEBUG=limited \
+  CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=3 NEXTEST_TEST_THREADS=4 \
+  just verify-fast 241446052
+```
+
+| Nextest selection | Executables | Passed | Skipped |
+| --- | ---: | ---: | ---: |
+| Root workspace | 183 | 5,933 | 27 |
+| GUI | 3 | 649 | 13 |
+| iOS client | 2 | 133 | 0 |
+
+All three Clippy steps and execution-count checks passed. These counts exclude supplemental invocations, even when a separately verified test is in the default skip set. None of the iOS tests ran on a device. The default workspace included all 14 macOS NFS tests, including the temporary live mount. The complete rerun retained the explicit ASCII and no-color controls. Independent CI, physical device and deployment status must be checked separately.
+
+Operated runtime: macOS arm64 with temporary filesystems, local Seatbelt processes, a real temporary NFS mount, scoped CLI, GUI and TUI fixtures, local loopback services, and isolated Linux containers. No paid provider, release, installed runtime replacement or automatic merge.
