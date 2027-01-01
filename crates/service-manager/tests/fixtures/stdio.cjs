@@ -47,8 +47,12 @@ function serveAp(files, input, output) {
         const data = node.read ? await node.read(offset) : node.data;
         return ok({ data: [...data.subarray(offset, offset + count)] });
       }
-      case 'write': {
+      case 'write_v2': {
         if (!node.commit || !writable(handle.mode)) return error('no_access');
+        if (handle.failed || !Number.isSafeInteger(offset) || offset < 0 || offset + req.data.length > 64 * 1024 * 1024) {
+          handle.failed = true;
+          return error('bad_request');
+        }
         const bytes = Buffer.from(req.data);
         if (offset + bytes.length > handle.buffer.length) {
           const next = Buffer.alloc(offset + bytes.length);
@@ -56,11 +60,16 @@ function serveAp(files, input, output) {
           handle.buffer = next;
         }
         bytes.copy(handle.buffer, offset);
-        return ok({ count: bytes.length });
+        handle.written = true;
+        return ok({ op: 'write', count: bytes.length });
       }
+      case 'discard':
+        if (fid !== 0) fids.delete(fid);
+        return ok();
       case 'clunk':
         if (fid !== 0) fids.delete(fid);
-        if (node.commit && writable(handle.mode)) {
+        if (handle.failed) return error('bad_request');
+        if (handle.written && node.commit && writable(handle.mode)) {
           const failure = await node.commit(handle.buffer);
           if (failure) return error(failure);
         }
