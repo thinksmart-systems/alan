@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -132,29 +132,31 @@ impl SavedProjectGrantStore {
             });
         let namespace_path = format!("/mnt/grants/{id}");
 
-        let mut file = self.load()?;
-        let revision = file
-            .grants
-            .get(id)
-            .map_or(1, |existing| existing.revision.saturating_add(1));
-        let record = SavedProjectGrantRecord {
-            id: id.to_string(),
-            label,
-            namespace_path,
-            canonical_path,
-            dev: root.meta.dev(),
-            ino: root.meta.ino(),
-            directory_id: Some(root.id),
-            access,
-            revision,
-            revoked: false,
-            created_at_ms: now_ms(),
-            revoked_at_ms: None,
-            git_push_rules,
-        };
-        file.grants.insert(id.to_string(), record.clone());
-        self.persist(&file)?;
-        Ok(record)
+        self.update(|file| {
+            let revision = file
+                .grants
+                .get(id)
+                .map_or(0, |old| old.revision)
+                .checked_add(1)
+                .context("saved grant revision exhausted")?;
+            let record = SavedProjectGrantRecord {
+                id: id.to_string(),
+                label,
+                namespace_path,
+                canonical_path,
+                dev: root.meta.dev(),
+                ino: root.meta.ino(),
+                directory_id: Some(root.id),
+                access,
+                revision,
+                revoked: false,
+                created_at_ms: now_ms(),
+                revoked_at_ms: None,
+                git_push_rules,
+            };
+            file.grants.insert(id.to_string(), record.clone());
+            Ok(record)
+        })
     }
 
     /// Return all saved project delegation grants ordered by grant id.
@@ -174,19 +176,21 @@ impl SavedProjectGrantStore {
 
     /// Instantly revoke a saved grant by bumping revision and setting `revoked = true`.
     pub fn revoke_grant(&self, id: &str) -> Result<SavedProjectGrantRecord> {
-        let mut file = self.load()?;
-        let record = file
-            .grants
-            .get_mut(id)
-            .with_context(|| format!("unknown saved project grant `{id}`"))?;
-        if !record.revoked {
-            record.revoked = true;
-            record.revision = record.revision.saturating_add(1);
-            record.revoked_at_ms = Some(now_ms());
-        }
-        let cloned = record.clone();
-        self.persist(&file)?;
-        Ok(cloned)
+        self.update(|file| {
+            let record = file
+                .grants
+                .get_mut(id)
+                .with_context(|| format!("unknown saved project grant `{id}`"))?;
+            if !record.revoked {
+                record.revoked = true;
+                record.revision = record
+                    .revision
+                    .checked_add(1)
+                    .context("saved grant revision exhausted")?;
+                record.revoked_at_ms = Some(now_ms());
+            }
+            Ok(record.clone())
+        })
     }
 
     /// Validate the saved authorization before replay.
@@ -222,6 +226,7 @@ impl SavedProjectGrantStore {
         id: &str,
         revision: u64,
     ) -> Result<alan_ap::InProcessTransport> {
+        let _guard = self.lock()?;
         let (grant, directory) = self.validated_directory(id)?;
         ensure!(grant.revision == revision, "saved grant changed");
         Ok(native_export_checked(
@@ -250,6 +255,7 @@ impl SavedProjectGrantStore {
         service: &HostMountService,
         pid: Pid,
     ) -> Result<HostMountGrantRecord> {
+        let _guard = self.lock()?;
         let (grant, directory) = self.validated_directory(id)?;
         ensure!(
             revision.is_none_or(|r| r == grant.revision),
@@ -284,10 +290,17 @@ impl SavedProjectGrantStore {
     }
 
     fn load(&self) -> Result<SavedGrantStoreFile> {
-        match std::fs::read(&self.path) {
-            Ok(raw) => {
-                let parsed: SavedGrantStoreFile = serde_json::from_slice(&raw)
-                    .with_context(|| format!("parse saved grants at {}", self.path.display()))?;
+        match File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&self.path)
+        {
+            Ok(file) => {
+                ensure!(file.metadata()?.is_file(), "invalid saved grant file");
+                let parsed: SavedGrantStoreFile =
+                    serde_json::from_reader(std::io::BufReader::new(file)).with_context(|| {
+                        format!("parse saved grants at {}", self.path.display())
+                    })?;
                 ensure!(
                     parsed.version == STORE_VERSION,
                     "unsupported saved grant store version {}",
@@ -304,25 +317,53 @@ impl SavedProjectGrantStore {
         }
     }
 
-    fn persist(&self, file: &SavedGrantStoreFile) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("create saved grant directory {}", parent.display()))?;
-        }
-        let encoded = serde_json::to_vec_pretty(file).context("serialize saved grants")?;
-        let tmp_name = format!(
-            ".{}.tmp-{}",
-            self.path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("grants.json"),
-            std::process::id()
+    // A lock on the JSON inode would stop serializing writers after the first
+    // rename. Keep a stable lock file across publication and live activation.
+    fn lock(&self) -> Result<File> {
+        let dir = self.path.parent().context("missing grant directory")?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        ensure!(
+            std::fs::symlink_metadata(dir)?.is_dir(),
+            "invalid grant directory"
         );
-        let tmp_path = self.path.with_file_name(tmp_name);
-        std::fs::write(&tmp_path, encoded)
-            .with_context(|| format!("write temporary saved grants {}", tmp_path.display()))?;
-        std::fs::rename(&tmp_path, &self.path)
-            .with_context(|| format!("replace saved grants at {}", self.path.display()))?;
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.path.with_extension("lock"))?;
+        let meta = lock.metadata()?;
+        ensure!(
+            meta.is_file() && meta.mode() & 0o077 == 0,
+            "invalid grant lock file"
+        );
+        lock.lock()?;
+        Ok(lock)
+    }
+
+    fn update(
+        &self,
+        change: impl FnOnce(&mut SavedGrantStoreFile) -> Result<SavedProjectGrantRecord>,
+    ) -> Result<SavedProjectGrantRecord> {
+        let _guard = self.lock()?;
+        let mut file = self.load()?;
+        let record = change(&mut file)?;
+        self.persist(&file)?;
+        Ok(record)
+    }
+
+    fn persist(&self, file: &SavedGrantStoreFile) -> Result<()> {
+        let dir = self.path.parent().context("missing grant directory")?;
+        let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer_pretty(&mut staged, file).context("serialize saved grants")?;
+        staged.as_file().sync_all()?;
+        staged.persist(&self.path).context("replace saved grants")?;
+        File::open(dir)?.sync_all()?;
         Ok(())
     }
 }
@@ -402,6 +443,65 @@ mod tests {
     use super::*;
     use alan_agent_engine::tools::ToolExecutionAuthority;
     use std::sync::Arc;
+
+    #[test]
+    fn concurrent_grant_updates_are_private_serialized_and_recover_after_failure() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let path = home.path().join("delegations/grants.json");
+        let store = SavedProjectGrantStore::from_path(&path);
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let work = work.path();
+                let store = &store;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    let id = format!("test-{i}");
+                    store
+                        .save_grant(&id, work, HostMountAccess::ReadOnly, None, vec![])
+                        .unwrap();
+                    if i % 2 == 0 {
+                        store.revoke_grant(&id).unwrap();
+                    }
+                });
+            }
+        });
+        let records = store.list_grants().unwrap();
+        assert_eq!(records.len(), 8);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|g| g.revoked && g.revision == 2)
+                .count(),
+            4
+        );
+        let parent = path.parent().unwrap();
+        assert_eq!(parent.metadata().unwrap().mode() & 0o777, 0o700);
+        for file in [path.clone(), path.with_extension("lock")] {
+            assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o600);
+        }
+        let before = std::fs::read(&path).unwrap();
+        assert!(store.revoke_grant("missing").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(store.revoke_grant("test-0").unwrap().revision, 2);
+        // A rejected atomic rename must not leak its unique staging file.
+        let blocked = parent.join("blocked.json");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(
+            SavedProjectGrantStore::from_path(&blocked)
+                .persist(&SavedGrantStoreFile::default())
+                .is_err()
+        );
+        std::fs::remove_dir(blocked).unwrap();
+        assert_eq!(std::fs::read_dir(parent).unwrap().count(), 2);
+        std::fs::write(&path, b"{").unwrap();
+        assert!(store.revoke_grant("test-1").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{");
+        std::fs::write(&path, before).unwrap();
+        assert_eq!(store.revoke_grant("test-1").unwrap().revision, 2);
+    }
 
     #[test]
     fn saved_grant_requires_a_matching_persistent_id_even_when_path_dev_and_inode_match() {
