@@ -200,11 +200,16 @@ impl View {
     fn stat_path(&self, path: &[String]) -> Result<Stat, Errno> {
         let fid = Fid::fresh();
         self.call(self.wire.walk(Fid::ROOT, fid, path))?;
-        let stat = self.call(self.wire.stat(fid));
-        let released = self.call(self.wire.discard(fid));
-        let stat = stat?;
-        released?;
-        Ok(stat)
+        match self.call(self.wire.stat(fid)) {
+            Ok(stat) => {
+                self.call(self.wire.clunk(fid))?;
+                Ok(stat)
+            }
+            Err(error) => {
+                let _ = self.call(self.wire.discard(fid));
+                Err(error)
+            }
+        }
     }
 
     fn getattr_for(&self, ino: INodeNo, fh: Option<FileHandle>) -> Result<FileAttr, Errno> {
@@ -259,7 +264,9 @@ impl View {
 
     fn release_handle(&self, ino: INodeNo, fh: FileHandle) -> Result<(), Errno> {
         let fid = self.nodes()?.release(ino, fh)?;
-        self.call(self.wire.discard(fid))
+        // This handle can only be an ordinary file or directory opened
+        // for Read. Its normal close remains compatible with older readers.
+        self.call(self.wire.clunk(fid))
     }
 
     fn list(
