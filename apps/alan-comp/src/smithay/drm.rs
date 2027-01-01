@@ -291,6 +291,10 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
                 gpu.session_paused = false;
                 if let Err(err) = gpu.output_manager.activate(false) {
                     tracing::warn!(error = %err, "failed to reactivate DRM device");
+                } else {
+                    for active in gpu.active_crtcs.values_mut() {
+                        active.waiting_for_vblank = false;
+                    }
                 }
                 rescan_connectors.store(true, Ordering::Release);
             }
