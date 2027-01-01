@@ -547,6 +547,35 @@ fn selecting_an_empty_machine_never_attaches_or_dispatches_a_hidden_draft() {
 }
 
 #[test]
+fn quick_open_only_returns_other_machines_sessions_during_search() {
+    use crate::palette::{Command, items};
+    let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    h.with_agent(move |_| {
+        store.instances.set(vec![
+            live_root_instance("mac-a", "Tiled"),
+            live_root_instance("mac-b", "Background"),
+        ]);
+        store.open_agent("mac-a".into(), "/agent/1".into());
+        let tile = store.desktop.active_id().expect("open local Agent");
+        scope::select_scope(
+            store,
+            store.desktop.scope,
+            store.desktop.scope_open,
+            MachineScope::Host(HostScope::LocalVm),
+        );
+        for query in ["", "mac", "   ", ""] {
+            store.palette_query.set(query.into());
+            let commands = items(store);
+            let has = |command| commands.iter().any(|item| item.command == command);
+            let searching = !query.trim().is_empty();
+            assert_eq!(has(Command::Window(tile)), searching);
+            assert!(!has(Command::Focus("mac-a".into())));
+            assert_eq!(has(Command::Focus("mac-b".into())), searching);
+        }
+    });
+}
+
+#[test]
 fn hidden_agent_loses_command_focus_but_keeps_its_process_and_draft() {
     let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
         let store = Store::new();

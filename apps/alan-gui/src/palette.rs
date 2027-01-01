@@ -253,6 +253,7 @@ pub(crate) fn items_with_work(store: Store, include_work: bool) -> Vec<Item> {
     }
     let searching = store.palette_query.with(|q| !q.trim().is_empty());
     let visible = crate::desktop::scope::ScopeMatcher::for_store(store);
+    let discoverable = |boot: &str| searching || visible.matches_boot(boot);
     let mut presented = HashSet::new();
     for (id, label, hidden, current) in crate::desktop::window_commands(store) {
         let extra = if let Some((boot, path)) = crate::desktop::destination(store, id) {
@@ -280,9 +281,10 @@ pub(crate) fn items_with_work(store: Store, include_work: bool) -> Vec<Item> {
         });
     }
     store.instances.with(|list| {
-        for i in list.iter().filter(|i| {
-            i.link == crate::state::Link::Live && (searching || visible.matches_boot(i.key()))
-        }) {
+        for i in list
+            .iter()
+            .filter(|i| i.link == crate::state::Link::Live && discoverable(i.key()))
+        {
             if include_work && i.snap_current() && crate::activity::fresh(i.snap.observed) {
                 for work in &i.snap.work {
                     use crate::work::Destination;
@@ -436,7 +438,7 @@ pub(crate) fn items_with_work(store: Store, include_work: bool) -> Vec<Item> {
         }
     });
     store.instances.with(|list| {
-        for i in list {
+        for i in list.iter().filter(|i| discoverable(i.key())) {
             if presented.contains(&(i.key().to_owned(), i.agent_path())) {
                 continue;
             }
