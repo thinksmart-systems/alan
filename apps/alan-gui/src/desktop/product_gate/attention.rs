@@ -160,6 +160,46 @@ fn project_decisions() -> anyhow::Result<()> {
         assert!(!text.contains("Status incomplete"), "{text}");
     }
     if let Ok(stage) = std::env::var("ALAN_REPLY_RESTART") {
+        if stage.starts_with("direct") || stage.starts_with("continued") {
+            let pair = stage.starts_with("direct");
+            let after = stage.ends_with("-after");
+            let expected = 1 + usize::from(pair) - usize::from(after);
+            let rows = wait(&mut h, store, "unacknowledged dispatch results", move |s| {
+                let rows = s.root_replies();
+                (rows.len() == expected && s.projects.with(|ps| ps.len() == 2)).then_some(rows)
+            });
+            if stage == "direct-running" {
+                assert!(
+                    rows.iter()
+                        .any(|(_, r)| r.contains("/beta/shared · History  Unverified"))
+                );
+                std::fs::write(home.join("release-beta"), "")?;
+                wait(&mut h, store, "completion after reconnect", |s| {
+                    s.root_replies()
+                        .iter()
+                        .any(|(_, r)| r.ends_with("Receipt beta"))
+                        .then_some(())
+                });
+            }
+            let text = panel_text(&mut h, screen);
+            let alpha = if pair {
+                format!("{}/alpha/shared · History  Receipt alpha", home.display())
+            } else {
+                "alpha · History  Continued alpha".into()
+            };
+            assert_eq!(text.contains(&alpha), !after, "{text}");
+            assert_eq!(
+                text.contains("/beta/shared · History  Receipt beta"),
+                pair,
+                "{text}"
+            );
+            if stage.ends_with("-ack") {
+                let key = rows.into_iter().find(|(_, s)| s == &alpha).unwrap().0;
+                h.with_agent(move |_| store.dismiss_reply(&key));
+            }
+            assert_eq!(before, rt.block_on(session.snapshot(&root))?.tape_hash);
+            return Ok(());
+        }
         let expected = if stage == "dismissed" { 1 } else { 2 };
         let rows = wait(&mut h, store, "restored Root decisions", move |s| {
             let rows = s.root_replies();
@@ -425,6 +465,14 @@ fn project_decisions() -> anyhow::Result<()> {
             }
             if direct {
                 let id = request.submission_id;
+                if name == "beta" {
+                    wait(&mut h, store, "dispatch before completion", move |s| {
+                        s.answered
+                            .with(|ids| ids.iter().any(|(_, _, sub)| sub == &id))
+                            .then_some(())
+                    });
+                    return Ok(());
+                }
                 let expected = format!("{} · ", dir.display());
                 let peer = wait(&mut h, store, "same-name project reply", move |s| {
                     s.root_replies()

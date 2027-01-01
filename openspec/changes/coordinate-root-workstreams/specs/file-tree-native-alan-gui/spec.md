@@ -99,3 +99,17 @@ The local desktop SHALL handle `/delegate <goal>` in the composer, using the exi
 - **WHEN** the user selects a bound project
 - **THEN** require review of the destination, access and exact goal
 - **AND** cancellation keeps the draft and creates no Agent
+
+### Requirement: Retain unacknowledged project results at Root
+A confirmed local project launch SHALL retain its own bounded reference, including when the launch continues interrupted history. Only a verified result may supply a preview. A reference SHALL NOT include the goal, an answer, the result text or a mount capability.
+
+#### Scenario: Direct completion or continuation without a decision
+- **WHEN** a project returns a final answer without asking a question and the desktop reopens before dismissal
+- **THEN** the current binding, exact recording, individual dispatch, matching final digest and successful terminal record must all agree
+- **AND** a continuation uses its new submission and recording, never the interrupted input
+- **AND** after a Host restart the same result is still available until dismissed, without calling a model
+- **AND** dismissing one project result leaves other results available
+
+#### Scenario: A decision arrives during launch
+- **WHEN** a question or answer has already been recorded for the same submission
+- **THEN** a late launch receipt cannot replace it or bypass decision evidence

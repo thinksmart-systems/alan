@@ -131,7 +131,7 @@ pub enum Intent {
 
 #[derive(Debug)]
 pub enum Update {
-    ProjectStarted(Box<crate::client::ProjectStart>, String),
+    ProjectStarted(Box<crate::client::ProjectStart>, String, bool),
     Recovered(Vec<crate::submissions::recovery::Recovered>),
     Answered {
         saved: bool,

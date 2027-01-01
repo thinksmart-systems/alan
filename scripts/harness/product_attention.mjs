@@ -1,7 +1,7 @@
 // Only the model is scripted. The Host, project workflows, GUI worker and inbox CLI are real.
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { exec, mkdir, scoped } from "./common.mjs";
+import { exec, mkdir, scoped, until } from "./common.mjs";
 import { controller } from "./joint_recovery.mjs";
 import { Lab, Offline } from "./delivery_lab.mjs";
 import { frame, reply, tool } from "./joint_provider.mjs";
@@ -9,10 +9,13 @@ import { frame, reply, tool } from "./joint_provider.mjs";
 class Decisions extends Offline {
   received = [];
   decisions = 0;
-  simulate(data, phase) {
+  async simulate(data, phase) {
     if (!data.tools?.length) return frame(data, phase, reply('{"writes":[]}'));
     const messages = JSON.stringify(data.messages);
     const report = messages.match(/digest-for-(alpha|beta)/);
+    if (report?.[1] === "beta" && this.release) {
+      await until(() => fs.existsSync(this.release), 45, 0.05);
+    }
     if (report) return frame(data, phase, reply("Receipt " + report[1]));
     this.decisions++;
     assert(!messages.includes("Unsent personal note"), "Root draft leaked to a project");
@@ -71,6 +74,7 @@ function exercise(cli, tests, root, inline) {
     mkdir(root);
     const lab = new Lab(defer, cli, root);
     const provider = new Decisions(root, root);
+    if (inline === "direct") provider.release = lab.home + "/release-beta";
     provider.noFinal = inline === "no-final";
     await lab.boot(provider, { durable: true, separateStore: inline === "unbound" });
     const env = { ...lab.env, ALAN_ATTENTION_FIXTURE: lab.home, ALAN_FIXTURE_BOOT: lab.boot_id };
@@ -91,6 +95,25 @@ function exercise(cli, tests, root, inline) {
       assert.equal(unread(name), count);
     }
     const scenario = ["--ignored", "--exact", "desktop::product_gate::attention::project_decisions"];
+    const verifyResults = async (stage) => {
+      const calls = provider.calls;
+      const reopen = async (action) => {
+        const agents = lab.cli("ns", "ls", "/agent");
+        await exec(tests, scenario, { ...opts, env: {
+          ...env, ALAN_FIXTURE_BOOT: lab.boot_id, ALAN_REPLY_RESTART: action,
+        } });
+        assert.equal(lab.cli("ns", "ls", "/agent"), agents);
+        await provider.drain();
+        assert.equal(provider.calls, calls, "recovery cannot repeat work");
+      };
+      await reopen(stage);
+      const previous = lab.boot_id;
+      await lab.stopHost();
+      await lab.launch({ durable: true });
+      assert.notEqual(lab.boot_id, previous);
+      await reopen(stage + "-ack");
+      await reopen(stage + "-after");
+    };
     if (inline === "interrupted" || inline === "inline") {
       env.ALAN_INLINE_FIXTURE = "inline";
       await exec(tests, scenario, { ...opts, env: { ...env, ALAN_PENDING_STAGE: "leave" } });
@@ -115,17 +138,33 @@ function exercise(cli, tests, root, inline) {
         await provider.drain();
         assert.equal(provider.decisions, 3, "only one reviewed continuation");
         assert.deepEqual(provider.received, [], "no old request was answered");
-        return { old, restarted: lab.boot_id, reviewed: 1, rebound: 1 };
+        const restarted = lab.boot_id;
+        // A changed binding hides the other question. It must not let a
+        // continuation silently delete that unrelated reference.
+        const after = JSON.parse(fs.readFileSync(file, "utf8"));
+        const resumed = after.filter((p) => p.delivered && !p.pending);
+        assert.equal(resumed.length, 1);
+        const untouched = JSON.parse(pins).filter((p) =>
+          p.target.project_key !== resumed[0].target.project_key);
+        assert.equal(untouched.length, 1);
+        assert.deepEqual(after.filter((p) => p.pending), untouched);
+        await verifyResults("continued");
+        assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), untouched);
+        return { old, restarted, reviewed: 1, rebound: 1, verified: lab.boot_id };
       }
       const before = lab.cli("ns", "ls", "/agent");
       await exec(tests, scenario, { ...opts, env: { ...env, ALAN_PENDING_STAGE: "answer" } });
       assert.equal(lab.cli("ns", "ls", "/agent"), before, "answer through the original processes");
     } else {
       await exec(tests, scenario, opts);
+      if (inline === "direct") {
+        await exec(tests, scenario, { ...opts, env: { ...env, ALAN_REPLY_RESTART: "direct-running" } });
+      }
     }
     await provider.drain();
     if (inline === "direct") {
       assert.equal(provider.decisions, 0);
+      await verifyResults("direct");
       return { boot: lab.boot_id, total_calls: provider.calls };
     }
     if (inline === "unbound") {

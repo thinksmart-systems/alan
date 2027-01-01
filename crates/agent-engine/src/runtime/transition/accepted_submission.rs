@@ -275,30 +275,36 @@ pub(crate) fn advance_accepted_submission<'a>(
             if let Some(id) = state.machine.current_submission_id() {
                 submission_ids.push(id.to_owned());
             }
+            let status = if state.machine.submission_was_cancelled() {
+                UiInputStatus::Cancelled
+            } else if result.is_err() {
+                UiInputStatus::Failed
+            } else {
+                UiInputStatus::Completed
+            };
+            // A reconnecting desktop may read the recording as soon as the
+            // completion wakes it. Flush the final digest and terminal together.
+            if state
+                .machine
+                .tracks_project_reply(status == UiInputStatus::Completed)
+                && let Err(error) = state
+                    .machine
+                    .persist_input_event(
+                        "input_terminal",
+                        serde_json::json!({"inputs":submission_ids, "status":status}),
+                    )
+                    .await
+            {
+                // The operation has already run. Never requeue it to repair history.
+                tracing::warn!(%error, "project reply evidence unconfirmed");
+            }
             let event = UiEvent::InputCompleted {
                 submission_ids,
-                status: if state.machine.submission_was_cancelled() {
-                    UiInputStatus::Cancelled
-                } else if result.is_err() {
-                    UiInputStatus::Failed
-                } else {
-                    UiInputStatus::Completed
-                },
+                status,
                 error: result.as_ref().err().map(ToString::to_string),
             };
             if let Err(error) = state.agent_files().append_ui_event(&event).await {
                 result = Err(error.context("publish input completion"));
-            } else if state.machine.resumed_decision()
-                && let UiEvent::InputCompleted {
-                    submission_ids,
-                    status,
-                    ..
-                } = &event
-            {
-                state.machine.record_event(
-                    "input_terminal",
-                    serde_json::json!({"inputs":submission_ids, "status":status}),
-                );
             }
         }
 

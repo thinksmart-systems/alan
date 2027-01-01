@@ -144,3 +144,19 @@ verified integration. Preserve dirty work and unknown outcomes.
 A GUI restart can lose a local association while its owner remains live. Use the Host's bounded dispatch record, current grant and directory identity. Scope lookup by boot and active submission. Keep the goal out of the lookup table.
 
 A Host restart ends that conversation's live requests. A Process number may be reused. Resolve an interrupted single-field text form against its scoped recording and current binding. A continuation takes a fresh user message, fresh mount review and the selected source recording. Never replay the goal, an old response or a permission. If evidence is missing, use history for inspection. Do not infer permission from a bookmark.
+
+### Dispatch results at Root
+
+Re-use the local decision reference. An empty request distinguishes a direct
+submission from a decision and never matches a question. In this case require
+the individual dispatch and reject a decision resume for the same input. A
+continuation has its own new submission and recording. Acknowledge only the
+selected reference and keep the card if the durable update fails.
+
+If the desktop reconnects before completion, tail the original live owner's
+events and recheck the recording when that input settles. Events alone cannot
+establish a result. Do not drop older references when the eight slots fill.
+
+The Machine writes the existing final digest and terminal records for
+desktop input as well as resumed decisions. Flush the terminal record before
+publishing completion. A write failure cannot trigger another submission.

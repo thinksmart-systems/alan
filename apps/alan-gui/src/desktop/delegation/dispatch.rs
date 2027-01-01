@@ -203,14 +203,18 @@ impl Store {
         });
     }
 
-    pub(crate) fn project_started(&self, r: ProjectStart, agent: String) {
+    pub(crate) fn project_started(&self, r: ProjectStart, agent: String, saved: bool) {
         if let Some((target, _)) = &r.interrupted {
             self.retire_question(target);
         }
         let label = crate::host_runner::project_label(&r.directory);
         self.remember_start(&r.boot_id, &agent, &r.project_key, &r.directory);
-        self.toast
-            .set(Some((format!("{label} · {agent} started"), true)));
+        let message = if saved {
+            format!("{label} · {agent} started")
+        } else {
+            format!("{label} · {agent} started · could not save reply reference")
+        };
+        self.toast.set(Some((message, saved)));
         self.follow_reply(r.boot_id, agent, r.submission_id);
         self.refresh_projects();
     }
