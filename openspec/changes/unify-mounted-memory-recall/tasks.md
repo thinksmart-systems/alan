@@ -1,13 +1,13 @@
 ## 1. Implementation
 
-- [ ] 1.1 Compose scoped recall with the durable Store and operator projection, including bounded reads and revocation.
-- [ ] 1.2 Share CLI search semantics, route RPC through the target and remove GUI scans, domain guessing and BM25/CJK fallback.
+- [x] 1.1 Compose scoped recall with the durable Store and operator projection, including bounded reads and revocation.
+- [x] 1.2 Share CLI search semantics, route RPC through the target and remove GUI scans, domain guessing and BM25/CJK fallback.
 
 ## 2. Verification
 
-- [ ] 2.1 Boot a real Host with disposable Stores and a mock provider. Compare CLI, attached RPC and the GUI aP client for equivalent scopes, CJK, English, escaping, limits, stable ties, duplicate filenames and errors.
-- [ ] 2.2 Exercise Root A, independent B, children with and without delegation, volatile sessions and operator domain changes. Check read-only access, paged reads, revocation and absence of backing paths.
-- [ ] 2.3 Assert zero document scans by clients on empty hits. Run recall quality, System 1, proposal, checkpoint and strict OpenSpec tests.
+- [x] 2.1 Boot a real Host with disposable Stores and a mock provider. Compare CLI, attached RPC and the GUI aP client for equivalent scopes, CJK, English, escaping, limits, stable ties, duplicate filenames and errors.
+- [x] 2.2 Exercise Root A, independent B, children with and without delegation, volatile sessions and operator domain changes. Check read-only access, paged reads, revocation and absence of backing paths.
+- [x] 2.3 Assert zero document scans by clients on empty hits. Run recall quality, System 1, proposal, checkpoint and strict OpenSpec tests.
 
 ## 3. Review and archive
 

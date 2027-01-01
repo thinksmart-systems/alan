@@ -179,7 +179,13 @@ impl Store {
                     m.hits
                         .iter()
                         .find(|h| h.domain == domain && h.relative_path == relative_path)
-                        .map(|h| h.ap_path.clone())
+                        .map(|h| {
+                            super::ap_client::document_path(
+                                &m.mount_root,
+                                &h.domain,
+                                &h.relative_path,
+                            )
+                        })
                 })
         });
         let Some(key) = self.memory_bound_boot_key() else {
@@ -238,7 +244,9 @@ impl Store {
                     m.mount_root = mount_root;
                     m.loading = false;
                     m.error = None;
-                    m.domains = domains;
+                    if query.is_empty() {
+                        m.domains = domains;
+                    }
                     m.entries = entries;
                     m.hits = hits;
                 });
@@ -255,6 +263,7 @@ impl Store {
                         return;
                     }
                     m.loading = false;
+                    m.hits.clear();
                     m.error = Some(message);
                 });
             }

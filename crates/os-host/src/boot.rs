@@ -603,9 +603,9 @@ pub(crate) fn open_memory_store(
 ) -> Result<(InProcessTransport, std::path::PathBuf)> {
     let path = system_store.memory_store_for_domain(domain)?;
     std::fs::create_dir_all(&path).context("failed to prepare Memory Store backing")?;
-    let fs = alan_hostfs::HostDirFs::new(&path, alan_hostfs::HostDirAccess::ReadWrite)
+    let transport = local_memory::open_store(&system_store.memory_stores()?, domain)
         .context("failed to open Memory Store backing")?;
-    Ok((InProcessTransport::new(Arc::new(fs)), path))
+    Ok((transport, path))
 }
 
 fn prepare_root_launch(

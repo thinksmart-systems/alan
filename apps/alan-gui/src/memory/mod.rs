@@ -347,7 +347,7 @@ fn header(store: Store) -> View {
 }
 
 fn entries_pane(store: Store) -> View {
-    let has_query = move || store.memory.with(|m| !m.query.trim().is_empty());
+    let has_query = move || store.memory.with(|m| !m.query.is_empty());
     let visible_entries = computed(move || store.memory.with(|m| m.visible_entries()));
     let visible_hits = computed(move || store.memory.with(|m| m.visible_hits()));
 
@@ -410,7 +410,7 @@ fn entries_pane(store: Store) -> View {
                             .gap(px(4.0))
                             .child(when(
                                 move || {
-                                    !store.memory.with(|m| m.loading)
+                                    !store.memory.with(|m| m.loading || m.error.is_some())
                                         && visible_hits.with(Vec::is_empty)
                                 },
                                 || view().p(px(12.0)).child(small("No matching memory hits.")),

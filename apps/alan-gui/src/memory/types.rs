@@ -23,16 +23,7 @@ impl MemoryEntry {
     }
 }
 
-/// One ranked search hit from `/mnt/mem/recall/<query>` (or pure-Rust BM25+CJK fallback).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct MemorySearchHit {
-    pub domain: String,
-    pub relative_path: String,
-    pub ap_path: String,
-    pub score: f64,
-    pub snippet: String,
-    pub recency: f64,
-}
+pub use alan_agent_protocol::MemorySearchHit;
 
 /// Full document loaded over `aP` for inspection inside the `Memory` tile.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

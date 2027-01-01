@@ -13,10 +13,9 @@ use crate::desktop::Target;
 use crate::state::Store;
 
 use super::ap_client::{
-    bm25_cjk_search, list_memory_entries, read_memory_document, read_revision_count,
-    resolve_memory_root, revision_target_key, search_memory, tokenize_bm25_cjk,
+    list_memory_entries, read_memory_document, read_revision_count, resolve_memory_root,
+    revision_target_key, search_memory,
 };
-use super::types::MemoryEntry;
 
 async fn create_tree(fs: &Arc<MemFs>, entries: &[(u64, u64, &str, FileKind)]) {
     for &(parent, child, name, kind) in entries {
@@ -46,6 +45,8 @@ async fn make_memory_shell(with_recall_endpoint: bool) -> Shell {
     if with_recall_endpoint {
         nodes.push((11, 50, "recall", FileKind::Dir));
         nodes.push((50, 51, "架构设计", FileKind::File));
+        nodes.push((20, 52, "recall", FileKind::Dir));
+        nodes.push((52, 53, "架构设计", FileKind::File));
     }
     create_tree(&fs, &nodes).await;
 
@@ -84,15 +85,19 @@ async fn make_memory_shell(with_recall_endpoint: bool) -> Shell {
             .write(
                 "/mnt/mem/recall/架构设计",
                 r#"[{
-                    "id": "personal/notes-cjk.md",
+                    "domain": "personal", "relative_path": "notes-cjk.md",
                     "score": 9.42,
-                    "recency": 0.98,
+                    "recency": 98,
                     "snippet": "关于分布式系统的架构设计与持久化内存检索。"
                 }]"#
                 .as_bytes(),
             )
             .await
             .expect("write recall hit");
+        shell
+            .write("/mnt/mem/default/recall/架构设计", b"[]")
+            .await
+            .unwrap();
     }
 
     shell
@@ -111,15 +116,18 @@ async fn pure_ap_memory_lists_domains_reads_documents_and_queries_recall() {
     assert_eq!(entries.len(), 4);
 
     // Endpoint-backed `/mnt/mem/recall/<query>` CJK search.
-    let recall_hits = search_memory(&shell, &root, "all", "default", "架构设计", &entries).await;
+    let recall_hits = search_memory(&shell, &root, "all", "架构设计")
+        .await
+        .unwrap();
     assert_eq!(recall_hits.len(), 1);
     assert_eq!(recall_hits[0].domain, "personal");
     assert_eq!(recall_hits[0].relative_path, "notes-cjk.md");
     assert!(recall_hits[0].score > 9.0);
 
     // Domain filter excludes hits outside the selected domain.
-    let filtered_hits =
-        search_memory(&shell, &root, "default", "default", "架构设计", &entries).await;
+    let filtered_hits = search_memory(&shell, &root, "default", "架构设计")
+        .await
+        .unwrap();
     assert!(filtered_hits.is_empty());
 
     // Document read over aP extracts valid `[[slug]]` wiki links.
@@ -134,52 +142,37 @@ async fn pure_ap_memory_lists_domains_reads_documents_and_queries_recall() {
 }
 
 #[tokio::test]
-async fn bm25_cjk_fallback_ranks_cjk_and_english_queries_without_recall_endpoint() {
+async fn recall_empty_result_is_final_and_unavailable_or_malformed_stores_are_errors() {
     let shell = make_memory_shell(false).await;
-    let (_, entries) = list_memory_entries(&shell, "/mnt/mem", "default")
-        .await
-        .expect("list entries");
-
-    let cjk_hits = search_memory(&shell, "/mnt/mem", "all", "default", "架构设计", &entries).await;
-    assert_eq!(cjk_hits.len(), 1);
-    assert_eq!(cjk_hits[0].domain, "personal");
-    assert_eq!(cjk_hits[0].relative_path, "notes-cjk.md");
-
-    let en_hits = search_memory(
-        &shell,
-        "/mnt/mem",
-        "all",
-        "default",
-        "Quartermaster",
-        &entries,
-    )
-    .await;
-    assert_eq!(en_hits.len(), 1);
-    assert_eq!(en_hits[0].domain, "continuity");
-    assert_eq!(en_hits[0].relative_path, "session-summary.md");
-
-    let tokens = tokenize_bm25_cjk("Hello 架构设计 world");
-    assert!(tokens.contains(&"hello".to_string()));
-    assert!(tokens.contains(&"架构".to_string()));
-    assert!(tokens.contains(&"构设".to_string()));
-    assert!(tokens.contains(&"设计".to_string()));
-
-    let direct = bm25_cjk_search(
-        &[(
-            MemoryEntry {
-                domain: "default".into(),
-                relative_path: "a.md".into(),
-                ap_path: "/mnt/mem/default/a.md".into(),
-                bytes: 20,
-                modified_at: None,
-                revisions: 0,
-            },
-            "Deterministic BM25 indexing".into(),
-        )],
-        "BM25",
+    assert!(
+        search_memory(&shell, "/mnt/mem", "all", "架构设计")
+            .await
+            .is_err()
     );
-    assert_eq!(direct.len(), 1);
-    assert!(direct[0].score > 0.0);
+    let shell = make_memory_shell(true).await;
+    let path = "/mnt/mem/recall/架构设计";
+    // There is a matching document in personal. The client cannot override
+    // an empty Store result or recover a missing project via the operator view.
+    assert!(
+        search_memory(&shell, "/mnt/mem", "personal", "架构设计")
+            .await
+            .is_err()
+    );
+    shell.write(path, b"[]").await.unwrap();
+    assert!(
+        search_memory(&shell, "/mnt/mem", "all", "架构设计")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    shell.write(path, b"[{").await.unwrap();
+    for query in ["架构设计", "a/b", "..", "x\n", ""] {
+        assert!(
+            search_memory(&shell, "/mnt/mem", "all", query)
+                .await
+                .is_err()
+        );
+    }
 }
 
 #[test]
@@ -332,6 +325,8 @@ async fn project_scoped_memory_mount_preserves_project_domain_for_filter_and_rev
             (10, 13, ".revisions", FileKind::Dir),
             (13, 14, &key_arch, FileKind::Dir),
             (14, 15, "history.json", FileKind::File),
+            (10, 16, "recall", FileKind::Dir),
+            (16, 17, "Architecture", FileKind::File),
         ],
     )
     .await;
@@ -357,15 +352,15 @@ async fn project_scoped_memory_mount_preserves_project_domain_for_filter_and_rev
     assert_eq!(entries[0].relative_path, "notes/arch.md");
 
     // Filtering by `project:proj-alpha` keeps the document AND preserves domain for Revert.
-    let hits = search_memory(
-        &shell,
-        "/memory",
-        "project:proj-alpha",
-        "project:proj-alpha",
-        "Architecture",
-        &entries,
-    )
-    .await;
+    shell.write("/memory/recall/Architecture", br#"[{"domain":"project:proj-alpha","relative_path":"notes/arch.md","score":1,"recency":2,"snippet":"Architect"}]"#).await.unwrap();
+    let hits = search_memory(&shell, "/memory", "project:proj-alpha", "Architecture")
+        .await
+        .unwrap();
+    assert!(
+        search_memory(&shell, "/memory", "default", "Architecture")
+            .await
+            .is_err()
+    );
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].domain, "project:proj-alpha");
 
@@ -834,6 +829,10 @@ async fn multi_domain_mnt_mem_enumerates_filters_searches_and_counts_revisions_a
             (44, 45, "history.json", FileKind::File),
             (2, 46, "app:slack", FileKind::Dir),
             (46, 47, "channel.md", FileKind::File),
+            (2, 60, "recall", FileKind::Dir),
+            (60, 61, "release", FileKind::File),
+            (20, 62, "recall", FileKind::Dir),
+            (62, 63, "coffee", FileKind::File),
             // Single-domain `/memory` also exists on the Host; populated `/mnt/mem` must take precedence.
             (0, 50, "memory", FileKind::Dir),
             (50, 51, "MEMORY.md", FileKind::File),
@@ -901,30 +900,36 @@ async fn multi_domain_mnt_mem_enumerates_filters_searches_and_counts_revisions_a
     );
     assert_eq!(entries.len(), 5);
 
-    // `all` searches across default, continuity, project:alpha, and app:slack.
-    let all_hits = search_memory(&shell, &root, "all", "default", "release", &entries).await;
-    let hit_domains: Vec<&str> = all_hits.iter().map(|h| h.domain.as_str()).collect();
-    assert!(hit_domains.contains(&"default"));
-    assert!(hit_domains.contains(&"continuity"));
-    assert!(hit_domains.contains(&"project:alpha"));
-    assert!(hit_domains.contains(&"app:slack"));
+    // Identical relative paths and tied scores retain the Store's identity and order.
+    let ranked = json!([
+        {"domain":"project:alpha","relative_path":"USER.md","score":4,"recency":21,"snippet":"first"},
+        {"domain":"personal","relative_path":"USER.md","score":4,"recency":20,"snippet":"second"}
+    ]);
+    shell
+        .write("/mnt/mem/recall/release", ranked.to_string().as_bytes())
+        .await
+        .unwrap();
+    let all_hits = search_memory(&shell, &root, "all", "release")
+        .await
+        .unwrap();
+    assert_eq!(all_hits[0].domain, "project:alpha");
+    assert_eq!(all_hits[1].domain, "personal");
+    let scoped = json!([ranked[1]]);
+    shell
+        .write(
+            "/mnt/mem/personal/recall/coffee",
+            scoped.to_string().as_bytes(),
+        )
+        .await
+        .unwrap();
+    let personal_hits = search_memory(&shell, &root, "personal", "coffee")
+        .await
+        .unwrap();
+    assert_eq!(personal_hits, all_hits[1..]);
 
-    // Domain filter isolates strictly to `personal` or `project:alpha`.
-    let personal_hits =
-        search_memory(&shell, &root, "personal", "default", "coffee", &entries).await;
-    assert_eq!(personal_hits.len(), 1);
-    assert_eq!(personal_hits[0].domain, "personal");
-    assert_eq!(personal_hits[0].ap_path, "/mnt/mem/personal/USER.md");
-
-    let personal_doc = read_memory_document(
-        &shell,
-        &root,
-        "personal",
-        "USER.md",
-        Some("/mnt/mem/personal/USER.md"),
-    )
-    .await
-    .expect("read personal USER.md");
+    let personal_doc = read_memory_document(&shell, &root, "personal", "USER.md", None)
+        .await
+        .expect("read personal USER.md");
     assert_eq!(personal_doc.revisions, 2);
 
     let proj_doc = read_memory_document(
@@ -956,3 +961,6 @@ async fn multi_domain_mnt_mem_enumerates_filters_searches_and_counts_revisions_a
         Some("/memory")
     );
 }
+
+#[path = "tests/mounted.rs"]
+mod mounted;
