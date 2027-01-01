@@ -124,6 +124,10 @@ The broader verify-fast run stopped at a stale source assertion, with 4,966 pass
 
 ## Qualification at `17ee94d10`
 
+The independent `just quality` gate passed at this revision. Both clean snapshots identified tree `039cc387522004c34731397bf98b125b3b54ddf2`. All 37 static suites, Clippy for the full workspace and minimal CLI, Rust documentation including private items, standalone CLI build, temporary install, upgrade, uninstall and distribution tests passed. The gate generated a debug distribution for the packaging test and did not publish it. PR checks run on separate merge commits.
+
+The [Host results](../align-host-file-access/evidence.md), [file lifetimes](../harden-ap-file-lifetimes/evidence.md), [search measurements](../evolve-alan-development/search-evidence.md) and [Memory results](../unify-mounted-memory-recall/evidence.md) retain their respective baselines. Coverage of a platform in one of these checks does not qualify other backends.
+
 Commit `17ee94d10fbc9af7cc68c6be8cfb097f982e9bf2` has tree `039cc387522004c34731397bf98b125b3b54ddf2`. The only change since `0edfd6da4` was in the Root ownership test. Its direct regression and its Cargo-built test both passed. Against upstream `6551967a6` the local merge-tree check succeeded. The tested tree is still based on `241446052`.
 
 - All seven fast suites, 106 OpenSpec items and 35 strict changes, five Quint models, four dependency checks, 46 Node tests and Linux arm64 workspace Clippy passed again.
