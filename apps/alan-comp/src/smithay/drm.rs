@@ -11,12 +11,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
-use smithay::backend::drm::compositor::{FrameFlags, PrimaryPlaneElement};
+use smithay::backend::drm::compositor::{FrameError, FrameFlags, PrimaryPlaneElement};
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements};
 use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEvent, DrmNode};
@@ -79,6 +79,12 @@ struct ActiveCrtc {
     active_mode: (u32, u32, u32),
     dpms_on: bool,
     waiting_for_vblank: bool,
+    next_empty_frame_cb_at: Instant,
+}
+
+fn crtc_refresh_interval(refresh_mhz: u32) -> Duration {
+    Duration::from_secs_f64(1_000.0 / f64::from(refresh_mhz.max(1_000)))
+        .clamp(Duration::from_millis(4), Duration::from_millis(100))
 }
 
 struct DrmGpuRuntime {
@@ -301,6 +307,8 @@ pub fn run(opts: SmithayRunOptions, runtime: Handle) -> Result<()> {
                     if let Some(active) = gpu.active_crtcs.get_mut(&crtc_handle) {
                         let _ = active.drm_output.frame_submitted();
                         active.waiting_for_vblank = false;
+                        active.next_empty_frame_cb_at =
+                            Instant::now() + crtc_refresh_interval(active.active_mode.2);
                         if !gpu.session_paused && active.dpms_on {
                             completed_outputs.push(active.output_name.clone());
                         }
@@ -478,6 +486,7 @@ fn sync_drm_connectors(gpu: &mut DrmGpuRuntime, state: &mut SmithayCompState) ->
                             active_mode: (width, height, refresh_mhz),
                             dpms_on,
                             waiting_for_vblank: false,
+                            next_empty_frame_cb_at: Instant::now(),
                         },
                     );
                 }
@@ -626,6 +635,14 @@ fn render_drm_outputs(gpu: &mut DrmGpuRuntime, state: &SmithayCompState) {
                 }
                 match active.drm_output.queue_frame(()) {
                     Ok(()) => active.waiting_for_vblank = true,
+                    Err(FrameError::EmptyFrame) => {
+                        let now = Instant::now();
+                        if now >= active.next_empty_frame_cb_at {
+                            state.send_frame_callbacks_for_output(&active.output_name);
+                            active.next_empty_frame_cb_at =
+                                now + crtc_refresh_interval(active.active_mode.2);
+                        }
+                    }
                     Err(err) => {
                         tracing::debug!(
                             output = %active.output_name,
