@@ -11,4 +11,5 @@ mod typescript;
 pub use program::LIMIT;
 pub use requests::methods;
 pub use script::worker;
+pub use typescript::native::{Failure as NativeFailure, Pure};
 pub use typescript::{ScriptError, ScriptInput, compile_script};

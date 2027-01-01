@@ -2,11 +2,10 @@
 //! worker channel. No namespace client, wall clock or persistent TypeScript state.
 use super::{
     program::{Kind, LIMIT},
-    typescript::{ScriptInput, compile_script},
+    typescript::{ScriptInput, native::Pure},
 };
 use serde_json::{Value, json};
 use std::{
-    cell::Cell,
     io::{self, BufRead, BufReader, Write},
     os::unix::net::UnixStream,
     process::{Child, Command, Stdio},
@@ -15,12 +14,6 @@ use std::{
 
 type Result<T> = std::result::Result<T, &'static str>;
 const FRAME: usize = LIMIT * 3;
-// The engine polls the interrupt handler once per fixed slice of bytecode, so
-// counting polls bounds executed TypeScript work instead of wall time. A loaded
-// machine descheduling the worker cannot consume a script's budget, while a
-// pure busy loop still stops after a bounded amount of work.
-const TICKS: u32 = 10_000;
-
 // A socket timeout means the shared evaluation deadline expired, not a
 // malformed script; keep the two outcomes distinguishable.
 fn io_error(e: &io::Error) -> &'static str {
@@ -53,47 +46,16 @@ fn reply(v: &Value) -> Option<()> {
 }
 
 pub fn worker() {
-    use rquickjs::{Context, Function, Runtime};
-    fn run(code: &str, input: &Value) -> Option<Value> {
-        let rt = Runtime::new().ok()?;
-        rt.set_memory_limit(8 << 20);
-        rt.set_max_stack_size(256 << 10);
-        // Only executed TypeScript counts against the per-script interrupt
-        // budget. Time blocked waiting for an allowed nested helper is charged
-        // to the aggregate deadline on the host side instead.
-        let ticks = Cell::new(0u32);
-        rt.set_interrupt_handler(Some(Box::new(move || {
-            let n = ticks.get() + 1;
-            ticks.set(n);
-            n > TICKS
-        })));
-        let ctx = Context::full(&rt).ok()?;
-        ctx.with(|ctx| {
-            ctx.eval::<(), _>(include_str!(
-                "../../../../crates/tools/src/codemode/harden.js"
-            ))
-            .ok()?;
-            let import = Function::new(
-                ctx.clone(),
-                |name: String, bytes: String| -> Option<String> {
-                    let value: Value = serde_json::from_str(&bytes).ok()?;
-                    reply(&json!({"call":name,"input":value}))?;
-                    line(io::stdin().lock()).ok()
-                },
-            )
-            .ok()?;
-            let invoke: Function = ctx
-                .eval(include_str!(
-                    "../../../../crates/tools/src/codemode/invoke.js"
-                ))
-                .ok()?;
-            let f: Function = ctx.eval(code).ok()?;
-            let answer: String = invoke.call((f, input.to_string(), import)).ok()?;
-            serde_json::from_str(&answer).ok()
-        })
+    fn import(name: String, bytes: String) -> Option<String> {
+        let value: Value = serde_json::from_str(&bytes).ok()?;
+        if !precise(&value) {
+            return None;
+        }
+        reply(&json!({"call":name,"input":value}))?;
+        line(io::stdin().lock()).ok()
     }
     // The budget owns this worker. Keep only checked code across rows,
-    // never QuickJS objects, inputs, bindings, or a live execution context.
+    // never VM objects, inputs, bindings, or a live execution context.
     let mut cache = std::collections::HashMap::new();
     while let Ok(request) = line(io::stdin().lock()) {
         let Ok((source, kinds, input)) =
@@ -109,16 +71,17 @@ pub fn worker() {
                     input: kinds.0,
                     output: kinds.1,
                 };
-                match compile_script(form, &e.key().0) {
+                match Pure::compile(form, &e.key().0, Some(import)) {
                     Ok(checked) => e.insert(checked),
-                    Err(err) => {
+                    Err(super::typescript::native::Failure::Compile(err)) => {
                         let _ = reply(&json!({"line":err.line, "column":err.column}));
                         break;
                     }
+                    Err(_) => break,
                 }
             }
         };
-        let Some(result) = run(code, &input) else {
+        let Ok(result) = code.run(&input, 8 << 20, || None) else {
             break;
         };
         if reply(&json!({"result":result})).is_none() {
@@ -255,52 +218,5 @@ fn worker_entry() {
         println!("\nREADY");
         io::stdout().flush().unwrap();
         worker();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use rquickjs::{Context, Function, Runtime};
-
-    #[test]
-    fn shared_invoke_enforces_command_value_contract() {
-        let rt = Runtime::new().unwrap();
-        let ctx = Context::full(&rt).unwrap();
-        ctx.with(|ctx| {
-            let invoke: Function = ctx
-                .eval(include_str!(
-                    "../../../../crates/tools/src/codemode/invoke.js"
-                ))
-                .unwrap();
-            assert_eq!(ctx.eval::<String, _>("typeof Date").unwrap(), "undefined");
-            let request = || {
-                Function::new(ctx.clone(), |_: String, _: String| -> String {
-                    "null".to_string()
-                })
-                .unwrap()
-            };
-            let identity: Function = ctx.eval("x => x").unwrap();
-            let out: String = invoke
-                .call((identity, "[1,2,3]".to_string(), request()))
-                .unwrap();
-            assert_eq!(out, "[1,2,3]");
-
-            let unsafe_number: Function = ctx.eval("x => ({n: 9007199254740992})").unwrap();
-            assert!(
-                invoke
-                    .call::<_, String>((unsafe_number, "null".to_string(), request()))
-                    .is_err()
-            );
-
-            let imported: Function = ctx.eval("(x, call) => call('alias', x)").unwrap();
-            let request = Function::new(ctx.clone(), |name: String, bytes: String| -> String {
-                assert_eq!(name, "alias");
-                assert_eq!(bytes, "7");
-                "42".to_string()
-            })
-            .unwrap();
-            let out: String = invoke.call((imported, "7".to_string(), request)).unwrap();
-            assert_eq!(out, "42");
-        });
     }
 }
