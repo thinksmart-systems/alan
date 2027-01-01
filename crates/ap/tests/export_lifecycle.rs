@@ -191,3 +191,27 @@ async fn malformed_frame_after_valid_prefix_releases_the_writer() {
     assert_eq!(*owner.abandoned.lock().await, [b"{}"]);
     assert!(owner.commits.lock().await.is_empty());
 }
+
+#[tokio::test]
+async fn cancelled_partial_frame_disconnects_even_while_a_mount_retains_the_import() {
+    let owner = Arc::new(Owner::default());
+    let (client, export) = connect(owner.clone(), tokio::io::duplex(16));
+    stage(client.as_ref(), b"{}").await;
+
+    // On this single-threaded runtime one poll fills the tiny pipe but cannot
+    // fit a complete frame. Cancel before the exporter can drain the prefix.
+    tokio::task::yield_now().await;
+    tokio::select! {
+        biased;
+        result = client.write(WIRE, 2, b"x") => panic!("unexpected complete frame: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    assert!(matches!(
+        timeout(LIMIT, export).await.unwrap().unwrap(),
+        Err(WireError::TruncatedFrame)
+    ));
+    assert_eq!(*owner.abandoned.lock().await, [b"{}"]);
+    assert!(owner.commits.lock().await.is_empty());
+    assert!(owner.staged.lock().await.is_empty());
+    assert_eq!(client.clunk(WIRE).await, Err(ErrorCode::Io));
+}
