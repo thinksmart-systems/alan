@@ -1,4 +1,4 @@
-//! Ephemeral QuickJS worker process executing untrusted read-only TypeScript over stdio.
+//! Ephemeral native TypeScript worker process executing untrusted read-only TypeScript over stdio.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -8,13 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use personal_method_command::{ScriptInput, compile_script};
-use rquickjs::context::EvalOptions;
-use rquickjs::prelude::Async;
-use rquickjs::{
-    AsyncContext, AsyncRuntime, CaughtError, Ctx, Error as JsError, Exception, Function, Promise,
-    Value as JsValue,
-};
+use nshs::{HostError, HostModule, VmConfig};
+use personal_method_command::{NativeFailure, Pure, ScriptInput, compile_async, machine};
 use serde_json::Value;
 use tokio::io::BufReader;
 use tokio::sync::{mpsc, oneshot};
@@ -27,14 +22,6 @@ use super::protocol::{
     bound_value_for_output, read_bounded_line, truncate_utf8_to_bytes, write_frame,
 };
 use super::sandbox::{WORKER_CONFINED_ARG, WORKER_SUBCOMMAND_ARG};
-
-/// In-VM JS hardening prelude modeled on `nsh-js/src/sandbox.rs`:
-/// disables `eval` and all `Function` constructors and freezes shared prototypes
-/// with override-mistake-safe accessors.
-const HARDEN_PRELUDE: &str = include_str!("harden.js");
-
-/// Installs the frozen global `alan` read-only namespace and proposal API without exposing internal bridges.
-const INSTALL_ALAN_API: &str = include_str!("api.js");
 
 /// Dispatch `alan __codemode-worker` directly into the stdio worker before CLI/store startup.
 ///
@@ -300,47 +287,31 @@ struct WorkerScript {
     input: Value,
 }
 
-fn run_pure(script: WorkerScript, cancelled: Arc<AtomicBool>) -> ScriptOutcome {
-    use personal_method_command::{NativeFailure, Pure};
-    if !super::precise(&script.input) {
-        return ScriptOutcome::Err {
-            error_code: CodemodeErrorCode::InvalidArgs,
-            message: "Pure input must use safe integers".to_owned(),
-        };
+fn failed(error_code: CodemodeErrorCode, message: impl Into<String>) -> ScriptOutcome {
+    ScriptOutcome::Err {
+        error_code,
+        message: message.into(),
     }
-    let deadline = Instant::now() + Duration::from_millis(script.limits.cpu_ms);
-    let result = Pure::compile(ScriptInput::PureFunction, &script.code, None).and_then(|code| {
-        code.run(
-            &script.input,
-            script.limits.memory_bytes,
-            script.limits.stack_bytes,
-            move || {
-                (cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline)
-                    .then(|| "Stopped".to_owned())
-            },
-        )
-    });
+}
+
+fn outcome(result: Result<Value, NativeFailure>, limit: usize) -> ScriptOutcome {
+    use CodemodeErrorCode as Code;
     match result {
         Ok(value) => {
-            let (value, truncated) = bound_value_for_output(value, script.limits.max_output_bytes);
+            let (value, truncated) = bound_value_for_output(value, limit);
             ScriptOutcome::Ok { value, truncated }
         }
-        Err(NativeFailure::Compile(err)) => ScriptOutcome::Err {
-            error_code: if err.code.starts_with("NSHS2") {
-                CodemodeErrorCode::TypeError
+        Err(NativeFailure::Compile(err)) => failed(
+            if err.code.starts_with("NSHS2") {
+                Code::TypeError
             } else {
-                CodemodeErrorCode::JsSyntaxError
+                Code::JsSyntaxError
             },
-            message: err.to_string(),
-        },
-        Err(error) => ScriptOutcome::Err {
-            error_code: match error {
-                NativeFailure::Heap => CodemodeErrorCode::MemoryLimit,
-                NativeFailure::Stopped => CodemodeErrorCode::Timeout,
-                _ => CodemodeErrorCode::JsRuntimeError,
-            },
-            message: "Pure computation failed".to_owned(),
-        },
+            err.to_string(),
+        ),
+        Err(NativeFailure::Stopped) => failed(Code::Timeout, "Execution budget exceeded"),
+        Err(NativeFailure::Heap) => failed(Code::MemoryLimit, "Worker heap limit exceeded"),
+        Err(NativeFailure::Runtime) => failed(Code::JsRuntimeError, "TypeScript evaluation failed"),
     }
 }
 
@@ -352,414 +323,125 @@ async fn execute_script(
     cancelled: Arc<AtomicBool>,
 ) -> ScriptOutcome {
     let limits = script.limits;
+    let duration = Duration::from_millis(limits.cpu_ms);
+    let deadline = Instant::now() + duration;
+    let stop_flag = cancelled.clone();
+    let stop = move || {
+        (stop_flag.load(Ordering::Relaxed) || Instant::now() >= deadline)
+            .then(|| "Stopped".to_owned())
+    };
     if script.pure {
-        return run_pure(script, cancelled);
-    }
-    let runtime = match AsyncRuntime::new() {
-        Ok(rt) => rt,
-        Err(err) => {
-            return ScriptOutcome::Err {
-                error_code: CodemodeErrorCode::WorkerCrashed,
-                message: format!("failed to initialize QuickJS runtime: {err}"),
-            };
-        }
-    };
-    runtime.set_memory_limit(limits.memory_bytes).await;
-    runtime.set_max_stack_size(limits.stack_bytes).await;
-
-    let timed_out = Arc::new(AtomicBool::new(false));
-    let deadline = Instant::now() + Duration::from_millis(limits.cpu_ms);
-    let timed_out_cb = Arc::clone(&timed_out);
-    let cancelled_cb = Arc::clone(&cancelled);
-    runtime
-        .set_interrupt_handler(Some(Box::new(move || {
-            if cancelled_cb.load(Ordering::Relaxed) {
-                return true;
-            }
-            if Instant::now() >= deadline {
-                timed_out_cb.store(true, Ordering::Relaxed);
-                return true;
-            }
-            false
-        })))
-        .await;
-
-    let context = match AsyncContext::full(&runtime).await {
-        Ok(ctx) => ctx,
-        Err(err) => {
-            return ScriptOutcome::Err {
-                error_code: CodemodeErrorCode::MemoryLimit,
-                message: format!("failed to initialize QuickJS context: {err}"),
-            };
-        }
-    };
-
-    let next_id = Rc::new(Cell::new(1u64));
-    let exec_fut = context.async_with(async |ctx| {
-        run_in_js_context(
-            ctx,
-            &script,
-            tx_out,
-            pending,
-            next_id,
-            logs,
-            Arc::clone(&timed_out),
-            Arc::clone(&cancelled),
-        )
-        .await
-    });
-
-    let outcome = match tokio::time::timeout(Duration::from_millis(limits.cpu_ms), exec_fut).await {
-        Ok(outcome) => outcome,
-        Err(_) => {
-            timed_out.store(true, Ordering::SeqCst);
-            ScriptOutcome::Err {
-                error_code: CodemodeErrorCode::Timeout,
-                message: format!("codemode script exceeded {}ms timeout", limits.cpu_ms),
-            }
-        }
-    };
-
-    drop(context);
-    runtime.run_gc().await;
-    drop(runtime);
-    outcome
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "QuickJS context runner keeps all single-thread worker channels explicit without an intermediate wrapper"
-)]
-async fn run_in_js_context<'js>(
-    ctx: Ctx<'js>,
-    script: &WorkerScript,
-    tx_out: mpsc::Sender<WorkerToHost>,
-    pending: PendingMap,
-    next_id: Rc<Cell<u64>>,
-    logs: Rc<RefCell<LogBuffer>>,
-    timed_out: Arc<AtomicBool>,
-    cancelled: Arc<AtomicBool>,
-) -> ScriptOutcome {
-    let cwd = &script.cwd;
-    let limits = script.limits;
-    // Plain Rust string key (never capture a QuickJS handle/Symbol inside a host
-    // closure, which would retain a Ctx reference cycle and prevent JS_FreeContext).
-    let broker_code_key = format!(
-        "__alan_broker_err_{:x}_{:x}",
-        std::process::id(),
-        Instant::now().elapsed().as_nanos()
-    );
-    let key_for_ns = broker_code_key.clone();
-    let ns_call_fn = match Function::new(
-        ctx.clone(),
-        Async(move |ctx: Ctx<'js>, op_name: String, args_json: String| {
-            let tx_out = tx_out.clone();
-            let pending = Rc::clone(&pending);
-            let next_id = Rc::clone(&next_id);
-            let key_for_ns = key_for_ns.clone();
-            async move {
-                let Some(op) = NsOp::parse(&op_name) else {
-                    return Err(Exception::throw_type(
-                        &ctx,
-                        &format!("unsupported namespace operation `{op_name}`"),
-                    ));
-                };
-                let args: Value = serde_json::from_str(&args_json)
-                    .map_err(|err| Exception::throw_type(&ctx, &format!("invalid args: {err}")))?;
-
-                let id = next_id.get();
-                next_id.set(id.saturating_add(1));
-                let (resp_tx, resp_rx) = oneshot::channel();
-                pending.borrow_mut().insert(id, resp_tx);
-
-                if tx_out
-                    .send(WorkerToHost::NsRequest { id, op, args })
-                    .await
-                    .is_err()
-                {
-                    pending.borrow_mut().remove(&id);
-                    return Err(Exception::throw_message(
-                        &ctx,
-                        "Host broker closed namespace request channel",
-                    ));
-                }
-
-                match resp_rx.await {
-                    Ok(NsResponsePayload::Ok(val)) => {
-                        let encoded = serde_json::to_vec(&val).map_err(|err| {
-                            Exception::throw_message(&ctx, &format!("encode response: {err}"))
-                        })?;
-                        ctx.json_parse(encoded)
-                    }
-                    Ok(NsResponsePayload::Error(proto_err)) => {
-                        let ex = Exception::from_message(ctx.clone(), &proto_err.message)?;
-                        let _ = ex.as_object().set("code", proto_err.error_code.as_str());
-                        let _ = ex
-                            .as_object()
-                            .set(key_for_ns.as_str(), proto_err.error_code.as_str());
-                        Err(ex.throw())
-                    }
-                    Err(_) => Err(Exception::throw_message(
-                        &ctx,
-                        "Host broker closed namespace response channel",
-                    )),
-                }
-            }
-        }),
-    ) {
-        Ok(f) => f,
-        Err(err) => return classify_js_error(&ctx, err, false, None, &timed_out, &cancelled),
-    };
-
-    let log_push_fn = match Function::new(ctx.clone(), move |line: String| {
-        logs.borrow_mut().push(line);
-    }) {
-        Ok(f) => f,
-        Err(err) => return classify_js_error(&ctx, err, false, None, &timed_out, &cancelled),
-    };
-
-    {
-        let installer: Function<'js> = match ctx.eval(INSTALL_ALAN_API) {
-            Ok(f) => f,
-            Err(err) => return classify_js_error(&ctx, err, false, None, &timed_out, &cancelled),
-        };
-        if let Err(err) = installer.call::<_, ()>((ns_call_fn, log_push_fn, cwd.to_string())) {
-            return classify_js_error(&ctx, err, false, None, &timed_out, &cancelled);
-        }
-    }
-
-    // Harden built-in prototypes and remove eval/Function constructors BEFORE compiling or
-    // evaluating any user code.
-    if let Err(err) = ctx.eval::<(), _>(HARDEN_PRELUDE) {
-        return classify_js_error(&ctx, err, false, None, &timed_out, &cancelled);
-    }
-
-    let form = ScriptInput::AsyncBody;
-    let checked = match compile_script(form, &script.code) {
-        Ok(function) => function,
-        Err(error) => {
-            return ScriptOutcome::Err {
-                error_code: if error.code.starts_with("NSHS2") {
-                    CodemodeErrorCode::TypeError
-                } else {
-                    CodemodeErrorCode::JsSyntaxError
-                },
-                message: error.to_string(),
-            };
-        }
-    };
-    let mut eval_opts = EvalOptions::default();
-    eval_opts.global = true;
-    eval_opts.strict = true;
-    eval_opts.filename = Some("<codemode>".to_string());
-    let user_fn: Function<'js> = match ctx.eval_with_options(checked, eval_opts) {
-        Ok(f) => f,
-        Err(err) => return classify_js_error(&ctx, err, true, None, &timed_out, &cancelled),
-    };
-    let promise: Promise<'js> = match user_fn.call(()) {
-        Ok(p) => p,
-        Err(err) => {
-            return classify_js_error(
-                &ctx,
-                err,
-                false,
-                Some(broker_code_key.as_str()),
-                &timed_out,
-                &cancelled,
+        if !super::precise(&script.input) {
+            return failed(
+                CodemodeErrorCode::InvalidArgs,
+                "Pure input must use safe integers",
             );
         }
-    };
-
-    let js_value: JsValue<'js> = match promise.into_future::<JsValue<'js>>().await {
-        Ok(v) => v,
-        Err(err) => {
-            return classify_js_error(
-                &ctx,
-                err,
-                false,
-                Some(broker_code_key.as_str()),
-                &timed_out,
-                &cancelled,
-            );
-        }
-    };
-
-    serialize_js_return(
-        &ctx,
-        js_value,
-        limits.max_output_bytes,
-        &timed_out,
-        &cancelled,
-    )
-}
-
-fn serialize_js_return<'js>(
-    ctx: &Ctx<'js>,
-    value: JsValue<'js>,
-    max_output_bytes: usize,
-    timed_out: &AtomicBool,
-    cancelled: &AtomicBool,
-) -> ScriptOutcome {
-    if value.is_undefined() {
-        return ScriptOutcome::Ok {
-            value: Value::Null,
-            truncated: false,
-        };
-    }
-
-    let json_text = match ctx.json_stringify(value) {
-        Ok(Some(js_str)) => match js_str.to_string() {
-            Ok(s) => s,
-            Err(err) => return classify_js_error(ctx, err, false, None, timed_out, cancelled),
-        },
-        Ok(None) => {
-            return ScriptOutcome::Ok {
-                value: Value::Null,
-                truncated: false,
-            };
-        }
-        Err(err) => return classify_js_error(ctx, err, false, None, timed_out, cancelled),
-    };
-
-    if json_text.len() > max_output_bytes {
-        let parsed_or_raw =
-            serde_json::from_str::<Value>(&json_text).unwrap_or(Value::String(json_text));
-        let (bounded, truncated) = bound_value_for_output(parsed_or_raw, max_output_bytes);
-        return ScriptOutcome::Ok {
-            value: bounded,
-            truncated,
-        };
-    }
-
-    match serde_json::from_str::<Value>(&json_text) {
-        Ok(val) => ScriptOutcome::Ok {
-            value: val,
-            truncated: false,
-        },
-        Err(err) => ScriptOutcome::Err {
-            error_code: CodemodeErrorCode::JsRuntimeError,
-            message: format!("failed to parse serialized return value: {err}"),
-        },
-    }
-}
-
-fn classify_js_error<'js>(
-    ctx: &Ctx<'js>,
-    err: JsError,
-    is_compile_phase: bool,
-    broker_code_key: Option<&str>,
-    timed_out: &AtomicBool,
-    cancelled: &AtomicBool,
-) -> ScriptOutcome {
-    if cancelled.load(Ordering::Relaxed) {
-        return ScriptOutcome::Err {
-            error_code: CodemodeErrorCode::Cancelled,
-            message: "codemode execution cancelled".to_string(),
-        };
-    }
-    if timed_out.load(Ordering::Relaxed) {
-        return ScriptOutcome::Err {
-            error_code: CodemodeErrorCode::Timeout,
-            message: "codemode script exceeded execution timeout".to_string(),
-        };
-    }
-
-    match CaughtError::catch(ctx, Err::<(), _>(err)) {
-        Ok(()) => ScriptOutcome::Err {
-            error_code: CodemodeErrorCode::JsRuntimeError,
-            message: "unknown script error".to_string(),
-        },
-        Err(CaughtError::Error(JsError::Allocation)) => ScriptOutcome::Err {
-            error_code: CodemodeErrorCode::MemoryLimit,
-            message: "QuickJS memory limit exceeded".to_string(),
-        },
-        Err(CaughtError::Error(other)) => {
-            let message = other.to_string();
-            let error_code = if is_oom_message(&message) {
-                CodemodeErrorCode::MemoryLimit
-            } else if is_compile_phase {
-                CodemodeErrorCode::JsSyntaxError
-            } else {
-                CodemodeErrorCode::JsRuntimeError
-            };
-            ScriptOutcome::Err {
-                error_code,
-                message,
-            }
-        }
-        Err(CaughtError::Exception(ex)) => {
-            let name = ex
-                .as_object()
-                .get::<_, Option<String>>("name")
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| "Error".to_string());
-            let raw_message = ex.message().unwrap_or_default();
-            let stack = ex.stack().unwrap_or_default();
-            let broker_code = broker_code_key.and_then(|key| {
-                ex.as_object()
-                    .get::<_, Option<String>>(key)
-                    .ok()
-                    .flatten()
-                    .and_then(|s| CodemodeErrorCode::from_code_str(&s))
+        let result =
+            Pure::compile(ScriptInput::PureFunction, &script.code, None).and_then(|code| {
+                code.run(&script.input, limits.memory_bytes, limits.stack_bytes, stop)
             });
-
-            let error_code = if let Some(code) = broker_code {
-                code
-            } else if is_oom_message(&raw_message) {
-                CodemodeErrorCode::MemoryLimit
-            } else if name == "InternalError"
-                && raw_message.to_ascii_lowercase().contains("interrupted")
-            {
-                if cancelled.load(Ordering::Relaxed) {
-                    CodemodeErrorCode::Cancelled
-                } else {
-                    CodemodeErrorCode::Timeout
-                }
-            } else if is_compile_phase && name == "SyntaxError" {
-                CodemodeErrorCode::JsSyntaxError
-            } else {
-                CodemodeErrorCode::JsRuntimeError
-            };
-
-            let mut message = if raw_message.is_empty() {
-                name
-            } else {
-                format!("{name}: {raw_message}")
-            };
-            let stack_trimmed = stack.trim();
-            if !stack_trimmed.is_empty() && broker_code.is_none() {
-                let clipped_stack = truncate_utf8_to_bytes(stack_trimmed, 1024);
-                message.push('\n');
-                message.push_str(clipped_stack);
-            }
-
-            ScriptOutcome::Err {
-                error_code,
-                message,
-            }
-        }
-        Err(CaughtError::Value(val)) => {
-            let message = ctx
-                .json_stringify(val)
-                .ok()
-                .flatten()
-                .and_then(|s| s.to_string().ok())
-                .unwrap_or_else(|| "Script threw a non-Error value".to_string());
-            let error_code = if is_oom_message(&message) {
-                CodemodeErrorCode::MemoryLimit
-            } else {
-                CodemodeErrorCode::JsRuntimeError
-            };
-            ScriptOutcome::Err {
-                error_code,
-                message,
-            }
-        }
+        return outcome(result, limits.max_output_bytes);
     }
-}
-
-fn is_oom_message(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    lower.contains("out of memory") || lower.contains("allocation failed")
+    let source = match compile_async(&script.code, include_str!("api.ts")) {
+        Ok(src) => src,
+        Err(e) => return outcome(Err(NativeFailure::Compile(e)), 0),
+    };
+    let mut vm = match machine(
+        VmConfig {
+            max_heap: Some(limits.memory_bytes),
+            interruptible: true,
+            host_runs_jobs: true,
+            ..Default::default()
+        },
+        limits.stack_bytes,
+    ) {
+        Ok(vm) => vm,
+        Err(e) => return outcome(Err(e.into()), 0),
+    };
+    vm.set_watch(stop);
+    let errors = Rc::new(RefCell::new(HashMap::new()));
+    let faults = errors.clone();
+    let next_id = Cell::new(1_u64);
+    let request = move |name: String, encoded: String| {
+        let tx_out = tx_out.clone();
+        let pending = pending.clone();
+        let errors = errors.clone();
+        let id = next_id.get();
+        next_id.set(id + 1);
+        async move {
+            let op =
+                NsOp::parse(&name).ok_or_else(|| HostError::type_error("Unknown operation"))?;
+            let args = serde_json::from_str(&encoded)
+                .map_err(|_| HostError::type_error("Invalid request"))?;
+            let (tx, rx) = oneshot::channel();
+            pending.borrow_mut().insert(id, tx);
+            let frame = WorkerToHost::NsRequest { id, op, args };
+            if tx_out.send(frame).await.is_err() {
+                pending.borrow_mut().remove(&id);
+                return Err(HostError::msg("Host disconnected"));
+            }
+            let response = rx.await.map_err(|_| HostError::msg("Host disconnected"))?;
+            let reply = match response {
+                NsResponsePayload::Ok(value) => serde_json::json!({"ok": value}),
+                NsResponsePayload::Error(err) => {
+                    let reply = serde_json::json!({"error": {
+                        "id": id, "code": err.error_code.as_str(), "message": err.message
+                    }});
+                    errors.borrow_mut().insert(id, err);
+                    reply
+                }
+            };
+            Ok(reply.to_string())
+        }
+    };
+    let broker = HostModule::new("host:alan")
+        .func("cwd", move || script.cwd.clone())
+        .func("writeLog", move |line: String| logs.borrow_mut().push(line))
+        .async_func("request", request);
+    let result = Rc::new(RefCell::new(None));
+    let sink = result.clone();
+    let broker = broker.func("finish", move |value: String, fault: i32| {
+        sink.borrow_mut().replace((value, fault));
+    });
+    let run = async {
+        vm.register_module(broker)?;
+        vm.load("main.ts", &source)?;
+        vm.run_until_idle().await?;
+        if let Some(err) = vm.unhandled_rejection() {
+            return Err(NativeFailure::from(err));
+        }
+        // An idle queue need not mean that the root promise settled.
+        // Keep the original deadline for promises with no producer.
+        if result.borrow().is_none() && !cancelled.load(Ordering::Relaxed) {
+            std::future::pending::<()>().await;
+        }
+        Ok::<_, NativeFailure>(())
+    };
+    let completion = tokio::time::timeout_at(deadline.into(), run).await;
+    if cancelled.load(Ordering::Relaxed) {
+        return failed(CodemodeErrorCode::Cancelled, "Execution cancelled");
+    }
+    if Instant::now() >= deadline || completion.is_err() {
+        return failed(CodemodeErrorCode::Timeout, "Execution timed out");
+    }
+    if let Ok(Err(err)) = completion {
+        return outcome(Err(err), 0);
+    }
+    // Only a rejection issued by the broker can supply a host error code.
+    let Some((value, id)) = result.borrow_mut().take() else {
+        return failed(
+            CodemodeErrorCode::JsRuntimeError,
+            "Unsettled script promise",
+        );
+    };
+    if let Ok(id) = u64::try_from(id)
+        && let Some(err) = faults.borrow_mut().remove(&id)
+    {
+        return failed(err.error_code, err.message);
+    }
+    outcome(
+        serde_json::from_str(&value).map_err(|_| NativeFailure::Runtime),
+        limits.max_output_bytes,
+    )
 }

@@ -56,7 +56,7 @@ impl std::error::Error for ScriptError {}
 
 /// Typed globals available to an async Code Mode body. Appended after the
 /// script so reported line numbers stay in user-source coordinates.
-const ALAN_DECL: &str = r#"
+const CONTRACT: &str = r#"
 interface AlanStat { path: string; kind: string; size: number; writable: boolean; executable: boolean; }
 interface AlanEntry { name: string; kind: string; size: number; }
 interface AlanReadOptions { offset?: number; maxBytes?: number; }
@@ -79,16 +79,32 @@ interface AlanConsole {
   error(...args: any[]): void;
   info(...args: any[]): void;
 }
-declare const alan: {
+type AlanApi = {
   ns: AlanNs;
   log: (...args: any[]) => void;
   propose: (action: Record<string, any>) => Promise<AlanProposalReceipt>;
 };
-declare const console: AlanConsole;
 "#;
+const ALAN_DECL: &str = "declare const alan: AlanApi; declare const console: AlanConsole;";
 
 mod guard;
 pub mod native;
+
+/// Type-check user source without access to the implementation's imports.
+#[allow(dead_code, reason = "Only the Code Mode library registers a broker")]
+pub fn compile_async(source: &str, api: &str) -> Result<String, ScriptError> {
+    let prelude = guard::PRELUDE;
+    let body = checked_function(ScriptInput::AsyncBody, source)?;
+    Ok(format!(
+        r#"{CONTRACT}
+{prelude}
+{api}
+async function __evaluate(alan: AlanApi, console: AlanConsole, __scope: any): Promise<any> {{
+    {body}
+    return await __alan_checked();
+}}"#
+    ))
+}
 
 fn diagnostic(source: &str, code: &'static str, offset: usize) -> ScriptError {
     let before = source.get(..offset.min(source.len())).unwrap_or_default();
@@ -146,7 +162,7 @@ fn checked_function(input: ScriptInput, source: &str) -> Result<String, ScriptEr
     let (function, offset) = function_source(input, source)?;
     // Check the caller's code before adding any private host bindings.
     let globals = if input == ScriptInput::AsyncBody {
-        ALAN_DECL
+        &format!("{CONTRACT}\n{ALAN_DECL}")
     } else {
         ""
     };
@@ -177,7 +193,7 @@ pub fn compile_script(input: ScriptInput, source: &str) -> Result<String, Script
     let error = |code, offset| diagnostic(source, code, offset);
     let shape = || error("ALAN_SCRIPT_SHAPE", 0);
     let globals = if input == ScriptInput::AsyncBody {
-        ALAN_DECL
+        &format!("{CONTRACT}\n{ALAN_DECL}")
     } else {
         ""
     };

@@ -95,6 +95,28 @@ fn guard(block: &mut Block) {
     block.stmts = vec![step("__enter"), run].into();
 }
 
+// After the untouched source passes checking, convert a tuple through
+// the VM's dynamic value boundary before narrowing its elements.
+// In nshs 0.0.2 an implicit conversion from a tuple of dynamic values
+// to typed arrays can otherwise silently produce incorrect numbers.
+fn materialize(value: &mut Expr) {
+    let span = value.span;
+    let v = std::mem::replace(
+        value,
+        Expr {
+            kind: ExprKind::Null,
+            span,
+        },
+    );
+    value.kind = ExprKind::As {
+        expr: Box::new(v),
+        ty: TypeExpr::Named(Ident {
+            name: "any".into(),
+            span,
+        }),
+    };
+}
+
 struct Guest;
 impl VisitMut for Guest {
     fn visit_fn(&mut self, f: &mut FnDecl) {
@@ -135,6 +157,44 @@ impl VisitMut for Guest {
             guard(b)
         }
     }
+    fn visit_stmt(&mut self, statement: &mut Stmt) {
+        // After checking the original program, give an inferred, mutable
+        // null initializer a dynamic storage slot. nshs 0.0.2 otherwise
+        // traps on a checked assignment from a dynamic value (e.g. a
+        // caught error). Explicit annotations and constants are unchanged.
+        if let StmtKind::Let {
+            kind: LetKind::Let | LetKind::Var,
+            ty,
+            init:
+                Some(Expr {
+                    kind: ExprKind::Null,
+                    span,
+                }),
+            ..
+        } = &mut statement.kind
+            && ty.is_none()
+        {
+            *ty = Some(TypeExpr::Named(Ident {
+                name: "any".into(),
+                span: *span,
+            }));
+        }
+        visit::walk_stmt(self, statement);
+        match &mut statement.kind {
+            StmtKind::LetPattern {
+                ty: Some(_),
+                pattern: Pattern::Array { .. },
+                init,
+                ..
+            }
+            | StmtKind::Let {
+                ty: Some(TypeExpr::Tuple(..)),
+                init: Some(init),
+                ..
+            } => materialize(init),
+            _ => {}
+        }
+    }
     fn visit_expr(&mut self, expr: &mut Expr) {
         // nshs otherwise resolves globalThis.Date directly to the intrinsic.
         if let ExprKind::Ident(id) = &mut expr.kind
@@ -143,6 +203,13 @@ impl VisitMut for Guest {
             id.name = "__scope".into();
         }
         visit::walk_expr(self, expr);
+        if let ExprKind::As {
+            expr,
+            ty: TypeExpr::Tuple(..),
+        } = &mut expr.kind
+        {
+            materialize(expr);
+        }
         // The VM records frozen identity but does not reject writes.
         let target = match &mut expr.kind {
             ExprKind::Assign { target, .. } | ExprKind::Update { target, .. } => target,
