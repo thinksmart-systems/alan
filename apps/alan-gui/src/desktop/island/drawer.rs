@@ -405,27 +405,10 @@ fn render_agent_row(
     }
 }
 
-fn monitor_entries(store: Store) -> Vec<AgentEntry> {
-    let mut entries = super::order::entries(store);
-    let scope = crate::desktop::scope::ScopeMatcher::for_store(store);
-    if scope.is_filtered() {
-        // Decisions stay reachable even when the owning machine is hidden.
-        entries.retain(|e| e.state == AgentState::NeedsYou || scope.matches_boot(&e.instance_key));
-    }
-    for e in &mut entries {
-        if let Some(label) = store.agent_project_label(&e.instance_key, &e.agent_path) {
-            if e.display_title() == e.path_badge {
-                e.title = format!("{label} · {}", e.path_badge);
-            }
-            e.instance_label = label;
-        }
-    }
-    entries
-}
 pub(crate) fn monitor_content(store: Store, id: u64) -> View {
     let active_filter = store.desktop.monitor_filter;
     let detail = store.desktop.monitor_detail;
-    let all_entries = computed(move || monitor_entries(store));
+    let all_entries = computed(move || super::order::entries(store));
     let answers = builtins::observe(store, all_entries);
     let label = move |e: &AgentEntry| {
         answers.with(|a| {
@@ -699,7 +682,7 @@ mod tests {
                 .desktop
                 .scope
                 .set(MachineScope::Host(HostScope::LocalNative));
-            let rows = super::monitor_entries(store);
+            let rows = super::super::order::entries(store);
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].instance_key, "mac");
             store.instances.update(|list| {
@@ -710,12 +693,12 @@ mod tests {
                     "",
                 ))
             });
-            let rows = super::monitor_entries(store);
+            let rows = super::super::order::entries(store);
             assert_eq!(rows.len(), 2);
             assert_eq!(rows[0].instance_key, "remote");
             assert_eq!(rows[0].first_request_id.as_deref(), Some("other-id"));
             store.desktop.scope.set(MachineScope::All);
-            assert_eq!(super::monitor_entries(store).len(), 2);
+            assert_eq!(super::super::order::entries(store).len(), 2);
         });
     }
 
