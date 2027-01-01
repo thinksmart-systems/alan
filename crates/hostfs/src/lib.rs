@@ -8,6 +8,8 @@
 #![allow(unsafe_code, reason = "POSIX dirfd syscalls for hostfs")]
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 mod policy;
+mod qid;
+mod replace;
 mod secret_guard;
 
 pub use policy::{
@@ -18,25 +20,23 @@ pub use secret_guard::{MAX_SINGLE_USE_SECRET_READ_BYTES, is_layer2_secret_filena
 
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::io::{Read as _, SeekFrom, Write as _};
+use std::io::{Read as _, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use alan_ap::{ErrorCode, Fid, FileKind, Offset, OpenMode, Qid, Stat};
 use policy::directory_listing;
 use secret_guard::{
     ActiveSecretRead, SingleUseSecretReads, authorize_open_read_layer2, authorize_read_layer2,
-    map_create_error, map_open_error, map_remove_error, qid_path, qid_path_for_rel,
-    qid_path_from_stat, qid_version_from_duration, slice, validate_name, validate_rel,
+    map_create_error, map_open_error, map_remove_error, slice, validate_name, validate_rel,
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::sync::OnceCell;
 
 const MAX_BUFFERED_FILE_BYTES: usize = 64 * 1024 * 1024;
-static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostDirAccess {
@@ -55,7 +55,7 @@ pub struct HostDirFs {
     root: PathBuf,
     root_dir: std::fs::File,
     access: HostDirAccess,
-    policy: HostDirPolicy,
+    policy: Arc<HostDirPolicy>,
     state: Mutex<HostDirState>,
 }
 
@@ -67,9 +67,11 @@ pub(crate) struct HostDirState {
     pub(crate) secret_reads: SingleUseSecretReads,
 }
 
+#[derive(Default)]
 struct HostFid {
     rel: Vec<String>,
     mode: Option<OpenMode>,
+    listing: Option<Arc<OnceCell<Vec<u8>>>>,
     write_identity: Option<HostFileIdentity>,
     write_buf: Vec<u8>,
     wrote: bool,
@@ -110,7 +112,7 @@ impl HostDirFs {
             root,
             root_dir,
             access,
-            policy: HostDirPolicy::default(),
+            policy: Arc::default(),
             state: Mutex::new(HostDirState {
                 active: true,
                 fids: HashMap::new(),
@@ -121,7 +123,7 @@ impl HostDirFs {
 
     /// Attach a read-denylist and protected-subpath write policy to this export.
     pub fn with_policy(mut self, policy: HostDirPolicy) -> Self {
-        self.policy = policy;
+        self.policy = Arc::new(policy);
         self
     }
 
@@ -197,21 +199,6 @@ impl HostDirFs {
         Ok(parent)
     }
 
-    fn qid_for_metadata(&self, metadata: &std::fs::Metadata) -> Result<Qid, ErrorCode> {
-        let kind = file_kind(metadata)?;
-        let version = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(qid_version_from_duration)
-            .unwrap_or(0);
-        Ok(Qid {
-            kind,
-            version,
-            path: qid_path(metadata),
-        })
-    }
-
     fn symlink_qid_for_rel(&self, rel: &[String]) -> Result<Qid, ErrorCode> {
         if !self.access.writable() {
             return Err(ErrorCode::NoAccess);
@@ -221,7 +208,7 @@ impl HostDirFs {
             HostEntryKind::Symlink => Ok(Qid {
                 kind: FileKind::File,
                 version: 0,
-                path: qid_path_for_rel(rel),
+                path: qid::for_link(rel),
             }),
             HostEntryKind::Dir | HostEntryKind::File => Err(ErrorCode::NoAccess),
         }
@@ -229,11 +216,11 @@ impl HostDirFs {
 
     fn qid_for_rel_no_follow(&self, rel: &[String]) -> Result<Qid, ErrorCode> {
         if rel.is_empty() {
-            return self.qid_for_metadata(&self.root_dir.metadata().map_err(|_| ErrorCode::Io)?);
+            return qid::from_metadata(&self.root_dir.metadata().map_err(|_| ErrorCode::Io)?);
         }
         let (parent, name) = open_parent_for_entry(&self.root_dir, rel)?;
         let stat = entry_stat_at(parent.file.as_raw_fd(), &name)?;
-        qid_for_entry_stat(&stat)
+        qid::from_stat(&stat)
     }
 
     pub(crate) fn entry_kind_for_rel(&self, rel: &[String]) -> Result<HostEntryKind, ErrorCode> {
@@ -268,7 +255,7 @@ impl HostDirFs {
         validate_rel(&rel)?;
         self.policy.check_read(&rel)?;
         let qid = match self.existing_handle(&rel) {
-            Ok(handle) => self.qid_for_metadata(&handle.metadata)?,
+            Ok(handle) => qid::from_metadata(&handle.metadata)?,
             Err(ErrorCode::NoAccess) => match self.qid_for_rel_no_follow(&rel) {
                 Ok(qid) => qid,
                 Err(ErrorCode::NoAccess) => self.symlink_qid_for_rel(&rel)?,
@@ -280,12 +267,7 @@ impl HostDirFs {
             (caller_id, newfid),
             HostFid {
                 rel,
-                mode: None,
-                write_identity: None,
-                write_buf: Vec::new(),
-                wrote: false,
-                write_failed: false,
-                secret_read_permit: None,
+                ..HostFid::default()
             },
         );
         Ok(qid)
@@ -326,7 +308,7 @@ impl HostDirFs {
                 let (handle, permit) =
                     authorize_open_read_layer2(self, &mut state, caller_id, &rel)?;
                 secret_read_permit = permit;
-                self.qid_for_metadata(&handle.metadata)?
+                qid::from_metadata(&handle.metadata)?
             }
             OpenMode::Write | OpenMode::WriteExclusive => match self.entry_kind_for_rel(&rel)? {
                 HostEntryKind::Dir => return Err(ErrorCode::IsDirectory),
@@ -335,12 +317,12 @@ impl HostDirFs {
                     let handle = self.existing_write_handle(&rel)?;
                     reject_multiply_linked_file(&handle.metadata)?;
                     write_identity = Some(HostFileIdentity::from_metadata(&handle.metadata));
-                    self.qid_for_metadata(&handle.metadata)?
+                    qid::from_metadata(&handle.metadata)?
                 }
             },
             OpenMode::ReadWrite => {
                 let handle = self.existing_handle(&rel)?;
-                let qid = self.qid_for_metadata(&handle.metadata)?;
+                let qid = qid::from_metadata(&handle.metadata)?;
                 if qid.kind == FileKind::Dir {
                     return Err(ErrorCode::IsDirectory);
                 }
@@ -356,6 +338,9 @@ impl HostDirFs {
         };
         if let Some(fid_state) = state.fids.get_mut(&(caller_id, fid)) {
             fid_state.mode = Some(mode);
+            if qid.kind == FileKind::Dir {
+                fid_state.listing = Some(Arc::default());
+            }
             fid_state.write_identity = write_identity;
             fid_state.secret_read_permit = secret_read_permit;
             if let Some(seed) = write_seed {
@@ -372,7 +357,7 @@ impl HostDirFs {
         offset: Offset,
         count: u32,
     ) -> Result<Vec<u8>, ErrorCode> {
-        let (rel, handle, read_count) = {
+        let (rel, handle, read_count, listing) = {
             let state = self.live_state()?;
             let rel = Self::rel_for_fid(&state.fids, caller_id, fid)?;
             let open = state.fids.get(&(caller_id, fid));
@@ -382,6 +367,10 @@ impl HostDirFs {
                 return Err(ErrorCode::NoAccess);
             }
             self.policy.check_read(&rel)?;
+            let listing = open.and_then(|entry| entry.listing.clone());
+            if let Some(bytes) = listing.as_ref().and_then(|cell| cell.get()) {
+                return Ok(slice(bytes, offset, count));
+            }
             let handle = self.existing_handle(&rel)?;
             if handle.metadata.is_file() && count as usize > MAX_BUFFERED_FILE_BYTES {
                 return Err(ErrorCode::BadRequest);
@@ -399,11 +388,32 @@ impl HostDirFs {
                 ensure_same_file_identity(&handle.metadata, identity)?;
                 return Ok(slice(&writer.write_buf, offset, effective_count));
             }
-            (rel, handle, effective_count)
+            (rel, handle, effective_count, listing)
         };
         if handle.metadata.is_dir() {
-            let bytes = directory_listing(handle.file, &rel, &self.policy)?;
-            return Ok(slice(&bytes, offset, read_count));
+            let policy = self.policy.clone();
+            // A direct read on the root anchor has no open lifetime to cache against.
+            let listing = listing.unwrap_or_default();
+            let bytes = listing
+                .get_or_try_init(|| async move {
+                    tokio::task::spawn_blocking(move || {
+                        directory_listing(handle.file, &rel, &policy)
+                    })
+                    .await
+                    .map_err(|_| ErrorCode::Io)?
+                })
+                .await?;
+            let state = self.live_state()?;
+            if fid != Fid::ROOT
+                && !state
+                    .fids
+                    .get(&(caller_id, fid))
+                    .and_then(|entry| entry.listing.as_ref())
+                    .is_some_and(|current| Arc::ptr_eq(current, &listing))
+            {
+                return Err(ErrorCode::NotFound);
+            }
+            return Ok(slice(bytes, offset, read_count));
         }
         if !handle.metadata.is_file() {
             return Err(ErrorCode::Unsupported);
@@ -492,13 +502,10 @@ impl HostDirFs {
         self.policy.check_read(&rel)?;
 
         if rel.is_empty() {
-            let handle = self.existing_handle(&rel)?;
-            let qid = self.qid_for_metadata(&handle.metadata)?;
-            let length = directory_listing(handle.file, &rel, &self.policy)?.len() as u64;
             return Ok(Stat {
                 name: String::new(),
-                qid,
-                length,
+                qid: qid::from_metadata(&self.root_dir.metadata().map_err(|_| ErrorCode::Io)?)?,
+                length: 0,
                 executable: false,
                 writable: false,
             });
@@ -506,7 +513,7 @@ impl HostDirFs {
 
         let stat = entry_stat_for_rel_no_follow(&self.root_dir, &rel)?;
         let kind = entry_kind_from_stat(&stat)?;
-        let qid = qid_for_entry_stat(&stat)?;
+        let qid = qid::from_stat(&stat)?;
         let length = match kind {
             HostEntryKind::File
                 if let Some(writer) = state.fids.get(&(caller_id, fid)).filter(|f| f.wrote) =>
@@ -516,10 +523,7 @@ impl HostDirFs {
                 writer.write_buf.len() as u64
             }
             HostEntryKind::File => u64::try_from(stat.st_size).map_err(|_| ErrorCode::Io)?,
-            HostEntryKind::Dir => {
-                let handle = self.existing_handle(&rel)?;
-                directory_listing(handle.file, &rel, &self.policy)?.len() as u64
-            }
+            HostEntryKind::Dir => 0,
             HostEntryKind::Symlink => return Err(ErrorCode::NoAccess),
         };
         Ok(Stat {
@@ -568,17 +572,12 @@ impl HostDirFs {
         let mut rel = parent_rel;
         rel.push(name.to_string());
         let handle = self.existing_handle(&rel)?;
-        let qid = self.qid_for_metadata(&handle.metadata)?;
+        let qid = qid::from_metadata(&handle.metadata)?;
         fids.insert(
             (caller_id, newfid),
             HostFid {
                 rel,
-                mode: None,
-                write_identity: None,
-                write_buf: Vec::new(),
-                wrote: false,
-                write_failed: false,
-                secret_read_permit: None,
+                ..HostFid::default()
             },
         );
         Ok(qid)
@@ -604,29 +603,40 @@ impl HostDirFs {
         Ok(())
     }
 
-    pub(crate) fn release_for_caller(
+    pub(crate) async fn release_for_caller(
         &self,
         caller_id: Option<u64>,
         fid: Fid,
         commit: bool,
     ) -> Result<(), ErrorCode> {
-        let mut state = self.live_state()?;
-        if fid == Fid::ROOT {
-            return Ok(());
-        }
-        let file = state
-            .fids
-            .remove(&(caller_id, fid))
-            .ok_or(ErrorCode::NotFound)?;
-        if commit && file.wrote && !file.write_failed {
-            self.policy.check_write(&file.rel)?;
+        let fid_state = {
+            let mut state = self.live_state()?;
+            if fid == Fid::ROOT {
+                return Ok(());
+            }
+            state
+                .fids
+                .remove(&(caller_id, fid))
+                .ok_or(ErrorCode::NotFound)?
+        };
+        if commit && fid_state.wrote && !fid_state.write_failed {
+            self.policy.check_write(&fid_state.rel)?;
             debug_assert_ne!(
-                self.policy.classify_path(&file.rel),
+                self.policy.classify_path(&fid_state.rel),
                 PathClass::Layer2Secret,
                 "Layer 2 secret path must never commit buffered write on clunk"
             );
-            let identity = file.write_identity.ok_or(ErrorCode::BadRequest)?;
-            atomic_replace_file(&self.root_dir, &file.rel, identity, &file.write_buf)?;
+            let identity = fid_state.write_identity.ok_or(ErrorCode::BadRequest)?;
+            let root = self.root_dir.try_clone().map_err(|_| ErrorCode::Io)?;
+            let staged = tokio::task::spawn_blocking(move || {
+                replace::StagedFile::prepare(&root, fid_state.rel, identity, fid_state.write_buf)
+            })
+            .await
+            .map_err(|_| ErrorCode::Io)??;
+            // Revocation and publication share a linearization point. A cancelled
+            // or revoked save only drops its uncommitted staging file.
+            let _live = self.live_state()?;
+            staged.publish(&self.root_dir)?;
         }
         Ok(())
     }
@@ -675,7 +685,9 @@ fn open_existing_handle(
                     }
                     final_access | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_DIRECTORY
                 }
-                HostEntryKind::File => final_access | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                HostEntryKind::File => {
+                    final_access | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK
+                }
                 HostEntryKind::Symlink => return Err(ErrorCode::NoAccess),
             }
         } else {
@@ -683,6 +695,9 @@ fn open_existing_handle(
         };
         let child = openat_file(current.as_raw_fd(), name, flags, 0)?;
         metadata = child.metadata().map_err(|_| ErrorCode::Io)?;
+        if is_last {
+            file_kind(&metadata)?;
+        }
         current = child;
     }
 
@@ -830,19 +845,6 @@ fn entry_kind_from_stat(stat: &libc::stat) -> Result<HostEntryKind, ErrorCode> {
     }
 }
 
-fn qid_for_entry_stat(stat: &libc::stat) -> Result<Qid, ErrorCode> {
-    let kind = match entry_kind_from_stat(stat)? {
-        HostEntryKind::Dir => FileKind::Dir,
-        HostEntryKind::File => FileKind::File,
-        HostEntryKind::Symlink => return Err(ErrorCode::NoAccess),
-    };
-    Ok(Qid {
-        kind,
-        version: 0,
-        path: qid_path_from_stat(stat),
-    })
-}
-
 fn openat_file(
     parent_fd: RawFd,
     name: &str,
@@ -936,62 +938,6 @@ fn ensure_same_file_identity(
     } else {
         Err(ErrorCode::NoAccess)
     }
-}
-
-fn atomic_replace_file(
-    root_dir: &std::fs::File,
-    rel: &[String],
-    expected_identity: HostFileIdentity,
-    bytes: &[u8],
-) -> Result<(), ErrorCode> {
-    let (parent, name) = open_parent_for_entry(root_dir, rel)?;
-    let existing = openat_file(
-        parent.file.as_raw_fd(),
-        &name,
-        libc::O_WRONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-        0,
-    )?;
-    let existing_metadata = existing.metadata().map_err(|_| ErrorCode::Io)?;
-    if !existing_metadata.is_file() {
-        return Err(ErrorCode::Unsupported);
-    }
-    reject_multiply_linked_file(&existing_metadata)?;
-    ensure_same_file_identity(&existing_metadata, expected_identity)?;
-    let mode = existing_metadata.mode() & 0o7777;
-    drop(existing);
-
-    let (temp_name, mut temp_file) = create_replacement_temp_file(parent.file.as_raw_fd(), mode)?;
-    let write_result = temp_file
-        .set_permissions(std::fs::Permissions::from_mode(mode))
-        .and_then(|_| temp_file.write_all(bytes))
-        .and_then(|_| temp_file.sync_all());
-    if write_result.is_err() {
-        drop(temp_file);
-        let _ = unlink_child(parent.file.as_raw_fd(), &temp_name, 0);
-        return Err(ErrorCode::Io);
-    }
-    drop(temp_file);
-    if let Err(error) = rename_child(parent.file.as_raw_fd(), &temp_name, &name) {
-        let _ = unlink_child(parent.file.as_raw_fd(), &temp_name, 0);
-        return Err(error);
-    }
-    Ok(())
-}
-
-fn create_replacement_temp_file(
-    parent_fd: RawFd,
-    mode: u32,
-) -> Result<(String, std::fs::File), ErrorCode> {
-    for _ in 0..16 {
-        let counter = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let name = format!(".alan-hostfs-replace-{}-{counter}", std::process::id());
-        match create_child_file_with_mode(parent_fd, &name, mode as libc::mode_t) {
-            Ok(file) => return Ok((name, file)),
-            Err(ErrorCode::BadRequest) => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Err(ErrorCode::Io)
 }
 
 #[cfg(test)]

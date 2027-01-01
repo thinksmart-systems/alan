@@ -127,6 +127,70 @@ async fn walk_rejects_fifo_without_blocking() {
 }
 
 #[tokio::test]
+async fn metadata_matches_walk_and_open_without_measuring_a_directory_listing() {
+    let temp = tempfile::tempdir().unwrap();
+    let notes = temp.path().join("notes");
+    std::fs::create_dir(&notes).unwrap();
+    std::fs::write(notes.join("a"), b"hello").unwrap();
+    std::fs::write(notes.join("b"), b"world").unwrap();
+    let fs = HostDirFs::new(temp.path(), HostDirAccess::ReadOnly).unwrap();
+    for (path, length, content) in [
+        (vec![], 0, "notes"),
+        (vec!["notes".into()], 0, "a\nb"),
+        (vec!["notes".into(), "b".into()], 5, "world"),
+    ] {
+        let fid = Fid::new(42);
+        let walked = fs.walk(Fid::ROOT, fid, &path).await.unwrap();
+        assert_eq!(fs.open(fid, OpenMode::Read).await.unwrap(), walked);
+        let stat = fs.stat(fid).await.unwrap();
+        assert_eq!(stat.qid, walked, "{path:?}");
+        assert_eq!(stat.length, length, "{path:?}");
+        let mut bytes = Vec::new();
+        loop {
+            let page = fs.read(fid, bytes.len() as u64, 2).await.unwrap();
+            if page.is_empty() {
+                break;
+            }
+            bytes.extend(page);
+        }
+        assert_eq!(bytes, content.as_bytes(), "{path:?}");
+        fs.clunk(fid).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn directory_pages_belong_to_one_open_and_stop_at_revocation() {
+    let temp = tempfile::tempdir().unwrap();
+    let fs = HostDirFs::new(temp.path(), HostDirAccess::ReadOnly).unwrap();
+    for name in ["alpha", "gamma"] {
+        std::fs::write(temp.path().join(name), []).unwrap();
+    }
+    let fid = Fid::new(42);
+    fs.walk(Fid::ROOT, fid, &[]).await.unwrap();
+    fs.open(fid, OpenMode::Read).await.unwrap();
+    assert_eq!(fs.read(fid, 0, 6).await.unwrap(), b"alpha\n");
+    std::fs::write(temp.path().join("beta"), []).unwrap();
+    assert_eq!(fs.read(fid, 6, 100).await.unwrap(), b"gamma");
+    assert!(fs.read(fid, 11, 100).await.unwrap().is_empty());
+    fs.clunk(fid).await.unwrap();
+
+    fs.walk(Fid::ROOT, fid, &[]).await.unwrap();
+    fs.open(fid, OpenMode::Read).await.unwrap();
+    assert_eq!(fs.read(fid, 0, 100).await.unwrap(), b"alpha\nbeta\ngamma");
+    fs.revoke();
+    assert_eq!(fs.read(fid, 0, 6).await, Err(ErrorCode::NoAccess));
+}
+
+#[test]
+fn invalid_directory_descriptor_does_not_become_an_empty_listing() {
+    let file = tempfile::tempfile().unwrap();
+    assert_eq!(
+        directory_listing(file, &[], &HostDirPolicy::default()),
+        Err(ErrorCode::Io)
+    );
+}
+
+#[tokio::test]
 async fn lists_directory_in_stable_order() {
     let temp = tempfile::tempdir().unwrap();
     std::fs::write(temp.path().join("b.txt"), "").unwrap();
@@ -379,10 +443,72 @@ async fn failed_clunk_staging_preserves_original_host_file() {
 }
 
 #[test]
+fn revocation_wins_while_a_save_waits_for_blocking_io() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("document");
+    std::fs::write(&path, b"before").unwrap();
+    let fs = HostDirFs::new(temp.path(), HostDirAccess::ReadWrite).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let fid = Fid::new(88);
+        fs.walk(Fid::ROOT, fid, &["document".into()]).await.unwrap();
+        fs.open(fid, OpenMode::Write).await.unwrap();
+        fs.write(fid, 0, b"after").await.unwrap();
+
+        // Occupy the only worker to order admission, unrelated IO and revocation.
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            let _ = started.send(());
+            let _ = paused.recv();
+        });
+        ready.await.unwrap();
+        let save = fs.clunk(fid);
+        tokio::pin!(save);
+        tokio::select! {
+            biased;
+            result = &mut save => panic!("published before staging {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(fs.state.try_lock().is_ok());
+        assert_eq!(fs.stat(Fid::ROOT).await.unwrap().length, 0);
+        fs.revoke();
+        resume.send(()).unwrap();
+        worker.await.unwrap();
+        assert_eq!(save.await, Err(ErrorCode::NoAccess));
+    });
+    assert_eq!(std::fs::read(path).unwrap(), b"before");
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn publishing_a_staged_save_rechecks_the_current_object() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("document");
+    std::fs::write(&path, b"before").unwrap();
+    let root = open_root_dir(temp.path()).unwrap();
+    let original = HostFileIdentity::from_metadata(&path.metadata().unwrap());
+    let staged = replace::StagedFile::prepare(
+        &root,
+        vec!["document".into()],
+        original,
+        b"replacement".to_vec(),
+    )
+    .unwrap();
+    std::fs::write(&path, b"another editor").unwrap();
+    assert_eq!(staged.publish(&root), Err(ErrorCode::NoAccess));
+    assert_eq!(std::fs::read(path).unwrap(), b"another editor");
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+}
+
+#[test]
 fn qid_versions_include_full_modified_timestamp() {
-    let first = qid_version_from_duration(Duration::new(1, 42));
-    let same_nanos_later_second = qid_version_from_duration(Duration::new(2, 42));
-    let same_second_later_nanos = qid_version_from_duration(Duration::new(1, 43));
+    let first = qid::version(Duration::new(1, 42));
+    let same_nanos_later_second = qid::version(Duration::new(2, 42));
+    let same_second_later_nanos = qid::version(Duration::new(1, 43));
 
     assert_ne!(first, same_nanos_later_second);
     assert_ne!(first, same_second_later_nanos);
@@ -600,10 +726,7 @@ async fn host_dir_policy_hides_and_blocks_read_denied_subpaths() {
     assert!(root_names.contains(&".config"));
     assert!(root_names.contains(&"notes.txt"));
     assert!(!root_names.contains(&".ssh"));
-    assert_eq!(
-        fs.stat(Fid::ROOT).await.unwrap().length,
-        root_listing.len() as u64
-    );
+    assert_eq!(fs.stat(Fid::ROOT).await.unwrap().length, 0);
 
     fs.walk(Fid::ROOT, Fid::new(1), &[".config".to_string()])
         .await
@@ -611,10 +734,7 @@ async fn host_dir_policy_hides_and_blocks_read_denied_subpaths() {
     fs.open(Fid::new(1), OpenMode::Read).await.unwrap();
     let cfg_listing = String::from_utf8(fs.read(Fid::new(1), 0, 4096).await.unwrap()).unwrap();
     assert_eq!(cfg_listing, "app");
-    assert_eq!(
-        fs.stat(Fid::new(1)).await.unwrap().length,
-        cfg_listing.len() as u64
-    );
+    assert_eq!(fs.stat(Fid::new(1)).await.unwrap().length, 0);
     fs.clunk(Fid::new(1)).await.unwrap();
 
     for denied in [

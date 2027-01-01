@@ -133,7 +133,7 @@ impl FileServer for EchoFs {
         let state = self.state.lock().await;
         let node = *state.fids.get(&fid).ok_or(ErrorCode::NotFound)?;
         let length = match node {
-            EchoNode::Root => b"buf\nstream".len() as u64,
+            EchoNode::Root => 0,
             EchoNode::Buf => state.buf.len() as u64,
             EchoNode::StreamFile => state.stream.len().await,
         };
@@ -287,6 +287,19 @@ async fn ls_lists_a_directory() {
         shell.ls("/").await.unwrap(),
         vec!["buf".to_string(), "stream".to_string()]
     );
+}
+
+#[tokio::test]
+async fn zero_directory_length_is_not_an_empty_byte_range() {
+    let shell = Shell::new(EchoFs::transport());
+    assert_eq!(shell.cat("/").await.unwrap(), b"buf\nstream");
+    assert_eq!(
+        shell.read_range_bounded("/", 0, None, 100, Duration::from_secs(1)).await,
+        Err(ErrorCode::IsDirectory)
+    );
+    let tail = shell.tail("/").await.unwrap();
+    assert_eq!(tail.snapshot().await, Err(ErrorCode::IsDirectory));
+    tail.close().await.unwrap();
 }
 
 #[tokio::test]

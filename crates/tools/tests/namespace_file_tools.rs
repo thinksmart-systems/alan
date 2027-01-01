@@ -183,7 +183,13 @@ async fn hostdirfs_project_mount_supports_full_file_and_exploration_lifecycle_vi
         .iter()
         .map(|entry| entry["name"].as_str().unwrap())
         .collect();
-    assert!(names.contains(&"src"));
+    let src = cwd_list["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "src")
+        .unwrap();
+    assert_eq!(src["size"], 0);
     assert!(!names.contains(&"escape"), "symlinks must not be exposed");
 
     let mnt_list = ListDirTool::new()

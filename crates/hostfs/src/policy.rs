@@ -7,8 +7,6 @@
 //! write subpaths stay enforced at the Host file-server boundary across every
 //! aP consumer.
 
-use std::ffi::CStr;
-use std::os::unix::io::IntoRawFd;
 use std::path::{Component, Path, PathBuf};
 
 use alan_ap::ErrorCode;
@@ -330,42 +328,27 @@ pub(crate) fn directory_listing(
     parent_rel: &[String],
     policy: &HostDirPolicy,
 ) -> Result<Vec<u8>, ErrorCode> {
-    let fd = file.into_raw_fd();
-    // SAFETY: fd is an owned open directory descriptor. On success fdopendir takes ownership.
-    let dir = unsafe { libc::fdopendir(fd) };
-    if dir.is_null() {
-        // SAFETY: fdopendir failed and therefore did not take ownership of fd;
-        // close it exactly once.
-        unsafe {
-            libc::close(fd);
-        }
-        return Err(ErrorCode::Io);
-    }
+    // Dir owns the descriptor and distinguishes readdir errors from EOF.
+    let dir = rustix::fs::Dir::new(file).map_err(|_| ErrorCode::Io)?;
     let mut names = Vec::new();
-    loop {
-        // SAFETY: dir is a non-null DIR pointer owned by this function until closedir below.
-        let entry = unsafe { libc::readdir(dir) };
-        if entry.is_null() {
-            break;
-        }
-        // SAFETY: readdir returned a live dirent whose d_name field is NUL-terminated and remains
-        // valid until the next readdir call.
-        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
-        if name.to_bytes() == b"." || name.to_bytes() == b".." {
+    let mut remaining = super::MAX_BUFFERED_FILE_BYTES;
+    for entry in dir {
+        let entry = entry.map_err(|_| ErrorCode::Io)?;
+        let name = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
             continue;
         }
-        let entry_name = String::from_utf8_lossy(name.to_bytes()).to_string();
+        let entry_name = name.to_string_lossy();
         if policy.is_child_read_denied(parent_rel, &entry_name) {
             continue;
         }
-        names.push(entry_name);
+        // Include per-name storage so that tiny names cannot grow an unbounded table.
+        remaining = remaining
+            .checked_sub(size_of::<String>() + entry_name.len() + 1)
+            .ok_or(ErrorCode::BadRequest)?;
+        names.push(entry_name.into_owned());
     }
-    // SAFETY: dir is still owned here and has not previously been passed to closedir.
-    let close_result = unsafe { libc::closedir(dir) };
-    if close_result != 0 {
-        return Err(ErrorCode::Io);
-    }
-    names.sort();
+    names.sort_unstable();
     Ok(names.join("\n").into_bytes())
 }
 
