@@ -48,8 +48,15 @@ fn agent_runtime_service_owns_the_alan_agent_process_image() {
     }
 
     let root_launch = rust_item_body(service, "async fn launch_root");
-    assert!(root_launch.contains("walk Root Agent /proc/clone"));
-    assert!(root_launch.contains("commit_clone("));
+    assert!(root_launch.contains("crate::process_spawn::open_clone(&spawner)"));
+    assert!(root_launch.contains("commit_clone(owner, &exec)"));
+    let open_clone = rust_item_body(
+        include_str!("../src/process_spawn.rs"),
+        "async fn open_clone",
+    );
+    assert!(open_clone.contains("OwnedFid::new("));
+    assert!(open_clone.contains(r#".walk(Fid::ROOT, fid, &["clone".into()])"#));
+    assert!(open_clone.contains(".open(fid, OpenMode::ReadWrite)"));
     assert!(root_launch.contains("ExecNamespaceManifest::from_snapshot"));
 
     let process_image = rust_item_body(service, "async fn run_prepared_agent");
