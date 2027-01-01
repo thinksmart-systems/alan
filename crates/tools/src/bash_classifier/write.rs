@@ -143,6 +143,11 @@ pub(super) fn package_command<'a>(tokens: &'a [&'a str]) -> Option<&'a [&'a str]
     }
     let mut index = 1;
     while let Some(token) = tokens.get(index).copied() {
+        // A version/help query with trailing words is ambiguous. Never
+        // reinterpret those words as a request for network authority.
+        if matches!(token, "-v" | "--version" | "-h" | "--help" | "--") {
+            return None;
+        }
         if matches!(
             token,
             "-C" | "-c"
