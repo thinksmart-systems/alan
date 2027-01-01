@@ -183,6 +183,8 @@ impl Catalog {
                         }
                         .into(),
                     );
+                } else if record["state"] == "archived" {
+                    item.destination = Destination::Inspect("Archived".into());
                 } else if record["persistence"] != "persistent" {
                     return None;
                 } else if record["state"] == "idle"
@@ -342,6 +344,15 @@ mod tests {
         assert_eq!(req.stream_name, "review");
         assert_eq!(req.checkpoint_sha256, hash);
         let resume = req;
+        let mut archived = data.clone();
+        archived["streams"][0]["state"] = json!("archived");
+        let saved = choices(&archived);
+        assert_eq!(saved.len(), 1);
+        assert_eq!(
+            saved[0].destination,
+            Destination::Inspect("Archived".into())
+        );
+        assert!(saved[0].request("next", None, 0).is_none());
         let mut historical = data.clone();
         historical["streams"][0]["tape_points"] = json!([
             {"root":"1".repeat(64), "through_turn":1, "recorded_at":"2026-12-31T10:09:00Z"},

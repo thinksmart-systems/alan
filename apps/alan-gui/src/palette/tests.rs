@@ -51,7 +51,7 @@ fn background_process_reveal_reuses_the_tile_and_refuses_a_stale_choice() {
         store.toggle_desktop();
         assert_eq!(store.focus_view(), active);
         let options = items(store);
-        let history = options.iter().find(|i| matches!(&i.command, Command::Namespace(path) if path == crate::desktop::HISTORY)).unwrap();
+        let history = options.iter().find(|i| matches!(&i.command, Command::Files{path,..} if path == crate::desktop::HISTORY)).unwrap();
         assert_eq!(history.command.section().1, "Saved work");
         assert_eq!(find("first").section().1, "Open now");
         assert!(!options.iter().any(|i| matches!(&i.command,Command::Focus(k) if k=="first")));

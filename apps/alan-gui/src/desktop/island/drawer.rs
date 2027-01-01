@@ -408,17 +408,7 @@ fn render_agent_row(
 pub(crate) fn monitor_content(store: Store, id: u64) -> View {
     let active_filter = store.desktop.monitor_filter;
     let detail = store.desktop.monitor_detail;
-    let all_entries = computed(move || {
-        let mut entries = super::order::entries(store);
-        for e in &mut entries {
-            if e.display_title() == e.path_badge
-                && let Some(label) = store.agent_project_label(&e.instance_key, &e.agent_path)
-            {
-                e.title = format!("{label} · {}", e.path_badge);
-            }
-        }
-        entries
-    });
+    let all_entries = computed(move || super::order::entries(store));
     let answers = builtins::observe(store, all_entries);
     let label = move |e: &AgentEntry| {
         answers.with(|a| {
@@ -455,9 +445,11 @@ pub(crate) fn monitor_content(store: Store, id: u64) -> View {
 
     let visible = computed(move || {
         let entries = all_entries.with(|list| select(list, active_filter.get()));
-        let multiple = entries
-            .first()
-            .is_some_and(|first| entries.iter().any(|e| e.instance_key != first.instance_key));
+        let multiple = entries.first().is_some_and(|first| {
+            entries.iter().any(|e| {
+                e.instance_key != first.instance_key || e.instance_label != first.instance_label
+            })
+        });
         let mut rows = Vec::with_capacity(entries.len());
         for group in entries.chunk_by(|a, b| a.state == b.state) {
             for (idx, entry) in group.iter().enumerate() {
@@ -656,6 +648,59 @@ pub(crate) fn monitor_content(store: Store, id: u64) -> View {
 mod tests {
     use super::{filter_tab_label, format_agent_activity_line};
     use crate::desktop::agents_monitor::{AgentEntry, AgentSource, AgentState, MonitorFilter};
+
+    #[test]
+    fn monitor_shows_live_work_on_the_machine_and_cross_machine_decisions_once() {
+        use crate::{
+            desktop::{
+                scope::{HostScope, MachineScope},
+                tests::live_root_instance,
+            },
+            model::PendingRequest,
+            state::Store,
+        };
+        let (mut h, store) =
+            nsh_ui_sdk::AgentCoreHarness::mount_with(|| (super::view(), Store::new()));
+        h.with_agent(move |_| {
+            let local = live_root_instance("mac", "Alan");
+            let mut remote = live_root_instance("remote", "Remote");
+            let mut finished = live_root_instance("old", "Done");
+            finished.snap.processes[0].status = "exited".into();
+            remote.snap.grants.push("/mnt/term/docs · read_only".into());
+            store.remote.update(|r| {
+                r.apply_attach_ready(
+                    "peer",
+                    "Mini",
+                    "remote".into(),
+                    "lease".into(),
+                    1,
+                    "direct".into(),
+                )
+            });
+            store.instances.set(vec![local, remote, finished]);
+            store
+                .desktop
+                .scope
+                .set(MachineScope::Host(HostScope::LocalNative));
+            let rows = super::super::order::entries(store);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].instance_key, "mac");
+            store.instances.update(|list| {
+                list[1].snap.requests.push(PendingRequest::from_files(
+                    "other-id",
+                    "confirmation",
+                    "Confirm?",
+                    "",
+                ))
+            });
+            let rows = super::super::order::entries(store);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].instance_key, "remote");
+            assert_eq!(rows[0].first_request_id.as_deref(), Some("other-id"));
+            store.desktop.scope.set(MachineScope::All);
+            assert_eq!(super::super::order::entries(store).len(), 2);
+        });
+    }
 
     fn sample_entry(source: AgentSource, state: AgentState, preview: &str) -> AgentEntry {
         AgentEntry {

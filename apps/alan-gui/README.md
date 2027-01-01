@@ -6,7 +6,7 @@ The Rust NSH 0.10 desktop displays multiple Alan instances on one horizontally s
 
 | Zone | Behavior |
 | --- | --- |
-| **System bar** | Three-zone 40 pt bar with dual drag spacers. Top-left **Namespace Switcher** filters the workspace and Dock non-destructively across All Namespaces, This Mac (Host-Native), Local VM Workstation, and paired Alan Anywhere peers without stopping hidden Agents or discarding drafts. The centered **`Alan` Dynamic Island** unites the `Alan` wordmark (opening the Alan menu with New chat, Open project, Quick Open, Files `⇧⌘B`, history, window commands, appearance, and Settings) with two global shortcuts. Click the amber count for Needs you or the activity bars for Running. Switch sides to change filters or click the selected side to close. Background requests preview beneath Alan for six seconds. Hover or focus the preview to keep it open. The amber count remains until the requests are resolved. The right zone retains persistent safety boundaries (Browser Bridge, Companion `/mnt/term`), Update ring, Settings gear (`⌘,`), and Clock. General → Look & Feel offers System, White, Klein and Black, window spacing, density, and title bar controls. |
+| **System bar** | Three-zone 40 pt bar with dual drag spacers. **All Machines** filters windows and the Dock by execution location. Select this device, Local VM or an Alan Anywhere peer. Boot, Attach and Disconnect are separate controls. Hidden work keeps running. The centered **`Alan` Dynamic Island** unites the `Alan` wordmark (opening the Alan menu with New chat, Open project, Quick Open, Files `⇧⌘B`, history, window commands, appearance, and Settings) with two global shortcuts. Click the amber count for Needs you or the activity bars for Running. Switch sides to change filters or click the selected side to close. Background requests preview beneath Alan for six seconds. Hover or focus the preview to keep it open. The amber count remains until the requests are resolved. The right zone retains persistent safety boundaries (Browser Bridge, Companion `/mnt/term`), Update ring, Settings gear (`⌘,`), and Clock. General → Look & Feel offers System, White, Klein and Black, window spacing, density, and title bar controls. |
 | **Window tag** | Drag the leading icon to reorder or the right edge to resize. One window fills the strip, two share it and more extend it horizontally. Use ⇧⌘F to fill or restore the width and ⌥[ or ⌥] to step between windows. Alan → Window can reset widths or hide a window. Close (⇧⌘W) closes only the view. |
 | **Dock** | The magnifier (⌘K) groups pending decisions, Agents and other windows, projects and sessions ahead of commands. Arrow keys skip headings. Enter opens the highlighted result. Type to include the current window. The Dock is the only horizontal scroll indicator for the desktop. Its outline spans the track when all windows fit. Drag it or scroll horizontally when they extend past the edge. Hover over an unlabelled thumbnail for its title, project, path and boot ID. The monitor glyph hides or restores the desktop. |
 | **New conversations** | New chat (⌘N) keeps the current project and starts a fresh conversation on first send. ⇧⌘N opens the same draft without a project. Unbound conversations use a temporary workspace. Quick Open → Delegate asks the current bound project for a read-only background child via `/mnt/work/new`. Open it from the Activity Shelf while running or through Quick Open. Quick Open → New instance starts an independent governed Root. Alan → Open project chooses a folder. With a project selected, use Quick Open → New workstream for a named scope, persistence and isolation. Unbind via ⌘I → Context → Remove Project without deleting files. |
@@ -220,6 +220,22 @@ The desktop rebuilds new code locally from the returned source. Workshop
 results confer no installation rights. A saved binding retains its admitted
 module across restarts. Compiling another revision does not alter a pin.
 The package build itself does not activate a service on the user's Host.
+
+## Finding work and inspecting access
+
+- Start with Personal or choose a project in a draft. New chat inherits the
+  focused work context on the selected machine. Chat without a project drops
+  the project and keeps the machine. Unsupported remote starts explain why.
+- Monitor shows live Agents, including decisions on hidden machines. Type in
+  Quick Open to find other windows and saved work. Resume uses the current
+  access checks. Open Tape to inspect a history or fork at a supported point.
+- Files at `/` shows the connected client's tree. Agent files at `/agent/<pid>`
+  exposes that Agent's interface. Open Context → View mounts or Monitor →
+  Resources for `/proc/<pid>/namespace` and its raw text. Read and write
+  describe mount modes. Service policy may still deny an operation.
+- Attach accesses work on a peer. Mount imports a resource. Export grants a
+  peer access to a specified resource. Owner Companion foreground access has
+  its own activation and revocation controls.
 
 ## Keyboard Shortcuts
 

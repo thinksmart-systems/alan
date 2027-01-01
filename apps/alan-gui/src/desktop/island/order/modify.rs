@@ -2,6 +2,7 @@
 use super::book::{Change, Example};
 use super::*;
 use crate::desktop::agents_monitor::AgentState;
+use crate::desktop::scope::ScopeMatcher;
 use crate::state::Link;
 use alan_agent_protocol::continuity::Effects;
 
@@ -53,13 +54,22 @@ pub(in crate::desktop) fn entries(store: Store) -> Vec<AgentEntry> {
 }
 
 pub(super) fn baseline(store: Store) -> Vec<AgentEntry> {
-    scoped_baseline(store, None)
+    ordered(store, RowScope::Monitor(&ScopeMatcher::for_store(store)))
 }
 
 pub(super) fn scoped_baseline(store: Store, project: Option<&str>) -> Vec<AgentEntry> {
+    ordered(store, RowScope::Command(project))
+}
+
+enum RowScope<'a> {
+    Monitor(&'a ScopeMatcher),
+    Command(Option<&'a str>),
+}
+
+fn ordered(store: Store, scope: RowScope<'_>) -> Vec<AgentEntry> {
     let active = store.desktop.monitor_rules.with(|b| b.rules.active);
     store.instances.with(|list| {
-        let mut rows = observations(store, list, project);
+        let mut rows = observations(store, list, scope);
         let rule = Rule::from_active(active);
         if active
             && let Some(plan) =
@@ -77,32 +87,56 @@ pub(super) fn scoped_baseline(store: Store, project: Option<&str>) -> Vec<AgentE
 fn observations(
     store: Store,
     list: &[crate::state::Instance],
-    project: Option<&str>,
+    scope: RowScope<'_>,
 ) -> Vec<AgentEntry> {
     let mut rows = store.desktop.agent_rows(list);
-    if let Some(key) = project {
+    if let RowScope::Monitor(machine) = scope {
+        // Display, inspection and save must see the same rows and tie-break labels.
+        rows.retain(|r| r.state == AgentState::NeedsYou || machine.matches_boot(&r.instance_key));
+        for row in &mut rows {
+            if let Some(label) = store.agent_project_label(&row.instance_key, &row.agent_path) {
+                if row.display_title() == row.path_badge {
+                    row.title = format!("{label} · {}", row.path_badge);
+                }
+                row.instance_label = label;
+            }
+        }
+        rows.sort_by(|a, b| a.builtin(b).0);
+    } else if let RowScope::Command(Some(key)) = scope {
         rows.retain(|row| {
             row.stream
                 .as_ref()
                 .is_some_and(|(_, project, _)| project == key)
         });
     }
-    // A stale snapshot can lose every stream. Include its project owner
-    // in the completeness check even when it contributed no visible row.
-    let owners = list.iter().filter(|i| {
-        i.link == Link::Live
-            && project.is_none_or(|key| {
-                i.snap
-                    .project_root
-                    .as_ref()
-                    .is_some_and(|root| root.project_key == key)
-            })
-    });
-    if rows.len() > LIMIT || owners.clone().any(|i| !available(i)) {
+    if rows.len() > LIMIT {
+        return rows;
+    }
+    // A stale owner can lose all its rows. Include owners in scope plus
+    // any other machine contributing a decision.
+    let owners: Vec<_> = list
+        .iter()
+        .filter(|i| {
+            i.link == Link::Live
+                && match scope {
+                    RowScope::Monitor(machine) => {
+                        machine.matches_boot(i.key())
+                            || rows.iter().any(|r| r.instance_key == i.key())
+                    }
+                    RowScope::Command(project) => project.is_none_or(|key| {
+                        i.snap
+                            .project_root
+                            .as_ref()
+                            .is_some_and(|root| root.project_key == key)
+                    }),
+                }
+        })
+        .collect();
+    if owners.iter().any(|i| !available(i)) {
         return rows;
     }
     for row in &mut rows {
-        if let Some(inst) = owners.clone().find(|i| i.key() == row.instance_key) {
+        if let Some(inst) = owners.iter().find(|i| i.key() == row.instance_key) {
             observe(row, inst);
         }
     }

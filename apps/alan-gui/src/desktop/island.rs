@@ -23,7 +23,7 @@ use crate::{
 /// Explicit visual state of the centered `Alan` Dynamic Island.
 ///
 /// Derived globally from all live instances via `agents_monitor::summarize`,
-/// never filtered by the top-left Namespace switcher.
+/// never filtered by the top-left Machine switcher.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IslandVisualState {
     /// Zero pending decisions, zero running agents, and zero held/paused agents.

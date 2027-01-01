@@ -2,7 +2,10 @@ use super::projection::*;
 use super::*;
 use crate::desktop::Target;
 use crate::desktop::layout::Environment;
+use crate::desktop::{agents_monitor, install, namespace, scope, tests::live_root_instance};
+use crate::state::Store;
 use crate::workstation::WorkstationPlacement;
+use nsh_core::prelude::*;
 
 fn sample_multi_host_snapshot() -> ScopeSnapshot {
     ScopeSnapshot {
@@ -380,40 +383,91 @@ fn host_badge_is_omitted_for_local_native_and_shown_only_for_vm_and_remote() {
 }
 
 #[test]
-fn connected_peer_without_a_known_route_is_not_labelled_direct() {
-    use crate::state::Store;
-    use nsh_core::prelude::*;
-    let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+fn matching_process_ids_and_peer_mounts_keep_their_execution_machine() {
+    use crate::{model::FsPreview, palette, worker::Intent};
+    let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        install(store);
+        (view(), store)
+    });
     h.with_agent(move |_| {
-        for (path, label) in [
-            ("other", "Attached"),
-            ("direct", "Direct"),
-            ("relay", "Relay"),
-        ] {
-            store.remote.update(|r| {
-                r.apply_attach_ready(
-                    "peer",
-                    "Mini",
-                    "there".into(),
-                    "lease".into(),
-                    1,
-                    path.into(),
-                )
-            });
-            let snapshot = super::store_bridge::snapshot_from_store(store);
-            assert_eq!(snapshot.peers[0].state.status_label(false), label);
-        }
+        let mut intents = store.record_intents();
+        store.instances.set(vec![
+            live_root_instance("here", "local"),
+            live_root_instance("there", "remote"),
+        ]);
+        store.remote.update(|r| {
+            r.apply_attach_ready(
+                "other",
+                "Mac mini",
+                "there".into(),
+                "lease".into(),
+                1,
+                "relay".into(),
+            )
+        });
+        let path = "/proc/1/namespace";
+        let read = |boot: &str, mounts: &str| {
+            let seq = store.desktop.pages.with_untracked(|p| p[boot].seq);
+            let file = FsPreview {
+                path: path.into(),
+                content: mounts.into(),
+                truncated: false,
+            };
+            store.apply_page(boot.into(), seq, namespace::PageContent::File(file));
+        };
+        store.open_agent("there".into(), "/agent/1".into());
+        let remote = palette::items(store)
+            .into_iter()
+            .find(|i| i.label == "Agent Resources")
+            .expect("process resources");
+        palette::run(store, &remote.command);
+        let Ok(Intent::Namespace {
+            key, path: actual, ..
+        }) = intents.try_recv()
+        else {
+            panic!("missing remote read");
+        };
+        assert_eq!((key.as_str(), actual.as_str()), ("there", path));
+        read("there", "/mnt/docs rw");
+
+        store.open_agent("here".into(), "/agent/1".into());
+        palette::run(store, &remote.command);
+        assert!(intents.try_recv().is_err());
+        assert_eq!(store.focus.get_untracked().as_deref(), Some("here"));
+        store.agent_resources("here", "/agent/root");
+        let Ok(Intent::Namespace {
+            key, path: actual, ..
+        }) = intents.try_recv()
+        else {
+            panic!("missing local read");
+        };
+        assert_eq!((key.as_str(), actual.as_str()), ("here", path));
+        read("here", "/mnt/peer/mini/docs ro");
+        store
+            .desktop
+            .scope
+            .set(MachineScope::Host(HostScope::LocalNative));
+        let visible = ScopeMatcher::for_store_untracked(store);
+        assert!(visible.matches(&Target::Namespace("here".into())));
+        assert!(!visible.matches(&Target::Namespace("there".into())));
+        store.desktop.pages.with_untracked(|pages| {
+            for (key, expected) in [
+                ("there", "/mnt/docs rw"),
+                ("here", "/mnt/peer/mini/docs ro"),
+            ] {
+                let namespace::PageContent::File(f) = &pages[key].content else {
+                    panic!("missing mounts");
+                };
+                assert_eq!(f.content, expected);
+            }
+        });
     });
 }
 
 #[test]
 fn client_files_cannot_mask_denied_process_access_or_revive_an_exited_agent() {
-    use crate::{
-        desktop::{install, namespace::PageContent, tests::live_root_instance},
-        state::Store,
-        worker::Intent,
-    };
-    use nsh_core::prelude::*;
+    use crate::{desktop::namespace::PageContent, worker::Intent};
     let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
         let store = Store::new();
         install(store);
@@ -450,5 +504,153 @@ fn client_files_cannot_mask_denied_process_access_or_revive_an_exited_agent() {
             .update(|list| list[0].snap.processes[0].status = "exited".into());
         store.agent_resources("here", "/agent/1");
         assert!(intents.try_recv().is_err());
+    });
+}
+
+#[test]
+fn selecting_an_empty_machine_never_attaches_or_dispatches_a_hidden_draft() {
+    let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    h.with_agent(move |_| {
+        let mut intents = store.record_intents();
+        store.new_view();
+        let id = store.desktop.active_id().expect("personal");
+        store.desktop.blank_text.update(|m| {
+            m.insert(id, "keep this".into());
+        });
+        let pick = |target| {
+            scope::select_scope(store, store.desktop.scope, store.desktop.scope_open, target)
+        };
+        for machine in [
+            scope::HostScope::LocalVm,
+            scope::HostScope::RemotePeer {
+                peer_id: "mini".into(),
+                label: "Mini".into(),
+            },
+        ] {
+            pick(scope::MachineScope::Host(machine));
+            assert!(store.active_target().is_none());
+            assert!(store.ask_from_view(id).is_err());
+            store.new_view();
+            store.new_unbound_view();
+            store.browse_active("/");
+            assert!(intents.try_recv().is_err());
+            assert!(store.workstation.with_untracked(|w| w.in_flight.is_none()));
+            assert_eq!(store.desktop.board.with_untracked(|b| b.tiles.len()), 1);
+        }
+        pick(scope::MachineScope::All);
+        assert_eq!(store.desktop.active_id(), Some(id));
+        assert_eq!(
+            store.desktop.blank_text.with_untracked(|m| m[&id].clone()),
+            "keep this"
+        );
+    });
+}
+
+#[test]
+fn quick_open_only_returns_other_machines_sessions_during_search() {
+    use crate::palette::{Command, items};
+    let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    h.with_agent(move |_| {
+        store.instances.set(vec![
+            live_root_instance("mac-a", "Tiled"),
+            live_root_instance("mac-b", "Background"),
+        ]);
+        store.open_agent("mac-a".into(), "/agent/1".into());
+        let tile = store.desktop.active_id().expect("open local Agent");
+        scope::select_scope(
+            store,
+            store.desktop.scope,
+            store.desktop.scope_open,
+            MachineScope::Host(HostScope::LocalVm),
+        );
+        for query in ["", "mac", "   ", ""] {
+            store.palette_query.set(query.into());
+            let commands = items(store);
+            let has = |command| commands.iter().any(|item| item.command == command);
+            let searching = !query.trim().is_empty();
+            assert_eq!(has(Command::Window(tile)), searching);
+            assert!(!has(Command::Focus("mac-a".into())));
+            assert_eq!(has(Command::Focus("mac-b".into())), searching);
+        }
+    });
+}
+
+#[test]
+fn hidden_agent_loses_command_focus_but_keeps_its_process_and_draft() {
+    let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        install(store);
+        (view(), store)
+    });
+    h.with_agent(move |_| {
+        store
+            .instances
+            .set(vec![live_root_instance("mac", "Personal")]);
+        store.open_agent("mac".into(), "/agent/1".into());
+    });
+    h.with_agent(move |_| {
+        store.stage_tab.set(crate::state::StageTab::Context);
+        store.draft.set("still here".into());
+        store.agent_resources("mac", "/agent/1");
+        assert_eq!(store.focus_view()["kind"], "namespace");
+        scope::select_scope(
+            store,
+            store.desktop.scope,
+            store.desktop.scope_open,
+            scope::MachineScope::Host(scope::HostScope::LocalVm),
+        );
+    });
+    h.with_agent(move |_| {
+        let mut intents = store.record_intents();
+        assert_eq!(store.focus_view()["kind"], "home");
+        assert!(store.focused().is_none());
+        store.interrupt();
+        assert!(intents.try_recv().is_err());
+        assert_eq!(
+            store
+                .instances
+                .with_untracked(|list| agents_monitor::summarize(list).total),
+            1
+        );
+        scope::select_scope(
+            store,
+            store.desktop.scope,
+            store.desktop.scope_open,
+            scope::MachineScope::All,
+        );
+    });
+    h.with_agent(move |_| {
+        assert_eq!(store.focus.get_untracked().as_deref(), Some("mac"));
+        assert_eq!(store.focus_view()["path"], "/proc/1/namespace");
+        assert_eq!(
+            store.stage_tab.get_untracked(),
+            crate::state::StageTab::Context
+        );
+        assert_eq!(store.draft.get_untracked(), "still here");
+    });
+}
+
+#[test]
+fn connected_peer_without_a_known_route_is_not_labelled_direct() {
+    let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    h.with_agent(move |_| {
+        for (path, label) in [
+            ("other", "Attached"),
+            ("direct", "Direct"),
+            ("relay", "Relay"),
+        ] {
+            store.remote.update(|r| {
+                r.apply_attach_ready(
+                    "peer",
+                    "Mini",
+                    "there".into(),
+                    "lease".into(),
+                    1,
+                    path.into(),
+                )
+            });
+            let snapshot = super::store_bridge::snapshot_from_store(store);
+            assert_eq!(snapshot.peers[0].state.status_label(false), label);
+        }
     });
 }

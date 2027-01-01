@@ -124,7 +124,11 @@ pub enum Command {
     Agent(String, String),
     Work(Box<crate::work::Choice>),
     Decision(String, String, String),
-    Namespace(String),
+    Files {
+        boot: String,
+        agent: String,
+        path: String,
+    },
     ProjectHistory(String),
     StartProject(String, String, std::path::PathBuf),
     NewView,
@@ -247,6 +251,9 @@ pub(crate) fn items_with_work(store: Store, include_work: bool) -> Vec<Item> {
             command: Command::Decision(att.key, att.agent, att.request.id),
         });
     }
+    let searching = store.palette_query.with(|q| !q.trim().is_empty());
+    let visible = crate::desktop::scope::ScopeMatcher::for_store(store);
+    let discoverable = |boot: &str| searching || visible.matches_boot(boot);
     let mut presented = HashSet::new();
     for (id, label, hidden, current) in crate::desktop::window_commands(store) {
         let extra = if let Some((boot, path)) = crate::desktop::destination(store, id) {
@@ -274,7 +281,10 @@ pub(crate) fn items_with_work(store: Store, include_work: bool) -> Vec<Item> {
         });
     }
     store.instances.with(|list| {
-        for i in list.iter().filter(|i| i.link == crate::state::Link::Live) {
+        for i in list
+            .iter()
+            .filter(|i| i.link == crate::state::Link::Live && discoverable(i.key()))
+        {
             if include_work && i.snap_current() && crate::activity::fresh(i.snap.observed) {
                 for work in &i.snap.work {
                     use crate::work::Destination;
@@ -313,20 +323,30 @@ pub(crate) fn items_with_work(store: Store, include_work: bool) -> Vec<Item> {
             }
         }
     });
-    if let Some(i) = store.focused() {
-        let pid = i.agent_path();
+    if let Some(i) = store.focused().filter(|i| visible.matches_boot(i.key())) {
+        let selected = i.agent_path();
+        let pid = if selected == "/agent/root" && !i.snap.root_agent.is_empty() {
+            i.snap.root_agent.clone()
+        } else {
+            selected.clone()
+        };
+        let files = |path: String| Command::Files {
+            boot: i.key().into(),
+            agent: selected.clone(),
+            path,
+        };
         if i.link == crate::state::Link::Live {
             desktop.push(Item {
                 label: format!("Session history · {}", i.label()),
                 hint: "Browse & resume…".into(),
-                command: Command::Namespace(crate::desktop::HISTORY.into()),
+                command: files(crate::desktop::HISTORY.into()),
             });
         }
         for (label, path) in [
             ("Files", "/".into()),
             ("Agent files", pid.clone()),
             (
-                "Process namespace",
+                "Agent Resources",
                 format!(
                     "/proc/{}/namespace",
                     pid.rsplit('/').next().unwrap_or_default()
@@ -337,7 +357,7 @@ pub(crate) fn items_with_work(store: Store, include_work: bool) -> Vec<Item> {
             desktop.push(Item {
                 label: label.into(),
                 hint: path.clone(),
-                command: Command::Namespace(path),
+                command: files(path),
             });
         }
         desktop.push(Item {
@@ -345,11 +365,13 @@ pub(crate) fn items_with_work(store: Store, include_work: bool) -> Vec<Item> {
             hint: "Read-only background task".into(),
             command: Command::NewAgent,
         });
-        desktop.push(Item {
-            label: "Start independent instance".into(),
-            hint: crate::host_runner::Posture::Governed.label().into(),
-            command: Command::Independent,
-        });
+        if store.new_environment().is_ok() {
+            desktop.push(Item {
+                label: "Start independent instance".into(),
+                hint: crate::host_runner::Posture::Governed.label().into(),
+                command: Command::Independent,
+            });
+        }
     }
     out.append(&mut desktop);
     if !store.attention().is_empty() {
@@ -359,7 +381,9 @@ pub(crate) fn items_with_work(store: Store, include_work: bool) -> Vec<Item> {
             command: Command::NextYield,
         });
     }
-    let root = crate::desktop::delegation::dispatch::root(store);
+    let root =
+        crate::desktop::delegation::dispatch::root(store).filter(|k| visible.matches_boot(k));
+    let can_start = store.new_environment().is_ok();
     store.projects.with(|list| {
         for p in list {
             let mut state = if let Some(inst) = store.instance_for_project(p) {
@@ -384,7 +408,8 @@ pub(crate) fn items_with_work(store: Store, include_work: bool) -> Vec<Item> {
             if !store.has_project_boot(&p.canonical_root_path)
                 && p.path_exists()
                 && !store.is_starting_project(&p.canonical_root_path)
-                && store.palette_query.with(|q| !q.trim().is_empty())
+                && searching
+                && can_start
             {
                 out.push(Item {
                     label: format!("Session history · {}", p.display_name()),
@@ -413,7 +438,7 @@ pub(crate) fn items_with_work(store: Store, include_work: bool) -> Vec<Item> {
         }
     });
     store.instances.with(|list| {
-        for i in list {
+        for i in list.iter().filter(|i| discoverable(i.key())) {
             if presented.contains(&(i.key().to_owned(), i.agent_path())) {
                 continue;
             }
@@ -541,6 +566,7 @@ pub fn filter(items: Vec<Item>, query: &str) -> Vec<Item> {
         .filter(|item| {
             let key = match &item.command {
                 Command::Work(work) => work.name.as_str(),
+                Command::Files {path,..} if path.ends_with("/namespace") => "process namespace mounts capabilities",
                 Command::Models => {
                     "login settings routing connections system1 system2 decision model deliberation"
                 }
@@ -572,11 +598,37 @@ pub(crate) fn run(store: Store, command: &Command) {
         }
         Command::Agent(key, path) => store.reveal_process(key, path),
         Command::Work(choice) => crate::desktop::delegation::select_work(store, choice),
-        Command::Namespace(path) => store.browse_active(path),
+        Command::Files { boot, agent, path } => {
+            let current = store
+                .focused()
+                .is_some_and(|i| i.key() == boot && i.agent_path() == *agent);
+            if current
+                && crate::desktop::scope::ScopeMatcher::for_store_untracked(store)
+                    .matches_boot(boot)
+            {
+                if path.ends_with("/namespace") {
+                    store.agent_resources(boot, agent);
+                } else {
+                    store.browse(boot.clone(), path.clone());
+                }
+            } else {
+                store.toast.set(Some((
+                    "Target changed. Open Quick Open again.".into(),
+                    false,
+                )));
+            }
+        }
         Command::StartProject(boot, key, dir) => {
             crate::desktop::delegation::dispatch::choose(store, boot, key, dir)
         }
         Command::ProjectHistory(key) => {
+            let env = match store.new_environment() {
+                Ok(env) => env,
+                Err(reason) => {
+                    store.toast.set(Some((reason, false)));
+                    return;
+                }
+            };
             let Some(p) = store
                 .projects
                 .with_untracked(|ps| ps.iter().find(|p| &p.project_key == key).cloned())
@@ -589,13 +641,14 @@ pub(crate) fn run(store: Store, command: &Command) {
                     .set(Some(("Project changed. Reopen Quick Open.".into(), false)));
                 return;
             }
-            store.spawn_project_host(
+            store.spawn_project_host_with_placement(
                 p.canonical_root_path,
                 crate::host_runner::LaunchMode::Fresh,
                 crate::host_runner::Posture::Governed,
                 vec![],
                 None,
                 Some(|s, boot| s.browse(boot, crate::desktop::HISTORY.into())),
+                store.draft_placement(&env),
             );
         }
         Command::Independent => store.independent(None),

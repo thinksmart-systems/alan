@@ -736,7 +736,19 @@ fn inspect_modify_trial_preserves_decisions_and_restores_the_local_order() {
                 "private",
                 "{}",
             ));
-        store.instances.set(vec![a, row("Beta", "unknown")]);
+        store
+            .instances
+            .set(vec![a, row("Beta", "unknown"), row("VM", "failed")]);
+        store.workstation.update(|w| {
+            w.status = Some(crate::workstation::WorkstationStatusReport {
+                boot_id: Some("VM".into()),
+                ..Default::default()
+            });
+        });
+        store
+            .desktop
+            .scope
+            .set(scope::MachineScope::Host(scope::HostScope::LocalNative));
         store.focus.set(Some("Alpha".into()));
         store.draft.set("keep writing".into());
         store.desktop.monitor_rules.set(book);
@@ -800,6 +812,10 @@ fn inspect_modify_trial_preserves_decisions_and_restores_the_local_order() {
     h.core_mut().remount();
     press(&mut h, "Undo order");
     check(&mut h, "Alpha");
+    h.with_agent(move |_| {
+        store.desktop.scope.set(scope::MachineScope::All);
+        assert_eq!(island::order::entries(store).len(), 3);
+    });
     assert!(intents.try_recv().is_err());
     std::fs::remove_dir_all(dir).unwrap();
 }
