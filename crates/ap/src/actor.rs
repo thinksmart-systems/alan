@@ -161,6 +161,7 @@ impl ActorFileServer {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(Envelope {
+                budget: crate::document::current_budget(),
                 op,
                 reply: reply_tx,
             })
@@ -294,6 +295,7 @@ impl FileServer for ActorFileServer {
 }
 
 struct Envelope {
+    budget: Option<std::sync::Arc<tokio::sync::Semaphore>>,
     op: ActorOp,
     reply: oneshot::Sender<ActorOutput>,
 }
@@ -375,11 +377,17 @@ async fn run_actor<A>(
     let guard = ExitGuard::new(exit_tx);
     let mut actor = Some(actor);
 
-    while let Some(Envelope { op, reply }) = rx.recv().await {
+    while let Some(Envelope { op, reply, budget }) = rx.recv().await {
         let Some(actor_ref) = actor.as_mut() else {
             break;
         };
-        let call_result = std::panic::catch_unwind(AssertUnwindSafe(|| dispatch(actor_ref, op)));
+        let call_result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let run = || dispatch(actor_ref, op);
+            match budget {
+                Some(budget) => crate::document::BUFFER_BUDGET.sync_scope(budget, run),
+                None => run(),
+            }
+        }));
         match call_result {
             Ok(output) => {
                 let _ = reply.send(output);

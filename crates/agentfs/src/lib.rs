@@ -528,11 +528,11 @@ impl FileServer for AgentFs {
             None
         };
         let f = state.fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
+        if let Some(bytes) = read_write_base {
+            f.document = alan_ap::Document::seeded(bytes)?;
+        }
         f.mode = Some(mode);
         f.clone_id = clone_id;
-        if let Some(bytes) = read_write_base {
-            f.document = alan_ap::Document::seeded(bytes);
-        }
         state.claim_exclusive_writer(&node, fid, mode);
         Ok(state.qid(&node))
     }

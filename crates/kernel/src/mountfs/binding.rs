@@ -1,11 +1,11 @@
-//! A backing walk owns its fid before the outer namespace can publish it.
+//! A pending operation owns one private backing fid until transfer.
 use super::{ErrorCode, Fid, Request, Resolved, Response, State};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
 
-pub(super) struct PendingWalk {
+pub(super) struct PendingBinding {
     state: Arc<Mutex<State>>,
     outer_fid: Fid,
     resolved: Resolved,
@@ -14,13 +14,10 @@ pub(super) struct PendingWalk {
 
 async fn cleanup(state: Arc<Mutex<State>>, outer_fid: Fid, resolved: Resolved, fid: Fid) -> bool {
     let mut state = state.lock().await;
-    let owned = state.fids.get(&outer_fid).is_some_and(|entry| {
-        entry.reserved
-            && entry
-                .backing
-                .as_ref()
-                .is_some_and(|backing| backing.backing_fid == fid)
-    });
+    let owned = state
+        .fids
+        .get(&outer_fid)
+        .is_some_and(|entry| entry.owns(fid));
     if owned {
         state.fids.remove(&outer_fid);
     }
@@ -29,7 +26,7 @@ async fn cleanup(state: Arc<Mutex<State>>, outer_fid: Fid, resolved: Resolved, f
     owned
 }
 
-impl PendingWalk {
+impl PendingBinding {
     pub(super) fn new(
         state: Arc<Mutex<State>>,
         outer_fid: Fid,
@@ -94,7 +91,7 @@ impl PendingWalk {
     }
 }
 
-impl Drop for PendingWalk {
+impl Drop for PendingBinding {
     fn drop(&mut self) {
         if let Some(fid) = self.fid.take() {
             let state = self.state.clone();

@@ -46,16 +46,18 @@ struct FidState {
     node: Node,
     mode: Option<OpenMode>,
     clone_name: Option<String>,
+    allocating: Option<Fid>,
     document: alan_ap::Document,
 }
 
 /// Creates ordinary Shell Processes from the fixed Login Namespace Template.
+#[derive(Clone)]
 pub struct LocalEntryService {
     procfs: ProcFs,
     agent_root: Option<Arc<AgentRootFs>>,
     login_namespace: LiveNamespace,
-    state: Mutex<State>,
-    fids: Mutex<HashMap<Fid, FidState>>,
+    state: Arc<Mutex<State>>,
+    fids: Arc<Mutex<HashMap<Fid, FidState>>>,
 }
 
 impl LocalEntryService {
@@ -64,12 +66,12 @@ impl LocalEntryService {
             procfs,
             agent_root: None,
             login_namespace: LiveNamespace::new(system_namespace.snapshot().child()),
-            state: Mutex::new(State {
+            state: Arc::new(Mutex::new(State {
                 service_pid: None,
                 next_id: 1,
                 entries: BTreeMap::new(),
-            }),
-            fids: Mutex::new(HashMap::new()),
+            })),
+            fids: Arc::default(),
         })
     }
 
@@ -90,12 +92,12 @@ impl LocalEntryService {
             procfs,
             agent_root: Some(agent_root),
             login_namespace,
-            state: Mutex::new(State {
+            state: Arc::new(Mutex::new(State {
                 service_pid: None,
                 next_id: 1,
                 entries: BTreeMap::new(),
-            }),
-            fids: Mutex::new(HashMap::new()),
+            })),
+            fids: Arc::default(),
         })
     }
 
@@ -361,6 +363,15 @@ impl LocalEntryService {
         Ok(bytes)
     }
 
+    async fn abandon_entry(&self, id: &str) {
+        let entry = self.state.lock().await.entries.remove(id);
+        if let Some(entry) = entry
+            && entry.status == EntryStatus::Ready
+        {
+            self.procfs.record_exit(entry.pid, 0).await;
+        }
+    }
+
     async fn drain(&self, entry_id: &str) -> Result<(), ErrorCode> {
         let pid = {
             let mut state = self.state.lock().await;
@@ -405,6 +416,7 @@ impl FileServer for LocalEntryService {
                 node,
                 mode: None,
                 clone_name: None,
+                allocating: None,
                 document: Default::default(),
             },
         );
@@ -412,29 +424,52 @@ impl FileServer for LocalEntryService {
     }
 
     async fn open(&self, fid: Fid, mode: OpenMode) -> Result<Qid, ErrorCode> {
-        let node = self.node_of(fid).await?;
-        let allowed = match &node {
-            Node::Ctl(_) => matches!(mode, OpenMode::Read | OpenMode::Write),
-            _ => mode == OpenMode::Read,
-        };
-        if !allowed {
-            return Err(ErrorCode::NoAccess);
+        if fid == Fid::ROOT {
+            return if mode == OpenMode::Read {
+                Ok(qid(&Node::Root))
+            } else {
+                Err(ErrorCode::NoAccess)
+            };
         }
-        let clone_name = if node == Node::Clone {
-            Some(self.allocate_entry().await?)
-        } else {
-            None
-        };
-        if fid != Fid::ROOT {
+        let ticket = {
             let mut fids = self.fids.lock().await;
             let state = fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
-            if state.mode.is_some() {
+            let allowed = match state.node {
+                Node::Ctl(_) => matches!(mode, OpenMode::Read | OpenMode::Write),
+                _ => mode == OpenMode::Read,
+            };
+            if !allowed {
+                return Err(ErrorCode::NoAccess);
+            }
+            if state.mode.is_some() || state.allocating.is_some() {
                 return Err(ErrorCode::BadRequest);
             }
-            state.mode = Some(mode);
-            state.clone_name = clone_name;
-        }
-        Ok(qid(&node))
+            if state.node != Node::Clone {
+                state.mode = Some(mode);
+                return Ok(qid(&state.node));
+            }
+            *state.allocating.insert(Fid::fresh())
+        };
+        // Keep responsibility for a spawned shell across caller cancellation.
+        // A late completion must never publish into a reused fid number.
+        let service = self.clone();
+        tokio::spawn(async move {
+            let allocation = service.allocate_entry().await;
+            let mut fids = service.fids.lock().await;
+            if let Some(state) = fids.get_mut(&fid).filter(|s| s.allocating == Some(ticket)) {
+                state.allocating = None;
+                state.clone_name = Some(allocation?);
+                state.mode = Some(mode);
+                return Ok(qid(&state.node));
+            }
+            drop(fids);
+            if let Ok(id) = allocation {
+                service.abandon_entry(&id).await;
+            }
+            Err(ErrorCode::NotFound)
+        })
+        .await
+        .map_err(|_| ErrorCode::Io)?
     }
 
     async fn read(&self, fid: Fid, offset: Offset, count: u32) -> Result<Vec<u8>, ErrorCode> {
@@ -492,9 +527,12 @@ impl FileServer for LocalEntryService {
     }
 
     async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
-        crate::flat_fs::take_control_fid(&self.fids, fid)
-            .await
-            .map(drop)
+        if let Some(state) = crate::flat_fs::take_control_fid(&self.fids, fid).await?
+            && let Some(id) = state.clone_name
+        {
+            self.abandon_entry(&id).await;
+        }
+        Ok(())
     }
 
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
@@ -621,6 +659,21 @@ mod tests {
             })
             .await
             .unwrap();
+        assert_eq!(
+            service.open(Fid::new(90), OpenMode::Read).await,
+            Err(ErrorCode::BadRequest)
+        );
+        assert_eq!(service.state.lock().await.entries.len(), 1);
+        let extra = Fid::fresh();
+        service
+            .walk(Fid::ROOT, extra, &["clone".into()])
+            .await
+            .unwrap();
+        service.open(extra, OpenMode::Read).await.unwrap();
+        let abandoned = String::from_utf8(service.read(extra, 0, 64).await.unwrap()).unwrap();
+        service.discard(extra).await.unwrap();
+        assert!(service.handoff(&abandoned).await.is_none());
+        assert_eq!(service.state.lock().await.entries.len(), 1);
         let Response::Read { data } = service_transport
             .call(Request::Read {
                 fid: Fid::new(90),

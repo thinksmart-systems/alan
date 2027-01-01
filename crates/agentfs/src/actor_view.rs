@@ -113,13 +113,26 @@ fn take_view_fid<T>(fids: &Mutex<HashMap<Fid, T>>, fid: Fid) -> Result<Option<T>
         .ok_or(ErrorCode::NotFound)
 }
 
-#[derive(Clone)]
 struct ViewFid {
     write_open: bool,
     revision: u64,
     pending: alan_ap::Document,
     inner_fid: Fid,
     target: ResolvedTarget,
+}
+
+impl ViewFid {
+    // Resolution snapshots identity and authority only. The live slot
+    // exclusively owns the staged document and its buffer charge.
+    fn snapshot(&self) -> Self {
+        Self {
+            write_open: self.write_open,
+            revision: self.revision,
+            pending: Default::default(),
+            inner_fid: self.inner_fid,
+            target: self.target.clone(),
+        }
+    }
 }
 
 /// Mount-time actor-scoped `/agent` projection wrapping an [`AgentRootFs`].
@@ -158,7 +171,7 @@ impl AgentRootView {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&fid)
-            .cloned()
+            .map(ViewFid::snapshot)
             .ok_or(ErrorCode::NotFound)
     }
 }
@@ -343,7 +356,9 @@ impl FileServer for AgentRootView {
                     target: ResolvedTarget::Root,
                 }
             } else {
-                fids.get(&fid).cloned().ok_or(ErrorCode::NotFound)?
+                fids.get(&fid)
+                    .map(ViewFid::snapshot)
+                    .ok_or(ErrorCode::NotFound)?
             }
         };
         if !self.view.allows_create(&base.target) {

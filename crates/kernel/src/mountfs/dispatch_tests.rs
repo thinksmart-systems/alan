@@ -173,7 +173,7 @@ async fn ready_walk_cancellation_never_sends_a_late_backing_walk() {
     );
     let resolved = ns.resolve_candidates("/data").remove(0);
     let fs = MountFs::new(ns);
-    let mut owner = PendingWalk::new(fs.state.clone(), Fid::new(100), resolved, Fid::new(200));
+    let mut owner = PendingBinding::new(fs.state.clone(), Fid::new(100), resolved, Fid::new(200));
     let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
     cancel.send(()).unwrap();
     let result = owner.wait(&mut cancelled).await;

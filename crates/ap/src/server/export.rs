@@ -4,7 +4,7 @@
 use super::{ErrorCode, Fid, InProcessTransport, Request, Response, WireTag};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 struct Slot {
@@ -20,12 +20,38 @@ enum Phase {
     Released,
 }
 
-#[derive(Default)]
-pub(super) struct Bindings(StdMutex<HashMap<Fid, Arc<Slot>>>);
+// Keep a busy connection from accumulating unbounded blocked calls,
+// unpublished bindings or documents. Release never requires a spare fid.
+pub(super) const MAX_IN_FLIGHT: usize = 256;
+const MAX_FIDS: usize = 4096;
+const MAX_PENDING: usize = 128;
+const MAX_BUFFERED_BYTES: usize = 128 << 20;
+
+pub(super) struct Bindings {
+    slots: StdMutex<HashMap<Fid, Arc<Slot>>>,
+    pending: Semaphore,
+    budget: Arc<Semaphore>,
+    max_fids: usize,
+}
+
+impl Default for Bindings {
+    fn default() -> Self {
+        Self::with_limits(MAX_FIDS, MAX_PENDING, MAX_BUFFERED_BYTES)
+    }
+}
 
 impl Bindings {
+    fn with_limits(max_fids: usize, pending: usize, bytes: usize) -> Self {
+        Self {
+            slots: StdMutex::default(),
+            pending: Semaphore::new(pending),
+            budget: Arc::new(Semaphore::new(bytes)),
+            max_fids,
+        }
+    }
+
     fn get(&self, wire: Fid) -> Option<Arc<Slot>> {
-        self.0
+        self.slots
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&wire)
@@ -49,6 +75,10 @@ impl Bindings {
         wire: Fid,
         request: impl FnOnce(Fid) -> Request,
     ) -> Result<Response, ErrorCode> {
+        let _pending = self
+            .pending
+            .try_acquire()
+            .map_err(|_| ErrorCode::RateLimited)?;
         let private = Fid::fresh();
         let slot = Arc::new(Slot {
             private,
@@ -57,9 +87,12 @@ impl Bindings {
         });
         let mut phase = slot.state.lock().await;
         {
-            let mut slots = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
             if slots.contains_key(&wire) {
                 return Err(ErrorCode::BadRequest);
+            }
+            if slots.len() >= self.max_fids {
+                return Err(ErrorCode::RateLimited);
             }
             slots.insert(wire, slot.clone());
         }
@@ -81,13 +114,23 @@ impl Bindings {
     }
 
     fn forget(&self, wire: Fid) {
-        self.0
+        self.slots
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&wire);
     }
 
     pub(super) async fn call(
+        &self,
+        transport: &InProcessTransport,
+        request: Request,
+    ) -> Result<Response, ErrorCode> {
+        crate::document::BUFFER_BUDGET
+            .scope(self.budget.clone(), self.dispatch(transport, request))
+            .await
+    }
+
+    async fn dispatch(
         &self,
         transport: &InProcessTransport,
         mut request: Request,
@@ -212,7 +255,8 @@ impl Calls {
         let transport = self.transport.clone();
         tokio::spawn(async move {
             while running.join_next().await.is_some() {}
-            let slots = std::mem::take(&mut *bindings.0.lock().unwrap_or_else(|e| e.into_inner()));
+            let slots =
+                std::mem::take(&mut *bindings.slots.lock().unwrap_or_else(|e| e.into_inner()));
             for slot in slots.into_values() {
                 let _ = transport.call(Request::Discard { fid: slot.private }).await;
             }
@@ -225,12 +269,69 @@ impl Drop for Calls {
         if !self.running.is_empty()
             || !self
                 .bindings
-                .0
+                .slots
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .is_empty()
         {
             drop(self.finish());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{OpenMode, reference::MemFs};
+
+    #[tokio::test]
+    async fn one_attachment_cannot_spend_anothers_slots_or_document_bytes() {
+        let fs = InProcessTransport::new(Arc::new(MemFs::new()));
+        let a = Bindings::with_limits(2, 1, 4);
+        let b = Bindings::with_limits(1, 1, 4);
+        let f = Fid::new(1);
+        let g = Fid::new(2);
+        let walk = |newfid| Request::Walk {
+            fid: Fid::ROOT,
+            newfid,
+            names: vec!["submit".into()],
+        };
+        let open = |fid| Request::Open {
+            fid,
+            mode: OpenMode::Write,
+        };
+        let write = |fid, offset| Request::Write {
+            fid,
+            offset,
+            data: b"42".to_vec(),
+        };
+        let pending = a.pending.try_acquire().unwrap();
+        assert_eq!(a.call(&fs, walk(f)).await, Err(ErrorCode::RateLimited));
+        drop(pending);
+        for conn in [&a, &b] {
+            conn.call(&fs, walk(f)).await.unwrap();
+            conn.call(&fs, open(f)).await.unwrap();
+            conn.call(&fs, write(f, 2)).await.unwrap();
+            conn.call(&fs, write(f, 2)).await.unwrap();
+            assert_eq!(conn.budget.available_permits(), 0);
+        }
+        a.call(&fs, walk(g)).await.unwrap();
+        a.call(&fs, open(g)).await.unwrap();
+        assert_eq!(
+            a.call(&fs, walk(Fid::new(3))).await,
+            Err(ErrorCode::RateLimited)
+        );
+        assert_eq!(a.call(&fs, write(g, 0)).await, Err(ErrorCode::RateLimited));
+        assert!(a.call(&fs, Request::Clunk { fid: g }).await.is_err());
+        a.call(&fs, Request::Discard { fid: f }).await.unwrap();
+        assert_eq!(a.budget.available_permits(), 4);
+        assert_eq!(b.budget.available_permits(), 0);
+        a.call(&fs, walk(f)).await.unwrap();
+        a.call(&fs, open(f)).await.unwrap();
+        a.call(&fs, write(f, 0)).await.unwrap();
+        a.call(&fs, Request::Clunk { fid: f }).await.unwrap();
+        b.call(&fs, Request::Discard { fid: f }).await.unwrap();
+        assert_eq!(a.budget.available_permits(), 4);
+        assert_eq!(b.budget.available_permits(), 4);
     }
 }

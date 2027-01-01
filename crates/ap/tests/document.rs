@@ -2,8 +2,11 @@ use alan_ap::{Document, ErrorCode};
 
 #[test]
 fn only_successful_writes_supply_a_document() {
-    let mut doc = Document::seeded(b"abc".to_vec());
-    assert_eq!(doc.clone().finish(), Ok(None));
+    let mut doc = Document::seeded(b"abc".to_vec()).unwrap();
+    assert_eq!(
+        Document::seeded(b"abc".to_vec()).unwrap().finish(),
+        Ok(None)
+    );
     assert_eq!(doc.write(1, b"x", 3), Ok(1));
     assert_eq!(doc.written(), Some(&b"axc"[..]));
     assert_eq!(doc.finish(), Ok(Some(b"axc".to_vec())));
