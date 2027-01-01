@@ -141,6 +141,7 @@ mod tests {
 
     fn mount(host: &str, namespace: &str) -> NativeToolMount {
         NativeToolMount {
+            commands: Default::default(),
             host_path: host.into(),
             namespace_path: namespace.into(),
             access: HostMountAccess::ReadWrite,
@@ -271,6 +272,7 @@ mod tests {
     fn prefers_explicit_mount_over_workstation_root_on_equal_host_path() {
         let explicit = mount("/native/user/Projects/my-repo", "/mnt/project");
         let workstation = NativeToolMount {
+            commands: Default::default(),
             host_path: "/native/user/Projects/my-repo".into(),
             namespace_path: "/mnt/workstation/Projects/my-repo".into(),
             access: HostMountAccess::ReadOnly,

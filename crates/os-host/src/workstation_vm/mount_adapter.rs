@@ -265,7 +265,13 @@ impl HostMountExportAdapter for WorkstationHostMountExportAdapter {
             vm_mounts,
             native_fallback,
             namespace_cwd: normalized_cwd,
-            sandbox: Sandbox::from_spec(combined_spec).with_staged_workspace_roots(exempt_roots),
+            sandbox: Sandbox::from_spec(combined_spec)
+                .with_command_leases(
+                    native_projections
+                        .iter()
+                        .filter_map(|p| p.export().command_lease()),
+                )
+                .with_staged_workspace_roots(exempt_roots),
         }))
     }
 }

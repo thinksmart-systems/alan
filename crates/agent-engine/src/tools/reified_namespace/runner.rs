@@ -19,6 +19,7 @@ impl LinuxReifiedNamespaceRunner {
         &self,
         plan: &ReifiedNamespacePlan,
         timeout: Option<Duration>,
+        leases: &[super::super::HostCommandLease],
     ) -> Result<ExecResult, ReifiedNamespaceRunError> {
         let runner = self.clone();
         let plan = plan.clone();
@@ -28,10 +29,12 @@ impl LinuxReifiedNamespaceRunner {
             .await
             .map_err(|error| self.error(format!("runner setup failed: {error}"), Vec::new()))??;
         let (command, capture) = self.captured_command(&temp_root, &command_spec)?;
-        let output = super::super::sandbox::command_process::output_with_capture(
+        let output = super::super::sandbox::command_process::output_with_progress(
             command.into(),
             timeout,
             Some(capture),
+            None,
+            leases,
         )
         .await
         .map_err(|error| self.error(format!("{error:#}"), command_spec.audit_fields()))?;

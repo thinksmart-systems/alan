@@ -29,7 +29,7 @@ pub(crate) use workstation_allowlist::native_export_sandbox_mounts;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use alan_agent_engine::tools::{Sandbox, ToolExecutionAdapter};
+use alan_agent_engine::tools::{HostCommandLease, Sandbox, ToolExecutionAdapter};
 use alan_ap::{ErrorCode, InProcessTransport};
 use alan_hostfs::HostDirFs;
 use alan_service_manager::{
@@ -47,6 +47,7 @@ use shell_sandbox::{longest_host_mount, longest_namespace_mount, normalize_tool_
 pub struct NativeHostMountExportAdapter;
 
 struct NativeHostMountExport {
+    commands: HostCommandLease,
     tree: Arc<HostDirFs>,
     host_path: PathBuf,
     maximum_access: HostMountAccess,
@@ -83,7 +84,12 @@ impl HostMountExport for NativeHostMountExport {
     }
 
     fn revoke(&self) {
+        self.commands.revoke();
         self.tree.revoke();
+    }
+
+    fn command_lease(&self) -> Option<HostCommandLease> {
+        Some(self.commands.clone())
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -141,6 +147,7 @@ impl HostMountExport for NativeHostMountExport {
 
 #[derive(Debug, Clone)]
 struct NativeToolMount {
+    commands: HostCommandLease,
     namespace_path: PathBuf,
     host_path: PathBuf,
     access: HostMountAccess,

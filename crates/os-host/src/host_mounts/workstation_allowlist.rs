@@ -149,6 +149,7 @@ fn expand_projection_into_tool_mounts(
 
     if export.workstation_allowed_subpaths.is_empty() {
         mounts.push(NativeToolMount {
+            commands: export.commands.clone(),
             namespace_path: projection.namespace_path.clone(),
             host_path: export.host_path.clone(),
             access: projection.access,
@@ -181,6 +182,7 @@ fn expand_projection_into_tool_mounts(
             continue;
         }
         mounts.push(NativeToolMount {
+            commands: export.commands.clone(),
             namespace_path,
             host_path: canonical_sub,
             access: HostMountAccess::ReadOnly,

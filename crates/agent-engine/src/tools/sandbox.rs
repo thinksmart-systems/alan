@@ -23,7 +23,7 @@ mod sandbox_spec;
 pub(in crate::tools) mod secret_rules;
 mod shell_syntax;
 
-pub use command_process::OutputProgressCallback;
+pub use command_process::{HostCommandLease, OutputProgressCallback};
 #[cfg(any(target_os = "linux", all(test, unix)))]
 pub(in crate::tools) use command_wrappers::command_and_args;
 pub use path_safety::PROTECTED_SUBPATHS;
@@ -68,6 +68,7 @@ pub struct ExecResult {
 /// Simple host_mount-only sandbox
 #[derive(Debug, Clone)]
 pub struct Sandbox {
+    command_leases: Vec<HostCommandLease>,
     spec: SandboxSpec,
     excluded_host_roots: Vec<PathBuf>,
     /// Read-only native `scripts/` directories belonging to active packages on this Process.
@@ -95,6 +96,7 @@ impl Sandbox {
         );
         Self {
             spec,
+            command_leases: Vec::new(),
             excluded_host_roots: Vec::new(),
             package_script_roots: Vec::new(),
             staged_workspace_roots: Vec::new(),
@@ -126,12 +128,38 @@ impl Sandbox {
         );
         Self {
             spec,
+            command_leases: Vec::new(),
             excluded_host_roots: Vec::new(),
             package_script_roots: Vec::new(),
             staged_workspace_roots: Vec::new(),
             backend_override: Some(backend),
             trust_posture: crate::policy::TrustPosture::Governed,
         }
+    }
+
+    /// Attach the lifetimes of only the Host exports projected to the command.
+    pub fn with_command_leases(
+        mut self,
+        leases: impl IntoIterator<Item = HostCommandLease>,
+    ) -> Self {
+        for lease in leases {
+            if !self
+                .command_leases
+                .iter()
+                .any(|old| old.same_export(&lease))
+            {
+                self.command_leases.push(lease);
+            }
+        }
+        self
+    }
+
+    fn require_live_mounts(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.command_leases.iter().any(HostCommandLease::is_revoked),
+            "Host Mount grant was revoked"
+        );
+        Ok(())
     }
 
     /// Return the underlying projected confinement spec.
@@ -363,6 +391,7 @@ impl Sandbox {
 
     /// Read a file within the host_mount
     pub async fn read(&self, path: &Path) -> Result<Vec<u8>> {
+        self.require_live_mounts()?;
         if !self.is_readable(path) {
             return Err(anyhow!(
                 "Path outside host_mount roots: {} (allowed roots: {})",
@@ -373,9 +402,11 @@ impl Sandbox {
         self.ensure_path_not_read_denied(path, "read")?;
         self.ensure_path_not_layer2_secret(path, "read")?;
 
-        tokio::fs::read(path)
+        let bytes = tokio::fs::read(path)
             .await
-            .map_err(|e| anyhow!("Failed to read file: {}", e))
+            .map_err(|e| anyhow!("Failed to read file: {}", e))?;
+        self.require_live_mounts()?;
+        Ok(bytes)
     }
 
     /// Read file as string
@@ -386,6 +417,7 @@ impl Sandbox {
 
     /// Write a file within the host_mount
     pub async fn write(&self, path: &Path, content: &[u8]) -> Result<()> {
+        self.require_live_mounts()?;
         if !self.is_writable(path) {
             return Err(anyhow!(
                 "Path outside host_mount roots: {} (allowed roots: {})",
@@ -403,6 +435,7 @@ impl Sandbox {
             tokio::fs::create_dir_all(parent).await?;
         }
 
+        self.require_live_mounts()?;
         tokio::fs::write(path, content)
             .await
             .map_err(|e| anyhow!("Failed to write file: {}", e))
@@ -447,6 +480,7 @@ impl Sandbox {
         capability: Option<alan_agent_protocol::ToolCapability>,
         progress: Option<command_process::OutputProgressCallback>,
     ) -> Result<ExecResult> {
+        self.require_live_mounts()?;
         if self.trust_posture.is_unsandboxed_host_account() {
             let mut command = tokio::process::Command::new("/bin/sh");
             command.arg("-p").arg("-c").arg(cmd);
@@ -456,8 +490,14 @@ impl Sandbox {
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
-            let output =
-                command_process::output_with_progress(command, timeout, None, progress).await?;
+            let output = command_process::output_with_progress(
+                command,
+                timeout,
+                None,
+                progress,
+                &self.command_leases,
+            )
+            .await?;
             return Ok(ExecResult {
                 isolation: alan_agent_protocol::CommandIsolation {
                     required: None,
@@ -550,8 +590,14 @@ impl Sandbox {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        let output =
-            command_process::output_with_progress(command, timeout, None, progress).await?;
+        let output = command_process::output_with_progress(
+            command,
+            timeout,
+            None,
+            progress,
+            &self.command_leases,
+        )
+        .await?;
 
         Ok(ExecResult {
             isolation: alan_agent_protocol::CommandIsolation {
@@ -622,7 +668,7 @@ impl Sandbox {
             super::sandbox_backend::detect_projection_backend(),
         );
         runner
-            .run_cancellable(&plan, timeout)
+            .run_cancellable(&plan, timeout, &self.command_leases)
             .await
             .map_err(anyhow::Error::from)
     }
@@ -709,12 +755,14 @@ impl Sandbox {
 
     /// Verify directory readability without returning any entry names.
     pub async fn check_directory(&self, path: &Path) -> Result<()> {
+        self.require_live_mounts()?;
         self.open_directory(path).await?.next_entry().await?;
-        Ok(())
+        self.require_live_mounts()
     }
 
     /// List directory contents
     pub async fn list_dir(&self, path: &Path) -> Result<Vec<tokio::fs::DirEntry>> {
+        self.require_live_mounts()?;
         let mut dir = self.open_directory(path).await?;
         let mut entries = Vec::new();
         while let Some(entry) = dir.next_entry().await? {
@@ -725,6 +773,7 @@ impl Sandbox {
                 entries.push(entry);
             }
         }
+        self.require_live_mounts()?;
         Ok(entries)
     }
 

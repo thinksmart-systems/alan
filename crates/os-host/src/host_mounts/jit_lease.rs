@@ -136,6 +136,7 @@ pub(super) fn derive_workstation_read_only_subtree(
         })?;
 
     Ok(Arc::new(NativeHostMountExport {
+        commands: Default::default(),
         tree: Arc::new(tree),
         host_path: canonical,
         maximum_access: HostMountAccess::ReadOnly,
