@@ -19,6 +19,8 @@ use async_trait::async_trait;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
+#[path = "codemode_integration/native.rs"]
+mod native;
 #[path = "codemode_integration/pure_file.rs"]
 mod pure_file;
 
@@ -598,7 +600,7 @@ async fn dynamic_taint_is_recorded_on_success_throw_and_timeout() {
             .contains(&"/mnt/github/org/repo/issues/1".to_string())
     );
 
-    // 3. Untrusted read followed by infinite loop timeout still records taint
+    // 3. Allow for cold compilation and the read before expiry. Test 600 ms separately.
     let (ctx_timeout, _) = test_context();
     let timed_out = tool
         .execute(
@@ -607,7 +609,7 @@ async fn dynamic_taint_is_recorded_on_success_throw_and_timeout() {
                     await alan.ns.read("/mnt/" + "github/org/repo/issues/1");
                     while (true) {}
                 "#,
-                "timeout_ms": 600
+                "timeout_ms": 3000
             }),
             &ctx_timeout,
         )
@@ -808,8 +810,7 @@ async fn timeout_memory_call_read_and_cancellation_limits_are_enforced() {
     .unwrap();
     assert_err_code(&full_pipe_cancelled, CodemodeErrorCode::Cancelled);
 
-    // Oversized serialized broker response (e.g. 40 KiB of tabs -> ~80 KiB JSON-escaped > 64 KiB
-    // max_frame_bytes) must return a structured ReadLimit error without closing the worker pipe.
+    // Escaping 40 KiB of tabs exceeds a 64 KiB frame. The pipe must stay usable.
     let frame_limited = worker_tool().with_limits(CodemodeLimits {
         max_frame_bytes: 64 * 1024,
         ..CodemodeLimits::default()

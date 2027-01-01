@@ -403,11 +403,13 @@ async fn aborted_script_discards_proposals_and_disallows_bash_and_path_escape() 
     assert!(thrown.get("proposals").is_none(), "{thrown}");
 
     // 2. Timeout after reading untrusted mount + proposing discards proposals AND preserves taint.
+    // This scenario needs a completed read before expiry. Allow for cold
+    // compilation on loaded hosts. The 600 ms busy-loop test is separate.
     let (ctx_timeout, _) = proposal_context();
     let timed_out = worker_tool()
         .execute(
             json!({
-                "timeout_ms": 600,
+                "timeout_ms": 3000,
                 "code": r#"
                     await alan.ns.read("/mnt/github/org/repo/issues/42");
                     await alan.propose({ kind: "write_file", path: "out.txt", content: "draft" });
