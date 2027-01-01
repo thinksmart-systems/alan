@@ -87,31 +87,31 @@ declare const alan: {
 declare const console: AlanConsole;
 "#;
 
-/// Compile a user script into a single evaluable function expression.
-///
-/// Call only from a confined worker with bounded input. The result is an async arrow function for [`ScriptInput::AsyncBody`], or the
-/// user's synchronous function expression for [`ScriptInput::PureFunction`].
-pub fn compile_script(input: ScriptInput, source: &str) -> Result<String, ScriptError> {
+mod guard;
+pub mod native;
+
+fn diagnostic(source: &str, code: &'static str, offset: usize) -> ScriptError {
+    let before = source.get(..offset.min(source.len())).unwrap_or_default();
+    ScriptError {
+        code,
+        line: before.bytes().filter(|b| *b == b'\n').count() as u32 + 1,
+        column: before.rsplit('\n').next().unwrap_or("").chars().count() as u32 + 1,
+        message: match code {
+            "NSHS2001" => "Incompatible types",
+            "NSHS2003" => "Unknown name",
+            "NSHS1008" => "Add a parameter type",
+            "ALAN_SCRIPT_SHAPE" => "Expected one function with no module imports",
+            _ => "Invalid TypeScript",
+        },
+    }
+}
+fn function_source(input: ScriptInput, source: &str) -> Result<(String, usize), ScriptError> {
+    let error = |code, offset| diagnostic(source, code, offset);
     let (prefix, suffix) = match input {
         ScriptInput::AsyncBody => ("(async () => {\n", "\n})"),
         _ => ("(\n", "\n)"),
     };
     let wrapped = format!("{prefix}{source}{suffix}");
-    let error = |code, offset: usize| {
-        let before = source.get(..offset.min(source.len())).unwrap_or_default();
-        ScriptError {
-            code,
-            line: before.bytes().filter(|b| *b == b'\n').count() as u32 + 1,
-            column: before.rsplit('\n').next().unwrap_or("").chars().count() as u32 + 1,
-            message: match code {
-                "NSHS2001" => "Incompatible types",
-                "NSHS2003" => "Unknown name",
-                "NSHS1008" => "Add a parameter type",
-                "ALAN_SCRIPT_SHAPE" => "Expected one function with no module imports",
-                _ => "Invalid TypeScript",
-            },
-        }
-    };
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, &wrapped, SourceType::ts()).parse();
     if let Some(diag) = parsed.diagnostics.first() {
@@ -140,8 +140,48 @@ pub fn compile_script(input: ScriptInput, source: &str) -> Result<String, Script
         ScriptInput::Command { input, output } => signature(ts_type(input), ts_type(output)),
     };
     let header = format!("const __alan_checked{signature} = ");
-    let globals = if asynchronous { ALAN_DECL } else { "" };
-    let full = format!("{header}{wrapped};\n{globals}");
+    Ok((format!("{header}{wrapped};"), header.len() + prefix.len()))
+}
+fn checked_function(input: ScriptInput, source: &str) -> Result<String, ScriptError> {
+    let (function, offset) = function_source(input, source)?;
+    // Check the caller's code before adding any private host bindings.
+    let globals = if input == ScriptInput::AsyncBody {
+        ALAN_DECL
+    } else {
+        ""
+    };
+    let result = Vm::new()
+        .check(FILENAME, &format!("{function}\n{globals}"), &[])
+        .map_err(|_| diagnostic(source, "ALAN_SCRIPT_SHAPE", 0))?;
+    if let Some(d) = result
+        .diagnostics
+        .iter()
+        .find(|d| d.severity == nshs::diagnostics::Severity::Error)
+    {
+        let at = d.span.map_or(0, |span| span.start as usize);
+        return Err(diagnostic(source, d.code, at.saturating_sub(offset)));
+    }
+    Ok(function)
+}
+
+/// Compile a user script into a single evaluable function expression.
+///
+/// Call only from a confined worker with bounded input. The result is an async arrow function for [`ScriptInput::AsyncBody`], or the
+/// user's synchronous function expression for [`ScriptInput::PureFunction`].
+#[allow(
+    dead_code,
+    reason = "Only the async Code Mode worker still consumes emitted JavaScript"
+)]
+pub fn compile_script(input: ScriptInput, source: &str) -> Result<String, ScriptError> {
+    let (function, offset) = function_source(input, source)?;
+    let error = |code, offset| diagnostic(source, code, offset);
+    let shape = || error("ALAN_SCRIPT_SHAPE", 0);
+    let globals = if input == ScriptInput::AsyncBody {
+        ALAN_DECL
+    } else {
+        ""
+    };
+    let full = format!("{function}\n{globals}");
     let checked = Vm::new()
         .compile_js(FILENAME, &full, &Default::default())
         .map_err(|err| {
@@ -152,7 +192,7 @@ pub fn compile_script(input: ScriptInput, source: &str) -> Result<String, Script
                     .find(|d| d.severity == nshs::diagnostics::Severity::Error)
             {
                 let at = d.span.map_or(0, |span| span.start as usize);
-                return error(d.code, at.saturating_sub(header.len() + prefix.len()));
+                return error(d.code, at.saturating_sub(offset));
             }
             shape()
         })?;

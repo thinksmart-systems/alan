@@ -36,9 +36,6 @@ const HARDEN_PRELUDE: &str = include_str!("harden.js");
 /// Installs the frozen global `alan` read-only namespace and proposal API without exposing internal bridges.
 const INSTALL_ALAN_API: &str = include_str!("api.js");
 
-/// Shared pure function evaluator and value contract with `check_command`.
-const PURE_INVOKE_JS: &str = include_str!("invoke.js");
-
 /// Dispatch `alan __codemode-worker` directly into the stdio worker before CLI/store startup.
 ///
 /// Returns `Ok(true)` if the current invocation ran as a codemode worker and should exit.
@@ -303,6 +300,50 @@ struct WorkerScript {
     input: Value,
 }
 
+fn run_pure(script: WorkerScript, cancelled: Arc<AtomicBool>) -> ScriptOutcome {
+    use personal_method_command::{NativeFailure, Pure};
+    if !super::precise(&script.input) {
+        return ScriptOutcome::Err {
+            error_code: CodemodeErrorCode::InvalidArgs,
+            message: "Pure input must use safe integers".to_owned(),
+        };
+    }
+    let deadline = Instant::now() + Duration::from_millis(script.limits.cpu_ms);
+    let result = Pure::compile(ScriptInput::PureFunction, &script.code, None).and_then(|code| {
+        code.run(
+            &script.input,
+            script.limits.memory_bytes,
+            script.limits.stack_bytes,
+            move || {
+                (cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline)
+                    .then(|| "Stopped".to_owned())
+            },
+        )
+    });
+    match result {
+        Ok(value) => {
+            let (value, truncated) = bound_value_for_output(value, script.limits.max_output_bytes);
+            ScriptOutcome::Ok { value, truncated }
+        }
+        Err(NativeFailure::Compile(err)) => ScriptOutcome::Err {
+            error_code: if err.code.starts_with("NSHS2") {
+                CodemodeErrorCode::TypeError
+            } else {
+                CodemodeErrorCode::JsSyntaxError
+            },
+            message: err.to_string(),
+        },
+        Err(error) => ScriptOutcome::Err {
+            error_code: match error {
+                NativeFailure::Heap => CodemodeErrorCode::MemoryLimit,
+                NativeFailure::Stopped => CodemodeErrorCode::Timeout,
+                _ => CodemodeErrorCode::JsRuntimeError,
+            },
+            message: "Pure computation failed".to_owned(),
+        },
+    }
+}
+
 async fn execute_script(
     script: WorkerScript,
     tx_out: mpsc::Sender<WorkerToHost>,
@@ -311,6 +352,9 @@ async fn execute_script(
     cancelled: Arc<AtomicBool>,
 ) -> ScriptOutcome {
     let limits = script.limits;
+    if script.pure {
+        return run_pure(script, cancelled);
+    }
     let runtime = match AsyncRuntime::new() {
         Ok(rt) => rt,
         Err(err) => {
@@ -398,8 +442,6 @@ async fn run_in_js_context<'js>(
 ) -> ScriptOutcome {
     let cwd = &script.cwd;
     let limits = script.limits;
-    let pure = script.pure;
-    let input = &script.input;
     // Plain Rust string key (never capture a QuickJS handle/Symbol inside a host
     // closure, which would retain a Ctx reference cycle and prevent JS_FreeContext).
     let broker_code_key = format!(
@@ -476,7 +518,7 @@ async fn run_in_js_context<'js>(
         Err(err) => return classify_js_error(&ctx, err, false, None, &timed_out, &cancelled),
     };
 
-    if !pure {
+    {
         let installer: Function<'js> = match ctx.eval(INSTALL_ALAN_API) {
             Ok(f) => f,
             Err(err) => return classify_js_error(&ctx, err, false, None, &timed_out, &cancelled),
@@ -492,13 +534,7 @@ async fn run_in_js_context<'js>(
         return classify_js_error(&ctx, err, false, None, &timed_out, &cancelled);
     }
 
-    // Both paths evaluate only the single checked function emitted in this
-    // confined worker. No namespace operation can precede this check.
-    let form = if pure {
-        ScriptInput::PureFunction
-    } else {
-        ScriptInput::AsyncBody
-    };
+    let form = ScriptInput::AsyncBody;
     let checked = match compile_script(form, &script.code) {
         Ok(function) => function,
         Err(error) => {
@@ -520,44 +556,6 @@ async fn run_in_js_context<'js>(
         Ok(f) => f,
         Err(err) => return classify_js_error(&ctx, err, true, None, &timed_out, &cancelled),
     };
-    if pure {
-        // Keep the saved pure compute free of namespace, clock and randomness.
-        if !super::precise(input) {
-            return ScriptOutcome::Err {
-                error_code: CodemodeErrorCode::InvalidArgs,
-                message: "Pure input must use safe integers".to_string(),
-            };
-        }
-        let invoke: Function<'js> = match ctx.eval(PURE_INVOKE_JS) {
-            Ok(f) => f,
-            Err(err) => return classify_js_error(&ctx, err, false, None, &timed_out, &cancelled),
-        };
-        let no_imports: Function<'js> = match ctx.eval(
-            "() => { throw new TypeError('Imports are not available in a one-off pure run'); }",
-        ) {
-            Ok(f) => f,
-            Err(err) => return classify_js_error(&ctx, err, false, None, &timed_out, &cancelled),
-        };
-        let input_json = serde_json::to_string(input).unwrap_or_else(|_| "null".to_string());
-        let encoded: String = match invoke.call((user_fn, input_json, no_imports)) {
-            Ok(s) => s,
-            Err(err) => return classify_js_error(&ctx, err, false, None, &timed_out, &cancelled),
-        };
-        return match serde_json::from_str::<Value>(&encoded) {
-            Ok(value) => {
-                let (bounded, truncated) = bound_value_for_output(value, limits.max_output_bytes);
-                ScriptOutcome::Ok {
-                    value: bounded,
-                    truncated,
-                }
-            }
-            Err(err) => ScriptOutcome::Err {
-                error_code: CodemodeErrorCode::JsRuntimeError,
-                message: format!("failed to parse pure result: {err}"),
-            },
-        };
-    }
-
     let promise: Promise<'js> = match user_fn.call(()) {
         Ok(p) => p,
         Err(err) => {
