@@ -256,6 +256,10 @@ impl FileServer for ProcWalkCollisionFs {
     }
 
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.discard(fid).await
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
         self.clunked_fids
             .lock()
             .expect("clunked fids lock should not be poisoned")
@@ -335,6 +339,10 @@ impl FileServer for FailedBackingWalkFs {
     }
 
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.discard(fid).await
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
         self.clunked_fids
             .lock()
             .expect("clunked fids lock should not be poisoned")
@@ -422,7 +430,11 @@ impl FileServer for StatFailWalkFs {
         self.clunk(fid).await
     }
 
-    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+    async fn clunk(&self, _fid: Fid) -> Result<(), ErrorCode> {
+        panic!("an abandoned walk must discard its private fid")
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
         self.fids
             .lock()
             .expect("fid map lock should not be poisoned")
@@ -536,6 +548,10 @@ impl FileServer for RacingWalkFs {
     }
 
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.discard(fid).await
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
         self.fids
             .lock()
             .expect("fid map lock should not be poisoned")
@@ -654,6 +670,10 @@ impl FileServer for DelayedFailWalkFs {
     }
 
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.discard(fid).await
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
         self.fids
             .lock()
             .expect("fid map lock should not be poisoned")
@@ -820,6 +840,10 @@ impl FileServer for RacingCreateFs {
     }
 
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.discard(fid).await
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
         self.fids
             .lock()
             .expect("fid map lock should not be poisoned")
