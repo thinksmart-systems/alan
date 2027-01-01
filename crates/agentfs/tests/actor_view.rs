@@ -972,3 +972,23 @@ async fn delegation_checks_connection_process_and_grant_at_commit() {
         .unwrap();
     replacement.write(input, b"new").await.unwrap();
 }
+
+#[tokio::test]
+async fn delegated_document_cannot_restart_after_an_out_of_order_chunk() {
+    let fx = setup_fixture().await;
+    let (writer, _connection) = fx.agent_root.automation_view("root", true).await.unwrap();
+    let fid = next_fid();
+    writer
+        .walk(Fid::ROOT, fid, &split_path("/root/io/input"))
+        .await
+        .unwrap();
+    writer.open(fid, OpenMode::Write).await.unwrap();
+    writer.write(fid, 0, b"valid").await.unwrap();
+    for offset in [9, 0, 5] {
+        assert_eq!(
+            writer.write(fid, offset, b"x").await,
+            Err(ErrorCode::BadRequest)
+        );
+    }
+    writer.clunk(fid).await.unwrap();
+}

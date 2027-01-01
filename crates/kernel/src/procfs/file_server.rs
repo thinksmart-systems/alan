@@ -357,7 +357,7 @@ impl FileServer for ProcFs {
                     if f.clone_pid.is_none() {
                         return Err(ErrorCode::BadRequest);
                     }
-                    return f.buffer_write(offset, data, MAX_EXEC_SPEC_BYTES);
+                    return f.document.write(offset, data, MAX_EXEC_SPEC_BYTES);
                 }
                 // Generic process control (interrupt/cancel) routes through ctl.
                 Node::Ctl(pid) => {
@@ -387,7 +387,7 @@ impl FileServer for ProcFs {
                         return Err(ErrorCode::NoAccess);
                     }
                     let f = state.fids.get_mut(&fid_key).ok_or(ErrorCode::NotFound)?;
-                    return f.buffer_write(offset, data, MAX_PROCESS_INPUT_BYTES);
+                    return f.document.write(offset, data, MAX_PROCESS_INPUT_BYTES);
                 }
                 // Process output is a stream owned by `/proc`; process descriptors
                 // write to it, and readers tail it through `io/output`.
@@ -494,15 +494,15 @@ impl FileServer for ProcFs {
             let Some(f) = state.fids.remove(&self.fid_key(fid)) else {
                 return Err(ErrorCode::NotFound);
             };
-            if f.write_failed {
+            let Ok(document) = f.document.finish() else {
                 if let Some(pid) = f.clone_pid {
                     state.table.discard(pid);
                 }
                 return Err(ErrorCode::BadRequest);
-            }
+            };
             // Commit-on-clunk: a clone fid commits its pending process here.
             if let Some(pid) = f.clone_pid {
-                match serde_json::from_slice::<ExecSpec>(&f.write_buf) {
+                match serde_json::from_slice::<ExecSpec>(document.as_deref().unwrap_or_default()) {
                     Ok(exec) => {
                         if state.table.pending_namespace_generation(pid)
                             != Some(exec.namespace.generation)
@@ -595,7 +595,7 @@ impl FileServer for ProcFs {
                     }
                 }
             } else if let Node::Input(pid) = f.node
-                && f.wrote
+                && let Some(bytes) = document
             {
                 let stream = state.inputs.get(&pid).cloned().ok_or(ErrorCode::NotFound)?;
                 let events = state
@@ -608,9 +608,9 @@ impl FileServer for ProcFs {
                     .entry(pid)
                     .or_insert_with(|| Arc::new(Mutex::new(())))
                     .clone();
-                let count = f.write_buf.len() as u32;
-                let mut framed = format!("{}\n", f.write_buf.len()).into_bytes();
-                framed.extend_from_slice(&f.write_buf);
+                let count = bytes.len() as u32;
+                let mut framed = format!("{}\n", bytes.len()).into_bytes();
+                framed.extend_from_slice(&bytes);
                 (None, Some((pid, io_lock, stream, events, framed, count)))
             } else {
                 (None, None)

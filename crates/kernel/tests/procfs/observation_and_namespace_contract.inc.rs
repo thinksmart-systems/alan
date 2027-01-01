@@ -965,3 +965,24 @@ async fn proc_qid_versions_bump_on_change() {
     let s1 = fs.stat(Fid::new(13)).await.unwrap().qid.version;
     assert_eq!(s1, s0 + 1, "status changed when the process exited");
 }
+
+#[tokio::test]
+async fn failed_clone_document_discards_the_private_slot() {
+    let fs = proc();
+    let fid = Fid::fresh();
+    fs.walk(Fid::ROOT, fid, &["clone".into()]).await.unwrap();
+    fs.open(fid, OpenMode::ReadWrite).await.unwrap();
+    let pid = String::from_utf8(fs.read(fid, 0, 64).await.unwrap()).unwrap();
+    let exec = br#"{"executable":"/bin/agent","args":[],"namespace":{"generation":0,"mounts":[]}}"#;
+    fs.write(fid, 0, exec).await.unwrap();
+    assert_eq!(
+        fs.write(fid, u64::MAX, b"!").await,
+        Err(ErrorCode::BadRequest)
+    );
+    assert_eq!(fs.clunk(fid).await, Err(ErrorCode::BadRequest));
+    assert_eq!(
+        fs.walk(Fid::ROOT, fid, &[pid]).await,
+        Err(ErrorCode::NotFound)
+    );
+    spawn(&fs, fid).await;
+}

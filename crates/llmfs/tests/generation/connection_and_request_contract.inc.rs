@@ -863,6 +863,10 @@ async fn generation_accepts_multi_mib_request_and_rejects_above_16_mib() {
         .await,
         Err(ErrorCode::BadRequest)
     );
+    assert_eq!(
+        fs.write(Fid::new(925), 0, SIMPLE_REQUEST).await,
+        Err(ErrorCode::BadRequest)
+    );
     assert_eq!(fs.clunk(Fid::new(925)).await, Err(ErrorCode::BadRequest));
     assert_eq!(status_of(&fs, &g_big, Fid::new(926)).await, "error");
     let events = String::from_utf8(

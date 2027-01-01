@@ -106,7 +106,7 @@ fn is_client_writable_history_path(names: &[String]) -> bool {
 struct ViewFid {
     write_open: bool,
     revision: u64,
-    pending: Option<Vec<u8>>,
+    pending: alan_ap::Document,
     inner_fid: Fid,
     target: ResolvedTarget,
 }
@@ -138,7 +138,7 @@ impl AgentRootView {
             return Ok(ViewFid {
                 revision: 0,
                 write_open: false,
-                pending: None,
+                pending: Default::default(),
                 inner_fid: Fid::ROOT,
                 target: ResolvedTarget::Root,
             });
@@ -198,7 +198,7 @@ impl FileServer for AgentRootView {
                 entry.insert(ViewFid {
                     revision,
                     write_open: false,
-                    pending: None,
+                    pending: Default::default(),
                     inner_fid: inner_newfid,
                     target,
                 });
@@ -239,12 +239,30 @@ impl FileServer for AgentRootView {
 
     async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {
         let entry = self.resolve_fid(fid)?;
-        if !self.writable(&entry).await {
+        let allowed = self.writable(&entry).await;
+        let ctl_pid = match &entry.target {
+            ResolvedTarget::AgentSurface { pid, names } if names == &["machine", "ctl"] => {
+                Some(pid)
+            }
+            _ => None,
+        };
+        if self.delegate.is_some() && ctl_pid.is_none() {
+            // Keep delegated bytes private until the final authority check.
+            let mut fids = self.fids.lock().unwrap_or_else(|e| e.into_inner());
+            let slot = fids
+                .get_mut(&fid)
+                .filter(|slot| slot.inner_fid == entry.inner_fid)
+                .ok_or(ErrorCode::NotFound)?;
+            if !allowed || !slot.write_open {
+                slot.pending.fail();
+                return Err(ErrorCode::NoAccess);
+            }
+            return slot.pending.append(offset, data, crate::MAX_DOC_BYTES);
+        }
+        if !allowed {
             return Err(ErrorCode::NoAccess);
         }
-        if let ResolvedTarget::AgentSurface { pid, names } = &entry.target
-            && names == &["machine", "ctl"]
-        {
+        if let Some(pid) = ctl_pid {
             let cmd = std::str::from_utf8(data).map_err(|_| ErrorCode::BadRequest)?;
             if matches!(
                 cmd.split_once(' '),
@@ -277,23 +295,6 @@ impl FileServer for AgentRootView {
                 }
                 return self.root.write(entry.inner_fid, offset, data).await;
             }
-        } else if self.delegate.is_some() {
-            // Never dirty the underlying commit-on-clunk fid before the final check.
-            let mut fids = self
-                .fids
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let slot = fids
-                .get_mut(&fid)
-                .filter(|slot| slot.inner_fid == entry.inner_fid)
-                .ok_or(ErrorCode::NotFound)?;
-            let mut pending = slot.pending.take().unwrap_or_default();
-            if offset != pending.len() as u64 || pending.len() + data.len() > crate::MAX_DOC_BYTES {
-                return Err(ErrorCode::BadRequest);
-            }
-            pending.extend_from_slice(data);
-            slot.pending = Some(pending);
-            return Ok(data.len() as u32);
         }
         self.root.write(entry.inner_fid, offset, data).await
     }
@@ -326,7 +327,7 @@ impl FileServer for AgentRootView {
                 ViewFid {
                     revision: 0,
                     write_open: false,
-                    pending: None,
+                    pending: Default::default(),
                     inner_fid: Fid::ROOT,
                     target: ResolvedTarget::Root,
                 }
@@ -360,7 +361,7 @@ impl FileServer for AgentRootView {
                 entry.insert(ViewFid {
                     revision: 0,
                     write_open: false,
-                    pending: None,
+                    pending: Default::default(),
                     inner_fid: inner_newfid,
                     target,
                 });
@@ -402,7 +403,7 @@ impl FileServer for AgentRootView {
             .remove(&fid)
             .ok_or(ErrorCode::NotFound)?;
         if let Some((_, agent, _)) = &self.delegate
-            && let Some(data) = &entry.pending
+            && let Some(data) = entry.pending.written()
         {
             let _commit = agent.commit.lock().await;
             let written = if self.writable(&entry).await {

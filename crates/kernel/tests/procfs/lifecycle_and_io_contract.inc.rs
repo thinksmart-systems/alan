@@ -437,6 +437,10 @@ async fn failed_oversize_process_input_is_not_committed_on_clunk() {
         fs.write(input_fid, 1 << 20, b"b").await,
         Err(ErrorCode::BadRequest)
     );
+    assert_eq!(
+        fs.write(input_fid, 0, b"retry").await,
+        Err(ErrorCode::BadRequest)
+    );
     assert_eq!(fs.clunk(input_fid).await, Err(ErrorCode::BadRequest));
 
     assert!(

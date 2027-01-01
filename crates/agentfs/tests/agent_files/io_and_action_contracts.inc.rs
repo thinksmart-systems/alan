@@ -721,3 +721,24 @@ async fn request_cancel_owner_descriptor_races_and_rights() {
         Err(ErrorCode::NoAccess)
     );
 }
+
+#[tokio::test]
+async fn failed_input_does_not_publish_a_turn_or_block_a_new_fid() {
+    let fs = AgentFs::new();
+    let fid = Fid::fresh();
+    fs.walk(Fid::ROOT, fid, &["io".into(), "input".into()])
+        .await
+        .unwrap();
+    fs.open(fid, OpenMode::Write).await.unwrap();
+    fs.write(fid, 0, b"valid").await.unwrap();
+    assert_eq!(
+        fs.write(fid, u64::MAX, b"more").await,
+        Err(ErrorCode::BadRequest)
+    );
+    assert_eq!(fs.write(fid, 0, b"retry").await, Err(ErrorCode::BadRequest));
+    assert_eq!(fs.clunk(fid).await, Err(ErrorCode::BadRequest));
+    write_doc(&fs, &["io", "input"], fid, b"next")
+        .await
+        .unwrap();
+    assert_eq!(read_input_messages(&fs, Fid::fresh()).await, ["next"]);
+}

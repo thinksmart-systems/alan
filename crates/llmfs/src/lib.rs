@@ -130,9 +130,7 @@ struct LlmFid {
     /// For a fid that opened a `clone` file: the allocated Generation id.
     clone_gen: Option<String>,
     /// Buffered request document for a `data` fid (commit-on-clunk).
-    write_buf: Vec<u8>,
-    /// Set when any write on a `data` fid exceeded its document cap.
-    write_overflowed: bool,
+    document: alan_ap::Document,
 }
 
 impl LlmFid {
@@ -142,8 +140,7 @@ impl LlmFid {
             mode: None,
             events: None,
             clone_gen: None,
-            write_buf: Vec::new(),
-            write_overflowed: false,
+            document: Default::default(),
         }
     }
 }

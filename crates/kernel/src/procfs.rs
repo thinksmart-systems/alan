@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::task::JoinHandle;
 
 use alan_ap::{
-    ErrorCode, Fid, InProcessTransport, Offset, OpenMode, ProcessEvent, ProcessEventSink,
+    ErrorCode, Fid, InProcessTransport, OpenMode, ProcessEvent, ProcessEventSink,
     ProcessEventSource, ProcessInputEventSink, ProcessInputEventSource, ProcessIoEventKind,
     ProcessIoEventSink, ProcessIoEventSource, ProcessOutputEventSink, ProcessOutputEventSource,
     Stream,
@@ -120,12 +120,7 @@ struct ProcFid {
     mode: Option<OpenMode>,
     /// For a fid that opened `clone`: the pending pid awaiting its exec spec.
     clone_pid: Option<Pid>,
-    /// Buffered exec-spec document for a `clone` fid (commit-on-clunk).
-    write_buf: Vec<u8>,
-    /// Whether this fid received a write, including an intentional empty input.
-    wrote: bool,
-    /// Whether a buffered write failed; failed documents must never commit on clunk.
-    write_failed: bool,
+    document: alan_ap::Document,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -140,36 +135,8 @@ impl ProcFid {
             node,
             mode: None,
             clone_pid: None,
-            write_buf: Vec::new(),
-            wrote: false,
-            write_failed: false,
+            document: Default::default(),
         }
-    }
-
-    fn buffer_write(
-        &mut self,
-        offset: Offset,
-        data: &[u8],
-        limit: usize,
-    ) -> Result<u32, ErrorCode> {
-        let Some(start) = usize::try_from(offset).ok() else {
-            self.write_failed = true;
-            return Err(ErrorCode::BadRequest);
-        };
-        let Some(end) = start.checked_add(data.len()) else {
-            self.write_failed = true;
-            return Err(ErrorCode::BadRequest);
-        };
-        if end > limit {
-            self.write_failed = true;
-            return Err(ErrorCode::BadRequest);
-        }
-        if self.write_buf.len() < end {
-            self.write_buf.resize(end, 0);
-        }
-        self.write_buf[start..end].copy_from_slice(data);
-        self.wrote = true;
-        Ok(data.len() as u32)
     }
 }
 

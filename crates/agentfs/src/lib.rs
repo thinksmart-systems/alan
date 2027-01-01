@@ -178,13 +178,9 @@ struct AgentFid {
     /// For a clone fid: the id allocated at open.
     clone_id: Option<String>,
     /// Buffered document for a field write (committed on clunk).
-    write_buf: Vec<u8>,
+    document: alan_ap::Document,
     /// One finite-file read, refreshed when the reader restarts at offset zero.
     read_snapshot: Option<Vec<u8>>,
-    /// Whether a write was issued on this fid (even a zero-byte one). The commit
-    /// trigger is write intent, not a non-empty buffer, so an intentionally empty
-    /// answer (`requests/<id>/response`) still settles the request.
-    wrote: bool,
 }
 
 impl AgentFid {
@@ -193,9 +189,8 @@ impl AgentFid {
             node,
             mode: None,
             clone_id: None,
-            write_buf: Vec::new(),
+            document: Default::default(),
             read_snapshot: None,
-            wrote: false,
         }
     }
 }
@@ -532,7 +527,7 @@ impl FileServer for AgentFs {
         f.mode = Some(mode);
         f.clone_id = clone_id;
         if let Some(bytes) = read_write_base {
-            f.write_buf = bytes;
+            f.document = alan_ap::Document::seeded(bytes);
         }
         state.claim_exclusive_writer(&node, fid, mode);
         Ok(state.qid(&node))
@@ -685,8 +680,6 @@ impl FileServer for AgentFs {
             | Node::RequestField(..)
             | Node::ActionField(..) => {
                 let f = state.fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
-                let start = usize::try_from(offset).map_err(|_| ErrorCode::BadRequest)?;
-                let end = start.checked_add(data.len()).ok_or(ErrorCode::BadRequest)?;
                 let max_bytes = if matches!(node, Node::ActionField(_, "output")) {
                     MAX_ACTION_OUTPUT_BYTES
                 } else if matches!(node, Node::MachineRequest) {
@@ -695,21 +688,7 @@ impl FileServer for AgentFs {
                 } else {
                     MAX_DOC_BYTES
                 };
-                if end > max_bytes {
-                    if matches!(node, Node::UiSkills) {
-                        f.write_buf = surface_state::UNKNOWN_SKILLS.as_bytes().to_vec();
-                        f.wrote = true;
-                    }
-                    return Err(ErrorCode::BadRequest);
-                }
-                if f.write_buf.len() < end {
-                    f.write_buf.resize(end, 0);
-                }
-                f.write_buf[start..end].copy_from_slice(data);
-                // A write was issued (even zero-byte): mark intent so an empty
-                // answer still commits on clunk.
-                f.wrote = true;
-                Ok(data.len() as u32)
+                f.document.write(offset, data, max_bytes)
             }
             _ => Err(ErrorCode::Unsupported),
         }
@@ -777,32 +756,36 @@ impl FileServer for AgentFs {
         };
         // Releasing an exclusive writer fid releases its stream lease.
         state.release_exclusive_writer(fid);
-        // Commit a buffered write on clunk.
-        if matches!(f.node, Node::Input) && f.wrote {
+        let bytes = match f.document.finish() {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Ok(()),
+            // Invalidate the stale projection without publishing any caller bytes.
+            Err(_) if matches!(f.node, Node::UiSkills) => {
+                surface_state::UNKNOWN_SKILLS.as_bytes().to_vec()
+            }
+            Err(err) => return Err(err),
+        };
+        if matches!(f.node, Node::Input) {
             // Each committed message is length-framed in io/input so consecutive
             // messages keep distinct boundaries in the stream itself (an agent
             // draining io/input reconstructs turns without a side channel): a
             // decimal byte-length, a newline, then the raw payload. The IO-scoped
             // io/events plus the aggregate also announce it.
             let input = state.input.clone();
-            let mut framed = format!("{}\n", f.write_buf.len()).into_bytes();
-            framed.extend_from_slice(&f.write_buf);
+            let mut framed = format!("{}\n", bytes.len()).into_bytes();
+            framed.extend_from_slice(&bytes);
             input.append(&framed).await;
-            let record = format!("input:{}\n", f.write_buf.len());
+            let record = format!("input:{}\n", bytes.len());
             state.io_events.append(record.as_bytes()).await;
             state.events.append(record.as_bytes()).await;
-        } else if matches!(f.node, Node::MachineRequest) && f.wrote {
+        } else if matches!(f.node, Node::MachineRequest) {
             let id = f.clone_id.ok_or(ErrorCode::BadRequest)?;
-            let fields = serde_json::from_slice(&f.write_buf).map_err(|_| ErrorCode::BadRequest)?;
+            let fields = serde_json::from_slice(&bytes).map_err(|_| ErrorCode::BadRequest)?;
             state.publish_request(&id, fields).await?;
-        } else if let Node::RequestField(id, field) = &f.node
-            && f.wrote
-        {
-            state.commit_request(id, field, f.write_buf).await?;
-        } else if let Node::ActionField(id, field) = &f.node
-            && f.wrote
-        {
-            let value = String::from_utf8(f.write_buf).map_err(|_| ErrorCode::BadRequest)?;
+        } else if let Node::RequestField(id, field) = &f.node {
+            state.commit_request(id, field, bytes).await?;
+        } else if let Node::ActionField(id, field) = &f.node {
+            let value = String::from_utf8(bytes).map_err(|_| ErrorCode::BadRequest)?;
             let output_root = if *field == "output" {
                 if state.actions.get(id).is_some_and(|action| {
                     action.output_root.is_some() || action.output_retention_expired
@@ -847,12 +830,11 @@ impl FileServer for AgentFs {
                 | Node::UiUsage
                 | Node::UiBudget
                 | Node::UiSystem1
-        ) && f.wrote
-        {
+        ) {
             let value = if matches!(f.node, Node::UiSkills) {
-                String::from_utf8(f.write_buf).unwrap_or_default()
+                String::from_utf8(bytes).unwrap_or_default()
             } else {
-                String::from_utf8(f.write_buf).map_err(|_| ErrorCode::BadRequest)?
+                String::from_utf8(bytes).map_err(|_| ErrorCode::BadRequest)?
             };
             let (node, record) = match f.node {
                 Node::UiSkills => {

@@ -240,24 +240,8 @@ impl FileServer for LlmFs {
                         Some(OperationKind::Generation) => MAX_GENERATION_DOC_BYTES,
                         _ => MAX_DOC_BYTES,
                     };
-                    let start = usize::try_from(offset).map_err(|_| ErrorCode::BadRequest)?;
-                    let end = start.checked_add(data.len()).ok_or(ErrorCode::BadRequest)?;
-                    if end > max_doc_bytes {
-                        if let Some(f) = state.fids.get_mut(&fid) {
-                            f.write_overflowed = true;
-                            f.write_buf.clear();
-                        }
-                        return Err(ErrorCode::BadRequest);
-                    }
-                    let fid_entry = state.fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
-                    if fid_entry.write_overflowed {
-                        return Err(ErrorCode::BadRequest);
-                    }
-                    let buf = &mut fid_entry.write_buf;
-                    if buf.len() < end {
-                        buf.resize(end, 0);
-                    }
-                    buf[start..end].copy_from_slice(data);
+                    let entry = state.fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
+                    entry.document.write(offset, data, max_doc_bytes)?;
                     Action::Buffered
                 }
                 Node::GenCtl(id) => {
@@ -377,19 +361,19 @@ impl FileServer for LlmFs {
             match f.node {
                 Node::GenData(id) if f.mode.is_some_and(OpenMode::is_write) => {
                     let generation = state.gens.get(&id).cloned().ok_or(ErrorCode::BadRequest)?;
-                    Some((f.write_buf, f.write_overflowed, generation))
+                    Some((f.document.finish(), generation))
                 }
                 _ => None,
             }
         };
 
-        let Some((buf, write_overflowed, generation)) = commit else {
+        let Some((document, generation)) = commit else {
             return Ok(());
         };
-        if write_overflowed {
-            return fail_oversized_request(generation).await;
+        match document {
+            Ok(bytes) => commit_request(bytes.unwrap_or_default(), generation).await,
+            Err(_) => fail_oversized_request(generation).await,
         }
-        commit_request(buf, generation).await
     }
 }
 
