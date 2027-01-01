@@ -7,7 +7,7 @@ use alan_ap::{
 };
 use anyhow::{Result, bail};
 
-const READ_CHUNK_SIZE: u32 = 64 * 1024;
+use alan_ap::READ_CHUNK_BYTES;
 
 /// Lightweight client for walking, reading, writing, listing, and tailing files
 /// over any [`alan_ap::FileServer`] (typically [`alan_ap::ImportedFileServer`]).
@@ -56,9 +56,13 @@ impl ApClient {
             loop {
                 let chunk = self
                     .server
-                    .read(fid, offset, READ_CHUNK_SIZE)
+                    .read(fid, offset, READ_CHUNK_BYTES)
                     .await
                     .map_err(|code| anyhow::anyhow!("read `{path}` at {offset}: {code}"))?;
+                anyhow::ensure!(
+                    chunk.len() <= READ_CHUNK_BYTES as usize,
+                    "oversized read for {path}"
+                );
                 if chunk.is_empty() {
                     break;
                 }

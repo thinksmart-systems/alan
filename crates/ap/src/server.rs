@@ -714,7 +714,7 @@ where
             .remote_call(Request::Read { fid, offset, count })
             .await?
         {
-            Response::Read { data } => Ok(data),
+            Response::Read { data } if data.len() <= count as usize => Ok(data),
             _ => Err(ErrorCode::BadRequest),
         }
     }

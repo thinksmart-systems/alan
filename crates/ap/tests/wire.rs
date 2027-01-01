@@ -257,3 +257,33 @@ fn legacy_writes_cannot_stage_bytes_across_the_release_contract_change() {
         read
     );
 }
+
+#[test]
+fn send_and_receive_count_the_newline_at_the_exact_frame_limit() {
+    let sized = |len| Request::Walk {
+        fid: Fid::ROOT,
+        newfid: Fid::new(1),
+        names: vec!["a".repeat(len)],
+    };
+    let overhead = encode_request_frame(&sized(0)).unwrap().len();
+    let room = MAX_WIRE_FRAME_BYTES - overhead;
+    let mut frame = encode_request_frame(&sized(room)).unwrap();
+    assert_eq!(frame.len(), MAX_WIRE_FRAME_BYTES);
+    assert_eq!(alan_ap::decode_request_frame(&frame).unwrap(), sized(room));
+    frame.push(b' ');
+    assert!(matches!(
+        alan_ap::decode_request_frame(&frame),
+        Err(WireError::FrameTooLarge { .. })
+    ));
+    assert!(matches!(
+        encode_request_frame(&sized(room + 1)),
+        Err(WireError::FrameTooLarge { .. })
+    ));
+    let binary = Ok(Response::Read {
+        data: vec![255; MAX_WIRE_FRAME_BYTES / 4],
+    });
+    assert!(matches!(
+        alan_ap::encode_response_frame(&binary),
+        Err(WireError::FrameTooLarge { .. })
+    ));
+}
