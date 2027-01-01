@@ -581,7 +581,15 @@ impl Program {
             if Instant::now() >= end {
                 return Err(fail("limit").at(name));
             }
-            let mut worker = match budget.workers.pop() {
+            // A caller keeps its worker busy while waiting for an import.
+            // Reserve the leaf worker so enclosing examples cannot evict
+            // a helper's compiled module. Every run still gets a fresh VM.
+            let idle = if imports.is_empty() {
+                budget.leaf.take()
+            } else {
+                budget.workers.pop()
+            };
+            let mut worker = match idle {
                 Some(w) => w,
                 None => Worker::start().map_err(|_| fail("typescript").at(name))?,
             };
@@ -606,7 +614,11 @@ impl Program {
                     }));
                 }
             };
-            budget.workers.push(worker);
+            if imports.is_empty() {
+                budget.leaf = Some(worker);
+            } else {
+                budget.workers.push(worker);
+            }
             budget.spend(&value).map_err(|c| fail(c).at(name))?;
             value
         } else {
@@ -650,6 +662,7 @@ fn measure(v: &Value, depth: usize) -> Result<usize> {
 pub struct Budget {
     bytes: usize,
     calls: usize,
+    leaf: Option<Worker>,
     workers: Vec<Worker>,
     deadline: Option<Instant>,
 }
@@ -658,6 +671,7 @@ impl Budget {
         Self {
             bytes: 2_000_000,
             calls: CALLS,
+            leaf: None,
             workers: vec![],
             deadline: None,
         }

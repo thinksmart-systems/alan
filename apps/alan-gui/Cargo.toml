@@ -29,7 +29,12 @@ sha2 = "0.11"
 
 # Keep type checking within the same worker budget in debug builds.
 [profile.dev.package.nshs]
-opt-level = 1
+opt-level = 2
+debug = 0
+
+# The native VM parses the TypeScript prelude on cold compilation.
+[profile.dev.package.oxc_parser]
+opt-level = 2
 debug = 0
 
 [profile.method]
