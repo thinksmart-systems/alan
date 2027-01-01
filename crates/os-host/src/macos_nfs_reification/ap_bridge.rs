@@ -219,17 +219,28 @@ impl ApSnapshotReader {
             fid,
             active: true,
         };
+        // Only a pending or timed-out walk can still bind the reservation.
+        // An acknowledged walk rejection has no fid to release.
+        let walk = self.metadata(self.server.walk(Fid::ROOT, fid, path)).await;
+        if let Err(error) = walk
+            && error != NFS3ERR_JUKEBOX
+        {
+            lease.active = false;
+            return Err(error);
+        }
         let result = async {
-            self.metadata(self.server.walk(Fid::ROOT, fid, path))
-                .await?;
+            walk?;
             let stat = self.metadata(self.server.stat(fid)).await?;
             read(fid, stat).await
         }
         .await;
-        let close = self.metadata(self.server.discard(fid)).await;
-        lease.active = false;
+        // The attached Host can be a wire peer. End successful reads with the
+        // ordinary read-only Clunk, and never retry a submitted release.
+        let close = lease
+            .release(&tokio::runtime::Handle::current(), result.is_ok())
+            .await;
         let value = result?;
-        close?;
+        close.map_err(|_| NFS3ERR_IO)??;
         Ok(value)
     }
 
@@ -357,11 +368,36 @@ impl ApSnapshotReader {
     }
 }
 
-// Snapshot reads never commit. Bound discard both on normal return and cancellation.
+// NFS must bound the release itself, even when the RPC caller disappears.
+// Keep the timeout inside the detached operation so it still applies on cancellation.
 struct FidLease<'a> {
     reader: &'a ApSnapshotReader,
     fid: Fid,
     active: bool,
+}
+
+impl FidLease<'_> {
+    fn release(
+        &mut self,
+        runtime: &tokio::runtime::Handle,
+        complete: bool,
+    ) -> tokio::task::JoinHandle<Result<(), u32>> {
+        self.active = false;
+        let server = Arc::clone(&self.reader.server);
+        let timeout = self.reader.config.metadata_op_timeout;
+        let fid = self.fid;
+        runtime.spawn(async move {
+            let op = if complete {
+                server.clunk(fid)
+            } else {
+                server.discard(fid)
+            };
+            tokio::time::timeout(timeout, op)
+                .await
+                .map_err(|_| NFS3ERR_JUKEBOX)?
+                .map_err(map_ap_error)
+        })
+    }
 }
 
 impl Drop for FidLease<'_> {
@@ -369,12 +405,7 @@ impl Drop for FidLease<'_> {
         if self.active
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
-            let server = Arc::clone(&self.reader.server);
-            let timeout = self.reader.config.metadata_op_timeout;
-            let fid = self.fid;
-            runtime.spawn(async move {
-                let _ = tokio::time::timeout(timeout, server.discard(fid)).await;
-            });
+            drop(self.release(&runtime, false));
         }
     }
 }

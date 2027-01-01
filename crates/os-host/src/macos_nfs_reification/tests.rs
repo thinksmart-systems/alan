@@ -32,6 +32,9 @@ pub(super) struct DynamicTestFs {
     stream: Stream,
     status_text: Vec<u8>,
     dir_opens: AtomicUsize,
+    hold_clunk: Option<tokio::sync::Notify>,
+    clunks: AtomicUsize,
+    discards: AtomicUsize,
     clone_opens: Arc<AtomicUsize>,
     fids: Mutex<HashMap<Fid, (String, Option<OpenMode>)>>,
 }
@@ -44,6 +47,9 @@ impl DynamicTestFs {
             stream,
             status_text: b"state=healthy\nmode=ro\n".to_vec(),
             dir_opens: AtomicUsize::new(0),
+            hold_clunk: None,
+            clunks: AtomicUsize::new(0),
+            discards: AtomicUsize::new(0),
             clone_opens: Arc::new(AtomicUsize::new(0)),
             fids: Mutex::new(HashMap::from([(Fid::ROOT, (String::new(), None))])),
         }
@@ -204,11 +210,21 @@ impl FileServer for DynamicTestFs {
         Err(ErrorCode::Unsupported)
     }
 
-    async fn clunk(&self, _: Fid) -> Result<(), ErrorCode> {
-        panic!("read-only NFS snapshots must discard the fid")
+    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.clunks.fetch_add(1, Ordering::SeqCst);
+        if let Some(gate) = &self.hold_clunk {
+            gate.notified().await;
+        }
+        self.fids
+            .lock()
+            .await
+            .remove(&fid)
+            .ok_or(ErrorCode::NotFound)?;
+        Ok(())
     }
 
     async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.discards.fetch_add(1, Ordering::SeqCst);
         if fid != Fid::ROOT {
             self.fids.lock().await.remove(&fid);
         }

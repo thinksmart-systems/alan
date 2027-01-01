@@ -107,7 +107,8 @@ async fn rejects_shared_parents_links_and_preexisting_content_before_mount() {
 async fn macos_live_zero_root_nfs_mount_read_sandbox_exec_and_rofs() {
     use std::process::Command;
 
-    use alan_ap::FileServer;
+    use alan_ap::{ImportedFileServer, export_file_server};
+    use tokio::io::BufReader;
 
     use super::mount::ReifiedMountHandle;
     use super::tests::DynamicTestFs;
@@ -115,7 +116,17 @@ async fn macos_live_zero_root_nfs_mount_read_sandbox_exec_and_rofs() {
     let tmp = private_dir().unwrap();
     assert_ne!(crate::local::endpoint::current_uid(), 0);
     let mount_point = tmp.path().join("reified-ap");
-    let fs_server: Arc<dyn FileServer> = Arc::new(DynamicTestFs::new().await);
+    // As in LocalAttachment, project an imported aP endpoint rather than
+    // granting the NFS reader a direct reference to the backend.
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (reader, writer) = tokio::io::split(server);
+    let export = tokio::spawn(export_file_server(
+        Arc::new(DynamicTestFs::new().await),
+        BufReader::new(reader),
+        writer,
+    ));
+    let (reader, writer) = tokio::io::split(client);
+    let fs_server = Arc::new(ImportedFileServer::new(BufReader::new(reader), writer));
 
     let handle = ReifiedMountHandle::mount_at(mount_point.clone(), fs_server)
         .await
@@ -231,4 +242,9 @@ async fn macos_live_zero_root_nfs_mount_read_sandbox_exec_and_rofs() {
         .await
         .expect("clean unmount should succeed");
     assert!(!mount_point.exists());
+    tokio::time::timeout(std::time::Duration::from_secs(2), export)
+        .await
+        .expect("NFS released its imported aP endpoint")
+        .unwrap()
+        .unwrap();
 }
