@@ -85,12 +85,11 @@ impl CowWorkspaceIsolationAdapter {
         let (mut tx, rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let result = async {
-                let authorized = || {
+                let guard = guest.as_ref().map(|(_, guard)| guard.clone());
+                let authorized = move || {
                     service.process_holds_grant(owner, &grant)
                         && service.active_grant_export(&source).is_some()
-                        && guest
-                            .as_ref()
-                            .is_none_or(|(_, guard)| service.guest_projection_live(owner, guard))
+                        && guard.as_ref().is_none_or(|guard| service.guest_projection_live(owner, guard))
                 };
                 ensure!(!tx.is_closed() && authorized(), "guest authority revoked");
                 let mut launch = Command::new("/usr/bin/unshare");

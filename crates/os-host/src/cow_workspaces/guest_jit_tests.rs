@@ -136,9 +136,12 @@ async fn tier_a_guest_fuse_projects_jit_ro_lease_under_secret_guard_and_invalida
     let (cli_read, cli_write) = client_sock.into_split();
     let svc_for_server = Arc::clone(&service);
     let server_task = tokio::spawn(async move {
-        let _ = serve_guest(BufReader::new(srv_read), srv_write, &mount_fs_a, || {
-            svc_for_server.guest_projection_live(Pid::new(2), &guard_a)
-        })
+        let _ = serve_guest(
+            BufReader::new(srv_read),
+            srv_write,
+            &mount_fs_a,
+            move || svc_for_server.guest_projection_live(Pid::new(2), &guard_a),
+        )
         .await;
     });
 
@@ -263,7 +266,7 @@ async fn tier_a_guest_fuse_projects_jit_ro_lease_under_secret_guard_and_invalida
     let (cli_b_r, cli_b_w) = cli_b.into_split();
     let svc_b = Arc::clone(&service);
     let server_b = tokio::spawn(async move {
-        let _ = serve_guest(BufReader::new(srv_b_r), srv_b_w, &mount_fs_b, || {
+        let _ = serve_guest(BufReader::new(srv_b_r), srv_b_w, &mount_fs_b, move || {
             svc_b.guest_projection_live(Pid::new(3), &guard_b)
         })
         .await;
@@ -416,4 +419,40 @@ async fn revoking_jit_ro_lease_invalidates_active_guard_without_bricking_pinned_
             .iter()
             .any(|s| s == "/mnt/workstation/Developer/alpha")
     );
+}
+
+#[tokio::test]
+async fn revoked_during_walk_releases_reservation_and_during_read_hides_bytes() {
+    use alan_ap::{FileServer, InProcessTransport, reference::MemFs};
+    use alan_kernel::{Access, MountFs};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut namespace = Namespace::new();
+    namespace.mount(
+        "/mnt/metrics",
+        InProcessTransport::new(Arc::new(MemFs::with_read_only_file("stats", b"observed"))),
+        Access::ReadOnly,
+    );
+    let checks = AtomicUsize::new(1);
+    let view = super::GuestProjection {
+        root: Arc::new(MountFs::new(namespace)),
+        authorized: || {
+            checks
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        },
+    };
+    let path = ["mnt".into(), "metrics".into(), "stats".into()];
+    let fid = Fid::fresh();
+    assert_eq!(
+        view.walk(Fid::ROOT, fid, &path).await,
+        Err(ErrorCode::NoAccess)
+    );
+    assert_eq!(view.root.stat(fid).await, Err(ErrorCode::NotFound));
+    checks.store(5, Ordering::SeqCst);
+    view.walk(Fid::ROOT, fid, &path).await.unwrap();
+    view.open(fid, OpenMode::Read).await.unwrap();
+    assert_eq!(view.read(fid, 0, 4096).await, Err(ErrorCode::NoAccess));
+    view.discard(fid).await.unwrap();
+    assert_eq!(view.root.stat(fid).await, Err(ErrorCode::NotFound));
 }

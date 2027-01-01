@@ -77,41 +77,19 @@ async fn guest_files_obey_the_exported_namespace() -> anyhow::Result<()> {
             test ! -e /mnt/hidden
             if (echo denied >>/mnt/ro/note); then exit 11; fi
             exec 3</mnt/ro/note
-            printf '+' >>/mnt/rw/note
-            test "$(cat /mnt/rw/note)" = original+
-            printf 'x' | dd of=/mnt/rw/note conv=notrunc bs=1 seek=2
-            test "$(cat /mnt/rw/note)" = orxginal+
-            rustc -o /tmp/readback - <<'RS'
-use std::io::{Read,Seek,SeekFrom,Write};
-fn main() {
-    let path = "/mnt/rw/note";
-    let mut f = std::fs::File::options().read(true).write(true).open(path).unwrap();
-    assert!(std::fs::File::options().append(true).open(path).is_err());
-    f.write_all(b"abc").unwrap();
-    f.rewind().unwrap();
-    let mut actual = [0; 3];
-    f.read_exact(&mut actual).unwrap();
-    assert_eq!(&actual, b"abc");
-    f.seek(SeekFrom::End(0)).unwrap();
-    f.write_all(b"z").unwrap();
-    assert_eq!(f.metadata().unwrap().len(), 10);
-    assert_eq!(f.seek(SeekFrom::End(0)).unwrap(), 10);
-    assert_eq!(std::fs::read(path).unwrap(), b"orxginal+");
-}
-RS
-            /tmp/readback
-            exec 4<>/mnt/rw/note
-            exec 5>&4
-            printf 'mod' >&4
-            exec 4>&-
-            printf 'ified' >&5
-            exec 5>&-
+            if (echo denied >/mnt/rw/note); then exit 13; fi
+            if (echo denied >>/mnt/rw/note); then exit 14; fi
+            if (mkdir /mnt/rw/new); then exit 15; fi
+            test "$(cat /mnt/rw/note)" = original
+            echo READY
             while ! test -e /mnt/rw/revoked; do sleep 0.1; done
             if cat <&3; then exit 12; fi
-            printf final >>/mnt/rw/note
         "#,
         ])
+        .stdout(std::process::Stdio::piped())
         .kill_on_drop(true);
+    let mut guest = guest.spawn()?;
+    let mut output = BufReader::new(guest.stdout.take().expect("guest stdout")).lines();
     let serve = async {
         loop {
             sleep(Duration::from_millis(100)).await;
@@ -126,8 +104,12 @@ RS
         }
     };
     let revoke = async {
-        while fs::read(tmp.path().join("mnt/rw/note"))? != b"modified+z" {
-            sleep(Duration::from_millis(100)).await;
+        loop {
+            match output.next_line().await?.as_deref() {
+                Some("READY") => break,
+                None => return Err(std::io::Error::other("guest exited before revocation")),
+                _ => {}
+            }
         }
         sources[0].revoke();
         fs::write(tmp.path().join("mnt/rw/revoked"), "done")
@@ -135,7 +117,7 @@ RS
     let result = tokio::time::timeout(Duration::from_secs(90), async {
         tokio::try_join!(
             async {
-                let status = guest.status().await?;
+                let status = guest.wait().await?;
                 if !status.success() {
                     return Err(std::io::Error::other(status.to_string()));
                 }
@@ -153,10 +135,7 @@ RS
             .await;
         anyhow::bail!("guest mount probe failed: {result:?}");
     }
-    assert_eq!(
-        fs::read(tmp.path().join("mnt/rw/note"))?,
-        b"modified+zfinal"
-    );
+    assert_eq!(fs::read(tmp.path().join("mnt/rw/note"))?, b"original");
     root.discard_all().await;
     assert_eq!(fs::read(tmp.path().join("mnt/ro/note"))?, b"original");
     Ok(())

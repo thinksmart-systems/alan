@@ -3,9 +3,7 @@
 use super::*;
 use alan_agent_engine::tools::ExecResult;
 use alan_agent_protocol::ExecutionIsolation;
-use alan_ap::{
-    ErrorCode, InProcessTransport, read_tagged_request_frame, write_tagged_response_frame,
-};
+use alan_ap::{ErrorCode, Fid, FileKind, FileServer, OpenMode, Qid, Stat, export_file_server};
 use alan_kernel::MountFs;
 use anyhow::ensure;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -151,33 +149,102 @@ pub(super) fn guest_scope(
     Ok((guest, services))
 }
 
-pub(super) async fn serve_guest(
-    mut read: BufReader<tokio::net::unix::OwnedReadHalf>,
-    mut write: tokio::net::unix::OwnedWriteHalf,
-    root: &Arc<MountFs>,
-    authorized: impl Fn() -> bool,
-) -> Result<()> {
-    let tree = InProcessTransport::new(root.clone());
-    while let Some((tag, request)) = read_tagged_request_frame(&mut read).await? {
-        let response = if authorized() {
-            let result = tree.call(request).await;
-            if authorized() {
-                result
-            } else {
-                Err(ErrorCode::NoAccess)
-            }
-        } else {
-            Err(ErrorCode::NoAccess)
-        };
-        write_tagged_response_frame(&mut write, tag, &response).await?;
+/// Keep authorization at the Host on both sides of every operation.
+/// A revoked read may not leak its in-flight response. Cleanup is always
+/// permitted because these projections cannot publish documents.
+struct GuestProjection<F> {
+    root: Arc<MountFs>,
+    authorized: F,
+}
+
+impl<F: Fn() -> bool> GuestProjection<F> {
+    async fn checked<T>(
+        &self,
+        op: impl Future<Output = Result<T, ErrorCode>>,
+    ) -> Result<T, ErrorCode> {
+        if !(self.authorized)() {
+            return Err(ErrorCode::NoAccess);
+        }
+        let result = op.await;
+        if !(self.authorized)() {
+            return Err(ErrorCode::NoAccess);
+        }
+        result
     }
+}
+
+#[async_trait::async_trait]
+impl<F: Fn() -> bool + Send + Sync> FileServer for GuestProjection<F> {
+    async fn walk(&self, fid: Fid, newfid: Fid, names: &[String]) -> Result<Qid, ErrorCode> {
+        if !(self.authorized)() {
+            return Err(ErrorCode::NoAccess);
+        }
+        let result = self.root.walk(fid, newfid, names).await;
+        if !(self.authorized)() {
+            if result.is_ok() {
+                let _ = self.root.discard(newfid).await;
+            }
+            return Err(ErrorCode::NoAccess);
+        }
+        result
+    }
+
+    async fn open(&self, fid: Fid, mode: OpenMode) -> Result<Qid, ErrorCode> {
+        if mode != OpenMode::Read {
+            return Err(ErrorCode::NoAccess);
+        }
+        self.checked(self.root.open(fid, mode)).await
+    }
+
+    async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
+        let mut stat = self.checked(self.root.stat(fid)).await?;
+        stat.writable = false;
+        Ok(stat)
+    }
+
+    async fn read(&self, fid: Fid, offset: u64, count: u32) -> Result<Vec<u8>, ErrorCode> {
+        self.checked(self.root.read(fid, offset, count)).await
+    }
+
+    async fn write(&self, _: Fid, _: u64, _: &[u8]) -> Result<u32, ErrorCode> {
+        Err(ErrorCode::NoAccess)
+    }
+
+    async fn create(&self, _: Fid, _: Fid, _: &str, _: FileKind) -> Result<Qid, ErrorCode> {
+        Err(ErrorCode::NoAccess)
+    }
+
+    async fn remove(&self, _: Fid) -> Result<(), ErrorCode> {
+        Err(ErrorCode::NoAccess)
+    }
+
+    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.discard(fid).await
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.root.discard(fid).await
+    }
+}
+
+pub(super) async fn serve_guest(
+    read: BufReader<tokio::net::unix::OwnedReadHalf>,
+    write: tokio::net::unix::OwnedWriteHalf,
+    root: &Arc<MountFs>,
+    authorized: impl Fn() -> bool + Send + Sync + 'static,
+) -> Result<()> {
+    let projection = GuestProjection {
+        root: root.clone(),
+        authorized,
+    };
+    export_file_server(Arc::new(projection), read, write).await?;
     Ok(())
 }
 
 pub(super) async fn connect_guest(
     socket: &Path,
     root: &Arc<MountFs>,
-    authorized: impl Fn() -> bool,
+    authorized: impl Fn() -> bool + Send + Sync + 'static,
 ) -> Result<()> {
     use std::time::Duration;
     use tokio::io::AsyncBufReadExt;
@@ -369,13 +436,14 @@ impl CowWorkspaceIsolationAdapter {
                     create.args(["--cap-drop", "ALL", "--entrypoint", "/bin/sh", IMAGE, "-c"]);
                     None
                 };
-                let authorized = || {
+                let guard = guest.as_ref().map(|(_, guard)| guard.clone());
+                let authorized = move || {
                     service.process_holds_grant(owner, &grant)
                         && (source_grant == grant
                             || service.active_grant_export(&source_grant).is_some())
-                        && guest
+                        && guard
                             .as_ref()
-                            .is_none_or(|(_, guard)| service.guest_projection_live(owner, guard))
+                            .is_none_or(|guard| service.guest_projection_live(owner, guard))
                 };
                 ensure!(authorized(), "guest authority revoked");
                 let created = create
@@ -389,7 +457,7 @@ impl CowWorkspaceIsolationAdapter {
                 ensure!(created.status.success(), "Apple VM creation failed");
                 let broker = async {
                     if let (Some(socket), Some((root, _))) = (&socket, &guest) {
-                        connect_guest(socket, root, authorized).await?;
+                        connect_guest(socket, root, authorized.clone()).await?;
                     }
                     std::future::pending::<Result<ExecResult>>().await
                 };
