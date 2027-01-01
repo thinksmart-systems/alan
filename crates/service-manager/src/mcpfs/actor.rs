@@ -17,7 +17,7 @@ struct Handle {
     version: u32,
     opened: bool,
     owner: Option<std::sync::Weak<super::invoke::Owner>>,
-    write: Option<Result<Vec<u8>, ErrorCode>>,
+    write: Option<alan_ap::Document>,
     results: Option<Vec<u8>>,
     events: Option<(u64, Arc<alan_ap::Stream>)>,
 }
@@ -136,7 +136,7 @@ impl FileServerActor for Discovery {
             }
             if mode != OpenMode::Read {
                 h.owner = Some(self.port.as_ref().ok_or(ErrorCode::NoAccess)?.owner()?);
-                h.write = Some(Ok(Vec::new()));
+                h.write = Some(Default::default());
             }
             if h.path == "results" {
                 h.results = Some(self.journal.results());
@@ -218,7 +218,7 @@ impl FileServerActor for Discovery {
         if fid != Fid::ROOT {
             let h = self.handles.remove(&fid).ok_or(ErrorCode::NotFound)?;
             if let Some(request) = h.write {
-                let bytes = request?;
+                let bytes = request.finish()?.ok_or(ErrorCode::BadRequest)?;
                 if self.current()?.version != h.version {
                     return Err(ErrorCode::NotFound);
                 }
@@ -241,13 +241,7 @@ impl FileServerActor for Discovery {
             .get_mut(&fid)
             .and_then(|h| h.write.as_mut())
             .ok_or(ErrorCode::NoAccess)?;
-        let buf = write.as_mut().map_err(|_| ErrorCode::BadRequest)?;
-        if offset != buf.len() as u64 || buf.len().saturating_add(data.len()) > MAX_CALL_BYTES {
-            *write = Err(ErrorCode::BadRequest);
-            return Err(ErrorCode::BadRequest);
-        }
-        buf.extend_from_slice(data);
-        Ok(data.len() as u32)
+        write.append(offset, data, MAX_CALL_BYTES)
     }
     fn create(&mut self, _: Fid, _: Fid, _: &str, _: FileKind) -> Result<Qid, ErrorCode> {
         Err(ErrorCode::NoAccess)
@@ -276,6 +270,19 @@ mod tests {
         let fid = Fid::fresh();
         actor.walk(Fid::ROOT, fid, &[path.into()]).unwrap();
         fid
+    }
+
+    #[test]
+    fn failed_document_cannot_be_repaired_on_a_call_fid() {
+        let mut actor = actor();
+        let fid = walked(&mut actor, "call");
+        // Isolate sequential framing from the external invocation port.
+        actor.handles.get_mut(&fid).unwrap().write = Some(Default::default());
+        assert_eq!(actor.write(fid, 0, b"{}"), Ok(2));
+        assert_eq!(actor.write(fid, 1, b"!"), Err(ErrorCode::BadRequest));
+        assert_eq!(actor.write(fid, 2, b" "), Err(ErrorCode::BadRequest));
+        assert_eq!(actor.clunk(fid), Err(ErrorCode::BadRequest));
+        assert_eq!(actor.clunk(fid), Err(ErrorCode::NotFound));
     }
 
     #[test]

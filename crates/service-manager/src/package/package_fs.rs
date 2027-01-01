@@ -163,8 +163,7 @@ struct FidState {
     node: Node,
     mode: Option<OpenMode>,
     read_buf: Vec<u8>,
-    write_buf: Vec<u8>,
-    write_failed: bool,
+    document: alan_ap::Document,
 }
 
 impl FidState {
@@ -173,8 +172,7 @@ impl FidState {
             node,
             mode: None,
             read_buf: Vec::new(),
-            write_buf: Vec::new(),
-            write_failed: false,
+            document: Default::default(),
         }
     }
 }
@@ -570,30 +568,7 @@ impl FileServer for PackageFs {
         if state.mode != Some(OpenMode::Write) || !state.node.writable() {
             return Err(ErrorCode::NoAccess);
         }
-        if state.write_failed {
-            return Err(ErrorCode::BadRequest);
-        }
-        let start = match usize::try_from(offset) {
-            Ok(start) => start,
-            Err(_) => {
-                state.write_failed = true;
-                return Err(ErrorCode::BadRequest);
-            }
-        };
-        let end = match start.checked_add(data.len()) {
-            Some(end) => end,
-            None => {
-                state.write_failed = true;
-                return Err(ErrorCode::BadRequest);
-            }
-        };
-        if end > MAX_COMMAND_BYTES {
-            state.write_failed = true;
-            return Err(ErrorCode::BadRequest);
-        }
-        state.write_buf.resize(state.write_buf.len().max(end), 0);
-        state.write_buf[start..end].copy_from_slice(data);
-        Ok(data.len() as u32)
+        state.document.write(offset, data, MAX_COMMAND_BYTES)
     }
 
     async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
@@ -646,10 +621,12 @@ impl FileServer for PackageFs {
             .await
             .remove(&fid)
             .ok_or(ErrorCode::NotFound)?;
-        if state.node.writable() && state.mode == Some(OpenMode::Write) && !state.write_failed {
+        if state.node.writable()
+            && state.mode == Some(OpenMode::Write)
+            && let Ok(Some(write_buf)) = state.document.finish()
+        {
             let service = Arc::clone(&self.service);
             let node = state.node;
-            let write_buf = state.write_buf;
             tokio::task::spawn_blocking(move || commit_control_write(&service, &node, &write_buf))
                 .await
                 .map_err(|_| ErrorCode::Io)??;

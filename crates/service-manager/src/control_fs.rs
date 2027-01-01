@@ -355,7 +355,7 @@ enum Node {
 struct FidState {
     node: Node,
     mode: Option<OpenMode>,
-    write_buf: Vec<u8>,
+    document: alan_ap::Document,
 }
 
 /// Manager-owned status and retry control tree, published at `/srv/service-manager`.
@@ -528,7 +528,7 @@ impl FileServer for ServiceManagerFs {
             FidState {
                 node,
                 mode: None,
-                write_buf: Vec::new(),
+                document: Default::default(),
             },
         );
         Ok(qid)
@@ -578,14 +578,7 @@ impl FileServer for ServiceManagerFs {
         if state.node != Node::Ctl || state.mode != Some(OpenMode::Write) {
             return Err(ErrorCode::NoAccess);
         }
-        let start = usize::try_from(offset).map_err(|_| ErrorCode::BadRequest)?;
-        let end = start.checked_add(data.len()).ok_or(ErrorCode::BadRequest)?;
-        if end > MAX_CTL_BYTES {
-            return Err(ErrorCode::BadRequest);
-        }
-        state.write_buf.resize(state.write_buf.len().max(end), 0);
-        state.write_buf[start..end].copy_from_slice(data);
-        Ok(data.len() as u32)
+        state.document.write(offset, data, MAX_CTL_BYTES)
     }
 
     async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
@@ -624,8 +617,8 @@ impl FileServer for ServiceManagerFs {
             .await
             .remove(&fid)
             .ok_or(ErrorCode::NotFound)?;
-        if state.node == Node::Ctl && state.mode == Some(OpenMode::Write) {
-            self.commit_ctl(&state.write_buf).await?;
+        if let Some(bytes) = state.document.finish()? {
+            self.commit_ctl(&bytes).await?;
         }
         Ok(())
     }
@@ -687,6 +680,34 @@ mod tests {
     use alan_shell::Shell;
 
     #[tokio::test]
+    async fn failed_document_and_untouched_control_fids_skip_command_parsing() {
+        for fs in [
+            crate::PackageService::in_memory().file_server(),
+            crate::ConnectionService::in_memory().file_server(),
+        ] {
+            let fid = Fid::fresh();
+            for mode in ["untouched", "failed", "empty"] {
+                fs.walk(Fid::ROOT, fid, &["ctl".into()]).await.unwrap();
+                fs.open(fid, OpenMode::Write).await.unwrap();
+                if mode == "failed" {
+                    fs.write(fid, 0, b"invalid").await.unwrap();
+                    assert_eq!(
+                        fs.write(fid, u64::MAX, b"!").await,
+                        Err(ErrorCode::BadRequest)
+                    );
+                    assert_eq!(fs.write(fid, 0, b"{}").await, Err(ErrorCode::BadRequest));
+                }
+                if mode == "empty" {
+                    assert_eq!(fs.write(fid, 0, b"").await, Ok(0));
+                    assert_eq!(fs.clunk(fid).await, Err(ErrorCode::BadRequest));
+                } else {
+                    fs.clunk(fid).await.unwrap();
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn bounded_restart_degrades_and_ctl_retries() {
         let manifest = BootManifest::system().unwrap();
         let mut state = ManagerState::new(manifest);
@@ -706,6 +727,21 @@ mod tests {
 
         let state = Arc::new(Mutex::new(state));
         let fs = Arc::new(ServiceManagerFs::new(state.clone()));
+        let failed = Fid::fresh();
+        fs.walk(Fid::ROOT, failed, &["ctl".into()]).await.unwrap();
+        fs.open(failed, OpenMode::Write).await.unwrap();
+        fs.write(failed, 0, b"retry root-agent").await.unwrap();
+        assert_eq!(
+            fs.write(failed, MAX_CTL_BYTES as u64, b"!").await,
+            Err(ErrorCode::BadRequest)
+        );
+        assert_eq!(
+            fs.write(failed, 0, b"retry root-agent").await,
+            Err(ErrorCode::BadRequest)
+        );
+        assert_eq!(fs.clunk(failed).await, Err(ErrorCode::BadRequest));
+        assert!(state.lock().await.take_retry_requests().is_empty());
+
         let shell = Shell::new(InProcessTransport::new(fs));
         shell.write("/ctl", b"retry root-agent").await.unwrap();
         assert_eq!(

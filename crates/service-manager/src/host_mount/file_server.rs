@@ -134,8 +134,7 @@ struct FidState {
     node: Node,
     mode: Option<OpenMode>,
     clone_id: Option<String>,
-    write_buf: Vec<u8>,
-    wrote: bool,
+    document: alan_ap::Document,
 }
 
 impl FidState {
@@ -144,8 +143,7 @@ impl FidState {
             node,
             mode: None,
             clone_id: None,
-            write_buf: Vec::new(),
-            wrote: false,
+            document: Default::default(),
         }
     }
 }
@@ -358,22 +356,12 @@ impl FileServer for HostMountFs {
         if !state.mode.is_some_and(OpenMode::is_write) {
             return Err(ErrorCode::NoAccess);
         }
-        let start = usize::try_from(offset).map_err(|_| ErrorCode::BadRequest)?;
-        let end = start.checked_add(data.len()).ok_or(ErrorCode::BadRequest)?;
         let max_bytes = match &state.node {
             Node::RequestsClone => MAX_REQUEST_BYTES,
             Node::RequestField(_, RequestField::Status) => MAX_STATUS_COMMAND_BYTES,
             _ => return Err(ErrorCode::Unsupported),
         };
-        if end > max_bytes {
-            return Err(ErrorCode::BadRequest);
-        }
-        if state.write_buf.len() < end {
-            state.write_buf.resize(end, 0);
-        }
-        state.write_buf[start..end].copy_from_slice(data);
-        state.wrote = true;
-        Ok(data.len() as u32)
+        state.document.write(offset, data, max_bytes)
     }
 
     async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
@@ -420,18 +408,16 @@ impl FileServer for HostMountFs {
             .await
             .remove(&fid)
             .ok_or(ErrorCode::NotFound)?;
-        if state.wrote {
+        if let Some(bytes) = state.document.finish()? {
             match state.node {
                 Node::RequestsClone => {
                     let pid = self.requesting_pid.ok_or(ErrorCode::NoAccess)?;
                     let request_id = state.clone_id.ok_or(ErrorCode::BadRequest)?;
-                    self.service
-                        .commit_request(pid, request_id, &state.write_buf)
-                        .await?;
+                    self.service.commit_request(pid, request_id, &bytes).await?;
                 }
                 Node::RequestField(request_id, RequestField::Status) => {
                     let pid = self.requesting_pid.ok_or(ErrorCode::NoAccess)?;
-                    let command = std::str::from_utf8(&state.write_buf)
+                    let command = std::str::from_utf8(&bytes)
                         .map_err(|_| ErrorCode::BadRequest)?
                         .trim();
                     if command != "cancelled" {
@@ -642,6 +628,26 @@ mod tests {
             service.request_snapshot(&request_id).unwrap().status,
             crate::host_mount::HostMountStatus::Cancelled
         );
+    }
+
+    #[tokio::test]
+    async fn failed_document_cannot_publish_a_mount_request() {
+        let service = HostMountService::unavailable();
+        let fs = service.file_server_for_process(7);
+        let fid = Fid::fresh();
+        fs.walk(Fid::ROOT, fid, &["requests".into(), "clone".into()])
+            .await
+            .unwrap();
+        fs.open(fid, OpenMode::ReadWrite).await.unwrap();
+        let document = br#"{"namespace_path":"/mnt/project","access":"read_only","reason":"Read project files","label":"Project"}"#;
+        fs.write(fid, 0, document).await.unwrap();
+        assert_eq!(
+            fs.write(fid, MAX_REQUEST_BYTES as u64, b"x").await,
+            Err(ErrorCode::BadRequest)
+        );
+        assert_eq!(fs.clunk(fid).await, Err(ErrorCode::BadRequest));
+        let shell = alan_shell::Shell::new(InProcessTransport::new(fs));
+        assert_eq!(shell.ls("/requests").await.unwrap(), ["clone", "events"]);
     }
 
     #[tokio::test]

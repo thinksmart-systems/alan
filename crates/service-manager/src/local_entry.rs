@@ -46,7 +46,7 @@ struct FidState {
     node: Node,
     mode: Option<OpenMode>,
     clone_name: Option<String>,
-    write_buf: Vec<u8>,
+    document: alan_ap::Document,
 }
 
 /// Creates ordinary Shell Processes from the fixed Login Namespace Template.
@@ -405,7 +405,7 @@ impl FileServer for LocalEntryService {
                 node,
                 mode: None,
                 clone_name: None,
-                write_buf: Vec::new(),
+                document: Default::default(),
             },
         );
         Ok(qid)
@@ -462,14 +462,7 @@ impl FileServer for LocalEntryService {
         if !matches!(state.node, Node::Ctl(_)) || state.mode != Some(OpenMode::Write) {
             return Err(ErrorCode::NoAccess);
         }
-        let start = usize::try_from(offset).map_err(|_| ErrorCode::BadRequest)?;
-        let end = start.checked_add(data.len()).ok_or(ErrorCode::BadRequest)?;
-        if end > MAX_CTL_BYTES {
-            return Err(ErrorCode::BadRequest);
-        }
-        state.write_buf.resize(state.write_buf.len().max(end), 0);
-        state.write_buf[start..end].copy_from_slice(data);
-        Ok(data.len() as u32)
+        state.document.write(offset, data, MAX_CTL_BYTES)
     }
 
     async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
@@ -509,9 +502,9 @@ impl FileServer for LocalEntryService {
             .remove(&fid)
             .ok_or(ErrorCode::NotFound)?;
         if let Node::Ctl(entry_id) = state.node
-            && state.mode == Some(OpenMode::Write)
+            && let Some(bytes) = state.document.finish()?
         {
-            if std::str::from_utf8(&state.write_buf)
+            if std::str::from_utf8(&bytes)
                 .map_err(|_| ErrorCode::BadRequest)?
                 .trim()
                 != "drain"
@@ -664,6 +657,22 @@ mod tests {
             .unwrap()
             .parse::<u64>()
             .unwrap();
+        assert_eq!(
+            procfs.try_observe_process_lifecycle(shell_pid),
+            Some((Status::Running, None))
+        );
+        let fid = Fid::fresh();
+        service
+            .walk(Fid::ROOT, fid, &[entry_id.clone(), "ctl".into()])
+            .await
+            .unwrap();
+        service.open(fid, OpenMode::Write).await.unwrap();
+        service.write(fid, 0, b"drain").await.unwrap();
+        assert_eq!(
+            service.write(fid, u64::MAX, b"!").await,
+            Err(ErrorCode::BadRequest)
+        );
+        assert_eq!(service.clunk(fid).await, Err(ErrorCode::BadRequest));
         assert_eq!(
             procfs.try_observe_process_lifecycle(shell_pid),
             Some((Status::Running, None))
