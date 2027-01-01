@@ -438,7 +438,7 @@ async fn revoked_during_walk_releases_reservation_and_during_read_hides_bytes() 
         root: Arc::new(MountFs::new(namespace)),
         authorized: || {
             checks
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .is_ok()
         },
     };
