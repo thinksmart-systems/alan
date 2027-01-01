@@ -95,14 +95,20 @@ and its running, queued or paused disposition, correlated with the existing
 submission identity. It SHALL distinguish admission from completion and SHALL
 NOT replay an input to repair missing display state.
 
-Successful delivery to `io/input` alone SHALL NOT be treated as admission. The
-Agent Machine SHALL publish the existing submission identity and its current
-admitted disposition through AgentFS-owned renderer files only after the
-durable admission boundary succeeds. Reattachment SHALL read an authoritative
-snapshot to distinguish accepted paused work from unacknowledged delivery;
-renderer timers, pending local entries and optimistic writes SHALL NOT supply
-that authority. Observation failure SHALL remain explicit and SHALL NOT
-implicitly continue, discard or resubmit work.
+Successful delivery to `io/input` alone SHALL NOT be treated as admission.
+
+#### Scenario: The Agent Machine publishes a receipt
+- **WHEN** input arrives through `io/input`
+- **THEN** the Agent Machine SHALL publish the existing submission identity and its current admitted disposition through AgentFS-owned renderer files only after the durable admission boundary succeeds
+
+#### Scenario: A renderer reconnects
+- **WHEN** a renderer reattaches to the Agent Process
+- **THEN** it SHALL read an authoritative snapshot to distinguish accepted paused work from unacknowledged delivery
+- **AND** renderer timers, pending local entries and optimistic writes SHALL NOT supply that authority
+
+#### Scenario: Observation fails
+- **WHEN** the renderer cannot observe admission
+- **THEN** the failure SHALL remain explicit and SHALL NOT implicitly continue, discard or resubmit work
 
 #### Scenario: Input is admitted behind paused work
 - **WHEN** the user submits a follow-up to a paused queue and admission succeeds
@@ -225,3 +231,22 @@ only working recovery path. The user SHALL retain control of activation.
 
 - **WHEN** the tested artifact changes, a required grant is revoked or a candidate attempts to change the independent criteria
 - **THEN** promotion stops and the previous acceptance evidence cannot authorize the changed operation
+
+### Requirement: Evidence for improvements to Alan's own development
+
+Alan SHALL demonstrate a development improvement through the existing
+two-transition self-hosting procedure, followed by a fresh task using
+the resulting tool. The comparison SHALL keep the original failures,
+unplanned help and independent criteria visible.
+
+#### Scenario: A faster search reaches the same result
+
+- **WHEN** a successor uses bounded directory search to locate unfamiliar code
+- **THEN** the selected results and truncation respect the existing ordering, ignore rules, read limits, cancellation and grant boundaries
+- **AND** the comparison distinguishes work avoided from wall time and model calls
+
+#### Scenario: A trial request no longer matches the evidence
+
+- **WHEN** the author or candidate executable, approval, check results or required authority no longer match the independent trial decision
+- **THEN** the controller refuses the trial and retains the previous usable build
+- **AND** a trial cannot approve installation or count as a formal daily-use observation

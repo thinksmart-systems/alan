@@ -4,7 +4,7 @@ Accepted direction, 2026-12-28. This sets the product North Star and extends
 [ADR-0068](0068-personal-computing-and-composable-intelligence.md#delivery-map).
 Its delivery order and the current OpenSpec contracts remain in force.
 The [roadmap](../../openspec/changes/archive/2026-12-31-qualify-alan-self-hosting/roadmap.md)
-links the [development trial](../../openspec/changes/evolve-alan-development/design.md)
+links the [development trial](../../openspec/changes/archive/2027-01-02-evolve-alan-development/design.md)
 and the separate daily-use qualification.
 
 ## North Star

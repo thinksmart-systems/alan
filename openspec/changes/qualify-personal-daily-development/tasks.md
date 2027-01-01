@@ -2,9 +2,10 @@
 
 ## Product readiness prerequisites
 
-Keep [development trials](../evolve-alan-development/design.md) in the
+Keep [development trials](../archive/2027-01-02-evolve-alan-development/design.md) in the
 pilot cohort. Before formal intake, close the A2 and D1–D2 gaps below,
-check the Node and pnpm environment, then register each task against the
+review the [Node and pnpm preflight](pilot-results.md#phase-6-preflight-on-macos-arm64),
+then register each task against the
 [frozen plan](frozen-sample-plan.md) before the first model call.
 
 Use the [delivery order](../../../docs/adr/0068-personal-computing-and-composable-intelligence.md#delivery-map)

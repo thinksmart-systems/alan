@@ -288,6 +288,26 @@ q uninstall my-skills
 must already be authorized and mounted beneath an alan9 namespace path such
 as `/mnt/import`.
 
+### Reuse a Code Mode calculation
+
+On macOS try asking Alan, “Keep the calculation from this file with the
+data we just used. Try it on different data before I decide.” Request
+`keep_command: true` **on the file run**. For example, put
+`(xs: number[]): number => xs.reduce((a,x) => a+x,0)` in `total.ts`.
+The Agent can call `codemode` with
+`{"file":"total.ts","input":[2,4,6],"keep_command":true}`.
+The reply includes the observed example (12), the verification and
+`command.proposal`. It contains a copy of the evaluated function and
+the example data. Review both before sharing. Use that proposal as
+`program` in a `check_command` build with `input` set to `[1,5]` and
+expect 6, even after editing the file. The check installs nothing.
+An earlier plain run has to be repeated and may read changed source.
+Inline scripts, effects, truncated results and evidence that would change
+during display or redaction cannot be retained this way.
+
+See [Change a command on macOS](apps/alan-gui/README.md#change-a-command-on-macos)
+for the review workflow.
+
 ## Configuration and state
 
 Durable state is separated by owner:

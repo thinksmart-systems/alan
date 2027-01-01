@@ -262,9 +262,15 @@ without changing language or granting access to the original files.
 
 ## 6 · Evolve · Improve the development loop
 
-Use the [development trial](../../evolve-alan-development/design.md) and
+Use the [development trial](../2027-01-02-evolve-alan-development/design.md) and
 the existing independent handover protocol. Preserve the exact running
 artifact across each transition, even when main advances between trials.
+
+[Supervised results](../2027-01-02-evolve-alan-development/verification.md) cover a real change to
+search followed by a change to command reuse. The operator supplied test
+feedback, checkout and delivery. Broad search still took over a minute
+in some trials. A successful handoff here does not qualify an unattended
+upgrade or establish sustained reductions in effort.
 
 1. Give the accepted successor a fresh task. Start with the directory
    search that took over a minute during a file-scoped change. Measure
@@ -291,6 +297,13 @@ in parallel and exclude these trials from formal intake.
 - **6.5 · Live programming.** Point at a result, change the producing
   TypeScript or Rust in context, compare on captured work and undo it
   without leaving that work. Measure time to the first useful difference.
+  Try “show only regressions between these two runs” beside the original
+  result. Preserve the selected item and its evidence while changing the
+  view. Show actions, explanations for unavailable actions and key hints
+  from the active bindings. A second project with different artifacts
+  must work without a new core widget or per-Tile help. Offer reuse only
+  after review. This exercise grants no access to other projects and does
+  not reopen paused Live Apps work.
 - **7 · Programmable Alan.** Reuse that command in a different surface
   with its own input and grant. Prove that a new surface can participate
   without bespoke explanation buttons or a new rule language.

@@ -2,7 +2,7 @@
 
 ## Why
 
-The [development trial](../evolve-alan-development/design.md) covers
+The [development trial](../archive/2027-01-02-evolve-alan-development/design.md) covers
 explicit pure file evaluations and checked command proposals only. This
 larger proposal retains separate gates for namespace replay, packages and
 worker reuse.
