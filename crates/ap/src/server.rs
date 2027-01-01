@@ -19,6 +19,8 @@ use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 mod export;
+mod owned;
+pub use owned::OwnedFid;
 
 use crate::wire::{
     MAX_WIRE_FRAME_BYTES, WireTag, read_tagged_request_frame, read_tagged_response_frame,

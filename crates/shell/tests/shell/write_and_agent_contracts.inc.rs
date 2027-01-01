@@ -64,6 +64,10 @@ impl FileServer for ChunkFs {
     async fn remove(&self, _: Fid) -> Result<(), ErrorCode> {
         Err(ErrorCode::Unsupported)
     }
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.clunk(fid).await
+    }
+
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
         self.state.lock().await.fids.remove(&fid);
         Ok(())
@@ -107,8 +111,11 @@ impl FileServer for LiarFs {
     async fn remove(&self, _: Fid) -> Result<(), ErrorCode> {
         Err(ErrorCode::Unsupported)
     }
-    async fn clunk(&self, _fid: Fid) -> Result<(), ErrorCode> {
+    async fn discard(&self, _fid: Fid) -> Result<(), ErrorCode> {
         Ok(())
+    }
+    async fn clunk(&self, _fid: Fid) -> Result<(), ErrorCode> {
+        panic!("failed document must not commit")
     }
 }
 
@@ -148,8 +155,11 @@ impl FileServer for RejectWriteFs {
     async fn remove(&self, _: Fid) -> Result<(), ErrorCode> {
         Err(ErrorCode::Unsupported)
     }
-    async fn clunk(&self, _fid: Fid) -> Result<(), ErrorCode> {
+    async fn discard(&self, _fid: Fid) -> Result<(), ErrorCode> {
         Ok(())
+    }
+    async fn clunk(&self, _fid: Fid) -> Result<(), ErrorCode> {
+        panic!("failed document must not commit")
     }
 }
 

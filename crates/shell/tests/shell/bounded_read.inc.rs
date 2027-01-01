@@ -31,6 +31,10 @@ impl FileServer for HeldReadFs {
         self.hold("read").await;
         self.inner.read(fid, offset, count).await
     }
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.clunk(fid).await
+    }
+
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
         self.inner.clunk(fid).await?;
         self.hold("close").await;

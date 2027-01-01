@@ -29,7 +29,7 @@ pub use actor::{
 
 pub use document::Document;
 pub use server::{
-    FileServer, ImportedFileServer, InProcessTransport, ProcessEvent, ProcessEventSink,
+    FileServer, ImportedFileServer, InProcessTransport, OwnedFid, ProcessEvent, ProcessEventSink,
     ProcessEventSource, ProcessInputEventSink, ProcessInputEventSource, ProcessIoEventKind,
     ProcessIoEventSink, ProcessIoEventSource, ProcessOutputEventSink, ProcessOutputEventSource,
     WireTransportClient, export_file_server, export_file_server_until, write_chunks,

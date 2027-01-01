@@ -15,7 +15,8 @@
 use std::fmt;
 
 use alan_ap::{
-    ErrorCode, Fid, FileKind, InProcessTransport, Offset, OpenMode, Qid, Request, Response, Stat,
+    ErrorCode, Fid, FileKind, InProcessTransport, Offset, OpenMode, OwnedFid, Qid, Request,
+    Response, Stat,
 };
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
@@ -49,9 +50,10 @@ impl Shell {
 
     /// Walk an absolute path, binding a fresh fid at its target and returning that
     /// fid with the target's qid (whose `kind` distinguishes dir/file/stream).
-    async fn walk_to(&self, path: &str) -> Result<(Fid, Qid), ErrorCode> {
+    async fn walk_to(&self, path: &str) -> Result<(OwnedFid, Qid), ErrorCode> {
         let names = split_path(path);
         let fid = self.alloc_fid();
+        let owner = OwnedFid::new(&self.fs, fid);
         match self
             .fs
             .call(Request::Walk {
@@ -61,7 +63,7 @@ impl Shell {
             })
             .await?
         {
-            Response::Walk { qid } => Ok((fid, qid)),
+            Response::Walk { qid } => Ok((owner, qid)),
             _ => Err(ErrorCode::Io),
         }
     }
@@ -89,87 +91,31 @@ impl Shell {
 
     /// Inspect one namespace path without exposing a backing-server side channel.
     pub async fn stat(&self, path: &str) -> Result<Stat, ErrorCode> {
-        let (fid, _) = self.walk_to(path).await?;
+        let (owner, _) = self.walk_to(path).await?;
+        let fid = owner.fid();
         let result = match self.fs.call(Request::Stat { fid }).await {
             Ok(Response::Stat { stat }) => Ok(stat),
             Ok(_) => Err(ErrorCode::Io),
             Err(error) => Err(error),
         };
-        self.clunk_quietly(fid).await;
+        let _ = owner.discard().await;
         result
     }
 
-    /// Release a fid, propagating a commit-time error. On a commit-on-clunk
-    /// endpoint (a document file, `/proc/clone`) the `Clunk` *is* the commit, so a
-    /// rejected/malformed document surfaces here — the success path must not
-    /// swallow it.
-    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
-        match self.fs.call(Request::Clunk { fid }).await? {
-            Response::Clunk => Ok(()),
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        match self.fs.call(Request::Discard { fid }).await? {
+            Response::Discard => Ok(()),
             _ => Err(ErrorCode::Io),
         }
-    }
-
-    /// Best-effort release for the *cleanup* path: the builtin already failed, so a
-    /// clunk error is irrelevant and must not mask the original error.
-    async fn clunk_quietly(&self, fid: Fid) {
-        let _ = self.fs.call(Request::Clunk { fid }).await;
-    }
-
-    /// Write the whole buffer, looping on short writes: a server may legally accept
-    /// only a prefix per call, so committing after one `Write` could truncate. A
-    /// count of zero (no progress) or one larger than the bytes offered is a
-    /// protocol error — a buggy/hostile service must not spin the loop or crash the
-    /// shell by indexing past the buffer.
-    async fn write_all(&self, fid: Fid, data: &[u8]) -> Result<(), ErrorCode> {
-        // An intentionally empty document must still reach the server as one
-        // zero-length write, so a commit-on-clunk endpoint marks the fid written
-        // and commits the empty value instead of silently dropping it.
-        if data.is_empty() {
-            return match self
-                .fs
-                .call(Request::Write {
-                    fid,
-                    offset: 0,
-                    data: Vec::new(),
-                })
-                .await?
-            {
-                Response::Write { .. } => Ok(()),
-                _ => Err(ErrorCode::Io),
-            };
-        }
-        let mut offset: Offset = 0;
-        let mut remaining = data;
-        while !remaining.is_empty() {
-            let accepted = match self
-                .fs
-                .call(Request::Write {
-                    fid,
-                    offset,
-                    data: remaining.to_vec(),
-                })
-                .await?
-            {
-                Response::Write { count } => count as usize,
-                _ => return Err(ErrorCode::Io),
-            };
-            if accepted == 0 || accepted > remaining.len() {
-                return Err(ErrorCode::Io);
-            }
-            offset += accepted as u64;
-            remaining = &remaining[accepted..];
-        }
-        Ok(())
     }
 
     /// `cat path` — read a finite snapshot of a file. A flat file is read to EOF;
     /// a **stream** is bounded by its current length so `cat` never blocks at the
     /// live edge (that is `tail`'s job).
     pub async fn cat(&self, path: &str) -> Result<Vec<u8>, ErrorCode> {
-        let (fid, qid) = self.walk_to(path).await?;
-        let result = self.cat_body(fid, qid.kind).await;
-        self.clunk_quietly(fid).await;
+        let (owner, qid) = self.walk_to(path).await?;
+        let result = self.cat_body(owner.fid(), qid.kind).await;
+        let _ = owner.discard().await;
         result
     }
 
@@ -204,9 +150,9 @@ impl Shell {
     /// `ls path` — list a directory's entries. The target must be a directory; a
     /// regular file is rejected rather than having its bytes read as entries.
     pub async fn ls(&self, path: &str) -> Result<Vec<String>, ErrorCode> {
-        let (fid, qid) = self.walk_to(path).await?;
-        let result = self.ls_body(fid, qid.kind).await;
-        self.clunk_quietly(fid).await;
+        let (owner, qid) = self.walk_to(path).await?;
+        let result = self.ls_body(owner.fid(), qid.kind).await;
+        let _ = owner.discard().await;
         result
     }
 
@@ -219,14 +165,14 @@ impl Shell {
         max_entries: usize,
         max_bytes: usize,
     ) -> Result<Vec<String>, BoundedListError> {
-        let (fid, qid) = self
+        let (owner, qid) = self
             .walk_to(path)
             .await
             .map_err(BoundedListError::Protocol)?;
         let result = self
-            .ls_bounded_body(fid, qid.kind, max_entries, max_bytes)
+            .ls_bounded_body(owner.fid(), qid.kind, max_entries, max_bytes)
             .await;
-        self.clunk_quietly(fid).await;
+        let _ = owner.discard().await;
         result
     }
 
@@ -318,20 +264,8 @@ impl Shell {
         data: &[u8],
         mode: OpenMode,
     ) -> Result<(), ErrorCode> {
-        let (fid, _) = self.walk_to(path).await?;
-        match self.write_body(fid, mode, data).await {
-            // The write reached the commit step: the clunk *is* the commit.
-            Ok(()) => self.clunk(fid).await,
-            Err(e) => {
-                self.clunk_quietly(fid).await;
-                Err(e)
-            }
-        }
-    }
-
-    async fn write_body(&self, fid: Fid, mode: OpenMode, data: &[u8]) -> Result<(), ErrorCode> {
-        self.open(fid, mode).await?;
-        self.write_all(fid, data).await
+        let (owner, _) = self.walk_to(path).await?;
+        owner.write_document(mode, data).await
     }
 
     /// `tail path` — open a live tail session: repeated blocking reads that advance
@@ -357,26 +291,23 @@ impl Shell {
     /// commit. Pure aP, no side API. `/proc` is a mount in the namespace, so the
     /// path is `/proc/clone`, not `/clone`. Returns the new pid.
     pub async fn spawn(&self, exec_spec: &str) -> Result<String, ErrorCode> {
-        let (fid, _) = self.walk_to("/proc/clone").await?;
-        match self.spawn_body(fid, exec_spec).await {
-            // Clunk commits the spawn: a malformed exec spec is rejected here, so a
-            // failed commit must fail spawn rather than return a bogus pid.
-            Ok(pid) => {
-                self.clunk(fid).await?;
-                Ok(pid)
-            }
-            Err(e) => {
-                self.clunk_quietly(fid).await;
-                Err(e)
+        let (owner, _) = self.walk_to("/proc/clone").await?;
+        let result = async {
+            let fid = owner.fid();
+            self.open(fid, OpenMode::ReadWrite).await?;
+            let pid =
+                String::from_utf8(self.read_at(fid, 0, 64).await?).map_err(|_| ErrorCode::Io)?;
+            owner.write_all(exec_spec.as_bytes()).await?;
+            Ok(pid)
+        }
+        .await;
+        match result {
+            Ok(pid) => owner.commit().await.map(|()| pid),
+            Err(error) => {
+                let _ = owner.discard().await;
+                Err(error)
             }
         }
-    }
-
-    async fn spawn_body(&self, fid: Fid, exec_spec: &str) -> Result<String, ErrorCode> {
-        self.open(fid, OpenMode::ReadWrite).await?;
-        let pid = String::from_utf8(self.read_at(fid, 0, 64).await?).map_err(|_| ErrorCode::Io)?;
-        self.write_all(fid, exec_spec.as_bytes()).await?;
-        Ok(pid)
     }
 
     /// Spawn an ordinary Process with an explicit snapshot of this Process's

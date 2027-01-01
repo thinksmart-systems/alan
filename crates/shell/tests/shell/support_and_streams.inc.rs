@@ -151,6 +151,10 @@ impl FileServer for EchoFs {
     async fn remove(&self, _: Fid) -> Result<(), ErrorCode> {
         Err(ErrorCode::Unsupported)
     }
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.clunk(fid).await
+    }
+
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
         self.state.lock().await.fids.remove(&fid);
         Ok(())
@@ -254,6 +258,10 @@ impl FileServer for CloseTrackingStreamFs {
 
     async fn remove(&self, _: Fid) -> Result<(), ErrorCode> {
         Err(ErrorCode::Unsupported)
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.clunk(fid).await
     }
 
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {

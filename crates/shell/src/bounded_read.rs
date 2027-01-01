@@ -43,7 +43,7 @@ impl ReadFid {
         if !self.active {
             return Ok(());
         }
-        let result = tokio::time::timeout(CLEANUP_TIMEOUT, self.shell.clunk(self.fid))
+        let result = tokio::time::timeout(CLEANUP_TIMEOUT, self.shell.discard(self.fid))
             .await
             .map_err(|_| ErrorCode::Io)
             .and_then(|result| result);
@@ -62,7 +62,7 @@ impl Drop for ReadFid {
             let shell = self.shell.clone();
             let fid = self.fid;
             handle.spawn(async move {
-                let _ = tokio::time::timeout(CLEANUP_TIMEOUT, shell.clunk(fid)).await;
+                let _ = tokio::time::timeout(CLEANUP_TIMEOUT, shell.discard(fid)).await;
             });
         }
     }
