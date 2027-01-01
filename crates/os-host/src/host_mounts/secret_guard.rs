@@ -157,6 +157,47 @@ pub(super) fn native_export_workstation(
     )
 }
 
+/// Reverse mounts carry the same authority as a standard local export.
+pub(crate) fn reverse_export_tree(
+    host_path: &Path,
+    access: HostMountAccess,
+) -> Result<Arc<HostDirFs>> {
+    open_export_tree(
+        host_path,
+        access,
+        &SandboxSpec::default_sensitive_read_denylist(),
+        &ExportRole::Standard,
+    )
+}
+
+fn open_export_tree(
+    host_path: &Path,
+    access: HostMountAccess,
+    denylist: &[PathBuf],
+    role: &ExportRole,
+) -> Result<Arc<HostDirFs>> {
+    if !matches!(role, ExportRole::StagedWorkspace) {
+        ensure_host_path_not_layer1_excluded(host_path, denylist)?;
+    }
+    let access_mode = match access {
+        HostMountAccess::ReadOnly => HostDirAccess::ReadOnly,
+        HostMountAccess::ReadWrite => HostDirAccess::ReadWrite,
+    };
+    let host_path = canonical_host_path(host_path)?;
+    let mut policy = HostDirPolicy::for_host_mount(&host_path, denylist, PROTECTED_SUBPATHS);
+    if let ExportRole::WorkstationReadRoot {
+        allowed_subpaths, ..
+    } = role
+    {
+        policy = policy.with_read_allowed_subpaths(allowed_subpaths.clone());
+    }
+    Ok(Arc::new(
+        HostDirFs::new(&host_path, access_mode)
+            .map(|fs| fs.with_policy(policy))
+            .context("failed to open guarded Host directory")?,
+    ))
+}
+
 pub(super) fn native_export_with_denylist(
     namespace_path: &str,
     host_path: &Path,
@@ -165,6 +206,9 @@ pub(super) fn native_export_with_denylist(
     denylist: &[PathBuf],
     role: ExportRole,
 ) -> Result<Arc<dyn HostMountExport>> {
+    let tree = open_export_tree(host_path, access, denylist, &role)
+        .with_context(|| format!("failed to export host directory at {namespace_path}"))?;
+    let host_path = tree.root().to_path_buf();
     let staged_workspace = matches!(role, ExportRole::StagedWorkspace);
     let (workstation_read_root, workstation_is_default_home, workstation_allowed_subpaths) =
         match role {
@@ -174,26 +218,6 @@ pub(super) fn native_export_with_denylist(
             } => (true, is_default_home, allowed_subpaths),
             ExportRole::Standard | ExportRole::StagedWorkspace => (false, false, Vec::new()),
         };
-    if !staged_workspace {
-        ensure_host_path_not_layer1_excluded(host_path, denylist)?;
-    }
-    let access_mode = match access {
-        HostMountAccess::ReadOnly => HostDirAccess::ReadOnly,
-        HostMountAccess::ReadWrite => HostDirAccess::ReadWrite,
-    };
-    let host_path = canonical_host_path(host_path)?;
-    let policy = HostDirPolicy::for_host_mount(&host_path, denylist, PROTECTED_SUBPATHS)
-        .with_read_allowed_subpaths(workstation_allowed_subpaths.clone());
-    let tree = Arc::new(
-        HostDirFs::new(&host_path, access_mode)
-            .map(|fs| fs.with_policy(policy))
-            .with_context(|| {
-                format!(
-                    "failed to export host directory {} at {namespace_path}",
-                    host_path.display()
-                )
-            })?,
-    );
     if let Some(directory) = validated {
         ensure!(
             tree.root_matches(&directory.metadata()?),

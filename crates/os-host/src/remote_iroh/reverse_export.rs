@@ -5,7 +5,7 @@
 //! a client may open a bidirectional stream with header:
 //! `export <lease_id> <name> <read-only|read-write>\n`
 //!
-//! The client serves a bounded local [`FileServer`] (for example, [`HostDirFs`]
+//! The client serves a bounded local [`FileServer`] (for example, [`alan_hostfs::HostDirFs`]
 //! with explicit `ReadOnly` or `ReadWrite` access) while the remote host wraps
 //! the stream in [`alan_ap::ImportedFileServer`] and mounts it strictly inside that
 //! lease's private namespace at `/mnt/term/<name>`.
@@ -14,10 +14,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use alan_ap::{FileServer, InProcessTransport, export_file_server};
-use alan_hostfs::{HostDirAccess, HostDirFs};
 use alan_service_manager::{
-    REVERSE_EXPORT_MOUNT_PREFIX, RemoteAccessService, RemotePeerProvenance, ReverseExportAccess,
-    validate_export_name,
+    HostMountAccess, REVERSE_EXPORT_MOUNT_PREFIX, RemoteAccessService, RemotePeerProvenance,
+    ReverseExportAccess, validate_export_name,
 };
 use anyhow::{Context, Result, ensure};
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -123,30 +122,19 @@ impl RemoteAttachedNamespace {
     }
 
     /// Explicitly export a bounded local host directory into the remote lease's
-    /// namespace at `/mnt/term/<name>` via [`HostDirFs`].
+    /// namespace at `/mnt/term/<name>` via [`alan_hostfs::HostDirFs`].
     pub async fn export_dir(
         &self,
         name: &str,
         local_dir: &Path,
         access: ReverseExportAccess,
     ) -> Result<ReverseExportHandle> {
-        ensure!(
-            local_dir.is_dir(),
-            "reverse-export path `{}` is not an existing directory",
-            local_dir.display()
-        );
         let dir_access = match access {
-            ReverseExportAccess::ReadOnly => HostDirAccess::ReadOnly,
-            ReverseExportAccess::ReadWrite => HostDirAccess::ReadWrite,
+            ReverseExportAccess::ReadOnly => HostMountAccess::ReadOnly,
+            ReverseExportAccess::ReadWrite => HostMountAccess::ReadWrite,
         };
-        let fs = HostDirFs::new(local_dir, dir_access).with_context(|| {
-            format!(
-                "initialize bounded HostDirFs for reverse export `{}` ({})",
-                name,
-                local_dir.display()
-            )
-        })?;
-        self.export_file_server(name, Arc::new(fs), access).await
+        let tree = crate::host_mounts::reverse_export_tree(local_dir, dir_access)?;
+        self.export_file_server(name, tree, access).await
     }
 }
 
