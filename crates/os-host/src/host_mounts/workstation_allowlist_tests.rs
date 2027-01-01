@@ -512,6 +512,16 @@ fn workstation_vm_combined_adapter_never_exposes_raw_home_for_allowlisted_export
             ),
         )
         .unwrap();
+    let personal = std::fs::canonicalize(personal_dir.path()).unwrap();
+    let text = format!(
+        "file://{}/a,{}/b;{}-other",
+        personal.display(),
+        projects.display(),
+        personal.display()
+    );
+    let projected = reconciled.adapter().unwrap().project_text(&text);
+    assert!(projected.starts_with("file:///mnt/personal/a,/mnt/workstation/Projects/b;"));
+    assert!(!projected.contains("/mnt/personal-other"));
     let sandbox = reconciled.adapter().unwrap().sandbox().unwrap();
     assert!(!sandbox.spec().readable_roots.contains(&home));
     assert!(sandbox.spec().readable_roots.contains(&projects));
@@ -826,6 +836,21 @@ async fn missing_allowlisted_subdirs_still_propagate_workstation_extra_denylist_
         shell_sb.spec().read_denylist
     );
     assert!(shell_sb.read(&blocked_sub.join("token.txt")).await.is_err());
+    let project = Path::new("/mnt/project");
+    assert_eq!(
+        adapter.resolve_directory(project, Path::new(".")).unwrap(),
+        project
+    );
+    for path in [
+        Path::new("private-vault"),
+        Path::new("/mnt/project/private-vault"),
+        &blocked_sub,
+    ] {
+        assert!(adapter.resolve_directory(project, path).is_err());
+        assert!(adapter.shell_execution_at(project, path).is_err());
+    }
+    let rejected = shell_sb.exec("pwd", &blocked_sub).await.unwrap_err();
+    assert!(rejected.to_string().contains("process cwd"));
 
     let (_cwd, exec_sb) = adapter
         .shell_execution_at(Path::new("/"), Path::new("/mnt/project"))

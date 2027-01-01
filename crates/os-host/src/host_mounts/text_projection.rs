@@ -1,29 +1,53 @@
 //! Host-private Tool output paths use namespace names or an explicit unavailable marker.
 use super::NativeToolMount;
+use std::path::Path;
 
 pub(super) fn project_text(text: &str, mounts: &[NativeToolMount]) -> String {
-    let mut mounted = mounts
-        .iter()
-        .map(|mount| {
+    project_mount_paths(
+        text,
+        mounts.iter().map(|m| {
             (
-                mount.host_path.to_string_lossy().into_owned(),
-                mount.workstation_read_root,
-                mount.namespace_path.to_string_lossy().into_owned(),
+                m.host_path.as_path(),
+                m.namespace_path.as_path(),
+                m.workstation_read_root,
             )
-        })
-        .collect::<Vec<_>>();
-    // Native diagnostics can normalize a relative escape beyond the projected mount.
-    let mut parents = mounts
-        .iter()
-        .flat_map(|mount| mount.host_path.ancestors().skip(1))
-        .filter(|path| path.components().count() > 2)
-        .map(|path| {
-            (
-                path.to_string_lossy().into_owned(),
-                "<unmapped-host-path>".into(),
-            )
-        })
-        .collect::<Vec<_>>();
+        }),
+    )
+}
+
+pub(crate) fn project_mount_paths<'a>(
+    text: &str,
+    mounts: impl Iterator<Item = (&'a Path, &'a Path, bool)>,
+) -> String {
+    let mut mounted = Vec::new();
+    let mut parents = Vec::new();
+    for (root, namespace, workstation) in mounts {
+        let mut add = |source: &Path| {
+            mounted.push((
+                source.to_string_lossy().into_owned(),
+                workstation,
+                namespace.to_string_lossy().into_owned(),
+            ));
+            // Normalized siblings outside a delegated tree must stay private.
+            for parent in source
+                .ancestors()
+                .skip(1)
+                .take_while(|path| path.components().count() > 2)
+            {
+                parents.push((
+                    parent.to_string_lossy().into_owned(),
+                    "<unmapped-host-path>".to_owned(),
+                ));
+            }
+        };
+        add(root);
+        #[cfg(target_os = "macos")]
+        if let Ok(rest) = root.strip_prefix("/private/var") {
+            add(&Path::new("/var").join(rest));
+        } else if let Ok(rest) = root.strip_prefix("/var") {
+            add(&Path::new("/private/var").join(rest));
+        }
+    }
     mounted.sort_by(|left, right| {
         right
             .0
@@ -52,7 +76,9 @@ pub(super) fn project_text(text: &str, mounts: &[NativeToolMount]) -> String {
     while offset < text.len() {
         let suffix = &text[offset..];
         if let Some((source, target)) = mounted.iter().find(|(source, _)| {
-            suffix.starts_with(source)
+            suffix
+                .get(..source.len())
+                .is_some_and(|prefix| alan_hostfs::component_matches(source, prefix))
                 && has_leading_path_boundary(&text[..offset])
                 && if source.ends_with(std::path::MAIN_SEPARATOR) {
                     !suffix.starts_with("//")
@@ -93,12 +119,18 @@ fn has_leading_path_boundary(mut prefix: &str) -> bool {
         };
         prefix = before_code;
     }
+    if let Some(flag) = prefix.strip_suffix("-I") {
+        prefix = flag;
+    }
     prefix.is_empty()
         || prefix.ends_with("file://")
         || prefix.chars().next_back().is_some_and(|previous| {
             previous.is_whitespace()
                 || previous.is_control()
-                || matches!(previous, '\'' | '"' | '`' | '(' | '[' | '{' | '=' | ':')
+                || matches!(
+                    previous,
+                    '\'' | '"' | '`' | '(' | '[' | '{' | '=' | ':' | ',' | ';'
+                )
         })
 }
 
@@ -116,6 +148,25 @@ mod tests {
             workstation_read_root: false,
             extra_read_denylist: Vec::new(),
         }
+    }
+
+    #[test]
+    fn projects_separated_paths_and_include_arguments() {
+        let roots = [mount("/src/project", "/mnt/project")];
+        assert_eq!(
+            project_text("a,/src/project/x;/src/project/y -I/src/project/z", &roots),
+            "a,/mnt/project/x;/mnt/project/y -I/mnt/project/z"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn projects_case_and_private_var_aliases_at_component_boundaries() {
+        let roots = [mount("/private/var/test/Project", "/mnt/project")];
+        assert_eq!(
+            project_text("/var/test/PROJECT/x /private/var/Test/Project/y", &roots),
+            "/mnt/project/x /mnt/project/y"
+        );
     }
 
     #[test]

@@ -299,6 +299,13 @@ impl Sandbox {
         }
     }
 
+    /// Enforce cwd exclusions during selection and launch. Mount containment
+    /// and access mode are checked separately by each caller.
+    pub fn validate_cwd_policy(&self, cwd: &Path) -> Result<()> {
+        self.ensure_path_not_read_denied(cwd, "process cwd")?;
+        self.ensure_path_not_protected(cwd, "process cwd")
+    }
+
     fn command_cwd_is_authorized(
         &self,
         cwd: &Path,
@@ -471,7 +478,7 @@ impl Sandbox {
                 self.allowed_roots_label()
             ));
         }
-        self.ensure_path_not_protected(cwd, "process cwd")?;
+        self.validate_cwd_policy(cwd)?;
 
         if self.os_sandbox_or_explicit_trust() {
             // An OS-enforced backend (Seatbelt, Landlock, LinuxReifiedNamespace)

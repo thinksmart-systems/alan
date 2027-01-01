@@ -278,10 +278,16 @@ pub(crate) fn resolve_workstation_read_root(
     let allowed_subpaths =
         validate_and_normalize_allowed_subpaths(&config.allowed_subpaths, &canonical, &denylist)?;
 
+    // Whole-home lease restrictions follow the resolved directory, including aliases.
+    let is_default_home_root = allowed_subpaths.is_empty()
+        && effective_home
+            .as_deref()
+            .and_then(|home| canonical_host_path(home).ok())
+            .is_some_and(|home| home == canonical);
     Ok(Some(ResolvedWorkstationReadRoot {
         host_path: canonical,
         denylist,
-        is_default_home_root: !explicit_path && allowed_subpaths.is_empty(),
+        is_default_home_root,
         allowed_subpaths,
     }))
 }
@@ -453,6 +459,13 @@ fn build_layer1_denylist(
     denylist
 }
 
+/// Avoid prompting for user files or downloading cloud content during
+/// automatic whole-home discovery. Explicitly selected trees stay discoverable.
+pub(super) fn skip_ambient_home_entry(rel: &[String]) -> bool {
+    matches!(rel, [name] if ["Desktop", "Documents", "Dropbox", "Google Drive", "OneDrive"]
+        .iter().any(|entry| alan_hostfs::component_matches(name, entry)))
+}
+
 fn should_skip_discovery_dir(name: &str) -> bool {
     name.starts_with('.') || SKIPPED_DISCOVERY_DIRS.contains(&name)
 }
@@ -556,6 +569,42 @@ mod tests {
     }
 
     #[test]
+    fn whole_home_lease_scope_is_independent_of_configuration_spelling() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let alias = temp.path().join("alias");
+        std::fs::create_dir_all(home.join("Projects")).unwrap();
+        std::os::unix::fs::symlink(&home, &alias).unwrap();
+        for path in [
+            None,
+            Some(PathBuf::from("~")),
+            Some(home.clone()),
+            Some(alias),
+        ] {
+            let config = WorkstationReadRootConfig {
+                path,
+                ..Default::default()
+            };
+            let resolved = resolve_workstation_read_root(&config, Some(&home), &[])
+                .unwrap()
+                .unwrap();
+            assert!(resolved.is_default_home_root);
+            let export = export_workstation_read_root(&resolved).unwrap();
+            assert!(export.is_default_home_workstation_root());
+        }
+        let config = WorkstationReadRootConfig {
+            path: Some(home.join("Projects")),
+            ..Default::default()
+        };
+        assert!(
+            !resolve_workstation_read_root(&config, Some(&home), &[])
+                .unwrap()
+                .unwrap()
+                .is_default_home_root
+        );
+    }
+
+    #[test]
     fn discover_repositories_skips_layer1_symlinks_and_nested_crates() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
@@ -575,15 +624,28 @@ mod tests {
         std::os::unix::fs::symlink(home.join("Projects/web"), home.join("Projects/web-symlink"))
             .unwrap();
 
+        for name in [
+            "Desktop",
+            "Documents",
+            "Dropbox",
+            "Google Drive",
+            "OneDrive",
+        ] {
+            std::fs::create_dir_all(home.join(name).join("repo/.git")).unwrap();
+        }
+
         // Dotfiles `.git` or accidental `package.json` directly in `$HOME` must not hide
         // repositories inside subdirectories when `skip_root_markers` is enabled.
         std::fs::create_dir_all(home.join(".git")).unwrap();
         std::fs::write(home.join("package.json"), "{}").unwrap();
 
-        let hints = discover_repositories_under_root(home, true, |rel| {
-            rel.first()
-                .is_some_and(|first| matches!(first.as_str(), "Library" | ".ssh"))
-        });
+        let resolved =
+            resolve_workstation_read_root(&WorkstationReadRootConfig::default(), Some(home), &[])
+                .unwrap()
+                .unwrap();
+        let hints = export_workstation_read_root(&resolved)
+            .unwrap()
+            .discover_workstation_repositories();
 
         let paths: Vec<Vec<String>> = hints.into_iter().map(|h| h.relative_path).collect();
         assert_eq!(
