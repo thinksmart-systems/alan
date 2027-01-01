@@ -423,6 +423,15 @@ fn process_disk_writes() -> u64 {
 #[test]
 #[ignore = "requires native CoW and an offline Rust toolchain"]
 fn linked_workspace_abba() {
+    // Keep total cache bytes fixed while separating a large artifact from
+    // the per-entry costs of a populated incremental build cache.
+    for cache_files in [1, 2048] {
+        measure_linked_workspace(cache_files);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn measure_linked_workspace(cache_files: usize) {
     use CloneFallbackPolicy::{ForceCrossVolumeFallback as A, RequireNativeCow as B};
 
     fn bytes(dir: &Path) -> u64 {
@@ -452,7 +461,10 @@ fn linked_workspace_abba() {
     .unwrap();
     fs::write(host.join("src/lib.rs"), "pub fn fixture() -> u8 { 42 }\n").unwrap();
     fs::write(host.join("input.bin"), vec![7; 1024 * 1024]).unwrap();
-    fs::write(host.join("target/cache"), vec![9; 32 * 1024 * 1024]).unwrap();
+    let chunk = vec![9; 32 * 1024 * 1024 / cache_files];
+    for index in 0..cache_files {
+        fs::write(host.join(format!("target/cache-{index}")), &chunk).unwrap();
+    }
     let build = |tree: &Path| {
         let result = std::process::Command::new(env!("CARGO"))
             .current_dir(tree)
@@ -505,7 +517,7 @@ fn linked_workspace_abba() {
             0
         };
         eprintln!(
-            "backend={:?} clone_us={clone_us} usable_us={usable_us} input_bytes={input_bytes} file_copy_bytes={copied} hashed_bytes={hashed} base_pack_bytes={pack} private_git_dir_bytes={git_dir_bytes} process_disk_write_bytes={disk}",
+            "cache_files={cache_files} backend={:?} clone_us={clone_us} usable_us={usable_us} input_bytes={input_bytes} file_copy_bytes={copied} hashed_bytes={hashed} base_pack_bytes={pack} private_git_dir_bytes={git_dir_bytes} process_disk_write_bytes={disk}",
             summary.backing_kind
         );
         manager
