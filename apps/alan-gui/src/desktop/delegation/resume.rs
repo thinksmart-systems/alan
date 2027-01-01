@@ -26,7 +26,7 @@ pub(crate) fn select_work(store: Store, item: &Choice) {
     }
 }
 
-pub(super) fn render(store: Store, item: Choice) -> View {
+pub(super) fn render(store: Store, item: Choice, route: Option<route::Review>) -> View {
     let open = store.desktop.delegation;
     let close = move || open.set(false);
     let (heading, action, hint) = match &item.destination {
@@ -56,7 +56,7 @@ pub(super) fn render(store: Store, item: Choice) -> View {
         item.destination,
         Destination::Fork(_) | Destination::FromResult(_)
     );
-    let task = signal(String::new());
+    let task = signal(route.as_ref().map(|r| r.goal.clone()).unwrap_or_default());
     let name = signal(String::new());
     let error = signal(String::new());
     let title_text = item.title.clone();
@@ -69,7 +69,7 @@ pub(super) fn render(store: Store, item: Choice) -> View {
         if !open.get_untracked() || store.quitting.get_untracked() {
             return;
         }
-        if !current(store, &item) {
+        if !current(store, &item) || route.as_ref().is_some_and(|r| !r.current(store)) {
             error.set("Work changed. Search again.".into());
             return;
         }
@@ -87,6 +87,9 @@ pub(super) fn render(store: Store, item: Choice) -> View {
             );
             return;
         };
+        if let Some(r) = &route {
+            r.sent(store);
+        }
         close();
         store
             .toast
@@ -145,7 +148,7 @@ pub(super) fn render(store: Store, item: Choice) -> View {
             row()
                 .justify_end()
                 .child(button("Cancel", Tone::Quiet, close))
-                .child(button(action, Tone::Primary, send)),
+                .child(button(action, Tone::Primary, send).test_id("alan.root.resume.confirm")),
         );
     super::panel(heading, form, close)
 }

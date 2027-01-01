@@ -63,6 +63,7 @@ fn pin_project(store: Store) -> Signal<Option<(crate::work::ProjectRoot, String)
 
 pub(crate) mod dispatch;
 mod resume;
+pub(crate) mod route;
 pub(crate) use resume::select_work;
 
 fn uncertain(
@@ -80,10 +81,13 @@ fn uncertain(
 
 pub(crate) fn render(store: Store) -> View {
     if let Some(request) = store.desktop.dispatch.get_untracked() {
-        return dispatch::render(store, request);
+        return dispatch::render(store, request, None);
     }
     if let Some(selected) = store.desktop.resuming.get_untracked() {
-        return resume::render(store, selected);
+        return resume::render(store, selected, None);
+    }
+    if let Some(review) = store.desktop.route.get_untracked() {
+        return route::render(store, review);
     }
     let open = store.desktop.delegation;
     let selected = pin_project(store);

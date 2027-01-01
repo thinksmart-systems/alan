@@ -3,7 +3,7 @@ use nsh_core::{EventKind, EventPayload, MountItem};
 use nsh_ui_sdk::AgentCoreHarness;
 
 // Native Press only. GUI automation IPC intentionally cannot grant approvals.
-pub(super) fn press_id(h: &mut AgentCoreHarness, expected: &str) -> String {
+pub(in crate::desktop) fn press_id(h: &mut AgentCoreHarness, expected: &str) -> String {
     let core = h.core_mut();
     let frame = core
         .commit()
@@ -115,6 +115,13 @@ fn project_decisions() -> anyhow::Result<()> {
         store.start();
         store.attach(host);
         on_host_event("inspect", move |_| store.open_agents_monitor());
+        on_host_event("delegate", move |value| {
+            let cmd = value.as_str().unwrap();
+            store.draft.set(cmd.to_owned());
+            assert!(crate::canvas::run_local_slash_command(store, cmd));
+            assert_eq!(store.draft.get(), cmd);
+            assert!(store.desktop.route.get().is_some());
+        });
         on_host_event("start", move |key| {
             let item = crate::palette::items(store)
                 .into_iter()
@@ -201,7 +208,9 @@ fn project_decisions() -> anyhow::Result<()> {
             effect(move || {
                 assert!(store.desktop.owner.get() == owner && !store.desktop.monitor_open());
                 assert_eq!(store.desktop.active_id(), original);
-                assert_eq!(store.draft.get(), "Unsent personal note");
+                if !direct {
+                    assert_eq!(store.draft.get(), "Unsent personal note");
+                }
             });
         });
     }
@@ -263,6 +272,12 @@ fn project_decisions() -> anyhow::Result<()> {
                     EventKind::Press,
                     &EventPayload::None
                 ));
+            } else if direct {
+                h.core_mut().host_event(
+                    "delegate",
+                    &serde_json::json!(format!("/delegate !digest-for-{name}")),
+                );
+                press_id(&mut h, &format!("alan.root.route.{key}"));
             } else {
                 h.core_mut().host_event("start", &serde_json::json!(key));
             }
@@ -297,6 +312,9 @@ fn project_decisions() -> anyhow::Result<()> {
             assert!(edits.next().is_none());
             let mut request = h.with_agent(move |_| store.desktop.dispatch.get().unwrap());
             assert_eq!(request.directory, dir);
+            if direct {
+                assert_eq!(request.goal, body);
+            }
             let before_agents = rt.block_on(session.shell.ls("/agent")).unwrap();
             if direct {
                 let stale = home.join("stale");
@@ -416,6 +434,7 @@ fn project_decisions() -> anyhow::Result<()> {
                             .then_some(agent)
                         })
                 });
+                h.with_agent(move |_| assert!(store.draft.get().is_empty()));
                 let snap = rt.block_on(session.snapshot(&peer))?;
                 assert!(snap.messages.iter().any(|m| m.text == body));
                 continue;

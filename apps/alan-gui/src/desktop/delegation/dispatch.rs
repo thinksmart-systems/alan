@@ -68,7 +68,7 @@ pub(crate) fn choose_goal(
     store.desktop.delegation.set(true);
 }
 
-pub(super) fn render(store: Store, request: ProjectStart) -> View {
+pub(super) fn render(store: Store, request: ProjectStart, route: Option<route::Review>) -> View {
     let open = store.desktop.delegation;
     let close = move || open.set(false);
     let error = signal(String::new());
@@ -114,6 +114,13 @@ pub(super) fn render(store: Store, request: ProjectStart) -> View {
         {
             error.set(STALE.into());
             return;
+        }
+        if let Some(r) = &route {
+            if !r.current(store) {
+                error.set(STALE.into());
+                return;
+            }
+            r.sent(store);
         }
         let mut start = request.clone();
         start.goal = body;

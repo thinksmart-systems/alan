@@ -111,14 +111,18 @@ Check false positives, missed decisions, repeated interruptions, delay from
 the first available request, emitted work and focus changes. Exercise the
 same projection through live clients across desktop and Host restarts.
 
-### P7 · Routing proposal, not shipped
+### P7 · Route project work from Root
 
 The Root Agent owns the user interaction. For a question it can answer
 directly, stay in Root. For project work, first match an authorized owner
 and goal. Continue the right Workstream when possible. Start separate work
 for independent goals, asking only for missing authority or ambiguous targets.
-A user may explicitly request delegation via a proposed `/delegate <goal>`.
-It would use the same selection and review path, with no extra authority.
+On the local desktop, `/delegate <goal>` offers available named Workstream
+checkpoints on this Host and bound projects eligible for a fresh launch.
+A checkpoint keeps the original revision. A new project session requires
+explicit review of its folder, access and goal. Cancel keeps the draft.
+The directive grants no access, carries no attachments and is never queued
+as model input. The picker cannot automatically choose a different owner.
 
 Keep a single writer by default. Independent read-only checks can share a
 verified revision. For concurrent edits or a separate branch, choose an
