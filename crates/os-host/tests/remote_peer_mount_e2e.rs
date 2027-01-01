@@ -327,6 +327,11 @@ async fn reverse_export_enforces_ro_rw_isolation_and_immediate_cleanup_on_close_
     .await
     .expect("pair");
 
+    std::fs::write(docs_dir.path().join(".env"), b"fixture").unwrap();
+    std::fs::write(docs_dir.path().join(".env.example"), b"example").unwrap();
+    std::fs::create_dir(scratch_dir.path().join(".git")).unwrap();
+    std::fs::write(scratch_dir.path().join(".git/config"), b"original").unwrap();
+
     // 1. Attach Peer A -> Peer B and explicitly export `:ro` and `:rw` directories.
     let attached = IrohRemoteClient::connect_peer(
         &client_store,
@@ -376,6 +381,28 @@ async fn reverse_export_enforces_ro_rw_isolation_and_immediate_cleanup_on_close_
             .await
             .expect("read /mnt/term/scratch/note.txt"),
         b"initial-note\n"
+    );
+
+    assert_eq!(
+        lease_shell.cat("/mnt/term/docs/.env").await,
+        Err(alan_ap::ErrorCode::SecretRedacted)
+    );
+    assert_eq!(
+        lease_shell
+            .cat("/mnt/term/docs/.env.example")
+            .await
+            .unwrap(),
+        b"example"
+    );
+    assert!(
+        lease_shell
+            .write("/mnt/term/scratch/.git/config", b"changed")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read(scratch_dir.path().join(".git/config")).unwrap(),
+        b"original"
     );
 
     // `:ro` rejects writes fail-closed and leaves Peer A's file unchanged.

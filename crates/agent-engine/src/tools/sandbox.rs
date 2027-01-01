@@ -43,6 +43,7 @@ use std::time::Duration;
 
 #[cfg(any(target_os = "linux", test))]
 pub(in crate::tools) use shell_syntax::shell_commands;
+pub use shell_syntax::{git_subcommand, normalize_shell_line_continuations};
 pub(crate) use shell_syntax::{parse_standalone_cd, review_command};
 
 const SANDBOX_BACKEND_PATH_GUARD: &str = "host_mount_path_guard";
@@ -299,6 +300,13 @@ impl Sandbox {
         }
     }
 
+    /// Enforce cwd exclusions during selection and launch. Mount containment
+    /// and access mode are checked separately by each caller.
+    pub fn validate_cwd_policy(&self, cwd: &Path) -> Result<()> {
+        self.ensure_path_not_read_denied(cwd, "process cwd")?;
+        self.ensure_path_not_protected(cwd, "process cwd")
+    }
+
     fn command_cwd_is_authorized(
         &self,
         cwd: &Path,
@@ -471,7 +479,7 @@ impl Sandbox {
                 self.allowed_roots_label()
             ));
         }
-        self.ensure_path_not_protected(cwd, "process cwd")?;
+        self.validate_cwd_policy(cwd)?;
 
         if self.os_sandbox_or_explicit_trust() {
             // An OS-enforced backend (Seatbelt, Landlock, LinuxReifiedNamespace)
@@ -588,6 +596,7 @@ impl Sandbox {
         timeout: Option<Duration>,
         allow_network: bool,
     ) -> Result<ExecResult> {
+        let profile_started = std::time::Instant::now();
         let sandbox_for_plan = self.clone();
         let cmd_owned = cmd.to_string();
         let cwd_owned = cwd.to_path_buf();
@@ -611,6 +620,10 @@ impl Sandbox {
         .map_err(|reason| anyhow!("linux command environment unavailable: {reason}"))?;
         let plan = super::reified_namespace::ReifiedNamespacePlan::derive(input)
             .map_err(|err| anyhow!("failed to build reified namespace plan: {err}"))?;
+        Self::record_profile_build(
+            super::sandbox_backend::SandboxBackendKind::LinuxReifiedNamespace,
+            profile_started,
+        );
         let runner = super::reified_namespace::LinuxReifiedNamespaceRunner::with_fallback_backend(
             super::sandbox_backend::detect_projection_backend(),
         );

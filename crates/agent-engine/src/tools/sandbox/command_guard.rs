@@ -76,9 +76,14 @@ impl Sandbox {
             }
         }
 
+        let allow_system_tools =
+            protected_only && self.active_backend() == crate::tools::SandboxBackendKind::Seatbelt;
+        let tokens = tokens
+            .iter()
+            .map(|token| (token, token_path_role(trimmed, token, allow_system_tools)))
+            .collect::<Vec<_>>();
         let mut redirection_operator: Option<&str> = None;
-        for token in &tokens {
-            let role = token_path_role(trimmed, token);
+        for &(token, role) in &tokens {
             let token = &token.decoded;
             if let Some(operator) = redirection_operator.take() {
                 self.validate_redirection_target(token, cwd, operator)?;
@@ -101,7 +106,7 @@ impl Sandbox {
             }
         }
 
-        self.validate_absolute_path_literals(trimmed, &tokens, cwd, mode, capability)?;
+        self.validate_absolute_path_literals(&tokens, cwd, mode, capability)?;
 
         Ok(())
     }
@@ -370,16 +375,15 @@ impl Sandbox {
 
     fn validate_absolute_path_literals(
         &self,
-        command: &str,
-        tokens: &[ShellToken],
+        tokens: &[(&ShellToken, TokenPathRole)],
         cwd: &Path,
         mode: PathCheckMode,
         capability: Option<alan_agent_protocol::ToolCapability>,
     ) -> Result<()> {
         let protected_only = matches!(mode, PathCheckMode::ProtectedOnly);
-        for token in tokens {
-            let role = token_path_role(command, token);
-            if role == TokenPathRole::Data || (protected_only && role == TokenPathRole::InlineCode)
+        for &(token, role) in tokens {
+            if matches!(role, TokenPathRole::Data | TokenPathRole::SystemExecutable)
+                || (protected_only && role == TokenPathRole::InlineCode)
             {
                 continue;
             }

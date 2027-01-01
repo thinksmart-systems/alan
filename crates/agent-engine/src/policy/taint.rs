@@ -711,22 +711,7 @@ fn first_non_flag_token(tokens: &[String]) -> Option<String> {
 }
 
 fn git_subcommand_token(tokens: &[String]) -> Option<String> {
-    let mut idx = 1;
-    while let Some(tok) = tokens.get(idx) {
-        if matches!(
-            tok.as_str(),
-            "-c" | "-C" | "--git-dir" | "--work-tree" | "--namespace"
-        ) {
-            idx += 2;
-            continue;
-        }
-        if tok.starts_with('-') {
-            idx += 1;
-            continue;
-        }
-        return Some(tok.to_ascii_lowercase());
-    }
-    None
+    crate::tools::git_subcommand(tokens).map(|(_, subcommand)| subcommand.to_ascii_lowercase())
 }
 
 fn url_source_from_arguments(arguments: &Value) -> Option<String> {

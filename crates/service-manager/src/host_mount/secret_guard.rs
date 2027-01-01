@@ -217,14 +217,8 @@ pub(super) fn is_structural_layer1_namespace_components(components: &[&str]) -> 
         return true;
     }
 
-    // Direct Layer 1 dot-credential roots under `/mnt/<name>` (do not reject a
-    // legitimate repository mount named `/mnt/library`; real `~/Library` is
-    // rejected at the Host export boundary regardless of mount name).
-    if is_direct_mount_layer1_prefix(&lower_refs) {
-        return true;
-    }
-
-    is_unambiguous_layer1_lower_refs(&lower_refs)
+    // Project-local .docker is legitimate. A direct credential mount is not.
+    lower_refs[0] == ".docker" || is_unambiguous_layer1_lower_refs(&lower_refs)
 }
 
 /// Match unambiguous Layer 1 credential directories/files and Alan stores anywhere in a relative
@@ -263,40 +257,17 @@ fn is_unambiguous_layer1_lower_refs(lower_refs: &[&str]) -> bool {
 }
 
 fn is_home_root_layer1_prefix(rel: &[&str]) -> bool {
-    rel.first().is_some_and(|first| *first == "library") || is_direct_mount_layer1_prefix(rel)
-}
-
-fn is_direct_mount_layer1_prefix(rel: &[&str]) -> bool {
-    let Some(&first) = rel.first() else {
-        return false;
-    };
-    if matches!(
-        first,
-        ".ssh"
-            | ".aws"
-            | ".azure"
-            | ".gnupg"
-            | ".kube"
-            | ".docker"
-            | ".npmrc"
-            | ".netrc"
-            | ".pypirc"
-            | ".alan"
-            | ".alan-dev"
-    ) {
-        return true;
-    }
-    if rel.len() >= 2 && first == ".config" && matches!(rel[1], "gh" | "gcloud") {
-        return true;
-    }
-    if rel.len() >= 2 && first == ".cargo" && rel[1].starts_with("credentials") {
-        return true;
-    }
-    rel.len() >= 4
-        && first == ".local"
-        && rel[1] == "share"
-        && rel[2] == "alan"
-        && matches!(rel[3], "host store" | "system store")
+    // Only the home-root view has the OS home layout. Use the same relative
+    // rules as native confinement without inspecting the ambient home.
+    static HOME_PATHS: std::sync::LazyLock<Vec<std::path::PathBuf>> =
+        std::sync::LazyLock::new(|| {
+            alan_agent_engine::tools::SandboxSpec::sensitive_read_denylist_for_home(Path::new(""))
+                .into_iter()
+                .map(|path| std::path::PathBuf::from(path.to_string_lossy().to_ascii_lowercase()))
+                .collect()
+        });
+    let path = rel.iter().collect::<std::path::PathBuf>();
+    HOME_PATHS.iter().any(|prefix| path.starts_with(prefix))
 }
 
 impl HostMountService {
@@ -658,6 +629,10 @@ mod tests {
             "/mnt/workstation/.azure",
             "/mnt/workstation/.gnupg",
             "/mnt/workstation/.kube",
+            "/mnt/workstation/.config/Bitwarden",
+            "/mnt/workstation/.config/containers/auth.json",
+            "/mnt/workstation/.mozilla/profile",
+            "/mnt/workstation/.password-store",
             "/mnt/workstation/.config/gh",
             "/mnt/workstation/.config/gcloud",
             "/mnt/workstation/.docker",

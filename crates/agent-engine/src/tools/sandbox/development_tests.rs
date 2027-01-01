@@ -4,6 +4,7 @@ use std::net::TcpListener;
 use std::os::unix::fs::{MetadataExt, symlink};
 
 #[tokio::test]
+#[ignore = "requires task-owned Git, Rustup and namespace support from the Linux CI fixture"]
 async fn native_development_build_diff_authority_and_lifecycle() {
     const CHILD: &str = "ALAN_TEST_NATIVE_DEVELOPMENT_CHILD";
     const EFFECT_DELAY_SECS: u64 = 15;
@@ -13,8 +14,7 @@ async fn native_development_build_diff_authority_and_lifecycle() {
             std::env::var_os("ALAN_LINUX_QUALIFICATION_RUST_RUNTIME"),
             std::env::var_os("ALAN_LINUX_QUALIFICATION_GIT_ROOT"),
         ) else {
-            eprintln!("skipping native development fixture: explicit task-owned tools absent");
-            return;
+            panic!("native development qualification requires explicit Rust and Git fixtures");
         };
         let runtime = PathBuf::from(runtime);
         let home = runtime.parent().unwrap().parent().unwrap();
@@ -27,7 +27,7 @@ async fn native_development_build_diff_authority_and_lifecycle() {
         let proxy = PathBuf::from(proxy);
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command
-            .args(["--exact", name, "--nocapture"])
+            .args(["--exact", name, "--ignored", "--nocapture"])
             .env(CHILD, "1")
             .env(
                 "PATH",
@@ -247,7 +247,15 @@ mod tests {{
         .await
         .unwrap();
     assert_eq!(versions.exit_code, 0, "{}", versions.stderr);
-    assert!(versions.stdout.contains("git version 2.53.0"));
+    let selected_git = std::process::Command::new(&git)
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(selected_git.status.success());
+    let git_version = String::from_utf8(selected_git.stdout).unwrap();
+    assert!(
+        git_version.starts_with("git version ") && versions.stdout.contains(git_version.trim())
+    );
     assert!(versions.stdout.contains("rustc 1.97.0") && versions.stdout.contains("cargo 1.97.0"));
     record("tool-identity", &versions);
 
@@ -572,15 +580,28 @@ mod tests {{
         std::fs::read_to_string(outside.join("lib.rs")).unwrap(),
         "compile_error!(\"escaped dependency executed\");\n"
     );
+    let batches =
+        crate::tools::sandbox_backend::PROBE_BATCHES.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(batches, 1);
+    eprintln!(
+        "kernel probe batches={batches} selected={}",
+        readiness.selected_backend.name()
+    );
     eprintln!(
         "native development matrix complete: exact one-line diff; independent read-only dependency; home/runtime/source/network/cache checks; cancel and timeout"
     );
 }
 
 fn record(name: &str, result: &ExecResult) {
+    let backend = crate::tools::detect_backend();
+    assert_eq!(result.isolation.actual, backend.name());
     eprintln!(
-        "native development {name}: exit {}\nstdout:\n{}\nstderr:\n{}",
-        result.exit_code, result.stdout, result.stderr
+        "native development {name} backend={} profile_ms={} exit={}\nstdout:\n{}\nstderr:\n{}",
+        backend.name(),
+        Sandbox::sandbox_profile_build_last_ms(),
+        result.exit_code,
+        result.stdout,
+        result.stderr
     );
 }
 

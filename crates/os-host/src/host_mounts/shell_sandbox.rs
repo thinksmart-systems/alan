@@ -284,6 +284,12 @@ pub(super) fn build_shell_sandbox_for_mount(
         .with_staged_workspace_roots(staged_workspace_roots)
 }
 
+pub(super) fn check_cwd_policy(sandbox: &Sandbox, path: &Path) -> Result<()> {
+    sandbox
+        .validate_cwd_policy(path)
+        .map_err(|_| anyhow::anyhow!("directory is unavailable under the active Host Mount policy"))
+}
+
 pub(super) fn build_adapter_sandboxes(
     mounts: &[NativeToolMount],
     package_scripts: &[NativeToolMount],
@@ -315,6 +321,9 @@ pub(super) fn build_adapter_sandboxes(
         .collect::<Vec<_>>();
     let sandbox =
         Sandbox::from_spec(sandbox_spec).with_staged_workspace_roots(staged_workspace_roots);
+    if let Some(path) = cwd.as_deref() {
+        check_cwd_policy(&sandbox, path)?;
+    }
     let shell_sandbox =
         build_shell_sandbox_for_mount(mounts, package_scripts, extra_read_denylist, selected);
     Ok((cwd, Some(sandbox), Some(shell_sandbox)))

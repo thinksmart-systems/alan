@@ -6,6 +6,8 @@ pub use alan_agent_protocol::{UiActivityState, UiBudgetSnapshot};
 pub enum Observation {
     Activity(UiActivityState),
     Budget(UiBudgetSnapshot),
+    /// Actual backend from the completed command's Process observation.
+    CommandBackend(String),
     /// One generation. A provider may report neither usage nor cost.
     Generation {
         input: Option<u64>,

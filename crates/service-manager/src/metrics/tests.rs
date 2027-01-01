@@ -68,6 +68,8 @@ async fn subscriptions_wake_on_generation_and_missing_fields_stay_unknown() {
     let t = hub.client();
     let root = hub.start(1, None, None, &empty());
     let observe = root.sink();
+    assert!(document(&t, "workstreams/@1.json").await["last_command_backend"].is_null());
+    observe(Observation::CommandBackend("simulated".into()));
     observe(Observation::Activity(UiActivityState::Running));
     observe(Observation::Budget(UiBudgetSnapshot {
         max_model_calls: 10,
@@ -106,6 +108,7 @@ async fn subscriptions_wake_on_generation_and_missing_fields_stay_unknown() {
     observe(sample(Some(10)));
     let last = document(&t, "workstreams/@1.json").await;
     assert_eq!(last["generations"], 2);
+    assert_eq!(last["last_command_backend"], "simulated");
     assert_eq!(last["state"], "exited");
 }
 

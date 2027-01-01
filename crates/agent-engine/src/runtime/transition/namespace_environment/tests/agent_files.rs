@@ -281,12 +281,21 @@ async fn action_evidence_survives_rollout_recovery_without_tool_replay() {
             .is_err()
     );
     let input_id = uuid::Uuid::new_v4().to_string();
+    let isolation = alan_agent_protocol::CommandIsolation {
+        required: Some(alan_agent_protocol::ExecutionIsolation::Sandbox),
+        actual: "simulated".into(),
+        workspace: "persistent VM".into(),
+        services: vec!["/mnt/workstation".into()],
+    };
     let action_id = original
         .agent_files()
         .write_action(
             NamespaceActionRecord::new("bash", "failed")
                 .with_output(r#"{"stdout":"partial\n","stderr":"diagnostic\n","exit_code":7}"#)
-                .with_result(serde_json::json!({"call_id":input_id,"exit_code":7}).to_string())
+                .with_result(
+                    serde_json::json!({"call_id":input_id,"exit_code":7,"isolation":isolation})
+                        .to_string(),
+                )
                 .with_process("/proc/9"),
         )
         .await
@@ -387,6 +396,7 @@ async fn action_evidence_survives_rollout_recovery_without_tool_replay() {
         .unwrap();
         assert_eq!(result["call_id"], input_id);
         assert_eq!(result["exit_code"], 7);
+        assert_eq!(result["isolation"], serde_json::json!(isolation));
         assert_eq!(
             shell
                 .cat(&format!("{path}/actions/a0/output"))

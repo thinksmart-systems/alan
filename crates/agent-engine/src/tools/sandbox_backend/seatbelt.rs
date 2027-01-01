@@ -229,21 +229,8 @@ fn seatbelt_profile_with_network_rule(
             rule
         })
         .collect::<String>();
-    // NOTE: we do NOT kernel-deny the protected subpaths (`.git`/`.alan`/
-    // `.agents`). The kernel cannot distinguish a tool's tampering from the
-    // legitimate program-internal writes those dirs are designed for — denying
-    // `.git` breaks `git` itself (init/add/commit all write `.git`), and denying
-    // `.alan` breaks the agent's channel-scoped Memory Store. Protected-subpath
-    // tampering is instead blocked by the path-guard parser (direct +
-    // shell-wrapper-nested path writes), which leaves program-internal writes
-    // (git porcelain, memory) intact.
     let protected_subpath_write_blocks =
         seatbelt_protected_subpath_write_denies(&canonical_writables);
-    // Deny writes to `.git/hooks`, `.git/config`, `.agents`, and `.alan` at the
-    // macOS Seatbelt kernel boundary (case-insensitively for APFS) while
-    // leaving ordinary git staging/commit objects (`.git/index`, `.git/HEAD`,
-    // `.git/objects`, `.git/refs`) and explicitly granted `.alan` memory roots
-    // writable.
     format!(
         "(version 1)\n\
          (allow default)\n\
@@ -258,6 +245,12 @@ fn seatbelt_profile_with_network_rule(
 }
 
 fn seatbelt_protected_subpath_write_denies(canonical_writables: &[PathBuf]) -> String {
+    // Keep Git administration directories in place while leaving the index,
+    // objects and refs writable. The same rules cover per-worktree and
+    // submodule administration paths on case-insensitive volumes.
+    let git = r"/\.[gG][iI][tT]";
+    let layouts = "([mM][oO][dD][uU][lL][eE][sS]|[wW][oO][rR][kK][tT][rR][eE][eE][sS])";
+    let admin = format!("{git}(/{layouts}/[^/]+)?");
     let mut rules = String::new();
     let mut emitted = std::collections::BTreeSet::new();
     for writable in canonical_writables {
@@ -281,9 +274,10 @@ fn seatbelt_protected_subpath_write_denies(canonical_writables: &[PathBuf]) -> S
             " (regex #\"/\\.[aA][lL][aA][nN](/|$)\")"
         };
         rules.push_str(&format!(
-            "(deny file-write* file-clone file-link (require-all (subpath {quoted}) (require-any \
-             (regex #\"/\\.[gG][iI][tT]/[hH][oO][oO][kK][sS](/|$)\") \
-             (regex #\"/\\.[gG][iI][tT]/[cC][oO][nN][fF][iI][gG](\\.[^/]+|/|$)\") \
+            "(deny file-write-unlink (require-all (subpath {quoted}) (regex #\"{git}(/{layouts}(/[^/]+)?)?$\")))\n\
+             (deny file-write* file-clone file-link (require-all (subpath {quoted}) (require-any \
+             (regex #\"{admin}/[hH][oO][oO][kK][sS](/|$)\") \
+             (regex #\"{admin}/[cC][oO][nN][fF][iI][gG](\\.[^/]+|/|$)\") \
              (regex #\"/\\.[aA][gG][eE][nN][tT][sS](/|$)\"){alan_branch})))\n"
         ));
     }

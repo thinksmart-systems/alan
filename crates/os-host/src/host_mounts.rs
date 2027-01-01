@@ -13,6 +13,7 @@ mod secret_guard;
 mod shell_sandbox;
 #[path = "host_mounts/text_projection.rs"]
 mod text_projection;
+pub(crate) use text_projection::project_mount_paths;
 #[path = "host_mounts/workstation.rs"]
 pub mod workstation;
 #[path = "host_mounts/workstation_allowlist.rs"]
@@ -21,6 +22,7 @@ mod workstation_allowlist;
 pub use secret_guard::approve_secret_read_override;
 pub(crate) use secret_guard::{
     ensure_host_path_not_layer1_excluded, native_export, native_export_workspace,
+    reverse_export_tree,
 };
 pub(crate) use workstation_allowlist::native_export_sandbox_mounts;
 
@@ -117,7 +119,10 @@ impl HostMountExport for NativeHostMountExport {
         workstation::discover_repositories_under_root(
             &self.host_path,
             self.workstation_is_default_home || !self.workstation_allowed_subpaths.is_empty(),
-            |rel| self.tree.is_layer1_excluded(rel),
+            |rel| {
+                (self.workstation_is_default_home && workstation::skip_ambient_home_entry(rel))
+                    || self.tree.is_layer1_excluded(rel)
+            },
         )
     }
 
@@ -157,6 +162,11 @@ struct NativeToolExecutionAdapter {
 }
 
 impl NativeToolExecutionAdapter {
+    fn validate_directory_policy(&self, path: &Path) -> Result<()> {
+        let sandbox = self.sandbox.as_ref().context("No active project mount")?;
+        shell_sandbox::check_cwd_policy(sandbox, path)
+    }
+
     fn resolve_namespace_directory(
         &self,
         mount: &NativeToolMount,
@@ -165,7 +175,9 @@ impl NativeToolExecutionAdapter {
         let suffix = namespace_path
             .strip_prefix(&mount.namespace_path)
             .context("selected Host Mount is a namespace prefix")?;
-        let host_path = dunce::canonicalize(mount.host_path.join(suffix))
+        let candidate = mount.host_path.join(suffix);
+        self.validate_directory_policy(&candidate)?;
+        let host_path = dunce::canonicalize(candidate)
             .with_context(|| format!("cannot resolve directory {}", namespace_path.display()))?;
         anyhow::ensure!(
             host_path.is_dir(),
@@ -246,6 +258,7 @@ impl ToolExecutionAdapter for NativeToolExecutionAdapter {
             return self.resolve_namespace_directory(mount, &namespace_path);
         }
 
+        self.validate_directory_policy(path)?;
         let host_path =
             dunce::canonicalize(path).context("cannot resolve selected Host directory")?;
         anyhow::ensure!(host_path.is_dir(), "selected Host path is not a directory");

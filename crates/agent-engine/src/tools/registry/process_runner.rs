@@ -703,6 +703,9 @@ impl ToolProcessRunner {
                     output
                         .as_object_mut()
                         .and_then(|o| o.remove("execution"))
+                        .and_then(|v| {
+                            serde_json::from_value::<alan_agent_protocol::CommandIsolation>(v).ok()
+                        })
                         .and_then(|v| serde_json::to_vec(&v).ok())
                 } else {
                     None

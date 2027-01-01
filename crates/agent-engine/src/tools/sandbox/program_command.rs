@@ -259,9 +259,25 @@ impl Sandbox {
                 command
             }
         };
+        Self::record_profile_build(backend, profile_started);
+        command.current_dir(cwd);
+        self.maybe_apply_gh_config_dir_override(&mut command, cwd, backend);
+        self.maybe_apply_macos_xdg_config_home_override(&mut command, cwd, backend);
+        self.maybe_sanitize_cargo_target_dir(&mut command, cwd, backend);
+        self.apply_package_script_env(&mut command);
+        Ok(command)
+    }
+
+    pub(super) fn record_profile_build(backend: SandboxBackendKind, profile_started: Instant) {
         let sandbox_profile_build_ms =
             u64::try_from(profile_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         SANDBOX_PROFILE_BUILD_LAST_MS.store(sandbox_profile_build_ms, Ordering::Relaxed);
+        tracing::debug!(
+            target: "alan::sandbox::profile",
+            backend = backend.name(),
+            sandbox_profile_build_ms,
+            "sandbox profile built"
+        );
         if sandbox_profile_build_ms > SANDBOX_PROFILE_BUILD_WARN_MS {
             let slow_total = SANDBOX_PROFILE_BUILD_SLOW_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
             tracing::warn!(
@@ -273,12 +289,6 @@ impl Sandbox {
                 "sandbox profile build exceeded latency budget"
             );
         }
-        command.current_dir(cwd);
-        self.maybe_apply_gh_config_dir_override(&mut command, cwd, backend);
-        self.maybe_apply_macos_xdg_config_home_override(&mut command, cwd, backend);
-        self.maybe_sanitize_cargo_target_dir(&mut command, cwd, backend);
-        self.apply_package_script_env(&mut command);
-        Ok(command)
     }
 
     fn maybe_apply_gh_config_dir_override(
@@ -431,45 +441,16 @@ impl Sandbox {
         {
             return;
         }
-        let has_configured_target =
-            if let Some(raw) = cargo_target_dir.filter(|val| !val.is_empty()) {
-                let target_path = Path::new(raw);
-                let resolved = if target_path.is_absolute() {
-                    super::lexically_normalize_path(target_path)
-                } else {
-                    super::lexically_normalize_path(&cwd.join(target_path))
-                };
-                if self.is_writable(&resolved) {
-                    return;
-                }
-                true
-            } else {
-                if !self.is_in_mounted_cargo_workspace(cwd) {
-                    return;
-                }
-                false
-            };
-
-        if self.is_writable(cwd) {
-            command.env("CARGO_TARGET_DIR", cwd.join("target"));
-        } else if let Some(writable_root) = self.spec.writable_roots.first() {
-            command.env("CARGO_TARGET_DIR", writable_root.join("target"));
-        } else if has_configured_target {
-            command.env_remove("CARGO_TARGET_DIR");
-        }
-    }
-
-    fn is_in_mounted_cargo_workspace(&self, cwd: &Path) -> bool {
-        let normalized_cwd = super::lexically_normalize_path(cwd);
-        for ancestor in normalized_cwd.ancestors() {
-            if !self.is_readable(ancestor) && !self.is_writable(ancestor) {
-                break;
-            }
-            if ancestor.join("Cargo.toml").is_file() {
-                return true;
+        // Cargo owns workspace membership, target-dir config and explicit CLI
+        // overrides. Inheriting a Host-wide cache does not grant write access.
+        // Let Cargo select its normal target instead of guessing from the cwd
+        // or redirecting into an unrelated writable mount.
+        if let Some(raw) = cargo_target_dir.filter(|val| !val.is_empty()) {
+            let target = super::lexically_normalize_path(&cwd.join(raw));
+            if !self.is_writable(&target) {
+                command.env_remove("CARGO_TARGET_DIR");
             }
         }
-        false
     }
 
     pub(super) fn apply_package_script_env(&self, command: &mut tokio::process::Command) {

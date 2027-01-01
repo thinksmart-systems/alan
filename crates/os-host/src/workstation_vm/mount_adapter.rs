@@ -600,13 +600,16 @@ impl ToolExecutionAdapter for WorkstationToolExecutionAdapter {
     }
 
     fn project_text(&self, text: &str) -> String {
-        let mut projected = text.to_string();
-        for mount in &self.vm_mounts {
-            projected = projected.replace(
-                mount.host_root.to_string_lossy().as_ref(),
-                mount.namespace_path.to_string_lossy().as_ref(),
-            );
-        }
+        let mut projected = crate::host_mounts::project_mount_paths(
+            text,
+            self.sandbox.spec().host_mounts.iter().map(|mount| {
+                (
+                    mount.host_path.as_path(),
+                    mount.namespace_path.as_path(),
+                    mount.namespace_path.starts_with("/mnt/workstation"),
+                )
+            }),
+        );
         if let Some(native) = &self.native_fallback {
             projected = native.project_text(&projected);
         }

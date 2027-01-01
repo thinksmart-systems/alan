@@ -11,6 +11,7 @@ pub(super) struct Row {
     pub active: bool,
     pub state: UiActivityState,
     pub budget: Option<UiBudgetSnapshot>,
+    last_command_backend: Option<String>,
     started: Instant,
     elapsed: Option<Duration>,
     generations: u64,
@@ -30,6 +31,7 @@ impl Row {
             active: true,
             state: UiActivityState::Idle,
             budget: None,
+            last_command_backend: None,
             started: Instant::now(),
             elapsed: None,
             generations: 0,
@@ -55,6 +57,10 @@ impl Row {
             Observation::Budget(budget) => {
                 self.budget = Some(budget);
                 "budget"
+            }
+            Observation::CommandBackend(backend) => {
+                self.last_command_backend = Some(backend);
+                "command"
             }
             Observation::Generation {
                 input,
@@ -126,6 +132,7 @@ impl Row {
             "slo_status": null,
             "duration_ms": self.elapsed.unwrap_or_else(|| self.started.elapsed()).as_millis(),
             "generations": self.generations,
+            "last_command_backend": self.last_command_backend,
             "input_tokens": self.input,
             "output_tokens": self.output,
             "cost_usd": self.cost,
