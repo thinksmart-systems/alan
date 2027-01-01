@@ -201,12 +201,14 @@ fn project_decisions() -> anyhow::Result<()> {
     let from_root = direct || std::env::var("ALAN_INLINE_FIXTURE").as_deref() == Ok("inline");
     let mut projects = Vec::new();
     let original = h.with_agent(move |_| store.desktop.active_id());
+    let inspecting = h.with_agent(move |_| signal(false));
     if from_root {
         h.with_agent(move |_| {
             store.draft.set("Unsent personal note".into());
             let owner = store.desktop.owner.get();
             effect(move || {
-                assert!(store.desktop.owner.get() == owner && !store.desktop.monitor_open());
+                assert_eq!(store.desktop.owner.get(), owner);
+                assert_eq!(store.desktop.monitor_open(), inspecting.get());
                 assert_eq!(store.desktop.active_id(), original);
                 if !direct {
                     assert_eq!(store.draft.get(), "Unsent personal note");
@@ -531,23 +533,72 @@ fn project_decisions() -> anyhow::Result<()> {
                 .find(|(_, _, a)| a.agent == att.agent)
                 .unwrap();
             let answer = if *name == "alpha" { "Pine17" } else { "Lake26" };
-            let core = h.core_mut();
-            assert!(core.component_event(trigger, EventKind::Press, &EventPayload::None));
-            let mut editors =
-                core.commit()
-                    .unwrap()
-                    .items
-                    .into_iter()
-                    .filter_map(|item| match item {
-                        MountItem::Create { id, .. }
-                            if core.listens(id, EventKind::SubmitEditing) =>
-                        {
-                            Some(id)
-                        }
-                        _ => None,
+            let route = reopen == "answer" && remaining == 1;
+            if route {
+                h.with_agent(move |_| {
+                    on_host_event("review", move |_| {
+                        batch(|| {
+                            inspecting.set(true);
+                            store.open_agents_monitor();
+                        })
                     });
+                });
+                h.core_mut().commit();
+                h.core_mut().host_event("review", &serde_json::Value::Null);
+                press_id(
+                    &mut h,
+                    &format!("alan.monitor.row.{}.{}", att.key, att.agent),
+                );
+            } else {
+                assert!(h.core_mut().component_event(
+                    trigger,
+                    EventKind::Press,
+                    &EventPayload::None
+                ));
+            }
+            let core = h.core_mut();
+            let frame = core.commit().unwrap();
+            let mut editors = frame.items.iter().filter_map(|item| match item {
+                MountItem::Create { id, .. } if core.listens(*id, EventKind::SubmitEditing) => {
+                    Some(*id)
+                }
+                _ => None,
+            });
             let editor = editors.next().expect("text answer editor");
             assert!(editors.next().is_none());
+            if route {
+                let open_tape = press_in(&mut h, &frame.items, "Tape ↗", 0);
+                open_tape(&mut h);
+                let back = find_press(&mut h, "← Return", 0);
+                let selected = att.clone();
+                wait(&mut h, store, "independent Agent Tape", move |s| {
+                    let d = s.desktop;
+                    let tape = Target::Record(selected.key.clone(), selected.agent.clone());
+                    let agent = Target::Agent(selected.key.clone(), selected.agent.clone());
+                    assert_eq!(d.active_id(), Some(original));
+                    assert_eq!(s.draft.get(), "Unsent personal note");
+                    assert_eq!(s.yield_selection.get().as_ref(), Some(&selected));
+                    assert!(s.focused()?.focused_root());
+                    assert!(d.contains(&tape) && !d.contains(&agent));
+                    d.frames.with(|frames| {
+                        let snap = frames.get(&agent)?.snap.as_ref()?;
+                        (!snap.tape_frames.is_empty() && snap.agent == selected.agent).then_some(())
+                    })
+                });
+                let text = panel_text(&mut h, screen);
+                assert!(
+                    text.contains("Timeline")
+                        && text.contains(&format!("{}/machine/tape", att.agent)),
+                    "{text}"
+                );
+                back(&mut h);
+                h.with_agent(move |_| {
+                    batch(|| {
+                        inspecting.set(false);
+                        store.close_monitor();
+                    })
+                });
+            }
             let text = panel_text(&mut h, screen);
             assert!(text.contains(&format!("{name} · {}", att.agent)), "{text}");
             assert!(h.core_mut().component_event(
@@ -658,15 +709,51 @@ fn project_decisions() -> anyhow::Result<()> {
             "{expanded}"
         );
         if let Some(label) = answer {
-            let respond = find_press(&mut h, label, 0);
-            let shown = h.with_agent(move |_| store.current_yield().unwrap().2);
-            assert_eq!(shown.identity(), request.identity());
+            // Selecting a project member switches the keyboard owner to Root.
+            // Wait for its verified peer list and the actual inline action.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let respond = loop {
+                h.core_mut().run_component_tasks();
+                if let Some(frame) = h.core_mut().commit()
+                    && frame.items.iter().any(
+                        |item| matches!(item, MountItem::Text { text, .. } if text.text == label),
+                    )
+                {
+                    break press_in(&mut h, &frame.items, label, 0);
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "missing {label} in {}",
+                    panel_text(&mut h, screen)
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            };
+            let shown = h.with_agent(move |_| {
+                assert!(store.focused().unwrap().focused_root());
+                assert!(!store.yield_inspect_open.get());
+                store.current_inline_attention().unwrap().2
+            });
+            assert_eq!(shown, *request);
             respond(&mut h);
-            wait(&mut h, store, "Host receipt", move |s| {
-                let snap = s.focused()?.snap;
-                (snap.requests_complete
-                    && snap.requests.is_empty()
-                    && snap.messages.iter().any(|m| m.text.contains("Resolved ")))
+            let agent = request.agent.clone();
+            wait(&mut h, store, "Host receipt at Root", move |s| {
+                let i = s.focused()?;
+                let p = i.snap.siblings().find(|p| p.path == agent)?;
+                (i.focused_root()
+                    && p.requests_complete
+                    && p.requests.is_empty()
+                    && p.messages.iter().any(|m| m.text.contains("Resolved ")))
+                .then_some(())
+            });
+            let key = projects[index].1.clone();
+            h.with_agent(move |_| store.select_project(&key));
+            let selected = request.agent.clone();
+            wait(&mut h, store, "project report after reply", move |s| {
+                let i = s.focused()?;
+                (i.snap_current()
+                    && i.snap.agent == selected
+                    && i.snap.requests_complete
+                    && i.snap.requests.is_empty())
                 .then_some(())
             });
             let text = panel_text(&mut h, screen);

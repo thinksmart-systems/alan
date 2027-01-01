@@ -9,7 +9,10 @@ use super::path_literals::{
     path_like_subtokens, token_path_role,
 };
 use super::path_safety::{existing_regular_file_has_multiple_links, protected_path_component};
-use super::secret_rules::{lexically_normalize_path, resolve_path_expanding_symlinks};
+use super::secret_rules::{
+    PathResolutionCache, comparable_path_variants_cached, lexically_normalize_path,
+    resolve_path_expanding_symlinks,
+};
 use super::shell_syntax::{
     ShellToken, normalize_shell_line_continuations, shell_commands, shell_tokens_with_spans,
     validate_shell_features,
@@ -167,15 +170,25 @@ impl Sandbox {
         } else {
             self.primary_host_root().join(path)
         });
+        // Memoize filesystem lookups for this single candidate check so deny
+        // entries sharing a common ancestor do not re-walk the same symlink
+        // chains. The cache is local to this check and never reused across
+        // checks, so live symlink changes are observed on the next check.
+        let mut cache = PathResolutionCache::default();
         for deny_path in &self.spec.read_denylist {
             let wildcard = super::is_cargo_credentials_deny_path(deny_path);
-            let deny_variants = super::comparable_path_variants(deny_path);
+            let deny_variants = comparable_path_variants_cached(deny_path, &mut cache);
             let matched = deny_variants.iter().any(|deny| {
                 super::path_matches_read_deny_entry(&resolved_path, deny, wildcard)
                     || super::path_matches_read_deny_entry(&lexical_path, deny, wildcard)
             });
             if matched
-                && !self.staged_workspace_exempts_ancestor(&resolved_path, &deny_variants, wildcard)
+                && !self.staged_workspace_exempts_ancestor(
+                    &resolved_path,
+                    &deny_variants,
+                    wildcard,
+                    &mut cache,
+                )
             {
                 return Err(anyhow!(
                     "Sandbox backend {} blocks {} under sensitive read-deny path: {}",
@@ -193,12 +206,13 @@ impl Sandbox {
         resolved_path: &Path,
         deny_variants: &[PathBuf],
         wildcard: bool,
+        cache: &mut PathResolutionCache,
     ) -> bool {
         self.staged_workspace_roots
             .iter()
             .chain(&self.package_script_roots)
             .any(|workspace_root| {
-                let ws_variants = super::comparable_path_variants(workspace_root);
+                let ws_variants = comparable_path_variants_cached(workspace_root, cache);
                 let path_in_ws = ws_variants
                     .iter()
                     .any(|ws| super::path_matches_read_deny_entry(resolved_path, ws, false));
@@ -483,8 +497,166 @@ pub(super) fn validate_bash_command_shape(cmd: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::secret_rules::{fs_op_count, reset_fs_op_count};
+    use super::super::{NetworkPosture, SandboxSpec};
     use super::*;
     use crate::tools::SandboxBackendKind;
+
+    fn read_deny_sandbox(
+        host_root: &Path,
+        read_denylist: Vec<PathBuf>,
+        staged_workspace_roots: Vec<PathBuf>,
+    ) -> Sandbox {
+        let spec = SandboxSpec {
+            host_mounts: Vec::new(),
+            readable_roots: vec![host_root.to_path_buf()],
+            writable_roots: vec![host_root.to_path_buf()],
+            read_denylist,
+            network: NetworkPosture::Deny,
+        };
+        Sandbox::from_spec_with_backend(spec, SandboxBackendKind::Seatbelt)
+            .with_staged_workspace_roots(staged_workspace_roots)
+    }
+
+    #[test]
+    fn read_deny_check_preserves_symlink_missing_and_staged_exemption() {
+        let host = tempfile::TempDir::new().unwrap();
+        let deny_base = tempfile::TempDir::new().unwrap();
+        let workspace = deny_base.path().join("ws");
+        let candidate = workspace.join("file.txt");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(&candidate, "x").unwrap();
+        let denied = deny_base.path().join("other").join("secret.txt");
+        std::fs::create_dir_all(denied.parent().unwrap()).unwrap();
+        std::fs::write(&denied, "x").unwrap();
+
+        let sandbox = read_deny_sandbox(
+            host.path(),
+            vec![deny_base.path().to_path_buf(), workspace.clone()],
+            vec![workspace],
+        );
+
+        // Staged workspace under a deny ancestor stays exempt.
+        sandbox
+            .ensure_path_not_read_denied(&candidate, "test")
+            .expect("staged workspace candidate should be exempt");
+
+        // Sibling under the deny ancestor is still blocked.
+        assert!(
+            sandbox
+                .ensure_path_not_read_denied(&denied, "test")
+                .is_err()
+        );
+
+        // Missing trailing suffix under the deny ancestor is still blocked.
+        let missing = deny_base.path().join("other").join("missing.txt");
+        assert!(
+            sandbox
+                .ensure_path_not_read_denied(&missing, "test")
+                .is_err()
+        );
+
+        // A symlink resolving into the deny ancestor is blocked.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_to_denied = host.path().join("link_to_denied");
+            symlink(&denied, &link_to_denied).unwrap();
+            assert!(
+                sandbox
+                    .ensure_path_not_read_denied(&link_to_denied, "test")
+                    .is_err()
+            );
+
+            // A symlink resolving into the staged workspace stays exempt.
+            let link_to_workspace = host.path().join("link_to_workspace");
+            symlink(&candidate, &link_to_workspace).unwrap();
+            sandbox
+                .ensure_path_not_read_denied(&link_to_workspace, "test")
+                .expect("symlink into staged workspace should be exempt");
+        }
+
+        // Path outside every deny entry is allowed.
+        let allowed = host.path().join("allowed.txt");
+        sandbox
+            .ensure_path_not_read_denied(&allowed, "test")
+            .expect("path outside denylist should be allowed");
+    }
+
+    #[test]
+    fn read_deny_check_reuses_common_ancestor_work_for_unrelated_denies() {
+        let host = tempfile::TempDir::new().unwrap();
+        let deny_base = tempfile::TempDir::new().unwrap();
+        let allowed_dir = deny_base.path().join("allowed");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        let candidate = allowed_dir.join("file.txt");
+        std::fs::write(&candidate, "x").unwrap();
+
+        let deny_entries: Vec<PathBuf> = (0..32)
+            .map(|i| deny_base.path().join(format!("deny{i}")))
+            .collect();
+
+        // Baseline: one deny entry.
+        let one = read_deny_sandbox(host.path(), vec![deny_entries[0].clone()], Vec::new());
+        reset_fs_op_count();
+        one.ensure_path_not_read_denied(&candidate, "test")
+            .expect("ordinary file outside denylist should be allowed");
+        let baseline = fs_op_count();
+
+        // Many unrelated deny entries sharing the common ancestor `deny_base`.
+        let many = read_deny_sandbox(host.path(), deny_entries.clone(), Vec::new());
+        reset_fs_op_count();
+        many.ensure_path_not_read_denied(&candidate, "test")
+            .expect("ordinary file outside denylist should be allowed");
+        let many_ops = fs_op_count();
+
+        // Each additional deny entry only resolves its own tail (metadata +
+        // failed canonicalize), not the shared ancestor chain again.
+        assert!(
+            many_ops <= baseline + 3 * (deny_entries.len() - 1),
+            "expected shared-ancestor work: baseline={baseline}, many={many_ops}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_deny_check_observes_live_symlink_retarget_between_checks() {
+        use std::os::unix::fs::symlink;
+
+        let host = tempfile::TempDir::new().unwrap();
+        let base = tempfile::TempDir::new().unwrap();
+        let allowed_dir = base.path().join("allowed");
+        let denied_dir = base.path().join("denied");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        std::fs::create_dir_all(&denied_dir).unwrap();
+        let candidate = denied_dir.join("file.txt");
+        std::fs::write(&candidate, "x").unwrap();
+
+        // The deny entry itself is a symlink whose target changes between
+        // checks; a per-check cache must not leak the old target forward.
+        let deny_link = base.path().join("deny_link");
+        symlink(&allowed_dir, &deny_link).unwrap();
+        let sandbox = read_deny_sandbox(host.path(), vec![deny_link.clone()], Vec::new());
+
+        sandbox
+            .ensure_path_not_read_denied(&candidate, "test")
+            .expect("deny link pointing elsewhere should allow candidate");
+
+        std::fs::remove_file(&deny_link).unwrap();
+        symlink(&denied_dir, &deny_link).unwrap();
+        assert!(
+            sandbox
+                .ensure_path_not_read_denied(&candidate, "test")
+                .is_err(),
+            "retargeted deny link into candidate ancestor must block"
+        );
+
+        std::fs::remove_file(&deny_link).unwrap();
+        symlink(&allowed_dir, &deny_link).unwrap();
+        sandbox
+            .ensure_path_not_read_denied(&candidate, "test")
+            .expect("deny link retargeted away should allow candidate again");
+    }
 
     #[test]
     fn home_path_rejection_keeps_prefix_and_adds_actionable_guidance() {

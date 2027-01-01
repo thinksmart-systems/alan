@@ -58,6 +58,31 @@ impl Desktop {
 pub(super) fn install(store: Store) {
     let d = store.desktop;
     effect(move || {
+        let Some((a, observed)) = d.root_review.get() else {
+            return;
+        };
+        let same_root = store.with_focused(|i| {
+            i.key() == a.key
+                && i.link == crate::state::Link::Live
+                && i.agent_path() == i.snap.root_agent
+        }) == Some(true);
+        if !same_root
+            || store.stage_obscured()
+            || store.yield_inspect_open.get()
+            || store.stage_tab.get() != crate::state::StageTab::Conversation
+        {
+            d.root_review.set(None);
+        } else if !crate::activity::fresh(Some(observed))
+            || (store.root_review_observed(&a, observed) && !store.inline_attention().contains(&a))
+        {
+            d.root_review.set(None);
+            store.toast.set(Some((
+                "Check the current request in Monitor.".into(),
+                false,
+            )));
+        }
+    });
+    effect(move || {
         // The shelf and Monitor share a draft. A replacement at the same request
         // path must retire the old draft and require a new review.
         let inspecting = store.yield_inspect_open.get();
@@ -93,6 +118,91 @@ pub(super) fn install(store: Store) {
 }
 
 impl Store {
+    // The focused Agent and the Host roster arrive independently. An older
+    // roster cannot confirm or withdraw a question seen in the focused Agent.
+    fn root_review_observed(
+        &self,
+        a: &crate::state::Attention,
+        observed: std::time::Instant,
+    ) -> bool {
+        self.with_focused(|i| {
+            i.key() == a.key
+                && i.focused_root()
+                && (if i.snap.agent == a.agent {
+                    i.snap.observed
+                } else {
+                    i.snap.peers_observed
+                }) >= Some(observed)
+        }) == Some(true)
+    }
+
+    // A click on an already observed question leaves the existing control
+    // mounted. Show progress only when actually waiting on the Host.
+    pub(crate) fn checking_root_review(&self) -> bool {
+        self.desktop.root_review.with(|pending| {
+            pending
+                .as_ref()
+                .is_some_and(|(a, at)| !self.root_review_observed(a, *at))
+        })
+    }
+
+    /// Only the active composer can consume this one-shot navigation.
+    pub(crate) fn take_root_review(&self) -> bool {
+        let Some((a, observed)) = self.desktop.root_review.get() else {
+            return false;
+        };
+        if !crate::activity::fresh(Some(observed))
+            || !self.root_review_observed(&a, observed)
+            || !self.inline_attention().contains(&a)
+        {
+            return false;
+        }
+        self.select_yield(&a);
+        self.desktop.root_review.set(None);
+        true
+    }
+
+    /// Carry a reviewed request across a focus switch, never a queue position.
+    pub(super) fn review_from_monitor(&self, a: &crate::state::Attention) {
+        if !self.attention().contains(a) {
+            return;
+        }
+        let root = self.instances.with_untracked(|list| {
+            let i = list.iter().find(|i| i.key() == a.key)?;
+            let s = &i.snap;
+            if !s.root_known
+                || !crate::activity::fresh(s.observed)
+                || !s
+                    .processes
+                    .iter()
+                    .any(|p| p.agent_path == s.root_agent && p.status == "running")
+            {
+                return None;
+            }
+            if a.agent != s.root_agent {
+                a.request.review.as_deref().filter(|r| !r.is_empty())?;
+                self.peer_label(i, &a.agent)?;
+            }
+            let observed = if s.agent == a.agent {
+                s.observed
+            } else {
+                s.peers_observed
+            };
+            Some((s.root_agent.clone(), observed?))
+        });
+        let Some((root, observed)) = root else {
+            self.review_yield(a);
+            return;
+        };
+        batch(|| {
+            self.visit_monitored_agent(&a.key, &root);
+            if let Some(id) = self.desktop.active_id() {
+                self.activate_tab(id, crate::state::StageTab::Conversation);
+            }
+            self.desktop.root_review.set(Some((a.clone(), observed)));
+        });
+    }
+
     fn return_point(&self) -> ReturnTo {
         let d = self.desktop;
         let scope = ScopeMatcher::for_store_untracked(*self);

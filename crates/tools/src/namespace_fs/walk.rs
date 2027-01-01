@@ -1,8 +1,10 @@
 //! Recursive `aP` namespace directory walking and scoped `.gitignore` loading.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 
-use alan_agent_engine::tools::alan_ap::{ErrorCode, FileKind};
+use alan_agent_engine::tools::alan_ap::{ErrorCode, Fid, FileKind, Stat};
 use anyhow::{Result, anyhow};
 
 use crate::exploration_gitignore::GitignoreMatcher;
@@ -13,6 +15,50 @@ use super::{
 };
 #[cfg(feature = "codemode")]
 use super::{NamespaceReadBudgetExceeded, NamespaceReadSliceError};
+
+/// Control returned by a streaming namespace walk visitor.
+pub(crate) enum WalkControl {
+    Continue,
+    Stop,
+}
+
+/// Boxed future returned by a streaming namespace walk visitor.
+pub(crate) type WalkFuture<'a> = Pin<Box<dyn Future<Output = Result<WalkControl>> + Send + 'a>>;
+
+/// One regular file yielded by a streaming namespace walk.
+pub(crate) struct NamespaceWalkEntry {
+    pub path: String,
+    pub stat: Stat,
+    fid: Option<Fid>,
+}
+
+impl NamespaceWalkEntry {
+    /// Take ownership of the open fid so the visitor can read and clunk it.
+    pub(crate) fn take_fid(&mut self) -> Option<Fid> {
+        self.fid.take()
+    }
+}
+
+/// Visitor invoked for each regular file during a streaming namespace walk.
+pub(crate) trait NamespaceWalkVisitor: Send {
+    fn visit<'a>(&'a mut self, entry: &'a mut NamespaceWalkEntry) -> WalkFuture<'a>;
+}
+
+struct CollectWalkFiles {
+    files: Vec<NamespaceWalkFile>,
+}
+
+impl NamespaceWalkVisitor for CollectWalkFiles {
+    fn visit<'a>(&'a mut self, entry: &'a mut NamespaceWalkEntry) -> WalkFuture<'a> {
+        Box::pin(async move {
+            self.files.push(NamespaceWalkFile {
+                path: std::mem::take(&mut entry.path),
+                size: entry.stat.length,
+            });
+            Ok(WalkControl::Continue)
+        })
+    }
+}
 
 impl NamespaceFs {
     /// Recursively collect regular files (`FileKind::File`) under directory `root`,
@@ -53,10 +99,69 @@ impl NamespaceFs {
         max_entries: usize,
         max_dir_entries: usize,
     ) -> Result<(Vec<NamespaceWalkFile>, bool)> {
+        let mut collector = CollectWalkFiles { files: Vec::new() };
+        let truncated = self
+            .walk_files_visit_with_dir_limit(
+                root,
+                include_hidden,
+                respect_gitignore,
+                skip_prefixes,
+                max_depth,
+                max_entries,
+                max_dir_entries,
+                &mut collector,
+            )
+            .await?;
+        Ok((collector.files, truncated))
+    }
+
+    /// Stream regular files under `root` to `visitor` in the same order as `walk_files`.
+    /// Returns `true` when traversal was truncated by a cap or the visitor stopped early.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Streaming walk mirrors the existing traversal caps and visitor"
+    )]
+    pub(crate) async fn walk_files_visit(
+        &self,
+        root: &str,
+        include_hidden: bool,
+        respect_gitignore: bool,
+        skip_prefixes: &[&str],
+        max_depth: usize,
+        max_entries: usize,
+        visitor: &mut dyn NamespaceWalkVisitor,
+    ) -> Result<bool> {
+        self.walk_files_visit_with_dir_limit(
+            root,
+            include_hidden,
+            respect_gitignore,
+            skip_prefixes,
+            max_depth,
+            max_entries,
+            MAX_NAMESPACE_DIR_ENTRIES,
+            visitor,
+        )
+        .await
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Internal walk helper threads explicit traversal caps cleanly for unit tests"
+    )]
+    async fn walk_files_visit_with_dir_limit(
+        &self,
+        root: &str,
+        include_hidden: bool,
+        respect_gitignore: bool,
+        skip_prefixes: &[&str],
+        max_depth: usize,
+        max_entries: usize,
+        max_dir_entries: usize,
+        visitor: &mut dyn NamespaceWalkVisitor,
+    ) -> Result<bool> {
         let root_ignore = self
             .build_gitignore_matcher(root, respect_gitignore)
             .await?;
-        let mut files = Vec::new();
         let mut truncated = false;
         let mut visited = 0usize;
         let mut stack = vec![(root.to_string(), 0usize, root_ignore)];
@@ -108,20 +213,34 @@ impl NamespaceFs {
                 }
                 visited += 1;
 
-                let stat = match self.stat_raw(&child_path).await {
-                    Ok(stat) => {
-                        self.observe_read(&child_path);
-                        stat
-                    }
+                let (fid, _) = match self.walk_to(&child_path).await {
+                    Ok(res) => res,
                     Err(ErrorCode::NotFound | ErrorCode::NoAccess | ErrorCode::Unsupported) => {
                         continue;
                     }
                     Err(_) if dir_path != root => continue,
                     Err(err) => return Err(anyhow!("Failed to stat '{child_path}': {err}")),
                 };
+                let stat = match self.stat_fid(fid).await {
+                    Ok(stat) => stat,
+                    Err(err) => {
+                        self.clunk_quietly(fid).await;
+                        match err {
+                            ErrorCode::NotFound | ErrorCode::NoAccess | ErrorCode::Unsupported => {
+                                continue;
+                            }
+                            _ if dir_path != root => continue,
+                            _ => {
+                                return Err(anyhow!("Failed to stat '{child_path}': {err}"));
+                            }
+                        }
+                    }
+                };
+                self.observe_read(&child_path);
 
                 match stat.qid.kind {
                     FileKind::Dir => {
+                        self.clunk_quietly(fid).await;
                         if !include_hidden && name.starts_with('.') {
                             continue;
                         }
@@ -136,15 +255,33 @@ impl NamespaceFs {
                     }
                     FileKind::File => {
                         if dir_ignore.is_ignored(Path::new(&child_path), false) {
+                            self.clunk_quietly(fid).await;
                             continue;
                         }
-                        files.push(NamespaceWalkFile {
+                        let mut entry = NamespaceWalkEntry {
                             path: child_path,
-                            size: stat.length,
-                        });
+                            stat,
+                            fid: Some(fid),
+                        };
+                        let control = match visitor.visit(&mut entry).await {
+                            Ok(control) => control,
+                            Err(err) => {
+                                if let Some(fid) = entry.fid {
+                                    self.clunk_quietly(fid).await;
+                                }
+                                return Err(err);
+                            }
+                        };
+                        if let Some(fid) = entry.fid {
+                            self.clunk_quietly(fid).await;
+                        }
+                        if matches!(control, WalkControl::Stop) {
+                            return Ok(true);
+                        }
                     }
                     FileKind::Stream | FileKind::Clone => {
                         // Never open or traverse streams or clone control files.
+                        self.clunk_quietly(fid).await;
                     }
                 }
             }
@@ -156,7 +293,7 @@ impl NamespaceFs {
             }
         }
 
-        Ok((files, truncated))
+        Ok(truncated)
     }
 
     async fn build_gitignore_matcher(
