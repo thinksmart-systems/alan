@@ -295,23 +295,42 @@ struct SpawnContext {
 enum NamespaceSource {
     Snapshot(Namespace),
     Live(LiveNamespace),
+    // A rebound spawner inherits the two mount rights, never an Arc to
+    // its ancestor's /proc server (which itself held an older snapshot).
+    Rebound {
+        base: Namespace,
+        access: [Option<Access>; 2],
+    },
 }
 
+const PROC_MOUNTS: [&str; 2] = ["/proc", "/proc/clone"];
+
 impl NamespaceSource {
-    fn snapshot(&self) -> Namespace {
-        self.snapshot_with_generation().0
+    fn describe(&self) -> Vec<(String, Access)> {
+        let mut mounts = self.snapshot_with_generation().0.describe();
+        if let Self::Rebound { access, .. } = self {
+            for (path, rights) in PROC_MOUNTS.into_iter().zip(*access) {
+                if let Some(rights) = rights {
+                    mounts.push((path.to_owned(), rights));
+                }
+            }
+        }
+        mounts
     }
 
     fn snapshot_with_generation(&self) -> (Namespace, u32) {
         match self {
-            Self::Snapshot(namespace) => (namespace.clone(), 0),
+            Self::Snapshot(namespace)
+            | Self::Rebound {
+                base: namespace, ..
+            } => (namespace.clone(), 0),
             Self::Live(namespace) => namespace.snapshot_with_generation(),
         }
     }
 
     fn generation(&self) -> u32 {
         match self {
-            Self::Snapshot(_) => 0,
+            Self::Snapshot(_) | Self::Rebound { .. } => 0,
             Self::Live(namespace) => namespace.generation(),
         }
     }
@@ -560,36 +579,48 @@ impl ProcFs {
             .spawn_context
             .namespace
             .child_with_path_substitution(CHILD_PID_PLACEHOLDER, &pid.as_u64().to_string());
-        self.rebind_proc_spawners(&mut child_namespace, pid);
+        if let NamespaceSource::Rebound { access, .. } = &self.spawn_context.namespace {
+            self.mount_proc_views(&mut child_namespace, pid, *access);
+        } else {
+            self.rebind_proc_spawners(&mut child_namespace, pid);
+        }
         (child_namespace, generation)
     }
 
     fn rebind_proc_spawners(&self, namespace: &mut Namespace, pid: Pid) {
-        if let Some(proc_access) = mount_access_at(namespace, "/proc") {
-            let child_proc = self.for_spawner(
-                Some(pid),
-                namespace.clone(),
-                self.spawn_context.credentials.clone(),
-            );
-            namespace.unmount("/proc");
-            namespace.mount(
-                "/proc",
-                InProcessTransport::new(Arc::new(child_proc)),
-                proc_access,
-            );
+        let access = PROC_MOUNTS.map(|path| mount_access_at(namespace, path));
+        for path in PROC_MOUNTS {
+            namespace.unmount(path);
         }
-        if let Some(clone_access) = mount_access_at(namespace, "/proc/clone") {
-            let child_clone = self.clone_file_for_spawner(
-                Some(pid),
-                namespace.clone(),
-                self.spawn_context.credentials.clone(),
-            );
-            namespace.unmount("/proc/clone");
-            namespace.mount(
-                "/proc/clone",
-                InProcessTransport::new(Arc::new(child_clone)),
-                clone_access,
-            );
+        self.mount_proc_views(namespace, pid, access);
+    }
+
+    fn mount_proc_views(&self, namespace: &mut Namespace, pid: Pid, access: [Option<Access>; 2]) {
+        if access == [None, None] {
+            return;
+        }
+        let source = NamespaceSource::Rebound {
+            base: namespace.clone(),
+            access,
+        };
+        for (path, rights) in PROC_MOUNTS.into_iter().zip(access) {
+            let Some(rights) = rights else { continue };
+            let view = Self {
+                view_id: next_view_id(),
+                state: self.state.clone(),
+                root_node: if path == "/proc" {
+                    Node::Root
+                } else {
+                    Node::Clone
+                },
+                spawn_context: SpawnContext {
+                    parent: Some(pid),
+                    namespace: source.clone(),
+                    credentials: self.spawn_context.credentials.clone(),
+                },
+                runner: self.runner.clone(),
+            };
+            namespace.mount(path, InProcessTransport::new(Arc::new(view)), rights);
         }
     }
 }

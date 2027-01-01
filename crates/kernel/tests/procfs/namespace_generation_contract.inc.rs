@@ -178,3 +178,25 @@ async fn clone_rejects_a_stale_live_namespace_generation_and_accepts_a_fresh_ret
             .any(|line| line == "/mnt/project rw")
     );
 }
+
+#[tokio::test]
+async fn rebound_spawners_retain_rights_without_retaining_ancestor_servers() {
+    let fs = proc();
+    let ancestor = Arc::new(alan_ap::reference::MemFs::new());
+    let weak = Arc::downgrade(&ancestor);
+    let mut namespace = Namespace::new();
+    namespace.mount("/proc", InProcessTransport::new(ancestor.clone()), Access::ReadOnly);
+    namespace.mount("/proc/clone", InProcessTransport::new(ancestor), Access::ReadWrite);
+    let spawner = fs.for_spawner(None, namespace, Credentials::system());
+    let pid = spawn_with_mounts(&spawner, Fid::fresh(), serde_json::json!([
+        {"path":"/proc","access":"ro"},
+        {"path":"/proc/clone","access":"rw"}
+    ])).await;
+    drop(spawner);
+    assert!(weak.upgrade().is_none());
+    assert_eq!(
+        read_at(&fs, &[&pid, "namespace"], Fid::fresh()).await.unwrap(),
+        b"/proc ro\n/proc/clone rw"
+    );
+    fs.record_exit(Pid::new(pid.parse().unwrap()), 0).await;
+}

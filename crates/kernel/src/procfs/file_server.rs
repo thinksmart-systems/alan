@@ -162,23 +162,13 @@ impl State {
             }
             Node::NamespaceInfo(pid) => {
                 let p = self.table.get(*pid).ok_or(ErrorCode::NotFound)?;
-                self.live_namespaces
+                let mounts = self.live_namespaces
                     .get(pid)
                     .map(LiveNamespace::describe)
-                    .unwrap_or_else(|| p.namespace.describe())
-                    .iter()
-                    .map(|(path, access)| {
-                        let rights = match access {
-                            crate::Access::ReadOnly => "ro",
-                            crate::Access::ReadWrite => "rw",
-                        };
-                        format!("{path} {rights}")
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-                    .into_bytes()
+                    .unwrap_or_else(|| p.namespace.describe());
+                namespace_bytes(&mounts)
             }
-            Node::SelfNamespace => namespace_bytes(&namespace_source.snapshot()),
+            Node::SelfNamespace => namespace_bytes(&namespace_source.describe()),
             Node::Descriptors(pid) => {
                 let process = self.table.get(*pid).ok_or(ErrorCode::NotFound)?;
                 serde_json::to_vec(&process.exec.descriptors).map_err(|_| ErrorCode::Io)?
@@ -650,9 +640,8 @@ fn tagged_identity(tag: u64, id: u64) -> u64 {
     (tag << 48) | id
 }
 
-fn namespace_bytes(namespace: &crate::Namespace) -> Vec<u8> {
-    namespace
-        .describe()
+fn namespace_bytes(mounts: &[(String, crate::Access)]) -> Vec<u8> {
+    mounts
         .iter()
         .map(|(path, access)| {
             let rights = match access {
