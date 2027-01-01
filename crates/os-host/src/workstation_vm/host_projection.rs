@@ -289,8 +289,7 @@ fn spawn_host_listen_bridge(
                     let mount_fs = Arc::new(MountFs::from_live_namespace(serve_ns.clone()));
                     active.spawn(async move {
                         let (read, write) = stream.into_split();
-                        let _ = export_file_server(mount_fs.clone(), BufReader::new(read), write).await;
-                        mount_fs.clunk_all().await;
+                        let _ = export_file_server(mount_fs, BufReader::new(read), write).await;
                     });
                 }
                 _ = active.join_next(), if !active.is_empty() => {}
@@ -343,16 +342,12 @@ fn spawn_host_connect_bridge(
                 continue;
             }
             let mount_fs = Arc::new(MountFs::from_live_namespace(serve_ns.clone()));
-            tokio::select! {
-                changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
-                        mount_fs.clunk_all().await;
-                        break;
-                    }
-                }
-                _ = export_file_server(mount_fs.clone(), reader, write) => {
-                    mount_fs.clunk_all().await;
-                }
+            let _ = alan_ap::export_file_server_until(mount_fs, reader, write, async {
+                let _ = shutdown_rx.changed().await;
+            })
+            .await;
+            if *shutdown_rx.borrow() || shutdown_rx.has_changed().is_err() {
+                break;
             }
         }
     })

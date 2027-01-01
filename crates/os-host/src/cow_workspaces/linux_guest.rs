@@ -170,7 +170,7 @@ impl CowWorkspaceIsolationAdapter {
             }
             .await;
             if let Some((tree, _)) = guest {
-                tree.clunk_all().await;
+                tree.discard_all().await;
             }
             drop(input);
             let _ = tx.send(result);

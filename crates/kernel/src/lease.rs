@@ -30,7 +30,7 @@ pub(crate) struct ExclusiveLeaseTable {
 /// RAII lease handle held by an open `MountFs` fid (or in-flight `open` call).
 ///
 /// Dropping the guard deterministically releases the lease on `clunk`, `remove`,
-/// `clunk_all`, failed/cancelled `open`, or `MountFs` drop.
+/// `discard_all`, failed/cancelled `open`, or `MountFs` drop.
 pub(crate) struct LeaseGuard {
     table: Arc<ExclusiveLeaseTable>,
     path: String,

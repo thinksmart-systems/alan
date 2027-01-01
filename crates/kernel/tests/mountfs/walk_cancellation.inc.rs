@@ -31,6 +31,9 @@ impl FileServer for BoundWalkFs {
         self.inner.stat(fid).await
     }
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.inner.fids.lock().await.remove(&fid).map(|_| ()).ok_or(ErrorCode::NotFound)
+    }
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
         let first = self.clunk_calls.fetch_add(1, Ordering::SeqCst) == 0;
         if self.race_clunk && first {
             // Force pending-Walk cleanup to beat the explicit client clunk.
@@ -179,12 +182,12 @@ async fn imported_client_clunk_cancels_pending_walk_without_resurrection() {
             // server task. The explicit fid clunk must cancel that acquisition.
             imported.clunk(Fid::new(100)).await?;
             tokio::task::yield_now().await;
-            let removed = fs.stat(Fid::new(100)).await == Err(ErrorCode::NotFound);
+            let removed = imported.stat(Fid::new(100)).await == Err(ErrorCode::NotFound);
             imported.walk(Fid::ROOT, Fid::new(100), &names).await?;
             imported.open(Fid::new(100), OpenMode::Read).await?;
             let bytes = imported.read(Fid::new(100), 0, 100).await?;
             tokio::task::yield_now().await;
-            let still_live = fs.stat(Fid::new(100)).await.is_ok();
+            let still_live = imported.stat(Fid::new(100)).await.is_ok();
             imported.clunk(Fid::new(100)).await?;
             Ok::<_, ErrorCode>((bound, cancelled, removed, bytes, still_live))
         })

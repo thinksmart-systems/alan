@@ -412,7 +412,7 @@ impl CowWorkspaceIsolationAdapter {
                     error = broker => error,
                 };
                 if let Some((root, _)) = &guest {
-                    root.clunk_all().await;
+                    root.discard_all().await;
                 }
                 let deleted = apple().args(["delete", "--force", &name]).output().await?;
                 if !deleted.status.success() {

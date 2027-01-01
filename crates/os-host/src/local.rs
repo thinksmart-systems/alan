@@ -816,9 +816,8 @@ where
     R: tokio::io::AsyncRead + Send + Unpin + 'static,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let result = export_file_server(namespace.clone(), BufReader::new(read), write).await;
+    let result = export_file_server(namespace, BufReader::new(read), write).await;
     drop(connection); // EOF cleanup must not commit buffered automation writes.
-    namespace.clunk_all().await;
     if let Some((local_entry, entry_id)) = entry {
         let _ = local_entry.drain_entry(&entry_id).await;
     }

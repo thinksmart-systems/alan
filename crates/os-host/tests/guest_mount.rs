@@ -157,7 +157,7 @@ RS
         fs::read(tmp.path().join("mnt/rw/note"))?,
         b"modified+zfinal"
     );
-    root.clunk_all().await;
+    root.discard_all().await;
     assert_eq!(fs::read(tmp.path().join("mnt/ro/note"))?, b"original");
     Ok(())
 }

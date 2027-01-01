@@ -12,7 +12,7 @@
 //!    child writes.
 //! 3. Interposition-proof `OpenMode::WriteExclusive` leases across
 //!    `machine/tape`, `io/output`, and `machine/ui/events`, with deterministic
-//!    lease release on `clunk`, wire transport drop (`clunk_all`), and
+//!    lease release on `clunk`, wire transport drop, and
 //!    in-process `MountFs`/transport drop.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, reason = "test fixtures fail fast"))]
@@ -829,7 +829,7 @@ async fn e2e_interposer_cannot_bypass_exclusive_leases_and_releases_on_clunk_and
             .expect("lease must be available immediately after clunk");
         clunk_fid(&direct_engine, after_clunk_fid).await.unwrap();
 
-        // 4. Wire transport drop triggers `clunk_all` and releases both kernel and
+        // 4. Wire transport drop discards connection-owned fids and releases both kernel and
         //    real AgentRootFs/AgentFs backing leases deterministically.
         live.replace_mount(
             "/agent",
@@ -849,7 +849,6 @@ async fn e2e_interposer_cannot_bypass_exclusive_leases_and_releases_on_clunk_and
                 server_write,
             )
             .await;
-            server_fs.clunk_all().await;
         });
 
         let wire_client =
@@ -881,7 +880,7 @@ async fn e2e_interposer_cannot_bypass_exclusive_leases_and_releases_on_clunk_and
         clunk_fid(&wire_contender, blocked_fid).await.unwrap();
         assert_eq!(wire_interposer.open_calls(), 0);
 
-        // Drop wire client WITHOUT clunking `wire_fid`; server disconnects and runs `clunk_all`.
+        // Drop wire client WITHOUT clunking `wire_fid`; server discards the abandoned fid.
         drop(wire_client);
         server_task.await.unwrap();
 
@@ -895,7 +894,7 @@ async fn e2e_interposer_cannot_bypass_exclusive_leases_and_releases_on_clunk_and
         clunk_fid(&direct_engine, post_wire_fid).await.unwrap();
 
         // 5. In-process `MountFs`/transport drop synchronously releases the kernel lease
-        //    even without an explicit `clunk` or `clunk_all`.
+        //    even without an explicit `clunk` or `discard_all`.
         let holder_transport =
             InProcessTransport::new(Arc::new(MountFs::from_live_namespace(live.clone())));
         let holder_fid = walk_path(&holder_transport, &concrete_path).await.unwrap();

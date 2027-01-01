@@ -25,7 +25,7 @@ async fn cleanup(state: Arc<Mutex<State>>, outer_fid: Fid, resolved: Resolved, f
         state.fids.remove(&outer_fid);
     }
     drop(state);
-    let _ = resolved.call(Request::Clunk { fid }).await;
+    let _ = resolved.call(Request::Discard { fid }).await;
     owned
 }
 
@@ -65,9 +65,11 @@ impl PendingWalk {
 
     pub(super) async fn close_backing(&self) {
         if let Some(fid) = self.fid {
-            let _ =
-                tokio::time::timeout(CLEANUP_TIMEOUT, self.resolved.call(Request::Clunk { fid }))
-                    .await;
+            let _ = tokio::time::timeout(
+                CLEANUP_TIMEOUT,
+                self.resolved.call(Request::Discard { fid }),
+            )
+            .await;
         }
     }
 

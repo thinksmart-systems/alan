@@ -4,7 +4,7 @@
 //! deterministic fault injection (`FaultyMemFs`) to interleave:
 //! - `MountFs` walks, concurrent walk cancellations (`clunk` during pending walk),
 //!   opens (`Read` / `Write` / `ReadWrite` / `WriteExclusive`), reads, writes,
-//!   clunks, and `clunk_all`
+//!   clunks, and `discard_all`
 //! - `ExclusiveLeaseTable` / `LeaseGuard` single-writer exclusivity and RAII release
 //! - `ProcessTable` staged `clone_begin` / `commit` / `discard`, `exit`, `cancel`,
 //!   multi-level `link_parent` cascades, and parent-exited-before-commit races
@@ -500,7 +500,7 @@ impl DstWorld {
                 );
             }
             SimOp::ClunkAll => {
-                self.mountfs.clunk_all().await;
+                self.mountfs.discard_all().await;
                 self.active_fids.clear();
                 // Rebuild a fresh MountFs over the same LiveNamespace so subsequent
                 // steps continue exercising walks and verify all leases were released.
@@ -514,16 +514,16 @@ impl DstWorld {
                             .walk(Fid::ROOT, probe, &["data".to_string(), file.to_string()])
                             .await
                             .is_ok(),
-                        "{ctx}: post-clunk_all probe walk failed"
+                        "{ctx}: post-discard_all probe walk failed"
                     );
                     let open_res = self.mountfs.open(probe, OpenMode::WriteExclusive).await;
                     assert!(
                         open_res.is_ok(),
-                        "{ctx}: lease leaked for {file} after clunk_all: {open_res:?}"
+                        "{ctx}: lease leaked for {file} after discard_all: {open_res:?}"
                     );
                     assert!(
                         self.mountfs.clunk(probe).await.is_ok(),
-                        "{ctx}: post-clunk_all probe clunk failed"
+                        "{ctx}: post-discard_all probe clunk failed"
                     );
                 }
             }

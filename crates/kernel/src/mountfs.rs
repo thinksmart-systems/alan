@@ -70,7 +70,7 @@ struct Entry {
     /// `Some` when the path is at/below a mount; `None` for a synthetic directory.
     backing: Option<Backing>,
     /// Active kernel write lease held by this open fid; released on `clunk`,
-    /// `remove`, `clunk_all`, or `MountFs` drop.
+    /// `remove`, `discard_all`, or `MountFs` drop.
     lease: Option<LeaseGuard>,
     /// Temporarily reserves a caller-visible fid while a backing create is in
     /// flight. Normal operations cannot use it until the backing tree succeeds and
@@ -276,12 +276,8 @@ impl MountFs {
         self.ns.clone()
     }
 
-    /// Release every backing fid owned by this namespace view.
-    ///
-    /// Local wire connections call this when they disconnect so connection
-    /// lifetime and fid lifetime remain identical even though the mounted file
-    /// servers outlive the connection.
-    pub async fn clunk_all(&self) {
+    /// Tear down this entire view without committing staged documents.
+    pub async fn discard_all(&self) {
         let backings = {
             let mut state = self.state.lock().await;
             std::mem::take(&mut state.fids)
@@ -294,7 +290,7 @@ impl MountFs {
                 .collect::<Vec<_>>()
         };
         for (resolved, fid, _lease) in backings {
-            let _ = resolved.call(Request::Clunk { fid }).await;
+            let _ = resolved.call(Request::Discard { fid }).await;
         }
     }
 
@@ -332,7 +328,7 @@ impl MountFs {
 
     /// Merge a directory listing across every union contributor at `path` plus the
     /// synthetic mount-point children, deduplicated by name. Each contributor is
-    /// read through its own fresh backing fid (walk → open → read → clunk); a
+    /// read through its own fresh backing fid (walk → open → read → discard); a
     /// contributor that does not resolve the path is skipped. Runs without the
     /// state lock held (it only reads the immutable namespace).
     async fn merged_dir_listing(&self, path: &[String]) -> Result<Vec<u8>, ErrorCode> {
@@ -360,9 +356,9 @@ impl MountFs {
                 Err(e) => return Err(e),
                 Ok(_) => return Err(ErrorCode::Io),
             }
-            // Read this contributor's listing, clunking on every path.
+            // Read this contributor's listing, discarding on every path.
             let listing = read_contributor_listing(&cand, backing_fid).await;
-            let _ = cand.call(Request::Clunk { fid: backing_fid }).await;
+            let _ = cand.call(Request::Discard { fid: backing_fid }).await;
             let bytes = match listing {
                 Ok(bytes) => bytes,
                 Err(ErrorCode::NotFound) => continue,
@@ -825,7 +821,7 @@ impl FileServer for MountFs {
         };
         if !inserted {
             let _ = resolved
-                .call(Request::Clunk {
+                .call(Request::Discard {
                     fid: backing_newfid,
                 })
                 .await;
@@ -863,14 +859,21 @@ impl FileServer for MountFs {
     }
 
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.release(fid, true).await
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.release(fid, false).await
+    }
+}
+
+impl MountFs {
+    async fn release(&self, fid: Fid, commit: bool) -> Result<(), ErrorCode> {
         if fid == Fid::ROOT {
             // The root is the pre-bound namespace anchor: never released.
             return Ok(());
         }
-        // Drop the entry under the lock, then forward the backing clunk without the
-        // lock held (a commit-on-clunk commit must not serialize the namespace).
-        // Keep `_lease` alive across the backing clunk so another caller cannot
-        // observe a released kernel lease before the backing server finishes clunking.
+        // Transfer ownership under the lock, then release without holding it.
         let (backing, _lease, pending_walk) = {
             let mut state = self.state.lock().await;
             let Some(entry) = state.fids.get(&fid) else {
@@ -891,11 +894,18 @@ impl FileServer for MountFs {
             (entry.backing, entry.lease, pending_walk)
         };
         if let Some(b) = backing {
-            // The MountFs fid is already dropped (no leak even on error). Propagate
-            // the backing clunk result: on a commit-on-clunk endpoint the clunk *is*
-            // the commit, so a rejected document must surface, not be swallowed.
-            return match b.resolved.call(Request::Clunk { fid: b.backing_fid }).await {
-                Ok(Response::Clunk) => Ok(()),
+            // Never commit an unpublished reservation. Keep the lease until
+            // the owner acknowledges the selected terminal operation.
+            let commit = commit && !pending_walk;
+            let fid = b.backing_fid;
+            let request = if commit {
+                Request::Clunk { fid }
+            } else {
+                Request::Discard { fid }
+            };
+            return match b.resolved.call(request).await {
+                Ok(Response::Clunk) if commit => Ok(()),
+                Ok(Response::Discard) if !commit => Ok(()),
                 // Cancellation cleanup may have already released the unpublished
                 // walk fid. Completed/commit-on-clunk descriptors keep all errors.
                 Err(ErrorCode::NotFound) if pending_walk => Ok(()),
@@ -908,7 +918,7 @@ impl FileServer for MountFs {
 }
 
 /// Open an already-walked contributor directory fid for read and return its full
-/// listing, propagating the open/read error (the caller clunks the fid).
+/// listing, propagating the open/read error (the caller discards the fid).
 async fn read_contributor_listing(resolved: &Resolved, fid: Fid) -> Result<Vec<u8>, ErrorCode> {
     match resolved
         .call(Request::Open {

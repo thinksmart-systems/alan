@@ -619,3 +619,26 @@ async fn clunk_propagates_a_backing_commit_error() {
     fs.write(Fid::new(1), 0, b"not json").await.unwrap();
     assert_eq!(fs.clunk(Fid::new(1)).await, Err(ErrorCode::BadRequest));
 }
+
+#[tokio::test]
+async fn namespace_teardown_discards_a_valid_document_and_drops_the_lease() {
+    let tree = Arc::new(MemFs::writable());
+    tree.create(Fid::ROOT, Fid::new(7), "file", FileKind::File).await.unwrap();
+    tree.open(Fid::new(7), OpenMode::Write).await.unwrap();
+    tree.write(Fid::new(7), 0, b"before").await.unwrap();
+    tree.clunk(Fid::new(7)).await.unwrap();
+    let mut ns = Namespace::new();
+    ns.mount("/data", InProcessTransport::new(tree), Access::ReadWrite);
+    let live = LiveNamespace::new(ns);
+    let peer = MountFs::from_live_namespace(live.clone());
+    for teardown in [false, true] {
+        let fs = MountFs::from_live_namespace(live.clone());
+        let writer = Fid::new(42);
+        fs.walk(Fid::ROOT, writer, &["data".into(), "file".into()]).await.unwrap();
+        fs.open(writer, OpenMode::WriteExclusive).await.unwrap();
+        fs.write(writer, 0, b"valid prefix").await.unwrap();
+        if teardown { fs.discard_all().await; } else { fs.discard(writer).await.unwrap(); }
+        assert_eq!(fs.clunk(writer).await, Err(ErrorCode::NotFound));
+        assert_eq!(read_file(&peer, &["data", "file"], Fid::fresh()).await, b"before");
+    }
+}

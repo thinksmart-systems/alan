@@ -1,5 +1,5 @@
 // Protocol-layer `OpenMode::WriteExclusive` lease enforcement across namespace
-// interposition, `clunk`, `clunk_all`, and transport drop (ADR-0063 / Task 2.1, 2.4).
+// interposition, `clunk`, `discard_all`, and transport drop (ADR-0063 / Task 2.1, 2.4).
 
 struct ExclusiveTestStreamFs {
     stream: Stream,
@@ -120,6 +120,10 @@ impl FileServer for ExclusiveTestStreamFs {
     async fn remove(&self, fid: Fid) -> Result<(), ErrorCode> {
         self.fids.lock().await.remove(&fid);
         Ok(())
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.clunk(fid).await
     }
 
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
@@ -297,7 +301,7 @@ async fn exclusive_lease_releases_on_transport_drop_and_wire_disconnect() {
         .expect("dropping the holding transport must release the exclusive lease");
     peer.clunk(Fid::new(2)).await.unwrap();
 
-    // 2. Wire disconnect triggers `clunk_all` / server drop and releases the lease.
+    // 2. Wire disconnect discards only connection-owned fids and releases the lease.
     let exported_fs = Arc::new(MountFs::from_live_namespace(live.clone()));
     let (client_io, server_io) = tokio::io::duplex(4096);
     let (client_read, client_write) = tokio::io::split(client_io);
@@ -310,7 +314,7 @@ async fn exclusive_lease_releases_on_transport_drop_and_wire_disconnect() {
             server_write,
         )
         .await;
-        server_fs.clunk_all().await;
+
     });
 
     let imported = alan_ap::ImportedFileServer::new(
