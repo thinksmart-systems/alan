@@ -880,7 +880,6 @@ async fn local_client_attachment_projects_all_memory_domains_read_only_without_e
     let server =
         tokio::spawn(async move { host.serve_until(shutdown_req.cancelled_owned()).await });
 
-    // Local operator attachment reads every existing domain + `.revisions` read-only via `/mnt/mem`.
     let attachment = LocalAttachment::new(paths).connect().await.unwrap();
     let shell = Shell::new(attachment.root);
 
@@ -893,6 +892,7 @@ async fn local_client_attachment_projects_all_memory_domains_read_only_without_e
             "default".to_string(),
             "personal".to_string(),
             "project:demo-proj".to_string(),
+            "recall".to_string(),
         ]
     );
 
@@ -954,6 +954,7 @@ async fn local_client_attachment_projects_all_memory_domains_read_only_without_e
             "personal".to_string(),
             "project:demo-proj".to_string(),
             "project:late-proj".to_string(),
+            "recall".to_string(),
         ]
     );
     let late_project_md = String::from_utf8(
@@ -977,7 +978,6 @@ async fn local_client_attachment_projects_all_memory_domains_read_only_without_e
             .unwrap_err(),
         ErrorCode::NoAccess
     );
-    // Root Agent remains strictly confined and still cannot observe `/mnt/mem`.
     assert_eq!(
         root_shell.ls("/mnt/mem").await.unwrap_err(),
         ErrorCode::NotFound
