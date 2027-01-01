@@ -9,6 +9,10 @@ The following are scoped observations from separate branches. They do not consti
 - At `480db253c` all 97 command classification cases passed in a directly compiled test binary. A version option followed by a pnpm subcommand remains unknown. Cases include env, global options, line continuations, compound and nested commands. Tools no longer duplicates shell continuation handling or Git subcommand location. The parser locates arguments while the policy and observation owners make their own decisions. The actual network controls are in the [Host results](../align-host-file-access/evidence.md).
 - #1841 at `a64874bd2` passed eight logic cases on macOS for backend selection, unavailability, fallback and caching the kernel probes. Each command still performs its own authorization and preparation. `scripts/qualify-linux-native.sh` requires a disposable Linux runner, explicit Rust and Git fixtures, actual effects and matching doctor evidence. Linux native qualification and AlanOS boot remain unverified.
 
+### #1839 client evidence
+
+The test fixture at `b5f0da9c1` uses the bytes read through the simulated VM's root-agent Process file. Two captures matched SHA-256 `613655775df540e8ec5c9ad64fd0095d72e7aa7ea4d6a269601a43d843c73798`. The GUI session snapshot and TUI diagnostics consumed this evidence through aP. Both showed Required = sandbox, Actual = simulated, Workspace = persistent VM and Guest aP = none. Selecting a different Process removed the prior rows. This targeted check used the candidate TUI source and previously built GUI and Host libraries. It did not exercise a graphical window or a real VM.
+
 ## #1842 private workspaces
 
 At `fad38174b` 26/26 cases ran on APFS. Cases cover linked detached Git, dirty and untracked files, ignored caches, non-Git inputs, forced fallback, independent commits, journal restart, same-size changes with preserved mtime, conflicts, cancellation and cleanup. No physical cross-device fallback or Linux FICLONE test ran on macOS.

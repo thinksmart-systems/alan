@@ -1,6 +1,6 @@
 ## 1. Implement and verify each owner
 
-- [ ] 1.1 #1839 Exercise the persistent VM through aP. Check command and parent Process files, TUI, GUI, rollout replay, nonzero exit, refusal and cancellation. Verify sanitized doctor output and backend timing.
+- [x] 1.1 #1839 Exercise the persistent VM through aP. Check command and parent Process files, TUI, GUI, rollout replay, nonzero exit, refusal and cancellation. Verify sanitized doctor output and backend timing.
 - [x] 1.2 #1840 After #1828 and #1829 run offline Cargo check and test from a member under Seatbelt. Check output paths, explicit and missing sccache, pnpm stores, unavailable tools and denied network. Compare env wrappers, global options, line endings and nested commands. Document retired parsing.
 - [ ] 1.3 #1841 After #1828 and #1839 provision explicit Rust and Git fixtures in Linux CI. Exercise supported, restricted and unavailable environments. Count probes and compare doctor with actual launches and effects.
 - [x] 1.4 #1842 Test ordinary, linked, non-Git and fallback inputs offline. Check Git state, cache retention, edits preserving metadata, conflicts, cancellation, restart from the sync journal and cleanup of proven orphans.
