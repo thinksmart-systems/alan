@@ -261,6 +261,32 @@ impl Desktop {
 mod tests {
     use super::*;
     #[test]
+    fn tape_keeps_the_chat_observation_until_both_tiles_close() {
+        let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+        h.with_agent(move |_| {
+            let i = crate::agent_bridge::tests::mock_live_instance("host", "/agent/8", "/agent/8");
+            store.instances.set(vec![i]);
+            let agent = Target::Agent("host".into(), "/agent/8".into());
+            let board = store.desktop.board;
+            let mut chat = 0;
+            board.update(|b| chat = b.open(agent.clone(), false));
+            store.sync_feeds(open(store));
+            let ticket = || store.desktop.frames.with(|frames| frames[&agent].ticket);
+            let original = ticket();
+            let mut tape = 0;
+            board
+                .update(|b| tape = b.open(Target::Record("host".into(), "/agent/8".into()), false));
+            assert_eq!(open(store), vec![agent.clone()]);
+            board.update(|b| b.dismiss(chat, true));
+            store.sync_feeds(open(store));
+            assert_eq!(ticket(), original);
+            board.update(|b| b.dismiss(tape, true));
+            store.sync_feeds(open(store));
+            assert!(store.desktop.frames.with(|frames| frames.is_empty()));
+        });
+    }
+
+    #[test]
     fn monitor_title_uses_the_open_agent_frame_while_peer_evidence_advances() {
         let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
         h.with_agent(move |_| {
