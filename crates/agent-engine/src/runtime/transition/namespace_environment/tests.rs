@@ -209,16 +209,16 @@ pub(super) async fn tool_test_root(runner: Arc<dyn ProcessRunner>) -> Arc<dyn Fi
 
 struct BlockingReadFs {
     read_started: Notify,
-    clunked: Notify,
-    clunk_count: AtomicUsize,
+    discarded: Notify,
+    discard_count: AtomicUsize,
 }
 
 impl BlockingReadFs {
     fn new() -> Self {
         Self {
             read_started: Notify::new(),
-            clunked: Notify::new(),
-            clunk_count: AtomicUsize::new(0),
+            discarded: Notify::new(),
+            discard_count: AtomicUsize::new(0),
         }
     }
 
@@ -283,9 +283,12 @@ impl FileServer for BlockingReadFs {
         Err(ErrorCode::Unsupported)
     }
 
-    async fn clunk(&self, _fid: Fid) -> std::result::Result<(), ErrorCode> {
-        self.clunk_count.fetch_add(1, AtomicOrdering::SeqCst);
-        self.clunked.notify_one();
+    async fn clunk(&self, _: Fid) -> std::result::Result<(), ErrorCode> {
+        panic!("cancelled reads must discard")
+    }
+    async fn discard(&self, _fid: Fid) -> std::result::Result<(), ErrorCode> {
+        self.discard_count.fetch_add(1, AtomicOrdering::SeqCst);
+        self.discarded.notify_one();
         Ok(())
     }
 }

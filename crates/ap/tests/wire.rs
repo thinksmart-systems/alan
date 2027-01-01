@@ -221,13 +221,39 @@ fn legacy_writes_cannot_stage_bytes_across_the_release_contract_change() {
         offset: 0,
         data: vec![7],
     };
-    let mut json = serde_json::to_value(&request).unwrap();
-    assert_eq!(json["op"], "write_v2");
-    json["op"] = "write".into();
-    assert!(serde_json::from_value::<Request>(json).is_err());
-    let read = serde_json::json!({"op":"read", "fid":2, "offset":0, "count":1});
-    assert!(matches!(
-        serde_json::from_value::<Request>(read),
-        Ok(Request::Read { .. })
-    ));
+    // Frozen subset of the v1 peer's internally tagged request decoder.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    #[serde(rename_all = "snake_case", tag = "op")]
+    enum Legacy {
+        Write {
+            fid: Fid,
+            offset: u64,
+            data: Vec<u8>,
+        },
+        Read {
+            fid: Fid,
+            offset: u64,
+            count: u32,
+        },
+    }
+    let fid = Fid::new(2);
+    let legacy = Legacy::Write {
+        fid,
+        offset: 0,
+        data: vec![7],
+    };
+    assert!(serde_json::from_slice::<Request>(&serde_json::to_vec(&legacy).unwrap()).is_err());
+    for op in [request, Request::Discard { fid }] {
+        assert!(serde_json::from_slice::<Legacy>(&serde_json::to_vec(&op).unwrap()).is_err());
+    }
+    let read = Request::Read {
+        fid,
+        offset: 1,
+        count: 2,
+    };
+    let old: Legacy = serde_json::from_slice(&serde_json::to_vec(&read).unwrap()).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Request>(&serde_json::to_vec(&old).unwrap()).unwrap(),
+        read
+    );
 }

@@ -11,7 +11,7 @@ struct CauseFs {
     length: u64,
     mode: &'static str,
     reads: AtomicUsize,
-    clunks: AtomicUsize,
+    releases: AtomicUsize,
     started: Notify,
 }
 impl CauseFs {
@@ -21,7 +21,7 @@ impl CauseFs {
             length,
             mode,
             reads: AtomicUsize::new(0),
-            clunks: AtomicUsize::new(0),
+            releases: AtomicUsize::new(0),
             started: Notify::new(),
         })
     }
@@ -100,26 +100,30 @@ impl FileServer for CauseFs {
     async fn remove(&self, _: Fid) -> std::result::Result<(), ErrorCode> {
         Err(ErrorCode::Unsupported)
     }
+    async fn discard(&self, _: Fid) -> std::result::Result<(), ErrorCode> {
+        self.releases.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
     async fn clunk(&self, _: Fid) -> std::result::Result<(), ErrorCode> {
-        self.clunks.fetch_add(1, Ordering::SeqCst);
+        self.releases.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 }
-async fn assert_clunks(fs: &CauseFs, expected: usize) {
+async fn assert_releases(fs: &CauseFs, expected: usize) {
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        while fs.clunks.load(Ordering::SeqCst) < expected {
-            tokio::task::yield_now().await;
+        while fs.releases.load(Ordering::SeqCst) < expected {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     })
     .await
     .unwrap();
-    assert_eq!(fs.clunks.load(Ordering::SeqCst), expected);
+    assert_eq!(fs.releases.load(Ordering::SeqCst), expected);
 }
 const VALID: &[u8] = b"{\"version\":1,\"error\":\"stream_error:authentication\"}\n";
 
 #[tokio::test]
 async fn stat_bounded_missing_oversize_bad_and_short_published_causes() {
-    for (data, length, mode, reason, reads, clunks) in [
+    for (data, length, mode, reason, reads, releases) in [
         (
             VALID,
             VALID.len() as u64,
@@ -191,12 +195,12 @@ async fn stat_bounded_missing_oversize_bad_and_short_published_causes() {
             reason != "stream_error:authentication"
         );
         assert_eq!(fs.reads.load(Ordering::SeqCst) > 0, reads);
-        assert_clunks(&fs, clunks).await;
+        assert_releases(&fs, releases).await;
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn cause_read_error_and_100ms_timeout_clunk_fid_preserving_io() {
+async fn cause_read_error_and_100ms_timeout_releases_fid_preserving_io() {
     for mode in ["error", "pending"] {
         let fs = CauseFs::new(VALID, VALID.len() as u64, mode);
         let started = tokio::time::Instant::now();
@@ -212,12 +216,12 @@ async fn cause_read_error_and_100ms_timeout_clunk_fid_preserving_io() {
             "llmfs generation failed: stream_error:unknown"
         );
         assert_eq!(error.downcast_ref::<ErrorCode>(), Some(&ErrorCode::Io));
-        assert_clunks(&fs, 2).await;
+        assert_releases(&fs, 2).await;
     }
 }
 
 #[tokio::test]
-async fn cancellation_wins_pending_cause_and_clunks_owned_fid() {
+async fn cancellation_wins_pending_cause_and_releases_owned_fid() {
     let fs = CauseFs::new(VALID, VALID.len() as u64, "pending");
     let cancel = tokio_util::sync::CancellationToken::new();
     let task = tokio::spawn({
@@ -250,7 +254,7 @@ async fn cancellation_wins_pending_cause_and_clunks_owned_fid() {
     assert!(format!("{error:#}").contains("LLM request cancelled"));
     assert!(!crate::retry::is_retryable(&error));
     // Failed commit data, cancelled cause events, unconfirmed abort ctl.
-    assert_clunks(&fs, 3).await;
+    assert_releases(&fs, 3).await;
 }
 
 #[tokio::test]
@@ -283,7 +287,7 @@ async fn published_event_error_carries_same_typed_retry_decision() {
             crate::retry::is_retryable(&error.context("temporary stream")),
             retryable
         );
-        assert_clunks(&fs, 1).await;
+        assert_releases(&fs, 1).await;
     }
 }
 
@@ -328,7 +332,7 @@ async fn oversized_generation_request_surfaces_payload_too_large_and_compact_hin
     );
     assert!(!crate::retry::is_retryable(&error));
     assert_eq!(fs.reads.load(Ordering::SeqCst), 0);
-    assert_eq!(fs.clunks.load(Ordering::SeqCst), 0);
+    assert_eq!(fs.releases.load(Ordering::SeqCst), 0);
 
     // 2. BadRequest on >1 MiB write without published cause still surfaces payload_too_large.
     let fs = CauseFs::new(b"", 0, "bad_request_write");
@@ -348,5 +352,5 @@ async fn oversized_generation_request_surfaces_payload_too_large_and_compact_hin
         Some(&ErrorCode::BadRequest)
     );
     assert!(!crate::retry::is_retryable(&error));
-    assert_clunks(&fs, 2).await;
+    assert_releases(&fs, 2).await;
 }

@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     NamespaceGeneration, NamespaceOperationCleanup, NamespaceRuntimeEnvironment,
-    client::{NamespaceClient, NamespaceFidGuard},
+    client::NamespaceClient,
 };
 
 /// Typed terminal failures for mounted `decision.v1` operations.
@@ -96,7 +96,7 @@ impl NamespaceDecisionConnection {
         let client = NamespaceClient::new(self.root.clone());
         match client.walk_to(&self.base_path).await {
             Ok(fid) => {
-                let _ = client.clunk(fid).await;
+                let _ = fid.close().await;
                 true
             }
             Err(_) => false,
@@ -241,10 +241,11 @@ async fn allocate_decision_inner(
     let mut allocation_may_exist = false;
     let allocation = async {
         let fid = client.walk_to(&path).await?;
-        allocation_fid = Some(NamespaceFidGuard::new(client.clone(), fid));
+        let id_fid = fid.fid();
+        allocation_fid = Some(fid);
         allocation_may_exist = true;
-        client.open(fid, OpenMode::ReadWrite).await?;
-        let id = read_operation_id(&client, fid).await?;
+        client.open(id_fid, OpenMode::ReadWrite).await?;
+        let id = read_operation_id(&client, id_fid).await?;
         retained_id = Some(id.clone());
         if let Some(guard) = allocation_fid.take() {
             guard.close().await?;
@@ -282,7 +283,7 @@ async fn allocate_decision_inner(
                 error = error.context(NamespaceDecisionUncertainty::AllocationIdentity);
             }
             if let Some(fid) = allocation_fid {
-                let _ = tokio::time::timeout(Duration::from_secs(1), fid.close()).await;
+                let _ = tokio::time::timeout(Duration::from_secs(1), fid.discard()).await;
             }
             return Err(error);
         }
@@ -334,7 +335,6 @@ impl NamespaceDecision {
         cancel: &CancellationToken,
     ) -> Result<(DecisionResponse, DecisionProvenance)> {
         self.operation_cleanup.check_admission()?;
-        let mut data_fid: Option<Fid> = None;
         let mut terminal_observed = false;
         let work = async {
             let remaining = self
@@ -354,22 +354,14 @@ impl NamespaceDecision {
             });
             let bytes = serde_json::to_vec(&payload).map_err(|_| Malformed)?;
             ensure!(bytes.len() <= 1 << 20, Malformed);
-            let fid = self.client.walk_to(&self.path("data")).await?;
-            data_fid = Some(fid);
-            self.client.open(fid, OpenMode::Write).await?;
-            let mut offset = 0;
-            while offset < bytes.len() {
-                let written = self
-                    .client
-                    .write_at(fid, offset as u64, &bytes[offset..])
-                    .await?;
-                ensure!(written > 0 && written <= bytes.len() - offset, Unavailable);
-                offset += written;
-            }
+            let owner = self
+                .client
+                .open_path_guarded(&self.path("data"), OpenMode::Write)
+                .await?;
+            owner.write_all(&bytes).await?;
             ensure!(!cancel.is_cancelled(), Cancelled);
             ensure!(Instant::now() < self.expires, TimedOut);
-            data_fid = None;
-            self.client.clunk(fid).await?;
+            owner.close().await?;
             self.read_result(&mut terminal_observed).await
         };
         let result = tokio::select! {
@@ -384,11 +376,6 @@ impl NamespaceDecision {
                 return Err(error);
             }
             let aborted = abort(&self.client, &self.path("ctl")).await;
-            if aborted.is_ok()
-                && let Some(fid) = data_fid
-            {
-                let _ = tokio::time::timeout(Duration::from_secs(1), self.client.clunk(fid)).await;
-            }
             self.armed = false;
             if aborted.is_err() {
                 return Err(error.context(NamespaceDecisionUncertainty::Abort));

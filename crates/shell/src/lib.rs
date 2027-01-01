@@ -44,28 +44,10 @@ impl Shell {
         Self { fs }
     }
 
-    fn alloc_fid(&self) -> Fid {
-        Fid::fresh()
-    }
-
     /// Walk an absolute path, binding a fresh fid at its target and returning that
     /// fid with the target's qid (whose `kind` distinguishes dir/file/stream).
     async fn walk_to(&self, path: &str) -> Result<(OwnedFid, Qid), ErrorCode> {
-        let names = split_path(path);
-        let fid = self.alloc_fid();
-        let owner = OwnedFid::new(&self.fs, fid);
-        match self
-            .fs
-            .call(Request::Walk {
-                fid: Fid::ROOT,
-                newfid: fid,
-                names,
-            })
-            .await?
-        {
-            Response::Walk { qid } => Ok((owner, qid)),
-            _ => Err(ErrorCode::Io),
-        }
+        OwnedFid::walk(&self.fs, &split_path(path)).await
     }
 
     async fn open(&self, fid: Fid, mode: OpenMode) -> Result<Qid, ErrorCode> {

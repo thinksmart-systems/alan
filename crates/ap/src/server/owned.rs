@@ -22,6 +22,22 @@ impl OwnedFid {
         }
     }
 
+    /// Guard a fresh reservation before dispatching a walk from the root.
+    pub async fn walk(
+        transport: &InProcessTransport,
+        names: &[String],
+    ) -> Result<(Self, super::Qid), ErrorCode> {
+        let mut owner = Self::new(transport, Fid::fresh());
+        match transport.server.walk(Fid::ROOT, owner.fid, names).await {
+            Ok(qid) => Ok((owner, qid)),
+            Err(error) => {
+                // An acknowledged rejection did not allocate a handle.
+                owner.active = false;
+                Err(error)
+            }
+        }
+    }
+
     /// The handle to use for aP operations until release.
     pub fn fid(&self) -> Fid {
         self.fid
@@ -48,13 +64,23 @@ impl OwnedFid {
     /// Transfer a completed document once. A lost reply is not a retry signal.
     pub async fn commit(mut self) -> Result<(), ErrorCode> {
         self.active = false;
-        self.transport.server.clunk(self.fid).await
+        let transport = self.transport.clone();
+        let fid = self.fid;
+        // A cancelled caller loses the reply, not the submitted release.
+        tokio::spawn(async move { transport.server.clunk(fid).await })
+            .await
+            .map_err(|_| ErrorCode::Io)?
     }
 
     /// Release an uncommitted handle.
     pub async fn discard(mut self) -> Result<(), ErrorCode> {
         self.active = false;
-        self.transport.server.discard(self.fid).await
+        let transport = self.transport.clone();
+        let fid = self.fid;
+        // A cancelled caller loses the reply, not the submitted release.
+        tokio::spawn(async move { transport.server.discard(fid).await })
+            .await
+            .map_err(|_| ErrorCode::Io)?
     }
 }
 

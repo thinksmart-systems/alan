@@ -55,45 +55,20 @@ pub(super) struct NamespaceClient {
     fs: InProcessTransport,
 }
 
-pub(super) struct NamespaceFidGuard {
-    client: NamespaceClient,
-    fid: Fid,
-    closed: bool,
-}
+pub(super) struct NamespaceFidGuard(alan_ap::OwnedFid);
 
 impl NamespaceFidGuard {
-    pub(super) fn new(client: NamespaceClient, fid: Fid) -> Self {
-        Self {
-            client,
-            fid,
-            closed: false,
-        }
-    }
-
     pub(super) fn fid(&self) -> Fid {
-        self.fid
+        self.0.fid()
     }
-
-    pub(super) async fn close(mut self) -> Result<()> {
-        if self.closed {
-            return Ok(());
-        }
-        self.closed = true;
-        self.client.clunk(self.fid).await
+    pub(super) async fn close(self) -> Result<()> {
+        Ok(self.0.commit().await?)
     }
-}
-
-impl Drop for NamespaceFidGuard {
-    fn drop(&mut self) {
-        if self.closed {
-            return;
-        }
-        self.closed = true;
-        let fid = self.fid;
-        let client = self.client.clone();
-        drop(tokio::spawn(async move {
-            let _ = client.fs.call(Request::Discard { fid }).await;
-        }));
+    pub(super) async fn discard(self) -> Result<()> {
+        Ok(self.0.discard().await?)
+    }
+    pub(super) async fn write_all(&self, bytes: &[u8]) -> Result<()> {
+        Ok(self.0.write_all(bytes).await?)
     }
 }
 
@@ -102,20 +77,12 @@ impl NamespaceClient {
         Self { fs }
     }
 
-    pub(super) async fn walk_to(&self, path: &str) -> Result<Fid> {
-        let fid = Fid::fresh();
-        match self
-            .fs
-            .call(Request::Walk {
-                fid: Fid::ROOT,
-                newfid: fid,
-                names: split_path(path),
-            })
-            .await?
-        {
-            Response::Walk { .. } => Ok(fid),
-            _ => bail!("unexpected walk response for {path}"),
-        }
+    pub(super) async fn walk_to(
+        &self,
+        path: &str,
+    ) -> std::result::Result<NamespaceFidGuard, ErrorCode> {
+        let (owner, _) = alan_ap::OwnedFid::walk(&self.fs, &split_path(path)).await?;
+        Ok(NamespaceFidGuard(owner))
     }
 
     pub(super) async fn open(&self, fid: Fid, mode: OpenMode) -> Result<FileKind> {
@@ -127,13 +94,13 @@ impl NamespaceClient {
 
     pub(super) async fn open_guarded_fid(
         &self,
-        fid: Fid,
+        fid: NamespaceFidGuard,
         mode: OpenMode,
     ) -> Result<NamespaceFidGuard> {
-        match self.open(fid, mode).await {
-            Ok(_) => Ok(NamespaceFidGuard::new(self.clone(), fid)),
+        match self.open(fid.fid(), mode).await {
+            Ok(_) => Ok(fid),
             Err(err) => {
-                let _ = self.fs.call(Request::Discard { fid }).await;
+                let _ = fid.discard().await;
                 Err(err)
             }
         }
@@ -199,21 +166,11 @@ impl NamespaceClient {
     }
 
     pub(super) async fn try_read_directory_names(&self, path: &str) -> Result<Option<Vec<String>>> {
-        let fid = Fid::fresh();
-        match self
-            .fs
-            .call(Request::Walk {
-                fid: Fid::ROOT,
-                newfid: fid,
-                names: split_path(path),
-            })
-            .await
-        {
-            Ok(Response::Walk { .. }) => {}
-            Ok(_) => bail!("unexpected walk response for {path}"),
+        let fid = match self.walk_to(path).await {
+            Ok(fid) => fid,
             Err(ErrorCode::NotFound) => return Ok(None),
             Err(error) => return Err(error).with_context(|| format!("walk to {path}")),
-        }
+        };
         let guarded = self.open_guarded_fid(fid, OpenMode::Read).await?;
         if self.stat(guarded.fid()).await?.qid.kind != FileKind::Dir {
             bail!("{path} is not a directory");
@@ -242,21 +199,11 @@ impl NamespaceClient {
     }
 
     async fn try_read(&self, path: &str, extent: ReadExtent) -> Result<Option<Vec<u8>>> {
-        let fid = Fid::fresh();
-        match self
-            .fs
-            .call(Request::Walk {
-                fid: Fid::ROOT,
-                newfid: fid,
-                names: split_path(path),
-            })
-            .await
-        {
-            Ok(Response::Walk { .. }) => {}
-            Ok(_) => bail!("unexpected walk response for {path}"),
+        let fid = match self.walk_to(path).await {
+            Ok(fid) => fid,
             Err(ErrorCode::NotFound) => return Ok(None),
             Err(err) => return Err(err).with_context(|| format!("walk to {path}")),
-        }
+        };
 
         let fid = self.open_guarded_fid(fid, OpenMode::Read).await?;
         let data = self.read_all_opened(fid.fid(), extent).await;
@@ -273,43 +220,33 @@ impl NamespaceClient {
         path: &str,
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>> {
-        let fid = Fid::fresh();
-        match self
-            .fs
-            .call(Request::Walk {
-                fid: Fid::ROOT,
-                newfid: fid,
-                names: split_path(path),
-            })
-            .await
-        {
-            Ok(Response::Walk { .. }) => {}
-            Ok(_) => bail!("unexpected walk response for {path}"),
+        let fid = match self.walk_to(path).await {
+            Ok(fid) => fid,
             Err(ErrorCode::NotFound | ErrorCode::NoAccess | ErrorCode::NotDirectory) => {
                 return Ok(None);
             }
             Err(err) => return Err(err).with_context(|| format!("walk to {path}")),
-        }
+        };
 
         let guarded = match self
             .fs
             .call(Request::Open {
-                fid,
+                fid: fid.fid(),
                 mode: OpenMode::Read,
             })
             .await
         {
-            Ok(Response::Open { .. }) => NamespaceFidGuard::new(self.clone(), fid),
+            Ok(Response::Open { .. }) => fid,
             Ok(_) => {
-                let _ = self.fs.call(Request::Discard { fid }).await;
+                let _ = fid.discard().await;
                 bail!("unexpected open response for {path}");
             }
             Err(ErrorCode::NotFound | ErrorCode::NoAccess | ErrorCode::IsDirectory) => {
-                let _ = self.fs.call(Request::Discard { fid }).await;
+                let _ = fid.discard().await;
                 return Ok(None);
             }
             Err(err) => {
-                let _ = self.fs.call(Request::Discard { fid }).await;
+                let _ = fid.discard().await;
                 return Err(err).with_context(|| format!("open {path} failed"));
             }
         };
@@ -359,8 +296,8 @@ impl NamespaceClient {
 
     pub(super) async fn stat_path(&self, path: &str) -> Result<Stat> {
         let fid = self.walk_to(path).await?;
-        let stat = self.stat(fid).await;
-        let clunk = self.clunk(fid).await;
+        let stat = self.stat(fid.fid()).await;
+        let clunk = fid.close().await;
         match (stat, clunk) {
             (Ok(stat), Ok(())) => Ok(stat),
             (Err(err), _) => Err(err),
@@ -385,7 +322,7 @@ impl NamespaceClient {
         mode: OpenMode,
     ) -> Result<()> {
         let fid = self.walk_to(path).await?;
-        alan_ap::OwnedFid::new(&self.fs, fid)
+        fid.0
             .write_document(mode, data)
             .await
             .with_context(|| format!("write {path}"))
@@ -418,10 +355,7 @@ impl NamespaceClient {
         path: &str,
         retained: &mut Option<String>,
     ) -> Result<()> {
-        let fid = NamespaceFidGuard::new(
-            self.clone(),
-            self.walk_to(path).await.context(CloneNotOpened)?,
-        );
+        let fid = self.walk_to(path).await.context(CloneNotOpened)?;
         let read = async {
             // A dial-time rejection never allocated an operation. Preserve
             // uncertainty for lost replies and for any error after open.
@@ -439,8 +373,13 @@ impl NamespaceClient {
             Ok(())
         }
         .await;
-        let cleanup = fid.close().await;
-        read.and(cleanup)
+        match read {
+            Ok(()) => fid.close().await,
+            Err(error) => {
+                let _ = fid.discard().await;
+                Err(error)
+            }
+        }
     }
 
     pub(super) async fn clone_with_document(&self, path: &str, data: &[u8]) -> Result<String> {
@@ -456,8 +395,7 @@ impl NamespaceClient {
         data: &[u8],
         retained: &mut Option<String>,
     ) -> Result<()> {
-        let fid =
-            alan_ap::OwnedFid::new(&self.fs, self.walk_to(path).await.context(CloneNotOpened)?);
+        let fid = self.walk_to(path).await.context(CloneNotOpened)?.0;
         let write = async {
             self.open(fid.fid(), OpenMode::ReadWrite).await?;
             let id = String::from_utf8(self.read_at(fid.fid(), 0, 128).await?)
@@ -523,13 +461,6 @@ impl NamespaceClient {
         }
         Ok(data)
     }
-
-    pub(super) async fn clunk(&self, fid: Fid) -> Result<()> {
-        match self.fs.call(Request::Clunk { fid }).await? {
-            Response::Clunk => Ok(()),
-            _ => bail!("unexpected clunk response"),
-        }
-    }
 }
 
 fn split_path(path: &str) -> Vec<String> {
@@ -553,13 +484,13 @@ async fn shell_polling_cannot_reuse_a_live_engine_fid() {
     let client = NamespaceClient::new(fs.clone());
     let shell = alan_shell::Shell::new(fs);
     let fid = client.walk_to("/agent/9/io/input").await.unwrap();
-    client.open(fid, OpenMode::Read).await.unwrap();
+    client.open(fid.fid(), OpenMode::Read).await.unwrap();
     // Two waiting children can produce this many probes in seconds.
     for probe in 1..=12_000 {
         shell
             .stat("/agent/9/machine/ui/activity")
             .await
-            .unwrap_or_else(|e| panic!("probe {probe} failed with {fid:?} open: {e:?}"));
+            .unwrap_or_else(|e| panic!("probe {probe} failed with a live fid: {e:?}"));
     }
-    client.clunk(fid).await.unwrap();
+    fid.close().await.unwrap();
 }

@@ -14,7 +14,7 @@ impl ReadFid {
     pub(super) fn new(shell: &Shell) -> Self {
         Self {
             shell: shell.clone(),
-            fid: shell.alloc_fid(),
+            fid: Fid::fresh(),
             active: true,
         }
     }

@@ -59,7 +59,7 @@ async fn read_file_stops_at_reported_regular_file_length() {
 }
 
 #[tokio::test]
-async fn read_stream_clunks_open_fid_when_cancelled() {
+async fn read_stream_discards_open_fid_when_cancelled() {
     let fs = Arc::new(BlockingReadFs::new());
     let client = NamespaceClient::new(InProcessTransport::new(fs.clone()));
     let task = tokio::spawn({
@@ -75,11 +75,11 @@ async fn read_stream_clunks_open_fid_when_cancelled() {
     .expect("read should start");
     task.abort();
     let _ = task.await;
-    tokio::time::timeout(std::time::Duration::from_secs(1), fs.clunked.notified())
+    tokio::time::timeout(std::time::Duration::from_secs(1), fs.discarded.notified())
         .await
-        .expect("cancelled read should clunk the fid");
+        .expect("cancelled read should discard the fid");
 
-    assert_eq!(fs.clunk_count.load(AtomicOrdering::SeqCst), 1);
+    assert_eq!(fs.discard_count.load(AtomicOrdering::SeqCst), 1);
 }
 
 #[tokio::test]

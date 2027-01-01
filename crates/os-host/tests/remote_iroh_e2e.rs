@@ -243,6 +243,37 @@ async fn live_host_iroh_remote_access_full_lifecycle_and_transitive_revocation()
         Some((Status::Running, None))
     );
 
+    // A valid process input frame must stay private until an explicit clunk.
+    // Exercise the real Iroh connection, including the lease's forwarding view.
+    let input = format!("/proc/{}/io/input", child_pid.as_u64());
+    let names = input[1..].split('/').map(str::to_owned).collect::<Vec<_>>();
+    let (owner, _) = alan_ap::OwnedFid::walk(&attached.root, &names)
+        .await
+        .unwrap();
+    owner.write_document(OpenMode::Write, b"ok").await.unwrap();
+    let committed = remote_shell.stat(&input).await.unwrap().length;
+    assert_eq!(committed, 4); // "2\nok"
+    let pending = Fid::fresh();
+    for op in [
+        alan_ap::Request::Walk {
+            fid: Fid::ROOT,
+            newfid: pending,
+            names,
+        },
+        alan_ap::Request::Open {
+            fid: pending,
+            mode: OpenMode::Write,
+        },
+        alan_ap::Request::Write {
+            fid: pending,
+            offset: 0,
+            data: b"valid".to_vec(),
+        },
+    ] {
+        attached.root.call(op).await.unwrap();
+    }
+    assert_eq!(remote_shell.stat(&input).await.unwrap().length, committed);
+
     // 5. Drop Iroh QUIC transport without revoking -> lease transitions to Detached, lineage survives.
     attached.disconnect().await;
     let mut observed_detached = false;
@@ -288,6 +319,24 @@ async fn live_host_iroh_remote_access_full_lifecycle_and_transitive_revocation()
         "lease reattachment must not allocate a second lease or replay bootstrap"
     );
     let reattached_shell = Shell::new(reattached.root.clone());
+    assert_eq!(
+        reattached_shell.stat(&input).await.unwrap().length,
+        committed
+    );
+    let (owner, _) = alan_ap::OwnedFid::walk(
+        &reattached.root,
+        &input[1..].split('/').map(str::to_owned).collect::<Vec<_>>(),
+    )
+    .await
+    .unwrap();
+    owner
+        .write_document(OpenMode::WriteExclusive, b"more")
+        .await
+        .unwrap();
+    assert_eq!(
+        reattached_shell.stat(&input).await.unwrap().length,
+        committed + 6
+    );
     assert_eq!(
         String::from_utf8(
             reattached_shell
