@@ -159,6 +159,38 @@ async fn metadata_matches_walk_and_open_without_measuring_a_directory_listing() 
 }
 
 #[tokio::test]
+async fn directory_pages_belong_to_one_open_and_stop_at_revocation() {
+    let temp = tempfile::tempdir().unwrap();
+    let fs = HostDirFs::new(temp.path(), HostDirAccess::ReadOnly).unwrap();
+    for name in ["alpha", "gamma"] {
+        std::fs::write(temp.path().join(name), []).unwrap();
+    }
+    let fid = Fid::new(42);
+    fs.walk(Fid::ROOT, fid, &[]).await.unwrap();
+    fs.open(fid, OpenMode::Read).await.unwrap();
+    assert_eq!(fs.read(fid, 0, 6).await.unwrap(), b"alpha\n");
+    std::fs::write(temp.path().join("beta"), []).unwrap();
+    assert_eq!(fs.read(fid, 6, 100).await.unwrap(), b"gamma");
+    assert!(fs.read(fid, 11, 100).await.unwrap().is_empty());
+    fs.clunk(fid).await.unwrap();
+
+    fs.walk(Fid::ROOT, fid, &[]).await.unwrap();
+    fs.open(fid, OpenMode::Read).await.unwrap();
+    assert_eq!(fs.read(fid, 0, 100).await.unwrap(), b"alpha\nbeta\ngamma");
+    fs.revoke();
+    assert_eq!(fs.read(fid, 0, 6).await, Err(ErrorCode::NoAccess));
+}
+
+#[test]
+fn invalid_directory_descriptor_does_not_become_an_empty_listing() {
+    let file = tempfile::tempfile().unwrap();
+    assert_eq!(
+        directory_listing(file, &[], &HostDirPolicy::default()),
+        Err(ErrorCode::Io)
+    );
+}
+
+#[tokio::test]
 async fn lists_directory_in_stable_order() {
     let temp = tempfile::tempdir().unwrap();
     std::fs::write(temp.path().join("b.txt"), "").unwrap();
