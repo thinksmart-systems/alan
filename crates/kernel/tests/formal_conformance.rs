@@ -1,11 +1,11 @@
 #![allow(clippy::expect_used, reason = "integration test helpers")]
 //! Model-based conformance tests binding `formal/mountfs_lifecycle.qnt` to the
 //! real Rust `ProcessTable` (`crates/kernel/src/process.rs`) and `MountFs`
-//! (`crates/kernel/src/mountfs.rs`, `crates/kernel/src/mountfs/walk_owner.rs`).
+//! (`crates/kernel/src/mountfs.rs`, `crates/kernel/src/mountfs/binding.rs`).
 //!
 //! Every transition mirrors a Quint action:
 //! - Process lifecycle: `cloneBegin`, `cloneDiscard`, `cloneCommit`, `processExit`
-//! - MountFs lifecycle: `walkBegin`, `walkCommit`, `walkCancel`, `clunkBound`
+//! - MountFs lifecycle: `reserve`, `publish`, `cancel`, `release`
 //!
 //! After every single step we assert the Quint safety invariants
 //! (`noRunningLinkedChildAfterParentExit`, `monotonicProcessState`, and
@@ -205,24 +205,27 @@ proptest! {
 }
 
 // ---------------------------------------------------------------------------
-// MountFs walk / clunk / cancel conformance (mirrors `noLeakedFids` in Quint)
+// MountFs walk / create / open / release conformance (mirrors `noLeakedFids` in Quint)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 enum MountAction {
-    WalkBegin { ofid_idx: usize },
-    WalkCommit { ofid_idx: usize },
-    WalkCancel { ofid_idx: usize, via_drop: bool },
-    ClunkBound { ofid_idx: usize },
+    Reserve { ofid_idx: usize, create: bool },
+    OpenOnce { ofid_idx: usize },
+    Publish { ofid_idx: usize },
+    Cancel { ofid_idx: usize, via_drop: bool },
+    Release { ofid_idx: usize },
 }
 
 fn mount_action_strategy() -> impl Strategy<Value = MountAction> {
     prop_oneof![
-        (0usize..3).prop_map(|ofid_idx| MountAction::WalkBegin { ofid_idx }),
-        (0usize..3).prop_map(|ofid_idx| MountAction::WalkCommit { ofid_idx }),
         (0usize..3, any::<bool>())
-            .prop_map(|(ofid_idx, via_drop)| MountAction::WalkCancel { ofid_idx, via_drop }),
-        (0usize..3).prop_map(|ofid_idx| MountAction::ClunkBound { ofid_idx }),
+            .prop_map(|(ofid_idx, create)| MountAction::Reserve { ofid_idx, create }),
+        (0usize..3).prop_map(|ofid_idx| MountAction::OpenOnce { ofid_idx }),
+        (0usize..3).prop_map(|ofid_idx| MountAction::Publish { ofid_idx }),
+        (0usize..3, any::<bool>())
+            .prop_map(|(ofid_idx, via_drop)| MountAction::Cancel { ofid_idx, via_drop }),
+        (0usize..3).prop_map(|ofid_idx| MountAction::Release { ofid_idx }),
     ]
 }
 
@@ -257,6 +260,14 @@ impl GatedBackingServer {
 #[async_trait]
 impl FileServer for GatedBackingServer {
     async fn walk(&self, _fid: Fid, newfid: Fid, _names: &[String]) -> Result<Qid, ErrorCode> {
+        // The permanent parent directory is outside the modelled handle pool.
+        if _names.is_empty() {
+            return Ok(Qid {
+                kind: FileKind::Dir,
+                version: 0,
+                path: 0,
+            });
+        }
         let (gate_tx, gate_rx) = oneshot::channel();
         {
             let mut st = self.state.lock().expect("mock backing lock");
@@ -279,7 +290,11 @@ impl FileServer for GatedBackingServer {
     }
 
     async fn open(&self, _fid: Fid, _mode: OpenMode) -> Result<Qid, ErrorCode> {
-        Err(ErrorCode::Unsupported)
+        Ok(Qid {
+            kind: FileKind::File,
+            version: 0,
+            path: 1,
+        })
     }
 
     async fn read(&self, _fid: Fid, _offset: Offset, _count: u32) -> Result<Vec<u8>, ErrorCode> {
@@ -301,7 +316,7 @@ impl FileServer for GatedBackingServer {
         _name: &str,
         _kind: FileKind,
     ) -> Result<Qid, ErrorCode> {
-        Err(ErrorCode::Unsupported)
+        self.walk(_dir_fid, _newfid, &[_name.into()]).await
     }
 
     async fn remove(&self, _fid: Fid) -> Result<(), ErrorCode> {
@@ -325,6 +340,7 @@ enum OuterFidState {
     Free,
     Reserved(Fid),
     Bound(Fid),
+    Opened(Fid),
 }
 
 fn assert_mountfs_invariants(
@@ -341,7 +357,9 @@ fn assert_mountfs_invariants(
     for (&ofid, &state) in outer_fids {
         match state {
             OuterFidState::Free => {}
-            OuterFidState::Reserved(bfid) | OuterFidState::Bound(bfid) => {
+            OuterFidState::Reserved(bfid)
+            | OuterFidState::Bound(bfid)
+            | OuterFidState::Opened(bfid) => {
                 assert!(
                     live.contains(&bfid),
                     "noLeakedFids violated: outer fid {ofid:?} references non-live backing fid {bfid:?}"
@@ -396,6 +414,8 @@ proptest! {
             );
             let mountfs = Arc::new(MountFs::new(ns));
 
+            let parent = Fid::new(4);
+            mountfs.walk(Fid::ROOT, parent, &["mnt".into()]).await.unwrap();
             let pool = [Fid::new(1), Fid::new(2), Fid::new(3)];
             let mut outer_fids: BTreeMap<Fid, OuterFidState> =
                 pool.into_iter().map(|f| (f, OuterFidState::Free)).collect();
@@ -408,7 +428,7 @@ proptest! {
 
             for action in actions {
                 match action {
-                    MountAction::WalkBegin { ofid_idx } => {
+                    MountAction::Reserve { ofid_idx, create } => {
                         let ofid = pool[ofid_idx % pool.len()];
                         if outer_fids[&ofid] != OuterFidState::Free {
                             continue;
@@ -420,14 +440,17 @@ proptest! {
                             .started_notify = Some(started_tx);
                         let fs = Arc::clone(&mountfs);
                         let handle = tokio::spawn(async move {
-                            fs.walk(Fid::ROOT, ofid, &["mnt".into(), "file".into()])
-                                .await
+                            if create {
+                                fs.create(parent, ofid, "file", FileKind::File).await
+                            } else {
+                                fs.walk(Fid::ROOT, ofid, &["mnt".into(), "file".into()]).await
+                            }
                         });
                         let bfid = started_rx.await.expect("backing walk started");
                         outer_fids.insert(ofid, OuterFidState::Reserved(bfid));
                         in_flight.insert(ofid, handle);
                     }
-                    MountAction::WalkCommit { ofid_idx } => {
+                    MountAction::Publish { ofid_idx } => {
                         let ofid = pool[ofid_idx % pool.len()];
                         let OuterFidState::Reserved(bfid) = outer_fids[&ofid] else {
                             continue;
@@ -445,7 +468,7 @@ proptest! {
                         assert!(resp.is_ok(), "walk commit failed: {resp:?}");
                         outer_fids.insert(ofid, OuterFidState::Bound(bfid));
                     }
-                    MountAction::WalkCancel { ofid_idx, via_drop } => {
+                    MountAction::Cancel { ofid_idx, via_drop } => {
                         let ofid = pool[ofid_idx % pool.len()];
                         let OuterFidState::Reserved(bfid) = outer_fids[&ofid] else {
                             continue;
@@ -462,9 +485,20 @@ proptest! {
                         wait_until_backing_clunked(&backing_state, bfid).await;
                         outer_fids.insert(ofid, OuterFidState::Free);
                     }
-                    MountAction::ClunkBound { ofid_idx } => {
+                    MountAction::OpenOnce { ofid_idx } => {
                         let ofid = pool[ofid_idx % pool.len()];
-                        let OuterFidState::Bound(bfid) = outer_fids[&ofid] else {
+                        match outer_fids[&ofid] {
+                            OuterFidState::Bound(bfid) => {
+                                mountfs.open(ofid, OpenMode::Read).await.unwrap();
+                                outer_fids.insert(ofid, OuterFidState::Opened(bfid));
+                            }
+                            OuterFidState::Opened(_) => assert_eq!(mountfs.open(ofid, OpenMode::Read).await, Err(ErrorCode::BadRequest)),
+                            _ => {}
+                        }
+                    }
+                    MountAction::Release { ofid_idx } => {
+                        let ofid = pool[ofid_idx % pool.len()];
+                        let (OuterFidState::Bound(bfid) | OuterFidState::Opened(bfid)) = outer_fids[&ofid] else {
                             continue;
                         };
                         let clunk = mountfs.clunk(ofid).await;
@@ -489,7 +523,7 @@ proptest! {
                         wait_until_backing_clunked(&backing_state, bfid).await;
                         outer_fids.insert(ofid, OuterFidState::Free);
                     }
-                    OuterFidState::Bound(bfid) => {
+                    OuterFidState::Bound(bfid) | OuterFidState::Opened(bfid) => {
                         let _ = mountfs.clunk(ofid).await;
                         wait_until_backing_clunked(&backing_state, bfid).await;
                         outer_fids.insert(ofid, OuterFidState::Free);

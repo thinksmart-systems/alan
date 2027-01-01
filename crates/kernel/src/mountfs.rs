@@ -29,14 +29,14 @@ use tokio::sync::Mutex;
 use crate::lease::{ExclusiveLeaseTable, LeaseGuard};
 use crate::namespace::{Namespace, Resolved};
 
+mod binding;
 #[cfg(test)]
 #[path = "mountfs/dispatch_tests.rs"]
 mod dispatch_tests;
 #[cfg(test)]
 #[path = "mountfs/lock_discipline_tests.rs"]
 mod lock_discipline_tests;
-mod walk_owner;
-use walk_owner::PendingWalk;
+use binding::PendingBinding;
 
 /// A node reached inside a backing tree: the resolved mount (tree + access), the
 /// fid bound in that tree that every forwarded op addresses, and whether the node
@@ -72,12 +72,20 @@ struct Entry {
     /// Active kernel write lease held by this open fid; released on `clunk`,
     /// `remove`, `discard_all`, or `MountFs` drop.
     lease: Option<LeaseGuard>,
-    /// Temporarily reserves a caller-visible fid while a backing create is in
-    /// flight. Normal operations cannot use it until the backing tree succeeds and
-    /// this entry is replaced with a real backing fid.
-    reserved: bool,
-    // Only forwarded walks are cancelable by clunk before their response.
-    walk_cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Exclusive ownership of a pending allocation or open. A release
+    /// interrupts it and always abandons the private backing handle.
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    mode: Option<OpenMode>,
+}
+
+impl Entry {
+    fn owns(&self, private: Fid) -> bool {
+        self.cancel.is_some()
+            && self
+                .backing
+                .as_ref()
+                .is_some_and(|b| b.backing_fid == private)
+    }
 }
 
 struct State {
@@ -222,8 +230,8 @@ impl MountFs {
                 path: Vec::new(),
                 backing: None,
                 lease: None,
-                reserved: false,
-                walk_cancel: None,
+                mode: None,
+                cancel: None,
             },
         );
         Self {
@@ -378,11 +386,19 @@ impl MountFs {
     /// Resolve a fid to its leaf [`Target`] and release the state lock, so a leaf
     /// op forwards to the backing tree **without** holding the namespace lock — a
     /// tail parked on a stream's live edge must not freeze every other operation.
-    async fn target(&self, fid: Fid) -> Result<Target, ErrorCode> {
+    async fn target(&self, fid: Fid, required: Option<OpenMode>) -> Result<Target, ErrorCode> {
         let state = self.state.lock().await;
         let entry = state.fids.get(&fid).ok_or(ErrorCode::NotFound)?;
-        if entry.reserved {
+        if entry.cancel.is_some() {
             return Err(ErrorCode::BadRequest);
+        }
+        if let Some(intent) = required
+            && fid != Fid::ROOT
+        {
+            let mode = entry.mode.ok_or(ErrorCode::BadRequest)?;
+            if (intent.is_write() && !mode.is_write()) || (intent.is_read() && !mode.is_read()) {
+                return Err(ErrorCode::NoAccess);
+            }
         }
         Ok(match &entry.backing {
             Some(b) => Target::Backing {
@@ -411,7 +427,7 @@ impl FileServer for MountFs {
                 return Err(ErrorCode::BadRequest);
             }
             let base = state.fids.get(&fid).ok_or(ErrorCode::NotFound)?;
-            if base.reserved {
+            if base.cancel.is_some() {
                 return Err(ErrorCode::BadRequest);
             }
             // A non-empty walk descends into a child, so the base must be a
@@ -440,8 +456,8 @@ impl FileServer for MountFs {
                         path,
                         backing: None,
                         lease: None,
-                        reserved: false,
-                        walk_cancel: None,
+                        mode: None,
+                        cancel: None,
                     },
                 );
                 return Ok(qid);
@@ -458,11 +474,12 @@ impl FileServer for MountFs {
                         is_dir: false,
                     }),
                     lease: None,
-                    reserved: true,
-                    walk_cancel: Some(cancel),
+                    mode: None,
+                    cancel: Some(cancel),
                 },
             );
-            let pending = PendingWalk::new(self.state.clone(), newfid, first.clone(), backing_fid);
+            let pending =
+                PendingBinding::new(self.state.clone(), newfid, first.clone(), backing_fid);
             (path, candidates, Some(pending), Some(backing_fid))
         };
 
@@ -475,7 +492,7 @@ impl FileServer for MountFs {
                 let backing_fid = Fid::fresh();
                 let mut state = self.state.lock().await;
                 let Some(entry) = state.fids.get_mut(&newfid).filter(|entry| {
-                    entry.reserved
+                    entry.cancel.is_some()
                         && entry
                             .backing
                             .as_ref()
@@ -491,7 +508,7 @@ impl FileServer for MountFs {
                 if let Some(prev) = pending.as_mut() {
                     prev.transfer();
                 }
-                pending = Some(PendingWalk::new(
+                pending = Some(PendingBinding::new(
                     self.state.clone(),
                     newfid,
                     resolved.clone(),
@@ -515,13 +532,11 @@ impl FileServer for MountFs {
                 let mut state = self.state.lock().await;
                 // Clunk may have removed this pending walk, and another caller
                 // may already reuse its outer fid. Never publish a late response.
-                if !state.fids.get(&newfid).is_some_and(|entry| {
-                    entry.reserved
-                        && entry
-                            .backing
-                            .as_ref()
-                            .is_some_and(|backing| backing.backing_fid == backing_fid)
-                }) {
+                if !state
+                    .fids
+                    .get(&newfid)
+                    .is_some_and(|entry| entry.owns(backing_fid))
+                {
                     drop(state);
                     if let Some(owner) = pending.as_mut() {
                         owner.close().await;
@@ -539,8 +554,8 @@ impl FileServer for MountFs {
                             is_dir: qid.kind == FileKind::Dir,
                         }),
                         lease: None,
-                        reserved: false,
-                        walk_cancel: None,
+                        mode: None,
+                        cancel: None,
                     },
                 );
                 if let Some(owner) = pending.as_mut() {
@@ -562,13 +577,11 @@ impl FileServer for MountFs {
             let qid = synthetic_qid(&path, self.ns.generation());
             let mut state = self.state.lock().await;
             if let Some(previous) = previous_fid {
-                if !state.fids.get(&newfid).is_some_and(|entry| {
-                    entry.reserved
-                        && entry
-                            .backing
-                            .as_ref()
-                            .is_some_and(|backing| backing.backing_fid == previous)
-                }) {
+                if !state
+                    .fids
+                    .get(&newfid)
+                    .is_some_and(|entry| entry.owns(previous))
+                {
                     return Err(ErrorCode::BadRequest);
                 }
             } else if state.fids.contains_key(&newfid) {
@@ -580,8 +593,8 @@ impl FileServer for MountFs {
                     path,
                     backing: None,
                     lease: None,
-                    reserved: false,
-                    walk_cancel: None,
+                    mode: None,
+                    cancel: None,
                 },
             );
             if let Some(pending) = pending.as_mut() {
@@ -599,54 +612,62 @@ impl FileServer for MountFs {
     }
 
     async fn open(&self, fid: Fid, mode: OpenMode) -> Result<Qid, ErrorCode> {
-        match self.target(fid).await? {
-            Target::Backing {
-                resolved,
-                backing_fid,
-                ..
-            } => {
-                if !resolved.access.allows(mode) {
+        let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
+        let (resolved, private, mut owner) = {
+            let mut state = self.state.lock().await;
+            let entry = state.fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
+            if entry.cancel.is_some() {
+                return Err(ErrorCode::BadRequest);
+            }
+            let Some(b) = entry.backing.as_ref() else {
+                if mode.is_write() {
                     return Err(ErrorCode::NoAccess);
                 }
-                let canonical = resolved.canonical_target_path();
-                let lease = self.leases.acquire(&canonical, mode)?;
-                let qid = match resolved
-                    .call(Request::Open {
-                        fid: backing_fid,
-                        mode,
-                    })
-                    .await?
-                {
-                    Response::Open { qid } => qid,
-                    _ => return Err(ErrorCode::Io),
-                };
-                if let Some(lease) = lease {
-                    let mut state = self.state.lock().await;
-                    if let Some(entry) = state.fids.get_mut(&fid).filter(|entry| {
-                        !entry.reserved
-                            && entry
-                                .backing
-                                .as_ref()
-                                .is_some_and(|backing| backing.backing_fid == backing_fid)
-                    }) {
-                        debug_assert!(entry.lease.is_none(), "fid must not overwrite active lease");
-                        entry.lease = Some(lease);
-                    }
+                if fid != Fid::ROOT && entry.mode.is_some() {
+                    return Err(ErrorCode::BadRequest);
                 }
-                Ok(qid)
+                entry.mode = Some(mode);
+                return Ok(synthetic_qid(&entry.path, self.ns.generation()));
+            };
+            if !b.resolved.access.allows(mode) {
+                return Err(ErrorCode::NoAccess);
             }
-            // A synthetic directory is read-only; any write intent is refused.
-            Target::Synthetic(path) => {
-                if !crate::Access::ReadOnly.allows(mode) {
-                    return Err(ErrorCode::NoAccess);
-                }
-                Ok(synthetic_qid(&path, self.ns.generation()))
+            let lease = self
+                .leases
+                .acquire(&b.resolved.canonical_target_path(), mode)?;
+            if entry.mode.is_some() {
+                return Err(ErrorCode::BadRequest);
             }
+            entry.cancel = Some(cancel);
+            entry.lease = lease;
+            let owner =
+                PendingBinding::new(self.state.clone(), fid, b.resolved.clone(), b.backing_fid);
+            (b.resolved.clone(), b.backing_fid, owner)
+        };
+        let result = tokio::select! {
+            biased;
+            _ = &mut cancelled => return Err(ErrorCode::BadRequest),
+            result = resolved.call(Request::Open { fid: private, mode }) => result,
+        };
+        let mut state = self.state.lock().await;
+        let entry = state
+            .fids
+            .get_mut(&fid)
+            .filter(|e| e.owns(private))
+            .ok_or(ErrorCode::BadRequest)?;
+        entry.cancel = None;
+        owner.transfer();
+        if let Ok(Response::Open { qid }) = result {
+            entry.mode = Some(mode);
+            Ok(qid)
+        } else {
+            entry.lease = None;
+            Err(result.err().unwrap_or(ErrorCode::Io))
         }
     }
 
     async fn read(&self, fid: Fid, offset: Offset, count: u32) -> Result<Vec<u8>, ErrorCode> {
-        match self.target(fid).await? {
+        match self.target(fid, Some(OpenMode::Read)).await? {
             // Forward with the state lock released: a stream read may block at the
             // live edge, and holding the namespace lock across it would freeze every
             // other operation (a tail would deadlock concurrent input).
@@ -688,7 +709,7 @@ impl FileServer for MountFs {
     }
 
     async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {
-        match self.target(fid).await? {
+        match self.target(fid, Some(OpenMode::Write)).await? {
             Target::Backing {
                 resolved,
                 backing_fid,
@@ -712,7 +733,7 @@ impl FileServer for MountFs {
     }
 
     async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
-        match self.target(fid).await? {
+        match self.target(fid, None).await? {
             Target::Backing {
                 resolved,
                 backing_fid,
@@ -741,13 +762,15 @@ impl FileServer for MountFs {
         name: &str,
         kind: FileKind,
     ) -> Result<Qid, ErrorCode> {
-        let (resolved, backing_fid, path) = {
+        let private = Fid::fresh();
+        let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
+        let (resolved, backing_fid, mut owner) = {
             let mut state = self.state.lock().await;
             if newfid == Fid::ROOT || state.fids.contains_key(&newfid) {
                 return Err(ErrorCode::BadRequest);
             }
             let entry = state.fids.get(&fid).ok_or(ErrorCode::NotFound)?;
-            if entry.reserved {
+            if entry.cancel.is_some() {
                 return Err(ErrorCode::BadRequest);
             }
             let Some(backing) = &entry.backing else {
@@ -763,70 +786,47 @@ impl FileServer for MountFs {
             if self.is_clamped_read_only(&split_path(&join_path(&path))) {
                 return Err(ErrorCode::NoAccess);
             }
+            let child = resolved.with_child(name);
+            let owner = PendingBinding::new(self.state.clone(), newfid, child.clone(), private);
             state.fids.insert(
                 newfid,
                 Entry {
-                    path: path.clone(),
-                    backing: None,
+                    path,
+                    backing: Some(Backing {
+                        resolved: child,
+                        backing_fid: private,
+                        is_dir: false,
+                    }),
                     lease: None,
-                    reserved: true,
-                    walk_cancel: None,
+                    mode: None,
+                    cancel: Some(cancel),
                 },
             );
-            (resolved, backing_fid, path)
+            (resolved, backing_fid, owner)
         };
-
-        let backing_newfid = Fid::fresh();
-        let create = resolved
-            .call(Request::Create {
-                fid: backing_fid,
-                newfid: backing_newfid,
-                name: name.to_string(),
-                kind,
-            })
-            .await;
+        let create = tokio::select! {
+            biased;
+            _ = &mut cancelled => return Err(ErrorCode::BadRequest),
+            result = resolved.call(Request::Create {
+                fid: backing_fid, newfid: private, name: name.to_owned(), kind,
+            }) => result,
+        };
         let qid = match create {
             Ok(Response::Create { qid }) => qid,
-            Ok(_) => {
-                self.state.lock().await.fids.remove(&newfid);
-                return Err(ErrorCode::Io);
-            }
-            Err(err) => {
-                self.state.lock().await.fids.remove(&newfid);
-                return Err(err);
+            other => {
+                owner.close().await;
+                return Err(other.err().unwrap_or(ErrorCode::Io));
             }
         };
-
-        let inserted = {
-            let mut state = self.state.lock().await;
-            if matches!(state.fids.get(&newfid), Some(entry) if entry.reserved) {
-                state.fids.insert(
-                    newfid,
-                    Entry {
-                        path,
-                        backing: Some(Backing {
-                            resolved: resolved.with_child(name),
-                            backing_fid: backing_newfid,
-                            is_dir: qid.kind == FileKind::Dir,
-                        }),
-                        lease: None,
-                        reserved: false,
-                        walk_cancel: None,
-                    },
-                );
-                true
-            } else {
-                false
-            }
-        };
-        if !inserted {
-            let _ = resolved
-                .call(Request::Discard {
-                    fid: backing_newfid,
-                })
-                .await;
-            return Err(ErrorCode::BadRequest);
-        }
+        let mut state = self.state.lock().await;
+        let entry = state
+            .fids
+            .get_mut(&newfid)
+            .filter(|e| e.owns(private))
+            .ok_or(ErrorCode::BadRequest)?;
+        entry.backing.as_mut().ok_or(ErrorCode::Io)?.is_dir = qid.kind == FileKind::Dir;
+        entry.cancel = None;
+        owner.transfer();
         Ok(qid)
     }
 
@@ -840,21 +840,31 @@ impl FileServer for MountFs {
         let (backing, _lease) = {
             let mut state = self.state.lock().await;
             let entry = state.fids.get(&fid).ok_or(ErrorCode::NotFound)?;
-            if entry.reserved {
+            if entry.cancel.is_some() {
                 return Err(ErrorCode::BadRequest);
             }
             let entry = state.fids.remove(&fid).ok_or(ErrorCode::NotFound)?;
             debug_assert!(state.fids.contains_key(&Fid::ROOT));
             (entry.backing, entry.lease)
         };
-        match backing {
-            Some(b) => {
-                b.resolved
-                    .call(Request::Remove { fid: b.backing_fid })
-                    .await?;
+        let b = backing.ok_or(ErrorCode::Unsupported)?;
+        // Remove consumes this view. On failure or cancellation the owner must
+        // abandon the backing document, never clunk or retry the mutation.
+        let mut owner =
+            PendingBinding::new(self.state.clone(), fid, b.resolved.clone(), b.backing_fid);
+        match b
+            .resolved
+            .call(Request::Remove { fid: b.backing_fid })
+            .await
+        {
+            Ok(Response::Remove) => {
+                owner.transfer();
                 Ok(())
             }
-            None => Err(ErrorCode::Unsupported),
+            result => {
+                owner.close().await;
+                Err(result.err().unwrap_or(ErrorCode::Io))
+            }
         }
     }
 
@@ -874,29 +884,22 @@ impl MountFs {
             return Ok(());
         }
         // Transfer ownership under the lock, then release without holding it.
-        let (backing, _lease, pending_walk) = {
+        let (backing, _lease, pending) = {
             let mut state = self.state.lock().await;
-            let Some(entry) = state.fids.get(&fid) else {
-                return Err(ErrorCode::NotFound);
-            };
-            if entry.reserved && entry.walk_cancel.is_none() {
-                // Create reservations retain their existing commit semantics.
-                return Err(ErrorCode::BadRequest);
-            }
             let Some(entry) = state.fids.remove(&fid) else {
                 return Err(ErrorCode::NotFound);
             };
             debug_assert!(state.fids.contains_key(&Fid::ROOT));
-            let pending_walk = entry.walk_cancel.is_some();
-            if let Some(cancel) = entry.walk_cancel {
+            let pending = entry.cancel.is_some();
+            if let Some(cancel) = entry.cancel {
                 let _ = cancel.send(());
             }
-            (entry.backing, entry.lease, pending_walk)
+            (entry.backing, entry.lease, pending)
         };
         if let Some(b) = backing {
             // Never commit an unpublished reservation. Keep the lease until
             // the owner acknowledges the selected terminal operation.
-            let commit = commit && !pending_walk;
+            let commit = commit && !pending;
             let fid = b.backing_fid;
             let request = if commit {
                 Request::Clunk { fid }
@@ -908,7 +911,7 @@ impl MountFs {
                 Ok(Response::Discard) if !commit => Ok(()),
                 // Cancellation cleanup may have already released the unpublished
                 // walk fid. Completed/commit-on-clunk descriptors keep all errors.
-                Err(ErrorCode::NotFound) if pending_walk => Ok(()),
+                Err(ErrorCode::NotFound) if pending => Ok(()),
                 Err(error) => Err(error),
                 _ => Err(ErrorCode::Io),
             };

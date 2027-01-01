@@ -1,5 +1,5 @@
-// Formal state-machine specification of Alan's MountFs walk/clunk/cancel
-// ownership protocol (crates/kernel/src/mountfs/walk_owner.rs) and Process
+// Formal state-machine specification of Alan's MountFs walk/create/open/release
+// ownership protocol (crates/kernel/src/mountfs/binding.rs) and Process
 // lifecycle with link_parent cascade cancellation (crates/kernel/src/process.rs).
 //
 // `just formal-check` typechecks and samples traces through 50 steps.
@@ -17,7 +17,7 @@ module mountfs_lifecycle {
   pure val EXIT_REASONS: Set[str] = Set("Normal", "Failed", "Cancelled")
 
   // MountFs outer fid table entry.
-  // state in { "Free", "Reserved", "Bound" }
+  // state in { "Free", "Reserved", "Bound", "Opened" }
   type FidEntry = {
     state: str,
     backingFid: int,
@@ -36,7 +36,7 @@ module mountfs_lifecycle {
   // MountFs state.
   var outerFids: int -> FidEntry
   var backingFids: Set[int]
-  var pendingWalks: Set[int]
+  var reservations: Set[int]
 
   // ProcessTable state + history ghost variables for monotonicity invariants.
   var procs: int -> ProcEntry
@@ -70,7 +70,7 @@ module mountfs_lifecycle {
   action init = all {
     outerFids' = OUTER_FIDS.mapBy(_ => { state: "Free", backingFid: NO_FID }),
     backingFids' = Set(),
-    pendingWalks' = Set(),
+    reservations' = Set(),
     procs' = PIDS.mapBy(pid =>
       if (pid == ROOT_PID) {
         { status: "Running", parent: NO_PARENT, linkParent: false, exitReason: "None" }
@@ -83,65 +83,77 @@ module mountfs_lifecycle {
   }
 
   // ---------------------------------------------------------------------------
-  // MountFs walk / clunk / cancel transitions (mirrors walk_owner::PendingWalk)
+  // MountFs walk / clunk / cancel transitions (mirrors binding::PendingBinding)
   // ---------------------------------------------------------------------------
 
-  // Begin an asynchronous backing walk: reserve a Free outer fid and allocate a
-  // fresh backing fid owned by PendingWalk until commit or cancel.
-  action walkBegin(ofid: int, bfid: int): bool = all {
+  // Begin a backing walk or create: reserve a Free outer fid and allocate a
+  // fresh backing fid owned by PendingBinding until commit or cancel.
+  action reserve(ofid: int, bfid: int): bool = all {
     ofid.in(OUTER_FIDS),
     bfid.in(BACKING_FIDS),
     outerFids.get(ofid).state == "Free",
     not(bfid.in(backingFids)),
     outerFids' = outerFids.set(ofid, { state: "Reserved", backingFid: bfid }),
     backingFids' = backingFids.union(Set(bfid)),
-    pendingWalks' = pendingWalks.union(Set(ofid)),
+    reservations' = reservations.union(Set(ofid)),
     procs' = procs,
     everExited' = everExited,
     recordedExitReason' = recordedExitReason,
   }
 
-  // Commit a completed PendingWalk: transfer backing fid ownership to the outer
+  // Commit a completed PendingBinding: transfer backing fid ownership to the outer
   // namespace table (Reserved -> Bound).
-  action walkCommit(ofid: int): bool = all {
-    ofid.in(pendingWalks),
+  action publish(ofid: int, bfid: int): bool = all {
+    ofid.in(reservations),
+    outerFids.get(ofid).backingFid == bfid,
     outerFids.get(ofid).state == "Reserved",
     outerFids' = outerFids.set(
       ofid,
       { state: "Bound", backingFid: outerFids.get(ofid).backingFid }
     ),
     backingFids' = backingFids,
-    pendingWalks' = pendingWalks.exclude(Set(ofid)),
+    reservations' = reservations.exclude(Set(ofid)),
     procs' = procs,
     everExited' = everExited,
     recordedExitReason' = recordedExitReason,
   }
 
-  // Cancel or drop an in-flight PendingWalk: remove the reserved outer fid and
-  // clunk its backing fid so no backing fid leaks.
-  action walkCancel(ofid: int): bool = all {
-    ofid.in(pendingWalks),
+  // Cancel or drop an in-flight PendingBinding: remove the reserved outer fid and
+  // discard its backing fid so no backing fid leaks.
+  action cancel(ofid: int): bool = all {
+    ofid.in(reservations),
     outerFids.get(ofid).state == "Reserved",
     val bfid = outerFids.get(ofid).backingFid
     all {
       outerFids' = outerFids.set(ofid, { state: "Free", backingFid: NO_FID }),
       backingFids' = backingFids.exclude(Set(bfid)),
-      pendingWalks' = pendingWalks.exclude(Set(ofid)),
+      reservations' = reservations.exclude(Set(ofid)),
     },
     procs' = procs,
     everExited' = everExited,
     recordedExitReason' = recordedExitReason,
   }
 
-  // Clunk a Bound outer fid: release both outer and backing fids.
-  action clunkBound(ofid: int): bool = all {
+  action openOnce(ofid: int): bool = all {
     ofid.in(OUTER_FIDS),
     outerFids.get(ofid).state == "Bound",
+    outerFids' = outerFids.set(ofid, { state: "Opened", backingFid: outerFids.get(ofid).backingFid }),
+    backingFids' = backingFids,
+    reservations' = reservations,
+    procs' = procs,
+    everExited' = everExited,
+    recordedExitReason' = recordedExitReason,
+  }
+
+  // Clunk, discard or successful remove consumes the published handle.
+  action release(ofid: int): bool = all {
+    ofid.in(OUTER_FIDS),
+    outerFids.get(ofid).state.in(Set("Bound", "Opened")),
     val bfid = outerFids.get(ofid).backingFid
     all {
       outerFids' = outerFids.set(ofid, { state: "Free", backingFid: NO_FID }),
       backingFids' = backingFids.exclude(Set(bfid)),
-      pendingWalks' = pendingWalks,
+      reservations' = reservations,
     },
     procs' = procs,
     everExited' = everExited,
@@ -167,7 +179,7 @@ module mountfs_lifecycle {
     }),
     outerFids' = outerFids,
     backingFids' = backingFids,
-    pendingWalks' = pendingWalks,
+    reservations' = reservations,
     everExited' = everExited,
     recordedExitReason' = recordedExitReason,
   }
@@ -184,7 +196,7 @@ module mountfs_lifecycle {
     }),
     outerFids' = outerFids,
     backingFids' = backingFids,
-    pendingWalks' = pendingWalks,
+    reservations' = reservations,
     everExited' = everExited,
     recordedExitReason' = recordedExitReason,
   }
@@ -226,7 +238,7 @@ module mountfs_lifecycle {
       },
       outerFids' = outerFids,
       backingFids' = backingFids,
-      pendingWalks' = pendingWalks,
+      reservations' = reservations,
     }
   }
 
@@ -269,23 +281,27 @@ module mountfs_lifecycle {
       ),
       outerFids' = outerFids,
       backingFids' = backingFids,
-      pendingWalks' = pendingWalks,
+      reservations' = reservations,
     }
   }
 
   action step = any {
     nondet ofid = OUTER_FIDS.oneOf()
     nondet bfid = BACKING_FIDS.oneOf()
-    walkBegin(ofid, bfid),
+    reserve(ofid, bfid),
 
     nondet ofid = OUTER_FIDS.oneOf()
-    walkCommit(ofid),
+    nondet bfid = BACKING_FIDS.oneOf()
+    publish(ofid, bfid),
 
     nondet ofid = OUTER_FIDS.oneOf()
-    walkCancel(ofid),
+    openOnce(ofid),
 
     nondet ofid = OUTER_FIDS.oneOf()
-    clunkBound(ofid),
+    cancel(ofid),
+
+    nondet ofid = OUTER_FIDS.oneOf()
+    release(ofid),
 
     nondet parentPid = PIDS.oneOf()
     nondet childPid = PIDS.oneOf()
@@ -329,7 +345,7 @@ module mountfs_lifecycle {
       )
     ),
     OUTER_FIDS.forall(ofid =>
-      ofid.in(pendingWalks) == (outerFids.get(ofid).state == "Reserved")
+      ofid.in(reservations) == (outerFids.get(ofid).state == "Reserved")
     ),
   }
 
