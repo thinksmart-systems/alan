@@ -7,11 +7,7 @@
 //! [`alan_ap::ErrorCode::SecretRedacted`] unless an explicit single-use,
 //! non-persistent human override has been issued for that exact file.
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
-use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
-use std::time::Duration;
 
 use alan_ap::{ErrorCode, Fid, FileKind, FileServer, Offset, OpenMode, Qid, Stat};
 use async_trait::async_trait;
@@ -408,33 +404,6 @@ pub(crate) fn map_remove_error(error: std::io::Error) -> ErrorCode {
 
 fn rel_matches(left: &[String], right: &[String]) -> bool {
     left.len() == right.len() && left.iter().zip(right).all(|(a, b)| component_matches(a, b))
-}
-
-pub(crate) fn qid_path(metadata: &std::fs::Metadata) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    metadata.dev().hash(&mut hasher);
-    metadata.ino().hash(&mut hasher);
-    hasher.finish()
-}
-
-pub(crate) fn qid_path_from_stat(stat: &libc::stat) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    stat.st_dev.hash(&mut hasher);
-    stat.st_ino.hash(&mut hasher);
-    hasher.finish()
-}
-
-pub(crate) fn qid_path_for_rel(rel: &[String]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    rel.hash(&mut hasher);
-    hasher.finish()
-}
-
-pub(crate) fn qid_version_from_duration(duration: Duration) -> u32 {
-    let mut hasher = DefaultHasher::new();
-    duration.as_secs().hash(&mut hasher);
-    duration.subsec_nanos().hash(&mut hasher);
-    hasher.finish() as u32
 }
 
 pub(crate) fn validate_rel(rel: &[String]) -> Result<(), ErrorCode> {
