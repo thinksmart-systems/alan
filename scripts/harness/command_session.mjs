@@ -90,14 +90,14 @@ class Session extends Observer {
   simulate(data) {
     if (!data.tools?.length) return frame(data, "quiet", reply('{"writes":[]}'));
     const n = data.messages.filter((m) => m.role === "tool").length;
-    const action = actions[n];
+    const action = this.steps[n];
     const choice = action ? tool("check_" + n, ...action) : reply("Done");
     if (!n) choice.content = "Checking commands.";
     return frame(data, "command", choice);
   }
 }
 
-export async function author(alan, prompt, live) {
+export async function author(alan, prompt, live, steps = actions) {
   return scoped(async (defer) => {
     const dir = temp(defer),
       work = dir + "/author";
@@ -110,6 +110,8 @@ export async function author(alan, prompt, live) {
     fs.mkdirSync(dest, { recursive: true });
     fs.symlinkSync(tc, path.join(dest, path.basename(tc)));
     const obs = new Session(dir, work, "commands", live ? token(16) : null);
+    if (live) assert.equal(steps, actions);
+    obs.steps = steps;
     if (live) {
       Object.assign(obs, live);
       obs.until = obs.started + obs.limits.seconds;

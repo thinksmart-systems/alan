@@ -40,7 +40,7 @@ Host is restarted. The controller confers no installation authority.
 After the second transition, also run
 `node scripts/harness/replay_generations.mjs A SHA_A B SHA_B C SHA_C`
 for work continuity, interruption and revocation across the three CLIs.
-Keep the [remaining handover checks](../archive/2026-12-31-qualify-alan-self-hosting/design.md#candidate-handover)
+Keep the [remaining handover checks](../2026-12-31-qualify-alan-self-hosting/design.md#candidate-handover)
 separate, including incompatible data and unresolved effects.
 
 For each live Observer ledger, run

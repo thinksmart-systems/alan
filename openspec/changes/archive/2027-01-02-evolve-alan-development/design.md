@@ -1,7 +1,7 @@
 # One experiment with two transitions
 
-Follow [ADR-0077](../../../docs/adr/0077-self-hosting-personal-computing.md)
-and the [handover protocol](../archive/2026-12-31-qualify-alan-self-hosting/design.md#candidate-handover).
+Follow [ADR-0077](../../../../docs/adr/0077-self-hosting-personal-computing.md)
+and the [handover protocol](../2026-12-31-qualify-alan-self-hosting/design.md#candidate-handover).
 The only additional authority is a disposable checkout for each author.
 
 ## A develops B
@@ -36,7 +36,7 @@ machine or warm cache could also explain a faster run.
 ## Later
 
 General replay of namespace reads, proposed effects and package publication
-still belongs to [method promotion](../promote-codemode-methods/proposal.md).
+still belongs to [method promotion](../../promote-codemode-methods/proposal.md).
 Keep ordinary TypeScript and Rust as the authoring surface. Translate
 legacy behavior only with equivalent results and an explicit decision.
 Preserve old revisions through rollback. No new rule syntax or VM.

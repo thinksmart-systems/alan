@@ -232,3 +232,19 @@ Preflight calibration on installed `alan 0.1.15-beta.20261224.356` (`c88c9fa`, m
 
 - Shared-owner sandbox fix (redirecting unset/denied `XDG_CONFIG_HOME` to `~/.config` on macOS Seatbelt without weakening `~/Library` or `~/.config/gh` Layer 1 Secret Guard denials) is tracked separately; a fresh candidate must rerun D2 before marking `2.3` complete.
 - Operating boundaries from this calibration are frozen in [frozen-sample-plan.md](frozen-sample-plan.md).
+
+## Phase 6 preflight on macOS arm64
+
+A and B used a disposable checkout at `de6386943` with website dependencies
+prepared by the operator from the frozen lockfile. In isolated governed
+Hosts, the real Bash Tool ran Node 26.15.0 and pnpm 12.29.0. Both builds
+passed type checking and five worker tests. B also tried `pnpm build`.
+Vite stopped with `listen EPERM` on `127.0.0.1`. An operator control
+built the same files successfully outside Alan and checked the generated
+home page. This is a remaining D2 environment boundary. No network grant,
+publish or deployment was involved.
+
+These are scripted Tool checks. The [development trial](../archive/2027-01-02-evolve-alan-development/verification.md)
+also records real model work, failures and operator interventions separately.
+Neither supplies an A2 client upgrade or a complete D1 or D2 calibration.
+Register formal work before the first call. Formal intake remains at zero.
