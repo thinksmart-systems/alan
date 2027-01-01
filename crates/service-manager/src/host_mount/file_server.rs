@@ -51,14 +51,18 @@ impl HostMountEventStreams {
     }
 
     pub(super) fn append_for(&self, pid: u64, bytes: &[u8]) {
-        self.all.append_sync(bytes);
-        self.stream(Some(pid)).append_sync(bytes);
+        self.append_for_many(&[pid], bytes);
     }
 
     pub(super) fn append_for_many(&self, pids: &[u64], bytes: &[u8]) {
         self.all.append_sync(bytes);
+        // A decision can complete after its requester exits. It still
+        // belongs to the global history but cannot recreate a dead feed.
+        let feeds = self.by_process.lock().unwrap_or_else(|e| e.into_inner());
         for pid in pids.iter().copied().collect::<BTreeSet<_>>() {
-            self.stream(Some(pid)).append_sync(bytes);
+            if let Some(feed) = feeds.get(&pid) {
+                feed.append_sync(bytes);
+            }
         }
     }
 }
@@ -480,6 +484,9 @@ mod tests {
         assert!(service.events.by_process.lock().unwrap().is_empty());
         assert!(service.request_events.by_process.lock().unwrap().is_empty());
         assert_eq!(service.events.all.len_sync(), end);
+        service.events.append_for(7, b"late");
+        assert!(service.events.by_process.lock().unwrap().is_empty());
+        assert_eq!(service.events.all.len_sync(), end + 4);
         fs.clunk(fid).await.unwrap();
     }
 
