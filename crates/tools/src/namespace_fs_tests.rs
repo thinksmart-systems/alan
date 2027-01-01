@@ -262,6 +262,10 @@ struct CountingTreeFs {
     file_stats: AtomicUsize,
     file_opens: AtomicUsize,
     file_reads: AtomicUsize,
+    clunks: AtomicUsize,
+    discards: AtomicUsize,
+    hold: &'static str,
+    reached: tokio::sync::Notify,
 }
 
 impl CountingTreeFs {
@@ -280,6 +284,17 @@ impl CountingTreeFs {
             file_stats: AtomicUsize::new(0),
             file_opens: AtomicUsize::new(0),
             file_reads: AtomicUsize::new(0),
+            clunks: AtomicUsize::new(0),
+            discards: AtomicUsize::new(0),
+            hold: "",
+            reached: tokio::sync::Notify::new(),
+        }
+    }
+
+    async fn pause(&self, stage: &str) {
+        if self.hold == stage {
+            self.reached.notify_one();
+            std::future::pending::<()>().await;
         }
     }
 
@@ -317,21 +332,25 @@ impl FileServer for CountingTreeFs {
         newfid: Fid,
         names: &[String],
     ) -> std::result::Result<Qid, ErrorCode> {
-        let mut fids = self.fids.lock().unwrap();
-        let mut current = fids.get(&fid).cloned().ok_or(ErrorCode::NotFound)?;
-        for name in names {
-            current = match current {
-                CountingNode::Root => {
-                    CountingNode::File(self.parse_file(name).ok_or(ErrorCode::NotFound)?)
-                }
-                CountingNode::File(_) => return Err(ErrorCode::NotFound),
-            };
-        }
-        if matches!(current, CountingNode::File(_)) {
-            self.file_walks.fetch_add(1, Ordering::SeqCst);
-        }
-        let qid = Self::qid_for(&current);
-        fids.insert(newfid, current);
+        let qid = {
+            let mut fids = self.fids.lock().unwrap();
+            let mut current = fids.get(&fid).cloned().ok_or(ErrorCode::NotFound)?;
+            for name in names {
+                current = match current {
+                    CountingNode::Root => {
+                        CountingNode::File(self.parse_file(name).ok_or(ErrorCode::NotFound)?)
+                    }
+                    CountingNode::File(_) => return Err(ErrorCode::NotFound),
+                };
+            }
+            if matches!(current, CountingNode::File(_)) {
+                self.file_walks.fetch_add(1, Ordering::SeqCst);
+            }
+            let qid = Self::qid_for(&current);
+            fids.insert(newfid, current);
+            qid
+        };
+        self.pause("walk").await;
         Ok(qid)
     }
 
@@ -353,6 +372,11 @@ impl FileServer for CountingTreeFs {
         offset: u64,
         count: u32,
     ) -> std::result::Result<Vec<u8>, ErrorCode> {
+        let is_file = matches!(
+            self.fids.lock().unwrap().get(&fid),
+            Some(CountingNode::File(_))
+        );
+        self.pause(if is_file { "grep" } else { "listing" }).await;
         let fids = self.fids.lock().unwrap();
         let node = fids.get(&fid).ok_or(ErrorCode::NotFound)?;
         let bytes: &[u8] = match node {
@@ -377,10 +401,15 @@ impl FileServer for CountingTreeFs {
     async fn create(
         &self,
         _fid: Fid,
-        _newfid: Fid,
+        newfid: Fid,
         _name: &str,
-        _kind: FileKind,
+        kind: FileKind,
     ) -> Result<Qid, ErrorCode> {
+        if self.hold == "create" {
+            assert_eq!(kind, FileKind::Dir);
+            self.fids.lock().unwrap().insert(newfid, CountingNode::Root);
+            self.pause("create").await;
+        }
         Err(ErrorCode::NoAccess)
     }
 
@@ -389,10 +418,11 @@ impl FileServer for CountingTreeFs {
     }
 
     async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
+        self.pause("stat").await;
         let fids = self.fids.lock().unwrap();
         let node = fids.get(&fid).ok_or(ErrorCode::NotFound)?;
         let (name, length) = match node {
-            CountingNode::Root => ("/".to_string(), self.listing.len() as u64),
+            CountingNode::Root => ("/".to_string(), 0),
             CountingNode::File(idx) => {
                 self.file_stats.fetch_add(1, Ordering::SeqCst);
                 (format!("f{idx:05}"), Self::content(*idx).len() as u64)
@@ -408,14 +438,98 @@ impl FileServer for CountingTreeFs {
     }
 
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
-        self.discard(fid).await
+        self.clunks.fetch_add(1, Ordering::SeqCst);
+        assert!(self.fids.lock().unwrap().remove(&fid).is_some());
+        Ok(())
     }
 
     async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
-        if fid != Fid::ROOT {
-            self.fids.lock().unwrap().remove(&fid);
-        }
+        self.discards.fetch_add(1, Ordering::SeqCst);
+        assert!(self.fids.lock().unwrap().remove(&fid).is_some());
         Ok(())
+    }
+}
+
+#[tokio::test]
+async fn successful_reads_clunk_and_rejected_reads_discard_the_walked_fid() {
+    let fs = Arc::new(CountingTreeFs::new(1));
+    let ns = NamespaceFs::new(InProcessTransport::new(fs.clone()));
+    assert_eq!(
+        ns.read_file_bytes("/f00000", 32).await.unwrap(),
+        b"needle\n"
+    );
+    assert!(ns.read_file_bytes("/f00000", 1).await.is_err());
+    assert_eq!(fs.clunks.load(Ordering::SeqCst), 1);
+    assert_eq!(fs.discards.load(Ordering::SeqCst), 1);
+    assert_eq!(fs.fids.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn cancelling_namespace_operations_discards_only_live_reservations() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+    for stage in ["walk", "stat", "listing", "create", "grep"] {
+        let fs = Arc::new(CountingTreeFs {
+            hold: stage,
+            ..CountingTreeFs::new(1)
+        });
+        let transport = InProcessTransport::new(fs.clone());
+        let ns = NamespaceFs::new(transport.clone());
+        let operation = async {
+            match stage {
+                "walk" | "stat" => {
+                    ns.stat("/f00000").await.unwrap();
+                }
+                "listing" => {
+                    ns.list_dir_entries("/").await.unwrap();
+                }
+                "create" => {
+                    ns.write_file("/new/doc", b"text").await.unwrap();
+                }
+                "grep" => {
+                    let ctx = ToolContext::from_binding(
+                        ToolExecutionBinding::awaiting_host_projection(
+                            PathBuf::from("/"),
+                            PathBuf::new(),
+                        ),
+                        Arc::new(Config::default()),
+                    )
+                    .with_namespace(8, transport);
+                    GrepTool::new()
+                        .execute(
+                            json!({"pattern":"needle","path":"/","respect_gitignore":false}),
+                            &ctx,
+                        )
+                        .await
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            }
+        };
+        let deadline = Duration::from_secs(2);
+        tokio::select! {
+            () = operation => panic!("operation did not pause at {stage}"),
+            result = timeout(deadline, fs.reached.notified()) => result.unwrap(),
+        }
+        timeout(deadline, async {
+            while fs.fids.lock().unwrap().len() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(fs.fids.lock().unwrap().contains_key(&Fid::ROOT));
+        assert_eq!(
+            fs.discards.load(Ordering::SeqCst),
+            if stage == "create" { 2 } else { 1 },
+            "{stage}"
+        );
+        if stage != "grep" {
+            assert_eq!(fs.clunks.load(Ordering::SeqCst), 0, "{stage}");
+        } else {
+            assert_eq!(fs.file_walks.load(Ordering::SeqCst), 1);
+            assert_eq!(fs.file_stats.load(Ordering::SeqCst), 1);
+        }
     }
 }
 
