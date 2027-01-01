@@ -654,3 +654,73 @@ async fn invalid_handoff_messages_are_rejected_and_legacy_hop_overflow_dead_lett
     let record: RoutedRecord = serde_json::from_str(dead.trim()).unwrap();
     assert!(record.is_loop_escalation());
 }
+
+async fn assert_document_failure(fs: &dyn FileServer) {
+    let log = Fid::fresh();
+    fs.walk(Fid::ROOT, log, &["log".into()]).await.unwrap();
+    let id = Fid::fresh();
+    let mut message = message("patch", "valid prefix");
+    // JSON whitespace makes every wire chunk after the first independently safe to stop at.
+    let prefix_len = message.len();
+    message.resize(1 << 20, b' ');
+    for fail in [true, false] {
+        fs.walk(Fid::ROOT, id, &["send".into()]).await.unwrap();
+        fs.open(id, OpenMode::Write).await.unwrap();
+        if fail {
+            fs.write(id, 0, &message[..prefix_len]).await.unwrap();
+            message.push(b' ');
+            assert_eq!(fs.write(id, 0, &message).await, Err(ErrorCode::BadRequest));
+            message.pop();
+            assert_eq!(fs.write(id, 0, b" ").await, Err(ErrorCode::BadRequest));
+            fs.clunk(id).await.unwrap();
+            assert_eq!(fs.stat(log).await.unwrap().length, 0);
+        } else {
+            assert_eq!(fs.write(id, 0, &message).await, Ok(1 << 20));
+            fs.clunk(id).await.unwrap();
+            let len = fs.stat(log).await.unwrap().length;
+            assert!(len > 0);
+            fs.open(log, OpenMode::Read).await.unwrap();
+            let record = fs.read(log, 0, 4096).await.unwrap();
+            assert_eq!(record.iter().filter(|&&b| b == b'\n').count(), 1);
+        }
+    }
+    fs.clunk(log).await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_document_does_not_route_over_actor_or_wire() {
+    use alan_ap::{ImportedFileServer, export_file_server};
+    use tokio::io::{BufReader, duplex, split};
+
+    assert_document_failure(&RouteFs::new()).await;
+    let (client, server) = duplex(8192);
+    let (reader, writer) = split(server);
+    let export = tokio::spawn(export_file_server(
+        Arc::new(RouteFs::new()),
+        BufReader::new(reader),
+        writer,
+    ));
+    let (reader, writer) = split(client);
+    assert_document_failure(&ImportedFileServer::new(BufReader::new(reader), writer)).await;
+    export.abort();
+}
+
+#[tokio::test]
+async fn rejected_rule_releases_its_reserved_name_without_installing_it() {
+    let fs = RouteFs::new();
+    let dir = Fid::fresh();
+    let id = Fid::fresh();
+    fs.walk(Fid::ROOT, dir, &["rules".into()]).await.unwrap();
+    fs.create(dir, id, "pending", FileKind::File).await.unwrap();
+    fs.open(id, OpenMode::Write).await.unwrap();
+    let rule = br#"{"version":1,"match_type":"patch","port":"review"}"#;
+    fs.write(id, 0, rule).await.unwrap();
+    assert_eq!(
+        fs.write(id, u64::MAX, b"x").await,
+        Err(ErrorCode::BadRequest)
+    );
+    fs.clunk(id).await.unwrap();
+    fs.create(dir, id, "pending", FileKind::File).await.unwrap();
+    fs.clunk(id).await.unwrap();
+    fs.clunk(dir).await.unwrap();
+}
