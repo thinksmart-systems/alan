@@ -615,3 +615,26 @@ async fn workspace_port_leaking_host_path_is_rejected_and_purged() {
         vec!["/Users/alice/System Store/workspaces/1/ws-bad".to_string()]
     );
 }
+
+#[tokio::test]
+async fn failed_document_does_not_publish_a_valid_prefix() {
+    let fs = BranchFs::new();
+    fs.install_base_branch("base", [b"seed".to_vec()])
+        .await
+        .unwrap();
+    let fid = Fid::fresh();
+    fs.walk(Fid::ROOT, fid, &["ctl".into()]).await.unwrap();
+    fs.open(fid, OpenMode::Write).await.unwrap();
+    let fork = br#"{"op":"fork","id":"child","from":"base","delta":"x"}"#;
+    fs.write(fid, 0, fork).await.unwrap();
+    assert_eq!(
+        fs.write(fid, u64::MAX, b"x").await,
+        Err(ErrorCode::BadRequest)
+    );
+    assert_eq!(fs.write(fid, 0, fork).await, Err(ErrorCode::BadRequest));
+    assert_eq!(fs.clunk(fid).await, Err(ErrorCode::BadRequest));
+    assert_eq!(
+        read_text(&fs, &["branches"], Fid::fresh()).await.trim(),
+        "base"
+    );
+}

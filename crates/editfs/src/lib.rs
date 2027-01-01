@@ -157,8 +157,7 @@ struct State {
 struct EditFid {
     node: Node,
     mode: Option<OpenMode>,
-    write_buf: Vec<u8>,
-    wrote: bool,
+    document: alan_ap::Document,
 }
 
 #[derive(Debug, Clone)]
@@ -405,7 +404,7 @@ impl FileServer for EditFs {
             let f = state.fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
             f.mode = Some(mode);
             if let Some(seed) = read_write_seed {
-                f.write_buf = seed;
+                f.document = alan_ap::Document::seeded(seed);
             }
         }
         Ok(state.qid(&node))
@@ -441,17 +440,7 @@ impl FileServer for EditFs {
         if !is_writable(&node) {
             return Err(ErrorCode::Unsupported);
         }
-        let start = usize::try_from(offset).map_err(|_| ErrorCode::BadRequest)?;
-        let end = start.checked_add(data.len()).ok_or(ErrorCode::BadRequest)?;
-        if end > MAX_DOC_BYTES {
-            return Err(ErrorCode::BadRequest);
-        }
-        if f.write_buf.len() < end {
-            f.write_buf.resize(end, 0);
-        }
-        f.write_buf[start..end].copy_from_slice(data);
-        f.wrote = true;
-        Ok(data.len() as u32)
+        f.document.write(offset, data, MAX_DOC_BYTES)
     }
 
     async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
@@ -496,13 +485,13 @@ impl FileServer for EditFs {
         }
         let mut state = self.state.lock().await;
         let f = state.fids.remove(&fid).ok_or(ErrorCode::NotFound)?;
-        if !f.wrote {
+        let Some(bytes) = f.document.finish()? else {
             return Ok(());
-        }
+        };
         match f.node {
-            Node::Body | Node::Tag => state.commit_document(f.node, f.write_buf).await,
-            Node::Addr => state.commit_addr(f.write_buf).await,
-            Node::Ctl => state.commit_ctl(f.write_buf).await,
+            Node::Body | Node::Tag => state.commit_document(f.node, bytes).await,
+            Node::Addr => state.commit_addr(bytes).await,
+            Node::Ctl => state.commit_ctl(bytes).await,
             _ => Ok(()),
         }
     }
@@ -513,8 +502,7 @@ impl EditFid {
         Self {
             node,
             mode: None,
-            write_buf: Vec::new(),
-            wrote: false,
+            document: Default::default(),
         }
     }
 }

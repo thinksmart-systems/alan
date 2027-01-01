@@ -662,17 +662,7 @@ impl FileServer for BranchFs {
         if !is_writable(&node) {
             return Err(ErrorCode::Unsupported);
         }
-        let start = usize::try_from(offset).map_err(|_| ErrorCode::BadRequest)?;
-        let end = start.checked_add(data.len()).ok_or(ErrorCode::BadRequest)?;
-        if end > MAX_DOC_BYTES {
-            return Err(ErrorCode::BadRequest);
-        }
-        if f.write_buf.len() < end {
-            f.write_buf.resize(end, 0);
-        }
-        f.write_buf[start..end].copy_from_slice(data);
-        f.wrote = true;
-        Ok(data.len() as u32)
+        f.document.write(offset, data, MAX_DOC_BYTES)
     }
 
     async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
@@ -720,11 +710,11 @@ impl FileServer for BranchFs {
             let mut state = self.state.lock().await;
             state.fids.remove(&fid).ok_or(ErrorCode::NotFound)?
         };
-        if !f.wrote {
+        let Some(bytes) = f.document.finish()? else {
             return Ok(());
-        }
+        };
         match f.node {
-            Node::Ctl => self.commit_ctl(f.write_buf).await,
+            Node::Ctl => self.commit_ctl(bytes).await,
             _ => Ok(()),
         }
     }

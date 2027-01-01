@@ -40,8 +40,7 @@ pub(crate) struct State {
 pub(crate) struct BranchFid {
     pub(crate) node: Node,
     pub(crate) mode: Option<OpenMode>,
-    pub(crate) write_buf: Vec<u8>,
-    pub(crate) wrote: bool,
+    pub(crate) document: alan_ap::Document,
 }
 
 impl BranchFid {
@@ -49,8 +48,7 @@ impl BranchFid {
         Self {
             node,
             mode: None,
-            write_buf: Vec::new(),
-            wrote: false,
+            document: Default::default(),
         }
     }
 }

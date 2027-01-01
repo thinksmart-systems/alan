@@ -297,3 +297,23 @@ async fn event_read_blocks_until_activity_is_appended() {
     let event = read_text(&fs, &["event"], Fid::new(4)).await;
     assert!(event.contains(r#""file":"tag""#), "{event}");
 }
+
+#[tokio::test]
+async fn failed_document_does_not_publish_a_valid_prefix() {
+    let fs = EditFs::new();
+    write_doc(&fs, &["body"], Fid::fresh(), b"original")
+        .await
+        .unwrap();
+    let before = event_len(&fs, Fid::fresh()).await;
+    let fid = Fid::fresh();
+    fs.walk(Fid::ROOT, fid, &["body".into()]).await.unwrap();
+    fs.open(fid, OpenMode::ReadWrite).await.unwrap();
+    fs.write(fid, 0, b"x").await.unwrap();
+    assert_eq!(
+        fs.write(fid, 1 << 20, b"x").await,
+        Err(ErrorCode::BadRequest)
+    );
+    assert_eq!(fs.clunk(fid).await, Err(ErrorCode::BadRequest));
+    assert_eq!(read_text(&fs, &["body"], Fid::fresh()).await, "original");
+    assert_eq!(event_len(&fs, Fid::fresh()).await, before);
+}
