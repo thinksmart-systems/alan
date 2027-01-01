@@ -651,32 +651,25 @@ fn seatbelt_blocks_unmounted_sibling_repo_and_late_symlinks_under_home_while_all
 #[test]
 fn seatbelt_blocks_protected_subpath_writes_case_insensitively_while_allowing_git_index_and_memory()
 {
-    if !super::super::seatbelt_available() {
-        return;
-    }
     let root = tempfile::tempdir().unwrap();
     let repo = std::fs::canonicalize(root.path()).unwrap().join("repo");
-    std::fs::create_dir_all(repo.join(".git/hooks")).unwrap();
-    std::fs::create_dir_all(repo.join(".agents")).unwrap();
-    std::fs::create_dir_all(repo.join(".alan")).unwrap();
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
     std::fs::write(repo.join(".git/config"), "[core]\n").unwrap();
 
     let profile = seatbelt_profile(std::slice::from_ref(&repo), &[], false);
-    let run = |script: String| {
+    let run = |script: &str| {
         std::process::Command::new("/usr/bin/sandbox-exec")
-            .args(["-p", &profile, "/bin/sh", "-c", &script])
+            .current_dir(&repo)
+            .env("LC_ALL", "C")
+            .args(["-p", &profile, "/bin/sh", "-c", script])
             .output()
             .unwrap()
     };
 
     // Normal repo + git index/commit writes succeed.
-    let allowed = run(format!(
-        "echo ok > '{0}/normal.txt' && echo idx > '{0}/.git/index' && echo msg > '{0}/.git/COMMIT_EDITMSG'",
-        repo.display()
-    ));
-    if !allowed.status.success() {
-        return;
-    }
+    let allowed =
+        run("echo ok > normal.txt && echo idx > .git/index && echo msg > .git/COMMIT_EDITMSG");
+    assert!(allowed.status.success(), "{allowed:?}");
 
     // Direct writes (including uppercase APFS case variants) to protected subpaths fail at kernel.
     for rel in [
@@ -684,16 +677,23 @@ fn seatbelt_blocks_protected_subpath_writes_case_insensitively_while_allowing_gi
         ".GIT/HOOKS/evil",
         ".git/config",
         ".git/config.lock",
+        ".git/modules/lib/hooks/pre-commit",
+        ".git/worktrees/other/config.worktree",
         ".agents/evil.md",
         ".AGENTS/evil.md",
         ".alan/evil.toml",
         ".ALAN/evil.toml",
     ] {
         let target = repo.join(rel);
-        let out = run(format!("echo pwn > '{}'", target.display()));
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let out = run(&format!("echo changed > '{rel}'"));
         assert!(
             !out.status.success(),
             "Seatbelt must deny kernel write to {rel}"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("Operation not permitted"),
+            "{rel}: {out:?}"
         );
     }
     assert_eq!(
@@ -702,19 +702,12 @@ fn seatbelt_blocks_protected_subpath_writes_case_insensitively_while_allowing_gi
     );
 
     // Explicitly mounted `.alan` process memory dir stays writable.
-    let mem_dir = std::fs::canonicalize(root.path())
-        .unwrap()
-        .join(".alan/memory");
+    let mem_dir = root.path().canonicalize().unwrap().join(".alan/memory");
     std::fs::create_dir_all(&mem_dir).unwrap();
     let mem_profile = seatbelt_profile(std::slice::from_ref(&mem_dir), &[], false);
     let mem_write = std::process::Command::new("/usr/bin/sandbox-exec")
-        .args([
-            "-p",
-            &mem_profile,
-            "/bin/sh",
-            "-c",
-            &format!("echo ok > '{}/note.md'", mem_dir.display()),
-        ])
+        .current_dir(&mem_dir)
+        .args(["-p", &mem_profile, "/bin/sh", "-c", "echo ok > note.md"])
         .output()
         .unwrap();
     assert!(
