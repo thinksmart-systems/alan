@@ -346,6 +346,22 @@ jobs:
       - *node24
       - uses: actions/checkout@v7
 
+      - name: Install Linux Smithay and Wayland development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes \
+            pkg-config \
+            libdrm-dev \
+            libgbm-dev \
+            libinput-dev \
+            libseat-dev \
+            libudev-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libegl1-mesa-dev \
+            libgles2-mesa-dev \
+            libpixman-1-dev
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
         with:
@@ -363,14 +379,15 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: apps/alan-comp
 
-      - name: Format, boundary, unused deps, deny, clippy and test apps/alan-comp
+      - name: Format, boundary, unused deps, deny, clippy, doc and test apps/alan-comp
         run: |
           set -euo pipefail
           cargo fmt --manifest-path apps/alan-comp/Cargo.toml --all -- --check
           cargo machete apps/alan-comp
           ./scripts/check-rust-architecture.sh --comp-only
-          cargo deny --manifest-path apps/alan-comp/Cargo.toml --config deny.toml check
+          cargo deny --manifest-path apps/alan-comp/Cargo.toml --config apps/alan-comp/deny.toml check
           cargo clippy --manifest-path apps/alan-comp/Cargo.toml --locked --all-targets -- -D warnings
+          RUSTDOCFLAGS='-D warnings' cargo doc --manifest-path apps/alan-comp/Cargo.toml --locked --no-deps
           log="$(mktemp)"
           trap 'rm -f "$log"' EXIT
           cargo test --manifest-path apps/alan-comp/Cargo.toml --locked --all-targets 2>&1 | tee "$log"

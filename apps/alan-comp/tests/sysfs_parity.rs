@@ -499,7 +499,7 @@ async fn enforces_read_only_and_non_privileged_mount_boundaries_over_unix_socket
 }
 
 #[test]
-fn cli_prints_valid_default_config_and_fails_closed_for_slice8_backends() {
+fn cli_prints_valid_default_config_and_fails_closed_without_graphics_session() {
     use std::process::Command;
 
     let bin = env!("CARGO_BIN_EXE_alan-comp");
@@ -520,6 +520,7 @@ fn cli_prints_valid_default_config_and_fails_closed_for_slice8_backends() {
     std::fs::write(&cfg_path, AlanCompConfig::default_toml())
         .unwrap_or_else(|e| panic!("write temp config: {e}"));
 
+    #[cfg(not(target_os = "linux"))]
     for backend in ["drm", "winit"] {
         let out = Command::new(bin)
             .args(["--backend", backend, "--config"])
@@ -528,12 +529,32 @@ fn cli_prints_valid_default_config_and_fails_closed_for_slice8_backends() {
             .unwrap_or_else(|e| panic!("run --backend {backend}: {e}"));
         assert!(
             !out.status.success(),
-            "--backend {backend} must fail closed until Slice 8"
+            "--backend {backend} must fail closed on non-Linux hosts"
         );
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            stderr.contains("Slice 8"),
+            stderr.contains("requires Linux"),
             "unexpected stderr for --backend {backend}: {stderr}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let sock_dir = temp.path().join("sys");
+        let out = Command::new(bin)
+            .args(["--backend", "drm", "--config"])
+            .arg(&cfg_path)
+            .args(["--socket-dir"])
+            .arg(&sock_dir)
+            .env_remove("XDG_SEAT")
+            .env_remove("SEATD_SOCK")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .output()
+            .unwrap_or_else(|e| panic!("run --backend drm without seat: {e}"));
+        assert!(
+            !out.status.success(),
+            "--backend drm must fail closed when no seat/DRM device is available"
         );
     }
 }

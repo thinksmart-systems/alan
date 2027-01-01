@@ -987,6 +987,9 @@ impl SysCompositorBackend for AlanCompBackend {
     }
 }
 
+#[path = "state_helpers.rs"]
+mod helpers;
+
 #[cfg(test)]
 #[path = "state_tests.rs"]
 mod tests;

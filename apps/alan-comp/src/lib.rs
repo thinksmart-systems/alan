@@ -12,6 +12,8 @@
 pub mod command;
 pub mod config;
 pub mod layout;
+#[cfg(target_os = "linux")]
+pub mod smithay;
 pub mod state;
 
 pub use command::{CompositorCommand, CompositorCommandReceiver};
@@ -20,7 +22,9 @@ pub use config::{
     InputConfig, KeyAction, KeyCombo, KeyModifiers, KeybindingsConfig, LayoutConfig,
     USER_CONFIG_REL_PATH, lookup_builtin_keybinding,
 };
-pub use layout::{ColumnLayout, LayoutEngine, OutputConfig, OutputStrip, WindowInput};
+pub use layout::{
+    ColumnLayout, ExclusiveInsets, LayoutEngine, OutputConfig, OutputStrip, WindowInput,
+};
 pub use state::{
     ALAN_COMP_MVP_SECURE_INPUT_REASON, AlanCompBackend, DEFAULT_HEADLESS_HEIGHT,
     DEFAULT_HEADLESS_OUTPUT, DEFAULT_HEADLESS_REFRESH_MHZ, DEFAULT_HEADLESS_WIDTH,
