@@ -86,7 +86,7 @@ impl AgentRootView {
         state.bump(&crate::Node::UiActivity);
         state.bump(&crate::Node::Delegation);
         if verb == "takeover" {
-            state.events.append(b"ctl:queue-v1 pause\n").await;
+            state.events.append_sync(b"ctl:queue-v1 pause\n");
         }
         Ok(())
     }

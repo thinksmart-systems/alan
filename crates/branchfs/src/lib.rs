@@ -243,12 +243,10 @@ impl BranchFs {
         state
             .versions
             .bump(node_identity(&Node::Branch(id.clone())).1);
-        state
-            .append_event(EventRecord::Base {
-                id: &id,
-                root: &root,
-            })
-            .await?;
+        state.append_event(EventRecord::Base {
+            id: &id,
+            root: &root,
+        })?;
         Ok(root)
     }
 
@@ -372,15 +370,13 @@ impl BranchFs {
                 state.versions.bump(node_identity(&Node::Selected).1);
             }
         }
-        state
-            .append_event(EventRecord::ExitFlush {
-                id: &record.id,
-                workspace_ref: &workspace_ref,
-                backing_kind: record.backing_kind,
-                patch_artifact_ref: outcome.patch_artifact_ref.as_deref(),
-                clone_purged: outcome.clone_purged,
-            })
-            .await?;
+        state.append_event(EventRecord::ExitFlush {
+            id: &record.id,
+            workspace_ref: &workspace_ref,
+            backing_kind: record.backing_kind,
+            patch_artifact_ref: outcome.patch_artifact_ref.as_deref(),
+            clone_purged: outcome.clone_purged,
+        })?;
 
         Ok(vec![BranchExitFlushRecord {
             branch_id: record.id,
@@ -432,33 +428,27 @@ impl BranchFs {
                 summary,
                 diff_summary,
                 checks_summary,
-            } => {
-                self.state
-                    .lock()
-                    .await
-                    .score_branch(id, score, summary, diff_summary, checks_summary)
-                    .await
-            }
+            } => self.state.lock().await.score_branch(
+                id,
+                score,
+                summary,
+                diff_summary,
+                checks_summary,
+            ),
             BranchCommand::UpdateWorkspace {
                 id,
                 workspace_ref,
                 backing_kind,
                 diff_summary,
                 checks_summary,
-            } => {
-                self.state
-                    .lock()
-                    .await
-                    .update_workspace(
-                        id,
-                        workspace_ref,
-                        backing_kind,
-                        diff_summary,
-                        checks_summary,
-                    )
-                    .await
-            }
-            BranchCommand::Select { id } => self.state.lock().await.select_branch(id).await,
+            } => self.state.lock().await.update_workspace(
+                id,
+                workspace_ref,
+                backing_kind,
+                diff_summary,
+                checks_summary,
+            ),
+            BranchCommand::Select { id } => self.state.lock().await.select_branch(id),
             BranchCommand::Discard { id } => self.discard_branch_inner(id).await,
         }
     }
@@ -530,17 +520,15 @@ impl BranchFs {
 
         let insert_result = {
             let mut state = self.state.lock().await;
-            state
-                .insert_forked_branch(InsertForkedBranch {
-                    id: args.id.clone(),
-                    from: args.from,
-                    delta: args.delta,
-                    workspace_ref,
-                    backing_kind,
-                    diff_summary,
-                    checks_summary,
-                })
-                .await
+            state.insert_forked_branch(InsertForkedBranch {
+                id: args.id.clone(),
+                from: args.from,
+                delta: args.delta,
+                workspace_ref,
+                backing_kind,
+                diff_summary,
+                checks_summary,
+            })
         };
 
         if let Err(err) = insert_result {
@@ -583,7 +571,7 @@ impl BranchFs {
         }
 
         let mut state = self.state.lock().await;
-        state.discard_branch(id).await
+        state.discard_branch(id)
     }
 }
 
