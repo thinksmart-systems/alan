@@ -3,8 +3,7 @@
 ## Purpose
 
 Defines the Phase 1 read-only `codemode` tool contract over `aP`, the
-zero-authority OS-confined QuickJS worker subprocess (`quickjs-jit`,
-interpreter-only), Host `aP` broker least-privilege enforcement, narrowing-only
+zero-authority OS-confined native nshs interpreter, Host `aP` broker least-privilege enforcement, narrowing-only
 resource and cancellation limits, structured diagnostics, unforgeable Host
 envelopes, and standalone TUI presentation.
 
@@ -13,7 +12,7 @@ envelopes, and standalone TUI presentation.
 ### Requirement: Built-in `codemode` tool executes read-only TypeScript over `aP` in a confined worker subprocess
 When `codemode` is enabled, Alan SHALL expose a read-only `codemode` Tool
 (`ToolCapability::Read`) that checks and runs async TypeScript in an ephemeral,
-zero-authority QuickJS worker subprocess (`quickjs-jit`, interpreter-only).
+zero-authority native nshs worker subprocess (interpreter-only).
 Each invocation SHALL start a fresh, hardened runtime exposing only the
 read-only `alan` API (`alan.ns.{cwd,stat,list,read,readJson,glob,grep}` and
 `alan.log`), with zero ambient FS, network, env, or secret access.
@@ -29,7 +28,7 @@ read-only `alan` API (`alan.ns.{cwd,stat,list,read,readJson,glob,grep}` and
 
 #### Scenario: Fresh runtime prevents cross-invocation state leakage
 - **WHEN** a first `codemode` invocation sets a property on `globalThis` and a second `codemode` invocation attempts to read it
-- **THEN** the second invocation runs in a fresh QuickJS runtime and does not observe state from the first invocation
+- **THEN** the second invocation runs in a fresh native VM and does not observe state from the first invocation
 
 ### Requirement: Host `aP` broker enforces Process least-privilege mounts and rejects special nodes
 All namespace reads initiated by a `codemode` worker SHALL execute in the Host
@@ -54,6 +53,12 @@ size, and `task_budget` admission. Per-call parameters (`timeout_ms`,
 `max_output_bytes`) MAY only narrow—never widen—Host ceilings. On limit breach
 or `CancellationToken` firing, the Host SHALL terminate and reap the worker
 immediately and return a structured error without holding async locks.
+
+#### Scenario: The caller narrows the stack budget
+- **WHEN** a checked function needs 80 nested bodies and the Host grants 64 KiB
+- **THEN** the worker refuses the computation at 1 KiB per active or suspended guest body
+- **AND** granting 128 KiB allows the same bounded function to finish
+- **AND** each return or exception releases the corresponding charge
 
 #### Scenario: Infinite loop terminates deterministically with `CODEMODE_TIMEOUT`
 - **WHEN** a `codemode` script executes `while (true) {}` with `timeout_ms: 1000`
@@ -104,3 +109,21 @@ It SHALL preserve the read-only broker and pure worker isolation.
 #### Scenario: Try a project function
 - **WHEN** a pure typed function is invoked through its project file
 - **THEN** the caller can reuse the same source as a command without granting it namespace access
+
+### Requirement: Confined native TypeScript evaluation
+Alan SHALL check and execute scripts in the upstream nshs native VM
+without a JavaScript fallback. Each invocation SHALL retain the caller's
+limits and expose only the capabilities of the selected execution path.
+
+#### Scenario: A pure function is reused
+- **WHEN** a user saves a typed computation from a project file
+- **THEN** it operates on explicit values without access to the namespace
+- **AND** mutable script state is fresh on every evaluation
+
+#### Scenario: An async script fails to type-check
+- **WHEN** a script contains an invalid call after a valid read
+- **THEN** the worker reports the source error before making any request
+
+#### Scenario: Terminate a busy script
+- **WHEN** a caller cancels or the worker exceeds its budget
+- **THEN** the host stops the invocation and no alternate engine starts
