@@ -162,7 +162,7 @@ async fn alan_binary_codemode_worker_runs_under_seatbelt_and_stays_hidden_from_h
 
     let init = json!({
         "type": "init",
-        "code": "console.log('seatbelt-worker-ok'); return { cwd: alan.ns.cwd(), sum: 2 + 2 };",
+        "code": "console.log('seatbelt-worker-ok'); const winner = await Promise.race([alan.ns.read('slow'), alan.ns.read('fast')]); return { cwd: alan.ns.cwd(), sum: 2 + 2, winner };",
         "cwd": "/mnt/project",
         "limits": {
             "memory_bytes": 33_554_432usize,
@@ -180,6 +180,27 @@ async fn alan_binary_codemode_worker_runs_under_seatbelt_and_stays_hidden_from_h
 
     // Keep stdin open until Finished arrives so EOF does not trigger worker cancellation.
     let mut reader = BufReader::new(stdout);
+    // Withhold one reply until the worker exits. The winning read alone
+    // must settle the script, independently of the losing host future.
+    let mut fast = None;
+    for _ in 0..2 {
+        let mut request = String::new();
+        tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut request))
+            .await
+            .unwrap()
+            .unwrap();
+        let request: Value = serde_json::from_str(&request).unwrap();
+        assert_eq!(request["op"], "read", "{request}");
+        if request["args"]["path"] == "fast" {
+            fast = Some(request["id"].clone());
+        }
+    }
+    let reply = json!({"type":"ns_response","id":fast.unwrap(),"result":{"ok":"first"}});
+    stdin
+        .write_all(format!("{reply}\n").as_bytes())
+        .await
+        .unwrap();
+    stdin.flush().await.unwrap();
     let mut line = String::new();
     let bytes = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
         .await
@@ -192,7 +213,7 @@ async fn alan_binary_codemode_worker_runs_under_seatbelt_and_stays_hidden_from_h
     assert_eq!(finished["ok"], true, "{finished}");
     assert_eq!(
         finished["value"],
-        json!({ "cwd": "/mnt/project", "sum": 4 })
+        json!({ "cwd": "/mnt/project", "sum": 4, "winner":"first" })
     );
     assert_eq!(finished["logs"], json!(["seatbelt-worker-ok"]));
 

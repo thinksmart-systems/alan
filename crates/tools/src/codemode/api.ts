@@ -68,7 +68,14 @@ async function __main(): Promise<void> {
     const answer = await __evaluate(__alan, __console, root);
     __finish(JSON.stringify(answer) ?? "null", 0);
   } catch (e) {
-    __finish("", __errors.get(e as Error) ?? -1);
+    const id = __errors.get(e as Error);
+    if (id !== undefined) {
+      __finish("", id);
+    } else {
+      let message = "TypeScript evaluation failed";
+      try { message = __format(e) || message; } catch {}
+      __finish(message, -1);
+    }
   }
 }
 __main();

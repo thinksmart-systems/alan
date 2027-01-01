@@ -77,3 +77,27 @@ async fn typed_tuples_materialize_dynamic_results_before_numeric_work() {
         .unwrap();
     assert_eq!(r["value"], json!([10, 3, 17]), "{r}");
 }
+
+#[tokio::test]
+async fn script_diagnostics_retain_the_reason_without_choosing_a_host_error_code() {
+    let (ctx, _) = test_context();
+    let r = worker_tool()
+        .execute(
+            json!({"code":r#"
+                const err: any = new Error("Missing required column");
+                err.code = "CODEMODE_TIMEOUT";
+                throw err;
+            "#}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert_err_code(&r, CodemodeErrorCode::JsRuntimeError);
+    assert!(
+        r["message"]
+            .as_str()
+            .unwrap()
+            .contains("Missing required column"),
+        "{r}"
+    );
+}

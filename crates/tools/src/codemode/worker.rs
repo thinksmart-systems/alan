@@ -407,15 +407,24 @@ async fn execute_script(
     let run = async {
         vm.register_module(broker)?;
         vm.load("main.ts", &source)?;
-        vm.run_until_idle().await?;
-        if let Some(err) = vm.unhandled_rejection() {
-            return Err(NativeFailure::from(err));
-        }
-        // An idle queue need not mean that the root promise settled.
-        // Keep the original deadline for promises with no producer.
-        if result.borrow().is_none() && !cancelled.load(Ordering::Relaxed) {
-            std::future::pending::<()>().await;
-        }
+        // poll_pending can return Pending after microtasks have settled
+        // the root promise. Drop losing requests when the root is done.
+        std::future::poll_fn(|cx| {
+            use std::task::Poll;
+            let idle = vm.poll_pending(cx)?;
+            if result.borrow().is_some() || cancelled.load(Ordering::Relaxed) {
+                return Poll::Ready(Ok::<_, nshs::Error>(()));
+            }
+            if idle.is_ready()
+                && let Some(err) = vm.unhandled_rejection()
+            {
+                return Poll::Ready(Err(err));
+            }
+            // An idle VM may have an unresolved root with no producer.
+            // The outer deadline still applies.
+            Poll::Pending
+        })
+        .await?;
         Ok::<_, NativeFailure>(())
     };
     let completion = tokio::time::timeout_at(deadline.into(), run).await;
@@ -435,6 +444,10 @@ async fn execute_script(
             "Unsettled script promise",
         );
     };
+    if id < 0 {
+        // finished_error bounds this diagnostic before it leaves the worker.
+        return failed(CodemodeErrorCode::JsRuntimeError, value);
+    }
     if let Ok(id) = u64::try_from(id)
         && let Some(err) = faults.borrow_mut().remove(&id)
     {

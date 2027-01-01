@@ -600,7 +600,7 @@ async fn dynamic_taint_is_recorded_on_success_throw_and_timeout() {
             .contains(&"/mnt/github/org/repo/issues/1".to_string())
     );
 
-    // 3. Untrusted read followed by infinite loop timeout still records taint
+    // 3. Allow for cold compilation and the read before expiry. Test 600 ms separately.
     let (ctx_timeout, _) = test_context();
     let timed_out = tool
         .execute(
@@ -609,7 +609,7 @@ async fn dynamic_taint_is_recorded_on_success_throw_and_timeout() {
                     await alan.ns.read("/mnt/" + "github/org/repo/issues/1");
                     while (true) {}
                 "#,
-                "timeout_ms": 600
+                "timeout_ms": 3000
             }),
             &ctx_timeout,
         )
