@@ -533,7 +533,7 @@ mod tests {
         let sandbox = read_deny_sandbox(
             host.path(),
             vec![deny_base.path().to_path_buf(), workspace.clone()],
-            vec![workspace.clone()],
+            vec![workspace],
         );
 
         // Staged workspace under a deny ancestor stays exempt.
