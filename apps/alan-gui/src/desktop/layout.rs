@@ -167,6 +167,11 @@ impl Board {
                             .find(|t| t.target == Target::Monitor && t.id != self.tiles[p].id)
                     {
                         let rest = spare - self.width(monitor) - self.gap();
+                        // The vertical Tape rail also works at the normal Tile
+                        // minimum. Keep Monitor in view if the complete trio fits.
+                        if matches!(target, Target::Record(..)) && rest >= target.limit_width(0.) {
+                            return rest.min(680.);
+                        }
                         if rest >= 512. {
                             spare = rest;
                         }

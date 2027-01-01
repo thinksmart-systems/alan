@@ -221,6 +221,10 @@ impl Store {
         if !i.focused_root() || !fresh(i.snap.peers_observed) {
             return None;
         }
+        self.peer_label(i, path)
+    }
+
+    pub(crate) fn peer_label(&self, i: &Instance, path: &str) -> Option<String> {
         let mut node = i.snap.processes.iter().find(|p| p.agent_path == path)?;
         let mut visited = std::collections::HashSet::new();
         while node.status == "running" && visited.insert(node.pid) {
@@ -302,11 +306,7 @@ impl Store {
         .unwrap_or_default()
     }
 
-    /// Pending decisions surfaced inline in the focused Conversation shelf.
-    ///
-    /// When focused on Root, aggregates both Root and live child Workstream
-    /// requests on the same boot so operators can answer every child in place
-    /// without switching tiles. Focused agent requests sort ahead of children.
+    /// Only a verified Root aggregates peers. Its own requests stay first.
     pub(crate) fn inline_attention(&self) -> Vec<crate::state::Attention> {
         if self.stage_obscured() || self.stage_tab.get() != crate::state::StageTab::Conversation {
             return Vec::new();

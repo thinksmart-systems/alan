@@ -14,6 +14,7 @@ pub(crate) type ResultPage = Result<Page, String>;
 pub(super) struct Inspection {
     source: Option<(Id, Target)>,
     left: f32,
+    history: bool,
     fork: Option<(crate::work::Origin, String)>,
     requests: Vec<Request>,
     busy: bool,
@@ -31,14 +32,19 @@ impl Board {
         let id = self.open_from(active, target, false);
         self.active = active;
         if let Some(t) = self.tiles.iter_mut().find(|t| t.id == id) {
-            t.record.get_or_insert(Inspection {
-                source,
+            let r = t.record.get_or_insert(Inspection {
+                source: None,
                 left,
+                history: false,
                 fork: None,
                 requests: Vec::new(),
                 busy: false,
                 page: None,
             });
+            if active != Some(id) && r.source != source {
+                r.source = source;
+                r.left = left;
+            }
         }
         id
     }
@@ -46,6 +52,10 @@ impl Board {
 
 impl Store {
     pub(crate) fn inspect_tape(&self, key: &str, agent: &str) {
+        self.open_record(key, agent, false);
+    }
+
+    pub(crate) fn open_record(&self, key: &str, agent: &str, history: bool) {
         let Some(path) = self.live_agent(key, agent) else {
             self.toast
                 .set(Some(("Agent no longer available".into(), false)));
@@ -61,36 +71,35 @@ impl Store {
         }
         let x = d.scroll_x.get_untracked();
         let mut id = 0;
-        let mut exists = false;
+        let mut fetch = false;
         let fork = self.instances.with_untracked(|list| {
             list.iter()
                 .find(|i| i.key() == key)
                 .and_then(|i| crate::tape_view::branch(i, agent))
         });
         d.board.update(|b| {
-            exists = b.tiles.iter().any(|t| t.target == target);
             let left = b
                 .active
                 .map_or(0., |id| b.start_where(id, |t| scope.matches(&t.target)) - x);
             id = b.inspect(target, left);
-            if !exists
-                && let Some(r) = b
-                    .tiles
-                    .iter_mut()
-                    .find(|t| t.id == id)
-                    .and_then(|t| t.record.as_mut())
+            if let Some(r) = b
+                .tiles
+                .iter_mut()
+                .find(|t| t.id == id)
+                .and_then(|t| t.record.as_mut())
             {
                 r.fork = fork;
+                r.history = history;
+                fetch = history && r.page.is_none();
             }
         });
         d.scroll_to(
             d.board
                 .with_untracked(|b| b.reveal_where(id, x, |t| scope.matches(&t.target))),
         );
-        if exists {
-            return;
+        if fetch {
+            self.fetch_records(id, vec![Request::default()]);
         }
-        self.fetch_records(id, vec![Request::default()]);
     }
 
     fn fetch_records(&self, id: Id, mut requests: Vec<Request>) {
@@ -182,7 +191,106 @@ impl Store {
     }
 }
 
+fn showing_history(d: super::Desktop, id: Id) -> bool {
+    d.board.with(|b| {
+        b.tile(id)
+            .and_then(|t| t.record.as_ref())
+            .is_some_and(|r| r.history)
+    })
+}
+
+pub(super) fn controls(store: Store, id: Id) -> View {
+    let d = store.desktop;
+    let history = computed(move || showing_history(d, id));
+    let switch = move |next| {
+        let mut fetch = false;
+        d.board.update(|b| {
+            if let Some(r) = b
+                .tiles
+                .iter_mut()
+                .find(|t| t.id == id)
+                .and_then(|t| t.record.as_mut())
+            {
+                r.history = next;
+                fetch = next && r.page.is_none();
+            }
+        });
+        if fetch {
+            store.fetch_records(id, vec![Request::default()]);
+        }
+    };
+    row()
+        .gap(px(6.))
+        .tooltip(super::hint("Read-only Agent Tape"))
+        .child(
+            button_sized("← Return", Tone::Quiet, BtnSize::Xs, move || {
+                store.leave_record(id)
+            })
+            .test_id("alan.tape.return"),
+        )
+        .child(
+            segmented_bar()
+                .child(segment(
+                    "Timeline",
+                    move || !history.get(),
+                    move || switch(false),
+                ))
+                .child(segment(
+                    "History",
+                    move || history.get(),
+                    move || switch(true),
+                )),
+        )
+}
+
 pub(super) fn render(store: Store, id: Id, boot: String, path: String) -> View {
+    let d = store.desktop;
+    let history = computed(move || showing_history(d, id));
+    let target = Target::Agent(boot.clone(), path.clone());
+    let mut reader = Store::new();
+    reader.stage_tab.set(crate::state::StageTab::Tape);
+    reader.desktop.reading_tile = Some(id);
+    let snapshot = computed(move || d.frames.with(|m| m.get(&target)?.snap.clone()));
+    let available = move || snapshot.with(|s| s.as_ref().is_some_and(|s| s.child_issue.is_none()));
+    let source = Target::Agent(boot.clone(), path.clone());
+    effect(move || {
+        if let Some(snap) = snapshot.get()
+            && let Some(i) = super::presentation::observed(store, &source, Some(snap))
+        {
+            reader.focus.set(Some(i.key().to_owned()));
+            reader.instances.set(vec![i]);
+        }
+    });
+    let online = computed(move || store.live_agent(&boot, &path).is_some());
+    column()
+        .test_id("alan.tape.tile")
+        .flex_1()
+        .min_h(px(0.))
+        .gap(px(0.))
+        .child(when(
+            move || !online.get(),
+            || small("Source offline · last observation").px(px(10.)),
+        ))
+        .child(when(
+            move || !history.get() && available(),
+            move || crate::tape_view::render_in(reader, store),
+        ))
+        .child(when(
+            move || !history.get() && !available(),
+            move || {
+                view().p(px(12.)).child(small(move || {
+                    if online.get() {
+                        "Waiting for this Agent’s Tape…"
+                    } else {
+                        "Agent unavailable. Previously loaded history is still readable."
+                    }
+                }))
+            },
+        ))
+        .child(when(move || history.get(), move || retained(store, id)))
+}
+
+fn retained(store: Store, id: Id) -> View {
     let page = computed(move || {
         store
             .desktop
@@ -190,24 +298,6 @@ pub(super) fn render(store: Store, id: Id, boot: String, path: String) -> View {
             .with(|b| b.tile(id)?.record.as_ref()?.page.clone())
     });
     let pinned = signal(None::<Entry>);
-    let short: String = boot.chars().take(8).collect();
-    let header = row()
-        .gap(px(6.))
-        .p(px(8.))
-        .child(button_sized(
-            "← Return",
-            Tone::Plain,
-            BtnSize::Xs,
-            move || store.leave_record(id),
-        ))
-        .child(small(format!("{short} · {path}")).flex_1().truncate())
-        .child(caption(move || {
-            if store.live_agent(&boot, &path).is_some() {
-                "Read only · snapshot"
-            } else {
-                "Source offline · snapshot"
-            }
-        }));
     let rows = each(
         move || page.get().into_iter().collect::<Vec<_>>(),
         |page| Arc::as_ptr(page) as usize,
@@ -282,7 +372,6 @@ pub(super) fn render(store: Store, id: Id, boot: String, path: String) -> View {
         .gap(px(0.))
         .flex_1()
         .min_h(px(0.))
-        .child(header)
         .child(each(
             move || {
                 store
@@ -442,6 +531,7 @@ mod tests {
                     .record
                     .as_mut()
                     .unwrap();
+                r.history = true;
                 let rows = ["184 MB", "320 MB"]
                     .into_iter()
                     .enumerate()
@@ -501,6 +591,19 @@ mod tests {
         });
         assert!(intents.try_recv().is_err());
     }
+    #[test]
+    fn a_laptop_can_show_monitor_root_and_tape_without_scrolling_or_resizing_root() {
+        let mut board = Board::default();
+        board.viewport = 1500.;
+        board.open(Target::Monitor, false);
+        let root = board.open_from(None, Target::Agent("A".into(), "/agent/8".into()), false);
+        board.tiles.iter_mut().find(|t| t.id == root).unwrap().width = Some(672.);
+        let tape = board.inspect(Target::Record("A".into(), "/agent/9".into()), 0.);
+        assert_eq!(board.reveal(tape, 0.), 0.);
+        assert_eq!(board.width(board.tile(root).unwrap()), 672.);
+        assert_eq!(board.width(board.tile(tape).unwrap()), 504.);
+    }
+
     #[test]
     fn peek_is_adjacent_and_preserves_focus_and_manual_size() {
         let mut board = Board::default();

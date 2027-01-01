@@ -2,7 +2,7 @@
 use super::*;
 use crate::work::{Choice, Destination, Dispatch, ProjectRoot};
 
-pub(super) fn peek(store: Store, boot: String, run: Dispatch) -> View {
+pub(super) fn peek(store: Source, boot: String, run: Dispatch) -> View {
     let path = format!("/agent/{}", run.child_pid);
     button_sized(
         format!("Tape · #{} ↗", run.child_pid),
@@ -10,12 +10,12 @@ pub(super) fn peek(store: Store, boot: String, run: Dispatch) -> View {
         BtnSize::Xs,
         move || {
             if store
-                .visible_agent()
+                .current()
                 .is_some_and(|i| i.key() == boot && run.live(&i.snap))
             {
-                store.inspect_tape(&boot, &path)
+                store.host.inspect_tape(&boot, &path)
             } else {
-                store.toast.set(Some((
+                store.host.toast.set(Some((
                     "Dispatch ended or changed. Inspect its retained result.".into(),
                     false,
                 )));
@@ -123,7 +123,14 @@ fn run_view(store: Store, key: &str, run: Run) -> View {
     });
     bar = bar.child(caption(status.to_owned()));
     if run.live {
-        bar = bar.child(peek(store, boot.clone(), r.clone()));
+        bar = bar.child(peek(
+            Source {
+                reader: store,
+                host: store,
+            },
+            boot.clone(),
+            r.clone(),
+        ));
     }
     if let Some(index) = run.assignment {
         let source = r.clone();

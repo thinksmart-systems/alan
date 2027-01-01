@@ -47,16 +47,19 @@ fn open(store: Store) -> Vec<Target> {
         store.instances.with(|instances| {
             let mut open = Vec::new();
             for tile in &b.tiles {
-                if let Target::Agent(k, path) = &tile.target
+                if let Target::Agent(k, path) | Target::Record(k, path) = &tile.target
                     && path
                         .strip_prefix("/agent/")
                         .is_some_and(|p| p.parse::<u64>().is_ok())
                     && instances
                         .iter()
                         .any(|i| i.key() == k && i.link == Link::Live)
-                    && !open.contains(&tile.target)
                 {
-                    open.push(tile.target.clone());
+                    // Chat and Tape share the exact same observation ticket.
+                    let agent = Target::Agent(k.clone(), path.clone());
+                    if !open.contains(&agent) {
+                        open.push(agent);
+                    }
                 }
             }
             open

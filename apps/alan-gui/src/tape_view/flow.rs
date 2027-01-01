@@ -300,7 +300,7 @@ fn strip(values: Vec<Tick>) -> View {
     )
 }
 
-fn people(store: Store, scope: &str, step: &Step, run: &Dispatch) -> View {
+fn people(store: Source, scope: &str, step: &Step, run: &Dispatch) -> View {
     let mut people = step.team.clone();
     if people.len() < 2 && !needs(step) {
         return view();
@@ -370,14 +370,15 @@ fn people(store: Store, scope: &str, step: &Step, run: &Dispatch) -> View {
                     Tone::Plain,
                     BtnSize::Xs,
                     move || {
-                        if let Some(i) = store.visible_agent().filter(|i| {
+                        if let Some(i) = store.current().filter(|i| {
                             tape_scope(i) == scope
                                 && r.live(&i.snap)
                                 && members(&i.snap, r.child_pid).iter().any(|n| n.path == path)
                         }) {
-                            store.inspect_tape(i.key(), &path)
+                            store.host.inspect_tape(i.key(), &path)
                         } else {
                             store
+                                .host
                                 .toast
                                 .set(Some(("Member changed. Review work again.".into(), false)))
                         }
@@ -395,7 +396,7 @@ fn line(stamp: String, mark: Mark, tone: fn() -> Hsla) -> View {
         .child(rail::edge(mark, tone))
 }
 
-fn draw_step(store: Store, scope: &str, step: Step) -> View {
+fn draw_step(store: Source, scope: &str, step: Step) -> View {
     let tone = status(&step);
     let a = &step.receipt;
     let mut body = column().gap(px(0.));
@@ -554,7 +555,7 @@ fn draw_step(store: Store, scope: &str, step: Step) -> View {
     ))
 }
 
-fn batch(store: Store, scope: String, steps: Vec<Step>) -> View {
+fn batch(store: Source, scope: String, steps: Vec<Step>) -> View {
     let n = steps.len();
     let runs = steps[0].run.is_some();
     let label = if runs {
@@ -608,7 +609,7 @@ fn batch(store: Store, scope: String, steps: Vec<Step>) -> View {
     ))
 }
 
-pub(super) fn render(store: Store, scope: &str, steps: Vec<Step>, compact: bool) -> View {
+pub(super) fn render(store: Source, scope: &str, steps: Vec<Step>, compact: bool) -> View {
     let mut body = column().gap(px(0.));
     let can_group = |s: &Step| {
         s.origin.is_none()
