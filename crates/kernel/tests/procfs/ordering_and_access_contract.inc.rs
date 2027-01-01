@@ -469,3 +469,53 @@ async fn process_exit_wakes_all_finite_files_and_preserves_terminal_bytes() {
         fs.clunk(fid).await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn old_processes_release_io_on_last_clunk_without_losing_exit_evidence() {
+    let fs = proc();
+    let first = spawn(&fs, Fid::fresh()).await;
+    let pid = Pid::new(first.parse().unwrap());
+    let output = Fid::fresh();
+    fs.walk(
+        Fid::ROOT,
+        output,
+        &[first.clone(), "io".into(), "output".into()],
+    )
+    .await
+    .unwrap();
+    fs.open(output, OpenMode::Read).await.unwrap();
+    fs.record_exit(pid, 42).await;
+    for _ in 0..160 {
+        let child = spawn(&fs, Fid::fresh()).await;
+        fs.record_exit(Pid::new(child.parse().unwrap()), 0).await;
+    }
+    assert!(fs.observe_process_files(pid).await.is_some());
+    assert!(fs.read(output, 0, 1).await.unwrap().is_empty());
+    fs.clunk(output).await.unwrap();
+    assert!(fs.observe_process_files(pid).await.is_none());
+    assert_eq!(
+        fs.try_observe_process_lifecycle(pid),
+        Some((alan_kernel::Status::Exited, Some(42)))
+    );
+    let listing = String::from_utf8(fs.read(Fid::ROOT, 0, 4096).await.unwrap()).unwrap();
+    assert!(!listing.lines().any(|name| name == first));
+    assert!(listing.lines().count() <= 129);
+    let wait = Fid::fresh();
+    let bytes = read_at(&fs, &[&first, "wait"], wait).await.unwrap();
+    assert_wait_record(&bytes, pid.as_u64(), 42, "failed");
+    assert_eq!(fs.stat(wait).await.unwrap().length, bytes.len() as u64);
+    assert!(
+        fs.read(wait, bytes.len() as u64, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        read_at(&fs, &[&first, "exit"], Fid::fresh()).await.unwrap(),
+        b"42"
+    );
+    assert_eq!(
+        read_at(&fs, &[&first, "io"], Fid::fresh()).await,
+        Err(ErrorCode::NotFound)
+    );
+}

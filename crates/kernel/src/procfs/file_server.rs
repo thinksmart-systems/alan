@@ -22,7 +22,38 @@ impl ProcFs {
     }
 }
 
+impl Node {
+    pub(super) fn pid(&self) -> Option<Pid> {
+        match self {
+            Self::Root | Self::Clone | Self::SelfNamespace => None,
+            Self::SelfProc(pid)
+            | Self::Proc(pid)
+            | Self::Status(pid)
+            | Self::Isolation(pid)
+            | Self::Parent(pid)
+            | Self::Credentials(pid)
+            | Self::Exit(pid)
+            | Self::Wait(pid)
+            | Self::Ctl(pid)
+            | Self::IoDir(pid)
+            | Self::Input(pid)
+            | Self::Output(pid)
+            | Self::IoEvents(pid)
+            | Self::NamespaceInfo(pid)
+            | Self::Descriptors(pid) => Some(*pid),
+        }
+    }
+}
+
 impl State {
+    fn release_fid(&mut self, key: ProcFidKey) -> Option<ProcFid> {
+        let fid = self.fids.remove(&key)?;
+        if let Some(pid) = fid.node.pid() {
+            self.retire_if_unused(pid);
+        }
+        Some(fid)
+    }
+
     fn node_of(&self, key: ProcFidKey, root_node: &Node) -> Result<Node, ErrorCode> {
         let fid = key.fid;
         if fid == Fid::ROOT {
@@ -83,7 +114,9 @@ impl State {
                         .filter(|pid| self.table.get(*pid).is_some())
                         .map(Node::SelfProc)
                         .ok_or(ErrorCode::NotFound)
-                } else if let Some(pid) = parse_pid(name).filter(|p| self.table.get(*p).is_some()) {
+                } else if let Some(pid) = parse_pid(name)
+                    .filter(|p| self.table.get(*p).is_some() || self.table.retired(*p).is_some())
+                {
                     Ok(Node::Proc(pid))
                 } else {
                     Err(ErrorCode::NotFound)
@@ -92,14 +125,15 @@ impl State {
             Node::Proc(pid) | Node::SelfProc(pid) => match name {
                 "status" => Ok(Node::Status(*pid)),
                 "parent" => Ok(Node::Parent(*pid)),
-                "credentials" => Ok(Node::Credentials(*pid)),
                 "exit" => Ok(Node::Exit(*pid)),
                 "wait" => Ok(Node::Wait(*pid)),
+                "isolation" => Ok(Node::Isolation(*pid)),
+                _ if self.table.retired(*pid).is_some() => Err(ErrorCode::NotFound),
+                "credentials" => Ok(Node::Credentials(*pid)),
                 "ctl" => Ok(Node::Ctl(*pid)),
                 "io" => Ok(Node::IoDir(*pid)),
                 "namespace" if matches!(node, Node::SelfProc(_)) => Ok(Node::SelfNamespace),
                 "namespace" => Ok(Node::NamespaceInfo(*pid)),
-                "isolation" => Ok(Node::Isolation(*pid)),
                 "descriptors" => Ok(Node::Descriptors(*pid)),
                 _ => Err(ErrorCode::NotFound),
             },
@@ -120,6 +154,21 @@ impl State {
         current_pid: Option<Pid>,
         namespace_source: &super::NamespaceSource,
     ) -> Result<Vec<u8>, ErrorCode> {
+        if let Some(result) = node.pid().and_then(|pid| self.table.retired(pid)) {
+            return Ok(match node {
+                Node::Proc(_) => b"status\nisolation\nparent\nexit\nwait".to_vec(),
+                Node::Status(_) => b"exited\n".to_vec(),
+                Node::Isolation(_) => result.isolation.as_deref().unwrap_or_default().to_vec(),
+                Node::Parent(_) => result
+                    .parent
+                    .map(|p| p.as_u64().to_string())
+                    .unwrap_or_default()
+                    .into_bytes(),
+                Node::Exit(_) => result.exit.exit_code.to_string().into_bytes(),
+                Node::Wait(_) => crate::ProcessWaitRecord::from_exit(result.exit).to_json_line(),
+                _ => return Err(ErrorCode::NotFound),
+            });
+        }
         let bytes = match node {
             Node::Root => {
                 let mut names = vec!["clone".to_string()];
@@ -162,6 +211,9 @@ impl State {
             }
             Node::NamespaceInfo(pid) => {
                 let p = self.table.get(*pid).ok_or(ErrorCode::NotFound)?;
+                if let Some(mounts) = &p.final_mounts {
+                    return Ok(namespace_bytes(mounts));
+                }
                 let mounts = self.live_namespaces
                     .get(pid)
                     .map(LiveNamespace::describe)
@@ -292,7 +344,7 @@ impl FileServer for ProcFs {
                     .get(&pid)
                     .cloned()
                     .ok_or(ErrorCode::NotFound)?,
-                Node::Wait(pid) => state
+                Node::Wait(pid) if state.table.retired(pid).is_none() => state
                     .wait_streams
                     .get(&pid)
                     .cloned()
@@ -399,7 +451,9 @@ impl FileServer for ProcFs {
             Node::Input(pid) => state.inputs.get(pid).map_or(0, Stream::len_sync),
             Node::Output(pid) => state.outputs.get(pid).map_or(0, Stream::len_sync),
             Node::IoEvents(pid) => state.io_events.get(pid).map_or(0, Stream::len_sync),
-            Node::Wait(pid) => state.wait_streams.get(pid).map_or(0, Stream::len_sync),
+            Node::Wait(pid) if state.table.retired(*pid).is_none() => {
+                state.wait_streams.get(pid).map_or(0, Stream::len_sync)
+            }
             Node::Clone | Node::Ctl(_) => 0,
             other => state
                 .file_bytes(
@@ -440,7 +494,7 @@ impl FileServer for ProcFs {
         }
         let (committed_process, committed_input) = {
             let mut state = self.state.lock().await;
-            let Some(f) = state.fids.remove(&self.fid_key(fid)) else {
+            let Some(f) = state.release_fid(self.fid_key(fid)) else {
                 return Err(ErrorCode::NotFound);
             };
             if f.write_failed {

@@ -36,7 +36,7 @@ mod observation;
 
 use observation::{Observations, Receipt, delivered};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::task::JoinHandle;
@@ -171,13 +171,15 @@ impl ProcFid {
     }
 }
 
-/// Upper bound on a buffered exec-spec document, so a huge/sparse write offset
-/// cannot make `/proc` allocate unbounded memory.
 const CHILD_PID_PLACEHOLDER: &str = "<child-pid>";
+/// Retain full IO for recent exits and open fids. Older results remain
+/// addressable by PID for wait, exit, status, parent and isolation evidence.
+const RECENT_EXITS: usize = 128;
 static NEXT_PROCFS_VIEW_ID: AtomicU64 = AtomicU64::new(1);
 
 struct State {
     table: ProcessTable,
+    recent_exits: VecDeque<Pid>,
     fids: HashMap<ProcFidKey, ProcFid>,
     live_namespaces: HashMap<Pid, LiveNamespace>,
     /// Generic IO streams per committed process. The kernel owns the files; user
@@ -248,8 +250,34 @@ impl State {
                 stream.finish();
             }
         }
-        self.live_namespaces.remove(&pid);
-        self.observations.entry(pid).or_default().finish()
+        let live = self.live_namespaces.remove(&pid).map(|ns| ns.describe());
+        self.table.release_mounts(pid, live);
+        let receipt = self.observations.entry(pid).or_default().finish();
+        self.recent_exits.push_back(pid);
+        if self.recent_exits.len() > RECENT_EXITS
+            && let Some(oldest) = self.recent_exits.pop_front()
+        {
+            self.retire_if_unused(oldest);
+        }
+        receipt
+    }
+
+    fn retire_if_unused(&mut self, pid: Pid) {
+        if self
+            .table
+            .get(pid)
+            .is_none_or(|p| p.status != Status::Exited)
+            || self.recent_exits.contains(&pid)
+            || self.fids.values().any(|f| f.node.pid() == Some(pid))
+        {
+            return;
+        }
+        self.table.retire(pid);
+        self.inputs.remove(&pid);
+        self.outputs.remove(&pid);
+        self.io_events.remove(&pid);
+        self.wait_streams.remove(&pid);
+        self.observations.remove(&pid);
     }
 
     // The Process state lock is the linearization point for IO, subscription
@@ -375,6 +403,7 @@ impl ProcFs {
         Self {
             state: Arc::new(Mutex::new(State {
                 table: ProcessTable::new(),
+                recent_exits: VecDeque::new(),
                 fids: HashMap::new(),
                 live_namespaces: HashMap::new(),
                 inputs: HashMap::new(),
@@ -465,7 +494,11 @@ impl ProcFs {
     /// approved mounts after the process has started.
     pub async fn bind_live_namespace(&self, pid: Pid, namespace: LiveNamespace) {
         let mut state = self.state.lock().await;
-        if state.table.get(pid).is_some() {
+        if state
+            .table
+            .get(pid)
+            .is_some_and(|p| p.status == Status::Running)
+        {
             namespace.mark_authority_bound();
             state.live_namespaces.insert(pid, namespace);
             state.table.bump_generation(pid);
@@ -570,6 +603,9 @@ impl ProcFs {
     /// evidence of exit. Only an observed `Status::Exited` proves completion.
     pub fn try_observe_process_lifecycle(&self, pid: Pid) -> Option<(Status, Option<i32>)> {
         let state = self.state.try_lock().ok()?;
+        if let Some(result) = state.table.retired(pid) {
+            return Some((Status::Exited, Some(result.exit.exit_code)));
+        }
         let process = state.table.get(pid)?;
         Some((process.status, process.exit_code))
     }
