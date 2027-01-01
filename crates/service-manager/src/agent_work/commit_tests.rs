@@ -55,8 +55,14 @@ impl FileServer for CommitFailure {
         } else {
             // Reject the close before a buffered input document is committed.
             // Control streams can already have published an effect at write time.
+            self.inner.discard(fid).await?;
             Err(ErrorCode::BadRequest)
         }
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.written.lock().unwrap().remove(&fid);
+        self.inner.discard(fid).await
     }
 }
 

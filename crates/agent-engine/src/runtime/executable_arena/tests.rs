@@ -369,6 +369,16 @@ impl FileServer for InProcessBranchServer {
         }
         Ok(())
     }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.state
+            .lock()
+            .await
+            .fids
+            .remove(&fid)
+            .ok_or(ErrorCode::NotFound)?;
+        Ok(())
+    }
 }
 
 fn sample_request(mode: ArenaMode) -> ExecutableArenaRequest {

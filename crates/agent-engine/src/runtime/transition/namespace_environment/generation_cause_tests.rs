@@ -13,6 +13,7 @@ struct CauseFs {
     reads: AtomicUsize,
     releases: AtomicUsize,
     started: Notify,
+    pending_read: std::sync::Mutex<Option<Fid>>,
 }
 impl CauseFs {
     fn new(data: &[u8], length: u64, mode: &'static str) -> Arc<Self> {
@@ -23,6 +24,7 @@ impl CauseFs {
             reads: AtomicUsize::new(0),
             releases: AtomicUsize::new(0),
             started: Notify::new(),
+            pending_read: Default::default(),
         })
     }
     fn qid() -> Qid {
@@ -52,15 +54,17 @@ impl FileServer for CauseFs {
     }
     async fn read(
         &self,
-        _: Fid,
+        fid: Fid,
         offset: u64,
         count: u32,
     ) -> std::result::Result<Vec<u8>, ErrorCode> {
         self.reads.fetch_add(1, Ordering::SeqCst);
-        self.started.notify_one();
         if self.mode == "pending" {
+            *self.pending_read.lock().unwrap() = Some(fid);
+            self.started.notify_one();
             return std::future::pending().await;
         }
+        self.started.notify_one();
         if self.mode == "error" {
             return Err(ErrorCode::Io);
         }
@@ -100,7 +104,11 @@ impl FileServer for CauseFs {
     async fn remove(&self, _: Fid) -> std::result::Result<(), ErrorCode> {
         Err(ErrorCode::Unsupported)
     }
-    async fn discard(&self, _: Fid) -> std::result::Result<(), ErrorCode> {
+    async fn discard(&self, fid: Fid) -> std::result::Result<(), ErrorCode> {
+        let mut pending = self.pending_read.lock().unwrap();
+        if *pending == Some(fid) {
+            *pending = None;
+        }
         self.releases.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -118,6 +126,11 @@ async fn assert_releases(fs: &CauseFs, expected: usize) {
     .await
     .unwrap();
     assert_eq!(fs.releases.load(Ordering::SeqCst), expected);
+    assert_eq!(
+        *fs.pending_read.lock().unwrap(),
+        None,
+        "an interrupted read must be discarded"
+    );
 }
 const VALID: &[u8] = b"{\"version\":1,\"error\":\"stream_error:authentication\"}\n";
 

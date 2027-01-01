@@ -183,6 +183,10 @@ impl FileServer for ReadOnlyMockAp {
     }
 
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.discard(fid).await
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
         if fid != Fid::ROOT {
             self.fids
                 .lock()

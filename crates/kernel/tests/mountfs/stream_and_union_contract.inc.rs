@@ -73,6 +73,10 @@ impl FileServer for StreamFs {
         Err(ErrorCode::Unsupported)
     }
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.discard(fid).await
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
         self.fids.lock().await.remove(&fid);
         Ok(())
     }
@@ -228,6 +232,10 @@ impl FileServer for DirFs {
         Err(ErrorCode::Unsupported)
     }
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.discard(fid).await
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
         self.fids.lock().await.remove(&fid);
         Ok(())
     }
@@ -300,6 +308,10 @@ impl FileServer for FailReadDirFs {
         Err(ErrorCode::Unsupported)
     }
     async fn clunk(&self, _fid: Fid) -> Result<(), ErrorCode> {
+        Ok(())
+    }
+
+    async fn discard(&self, _fid: Fid) -> Result<(), ErrorCode> {
         Ok(())
     }
 }
@@ -438,6 +450,10 @@ impl FileServer for GatedFs {
         Err(ErrorCode::Unsupported)
     }
     async fn clunk(&self, _: Fid) -> Result<(), ErrorCode> {
+        Ok(())
+    }
+
+    async fn discard(&self, _: Fid) -> Result<(), ErrorCode> {
         Ok(())
     }
 }

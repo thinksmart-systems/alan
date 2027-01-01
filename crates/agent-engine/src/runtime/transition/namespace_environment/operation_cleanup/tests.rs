@@ -75,6 +75,11 @@ impl FileServer for ControlFs {
             Ok(())
         }
     }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.control_fids.lock().unwrap().remove(&fid);
+        self.inner.discard(fid).await
+    }
 }
 
 fn fixture(fail: bool) -> (NamespaceOperationCleanup, Arc<ControlFs>, NamespaceClient) {

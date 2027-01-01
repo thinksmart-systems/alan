@@ -434,6 +434,19 @@ impl FileServer for TestHostMountFs {
         }
         Ok(())
     }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        if fid == Fid::ROOT {
+            return Ok(());
+        }
+        self.state
+            .lock()
+            .await
+            .fids
+            .remove(&fid)
+            .ok_or(ErrorCode::NotFound)?;
+        Ok(())
+    }
 }
 
 fn slice(bytes: Vec<u8>, offset: Offset, count: u32) -> Vec<u8> {

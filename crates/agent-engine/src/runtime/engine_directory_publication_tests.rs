@@ -131,6 +131,10 @@ impl FileServer for ActionFaultFs {
         }
         Ok(())
     }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.inner.discard(fid).await
+    }
 }
 
 #[tokio::test]

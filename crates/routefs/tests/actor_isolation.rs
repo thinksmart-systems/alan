@@ -87,6 +87,10 @@ impl FileServerActor for GateRouteActor {
     fn clunk(&mut self, fid: Fid) -> Result<(), ErrorCode> {
         self.inner.clunk(fid)
     }
+
+    fn discard(&mut self, fid: Fid) -> Result<(), ErrorCode> {
+        self.inner.discard(fid)
+    }
 }
 
 fn path_segments(path: &str) -> Vec<String> {

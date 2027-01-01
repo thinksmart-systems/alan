@@ -308,11 +308,12 @@ async fn decision_distinguishes_malformed_unavailable_cancelled_and_timed_out() 
 }
 
 #[tokio::test]
-async fn cancelling_after_data_write_aborts_before_cleanup_clunk() {
+async fn cancelling_after_data_write_discards_without_starting_generation() {
     struct DataWriteGate {
         fs: LlmFs,
         data_fids: std::sync::Mutex<std::collections::HashSet<Fid>>,
         buffered: Arc<Notify>,
+        discarded: Notify,
     }
 
     #[async_trait::async_trait]
@@ -372,6 +373,15 @@ async fn cancelling_after_data_write_aborts_before_cleanup_clunk() {
             self.data_fids.lock().unwrap().remove(&fid);
             self.fs.clunk(fid).await
         }
+
+        async fn discard(&self, fid: Fid) -> std::result::Result<(), ErrorCode> {
+            let data = self.data_fids.lock().unwrap().remove(&fid);
+            self.fs.discard(fid).await?;
+            if data {
+                self.discarded.notify_one();
+            }
+            Ok(())
+        }
     }
 
     let calls = Arc::new(AtomicUsize::new(0));
@@ -392,9 +402,14 @@ async fn cancelling_after_data_write_aborts_before_cleanup_clunk() {
         fs,
         data_fids: Default::default(),
         buffered: buffered.clone(),
+        discarded: Notify::new(),
     });
     let mut ns = Namespace::new();
-    ns.mount("/mnt/llm", InProcessTransport::new(gate), Access::ReadWrite);
+    ns.mount(
+        "/mnt/llm",
+        InProcessTransport::new(gate.clone()),
+        Access::ReadWrite,
+    );
     let env = NamespaceRuntimeEnvironment::new(
         InProcessTransport::new(Arc::new(MountFs::new(ns))),
         "/agent/1",
@@ -416,5 +431,8 @@ async fn cancelling_after_data_write_aborts_before_cleanup_clunk() {
         err.downcast_ref::<NamespaceDecisionFailure>(),
         Some(&Cancelled)
     );
+    tokio::time::timeout(Duration::from_secs(2), gate.discarded.notified())
+        .await
+        .expect("cancelled data fid must be discarded");
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }

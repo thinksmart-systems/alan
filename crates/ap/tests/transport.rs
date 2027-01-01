@@ -59,6 +59,10 @@ impl FileServer for OneFile {
     async fn clunk(&self, _fid: Fid) -> Result<(), ErrorCode> {
         Ok(())
     }
+
+    async fn discard(&self, _fid: Fid) -> Result<(), ErrorCode> {
+        Ok(())
+    }
 }
 
 #[tokio::test]

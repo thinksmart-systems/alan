@@ -92,9 +92,7 @@ pub trait FileServerActor: Send {
     fn clunk(&mut self, fid: Fid) -> Result<(), ErrorCode>;
 
     /// Release an abandoned fid. Never substitute a committing clunk.
-    fn discard(&mut self, _fid: Fid) -> Result<(), ErrorCode> {
-        Err(ErrorCode::Unsupported)
-    }
+    fn discard(&mut self, fid: Fid) -> Result<(), ErrorCode>;
 }
 
 /// Terminal reason explaining why a spawned [`FileServerActor`] task stopped.

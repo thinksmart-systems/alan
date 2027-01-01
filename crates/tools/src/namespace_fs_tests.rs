@@ -156,6 +156,10 @@ impl FileServer for LargeDirFs {
     }
 
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.discard(fid).await
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
         if fid != Fid::ROOT {
             self.fids.lock().unwrap().remove(&fid);
         }
@@ -404,6 +408,10 @@ impl FileServer for CountingTreeFs {
     }
 
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.discard(fid).await
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
         if fid != Fid::ROOT {
             self.fids.lock().unwrap().remove(&fid);
         }

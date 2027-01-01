@@ -40,6 +40,12 @@ struct MockApServer {
 }
 
 impl MockApServer {
+    fn fids(&self) -> std::sync::MutexGuard<'_, HashMap<Fid, String>> {
+        self.fids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn new(
         entries: Vec<(&str, Node)>,
         opened_special: Arc<AtomicBool>,
@@ -115,10 +121,7 @@ impl FileServer for MockApServer {
         newfid: Fid,
         names: &[String],
     ) -> std::result::Result<Qid, ErrorCode> {
-        let mut fids = self
-            .fids
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut fids = self.fids();
         let mut current = fids.get(&fid).cloned().ok_or(ErrorCode::NotFound)?;
         for name in names {
             current = if current == "/" {
@@ -137,10 +140,7 @@ impl FileServer for MockApServer {
         if mode.is_write() {
             return Err(ErrorCode::NoAccess);
         }
-        let fids = self
-            .fids
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let fids = self.fids();
         let path = fids.get(&fid).ok_or(ErrorCode::NotFound)?;
         let node = self.nodes.get(path).ok_or(ErrorCode::NotFound)?;
         if matches!(node, Node::Stream | Node::CloneFile) {
@@ -156,10 +156,7 @@ impl FileServer for MockApServer {
         offset: u64,
         count: u32,
     ) -> std::result::Result<Vec<u8>, ErrorCode> {
-        let fids = self
-            .fids
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let fids = self.fids();
         let path = fids.get(&fid).ok_or(ErrorCode::NotFound)?.clone();
         drop(fids);
         let node = self.nodes.get(&path).ok_or(ErrorCode::NotFound)?;
@@ -206,10 +203,7 @@ impl FileServer for MockApServer {
     }
 
     async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
-        let fids = self
-            .fids
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let fids = self.fids();
         let path = fids.get(&fid).ok_or(ErrorCode::NotFound)?;
         let node = self.nodes.get(path).ok_or(ErrorCode::NotFound)?;
         let length = match node {
@@ -232,11 +226,12 @@ impl FileServer for MockApServer {
     }
 
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.discard(fid).await
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
         if fid != Fid::ROOT {
-            self.fids
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&fid);
+            self.fids().remove(&fid);
         }
         Ok(())
     }

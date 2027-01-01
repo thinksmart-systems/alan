@@ -115,6 +115,11 @@ impl FileServer for PendingStatusFs {
         self.pending.lock().unwrap().remove(&fid);
         self.inner.clunk(fid).await
     }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.pending.lock().unwrap().remove(&fid);
+        self.inner.discard(fid).await
+    }
 }
 
 struct FinishedProvider(Arc<AtomicUsize>);

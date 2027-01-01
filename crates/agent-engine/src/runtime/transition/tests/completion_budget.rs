@@ -58,6 +58,11 @@ impl FileServer for UnidentifiedAllocationFs {
         self.allocators.lock().unwrap().remove(&fid);
         self.inner.clunk(fid).await
     }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.allocators.lock().unwrap().remove(&fid);
+        self.inner.discard(fid).await
+    }
 }
 
 #[tokio::test]
