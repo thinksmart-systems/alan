@@ -97,7 +97,7 @@ jobs:
             fi
           }
           {
-            echo "rust=$(match '^(justfile$|ast-grep/|\.cargo/|\.config/|\.githooks/|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|deny\.toml|clippy\.toml|rustfmt\.toml|deploy/|packaging/|crates/|fuzz/|scripts/|\.github/workflows/(ci|_product-gate|promote-stable|_release-build|release|release-beta)\.yml)')"
+            echo "rust=$(match '^(justfile$|ast-grep/|\.cargo/|\.config/|\.githooks/|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|deny\.toml|clippy\.toml|rustfmt\.toml|deploy/|packaging/|crates/|fuzz/|scripts/|\.github/workflows/(ci|_product-gate|_guest-inputs|promote-stable|_release-build|release|release-beta)\.yml)')"
             echo "gui=$(match '^(Cargo\.toml|Cargo\.lock|\.cargo/|apps/alan-gui/|crates/ap/|crates/shell/|crates/agent-protocol/|rust-toolchain\.toml|\.github/workflows/ci\.yml)')"
             echo "comp=$(match '^(Cargo\.toml|Cargo\.lock|\.cargo/|apps/alan-comp/|crates/ap/|crates/sysfs/|rust-toolchain\.toml|\.github/workflows/ci\.yml)')"
             echo "ios=$(match '^(Cargo\.toml|Cargo\.lock|\.cargo/|apps/alan-ios/|crates/ap/|crates/shell/|crates/agent-protocol/|rust-toolchain\.toml|\.github/workflows/ci\.yml)')"
@@ -621,9 +621,17 @@ jobs:
           fail_ci_if_error: false
           token: ${{ secrets.CODECOV_TOKEN }}
 
+  guest-inputs:
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    uses: ./.github/workflows/_guest-inputs.yml
+    with:
+      target_sha: ${{ github.sha }}
+      arm64: ${{ github.event_name == 'push' }}
+
   build:
     name: Build Release
-    needs: [changes]
+    needs: [changes, guest-inputs]
     if: needs.changes.outputs.rust == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
@@ -644,6 +652,14 @@ jobs:
         with:
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: guest-${{ startsWith(matrix.target, 'aarch64') && 'aarch64' || 'x86_64' }}
+          path: ${{ runner.temp }}/guest
+      - name: Require the matching Guest boot inputs
+        run: |
+          scripts/verify-guest-inputs.sh "$RUNNER_TEMP/guest" "${{ matrix.target }}" >> "$GITHUB_ENV"
 
       - name: Build release binary
         run: cargo build --locked --release -p alan --bin alan --target ${{ matrix.target }}
