@@ -17,3 +17,9 @@ such Tile. The timeline SHALL share the existing Agent observation feed.
 - **WHEN** an operator reopens the same Tape or focuses a different Agent
 - **THEN** the source remains pinned and the same Tile and reading state are reused
 - **AND** a missing source cannot substitute another Agent's content
+
+#### Scenario: Losing and recovering the source
+
+- **WHEN** a Host disconnects after the Tile has displayed a timeline
+- **THEN** the last successful observation remains readable with an offline indication
+- **AND** live navigation waits for a successful observation of the same boot and Agent

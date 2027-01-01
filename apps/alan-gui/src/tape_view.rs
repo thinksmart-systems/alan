@@ -208,7 +208,8 @@ impl Source {
             return self.reader.visible_agent();
         }
         self.reader.focused().filter(|i| {
-            i.snap.child_issue.is_none()
+            i.link == crate::state::Link::Live
+                && i.snap.child_issue.is_none()
                 && crate::activity::fresh(i.snap.observed)
                 && self.host.live_agent(i.key(), &i.snap.agent).is_some()
         })

@@ -251,14 +251,21 @@ pub(super) fn render(store: Store, id: Id, boot: String, path: String) -> View {
     reader.stage_tab.set(crate::state::StageTab::Tape);
     reader.desktop.reading_tile = Some(id);
     let snapshot = computed(move || d.frames.with(|m| m.get(&target)?.snap.clone()));
-    let available = move || snapshot.with(|s| s.as_ref().is_some_and(|s| s.child_issue.is_none()));
     let source = Target::Agent(boot.clone(), path.clone());
     effect(move || {
-        if let Some(snap) = snapshot.get()
+        // The feed owns liveness. The Tile owns its last successful reading.
+        if let Some(snap) = snapshot.get().filter(|s| s.child_issue.is_none())
             && let Some(i) = super::presentation::observed(store, &source, Some(snap))
+            && i.link == crate::state::Link::Live
         {
             reader.focus.set(Some(i.key().to_owned()));
             reader.instances.set(vec![i]);
+        } else {
+            reader.instances.update(|list| {
+                if let Some(i) = list.first_mut() {
+                    i.link = crate::state::Link::Attaching;
+                }
+            });
         }
     });
     let online = computed(move || store.live_agent(&boot, &path).is_some());
@@ -268,15 +275,28 @@ pub(super) fn render(store: Store, id: Id, boot: String, path: String) -> View {
         .min_h(px(0.))
         .gap(px(0.))
         .child(when(
-            move || !online.get(),
-            || small("Source offline · last observation").px(px(10.)),
+            move || {
+                reader
+                    .with_focused(|i| !online.get() || i.link != crate::state::Link::Live)
+                    .unwrap_or(false)
+            },
+            move || {
+                small(move || {
+                    if online.get() {
+                        "Updating · last observation"
+                    } else {
+                        "Source offline · last observation"
+                    }
+                })
+                .px(px(10.))
+            },
         ))
         .child(when(
-            move || !history.get() && available(),
+            move || !history.get() && reader.has_focused(),
             move || crate::tape_view::render_in(reader, store),
         ))
         .child(when(
-            move || !history.get() && !available(),
+            move || !history.get() && !reader.has_focused(),
             move || {
                 view().p(px(12.)).child(small(move || {
                     if online.get() {
@@ -511,6 +531,71 @@ fn navigation(store: Store, id: Id, pinned: Signal<Option<Entry>>) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_last_reading_survives_disconnect_until_the_source_returns() {
+        use crate::desktop::product_gate::panel_text;
+        use crate::state::Link;
+        let (mut h, (store, panel)) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+            let store = Store::new();
+            let mut i = crate::agent_bridge::tests::mock_live_instance("A", "/agent/8", "/agent/8");
+            i.snap.processes.push(crate::model::ProcessNode {
+                pid: 9,
+                parent_pid: Some(8),
+                agent_path: "/agent/9".into(),
+                status: "running".into(),
+                title: "Review".into(),
+            });
+            store.instances.set(vec![i]);
+            let mut id = 0;
+            store
+                .desktop
+                .board
+                .update(|b| id = b.inspect(Target::Record("A".into(), "/agent/9".into()), 0.));
+            crate::desktop::feeds::install(store);
+            let panel = element_ref();
+            (
+                render(store, id, "A".into(), "/agent/9".into()).element_ref(&panel),
+                (store, panel),
+            )
+        });
+        let observe = move |text: &str| {
+            let mut snap = crate::client::Snapshot {
+                agent: "/agent/9".into(),
+                ..Default::default()
+            };
+            snap.tape_frames = crate::model::parse_tape_frames(
+                format!(r#"{{"kind":"message","role":"user","content":"{text}"}}"#).as_bytes(),
+                20,
+            );
+            store.record_frame("A", None, &snap);
+        };
+        h.with_agent(move |_| observe("before disconnect"));
+        assert!(panel_text(&mut h, panel).contains("before disconnect"));
+        h.with_agent(move |_| {
+            store
+                .instances
+                .update(|list| list[0].link = Link::Lost("offline".into()));
+        });
+        h.with_agent(move |_| assert!(store.desktop.frames.with(|m| m.is_empty())));
+        let offline = panel_text(&mut h, panel);
+        assert!(
+            offline.contains("before disconnect") && offline.contains("Source offline"),
+            "{offline}"
+        );
+        h.with_agent(move |_| store.instances.update(|list| list[0].link = Link::Live));
+        let waiting = panel_text(&mut h, panel);
+        assert!(
+            waiting.contains("before disconnect") && waiting.contains("Updating"),
+            "{waiting}"
+        );
+        h.with_agent(move |_| observe("after reconnect"));
+        let restored = panel_text(&mut h, panel);
+        assert!(
+            restored.contains("after reconnect") && !restored.contains("last observation"),
+            "{restored}"
+        );
+    }
+
     #[test]
     fn inspect_two_frozen_records_and_return_to_unsent_root() {
         use crate::desktop::product_gate::find_press;
