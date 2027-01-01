@@ -323,14 +323,10 @@ impl SmithayCompState {
         if let Some(global_id) = self.output_globals.remove(name) {
             self.display_handle.remove_global::<Self>(global_id);
         }
-        self.pointer_location = self.clamp_pointer_to_outputs(self.pointer_location);
         if let Err(code) = self.runtime.block_on(self.backend.remove_output(name)) {
             tracing::warn!(output = name, %code, "failed to remove output from AlanCompBackend");
         }
-        self.sync_layer_exclusive_zones();
-        self.reconfigure_all_layer_surfaces();
-        self.sync_surface_outputs();
-        self.refresh_pointer_focus();
+        self.reflow_output_positions();
     }
 
     /// Drain all pending [`CompositorCommand`] items and apply them to live Wayland surfaces.
@@ -382,8 +378,7 @@ impl SmithayCompState {
                         None,
                     );
                 }
-                self.sync_layout_to_wayland();
-                self.reconfigure_all_layer_surfaces();
+                self.reflow_output_positions();
             }
             CompositorCommand::SetMode {
                 output,
@@ -401,8 +396,7 @@ impl SmithayCompState {
                 }
                 self.pending_mode_changes
                     .push((output, width, height, refresh_mhz));
-                self.sync_layout_to_wayland();
-                self.reconfigure_all_layer_surfaces();
+                self.reflow_output_positions();
             }
             CompositorCommand::SetBrightness { output, percent } => {
                 tracing::debug!(output, percent, "queued brightness command");

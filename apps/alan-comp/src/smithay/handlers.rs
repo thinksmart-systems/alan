@@ -4,9 +4,12 @@
 
 #![cfg(target_os = "linux")]
 
+use std::collections::HashMap;
 use std::os::unix::io::OwnedFd;
 use std::sync::LazyLock;
 use std::time::Duration;
+
+use alan_sysfs::{DisplayOutputMeta, SysCompositorBackend};
 
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
@@ -434,6 +437,69 @@ impl SmithayCompState {
             self.backend
                 .update_window_identity(&window_id, app_id, title),
         );
+    }
+
+    /// Recompute non-overlapping horizontal `logical_x` origins across all connected outputs in
+    /// stable name order after scale/mode/removal changes, mirroring updated origins into
+    /// [`crate::AlanCompBackend`] and reconciling layers, toplevels, and pointer focus.
+    pub(crate) fn reflow_output_positions(&mut self) {
+        let mut names: Vec<String> = self.outputs.keys().cloned().collect();
+        names.sort();
+        let existing_meta: HashMap<String, DisplayOutputMeta> = self
+            .runtime
+            .block_on(self.backend.display_status())
+            .map(|st| {
+                st.outputs
+                    .into_iter()
+                    .map(|o| (o.name.clone(), o))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut next_x: i32 = 0;
+        for name in names {
+            let Some(out) = self.outputs.get(&name) else {
+                continue;
+            };
+            let scale = out.current_scale().fractional_scale().max(0.25);
+            let (phys_w, phys_h, refresh_mhz) = out
+                .current_mode()
+                .map(|m| {
+                    (
+                        m.size.w.max(1) as u32,
+                        m.size.h.max(1) as u32,
+                        m.refresh.max(1) as u32,
+                    )
+                })
+                .unwrap_or((1920, 1080, 60_000));
+            let logical_w = (f64::from(phys_w) / scale).round().max(1.0) as i32;
+            let new_loc = (next_x, 0);
+            if out.current_location() != new_loc.into() {
+                out.change_current_state(None, None, None, Some(new_loc.into()));
+                let prev = existing_meta.get(&name);
+                let _ = self.runtime.block_on(self.backend.register_output(
+                    crate::layout::OutputConfig {
+                        name: name.clone(),
+                        width: phys_w,
+                        height: phys_h,
+                        refresh_mhz,
+                        logical_x: next_x,
+                        logical_y: 0,
+                        scale: scale as f32,
+                        enabled: prev.is_none_or(|m| m.enabled),
+                        dpms_on: prev.and_then(|m| m.dpms_on).or(Some(true)),
+                        brightness_percent: prev.and_then(|m| m.brightness_percent),
+                    },
+                ));
+            }
+            next_x = next_x.saturating_add(logical_w);
+        }
+        self.pointer_location = self.clamp_pointer_to_outputs(self.pointer_location);
+        self.sync_layout_to_wayland();
+        self.sync_layer_exclusive_zones();
+        self.reconfigure_all_layer_surfaces();
+        self.sync_surface_outputs();
+        self.refresh_pointer_focus();
     }
 }
 
