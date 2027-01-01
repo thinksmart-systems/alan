@@ -61,6 +61,19 @@ impl OwnedFid {
         }
     }
 
+    /// Finish a read-only operation. A successful read uses the original aP
+    /// Clunk so the connection stays usable with a read-only legacy peer.
+    /// Cleanup errors do not overwrite the read result. Never use this on a
+    /// writable fid or after a clone open.
+    pub async fn finish_read<T, E>(self, result: Result<T, E>) -> Result<T, E> {
+        if result.is_ok() {
+            let _ = self.commit().await;
+        } else {
+            let _ = self.discard().await;
+        }
+        result
+    }
+
     /// Transfer a completed document once. A lost reply is not a retry signal.
     pub async fn commit(mut self) -> Result<(), ErrorCode> {
         self.active = false;

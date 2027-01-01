@@ -260,8 +260,9 @@ impl FileServer for CloseTrackingStreamFs {
         Err(ErrorCode::Unsupported)
     }
 
-    async fn clunk(&self, _: Fid) -> Result<(), ErrorCode> {
-        panic!("a read-only tail must be discarded")
+    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.fids.lock().await.remove(&fid);
+        Ok(())
     }
 
     async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
@@ -294,7 +295,9 @@ async fn zero_directory_length_is_not_an_empty_byte_range() {
     let shell = Shell::new(EchoFs::transport());
     assert_eq!(shell.cat("/").await.unwrap(), b"buf\nstream");
     assert_eq!(
-        shell.read_range_bounded("/", 0, None, 100, Duration::from_secs(1)).await,
+        shell
+            .read_range_bounded("/", 0, None, 100, Duration::from_secs(1))
+            .await,
         Err(ErrorCode::IsDirectory)
     );
     let tail = shell.tail("/").await.unwrap();
@@ -419,11 +422,7 @@ async fn command_shell() -> Shell {
         InProcessTransport::new(Arc::new(MemFs::empty())),
         Access::ReadOnly,
     );
-    let bootstrap = procfs.for_spawner(
-        None,
-        namespace.clone(),
-        Credentials::user("shell-test"),
-    );
+    let bootstrap = procfs.for_spawner(None, namespace.clone(), Credentials::user("shell-test"));
     bootstrap
         .walk(Fid::ROOT, Fid::new(499_000), &["clone".to_string()])
         .await
@@ -560,7 +559,11 @@ async fn stdio_driver_closes_tail_fids_on_exit() {
 
     client.write_all(b"exit\n").await.unwrap();
     driver_task.await.unwrap();
-    assert_eq!(discards.load(Ordering::Relaxed), 1, "tail fid was discarded");
+    assert_eq!(
+        discards.load(Ordering::Relaxed),
+        1,
+        "tail fid was discarded"
+    );
 }
 
 #[tokio::test]
@@ -591,5 +594,6 @@ async fn aborting_a_live_observer_releases_its_tail_before_detach() {
     assert!(fs.fids.lock().await.is_empty());
     shell.tail("/stream").await.unwrap().close().await.unwrap();
     assert_eq!(opens.load(Ordering::Relaxed), 2);
-    assert_eq!(discards.load(Ordering::Relaxed), 2);
+    assert_eq!(discards.load(Ordering::Relaxed), 1);
+    assert!(fs.fids.lock().await.is_empty());
 }

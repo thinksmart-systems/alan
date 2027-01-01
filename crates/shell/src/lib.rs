@@ -83,15 +83,7 @@ impl Shell {
             Ok(_) => Err(ErrorCode::Io),
             Err(error) => Err(error),
         };
-        let _ = owner.discard().await;
-        result
-    }
-
-    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
-        match self.fs.call(Request::Discard { fid }).await? {
-            Response::Discard => Ok(()),
-            _ => Err(ErrorCode::Io),
-        }
+        owner.finish_read(result).await
     }
 
     /// `cat path` — read a finite snapshot of a file. A flat file is read to EOF;
@@ -100,8 +92,7 @@ impl Shell {
     pub async fn cat(&self, path: &str) -> Result<Vec<u8>, ErrorCode> {
         let (owner, qid) = self.walk_to(path).await?;
         let result = self.cat_body(owner.fid(), qid.kind).await;
-        let _ = owner.discard().await;
-        result
+        owner.finish_read(result).await
     }
 
     async fn cat_body(&self, fid: Fid, kind: FileKind) -> Result<Vec<u8>, ErrorCode> {
@@ -140,8 +131,7 @@ impl Shell {
     pub async fn ls(&self, path: &str) -> Result<Vec<String>, ErrorCode> {
         let (owner, qid) = self.walk_to(path).await?;
         let result = self.ls_body(owner.fid(), qid.kind).await;
-        let _ = owner.discard().await;
-        result
+        owner.finish_read(result).await
     }
 
     /// List a directory without allowing a File-Server to make the client collect an
@@ -160,8 +150,7 @@ impl Shell {
         let result = self
             .ls_bounded_body(owner.fid(), qid.kind, max_entries, max_bytes)
             .await;
-        let _ = owner.discard().await;
-        result
+        owner.finish_read(result).await
     }
 
     async fn ls_body(&self, fid: Fid, kind: FileKind) -> Result<Vec<String>, ErrorCode> {
@@ -262,7 +251,7 @@ impl Shell {
     pub async fn tail_from(&self, path: &str, offset: Offset) -> Result<Tail, ErrorCode> {
         let mut owner = bounded_read::ReadFid::new(self);
         if let Err(error) = owner.open(path).await {
-            let _ = owner.close().await;
+            let _ = owner.close(false).await;
             return Err(error);
         }
         Ok(Tail { owner, offset })
@@ -605,7 +594,7 @@ impl StdioDriver {
                             }
                         }
                     }
-                    let _ = tail.close().await;
+                    let _ = tail.owner.close(false).await;
                 });
                 tail_tasks.push(TailTask { shutdown, handle });
             }
@@ -819,7 +808,7 @@ impl Tail {
 
     /// Release the tail's fid.
     pub async fn close(mut self) -> Result<(), ErrorCode> {
-        self.owner.close().await
+        self.owner.close(true).await
     }
 }
 

@@ -39,16 +39,27 @@ impl ReadFid {
         }
     }
 
-    pub(super) async fn close(&mut self) -> Result<(), ErrorCode> {
-        if !self.active {
+    pub(super) async fn close(&mut self, completed: bool) -> Result<(), ErrorCode> {
+        if !std::mem::take(&mut self.active) {
             return Ok(());
         }
-        let result = tokio::time::timeout(CLEANUP_TIMEOUT, self.shell.discard(self.fid))
-            .await
-            .map_err(|_| ErrorCode::Io)
-            .and_then(|result| result);
-        self.active = false;
-        result
+        let fs = self.shell.fs.clone();
+        let fid = self.fid;
+        tokio::spawn(async move {
+            let request = if completed {
+                Request::Clunk { fid }
+            } else {
+                Request::Discard { fid }
+            };
+            match tokio::time::timeout(CLEANUP_TIMEOUT, fs.call(request)).await {
+                Ok(Ok(Response::Clunk)) if completed => Ok(()),
+                Ok(Ok(Response::Discard)) if !completed => Ok(()),
+                Ok(Err(error)) => Err(error),
+                _ => Err(ErrorCode::Io),
+            }
+        })
+        .await
+        .map_err(|_| ErrorCode::Io)?
     }
 }
 
@@ -62,7 +73,9 @@ impl Drop for ReadFid {
             let shell = self.shell.clone();
             let fid = self.fid;
             handle.spawn(async move {
-                let _ = tokio::time::timeout(CLEANUP_TIMEOUT, shell.discard(fid)).await;
+                let _ =
+                    tokio::time::timeout(CLEANUP_TIMEOUT, shell.fs.call(Request::Discard { fid }))
+                        .await;
             });
         }
     }
@@ -112,7 +125,7 @@ impl Shell {
         .await
         .map_err(|_| ErrorCode::Io)
         .and_then(|result| result);
-        let close = owner.close().await;
+        let close = owner.close(result.is_ok()).await;
         match result {
             Err(error) => Err(error),
             Ok(bytes) => close.map(|()| bytes),

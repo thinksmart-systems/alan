@@ -72,8 +72,7 @@ impl ApClient {
             Ok(out)
         }
         .await;
-        let _ = owner.discard().await;
-        res
+        owner.finish_read(res).await
     }
 
     /// Write `data` to an existing file at `path`, committing on `clunk`.
@@ -134,8 +133,7 @@ impl ApClient {
             .stat(owner.fid())
             .await
             .map_err(|code| anyhow::anyhow!("stat `{path}`: {code}"));
-        let _ = owner.discard().await;
-        res
+        owner.finish_read(res).await
     }
 
     /// Open a streaming offset reader on a `FileKind::Stream` file at `path`.
@@ -185,7 +183,7 @@ impl ApTail {
 
     /// Explicitly release the stream fid.
     pub async fn close(self) {
-        let _ = self.owner.discard().await;
+        let _ = self.owner.commit().await;
     }
 }
 

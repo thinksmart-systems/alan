@@ -31,14 +31,16 @@ impl FileServer for HeldReadFs {
         self.hold("read").await;
         self.inner.read(fid, offset, count).await
     }
-    async fn clunk(&self, _: Fid) -> Result<(), ErrorCode> {
-        panic!("bounded read must release its fid through discard")
+    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        assert_eq!(self.phase, "close", "unfinished reads must discard");
+        self.inner.clunk(fid).await?;
+        self.hold("close").await;
+        Ok(())
     }
 
     async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
-        self.inner.discard(fid).await?;
-        self.hold("close").await;
-        Ok(())
+        assert_ne!(self.phase, "close");
+        self.inner.discard(fid).await
     }
     async fn write(&self, fid: Fid, offset: Offset, bytes: &[u8]) -> Result<u32, ErrorCode> {
         self.inner.write(fid, offset, bytes).await

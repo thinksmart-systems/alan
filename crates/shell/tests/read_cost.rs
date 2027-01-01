@@ -71,3 +71,51 @@ async fn imported_binary_read_cost() {
         );
     }
 }
+
+#[tokio::test]
+async fn completed_reads_keep_a_legacy_connection_usable() {
+    let local = InProcessTransport::new(Arc::new(MemFs::with_read_only_file("payload", vec![255])));
+    let (client, server) = tokio::io::duplex(4096);
+    let (read, mut write) = tokio::io::split(server);
+    let peer = tokio::spawn(async move {
+        let mut reader = BufReader::new(read).lines();
+        let mut releases = 0;
+        while let Some(line) = reader.next_line().await.unwrap() {
+            // Check the original wire vocabulary before the current codec sees it.
+            let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+            match frame["request"]["op"].as_str() {
+                Some("walk" | "open" | "read" | "stat") => {}
+                Some("clunk") => releases += 1,
+                _ => panic!("unknown legacy read operation: {line}"),
+            }
+            let (tag, request) = decode_tagged_request_frame(line.as_bytes()).unwrap();
+            let result = local.call(request).await;
+            let reply = encode_tagged_response_frame(tag, &result).unwrap();
+            write.write_all(&reply).await.unwrap();
+        }
+        releases
+    });
+    let (read, write) = tokio::io::split(client);
+    let shell = Shell::new(InProcessTransport::new(Arc::new(ImportedFileServer::new(
+        BufReader::new(read),
+        write,
+    ))));
+    assert_eq!(shell.stat("/payload").await.unwrap().length, 1);
+    assert_eq!(shell.ls("/").await.unwrap(), ["payload"]);
+    assert_eq!(shell.cat("/payload").await.unwrap(), [255]);
+    assert_eq!(
+        shell
+            .read_range_bounded("/payload", 0, None, 1, Duration::from_secs(3))
+            .await
+            .unwrap(),
+        [255]
+    );
+    drop(shell);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), peer)
+            .await
+            .unwrap()
+            .unwrap(),
+        4
+    );
+}
