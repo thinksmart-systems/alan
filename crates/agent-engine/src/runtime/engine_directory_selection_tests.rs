@@ -315,6 +315,13 @@ async fn directory_selection_preserves_recovered_paused_work_until_continue(
             fault.failures() > 0,
             "real Action write must cross fault boundary"
         );
+        if fault_field == Some("status") {
+            assert_eq!(
+                fault.terminal_writes(),
+                2,
+                "a lost Write reply discards the staged status before the retry"
+            );
+        }
         if fault_field == Some("status-lost-ack") {
             assert_eq!(
                 fault.terminal_writes(),

@@ -60,7 +60,10 @@ impl ActionFaultFs {
             fail_status_read: AtomicBool::new(false),
             failures: Default::default(),
             terminal_writes: Default::default(),
-            clunk_fault: matches!(field, Some("output-clunk" | "clone-clunk")),
+            clunk_fault: matches!(
+                field,
+                Some("output-clunk" | "clone-clunk" | "status-lost-ack")
+            ),
             permanent: AtomicBool::new(field == Some("result-permanent")),
         }
     }
@@ -93,10 +96,10 @@ impl FileServer for ActionFaultFs {
             && (self.permanent.load(Ordering::SeqCst) || self.fail.swap(false, Ordering::SeqCst))
         {
             self.failures.fetch_add(1, Ordering::SeqCst);
-            if self.lost_ack {
+            if self.field.as_deref() == Some("status") {
+                // Staged bytes with a lost Write response must be discarded.
                 self.inner.write(fid, offset, data).await?;
                 self.terminal_writes.fetch_add(1, Ordering::SeqCst);
-                self.fail_status_read.store(true, Ordering::SeqCst);
             }
             return Err(ErrorCode::Io);
         }
@@ -126,6 +129,10 @@ impl FileServer for ActionFaultFs {
         let targeted = self.paths.lock().unwrap().contains(&path);
         self.inner.clunk(fid).await?;
         if targeted && self.clunk_fault && self.fail.swap(false, Ordering::SeqCst) {
+            // Only a lost Clunk reply leaves a published terminal status.
+            if self.lost_ack {
+                self.fail_status_read.store(true, Ordering::SeqCst);
+            }
             self.failures.fetch_add(1, Ordering::SeqCst);
             return Err(ErrorCode::Io);
         }
