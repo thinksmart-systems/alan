@@ -7,7 +7,7 @@ use alan_ap::{ErrorCode, Fid, InProcessTransport, OpenMode, Request, Response};
 use alan_kernel::{LiveNamespace, MountFs, Namespace, Pid};
 use alan_service_manager::{HostMountAccess, HostMountService};
 
-use super::hash::{Sha256, to_hex};
+use super::hash::sha256_hex;
 use super::*;
 use crate::host_mounts::NativeHostMountExportAdapter;
 use crate::paths::SystemStorePaths;
@@ -67,11 +67,11 @@ pub(super) fn git_commit_all(dir: &Path, msg: &str) {
 #[test]
 fn sha256_matches_nist_test_vectors() {
     assert_eq!(
-        to_hex(&Sha256::digest_bytes(b"")),
+        sha256_hex(b""),
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     );
     assert_eq!(
-        to_hex(&Sha256::digest_bytes(b"abc")),
+        sha256_hex(b"abc"),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
 }

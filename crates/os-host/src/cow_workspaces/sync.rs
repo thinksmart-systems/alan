@@ -1,10 +1,6 @@
 //! Explicit 3-way conflict-checked sync-back (`base` vs `workspace` vs `host_now`).
 
-use super::{
-    WorkspaceRecord,
-    hash::{sha256_file, to_hex},
-    journal,
-};
+use super::{WorkspaceRecord, hash::sha256_file, journal};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -52,7 +48,7 @@ pub(super) fn observe(root: &Path, rel: &str) -> Result<Option<ManifestEntry>> {
     let mode = meta.permissions().mode() & 0o7777;
     Ok(Some(ManifestEntry::File {
         size,
-        sha256: to_hex(&digest),
+        sha256: digest,
         mode,
         executable: mode & 0o111 != 0,
         base_blob: None,
@@ -242,7 +238,7 @@ fn apply_put(
             std::io::copy(&mut input, &mut output)?;
             let (digest, len) = sha256_file(&staged)?;
             ensure!(
-                len == *size && to_hex(&digest) == *sha256,
+                len == *size && digest == *sha256,
                 "damaged delivery content"
             );
             output.set_permissions(fs::Permissions::from_mode(*mode))?;

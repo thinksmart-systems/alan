@@ -7,7 +7,7 @@ use std::path::Path;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use super::hash::{sha256_file, to_hex};
+use super::hash::sha256_file;
 use super::manifest::{ManifestEntry, TreeManifest};
 use super::{
     BASE_MANIFEST_FILE, CowWorkspaceError, CowWorkspaceManager, EvidenceSummaryDoc,
@@ -116,7 +116,7 @@ impl WorkspaceRecord {
                     output.sync_all()?;
                     let (hash, len) = sha256_file(&blob)?;
                     ensure!(
-                        len == *size && to_hex(&hash) == *sha256,
+                        len == *size && hash == *sha256,
                         "workspace changed during capture"
                     );
                 }

@@ -9,7 +9,7 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use super::hash::{Sha256, to_hex};
+use super::hash::sha256_hex;
 use super::manifest::{ManifestEntry, TreeManifest, compute_diff_summary, read_base_blob};
 use super::types::{CowWorkspaceError, FileChangeKind, IntentProvenance, PatchExportReport};
 
@@ -165,7 +165,7 @@ fn load_workspace_bytes(
         Some(ManifestEntry::File { sha256, .. }) => {
             let bytes = fs::read(workspace_tree.join(rel))?;
             anyhow::ensure!(
-                to_hex(&Sha256::digest_bytes(&bytes)) == *sha256,
+                sha256_hex(&bytes) == *sha256,
                 "workspace changed during patch export"
             );
             Ok(bytes)
