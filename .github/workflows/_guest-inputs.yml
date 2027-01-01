@@ -34,7 +34,14 @@ jobs:
           rustc --edition=2024 --test crates/os-host/build.rs -o "$RUNNER_TEMP/check-guest-elf"
           "$RUNNER_TEMP/check-guest-elf"
           scripts/build-guest-inputs.sh "$RUNNER_TEMP/guest"
-          scripts/verify-guest-inputs.sh "$RUNNER_TEMP/guest" "$(uname -m)-unknown-linux-gnu"
+          scripts/verify-guest-inputs.sh "$RUNNER_TEMP/guest" "$(uname -m)-unknown-linux-gnu" >> "$GITHUB_ENV"
+      - name: Validate real ELF inputs and run the packaged toolchain offline
+        run: |
+          rustc --edition=2024 crates/os-host/build.rs -o "$RUNNER_TEMP/verify-guest"
+          CARGO_CFG_TARGET_ARCH="$(uname -m)" CARGO_CFG_TARGET_OS=linux "$RUNNER_TEMP/verify-guest"
+          target="$(uname -m)-unknown-linux-musl"
+          cargo test --locked --release -p alan-guest-mount --target "$target" --config "target.$target.linker=\"rust-lld\""
+          scripts/test-guest-inputs.sh "$RUNNER_TEMP/guest/alan-rust.tgz"
       - uses: actions/upload-artifact@v7
         with:
           name: guest-${{ matrix.arch }}
