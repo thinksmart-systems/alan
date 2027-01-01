@@ -8,6 +8,7 @@
 #![allow(unsafe_code, reason = "POSIX dirfd syscalls for hostfs")]
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 mod policy;
+mod qid;
 mod secret_guard;
 
 pub use policy::{
@@ -30,8 +31,7 @@ use alan_ap::{ErrorCode, Fid, FileKind, Offset, OpenMode, Qid, Stat};
 use policy::directory_listing;
 use secret_guard::{
     ActiveSecretRead, SingleUseSecretReads, authorize_open_read_layer2, authorize_read_layer2,
-    map_create_error, map_open_error, map_remove_error, qid_path, qid_path_for_rel,
-    qid_path_from_stat, qid_version_from_duration, slice, validate_name, validate_rel,
+    map_create_error, map_open_error, map_remove_error, slice, validate_name, validate_rel,
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
@@ -197,21 +197,6 @@ impl HostDirFs {
         Ok(parent)
     }
 
-    fn qid_for_metadata(&self, metadata: &std::fs::Metadata) -> Result<Qid, ErrorCode> {
-        let kind = file_kind(metadata)?;
-        let version = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(qid_version_from_duration)
-            .unwrap_or(0);
-        Ok(Qid {
-            kind,
-            version,
-            path: qid_path(metadata),
-        })
-    }
-
     fn symlink_qid_for_rel(&self, rel: &[String]) -> Result<Qid, ErrorCode> {
         if !self.access.writable() {
             return Err(ErrorCode::NoAccess);
@@ -221,7 +206,7 @@ impl HostDirFs {
             HostEntryKind::Symlink => Ok(Qid {
                 kind: FileKind::File,
                 version: 0,
-                path: qid_path_for_rel(rel),
+                path: qid::for_link(rel),
             }),
             HostEntryKind::Dir | HostEntryKind::File => Err(ErrorCode::NoAccess),
         }
@@ -229,11 +214,11 @@ impl HostDirFs {
 
     fn qid_for_rel_no_follow(&self, rel: &[String]) -> Result<Qid, ErrorCode> {
         if rel.is_empty() {
-            return self.qid_for_metadata(&self.root_dir.metadata().map_err(|_| ErrorCode::Io)?);
+            return qid::from_metadata(&self.root_dir.metadata().map_err(|_| ErrorCode::Io)?);
         }
         let (parent, name) = open_parent_for_entry(&self.root_dir, rel)?;
         let stat = entry_stat_at(parent.file.as_raw_fd(), &name)?;
-        qid_for_entry_stat(&stat)
+        qid::from_stat(&stat)
     }
 
     pub(crate) fn entry_kind_for_rel(&self, rel: &[String]) -> Result<HostEntryKind, ErrorCode> {
@@ -268,7 +253,7 @@ impl HostDirFs {
         validate_rel(&rel)?;
         self.policy.check_read(&rel)?;
         let qid = match self.existing_handle(&rel) {
-            Ok(handle) => self.qid_for_metadata(&handle.metadata)?,
+            Ok(handle) => qid::from_metadata(&handle.metadata)?,
             Err(ErrorCode::NoAccess) => match self.qid_for_rel_no_follow(&rel) {
                 Ok(qid) => qid,
                 Err(ErrorCode::NoAccess) => self.symlink_qid_for_rel(&rel)?,
@@ -326,7 +311,7 @@ impl HostDirFs {
                 let (handle, permit) =
                     authorize_open_read_layer2(self, &mut state, caller_id, &rel)?;
                 secret_read_permit = permit;
-                self.qid_for_metadata(&handle.metadata)?
+                qid::from_metadata(&handle.metadata)?
             }
             OpenMode::Write | OpenMode::WriteExclusive => match self.entry_kind_for_rel(&rel)? {
                 HostEntryKind::Dir => return Err(ErrorCode::IsDirectory),
@@ -335,12 +320,12 @@ impl HostDirFs {
                     let handle = self.existing_write_handle(&rel)?;
                     reject_multiply_linked_file(&handle.metadata)?;
                     write_identity = Some(HostFileIdentity::from_metadata(&handle.metadata));
-                    self.qid_for_metadata(&handle.metadata)?
+                    qid::from_metadata(&handle.metadata)?
                 }
             },
             OpenMode::ReadWrite => {
                 let handle = self.existing_handle(&rel)?;
-                let qid = self.qid_for_metadata(&handle.metadata)?;
+                let qid = qid::from_metadata(&handle.metadata)?;
                 if qid.kind == FileKind::Dir {
                     return Err(ErrorCode::IsDirectory);
                 }
@@ -491,13 +476,10 @@ impl HostDirFs {
         self.policy.check_read(&rel)?;
 
         if rel.is_empty() {
-            let handle = self.existing_handle(&rel)?;
-            let qid = self.qid_for_metadata(&handle.metadata)?;
-            let length = directory_listing(handle.file, &rel, &self.policy)?.len() as u64;
             return Ok(Stat {
                 name: String::new(),
-                qid,
-                length,
+                qid: qid::from_metadata(&self.root_dir.metadata().map_err(|_| ErrorCode::Io)?)?,
+                length: 0,
                 executable: false,
                 writable: false,
             });
@@ -505,7 +487,7 @@ impl HostDirFs {
 
         let stat = entry_stat_for_rel_no_follow(&self.root_dir, &rel)?;
         let kind = entry_kind_from_stat(&stat)?;
-        let qid = qid_for_entry_stat(&stat)?;
+        let qid = qid::from_stat(&stat)?;
         let length = match kind {
             HostEntryKind::File
                 if let Some(writer) = state.fids.get(&(caller_id, fid)).filter(|f| f.wrote) =>
@@ -515,10 +497,7 @@ impl HostDirFs {
                 writer.write_buf.len() as u64
             }
             HostEntryKind::File => u64::try_from(stat.st_size).map_err(|_| ErrorCode::Io)?,
-            HostEntryKind::Dir => {
-                let handle = self.existing_handle(&rel)?;
-                directory_listing(handle.file, &rel, &self.policy)?.len() as u64
-            }
+            HostEntryKind::Dir => 0,
             HostEntryKind::Symlink => return Err(ErrorCode::NoAccess),
         };
         Ok(Stat {
@@ -567,7 +546,7 @@ impl HostDirFs {
         let mut rel = parent_rel;
         rel.push(name.to_string());
         let handle = self.existing_handle(&rel)?;
-        let qid = self.qid_for_metadata(&handle.metadata)?;
+        let qid = qid::from_metadata(&handle.metadata)?;
         fids.insert(
             (caller_id, newfid),
             HostFid {
@@ -829,19 +808,6 @@ fn entry_kind_from_stat(stat: &libc::stat) -> Result<HostEntryKind, ErrorCode> {
         libc::S_IFLNK => Ok(HostEntryKind::Symlink),
         _ => Err(ErrorCode::Unsupported),
     }
-}
-
-fn qid_for_entry_stat(stat: &libc::stat) -> Result<Qid, ErrorCode> {
-    let kind = match entry_kind_from_stat(stat)? {
-        HostEntryKind::Dir => FileKind::Dir,
-        HostEntryKind::File => FileKind::File,
-        HostEntryKind::Symlink => return Err(ErrorCode::NoAccess),
-    };
-    Ok(Qid {
-        kind,
-        version: 0,
-        path: qid_path_from_stat(stat),
-    })
 }
 
 fn openat_file(
