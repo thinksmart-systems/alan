@@ -379,7 +379,11 @@ async fn seatbelt_cargo_member_uses_workspace_target_and_respects_tool_selection
         let mut command = sandbox
             .build_confined_program_command(
                 cargo,
-                &[action.into(), "--offline".into()],
+                &[
+                    action.into(),
+                    "--offline".into(),
+                    "--message-format=json".into(),
+                ],
                 &member,
                 false,
             )
@@ -395,6 +399,21 @@ async fn seatbelt_cargo_member_uses_workspace_target_and_respects_tool_selection
             .env_remove("RUSTC_WORKSPACE_WRAPPER");
         command
     };
+    let assert_artifact = |output: &std::process::Output, target: &Path| {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.lines().any(|line| {
+                let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
+                    return false;
+                };
+                message["reason"] == "compiler-artifact"
+                    && message["filenames"][0].as_str().is_some_and(|name| {
+                        Path::new(name).starts_with(target) && Path::new(name).is_file()
+                    })
+            }),
+            "{stdout}"
+        );
+    };
     for action in ["check", "test"] {
         let output = cargo_cmd(action).output().await.unwrap();
         assert!(
@@ -405,7 +424,7 @@ async fn seatbelt_cargo_member_uses_workspace_target_and_respects_tool_selection
         if action == "test" {
             assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
         }
-        assert!(root.join("target/debug/deps").is_dir());
+        assert_artifact(&output, &root.join("target"));
         assert!(!member.join("target").exists());
     }
     let custom = root.join("authorized-output");
@@ -419,7 +438,7 @@ async fn seatbelt_cargo_member_uses_workspace_target_and_respects_tool_selection
     );
     let output = command.output().await.unwrap();
     assert!(output.status.success(), "{output:?}");
-    assert!(custom.join("debug/deps").is_dir());
+    assert_artifact(&output, &custom);
 
     // An explicitly selected missing wrapper must fail, never fall back to rustc.
     let absent = cargo_cmd("check")
