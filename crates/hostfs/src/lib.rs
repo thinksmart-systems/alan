@@ -27,7 +27,7 @@ use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use alan_ap::{ErrorCode, Fid, FileKind, Offset, OpenMode, Qid, Stat};
+use alan_ap::{Document, ErrorCode, Fid, FileKind, Offset, OpenMode, Qid, Stat};
 use policy::directory_listing;
 use secret_guard::{
     ActiveSecretRead, SingleUseSecretReads, authorize_open_read_layer2, authorize_read_layer2,
@@ -73,9 +73,8 @@ struct HostFid {
     mode: Option<OpenMode>,
     listing: Option<Arc<OnceCell<Vec<u8>>>>,
     write_identity: Option<HostFileIdentity>,
-    write_buf: Vec<u8>,
-    wrote: bool,
-    write_failed: bool,
+    document: Document,
+    writer: Option<std::fs::File>,
     secret_read_permit: Option<ActiveSecretRead>,
 }
 
@@ -85,6 +84,8 @@ pub(crate) struct HostFileIdentity {
     ino: u64,
     mtime: i64,
     mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
     len: u64,
 }
 
@@ -95,6 +96,8 @@ impl HostFileIdentity {
             ino: metadata.ino(),
             mtime: metadata.mtime(),
             mtime_nsec: metadata.mtime_nsec(),
+            ctime: metadata.ctime(),
+            ctime_nsec: metadata.ctime_nsec(),
             len: metadata.len(),
         }
     }
@@ -300,6 +303,7 @@ impl HostDirFs {
                 "Layer 2 secret path must never pass write open authorization"
             );
         }
+        let mut writer = None;
         let mut write_seed = None;
         let mut write_identity = None;
         let mut secret_read_permit = None;
@@ -317,6 +321,7 @@ impl HostDirFs {
                     let handle = self.existing_write_handle(&rel)?;
                     reject_multiply_linked_file(&handle.metadata)?;
                     write_identity = Some(HostFileIdentity::from_metadata(&handle.metadata));
+                    writer = Some(handle.file);
                     qid::from_metadata(&handle.metadata)?
                 }
             },
@@ -330,21 +335,32 @@ impl HostDirFs {
                 let write_handle = self.existing_write_handle(&rel)?;
                 reject_multiply_linked_file(&write_handle.metadata)?;
                 ensure_same_file_identity(&write_handle.metadata, read_identity)?;
-                drop(write_handle);
+                writer = Some(write_handle.file);
                 write_seed = Some(read_file_for_write_seed(handle.file)?);
                 write_identity = Some(read_identity);
                 qid
             }
         };
         if let Some(fid_state) = state.fids.get_mut(&(caller_id, fid)) {
-            fid_state.mode = Some(mode);
             if qid.kind == FileKind::Dir {
                 fid_state.listing = Some(Arc::default());
             }
+            if let Some(file) = writer {
+                // The Kernel leases paths. An inode lock also coordinates
+                // other exports and native writers through publication.
+                if mode == OpenMode::WriteExclusive {
+                    file.try_lock()
+                } else {
+                    file.try_lock_shared()
+                }
+                .map_err(|_| ErrorCode::NoAccess)?;
+                fid_state.writer = Some(file);
+            }
+            fid_state.mode = Some(mode);
             fid_state.write_identity = write_identity;
             fid_state.secret_read_permit = secret_read_permit;
             if let Some(seed) = write_seed {
-                fid_state.write_buf = seed;
+                fid_state.document = Document::seeded(seed);
             }
         }
         Ok(qid)
@@ -383,10 +399,12 @@ impl HostDirFs {
                 offset,
                 count,
             )?;
-            if let Some(writer) = open.filter(|entry| entry.wrote) {
+            if let Some(writer) = open
+                && let Some(bytes) = writer.document.written()
+            {
                 let identity = writer.write_identity.ok_or(ErrorCode::BadRequest)?;
                 ensure_same_file_identity(&handle.metadata, identity)?;
-                return Ok(slice(&writer.write_buf, offset, effective_count));
+                return Ok(slice(bytes, offset, effective_count));
             }
             (rel, handle, effective_count, listing)
         };
@@ -444,15 +462,12 @@ impl HostDirFs {
         let mut state = self.live_state()?;
         let fids = &mut state.fids;
         let fid_state = fids.get_mut(&(caller_id, fid)).ok_or(ErrorCode::NotFound)?;
-        if fid_state.write_failed {
-            return Err(ErrorCode::BadRequest);
-        }
         if !fid_state.mode.is_some_and(OpenMode::is_write) {
             return Err(ErrorCode::NoAccess);
         }
         self.policy
             .check_write(&fid_state.rel)
-            .inspect_err(|_| fid_state.write_failed = true)?;
+            .inspect_err(|_| fid_state.document.fail())?;
         debug_assert_ne!(
             self.policy.classify_path(&fid_state.rel),
             PathClass::Layer2Secret,
@@ -461,35 +476,21 @@ impl HostDirFs {
         match self.entry_kind_for_rel(&fid_state.rel) {
             Ok(HostEntryKind::File) => {}
             Ok(HostEntryKind::Dir) => {
-                fid_state.write_failed = true;
+                fid_state.document.fail();
                 return Err(ErrorCode::IsDirectory);
             }
             Ok(HostEntryKind::Symlink) => {
-                fid_state.write_failed = true;
+                fid_state.document.fail();
                 return Err(ErrorCode::NoAccess);
             }
             Err(err) => {
-                fid_state.write_failed = true;
+                fid_state.document.fail();
                 return Err(err);
             }
         }
-        let Some(start) = usize::try_from(offset).ok() else {
-            fid_state.write_failed = true;
-            return Err(ErrorCode::BadRequest);
-        };
-        let Some(end) = start
-            .checked_add(data.len())
-            .filter(|&end| end <= MAX_BUFFERED_FILE_BYTES)
-        else {
-            fid_state.write_failed = true;
-            return Err(ErrorCode::BadRequest);
-        };
-        if fid_state.write_buf.len() < end {
-            fid_state.write_buf.resize(end, 0);
-        }
-        fid_state.write_buf[start..end].copy_from_slice(data);
-        fid_state.wrote = true;
-        Ok(data.len() as u32)
+        fid_state
+            .document
+            .write(offset, data, MAX_BUFFERED_FILE_BYTES)
     }
 
     pub(crate) async fn stat_for_caller(
@@ -516,11 +517,12 @@ impl HostDirFs {
         let qid = qid::from_stat(&stat)?;
         let length = match kind {
             HostEntryKind::File
-                if let Some(writer) = state.fids.get(&(caller_id, fid)).filter(|f| f.wrote) =>
+                if let Some(writer) = state.fids.get(&(caller_id, fid))
+                    && let Some(bytes) = writer.document.written() =>
             {
                 let identity = writer.write_identity.ok_or(ErrorCode::BadRequest)?;
                 ensure_same_file_identity(&self.existing_handle(&rel)?.metadata, identity)?;
-                writer.write_buf.len() as u64
+                bytes.len() as u64
             }
             HostEntryKind::File => u64::try_from(stat.st_size).map_err(|_| ErrorCode::Io)?,
             HostEntryKind::Dir => 0,
@@ -619,7 +621,7 @@ impl HostDirFs {
                 .remove(&(caller_id, fid))
                 .ok_or(ErrorCode::NotFound)?
         };
-        if commit && fid_state.wrote && !fid_state.write_failed {
+        if commit && let Some(bytes) = fid_state.document.finish()? {
             self.policy.check_write(&fid_state.rel)?;
             debug_assert_ne!(
                 self.policy.classify_path(&fid_state.rel),
@@ -629,7 +631,7 @@ impl HostDirFs {
             let identity = fid_state.write_identity.ok_or(ErrorCode::BadRequest)?;
             let root = self.root_dir.try_clone().map_err(|_| ErrorCode::Io)?;
             let staged = tokio::task::spawn_blocking(move || {
-                replace::StagedFile::prepare(&root, fid_state.rel, identity, fid_state.write_buf)
+                replace::StagedFile::prepare(&root, fid_state.rel, identity, bytes)
             })
             .await
             .map_err(|_| ErrorCode::Io)??;
