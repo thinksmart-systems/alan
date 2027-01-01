@@ -158,19 +158,21 @@ pub(in crate::runtime) async fn finalize_action_record(
         .with_result(doc.to_string())
         .with_approval("not_required");
     if !redacted.text.trim().is_empty() {
-        record = record.with_output(redacted.text.clone());
+        // PendingActionPublication performs the durable redaction. Feeding its
+        // own marker back as input can change the retained bytes.
+        record = record.with_output(result.output_text.clone());
     }
     if !result.process_path.is_empty() {
         record = record.with_process(result.process_path.clone());
     }
     let published = agent_files.finish_action(action_id, record).await;
-    if let (Ok(()), ChildRuntimeStatus::Completed, Some(binding), Some(run)) = (
+    if let (Ok(Some(output)), ChildRuntimeStatus::Completed, Some(binding), Some(run)) = (
         published,
         &result.status,
         coordinator,
         result.child_run_id.as_deref(),
     ) {
-        binding.record_worker_output(run, action_id, &redacted.text);
+        binding.record_worker_output(run, action_id, &output);
     }
     let output_reference = if !result.output_text.trim().is_empty()
         && result.requires_output_reference(redacted.text.chars().count())

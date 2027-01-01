@@ -36,7 +36,12 @@ pub(super) async fn verify_worker_projection(
         .inputs
         .with_task_budget_binding(owner)
         .with_goals_dir(None);
-    let raw = r#"{"display":{},"unexpected":true}"#;
+    // The output in the write-once action must be the exact evidence the
+    // verifier gets, including a single marker for a redacted credential.
+    let raw = r#"{"display":{},"note":"Bearer synthetic-example","unexpected":true}"#;
+    let retained = crate::evidence::redact_durable_evidence_text(raw).text;
+    assert!(!retained.contains("synthetic-example"));
+    assert_eq!(retained.matches("reason=credential_token").count(), 1);
     use crate::runtime::subagent_tool::commit::allocate_running_subagent_action;
     let id = allocate_running_subagent_action(
         &coordinator.agent_files,
@@ -117,10 +122,21 @@ pub(super) async fn verify_worker_projection(
             None,
         )
         .await;
+        let stored = runtime
+            .agent_files
+            .try_read_action_output(action, 4096)
+            .await
+            .unwrap();
+        assert_eq!(stored, retained.as_bytes());
+        assert!(
+            !runtime
+                .budget_binding()
+                .accepts_worker_output(run, action, raw.as_bytes())
+        );
         assert_eq!(
             runtime
                 .budget_binding()
-                .accepts_worker_output(run, action, raw.as_bytes()),
+                .accepts_worker_output(run, action, &stored),
             matches!(result.status, ChildRuntimeStatus::Completed)
         );
     }
@@ -151,7 +167,8 @@ pub(super) async fn verify_worker_projection(
     let (_, spec, _) = slot.launch.unwrap();
     assert!(spec.launch.goal_ref.is_none());
     assert_eq!(spec.host_mounts, request.host_mounts);
-    assert!(spec.launch.task.contains(raw));
+    assert!(spec.launch.task.contains(&retained));
+    assert!(!spec.launch.task.contains("synthetic-example"));
     assert!(spec.launch.task.contains("child_run_id=inspection"));
     assert!(!spec.launch.task.contains("Only display was present"));
     assert_eq!(

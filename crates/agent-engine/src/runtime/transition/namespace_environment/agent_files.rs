@@ -494,11 +494,12 @@ impl NamespaceAgentFiles {
     }
 
     /// Finalize a pre-allocated running action with write-once `output`, rollout evidence, and terminal `status`.
+    /// Return the exact durable output only after the terminal status is published.
     pub(crate) async fn finish_action(
         &self,
         action_id: &str,
         record: NamespaceActionRecord,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let client = NamespaceClient::new(self.root.clone());
         let mut pending = PendingActionPublication::with_retained_id(record, action_id.to_string());
         publish_action_record(
@@ -508,7 +509,7 @@ impl NamespaceAgentFiles {
             self.action_recorder.as_ref(),
         )
         .await?;
-        Ok(())
+        Ok(pending.record.output)
     }
 
     pub(crate) async fn publish_recovered_actions(
