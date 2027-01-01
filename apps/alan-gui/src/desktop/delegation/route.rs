@@ -237,6 +237,15 @@ fn delegation_uses_the_reviewed_checkpoint_and_exact_task() {
                 let cmd = "/delegate Review notes";
                 store.draft.set(cmd.into());
                 assert!(crate::canvas::run_local_slash_command(store, cmd));
+                let review = store.desktop.route.get().unwrap();
+                let mut work = store.instances.get()[0].snap.work[0].clone();
+                let visible = |w: &Choice| review.offers(&Command::Work(Box::new(w.clone())));
+                assert!(visible(&work));
+                work.destination = Destination::Inspect("locked".into());
+                assert!(!visible(&work));
+                work.root.boot_id = "stale".into();
+                work.destination = Destination::Resume("e".repeat(64));
+                assert!(!visible(&work));
             });
             on_host_event("edit", move |_| store.draft.set("new".into()));
             on_host_event("move", move |c| {
@@ -252,17 +261,6 @@ fn delegation_uses_the_reviewed_checkpoint_and_exact_task() {
             )
         });
         h.core_mut().host_event("open", &serde_json::Value::Null);
-        h.with_agent(move |_| {
-            let review = store.desktop.route.get().unwrap();
-            let mut work = store.instances.get()[0].snap.work[0].clone();
-            let visible = |w: &Choice| review.offers(&Command::Work(Box::new(w.clone())));
-            assert!(visible(&work));
-            work.destination = Destination::Inspect("locked".into());
-            assert!(!visible(&work));
-            work.root.boot_id = "stale".into();
-            work.destination = Destination::Resume("e".repeat(64));
-            assert!(!visible(&work));
-        });
         press(&mut h, "alan.root.resume.docs");
         if change != "unchanged" {
             h.core_mut().host_event(change, &serde_json::json!("a"));
