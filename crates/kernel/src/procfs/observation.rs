@@ -71,15 +71,29 @@ impl Delivery {
         let worker = tokio::spawn(async move {
             let mut sinks: Vec<Sink> = Vec::new();
             let pid = pid.as_u64().to_string();
-            while let Some((message, done)) = rx.recv().await {
+            while let Some((message, mut done)) = rx.recv().await {
                 match message {
                     Notification::Subscribe(sink, history) => {
-                        for event in &history {
-                            sink.deliver(&pid, event).await;
+                        let replay = async {
+                            for event in &history {
+                                sink.deliver(&pid, event).await;
+                            }
+                        };
+                        if let Some(mut ready) = done.take() {
+                            // Cancelling a pending registration must also
+                            // drop a blocked callback and unblock the queue.
+                            tokio::select! {
+                                biased;
+                                () = ready.closed() => continue,
+                                () = replay => {}
+                            }
+                            if ready.send(()).is_err() {
+                                continue;
+                            }
+                        } else {
+                            replay.await;
                         }
-                        if done.as_ref().is_none_or(|done| !done.is_closed()) {
-                            sinks.push(sink);
-                        }
+                        sinks.push(sink);
                     }
                     Notification::Event(event) => {
                         for sink in &sinks {
