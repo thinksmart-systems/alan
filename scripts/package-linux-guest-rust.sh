@@ -11,6 +11,7 @@ test "$(rustc --version | cut -d' ' -f2)" = "$version"
 test "$(cargo --version | cut -d' ' -f2)" = "$version"
 sysroot=$(rustc --print sysroot)
 root=$(mktemp -d)
+chmod 0755 "$root"
 trap 'rm -rf "$root"' EXIT
 
 copy_native() {

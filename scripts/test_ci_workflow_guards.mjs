@@ -605,3 +605,44 @@ test('Repository Quality Gate jq expression enforces strict boolean change outpu
     0,
   );
 });
+
+test('Guest inputs bind each release target to the checked out revision and pinned toolchain', (t) => {
+  const root = createFixtureRepo(t);
+  const revision = git(root, 'rev-parse', 'HEAD');
+  const write = (name, data) => fs.writeFileSync(path.join(root, name), data);
+  const files = ['revision', 'alan-guest-mount', 'busybox', 'alan-rust.tgz'];
+  write('rust-toolchain.toml', '[toolchain]\nchannel = "1.2.3"\n');
+  for (const name of files) write(name, name);
+  const seal = (arch, sha = revision, rust = '1.2.3') => {
+    write('revision', `${sha}\n${arch}\n${rust}\n`);
+    write('SHA256SUMS', execFileSync('shasum', ['-a', '256', ...files], { cwd: root }));
+  };
+  const verify = (target, accepted) => {
+    const result = spawnSync(path.join(repoRoot, 'scripts', 'verify-guest-inputs.sh'), [root, target], {
+      cwd: root, env: cleanEnv, encoding: 'utf8',
+    });
+    assert.equal(result.status === 0, accepted, result.stderr);
+    if (!accepted) assert.doesNotMatch(result.stdout, /ALAN_/);
+    return result.stdout;
+  };
+  const linux = 'x86_64-unknown-linux-gnu';
+  seal('x86_64');
+  assert.match(verify(linux, true), /ALAN_GUEST_RUST_SHA256=[a-f0-9]{64}/);
+  verify('aarch64-unknown-linux-gnu', false);
+  verify('x86_64-apple-darwin', false);
+  seal('aarch64');
+  assert.match(verify('aarch64-unknown-linux-gnu', true), /ALAN_GUEST_BUSYBOX=/);
+  const mac = verify('aarch64-apple-darwin', true);
+  assert.match(mac, /ALAN_REQUIRE_GUEST=1\nALAN_GUEST_MOUNT=/);
+  assert.doesNotMatch(mac, /BUSYBOX|RUST_SHA256/);
+  seal('x86_64', revision, '1.0.0');
+  verify(linux, false);
+  seal('x86_64', 'wrong-revision');
+  verify(linux, false);
+  seal('x86_64');
+  write('alan-rust.tgz', 'corrupt');
+  verify(linux, false);
+  seal('x86_64');
+  fs.unlinkSync(path.join(root, 'busybox'));
+  verify(linux, false);
+});
