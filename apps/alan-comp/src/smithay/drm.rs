@@ -922,6 +922,7 @@ fn apply_pending_mode_changes(gpu: &mut DrmGpuRuntime, state: &mut SmithayCompSt
             dpms_on: Some(dpms_on),
             brightness_percent: None,
         });
+        state.reflow_output_positions();
     }
 }
 

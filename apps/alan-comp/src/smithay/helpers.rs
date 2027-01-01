@@ -140,19 +140,14 @@ impl SmithayCompState {
             let _permit = permit;
             const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
             let cancel_gen = Arc::clone(&selection_gen);
-            let Some(buf) = read_fd_with_timeout_and_cancel(
+            let next_text = read_fd_with_timeout_and_cancel(
                 read_fd,
                 MAX_CLIPBOARD_BYTES + 1,
                 Duration::from_secs(2),
                 move || cancel_gen.try_lock().is_ok_and(|g| *g != expected_gen),
-            ) else {
-                return;
-            };
-            let next_text = if buf.len() <= MAX_CLIPBOARD_BYTES {
-                String::from_utf8(buf).ok()
-            } else {
-                None
-            };
+            )
+            .filter(|buf| buf.len() <= MAX_CLIPBOARD_BYTES)
+            .and_then(|buf| String::from_utf8(buf).ok());
             runtime.block_on(async {
                 let current = selection_gen.lock().await;
                 if *current == expected_gen {
