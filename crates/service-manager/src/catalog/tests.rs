@@ -1,4 +1,5 @@
 use std::any::Any;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use alan_ap::{ErrorCode, Fid, FileKind, InProcessTransport, OpenMode};
@@ -10,6 +11,7 @@ use crate::{BootManifest, FileserverManager, HostMountExport, HostMountService, 
 
 #[derive(Debug)]
 struct StubWorkstationExport {
+    scans: AtomicUsize,
     hints: Vec<CatalogWorkstationRepoHint>,
 }
 
@@ -31,6 +33,7 @@ impl HostMountExport for StubWorkstationExport {
     }
 
     fn discover_workstation_repositories(&self) -> Vec<CatalogWorkstationRepoHint> {
+        self.scans.fetch_add(1, Ordering::SeqCst);
         self.hints.clone()
     }
 }
@@ -43,7 +46,10 @@ fn build_test_catalog(
     let root_ns = LiveNamespace::new(Namespace::new());
     host_mount.register_process(Pid::new(10), root_ns);
     if mount_workstation {
-        let export: Arc<dyn HostMountExport> = Arc::new(StubWorkstationExport { hints });
+        let export: Arc<dyn HostMountExport> = Arc::new(StubWorkstationExport {
+            scans: AtomicUsize::new(0),
+            hints,
+        });
         host_mount
             .project_workstation_read_root(Pid::new(10), export)
             .unwrap();
@@ -79,6 +85,26 @@ fn build_test_catalog(
     );
     system_namespace.replace_mount(MOUNT_PATH, catalog.mount_transport(), Access::ReadOnly);
     (catalog, host_mount)
+}
+
+#[tokio::test]
+async fn concurrent_catalog_clients_share_one_workstation_scan() {
+    let (catalog, service) = build_test_catalog(
+        vec![CatalogWorkstationRepoHint {
+            relative_path: vec!["Projects".into(), "one".into()],
+            markers: vec!["git".into()],
+        }],
+        true,
+    );
+    let (_, export) = service.active_workstation_export().unwrap();
+    let stub = export
+        .as_any()
+        .downcast_ref::<StubWorkstationExport>()
+        .unwrap();
+    let (first, second) = tokio::join!(catalog.repositories(), catalog.repositories());
+    assert_eq!(first.1.len(), 1);
+    assert_eq!(first.1, second.1);
+    assert_eq!(stub.scans.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -285,7 +311,10 @@ async fn host_mount_blocks_shadowing_reserved_catalog_mount_root() {
     use alan_ap::{Request, Response};
 
     let (_, host_mount) = build_test_catalog(Vec::new(), false);
-    let export: Arc<dyn HostMountExport> = Arc::new(StubWorkstationExport { hints: Vec::new() });
+    let export: Arc<dyn HostMountExport> = Arc::new(StubWorkstationExport {
+        scans: AtomicUsize::new(0),
+        hints: Vec::new(),
+    });
 
     // Direct grant targeting `/mnt/catalog` (or a child path) fails closed.
     assert!(

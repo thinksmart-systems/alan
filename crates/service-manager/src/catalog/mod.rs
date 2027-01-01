@@ -9,8 +9,9 @@ mod fs;
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
 
 use alan_ap::{ErrorCode, FileServer, InProcessTransport};
 use alan_kernel::{Access, LiveNamespace, Pid, Resolved};
@@ -300,16 +301,16 @@ impl CatalogService {
 
     /// Collect logical Workstation Read Root status and discovered repositories.
     pub async fn repositories(&self) -> (CatalogWorkstationStatus, Vec<CatalogRepositoryEntry>) {
+        // Serialize only discovery. A second reader reuses the completed scan
+        // after checking its grant against the current generation.
+        let mut cache = self.repo_cache.lock().await;
         let Some((_, export)) = self.host_mount.active_workstation_export() else {
-            if let Ok(mut cache) = self.repo_cache.lock() {
-                *cache = None;
-            }
+            *cache = None;
             return (inactive_workstation_status(), Vec::new());
         };
 
         let generation = self.host_mount.generation();
-        if let Ok(cache) = self.repo_cache.lock()
-            && let Some(cached) = cache.as_ref()
+        if let Some(cached) = cache.as_ref()
             && cached.generation == generation
             && cached.captured_at.elapsed() < REPO_CACHE_TTL
         {
@@ -320,27 +321,28 @@ impl CatalogService {
         let hints = tokio::task::spawn_blocking(move || {
             export_for_scan.discover_workstation_repositories()
         })
-        .await
-        .unwrap_or_default();
+        .await;
 
         // Re-check active status after blocking discovery in case the grant was revoked mid-scan.
         let Some((_, live_export)) = self.host_mount.active_workstation_export() else {
-            if let Ok(mut cache) = self.repo_cache.lock() {
-                *cache = None;
-            }
+            *cache = None;
             return (inactive_workstation_status(), Vec::new());
         };
-        let live_generation = self.host_mount.generation();
+        let Ok(hints) = hints else {
+            return (active_workstation_status(), Vec::new());
+        };
+        if !Arc::ptr_eq(&export, &live_export) || generation != self.host_mount.generation() {
+            *cache = None;
+            return (active_workstation_status(), Vec::new());
+        }
         let entries = build_repository_entries(hints, |rel| {
             !live_export.is_layer1_excluded(rel) && !is_workstation_rel_layer1(rel)
         });
-        if let Ok(mut cache) = self.repo_cache.lock() {
-            *cache = Some(CachedRepos {
-                generation: live_generation,
-                captured_at: Instant::now(),
-                entries: entries.clone(),
-            });
-        }
+        *cache = Some(CachedRepos {
+            generation,
+            captured_at: Instant::now(),
+            entries: entries.clone(),
+        });
         (active_workstation_status(), entries)
     }
 
