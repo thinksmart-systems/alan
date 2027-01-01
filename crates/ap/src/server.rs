@@ -16,7 +16,9 @@ use std::task::Poll;
 use async_trait::async_trait;
 use tokio::io::{AsyncBufRead, AsyncWrite};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinHandle;
+
+mod export;
 
 use crate::wire::{
     MAX_WIRE_FRAME_BYTES, WireTag, read_tagged_request_frame, read_tagged_response_frame,
@@ -279,7 +281,22 @@ impl InProcessTransport {
 pub async fn export_file_server<R, W>(
     server: Arc<dyn FileServer>,
     reader: R,
+    writer: W,
+) -> Result<(), WireError>
+where
+    R: AsyncBufRead + Send + Unpin + 'static,
+    W: AsyncWrite + Unpin,
+{
+    export_file_server_until(server, reader, writer, std::future::pending()).await
+}
+
+/// Stop admission on shutdown or revocation, then wait for owned fids to be
+/// settled before returning. Dropping the future initiates the same cleanup.
+pub async fn export_file_server_until<R, W>(
+    server: Arc<dyn FileServer>,
+    reader: R,
     mut writer: W,
+    stop: impl Future<Output = ()>,
 ) -> Result<(), WireError>
 where
     R: AsyncBufRead + Send + Unpin + 'static,
@@ -288,16 +305,24 @@ where
     let transport = InProcessTransport::new(server);
     let (request_tx, mut request_rx) = mpsc::channel(32);
     let reader_task = AbortOnDrop::new(tokio::spawn(read_export_requests(reader, request_tx)));
-    let mut calls = JoinSet::new();
+    let mut calls = export::Calls::new(transport.clone());
 
-    let result = async {
+    let serve = async {
         loop {
             tokio::select! {
                 message = request_rx.recv() => {
                     match message {
                         Some(Ok(ExportReaderMessage::Request { tag, request })) => {
                             let transport = transport.clone();
-                            let mut call = Box::pin(async move { transport.call(request).await });
+                            let bindings = calls.bindings.clone();
+                            let mut closed = calls.stop.subscribe();
+                            let mut call = Box::pin(async move {
+                                let cancellable = matches!(request, Request::Read { .. } | Request::Stat { .. } | Request::Walk { .. } | Request::Create { .. } | Request::Open { .. });
+                                tokio::select! {
+                                    result = bindings.call(&transport, request) => result,
+                                    _ = closed.changed(), if cancellable => Err(ErrorCode::Io),
+                                }
+                            });
                             // Start in frame order, so an owner's initial reservation (or
                             // FIFO lock wait) precedes the next request. Never await its IO.
                             let ready = std::future::poll_fn(|cx| {
@@ -310,7 +335,7 @@ where
                             }).await.map_err(|_| WireError::Io(std::io::Error::other(
                                 "aP exported request panicked at dispatch",
                             )))?;
-                            calls.spawn(async move {
+                            calls.running.spawn(async move {
                                 (tag, match ready {
                                     Some(result) => result,
                                     None => call.await,
@@ -321,7 +346,7 @@ where
                         None => break Ok(()),
                     }
                 }
-                result = calls.join_next(), if !calls.is_empty() => {
+                result = calls.running.join_next(), if !calls.running.is_empty() => {
                     let Some(join_result) = result else {
                         continue;
                     };
@@ -331,10 +356,17 @@ where
                 }
             }
         }
-    }
-    .await;
-
+    };
+    let result = tokio::select! {
+        biased;
+        () = stop => Err(WireError::Closed),
+        result = serve => result,
+    };
     reader_task.abort_and_join().await;
+    calls
+        .finish()
+        .await
+        .map_err(|e| WireError::Io(std::io::Error::other(e)))?;
     result
 }
 

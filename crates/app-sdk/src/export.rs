@@ -1,17 +1,10 @@
 //! Export an app-owned [`alan_ap::FileServer`] over a local Unix domain socket.
 
-use std::collections::HashMap;
-use std::future::Future;
+use alan_ap::{FileServer, export_file_server_until};
+use anyhow::{Context, Result, ensure};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-
-use alan_ap::{
-    ErrorCode, Fid, FileKind, FileServer, Offset, OpenMode, Qid, Stat, export_file_server,
-};
-use anyhow::{Context, Result, ensure};
+use std::sync::Arc;
 use tokio::io::BufReader;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::oneshot;
@@ -19,8 +12,8 @@ use tokio::task::{JoinHandle, JoinSet};
 
 /// Running local Unix-socket `aP` server exporting an app-owned [`FileServer`].
 ///
-/// Dropping or calling [`Self::shutdown`] stops accepting connections, aborts
-/// active transport tasks, and removes the socket file bound by this handle.
+/// Dropping or calling [`Self::shutdown`] stops accepting connections, shuts down
+/// active connections, and removes the socket file bound by this handle.
 pub struct ExportServerHandle {
     socket_path: PathBuf,
     socket_identity: (u64, u64),
@@ -88,12 +81,9 @@ pub async fn serve_fileserver_unix(
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
     let task_path = socket_path.clone();
-    let next_server_fid = Arc::new(AtomicU64::new(1));
     let task = tokio::spawn(async move {
         let mut connections = JoinSet::new();
-        let active_scopes: Arc<Mutex<HashMap<u64, Arc<ConnectionScopedFileServer>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let mut next_conn_id: u64 = 1;
+        let (stop, stopped) = tokio::sync::watch::channel(());
         loop {
             tokio::select! {
                 _ = &mut shutdown_rx => break,
@@ -112,43 +102,21 @@ pub async fn serve_fileserver_unix(
                             continue;
                         }
                     }
-                    let conn_id = next_conn_id;
-                    next_conn_id = next_conn_id.wrapping_add(1);
-                    let scoped = Arc::new(ConnectionScopedFileServer::new(
-                        server.clone(),
-                        next_server_fid.clone(),
-                    ));
-                    active_scopes
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(conn_id, scoped.clone());
-                    let scopes_cleanup = active_scopes.clone();
+                    let server = server.clone();
+                    let mut stopped = stopped.clone();
                     connections.spawn(async move {
                         let (read, write) = stream.into_split();
-                        if let Err(error) = export_file_server(scoped.clone(), BufReader::new(read), write).await {
+                        let shutdown = async move { let _ = stopped.changed().await; };
+                        if let Err(error) = export_file_server_until(server, BufReader::new(read), write, shutdown).await {
                             tracing::debug!(%error, "app FileServer aP connection ended");
                         }
-                        scoped.clunk_all().await;
-                        scopes_cleanup
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(&conn_id);
                     });
                 }
                 _ = connections.join_next(), if !connections.is_empty() => {}
             }
         }
-        connections.abort_all();
+        drop(stop);
         while connections.join_next().await.is_some() {}
-        let remaining_scopes: Vec<Arc<ConnectionScopedFileServer>> = active_scopes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain()
-            .map(|(_, scope)| scope)
-            .collect();
-        for scope in remaining_scopes {
-            scope.clunk_all().await;
-        }
     });
 
     Ok(ExportServerHandle {
@@ -262,239 +230,6 @@ fn remove_socket_best_effort(path: &Path, expected_identity: (u64, u64)) {
         && (meta.dev(), meta.ino()) == expected_identity
     {
         let _ = std::fs::remove_file(path);
-    }
-}
-
-/// Per-connection FID translator isolating concurrent clients sharing one [`FileServer`]
-/// and clunking any leaked FIDs when a client disconnects.
-struct ConnectionScopedFileServer {
-    inner: Arc<dyn FileServer>,
-    next_server_fid: Arc<AtomicU64>,
-    fids: Mutex<HashMap<Fid, Fid>>,
-}
-
-impl ConnectionScopedFileServer {
-    fn new(inner: Arc<dyn FileServer>, next_server_fid: Arc<AtomicU64>) -> Self {
-        Self {
-            inner,
-            next_server_fid,
-            fids: Mutex::new(HashMap::new()),
-        }
-    }
-
-    fn alloc_server_fid(&self) -> Fid {
-        let raw = self.next_server_fid.fetch_add(1, Ordering::Relaxed);
-        if raw == 0 {
-            Fid::new(self.next_server_fid.fetch_add(1, Ordering::Relaxed))
-        } else {
-            Fid::new(raw)
-        }
-    }
-
-    fn resolve_existing(&self, client_fid: Fid) -> Result<Fid, ErrorCode> {
-        if client_fid == Fid::ROOT {
-            return Ok(Fid::ROOT);
-        }
-        self.fids
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&client_fid)
-            .copied()
-            .ok_or(ErrorCode::BadRequest)
-    }
-
-    fn reserve_new(&self, new_client_fid: Fid) -> Result<Fid, ErrorCode> {
-        if new_client_fid == Fid::ROOT {
-            return Err(ErrorCode::BadRequest);
-        }
-        let mut table = self.fids.lock().unwrap_or_else(|e| e.into_inner());
-        if table.contains_key(&new_client_fid) {
-            return Err(ErrorCode::BadRequest);
-        }
-        let server_fid = self.alloc_server_fid();
-        table.insert(new_client_fid, server_fid);
-        Ok(server_fid)
-    }
-
-    fn rollback_new(&self, new_client_fid: Fid) {
-        self.fids
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&new_client_fid);
-    }
-
-    fn take_existing(&self, client_fid: Fid) -> Result<Fid, ErrorCode> {
-        if client_fid == Fid::ROOT {
-            return Err(ErrorCode::BadRequest);
-        }
-        self.fids
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&client_fid)
-            .ok_or(ErrorCode::BadRequest)
-    }
-
-    async fn clunk_all(&self) {
-        let remaining: Vec<Fid> = {
-            let mut table = self.fids.lock().unwrap_or_else(|e| e.into_inner());
-            table.drain().map(|(_, server_fid)| server_fid).collect()
-        };
-        for server_fid in remaining {
-            let _ = self.inner.clunk(server_fid).await;
-        }
-    }
-}
-
-impl FileServer for ConnectionScopedFileServer {
-    fn walk<'life0, 'life1, 'async_trait>(
-        &'life0 self,
-        fid: Fid,
-        newfid: Fid,
-        names: &'life1 [String],
-    ) -> Pin<Box<dyn Future<Output = std::result::Result<Qid, ErrorCode>> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
-    {
-        let names = names.to_vec();
-        Box::pin(async move {
-            let server_fid = self.resolve_existing(fid)?;
-            let new_server_fid = self.reserve_new(newfid)?;
-            match self.inner.walk(server_fid, new_server_fid, &names).await {
-                Ok(qid) => Ok(qid),
-                Err(err) => {
-                    self.rollback_new(newfid);
-                    Err(err)
-                }
-            }
-        })
-    }
-
-    fn open<'life0, 'async_trait>(
-        &'life0 self,
-        fid: Fid,
-        mode: OpenMode,
-    ) -> Pin<Box<dyn Future<Output = std::result::Result<Qid, ErrorCode>> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move {
-            let server_fid = self.resolve_existing(fid)?;
-            self.inner.open(server_fid, mode).await
-        })
-    }
-
-    fn read<'life0, 'async_trait>(
-        &'life0 self,
-        fid: Fid,
-        offset: Offset,
-        count: u32,
-    ) -> Pin<Box<dyn Future<Output = std::result::Result<Vec<u8>, ErrorCode>> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move {
-            let server_fid = self.resolve_existing(fid)?;
-            self.inner.read(server_fid, offset, count).await
-        })
-    }
-
-    fn write<'life0, 'life1, 'async_trait>(
-        &'life0 self,
-        fid: Fid,
-        offset: Offset,
-        data: &'life1 [u8],
-    ) -> Pin<Box<dyn Future<Output = std::result::Result<u32, ErrorCode>> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
-    {
-        let data = data.to_vec();
-        Box::pin(async move {
-            let server_fid = self.resolve_existing(fid)?;
-            self.inner.write(server_fid, offset, &data).await
-        })
-    }
-
-    fn stat<'life0, 'async_trait>(
-        &'life0 self,
-        fid: Fid,
-    ) -> Pin<Box<dyn Future<Output = std::result::Result<Stat, ErrorCode>> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move {
-            let server_fid = self.resolve_existing(fid)?;
-            self.inner.stat(server_fid).await
-        })
-    }
-
-    fn create<'life0, 'life1, 'async_trait>(
-        &'life0 self,
-        fid: Fid,
-        newfid: Fid,
-        name: &'life1 str,
-        kind: FileKind,
-    ) -> Pin<Box<dyn Future<Output = std::result::Result<Qid, ErrorCode>> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
-    {
-        let name = name.to_string();
-        Box::pin(async move {
-            let server_fid = self.resolve_existing(fid)?;
-            let new_server_fid = self.reserve_new(newfid)?;
-            match self
-                .inner
-                .create(server_fid, new_server_fid, &name, kind)
-                .await
-            {
-                Ok(qid) => Ok(qid),
-                Err(err) => {
-                    self.rollback_new(newfid);
-                    Err(err)
-                }
-            }
-        })
-    }
-
-    fn remove<'life0, 'async_trait>(
-        &'life0 self,
-        fid: Fid,
-    ) -> Pin<Box<dyn Future<Output = std::result::Result<(), ErrorCode>> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move {
-            if fid == Fid::ROOT {
-                return Err(ErrorCode::BadRequest);
-            }
-            let server_fid = self.resolve_existing(fid)?;
-            self.inner.remove(server_fid).await?;
-            let _ = self.take_existing(fid);
-            Ok(())
-        })
-    }
-
-    fn clunk<'life0, 'async_trait>(
-        &'life0 self,
-        fid: Fid,
-    ) -> Pin<Box<dyn Future<Output = std::result::Result<(), ErrorCode>> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move {
-            let server_fid = self.take_existing(fid)?;
-            self.inner.clunk(server_fid).await
-        })
     }
 }
 
