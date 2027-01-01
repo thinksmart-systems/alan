@@ -6,7 +6,7 @@
 //! case-folding in one internal module so `Sandbox`, `SandboxSpec`,
 //! `path_literals`, `path_safety`, `seatbelt`, and `landlock_rules` never drift.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -86,6 +86,59 @@ pub(in crate::tools) fn lexically_normalize_path(path: &Path) -> PathBuf {
     normalized
 }
 
+#[derive(Clone)]
+enum CachedMetadata {
+    Symlink(PathBuf),
+    NotSymlink,
+    NotFound,
+    Error,
+}
+
+/// Per-check memoization of filesystem lookups used while resolving paths.
+/// Created fresh for each candidate check and never reused across checks, so
+/// live symlink changes are always observed on the next check.
+#[derive(Default)]
+pub(in crate::tools) struct PathResolutionCache {
+    metadata: HashMap<PathBuf, CachedMetadata>,
+    canonical: HashMap<PathBuf, Option<PathBuf>>,
+}
+
+impl PathResolutionCache {
+    fn metadata(&mut self, path: &Path) -> CachedMetadata {
+        if let Some(cached) = self.metadata.get(path) {
+            return cached.clone();
+        }
+        #[cfg(test)]
+        record_fs_op();
+        let result = match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                #[cfg(test)]
+                record_fs_op();
+                match std::fs::read_link(path) {
+                    Ok(target) => CachedMetadata::Symlink(target),
+                    Err(_) => CachedMetadata::Error,
+                }
+            }
+            Ok(_) => CachedMetadata::NotSymlink,
+            Err(err) if err.kind() == ErrorKind::NotFound => CachedMetadata::NotFound,
+            Err(_) => CachedMetadata::Error,
+        };
+        self.metadata.insert(path.to_path_buf(), result.clone());
+        result
+    }
+
+    fn canonicalize(&mut self, path: &Path) -> Option<PathBuf> {
+        if let Some(cached) = self.canonical.get(path) {
+            return cached.clone();
+        }
+        #[cfg(test)]
+        record_fs_op();
+        let result = dunce::canonicalize(path).ok();
+        self.canonical.insert(path.to_path_buf(), result.clone());
+        result
+    }
+}
+
 /// Expand symlinks component-by-component (including dangling, chained, and
 /// relative symlink targets) with a bounded hop count, then canonicalize the
 /// deepest existing ancestor while preserving any missing trailing suffix.
@@ -93,6 +146,14 @@ pub(in crate::tools) fn lexically_normalize_path(path: &Path) -> PathBuf {
 /// Returns `None` on symlink loops or non-`NotFound` metadata errors so callers
 /// fail closed.
 pub(in crate::tools) fn resolve_path_expanding_symlinks(path: &Path) -> Option<PathBuf> {
+    let mut cache = PathResolutionCache::default();
+    resolve_path_expanding_symlinks_cached(path, &mut cache)
+}
+
+pub(in crate::tools) fn resolve_path_expanding_symlinks_cached(
+    path: &Path,
+    cache: &mut PathResolutionCache,
+) -> Option<PathBuf> {
     let mut queue: VecDeque<Component<'_>> = path.components().collect();
     let mut owned_queue: VecDeque<OsString> = VecDeque::new();
     let mut current = PathBuf::new();
@@ -121,13 +182,12 @@ pub(in crate::tools) fn resolve_path_expanding_symlinks(path: &Path) -> Option<P
             continue;
         }
         let candidate = current.join(&part);
-        match std::fs::symlink_metadata(&candidate) {
-            Ok(meta) if meta.file_type().is_symlink() => {
+        match cache.metadata(&candidate) {
+            CachedMetadata::Symlink(target) => {
                 hops += 1;
                 if hops > MAX_SYMLINK_HOPS {
                     return None;
                 }
-                let target = std::fs::read_link(&candidate).ok()?;
                 let mut expanded = Vec::new();
                 for comp in target.components() {
                     match comp {
@@ -153,20 +213,17 @@ pub(in crate::tools) fn resolve_path_expanding_symlinks(path: &Path) -> Option<P
                     owned_queue.push_front(seg);
                 }
             }
-            Ok(_) => {
+            CachedMetadata::NotSymlink | CachedMetadata::NotFound => {
                 current = candidate;
             }
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                current = candidate;
-            }
-            Err(_) => return None,
+            CachedMetadata::Error => return None,
         }
     }
 
     let mut suffix = Vec::new();
     let mut ancestor = current.as_path();
     loop {
-        if let Ok(canonical_ancestor) = dunce::canonicalize(ancestor) {
+        if let Some(canonical_ancestor) = cache.canonicalize(ancestor) {
             let mut resolved = canonical_ancestor;
             for part in suffix.into_iter().rev() {
                 resolved.push(part);
@@ -192,13 +249,41 @@ pub(in crate::tools) fn canonicalize_preserving_missing_suffix(path: &Path) -> O
     resolve_path_expanding_symlinks(path)
 }
 
+#[cfg(test)]
+thread_local! {
+    static FS_OP_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn record_fs_op() {
+    FS_OP_COUNT.with(|calls| calls.set(calls.get() + 1));
+}
+
+#[cfg(test)]
+pub(in crate::tools) fn reset_fs_op_count() {
+    FS_OP_COUNT.with(|calls| calls.set(0));
+}
+
+#[cfg(test)]
+pub(in crate::tools) fn fs_op_count() -> usize {
+    FS_OP_COUNT.with(|calls| calls.get())
+}
+
 /// Return the lexically normalized form of `path` together with its resolved
 /// canonical form (preserving any non-existent trailing suffix) when distinct.
 pub(in crate::tools) fn comparable_path_variants(path: &Path) -> Vec<PathBuf> {
+    let mut cache = PathResolutionCache::default();
+    comparable_path_variants_cached(path, &mut cache)
+}
+
+pub(in crate::tools) fn comparable_path_variants_cached(
+    path: &Path,
+    cache: &mut PathResolutionCache,
+) -> Vec<PathBuf> {
     let normalized = lexically_normalize_path(path);
     let mut variants = vec![normalized.clone()];
-    if let Some(canonical) = canonicalize_preserving_missing_suffix(path)
-        .or_else(|| canonicalize_preserving_missing_suffix(&normalized))
+    if let Some(canonical) = resolve_path_expanding_symlinks_cached(path, cache)
+        .or_else(|| resolve_path_expanding_symlinks_cached(&normalized, cache))
         && !variants.contains(&canonical)
     {
         variants.push(canonical);

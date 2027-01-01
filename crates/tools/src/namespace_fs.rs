@@ -8,6 +8,7 @@
 #[cfg(feature = "codemode")]
 mod budget;
 mod walk;
+pub(crate) use walk::{NamespaceWalkEntry, NamespaceWalkVisitor, WalkControl, WalkFuture};
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
@@ -221,6 +222,19 @@ impl NamespaceFs {
                 return Err(ReadCoreError::Protocol(ReadStage::Stat, err));
             }
         };
+        self.read_regular_file_from_stat(path, fid, &stat, offset, max_bytes, reject_if_exceeds)
+            .await
+    }
+
+    async fn read_regular_file_from_stat(
+        &self,
+        path: &str,
+        fid: Fid,
+        stat: &Stat,
+        offset: u64,
+        max_bytes: usize,
+        reject_if_exceeds: bool,
+    ) -> std::result::Result<Vec<u8>, ReadCoreError> {
         if stat.qid.kind != FileKind::File {
             self.clunk_quietly(fid).await;
             return Err(ReadCoreError::SpecialFile(stat.qid.kind));
@@ -318,33 +332,20 @@ impl NamespaceFs {
     pub(crate) async fn read_file_bytes(&self, path: &str, max_bytes: usize) -> Result<Vec<u8>> {
         self.read_regular_file_core(path, 0, max_bytes, true)
             .await
-            .map_err(|err| match err {
-                ReadCoreError::Protocol(ReadStage::Walk, err) => {
-                    anyhow!("Failed to open '{path}': {err}")
-                }
-                ReadCoreError::Protocol(ReadStage::Stat, err) => {
-                    anyhow!("Failed to stat '{path}': {err}")
-                }
-                ReadCoreError::Protocol(ReadStage::Open, err) => {
-                    format_read_error(path, "open", err)
-                }
-                ReadCoreError::Protocol(ReadStage::Read, err) => {
-                    format_read_error(path, "read", err)
-                }
-                ReadCoreError::SpecialFile(kind) => special_file_error(path, kind),
-                ReadCoreError::TooLarge {
-                    actual: Some(actual),
-                    limit,
-                } => anyhow!("File '{path}' ({actual} bytes) exceeds {limit} byte read limit"),
-                ReadCoreError::TooLarge {
-                    actual: None,
-                    limit,
-                } => anyhow!("File '{path}' exceeds {limit} byte read limit"),
-                #[cfg(feature = "codemode")]
-                ReadCoreError::BudgetExceeded { limit } => {
-                    NamespaceReadBudgetExceeded { limit }.into()
-                }
-            })
+            .map_err(|err| map_read_core_error(path, err))
+    }
+
+    /// Read a regular file using a fid and stat already obtained by a namespace walk.
+    pub(crate) async fn read_file_bytes_from_stat(
+        &self,
+        path: &str,
+        fid: Fid,
+        stat: &Stat,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        self.read_regular_file_from_stat(path, fid, stat, 0, max_bytes, true)
+            .await
+            .map_err(|err| map_read_core_error(path, err))
     }
 
     /// List immediate entries of a directory (`FileKind::Dir`) with types and sizes.
@@ -937,6 +938,30 @@ fn parse_dir_names(text: &str, max_entries: usize) -> (Vec<String>, bool) {
         unique.insert(line.to_string());
     }
     (unique.into_iter().collect(), truncated)
+}
+
+fn map_read_core_error(path: &str, err: ReadCoreError) -> anyhow::Error {
+    match err {
+        ReadCoreError::Protocol(ReadStage::Walk, err) => {
+            anyhow!("Failed to open '{path}': {err}")
+        }
+        ReadCoreError::Protocol(ReadStage::Stat, err) => {
+            anyhow!("Failed to stat '{path}': {err}")
+        }
+        ReadCoreError::Protocol(ReadStage::Open, err) => format_read_error(path, "open", err),
+        ReadCoreError::Protocol(ReadStage::Read, err) => format_read_error(path, "read", err),
+        ReadCoreError::SpecialFile(kind) => special_file_error(path, kind),
+        ReadCoreError::TooLarge {
+            actual: Some(actual),
+            limit,
+        } => anyhow!("File '{path}' ({actual} bytes) exceeds {limit} byte read limit"),
+        ReadCoreError::TooLarge {
+            actual: None,
+            limit,
+        } => anyhow!("File '{path}' exceeds {limit} byte read limit"),
+        #[cfg(feature = "codemode")]
+        ReadCoreError::BudgetExceeded { limit } => NamespaceReadBudgetExceeded { limit }.into(),
+    }
 }
 
 fn format_read_error(path: &str, op: &str, err: ErrorCode) -> anyhow::Error {

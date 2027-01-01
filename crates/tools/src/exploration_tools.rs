@@ -3,7 +3,8 @@ use super::exploration_gitignore::{
 };
 use crate::namespace_fs::{
     MAX_NAMESPACE_GREP_FILE_BYTES, MAX_NAMESPACE_WALK_DEPTH, MAX_NAMESPACE_WALK_ENTRIES,
-    NamespaceFs, resolve_namespace_path,
+    NamespaceFs, NamespaceWalkEntry, NamespaceWalkVisitor, WalkControl, WalkFuture,
+    resolve_namespace_path,
 };
 use alan_agent_engine::tools::alan_ap::FileKind;
 use alan_agent_engine::tools::{Sandbox, Tool, ToolContext, ToolExecutionAdapter, ToolResult};
@@ -387,6 +388,65 @@ async fn search_directory(
     Ok(())
 }
 
+struct GrepNamespaceVisitor<'a> {
+    ns: &'a NamespaceFs,
+    root_path: &'a Path,
+    regex: &'a Regex,
+    opts: &'a GrepOptions,
+    matches: &'a mut Vec<Value>,
+    truncated: &'a mut bool,
+    limit_reached: bool,
+}
+
+impl NamespaceWalkVisitor for GrepNamespaceVisitor<'_> {
+    fn visit<'a>(&'a mut self, entry: &'a mut NamespaceWalkEntry) -> WalkFuture<'a> {
+        Box::pin(async move {
+            if self.limit_reached {
+                *self.truncated = true;
+                return Ok(WalkControl::Stop);
+            }
+            let file_path = Path::new(&entry.path);
+            if is_binary_file(file_path)
+                || entry.stat.length > MAX_NAMESPACE_GREP_FILE_BYTES as u64
+                || !grep_filters_match(self.root_path, file_path, self.opts)
+            {
+                return Ok(WalkControl::Continue);
+            }
+            let Some(fid) = entry.take_fid() else {
+                return Ok(WalkControl::Continue);
+            };
+            if let Ok(bytes) = self
+                .ns
+                .read_file_bytes_from_stat(
+                    &entry.path,
+                    fid,
+                    &entry.stat,
+                    MAX_NAMESPACE_GREP_FILE_BYTES,
+                )
+                .await
+                && !bytes.contains(&0)
+                && let Ok(content) = String::from_utf8(bytes)
+            {
+                search_file_content(
+                    &content,
+                    &entry.path,
+                    self.regex,
+                    self.opts,
+                    self.matches,
+                    self.truncated,
+                );
+            }
+            if self.matches.len() >= self.opts.limit {
+                if *self.truncated {
+                    return Ok(WalkControl::Stop);
+                }
+                self.limit_reached = true;
+            }
+            Ok(WalkControl::Continue)
+        })
+    }
+}
+
 async fn grep_namespace(
     ns: &NamespaceFs,
     root: &str,
@@ -414,39 +474,29 @@ async fn grep_namespace(
             }
         }
         FileKind::Dir => {
-            let (files, walk_truncated) = ns
-                .walk_files(
+            let walk_truncated = {
+                let mut visitor = GrepNamespaceVisitor {
+                    ns,
+                    root_path,
+                    regex,
+                    opts,
+                    matches: &mut *matches,
+                    truncated: &mut *truncated,
+                    limit_reached: false,
+                };
+                ns.walk_files_visit(
                     root,
                     false,
                     opts.respect_gitignore,
                     &["/agent"],
                     MAX_NAMESPACE_WALK_DEPTH,
                     MAX_NAMESPACE_WALK_ENTRIES,
+                    &mut visitor,
                 )
-                .await?;
+                .await?
+            };
             if walk_truncated {
                 *truncated = true;
-            }
-            for file in files {
-                if matches.len() >= opts.limit {
-                    *truncated = true;
-                    break;
-                }
-                let file_path = Path::new(&file.path);
-                if is_binary_file(file_path)
-                    || file.size > MAX_NAMESPACE_GREP_FILE_BYTES as u64
-                    || !grep_filters_match(root_path, file_path, opts)
-                {
-                    continue;
-                }
-                if let Ok(bytes) = ns
-                    .read_file_bytes(&file.path, MAX_NAMESPACE_GREP_FILE_BYTES)
-                    .await
-                    && !bytes.contains(&0)
-                    && let Ok(content) = String::from_utf8(bytes)
-                {
-                    search_file_content(&content, &file.path, regex, opts, matches, truncated);
-                }
             }
         }
         FileKind::Stream | FileKind::Clone => {
