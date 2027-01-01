@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use tokio::sync::Mutex;
 
 use crate::SysMountPolicy;
-use crate::util::{node_identity, slice_bytes};
+use crate::util::node_identity;
 
 /// Maximum commit-on-clunk payload size accepted by any `/mnt/sys/*/ctl` file (`16 KiB`).
 pub const MAX_SYSFS_CTL_BYTES: usize = 16 * 1024;
@@ -116,7 +116,7 @@ pub trait SysDomainTree: Send + Sync {
 struct OpenFidState<N> {
     node: N,
     open_mode: Option<OpenMode>,
-    cached_read: Option<Vec<u8>>,
+    cached_read: Option<alan_ap::FidBuffer>,
     document: alan_ap::Document,
 }
 
@@ -238,7 +238,7 @@ impl<T: SysDomainTree + 'static> FileServer for SysDomainFs<T> {
     }
 
     async fn read(&self, fid: Fid, offset: Offset, count: u32) -> Result<Vec<u8>, ErrorCode> {
-        let (node, cached) = {
+        let node = {
             let fids = self.fids.lock().await;
             let entry = fids.get(&fid).ok_or(ErrorCode::NotFound)?;
             let Some(mode) = entry.open_mode else {
@@ -247,23 +247,21 @@ impl<T: SysDomainTree + 'static> FileServer for SysDomainFs<T> {
             if !mode.is_read() {
                 return Err(ErrorCode::NoAccess);
             }
-            (entry.node.clone(), entry.cached_read.clone())
+            if offset != 0
+                && let Some(cached) = &entry.cached_read
+            {
+                return Ok(cached.read(offset, count));
+            }
+            entry.node.clone()
         };
         let spec = self.tree.node_spec(&node);
         if spec.kind == FileKind::Stream {
             return Ok(self.tree.event_stream().read(offset, count).await);
         }
-        let bytes = if offset == 0 || cached.is_none() {
-            let fresh = self.tree.read_node(&node, self.policy).await?;
-            let mut fids = self.fids.lock().await;
-            if let Some(entry) = fids.get_mut(&fid) {
-                entry.cached_read = Some(fresh.clone());
-            }
-            fresh
-        } else {
-            cached.unwrap_or_default()
-        };
-        Ok(slice_bytes(&bytes, offset, count))
+        let fresh = self.tree.read_node(&node, self.policy).await?;
+        let mut fids = self.fids.lock().await;
+        let entry = fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
+        Ok(alan_ap::FidBuffer::refresh(&mut entry.cached_read, fresh)?.read(offset, count))
     }
 
     async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {

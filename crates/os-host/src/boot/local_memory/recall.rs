@@ -31,7 +31,7 @@ impl Scope {
         }))
     }
 
-    fn search(&self, root: &Path, query: &str) -> Result<Snapshot, ErrorCode> {
+    fn search(&self, root: &Path, query: &str) -> Result<(Vec<MountedDomain>, Vec<u8>), ErrorCode> {
         let stores = match self {
             Self::One(store) => vec![store.clone()],
             Self::Visible(weak) => {
@@ -40,12 +40,8 @@ impl Scope {
                 mounted.values().cloned().collect()
             }
         };
-        let mut snapshot = Snapshot {
-            stores,
-            bytes: Vec::new(),
-        };
-        snapshot.check(root)?;
-        let domains = snapshot.stores.iter().map(|s| s.domain.clone()).collect();
+        check_stores(&stores, root)?;
+        let domains = stores.iter().map(|s| s.domain.clone()).collect();
         let hits = search_memory_domains(
             root,
             &DomainRecallScope::Explicit(domains),
@@ -54,32 +50,30 @@ impl Scope {
             MemorySearchHit::MAX_HITS,
         )
         .map_err(|_| ErrorCode::Io)?;
-        snapshot.bytes = serde_json::to_vec(&hits).map_err(|_| ErrorCode::Io)?;
-        if snapshot.bytes.len() as u64 > MemorySearchHit::MAX_BYTES {
+        let bytes = serde_json::to_vec(&hits).map_err(|_| ErrorCode::Io)?;
+        if bytes.len() as u64 > MemorySearchHit::MAX_BYTES {
             return Err(ErrorCode::BadRequest);
         }
-        snapshot.check(root)?;
-        Ok(snapshot)
+        check_stores(&stores, root)?;
+        Ok((stores, bytes))
     }
 }
 
 #[derive(Default)]
 struct Snapshot {
     stores: Vec<MountedDomain>,
-    bytes: Vec<u8>,
+    bytes: alan_ap::FidBuffer,
 }
 
-impl Snapshot {
-    fn check(&self, root: &Path) -> Result<(), ErrorCode> {
-        for store in &self.stores {
-            let current = MountedDomain::resolve(root, store.domain.clone())
-                .map_err(|_| ErrorCode::NoAccess)?;
-            if current != *store {
-                return Err(ErrorCode::NoAccess);
-            }
+fn check_stores(stores: &[MountedDomain], root: &Path) -> Result<(), ErrorCode> {
+    for store in stores {
+        let current =
+            MountedDomain::resolve(root, store.domain.clone()).map_err(|_| ErrorCode::NoAccess)?;
+        if current != *store {
+            return Err(ErrorCode::NoAccess);
         }
-        Ok(())
     }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -127,7 +121,7 @@ impl RecallFs {
         }
         let root = self.root.clone();
         let snapshot = Arc::clone(snapshot);
-        tokio::task::spawn_blocking(move || snapshot.check(&root))
+        tokio::task::spawn_blocking(move || check_stores(&snapshot.stores, &root))
             .await
             .map_err(|_| ErrorCode::Io)?
     }
@@ -176,10 +170,15 @@ impl FileServer for RecallFs {
                 }
                 let (scope, root, name) =
                     (self.scope.clone(), self.root.clone(), query.name.clone());
-                tokio::task::spawn_blocking(move || scope.search(&root, &name))
-                    .await
-                    .map_err(|_| ErrorCode::Io)?
-                    .map(Arc::new)
+                let (stores, bytes) =
+                    tokio::task::spawn_blocking(move || scope.search(&root, &name))
+                        .await
+                        .map_err(|_| ErrorCode::Io)??;
+                // Charge on the attachment task after the blocking Store lookup.
+                Ok(Arc::new(Snapshot {
+                    stores,
+                    bytes: alan_ap::FidBuffer::new(bytes)?,
+                }))
             })
             .await?;
         Ok(query.qid())
@@ -189,9 +188,7 @@ impl FileServer for RecallFs {
         let query = self.get(fid).await?;
         let snapshot = query.opened.get().ok_or(ErrorCode::BadRequest)?;
         self.check(snapshot).await?;
-        let bytes = &snapshot.bytes;
-        let start = offset.min(bytes.len() as u64) as usize;
-        Ok(bytes[start..start.saturating_add(count as usize).min(bytes.len())].to_vec())
+        Ok(snapshot.bytes.read(offset, count))
     }
 
     async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {

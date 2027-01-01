@@ -62,7 +62,7 @@ pub(super) struct GdriveFid {
     pub(super) node: Node,
     pub(super) mode: Option<OpenMode>,
     pub(super) document: alan_ap::Document,
-    pub(super) read_snapshot: Option<Vec<u8>>,
+    pub(super) read_snapshot: Option<alan_ap::FidBuffer>,
     pub(super) pinned_etag: Option<String>,
     pub(super) pinned_revision: Option<String>,
 }

@@ -680,7 +680,7 @@ impl<B: GithubBackend + 'static> FileServer for GithubFs<B> {
             let bytes = self.computed_bytes(&node).await?;
             let mut state = self.state.lock().await;
             if let Some(f) = state.fids.get_mut(&fid) {
-                f.read_snapshot = Some(bytes);
+                alan_ap::FidBuffer::refresh(&mut f.read_snapshot, bytes)?;
             } else {
                 return Err(ErrorCode::NotFound);
             }

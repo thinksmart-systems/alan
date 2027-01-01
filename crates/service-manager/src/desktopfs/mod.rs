@@ -796,11 +796,10 @@ impl FileServer for DesktopFs {
             is_nsh_semantic,
         };
         if let Some(f) = state.fids.get_mut(&fid) {
-            let slice = slice_bytes(&bytes, offset, count);
-            f.read_snapshot = Some(bytes);
+            let page = alan_ap::FidBuffer::refresh(&mut f.read_snapshot, bytes)?;
             f.read_revoked = false;
             f.read_stamp = installed_stamp;
-            return Ok(slice);
+            return Ok(page.read(offset, count));
         }
         Err(ErrorCode::NotFound)
     }

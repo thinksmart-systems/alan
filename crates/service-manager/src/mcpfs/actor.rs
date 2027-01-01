@@ -18,7 +18,7 @@ struct Handle {
     opened: bool,
     owner: Option<std::sync::Weak<super::invoke::Owner>>,
     write: Option<alan_ap::Document>,
-    results: Option<Vec<u8>>,
+    results: Option<alan_ap::FidBuffer>,
     events: Option<(u64, Arc<alan_ap::Stream>)>,
 }
 
@@ -139,7 +139,7 @@ impl FileServerActor for Discovery {
                 h.write = Some(Default::default());
             }
             if h.path == "results" {
-                h.results = Some(self.journal.results());
+                h.results = Some(alan_ap::FidBuffer::new(self.journal.results())?);
             }
             if h.path == "events" {
                 let segment = self.journal.segment();
@@ -178,23 +178,21 @@ impl FileServerActor for Discovery {
             .and_then(|h| h.results.as_deref())
             .or_else(|| entry.bytes())
             .ok_or(ErrorCode::Io)?;
-        let start = usize::try_from(offset)
-            .unwrap_or(usize::MAX)
-            .min(bytes.len());
-        let end = start.saturating_add(count as usize).min(bytes.len());
-        Ok(ActorOutcome::Ready(bytes[start..end].to_vec()))
+        Ok(ActorOutcome::Ready(alan_ap::slice_bytes(
+            bytes, offset, count,
+        )))
     }
     fn stat(&mut self, fid: Fid) -> Result<Stat, ErrorCode> {
         let tree = self.current()?;
         let entry = self.entry(fid, &tree)?;
         let mut qid = entry.qid;
         let length = match self.path(fid, &tree)? {
-            "results" => {
-                self.handles
-                    .get(&fid)
-                    .and_then(|h| h.results.as_ref())
-                    .map_or_else(|| self.journal.results_len(), Vec::len) as u64
-            }
+            "results" => self
+                .handles
+                .get(&fid)
+                .and_then(|h| h.results.as_ref())
+                .map_or_else(|| self.journal.results_len(), |buf| buf.len())
+                as u64,
             "events" => {
                 let (path, stream) = self
                     .handles

@@ -49,7 +49,7 @@ struct FidState {
     mode: Option<OpenMode>,
     opening: bool,
     clone_name: Option<String>,
-    handoff_bytes: Option<Vec<u8>>,
+    handoff_bytes: Option<alan_ap::FidBuffer>,
     document: alan_ap::Document,
     forwarded_path: Vec<String>,
     tracked_surface: Option<TrackedSurface>,
@@ -660,46 +660,31 @@ impl FileServer for RemoteBootstrapFileServer {
             RootMode::LeaseProc { inner, .. } => return inner.read(fid, offset, count).await,
             RootMode::Bootstrap { .. } | RootMode::LeaseContext { .. } => {}
         }
-        let (node, clone_name, cached_handoff) = if fid == Fid::ROOT {
-            (self.root_node(), None, None)
+        let (node, clone_name) = if fid == Fid::ROOT {
+            (self.root_node(), None)
         } else {
             let fids = self.fids.lock().await;
             let state = fids.get(&fid).ok_or(ErrorCode::NotFound)?;
             if state.mode != Some(OpenMode::Read) {
                 return Err(ErrorCode::NoAccess);
             }
-            (
-                state.node.clone(),
-                state.clone_name.clone(),
-                state.handoff_bytes.clone(),
-            )
-        };
-
-        let bytes = if let Node::BootstrapHandoff(bootstrap_id) = &node {
-            if let Some(cached) = cached_handoff {
-                cached
-            } else {
-                let receipt = self
-                    .service
-                    .consume_handoff(bootstrap_id, self.caller_peer_id())
-                    .await?;
-                let mut encoded = serde_json::to_vec(&receipt).map_err(|_| ErrorCode::Io)?;
-                encoded.push(b'\n');
-                let mut fids = self.fids.lock().await;
-                if let Some(state) = fids.get_mut(&fid) {
-                    state.handoff_bytes = Some(encoded.clone());
-                }
-                encoded
+            if let Some(cached) = &state.handoff_bytes {
+                return Ok(cached.read(offset, count));
             }
-        } else {
-            self.bytes_for(&node, clone_name.as_deref()).await?
+            (state.node.clone(), state.clone_name.clone())
         };
 
-        let start = usize::try_from(offset)
-            .unwrap_or(usize::MAX)
-            .min(bytes.len());
-        let end = start.saturating_add(count as usize).min(bytes.len());
-        Ok(bytes[start..end].to_vec())
+        if let Node::BootstrapHandoff(bootstrap_id) = &node {
+            let receipt = self
+                .service
+                .consume_handoff(bootstrap_id, self.caller_peer_id())
+                .await?;
+            let mut fids = self.fids.lock().await;
+            let state = fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
+            return Ok(state.handoff_bytes.insert(receipt).read(offset, count));
+        }
+        let bytes = self.bytes_for(&node, clone_name.as_deref()).await?;
+        Ok(alan_ap::slice_bytes(&bytes, offset, count))
     }
 
     async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {

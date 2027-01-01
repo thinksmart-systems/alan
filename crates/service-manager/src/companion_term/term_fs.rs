@@ -53,7 +53,7 @@ struct TermFid {
     node: TermNode,
     mode: Option<OpenMode>,
     backing_desktop_fid: Option<Fid>,
-    read_snapshot: Option<Vec<u8>>,
+    read_snapshot: Option<alan_ap::FidBuffer>,
 }
 
 struct TermFidState {
@@ -673,7 +673,10 @@ impl FileServer for CompanionTermFs {
                 entry.node.clone(),
                 entry.backing_desktop_fid,
                 if offset > 0 {
-                    entry.read_snapshot.clone()
+                    entry
+                        .read_snapshot
+                        .as_ref()
+                        .map(|snapshot| snapshot.read(offset, count))
                 } else {
                     None
                 },
@@ -696,17 +699,14 @@ impl FileServer for CompanionTermFs {
             {
                 return Err(ErrorCode::NoAccess);
             }
-            return Ok(alan_ap::slice_bytes(&bytes, offset, count));
+            return Ok(bytes);
         }
 
         let bytes = self.render_node_bytes(&node).await?;
         self.ensure_active()?;
-        let slice = alan_ap::slice_bytes(&bytes, offset, count);
         let mut state = self.state.lock().await;
-        if let Some(entry) = state.fids.get_mut(&fid) {
-            entry.read_snapshot = Some(bytes);
-        }
-        Ok(slice)
+        let entry = state.fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
+        Ok(alan_ap::FidBuffer::refresh(&mut entry.read_snapshot, bytes)?.read(offset, count))
     }
 
     async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {

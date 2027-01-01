@@ -44,7 +44,7 @@ struct FidState {
     node: Node,
     mode: Option<OpenMode>,
     document: alan_ap::Document,
-    read_buf: Vec<u8>,
+    read_buf: alan_ap::FidBuffer,
 }
 
 pub(crate) struct FlatServiceFs {
@@ -126,7 +126,7 @@ impl FileServer for FlatServiceFs {
                 node,
                 mode: None,
                 document: Default::default(),
-                read_buf: Vec::new(),
+                read_buf: Default::default(),
             },
         );
         Ok(qid)
@@ -155,33 +155,26 @@ impl FileServer for FlatServiceFs {
             if state.mode.is_some() {
                 return Err(ErrorCode::BadRequest);
             }
+            state.read_buf = alan_ap::FidBuffer::new(read_buf)?;
             state.mode = Some(mode);
-            state.read_buf = read_buf;
         }
         Ok(qid(&node))
     }
 
     async fn read(&self, fid: Fid, offset: Offset, count: u32) -> Result<Vec<u8>, ErrorCode> {
-        let root_bytes = if fid == Fid::ROOT {
-            Some(self.bytes(&Node::Root).await?)
-        } else {
-            None
-        };
+        if fid == Fid::ROOT {
+            return Ok(alan_ap::slice_bytes(
+                &self.bytes(&Node::Root).await?,
+                offset,
+                count,
+            ));
+        }
         let fids = self.fids.lock().await;
-        let bytes = if let Some(bytes) = &root_bytes {
-            bytes.as_slice()
-        } else {
-            let state = fids.get(&fid).ok_or(ErrorCode::NotFound)?;
-            if state.mode != Some(OpenMode::Read) {
-                return Err(ErrorCode::NoAccess);
-            }
-            state.read_buf.as_slice()
-        };
-        let start = usize::try_from(offset)
-            .unwrap_or(usize::MAX)
-            .min(bytes.len());
-        let end = start.saturating_add(count as usize).min(bytes.len());
-        Ok(bytes[start..end].to_vec())
+        let state = fids.get(&fid).ok_or(ErrorCode::NotFound)?;
+        if state.mode != Some(OpenMode::Read) {
+            return Err(ErrorCode::NoAccess);
+        }
+        Ok(state.read_buf.read(offset, count))
     }
 
     async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {
