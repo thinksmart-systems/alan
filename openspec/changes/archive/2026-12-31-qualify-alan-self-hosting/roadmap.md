@@ -240,7 +240,26 @@ cost visible. This is evidence for a supervised development workflow with
 an independent recovery path on test data. Everyday installation, broad
 product reliability and autonomous promotion remain separate decisions.
 
-## Next · 6 · Improve the development loop
+## Next · 5.5 · Run TypeScript directly
+
+[Native VM transition](../../use-native-typescript-vm/design.md).
+I can try a calculation, keep it as a command and compose it again
+without changing language or granting access to the original files.
+
+1. **P0 · Compare.** Freeze the old binaries. Compare actual answers,
+   failures, cancellation, memory and latency against upstream nshs.
+   Keep the verifier and hidden inputs outside the author's grant.
+2. **P0 · Reuse.** Run pure functions and command imports in fresh
+   native VMs. Replay saved examples, pins, undo and Rust composition.
+3. **P0 · Connect.** Bind async Code Mode to the existing broker.
+   Check concurrent reads, denials, logs and proposals. Interrupt a
+   running computation and a pending request.
+4. **P1 · Remove.** Delete Alan's QuickJS dependencies and adapters.
+   Check both dependency trees, run the golden journeys and compare
+   first and final live answers on withheld inputs. Report any
+   upstream renderer dependencies separately.
+
+## Later · 6 · Improve the development loop
 
 1. Give the accepted successor a fresh task. Start with the directory
    search that took over a minute during a file-scoped change. Measure
