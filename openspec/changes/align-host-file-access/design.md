@@ -24,6 +24,16 @@ agree on what metadata actually promises.
 - Associate running work with the grant actually used. Cut off admission
   before cancelling derived users. Keep failed cleanup visible to the caller.
 
+## Read-only NFS projection
+
+Host local aP attachment checks the peer of a Unix socket. The current
+`mount_nfs` transport supplies a TCP peer and caller-provided RPC attributes.
+These do not establish who can read the export. Decline the optional mount
+before acquiring resources. Do not reuse, unmount or remove an old projection
+based on its name or a dead process ID. Preserve the read-only protocol
+contract for callers already holding file access. Bound outstanding work,
+reap completed requests and release fids when reads fail or are cancelled.
+
 ## Risks and migration
 
 Directory size consumers must use kind and read to EOF. Keep dynamic regular
