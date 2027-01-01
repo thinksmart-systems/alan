@@ -209,6 +209,10 @@ impl FileServer for LocalMemoryMultiDomainFs {
         Err(ErrorCode::NoAccess)
     }
 
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.inner.discard(fid).await
+    }
+
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
         self.inner.clunk(fid).await
     }

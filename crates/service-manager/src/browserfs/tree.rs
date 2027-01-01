@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use alan_ap::{ErrorCode, Fid, FileKind, Offset, OpenMode, Qid, Stream};
+use alan_ap::{ErrorCode, Fid, FileKind, OpenMode, Qid, Stream};
 use chrono::Utc;
 use sha2::{Digest, Sha256};
 
@@ -76,9 +76,7 @@ impl Node {
 pub(super) struct BrowserFid {
     pub(super) node: Node,
     pub(super) mode: Option<OpenMode>,
-    pub(super) write_buf: Vec<u8>,
-    pub(super) wrote: bool,
-    pub(super) write_failed: bool,
+    pub(super) document: alan_ap::Document,
     pub(super) read_snapshot: Option<Vec<u8>>,
     pub(super) read_snapshot_version: u32,
 }
@@ -88,28 +86,10 @@ impl BrowserFid {
         Self {
             node,
             mode: None,
-            write_buf: Vec::new(),
-            wrote: false,
-            write_failed: false,
+            document: Default::default(),
             read_snapshot: None,
             read_snapshot_version: 0,
         }
-    }
-
-    pub(super) fn buffer_write(
-        &mut self,
-        offset: Offset,
-        data: &[u8],
-        max_bytes: usize,
-    ) -> Result<u32, ErrorCode> {
-        crate::fileserver_util::buffer_write(
-            &mut self.write_buf,
-            &mut self.wrote,
-            &mut self.write_failed,
-            offset,
-            data,
-            max_bytes,
-        )
     }
 }
 

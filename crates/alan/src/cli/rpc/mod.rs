@@ -188,6 +188,19 @@ impl FileServer for TransportFileServer {
     {
         Box::pin(async move { Err(ErrorCode::NoAccess) })
     }
+    fn discard<'a, 'c>(&'a self, fid: Fid) -> BoxFuture<'c, Result<(), ErrorCode>>
+    where
+        'a: 'c,
+        Self: 'c,
+    {
+        Box::pin(async move {
+            match self.0.call(Request::Discard { fid }).await? {
+                Response::Discard => Ok(()),
+                _ => Err(ErrorCode::Io),
+            }
+        })
+    }
+
     fn clunk<'a, 'c>(&'a self, fid: Fid) -> BoxFuture<'c, Result<(), ErrorCode>>
     where
         'a: 'c,

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use alan_ap::{ErrorCode, Fid, FileKind, Offset, OpenMode, Qid, VersionTable};
+use alan_ap::{ErrorCode, Fid, FileKind, OpenMode, Qid, VersionTable};
 use chrono::Utc;
 use tokio::sync::{Mutex, watch};
 
@@ -179,9 +179,7 @@ pub(super) struct CachedReadStamp {
 pub(super) struct DesktopFid {
     pub(super) node: Node,
     pub(super) mode: Option<OpenMode>,
-    pub(super) write_buf: Vec<u8>,
-    pub(super) wrote: bool,
-    pub(super) write_failed: bool,
+    pub(super) document: alan_ap::Document,
     pub(super) read_snapshot: Option<Vec<u8>>,
     pub(super) read_revoked: bool,
     pub(super) read_stamp: CachedReadStamp,
@@ -192,29 +190,11 @@ impl DesktopFid {
         Self {
             node,
             mode: None,
-            write_buf: Vec::new(),
-            wrote: false,
-            write_failed: false,
+            document: Default::default(),
             read_snapshot: None,
             read_revoked: false,
             read_stamp: CachedReadStamp::default(),
         }
-    }
-
-    pub(super) fn buffer_write(
-        &mut self,
-        offset: Offset,
-        data: &[u8],
-        max_bytes: usize,
-    ) -> Result<u32, ErrorCode> {
-        crate::fileserver_util::buffer_write(
-            &mut self.write_buf,
-            &mut self.wrote,
-            &mut self.write_failed,
-            offset,
-            data,
-            max_bytes,
-        )
     }
 }
 

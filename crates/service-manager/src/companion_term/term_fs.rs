@@ -585,7 +585,7 @@ impl FileServer for CompanionTermFs {
 
         if let Err(code) = self.ensure_active() {
             if let Some(dfid) = backing_desktop_fid {
-                let _ = self.desktop.clunk(dfid).await;
+                let _ = self.desktop.discard(dfid).await;
             }
             return Err(code);
         }
@@ -594,7 +594,7 @@ impl FileServer for CompanionTermFs {
         if state.fids.contains_key(&newfid) {
             drop(state);
             if let Some(dfid) = backing_desktop_fid {
-                let _ = self.desktop.clunk(dfid).await;
+                let _ = self.desktop.discard(dfid).await;
             }
             return Err(ErrorCode::BadRequest);
         }
@@ -786,6 +786,16 @@ impl FileServer for CompanionTermFs {
     }
 
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.release(fid, true).await
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.release(fid, false).await
+    }
+}
+
+impl CompanionTermFs {
+    async fn release(&self, fid: Fid, commit: bool) -> Result<(), ErrorCode> {
         if fid == Fid::ROOT {
             return Ok(());
         }
@@ -798,16 +808,17 @@ impl FileServer for CompanionTermFs {
             .ok_or(ErrorCode::NotFound)?;
         let active = self.ensure_active().is_ok();
         if let Some(dfid) = entry.backing_desktop_fid {
+            if !commit {
+                return self.desktop.discard(dfid).await;
+            }
             if !active {
-                if !entry.mode.is_some_and(OpenMode::is_write) {
-                    let _ = self.desktop.clunk(dfid).await;
-                }
+                let _ = self.desktop.discard(dfid).await;
                 // Never commit a buffered GUI actuation after revocation or idle expiry.
                 return Err(ErrorCode::NoAccess);
             }
             return self.desktop.clunk(dfid).await;
         }
-        if !active {
+        if commit && !active {
             return Err(ErrorCode::NoAccess);
         }
         Ok(())

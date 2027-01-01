@@ -219,14 +219,14 @@ impl FileServer for CompanionTermBoundary {
 
         let qid = self.inner.walk(fid, newfid, names).await?;
         if let Err(code) = self.ensure_active() {
-            let _ = self.inner.clunk(newfid).await;
+            let _ = self.inner.discard(newfid).await;
             return Err(code);
         }
 
         let mut guard = self.fids.lock().await;
         if guard.contains_key(&newfid) {
             drop(guard);
-            let _ = self.inner.clunk(newfid).await;
+            let _ = self.inner.discard(newfid).await;
             return Err(ErrorCode::BadRequest);
         }
         guard.insert(
@@ -346,16 +346,30 @@ impl FileServer for CompanionTermBoundary {
         Err(ErrorCode::Unsupported)
     }
 
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        if fid == Fid::ROOT {
+            return Ok(());
+        }
+        self.fids
+            .lock()
+            .await
+            .remove(&fid)
+            .ok_or(ErrorCode::NotFound)?;
+        self.inner.discard(fid).await
+    }
+
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
         if fid == Fid::ROOT {
             return Ok(());
         }
-        let entry = self.fids.lock().await.remove(&fid);
+        self.fids
+            .lock()
+            .await
+            .remove(&fid)
+            .ok_or(ErrorCode::NotFound)?;
         if self.ensure_active().is_err() {
+            let _ = self.inner.discard(fid).await;
             return Err(ErrorCode::NoAccess);
-        }
-        if entry.is_none() {
-            return Err(ErrorCode::NotFound);
         }
         self.inner.clunk(fid).await
     }

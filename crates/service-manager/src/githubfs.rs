@@ -706,7 +706,7 @@ impl<B: GithubBackend + 'static> FileServer for GithubFs<B> {
         if !node.is_writable() {
             return Err(ErrorCode::Unsupported);
         }
-        f.buffer_write(offset, data, node.max_write_bytes())
+        f.document.write(offset, data, node.max_write_bytes())
     }
 
     async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
@@ -745,6 +745,18 @@ impl<B: GithubBackend + 'static> FileServer for GithubFs<B> {
         Err(ErrorCode::Unsupported)
     }
 
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        if fid != Fid::ROOT {
+            self.state
+                .lock()
+                .await
+                .fids
+                .remove(&fid)
+                .ok_or(ErrorCode::NotFound)?;
+        }
+        Ok(())
+    }
+
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
         if fid == Fid::ROOT {
             return Ok(());
@@ -756,8 +768,10 @@ impl<B: GithubBackend + 'static> FileServer for GithubFs<B> {
             .fids
             .remove(&fid)
             .ok_or(ErrorCode::NotFound)?;
-        if f.wrote && !f.write_failed && f.mode.is_some_and(OpenMode::is_write) {
-            self.commit_write(f.node, f.write_buf).await?;
+        if f.mode.is_some_and(OpenMode::is_write)
+            && let Ok(Some(bytes)) = f.document.finish()
+        {
+            self.commit_write(f.node, bytes).await?;
         }
         Ok(())
     }

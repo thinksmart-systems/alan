@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use tokio::sync::Mutex;
 
 use crate::SysMountPolicy;
-use crate::util::{buffer_write, node_identity, slice_bytes};
+use crate::util::{node_identity, slice_bytes};
 
 /// Maximum commit-on-clunk payload size accepted by any `/mnt/sys/*/ctl` file (`16 KiB`).
 pub const MAX_SYSFS_CTL_BYTES: usize = 16 * 1024;
@@ -117,9 +117,7 @@ struct OpenFidState<N> {
     node: N,
     open_mode: Option<OpenMode>,
     cached_read: Option<Vec<u8>>,
-    write_buf: Vec<u8>,
-    wrote: bool,
-    write_failed: bool,
+    document: alan_ap::Document,
 }
 
 impl<N> OpenFidState<N> {
@@ -128,9 +126,7 @@ impl<N> OpenFidState<N> {
             node,
             open_mode: None,
             cached_read: None,
-            write_buf: Vec::new(),
-            wrote: false,
-            write_failed: false,
+            document: Default::default(),
         }
     }
 }
@@ -238,9 +234,6 @@ impl<T: SysDomainTree + 'static> FileServer for SysDomainFs<T> {
         }
         entry.open_mode = Some(mode);
         entry.cached_read = None;
-        entry.write_buf.clear();
-        entry.wrote = false;
-        entry.write_failed = false;
         Ok(qid)
     }
 
@@ -286,14 +279,7 @@ impl<T: SysDomainTree + 'static> FileServer for SysDomainFs<T> {
         if !spec.writable {
             return Err(ErrorCode::NoAccess);
         }
-        buffer_write(
-            &mut entry.write_buf,
-            &mut entry.wrote,
-            &mut entry.write_failed,
-            offset,
-            data,
-            MAX_SYSFS_CTL_BYTES,
-        )
+        entry.document.write(offset, data, MAX_SYSFS_CTL_BYTES)
     }
 
     async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
@@ -334,6 +320,13 @@ impl<T: SysDomainTree + 'static> FileServer for SysDomainFs<T> {
         Err(ErrorCode::Unsupported)
     }
 
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        if fid != Fid::ROOT {
+            self.fids.lock().await.remove(&fid);
+        }
+        Ok(())
+    }
+
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
         if fid == Fid::ROOT {
             return Ok(());
@@ -342,13 +335,10 @@ impl<T: SysDomainTree + 'static> FileServer for SysDomainFs<T> {
         let Some(entry) = removed else {
             return Ok(());
         };
-        if entry.write_failed {
-            return Err(ErrorCode::BadRequest);
-        }
-        if entry.wrote {
+        if let Some(bytes) = entry.document.finish()? {
             let (_, path) = node_identity(self.tree.node_spec(&entry.node).kind, &entry.node);
             self.tree
-                .commit_ctl(&entry.node, &entry.write_buf, self.policy)
+                .commit_ctl(&entry.node, &bytes, self.policy)
                 .await?;
             self.versions.lock().await.bump(path);
         }

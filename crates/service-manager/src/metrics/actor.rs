@@ -256,6 +256,10 @@ impl FileServerActor for MetricsFileServer {
     }
 
     fn clunk(&mut self, fid: Fid) -> Result<(), ErrorCode> {
+        self.discard(fid)
+    }
+
+    fn discard(&mut self, fid: Fid) -> Result<(), ErrorCode> {
         if fid != Fid::ROOT {
             self.handles.remove(&fid).ok_or(ErrorCode::NotFound)?;
         }

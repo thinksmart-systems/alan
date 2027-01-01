@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use alan_ap::{ErrorCode, Fid, FileKind, Offset, OpenMode, Qid, VersionTable};
+use alan_ap::{ErrorCode, Fid, FileKind, OpenMode, Qid, VersionTable};
 use chrono::Utc;
 
 pub(super) use crate::fileserver_util::{
@@ -61,9 +61,7 @@ impl Node {
 pub(super) struct GdriveFid {
     pub(super) node: Node,
     pub(super) mode: Option<OpenMode>,
-    pub(super) write_buf: Vec<u8>,
-    pub(super) wrote: bool,
-    pub(super) write_failed: bool,
+    pub(super) document: alan_ap::Document,
     pub(super) read_snapshot: Option<Vec<u8>>,
     pub(super) pinned_etag: Option<String>,
     pub(super) pinned_revision: Option<String>,
@@ -74,29 +72,11 @@ impl GdriveFid {
         Self {
             node,
             mode: None,
-            write_buf: Vec::new(),
-            wrote: false,
-            write_failed: false,
+            document: Default::default(),
             read_snapshot: None,
             pinned_etag: None,
             pinned_revision: None,
         }
-    }
-
-    pub(super) fn buffer_write(
-        &mut self,
-        offset: Offset,
-        data: &[u8],
-        max_bytes: usize,
-    ) -> Result<u32, ErrorCode> {
-        crate::fileserver_util::buffer_write(
-            &mut self.write_buf,
-            &mut self.wrote,
-            &mut self.write_failed,
-            offset,
-            data,
-            max_bytes,
-        )
     }
 }
 

@@ -24,7 +24,6 @@ enum FidSlot {
 struct HandleState {
     active: Option<Arc<dyn FileServer>>,
     generation: u64,
-    next_backing_fid: u64,
     fids: HashMap<Fid, FidSlot>,
 }
 
@@ -83,7 +82,6 @@ impl SupervisedHandle {
             state: Mutex::new(HandleState {
                 active: None,
                 generation: 0,
-                next_backing_fid: 1,
                 fids: HashMap::new(),
             }),
         })
@@ -198,8 +196,7 @@ impl SupervisedHandle {
         ) {
             return Err(ErrorCode::BadRequest);
         }
-        let backing_newfid = Fid::new(state.next_backing_fid);
-        state.next_backing_fid = state.next_backing_fid.saturating_add(1);
+        let backing_newfid = Fid::fresh();
         state.fids.insert(
             newfid,
             FidSlot::Reserved {
@@ -339,6 +336,16 @@ impl FileServer for SupervisedHandle {
     }
 
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.release(fid, true).await
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.release(fid, false).await
+    }
+}
+
+impl SupervisedHandle {
+    async fn release(&self, fid: Fid, commit: bool) -> Result<(), ErrorCode> {
         let (server, backing_fid) = {
             let mut state = self.lock_state();
             if fid == Fid::ROOT {
@@ -371,6 +378,10 @@ impl FileServer for SupervisedHandle {
                 }
             }
         };
-        server.clunk(backing_fid).await
+        if commit {
+            server.clunk(backing_fid).await
+        } else {
+            server.discard(backing_fid).await
+        }
     }
 }

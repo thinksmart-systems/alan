@@ -5,35 +5,6 @@ use std::hash::{Hash, Hasher};
 
 use alan_ap::{ErrorCode, FileKind, Offset};
 
-/// Append or overwrite `data` at `offset` inside a commit-on-clunk write buffer,
-/// failing closed on overflow or exceeding `max_bytes`.
-pub fn buffer_write(
-    write_buf: &mut Vec<u8>,
-    wrote: &mut bool,
-    write_failed: &mut bool,
-    offset: Offset,
-    data: &[u8],
-    max_bytes: usize,
-) -> Result<u32, ErrorCode> {
-    if *write_failed {
-        return Err(ErrorCode::BadRequest);
-    }
-    let Ok(start) = usize::try_from(offset) else {
-        *write_failed = true;
-        return Err(ErrorCode::BadRequest);
-    };
-    let Some(end) = start.checked_add(data.len()).filter(|e| *e <= max_bytes) else {
-        *write_failed = true;
-        return Err(ErrorCode::BadRequest);
-    };
-    if write_buf.len() < end {
-        write_buf.resize(end, 0);
-    }
-    write_buf[start..end].copy_from_slice(data);
-    *wrote = true;
-    Ok(data.len() as u32)
-}
-
 /// Parse a single-line UTF-8 control command written to a `ctl` file.
 pub fn parse_single_line_ctl(bytes: &[u8]) -> Result<String, ErrorCode> {
     let text = std::str::from_utf8(bytes).map_err(|_| ErrorCode::BadRequest)?;
