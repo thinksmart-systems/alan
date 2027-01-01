@@ -8,31 +8,38 @@ const MAX_LISTING_BYTES: usize = 1 << 20;
 struct Contributor {
     resolved: Resolved,
     fid: Fid,
+    release: Option<Request>,
 }
 
 impl Drop for Contributor {
     fn drop(&mut self) {
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        if let Some(release) = self.release.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
             let resolved = self.resolved.clone();
-            let fid = self.fid;
             runtime.spawn(async move {
-                let _ = resolved.call(Request::Discard { fid }).await;
+                let _ = resolved.call(release).await;
             });
         }
     }
 }
 
 impl Contributor {
-    async fn read(&self) -> Result<String, ErrorCode> {
+    async fn read(&mut self) -> Result<String, ErrorCode> {
         let fid = self.fid;
         let walk = Request::Walk {
             fid: Fid::ROOT,
             newfid: fid,
             names: self.resolved.rel.clone(),
         };
-        match self.resolved.call(walk).await? {
-            Response::Walk { qid } if qid.kind == FileKind::Dir => {}
-            Response::Walk { .. } => return Err(ErrorCode::NotDirectory),
+        match self.resolved.call(walk).await {
+            Ok(Response::Walk { qid }) if qid.kind == FileKind::Dir => {}
+            Ok(Response::Walk { .. }) => return Err(ErrorCode::NotDirectory),
+            Err(ErrorCode::NotFound) => {
+                self.release = None;
+                return Err(ErrorCode::NotFound);
+            }
+            Err(error) => return Err(error),
             _ => return Err(ErrorCode::Io),
         }
         let open = Request::Open {
@@ -112,15 +119,20 @@ impl MountFs {
             Ok(())
         };
         for resolved in self.resolve_candidates(path) {
-            let source = Contributor {
+            let fid = Fid::fresh();
+            let mut source = Contributor {
                 resolved,
-                fid: Fid::fresh(),
+                fid,
+                release: Some(Request::Discard { fid }),
             };
             match source.read().await {
                 Ok(text) => {
                     for name in text.lines() {
                         push(name)?;
                     }
+                    // The private read-only scan completed. Keep the binding
+                    // for authorization checks and close with legacy Clunk.
+                    source.release = Some(Request::Clunk { fid });
                     sources.push(source);
                 }
                 Err(ErrorCode::NotFound) => continue,

@@ -23,7 +23,7 @@ impl ReadFid {
         (&self.shell, self.fid)
     }
 
-    pub(super) async fn open(&self, path: &str) -> Result<(), ErrorCode> {
+    pub(super) async fn open(&mut self, path: &str) -> Result<(), ErrorCode> {
         let (shell, fid) = self.target();
         match shell
             .fs
@@ -32,10 +32,16 @@ impl ReadFid {
                 newfid: fid,
                 names: split_path(path),
             })
-            .await?
+            .await
         {
-            Response::Walk { .. } => shell.open(fid, OpenMode::Read).await.map(|_| ()),
-            _ => Err(ErrorCode::Io),
+            Ok(Response::Walk { .. }) => shell.open(fid, OpenMode::Read).await.map(|_| ()),
+            Ok(_) => Err(ErrorCode::Io),
+            Err(error) => {
+                // A definite rejection allocated nothing. Cancellation or
+                // lost IO can still leave a bound fid on the other side.
+                self.active = error == ErrorCode::Io;
+                Err(error)
+            }
         }
     }
 

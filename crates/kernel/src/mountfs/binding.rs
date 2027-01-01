@@ -8,11 +8,16 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
 pub(super) struct PendingBinding {
     state: Arc<Mutex<State>>,
     outer_fid: Fid,
-    resolved: Resolved,
+    resolved: Option<Resolved>,
     fid: Option<Fid>,
 }
 
-async fn cleanup(state: Arc<Mutex<State>>, outer_fid: Fid, resolved: Resolved, fid: Fid) -> bool {
+async fn cleanup(
+    state: Arc<Mutex<State>>,
+    outer_fid: Fid,
+    resolved: Option<Resolved>,
+    fid: Fid,
+) -> bool {
     let mut state = state.lock().await;
     let owned = state
         .fids
@@ -22,7 +27,9 @@ async fn cleanup(state: Arc<Mutex<State>>, outer_fid: Fid, resolved: Resolved, f
         state.fids.remove(&outer_fid);
     }
     drop(state);
-    let _ = resolved.call(Request::Discard { fid }).await;
+    if let Some(resolved) = resolved {
+        let _ = resolved.call(Request::Discard { fid }).await;
+    }
     owned
 }
 
@@ -36,7 +43,7 @@ impl PendingBinding {
         Self {
             state,
             outer_fid,
-            resolved,
+            resolved: Some(resolved),
             fid: Some(fid),
         }
     }
@@ -50,24 +57,28 @@ impl PendingBinding {
         cancelled: &mut tokio::sync::oneshot::Receiver<()>,
     ) -> Option<Result<Response, ErrorCode>> {
         let newfid = self.fid?;
+        let resolved = self.resolved.as_ref()?;
         tokio::select! {
             biased;
             _ = cancelled => None,
-            result = self.resolved.call(Request::Walk {
+            result = resolved.call(Request::Walk {
                 fid: Fid::ROOT, newfid,
-                names: self.resolved.rel.clone(),
+                names: resolved.rel.clone(),
             }) => Some(result),
         }
     }
 
-    pub(super) async fn close_backing(&self) {
-        if let Some(fid) = self.fid {
-            let _ = tokio::time::timeout(
-                CLEANUP_TIMEOUT,
-                self.resolved.call(Request::Discard { fid }),
-            )
-            .await;
+    // A definite miss bound nothing. IO failures can arrive after a bind.
+    // Keep the outer reservation for union fallback but never send the same
+    // cleanup again when the last candidate has already been released.
+    pub(super) async fn rejected(&mut self, result: Result<Response, ErrorCode>) {
+        if !matches!(result, Err(ErrorCode::NotFound))
+            && let (Some(fid), Some(resolved)) = (self.fid, self.resolved.as_ref())
+        {
+            let _ = tokio::time::timeout(CLEANUP_TIMEOUT, resolved.call(Request::Discard { fid }))
+                .await;
         }
+        self.resolved = None;
     }
 
     pub(super) async fn close(&mut self) -> bool {

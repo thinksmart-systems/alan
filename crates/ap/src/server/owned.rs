@@ -31,8 +31,9 @@ impl OwnedFid {
         match transport.server.walk(Fid::ROOT, owner.fid, names).await {
             Ok(qid) => Ok((owner, qid)),
             Err(error) => {
-                // An acknowledged rejection did not allocate a handle.
-                owner.active = false;
+                // A lost IO reply may follow an actual bind. Other
+                // acknowledged rejections did not allocate a handle.
+                owner.active = error == ErrorCode::Io;
                 Err(error)
             }
         }

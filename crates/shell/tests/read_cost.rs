@@ -96,10 +96,12 @@ async fn completed_reads_keep_a_legacy_connection_usable() {
         releases
     });
     let (read, write) = tokio::io::split(client);
-    let shell = Shell::new(InProcessTransport::new(Arc::new(ImportedFileServer::new(
+    let imported = InProcessTransport::new(Arc::new(ImportedFileServer::new(
         BufReader::new(read),
         write,
-    ))));
+    )));
+    let shell = Shell::new(imported.clone());
+    assert!(shell.tail("/missing").await.is_err());
     assert_eq!(shell.stat("/payload").await.unwrap().length, 1);
     assert_eq!(shell.ls("/").await.unwrap(), ["payload"]);
     assert_eq!(shell.cat("/payload").await.unwrap(), [255]);
@@ -111,11 +113,28 @@ async fn completed_reads_keep_a_legacy_connection_usable() {
         [255]
     );
     drop(shell);
+
+    use alan_kernel::{Access, MountFs, Namespace};
+    let mut ns = Namespace::new();
+    let other = MemFs::with_read_only_file("other", vec![42]);
+    ns.mount(
+        "/union",
+        InProcessTransport::new(Arc::new(other)),
+        Access::ReadOnly,
+    );
+    ns.mount("/union", imported, Access::ReadOnly);
+    let mounted = Shell::new(InProcessTransport::new(Arc::new(MountFs::new(ns))));
+    assert_eq!(mounted.ls("/union").await.unwrap(), ["payload", "other"]);
+    // A miss at the first source allocates no fid. Do not send a
+    // new release operation to a legacy peer during union fallback.
+    assert_eq!(mounted.cat("/union/other").await.unwrap(), [42]);
+    assert_eq!(mounted.cat("/union/payload").await.unwrap(), [255]);
+    drop(mounted);
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(3), peer)
             .await
             .unwrap()
             .unwrap(),
-        4
+        7
     );
 }

@@ -507,7 +507,7 @@ impl FileServer for MountFs {
                 pending.transfer();
                 return Ok(qid);
             }
-            pending.close_backing().await;
+            pending.rejected(walked).await;
         }
 
         // No backing tree resolved this path. Fall through to the synthetic check:
