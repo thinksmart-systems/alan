@@ -344,20 +344,43 @@ pub(crate) async fn run_host_grant_action_with_store(
         }
         HostGrantAction::Revoke { id, json } => {
             let record = store.revoke_grant(&id)?;
-            if let Some(runtime_dir) = live_runtime_dir {
-                let paths =
-                    alan_os_host::HostEndpointPaths::resolve(Some(&PathBuf::from(runtime_dir)))?;
-                if let Err(error) = alan_os_host::HostCommandPlane::new(paths)
-                    .revoke_host_mount(&id)
-                    .await
-                {
-                    tracing::debug!(%error, grant_id = %id, "live host mount revoke skipped or unavailable");
+            let runtime = live_runtime_dir.as_deref().map(Path::new);
+            let live = revoke_live_grant(runtime, &record).await;
+            let status = live.as_ref().copied().unwrap_or("unconfirmed");
+            if json {
+                let mut receipt = serde_json::to_value(&record)?;
+                receipt["saved"] = "revoked".into();
+                receipt["live"] = status.into();
+                if let Err(error) = &live {
+                    receipt["live_error"] = format!("{error:#}").into();
                 }
+                println!("{}", serde_json::to_string_pretty(&receipt)?);
+            } else {
+                print_grant_record(&record, "revoked saved", false)?;
+                println!("Live Host grant: {status}");
             }
-            print_grant_record(&record, "revoked", json)?;
+            live.context("saved grant revoked, live revocation unconfirmed")?;
         }
     }
     Ok(())
+}
+
+async fn revoke_live_grant(
+    runtime: Option<&Path>,
+    record: &SavedProjectGrantRecord,
+) -> Result<&'static str> {
+    let paths = HostEndpointPaths::resolve(runtime)?;
+    if !paths.has_active_host_lock()? {
+        return Ok("offline");
+    }
+    let control = alan_os_host::HostCommandPlane::new(paths);
+    let revoked = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        control.revoke_saved_host_mount(&record.id, record.revision),
+    )
+    .await
+    .context("timed out waiting for Host acknowledgement")??;
+    Ok(if revoked { "revoked" } else { "inactive" })
 }
 
 fn format_grant_list(grants: &[SavedProjectGrantRecord], all: bool, json: bool) -> Result<String> {
@@ -515,7 +538,7 @@ mod tests {
                 id: "my-repo".into(),
                 json: false,
             },
-            None,
+            Some(store_dir.path().as_os_str().to_owned()),
         )
         .await
         .unwrap();

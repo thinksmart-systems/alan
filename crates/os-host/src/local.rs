@@ -98,6 +98,10 @@ enum LocalRequest {
     RevokeHostMount {
         grant_id: String,
     },
+    RevokeSavedHostMount {
+        grant_id: String,
+        revoked_revision: u64,
+    },
     ReloadConnections,
     RootTrustPosture,
     IssueRemotePairToken {
@@ -499,11 +503,15 @@ impl AlanOsHost {
                                 write_local_response(&mut write, completion(result)).await
                             }
                             LocalRequest::RevokeHostMount { grant_id } => {
-                                write_local_response(
-                                    &mut write,
-                                    completion(host_mount.revoke(&grant_id, "local-user")),
-                                )
-                                .await
+                                let result = host_mount.revoke_and_wait(&grant_id, "local-user").await;
+                                write_local_response(&mut write, completion(result)).await
+                            }
+                            LocalRequest::RevokeSavedHostMount { grant_id, revoked_revision } => {
+                                let response = match project_mount::revoke_saved(&host_mount, &grant_id, revoked_revision).await {
+                                    Ok(grant) => LocalResponse { grant, ..LocalResponse::empty(boot_id) },
+                                    Err(err) => completion(Err(err)),
+                                };
+                                write_local_response(&mut write, response).await
                             }
                             LocalRequest::ReloadConnections => {
                                 write_local_response(
@@ -872,25 +880,6 @@ impl HostCommandPlane {
         })
         .await?;
         Ok(())
-    }
-
-    async fn call(&self, request: LocalRequest) -> Result<LocalResponse> {
-        let status = self.paths.read_status()?;
-        ensure!(
-            status.readiness == HostReadiness::Ready,
-            "Alan OS Host is not ready"
-        );
-        let mut stream = UnixStream::connect(&self.paths.socket).await?;
-        write_local_request(&mut stream, &request).await?;
-        let response = read_local_response(&mut stream).await?;
-        ensure!(
-            response.boot_id == status.boot_id,
-            "Host command response belongs to another boot"
-        );
-        if let Some(error) = response.error.as_deref() {
-            anyhow::bail!("{error}");
-        }
-        Ok(response)
     }
 }
 

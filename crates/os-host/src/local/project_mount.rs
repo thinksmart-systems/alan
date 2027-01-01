@@ -102,6 +102,22 @@ impl HostCommandPlane {
         Ok(())
     }
 
+    /// Withdraw only a saved projection predating this revocation. Returns
+    /// false when the Host confirms no matching active revision.
+    pub async fn revoke_saved_host_mount(
+        &self,
+        grant_id: &str,
+        revoked_revision: u64,
+    ) -> Result<bool> {
+        let response = self
+            .call(LocalRequest::RevokeSavedHostMount {
+                grant_id: grant_id.to_string(),
+                revoked_revision,
+            })
+            .await?;
+        Ok(response.grant.is_some())
+    }
+
     pub async fn revoke_host_mount(&self, grant_id: impl Into<String>) -> Result<()> {
         self.call(LocalRequest::RevokeHostMount {
             grant_id: grant_id.into(),
@@ -109,6 +125,30 @@ impl HostCommandPlane {
         .await?;
         Ok(())
     }
+}
+
+pub(super) async fn revoke_saved(
+    service: &alan_service_manager::HostMountService,
+    id: &str,
+    revoked_revision: u64,
+) -> Result<Option<HostMountGrantRecord>> {
+    let Some(record) = service.grant_record(id) else {
+        return Ok(None);
+    };
+    // Direct grants retain their id and provenance through revocation. Never
+    // target a different kind of grant or a newer authorization on a retry.
+    let revision = record
+        .provenance
+        .strip_prefix("saved-grant-rev-")
+        .and_then(|n| n.parse::<u64>().ok());
+    if revision.is_none_or(|n| n >= revoked_revision) {
+        return Ok(None);
+    }
+    service.revoke_and_wait(id, "local-user").await?;
+    Ok(record.active.then_some(HostMountGrantRecord {
+        active: false,
+        ..record
+    }))
 }
 
 /// A correlated rejection of this request; it does not revoke a prior mismatched operation.

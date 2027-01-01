@@ -2,7 +2,7 @@ use super::*;
 use alan_service_manager::HostMountAccess;
 
 #[tokio::test]
-async fn paused_native_command_cannot_reuse_revoked_cwd_authority() {
+async fn revocation_stops_running_command_and_rejects_queued_cwd_authority() {
     let runtime = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     let other = tempfile::tempdir().unwrap();
@@ -259,20 +259,12 @@ async fn paused_native_command_cannot_reuse_revoked_cwd_authority() {
         }
     })
     .await
-    .expect("native action must start before interruption");
+    .expect("native action must start before revocation");
     let queued = submit_command(&shell, "printf forbidden >> queued-effect").await;
     wait_pending_input(&shell, &queued, false).await;
     control.revoke_host_mount(mounted.grant.id).await.unwrap();
-    shell
-        .write("/agent/root/machine/ctl", b"interrupt")
-        .await
-        .unwrap();
+    // The admission closes and the running command exits without an interrupt.
     assert_ne!(command_result(&shell, &running).await["exit_code"], 0);
-    wait_pending_input(&shell, &queued, true).await;
-    shell
-        .write("/agent/root/machine/ctl", b"queue-v1 continue")
-        .await
-        .unwrap();
     let rejected = command_result(&shell, &queued).await;
     assert_ne!(rejected["exit_code"], 0, "{rejected}");
     let process = rejected["process"].as_str().unwrap();
