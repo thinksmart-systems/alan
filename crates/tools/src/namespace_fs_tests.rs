@@ -185,7 +185,7 @@ async fn directory_entry_truncation_propagates_through_helpers_and_tools() {
     assert!(list_truncated);
 
     let (walk_files, walk_truncated) = small_ns
-        .walk_files_with_dir_limit("/", false, false, &[], 4, 100, 4)
+        .walk_files_with_dir_limit("/", false, false, &[], 4, 100, 4, &|_| true)
         .await
         .unwrap();
     assert_eq!(walk_files.len(), 4);
@@ -531,4 +531,45 @@ async fn grep_namespace_filtered_tail_after_limit_is_truncated() {
     assert_eq!(fs.file_stats.load(Ordering::SeqCst), 2);
     assert_eq!(fs.file_opens.load(Ordering::SeqCst), 1);
     assert_eq!(fs.file_reads.load(Ordering::SeqCst), 1);
+}
+
+#[path = "namespace_fs_tests/search_cost.rs"]
+mod search_cost;
+
+#[tokio::test]
+async fn path_filters_avoid_metadata_reads_without_losing_observations() {
+    let fs = Arc::new(CountingTreeFs::new(100));
+    let ctx = ToolContext::from_binding(
+        ToolExecutionBinding::awaiting_host_projection(PathBuf::from("/"), PathBuf::new()),
+        Arc::new(Config::default()),
+    )
+    .with_namespace(8, InProcessTransport::new(fs.clone()))
+    .with_observations(Arc::new(Mutex::new(Default::default())));
+    let result = GrepTool::new()
+        .execute(
+            json!({
+                "path":"/","pattern":"needle","glob":"f00098","respect_gitignore":false
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["matches"][0]["path"], "/f00098");
+    assert_eq!(result["truncated"], false);
+    assert_eq!(ctx.observed_read_paths().len(), 101);
+    assert_eq!(fs.file_stats.load(Ordering::SeqCst), 1);
+    assert_eq!(fs.file_opens.load(Ordering::SeqCst), 1);
+    let result = GlobTool::new()
+        .execute(
+            json!({
+                "path":"/","pattern":"f00098","respect_gitignore":false
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["matches"], json!(["/f00098"]));
+    assert_eq!(fs.file_stats.load(Ordering::SeqCst), 2);
+    assert_eq!(fs.file_opens.load(Ordering::SeqCst), 1);
+    assert_eq!(fs.fids.lock().unwrap().len(), 1);
 }

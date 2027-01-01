@@ -362,8 +362,7 @@ impl Sandbox {
         resolved.starts_with(&canonical_root) || normalized_resolved.starts_with(&normalized_root)
     }
 
-    /// Read a file within the host_mount
-    pub async fn read(&self, path: &Path) -> Result<Vec<u8>> {
+    fn check_read_path(&self, path: &Path) -> Result<()> {
         if !self.is_readable(path) {
             return Err(anyhow!(
                 "Path outside host_mount roots: {} (allowed roots: {})",
@@ -372,8 +371,24 @@ impl Sandbox {
             ));
         }
         self.ensure_path_not_read_denied(path, "read")?;
-        self.ensure_path_not_layer2_secret(path, "read")?;
+        self.ensure_path_not_layer2_secret(path, "read")
+    }
 
+    /// Read an authorized file incrementally without exposing an OS handle.
+    pub async fn read_buffered(
+        &self,
+        path: &Path,
+    ) -> Result<impl tokio::io::AsyncBufRead + Unpin + use<>> {
+        self.check_read_path(path)?;
+        let file = tokio::fs::File::open(path)
+            .await
+            .map_err(|e| anyhow!("Failed to read file: {}", e))?;
+        Ok(tokio::io::BufReader::with_capacity(64 * 1024, file))
+    }
+
+    /// Read a file within the host_mount
+    pub async fn read(&self, path: &Path) -> Result<Vec<u8>> {
+        self.check_read_path(path)?;
         tokio::fs::read(path)
             .await
             .map_err(|e| anyhow!("Failed to read file: {}", e))
@@ -719,19 +734,28 @@ impl Sandbox {
         Ok(())
     }
 
-    /// List directory contents
-    pub async fn list_dir(&self, path: &Path) -> Result<Vec<tokio::fs::DirEntry>> {
+    /// Yield authorised entries in filename order. Keep the unchecked names
+    /// private and resolve each candidate against live policy before yielding it.
+    /// A bounded search can stop without checking every remaining path.
+    pub async fn sorted_entries<'a>(
+        &'a self,
+        path: &Path,
+    ) -> Result<impl Iterator<Item = tokio::fs::DirEntry> + use<'a>> {
         let mut dir = self.open_directory(path).await?;
         let mut entries = Vec::new();
         while let Some(entry) = dir.next_entry().await? {
-            if self
-                .ensure_path_not_read_denied(&entry.path(), "list directory")
-                .is_ok()
-            {
-                entries.push(entry);
-            }
+            entries.push(entry);
         }
-        Ok(entries)
+        entries.sort_by_cached_key(tokio::fs::DirEntry::file_name);
+        Ok(entries.into_iter().filter(|entry| {
+            self.ensure_path_not_read_denied(&entry.path(), "list directory")
+                .is_ok()
+        }))
+    }
+
+    /// List all readable entries in filename order.
+    pub async fn list_dir(&self, path: &Path) -> Result<Vec<tokio::fs::DirEntry>> {
+        Ok(self.sorted_entries(path).await?.collect())
     }
 
     fn canonicalize(&self, path: &Path) -> Result<PathBuf> {

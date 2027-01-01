@@ -15,8 +15,7 @@ use serde_json::{Value, json};
 use crate::exploration_gitignore::{compile_glob_regex, normalize_slashes};
 use crate::exploration_tools::is_binary_file;
 use crate::namespace_fs::{
-    MAX_NAMESPACE_WALK_DEPTH, MAX_NAMESPACE_WALK_ENTRIES, NamespaceReadBudgetExceeded,
-    NamespaceReadSliceError, file_kind_label, resolve_namespace_path,
+    NamespaceReadBudgetExceeded, NamespaceReadSliceError, file_kind_label, resolve_namespace_path,
 };
 
 use super::broker::BrokerShared;
@@ -268,27 +267,15 @@ async fn handle_glob(
 
     let mut found = Vec::new();
     if stat.qid.kind == FileKind::Dir {
+        let base = Path::new(&base_path);
         let (files, _truncated) = shared
             .ns
-            .walk_files(
-                &base_path,
-                include_hidden,
-                true,
-                &[],
-                MAX_NAMESPACE_WALK_DEPTH,
-                MAX_NAMESPACE_WALK_ENTRIES,
-            )
+            .walk_files(&base_path, include_hidden, true, &[], &|path| {
+                glob_re.is_match(&normalize_slashes(path.strip_prefix(base).unwrap_or(path)))
+            })
             .await
             .map_err(walk_error_to_protocol)?;
-        let base = Path::new(&base_path);
-        for file in files {
-            let rel = Path::new(&file.path)
-                .strip_prefix(base)
-                .unwrap_or(Path::new(&file.path));
-            if glob_re.is_match(&normalize_slashes(rel)) {
-                found.push(file.path);
-            }
-        }
+        found.extend(files.into_iter().map(|file| file.path));
     }
 
     found.sort();
@@ -363,14 +350,10 @@ async fn handle_grep(
         FileKind::Dir => {
             let (files, _truncated) = shared
                 .ns
-                .walk_files(
-                    &root,
-                    false,
-                    true,
-                    &["/agent"],
-                    MAX_NAMESPACE_WALK_DEPTH,
-                    MAX_NAMESPACE_WALK_ENTRIES,
-                )
+                .walk_files(&root, false, true, &["/agent"], &|path| {
+                    !is_binary_file(path)
+                        && grep_file_matches_glob(root_path, path, glob_filter.as_ref())
+                })
                 .await
                 .map_err(walk_error_to_protocol)?;
 
@@ -378,11 +361,7 @@ async fn handle_grep(
                 if matches.len() >= max_matches {
                     break;
                 }
-                let file_path = Path::new(&file.path);
-                if is_binary_file(file_path)
-                    || file.size > shared.limits.max_per_file_bytes as u64
-                    || !grep_file_matches_glob(root_path, file_path, glob_filter.as_ref())
-                {
+                if file.size > shared.limits.max_per_file_bytes as u64 {
                     continue;
                 }
                 grep_single_file(shared, &file.path, &regex, max_matches, &mut matches).await?;

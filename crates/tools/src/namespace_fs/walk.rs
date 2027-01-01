@@ -10,8 +10,9 @@ use anyhow::{Result, anyhow};
 use crate::exploration_gitignore::GitignoreMatcher;
 
 use super::{
-    MAX_GITIGNORE_BYTES, MAX_NAMESPACE_DIR_ENTRIES, NamespaceFs, NamespaceWalkFile, join_child,
-    join_components, split_path,
+    MAX_GITIGNORE_BYTES, MAX_NAMESPACE_DIR_ENTRIES, MAX_NAMESPACE_WALK_DEPTH,
+    MAX_NAMESPACE_WALK_ENTRIES, NamespaceFs, NamespaceWalkFile, join_child, join_components,
+    split_path,
 };
 #[cfg(feature = "codemode")]
 use super::{NamespaceReadBudgetExceeded, NamespaceReadSliceError};
@@ -41,14 +42,24 @@ impl NamespaceWalkEntry {
 
 /// Visitor invoked for each regular file during a streaming namespace walk.
 pub(crate) trait NamespaceWalkVisitor: Send {
+    /// Called only for a regular file, before requesting metadata.
+    fn accepts(&self, path: &Path) -> bool;
+
     fn visit<'a>(&'a mut self, entry: &'a mut NamespaceWalkEntry) -> WalkFuture<'a>;
 }
 
-struct CollectWalkFiles {
+type FileFilter<'a> = &'a (dyn Fn(&Path) -> bool + Send + Sync);
+
+struct CollectWalkFiles<'a> {
+    accepts: FileFilter<'a>,
     files: Vec<NamespaceWalkFile>,
 }
 
-impl NamespaceWalkVisitor for CollectWalkFiles {
+impl NamespaceWalkVisitor for CollectWalkFiles<'_> {
+    fn accepts(&self, path: &Path) -> bool {
+        (self.accepts)(path)
+    }
+
     fn visit<'a>(&'a mut self, entry: &'a mut NamespaceWalkEntry) -> WalkFuture<'a> {
         Box::pin(async move {
             self.files.push(NamespaceWalkFile {
@@ -70,17 +81,17 @@ impl NamespaceFs {
         include_hidden: bool,
         respect_gitignore: bool,
         skip_prefixes: &[&str],
-        max_depth: usize,
-        max_entries: usize,
+        accepts: FileFilter<'_>,
     ) -> Result<(Vec<NamespaceWalkFile>, bool)> {
         self.walk_files_with_dir_limit(
             root,
             include_hidden,
             respect_gitignore,
             skip_prefixes,
-            max_depth,
-            max_entries,
+            MAX_NAMESPACE_WALK_DEPTH,
+            MAX_NAMESPACE_WALK_ENTRIES,
             MAX_NAMESPACE_DIR_ENTRIES,
+            accepts,
         )
         .await
     }
@@ -98,8 +109,12 @@ impl NamespaceFs {
         max_depth: usize,
         max_entries: usize,
         max_dir_entries: usize,
+        accepts: FileFilter<'_>,
     ) -> Result<(Vec<NamespaceWalkFile>, bool)> {
-        let mut collector = CollectWalkFiles { files: Vec::new() };
+        let mut collector = CollectWalkFiles {
+            accepts,
+            files: Vec::new(),
+        };
         let truncated = self
             .walk_files_visit_with_dir_limit(
                 root,
@@ -213,7 +228,7 @@ impl NamespaceFs {
                 }
                 visited += 1;
 
-                let (fid, _) = match self.walk_to(&child_path).await {
+                let (fid, qid) = match self.walk_to(&child_path).await {
                     Ok(res) => res,
                     Err(ErrorCode::NotFound | ErrorCode::NoAccess | ErrorCode::Unsupported) => {
                         continue;
@@ -221,6 +236,13 @@ impl NamespaceFs {
                     Err(_) if dir_path != root => continue,
                     Err(err) => return Err(anyhow!("Failed to stat '{child_path}': {err}")),
                 };
+                // A directory named like a rejected file still needs traversal.
+                // Walking a skipped file is an observation and consumes budget.
+                if qid.kind == FileKind::File && !visitor.accepts(Path::new(&child_path)) {
+                    self.observe_read(&child_path);
+                    self.clunk_quietly(fid).await;
+                    continue;
+                }
                 let stat = match self.stat_fid(fid).await {
                     Ok(stat) => stat,
                     Err(err) => {

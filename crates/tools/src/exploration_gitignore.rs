@@ -17,7 +17,7 @@ struct GitignoreRule {
 #[derive(Debug, Clone)]
 struct GitignoreScope {
     base: PathBuf,
-    rules: Vec<GitignoreRule>,
+    rules: std::sync::Arc<[GitignoreRule]>,
 }
 
 /// Scoped stack of `.gitignore` rules accumulated from repo ancestors down to
@@ -44,7 +44,7 @@ impl GitignoreMatcher {
         if !rules.is_empty() {
             self.scopes.push(GitignoreScope {
                 base: base.into(),
-                rules,
+                rules: rules.into(),
             });
         }
     }
@@ -60,7 +60,7 @@ impl GitignoreMatcher {
         let mut next = self.clone();
         next.scopes.push(GitignoreScope {
             base: dir.to_path_buf(),
-            rules,
+            rules: rules.into(),
         });
         next
     }
@@ -142,7 +142,7 @@ impl GitignoreMatcher {
                 continue;
             };
             let rel_slash = normalize_slashes(rel);
-            for rule in &scope.rules {
+            for rule in scope.rules.iter() {
                 if rule.dir_only && !is_dir {
                     continue;
                 }
