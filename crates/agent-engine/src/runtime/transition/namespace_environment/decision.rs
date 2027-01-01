@@ -336,6 +336,7 @@ impl NamespaceDecision {
     ) -> Result<(DecisionResponse, DecisionProvenance)> {
         self.operation_cleanup.check_admission()?;
         let mut terminal_observed = false;
+        let mut staged = None;
         let work = async {
             let remaining = self
                 .expires
@@ -358,10 +359,10 @@ impl NamespaceDecision {
                 .client
                 .open_path_guarded(&self.path("data"), OpenMode::Write)
                 .await?;
-            owner.write_all(&bytes).await?;
+            staged.insert(owner).write_all(&bytes).await?;
             ensure!(!cancel.is_cancelled(), Cancelled);
             ensure!(Instant::now() < self.expires, TimedOut);
-            owner.close().await?;
+            staged.take().ok_or(Unavailable)?.close().await?;
             self.read_result(&mut terminal_observed).await
         };
         let result = tokio::select! {
@@ -375,7 +376,12 @@ impl NamespaceDecision {
                 self.armed = false;
                 return Err(error);
             }
+            // A control-plane abort and a data-fid discard have separate
+            // effects. Attempt both, including when abort was unconfirmed.
             let aborted = abort(&self.client, &self.path("ctl")).await;
+            if let Some(owner) = staged {
+                let _ = tokio::time::timeout(Duration::from_secs(1), owner.discard()).await;
+            }
             self.armed = false;
             if aborted.is_err() {
                 return Err(error.context(NamespaceDecisionUncertainty::Abort));
