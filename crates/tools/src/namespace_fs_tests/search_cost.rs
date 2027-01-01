@@ -42,6 +42,11 @@ impl FileServer for Meter {
         self.request();
         self.fs.clunk(fid).await
     }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.request();
+        self.fs.discard(fid).await
+    }
     async fn write(&self, _: Fid, _: u64, _: &[u8]) -> Result<u32, ErrorCode> {
         Err(ErrorCode::NoAccess)
     }

@@ -139,7 +139,7 @@ pub(super) fn snapshot(pid: &str, revision: u64, ids: &[&str]) -> UiSkillSnapsho
 }
 
 #[tokio::test]
-async fn skill_consumer_unreadable_clears_and_teardown_clunks() {
+async fn skill_consumer_unreadable_clears_and_teardown_releases_descriptors() {
     let (shell, root, namespace, pid) = stdio_tests::live_root_agent().await;
     let fault = std::sync::Arc::new(stdio_tests::FaultingFileServer::new(root));
     namespace.replace_mount(

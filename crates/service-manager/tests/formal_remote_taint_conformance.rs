@@ -152,6 +152,10 @@ impl FileServer for CountingProbeFs {
     }
 
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.discard(fid).await
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
         self.live_fids.lock().expect("live_fids lock").remove(&fid);
         Ok(())
     }

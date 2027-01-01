@@ -388,6 +388,10 @@ impl FileServer for ScriptedReadFs {
         self.clunk_count.fetch_add(1, AtomicOrdering::SeqCst);
         Ok(())
     }
+
+    async fn discard(&self, _fid: Fid) -> std::result::Result<(), ErrorCode> {
+        Ok(())
+    }
 }
 
 mod agent_files;

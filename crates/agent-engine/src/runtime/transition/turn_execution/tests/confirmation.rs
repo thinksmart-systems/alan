@@ -139,6 +139,11 @@ impl alan_ap::FileServer for CancellationEvidenceFs {
         self.status_fids.lock().await.remove(&fid);
         self.inner.clunk(fid).await
     }
+
+    async fn discard(&self, fid: alan_ap::Fid) -> Result<(), alan_ap::ErrorCode> {
+        self.status_fids.lock().await.remove(&fid);
+        self.inner.discard(fid).await
+    }
 }
 
 #[tokio::test]

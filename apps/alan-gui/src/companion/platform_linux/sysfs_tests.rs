@@ -345,6 +345,20 @@ impl FileServer for MockSysServer {
             Ok(())
         })
     }
+
+    fn discard<'life0, 'async_trait>(
+        &'life0 self,
+        fid: Fid,
+    ) -> BoxFuture<'async_trait, Result<(), ErrorCode>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            self.fids.lock().await.remove(&fid);
+            Ok(())
+        })
+    }
 }
 
 fn spawn_mock_sysfs_dir(

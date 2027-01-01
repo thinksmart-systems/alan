@@ -386,4 +386,8 @@ impl alan_ap::FileServer for ReceiptFault {
     async fn clunk(&self, fid: alan_ap::Fid) -> Result<(), alan_ap::ErrorCode> {
         self.inner.clunk(fid).await
     }
+
+    async fn discard(&self, fid: alan_ap::Fid) -> Result<(), alan_ap::ErrorCode> {
+        self.inner.discard(fid).await
+    }
 }

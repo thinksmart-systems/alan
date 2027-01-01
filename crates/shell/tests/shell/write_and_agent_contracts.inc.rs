@@ -64,11 +64,11 @@ impl FileServer for ChunkFs {
     async fn remove(&self, _: Fid) -> Result<(), ErrorCode> {
         Err(ErrorCode::Unsupported)
     }
-    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
-        self.clunk(fid).await
+    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.discard(fid).await
     }
 
-    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
         self.state.lock().await.fids.remove(&fid);
         Ok(())
     }

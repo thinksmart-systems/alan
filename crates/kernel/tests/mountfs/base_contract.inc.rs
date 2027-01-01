@@ -237,6 +237,10 @@ impl FileServer for CreateFs {
     }
 
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.discard(fid).await
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
         if fid != Fid::ROOT {
             self.fids.lock().await.remove(&fid);
         }
@@ -318,6 +322,10 @@ impl FileServer for StaticFileFs {
     }
 
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.discard(fid).await
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
         self.fids.lock().await.remove(&fid);
         Ok(())
     }

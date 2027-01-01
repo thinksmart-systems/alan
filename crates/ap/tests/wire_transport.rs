@@ -224,6 +224,10 @@ impl FileServer for OneFile {
     async fn clunk(&self, _fid: Fid) -> Result<(), ErrorCode> {
         Ok(())
     }
+
+    async fn discard(&self, _fid: Fid) -> Result<(), ErrorCode> {
+        Ok(())
+    }
 }
 
 #[tokio::test]
@@ -346,6 +350,10 @@ impl FileServer for StreamFile {
     }
 
     async fn clunk(&self, _fid: Fid) -> Result<(), ErrorCode> {
+        Ok(())
+    }
+
+    async fn discard(&self, _fid: Fid) -> Result<(), ErrorCode> {
         Ok(())
     }
 }
@@ -581,6 +589,10 @@ impl FileServer for RecordingWriteFile {
     async fn clunk(&self, _fid: Fid) -> Result<(), ErrorCode> {
         Ok(())
     }
+
+    async fn discard(&self, _fid: Fid) -> Result<(), ErrorCode> {
+        Ok(())
+    }
 }
 
 struct FailSecondWriteFile {
@@ -630,6 +642,10 @@ impl FileServer for FailSecondWriteFile {
     }
 
     async fn clunk(&self, _fid: Fid) -> Result<(), ErrorCode> {
+        Ok(())
+    }
+
+    async fn discard(&self, _fid: Fid) -> Result<(), ErrorCode> {
         Ok(())
     }
 }
@@ -761,6 +777,10 @@ impl FileServer for LargeReadFile {
     }
 
     async fn clunk(&self, _fid: Fid) -> Result<(), ErrorCode> {
+        Ok(())
+    }
+
+    async fn discard(&self, _fid: Fid) -> Result<(), ErrorCode> {
         Ok(())
     }
 }

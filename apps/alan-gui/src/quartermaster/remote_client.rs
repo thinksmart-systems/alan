@@ -703,6 +703,8 @@ mod optional_read_tests {
     use super::super::types::{BindingMode, MountAccess};
     use super::read_lock_doc;
 
+    type Reply<'a, T> = Pin<Box<dyn Future<Output = Result<T, ErrorCode>> + Send + 'a>>;
+
     struct FaultingReadFs {
         inner: Arc<MemFs>,
         fail_paths: Vec<Vec<String>>,
@@ -725,7 +727,7 @@ mod optional_read_tests {
             fid: Fid,
             newfid: Fid,
             names: &'life1 [String],
-        ) -> Pin<Box<dyn Future<Output = Result<Qid, ErrorCode>> + Send + 'async_trait>>
+        ) -> Reply<'async_trait, Qid>
         where
             'life0: 'async_trait,
             'life1: 'async_trait,
@@ -751,7 +753,7 @@ mod optional_read_tests {
             &'life0 self,
             fid: Fid,
             mode: OpenMode,
-        ) -> Pin<Box<dyn Future<Output = Result<Qid, ErrorCode>> + Send + 'async_trait>>
+        ) -> Reply<'async_trait, Qid>
         where
             'life0: 'async_trait,
             Self: 'async_trait,
@@ -764,7 +766,7 @@ mod optional_read_tests {
             fid: Fid,
             offset: Offset,
             count: u32,
-        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, ErrorCode>> + Send + 'async_trait>>
+        ) -> Reply<'async_trait, Vec<u8>>
         where
             'life0: 'async_trait,
             Self: 'async_trait,
@@ -787,7 +789,7 @@ mod optional_read_tests {
             fid: Fid,
             offset: Offset,
             data: &'life1 [u8],
-        ) -> Pin<Box<dyn Future<Output = Result<u32, ErrorCode>> + Send + 'async_trait>>
+        ) -> Reply<'async_trait, u32>
         where
             'life0: 'async_trait,
             'life1: 'async_trait,
@@ -796,10 +798,7 @@ mod optional_read_tests {
             Box::pin(async move { self.inner.write(fid, offset, data).await })
         }
 
-        fn stat<'life0, 'async_trait>(
-            &'life0 self,
-            fid: Fid,
-        ) -> Pin<Box<dyn Future<Output = Result<Stat, ErrorCode>> + Send + 'async_trait>>
+        fn stat<'life0, 'async_trait>(&'life0 self, fid: Fid) -> Reply<'async_trait, Stat>
         where
             'life0: 'async_trait,
             Self: 'async_trait,
@@ -813,7 +812,7 @@ mod optional_read_tests {
             newfid: Fid,
             name: &'life1 str,
             kind: FileKind,
-        ) -> Pin<Box<dyn Future<Output = Result<Qid, ErrorCode>> + Send + 'async_trait>>
+        ) -> Reply<'async_trait, Qid>
         where
             'life0: 'async_trait,
             'life1: 'async_trait,
@@ -822,10 +821,7 @@ mod optional_read_tests {
             Box::pin(async move { self.inner.create(fid, newfid, name, kind).await })
         }
 
-        fn remove<'life0, 'async_trait>(
-            &'life0 self,
-            fid: Fid,
-        ) -> Pin<Box<dyn Future<Output = Result<(), ErrorCode>> + Send + 'async_trait>>
+        fn remove<'life0, 'async_trait>(&'life0 self, fid: Fid) -> Reply<'async_trait, ()>
         where
             'life0: 'async_trait,
             Self: 'async_trait,
@@ -833,10 +829,7 @@ mod optional_read_tests {
             Box::pin(async move { self.inner.remove(fid).await })
         }
 
-        fn clunk<'life0, 'async_trait>(
-            &'life0 self,
-            fid: Fid,
-        ) -> Pin<Box<dyn Future<Output = Result<(), ErrorCode>> + Send + 'async_trait>>
+        fn clunk<'life0, 'async_trait>(&'life0 self, fid: Fid) -> Reply<'async_trait, ()>
         where
             'life0: 'async_trait,
             Self: 'async_trait,
@@ -847,6 +840,20 @@ mod optional_read_tests {
                     .unwrap_or_else(|p| p.into_inner())
                     .remove(&fid);
                 self.inner.clunk(fid).await
+            })
+        }
+
+        fn discard<'life0, 'async_trait>(&'life0 self, fid: Fid) -> Reply<'async_trait, ()>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                self.fault_fids
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&fid);
+                self.inner.discard(fid).await
             })
         }
     }

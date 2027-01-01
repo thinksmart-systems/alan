@@ -3,8 +3,8 @@ struct BoundWalkFs {
     first: tokio::sync::Mutex<Option<bool>>,
     reached: Notify,
     race_clunk: bool,
-    clunk_calls: AtomicUsize,
-    second_clunk: Notify,
+    discard_calls: AtomicUsize,
+    second_discard: Notify,
 }
 
 #[async_trait::async_trait]
@@ -34,14 +34,14 @@ impl FileServer for BoundWalkFs {
         self.inner.fids.lock().await.remove(&fid).map(|_| ()).ok_or(ErrorCode::NotFound)
     }
     async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
-        let first = self.clunk_calls.fetch_add(1, Ordering::SeqCst) == 0;
+        let first = self.discard_calls.fetch_add(1, Ordering::SeqCst) == 0;
         if self.race_clunk && first {
             // Force pending-Walk cleanup to beat the explicit client clunk.
-            self.second_clunk.notified().await;
+            self.second_discard.notified().await;
         }
         let removed = self.inner.fids.lock().await.remove(&fid).is_some();
         if self.race_clunk && !first {
-            self.second_clunk.notify_one();
+            self.second_discard.notify_one();
         }
         if removed {
             Ok(())
@@ -72,8 +72,8 @@ async fn backing_walk_bound_before_response_is_cleaned_on_cancel_or_failure() {
             first: tokio::sync::Mutex::new(Some(held)),
             reached: Notify::new(),
             race_clunk: false,
-            clunk_calls: AtomicUsize::new(0),
-            second_clunk: Notify::new(),
+            discard_calls: AtomicUsize::new(0),
+            second_discard: Notify::new(),
         });
         let mut namespace = Namespace::new();
         namespace.mount(
@@ -109,6 +109,7 @@ async fn backing_walk_bound_before_response_is_cleaned_on_cancel_or_failure() {
         })
         .await
         .expect("unpublished backing fid released");
+        assert!(backing.discard_calls.load(Ordering::SeqCst) > 0);
         // A subsequent successful walk transfers ownership rather than clunking
         // its backing fid early, and ordinary outer clunk still releases it.
         fs.walk(Fid::ROOT, Fid::new(100), &["data".into(), "value".into()])
@@ -135,8 +136,8 @@ async fn imported_client_clunk_cancels_pending_walk_without_resurrection() {
             first: tokio::sync::Mutex::new(Some(true)),
             reached: Notify::new(),
             race_clunk: true,
-            clunk_calls: AtomicUsize::new(0),
-            second_clunk: Notify::new(),
+            discard_calls: AtomicUsize::new(0),
+            second_discard: Notify::new(),
         });
         let mut namespace = Namespace::new();
         let names = if synthetic_fallback {
@@ -228,8 +229,8 @@ async fn completed_walk_clunk_still_propagates_backing_not_found() {
         first: tokio::sync::Mutex::new(None),
         reached: Notify::new(),
         race_clunk: false,
-        clunk_calls: AtomicUsize::new(0),
-        second_clunk: Notify::new(),
+        discard_calls: AtomicUsize::new(0),
+        second_discard: Notify::new(),
     });
     let mut namespace = Namespace::new();
     namespace.mount(

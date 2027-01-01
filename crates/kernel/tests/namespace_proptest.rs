@@ -77,6 +77,10 @@ impl FileServer for TaggedServer {
     async fn clunk(&self, _fid: Fid) -> Result<(), ErrorCode> {
         Ok(())
     }
+
+    async fn discard(&self, _fid: Fid) -> Result<(), ErrorCode> {
+        Ok(())
+    }
 }
 
 fn tagged_transport(id: u64) -> InProcessTransport {

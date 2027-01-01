@@ -837,6 +837,23 @@ async fn control_interrupt_is_not_blocked_by_in_flight_quartermaster_op_and_disc
                 self.inner.clunk(fid).await
             })
         }
+
+        fn discard<'life0, 'async_trait>(
+            &'life0 self,
+            fid: Fid,
+        ) -> Pin<Box<dyn Future<Output = Result<(), ErrorCode>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                self.ctl_fids
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&fid);
+                self.inner.discard(fid).await
+            })
+        }
     }
 
     let inner = Arc::new(MemFs::writable());

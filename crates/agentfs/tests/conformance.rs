@@ -245,6 +245,10 @@ impl FileServer for MissingCheckpointAgentFs {
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
         self.inner.clunk(fid).await
     }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.inner.discard(fid).await
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -347,6 +351,10 @@ impl FileServer for HangingContainerEventFs {
     }
 
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.discard(fid).await
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
         self.fids
             .lock()
             .expect("fid map lock should not be poisoned")
@@ -454,6 +462,10 @@ impl FileServer for IncompleteGenericProcessFs {
     }
 
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.discard(fid).await
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
         self.fids
             .lock()
             .expect("fid map lock should not be poisoned")

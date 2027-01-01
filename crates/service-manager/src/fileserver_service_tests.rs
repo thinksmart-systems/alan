@@ -65,6 +65,10 @@ impl FileServer for MockTarget {
     async fn clunk(&self, _: Fid) -> Result<(), ErrorCode> {
         Ok(())
     }
+
+    async fn discard(&self, _: Fid) -> Result<(), ErrorCode> {
+        Ok(())
+    }
 }
 
 #[test]

@@ -66,6 +66,16 @@ impl FileServer for CountTapeOpens {
         }
         Ok(())
     }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        {
+            let mut writer = self.writer_fid.lock().unwrap();
+            if *writer == Some(fid) {
+                *writer = None;
+            }
+        }
+        self.inner.discard(fid).await
+    }
 }
 
 #[tokio::test]

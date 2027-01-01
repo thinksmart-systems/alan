@@ -777,7 +777,7 @@ fn non_empty_path(path: &str) -> Result<String, String> {
 /// multi-append stream (an agent's `io/output` emitting several records) is fully
 /// followed — a single read would see only the first append.
 /// Explicit close reports errors. Cancellation inside Tokio also schedules
-/// a bounded best-effort clunk, including when a parked observer is aborted.
+/// a bounded best-effort discard, including when a parked observer is aborted.
 pub struct Tail {
     owner: bounded_read::ReadFid,
     offset: Offset,

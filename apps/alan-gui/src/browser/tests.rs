@@ -278,6 +278,20 @@ impl FileServer for MockBrowserApFs {
             Ok(())
         })
     }
+
+    fn discard<'life0, 'async_trait>(
+        &'life0 self,
+        fid: Fid,
+    ) -> BoxFut<'async_trait, Result<(), ErrorCode>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            self.inner.lock().unwrap().fids.remove(&fid);
+            Ok(())
+        })
+    }
 }
 
 fn takeover_status(primary_bridge_active: bool) -> BrowserStatusDto {

@@ -319,4 +319,10 @@ impl FileServer for FaultingFileServer {
         self.paths.lock().unwrap().remove(&fid);
         result
     }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        let result = self.inner.discard(fid).await;
+        self.paths.lock().unwrap().remove(&fid);
+        result
+    }
 }

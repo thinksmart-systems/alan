@@ -125,9 +125,7 @@ pub trait FileServer: Send + Sync {
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode>;
 
     /// Release an abandoned fid. Never substitute a committing clunk.
-    async fn discard(&self, _fid: Fid) -> Result<(), ErrorCode> {
-        Err(ErrorCode::Unsupported)
-    }
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode>;
 }
 
 /// Receiver for process-output append notifications.

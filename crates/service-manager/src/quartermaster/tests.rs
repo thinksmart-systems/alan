@@ -79,6 +79,10 @@ impl FileServer for UnderreportedInfiniteFile {
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
         self.inner.clunk(fid).await
     }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.inner.discard(fid).await
+    }
 }
 
 fn invocation(namespace: Namespace, args: &[&str]) -> ProcessInvocation {

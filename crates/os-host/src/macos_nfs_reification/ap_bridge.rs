@@ -226,7 +226,7 @@ impl ApSnapshotReader {
             read(fid, stat).await
         }
         .await;
-        let close = self.metadata(self.server.clunk(fid)).await;
+        let close = self.metadata(self.server.discard(fid)).await;
         lease.active = false;
         let value = result?;
         close?;
@@ -357,7 +357,7 @@ impl ApSnapshotReader {
     }
 }
 
-// Normal calls await clunk. Cancellation (shutdown, framing failure) also relinquishes the fid.
+// Snapshot reads never commit. Bound discard both on normal return and cancellation.
 struct FidLease<'a> {
     reader: &'a ApSnapshotReader,
     fid: Fid,
@@ -373,7 +373,7 @@ impl Drop for FidLease<'_> {
             let timeout = self.reader.config.metadata_op_timeout;
             let fid = self.fid;
             runtime.spawn(async move {
-                let _ = tokio::time::timeout(timeout, server.clunk(fid)).await;
+                let _ = tokio::time::timeout(timeout, server.discard(fid)).await;
             });
         }
     }

@@ -240,6 +240,10 @@ impl FileServerActor for TestActor {
     }
 
     fn clunk(&mut self, fid: Fid) -> Result<(), ErrorCode> {
+        self.discard(fid)
+    }
+
+    fn discard(&mut self, fid: Fid) -> Result<(), ErrorCode> {
         if fid == Fid::ROOT {
             return Err(ErrorCode::BadRequest);
         }
@@ -270,6 +274,14 @@ async fn basic_operations_and_clean_exit_on_handle_drop() {
     assert_eq!(server.read(Fid::new(1), 0, 64).await.unwrap(), b"updated");
     assert_eq!(server.stat(Fid::new(1)).await.unwrap().length, 7);
     server.clunk(Fid::new(1)).await.expect("clunk note");
+
+    // Discard releases the same handle through the actor mailbox.
+    server
+        .walk(Fid::ROOT, Fid::new(1), &["note".into()])
+        .await
+        .unwrap();
+    server.discard(Fid::new(1)).await.unwrap();
+    assert_eq!(server.stat(Fid::new(1)).await, Err(ErrorCode::NotFound));
 
     // Create, write, read, remove dynamic file.
     server
@@ -470,6 +482,10 @@ impl FileServerActor for GateActor {
     }
 
     fn clunk(&mut self, _fid: Fid) -> Result<(), ErrorCode> {
+        Ok(())
+    }
+
+    fn discard(&mut self, _fid: Fid) -> Result<(), ErrorCode> {
         Ok(())
     }
 }
