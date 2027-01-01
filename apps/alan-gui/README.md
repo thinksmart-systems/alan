@@ -137,7 +137,7 @@ Supply a direct example for each function. On macOS use
 `{"typescript":"(xs: {pending:number}[]) => xs.filter(x => x.pending > 0)"}` as a definition body.
 Use `{"typescript":"(xs, call) => call('keep', xs).length","imports":{"keep":"pending"}}`
 to call the definition named `pending`. Offline functions run synchronously
-in fresh Code Mode QuickJS contexts in a confined child, with explicit
+in fresh native `nshs` interpreters in a confined child, with explicit
 values, safe integers, no namespace or clock, and a shared time budget.
 Code Mode accepts an async TypeScript body or a project `.ts` file
 containing one synchronous function expression. The same file works in
@@ -198,17 +198,20 @@ This compatibility route predates offline script commands. The current built-in
 does not use a workshop or require package installation.
 
 Build the optional Quartermaster package from the repository root. Use an
-unused output directory. The package refers to the operator's Rust toolchain.
+unused output directory. Only the client enters the package. A separate
+`personal-methods-workshop` directory holds the owner executable and the
+native TypeScript interpreter. It uses the operator's Rust toolchain.
 Install and select it only on the machine where it was built.
 
 ```sh
 scripts/build-personal-methods.sh "$HOME/personal-methods"
 alan q install "$HOME/personal-methods"
-"$HOME/personal-methods/personal-method" --workshop "$HOME/method-trial"
+"$HOME/personal-methods-workshop/personal-method" --workshop "$HOME/method-trial"
 ```
 
 The last command creates a new private directory. It listens for up to
-ten minutes or 16 distinct builds. Keep it running while you use an Agent
+ten minutes or 16 distinct requests that can evaluate code. Discovery runs
+locally in the client. Keep it running while you use an Agent
 with the `personal-methods` package and that directory as its writable
 project. The Agent can discover, build and test through `personal_method`.
 Grant only this disposable directory. It holds source, inputs and results.

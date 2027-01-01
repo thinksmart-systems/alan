@@ -29,20 +29,28 @@ enum Request {
 }
 
 pub(crate) fn discover() -> Value {
+    let program = json!({"definitions":{"ready":{"input":"record","output":"bool","body":{"typescript":"(x: Record<string, any>): boolean => x.ready === true"}}},
+            "run":"ready","examples":[{"run":"ready","input":{"ready":true},"want":true}]});
+    let composition = json!({"typescript":"(xs, call) => xs.filter(x => call('test', x))","imports":{"test":"ready"}});
     json!({
         "language":"alan-method/1", "effect":"pure", "max_bytes":LIMIT,
-        "authoring":"Return only the program object, with top-level keys definitions, run and examples. Omit the surrounding API manual and any wrapper.",
+        "authoring":"For a build call use example_request. Input is one argument to the function named by program.run. For a standalone program return only definitions, run and examples.",
         "rust":"Use a named body {rust_fn: source} for typed Rust 2024. Define fn apply(xs: Vec<i64>) -> i64 or another combination of i64, String, bool, Vec<T> or Value (Bool, Int, Text, List, Record). Values cross directly. std only, no Cargo, imports or effects. Include a direct example for each Rust function and test with build. Old {rust: source} reads and writes JSON strings.",
         "requests":["build(program,input) explicitly compiles Rust using rustup stable with wasm32-unknown-unknown on macOS. Runs examples and evaluates, returns the catalog and result. No install.","inspect(program)", "evaluate(program,input)",
             "propose(program,input,base,if_revision) compares the whole base revision and returns a portable candidate. No writes."],
-        "program":{"definitions":{"ready":{"input":"record","output":"bool","body":{"typescript":"(x: {ready: boolean}): boolean => x.ready"}}},
-            "run":"ready","examples":[{"run":"ready","input":{"ready":true},"want":true}]},
+        "program":program,
         "kinds":["bool","text","int","list","record"],
-        "typescript":"Offline Code Mode on macOS. Write a synchronous TypeScript function expression. Declared input and output kinds supply context. Annotate record fields and list elements for precise checks. Only explicit values and safe integers. No alan, imports from disk, clock or randomness. Supply a direct example for every function. To reuse another definition include imports in the body as in composition. call(alias, value) invokes it synchronously.",
+        "typescript":"Offline Code Mode on macOS. Write a synchronous TypeScript function expression. Declared input and output kinds supply context. For a record, infer the parameter or use Record<string, any>. Check optional fields inside the function. A parameter requiring a specific field cannot accept every record. Only explicit values and safe integers. No alan, imports from disk, clock or randomness. Supply a direct example for every function. To reuse another definition include imports in the body as in composition. Declare call as the second parameter, as in (x, call) => call(\"helper\", x). It is not global.",
         "modules":"Optional map of aliases to independent programs on build. Import each alias to call its entry. Private names are qualified under the alias. Supply examples in each program.",
-        "composition":{"typescript":"(xs, call) => xs.filter(x => call('test', x))","imports":{"test":"ready"}},
+        "composition":composition,
+        "example_request":{"op":"build","program":{
+            "definitions":{"ready":program["definitions"]["ready"],
+                "selected":{"input":"list","output":"list","body":composition}},
+            "run":"selected","examples":[program["examples"][0],
+                {"run":"selected","input":[{},{"ready":true}],"want":[{"ready":true}]}]},
+            "input":[{"ready":false},{"ready":true}]},
         "compatibility":"alan-method/1 expression trees are frozen. Preserve existing examples and use TypeScript or typed Rust for new definitions.",
-        "inputs":"The input field on build, evaluate and propose is the value itself, matching the definition's declared input kind: bool, int, text, list (array) or record (object). No wrapper. Work rows use the shapes under work_contract.",
+        "inputs":"A build evaluates program.examples automatically, then passes input once to the entry. Supply one value of the declared kind. A list such as [1,2] is one argument. Put additional cases in program.examples or make a separate call. Work rows use the shapes under work_contract.",
         "work":"list of records with state (text), unknown (bool, optional), pending (int, optional), project (text, optional), source (text, built-in commands only). Missing optional fields are absent, not null. Use only supplied facts. See work_contract for shapes and outputs.",
         "work_contract":{
             "fields":{
@@ -151,7 +159,7 @@ fn message(code: &'static str) -> &'static str {
         "unbuilt" => "Use build with this program and explicit input to compile Rust",
         "precision" => "Use typed Rust for integers outside the safe integer range",
         "typescript" => {
-            "Check synchronous TypeScript, input shape and compute limits. Requires macOS confinement."
+            "Check the synchronous function against the declared input and output. Use (x, call) for imports. Requires macOS confinement."
         }
         "ts_example" => "Include a direct example for every TypeScript function",
         "rust_example" => "Add an example that calls each Rust definition directly",
@@ -192,6 +200,33 @@ pub fn methods(bytes: &[u8]) -> Value {
                 "failure":f.failure,
                 "remediation":"Inspect the base and its examples. Use discover for syntax and retry with a smaller explicit input."
             });
+            if let Some((boundary, expected, received)) = f.mismatch {
+                reply["boundary"] = json!(boundary);
+                reply["expected_kind"] = json!(expected);
+                reply["received_kind"] = json!(received);
+                reply["remediation"] = json!(match boundary {
+                    "output" =>
+                        "Return a value of the declared output kind from the named definition.",
+                    _ =>
+                        "Pass one argument of the expected kind to the named definition. Keep definitions, run and examples in program. Put additional cases in program.examples.",
+                });
+            } else if matches!(f.code, "ts_example" | "rust_example") {
+                reply["remediation"] = json!(
+                    "Add {run,input,want} to program.examples with run set to the named definition. Keep the other examples. Calling a helper indirectly does not test it in isolation."
+                );
+            } else if f.code == "missing_method" {
+                reply["remediation"] = json!(
+                    "Check run names and body.imports. Each alias maps to a named definition or module. See example_request in discover."
+                );
+            } else if f.code == "typescript" {
+                reply["remediation"] = json!(
+                    "Check the named function, argument kinds and imports. See typescript and example_request in discover."
+                );
+            } else if f.example.is_none() && f.code == "type" {
+                reply["remediation"] = json!(
+                    "Pass one input matching the entry. Put additional cases in program.examples. A nested list is one value."
+                );
+            }
             if let Some(definition) = f.definition {
                 reply["definition"] = json!(definition);
             }

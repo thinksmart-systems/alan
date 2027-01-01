@@ -100,3 +100,38 @@ fn checked_typescript_command_runs_the_same_source_as_a_one_off() {
     );
     assert_eq!(answer["result"], json!([2, 3]), "{answer}");
 }
+
+#[test]
+#[cfg(target_os = "macos")]
+fn package_client_discovers_locally_and_runs_typescript_only_with_an_owner() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("work");
+    let ask = |cwd: &std::path::Path, data: Value| {
+        let output = Command::new(env!("CARGO_BIN_EXE_personal-method-client"))
+            .arg(data.to_string())
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.success(), reply.get("error_code").is_none());
+        reply
+    };
+    let manual = ask(tmp.path(), json!({"op":"discover"}));
+    let trial = json!({"op":"evaluate","program":manual["program"],"input":{"ready":true}});
+    assert_eq!(ask(tmp.path(), trial.clone())["error_code"], "workshop");
+    let mut owner = Command::new(TOOL)
+        .arg("--workshop")
+        .arg(&dir)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !dir.join("ready").is_file() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let answer = ask(&dir, trial.clone());
+    owner.kill().unwrap();
+    owner.wait().unwrap();
+    assert_eq!(answer["result"], true, "{answer}");
+    assert_eq!(ask(&dir, trial)["error_code"], "workshop");
+}

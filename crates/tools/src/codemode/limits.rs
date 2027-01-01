@@ -8,9 +8,9 @@ use super::protocol::WorkerLimits;
 /// Resource limits and hard ceilings governing a single `codemode` execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodemodeLimits {
-    /// QuickJS heap limit in bytes.
+    /// VM heap limit in bytes.
     pub memory_bytes: usize,
-    /// QuickJS call stack limit in bytes.
+    /// Logical stack allowance, charged at 1 KiB per active guest function body.
     pub stack_bytes: usize,
     /// Default execution timeout in milliseconds when omitted by the caller.
     pub timeout_ms: u64,
@@ -37,13 +37,13 @@ pub struct CodemodeLimits {
 }
 
 impl CodemodeLimits {
-    /// Default QuickJS heap limit (32 MiB).
+    /// Default VM heap limit (32 MiB).
     pub const DEFAULT_MEMORY_BYTES: usize = 32 * 1024 * 1024;
-    /// Minimum QuickJS heap limit (4 MiB).
+    /// Minimum VM heap limit (4 MiB).
     pub const MIN_MEMORY_BYTES: usize = 4 * 1024 * 1024;
-    /// Hard ceiling for QuickJS heap limit (64 MiB).
+    /// Hard ceiling for VM heap limit (64 MiB).
     pub const MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
-    /// Default QuickJS call stack limit (1 MiB).
+    /// Default logical call stack limit (1 MiB).
     pub const DEFAULT_STACK_BYTES: usize = 1024 * 1024;
     /// Default wall/CPU timeout (10 seconds).
     pub const DEFAULT_TIMEOUT_MS: u64 = 10_000;
@@ -176,7 +176,7 @@ pub enum CodemodeErrorCode {
     /// Execution was cancelled by the caller or turn cancellation token.
     #[serde(rename = "CODEMODE_CANCELLED")]
     Cancelled,
-    /// Script exhausted the worker's QuickJS heap memory ceiling.
+    /// Script exhausted the worker's VM heap memory ceiling.
     #[serde(rename = "CODEMODE_MEMORY_LIMIT")]
     MemoryLimit,
     /// Script exceeded the maximum number of `aP` broker calls per run.

@@ -1,24 +1,14 @@
-//! Quartermaster json_first_arg entry. Same modules as the desktop, no UI runtime.
-#[allow(
-    dead_code,
-    reason = "Library bindings are used only by desktop consumers"
-)]
-mod program;
-mod requests;
-#[allow(dead_code, reason = "The desktop also retains admitted images")]
-mod rust;
-mod script;
-mod typescript;
-mod workshop;
+//! Owner-side evaluator. Keep the native VM outside the installed package.
+use personal_method_command::{worker, workshop};
 
 fn main() -> std::process::ExitCode {
-    use std::{io::Write, process::ExitCode};
+    use std::process::ExitCode;
     let mut args = std::env::args_os().skip(1);
     let Some(data) = args.next() else {
         return ExitCode::FAILURE;
     };
     if data == "--offline-worker" {
-        script::worker();
+        worker();
         return ExitCode::SUCCESS;
     }
     if data == "--workshop"
@@ -34,9 +24,5 @@ fn main() -> std::process::ExitCode {
     if args.next().is_some() {
         return ExitCode::FAILURE;
     }
-    let reply = workshop::call(data.as_encoded_bytes());
-    if writeln!(std::io::stdout().lock(), "{reply}").is_err() || reply.get("error_code").is_some() {
-        return ExitCode::FAILURE;
-    }
-    ExitCode::SUCCESS
+    workshop::print(workshop::call(data.as_encoded_bytes()))
 }

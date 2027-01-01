@@ -275,3 +275,57 @@ fn report_the_location_of_a_nested_script_error_without_the_source() {
     assert!(rejected["column"].as_u64().unwrap() > 1);
     assert!(!rejected.to_string().contains("private_marker"));
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn discovery_examples_run_unchanged_and_compose() {
+    let manual = ask(json!({"op":"discover"}));
+    let program = manual["program"].clone();
+    let row = json!({"ready":true});
+    let direct = ask(json!({"op":"evaluate","program":program,"input":row}));
+    assert_eq!(direct["result"], true, "{direct}");
+
+    let workshop = Workshop::start();
+    let mut request = manual["example_request"].clone();
+    request["program"]["examples"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    let missing = workshop.ask(request);
+    assert_eq!(missing["error_code"], "ts_example");
+    assert_eq!(missing["definition"], "ready");
+    assert!(
+        missing["remediation"]
+            .as_str()
+            .unwrap()
+            .contains("program.examples")
+    );
+    let result = workshop.ask(manual["example_request"].clone());
+    assert_eq!(result["result"], json!([row]), "{result}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_entry_receives_one_input_even_when_that_value_is_nested() {
+    let manual = ask(json!({"op":"discover"}));
+    let wrong = ask(json!({
+        "op":"evaluate", "program":manual["program"], "input":[{"ready":true}]
+    }));
+    assert_eq!(wrong["error_code"], "type", "{wrong}");
+    assert_eq!(wrong["boundary"], "input");
+    assert_eq!(wrong["expected_kind"], "record");
+    assert_eq!(wrong["received_kind"], "list");
+    assert!(
+        wrong["remediation"]
+            .as_str()
+            .unwrap()
+            .contains("program.examples")
+    );
+    let program = json!({
+        "definitions":{"count":{"input":"list","output":"int","body":{"typescript":"xs => xs.length"}}},
+        "examples":[{"run":"count","input":[[1,2,3]],"want":1}],
+        "run":"count"
+    });
+    let ok = ask(json!({"op":"evaluate","program":program,"input":[[1],[2,3]]}));
+    assert_eq!(ok["result"], 2, "{ok}");
+}

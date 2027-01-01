@@ -1,6 +1,6 @@
 //! Host-side schema validation and bounded collection for `alan.propose(action)`.
 //!
-//! Scripts running inside the confined QuickJS worker never mutate disk, shell, or MCP
+//! Scripts running inside the confined TypeScript worker never mutate disk, shell, or MCP
 //! state directly. Every `alan.propose(action)` call is validated synchronously on the
 //! Host broker, stripped of any guest-supplied `effect_id`, capped at `max_proposals`,
 //! and either returned for preview or handed to Alan's governed tool batch pipeline only

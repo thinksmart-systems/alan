@@ -17,7 +17,7 @@ const DEADLINE: Duration = Duration::from_secs(3);
 type Result<T> = std::result::Result<T, &'static str>;
 type Checked<T> = std::result::Result<T, Failure>;
 
-// Names and positions only. Never inputs, expected values, source or compiler text.
+// Names, positions and kinds only. Never inputs, expected values, source or compiler text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Failure {
     pub code: &'static str,
@@ -25,6 +25,7 @@ pub(crate) struct Failure {
     pub definition: Option<String>,
     /// Zero-based index into the program's examples.
     pub example: Option<usize>,
+    pub mismatch: Option<(&'static str, Kind, Kind)>,
     pub position: Option<(u32, u32)>,
 }
 
@@ -35,6 +36,7 @@ impl Failure {
             failure,
             definition: None,
             example: None,
+            mismatch: None,
             position: None,
         }
     }
@@ -82,6 +84,16 @@ pub enum Kind {
 }
 
 impl Kind {
+    fn require(self, value: &Value, name: &str, boundary: &'static str) -> Checked<()> {
+        let received = Self::of(value).map_err(|c| fail(c).at(name))?;
+        if received == self {
+            return Ok(());
+        }
+        let mut failure = fail("type").at(name);
+        failure.mismatch = Some((boundary, self, received));
+        Err(failure)
+    }
+
     fn of(value: &Value) -> Result<Self> {
         match value {
             Value::Bool(_) => Ok(Self::Bool),
@@ -541,9 +553,7 @@ impl Program {
             .definitions
             .get(name)
             .ok_or_else(|| fail("missing_method").at(name))?;
-        if Kind::of(input).map_err(|c| fail(c).at(name))? != d.input {
-            return Err(fail("type").at(name));
-        }
+        d.input.require(input, name, "input")?;
         let output = if let Some(source) = d.body.source() {
             if depth >= 32 {
                 return Err(fail("limit").at(name));
@@ -628,9 +638,7 @@ impl Program {
             self.eval(expr, input, depth, budget)
                 .map_err(|f| f.at(name))?
         };
-        if Kind::of(&output).map_err(|c| fail(c).at(name))? != d.output {
-            return Err(fail("type").at(name));
-        }
+        d.output.require(&output, name, "output")?;
         Ok(output)
     }
 }

@@ -1,4 +1,4 @@
-//! Bounded NDJSON wire protocol between the Host `aP` broker and the confined QuickJS worker.
+//! Bounded NDJSON wire protocol between the Host `aP` broker and the confined TypeScript worker.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -17,7 +17,7 @@ pub(crate) struct WorkerLimits {
     pub(crate) max_frame_bytes: usize,
 }
 
-/// Read-only `aP` namespace and non-mutating proposal operations exposed to the guest JS runtime.
+/// Read-only `aP` namespace and non-mutating proposal operations exposed to the guest TypeScript runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum NsOp {

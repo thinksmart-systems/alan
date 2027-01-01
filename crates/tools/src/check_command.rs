@@ -18,13 +18,22 @@ impl Tool for CheckCommand {
         "check_command"
     }
     fn description(&self) -> &str {
-        "Use this tool to create, change and verify reusable Alan commands. Start with {op: discover} to get the program format. Then supply op build, program and input. Pass input directly, e.g. a list as an array, with no wrapper. Include an example for each definition. Use this for a new or modified command, not one-off inspection. op build checks examples, automatically compiles typed Rust when present and returns a portable proposal. No installation. Try a counterexample. Program can be a JSON object or a JSON file path. A definition body can use {file:'name.ts'} or {file:'name.rs'} in your current grant. Use the same .ts file you ran once with codemode as a definition body {file:'name.ts'}. Optional modules maps aliases to independent programs. For a review request return the tested proposal alone as raw JSON without code fences."
+        "Create or change a reusable Alan command. Start with op discover. Follow example_request for op build. Test one input and include a different example for the entry. Preserve each helper and its own examples. Build checks every example, compiles typed Rust if needed, then calls the entry with input. A body may reuse a project file from Code Mode via {file:'name.ts'} or {file:'name.rs'}. Nothing is installed. For review return the exact tested proposal as raw JSON."
     }
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","required":["op"],"additionalProperties":false,"properties":{
             "op":{"type":"string","enum":["discover","build"]},
-            "program":{"description":"For build only. Program with definitions, run and examples, or project path to its JSON file","anyOf":[{"type":"object"},{"type":"string"}]},
-            "input":{"description":"For build only. The value itself. For list pass [1,2], for int pass 3. Only record takes an object.","anyOf":[{"type":"array","items":{}},{"type":"integer"},{"type":"boolean"},{"type":"string"},{"type":"object"}]},
+            "program":{"description":"Build only. An object or a project-relative path to a JSON file.","anyOf":[
+                {"type":"object","properties":{
+                    "definitions":{"type":"object","description":"Map each name to {input,output,body}. Kinds are bool, int, text, list or record. For TypeScript, body.imports maps local aliases to names."},
+                    "run":{"type":"string","description":"Entry name"},
+                    "examples":{"type":"array","description":"Include a direct example for each definition, including imported helpers.","items":{
+                        "type":"object","properties":{"run":{"type":"string"},"input":{},"want":{}},"required":["run","input","want"]
+                    }}
+                },"required":["definitions","run"]},
+                {"type":"string","description":"Project path to the JSON file"}
+            ]},
+            "input":{"description":"Build only. One argument to program.run, with its declared kind. For a list pass the list itself. Put test cases in program.examples.","anyOf":[{"type":"array","items":{}},{"type":"integer"},{"type":"boolean"},{"type":"string"},{"type":"object"}]},
             "modules":{"type":"object","description":"Optional named imports. Each value is a program object or path."}
         }})
     }
@@ -100,7 +109,7 @@ impl Tool for CheckCommand {
             }
             let mut reply = reply;
             reply["review"] = json!(
-                "After testing a different input, return only the exact proposal object as raw JSON. No Markdown, no envelope, no extra examples unless you check the changed program again."
+                "The examples and input passed. If a different input is still needed, test it using this same program. For review return only the exact proposal as raw JSON."
             );
             Ok(reply)
         })

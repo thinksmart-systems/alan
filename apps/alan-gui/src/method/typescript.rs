@@ -1,9 +1,6 @@
-//! Shared TypeScript compiler for confined workers.
-//!
-//! User scripts are compiled in memory by the upstream `nshs` TypeScript
-//! compiler (typecheck + emit) for the existing hardened worker interpreter.
-//! Check the single-function boundary with the same Oxc parser used by
-//! nshs before type checking and emitting code. Never retry untyped input.
+//! Check TypeScript before binding any worker capabilities. The same
+//! upstream nshs interpreter runs saved commands and Code Mode scripts.
+//! Oxc enforces the single-function boundary before type checking.
 
 use std::fmt;
 
@@ -180,50 +177,6 @@ fn checked_function(input: ScriptInput, source: &str) -> Result<String, ScriptEr
     Ok(function)
 }
 
-/// Compile a user script into a single evaluable function expression.
-///
-/// Call only from a confined worker with bounded input. The result is an async arrow function for [`ScriptInput::AsyncBody`], or the
-/// user's synchronous function expression for [`ScriptInput::PureFunction`].
-#[allow(
-    dead_code,
-    reason = "Only the async Code Mode worker still consumes emitted JavaScript"
-)]
-pub fn compile_script(input: ScriptInput, source: &str) -> Result<String, ScriptError> {
-    let (function, offset) = function_source(input, source)?;
-    let error = |code, offset| diagnostic(source, code, offset);
-    let shape = || error("ALAN_SCRIPT_SHAPE", 0);
-    let globals = if input == ScriptInput::AsyncBody {
-        &format!("{CONTRACT}\n{ALAN_DECL}")
-    } else {
-        ""
-    };
-    let full = format!("{function}\n{globals}");
-    let checked = Vm::new()
-        .compile_js(FILENAME, &full, &Default::default())
-        .map_err(|err| {
-            // Rendered diagnostics can contain the entire source or private paths.
-            if let nshs::Error::Compile { diagnostics, .. } = err
-                && let Some(d) = diagnostics
-                    .iter()
-                    .find(|d| d.severity == nshs::diagnostics::Severity::Error)
-            {
-                let at = d.span.map_or(0, |span| span.start as usize);
-                return error(d.code, at.saturating_sub(offset));
-            }
-            shape()
-        })?;
-    let [module] = checked.modules.as_slice() else {
-        return Err(shape());
-    };
-    if !module.imports.is_empty() {
-        return Err(shape());
-    }
-    Ok(format!(
-        "(() => {{\n{}\nreturn __alan_checked;\n}})()",
-        module.code
-    ))
-}
-
 fn signature(input: &str, output: &str) -> String {
     format!(": (input: {input}, call: (name: string, value: any) => any) => {output}")
 }
@@ -244,7 +197,7 @@ mod tests {
 
     #[test]
     fn rejects_type_mismatch_with_location() {
-        let err = compile_script(ScriptInput::AsyncBody, "const s = await alan.ns.read(42);")
+        let err = checked_function(ScriptInput::AsyncBody, "const s = await alan.ns.read(42);")
             .unwrap_err();
         assert_eq!(err.code, "NSHS2001");
         assert_eq!(err.line, 1);
@@ -255,14 +208,14 @@ mod tests {
     #[test]
     fn rejects_return_type_mismatch() {
         let err =
-            compile_script(ScriptInput::PureFunction, "(x: number): string => x").unwrap_err();
+            checked_function(ScriptInput::PureFunction, "(x: number): string => x").unwrap_err();
         assert_eq!(err.code, "NSHS2001");
         assert_eq!(err.line, 1);
     }
 
     #[test]
     fn rejects_unauthorized_import() {
-        let err = compile_script(
+        let err = checked_function(
             ScriptInput::AsyncBody,
             "import fs from \"node:fs\";\nreturn 1;",
         )
@@ -273,19 +226,20 @@ mod tests {
     #[test]
     fn rejects_wrapper_escape() {
         let err =
-            compile_script(ScriptInput::AsyncBody, "}); (() => 1); (async () => {").unwrap_err();
+            checked_function(ScriptInput::AsyncBody, "}); (() => 1); (async () => {").unwrap_err();
         assert_eq!(err.code, "ALAN_SCRIPT_SHAPE");
     }
 
     #[test]
     fn rejects_async_pure_function() {
-        let err = compile_script(ScriptInput::PureFunction, "async (x: number) => x").unwrap_err();
+        let err =
+            checked_function(ScriptInput::PureFunction, "async (x: number) => x").unwrap_err();
         assert_eq!(err.code, "ALAN_SCRIPT_SHAPE");
     }
 
     #[test]
     fn compiles_typed_async_body() {
-        let code = compile_script(
+        let code = checked_function(
             ScriptInput::AsyncBody,
             "const s: string = await alan.ns.read(\"a.txt\");\nreturn s.length;",
         )
@@ -295,37 +249,35 @@ mod tests {
 
     #[test]
     fn compiles_and_evaluates_pure_function() {
-        let code = compile_script(
-            ScriptInput::PureFunction,
-            "(xs: number[], call: (name: string, v: any) => any): number[] => xs.map(x => call(\"f\", x))",
-        )
-        .unwrap();
-        let rt = rquickjs::Runtime::new().unwrap();
-        let ctx = rquickjs::Context::full(&rt).unwrap();
-        ctx.with(|ctx| {
-            let func: rquickjs::Function = ctx.eval(code).unwrap();
-            let cb = rquickjs::Function::new(ctx.clone(), |_name: String, v: i32| v * 2).unwrap();
-            let out: Vec<i32> = func.call((vec![1, 2, 3], cb)).unwrap();
-            assert_eq!(out, vec![2, 4, 6]);
-        });
+        let code = native::Pure::compile(
+            ScriptInput::Command {input:Kind::List,output:Kind::List},
+            r#"(xs: number[], call: (name: string, v: any) => any): number[] => xs.map(x => call("f", x))"#,
+            Some(|name,s|{assert_eq!(name,"f");Some((s.parse::<i32>().ok()?*2).to_string())}),
+        ).unwrap();
+        let out = code
+            .run(&serde_json::json!([1, 2, 3]), 8 << 20, 256 << 10, || None)
+            .unwrap();
+        assert_eq!(out, serde_json::json!([2, 4, 6]));
     }
 
     #[test]
     fn evaluates_checked_async_body() {
-        let code = compile_script(
-            ScriptInput::AsyncBody,
-            "const s: string = await alan.ns.read(\"a.txt\");\nreturn s.length;",
+        let code = compile_async(
+            r#"const s: string = await alan.ns.read("a.txt"); return s.length;"#,
+            r#"let value = 0;
+            async function start(): Promise<void> {
+                const api:any={ns:{read:async () => "done"}};
+                value = await __evaluate(api, {} as any, {});
+            }
+            start();
+            export function result(): number {return value;}"#,
         )
         .unwrap();
-        let rt = rquickjs::Runtime::new().unwrap();
-        let ctx = rquickjs::Context::full(&rt).unwrap();
-        ctx.with(|ctx| {
-            let func: rquickjs::Function = ctx.eval(code).unwrap();
-            ctx.eval::<(), _>("globalThis.alan = {ns:{read:async ()=>'done'}}")
-                .unwrap();
-            let promise: rquickjs::Promise = func.call(()).unwrap();
-            assert_eq!(promise.finish::<i32>().unwrap(), 4);
-        });
+        let mut vm = native::machine(Default::default(), 256 << 10).unwrap();
+        vm.load(FILENAME, &code).unwrap();
+        vm.run_jobs().unwrap();
+        let result = vm.get_func::<(), f64>("result").unwrap();
+        assert_eq!(result.call(&mut vm, ()).unwrap(), 4.0);
     }
 
     #[test]
@@ -334,10 +286,10 @@ mod tests {
             input: Kind::Int,
             output: Kind::Int,
         };
-        compile_script(form, "x => x+1").unwrap();
-        assert!(compile_script(form, "x => false").is_err());
-        assert!(compile_script(form, "x => import('private')").is_err());
-        let err = compile_script(ScriptInput::AsyncBody, "const k=1;\nreturn private_field;")
+        checked_function(form, "x => x+1").unwrap();
+        assert!(checked_function(form, "x => false").is_err());
+        assert!(checked_function(form, "x => import('private')").is_err());
+        let err = checked_function(ScriptInput::AsyncBody, "const k=1;\nreturn private_field;")
             .unwrap_err();
         assert_eq!(err.line, 2);
         assert!(!err.to_string().contains("private"));
@@ -345,14 +297,14 @@ mod tests {
 
     #[test]
     fn compiles_alan_propose_in_async_body_and_rejects_non_object_argument() {
-        let code = compile_script(
+        let code = checked_function(
             ScriptInput::AsyncBody,
             r#"const ack = await alan.propose({ kind: "write_file", path: "a.txt", content: "ok" }); return ack.accepted;"#,
         )
         .unwrap();
         assert!(code.contains("alan.propose"));
 
-        let err = compile_script(ScriptInput::AsyncBody, "await alan.propose(42);").unwrap_err();
+        let err = checked_function(ScriptInput::AsyncBody, "await alan.propose(42);").unwrap_err();
         assert_eq!(err.code, "NSHS2001");
     }
 }
