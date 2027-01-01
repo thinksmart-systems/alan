@@ -443,6 +443,68 @@ async fn failed_clunk_staging_preserves_original_host_file() {
 }
 
 #[test]
+fn revocation_wins_while_a_save_waits_for_blocking_io() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("document");
+    std::fs::write(&path, b"before").unwrap();
+    let fs = HostDirFs::new(temp.path(), HostDirAccess::ReadWrite).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let fid = Fid::new(88);
+        fs.walk(Fid::ROOT, fid, &["document".into()]).await.unwrap();
+        fs.open(fid, OpenMode::Write).await.unwrap();
+        fs.write(fid, 0, b"after").await.unwrap();
+
+        // Occupy the only worker to order admission, unrelated IO and revocation.
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            let _ = started.send(());
+            let _ = paused.recv();
+        });
+        ready.await.unwrap();
+        let save = fs.clunk(fid);
+        tokio::pin!(save);
+        tokio::select! {
+            biased;
+            result = &mut save => panic!("published before staging {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(fs.state.try_lock().is_ok());
+        assert_eq!(fs.stat(Fid::ROOT).await.unwrap().length, 0);
+        fs.revoke();
+        resume.send(()).unwrap();
+        worker.await.unwrap();
+        assert_eq!(save.await, Err(ErrorCode::NoAccess));
+    });
+    assert_eq!(std::fs::read(path).unwrap(), b"before");
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn publishing_a_staged_save_rechecks_the_current_object() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("document");
+    std::fs::write(&path, b"before").unwrap();
+    let root = open_root_dir(temp.path()).unwrap();
+    let original = HostFileIdentity::from_metadata(&path.metadata().unwrap());
+    let staged = replace::StagedFile::prepare(
+        &root,
+        vec!["document".into()],
+        original,
+        b"replacement".to_vec(),
+    )
+    .unwrap();
+    std::fs::write(&path, b"another editor").unwrap();
+    assert_eq!(staged.publish(&root), Err(ErrorCode::NoAccess));
+    assert_eq!(std::fs::read(path).unwrap(), b"another editor");
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+}
+
+#[test]
 fn qid_versions_include_full_modified_timestamp() {
     let first = qid::version(Duration::new(1, 42));
     let same_nanos_later_second = qid::version(Duration::new(2, 42));
