@@ -335,10 +335,10 @@ mod tests {
         if let Some(lease) = lease {
             lease.revoke();
             tokio::time::timeout(Duration::from_secs(5), lease.drained()).await??;
-            assert!(task.await?.unwrap_err().to_string().contains("revoked"));
+            assert!(matches!(task.await?, Err(error) if error.to_string().contains("revoked")));
         } else {
             task.abort();
-            assert!(task.await.unwrap_err().is_cancelled());
+            assert!(matches!(task.await, Err(error) if error.is_cancelled()));
         }
         tokio::time::timeout(Duration::from_secs(5), async {
             // SAFETY: signal zero probes the test-owned group without changing it.

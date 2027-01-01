@@ -286,7 +286,7 @@ impl FileServer for GatedBackingServer {
             // re-poll the biased cancellation branch before returning success.
             resume
                 .recv_timeout(std::time::Duration::from_secs(10))
-                .unwrap();
+                .expect("resume the paused backing reply");
         } else {
             let _ = gate_rx.await;
         }
@@ -298,7 +298,13 @@ impl FileServer for GatedBackingServer {
     }
 
     async fn open(&self, fid: Fid, _mode: OpenMode) -> Result<Qid, ErrorCode> {
-        if !self.state.lock().unwrap().live_fids.contains(&fid) {
+        if !self
+            .state
+            .lock()
+            .expect("mock backing lock")
+            .live_fids
+            .contains(&fid)
+        {
             return Err(ErrorCode::NotFound);
         }
         Ok(Qid {
@@ -417,7 +423,7 @@ async fn mount_fixture() -> (Arc<MountFs>, Arc<Mutex<MockBackingState>>, Fid) {
     mountfs
         .walk(Fid::ROOT, parent, &["mnt".into()])
         .await
-        .unwrap();
+        .expect("walk mount fixture");
     (mountfs, backing_state, parent)
 }
 

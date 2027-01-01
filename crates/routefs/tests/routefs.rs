@@ -655,42 +655,42 @@ async fn invalid_handoff_messages_are_rejected_and_legacy_hop_overflow_dead_lett
     assert!(record.is_loop_escalation());
 }
 
-async fn assert_document_failure(fs: &dyn FileServer) {
+async fn assert_document_failure(fs: &dyn FileServer) -> Result<(), ErrorCode> {
     let log = Fid::fresh();
-    fs.walk(Fid::ROOT, log, &["log".into()]).await.unwrap();
+    fs.walk(Fid::ROOT, log, &["log".into()]).await?;
     let id = Fid::fresh();
     let mut message = message("patch", "valid prefix");
     // JSON whitespace makes every wire chunk after the first independently safe to stop at.
     let prefix_len = message.len();
-    fs.walk(Fid::ROOT, id, &["send".into()]).await.unwrap();
-    fs.open(id, OpenMode::Write).await.unwrap();
-    fs.write(id, 0, &message).await.unwrap();
-    fs.discard(id).await.unwrap();
+    fs.walk(Fid::ROOT, id, &["send".into()]).await?;
+    fs.open(id, OpenMode::Write).await?;
+    fs.write(id, 0, &message).await?;
+    fs.discard(id).await?;
     assert_eq!(fs.clunk(id).await, Err(ErrorCode::NotFound));
-    assert_eq!(fs.stat(log).await.unwrap().length, 0);
+    assert_eq!(fs.stat(log).await?.length, 0);
     message.resize(1 << 20, b' ');
     for fail in [true, false] {
-        fs.walk(Fid::ROOT, id, &["send".into()]).await.unwrap();
-        fs.open(id, OpenMode::Write).await.unwrap();
+        fs.walk(Fid::ROOT, id, &["send".into()]).await?;
+        fs.open(id, OpenMode::Write).await?;
         if fail {
-            fs.write(id, 0, &message[..prefix_len]).await.unwrap();
+            fs.write(id, 0, &message[..prefix_len]).await?;
             message.push(b' ');
             assert_eq!(fs.write(id, 0, &message).await, Err(ErrorCode::BadRequest));
             message.pop();
             assert_eq!(fs.write(id, 0, b" ").await, Err(ErrorCode::BadRequest));
-            fs.clunk(id).await.unwrap();
-            assert_eq!(fs.stat(log).await.unwrap().length, 0);
+            fs.clunk(id).await?;
+            assert_eq!(fs.stat(log).await?.length, 0);
         } else {
             assert_eq!(fs.write(id, 0, &message).await, Ok(1 << 20));
-            fs.clunk(id).await.unwrap();
-            let len = fs.stat(log).await.unwrap().length;
+            fs.clunk(id).await?;
+            let len = fs.stat(log).await?.length;
             assert!(len > 0);
-            fs.open(log, OpenMode::Read).await.unwrap();
-            let record = fs.read(log, 0, 4096).await.unwrap();
+            fs.open(log, OpenMode::Read).await?;
+            let record = fs.read(log, 0, 4096).await?;
             assert_eq!(record.iter().filter(|&&b| b == b'\n').count(), 1);
         }
     }
-    fs.clunk(log).await.unwrap();
+    fs.clunk(log).await
 }
 
 #[tokio::test]
@@ -698,7 +698,7 @@ async fn failed_document_does_not_route_over_actor_or_wire() {
     use alan_ap::{ImportedFileServer, export_file_server};
     use tokio::io::{BufReader, duplex, split};
 
-    assert_document_failure(&RouteFs::new()).await;
+    assert_document_failure(&RouteFs::new()).await.unwrap();
     let (client, server) = duplex(8192);
     let (reader, writer) = split(server);
     let export = tokio::spawn(export_file_server(
@@ -707,7 +707,9 @@ async fn failed_document_does_not_route_over_actor_or_wire() {
         writer,
     ));
     let (reader, writer) = split(client);
-    assert_document_failure(&ImportedFileServer::new(BufReader::new(reader), writer)).await;
+    assert_document_failure(&ImportedFileServer::new(BufReader::new(reader), writer))
+        .await
+        .unwrap();
     export.abort();
 }
 
