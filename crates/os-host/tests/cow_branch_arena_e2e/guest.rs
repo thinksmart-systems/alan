@@ -8,6 +8,9 @@ pub(super) async fn qualify(
     store: &SystemStorePaths,
     source: &Path,
 ) {
+    let Some(archive) = std::env::var_os("ALAN_TEST_GUEST_RUST") else {
+        panic!("set ALAN_TEST_GUEST_RUST to the built Guest Rust archive");
+    };
     if isolation == "oci" {
         let mut restricted = ctx.clone();
         restricted.isolation = Some(alan_agent_protocol::ExecutionIsolation::Microvm);
@@ -118,8 +121,6 @@ pub(super) async fn qualify(
         "{error}"
     );
     assert_unchanged();
-    let archive =
-        std::env::var_os("ALAN_TEST_GUEST_RUST").expect("supply the built Guest Rust archive");
     fs::copy(archive, &package).unwrap();
     let result = probe().await.unwrap();
     fs::remove_file(package).unwrap();
