@@ -152,15 +152,25 @@ fn validate(rules: Rules) -> Option<Rules> {
     if rules.evaluator != *ORDER_REVISION || rules.examples.len() > 4 || rules.generation == 0 {
         return None;
     }
+    // One open can resolve the same source through multiple bindings and undo.
+    // A revision covers the entire program including its examples, but skips
+    // admitted Rust images. Always check hydrated images independently.
+    let mut seen = std::collections::BTreeSet::new();
+    let mut check = |p: crate::method::program::Program| -> Option<()> {
+        if !p.builds.is_empty() || seen.insert(p.revision().ok()?) {
+            p.check().ok()?;
+        }
+        Some(())
+    };
     for lib in std::iter::once(&rules.library).chain(&rules.undo) {
         check_size(lib).ok()?;
         if let Some(p) = &lib.source {
             let mut p = p.clone();
             lib.hydrate(&mut p);
-            p.check().ok()?;
+            check(p)?;
         }
         for site in lib.sites() {
-            lib.resolve(site)?.check().ok()?;
+            check(lib.resolve(site)?)?;
         }
     }
     Some(rules)

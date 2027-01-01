@@ -1,4 +1,4 @@
-//! Fail-closed OS confinement launcher for the ephemeral `codemode` QuickJS worker.
+//! Fail-closed OS confinement launcher for the ephemeral `codemode` TypeScript worker.
 
 use alan_agent_engine::TrustPosture;
 #[cfg(target_os = "macos")]
@@ -11,7 +11,7 @@ use tokio::process::{Child, Command};
 pub const WORKER_SUBCOMMAND_ARG: &str = "__codemode-worker";
 
 /// Flag instructing the worker subprocess to activate in-process Linux Landlock
-/// confinement before initializing Tokio or QuickJS.
+/// confinement before initializing Tokio or the VM.
 pub const WORKER_CONFINED_ARG: &str = "--confined";
 
 /// Worker executable launch target.

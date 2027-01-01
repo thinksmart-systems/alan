@@ -184,8 +184,8 @@ recovery. Do not build a second toolchain or add expression variants.
 
 The desktop renderer and the language are independent dependencies.
 The renderer stays on the existing NSH crates. For scripts we use
-the upstream `nshs` compiler directly. The current workers enforce
-resource limits and permissions around its checked output.
+the upstream `nshs` compiler and interpreter directly. The current workers
+enforce resource limits and permissions around each evaluation.
 
 ### Verified on macOS · One script language, including Code Mode
 
@@ -200,8 +200,8 @@ this as one batch with different tasks from earlier trials.
 
 1. **Check the same source that will run.** Use upstream
    [nshs](https://crates.io/crates/nshs/0.0.2) in the confined worker.
-   The `js` feature checks and emits code for the existing QuickJS
-   runtime. Keep the declarations aligned with Rust broker methods.
+   The first transition emitted JavaScript. Phase 5.5 retired that
+   intermediate step. Keep declarations aligned with Rust broker methods.
    Report type errors before any host call. A simple expression that
    also parses as JavaScript remains valid TypeScript if it type-checks.
    Avoid filename-only checks, syntax
@@ -240,9 +240,10 @@ cost visible. This is evidence for a supervised development workflow with
 an independent recovery path on test data. Everyday installation, broad
 product reliability and autonomous promotion remain separate decisions.
 
-## Next · 5.5 · Run TypeScript directly
+## Verified on macOS · 5.5 · Run TypeScript directly
 
-[Native VM transition](../../use-native-typescript-vm/design.md).
+[Native VM transition](../2027-01-01-use-native-typescript-vm/design.md) and
+[qualification results](../2027-01-01-use-native-typescript-vm/verification.md).
 I can try a calculation, keep it as a command and compose it again
 without changing language or granting access to the original files.
 
@@ -259,7 +260,7 @@ without changing language or granting access to the original files.
    first and final live answers on withheld inputs. Report any
    upstream renderer dependencies separately.
 
-## Later · 6 · Improve the development loop
+## Next · 6 · Improve the development loop
 
 1. Give the accepted successor a fresh task. Start with the directory
    search that took over a minute during a file-scoped change. Measure
@@ -284,6 +285,7 @@ and rollback across upstream compiler upgrades.
 | 4 · Extend | “I need a condition the editor cannot express.” | Alan builds a bounded Rust extension, compares old and new on examples and rejects a faulty version. Verify compatibility, lease lifetime and revocation in the actual caller. |
 | 4.5 · Change a command | “I want to change this tool while using it.” | Use TypeScript or typed Rust in a project grant, import existing work, compare a built-in on the same rows and recover the previous version. |
 | 5 · Self-host | “Fix this limitation in Alan itself.” | Complete the [five supervised changes](../../qualify-personal-daily-development/roadmap.md#supervised-self-development) including review corrections. Apply the [handover protocol](design.md#candidate-handover) twice. A produces and boots B, then B develops and boots C without outside rescue. Prove recovery offline. |
+| 5.5 · Native TypeScript | “Keep the calculation I just tried.” | Check and run TypeScript with the same upstream interpreter for inline code, pure files and reusable commands. Keep their different grants. |
 | 6 · Evolve | “Now improve the tool that helped make that fix.” | Target a development limitation in the second transition or a later one. Use the resulting tool on a fresh case, compare effort and correctness and retain earlier examples. Apply the [full claim criteria](specs/alan-interaction-model/spec.md). |
 
 ## How to decide what belongs next

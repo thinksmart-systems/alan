@@ -101,7 +101,7 @@ require single-action human Yield approval without clearing taint.
 ### Requirement: Host-observed dynamic context taint covers script-driven namespace reads
 During `codemode` execution, the Host broker SHALL record every canonical
 `alan9` path actually opened, listed, read, or matched in a Host-owned,
-guest-unforgeable observation ledger. On exit—including JS errors, timeouts,
+guest-unforgeable observation ledger. On exit—including script errors, timeouts,
 resource limits, or cancellation—Alan SHALL check all recorded paths against
 untrusted mounts (`/mnt/browser`, `/mnt/desktop`, `/mnt/github`, `/mnt/gdrive`,
 `/mnt/mcp`) and tainted async child outputs, persisting `context_tainted = true`
@@ -134,8 +134,8 @@ instead of running unconfined.
 
 #### Scenario: Missing OS confinement backend refuses `codemode` under confined postures
 - **WHEN** an Agent running under `Governed`, `ConfinedSmart`, or `ConfinedTrusted` invokes `codemode` on a platform where worker OS confinement cannot be established
-- **THEN** Alan does not spawn an unconfined QuickJS worker and returns `error_code: "CODEMODE_SANDBOX_UNAVAILABLE"`
+- **THEN** Alan does not spawn an unconfined TypeScript worker and returns `error_code: "CODEMODE_SANDBOX_UNAVAILABLE"`
 
-#### Scenario: Worker process cannot access host filesystem or network even if JS VM is compromised
+#### Scenario: Worker process cannot access host filesystem or network even if the script VM is compromised
 - **WHEN** the confined `codemode` worker subprocess attempts to open `$HOME/.ssh`, a local project file directly via OS syscalls, or an outbound TCP connection
 - **THEN** the OS confinement kernel boundary denies the syscall fail-closed while the Host `stdin`/`stdout` `aP` pipe continues to operate normally

@@ -121,7 +121,8 @@ function verify(gui, program, cases) {
 async function trial(args) {
   const [alan, gui, pkg] = args._.map((p) => fs.realpathSync(p));
   const binary = path.join(pkg, "personal-method");
-  const freeze = () => [alan, gui, binary, path.join(pkg, "alan-package.toml")].map(hashFile);
+  const evaluator = path.join(pkg + "-workshop", "personal-method");
+  const freeze = () => [alan, gui, binary, evaluator, path.join(pkg, "alan-package.toml")].map(hashFile);
   const frozen = freeze();
   console.log("frozen", JSON.stringify(frozen));
   const live = !!args.live;
@@ -155,7 +156,7 @@ async function trial(args) {
     }
     const port = await serve(defer, obs);
     configure(lab.cli.bind(lab), port, obs.secret);
-    const owner = spawn(binary, ["--workshop", work], { stdio: "ignore" });
+    const owner = spawn(evaluator, ["--workshop", work], { stdio: "ignore" });
     defer(() => stop(owner, 5, true));
     await until(() => fs.existsSync(work + "/ready"), 10);
     lab.cli("q", "install", pkg);

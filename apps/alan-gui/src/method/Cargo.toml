@@ -13,8 +13,11 @@ path = "library.rs"
 name = "personal-method"
 path = "command.rs"
 
+[[bin]]
+name = "personal-method-client"
+path = "client.rs"
+
 [dependencies]
-rquickjs.workspace = true
 nshs.workspace = true
 oxc_allocator.workspace = true
 oxc_ast.workspace = true
