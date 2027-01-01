@@ -144,7 +144,7 @@ impl View {
                 ErrorCode::NoAccess | ErrorCode::SecretRedacted => Errno::EACCES,
                 ErrorCode::NotDirectory => Errno::ENOTDIR,
                 ErrorCode::IsDirectory => Errno::EISDIR,
-                ErrorCode::BadRequest => Errno::EINVAL,
+                ErrorCode::BadRequest | ErrorCode::OffsetExpired => Errno::EINVAL,
                 _ => Errno::EIO,
             })
     }

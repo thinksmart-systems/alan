@@ -71,6 +71,7 @@ fn error_codes_survive_roundtrip() {
         ErrorCode::NotDirectory,
         ErrorCode::IsDirectory,
         ErrorCode::Unsupported,
+        ErrorCode::OffsetExpired,
         ErrorCode::Io,
     ] {
         assert_eq!(roundtrip(&code), code);

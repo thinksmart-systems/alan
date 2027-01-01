@@ -119,3 +119,59 @@ async fn buffered_operations_do_not_suspend_with_exhausted_task_budget() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn producer_finishes_empty_and_populated_streams_and_wakes_all_readers() {
+    let empty = Stream::new();
+    assert!(empty.read(0, 0).await.is_empty());
+    let mut a = std::pin::pin!(empty.read(0, 16));
+    let mut b = std::pin::pin!(empty.read(u64::MAX, 1));
+    tokio::select! {
+        biased;
+        _ = &mut a => panic!("empty live stream returned early"),
+        _ = &mut b => panic!("read beyond live end returned early"),
+        _ = std::future::ready(()) => {}
+    }
+    empty.finish();
+    for read in [a, b] {
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), read)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    let stream = Stream::new();
+    stream.append_sync(b"last");
+    stream.finish();
+    stream.finish();
+    stream.append_sync(b"ignored");
+    assert_eq!(stream.read(2, 16).await, b"st");
+    assert!(stream.read(4, 1).await.is_empty());
+    assert_eq!(stream.read(0, 16).await, b"last");
+}
+
+#[tokio::test]
+async fn bounded_stream_expires_absolute_offsets_and_drains_at_completion() {
+    use alan_ap::{BoundedStream, ErrorCode};
+
+    let stream = BoundedStream::new(4);
+    stream.append_sync(b"abc");
+    let mut pending = std::pin::pin!(stream.read(3, 4));
+    tokio::select! {
+        biased;
+        _ = &mut pending => panic!("read at live edge returned early"),
+        _ = std::future::ready(()) => {}
+    }
+    stream.append_sync(b"defgh");
+    assert_eq!(pending.await, Err(ErrorCode::OffsetExpired));
+    stream.append_sync(b"i");
+    stream.finish();
+    assert_eq!(stream.len_sync(), 9);
+    assert_eq!(stream.read(0, 0).await, Ok(vec![]));
+    assert_eq!(stream.read(4, 1).await, Err(ErrorCode::OffsetExpired));
+    assert_eq!(stream.read(5, 64).await.unwrap(), b"fghi");
+    assert_eq!(stream.read(8, u32::MAX).await.unwrap(), b"i");
+    assert_eq!(stream.read(9, 1).await, Ok(vec![]));
+}
