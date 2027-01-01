@@ -237,15 +237,6 @@ fn delegation_uses_the_reviewed_checkpoint_and_exact_task() {
                 let cmd = "/delegate Review notes";
                 store.draft.set(cmd.into());
                 assert!(crate::canvas::run_local_slash_command(store, cmd));
-                let review = store.desktop.route.get().unwrap();
-                let mut work = store.instances.get()[0].snap.work[0].clone();
-                let visible = |w: &Choice| review.offers(&Command::Work(Box::new(w.clone())));
-                assert!(visible(&work));
-                work.destination = Destination::Inspect("locked".into());
-                assert!(!visible(&work));
-                work.root.boot_id = "stale".into();
-                work.destination = Destination::Resume("e".repeat(64));
-                assert!(!visible(&work));
             });
             on_host_event("edit", move |_| store.draft.set("new".into()));
             on_host_event("move", move |c| {
@@ -281,5 +272,36 @@ fn delegation_uses_the_reviewed_checkpoint_and_exact_task() {
         assert_eq!(request.task, "Review notes");
         assert!(intents.try_recv().is_err());
         h.with_agent(move |_| assert!(store.draft.get().is_empty()));
+    }
+}
+
+#[test]
+fn picker_only_offers_resumable_work_on_the_reviewed_host() {
+    use crate::work::{Choice, ProjectRoot};
+    let review = Review {
+        boot: "current".into(),
+        draft: "/delegate inspect".into(),
+        goal: "inspect".into(),
+    };
+    for (boot, destination, expected) in [
+        ("current", Destination::Resume("c".repeat(64)), true),
+        ("other", Destination::Resume("c".repeat(64)), false),
+        ("current", Destination::Inspect("not ready".into()), false),
+        ("other", Destination::Inspect("not ready".into()), false),
+    ] {
+        let choice = Choice {
+            root: ProjectRoot {
+                boot_id: boot.into(),
+                project_key: "docs".into(),
+                root_pid: 8,
+                root_rollout_id: None,
+            },
+            name: "audit".into(),
+            title: "Go".into(),
+            destination,
+            origin: None,
+            persistent: Some(true),
+        };
+        assert_eq!(review.offers(&Command::Work(Box::new(choice))), expected);
     }
 }
