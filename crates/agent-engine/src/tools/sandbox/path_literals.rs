@@ -8,6 +8,7 @@ use std::path::Path;
 pub(super) enum TokenPathRole {
     Check,
     Read,
+    SystemExecutable,
     Data,
     InlineCode,
     ExecutableData(usize),
@@ -27,10 +28,26 @@ impl TokenPathRole {
     }
 }
 
-pub(super) fn token_path_role(command: &str, token: &ShellToken) -> TokenPathRole {
+pub(super) fn token_path_role(
+    command: &str,
+    token: &ShellToken,
+    allow_system_tools: bool,
+) -> TokenPathRole {
     let prefix = command[..token.raw_start].trim_end();
     if prefix.ends_with('>') || prefix.ends_with('<') {
         return TokenPathRole::Check;
+    }
+
+    // Include the current word when locating the executable, so env options
+    // and file operands keep their normal path checks even for the same text.
+    if allow_system_tools
+        && matches!(token.decoded.as_str(), "/usr/bin/git" | "/usr/bin/python3")
+        && let Ok(words) = shell_commands(&command[..token.raw_end])
+        && let Some((_, [])) = words
+            .last()
+            .and_then(|words| super::command_wrappers::command_and_args(words))
+    {
+        return TokenPathRole::SystemExecutable;
     }
 
     let Ok(commands) = shell_commands(&command[..token.raw_start]) else {
