@@ -4,7 +4,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
-use alan_agent_engine::tools::alan_ap::{ErrorCode, Fid, FileKind, Stat};
+use alan_agent_engine::tools::alan_ap::{ErrorCode, FileKind, OwnedFid, Stat};
 use anyhow::{Result, anyhow};
 
 use crate::exploration_gitignore::GitignoreMatcher;
@@ -30,12 +30,12 @@ pub(crate) type WalkFuture<'a> = Pin<Box<dyn Future<Output = Result<WalkControl>
 pub(crate) struct NamespaceWalkEntry {
     pub path: String,
     pub stat: Stat,
-    fid: Option<Fid>,
+    fid: Option<OwnedFid>,
 }
 
 impl NamespaceWalkEntry {
-    /// Take ownership of the open fid so the visitor can read and clunk it.
-    pub(crate) fn take_fid(&mut self) -> Option<Fid> {
+    /// Transfer the walked fid to the reader. A cancelled visitor abandons it.
+    pub(crate) fn take_fid(&mut self) -> Option<OwnedFid> {
         self.fid.take()
     }
 }
@@ -228,7 +228,7 @@ impl NamespaceFs {
                 }
                 visited += 1;
 
-                let (fid, qid) = match self.walk_to(&child_path).await {
+                let (owner, qid) = match self.walk_to(&child_path).await {
                     Ok(res) => res,
                     Err(ErrorCode::NotFound | ErrorCode::NoAccess | ErrorCode::Unsupported) => {
                         continue;
@@ -240,13 +240,13 @@ impl NamespaceFs {
                 // Walking a skipped file is an observation and consumes budget.
                 if qid.kind == FileKind::File && !visitor.accepts(Path::new(&child_path)) {
                     self.observe_read(&child_path);
-                    self.clunk_quietly(fid).await;
+                    let _ = owner.commit().await;
                     continue;
                 }
-                let stat = match self.stat_fid(fid).await {
+                let stat = match self.stat_fid(owner.fid()).await {
                     Ok(stat) => stat,
                     Err(err) => {
-                        self.clunk_quietly(fid).await;
+                        let _ = owner.discard().await;
                         match err {
                             ErrorCode::NotFound | ErrorCode::NoAccess | ErrorCode::Unsupported => {
                                 continue;
@@ -262,7 +262,7 @@ impl NamespaceFs {
 
                 match stat.qid.kind {
                     FileKind::Dir => {
-                        self.clunk_quietly(fid).await;
+                        let _ = owner.commit().await;
                         if !include_hidden && name.starts_with('.') {
                             continue;
                         }
@@ -277,33 +277,26 @@ impl NamespaceFs {
                     }
                     FileKind::File => {
                         if dir_ignore.is_ignored(Path::new(&child_path), false) {
-                            self.clunk_quietly(fid).await;
+                            let _ = owner.commit().await;
                             continue;
                         }
                         let mut entry = NamespaceWalkEntry {
                             path: child_path,
                             stat,
-                            fid: Some(fid),
+                            fid: Some(owner),
                         };
-                        let control = match visitor.visit(&mut entry).await {
-                            Ok(control) => control,
-                            Err(err) => {
-                                if let Some(fid) = entry.fid {
-                                    self.clunk_quietly(fid).await;
-                                }
-                                return Err(err);
-                            }
+                        let result = visitor.visit(&mut entry).await;
+                        let control = match entry.fid {
+                            Some(owner) => owner.finish_read(result).await?,
+                            None => result?,
                         };
-                        if let Some(fid) = entry.fid {
-                            self.clunk_quietly(fid).await;
-                        }
                         if matches!(control, WalkControl::Stop) {
                             return Ok(true);
                         }
                     }
                     FileKind::Stream | FileKind::Clone => {
                         // Never open or traverse streams or clone control files.
-                        self.clunk_quietly(fid).await;
+                        let _ = owner.commit().await;
                     }
                 }
             }
