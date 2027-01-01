@@ -207,23 +207,30 @@ impl NamespaceFs {
         max_bytes: usize,
         reject_if_exceeds: bool,
     ) -> std::result::Result<Vec<u8>, ReadCoreError> {
-        let (reader, qid) = OwnedFid::walk(&self.transport, &split_path(path))
+        let (reader, qid) = self
+            .walk_to(path)
             .await
             .map_err(|err| ReadCoreError::Protocol(ReadStage::Walk, err))?;
-        let fid = reader.fid();
-        if qid.kind != FileKind::File {
-            let _ = reader.commit().await;
-            return Err(ReadCoreError::SpecialFile(qid.kind));
-        }
-        let stat = match self.stat_fid(fid).await {
-            Ok(stat) => stat,
-            Err(err) => {
-                let _ = reader.commit().await;
-                return Err(ReadCoreError::Protocol(ReadStage::Stat, err));
+        let result = async {
+            if qid.kind != FileKind::File {
+                return Err(ReadCoreError::SpecialFile(qid.kind));
             }
-        };
-        self.read_regular_file_from_stat(path, fid, &stat, offset, max_bytes, reject_if_exceeds)
+            let stat = self
+                .stat_fid(reader.fid())
+                .await
+                .map_err(|err| ReadCoreError::Protocol(ReadStage::Stat, err))?;
+            self.read_regular_file_from_stat(
+                path,
+                reader.fid(),
+                &stat,
+                offset,
+                max_bytes,
+                reject_if_exceeds,
+            )
             .await
+        }
+        .await;
+        reader.finish_read(result).await
     }
 
     async fn read_regular_file_from_stat(
@@ -236,11 +243,9 @@ impl NamespaceFs {
         reject_if_exceeds: bool,
     ) -> std::result::Result<Vec<u8>, ReadCoreError> {
         if stat.qid.kind != FileKind::File {
-            let _ = reader.commit().await;
             return Err(ReadCoreError::SpecialFile(stat.qid.kind));
         }
         if reject_if_exceeds && stat.length.saturating_sub(offset) > max_bytes as u64 {
-            let _ = reader.commit().await;
             return Err(ReadCoreError::TooLarge {
                 actual: Some(stat.length),
                 limit: max_bytes,
@@ -253,7 +258,6 @@ impl NamespaceFs {
                 .unwrap_or(usize::MAX)
                 .min(max_bytes);
             let Some(res) = budget.reserve_exact(expected_read) else {
-                let _ = reader.commit().await;
                 return Err(ReadCoreError::BudgetExceeded {
                     limit: budget.limit(),
                 });
@@ -263,7 +267,6 @@ impl NamespaceFs {
             None
         };
         if let Err(err) = self.open_fid(fid, OpenMode::Read).await {
-            let _ = reader.commit().await;
             return Err(ReadCoreError::Protocol(ReadStage::Open, err));
         }
         #[cfg(feature = "codemode")]
@@ -283,7 +286,6 @@ impl NamespaceFs {
             self.read_slice_opened(fid, offset, max_bytes, reject_if_exceeds)
                 .await
         };
-        let _ = reader.commit().await;
         match read_res {
             Ok(bytes) => {
                 self.observe_read(path);
@@ -339,11 +341,15 @@ impl NamespaceFs {
     pub(crate) async fn read_file_bytes_from_stat(
         &self,
         path: &str,
-        fid: Fid,
+        reader: OwnedFid,
         stat: &Stat,
         max_bytes: usize,
     ) -> Result<Vec<u8>> {
-        self.read_regular_file_from_stat(path, fid, stat, 0, max_bytes, true)
+        let result = self
+            .read_regular_file_from_stat(path, reader.fid(), stat, 0, max_bytes, true)
+            .await;
+        reader
+            .finish_read(result)
             .await
             .map_err(|err| map_read_core_error(path, err))
     }
@@ -423,7 +429,8 @@ impl NamespaceFs {
         path: &str,
         edit: impl FnOnce(&[u8]) -> Result<(String, T)>,
     ) -> Result<T> {
-        let (owner, qid) = OwnedFid::walk(&self.transport, &split_path(path))
+        let (owner, qid) = self
+            .walk_to(path)
             .await
             .map_err(|err| anyhow!("Failed to edit '{path}': {err}"))?;
         let staged = async {
@@ -471,181 +478,112 @@ impl NamespaceFs {
         };
 
         // Fast path: overwrite an existing regular file (truncating via OpenMode::Write).
-        match self.walk_to(path).await {
-            Ok((fid, qid)) => {
-                if let Err(err) = ensure_regular_file(path, qid.kind) {
-                    self.clunk_quietly(fid).await;
-                    return Err(err);
-                }
-                let stat = match self.stat_fid(fid).await {
-                    Ok(stat) => stat,
-                    Err(err) => {
-                        self.clunk_quietly(fid).await;
-                        return Err(anyhow!("Failed to stat '{path}': {err}"));
-                    }
-                };
-                if let Err(err) = ensure_regular_file(path, stat.qid.kind) {
-                    self.clunk_quietly(fid).await;
-                    return Err(err);
-                }
-                return self
-                    .open_write_and_commit(OwnedFid::new(&self.transport, fid), path, data)
-                    .await;
+        let writer = match self.walk_to(path).await {
+            Ok((owner, qid)) => {
+                ensure_regular_file(path, qid.kind)?;
+                let stat = self
+                    .stat_fid(owner.fid())
+                    .await
+                    .map_err(|err| anyhow!("Failed to stat '{path}': {err}"))?;
+                ensure_regular_file(path, stat.qid.kind)?;
+                owner
             }
-            Err(ErrorCode::NotFound) => {}
-            Err(err) => {
-                return Err(anyhow!("Failed to open '{path}' for write: {err}"));
+            Err(ErrorCode::NotFound) => {
+                self.ensure_dir_chain(parent_components).await?;
+                let (owner, _) = self
+                    .create_child(parent_components, file_name, FileKind::File)
+                    .await
+                    .map_err(|err| anyhow!("Failed to create '{path}': {err}"))?;
+                owner
             }
-        }
-
-        // File does not yet exist: ensure parent directories exist, then create and write.
-        self.ensure_dir_chain(parent_components).await?;
-
-        let parent_path = join_components(parent_components);
-        let (parent_fid, parent_qid) = self
-            .walk_to(&parent_path)
-            .await
-            .map_err(|err| anyhow!("Failed to walk parent directory '{parent_path}': {err}"))?;
-        if parent_qid.kind != FileKind::Dir {
-            self.clunk_quietly(parent_fid).await;
-            bail!("Parent path '{parent_path}' is not a directory");
-        }
-
-        let file_fid = alloc_fid();
-        let file = OwnedFid::new(&self.transport, file_fid);
-        let create_res = self
-            .transport
-            .call(Request::Create {
-                fid: parent_fid,
-                newfid: file_fid,
-                name: file_name.clone(),
-                kind: FileKind::File,
-            })
-            .await;
-        self.clunk_quietly(parent_fid).await;
-
-        match create_res {
-            Ok(Response::Create { .. }) => self.open_write_and_commit(file, path, data).await,
-            Ok(_) => {
-                let _ = file.discard().await;
-                bail!("Unexpected create response for '{path}'")
-            }
-            Err(err) => Err(anyhow!("Failed to create '{path}': {err}")),
-        }
-    }
-
-    async fn ensure_dir_chain(&self, parent_components: &[String]) -> Result<()> {
-        for len in 1..=parent_components.len() {
-            let prefix = &parent_components[..len];
-            let dir_path = join_components(prefix);
-            match self.walk_to(&dir_path).await {
-                Ok((fid, qid)) => {
-                    self.clunk_quietly(fid).await;
-                    if qid.kind != FileKind::Dir {
-                        bail!("Parent path '{dir_path}' is not a directory");
-                    }
-                }
-                Err(ErrorCode::NotFound) => {
-                    let parent_path = join_components(&prefix[..len - 1]);
-                    let (parent_fid, parent_qid) =
-                        self.walk_to(&parent_path).await.map_err(|err| {
-                            anyhow!("Failed to walk parent directory '{parent_path}': {err}")
-                        })?;
-                    if parent_qid.kind != FileKind::Dir {
-                        self.clunk_quietly(parent_fid).await;
-                        bail!("Parent path '{parent_path}' is not a directory");
-                    }
-                    let new_fid = alloc_fid();
-                    let create_res = self
-                        .transport
-                        .call(Request::Create {
-                            fid: parent_fid,
-                            newfid: new_fid,
-                            name: prefix[len - 1].clone(),
-                            kind: FileKind::Dir,
-                        })
-                        .await;
-                    self.clunk_quietly(parent_fid).await;
-                    match create_res {
-                        Ok(Response::Create { .. }) => {
-                            self.clunk_quietly(new_fid).await;
-                        }
-                        Ok(_) => {
-                            self.clunk_quietly(new_fid).await;
-                            bail!("Unexpected create response for directory '{dir_path}'");
-                        }
-                        Err(ErrorCode::BadRequest) => {
-                            // Re-check in case a concurrent writer created the directory.
-                            match self.walk_to(&dir_path).await {
-                                Ok((fid, qid)) if qid.kind == FileKind::Dir => {
-                                    self.clunk_quietly(fid).await;
-                                }
-                                Ok((fid, _)) => {
-                                    self.clunk_quietly(fid).await;
-                                    bail!("Parent path '{dir_path}' is not a directory");
-                                }
-                                Err(_) => {
-                                    bail!(
-                                        "Failed to create directory '{dir_path}': {}",
-                                        ErrorCode::BadRequest
-                                    );
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            return Err(anyhow!("Failed to create directory '{dir_path}': {err}"));
-                        }
-                    }
-                }
-                Err(err) => {
-                    return Err(anyhow!("Failed to walk directory '{dir_path}': {err}"));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    async fn open_write_and_commit(&self, owner: OwnedFid, path: &str, data: &[u8]) -> Result<()> {
-        owner
+            Err(err) => return Err(anyhow!("Failed to open '{path}' for write: {err}")),
+        };
+        writer
             .write_document(OpenMode::Write, data)
             .await
             .map_err(|err| anyhow!("Failed to write or commit '{path}': {err}"))
     }
 
-    async fn open_directory(&self, path: &str) -> std::result::Result<Fid, ErrorCode> {
-        let (fid, qid) = self.walk_to(path).await?;
+    async fn create_child(
+        &self,
+        parent_components: &[String],
+        name: &str,
+        kind: FileKind,
+    ) -> std::result::Result<(OwnedFid, Qid), ErrorCode> {
+        let (parent, qid) = OwnedFid::walk(&self.transport, parent_components).await?;
         if qid.kind != FileKind::Dir {
-            self.clunk_quietly(fid).await;
             return Err(ErrorCode::NotDirectory);
         }
-        let stat = match self.stat_fid(fid).await {
-            Ok(stat) => stat,
-            Err(err) => {
-                self.clunk_quietly(fid).await;
-                return Err(err);
+        // Both reservations must survive cancellation while Create is in flight.
+        let child = OwnedFid::new(&self.transport, Fid::fresh());
+        let result = self
+            .transport
+            .call(Request::Create {
+                fid: parent.fid(),
+                newfid: child.fid(),
+                name: name.to_string(),
+                kind,
+            })
+            .await
+            .and_then(|response| match response {
+                Response::Create { qid } if qid.kind == kind => Ok((child, qid)),
+                _ => Err(ErrorCode::Io),
+            });
+        parent.finish_read(result).await
+    }
+
+    async fn ensure_dir_chain(&self, parent_components: &[String]) -> Result<()> {
+        for (index, name) in parent_components.iter().enumerate() {
+            let dir_path = join_components(&parent_components[..=index]);
+            let (dir, qid) = match self.walk_to(&dir_path).await {
+                Ok(entry) => entry,
+                Err(ErrorCode::NotFound) => {
+                    let created = self
+                        .create_child(&parent_components[..index], name, FileKind::Dir)
+                        .await;
+                    match created {
+                        Ok(entry) => entry,
+                        // A concurrent writer may already have created this directory.
+                        Err(ErrorCode::BadRequest) => {
+                            self.walk_to(&dir_path).await.map_err(|_| {
+                                anyhow!(
+                                    "Failed to create directory '{dir_path}': {}",
+                                    ErrorCode::BadRequest
+                                )
+                            })?
+                        }
+                        Err(err) => bail!("Failed to create directory '{dir_path}': {err}"),
+                    }
+                }
+                Err(err) => bail!("Failed to walk directory '{dir_path}': {err}"),
+            };
+            if qid.kind != FileKind::Dir {
+                bail!("Parent path '{dir_path}' is not a directory");
             }
-        };
-        if stat.qid.kind != FileKind::Dir {
-            self.clunk_quietly(fid).await;
+            dir.commit().await?;
+        }
+        Ok(())
+    }
+
+    async fn open_directory(&self, path: &str) -> std::result::Result<OwnedFid, ErrorCode> {
+        let (dir, qid) = self.walk_to(path).await?;
+        if qid.kind != FileKind::Dir || self.stat_fid(dir.fid()).await?.qid.kind != FileKind::Dir {
             return Err(ErrorCode::NotDirectory);
         }
-        if let Err(err) = self.open_fid(fid, OpenMode::Read).await {
-            self.clunk_quietly(fid).await;
-            return Err(err);
-        }
-        Ok(fid)
+        self.open_fid(dir.fid(), OpenMode::Read).await?;
+        Ok(dir)
     }
 
     /// Check one read through the same directory-only path as a listing.
     /// Do not stat children or retain names, even for a very large directory.
     pub(crate) async fn check_directory(&self, path: &str) -> Result<()> {
-        let fid = self
+        let dir = self
             .open_directory(path)
             .await
             .map_err(|err| anyhow!("Cannot open directory '{path}': {err}"))?;
-        let result = self.read_at(fid, 0, 1).await;
-        self.clunk_quietly(fid).await;
-        result
+        let result = self.read_at(dir.fid(), 0, 1).await;
+        dir.finish_read(result)
+            .await
             .map(|_| ())
             .map_err(|err| anyhow!("Cannot read directory '{path}': {err}"))
     }
@@ -655,19 +593,18 @@ impl NamespaceFs {
         path: &str,
         max_entries: usize,
     ) -> std::result::Result<(Vec<String>, bool), ErrorCode> {
-        let fid = self.open_directory(path).await?;
-        let read_res = self
-            .read_bounded_opened(fid, MAX_NAMESPACE_DIR_LISTING_BYTES)
-            .await;
-        self.clunk_quietly(fid).await;
-        let bytes = match read_res {
-            Ok(bytes) => bytes,
-            Err(ReadBoundedError::Protocol(err)) => return Err(err),
-            Err(ReadBoundedError::TooLarge) => return Err(ErrorCode::Io),
-            #[cfg(feature = "codemode")]
-            Err(ReadBoundedError::BudgetExceeded { .. }) => return Err(ErrorCode::Io),
-        };
-        let text = String::from_utf8(bytes).map_err(|_| ErrorCode::Io)?;
+        let dir = self.open_directory(path).await?;
+        let result = self
+            .read_bounded_opened(dir.fid(), MAX_NAMESPACE_DIR_LISTING_BYTES)
+            .await
+            .map_err(|err| match err {
+                ReadBoundedError::Protocol(err) => err,
+                ReadBoundedError::TooLarge => ErrorCode::Io,
+                #[cfg(feature = "codemode")]
+                ReadBoundedError::BudgetExceeded { .. } => ErrorCode::Io,
+            })
+            .and_then(|bytes| String::from_utf8(bytes).map_err(|_| ErrorCode::Io));
+        let text = dir.finish_read(result).await?;
         self.observe_read(path);
         Ok(parse_dir_names(&text, max_entries))
     }
@@ -798,26 +735,13 @@ impl NamespaceFs {
     }
 
     async fn stat_raw(&self, path: &str) -> std::result::Result<Stat, ErrorCode> {
-        let (fid, _) = self.walk_to(path).await?;
-        let res = self.stat_fid(fid).await;
-        self.clunk_quietly(fid).await;
-        res
+        let (owner, _) = self.walk_to(path).await?;
+        let result = self.stat_fid(owner.fid()).await;
+        owner.finish_read(result).await
     }
 
-    async fn walk_to(&self, path: &str) -> std::result::Result<(Fid, Qid), ErrorCode> {
-        let fid = alloc_fid();
-        match self
-            .transport
-            .call(Request::Walk {
-                fid: Fid::ROOT,
-                newfid: fid,
-                names: split_path(path),
-            })
-            .await?
-        {
-            Response::Walk { qid } => Ok((fid, qid)),
-            _ => Err(ErrorCode::Io),
-        }
+    async fn walk_to(&self, path: &str) -> std::result::Result<(OwnedFid, Qid), ErrorCode> {
+        OwnedFid::walk(&self.transport, &split_path(path)).await
     }
 
     async fn stat_fid(&self, fid: Fid) -> std::result::Result<Stat, ErrorCode> {
@@ -849,14 +773,6 @@ impl NamespaceFs {
             _ => Err(ErrorCode::Io),
         }
     }
-
-    async fn clunk_quietly(&self, fid: Fid) {
-        let _ = self.transport.call(Request::Clunk { fid }).await;
-    }
-}
-
-fn alloc_fid() -> Fid {
-    Fid::fresh()
 }
 
 fn split_path(path: &str) -> Vec<String> {
