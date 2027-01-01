@@ -8,15 +8,42 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-fn fixture() -> (View, Arc<AtomicBool>) {
+#[derive(Default)]
+struct Peer {
+    revoked: AtomicBool,
+    hold_read: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+}
+
+impl Peer {
+    fn cancel_read<T: Send>(
+        &self,
+        runtime: &Runtime,
+        wire: &Wire,
+        read: impl FnOnce() -> T + Send,
+    ) -> T {
+        let (accepted, pending) = std::sync::mpsc::channel();
+        *self.hold_read.lock().unwrap() = Some(accepted);
+        std::thread::scope(|scope| {
+            let request = scope.spawn(read);
+            // Close only after the peer sees the request. A read started
+            // on an already closed connection misses the teardown race.
+            let received = pending.recv_timeout(Duration::from_secs(5));
+            runtime.block_on(wire.close());
+            received.unwrap();
+            request.join().unwrap()
+        })
+    }
+}
+
+fn fixture() -> (View, Arc<Peer>) {
     let runtime = Arc::new(
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap(),
     );
-    let revoked = Arc::new(AtomicBool::new(false));
-    let flag = revoked.clone();
+    let peer = Arc::new(Peer::default());
+    let control = peer.clone();
     let wire = runtime.block_on(async {
         let (client, server) = tokio::net::UnixStream::pair().unwrap();
         let (read, write) = client.into_split();
@@ -28,11 +55,17 @@ fn fixture() -> (View, Arc<AtomicBool>) {
             );
             let tree = InProcessTransport::new(Arc::new(fs));
             while let Ok(Some((tag, op))) = read_tagged_request_frame(&mut input).await {
+                if matches!(op, Op::Read { .. })
+                    && let Some(accepted) = control.hold_read.lock().unwrap().take()
+                {
+                    accepted.send(()).unwrap();
+                    continue;
+                }
                 let mut result = match op {
                     // A legacy reader cannot rely on support for Discard.
                     Op::Discard { .. } => Err(ErrorCode::Unsupported),
                     Op::Clunk { .. } => tree.call(op).await,
-                    _ if flag.load(Ordering::Acquire) => Err(ErrorCode::NoAccess),
+                    _ if control.revoked.load(Ordering::Acquire) => Err(ErrorCode::NoAccess),
                     _ => tree.call(op).await,
                 };
                 if let Ok(Response::Stat { stat }) = &mut result {
@@ -56,7 +89,7 @@ fn fixture() -> (View, Arc<AtomicBool>) {
             wire,
             runtime,
         },
-        revoked,
+        peer,
     )
 }
 
@@ -99,7 +132,7 @@ fn pages_resume_at_complete_names_and_surface_errors() {
 
 #[test]
 fn open_handles_are_read_only_rechecked_and_closed_on_transport_failure() {
-    let (view, revoked) = fixture();
+    let (view, peer) = fixture();
     let (path, a) = view.child(INodeNo::ROOT, &format!("{:064}", 0)).unwrap();
     view.nodes().unwrap().lookup(a.ino, path).unwrap();
     assert_eq!(
@@ -122,11 +155,14 @@ fn open_handles_are_read_only_rechecked_and_closed_on_transport_failure() {
     view.nodes().unwrap().forget(a.ino, 1);
     let fid = view.nodes().unwrap().fid(a.ino, fh).unwrap();
     assert_eq!(view.call(view.wire.read(fid, 0, 10)).unwrap(), b"payload");
-    revoked.store(true, Ordering::Release);
+    peer.revoked.store(true, Ordering::Release);
     assert_eq!(view.call(view.wire.read(fid, 0, 10)), Err(Errno::EACCES));
-    view.runtime.block_on(view.wire.close());
-    assert_eq!(view.call(view.wire.read(fid, 0, 10)), Err(Errno::EIO));
+    let interrupted = peer.cancel_read(&view.runtime, &view.wire, || {
+        view.call(view.wire.read(fid, 0, 10))
+    });
+    assert_eq!(interrupted, Err(Errno::EIO));
     assert_eq!(view.release_handle(a.ino, fh), Err(Errno::EIO));
+    assert_eq!(view.nodes().unwrap().fid(a.ino, fh), Err(Errno::EBADF));
     assert_eq!(view.nodes().unwrap().path(a.ino), Err(Errno::ESTALE));
 }
 
@@ -135,7 +171,7 @@ fn open_handles_are_read_only_rechecked_and_closed_on_transport_failure() {
 fn mounted_projection_pages_parallel_reads_revoke_and_teardown() {
     let root = std::path::PathBuf::from(std::env::var_os("ALAN_TEST_FUSE_DIR").unwrap());
     assert!(fs::read_dir(&root).unwrap().next().is_none());
-    let (view, revoked) = fixture();
+    let (view, peer) = fixture();
     let wire = view.wire.clone();
     let runtime = view.runtime.clone();
     let session = Session::new(view, &root, &config())
@@ -165,18 +201,22 @@ fn mounted_projection_pages_parallel_reads_revoke_and_teardown() {
         }
     });
     let mut reader = fs::File::open(file).unwrap();
-    revoked.store(true, Ordering::Release);
+    peer.revoked.store(true, Ordering::Release);
     assert!(reader.read(&mut [0; 8]).is_err());
-    runtime.block_on(wire.close());
-    assert!(reader.read(&mut [0; 8]).is_err());
+    let interrupted = peer.cancel_read(&runtime, &wire, || reader.read(&mut [0; 8]));
+    assert_eq!(
+        interrupted.unwrap_err().raw_os_error(),
+        Some(nix::libc::EIO)
+    );
     drop(reader);
     session.umount_and_join().unwrap();
+    assert_eq!(Arc::strong_count(&wire), 1);
     assert!(fs::read_dir(&root).unwrap().next().is_none());
 }
 
 #[test]
 fn paged_wire_listing_does_not_pin_names_or_block_other_file_reads() {
-    let (view, revoked) = fixture();
+    let (view, peer) = fixture();
     let root = INodeNo::ROOT;
     let dir = view.open_handle(root, OpenFlags(0), FileKind::Dir).unwrap();
     let (path, held) = view.child(root, &format!("{:064}", 17)).unwrap();
@@ -214,7 +254,7 @@ fn paged_wire_listing_does_not_pin_names_or_block_other_file_reads() {
     });
     assert_eq!(total, 1300);
     assert!(offset > u64::from(CHUNK));
-    revoked.store(true, Ordering::Release);
+    peer.revoked.store(true, Ordering::Release);
     assert_eq!(view.list(root, dir, 0, |_, _, _| false), Err(Errno::EACCES));
     view.release_handle(root, dir).unwrap();
     view.release_handle(held.ino, file).unwrap();
