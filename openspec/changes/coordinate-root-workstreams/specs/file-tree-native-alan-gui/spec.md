@@ -86,3 +86,16 @@ A desktop SHALL use the current Host's confirmed dispatch receipt for live proje
 - **THEN** verify the recording against today's binding, input and request before offering a continuation
 - **AND** only a fresh reviewed message and new grant may start a Process from that recording
 - **AND** never recover a permission, a previous response or an uncertain delivery as a new decision
+
+### Requirement: Choose the execution owner from Root
+The local desktop SHALL handle `/delegate <goal>` in the composer, using the existing Workstream and project review flows.
+
+#### Scenario: Pick the current owner
+- **WHEN** a current named checkpoint is available
+- **THEN** offer continuation with the exact checkpoint and task, without changing the active conversation
+- **AND** a stale selection cannot launch an alternative
+
+#### Scenario: Independent goal or cancelled review
+- **WHEN** the user selects a bound project
+- **THEN** require review of the destination, access and exact goal
+- **AND** cancellation keeps the draft and creates no Agent

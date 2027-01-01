@@ -35,7 +35,7 @@ pub(crate) fn is_composer_command(text: &str) -> bool {
     text.trim_start().starts_with('!') || local_slash_command(text).is_some()
 }
 
-fn run_local_slash_command(store: Store, raw_cmd: &str) -> bool {
+pub(crate) fn run_local_slash_command(store: Store, raw_cmd: &str) -> bool {
     match local_slash_command(raw_cmd) {
         None => return false,
         Some(LocalSlash::Complete(prefix)) => {
@@ -43,6 +43,10 @@ fn run_local_slash_command(store: Store, raw_cmd: &str) -> bool {
             return true;
         }
         Some(LocalSlash::Run(action)) => action(&store),
+        Some(LocalSlash::Delegate(goal)) => {
+            crate::desktop::delegation::route::open(store, goal);
+            return true;
+        }
         Some(LocalSlash::Project(key)) => store.select_project(key),
         Some(LocalSlash::SetPosture(p)) => {
             store.default_posture.set(p);

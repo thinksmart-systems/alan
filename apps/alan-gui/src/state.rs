@@ -720,6 +720,7 @@ impl Store {
     }
 
     pub(crate) fn delegate(&self) {
+        self.desktop.route.set(None);
         self.desktop.menu.set(None);
         self.desktop.scope_open.set(false);
         self.desktop.resuming.set(None);

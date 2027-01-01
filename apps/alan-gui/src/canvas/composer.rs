@@ -28,6 +28,12 @@ pub(super) const SLASH_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "Workspace",
         "shift+mod+M",
     ),
+    (
+        "/delegate",
+        "Review a Workstream or start project work",
+        "Workspace",
+        "…",
+    ),
     ("/project", "Switch bound project", "Workspace", "mod+O"),
     ("/new", "Start a new chat", "Workspace", "mod+N"),
     (
@@ -176,6 +182,7 @@ fn manual_skill_slug<'a>(pkg_id: &'a str, manual_path: &'a str) -> &'a str {
 pub(super) enum LocalSlash<'a> {
     Run(fn(&Store)),
     Complete(&'static str),
+    Delegate(&'a str),
     Project(&'a str),
     SetPosture(Posture),
 }
@@ -184,6 +191,15 @@ pub(super) fn local_slash_command(raw_cmd: &str) -> Option<LocalSlash<'_>> {
     let trimmed = raw_cmd.trim();
     if !trimmed.starts_with('/') {
         return None;
+    }
+    let verb = trimmed.split_whitespace().next()?;
+    if verb.eq_ignore_ascii_case("/delegate") {
+        let goal = trimmed[verb.len()..].trim();
+        return Some(if goal.is_empty() {
+            LocalSlash::Complete("/delegate ")
+        } else {
+            LocalSlash::Delegate(goal)
+        });
     }
     if let Some(arg) = trimmed.strip_prefix("/project ") {
         return Some(LocalSlash::Project(arg.trim()));

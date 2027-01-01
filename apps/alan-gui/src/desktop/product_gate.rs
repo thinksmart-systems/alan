@@ -1,5 +1,5 @@
 //! Native view checks shared between local tests and the isolated product gate.
-mod attention;
+pub(super) mod attention;
 mod evidence;
 mod tape_flow;
 
