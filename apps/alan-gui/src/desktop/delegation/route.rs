@@ -41,7 +41,6 @@ impl Review {
     }
     pub(super) fn sent(&self, store: Store) {
         store.draft.set(String::new());
-        store.desktop.route.set(None);
     }
 }
 
@@ -221,7 +220,7 @@ pub(super) fn render(store: Store, review: Review) -> View {
 }
 
 fn picker(store: Store, review: &Review) -> View {
-    let close = move || store.desktop.delegation.set(false);
+    let close = move || store.close_delegation();
     let mut choices = column().gap(px(6.));
     let options = crate::palette::items_with_work(store, true)
         .into_iter()
@@ -328,7 +327,7 @@ fn directive_stays_local_and_cannot_outlive_its_owner_or_draft() {
         store.draft.set("next".into());
         assert!(!review.current(store));
         store.draft.set(cmd.into());
-        store.desktop.delegation.set(false);
+        store.close_delegation();
         assert!(!review.current(store));
         assert_eq!(store.draft.get(), cmd);
         assert!(!crate::canvas::run_local_slash_command(
@@ -355,6 +354,8 @@ fn delegation_uses_the_reviewed_checkpoint_and_exact_task() {
         ("move", true),
         ("edit", true),
         ("unchanged", true),
+        ("cancel", true),
+        ("escape", false),
     ] {
         let cmd = if natural {
             "请继续 docs 工作流，核对日志"
@@ -404,6 +405,14 @@ fn delegation_uses_the_reviewed_checkpoint_and_exact_task() {
                 }
             });
             on_host_event("edit", move |_| store.draft.set("new".into()));
+            on_host_event("palette", move |_| {
+                assert!(!store.desktop.delegation.get());
+                assert!(store.desktop.route.get().is_none());
+                assert_eq!(store.draft.get(), cmd);
+                store.draft.set("different personal draft".into());
+                let next = store.instances.get()[0].snap.work[1].clone();
+                crate::palette::run(store, &Command::Work(Box::new(next)));
+            });
             on_host_event("move", move |c| {
                 assert_eq!(store.draft.get(), cmd);
                 store.instances.update(|v| {
@@ -419,6 +428,50 @@ fn delegation_uses_the_reviewed_checkpoint_and_exact_task() {
         h.core_mut().host_event("open", &serde_json::Value::Null);
         if !natural {
             press(&mut h, "alan.root.resume.docs");
+        }
+        if matches!(change, "cancel" | "escape") {
+            if change == "cancel" {
+                press(&mut h, "alan.root.resume.cancel");
+            } else {
+                h.with_agent(move |_| crate::shell_controls::handle_escape(store));
+            }
+            let _ = h.core_mut().commit();
+            h.core_mut().host_event("palette", &serde_json::Value::Null);
+            use nsh_core::{EventKind, EventPayload, MountItem};
+            let core = h.core_mut();
+            let frame = core.commit().unwrap();
+            let confirm = crate::desktop::product_gate::attention::button_id(
+                &frame.items,
+                "alan.root.resume.confirm",
+            )
+            .unwrap();
+            let input = frame
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    MountItem::Create { id, .. } if core.listens(*id, EventKind::ChangeText) => {
+                        Some(*id)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert!(core.component_event(
+                input,
+                EventKind::ChangeText,
+                &EventPayload::Text {
+                    text: "independent task".into(),
+                    count: 1
+                }
+            ));
+            assert!(core.component_event(confirm, EventKind::Press, &EventPayload::None));
+            let Intent::Resume { request, .. } = intents.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(request.stream_name, "docs-extra");
+            assert_eq!(request.task, "independent task");
+            assert!(intents.try_recv().is_err());
+            h.with_agent(move |_| assert_eq!(store.draft.get(), "different personal draft"));
+            continue;
         }
         if change != "unchanged" {
             h.core_mut().host_event(change, &serde_json::json!("a"));

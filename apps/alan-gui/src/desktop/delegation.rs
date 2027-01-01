@@ -108,7 +108,7 @@ pub(crate) fn render(store: Store) -> View {
     let name = signal(retry.as_ref().map(|r| r.role.clone()).unwrap_or_default());
     let task = signal(retry.as_ref().map(|r| r.task.clone()).unwrap_or_default());
     let error = signal(String::new());
-    let close = move || open.set(false);
+    let close = move || store.close_delegation();
     let send = move || {
         if !open.get_untracked() || store.quitting.get_untracked() {
             return;

@@ -70,7 +70,7 @@ pub(crate) fn choose_goal(
 
 pub(super) fn render(store: Store, request: ProjectStart, route: Option<route::Review>) -> View {
     let open = store.desktop.delegation;
-    let close = move || open.set(false);
+    let close = move || store.close_delegation();
     let error = signal(String::new());
     let goal = signal(request.goal.clone());
     let explanation = request
@@ -133,7 +133,6 @@ pub(super) fn render(store: Store, request: ProjectStart, route: Option<route::R
         let mut start = request.clone();
         start.goal = body;
         close();
-        store.desktop.dispatch.set(None);
         store.toast.set(Some((format!("Starting {label}…"), true)));
         store.send(Intent::StartProject(Box::new(start)));
     };

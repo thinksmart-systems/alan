@@ -2,7 +2,7 @@ use super::*;
 use nsh_core::{EventKind, EventPayload, MountItem};
 use nsh_ui_sdk::AgentCoreHarness;
 
-fn button_id(items: &[MountItem], expected: &str) -> Option<u32> {
+pub(in crate::desktop) fn button_id(items: &[MountItem], expected: &str) -> Option<u32> {
     let mut ids = items.iter().filter_map(|item| match item {
         MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(expected) => {
             Some(*id)
