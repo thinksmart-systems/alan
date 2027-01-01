@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use alan_sysfs::{SysCompositorBackend, WinControlCommand, WindowRect};
 use smithay::backend::input::{
-    Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent, KeyboardKeyEvent,
-    PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+    AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
+    KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
 };
 use smithay::backend::libinput::LibinputInputBackend;
 use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
@@ -142,22 +142,23 @@ impl SmithayCompState {
             let cancel_gen = Arc::clone(&selection_gen);
             let Some(buf) = read_fd_with_timeout_and_cancel(
                 read_fd,
-                MAX_CLIPBOARD_BYTES,
+                MAX_CLIPBOARD_BYTES + 1,
                 Duration::from_secs(2),
                 move || cancel_gen.try_lock().is_ok_and(|g| *g != expected_gen),
             ) else {
                 return;
             };
-            if let Ok(text) = String::from_utf8(buf) {
-                runtime.block_on(async {
-                    let current = selection_gen.lock().await;
-                    if *current == expected_gen {
-                        backend
-                            .update_clipboard(Some(text), None, None, false)
-                            .await;
-                    }
-                });
-            }
+            let next_text = if buf.len() <= MAX_CLIPBOARD_BYTES {
+                String::from_utf8(buf).ok()
+            } else {
+                None
+            };
+            runtime.block_on(async {
+                let current = selection_gen.lock().await;
+                if *current == expected_gen {
+                    backend.update_clipboard(next_text, None, None, false).await;
+                }
+            });
         });
     }
 
@@ -773,6 +774,31 @@ pub(crate) fn dispatch_libinput_event(
                 event.time(),
                 event.time_msec(),
             );
+        }
+        InputEvent::PointerMotionAbsolute { event } => {
+            let mut bounds: Option<(i32, i32, i32, i32)> = None;
+            for out in state.outputs.values() {
+                let loc = out.current_location();
+                let scale = out.current_scale().fractional_scale().max(0.25);
+                let (phys_w, phys_h) = out
+                    .current_mode()
+                    .map(|m| (m.size.w.max(1), m.size.h.max(1)))
+                    .unwrap_or((1920, 1080));
+                let log_w = (f64::from(phys_w) / scale).round().max(1.0) as i32;
+                let log_h = (f64::from(phys_h) / scale).round().max(1.0) as i32;
+                let (x1, y1) = (loc.x.saturating_add(log_w), loc.y.saturating_add(log_h));
+                bounds = Some(match bounds {
+                    Some((bx0, by0, bx1, by1)) => {
+                        (bx0.min(loc.x), by0.min(loc.y), bx1.max(x1), by1.max(y1))
+                    }
+                    None => (loc.x, loc.y, x1, y1),
+                });
+            }
+            let (x0, y0, x1, y1) = bounds.unwrap_or((0, 0, 1920, 1080));
+            let pos = event.position_transformed(((x1 - x0).max(1), (y1 - y0).max(1)).into());
+            let loc = state
+                .clamp_pointer_to_outputs((pos.x + f64::from(x0), pos.y + f64::from(y0)).into());
+            state.handle_pointer_motion_absolute(loc, event.time_msec());
         }
         InputEvent::PointerButton { event } => {
             state.handle_pointer_button(event.button_code(), event.state(), event.time_msec());

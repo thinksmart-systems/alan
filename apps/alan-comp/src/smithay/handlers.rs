@@ -24,7 +24,9 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, Resource};
 use smithay::utils::{Logical, Rectangle, Serial};
 use smithay::wayland::buffer::BufferHandler;
-use smithay::wayland::compositor::{CompositorClientState, CompositorHandler, CompositorState};
+use smithay::wayland::compositor::{
+    CompositorClientState, CompositorHandler, CompositorState, with_states,
+};
 use smithay::wayland::dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
 use smithay::wayland::idle_notify::{IdleNotifierHandler, IdleNotifierState};
 use smithay::wayland::output::OutputHandler;
@@ -39,7 +41,8 @@ use smithay::wayland::shell::wlr_layer::{
 };
 use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
 use smithay::wayland::shell::xdg::{
-    PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+    PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface, XdgShellHandler,
+    XdgShellState,
 };
 use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::{
@@ -385,6 +388,17 @@ impl SmithayCompState {
             Some((_, rect, owner)) => (rect.x, rect.y, owner.as_deref()),
             None => return positioner.get_geometry(),
         };
+        let parent_geom_loc = with_states(&parent, |states| {
+            states
+                .cached_state
+                .get::<SurfaceCachedState>()
+                .current()
+                .geometry
+                .map(|g| g.loc)
+                .unwrap_or_default()
+        });
+        let parent_origin_x = parent_x.saturating_add(parent_geom_loc.x);
+        let parent_origin_y = parent_y.saturating_add(parent_geom_loc.y);
         let output = owner_output
             .and_then(|name| self.outputs.get(name))
             .or_else(|| self.outputs.values().next());
@@ -401,8 +415,8 @@ impl SmithayCompState {
         let log_h = (f64::from(phys_h) / scale).round().max(1.0) as i32;
         let target: Rectangle<i32, Logical> = Rectangle::new(
             (
-                loc.x.saturating_sub(parent_x),
-                loc.y.saturating_sub(parent_y),
+                loc.x.saturating_sub(parent_origin_x),
+                loc.y.saturating_sub(parent_origin_y),
             )
                 .into(),
             (log_w, log_h).into(),
