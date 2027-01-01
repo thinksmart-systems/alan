@@ -102,6 +102,17 @@ fn is_client_writable_history_path(names: &[String]) -> bool {
     matches!(names, [file] if file == "ctl" || file == "summary_ctl")
 }
 
+fn take_view_fid<T>(fids: &Mutex<HashMap<Fid, T>>, fid: Fid) -> Result<Option<T>, ErrorCode> {
+    if fid == Fid::ROOT {
+        return Ok(None);
+    }
+    fids.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&fid)
+        .map(Some)
+        .ok_or(ErrorCode::NotFound)
+}
+
 #[derive(Clone)]
 struct ViewFid {
     write_open: bool,
@@ -181,7 +192,7 @@ impl FileServer for AgentRootView {
         let target = match self.root.target_of(inner_newfid).await {
             Ok(target) => target,
             Err(err) => {
-                let _ = self.root.clunk(inner_newfid).await;
+                let _ = self.root.discard(inner_newfid).await;
                 return Err(err);
             }
         };
@@ -208,7 +219,7 @@ impl FileServer for AgentRootView {
             }
         };
         if !inserted {
-            let _ = self.root.clunk(inner_newfid).await;
+            let _ = self.root.discard(inner_newfid).await;
             return Err(ErrorCode::BadRequest);
         }
         Ok(qid)
@@ -347,7 +358,7 @@ impl FileServer for AgentRootView {
             Ok(target) => target,
             Err(err) => {
                 if self.root.remove(inner_newfid).await.is_err() {
-                    let _ = self.root.clunk(inner_newfid).await;
+                    let _ = self.root.discard(inner_newfid).await;
                 }
                 return Err(err);
             }
@@ -372,7 +383,7 @@ impl FileServer for AgentRootView {
         };
         if !inserted {
             if self.root.remove(inner_newfid).await.is_err() {
-                let _ = self.root.clunk(inner_newfid).await;
+                let _ = self.root.discard(inner_newfid).await;
             }
             return Err(ErrorCode::BadRequest);
         }
@@ -392,16 +403,17 @@ impl FileServer for AgentRootView {
         Ok(())
     }
 
-    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
-        if fid == Fid::ROOT {
-            return Ok(());
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        if let Some(entry) = take_view_fid(&self.fids, fid)? {
+            self.root.discard(entry.inner_fid).await?;
         }
-        let entry = self
-            .fids
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&fid)
-            .ok_or(ErrorCode::NotFound)?;
+        Ok(())
+    }
+
+    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        let Some(entry) = take_view_fid(&self.fids, fid)? else {
+            return Ok(());
+        };
         if let Some((_, agent, _)) = &self.delegate
             && let Some(data) = entry.pending.written()
         {
@@ -419,9 +431,11 @@ impl FileServer for AgentRootView {
             } else {
                 Err(ErrorCode::NoAccess)
             };
-            let closed = self.root.clunk(entry.inner_fid).await;
-            written?;
-            return closed;
+            if let Err(error) = written {
+                let _ = self.root.discard(entry.inner_fid).await;
+                return Err(error);
+            }
+            return self.root.clunk(entry.inner_fid).await;
         }
         self.root.clunk(entry.inner_fid).await
     }
@@ -536,7 +550,7 @@ impl FileServer for AgentFsView {
             }
         };
         if !inserted {
-            let _ = self.fs.clunk(inner_newfid).await;
+            let _ = self.fs.discard(inner_newfid).await;
             return Err(ErrorCode::BadRequest);
         }
         Ok(qid)
@@ -599,16 +613,17 @@ impl FileServer for AgentFsView {
         self.fs.remove(entry.inner_fid).await
     }
 
-    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
-        if fid == Fid::ROOT {
-            return Ok(());
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        if let Some(entry) = take_view_fid(&self.fids, fid)? {
+            self.fs.discard(entry.inner_fid).await?;
         }
-        let entry = self
-            .fids
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&fid)
-            .ok_or(ErrorCode::NotFound)?;
+        Ok(())
+    }
+
+    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        let Some(entry) = take_view_fid(&self.fids, fid)? else {
+            return Ok(());
+        };
         self.fs.clunk(entry.inner_fid).await
     }
 }

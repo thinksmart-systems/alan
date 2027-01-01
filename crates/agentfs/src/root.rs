@@ -120,6 +120,21 @@ pub struct AgentRootFs {
 }
 
 impl AgentRootFs {
+    async fn release(&self, fid: Fid, commit: bool) -> Result<(), ErrorCode> {
+        if fid == Fid::ROOT {
+            return Ok(());
+        }
+        self.output_leases.release_fid(fid);
+        let entry = self
+            .state
+            .lock()
+            .await
+            .fids
+            .remove(&fid)
+            .ok_or(ErrorCode::NotFound)?;
+        release_node(entry.node, commit).await
+    }
+
     fn with_sources(
         proc: Arc<dyn FileServer>,
         process_events: Option<Arc<dyn ProcessEventSource>>,
@@ -569,13 +584,7 @@ impl AgentRootFs {
             return Err(ErrorCode::BadRequest);
         }
         let backing_fid = Fid::fresh();
-        let qid = match backing.create(dir_fid, backing_fid, name, kind).await {
-            Ok(qid) => qid,
-            Err(e) => {
-                let _ = backing.clunk(backing_fid).await;
-                return Err(e);
-            }
-        };
+        let qid = backing.create(dir_fid, backing_fid, name, kind).await?;
         if let Err(e) = self
             .insert_fid(
                 newfid,
@@ -705,12 +714,12 @@ impl FileServer for AgentRootFs {
         let qid = match self.qid_for_node(&new_node).await {
             Ok(qid) => qid,
             Err(error) => {
-                release_node(new_node).await;
+                let _ = release_node(new_node, false).await;
                 return Err(error);
             }
         };
         if let Err(error) = self.insert_fid(newfid, new_node.clone()).await {
-            release_node(new_node).await;
+            let _ = release_node(new_node, false).await;
             return Err(error);
         }
         Ok(qid)
@@ -928,21 +937,11 @@ impl FileServer for AgentRootFs {
     }
 
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
-        if fid == Fid::ROOT {
-            return Ok(());
-        }
-        self.output_leases.release_fid(fid);
-        let entry = self.state.lock().await.fids.remove(&fid);
-        match entry.map(|entry| entry.node) {
-            Some(Node::AgentFile {
-                backing,
-                backing_fid,
-                ..
-            }) => backing.clunk(backing_fid).await,
-            Some(Node::ProcFile { proc, proc_fid, .. }) => proc.clunk(proc_fid).await,
-            Some(Node::Root | Node::AgentRoot { .. } | Node::AgentChildren { .. }) => Ok(()),
-            None => Err(ErrorCode::NotFound),
-        }
+        self.release(fid, true).await
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.release(fid, false).await
     }
 }
 

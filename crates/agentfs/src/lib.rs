@@ -183,6 +183,14 @@ struct AgentFid {
     read_snapshot: Option<Vec<u8>>,
 }
 
+impl State {
+    fn take_fid(&mut self, fid: Fid) -> Result<AgentFid, ErrorCode> {
+        let entry = self.fids.remove(&fid).ok_or(ErrorCode::NotFound)?;
+        self.release_exclusive_writer(fid);
+        Ok(entry)
+    }
+}
+
 impl AgentFid {
     fn at(node: Node) -> Self {
         Self {
@@ -746,16 +754,19 @@ impl FileServer for AgentFs {
         Err(ErrorCode::Unsupported)
     }
 
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        if fid != Fid::ROOT {
+            self.state.lock().await.take_fid(fid)?;
+        }
+        Ok(())
+    }
+
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
         if fid == Fid::ROOT {
             return Ok(());
         }
         let mut state = self.state.lock().await;
-        let Some(f) = state.fids.remove(&fid) else {
-            return Err(ErrorCode::NotFound);
-        };
-        // Releasing an exclusive writer fid releases its stream lease.
-        state.release_exclusive_writer(fid);
+        let f = state.take_fid(fid)?;
         let bytes = match f.document.finish() {
             Ok(Some(bytes)) => bytes,
             Ok(None) => return Ok(()),

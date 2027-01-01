@@ -485,6 +485,21 @@ impl FileServer for ProcFs {
         Err(ErrorCode::Unsupported)
     }
 
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        if fid == Fid::ROOT && !matches!(self.root_node, Node::Clone) {
+            return Ok(());
+        }
+        let mut state = self.state.lock().await;
+        let f = state
+            .fids
+            .remove(&self.fid_key(fid))
+            .ok_or(ErrorCode::NotFound)?;
+        if let Some(pid) = f.clone_pid {
+            state.table.discard(pid);
+        }
+        Ok(())
+    }
+
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
         if fid == Fid::ROOT && !matches!(self.root_node, Node::Clone) {
             return Ok(());

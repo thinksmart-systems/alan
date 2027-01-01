@@ -33,7 +33,7 @@ pub(super) fn resolved_target_of(node: Node) -> ResolvedTarget {
 
 pub(super) async fn rollback_created_fid(server: &Arc<dyn FileServer>, fid: Fid) {
     if server.remove(fid).await.is_err() {
-        let _ = server.clunk(fid).await;
+        let _ = server.discard(fid).await;
     }
 }
 
@@ -48,7 +48,7 @@ pub(super) async fn read_file_text(
             let length = match server.stat(fid).await {
                 Ok(stat) => stat.length,
                 Err(e) => {
-                    let _ = server.clunk(fid).await;
+                    let _ = server.discard(fid).await;
                     return Err(e);
                 }
             };
@@ -218,19 +218,20 @@ pub(super) fn root_qid(listing: &[String]) -> Qid {
     }
 }
 
-pub(super) async fn release_node(node: Node) {
-    match node {
+pub(super) async fn release_node(node: Node, commit: bool) -> Result<(), ErrorCode> {
+    let (server, fid) = match node {
         Node::AgentFile {
             backing,
             backing_fid,
             ..
-        } => {
-            let _ = backing.clunk(backing_fid).await;
-        }
-        Node::ProcFile { proc, proc_fid, .. } => {
-            let _ = proc.clunk(proc_fid).await;
-        }
-        Node::Root | Node::AgentRoot { .. } | Node::AgentChildren { .. } => {}
+        } => (backing, backing_fid),
+        Node::ProcFile { proc, proc_fid, .. } => (proc, proc_fid),
+        Node::Root | Node::AgentRoot { .. } | Node::AgentChildren { .. } => return Ok(()),
+    };
+    if commit {
+        server.clunk(fid).await
+    } else {
+        server.discard(fid).await
     }
 }
 

@@ -530,6 +530,9 @@ async fn single_producer_streams_require_write_exclusive_and_allow_concurrent_re
         fs.walk(Fid::ROOT, Fid::new(30), &names).await.unwrap();
         fs.open(Fid::new(30), OpenMode::WriteExclusive).await.unwrap();
         fs.write(Fid::new(30), 0, b"second\n").await.unwrap();
+        fs.discard(Fid::new(30)).await.unwrap();
+        fs.walk(Fid::ROOT, Fid::new(30), &names).await.unwrap();
+        fs.open(Fid::new(30), OpenMode::WriteExclusive).await.unwrap();
         fs.clunk(Fid::new(30)).await.unwrap();
 
         assert_eq!(read_text(&fs, path, Fid::new(40)).await, "first\nsecond\n");
@@ -741,4 +744,23 @@ async fn failed_input_does_not_publish_a_turn_or_block_a_new_fid() {
         .await
         .unwrap();
     assert_eq!(read_input_messages(&fs, Fid::fresh()).await, ["next"]);
+}
+
+#[tokio::test]
+async fn discarded_agent_input_does_not_publish_even_an_empty_turn() {
+    let fs = AgentFs::new();
+    let fid = Fid::fresh();
+    for bytes in [b"valid".as_slice(), b""] {
+        fs.walk(Fid::ROOT, fid, &["io".into(), "input".into()])
+            .await
+            .unwrap();
+        fs.open(fid, OpenMode::Write).await.unwrap();
+        fs.write(fid, 0, bytes).await.unwrap();
+        fs.discard(fid).await.unwrap();
+        assert_eq!(fs.clunk(fid).await, Err(ErrorCode::NotFound));
+    }
+    write_doc(&fs, &["io", "input"], fid, b"kept")
+        .await
+        .unwrap();
+    assert_eq!(read_input_messages(&fs, Fid::fresh()).await, ["kept"]);
 }

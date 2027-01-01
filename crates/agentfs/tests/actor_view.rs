@@ -978,10 +978,8 @@ async fn delegated_document_cannot_restart_after_an_out_of_order_chunk() {
     let fx = setup_fixture().await;
     let (writer, _connection) = fx.agent_root.automation_view("root", true).await.unwrap();
     let fid = next_fid();
-    writer
-        .walk(Fid::ROOT, fid, &split_path("/root/io/input"))
-        .await
-        .unwrap();
+    let path = split_path("/root/io/input");
+    writer.walk(Fid::ROOT, fid, &path).await.unwrap();
     writer.open(fid, OpenMode::Write).await.unwrap();
     writer.write(fid, 0, b"valid").await.unwrap();
     for offset in [9, 0, 5] {
@@ -991,4 +989,9 @@ async fn delegated_document_cannot_restart_after_an_out_of_order_chunk() {
         );
     }
     writer.clunk(fid).await.unwrap();
+    writer.walk(Fid::ROOT, fid, &path).await.unwrap();
+    writer.open(fid, OpenMode::Write).await.unwrap();
+    writer.write(fid, 0, b"valid").await.unwrap();
+    writer.discard(fid).await.unwrap();
+    assert_eq!(writer.clunk(fid).await, Err(ErrorCode::NotFound));
 }
