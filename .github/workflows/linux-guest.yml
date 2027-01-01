@@ -9,6 +9,7 @@ on:
       - rust-toolchain.toml
       - .github/workflows/linux-guest.yml
       - scripts/harness/workstation_cli.mjs
+      - crates/ap/**
       - crates/guest-mount/**
       - crates/os-host/build.rs
       - crates/os-host/src/krun.rs
@@ -94,10 +95,15 @@ jobs:
           sudo chown "$(id -u)" "$RUNNER_TEMP/cow"
           # Exercise the shared-kernel path before granting the job KVM access.
           test -c /dev/fuse
+          test -r /dev/fuse
+          test -w /dev/fuse
           export ALAN_TEST_FUSE_DIR="$RUNNER_TEMP/guest-fuse"
           mkdir "$ALAN_TEST_FUSE_DIR"
-          cargo test --locked -p alan-guest-mount --no-run
-          /usr/bin/unshare --user --map-root-user --net --mount cargo test --offline --locked -p alan-guest-mount -- --include-ignored
+          # Only the mounted test runs inside the namespace. Cargo builds as the runner.
+          cargo test --locked --release -p alan-guest-mount --target x86_64-unknown-linux-musl \
+            --config 'target.x86_64-unknown-linux-musl.linker="rust-lld"' \
+            --config 'target.x86_64-unknown-linux-musl.runner=["/usr/bin/unshare","--user","--map-root-user","--net","--mount"]' \
+            -- --ignored --nocapture
           rmdir "$ALAN_TEST_FUSE_DIR"
           sudo chown root:root /dev/kvm
           sudo chmod 0600 /dev/kvm
