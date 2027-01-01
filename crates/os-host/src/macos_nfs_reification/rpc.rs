@@ -268,7 +268,7 @@ pub enum RpcDispatchError {
     ProcUnavail,
 }
 
-/// Read one complete ONC RPC TCP record using RFC 5531 record marking.
+/// Read one complete ONC RPC stream record using RFC 5531 record marking.
 ///
 /// Returns `Ok(None)` on a clean EOF at a record boundary. Enforces
 /// [`MAX_XDR_RECORD_BYTES`] (2 MiB) and [`MAX_RPC_FRAGMENTS`] across fragments.
@@ -281,14 +281,11 @@ where
 
     loop {
         let mut header = [0u8; 4];
-        match reader.read_exact(&mut header).await {
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof && fragments == 0 => {
-                return Ok(None);
-            }
-            Err(err) => return Err(RpcError::Io(err)),
+        if fragments == 0 && reader.read(&mut header[..1]).await? == 0 {
+            return Ok(None);
         }
-
+        let start = usize::from(fragments == 0);
+        reader.read_exact(&mut header[start..]).await?;
         fragments += 1;
         if fragments > MAX_RPC_FRAGMENTS {
             return Err(RpcError::TooManyFragments);
@@ -324,7 +321,7 @@ where
     }
 }
 
-/// Write one complete ONC RPC TCP record as a single final fragment.
+/// Write one complete ONC RPC stream record as a single final fragment.
 pub async fn write_rpc_record<W>(writer: &mut W, payload: &[u8]) -> Result<(), RpcError>
 where
     W: AsyncWrite + Unpin,

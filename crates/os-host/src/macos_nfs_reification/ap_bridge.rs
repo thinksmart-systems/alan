@@ -34,6 +34,8 @@ pub const NFS3ERR_ACCES: u32 = 13;
 pub const NFS3ERR_NOTDIR: u32 = 20;
 pub const NFS3ERR_ISDIR: u32 = 21;
 pub const NFS3ERR_INVAL: u32 = 22;
+pub const NFS3ERR_FBIG: u32 = 27;
+pub const NFS3ERR_JUKEBOX: u32 = 10_008;
 pub const NFS3ERR_ROFS: u32 = 30;
 pub const NFS3ERR_NAMETOOLONG: u32 = 63;
 pub const NFS3ERR_STALE: u32 = 70;
@@ -54,10 +56,10 @@ pub const ACCESS3_EXTEND: u32 = 0x0008;
 pub const ACCESS3_DELETE: u32 = 0x0010;
 pub const ACCESS3_EXECUTE: u32 = 0x0020;
 
-/// Configuration for [`super::nfs_server::NfsLoopbackServer`] and [`super::nfs_server::NfsService`].
+/// Configuration for [`super::nfs_server::NfsService`].
 #[derive(Debug, Clone)]
 pub struct NfsServerConfig {
-    /// Maximum wait for a dynamic `read` chunk before returning a bounded snapshot.
+    /// Total read deadline for a snapshot or byte range.
     pub snapshot_read_timeout: Duration,
     /// Maximum wait for metadata operations (`walk`, `stat`, `open`).
     pub metadata_op_timeout: Duration,
@@ -69,7 +71,7 @@ pub struct NfsServerConfig {
     pub max_dir_listing_bytes: usize,
     /// Maximum path-to-inode entries retained in the inode table.
     pub max_inodes: usize,
-    /// Maximum concurrent in-flight RPC calls per TCP connection.
+    /// Maximum concurrent in-flight RPC calls per connection.
     pub max_concurrent_rpcs_per_conn: usize,
 }
 
@@ -197,7 +199,8 @@ pub(crate) struct ApSnapshotReader {
 }
 
 impl ApSnapshotReader {
-    pub(crate) fn new(server: Arc<dyn FileServer>, config: NfsServerConfig) -> Self {
+    pub(crate) fn new(server: Arc<dyn FileServer>, mut config: NfsServerConfig) -> Self {
+        config.max_read_bytes = config.max_read_bytes.clamp(1, 65_536);
         Self { server, config }
     }
 
@@ -205,271 +208,174 @@ impl ApSnapshotReader {
         &self.config
     }
 
-    fn alloc_fid() -> Fid {
-        Fid::fresh()
-    }
-
-    async fn clunk_quietly(&self, fid: Fid) {
-        let _ = tokio::time::timeout(self.config.metadata_op_timeout, self.server.clunk(fid)).await;
-    }
-
-    /// Walk `path` from `Fid::ROOT`, stat it, and resolve an accurate read-only snapshot length.
-    pub(crate) async fn walk_and_stat(&self, path: &[String]) -> Result<(Stat, u64), u32> {
-        let fid = Self::alloc_fid();
-        match tokio::time::timeout(
-            self.config.metadata_op_timeout,
-            self.server.walk(Fid::ROOT, fid, path),
-        )
-        .await
-        {
-            Ok(Ok(_)) => {}
-            Ok(Err(err)) => return Err(map_ap_error(err)),
-            Err(_) => return Err(NFS3ERR_IO),
-        }
-
-        let stat = match tokio::time::timeout(
-            self.config.metadata_op_timeout,
-            self.server.stat(fid),
-        )
-        .await
-        {
-            Ok(Ok(stat)) => stat,
-            Ok(Err(err)) => {
-                self.clunk_quietly(fid).await;
-                return Err(map_ap_error(err));
-            }
-            Err(_) => {
-                self.clunk_quietly(fid).await;
-                return Err(NFS3ERR_IO);
-            }
+    async fn with_fid<T>(
+        &self,
+        path: &[String],
+        read: impl AsyncFnOnce(Fid, Stat) -> Result<T, u32>,
+    ) -> Result<T, u32> {
+        let fid = Fid::fresh();
+        let mut lease = FidLease {
+            reader: self,
+            fid,
+            active: true,
         };
-
-        let effective_size = match stat.qid.kind {
-            FileKind::Dir => stat.length.max(512),
-            FileKind::Stream => stat.length.min(self.config.max_snapshot_bytes as u64),
-            FileKind::Clone => 0,
-            FileKind::File if stat.length > 0 => stat.length,
-            FileKind::File => self.probe_dynamic_file_length(fid).await,
-        };
-        self.clunk_quietly(fid).await;
-        Ok((stat, effective_size))
-    }
-
-    async fn probe_dynamic_file_length(&self, fid: Fid) -> u64 {
-        let opened = tokio::time::timeout(
-            self.config.snapshot_read_timeout,
-            self.server.open(fid, OpenMode::Read),
-        )
-        .await;
-        if !matches!(opened, Ok(Ok(_))) {
-            return 0;
-        }
-        let mut total = 0usize;
-        let cap = self.config.max_snapshot_bytes;
-        while total < cap {
-            let want = (cap - total).min(16_384) as u32;
-            match tokio::time::timeout(
-                self.config.snapshot_read_timeout,
-                self.server.read(fid, total as u64, want),
-            )
-            .await
-            {
-                Ok(Ok(chunk)) if !chunk.is_empty() => {
-                    total = total.saturating_add(chunk.len()).min(cap);
-                }
-                _ => break,
-            }
-        }
-        total as u64
-    }
-
-    /// Read and sort a directory's child names with bounded total size and timeout.
-    pub(crate) async fn read_dir_names(&self, path: &[String]) -> Result<(Stat, Vec<String>), u32> {
-        let fid = Self::alloc_fid();
-        match tokio::time::timeout(
-            self.config.metadata_op_timeout,
-            self.server.walk(Fid::ROOT, fid, path),
-        )
-        .await
-        {
-            Ok(Ok(_)) => {}
-            Ok(Err(err)) => return Err(map_ap_error(err)),
-            Err(_) => return Err(NFS3ERR_IO),
-        }
-
         let result = async {
-            let stat = tokio::time::timeout(self.config.metadata_op_timeout, self.server.stat(fid))
+            self.metadata(self.server.walk(Fid::ROOT, fid, path))
+                .await?;
+            let stat = self.metadata(self.server.stat(fid)).await?;
+            read(fid, stat).await
+        }
+        .await;
+        let close = self.metadata(self.server.clunk(fid)).await;
+        lease.active = false;
+        let value = result?;
+        close?;
+        Ok(value)
+    }
+
+    async fn metadata<T>(&self, op: impl Future<Output = Result<T, ErrorCode>>) -> Result<T, u32> {
+        tokio::time::timeout(self.config.metadata_op_timeout, op)
+            .await
+            .map_err(|_| NFS3ERR_JUKEBOX)?
+            .map_err(map_ap_error)
+    }
+
+    // Unknown lengths need a real EOF, including at exactly the budget. A known range
+    // needs every advertised byte and must never probe a stream beyond its retained end.
+    async fn read_bytes(
+        &self,
+        fid: Fid,
+        offset: u64,
+        limit: usize,
+        exact: bool,
+    ) -> Result<Vec<u8>, u32> {
+        self.metadata(self.server.open(fid, OpenMode::Read)).await?;
+        tokio::time::timeout(self.config.snapshot_read_timeout, async {
+            let mut output = Vec::new();
+            loop {
+                let remaining = limit - output.len();
+                if exact && remaining == 0 {
+                    return Ok(output);
+                }
+                let count = remaining.saturating_add(usize::from(!exact)).min(16_384) as u32;
+                let chunk = self
+                    .server
+                    .read(fid, offset + output.len() as u64, count)
+                    .await
+                    .map_err(map_ap_error)?;
+                if chunk.is_empty() {
+                    return if exact { Err(NFS3ERR_IO) } else { Ok(output) };
+                }
+                if chunk.len() > count as usize {
+                    return Err(NFS3ERR_IO);
+                }
+                if chunk.len() > remaining {
+                    return Err(NFS3ERR_FBIG);
+                }
+                output.extend_from_slice(&chunk);
+            }
+        })
+        .await
+        .map_err(|_| NFS3ERR_JUKEBOX)?
+    }
+
+    async fn snapshot(&self, fid: Fid, stat: &Stat) -> Result<Option<Vec<u8>>, u32> {
+        match stat.qid.kind {
+            FileKind::File if stat.length == 0 => self
+                .read_bytes(fid, 0, self.config.max_snapshot_bytes, false)
                 .await
-                .map_err(|_| NFS3ERR_IO)?
-                .map_err(map_ap_error)?;
+                .map(Some),
+            FileKind::Stream if stat.length > self.config.max_snapshot_bytes as u64 => {
+                Err(NFS3ERR_FBIG)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) async fn walk_and_stat(&self, path: &[String]) -> Result<(Stat, u64), u32> {
+        self.with_fid(path, async |fid, stat| {
+            let length = match stat.qid.kind {
+                FileKind::Dir | FileKind::Clone => 0,
+                _ => self
+                    .snapshot(fid, &stat)
+                    .await?
+                    .map_or(stat.length, |data| data.len() as u64),
+            };
+            Ok((stat, length))
+        })
+        .await
+    }
+
+    pub(crate) async fn read_dir_names(&self, path: &[String]) -> Result<(Stat, Vec<String>), u32> {
+        self.with_fid(path, async |fid, stat| {
             if stat.qid.kind != FileKind::Dir {
                 return Err(NFS3ERR_NOTDIR);
             }
-            tokio::time::timeout(
-                self.config.metadata_op_timeout,
-                self.server.open(fid, OpenMode::Read),
-            )
-            .await
-            .map_err(|_| NFS3ERR_IO)?
-            .map_err(map_ap_error)?;
-
-            let mut raw = Vec::new();
-            let limit = self.config.max_dir_listing_bytes;
-            while raw.len() < limit {
-                let want = (limit - raw.len()).min(16_384) as u32;
-                let chunk = tokio::time::timeout(
-                    self.config.snapshot_read_timeout,
-                    self.server.read(fid, raw.len() as u64, want),
-                )
-                .await
-                .map_err(|_| NFS3ERR_IO)?
-                .map_err(map_ap_error)?;
-                if chunk.is_empty() {
-                    break;
-                }
-                raw.extend_from_slice(&chunk);
-            }
+            let raw = self
+                .read_bytes(fid, 0, self.config.max_dir_listing_bytes, false)
+                .await?;
             let text = String::from_utf8(raw).map_err(|_| NFS3ERR_IO)?;
-            let mut dedup = BTreeSet::new();
-            for line in text.lines() {
-                if !line.is_empty()
-                    && line != "."
-                    && line != ".."
-                    && !line.contains('/')
-                    && !line.contains('\0')
-                {
-                    dedup.insert(line.to_string());
+            let mut names = BTreeSet::new();
+            for name in text.lines() {
+                if !matches!(name, "" | "." | "..") && !name.contains(['/', '\0']) {
+                    names.insert(name.to_owned());
                 }
             }
-            Ok((stat, dedup.into_iter().collect()))
-        }
-        .await;
-
-        self.clunk_quietly(fid).await;
-        result
+            Ok((stat, names.into_iter().collect()))
+        })
+        .await
     }
 
-    /// Perform a non-blocking bounded slice read for a regular file or `FileKind::Stream`.
     pub(crate) async fn read_file_slice(
         &self,
         path: &[String],
         offset: u64,
         count: u32,
     ) -> Result<(Stat, u64, Vec<u8>, bool), u32> {
-        let fid = Self::alloc_fid();
-        match tokio::time::timeout(
-            self.config.metadata_op_timeout,
-            self.server.walk(Fid::ROOT, fid, path),
-        )
-        .await
-        {
-            Ok(Ok(_)) => {}
-            Ok(Err(err)) => return Err(map_ap_error(err)),
-            Err(_) => return Err(NFS3ERR_IO),
-        }
-
-        let result = async {
-            let stat = tokio::time::timeout(self.config.metadata_op_timeout, self.server.stat(fid))
-                .await
-                .map_err(|_| NFS3ERR_IO)?
-                .map_err(map_ap_error)?;
-
+        self.with_fid(path, async |fid, stat| {
             match stat.qid.kind {
-                FileKind::Dir => Err(NFS3ERR_ISDIR),
-                FileKind::Clone => Err(NFS3ERR_ACCES),
-                FileKind::Stream => self.read_stream_snapshot(fid, stat, offset, count).await,
-                FileKind::File => self.read_regular_snapshot(fid, stat, offset, count).await,
+                FileKind::Dir => return Err(NFS3ERR_ISDIR),
+                FileKind::Clone => return Err(NFS3ERR_ACCES),
+                FileKind::File | FileKind::Stream => {}
             }
-        }
-        .await;
-
-        self.clunk_quietly(fid).await;
-        result
-    }
-
-    async fn read_stream_snapshot(
-        &self,
-        fid: Fid,
-        stat: Stat,
-        offset: u64,
-        count: u32,
-    ) -> Result<(Stat, u64, Vec<u8>, bool), u32> {
-        let retained = stat.length.min(self.config.max_snapshot_bytes as u64);
-        if offset >= retained {
-            return Ok((stat, retained, Vec::new(), true));
-        }
-        tokio::time::timeout(
-            self.config.metadata_op_timeout,
-            self.server.open(fid, OpenMode::Read),
-        )
+            let snapshot = self.snapshot(fid, &stat).await?;
+            let size = snapshot
+                .as_ref()
+                .map_or(stat.length, |data| data.len() as u64);
+            let remaining = size.saturating_sub(offset);
+            let want = remaining.min(u64::from(count.min(self.config.max_read_bytes))) as usize;
+            let bytes = if want == 0 {
+                Vec::new()
+            } else if let Some(data) = snapshot {
+                data[offset as usize..offset as usize + want].to_vec()
+            } else {
+                self.read_bytes(fid, offset, want, true).await?
+            };
+            Ok((stat, size, bytes, want as u64 == remaining))
+        })
         .await
-        .map_err(|_| NFS3ERR_IO)?
-        .map_err(map_ap_error)?;
-
-        let want = (retained - offset)
-            .min(u64::from(count))
-            .min(u64::from(self.config.max_read_bytes)) as usize;
-        let mut buf = Vec::with_capacity(want);
-        while buf.len() < want {
-            let req = (want - buf.len()).min(16_384) as u32;
-            match tokio::time::timeout(
-                self.config.snapshot_read_timeout,
-                self.server.read(fid, offset + buf.len() as u64, req),
-            )
-            .await
-            {
-                Ok(Ok(chunk)) if !chunk.is_empty() => buf.extend_from_slice(&chunk),
-                Ok(Ok(_)) | Err(_) => break,
-                Ok(Err(err)) => return Err(map_ap_error(err)),
-            }
-        }
-        let eof = offset.saturating_add(buf.len() as u64) >= retained;
-        Ok((stat, retained, buf, eof))
     }
+}
 
-    async fn read_regular_snapshot(
-        &self,
-        fid: Fid,
-        stat: Stat,
-        offset: u64,
-        count: u32,
-    ) -> Result<(Stat, u64, Vec<u8>, bool), u32> {
-        tokio::time::timeout(
-            self.config.metadata_op_timeout,
-            self.server.open(fid, OpenMode::Read),
-        )
-        .await
-        .map_err(|_| NFS3ERR_IO)?
-        .map_err(map_ap_error)?;
+// Normal calls await clunk. Cancellation (shutdown, framing failure) also relinquishes the fid.
+struct FidLease<'a> {
+    reader: &'a ApSnapshotReader,
+    fid: Fid,
+    active: bool,
+}
 
-        let cap = self.config.max_snapshot_bytes as u64;
-        if stat.length == 0 && offset >= cap {
-            return Ok((stat, cap, Vec::new(), true));
+impl Drop for FidLease<'_> {
+    fn drop(&mut self) {
+        if self.active
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let server = Arc::clone(&self.reader.server);
+            let timeout = self.reader.config.metadata_op_timeout;
+            let fid = self.fid;
+            runtime.spawn(async move {
+                let _ = tokio::time::timeout(timeout, server.clunk(fid)).await;
+            });
         }
-        let want = count.min(self.config.max_read_bytes) as usize;
-        let mut buf = Vec::with_capacity(want);
-        let mut hit_eof = false;
-        while buf.len() < want {
-            let req = (want - buf.len()).min(16_384) as u32;
-            match tokio::time::timeout(
-                self.config.snapshot_read_timeout,
-                self.server.read(fid, offset + buf.len() as u64, req),
-            )
-            .await
-            {
-                Ok(Ok(chunk)) if !chunk.is_empty() => buf.extend_from_slice(&chunk),
-                Ok(Ok(_)) | Err(_) => {
-                    hit_eof = true;
-                    break;
-                }
-                Ok(Err(err)) => return Err(map_ap_error(err)),
-            }
-        }
-        let end = offset.saturating_add(buf.len() as u64);
-        let eof =
-            hit_eof || (stat.length > 0 && end >= stat.length) || (stat.length == 0 && end >= cap);
-        let effective_size = stat.length.max(end);
-        Ok((stat, effective_size, buf, eof))
     }
 }
 

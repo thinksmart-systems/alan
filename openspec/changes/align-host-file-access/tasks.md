@@ -7,7 +7,7 @@
 
 ## 2. Lifetime and publication
 
-- [ ] 2.1 #1833 Enforce a verified read-only NFS lifetime or report unavailable. Bound requests, reap completed work and test errors, timeout, shutdown and owned mount cleanup.
+- [x] 2.1 #1833 Enforce a verified read-only NFS lifetime or report unavailable. Bound requests, reap completed work and test errors, timeout, shutdown and owned mount cleanup.
 - [ ] 2.2 #1838 Atomically update saved grants, address the configured live Host and cancel affected work. Test partial outcomes, derived leases and unrelated processes.
 - [ ] 2.3 #1837 After #1830 and #1834, coordinate observed edits with exclusive publication. Test competing writes, external conflicts, errors and cleanup in both production adapters.
 
@@ -15,4 +15,4 @@
 
 - [ ] 3.1 Record strict OpenSpec, targeted tests, quality checks, deterministic E2E, platform coverage and measurement results against the tested revision in #1847.
 - [ ] 3.2 Review behavior and remaining platform limits in the delivery PRs and confirm merge.
-- [ ] 3.3 After merge, sync both canonical specs, validate and archive when all tasks are complete.
+- [ ] 3.3 After merge, sync the affected canonical specs, validate and archive when all tasks are complete.

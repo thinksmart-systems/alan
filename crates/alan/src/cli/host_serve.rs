@@ -1,7 +1,7 @@
 //! Headless foreground host command (`alan host serve [--reify-ro <DIR>]`).
 //!
 //! Boots a foreground `AlanOsHost` without a TUI, exposes `namespace.ap.sock`,
-//! optionally projects a read-only macOS loopback NFSv3 tree, prints one LF-terminated
+//! optionally projects a read-only private macOS NFSv3 tree, prints one LF-terminated
 //! `instance_ready` JSON object to stdout, and shuts down cleanly on stdin EOF or
 //! `SIGINT`/`SIGTERM`/`SIGHUP`.
 
@@ -24,7 +24,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 /// Arguments for `alan host serve`.
 #[derive(Args, Debug, Clone, Default)]
 pub struct HostServeArgs {
-    /// Optional macOS loopback NFSv3 read-only mount directory for `/agent`, `/proc`, `/mnt`, `/srv`.
+    /// Optional read-only macOS NFSv3 mount. Use an empty directory under a private parent.
     #[arg(long = "reify-ro", value_name = "DIR")]
     pub reify_ro: Option<PathBuf>,
     /// Initial project directory candidate offered for auto-mount and Project Ledger startup context.

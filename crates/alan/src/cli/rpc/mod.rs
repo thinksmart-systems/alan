@@ -63,7 +63,7 @@ pub struct RpcArgs {
         default_value = "/agent/root"
     )]
     pub target: String,
-    /// Optional read-only macOS loopback NFSv3 reification directory (owner mode on macOS).
+    /// Optional read-only private macOS NFSv3 reification directory (owner mode on macOS).
     #[arg(long = "reify-ro", value_name = "DIR")]
     pub reify_ro: Option<PathBuf>,
     /// Initial project directory candidate (owner mode; requires explicit `--grant`).
@@ -85,7 +85,7 @@ pub struct RpcArgs {
     pub trust: BareTrustArgs,
 }
 
-/// Read-only `FileServer` adapter over `InProcessTransport` for macOS loopback NFSv3 reification.
+/// Read-only `FileServer` adapter over `InProcessTransport` for private macOS NFSv3 reification.
 pub(crate) struct TransportFileServer(pub(crate) InProcessTransport);
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;

@@ -202,7 +202,6 @@ pub struct AlanOsHost {
     service_manager: ServiceManager,
     session_defaults: crate::boot::SessionDefaults,
     cow_runtime: Option<crate::CowHostRuntime>,
-    reified_mounts: Option<crate::ReifiedMountManager>,
     remote_server: Option<Arc<crate::remote_iroh::IrohRemoteServer>>,
     remote_store_override: Option<crate::remote_iroh::RemoteHostStore>,
     remote_relay_override: Option<crate::remote_iroh::IrohRelayConfig>,
@@ -217,8 +216,7 @@ impl AlanOsHost {
 
         let owner_kind = config.owner_kind();
         let session_defaults = config.session_defaults();
-        let (service_manager, cow_runtime, reified_mounts) =
-            config.boot_service_manager_with_cow().await?;
+        let (service_manager, cow_runtime) = config.boot_service_manager_with_cow().await?;
         let listener = UnixListener::bind(&paths.socket)
             .with_context(|| format!("bind Alan OS attachment {}", paths.socket.display()))?;
         std::fs::set_permissions(&paths.socket, std::fs::Permissions::from_mode(0o600))?;
@@ -244,7 +242,6 @@ impl AlanOsHost {
             service_manager,
             session_defaults,
             cow_runtime,
-            reified_mounts,
             remote_server: None,
             remote_store_override: None,
             remote_relay_override: None,
@@ -263,11 +260,6 @@ impl AlanOsHost {
     /// Active CoW workspace & `/mnt/branch` runtime for this Host instance, if enabled.
     pub fn cow_runtime(&self) -> Option<&crate::CowHostRuntime> {
         self.cow_runtime.as_ref()
-    }
-
-    /// Active reified NFSv3 mount manager for this Host instance, if enabled.
-    pub fn reified_mounts(&self) -> Option<&crate::ReifiedMountManager> {
-        self.reified_mounts.as_ref()
     }
 
     /// Live [`alan_service_manager::HostMountService`] owned by this Host instance.
@@ -713,11 +705,6 @@ impl AlanOsHost {
         } else {
             Ok(())
         };
-        if let Some(reified_mounts) = self.reified_mounts.take()
-            && let Err(error) = reified_mounts.unmount_all().await
-        {
-            tracing::warn!(%error, "failed to unmount reified NFS mounts on Host exit");
-        }
         remove_owned_file(&self.paths.socket);
         remove_owned_file(&self.paths.status);
         drop(self.singleton);

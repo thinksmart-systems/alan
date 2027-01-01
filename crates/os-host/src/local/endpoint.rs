@@ -434,7 +434,7 @@ pub(crate) fn remove_owned_file(path: &Path) {
     }
 }
 
-pub(super) fn verify_owned_private_file(path: &Path, socket: bool) -> Result<()> {
+pub(crate) fn verify_owned_private_file(path: &Path, socket: bool) -> Result<()> {
     let metadata = std::fs::symlink_metadata(path)?;
     ensure!(
         !metadata.file_type().is_symlink(),

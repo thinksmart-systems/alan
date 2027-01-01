@@ -9,6 +9,8 @@ edits and commands are still authorized when a grant ends.
 
 - Define zero-length Host directory metadata and bounded, error-preserving reads.
 - Bind outward projection to the authorized root and its revocable lifetime.
+- **Breaking** Explicit NFS requests fail when the Host cannot verify access.
+  Existing aP attachment remains available without NFS.
 - Distinguish a saved grant update from revocation of active use.
 - Coordinate regular-file edits under the existing exclusive writer contract.
 
@@ -18,6 +20,7 @@ edits and commands are still authorized when a grant ends.
 
 - `host-directory-mounts` defines metadata, exports and publication.
 - `host-mount-service` defines live and saved revocation outcomes.
+- `external-control-plane` defines optional NFS availability and shutdown.
 
 ## Impact
 
