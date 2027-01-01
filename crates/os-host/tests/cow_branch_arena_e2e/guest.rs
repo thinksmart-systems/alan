@@ -70,10 +70,14 @@ pub(super) async fn qualify(
             set -e
             rustc --version
             cargo --version
-            printf '\n#[test] fn guest_test() { assert_eq!(val(), 1); }\n' >> src/lib.rs
-            cargo test --offline --lib
+            printf '\n%s\n' '#[test] fn guest_test() {
+                assert_eq!(val(), 1);
+                let exe = std::env::current_exe().unwrap();
+                let target = std::env::current_dir().unwrap().join("target/debug");
+                assert!(exe.starts_with(target) && exe.is_file());
+            }' >> src/lib.rs
+            cargo test --offline --lib -- --color never --exact guest_test
             test -f Cargo.lock
-            test -d target/debug/deps
         "#,
                 "isolation": isolation,
                 "inputs": ["Cargo.toml", "src/lib.rs"]
@@ -102,6 +106,10 @@ pub(super) async fn qualify(
     assert!(output.contains(&format!("rustc {version}")), "{result}");
     assert!(output.contains(&format!("cargo {version}")), "{result}");
     assert!(output.contains("guest_test ... ok"), "{result}");
+    assert!(
+        output.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
+        "{result}"
+    );
     assert_eq!(
         result["execution"]["actual"],
         if isolation == "oci" {

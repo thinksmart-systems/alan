@@ -10,6 +10,7 @@ on:
       - .github/workflows/linux-guest.yml
       - scripts/harness/workstation_cli.mjs
       - scripts/qualify-linux-native.sh
+      - scripts/require-linux-tests.sh
       - crates/agent-engine/src/tools/**
       - crates/alan/src/cli/doctor.rs
       - crates/ap/**
@@ -103,15 +104,17 @@ jobs:
           export ALAN_TEST_FUSE_DIR="$RUNNER_TEMP/guest-fuse"
           mkdir "$ALAN_TEST_FUSE_DIR"
           # Only the mounted test runs inside the namespace. Cargo builds as the runner.
-          cargo test --locked --release -p alan-guest-mount --target x86_64-unknown-linux-musl \
+          scripts/require-linux-tests.sh cargo test --locked --release -p alan-guest-mount --target x86_64-unknown-linux-musl \
             --config 'target.x86_64-unknown-linux-musl.linker="rust-lld"' \
             --config 'target.x86_64-unknown-linux-musl.runner=["/usr/bin/unshare","--user","--map-root-user","--net","--mount"]' \
-            -- --ignored --nocapture
+            -- --ignored --nocapture --color never --exact linux::tests::mounted_projection_pages_parallel_reads_revoke_and_teardown
           rmdir "$ALAN_TEST_FUSE_DIR"
           sudo chown root:root /dev/kvm
           sudo chmod 0600 /dev/kvm
           test ! -w /dev/kvm
-          TMPDIR="$RUNNER_TEMP/cow" ALAN_HOST_ONLY=private cargo test --locked -p alan-os-host --test cow_branch_arena_e2e linux_oci -- --ignored --nocapture
+          TMPDIR="$RUNNER_TEMP/cow" ALAN_HOST_ONLY=private \
+            scripts/require-linux-tests.sh cargo test --locked -p alan-os-host --test cow_branch_arena_e2e \
+            -- --ignored --nocapture --color never --exact linux_oci_requires_reviewed_host_promotion
           # One-off ACLs are lost between successive VM launches on this runner.
           # Keep the device private to this job's user across udev events.
           printf 'KERNEL=="kvm", OWNER:="%s", MODE:="0600"\n' "$(id -u)" | sudo tee /etc/udev/rules.d/99-alan-kvm.rules
@@ -119,22 +122,23 @@ jobs:
           sudo udevadm trigger --name-match=kvm --settle
           stat -c '%U %G %a' /dev/kvm
           /usr/bin/unshare --user --map-root-user --net --mount test -w /dev/kvm
-          TMPDIR="$RUNNER_TEMP/cow" ALAN_HOST_ONLY=private cargo test --locked -p alan-os-host --test cow_branch_arena_e2e linux_kvm -- --ignored --nocapture
+          TMPDIR="$RUNNER_TEMP/cow" ALAN_HOST_ONLY=private \
+            scripts/require-linux-tests.sh cargo test --locked -p alan-os-host --test cow_branch_arena_e2e \
+            -- --ignored --nocapture --color never --exact linux_kvm_requires_reviewed_host_promotion
       - name: Exercise workstation_vm Linux KVM, framed exec, and CoW disk tests
         run: |
           sudo mount -o loop "$RUNNER_TEMP/cow.img" "$RUNNER_TEMP/cow"
           trap 'sudo umount "$RUNNER_TEMP/cow"' EXIT
           sudo chown "$(id -u)" "$RUNNER_TEMP/cow"
-          TMPDIR="$RUNNER_TEMP/cow" cargo test --locked -p alan-os-host --lib \
-            workstation_vm::disk_tests::libkrun_bootstrap_configures_tsi_inet_networking_only_when_network_enabled -- --nocapture
-          TMPDIR="$RUNNER_TEMP/cow" cargo test --locked -p alan-os-host --lib \
-            workstation_vm::disk_tests::sparse_copy_and_snapshot_rollback_preserve_timestamps_permissions_and_hard_links -- --nocapture
-          TMPDIR="$RUNNER_TEMP/cow" cargo test --locked -p alan-os-host --lib \
-            workstation_vm::execution_tests::linux_guest_framed_exec_handles_no_trailing_newline_multiline_stderr_timeout_and_cancel_recovery -- --nocapture
-          TMPDIR="$RUNNER_TEMP/cow" cargo test --locked -p alan-os-host --lib \
-            workstation_vm::tests::unavailable_platform_substrate_fails_closed_without_host_native_downgrade -- --nocapture
-          TMPDIR="$RUNNER_TEMP/cow" cargo test --locked -p alan-os-host --lib \
-            interrupted_replacements_recover_once -- --nocapture
+          for name in \
+            disk_tests::libkrun_bootstrap_configures_tsi_inet_networking_only_when_network_enabled \
+            disk_tests::sparse_copy_and_snapshot_rollback_preserve_timestamps_permissions_and_hard_links \
+            execution_tests::linux_guest_framed_exec_handles_no_trailing_newline_multiline_stderr_timeout_and_cancel_recovery \
+            tests::unavailable_platform_substrate_fails_closed_without_host_native_downgrade \
+            disk::switch_tests::interrupted_replacements_recover_once; do
+            TMPDIR="$RUNNER_TEMP/cow" scripts/require-linux-tests.sh cargo test --locked -p alan-os-host --lib \
+              -- --nocapture --color never --exact "workstation_vm::$name"
+          done
           cargo build --locked -p alan --bin alan
           TMPDIR="$RUNNER_TEMP/cow" node scripts/harness/workstation_cli.mjs target/debug/alan --boot
       - name: Qualify native Linux builds with explicit Rust and Git inputs

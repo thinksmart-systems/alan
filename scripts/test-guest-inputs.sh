@@ -14,9 +14,9 @@ mkdir "$project/src"
 printf '[package]\nname = "guest-probe"\nversion = "0.0.0"\nedition = "2024"\n' > "$project/Cargo.toml"
 printf '#[test] fn guest_test() { assert_eq!(2 + 2, 4); }\n' > "$project/src/lib.rs"
 image=$(docker image import "$archive")
-docker run --rm --pull=never --network none --cap-drop=ALL --read-only \
+scripts/require-linux-tests.sh docker run --rm --pull=never --network none --cap-drop=ALL --read-only \
     --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
     --tmpfs /tmp:rw,mode=1777 --mount "type=bind,src=$project,dst=/workspace" \
     --workdir /workspace -e PATH=/opt/rust/bin:/usr/bin:/bin \
     -e HOME=/tmp -e CARGO_HOME=/workspace/.cache/cargo \
-    "$image" /opt/rust/bin/cargo test --offline --lib
+    "$image" /opt/rust/bin/cargo test --offline --lib -- --color never --exact guest_test

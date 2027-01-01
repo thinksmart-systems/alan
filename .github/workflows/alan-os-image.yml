@@ -6,6 +6,7 @@ on:
     paths:
       - .github/workflows/_guest-inputs.yml
       - scripts/*guest-inputs.sh
+      - scripts/require-linux-tests.sh
       - scripts/package-linux-guest-rust.sh
       - rust-toolchain.toml
       - crates/guest-mount/**
