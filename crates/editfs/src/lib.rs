@@ -402,10 +402,10 @@ impl FileServer for EditFs {
         };
         if fid != Fid::ROOT {
             let f = state.fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
-            f.mode = Some(mode);
             if let Some(seed) = read_write_seed {
-                f.document = alan_ap::Document::seeded(seed);
+                f.document = alan_ap::Document::seeded(seed)?;
             }
+            f.mode = Some(mode);
         }
         Ok(state.qid(&node))
     }

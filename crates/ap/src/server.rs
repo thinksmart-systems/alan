@@ -315,6 +315,11 @@ where
                 message = request_rx.recv() => {
                     match message {
                         Some(Ok(ExportReaderMessage::Request { tag, request })) => {
+                            // A saturated peer must not leave a valid prefix
+                            // eligible for a later commit after a lost write.
+                            if calls.running.len() >= export::MAX_IN_FLIGHT {
+                                break Err(WireError::Io(std::io::Error::other("too many in-flight aP calls")));
+                            }
                             let transport = transport.clone();
                             let bindings = calls.bindings.clone();
                             let mut closed = calls.stop.subscribe();
