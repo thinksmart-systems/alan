@@ -61,15 +61,12 @@ pub(super) async fn qualify(
     eprintln!("{isolation} guest kernel {release}");
 
     let project = store.guest_dependencies(source, isolation).unwrap();
-    fs::create_dir_all(&project).unwrap();
     let package = project.join("alan-rust.tgz");
     let probe = || {
         alan_tools::BashTool.execute(
             json!({
                 "command": r#"
             set -e
-            rustc --version
-            cargo --version
             printf '\n%s\n' '#[test] fn guest_test() {
                 assert_eq!(val(), 1);
                 let exe = std::env::current_exe().unwrap();
@@ -78,6 +75,8 @@ pub(super) async fn qualify(
             }' >> src/lib.rs
             cargo test --offline --lib -- --color never --exact guest_test
             test -f Cargo.lock
+            rustc --version
+            cargo --version
         "#,
                 "isolation": isolation,
                 "inputs": ["Cargo.toml", "src/lib.rs"]
@@ -86,12 +85,39 @@ pub(super) async fn qualify(
         )
     };
     let original = fs::read(source.join("src/lib.rs")).unwrap();
+    let manifest = fs::read(source.join("Cargo.toml")).unwrap();
+    let assert_unchanged = || {
+        assert_eq!(fs::read(source.join("src/lib.rs")).unwrap(), original);
+        assert_eq!(fs::read(source.join("Cargo.toml")).unwrap(), manifest);
+        assert!(!source.join("Cargo.lock").exists());
+        assert!(!source.join("target").exists());
+    };
+    let backend = if isolation == "oci" {
+        "rootless-oci"
+    } else {
+        "linux-kvm"
+    };
+
+    // A minimal Guest can boot without Rust. The same offline build must
+    // fail inside that Guest until the vetted archive has been provisioned.
+    assert!(!package.exists());
+    let missing = probe().await.unwrap();
+    assert_eq!(missing["execution"]["actual"], backend, "{missing}");
+    assert_eq!(missing["exit_code"], 127, "{missing}");
+    assert!(
+        missing["stderr"].as_str().unwrap().contains("cargo"),
+        "{missing}"
+    );
+    assert_unchanged();
+
+    fs::create_dir_all(&project).unwrap();
     fs::write(&package, b"incorrect artifact").unwrap();
     let error = probe().await.unwrap_err();
     assert!(
         error.to_string().contains("toolchain digest mismatch"),
         "{error}"
     );
+    assert_unchanged();
     let archive =
         std::env::var_os("ALAN_TEST_GUEST_RUST").expect("supply the built Guest Rust archive");
     fs::copy(archive, &package).unwrap();
@@ -110,20 +136,11 @@ pub(super) async fn qualify(
         output.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
         "{result}"
     );
-    assert_eq!(
-        result["execution"]["actual"],
-        if isolation == "oci" {
-            "rootless-oci"
-        } else {
-            "linux-kvm"
-        }
-    );
+    assert_eq!(result["execution"]["actual"], backend);
     eprintln!(
         "Guest {} Rust artifact {:?}\n{output}",
         result["execution"]["actual"],
         option_env!("ALAN_GUEST_RUST_SHA256")
     );
-    assert_eq!(fs::read(source.join("src/lib.rs")).unwrap(), original);
-    assert!(!source.join("Cargo.lock").exists());
-    assert!(!source.join("target").exists());
+    assert_unchanged();
 }

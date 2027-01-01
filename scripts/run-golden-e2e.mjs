@@ -8,6 +8,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { hashFile } from './harness/common.mjs';
 
 export const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 export const DEFAULT_RECEIPT_PATH = path.join(ROOT, 'target/harness/e2e/receipt.json');
@@ -336,28 +337,35 @@ export function runGoldenE2e(opts, { invoke = defaultSpawn, useNextest = hasNext
     'alan-gui-tests': { name: 'alan-gui', expectTest: true },
   };
 
-  for (const step of plan.builds) {
-    console.log(`==> build [${step.id}]: ${step.command} ${step.args.join(' ')}`);
-    const res = invoke(step.command, step.args, {
-      cwd: step.cwd,
-      env: process.env,
-      stdio: ['ignore', 'pipe', 'inherit'],
-    });
-    if (res.status !== 0) {
-      throw new Error(`build step "${step.id}" failed (exit ${res.status})`);
-    }
-    const targetSpec = expectedTargetNames[step.id] ?? { name: '', expectTest: false };
-    artifacts[step.id] = extractCargoExecutable(res.stdout, targetSpec.name, {
-      expectTest: targetSpec.expectTest,
-    });
-    console.log(`    built: ${artifacts[step.id]}`);
-  }
-  const buildDurationMs = Math.round(performance.now() - buildStart);
-
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'alan-golden-e2e-'));
   const journeyResults = [];
-
+  const digests = {};
+  let buildDurationMs;
   try {
+    for (const step of plan.builds) {
+      console.log(`==> build [${step.id}]: ${step.command} ${step.args.join(' ')}`);
+      const res = invoke(step.command, step.args, {
+        cwd: step.cwd,
+        env: process.env,
+        stdio: ['ignore', 'pipe', 'inherit'],
+      });
+      if (res.status !== 0) {
+        throw new Error(`build step "${step.id}" failed (exit ${res.status})`);
+      }
+      const targetSpec = expectedTargetNames[step.id] ?? { name: '', expectTest: false };
+      const executable = extractCargoExecutable(res.stdout, targetSpec.name, {
+        expectTest: targetSpec.expectTest,
+      });
+      // Cargo tests can replace the top-level executable in the warm target.
+      // Keep the exact prebuilt bytes for every later product check.
+      const snapshot = path.join(tmpRoot, path.basename(executable));
+      fs.copyFileSync(executable, snapshot, fs.constants.COPYFILE_FICLONE | fs.constants.COPYFILE_EXCL);
+      artifacts[step.id] = snapshot;
+      digests[step.id] = hashFile(snapshot);
+      console.log(`    built: ${executable} (sha256 ${digests[step.id]})`);
+    }
+    buildDurationMs = Math.round(performance.now() - buildStart);
+
     for (const j of plan.journeys) {
       const jStart = performance.now();
       const checkResults = [];
@@ -471,6 +479,7 @@ export function runGoldenE2e(opts, { invoke = defaultSpawn, useNextest = hasNext
     platform: opts.platform,
     arch: process.arch,
     passed,
+    artifact_sha256: digests,
     build_duration_ms: buildDurationMs,
     total_duration_ms: Math.round(performance.now() - totalStart),
     journeys: journeyResults,
