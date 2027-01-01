@@ -446,6 +446,11 @@ impl NamespaceFs {
                 .await
                 .map_err(|err| anyhow!("Failed to acquire edit lease for '{path}': {err}"))?;
             let bytes = self.read_file_bytes(path, MAX_NAMESPACE_READ_BYTES).await?;
+            // Zero may mean a dynamic file. A declared size must match before
+            // transforming the entire document, even when the Qid is unchanged.
+            if stat.length != 0 && stat.length != bytes.len() as u64 {
+                bail!("Edit conflict: incomplete or changed contents of '{path}'");
+            }
             let (replacement, result) = edit(&bytes)?;
             if self.stat_fid(fid).await?.qid != opened {
                 bail!("Edit conflict: '{path}' changed while reading");

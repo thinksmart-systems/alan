@@ -534,6 +534,70 @@ async fn cancelling_namespace_operations_discards_only_live_reservations() {
 }
 
 #[tokio::test]
+async fn edit_rejects_early_eof_with_a_stable_qid_and_releases_the_writer() {
+    use alan_ap::{
+        ImportedFileServer, Request, Response, read_tagged_request_frame, reference::MemFs,
+        write_tagged_response_frame,
+    };
+    use alan_kernel::{Access, MountFs, Namespace};
+    use tokio::io::BufReader;
+
+    let mut mounts = Namespace::new();
+    mounts.mount(
+        "/work",
+        InProcessTransport::new(Arc::new(MemFs::writable())),
+        Access::ReadWrite,
+    );
+    let backend = InProcessTransport::new(Arc::new(MountFs::new(mounts)));
+    let local = NamespaceFs::new(backend.clone());
+    let path = "/work/notes";
+    local.write_file(path, b"old tail").await.unwrap();
+    let original = local.stat(path).await.unwrap();
+    assert_eq!(original.length, 8);
+
+    // Preserve the real metadata and writer lease, but the peer ends the
+    // read after a valid, editable prefix.
+    let (client, server) = tokio::io::duplex(4096);
+    let (reader, mut writer) = tokio::io::split(server);
+    let peer = tokio::spawn(async move {
+        let mut reader = BufReader::new(reader);
+        let mut dynamic = false;
+        while let Some((tag, request)) = read_tagged_request_frame(&mut reader).await.unwrap() {
+            let mut reply = backend.call(request.clone()).await;
+            match (request, &mut reply) {
+                (Request::Read { offset, .. }, Ok(Response::Read { data })) if !dynamic => {
+                    data.truncate(3u64.saturating_sub(offset) as usize);
+                }
+                // After discard, expose the complete file with unknown length.
+                (_, Ok(Response::Discard)) => dynamic = true,
+                (_, Ok(Response::Stat { stat })) if dynamic => stat.length = 0,
+                _ => {}
+            }
+            write_tagged_response_frame(&mut writer, tag, &reply)
+                .await
+                .unwrap();
+        }
+    });
+    let (reader, writer) = tokio::io::split(client);
+    let imported = ImportedFileServer::new(BufReader::new(reader), writer);
+    let remote = NamespaceFs::new(InProcessTransport::new(Arc::new(imported)));
+    assert_eq!(remote.read_file_bytes(path, 32).await.unwrap(), b"old");
+    let edit = |bytes: &[u8]| Ok((std::str::from_utf8(bytes)?.replace("old", "new"), ()));
+    let err = remote.edit_file(path, edit).await.unwrap_err();
+    assert!(err.to_string().contains("Edit conflict"), "{err}");
+    assert_eq!(local.stat(path).await.unwrap(), original);
+    assert_eq!(local.read_file_bytes(path, 32).await.unwrap(), b"old tail");
+    assert_eq!(remote.stat(path).await.unwrap().length, 0);
+    remote.edit_file(path, edit).await.unwrap();
+    assert_eq!(local.read_file_bytes(path, 32).await.unwrap(), b"new tail");
+    drop(remote);
+    tokio::time::timeout(std::time::Duration::from_secs(2), peer)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn grep_namespace_stops_walking_after_limit_and_preserves_exhaustive_order() {
     let early = Arc::new(CountingTreeFs::new(100));
     let early_ctx = ToolContext::from_binding(
