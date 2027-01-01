@@ -1,6 +1,7 @@
 //! Native view checks shared between local tests and the isolated product gate.
 pub(super) mod attention;
 mod evidence;
+mod monitor_tape;
 mod tape_flow;
 
 use super::*;

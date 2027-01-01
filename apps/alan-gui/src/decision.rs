@@ -219,6 +219,7 @@ pub(crate) fn render_inline(
         },
     );
 
+    let tape = attention.clone();
     let header_controls = row()
         .gap(px(4.0))
         .items_center()
@@ -247,6 +248,17 @@ pub(crate) fn render_inline(
                     }))
             },
         ))
+        .child(
+            button_sized("Tape ↗", Tone::Plain, BtnSize::Xs, move || {
+                if store
+                    .current_inline_attention()
+                    .is_some_and(|(_, _, a)| a == tape)
+                {
+                    store.inspect_tape(&tape.key, &tape.agent);
+                }
+            })
+            .test_id("alan.decision.tape"),
+        )
         .child(button_sized(
             move || {
                 if store.details_open.get().as_deref() == Some(id.as_str()) {

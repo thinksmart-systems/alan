@@ -471,7 +471,9 @@ fn strip(store: Store, open: Signal<Option<Panel>>) -> impl IntoElement {
             (name, n, a.request.title)
         })
     });
-    let has_decision = move || decision.with(Option::is_some);
+    let checking = move || store.desktop.reading_tile.is_none() && store.checking_root_review();
+    let has_decision = move || !checking() && decision.with(Option::is_some);
+    let review = move || checking() || has_decision();
     let start = move || {
         store.desktop.reading_tile.is_none()
             && crate::desktop::delegation::dispatch::root(store).is_some()
@@ -518,6 +520,13 @@ fn strip(store: Store, open: Signal<Option<Panel>>) -> impl IntoElement {
         target.get();
         open.set(None);
     });
+    if store.desktop.reading_tile.is_none() {
+        effect(move || {
+            if store.take_root_review() {
+                open.set(Some(Panel::Decision));
+            }
+        });
+    }
     effect(move || {
         let visible = match open.get() {
             Some(Panel::Decision) => store.current_inline_attention().is_some_and(|(_, _, a)| {
@@ -537,7 +546,7 @@ fn strip(store: Store, open: Signal<Option<Panel>>) -> impl IntoElement {
     let anchor = element_ref();
     let compact = signal(false);
     when(
-        move || has_decision() || has_agents() || has_plan() || has_diff() || more() || start(),
+        move || review() || has_agents() || has_plan() || has_diff() || more() || start(),
         move || {
             // The inset sides meet the Composer on its 14 pt corner arcs.
             // Extend the paint behind both curves without moving the controls.
@@ -561,6 +570,7 @@ fn strip(store: Store, open: Signal<Option<Panel>>) -> impl IntoElement {
                         compact.set(n)
                     }
                 })
+                .child(when(checking, || caption("Checking request…")))
                 .child(when(has_decision, move || {
                     trigger(store, open, Panel::Decision, move || {
                         decision.with(|d| {
@@ -599,7 +609,7 @@ fn strip(store: Store, open: Signal<Option<Panel>>) -> impl IntoElement {
                     .child(dropdown_chevron(true))
                 }))
                 .child(when(
-                    move || start() && !(compact.get() && has_decision()),
+                    move || start() && !(compact.get() && review()),
                     move || {
                         button_sized("Start project…", Tone::Quiet, BtnSize::Xs, move || {
                             store.quick("Start from Root ")
