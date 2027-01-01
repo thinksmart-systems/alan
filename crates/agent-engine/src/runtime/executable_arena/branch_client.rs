@@ -227,15 +227,10 @@ impl BranchFsApClient {
             ExecutableArenaError::BranchFsProtocol(format!("serialize ctl command: {err}"))
         })?;
         let fid = self.walk(&["ctl"]).await?;
-        if let Err(err) = self.open(fid, OpenMode::Write).await {
-            let _ = self.clunk(fid).await;
-            return Err(err);
-        }
-        if let Err(err) = self.write_all(fid, &encoded).await {
-            let _ = self.clunk(fid).await;
-            return Err(err);
-        }
-        self.clunk(fid).await
+        alan_ap::OwnedFid::new(&self.transport, fid)
+            .write_document(OpenMode::Write, &encoded)
+            .await
+            .map_err(|err| ExecutableArenaError::BranchFsProtocol(err.to_string()))
     }
 
     async fn read_file(&self, rel_segments: &[&str]) -> Result<Vec<u8>, ExecutableArenaError> {
@@ -293,38 +288,6 @@ impl BranchFsApClient {
                 "unexpected open response: {other:?}"
             ))),
         }
-    }
-
-    async fn write_all(&self, fid: Fid, bytes: &[u8]) -> Result<(), ExecutableArenaError> {
-        let mut offset = 0_u64;
-        for chunk in bytes.chunks(32 * 1024) {
-            match self
-                .transport
-                .call(Request::Write {
-                    fid,
-                    offset,
-                    data: chunk.to_vec(),
-                })
-                .await
-                .map_err(|err| ExecutableArenaError::BranchFsProtocol(err.to_string()))?
-            {
-                Response::Write { count } => {
-                    if count as usize != chunk.len() {
-                        return Err(ExecutableArenaError::BranchFsProtocol(format!(
-                            "short write to branchfs ctl: wrote {count} of {} bytes",
-                            chunk.len()
-                        )));
-                    }
-                    offset += u64::from(count);
-                }
-                other => {
-                    return Err(ExecutableArenaError::BranchFsProtocol(format!(
-                        "unexpected write response: {other:?}"
-                    )));
-                }
-            }
-        }
-        Ok(())
     }
 
     async fn read_all(&self, fid: Fid) -> Result<Vec<u8>, ExecutableArenaError> {

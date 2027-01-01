@@ -92,7 +92,7 @@ impl Drop for NamespaceFidGuard {
         let fid = self.fid;
         let client = self.client.clone();
         drop(tokio::spawn(async move {
-            let _ = client.clunk(fid).await;
+            let _ = client.fs.call(Request::Discard { fid }).await;
         }));
     }
 }
@@ -133,7 +133,7 @@ impl NamespaceClient {
         match self.open(fid, mode).await {
             Ok(_) => Ok(NamespaceFidGuard::new(self.clone(), fid)),
             Err(err) => {
-                let _ = self.clunk(fid).await;
+                let _ = self.fs.call(Request::Discard { fid }).await;
                 Err(err)
             }
         }
@@ -301,15 +301,15 @@ impl NamespaceClient {
         {
             Ok(Response::Open { .. }) => NamespaceFidGuard::new(self.clone(), fid),
             Ok(_) => {
-                let _ = self.clunk(fid).await;
+                let _ = self.fs.call(Request::Discard { fid }).await;
                 bail!("unexpected open response for {path}");
             }
             Err(ErrorCode::NotFound | ErrorCode::NoAccess | ErrorCode::IsDirectory) => {
-                let _ = self.clunk(fid).await;
+                let _ = self.fs.call(Request::Discard { fid }).await;
                 return Ok(None);
             }
             Err(err) => {
-                let _ = self.clunk(fid).await;
+                let _ = self.fs.call(Request::Discard { fid }).await;
                 return Err(err).with_context(|| format!("open {path} failed"));
             }
         };
@@ -385,37 +385,10 @@ impl NamespaceClient {
         mode: OpenMode,
     ) -> Result<()> {
         let fid = self.walk_to(path).await?;
-        match self.write_opened(fid, mode, data).await {
-            Ok(()) => self.clunk(fid).await,
-            Err(err) => {
-                let _ = self.clunk(fid).await;
-                Err(err)
-            }
-        }
-        .with_context(|| format!("write {path}"))
-    }
-
-    async fn write_opened(&self, fid: Fid, mode: OpenMode, data: &[u8]) -> Result<()> {
-        self.open(fid, mode).await?;
-        self.write_all_opened(fid, data).await
-    }
-
-    async fn write_all_opened(&self, fid: Fid, data: &[u8]) -> Result<()> {
-        let mut offset = 0_u64;
-        let mut remaining = data;
-        if remaining.is_empty() {
-            self.write_at(fid, 0, remaining).await?;
-            return Ok(());
-        }
-        while !remaining.is_empty() {
-            let written = self.write_at(fid, offset, remaining).await?;
-            if written == 0 || written > remaining.len() {
-                bail!("invalid write count from file server");
-            }
-            offset += written as u64;
-            remaining = &remaining[written..];
-        }
-        Ok(())
+        alan_ap::OwnedFid::new(&self.fs, fid)
+            .write_document(mode, data)
+            .await
+            .with_context(|| format!("write {path}"))
     }
 
     pub(super) async fn write_at(&self, fid: Fid, offset: u64, data: &[u8]) -> Result<usize> {
@@ -483,20 +456,22 @@ impl NamespaceClient {
         data: &[u8],
         retained: &mut Option<String>,
     ) -> Result<()> {
-        let fid = NamespaceFidGuard::new(
-            self.clone(),
-            self.walk_to(path).await.context(CloneNotOpened)?,
-        );
+        let fid =
+            alan_ap::OwnedFid::new(&self.fs, self.walk_to(path).await.context(CloneNotOpened)?);
         let write = async {
             self.open(fid.fid(), OpenMode::ReadWrite).await?;
             let id = String::from_utf8(self.read_at(fid.fid(), 0, 128).await?)
                 .with_context(|| format!("{path} returned non-utf8 id"))?;
             *retained = Some(id);
-            self.write_all_opened(fid.fid(), data).await
+            fid.write_all(data).await?;
+            Ok::<_, anyhow::Error>(())
         }
         .await;
-        let cleanup = fid.close().await;
-        write.and(cleanup)
+        if let Err(error) = write {
+            let _ = fid.discard().await;
+            return Err(error);
+        }
+        Ok(fid.commit().await?)
     }
 
     pub(super) async fn read_stream_from(&self, path: &str, offset: u64) -> Result<Vec<u8>> {

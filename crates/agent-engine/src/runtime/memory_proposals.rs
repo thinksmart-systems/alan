@@ -392,80 +392,42 @@ async fn write_or_create_ap_file(root: &InProcessTransport, path: &str, data: &[
     let mut parts = split_ap_path(path);
     let file_name = parts.pop().context("missing file name in aP path")?;
     let fid = next_fid();
-
-    let walked = root
+    let owner = alan_ap::OwnedFid::new(root, fid);
+    match root
         .call(Request::Walk {
             fid: Fid::ROOT,
             newfid: fid,
             names: split_ap_path(path),
         })
-        .await;
-
-    let open_fid = match walked {
-        Ok(Response::Walk { .. }) => {
-            root.call(Request::Open {
-                fid,
-                mode: OpenMode::Write,
-            })
-            .await?;
-            fid
-        }
+        .await
+    {
+        Ok(Response::Walk { .. }) => {}
         Err(ErrorCode::NotFound) => {
-            let dir_fid = next_fid();
+            let parent = alan_ap::OwnedFid::new(root, next_fid());
             root.call(Request::Walk {
                 fid: Fid::ROOT,
-                newfid: dir_fid,
+                newfid: parent.fid(),
                 names: parts,
             })
             .await?;
-            let create_res = root
+            let create = root
                 .call(Request::Create {
-                    fid: dir_fid,
+                    fid: parent.fid(),
                     newfid: fid,
                     name: file_name,
                     kind: FileKind::File,
                 })
                 .await;
-            let _ = root.call(Request::Clunk { fid: dir_fid }).await;
-            create_res?;
-            root.call(Request::Open {
-                fid,
-                mode: OpenMode::Write,
-            })
-            .await?;
-            fid
+            let _ = parent.discard().await;
+            create?;
         }
         Ok(_) => bail!("unexpected walk response for {path}"),
         Err(err) => return Err(err).with_context(|| format!("walk {path}")),
-    };
-
-    let write_res = async {
-        let mut offset = 0u64;
-        while (offset as usize) < data.len() {
-            let chunk_end = (offset as usize + 64 * 1024).min(data.len());
-            let Response::Write { count } = root
-                .call(Request::Write {
-                    fid: open_fid,
-                    offset,
-                    data: data[offset as usize..chunk_end].to_vec(),
-                })
-                .await?
-            else {
-                bail!("unexpected write response for {path}");
-            };
-            if count == 0 {
-                bail!("zero-byte write to {path}");
-            }
-            offset += count as u64;
-        }
-        Ok(())
     }
-    .await;
-
-    let clunk_res = root.call(Request::Clunk { fid: open_fid }).await;
-    write_res?;
-    clunk_res?;
-    Ok(())
+    owner
+        .write_document(OpenMode::Write, data)
+        .await
+        .with_context(|| format!("write {path}"))
 }
 
 #[cfg(test)]

@@ -21,7 +21,7 @@ pub(crate) use budget::{
 
 use alan_agent_engine::tools::ToolContext;
 use alan_agent_engine::tools::alan_ap::{
-    ErrorCode, Fid, FileKind, InProcessTransport, OpenMode, Qid, Request, Response, Stat,
+    ErrorCode, Fid, FileKind, InProcessTransport, OpenMode, OwnedFid, Qid, Request, Response, Stat,
 };
 use anyhow::{Context, Result, anyhow, bail};
 
@@ -441,7 +441,9 @@ impl NamespaceFs {
                     self.clunk_quietly(fid).await;
                     return Err(err);
                 }
-                return self.open_write_and_commit(fid, path, data).await;
+                return self
+                    .open_write_and_commit(OwnedFid::new(&self.transport, fid), path, data)
+                    .await;
             }
             Err(ErrorCode::NotFound) => {}
             Err(err) => {
@@ -463,6 +465,7 @@ impl NamespaceFs {
         }
 
         let file_fid = alloc_fid();
+        let file = OwnedFid::new(&self.transport, file_fid);
         let create_res = self
             .transport
             .call(Request::Create {
@@ -475,9 +478,9 @@ impl NamespaceFs {
         self.clunk_quietly(parent_fid).await;
 
         match create_res {
-            Ok(Response::Create { .. }) => self.open_write_and_commit(file_fid, path, data).await,
+            Ok(Response::Create { .. }) => self.open_write_and_commit(file, path, data).await,
             Ok(_) => {
-                self.clunk_quietly(file_fid).await;
+                let _ = file.discard().await;
                 bail!("Unexpected create response for '{path}'")
             }
             Err(err) => Err(anyhow!("Failed to create '{path}': {err}")),
@@ -555,70 +558,11 @@ impl NamespaceFs {
         Ok(())
     }
 
-    async fn open_write_and_commit(&self, fid: Fid, path: &str, data: &[u8]) -> Result<()> {
-        let write_res = async {
-            self.open_fid(fid, OpenMode::Write)
-                .await
-                .map_err(|err| anyhow!("Failed to open '{path}' for write: {err}"))?;
-            self.write_all_opened(fid, data)
-                .await
-                .with_context(|| format!("Failed to write '{path}'"))
-        }
-        .await;
-
-        match write_res {
-            Ok(()) => self
-                .clunk(fid)
-                .await
-                .map_err(|err| anyhow!("Failed to commit write to '{path}': {err}")),
-            Err(err) => {
-                self.clunk_quietly(fid).await;
-                Err(err)
-            }
-        }
-    }
-
-    async fn write_all_opened(&self, fid: Fid, data: &[u8]) -> Result<()> {
-        if data.is_empty() {
-            match self
-                .transport
-                .call(Request::Write {
-                    fid,
-                    offset: 0,
-                    data: Vec::new(),
-                })
-                .await
-                .map_err(|err| anyhow!("{err}"))?
-            {
-                Response::Write { .. } => return Ok(()),
-                _ => bail!("Unexpected write response"),
-            }
-        }
-
-        let mut offset = 0u64;
-        let mut remaining = data;
-        while !remaining.is_empty() {
-            let chunk_len = remaining.len().min(u32::MAX as usize);
-            let accepted = match self
-                .transport
-                .call(Request::Write {
-                    fid,
-                    offset,
-                    data: remaining[..chunk_len].to_vec(),
-                })
-                .await
-                .map_err(|err| anyhow!("{err}"))?
-            {
-                Response::Write { count } => count as usize,
-                _ => bail!("Unexpected write response"),
-            };
-            if accepted == 0 || accepted > chunk_len {
-                bail!("Invalid write byte count from file server");
-            }
-            offset += accepted as u64;
-            remaining = &remaining[accepted..];
-        }
-        Ok(())
+    async fn open_write_and_commit(&self, owner: OwnedFid, path: &str, data: &[u8]) -> Result<()> {
+        owner
+            .write_document(OpenMode::Write, data)
+            .await
+            .map_err(|err| anyhow!("Failed to write or commit '{path}': {err}"))
     }
 
     async fn open_directory(&self, path: &str) -> std::result::Result<Fid, ErrorCode> {
@@ -855,13 +799,6 @@ impl NamespaceFs {
             .await?
         {
             Response::Read { data } => Ok(data),
-            _ => Err(ErrorCode::Io),
-        }
-    }
-
-    async fn clunk(&self, fid: Fid) -> std::result::Result<(), ErrorCode> {
-        match self.transport.call(Request::Clunk { fid }).await? {
-            Response::Clunk => Ok(()),
             _ => Err(ErrorCode::Io),
         }
     }
