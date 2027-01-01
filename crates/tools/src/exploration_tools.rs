@@ -208,6 +208,7 @@ impl Tool for GrepTool {
                             let content = sandbox.read_buffered(&path).await?;
                             let visible = adapter.visible_path(&path);
                             let visible_str = visible.to_string_lossy();
+                            ctx.record_observed_read_path(visible_str.as_ref());
                             search_file_content(
                                 content,
                                 &visible_str,
@@ -217,7 +218,6 @@ impl Tool for GrepTool {
                                 &mut truncated,
                             )
                             .await?;
-                            ctx.record_observed_read_path(visible_str.as_ref());
                         }
                     } else if path.is_dir() {
                         let ignore = GitignoreMatcher::new(&path, &sandbox, opts.respect_gitignore);
@@ -342,12 +342,9 @@ async fn search_directory(
             if let Ok(content) = sandbox.read_buffered(&path).await {
                 let visible = adapter.visible_path(&path);
                 let visible_str = visible.to_string_lossy();
-                if search_file_content(content, &visible_str, regex, opts, matches, truncated)
-                    .await
-                    .is_ok()
-                {
-                    ctx.record_observed_read_path(visible_str.as_ref());
-                }
+                ctx.record_observed_read_path(visible_str.as_ref());
+                let _ = search_file_content(content, &visible_str, regex, opts, matches, truncated)
+                    .await;
             }
         }
     }
