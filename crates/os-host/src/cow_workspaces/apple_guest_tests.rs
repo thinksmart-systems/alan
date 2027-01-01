@@ -153,6 +153,8 @@ async fn apple_guest_runs_alan_ap_tests_offline_in_a_private_clone() -> anyhow::
         test ! -e .env && test ! -e omitted.rs || exit 1
         test -z "${ALAN_HOST_ONLY+x}"
         printf '\n// guest edit\n' >> src/lib.rs
+        rustc --version
+        cargo --version
         CARGO_TARGET_DIR=/tmp/target cargo test --offline --lib
     "#,
     )
@@ -160,6 +162,15 @@ async fn apple_guest_runs_alan_ap_tests_offline_in_a_private_clone() -> anyhow::
     assert_eq!(result["exit_code"], 0, "{result}");
     assert_eq!(result["isolation"], "microvm");
     let stdout = result["stdout"].as_str().unwrap();
+    eprintln!(
+        "Guest {} image {}\n{stdout}",
+        result["execution"]["actual"],
+        super::guest::IMAGE
+    );
+    assert!(
+        stdout.contains("rustc ") && stdout.contains("cargo "),
+        "{stdout}"
+    );
     assert!(
         stdout.contains("bump_increments_only_that_key ... ok")
             && stdout.contains("no_direct_network ... ok"),

@@ -4,7 +4,7 @@
 use alan_ap::{InProcessTransport, export_file_server};
 use alan_hostfs::{HostDirAccess, HostDirFs};
 use alan_kernel::{Access, MountFs, Namespace};
-use std::{fs, sync::Arc, time::Duration};
+use std::{fs, os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     net::UnixStream,
@@ -13,13 +13,21 @@ use tokio::{
 };
 
 #[tokio::test]
-#[ignore = "requires Apple container, cached image and ALAN_TEST_GUEST_MOUNT (Linux arm64 musl)"]
+#[ignore = "requires Apple container, cached image and a Linux arm64 musl Guest helper"]
 async fn guest_files_obey_the_exported_namespace() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir_in("/private/tmp")?;
     let socket = tmp.path().join("ap");
     let bin = tmp.path().join("bin");
     fs::create_dir(&bin)?;
-    fs::copy(std::env::var("ALAN_TEST_GUEST_MOUNT")?, bin.join("mount"))?;
+    // Use the same bytes as the Host when qualifying a release build.
+    // A standalone hardware probe can still supply a fixture explicitly.
+    #[cfg(embedded_guest_mount)]
+    let helper = include_bytes!(env!("ALAN_GUEST_MOUNT"));
+    #[cfg(not(embedded_guest_mount))]
+    let helper = fs::read(std::env::var("ALAN_TEST_GUEST_MOUNT")?)?;
+    let mount = bin.join("mount");
+    fs::write(&mount, helper)?;
+    fs::set_permissions(&mount, fs::Permissions::from_mode(0o555))?;
     let mut ns = Namespace::new();
     let mut sources = Vec::new();
     for (mount, access) in [
