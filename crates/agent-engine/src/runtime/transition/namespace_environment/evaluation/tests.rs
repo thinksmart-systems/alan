@@ -200,7 +200,7 @@ enum GateAt {
     BufferedWrite,
     AllocationRead,
     AllocationOpen,
-    CleanupClunk,
+    CleanupDiscard,
 }
 
 struct EvaluationGate {
@@ -288,10 +288,18 @@ impl FileServer for EvaluationGate {
         self.fs.remove(fid).await
     }
     async fn clunk(&self, fid: Fid) -> std::result::Result<(), ErrorCode> {
+        assert!(
+            !self.data_fids.lock().unwrap().contains(&fid),
+            "cancelled data must never commit"
+        );
+        self.allocation_fids.lock().unwrap().remove(&fid);
+        self.fs.clunk(fid).await
+    }
+    async fn discard(&self, fid: Fid) -> std::result::Result<(), ErrorCode> {
         let data = self.data_fids.lock().unwrap().remove(&fid);
         self.allocation_fids.lock().unwrap().remove(&fid);
-        let result = self.fs.clunk(fid).await;
-        if data && self.gate_at == GateAt::CleanupClunk {
+        let result = self.fs.discard(fid).await;
+        if data && self.gate_at == GateAt::CleanupDiscard {
             std::future::pending::<()>().await;
         }
         result
@@ -299,8 +307,8 @@ impl FileServer for EvaluationGate {
 }
 
 #[tokio::test]
-async fn cancellation_with_a_complete_buffer_aborts_before_cleanup_clunk() {
-    for gate_at in [GateAt::BufferedWrite, GateAt::CleanupClunk] {
+async fn cancellation_with_a_complete_buffer_aborts_and_discards_without_commit() {
+    for gate_at in [GateAt::BufferedWrite, GateAt::CleanupDiscard] {
         let identity = identity();
         let calls = Arc::new(AtomicUsize::new(0));
         let fs = LlmFs::new();
