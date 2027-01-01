@@ -97,6 +97,10 @@ impl FileServer for MockGithubFs {
     async fn clunk(&self, _fid: Fid) -> Result<(), ErrorCode> {
         Ok(())
     }
+
+    async fn discard(&self, _fid: Fid) -> Result<(), ErrorCode> {
+        Ok(())
+    }
 }
 
 #[test]

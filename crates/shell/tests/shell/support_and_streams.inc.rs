@@ -151,11 +151,11 @@ impl FileServer for EchoFs {
     async fn remove(&self, _: Fid) -> Result<(), ErrorCode> {
         Err(ErrorCode::Unsupported)
     }
-    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
-        self.clunk(fid).await
+    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.discard(fid).await
     }
 
-    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
         self.state.lock().await.fids.remove(&fid);
         Ok(())
     }
@@ -165,16 +165,16 @@ struct CloseTrackingStreamFs {
     stream: Stream,
     fids: tokio::sync::Mutex<HashMap<Fid, bool>>,
     opens: Arc<AtomicU64>,
-    clunks: Arc<AtomicU64>,
+    discards: Arc<AtomicU64>,
 }
 
 impl CloseTrackingStreamFs {
-    fn new(opens: Arc<AtomicU64>, clunks: Arc<AtomicU64>) -> Self {
+    fn new(opens: Arc<AtomicU64>, discards: Arc<AtomicU64>) -> Self {
         Self {
             stream: Stream::new(),
             fids: tokio::sync::Mutex::new(HashMap::new()),
             opens,
-            clunks,
+            discards,
         }
     }
 }
@@ -260,13 +260,13 @@ impl FileServer for CloseTrackingStreamFs {
         Err(ErrorCode::Unsupported)
     }
 
-    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
-        self.clunk(fid).await
+    async fn clunk(&self, _: Fid) -> Result<(), ErrorCode> {
+        panic!("a read-only tail must be discarded")
     }
 
-    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
         if self.fids.lock().await.remove(&fid).is_some() {
-            self.clunks.fetch_add(1, Ordering::Relaxed);
+            self.discards.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -532,10 +532,10 @@ async fn stdio_driver_tails_stream_while_accepting_input() {
 #[tokio::test]
 async fn stdio_driver_closes_tail_fids_on_exit() {
     let opens = Arc::new(AtomicU64::new(0));
-    let clunks = Arc::new(AtomicU64::new(0));
+    let discards = Arc::new(AtomicU64::new(0));
     let fs = Arc::new(CloseTrackingStreamFs::new(
         Arc::clone(&opens),
-        Arc::clone(&clunks),
+        Arc::clone(&discards),
     ));
     let shell = Shell::new(InProcessTransport::new(fs));
     let driver = StdioDriver::new(shell);
@@ -560,16 +560,16 @@ async fn stdio_driver_closes_tail_fids_on_exit() {
 
     client.write_all(b"exit\n").await.unwrap();
     driver_task.await.unwrap();
-    assert_eq!(clunks.load(Ordering::Relaxed), 1, "tail fid was closed");
+    assert_eq!(discards.load(Ordering::Relaxed), 1, "tail fid was discarded");
 }
 
 #[tokio::test]
 async fn aborting_a_live_observer_releases_its_tail_before_detach() {
     let opens = Arc::new(AtomicU64::new(0));
-    let clunks = Arc::new(AtomicU64::new(0));
+    let discards = Arc::new(AtomicU64::new(0));
     let fs = Arc::new(CloseTrackingStreamFs::new(
         Arc::clone(&opens),
-        Arc::clone(&clunks),
+        Arc::clone(&discards),
     ));
     let shell = Shell::new(InProcessTransport::new(fs.clone()));
     let mut observer = shell.tail_from("/stream", 0).await.unwrap();
@@ -582,7 +582,7 @@ async fn aborting_a_live_observer_releases_its_tail_before_detach() {
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     tokio::time::timeout(Duration::from_secs(2), async {
-        while clunks.load(Ordering::Relaxed) == 0 {
+        while discards.load(Ordering::Relaxed) == 0 {
             tokio::task::yield_now().await;
         }
     })
@@ -591,5 +591,5 @@ async fn aborting_a_live_observer_releases_its_tail_before_detach() {
     assert!(fs.fids.lock().await.is_empty());
     shell.tail("/stream").await.unwrap().close().await.unwrap();
     assert_eq!(opens.load(Ordering::Relaxed), 2);
-    assert_eq!(clunks.load(Ordering::Relaxed), 2);
+    assert_eq!(discards.load(Ordering::Relaxed), 2);
 }

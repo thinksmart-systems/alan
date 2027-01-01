@@ -113,7 +113,7 @@ fn lookup_call(service: &NfsService, name: &str, xid: u32) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn long_connection_keeps_fragmented_records_and_clunks_even_at_shutdown() {
+async fn long_connection_keeps_fragmented_records_and_discards_even_at_shutdown() {
     let fs = Arc::new(DynamicTestFs::new().await);
     let service = Arc::new(NfsService::new(
         fs.clone(),

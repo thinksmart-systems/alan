@@ -339,7 +339,7 @@ async fn root_loss_revokes_model_events_and_prewrite_until_descriptor_repin() {
 }
 
 #[tokio::test]
-async fn final_injected_panic_clunks_before_propagation() {
+async fn final_injected_panic_releases_descriptors_before_propagation() {
     let (shell, root, namespace, _) = stdio_tests::live_root_agent().await;
     let fault = Arc::new(FaultingFileServer::new(root));
     namespace.replace_mount(
@@ -370,7 +370,7 @@ async fn final_injected_panic_clunks_before_propagation() {
             .open_paths()
             .iter()
             .any(|p| p.ends_with("/machine/ui/events") || p.ends_with("/machine/tape")),
-        "teardown did not clunk recovery/watch descriptors"
+        "teardown did not release recovery/watch descriptors"
     );
     assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| std::panic::resume_unwind(

@@ -177,6 +177,10 @@ impl FileServer for RouteLogFs {
     }
 
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.discard(fid).await
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
         self.fids.lock().await.remove(&fid);
         Ok(())
     }

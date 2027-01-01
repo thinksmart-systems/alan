@@ -204,7 +204,11 @@ impl FileServer for DynamicTestFs {
         Err(ErrorCode::Unsupported)
     }
 
-    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+    async fn clunk(&self, _: Fid) -> Result<(), ErrorCode> {
+        panic!("read-only NFS snapshots must discard the fid")
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
         if fid != Fid::ROOT {
             self.fids.lock().await.remove(&fid);
         }

@@ -354,6 +354,11 @@ impl FileServer for PtyMockGithubFs {
         }
         Ok(())
     }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.buffers.lock().unwrap().remove(&fid);
+        Ok(())
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]
