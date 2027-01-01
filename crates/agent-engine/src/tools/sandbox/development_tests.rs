@@ -295,10 +295,10 @@ mod tests {{
         .exec("cargo test --offline --locked", &project)
         .await
         .unwrap();
+    record("red", &red);
     assert_eq!(red.exit_code, 101, "{} {}", red.stdout, red.stderr);
     assert!(red.stdout.contains("expected_answer ... FAILED"));
     assert!(red.stdout.contains("isolated_environment ... ok"));
-    record("red", &red);
     let corrected = source.replacen(
         "alan_development_dep::answer() - 1",
         "alan_development_dep::answer()",
@@ -312,9 +312,9 @@ mod tests {{
         .exec("cargo test --offline --locked", &project)
         .await
         .unwrap();
+    record("green", &green);
     assert_eq!(green.exit_code, 0, "{} {}", green.stdout, green.stderr);
     assert!(green.stdout.contains("2 passed; 0 failed; 1 ignored"));
-    record("green", &green);
     assert_eq!(
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
@@ -418,6 +418,7 @@ mod tests {{
             Some(Duration::from_secs(30)),
             Some(alan_agent_protocol::ToolCapability::Write),
         ).await.unwrap();
+        record(&format!("read-only-manifest-prefix-{index}"), &result);
         assert_eq!(
             result.exit_code, 0,
             "{prefix}: {} {}",
@@ -429,7 +430,6 @@ mod tests {{
             std::fs::read_to_string(project.join("src/lib.rs")).unwrap(),
             corrected
         );
-        record(&format!("read-only-manifest-prefix-{index}"), &result);
     }
     for (label, command) in [
         (
