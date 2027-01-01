@@ -182,20 +182,39 @@ async fn cancelling_a_reboot_snapshot_does_not_publish_or_reuse_partial_state() 
     let (rx, mut tx) = split(server);
     let mut reader = BufReader::new(rx);
     let transport = InProcessTransport::new(host.inner.fs.clone());
-    // Cancel after reading the new boot id, before admitting its agent list.
-    tokio::select! {
+    // Bind the directory but withhold its reply until the foreground poll is cancelled.
+    let held = tokio::select! {
         _ = c.handle_action(UiAction::NetworkChanged) => panic!("poll must still be pending"),
-        () = async {
+        fid = async {
             loop {
                 let (tag, req) = read_tagged_request_frame(&mut reader).await.unwrap().unwrap();
-                if matches!(&req, Request::Walk { names, .. } if names == &["agent"]) {
-                    break;
+                if let Request::Walk { names, newfid, .. } = &req
+                    && names == &["agent"]
+                {
+                    let fid = *newfid;
+                    transport.call(req).await.unwrap();
+                    break fid;
                 }
                 let response = transport.call(req).await;
                 write_tagged_response_frame(&mut tx, tag, &response).await.unwrap();
             }
-        } => {}
-    }
+        } => fid,
+    };
+    let (tag, cleanup) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        read_tagged_request_frame(&mut reader),
+    )
+    .await
+    .expect("cancelled walk must release its bound fid")
+    .unwrap()
+    .unwrap();
+    assert_eq!(cleanup, Request::Discard { fid: held });
+    let released = transport.call(cleanup).await;
+    assert!(released.is_ok());
+    write_tagged_response_frame(&mut tx, tag, &released)
+        .await
+        .unwrap();
+    assert!(host.inner.fs.stat(held).await.is_err());
     assert_eq!(c.ui_state().tape_by_agent, old.tape_by_agent);
     assert_eq!(c.session().stream_offsets, old_offsets);
     c.poll_refresh_once().await.unwrap();

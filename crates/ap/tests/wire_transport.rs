@@ -915,3 +915,53 @@ async fn discard_over_a_byte_transport_consumes_the_fid_without_publishing() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn discarding_an_open_fid_wakes_all_parked_reads_on_the_same_attachment() {
+    let (client, server) = duplex(4096);
+    let (rx, tx) = tokio::io::split(server);
+    let stream = Stream::new();
+    let started = Arc::new(Notify::new());
+    let export = tokio::spawn(export_file_server(
+        Arc::new(StreamFile {
+            stream: stream.clone(),
+            read_started: Some(started.clone()),
+        }),
+        BufReader::new(rx),
+        tx,
+    ));
+    let (rx, tx) = tokio::io::split(client);
+    let client = Arc::new(ImportedFileServer::new(BufReader::new(rx), tx));
+    let fid = Fid::new(7);
+    client.walk(Fid::ROOT, fid, &[]).await.unwrap();
+    client.open(fid, OpenMode::Read).await.unwrap();
+    let mut parked = Vec::new();
+    for _ in 0..3 {
+        let reader = client.clone();
+        parked.push(tokio::spawn(async move { reader.read(fid, 0, 1).await }));
+        tokio::time::timeout(Duration::from_secs(3), started.notified())
+            .await
+            .unwrap();
+    }
+    client.discard(fid).await.unwrap();
+    client.walk(Fid::ROOT, fid, &[]).await.unwrap();
+    client.open(fid, OpenMode::Read).await.unwrap();
+    for read in parked {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), read)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(ErrorCode::NotFound)
+        );
+    }
+    stream.append(b"x").await;
+    assert_eq!(client.read(fid, 0, 1).await.unwrap(), b"x");
+    client.clunk(fid).await.unwrap();
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(3), export)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

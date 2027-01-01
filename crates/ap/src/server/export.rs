@@ -10,7 +10,17 @@ use tokio::task::{JoinHandle, JoinSet};
 struct Slot {
     private: Fid,
     state: Mutex<Phase>,
-    cancel: tokio::sync::Notify,
+    cancel: watch::Sender<bool>,
+}
+
+impl Slot {
+    async fn cancelled(&self) {
+        let _ = self
+            .cancel
+            .subscribe()
+            .wait_for(|cancelled| *cancelled)
+            .await;
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,11 +68,11 @@ impl Bindings {
             .cloned()
     }
 
-    async fn resolve(&self, wire: Fid) -> Result<Fid, ErrorCode> {
+    async fn resolve(&self, wire: Fid) -> Result<Option<Arc<Slot>>, ErrorCode> {
         match self.get(wire) {
-            Some(slot) if *slot.state.lock().await == Phase::Bound => Ok(slot.private),
+            Some(slot) if *slot.state.lock().await == Phase::Bound => Ok(Some(slot)),
             Some(_) => Err(ErrorCode::NotFound),
-            None if wire == Fid::ROOT => Ok(Fid::ROOT),
+            None if wire == Fid::ROOT => Ok(None),
             None => Err(ErrorCode::NotFound),
         }
     }
@@ -83,7 +93,7 @@ impl Bindings {
         let slot = Arc::new(Slot {
             private,
             state: Mutex::new(Phase::Binding),
-            cancel: tokio::sync::Notify::new(),
+            cancel: watch::channel(false).0,
         });
         let mut phase = slot.state.lock().await;
         {
@@ -98,7 +108,7 @@ impl Bindings {
         }
         let result = tokio::select! {
             biased;
-            _ = slot.cancel.notified() => return Err(ErrorCode::BadRequest),
+            _ = slot.cancelled() => return Err(ErrorCode::BadRequest),
             result = transport.call(request(private)) => result,
         };
         if result.is_ok() {
@@ -144,7 +154,9 @@ impl Bindings {
                 if *newfid == Fid::ROOT {
                     return Err(ErrorCode::BadRequest);
                 }
-                *fid = self.resolve(*fid).await?;
+                if let Some(parent) = self.resolve(*fid).await? {
+                    *fid = parent.private;
+                }
                 let wire = *newfid;
                 self.bind(transport, wire, |private| {
                     match &mut request {
@@ -158,9 +170,17 @@ impl Bindings {
                 .await
             }
             Request::Read { fid, .. } | Request::Stat { fid } => {
-                // Stream reads can block. Do not keep a slot locked during IO.
-                *fid = self.resolve(*fid).await?;
-                transport.call(request).await
+                // A stream can stay parked forever. Releasing its fid must
+                // free every waiting call without closing the attachment.
+                let Some(slot) = self.resolve(*fid).await? else {
+                    return transport.call(request).await;
+                };
+                *fid = slot.private;
+                tokio::select! {
+                    biased;
+                    _ = slot.cancelled() => Err(ErrorCode::NotFound),
+                    result = transport.call(request) => result,
+                }
             }
             _ => {
                 if let Request::Open { fid: Fid::ROOT, .. } = request
@@ -191,7 +211,7 @@ impl Bindings {
                     };
                 };
                 if terminal {
-                    slot.cancel.notify_one();
+                    slot.cancel.send_replace(true);
                 }
                 let mut phase = slot.state.lock().await;
                 *fid = slot.private;
@@ -222,6 +242,7 @@ impl Bindings {
                 }
                 let result = transport.call(request).await;
                 if matches!(result, Ok(Response::Remove)) {
+                    slot.cancel.send_replace(true);
                     *phase = Phase::Released;
                     self.forget(wire);
                 }
