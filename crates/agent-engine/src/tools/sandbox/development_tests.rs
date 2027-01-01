@@ -262,27 +262,34 @@ mod tests {{
         Sandbox::from_spec(SandboxSpec::from_host_mounts(&mounts))
     };
     let sandbox = make_sandbox(true, ReifiedMountAccess::ReadWrite);
-    let versions = sandbox
-        .exec_with_timeout_and_capability(
-            &format!("{git_prefix} --version && rustc --version && cargo --version"),
-            &project,
-            None,
-            Some(alan_agent_protocol::ToolCapability::Read),
-        )
-        .await
-        .unwrap();
-    assert_eq!(versions.exit_code, 0, "{}", versions.stderr);
     let selected_git = std::process::Command::new(&git)
         .arg("--version")
         .output()
         .unwrap();
     assert!(selected_git.status.success());
     let git_version = String::from_utf8(selected_git.stdout).unwrap();
-    assert!(
-        git_version.starts_with("git version ") && versions.stdout.contains(git_version.trim())
-    );
-    assert!(versions.stdout.contains("rustc 1.97.0") && versions.stdout.contains("cargo 1.97.0"));
-    record("tool-identity", &versions);
+    assert!(git_version.starts_with("git version "));
+    // The Git fixture has its own executable and environment. Rust toolchain
+    // inspection requires a fresh request after running another program.
+    let git_query = format!("{git_prefix} --version");
+    for (tool, command, expected) in [
+        ("git", git_query.as_str(), git_version.trim()),
+        ("rustc", "rustc --version", "rustc 1.97.0"),
+        ("cargo", "cargo --version", "cargo 1.97.0"),
+    ] {
+        let version = sandbox
+            .exec_with_timeout_and_capability(
+                command,
+                &project,
+                None,
+                Some(alan_agent_protocol::ToolCapability::Read),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{tool}: {error:#}"));
+        record(tool, &version);
+        assert_eq!(version.exit_code, 0, "{tool}: {}", version.stderr);
+        assert!(version.stdout.starts_with(expected), "{tool}: {version:?}");
+    }
 
     let red = sandbox
         .exec("cargo test --offline --locked", &project)
