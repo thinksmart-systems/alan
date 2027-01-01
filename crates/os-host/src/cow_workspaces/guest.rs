@@ -41,12 +41,10 @@ pub(super) fn dependency_dir(
         "{}-{}-{}",
         meta.dev(),
         meta.ino(),
-        hash::to_hex(&hash::Sha256::digest_bytes(
-            project.as_os_str().as_encoded_bytes()
-        ))
+        hash::sha256_hex(project.as_os_str().as_encoded_bytes())
     );
     #[cfg(target_os = "linux")]
-    let digest = hash::to_hex(&hash::Sha256::digest_bytes(super::linux_guest::BUSYBOX));
+    let digest = hash::sha256_hex(super::linux_guest::BUSYBOX);
     #[cfg(target_os = "macos")]
     let digest = IMAGE.split_once("sha256:").context("unpinned guest")?.1;
     Ok(store

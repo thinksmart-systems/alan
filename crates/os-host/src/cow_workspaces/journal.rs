@@ -1,6 +1,6 @@
 //! Intent and observation only. A Host restart never replays workspace writes.
 use super::evidence::Delivery;
-use super::hash::{Sha256, to_hex};
+use super::hash::sha256_hex;
 
 use super::{CowWorkspaceManager, WorkspaceRef, sync, write_json_atomic};
 use crate::paths::SystemStorePaths;
@@ -34,7 +34,7 @@ fn identity(root: &Path) -> Result<String> {
     let mut bytes = root.canonicalize()?.as_os_str().as_encoded_bytes().to_vec();
     bytes.extend(metadata.dev().to_le_bytes());
     bytes.extend(metadata.ino().to_le_bytes());
-    Ok(to_hex(&Sha256::digest_bytes(&bytes)))
+    Ok(sha256_hex(&bytes))
 }
 
 pub(super) fn path(store: &SystemStorePaths, id: &WorkspaceRef) -> Result<PathBuf> {
