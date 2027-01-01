@@ -197,11 +197,15 @@ impl FileServer for TrackedRemoteNamespace {
         res
     }
 
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        let res = self.inner.discard(fid).await;
+        self.untrack(fid);
+        res
+    }
+
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
         let res = self.inner.clunk(fid).await;
-        if !matches!(res, Err(ErrorCode::BadRequest | ErrorCode::NotFound)) {
-            self.untrack(fid);
-        }
+        self.untrack(fid);
         res
     }
 }

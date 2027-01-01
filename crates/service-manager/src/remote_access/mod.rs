@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use alan_agentfs::{AgentActorView, AgentRootFs};
-use alan_ap::{ErrorCode, FileServer, InProcessTransport, WireError, export_file_server};
+use alan_ap::{ErrorCode, FileServer, InProcessTransport, WireError, export_file_server_until};
 use alan_kernel::{Access, Credentials, LiveNamespace, MountFs, Pid, ProcFs, ProcessRunner};
 use chrono::Utc;
 use tokio::io::{AsyncBufRead, AsyncWrite};
@@ -54,16 +54,6 @@ pub(crate) use state::{
 pub const REMOTE_ACCESS_EXECUTABLE: &str = "/bin/remote-access-service";
 
 const SHELL_EXECUTABLE: &str = "/bin/alan-shell";
-
-tokio::task_local! {
-    static ABORT_UNCOMMITTED_WRITES: bool;
-}
-
-pub(crate) fn is_aborting_uncommitted_writes() -> bool {
-    ABORT_UNCOMMITTED_WRITES
-        .try_with(|flag| *flag)
-        .unwrap_or(false)
-}
 
 /// Service-Manager-owned File-Server Service posted at `/srv/remote-access`.
 pub struct RemoteAccessService {
@@ -181,7 +171,7 @@ impl RemoteAccessService {
     }
 
     /// Return a peer-scoped `aP` [`FileServer`] view of `/srv/remote-access`
-    /// for an authenticated byte transport to export via [`export_file_server`].
+    /// for an authenticated byte transport to export via [`export_file_server_until`].
     pub fn bootstrap_server_for_peer(
         self: &Arc<Self>,
         peer: RemotePeerProvenance,
@@ -275,7 +265,7 @@ impl RemoteAccessService {
     }
 
     /// Serve a direct `aP` stream for an attached remote namespace, renewing the
-    /// active lease while connected and racing [`export_file_server`] against
+    /// active lease while connected and racing [`export_file_server_until`] against
     /// [`RemoteRevocationSignal::cancelled`].
     ///
     /// Automatically marks the lease detached if the byte stream closes without
@@ -302,18 +292,19 @@ impl RemoteAccessService {
         renew_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         renew_ticker.tick().await;
         let tracked = Arc::new(TrackedRemoteNamespace::new(Arc::clone(&namespace)));
-        let (result, was_revoked) = {
-            let export_fut =
-                export_file_server(Arc::clone(&tracked) as Arc<dyn FileServer>, reader, writer);
+        let result = {
+            let export_fut = export_file_server_until(
+                Arc::clone(&tracked) as Arc<dyn FileServer>,
+                reader,
+                writer,
+                attachment.revoked.cancelled(),
+            );
             tokio::pin!(export_fut);
             loop {
                 tokio::select! {
                     biased;
-                    () = attachment.revoked.cancelled() => {
-                        break (Err(WireError::Closed), true);
-                    }
                     result = &mut export_fut => {
-                        break (result, attachment.revoked.is_cancelled());
+                        break result;
                     }
                     _ = renew_ticker.tick() => {
                         self.renew_active_lease(&lease_id, attachment_gen).await;
@@ -321,27 +312,13 @@ impl RemoteAccessService {
                 }
             }
         };
-        // Release every open backing fid/lease on stream close or revocation without
-        // committing any uncommitted buffered writes on abrupt EOF or revoke.
-        ABORT_UNCOMMITTED_WRITES
-            .scope(true, namespace.clunk_all())
-            .await;
-        let drained_fids = tracked.release_all();
+        // The exporter has settled only this attachment's owned handles.
+        let was_revoked = attachment.revoked.is_cancelled();
         debug_assert_eq!(
             tracked.open_fid_count(),
             0,
-            "tracked remote fids leaked after clunk_all"
+            "remote fids leaked after shutdown"
         );
-        #[cfg(debug_assertions)]
-        for fid in drained_fids {
-            debug_assert_eq!(
-                namespace.stat(fid).await,
-                Err(ErrorCode::NotFound),
-                "remote fid {fid:?} still live after clunk_all"
-            );
-        }
-        #[cfg(not(debug_assertions))]
-        let _ = drained_fids;
         if !was_revoked {
             self.mark_lease_detached_if_gen(&lease_id, Some(attachment_gen))
                 .await;
