@@ -50,7 +50,7 @@ struct FidState {
     opening: bool,
     clone_name: Option<String>,
     handoff_bytes: Option<Vec<u8>>,
-    write_buf: Vec<u8>,
+    document: alan_ap::Document,
     forwarded_path: Vec<String>,
     tracked_surface: Option<TrackedSurface>,
 }
@@ -490,7 +490,7 @@ impl FileServer for RemoteBootstrapFileServer {
                         opening: false,
                         clone_name: None,
                         handoff_bytes: None,
-                        write_buf: Vec::new(),
+                        document: Default::default(),
                         forwarded_path: path,
                         tracked_surface: None,
                     },
@@ -508,7 +508,7 @@ impl FileServer for RemoteBootstrapFileServer {
                         opening: false,
                         clone_name: None,
                         handoff_bytes: None,
-                        write_buf: Vec::new(),
+                        document: Default::default(),
                         forwarded_path: path,
                         tracked_surface: None,
                     },
@@ -546,7 +546,7 @@ impl FileServer for RemoteBootstrapFileServer {
                 opening: false,
                 clone_name: None,
                 handoff_bytes: None,
-                write_buf: Vec::new(),
+                document: Default::default(),
                 forwarded_path: Vec::new(),
                 tracked_surface: None,
             },
@@ -709,29 +709,18 @@ impl FileServer for RemoteBootstrapFileServer {
                 inner, peer_role, ..
             } => {
                 let path = self.forwarded_path_of(fid).await;
-                check_yield_response_write_allowed(inner.as_ref(), *peer_role, &path).await?;
-                let is_buffered = {
+                let allowed =
+                    check_yield_response_write_allowed(inner.as_ref(), *peer_role, &path).await;
+                {
                     let mut fids = self.fids.lock().await;
                     if let Some(state) = fids.get_mut(&fid)
                         && state.tracked_surface.is_some()
                     {
-                        let start = usize::try_from(offset).map_err(|_| ErrorCode::BadRequest)?;
-                        let end = start.checked_add(data.len()).ok_or(ErrorCode::BadRequest)?;
-                        if end > MAX_BUFFERED_INPUT_BYTES {
-                            return Err(ErrorCode::BadRequest);
-                        }
-                        if end > state.write_buf.len() {
-                            state.write_buf.resize(end, 0);
-                        }
-                        state.write_buf[start..end].copy_from_slice(data);
-                        true
-                    } else {
-                        false
+                        allowed.inspect_err(|_| state.document.fail())?;
+                        return state.document.write(offset, data, MAX_BUFFERED_INPUT_BYTES);
                     }
-                };
-                if is_buffered {
-                    return Ok(data.len() as u32);
                 }
+                allowed?;
                 return inner.write(fid, offset, data).await;
             }
             RootMode::LeaseProc {
@@ -748,14 +737,7 @@ impl FileServer for RemoteBootstrapFileServer {
         if !is_writable(&state.node) || state.mode != Some(OpenMode::Write) {
             return Err(ErrorCode::NoAccess);
         }
-        let start = usize::try_from(offset).map_err(|_| ErrorCode::BadRequest)?;
-        let end = start.checked_add(data.len()).ok_or(ErrorCode::BadRequest)?;
-        if end > MAX_WRITE_BYTES {
-            return Err(ErrorCode::BadRequest);
-        }
-        state.write_buf.resize(state.write_buf.len().max(end), 0);
-        state.write_buf[start..end].copy_from_slice(data);
-        Ok(data.len() as u32)
+        state.document.write(offset, data, MAX_WRITE_BYTES)
     }
 
     async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
@@ -797,7 +779,7 @@ impl FileServer for RemoteBootstrapFileServer {
                         opening: false,
                         clone_name: None,
                         handoff_bytes: None,
-                        write_buf: Vec::new(),
+                        document: Default::default(),
                         forwarded_path: path,
                         tracked_surface: None,
                     },
@@ -819,7 +801,7 @@ impl FileServer for RemoteBootstrapFileServer {
                         opening: false,
                         clone_name: None,
                         handoff_bytes: None,
-                        write_buf: Vec::new(),
+                        document: Default::default(),
                         forwarded_path: path,
                         tracked_surface: None,
                     },
@@ -862,7 +844,7 @@ impl FileServer for RemoteBootstrapFileServer {
                 let mut commit_err = None;
                 if let Some(state) = state
                     && let Some(surface) = state.tracked_surface
-                    && !state.write_buf.is_empty()
+                    && let Some(bytes) = state.document.written()
                     && !super::is_aborting_uncommitted_writes()
                 {
                     let _commit_guard = commit_gate.lock().await;
@@ -870,8 +852,7 @@ impl FileServer for RemoteBootstrapFileServer {
                         self.ensure_admitted()?;
                         match surface {
                             TrackedSurface::IoInput => {
-                                let (payload, submission_id) =
-                                    ensure_tracked_input_payload(&state.write_buf)?;
+                                let (payload, submission_id) = ensure_tracked_input_payload(bytes)?;
                                 inner.write(fid, 0, &payload).await?;
                                 if let (Some(target_prefix), Some(id)) =
                                     (target_agent_prefix(&state.forwarded_path), submission_id)
@@ -883,8 +864,8 @@ impl FileServer for RemoteBootstrapFileServer {
                                 }
                             }
                             TrackedSurface::MachineCtl => {
-                                let id = extract_machine_ctl_submission_id(&state.write_buf)?;
-                                inner.write(fid, 0, &state.write_buf).await?;
+                                let id = extract_machine_ctl_submission_id(bytes)?;
+                                inner.write(fid, 0, bytes).await?;
                                 if let (Some(target_prefix), Some(id)) =
                                     (target_agent_prefix(&state.forwarded_path), id)
                                 {
@@ -901,7 +882,7 @@ impl FileServer for RemoteBootstrapFileServer {
                                     &state.forwarded_path,
                                 )
                                 .await?;
-                                inner.write(fid, 0, &state.write_buf).await?;
+                                inner.write(fid, 0, bytes).await?;
                             }
                         }
                         Ok(())
@@ -932,9 +913,11 @@ impl FileServer for RemoteBootstrapFileServer {
             .await
             .remove(&fid)
             .ok_or(ErrorCode::NotFound)?;
-        if state.mode == Some(OpenMode::Write) && !super::is_aborting_uncommitted_writes() {
+        if !super::is_aborting_uncommitted_writes()
+            && let Some(bytes) = state.document.finish()?
+        {
             self.ensure_admitted()?;
-            self.commit_write(&state.node, &state.write_buf).await?;
+            self.commit_write(&state.node, &bytes).await?;
         }
         Ok(())
     }

@@ -501,6 +501,25 @@ async fn lease_agent_clunk_always_clunks_inner_fid_on_validation_error() {
         .open(fid, OpenMode::Write)
         .await
         .expect("open io/input");
+    server
+        .write(fid, 0, b"prefix")
+        .await
+        .expect("stage valid input");
+    assert_eq!(
+        server.write(fid, u64::MAX, b"!").await,
+        Err(ErrorCode::BadRequest)
+    );
+    assert_eq!(
+        server.write(fid, 0, b"retry").await,
+        Err(ErrorCode::BadRequest)
+    );
+    server.clunk(fid).await.expect("release failed input");
+    server
+        .walk(Fid::ROOT, fid, &path)
+        .await
+        .expect("reuse freed fid");
+    assert_eq!(server.stat(fid).await.expect("input stat").length, 0);
+    server.open(fid, OpenMode::Write).await.expect("reopen");
     // Invalid UTF-8 triggers ErrorCode::BadRequest inside ensure_tracked_input_payload during clunk().
     server
         .write(fid, 0, &[0xFF, 0xFE])

@@ -900,3 +900,41 @@ async fn bind_companion_lease_requires_active_lease_and_owner_companion_role() {
         ErrorCode::NoAccess
     );
 }
+
+#[tokio::test]
+async fn bootstrap_request_distinguishes_failed_untouched_and_empty_documents() {
+    let (_, _, service, _) = setup_fixture(RemoteAccessConfig::default()).await;
+    let fs = service.bootstrap_server_for_peer(peer("client", "test", "local"));
+    let transport = InProcessTransport::new(fs.clone());
+    let id = clone_bootstrap(&transport).await;
+    let shell = Shell::new(transport);
+    let fid = Fid::fresh();
+    for failed in [true, false] {
+        fs.walk(
+            Fid::ROOT,
+            fid,
+            &["new".into(), id.clone(), "request".into()],
+        )
+        .await
+        .unwrap();
+        fs.open(fid, OpenMode::Write).await.unwrap();
+        if failed {
+            fs.write(fid, 0, b"{}").await.unwrap();
+            assert_eq!(
+                fs.write(fid, u64::MAX, b"!").await,
+                Err(ErrorCode::BadRequest)
+            );
+            assert_eq!(fs.clunk(fid).await, Err(ErrorCode::BadRequest));
+        } else {
+            fs.clunk(fid).await.unwrap();
+        }
+        let status = shell.cat(&format!("/new/{id}/status")).await.unwrap();
+        assert_eq!(String::from_utf8(status).unwrap().trim(), "pending");
+    }
+    shell
+        .write(&format!("/new/{id}/request"), b"")
+        .await
+        .unwrap();
+    let status = shell.cat(&format!("/new/{id}/status")).await.unwrap();
+    assert_ne!(String::from_utf8(status).unwrap().trim(), "pending");
+}
