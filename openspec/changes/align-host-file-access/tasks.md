@@ -8,7 +8,7 @@
 ## 2. Lifetime and publication
 
 - [x] 2.1 #1833 Enforce a verified read-only NFS lifetime or report unavailable. Bound requests, reap completed work and test errors, timeout, shutdown and owned mount cleanup.
-- [ ] 2.2 #1838 Atomically update saved grants, address the configured live Host and cancel affected work. Test partial outcomes, derived leases and unrelated processes.
+- [x] 2.2 #1838 Atomically update saved grants, address the configured live Host and cancel affected work. Test partial outcomes, derived leases and unrelated processes.
 - [ ] 2.3 #1837 After #1830 and #1834, coordinate observed edits with exclusive publication. Test competing writes, external conflicts, errors and cleanup in both production adapters.
 
 ## 3. Verification and review
