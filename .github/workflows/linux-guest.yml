@@ -60,11 +60,8 @@ jobs:
         run: |
           scripts/verify-guest-inputs.sh "$RUNNER_TEMP/guest" "x86_64-unknown-linux-gnu" >> "$GITHUB_ENV"
           echo "ALAN_TEST_GUEST_RUST=$RUNNER_TEMP/guest/alan-rust.tgz" >> "$GITHUB_ENV"
-      - name: Require KVM and an unprivileged user namespace
+      - name: Require unprivileged Linux namespaces
         run: |
-          test -c /dev/kvm
-          sudo apt-get update
-          sudo apt-get install -y btrfs-progs busybox-static crun
           # Ubuntu restricts user namespaces. Opt in only the namespace launcher
           # on this disposable VM, keeping the runner's global policy in place.
           sudo apparmor_parser -a <<'PROFILE'
@@ -74,9 +71,16 @@ jobs:
           }
           PROFILE
           /usr/bin/unshare --user --map-root-user --net --mount id -u
-      - name: Install pinned libkrun and firmware on the disposable runner
+      - name: Qualify native Linux builds with explicit Rust and Git inputs
+        run: |
+          cargo build --locked -p alan --bin alan
+          bash scripts/qualify-linux-native.sh
+      - name: Require KVM and install Guest dependencies on the disposable runner
         working-directory: ${{ runner.temp }}
         run: |
+          test -c /dev/kvm
+          sudo apt-get update
+          sudo apt-get install -y btrfs-progs busybox-static crun
           curl -fsSL --retry 3 https://codeload.github.com/libkrun/libkrun/tar.gz/refs/tags/v1.19.8 -o krun.tar.gz
           curl -fsSL --retry 3 https://github.com/libkrun/libkrunfw/releases/download/v5.6.4/libkrunfw-x86_64.tgz -o fw.tgz
           echo '8896c71117462f868f41d26efd157c3270091814eaab3af27ca70c6857a85eb2  krun.tar.gz' | sha256sum -c -
@@ -139,7 +143,4 @@ jobs:
             TMPDIR="$RUNNER_TEMP/cow" scripts/require-linux-tests.sh cargo test --locked -p alan-os-host --lib \
               -- --nocapture --color never --exact "workstation_vm::$name"
           done
-          cargo build --locked -p alan --bin alan
           TMPDIR="$RUNNER_TEMP/cow" node scripts/harness/workstation_cli.mjs target/debug/alan --boot
-      - name: Qualify native Linux builds with explicit Rust and Git inputs
-        run: bash scripts/qualify-linux-native.sh

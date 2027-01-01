@@ -25,57 +25,85 @@ async fn native_development_build_diff_authority_and_lifecycle() {
         );
         let (_, name) = name.split_once("::").unwrap();
         let proxy = PathBuf::from(proxy);
+        let path = format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", proxy.display());
+        let unsupported = tempfile::tempdir().unwrap();
+        let extra = format!("{}:{path}", unsupported.path().display());
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command
             .args(["--exact", name, "--ignored", "--nocapture"])
-            .env(CHILD, "1")
-            .env(
-                "PATH",
-                format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", proxy.display()),
-            )
             .env("RUSTUP_HOME", home)
             .env_remove("RUSTUP_TOOLCHAIN")
             .env("ALAN_LINUX_QUALIFICATION_GIT_ROOT", git_root);
-        let output = command.output().unwrap();
-        assert!(
-            output.status.success(),
-            "{} {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
-        assert_eq!(std::fs::read(home.join("settings.toml")).unwrap(), settings);
-        eprintln!("{}", String::from_utf8_lossy(&output.stderr));
-        let unsupported = tempfile::tempdir().unwrap();
-        command.env(CHILD, "unsupported-path").env(
-            "PATH",
-            format!(
-                "{}:{}:/usr/bin:/bin:/usr/sbin:/sbin",
-                unsupported.path().display(),
-                proxy.display()
-            ),
-        );
-        let output = command.output().unwrap();
-        assert!(
-            output.status.success(),
-            "{} {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
-        assert_eq!(std::fs::read(home.join("settings.toml")).unwrap(), settings);
-        eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+        for (scenario, path) in [("supported", path), ("unsupported-path", extra)] {
+            let output = command
+                .env(CHILD, scenario)
+                .env("PATH", path)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{scenario}: {stdout} {stderr}");
+            assert!(stdout.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"));
+            assert_eq!(std::fs::read(home.join("settings.toml")).unwrap(), settings);
+            eprintln!("{stderr}");
+        }
         return;
     }
 
+    // Each process caches selection. Run the public diagnostic with this
+    // child's exact tool inputs and a disposable, empty Host store.
+    let home = tempfile::tempdir().unwrap();
+    let doctor =
+        std::process::Command::new(std::env::var_os("ALAN_LINUX_QUALIFICATION_CLI").unwrap())
+            .args(["doctor", "--json"])
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("RUSTUP_HOME", std::env::var_os("RUSTUP_HOME").unwrap())
+            .output()
+            .unwrap();
+    assert!(
+        doctor.status.success(),
+        "{}",
+        String::from_utf8_lossy(&doctor.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    let environment = &report["environment"];
+    let diagnostic = &environment["linux_reification"];
     let readiness = crate::tools::sandbox_backend::linux_reified_namespace_backend_readiness();
-    if std::env::var(CHILD).unwrap() == "unsupported-path" {
+    let unsupported = std::env::var(CHILD).unwrap() == "unsupported-path";
+    let missing: &[&str] = if unsupported {
+        &["toolchain_smoke"]
+    } else {
+        &[]
+    };
+    assert_eq!(diagnostic["kernel_status"], "available");
+    assert_eq!(
+        diagnostic["unavailable_requirements"],
+        serde_json::json!(missing)
+    );
+    assert_eq!(readiness.unavailable_requirements(), missing);
+    assert_eq!(
+        environment["sandbox_backend"],
+        readiness.selected_backend.name()
+    );
+    if unsupported {
         assert_ne!(
             readiness.selected_backend,
             crate::tools::SandboxBackendKind::LinuxReifiedNamespace
         );
         assert!(!readiness.selected_backend.permits_autonomous_bash());
         let project = tempfile::tempdir().unwrap();
+        // A permitted read-only command must identify the exact fallback.
+        // A required reified launch below must still fail before any effect.
+        let result = Sandbox::new(project.path().into())
+            .exec("printf selected", project.path())
+            .await
+            .unwrap();
+        assert_eq!(result.exit_code, 0, "{}", result.stderr);
+        assert_eq!(result.stdout, "selected");
+        assert_eq!(environment["sandbox_backend"], result.isolation.actual);
+        record("fallback", &result);
         let sandbox = Sandbox::from_spec_with_backend(
             SandboxSpec::seed(project.path().to_path_buf()),
             crate::tools::SandboxBackendKind::LinuxReifiedNamespace,
@@ -231,10 +259,7 @@ mod tests {{
                 access: ReifiedMountAccess::ReadOnly,
             });
         }
-        Sandbox::from_spec_with_backend(
-            SandboxSpec::from_host_mounts(&mounts),
-            crate::tools::SandboxBackendKind::LinuxReifiedNamespace,
-        )
+        Sandbox::from_spec(SandboxSpec::from_host_mounts(&mounts))
     };
     let sandbox = make_sandbox(true, ReifiedMountAccess::ReadWrite);
     let versions = sandbox
