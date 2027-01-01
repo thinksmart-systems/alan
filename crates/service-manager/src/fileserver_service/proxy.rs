@@ -95,26 +95,10 @@ impl FileServer for SupervisedFileserver {
 
     async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {
         let server = self.server().await?;
-        if data.is_empty() {
-            return self.timed(server.write(fid, offset, data)).await;
-        }
-        let mut accepted_total = 0usize;
-        for chunk in data.chunks(self.max_payload_chunk) {
-            let off = offset
-                .checked_add(accepted_total as u64)
-                .ok_or(ErrorCode::BadRequest)?;
-            let accepted = self.timed(server.write(fid, off, chunk)).await? as usize;
-            if accepted > chunk.len() {
-                return Err(ErrorCode::BadRequest);
-            }
-            accepted_total = accepted_total
-                .checked_add(accepted)
-                .ok_or(ErrorCode::BadRequest)?;
-            if accepted < chunk.len() {
-                break;
-            }
-        }
-        u32::try_from(accepted_total).map_err(|_| ErrorCode::BadRequest)
+        alan_ap::write_chunks(offset, data, self.max_payload_chunk, |offset, chunk| {
+            self.timed(server.write(fid, offset, chunk))
+        })
+        .await
     }
 
     async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {

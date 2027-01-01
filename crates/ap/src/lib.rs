@@ -30,7 +30,7 @@ pub use server::{
     FileServer, ImportedFileServer, InProcessTransport, ProcessEvent, ProcessEventSink,
     ProcessEventSource, ProcessInputEventSink, ProcessInputEventSource, ProcessIoEventKind,
     ProcessIoEventSink, ProcessIoEventSource, ProcessOutputEventSink, ProcessOutputEventSource,
-    WireTransportClient, export_file_server,
+    WireTransportClient, export_file_server, write_chunks,
 };
 pub use stream::Stream;
 pub use types::{ErrorCode, Fid, FileKind, Offset, OpenMode, Qid, Stat};

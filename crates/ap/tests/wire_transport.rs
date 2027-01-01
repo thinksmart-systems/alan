@@ -652,7 +652,7 @@ async fn imported_large_write_is_split_into_bounded_remote_frames() {
 }
 
 #[tokio::test]
-async fn imported_large_write_reports_partial_count_after_later_chunk_failure() {
+async fn imported_large_write_reports_the_failure_even_after_an_accepted_prefix() {
     let (client_stream, server_stream) = duplex(1024 * 1024);
     let (client_read, client_write) = tokio::io::split(client_stream);
     let (server_read, server_write) = tokio::io::split(server_stream);
@@ -668,13 +668,15 @@ async fn imported_large_write_reports_partial_count_after_later_chunk_failure() 
     let imported = ImportedFileServer::new(BufReader::new(client_read), client_write);
     let data = vec![255; MAX_WIRE_FRAME_BYTES];
 
-    let accepted = imported.write(Fid::new(1), 11, &data).await.unwrap();
+    assert_eq!(
+        imported.write(Fid::new(1), 11, &data).await,
+        Err(ErrorCode::NoAccess)
+    );
 
     let writes = server.writes.lock().await;
     assert_eq!(writes.len(), 1);
     assert_eq!(writes[0].0, 11);
-    assert_eq!(accepted as usize, writes[0].1.len());
-    assert!((accepted as usize) < data.len());
+    assert!(writes[0].1.len() < data.len());
 
     drop(imported);
     server_task.abort();
@@ -783,5 +785,38 @@ async fn request_panic_before_or_after_first_poll_is_an_export_error() {
             .expect("panicking request must terminate the export")
             .expect("export must retain its WireError boundary instead of panicking");
         assert!(matches!(result, Err(alan_ap::WireError::Io(_))));
+    }
+}
+
+#[tokio::test]
+async fn chunk_forwarding_preserves_empty_and_short_writes_and_rejects_invalid_counts() {
+    use alan_ap::write_chunks;
+    use std::future::ready;
+
+    let mut offsets = Vec::new();
+    let count = write_chunks(7, b"0123456789", 4, |offset, bytes| {
+        offsets.push(offset);
+        ready(Ok(if offset == 7 { bytes.len() as u32 } else { 2 }))
+    })
+    .await;
+    assert_eq!(count, Ok(6));
+    assert_eq!(offsets, [7, 11]);
+    assert_eq!(
+        write_chunks(8, b"", 4, |offset, _| {
+            offsets.push(offset);
+            ready(Ok(0))
+        })
+        .await,
+        Ok(0)
+    );
+    assert_eq!(offsets, [7, 11, 8]);
+    for invalid in [0, 5] {
+        assert_eq!(
+            write_chunks(0, b"01234567", 4, |offset, _| {
+                ready(Ok(if offset == 0 { 4 } else { invalid }))
+            })
+            .await,
+            Err(ErrorCode::BadRequest)
+        );
     }
 }
