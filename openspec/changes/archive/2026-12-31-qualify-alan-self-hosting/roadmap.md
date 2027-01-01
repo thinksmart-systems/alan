@@ -260,7 +260,11 @@ without changing language or granting access to the original files.
    first and final live answers on withheld inputs. Report any
    upstream renderer dependencies separately.
 
-## Next · 6 · Improve the development loop
+## 6 · Evolve · Improve the development loop
+
+Use the [development trial](../../evolve-alan-development/design.md) and
+the existing independent handover protocol. Preserve the exact running
+artifact across each transition, even when main advances between trials.
 
 1. Give the accepted successor a fresh task. Start with the directory
    search that took over a minute during a file-scoped change. Measure
@@ -274,6 +278,26 @@ without changing language or granting access to the original files.
    time, first-attempt correctness, interventions, model calls and cost.
    Keep previous examples and repeat the interruption and rollback checks.
    Require repeated evidence before claiming less supervision.
+
+P1 starts with the calculation that just worked. Keep a checked example
+from pure Code Mode, try the command on a different input and retain the
+decision separately. Record time to first useful result, total work,
+first outcomes, retries and unplanned interventions for each generation.
+Keep [daily preflight](../../qualify-personal-daily-development/tasks.md)
+in parallel and exclude these trials from formal intake.
+
+### Decisions after the trial
+
+- **6.5 · Live programming.** Point at a result, change the producing
+  TypeScript or Rust in context, compare on captured work and undo it
+  without leaving that work. Measure time to the first useful difference.
+- **7 · Programmable Alan.** Reuse that command in a different surface
+  with its own input and grant. Prove that a new surface can participate
+  without bespoke explanation buttons or a new rule language.
+- **7.5 · Self-hosted development.** Move the remaining manual checkout,
+  test, comparison and delivery steps into the everyday environment.
+  Repeat on unrelated work with the verifier and rollback still independent.
+  Reassess after each exit. These are directions, not release commitments.
 
 Continue moving supported legacy rules to ordinary source after comparison
 and explicit adoption. Retain the old reader while any saved revision needs

@@ -9,7 +9,7 @@ higher-leverage workflows remain:
 1. **Multi-target mutations computed from `aP` analysis without breaking HITE Yield or `EffectsIndex`**:
    An Agent analyzing dozens of files or `/mnt/*` records often computes a
    precise batch of file edits or external `mcp2fs` calls. Executing mutations
-   imperatively inside a QuickJS loop would break Alan's crash-recoverable HITE
+   imperatively inside a TypeScript loop would break Alan's crash-recoverable HITE
    Yield (`PauseTurn`) and durable `Outcome::Unknown` replay barrier, because an
    in-memory JS call stack cannot serialize across a Host restart or cleanly
    reconcile half-applied loop iterations.

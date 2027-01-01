@@ -3,7 +3,7 @@
 ## Context
 
 By Phase 3, `codemode` already has:
-- Phase 1: zero-authority OS-confined QuickJS worker over read-only `aP` +
+- Phase 1: zero-authority OS-confined nshs worker over read-only `aP` +
   Host-owned Dynamic Taint Ledger;
 - Phase 2: `Compute -> Propose` governed side effects + budgeted System 1 and
   read-only MCP integration.
@@ -27,7 +27,7 @@ confined worker, and Quartermaster (`q`) as the single package owner.
   revisions (`q.lock`, Permission-Diff, follow/pin/fork) with zero second
   package store and zero implicit authority grants.
 - Keep optional worker pooling strictly opt-in, latency-evidence-gated, and
-  non-leaky (fresh QuickJS `AsyncRuntime` per invocation; immediate kill on
+  non-leaky (fresh nshs VM per invocation; immediate kill on
   taint, timeout, OOM, or error).
 
 **Non-Goals (Phase 3):**
@@ -65,7 +65,7 @@ its retained output (never duplicating large raw file payloads):
     alone cannot silently define correctness without explicit acceptance).
 - **Local Comparison**: The Host broker substitutes an in-memory read-only
   `FixtureNamespace` for `NamespaceFs` and executes both the baseline revision
-  and the draft revision inside the identical OS-confined QuickJS worker,
+  and the draft revision inside the identical OS-confined nshs worker,
   producing a deterministic JSON diff (`--json` parity for Agents and CLI).
 
 ### 3. Quartermaster (`q`) Promotion Without a Second Package Authority
@@ -89,7 +89,7 @@ its retained output (never duplicating large raw file payloads):
 - Even when enabled:
   - The worker still runs inside the identical zero-FS, zero-network OS
     confinement profile;
-  - Every invocation creates and drops a **brand-new `AsyncRuntime`** (zero
+  - Every invocation creates and drops a **fresh nshs VM** (zero
     shared JS heap across calls);
   - Any invocation that touches an untrusted mount (`TaintLedger` non-empty),
     hits OOM/timeout/cancellation, or returns an unexpected protocol error

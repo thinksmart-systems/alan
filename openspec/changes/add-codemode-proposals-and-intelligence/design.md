@@ -6,7 +6,7 @@ Phase 1 (`add-readonly-ap-codemode`) established an OS-confined `quickjs-jit`
 worker subprocess talking over a framed pipe to a Host `aP` broker with an
 unforgeable `ToolExecutionObservations` taint ledger. Phase 2 extends the same
 worker/broker architecture with three tightly bounded capabilities—without
-allowing arbitrary side effects inside the QuickJS VM.
+allowing arbitrary side effects inside the nshs VM.
 
 ## Goals / Non-Goals
 
@@ -28,7 +28,7 @@ allowing arbitrary side effects inside the QuickJS VM.
 **Non-Goals (Phase 2):**
 - No imperative in-VM writes, shell execution (`bash` proposals are excluded to
   prevent opaque script-generated shell chains), or side-effecting MCP calls.
-- No mid-script suspension/resumption of QuickJS stack frames across HITE Yield
+- No mid-script suspension/resumption of nshs stack frames across HITE Yield
   or Host restarts.
 - No persistent script library, offline example regression runner, or
   Quartermaster promotion workflow (owned by Phase 3 `promote-codemode-methods`).

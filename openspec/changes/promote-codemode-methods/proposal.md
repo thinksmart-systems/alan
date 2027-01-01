@@ -2,6 +2,11 @@
 
 ## Why
 
+The [development trial](../evolve-alan-development/design.md) covers
+explicit pure file evaluations and checked command proposals only. This
+larger proposal retains separate gates for namespace replay, packages and
+worker reuse.
+
 In Phases 1–2, `codemode` scripts are throwaway expressions generated per turn
 to read, reduce, triage, and propose effects over `aP`. Over repeated personal
 work, many of those scripts capture recurring workflows (such as auditing open
@@ -30,7 +35,7 @@ personal methods or Quartermaster `Package` commands (`q`, ADR-0074).
     inputs plus an explicitly supplied expectation) into an immutable offline
     `Example` fixture containing mock read-only `aP` input snapshots and
     expected structured output/proposals.
-  - Runs candidate script revisions locally inside the same OS-confined QuickJS
+  - Runs candidate script revisions locally inside the same OS-confined nshs
     worker against frozen `Example` inputs with zero live mounts, zero network,
     and zero LLM inference, emitting deterministic structural diffs before any
     promotion decision.
@@ -46,7 +51,7 @@ personal methods or Quartermaster `Package` commands (`q`, ADR-0074).
 - **Measured Optional Warm Worker Pool**:
   - Only if Phase 1–2 telemetry demonstrates measurable latency from per-call
     subprocess startup (~5–15 ms), allows an opt-in confined worker pool that
-    still creates a **fresh QuickJS `AsyncRuntime` per invocation**, enforces
+    still creates a **fresh nshs VM per invocation**, enforces
     strict taint/memory/crash teardown (killing and discarding any worker that
     OOMs, times out, or reads untrusted mounts), and preserves identical
     security boundaries.

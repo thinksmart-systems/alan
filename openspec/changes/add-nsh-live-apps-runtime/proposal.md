@@ -4,6 +4,11 @@
 
 ## Why
 
+The historical guest and bytecode choices below require a new decision
+if this work resumes. Alan uses the upstream native TypeScript interpreter
+for Code Mode and commands. The paused design does not authorize restoring
+a JavaScript VM or exposing desktop authority to that interpreter.
+
 Chat-first sidebars and Markdown tables break down when Pro Users orchestrate concurrent workstreams, inspect OpenSpec progress, watch live metrics/budgets, and collaborate with agents on structured domain views. With `nsh 0.10.0` (`nsh publish --extension` -> QuickJS bytecode `.nshpkg`, `nsh-package` cryptographic verification and crash-rollback lifecycle, `nshm` build-time shared module base via `HostProfile`, built-in TypeScript 7 `nsh check`, headless `nsh test`, native AppKit/GTK/GPUI rendering, capability sandboxing, and host embedding), `nsh-ui-sdk` (headless primitives + `nsh-agent/0.3` semantic bridge), and [ADR-0074](../../../docs/adr/0074-unified-quartermaster-package-model-app-and-signed-distribution.md)'s composable Quartermaster package model, `Alan.app` can deliver a genuine **Plan 9 `rio`-style native Agent OS desktop** where human and agent windows live side by side over the same `aP` file tree.
 
 ## What Changes
