@@ -3,7 +3,7 @@
 
 ## 2. Evaluation Manifest & Offline Example Replay (`crates/tools`, `crates/alan`)
 - [ ] 2.1 Persist compact, redacted `codemode` evaluation manifests (`script_sha256`, observed canonical input paths, taint status, proposal digests, stats) alongside durable Action evidence.
-- [ ] 2.2 Implement `FixtureNamespace` and an offline replay/diff runner executing baseline and draft script revisions inside the confined QuickJS worker with zero live mounts, zero network, and zero LLM calls.
+- [ ] 2.2 Implement `FixtureNamespace` and an offline replay/diff runner executing baseline and draft script revisions inside the confined nshs worker with zero live mounts, zero network, and zero LLM calls.
 - [ ] 2.3 Add CLI `--json` inspection, example capture (with secret redaction and explicit expectation attribution), and local diff commands.
 - [ ] 2.4 Add automated tests covering offline replay determinism, secret redaction during capture, and missing-input gap reporting.
 

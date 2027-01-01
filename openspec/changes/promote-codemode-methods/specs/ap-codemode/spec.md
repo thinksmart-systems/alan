@@ -36,7 +36,7 @@ namespace, `TaintLedger`, and policy gates.
 ### Requirement: Optional warm worker pooling preserves fresh-VM and taint teardown isolation
 If an optional confined `codemode` worker pool is enabled based on measured
 latency evidence, every invocation SHALL execute inside a freshly created and
-dropped QuickJS `AsyncRuntime`, and the Host SHALL immediately terminate and
+dropped nshs VM, and the Host SHALL immediately terminate and
 discard any worker process that reads untrusted external data, hits a memory or
 timeout limit, encounters a cancellation, or fails protocol validation rather
 than reusing it.
