@@ -434,13 +434,15 @@ impl HostDirFs {
         let mut state = self.live_state()?;
         let fids = &mut state.fids;
         let fid_state = fids.get_mut(&(caller_id, fid)).ok_or(ErrorCode::NotFound)?;
+        if fid_state.write_failed {
+            return Err(ErrorCode::BadRequest);
+        }
         if !fid_state.mode.is_some_and(OpenMode::is_write) {
             return Err(ErrorCode::NoAccess);
         }
-        if let Err(err) = self.policy.check_write(&fid_state.rel) {
-            fid_state.write_failed = true;
-            return Err(err);
-        }
+        self.policy
+            .check_write(&fid_state.rel)
+            .inspect_err(|_| fid_state.write_failed = true)?;
         debug_assert_ne!(
             self.policy.classify_path(&fid_state.rel),
             PathClass::Layer2Secret,
@@ -465,14 +467,13 @@ impl HostDirFs {
             fid_state.write_failed = true;
             return Err(ErrorCode::BadRequest);
         };
-        let Some(end) = start.checked_add(data.len()) else {
+        let Some(end) = start
+            .checked_add(data.len())
+            .filter(|&end| end <= MAX_BUFFERED_FILE_BYTES)
+        else {
             fid_state.write_failed = true;
             return Err(ErrorCode::BadRequest);
         };
-        if end > MAX_BUFFERED_FILE_BYTES {
-            fid_state.write_failed = true;
-            return Err(ErrorCode::BadRequest);
-        }
         if fid_state.write_buf.len() < end {
             fid_state.write_buf.resize(end, 0);
         }

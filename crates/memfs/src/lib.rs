@@ -611,6 +611,9 @@ impl FileServer for MemFs {
     async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {
         let mut state = self.state.lock().await;
         let f = state.fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
+        if f.write_failed {
+            return Err(ErrorCode::BadRequest);
+        }
         if !f.mode.is_some_and(OpenMode::is_write) {
             return Err(ErrorCode::NoAccess);
         }

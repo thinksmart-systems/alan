@@ -563,6 +563,10 @@ async fn failed_multi_chunk_write_never_commits_partial_bytes_on_clunk() {
             .await,
         Err(ErrorCode::BadRequest)
     );
+    assert_eq!(
+        fs.write(Fid::new(1), 0, b"retry").await,
+        Err(ErrorCode::BadRequest)
+    );
     fs.clunk(Fid::new(1)).await.unwrap();
 
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");

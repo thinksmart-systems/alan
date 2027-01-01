@@ -270,6 +270,10 @@ async fn failed_multi_chunk_write_never_commits_partial_bytes_on_clunk() {
         fs.write(Fid::new(2), 1 << 20, b"overflow").await,
         Err(ErrorCode::BadRequest)
     );
+    assert_eq!(
+        fs.write(Fid::new(2), 0, b"retry").await,
+        Err(ErrorCode::BadRequest)
+    );
     fs.clunk(Fid::new(2)).await.unwrap();
 
     assert_eq!(
