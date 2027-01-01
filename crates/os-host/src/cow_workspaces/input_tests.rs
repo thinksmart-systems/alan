@@ -146,7 +146,21 @@ async fn scoped_input_survives_host_edits_and_rechecks_grant() {
             from_workspace_ref: Some(a.workspace_ref),
         };
         assert!(branch.create_workspace(&nested).await.is_err());
-        drop(input);
+        // Cancellation releases only the private pin. Both contenders still
+        // need their original baseline for an eventual delivery or recovery.
+        let pack = fs::read(&first.base_blob_path).unwrap();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _input = input;
+            started.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        ready.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        for contender in [&first, &second] {
+            assert_eq!(fs::read(&contender.base_blob_path).unwrap(), pack);
+        }
         let instance = manager.state.lock().unwrap().instance_dir.clone();
         assert_eq!(
             fs::read_dir(instance)
