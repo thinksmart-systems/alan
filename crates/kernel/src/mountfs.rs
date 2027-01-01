@@ -636,7 +636,7 @@ impl FileServer for MountFs {
             }
             Target::Synthetic(path) => {
                 let listing = self.synthetic_children(&path).join("\n").into_bytes();
-                Ok(slice(listing, offset, count))
+                Ok(alan_ap::slice_bytes(&listing, offset, count))
             }
         }
     }
@@ -883,10 +883,4 @@ fn synthetic_qid(path: &[String], version: u32) -> Qid {
         version,
         path: h.finish(),
     }
-}
-
-fn slice(bytes: Vec<u8>, offset: Offset, count: u32) -> Vec<u8> {
-    let start = (offset as usize).min(bytes.len());
-    let end = bytes.len().min(start + count as usize);
-    bytes[start..end].to_vec()
 }

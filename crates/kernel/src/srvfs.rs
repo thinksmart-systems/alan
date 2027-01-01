@@ -272,9 +272,7 @@ impl FileServer for SrvFs {
             // A handle file reads back its name (the rendezvous identity).
             Node::Handle(name) => name.into_bytes(),
         };
-        let start = (offset as usize).min(bytes.len());
-        let end = bytes.len().min(start + count as usize);
-        Ok(bytes[start..end].to_vec())
+        Ok(alan_ap::slice_bytes(&bytes, offset, count))
     }
 
     async fn write(&self, _fid: Fid, _offset: Offset, _data: &[u8]) -> Result<u32, ErrorCode> {

@@ -46,3 +46,23 @@ pub use wire::{
     write_request_frame, write_response_frame, write_tagged_request_frame,
     write_tagged_response_frame,
 };
+
+/// Read at most `count` bytes from a finite snapshot. Offsets at or beyond
+/// the end, including offsets too large for the local address space, mean EOF.
+pub fn slice_bytes(bytes: &[u8], offset: Offset, count: u32) -> Vec<u8> {
+    let start = usize::try_from(offset)
+        .unwrap_or(usize::MAX)
+        .min(bytes.len());
+    let end = start.saturating_add(count as usize).min(bytes.len());
+    bytes[start..end].to_vec()
+}
+
+#[test]
+fn snapshot_reads_clip_to_eof_without_wrapping() {
+    let bytes = b"a\xffc";
+    assert_eq!(slice_bytes(bytes, 1, 1), [255]);
+    assert_eq!(slice_bytes(bytes, 1, u32::MAX), [255, b'c']);
+    assert!(slice_bytes(bytes, 1, 0).is_empty());
+    assert!(slice_bytes(bytes, 3, 1).is_empty());
+    assert!(slice_bytes(bytes, u64::MAX, u32::MAX).is_empty());
+}

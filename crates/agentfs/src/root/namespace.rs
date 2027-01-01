@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use alan_ap::{ErrorCode, Fid, FileKind, FileServer, Offset, OpenMode, Qid};
+use alan_ap::{ErrorCode, Fid, FileKind, FileServer, OpenMode, Qid};
 
 use super::Node;
 use crate::actor_view::ResolvedTarget;
@@ -256,10 +256,4 @@ fn hash_value<T: Hash>(value: &T) -> u64 {
     let mut hasher = DefaultHasher::new();
     value.hash(&mut hasher);
     hasher.finish()
-}
-
-pub(super) fn slice(bytes: Vec<u8>, offset: Offset, count: u32) -> Vec<u8> {
-    let start = (offset as usize).min(bytes.len());
-    let end = bytes.len().min(start + count as usize);
-    bytes[start..end].to_vec()
 }

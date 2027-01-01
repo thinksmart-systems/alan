@@ -14,7 +14,7 @@ use crate::generation::{
 use crate::projection::computed_bytes;
 use crate::resolve;
 use crate::state::Shared;
-use crate::tree::{Callable, Node, is_readable, is_writable, slice};
+use crate::tree::{Callable, Node, is_readable, is_writable};
 use crate::{Len, LlmFid, LlmFs, MAX_DOC_BYTES, MAX_GENERATION_DOC_BYTES};
 
 impl LlmFs {
@@ -195,7 +195,7 @@ impl FileServer for LlmFs {
             }
         };
         if let Some(id) = clone_gen {
-            return Ok(slice(id.into_bytes(), offset, count));
+            return Ok(alan_ap::slice_bytes(&id.into_bytes(), offset, count));
         }
 
         if let Node::GenEvents(id) = &node {
@@ -213,7 +213,7 @@ impl FileServer for LlmFs {
         }
 
         let bytes = self.computed_bytes(&node)?;
-        Ok(slice(bytes, offset, count))
+        Ok(alan_ap::slice_bytes(&bytes, offset, count))
     }
 
     async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {

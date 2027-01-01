@@ -88,11 +88,7 @@ impl Listing {
         if fs.ns.generation() != self.generation {
             return Err(ErrorCode::NoAccess);
         }
-        let start = usize::try_from(offset)
-            .unwrap_or(usize::MAX)
-            .min(self.bytes.len());
-        let end = start.saturating_add(count as usize).min(self.bytes.len());
-        Ok(self.bytes[start..end].to_vec())
+        Ok(alan_ap::slice_bytes(&self.bytes, offset, count))
     }
 }
 

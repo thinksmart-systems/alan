@@ -605,7 +605,7 @@ impl FileServer for MemFs {
             Node::RecallDir(_) => RECALL_HELP.as_bytes().to_vec(),
             Node::RecallQuery { query, .. } => state.render_query_json(&query)?,
         };
-        Ok(slice(bytes, offset, count))
+        Ok(alan_ap::slice_bytes(&bytes, offset, count))
     }
 
     async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {
@@ -815,7 +815,7 @@ impl FileServer for ReadOnlyMemFs {
             f.node.clone()
         };
         let bytes = state.read_node_bytes(node)?;
-        Ok(slice(bytes, offset, count))
+        Ok(alan_ap::slice_bytes(&bytes, offset, count))
     }
 
     async fn write(&self, _fid: Fid, _offset: Offset, _data: &[u8]) -> Result<u32, ErrorCode> {
@@ -899,10 +899,4 @@ fn map_knowledge_error(error: KnowledgeError) -> ErrorCode {
         | KnowledgeError::UnknownRoot(_) => ErrorCode::NotFound,
         KnowledgeError::HashMismatch(_) | KnowledgeError::Cycle(_) => ErrorCode::Io,
     }
-}
-
-fn slice(bytes: Vec<u8>, offset: Offset, count: u32) -> Vec<u8> {
-    let start = (offset as usize).min(bytes.len());
-    let end = bytes.len().min(start + count as usize);
-    bytes[start..end].to_vec()
 }

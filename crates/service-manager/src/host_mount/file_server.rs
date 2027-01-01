@@ -296,12 +296,16 @@ impl FileServer for HostMountFs {
             return Err(ErrorCode::NoAccess);
         }
         if let Some(id) = clone_id {
-            return Ok(slice(id.into_bytes(), offset, count));
+            return Ok(alan_ap::slice_bytes(&id.into_bytes(), offset, count));
         }
         match node {
             Node::RequestsEvents => self.request_events.read(offset, count).await,
             Node::Events => self.events.read(offset, count).await,
-            other => Ok(slice(self.computed_bytes(&other)?, offset, count)),
+            other => Ok(alan_ap::slice_bytes(
+                &self.computed_bytes(&other)?,
+                offset,
+                count,
+            )),
         }
     }
 
@@ -426,12 +430,6 @@ fn request_field_name(field: RequestField) -> &'static str {
         RequestField::Grant => "grant",
         RequestField::Error => "error",
     }
-}
-
-fn slice(bytes: Vec<u8>, offset: Offset, count: u32) -> Vec<u8> {
-    let start = (offset as usize).min(bytes.len());
-    let end = bytes.len().min(start.saturating_add(count as usize));
-    bytes[start..end].to_vec()
 }
 
 #[cfg(test)]

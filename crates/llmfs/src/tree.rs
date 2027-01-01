@@ -7,7 +7,7 @@
 
 use std::hash::{Hash, Hasher};
 
-use alan_ap::{FileKind, Offset};
+use alan_ap::FileKind;
 
 /// A callable Connection: the unit that allocates `g<n>` operations.
 #[derive(Clone, PartialEq, Eq)]
@@ -171,10 +171,4 @@ pub(crate) fn is_readable(node: &Node) -> bool {
         node,
         Node::GenData(_) | Node::GenCtl(_) | Node::Ctl | Node::AccountCtl(_) | Node::PoolCtl(_)
     )
-}
-
-pub(crate) fn slice(bytes: Vec<u8>, offset: Offset, count: u32) -> Vec<u8> {
-    let start = (offset as usize).min(bytes.len());
-    let end = bytes.len().min(start + count as usize);
-    bytes[start..end].to_vec()
 }

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 
-use alan_ap::{ErrorCode, FileKind, Offset, OpenMode, Qid, Stream, VersionTable};
+use alan_ap::{ErrorCode, FileKind, OpenMode, Qid, Stream, VersionTable};
 use alan_knowledge::{ContentHash, KnowledgeStore};
 use serde::Serialize;
 
@@ -481,10 +481,4 @@ pub(crate) fn node_identity(node: &Node) -> (FileKind, u64) {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     key.hash(&mut h);
     (kind, h.finish())
-}
-
-pub(crate) fn slice(bytes: Vec<u8>, offset: Offset, count: u32) -> Vec<u8> {
-    let start = (offset as usize).min(bytes.len());
-    let end = bytes.len().min(start + count as usize);
-    bytes[start..end].to_vec()
 }

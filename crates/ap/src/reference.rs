@@ -352,9 +352,7 @@ impl FileServer for MemFs {
                 _ => return Err(ErrorCode::Unsupported),
             }
         };
-        let start = (offset as usize).min(bytes.len());
-        let end = bytes.len().min(start + count as usize);
-        Ok(bytes[start..end].to_vec())
+        Ok(crate::slice_bytes(&bytes, offset, count))
     }
 
     async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {

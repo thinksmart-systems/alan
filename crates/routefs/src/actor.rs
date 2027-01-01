@@ -420,8 +420,8 @@ impl FileServerActor for RouteFsActor {
                 count,
             });
         }
-        Ok(ActorOutcome::Ready(slice(
-            self.computed_bytes(&node)?,
+        Ok(ActorOutcome::Ready(alan_ap::slice_bytes(
+            &self.computed_bytes(&node)?,
             offset,
             count,
         )))
@@ -589,10 +589,4 @@ fn node_identity(node: &Node) -> (FileKind, u64) {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     key.hash(&mut h);
     (kind, h.finish())
-}
-
-fn slice(bytes: Vec<u8>, offset: Offset, count: u32) -> Vec<u8> {
-    let start = (offset as usize).min(bytes.len());
-    let end = bytes.len().min(start + count as usize);
-    bytes[start..end].to_vec()
 }

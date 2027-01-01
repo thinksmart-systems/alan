@@ -213,6 +213,7 @@ const ALL_ERROR_CODES: &[CodemodeErrorCode] = &[
     CodemodeErrorCode::MemoryLimit,
     CodemodeErrorCode::CallLimit,
     CodemodeErrorCode::ReadLimit,
+    CodemodeErrorCode::TypeError,
     CodemodeErrorCode::JsSyntaxError,
     CodemodeErrorCode::JsRuntimeError,
     CodemodeErrorCode::WorkerCrashed,
@@ -354,7 +355,11 @@ mod tests {
 
     #[test]
     fn error_code_catalog_round_trips_and_matches_serde() {
-        assert_eq!(CodemodeErrorCode::all().len(), 12);
+        assert_eq!(CodemodeErrorCode::all().len(), 13);
+        assert_eq!(
+            CodemodeErrorCode::from_code_str("CODEMODE_TYPE_ERROR"),
+            Some(CodemodeErrorCode::TypeError)
+        );
         for &code in CodemodeErrorCode::all() {
             let text = code.as_str();
             assert!(text.starts_with("CODEMODE_"));

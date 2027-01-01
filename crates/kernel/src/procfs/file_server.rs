@@ -329,7 +329,11 @@ impl FileServer for ProcFs {
             if let Some(f) = state.fids.get(&fid_key)
                 && let Some(pid) = f.clone_pid
             {
-                return Ok(slice(pid.as_u64().to_string().into_bytes(), offset, count));
+                return Ok(alan_ap::slice_bytes(
+                    &pid.as_u64().to_string().into_bytes(),
+                    offset,
+                    count,
+                ));
             }
             let node = state.node_of(fid_key, &self.root_node)?;
             match node {
@@ -350,8 +354,8 @@ impl FileServer for ProcFs {
                     .cloned()
                     .ok_or(ErrorCode::NotFound)?,
                 other => {
-                    return Ok(slice(
-                        state.file_bytes(
+                    return Ok(alan_ap::slice_bytes(
+                        &state.file_bytes(
                             &other,
                             self.spawn_context.parent,
                             &self.spawn_context.namespace,
@@ -735,10 +739,4 @@ fn valid_descriptor_path(path: &str) -> bool {
         && !path
             .split('/')
             .any(|component| matches!(component, "." | ".."))
-}
-
-fn slice(bytes: Vec<u8>, offset: Offset, count: u32) -> Vec<u8> {
-    let start = (offset as usize).min(bytes.len());
-    let end = bytes.len().min(start + count as usize);
-    bytes[start..end].to_vec()
 }

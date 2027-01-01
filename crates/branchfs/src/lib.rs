@@ -22,7 +22,7 @@ use tokio::sync::Mutex;
 
 use state::{
     BranchFid, EventRecord, InsertForkedBranch, Node, State, is_writable, knowledge_error,
-    node_identity, slice, validate_branch_id, validate_workspace_fields,
+    node_identity, validate_branch_id, validate_workspace_fields,
 };
 pub use workspace::{
     BranchWorkspaceCreateRequest, BranchWorkspaceDiscardRequest, BranchWorkspaceExitFlushOutcome,
@@ -637,7 +637,11 @@ impl FileServer for BranchFs {
         }
         let mut state = self.state.lock().await;
         self.refresh_delivery(&mut state, &node);
-        Ok(slice(state.computed_bytes(&node)?, offset, count))
+        Ok(alan_ap::slice_bytes(
+            &state.computed_bytes(&node)?,
+            offset,
+            count,
+        ))
     }
 
     async fn write(&self, fid: Fid, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {

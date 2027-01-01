@@ -31,7 +31,7 @@ use alan_ap::{Document, ErrorCode, Fid, FileKind, Offset, OpenMode, Qid, Stat};
 use policy::directory_listing;
 use secret_guard::{
     ActiveSecretRead, SingleUseSecretReads, authorize_open_read_layer2, authorize_read_layer2,
-    map_create_error, map_open_error, map_remove_error, slice, validate_name, validate_rel,
+    map_create_error, map_open_error, map_remove_error, validate_name, validate_rel,
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::OnceCell;
@@ -386,7 +386,7 @@ impl HostDirFs {
             self.policy.check_read(&rel)?;
             let listing = open.and_then(|entry| entry.listing.clone());
             if let Some(bytes) = listing.as_ref().and_then(|cell| cell.get()) {
-                return Ok(slice(bytes, offset, count));
+                return Ok(alan_ap::slice_bytes(bytes, offset, count));
             }
             let handle = self.existing_handle(&rel)?;
             if handle.metadata.is_file() && count as usize > MAX_BUFFERED_FILE_BYTES {
@@ -405,7 +405,7 @@ impl HostDirFs {
             {
                 let identity = writer.write_identity.ok_or(ErrorCode::BadRequest)?;
                 ensure_same_file_identity(&handle.metadata, identity)?;
-                return Ok(slice(bytes, offset, effective_count));
+                return Ok(alan_ap::slice_bytes(bytes, offset, effective_count));
             }
             (rel, handle, effective_count, listing)
         };
@@ -432,7 +432,7 @@ impl HostDirFs {
             {
                 return Err(ErrorCode::NotFound);
             }
-            return Ok(slice(bytes, offset, read_count));
+            return Ok(alan_ap::slice_bytes(bytes, offset, read_count));
         }
         if !handle.metadata.is_file() {
             return Err(ErrorCode::Unsupported);
