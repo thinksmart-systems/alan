@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use alan_agent_engine::tools::{Tool, ToolContext, ToolResult};
-use alan_agent_protocol::{ExecutionIsolation, ToolCapability};
+use alan_agent_protocol::{CommandIsolation, ExecutionIsolation, ToolCapability};
 use alan_ap::reference::MemFs;
 use alan_hostfs::{HostDirAccess, HostDirFs};
 use alan_kernel::Access;
@@ -360,6 +360,7 @@ impl Tool for WorkstationVmBashTool {
         };
         let substrate = self.substrate.clone();
         let handle = self.handle.clone();
+        let services = self.projection_mount_point.iter().cloned().collect();
 
         Box::pin(async move {
             let output = substrate
@@ -369,17 +370,18 @@ impl Tool for WorkstationVmBashTool {
                     Some(Duration::from_secs(timeout_secs)),
                 )
                 .await?;
+            let isolation = CommandIsolation {
+                required: effective_isolation,
+                actual: handle.backend.as_str().into(),
+                workspace: "persistent VM".into(),
+                services,
+            };
             Ok(json!({
                 "stdout": output.stdout,
                 "stderr": output.stderr,
                 "exit_code": output.exit_code,
                 "success": output.exit_code == 0,
-                "execution": {
-                    "placement": "local_vm",
-                    "backend": handle.backend.as_str(),
-                    "vm_id": handle.vm_id,
-                    "cwd": guest_cwd
-                }
+                "execution": isolation,
             }))
         })
     }
