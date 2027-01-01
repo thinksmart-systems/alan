@@ -69,7 +69,7 @@ fn mutating_subcommands_and_unsafe_expansions_never_pass_as_read() {
         ("./cargo --version", ToolCapability::Unknown),
         ("/tmp/evil/rustc --version", ToolCapability::Unknown),
         ("python -v script.py", ToolCapability::Unknown),
-        ("rustup update", ToolCapability::Unknown),
+        ("rustup update", ToolCapability::Network),
         ("rustup target list", ToolCapability::Unknown),
         ("git commit --allow-empty -m --help", ToolCapability::Write),
         ("git commit -m -h", ToolCapability::Write),

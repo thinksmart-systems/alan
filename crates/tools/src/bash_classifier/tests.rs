@@ -857,7 +857,7 @@ fn development_network_classification_preserves_wrappers_options_and_line_ending
     for command in [
         "env LANG=C cargo +stable --color never fetch",
         "cargo --config net.retry=1 update",
-        "cargo a\\\nd dev",
+        "cargo a\\\ndd dev",
         "env -u RUST_LOG pnpm --filter web install",
         "pnpm --store-dir cache add lib",
         "npm --prefix web ci",
