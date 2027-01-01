@@ -496,7 +496,7 @@ fn natural_routing_requires_a_single_bound_destination() {
         };
         let mut alpha = project("alpha");
         let beta = project("beta");
-        store.projects.set(vec![alpha.clone(), beta.clone()]);
+        store.projects.set(vec![alpha.clone(), beta]);
         for text in [
             "Alpha 做到哪了？",
             "不要在 Alpha 项目中操作",
