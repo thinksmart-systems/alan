@@ -45,9 +45,9 @@ At `411ba7d71` the compiler, standard library and Cargo for x86_64-unknown-linux
 
 `scripts/package-linux-guest-rust.sh` produced an archive with SHA-256 `6bf6ac9e008ae558018c6ece02eba3752452c8c5d3faeae370f889fe6dc7f4a0`. With that archive as the entire root filesystem, `scripts/test-guest-inputs.sh` compiled a fresh workspace with an empty Cargo cache and ran exactly one test. One passed, zero failed, zero ignored. The test executable actually ran under `target/debug/build/guest-probe/<id>/out/`. The root remained read-only, the network was disabled and the temporary image was removed. This local identity applies only to this build. It is independent of any CI or release artifact.
 
-## #1847 integration record
+## #1847 integration record at `411ba7d71`
 
-The candidate is `411ba7d713a3a48a2463c3f1dc3f1304d762db2a`, tree `894537ef55cdfa09346cf71d81e79bd4d717e8f6`. It contains upstream `24144605250383ec018f383fdd4468856a04c609` with #1825 and #1826. Results on an earlier revision are labeled separately. Check the actual candidate SHA before reusing any result.
+The earlier candidate was `411ba7d713a3a48a2463c3f1dc3f1304d762db2a`, tree `894537ef55cdfa09346cf71d81e79bd4d717e8f6`. It contains upstream `24144605250383ec018f383fdd4468856a04c609` with #1825 and #1826. Results on an earlier revision are labeled separately. Check the actual candidate SHA before reusing any result.
 
 | Check | Observation |
 | --- | --- |
@@ -63,3 +63,10 @@ The candidate is `411ba7d713a3a48a2463c3f1dc3f1304d762db2a`, tree `894537ef55cdf
 The successful-read vocabulary remains compatible with the legacy fixture. Writers require the revised operation on both ends. A lost commit response cannot be retried automatically. Independent writers outside the filesystem protocol can still race the final replacement. Large memory queries and mount listings may hit their explicit limits.
 
 Operated runtime: macOS arm64 and APFS, local direct and framed Rust fixtures, temporary Hosts and Stores, a local NFS mount, Seatbelt, Node.js, Quint, and isolated Linux containers. No real model turn or change to the installed application. The installed Alan Host was used for scoped development progress records only.
+
+
+## #1843 interrupted reads at `7f5fb4e7c`
+
+This test-only follow-up to `6a6486dd7` waits until the fixture receives a read before closing the attachment. A subsequent release must invalidate the handle even when the peer is gone. The reader sees an IO error and the forgotten node is reclaimed. The mounted variant requires the same IO error, a joined session and no remaining view reference.
+
+With Rust 1.101.0 targeting `aarch64-unknown-linux-musl`, the release test executable ran as UID 65534 in a read-only, disconnected Linux arm64 container without capabilities. Four tests passed, zero failed, one kernel mount test ignored. The interrupted read passed 25 further repetitions. Target-specific Clippy passed for all Guest helper targets. The compiled test executable had SHA-256 `b551a1654745b7f739f46bef5091dad03692a269a39857386e7c73534af40f44`. Neither this fixture nor the disconnected root filesystem check establishes an actual FUSE mount.

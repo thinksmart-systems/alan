@@ -21,3 +21,9 @@ These repeat observations are tied to the following local binaries, independentl
 | --- | --- |
 | CLI | `5614c916d92a611eab5ea32409927df69e8d8560b853dd900d7466240ac7100a` |
 | GUI client tests | `aa3166eb0d704fd2874bd4066dd784d7a7c30a63f8c7de8754f11982b3e53b2d` |
+
+## Product repeat on `6a6486dd7`
+
+The CLI and GUI tests were rebuilt from `6a6486dd7ebbde8fc5717de1965b3b105f01a417` with the limited debug profile. The two CLI copies used for E2E and the isolated client comparison matched SHA-256 `06a9b2c97d72d10cca7a882793093d5980574ce613bbc43b07cf3782770d8990` at capture. The GUI test executable matched `036e714624f234ffae34e3eb8b5b195354e030f37cf6a21ddeb690d05990a7fb`.
+
+All eight CLI and Host RPC cases above passed on 52 documents in a fresh temporary Store. The local catalog received one GET and no generation. `ALAN_PRODUCT_CLI=<matching CLI> <GUI test executable> --include-ignored memory::tests::` ran 11 tests, all passed, zero ignored. This includes the opt-in CLI comparison through the mounted endpoint. The GUI session snapshot also passed the separate simulated VM selection check. These are headless checks. The automatic ranking comparison above is independent of these binaries.

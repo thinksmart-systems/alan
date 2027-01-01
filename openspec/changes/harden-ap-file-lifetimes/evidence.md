@@ -67,20 +67,45 @@ A test-only follow-up at `0591b5b33` exercises the one-MiB boundary, one oversiz
 
 ## #1846 duplication and compatibility
 
-- `alan_ap::slice_bytes` replaces 14 local definitions plus inline copies in aP reference, SrvFs and union listing. Production callers include ProcFs and BranchFS. The SysFs public re-export preserves existing imports in browser and desktop services. CLI optional ranges and stream offsets retain different contracts. The tests include an out-of-address-space offset, zero count, a binary subrange and an oversized count.
-- `OwnedFid` replaces independent walk and write cleanup in Shell and App SDK. Host and App SDK exports share the wire owner. No new universal tree or fid registry is needed. Checkpoint formats, EditFS, StdioDriver and event access remain in use.
-- Code Mode returns all 13 public error codes, including the TypeError string, with serde and reverse lookup tests. Grep consumes case sensitivity in regex construction. Only the duplicate, unused traversal field was removed. The true and false cases remain exposed to callers.
-- Reproduce the per-file changes with `git diff --numstat 0ffde6e0b^ 0ffde6e0b`. The finite-slice and Code Mode change adds 91 and removes 141 lines across 23 files. The listing budget change subsequently wraps immutable pages in the same storage accounting as writable buffers.
+The review uses the candidate at 6a6486dd7. CLI optional ranges and stream offsets have different contracts. The finite-slice test exercises an out-of-address-space offset, zero count, a binary subrange and an oversized count.
 
-| Shared implementation | Production replacements |
+### Finite reads and Code Mode
+
+`git diff --numstat 0ffde6e0b^ 0ffde6e0b` gives 91 additions and 141 deletions across 23 files under `crates/<crate>/src/`. The 13 private helpers and one public implementation are marked **H**. **I** marks inline copies. Other files supply the shared implementation, update callers or repair the catalog.
+
+| Crate | File and +/− lines |
 | --- | --- |
-| `Document` and `FidBuffer` | Route and Proc document owners above replace independent staging. `hostfs/src/lib.rs:423` and `kernel/src/mountfs/listing.rs:147` account retained listings. |
-| `write_chunks` | `ap/src/server.rs:735` and `service-manager/src/fileserver_service/proxy.rs:98` replace independent splitting and short-count handling. |
-| `OwnedFid` | `shell/src/lib.rs:50`, `app-sdk/src/ap_client.rs:31`, `agent-engine/src/runtime/memory_proposals.rs:395,406` and `service-manager/src/process_spawn.rs:94` replace path-specific cleanup. |
-| Shared export shutdown | SDK, remote access, local Host and guest callers above replace separate connection sweeps and the remote task-local abort switch. |
-| `BoundedStream` | Two feed instances within one Host owner, global and per PID at `service-manager/src/host_mount/file_server.rs:25,38`. No claim of a second independent service. |
-| `READ_CHUNK_BYTES` | `shell/src/lib.rs:107,118`, `shell/src/bounded_read.rs:120` and `app-sdk/src/ap_client.rs:59` replace smaller local read loops. |
-| `slice_bytes` | `ap/src/lib.rs:52,61` implements and tests clipping at EOF and large offsets. Production users include `hostfs/src/lib.rs:408`, `memfs/src/lib.rs:608,818`, `kernel/src/srvfs.rs:275` and `routefs/src/actor.rs:423`. |
+| agentfs | `lib.rs` 8/10 H, `root.rs` 8/7, `root/namespace.rs` 1/7 H |
+| ap | `lib.rs` 20/0, `reference.rs` 1/3 I |
+| branchfs | `lib.rs` 6/2, `state.rs` 1/7 H |
+| editfs | `lib.rs` 5/7 H |
+| hostfs | `lib.rs` 4/4, `secret_guard.rs` 0/6 H |
+| kernel | `mountfs.rs` 1/7 H, `mountfs/listing.rs` 1/5 I, `procfs/file_server.rs` 7/9 H, `srvfs.rs` 1/3 I |
+| llmfs | `server.rs` 3/3, `tree.rs` 1/7 H |
+| memfs | `lib.rs` 2/8 H |
+| routefs | `actor.rs` 2/8 H |
+| service-manager | `companion_term/term_fs.rs` 3/11 H, `host_mount/file_server.rs` 6/8 H, `package/package_fs.rs` 2/10 H |
+| sysfs | `util.rs` 2/8 H |
+| tools | `codemode/limits.rs` 6/1 |
+
+A source comparison against `0ffde6e0b^` found 14 finite-slice definitions in the affected crates and one at the candidate. The public SysFS function signature and body match `ap/src/lib.rs:52` byte for byte. `sysfs/src/util.rs:38` preserves the public import through a re-export. `service-manager/src/fileserver_util.rs:3–5` still supplies `browserfs/mod.rs:601,640` and `desktopfs/mod.rs:729,762`. Direct production readers include `kernel/src/procfs/file_server.rs:332,357` and `branchfs/src/lib.rs:640`. The finite-read boundary test is `ap/src/lib.rs:61`.
+
+All 13 enum variants had distinct serde strings before the change. Only `TypeError` was missing from the 12-entry lookup list. Comparing those declarations with the candidate found the same 13 strings, all matching `as_str` and all present once in the list. See `tools/src/codemode/limits.rs:166–253,357`. In `e0e556a2d^` the only read of the private `GrepOptions.case_sensitive` field was `let _ = opts.case_sensitive`. Removing the field, initializer and dummy read cost three lines within `e0e556a2d`’s `tools/src/exploration_tools.rs` +35/−80. The public option still builds the regex at lines 70, 174 and 181. Both boolean values and the other filters have assertions in `exploration_tools_tests.rs:61,80,478`.
+
+### Caller and release details
+
+The following are selected **whole-file** additions/deletions from `git diff --numstat 241446052 6a6486dd7`, including related lifecycle work. They span a different range from the table above.
+
+- `Document::write` replaces staging in `routefs/src/actor.rs:445` (33/38) and `kernel/src/procfs/file_server.rs:394,420` (181/209). `FidBuffer::refresh` replaces snapshot assignment in `service-manager/src/browserfs/mod.rs:624` (18/4) and `desktopfs/mod.rs:799` (19/6). The shared `ap/src/document.rs` added 231 lines.
+- The two Host consumers are request events and general events. `service-manager/src/host_mount.rs:310–311` (9/73) constructs both. `host_mount/file_server.rs:126–127,302–303` (108/116) binds and reads them separately. Global and PID feeds are scopes of each consumer. `ap/src/stream.rs` (141/85) retains ordinary lossless `Stream`.
+- `OwnedFid::write_document` replaces manual cleanup in `shell/src/lib.rs:239` (52/149) and `app-sdk/src/ap_client.rs:85,108` (51/118). `ap/src/server/owned.rs` added 129 lines. `write_chunks` replaces independent splitting in `ap/src/server.rs:735` (132/70) and `service-manager/src/fileserver_service/proxy.rs:98` (9/20). See `ap/tests/wire_transport.rs:698,850` for failures and short counts.
+- `export_file_server_until` replaces the SDK’s private `ConnectionScopedFileServer` in `app-sdk/src/export.rs:110` (11/276) and the remote `ABORT_UNCOMMITTED_WRITES` switch in `service-manager/src/remote_access/mod.rs:296` (26/49) and `file_server.rs` (128/146). `ap/src/server/export.rs` added 368 lines. Local and VM exports now rely on the exporter for per-peer release in `os-host/src/local.rs:814` (15/40) and `workstation_vm/host_projection.rs:292,345` (7/12).
+- The read loops in shell/src/lib.rs (107,118), shell/src/bounded_read.rs (120) and app-sdk/src/ap_client.rs (59) now use the shared READ_CHUNK_BYTES bound. Two more users of OwnedFid are agent-engine/src/runtime/memory_proposals.rs (395,406) and service-manager/src/process_spawn.rs (94).
+- `FileServer` and `FileServerActor` implementers must supply `discard` (`ap/src/server.rs:128` and `actor.rs:95`, the latter 24/2). The former public `MountFs::clunk_all` became `discard_all` in `kernel/src/mountfs.rs:292` (227/326). Whole-view callers are `os-host/src/cow_workspaces/guest.rs:490` (130/55) and `linux_guest.rs:173` (5/5). No references to the retired names remain in `crates`, `apps` or `scripts`. Compare the wire contract in `specs/ap-wire-transport/spec.md` with `ap/tests/export_lifecycle.rs:116,142,168,209`, `ap/tests/wire.rs:219` and `shell/tests/read_cost.rs:76`.
+
+The canonical `editable-buffer-file-server` and `alan-shell` specs still require EditFS and StdioDriver (lines 10 and 85). Both remain public at `editfs/src/lib.rs:174` and `shell/src/lib.rs:464`. Their contracts justify retention independently of default CLI wiring. Active readers in `agent-engine/src/runtime/transition/namespace_environment/` include `tape_files.rs:159` for the current checkpoint, `agent_files.rs:177` for runtime events and `process_files.rs:125` for Process IO events.
+
+Candidate receipts show `just fast-check` passed 7 suites including architecture and dead exports, `just openspec-check` passed 35/35 and `just formal-check` passed 5/5. The comparisons above reconstruct the pre-change dependency surface from Git. They do not establish when the checks first ran, compatibility with out-of-tree Rust implementations or interoperability with released legacy binaries. Full quality, runtime test and E2E outcomes belong to the SHA-specific #1847 record.
 
 ## Integration follow-ups
 

@@ -6,7 +6,7 @@
 - [x] 1.4 #1836 Test empty and final reads, concurrent replay, reentrant observers, revocation, gaps, bounded Host events and audit history, short-lived Processes, exit results and durable evidence.
 - [x] 1.5 #1845 After #1830 and #1835 compare ordinary and latency-injected reads before and after batching. Record frames, bytes, peak memory and latency. Verify binary data, frame limits, dynamic files, short reads, directory shadowing, scan counts, refresh and cancellation.
 - [x] 1.6 #1846 After #1831, #1832, #1835 and #1836 consolidate equivalent slicing, forwarding and export code. Round-trip every public Code Mode error including TypeError. Verify each search option has an observable effect or retire it with compatibility evidence.
-- [ ] 1.7 Cite two production callers per extraction, retired paths, per-file line changes and API and contract checks before deletion. Preserve editfs, StdioDriver, checkpoints and active event interfaces. Avoid a universal fid table, tree or forwarding macro.
+- [x] 1.7 Cite two production callers per extraction, retired paths, per-file line changes and API and contract checks before deletion. Preserve editfs, StdioDriver, checkpoints and active event interfaces. Avoid a universal fid table, tree or forwarding macro.
 
 ## 2. Verification, review and archive
 
