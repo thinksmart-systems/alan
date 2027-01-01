@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use serde::{Deserialize, Serialize};
+pub use alan_agent_protocol::MemorySearchHit;
 
 use crate::prompts::read_memory_for_prompt;
 use crate::redact_secret_tokens;
@@ -23,27 +23,12 @@ pub(crate) mod system1_routing;
 mod tokenizer;
 use tokenizer::{aggregate_query_terms, excerpt_around_match, tokenize_with_weights};
 
-const MAX_FILE_RECALL_CHARS: usize = 1_200;
+const MAX_FILE_RECALL_CHARS: usize = MemorySearchHit::MAX_SNIPPET_CHARS;
 pub(super) const MAX_RECALL_FILES: usize = 4;
 pub(super) const MAX_CANDIDATE_SCAN_FILES: usize = 64;
 const BM25_K1: f64 = 1.5;
 const BM25_B: f64 = 0.75;
 const SCORE_TIE_EPSILON: f64 = 1e-9;
-
-/// One ranked search hit returned across a Memory Store or explicit domain scope.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct MemorySearchHit {
-    /// Canonical domain label (`default`, `personal`, `continuity`, `app:<id>`, `project:<slug>`).
-    pub domain: String,
-    /// Path relative to the domain store root (using `/` separators).
-    pub relative_path: String,
-    /// BM25 relevance score.
-    pub score: f64,
-    /// Monotonic recency score (path date + modified timestamp) used for tie-breaking.
-    pub recency: u64,
-    /// Secret-scrubbed bounded excerpt (`<= 1_200` chars).
-    pub snippet: String,
-}
 
 #[derive(Debug, Clone)]
 pub(super) struct ScannedDoc {
@@ -274,20 +259,29 @@ pub fn search_memory_domains(
         ));
     }
 
+    let canonical = fs::canonicalize(stores_root).ok();
     let ranked = score_docs_bm25(all_docs, &query_terms);
     Ok(ranked
         .into_iter()
         .take(limit)
-        .map(|scored| MemorySearchHit {
-            domain: scored.doc.domain,
-            relative_path: scored.doc.relative_path,
-            score: scored.score,
-            recency: scored.doc.recency,
-            snippet: excerpt_around_match(
-                scored.doc.scrubbed_content.trim(),
-                query,
-                MAX_FILE_RECALL_CHARS,
-            ),
+        .map(|scored| {
+            // Scrub the backing path before excerpting, including aliases such as
+            // /tmp and /private/tmp. This leaves term frequencies unchanged.
+            let mut content = scored.doc.scrubbed_content;
+            for root in canonical.as_deref().into_iter().chain([stores_root]) {
+                if let Some(prefix) = root.to_str().filter(|p| !p.is_empty() && *p != "/")
+                    && content.contains(prefix)
+                {
+                    content = content.replace(prefix, "[memory]");
+                }
+            }
+            MemorySearchHit {
+                domain: scored.doc.domain,
+                relative_path: scored.doc.relative_path,
+                score: scored.score,
+                recency: scored.doc.recency,
+                snippet: excerpt_around_match(content.trim(), query, MAX_FILE_RECALL_CHARS),
+            }
         })
         .collect())
 }
@@ -450,12 +444,15 @@ fn collect_store_files_recursive(
             continue;
         };
         let file_type = meta.file_type();
-        if file_type.is_symlink() {
+        if file_type.is_symlink() || (dir == memory_dir && path.ends_with("recall")) {
             continue;
         }
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
+        if name.contains(['\\', '\n', '\r']) {
+            continue;
+        }
         if file_type.is_dir() {
             if matches!(name, ".revisions" | "inbox" | "working") || name.starts_with('.') {
                 continue;
