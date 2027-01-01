@@ -26,13 +26,25 @@ agree on what metadata actually promises.
 
 ## Read-only NFS projection
 
-Host local aP attachment checks the peer of a Unix socket. The current
-`mount_nfs` transport supplies a TCP peer and caller-provided RPC attributes.
-These do not establish who can read the export. Decline the optional mount
-before acquiring resources. Do not reuse, unmount or remove an old projection
-based on its name or a dead process ID. Preserve the read-only protocol
-contract for callers already holding file access. Bound outstanding work,
-reap completed requests and release fids when reads fail or are cancelled.
+Use the existing local aP peer check on a private Unix stream. macOS
+`mount_nfs` accepts absolute paths for both `port` and `mountport` with
+`proto=ticotsord`. Use one generated 0600 socket under a private directory,
+never TCP or RPC credentials alone for identity. Require a private mount parent.
+Accept only an OS-confirmed owner or Darwin kernel peer (PID 0 and UID 0).
+The kernel negotiates MOUNT as UID 0. Namespace calls require the owner UID.
+If peer verification or local mounting fails, report the projection unavailable.
+
+The invoking Host, RPC, MCP or namespace client owns its live mount handle.
+Before each unmount match the read-only kernel mount, owner, target and unique
+source. Remove only an empty directory created by that handle with unchanged
+device and inode. Discard the startup PID sweep. Old markers and paths confer
+no cleanup authority.
+
+Drain finished requests throughout each connection. Keep partial record reads
+intact while writing replies and cancel outstanding work on shutdown. Return
+a read error for expired deadlines, premature EOF and over-budget snapshots.
+Read zero-length dynamic regular files through EOF, never probe a directory
+or open a clone during metadata lookup. Release each fid even on cancellation.
 
 ## Risks and migration
 

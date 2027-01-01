@@ -1,20 +1,12 @@
-//! Pure-Rust read-only loopback NFSv3 + MOUNT v3 server exporting any `Arc<dyn FileServer>`.
-//!
-//! Binds strictly to `127.0.0.1:0`, serves both MOUNT v3 (`100005`) and NFS v3 (`100003`)
-//! on the same TCP port (no `rpcbind`/`portmap`, no root privileges), enforces read-only
-//! semantics by returning `NFS3ERR_ROFS` on every mutating procedure, and performs
-//! non-blocking bounded snapshot reads for dynamic `Stream`, status, and search nodes.
+//! Read-only NFSv3 and MOUNT v3 translation over private local streams.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use alan_ap::{FileKind, FileServer, Stat};
-use anyhow::{Context, Result, ensure};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, mpsc, watch};
-use tokio::task::{JoinHandle, JoinSet};
+#[cfg(any(target_os = "macos", test))]
+use tokio::{sync::watch, task::JoinSet};
 
 pub use super::ap_bridge::{
     ACCESS3_DELETE, ACCESS3_EXECUTE, ACCESS3_EXTEND, ACCESS3_LOOKUP, ACCESS3_MODIFY, ACCESS3_READ,
@@ -26,9 +18,9 @@ pub use super::ap_bridge::{
 };
 use super::ap_bridge::{ApSnapshotReader, Fattr3, InodeTable, current_uid_gid, parent_path};
 use super::rpc::{
-    ACCEPT_GARBAGE_ARGS, AUTH_NONE, AUTH_UNIX, MountProc, NfsProc, RpcDispatchTarget, RpcError,
-    classify_dispatch, decode_rpc_call, encode_accepted_error, encode_accepted_success,
-    encode_dispatch_error, read_rpc_record, write_rpc_record,
+    ACCEPT_GARBAGE_ARGS, AUTH_UNIX, MountProc, NfsProc, RpcAuth, RpcDispatchError,
+    RpcDispatchTarget, RpcError, classify_dispatch, decode_rpc_call, encode_accepted_error,
+    encode_accepted_success, encode_dispatch_error,
 };
 use super::xdr::{XdrError, XdrReader, XdrWriter, xdr_padded_len};
 
@@ -96,6 +88,24 @@ impl NfsService {
             Err(err) => return Ok(encode_dispatch_error(header.xid, err)?),
         };
 
+        // Only the local, OS-verified stream may call this dispatcher. Darwin
+        // negotiates the mount as UID 0. Namespace reads still require the
+        // owner's UID, including requests on the kernel's own connection.
+        let allowed = match (&header.cred, target) {
+            (
+                _,
+                RpcDispatchTarget::Nfs(NfsProc::Null) | RpcDispatchTarget::Mount(MountProc::Null),
+            ) => true,
+            (RpcAuth::Unix(auth), _) if auth.uid == self.uid => true,
+            (RpcAuth::Unix(auth), RpcDispatchTarget::Mount(MountProc::Mnt)) => auth.uid == 0,
+            _ => false,
+        };
+        if !allowed {
+            return Ok(encode_dispatch_error(
+                header.xid,
+                RpcDispatchError::AuthRejected,
+            )?);
+        }
         let result = match target {
             RpcDispatchTarget::Mount(proc_id) => self.handle_mount(proc_id, &mut args).await,
             RpcDispatchTarget::Nfs(proc_id) => self.handle_nfs(proc_id, &mut args).await,
@@ -140,9 +150,8 @@ impl NfsService {
                     let fh = self.root_fh();
                     out.write_u32(MNT3_OK)?;
                     out.write_opaque(&fh)?;
-                    out.write_u32(2)?;
+                    out.write_u32(1)?;
                     out.write_u32(AUTH_UNIX)?;
-                    out.write_u32(AUTH_NONE)?;
                 } else if dirpath.contains('\0') {
                     out.write_u32(MNT3ERR_INVAL)?;
                 } else {
@@ -386,13 +395,20 @@ impl NfsService {
                 return Ok(out.into_bytes());
             }
         };
-        let dir_attr = self.make_fattr(dir_id, &dir_stat, dir_stat.length.max(512));
-        let entries = self.build_dir_entry_list(dir_id, &dir_path, &children);
+        let dir_attr = self.make_fattr(dir_id, &dir_stat, 0);
+        let entries = match self.build_dir_entry_list(dir_id, &dir_path, &children) {
+            Ok(entries) => entries,
+            Err(status) => {
+                out.write_u32(status)?;
+                write_post_op_attr(&mut out, Some(&dir_attr))?;
+                return Ok(out.into_bytes());
+            }
+        };
         let start_idx = usize::try_from(cookie).unwrap_or(entries.len());
         let remaining = entries.get(start_idx..).unwrap_or(&[]);
 
         let mut used_bytes: usize = 108;
-        let budget = count as usize;
+        let budget = count.min(self.ap.config().max_read_bytes) as usize;
         let mut selected = Vec::new();
         for (offset, (entry_id, name)) in remaining.iter().enumerate() {
             let entry_cookie = (start_idx + offset + 1) as u64;
@@ -450,14 +466,21 @@ impl NfsService {
                 return Ok(out.into_bytes());
             }
         };
-        let dir_attr = self.make_fattr(dir_id, &dir_stat, dir_stat.length.max(512));
-        let entries = self.build_dir_entry_list(dir_id, &dir_path, &children);
+        let dir_attr = self.make_fattr(dir_id, &dir_stat, 0);
+        let entries = match self.build_dir_entry_list(dir_id, &dir_path, &children) {
+            Ok(entries) => entries,
+            Err(status) => {
+                out.write_u32(status)?;
+                write_post_op_attr(&mut out, Some(&dir_attr))?;
+                return Ok(out.into_bytes());
+            }
+        };
         let start_idx = usize::try_from(cookie).unwrap_or(entries.len());
         let remaining = entries.get(start_idx..).unwrap_or(&[]);
 
         let mut used_max: usize = 108;
         let mut used_dir: usize = 0;
-        let max_budget = maxcount as usize;
+        let max_budget = maxcount.min(self.ap.config().max_read_bytes) as usize;
         let dir_budget = dircount as usize;
         let mut selected = Vec::new();
         let mut consumed = 0usize;
@@ -646,7 +669,7 @@ impl NfsService {
         dir_id: u64,
         dir_path: &[String],
         children: &[String],
-    ) -> Vec<(u64, String)> {
+    ) -> Result<Vec<(u64, String)>, u32> {
         let mut table = self
             .inodes
             .write()
@@ -654,7 +677,7 @@ impl NfsService {
         let parent_id = if dir_path.is_empty() {
             ROOT_FILE_ID
         } else {
-            table.intern(parent_path(dir_path)).unwrap_or(ROOT_FILE_ID)
+            table.intern(parent_path(dir_path))?
         };
         let mut entries = Vec::with_capacity(children.len() + 2);
         entries.push((dir_id, ".".to_string()));
@@ -662,18 +685,16 @@ impl NfsService {
         for name in children {
             let mut child_path = dir_path.to_vec();
             child_path.push(name.clone());
-            if let Ok(child_id) = table.intern(child_path) {
-                entries.push((child_id, name.clone()));
-            }
+            entries.push((table.intern(child_path)?, name.clone()));
         }
-        entries
+        Ok(entries)
     }
 
     fn make_fattr(&self, fileid: u64, stat: &Stat, size: u64) -> Fattr3 {
         let (ftype, mode, nlink) = match stat.qid.kind {
-            FileKind::Dir => (NF3DIR, 0o555, 2),
-            FileKind::File if stat.executable => (NF3REG, 0o555, 1),
-            FileKind::File | FileKind::Stream => (NF3REG, 0o444, 1),
+            FileKind::Dir => (NF3DIR, 0o500, 2),
+            FileKind::File if stat.executable => (NF3REG, 0o500, 1),
+            FileKind::File | FileKind::Stream => (NF3REG, 0o400, 1),
             FileKind::Clone => (NF3REG, 0o000, 1),
         };
         let version = stat.qid.version;
@@ -695,205 +716,149 @@ impl NfsService {
     }
 }
 
-/// Running read-only loopback NFSv3 + MOUNT v3 TCP server bound strictly to `127.0.0.1:0`.
-pub struct NfsLoopbackServer {
-    local_addr: SocketAddr,
-    service: Arc<NfsService>,
-    shutdown_tx: watch::Sender<bool>,
-    accept_task: Option<JoinHandle<()>>,
+/// The server binds exactly one owner-only Unix endpoint. Neither AUTH_SYS nor the
+/// MOUNT path authenticates a client. Only the OS-reported peer can enter RPC.
+#[cfg(any(target_os = "macos", test))]
+pub(super) struct LocalServer {
+    pub(super) socket: std::path::PathBuf,
+    shutdown: watch::Sender<bool>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    _dir: tempfile::TempDir,
 }
 
-impl NfsLoopbackServer {
-    /// Start a read-only loopback NFSv3 server exporting `server` with default configuration.
-    pub async fn start(server: Arc<dyn FileServer>) -> Result<Self> {
-        Self::start_with_config(server, NfsServerConfig::default()).await
-    }
-
-    /// Start a read-only loopback NFSv3 server exporting `server` with explicit configuration.
-    pub async fn start_with_config(
+#[cfg(any(target_os = "macos", test))]
+impl LocalServer {
+    pub(super) fn start(
         server: Arc<dyn FileServer>,
         config: NfsServerConfig,
-    ) -> Result<Self> {
-        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-        let listener = TcpListener::bind(bind_addr)
-            .await
-            .context("bind loopback NFSv3 listener on 127.0.0.1:0")?;
-        let local_addr = listener
-            .local_addr()
-            .context("read loopback NFSv3 local_addr")?;
-        ensure!(
-            local_addr.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST),
-            "NFSv3 listener bound to non-loopback address {local_addr}"
+    ) -> anyhow::Result<Self> {
+        use crate::local::endpoint::{current_uid, verify_owned_private_file};
+        use std::fs::{self, Permissions};
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        // A short, option-safe absolute path for macOS sockaddr_un. Parent mode
+        // 0700 applies from creation, including before the socket is chmod'd.
+        let dir = tempfile::Builder::new()
+            .prefix("alan-nfs-")
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")?;
+        let meta = fs::symlink_metadata(dir.path())?;
+        anyhow::ensure!(
+            meta.is_dir() && meta.uid() == current_uid() && meta.mode() & 0o077 == 0,
+            "NFS projection unavailable: no private socket directory"
         );
-
+        let socket = dir.path().join("rpc");
+        let listener = tokio::net::UnixListener::bind(&socket)?;
+        fs::set_permissions(&socket, Permissions::from_mode(0o600))?;
+        verify_owned_private_file(&socket, true)?;
         let service = Arc::new(NfsService::new(server, config));
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let accept_task =
-            tokio::spawn(run_accept_loop(listener, Arc::clone(&service), shutdown_rx));
-
+        let (shutdown, mut stop) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let mut connections = JoinSet::new();
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop.changed() => break,
+                    _ = connections.join_next(), if !connections.is_empty() => {},
+                    accepted = listener.accept(), if connections.len() < 4 => {
+                        let Ok((stream, _)) = accepted else { break };
+                        if !authorized_peer(&stream, service.uid) {
+                            tracing::warn!("NFS projection unavailable: unverifiable or foreign Unix peer");
+                            continue;
+                        }
+                        let (reader, writer) = stream.into_split();
+                        connections.spawn(serve_rpc_stream(reader, writer, Arc::clone(&service), stop.clone()));
+                    }
+                }
+            }
+            while connections.join_next().await.is_some() {}
+        });
         Ok(Self {
-            local_addr,
-            service,
-            shutdown_tx,
-            accept_task: Some(accept_task),
+            socket,
+            shutdown,
+            task: Some(task),
+            _dir: dir,
         })
     }
 
-    /// Bound loopback socket address (`127.0.0.1:<port>`).
-    pub fn local_addr(&self) -> SocketAddr {
-        self.local_addr
-    }
-
-    /// Ephemeral TCP port serving both MOUNT v3 and NFS v3.
-    pub fn port(&self) -> u16 {
-        self.local_addr.port()
-    }
-
-    /// Access the underlying stateless RPC service.
-    pub fn service(&self) -> Arc<NfsService> {
-        Arc::clone(&self.service)
-    }
-
-    /// Signal background server tasks to stop without awaiting completion.
-    pub fn signal_shutdown(&self) {
-        let _ = self.shutdown_tx.send(true);
-    }
-
-    /// Gracefully stop the accept loop and abort active connections.
-    pub async fn shutdown(mut self) {
-        let _ = self.shutdown_tx.send(true);
-        if let Some(task) = self.accept_task.take() {
-            task.abort();
+    pub(super) async fn shutdown(mut self) {
+        let _ = self.shutdown.send(true);
+        if let Some(task) = self.task.take() {
             let _ = task.await;
         }
     }
 }
 
-impl Drop for NfsLoopbackServer {
+#[cfg(any(target_os = "macos", test))]
+impl Drop for LocalServer {
     fn drop(&mut self) {
-        let _ = self.shutdown_tx.send(true);
-        if let Some(task) = self.accept_task.take() {
-            task.abort();
-        }
+        let _ = self.shutdown.send(true);
     }
 }
 
-async fn run_accept_loop(
-    listener: TcpListener,
-    service: Arc<NfsService>,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
-    let mut connections = JoinSet::new();
-    loop {
-        tokio::select! {
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    break;
-                }
-            }
-            accepted = listener.accept() => {
-                let (stream, peer) = match accepted {
-                    Ok(pair) => pair,
-                    Err(error) => {
-                        tracing::debug!(%error, "loopback NFSv3 accept failed");
-                        continue;
-                    }
-                };
-                if !peer.ip().is_loopback() {
-                    tracing::warn!(%peer, "rejected non-loopback peer on NFSv3 server");
-                    continue;
-                }
-                let _ = stream.set_nodelay(true);
-                let svc = Arc::clone(&service);
-                let conn_shutdown = shutdown_rx.clone();
-                connections.spawn(serve_connection(stream, svc, conn_shutdown));
-            }
-            _ = connections.join_next(), if !connections.is_empty() => {}
-        }
-    }
-    connections.abort_all();
-    while connections.join_next().await.is_some() {}
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn authorized_peer(stream: &tokio::net::UnixStream, owner: u32) -> bool {
+    // macOS establishes both NFS and MOUNT streams in the kernel (PID 0).
+    // An ordinary process running as root is not the kernel.
+    stream.peer_cred().is_ok_and(|peer| {
+        peer.uid() == owner
+            || (cfg!(target_os = "macos") && peer.uid() == 0 && peer.pid() == Some(0))
+    })
 }
 
-async fn serve_connection(
-    stream: TcpStream,
-    service: Arc<NfsService>,
-    shutdown_rx: watch::Receiver<bool>,
-) {
-    let (reader, writer) = stream.into_split();
-    serve_rpc_stream(reader, writer, service, shutdown_rx).await;
-}
-
-/// Serve pipelined ONC RPC v2 records over any bidirectional byte stream until
-/// clean EOF (draining in-flight replies on half-close) or shutdown.
-pub(crate) async fn serve_rpc_stream<R, W>(
+#[cfg(any(target_os = "macos", test))]
+pub(super) async fn serve_rpc_stream<R, W>(
     mut reader: R,
     mut writer: W,
     service: Arc<NfsService>,
-    mut shutdown_rx: watch::Receiver<bool>,
+    mut stop: watch::Receiver<bool>,
 ) where
-    R: tokio::io::AsyncRead + Unpin + Send + 'static,
-    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
 {
-    let max_in_flight = service.ap.config().max_concurrent_rpcs_per_conn.max(1);
-    let semaphore = Arc::new(Semaphore::new(max_in_flight));
-    let (reply_tx, mut reply_rx) = mpsc::channel::<Vec<u8>>(max_in_flight * 2);
-
-    let writer_task = tokio::spawn(async move {
-        while let Some(reply) = reply_rx.recv().await {
-            if write_rpc_record(&mut writer, &reply).await.is_err() {
-                break;
+    use super::rpc::{read_rpc_record, write_rpc_record};
+    let limit = service
+        .ap
+        .config()
+        .max_concurrent_rpcs_per_conn
+        .clamp(1, 64);
+    let mut handlers: JoinSet<Result<Vec<u8>, RpcError>> = JoinSet::new();
+    let dispatch = async {
+        let mut eof = false;
+        while !eof || !handlers.is_empty() {
+            // Keep the *same* framing future across completions. Dropping a pending
+            // read to write a reply would discard a partial fragment or its header.
+            let next = read_rpc_record(&mut reader);
+            tokio::pin!(next);
+            loop {
+                tokio::select! {
+                    biased;
+                    Some(reply) = handlers.join_next(), if !handlers.is_empty() => {
+                        let Ok(Ok(bytes)) = reply else { return };
+                        if write_rpc_record(&mut writer, &bytes).await.is_err() { return; }
+                        if eof && handlers.is_empty() { break; }
+                    }
+                    record = &mut next, if !eof && handlers.len() < limit => {
+                        match record {
+                            Ok(Some(record)) => {
+                                let service = Arc::clone(&service);
+                                handlers.spawn(async move { service.handle_rpc_record(&record).await });
+                            }
+                            Ok(None) => eof = true,
+                            Err(_) => return,
+                        }
+                        break;
+                    }
+                }
             }
         }
-        let _ = tokio::io::AsyncWriteExt::shutdown(&mut writer).await;
-    });
-
-    let mut handlers = JoinSet::new();
-    let mut abort_in_flight = false;
-    loop {
-        let record = tokio::select! {
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    abort_in_flight = true;
-                    break;
-                }
-                continue;
-            }
-            res = read_rpc_record(&mut reader) => match res {
-                Ok(Some(rec)) => rec,
-                Ok(None) => break,
-                Err(error) => {
-                    tracing::debug!(%error, "loopback NFSv3 RPC framing closed");
-                    abort_in_flight = true;
-                    break;
-                }
-            }
-        };
-
-        let Ok(permit) = Arc::clone(&semaphore).acquire_owned().await else {
-            break;
-        };
-        let svc = Arc::clone(&service);
-        let tx = reply_tx.clone();
-        handlers.spawn(async move {
-            let _permit = permit;
-            match svc.handle_rpc_record(&record).await {
-                Ok(reply) => {
-                    let _ = tx.send(reply).await;
-                }
-                Err(error) => {
-                    tracing::debug!(%error, "loopback NFSv3 RPC dispatch failed");
-                }
-            }
-        });
+    };
+    tokio::select! {
+        biased;
+        _ = stop.wait_for(|stopped| *stopped) => {},
+        _ = dispatch => {},
     }
-
-    if abort_in_flight {
-        handlers.abort_all();
-    }
-    while handlers.join_next().await.is_some() {}
-    drop(reply_tx);
-    let _ = writer_task.await;
+    handlers.shutdown().await;
 }
 
 fn encode_rofs_reply(proc_id: NfsProc) -> Result<Vec<u8>, ProcedureFailure> {

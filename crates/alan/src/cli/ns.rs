@@ -427,8 +427,6 @@ async fn run_reify(root: alan_ap::InProcessTransport, mount_dir: PathBuf) -> Res
     }
     #[cfg(target_os = "macos")]
     {
-        std::fs::create_dir_all(&mount_dir)
-            .with_context(|| format!("create mount dir `{}`", mount_dir.display()))?;
         let file_server: std::sync::Arc<dyn alan_ap::FileServer> =
             std::sync::Arc::new(super::rpc::TransportFileServer(root));
         let handle = alan_os_host::ReifiedMountHandle::mount_at(mount_dir, file_server).await?;
