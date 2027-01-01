@@ -1,9 +1,9 @@
 ## 1. Implement and verify each owner
 
 - [ ] 1.1 #1839 Exercise the persistent VM through aP. Check command and parent Process files, TUI, GUI, rollout replay, nonzero exit, refusal and cancellation. Verify sanitized doctor output and backend timing.
-- [ ] 1.2 #1840 After #1828 and #1829 run offline Cargo check and test from a member under Seatbelt. Check output paths, explicit and missing sccache, pnpm stores, unavailable tools and denied network. Compare env wrappers, global options, line endings and nested commands. Document retired parsing.
+- [x] 1.2 #1840 After #1828 and #1829 run offline Cargo check and test from a member under Seatbelt. Check output paths, explicit and missing sccache, pnpm stores, unavailable tools and denied network. Compare env wrappers, global options, line endings and nested commands. Document retired parsing.
 - [ ] 1.3 #1841 After #1828 and #1839 provision explicit Rust and Git fixtures in Linux CI. Exercise supported, restricted and unavailable environments. Count probes and compare doctor with actual launches and effects.
-- [ ] 1.4 #1842 Test ordinary, linked, non-Git and fallback inputs offline. Check Git state, cache retention, edits preserving metadata, conflicts, cancellation, restart from the sync journal and cleanup of proven orphans.
+- [x] 1.4 #1842 Test ordinary, linked, non-Git and fallback inputs offline. Check Git state, cache retention, edits preserving metadata, conflicts, cancellation, restart from the sync journal and cleanup of proven orphans.
 - [ ] 1.5 #1843 Use a real Linux FUSE mount for paged listings, UID, GID, execute bits, denied writes, parallel requests, forget, close, transport errors, revocation, cancellation and teardown. Record device prerequisites.
 - [ ] 1.6 #1844 After #1839, #1842 and #1843 verify that build and release use the same artifacts, embedded helpers and dependencies. Run offline Rust tests on Apple Container, Linux OCI, Linux KVM and AlanOS where supported. Exercise missing inputs, nonzero exit, cancellation and cleanup.
 
