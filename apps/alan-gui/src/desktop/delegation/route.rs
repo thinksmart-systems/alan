@@ -48,11 +48,19 @@ impl Review {
 // the conversation history for a destination.
 #[derive(Debug, PartialEq)]
 enum Address<'a> {
-    Project(&'a str, &'a str),
+    Project(&'a str),
     Stream(&'a str),
 }
 
-fn address(text: &str) -> Option<Address<'_>> {
+const PATTERNS: [(&str, &str, bool); 5] = [
+    ("在", "项目", false),
+    ("让", "项目", false),
+    ("继续", "工作流", true),
+    ("in ", " project,", false),
+    ("continue ", " workstream,", true),
+];
+
+fn address(text: &str) -> Option<(Address<'_>, &str)> {
     let text = text.trim_start();
     let text = text
         .strip_prefix("请帮我")
@@ -61,13 +69,7 @@ fn address(text: &str) -> Option<Address<'_>> {
         .or_else(|| text.strip_prefix("please "))
         .unwrap_or(text)
         .trim_start();
-    for (lead, marker, stream) in [
-        ("在", "项目", false),
-        ("让", "项目", false),
-        ("继续", "工作流", true),
-        ("in ", " project,", false),
-        ("continue ", " workstream,", true),
-    ] {
+    for (lead, marker, stream) in PATTERNS {
         let Some(body) = text.strip_prefix(lead) else {
             continue;
         };
@@ -85,11 +87,12 @@ fn address(text: &str) -> Option<Address<'_>> {
         {
             return None;
         }
-        return Some(if stream {
+        let owner = if stream {
             Address::Stream(name)
         } else {
-            Address::Project(name, task)
-        });
+            Address::Project(name)
+        };
+        return Some((owner, task));
     }
     None
 }
@@ -97,8 +100,17 @@ fn address(text: &str) -> Option<Address<'_>> {
 impl Review {
     fn resolve(&self, store: Store) -> Option<Command> {
         let text = self.draft.to_ascii_lowercase();
-        match address(&text)? {
-            Address::Project(name, task) => store.projects.with_untracked(|projects| {
+        let (owner, task) = address(&text)?;
+        // A second address can belong to either kind of owner, including
+        // one missing from this Host. Never send both tasks to the first.
+        if PATTERNS.into_iter().any(|(lead, marker, _)| {
+            task.rsplit_once(marker.trim_end_matches(','))
+                .is_some_and(|(before, _)| before.contains(lead))
+        }) {
+            return None;
+        }
+        match owner {
+            Address::Project(name) => store.projects.with_untracked(|projects| {
                 let mut matches = projects.iter().filter(|p| {
                     p.canonical_root_path.to_str().is_some_and(|path| {
                         std::path::Path::new(&path.to_ascii_lowercase()).ends_with(name)
@@ -399,6 +411,19 @@ fn delegation_uses_the_reviewed_checkpoint_and_exact_task() {
             on_host_event("open", move |_| {
                 store.draft.set(cmd.into());
                 if natural {
+                    for mixed in [
+                        "Continue docs workstream, and continue docs-extra workstream, fix both",
+                        "继续 docs 工作流，并继续 docs-extra 工作流，核对日志",
+                        "Continue docs workstream, in the paper project, check links",
+                        "请在 paper 项目里核对日志，并继续 docs 工作流",
+                        "Continue docs workstream, and continue missing workstream",
+                    ] {
+                        store.draft.set(mixed.into());
+                        assert!(suggest(store, mixed));
+                        assert!(!store.desktop.delegation.get(), "{mixed}");
+                        assert_eq!(store.draft.get(), mixed);
+                    }
+                    store.draft.set(cmd.into());
                     assert!(suggest(store, cmd));
                 } else {
                     assert!(crate::canvas::run_local_slash_command(store, cmd));
