@@ -3,11 +3,12 @@ use crate::tools::reified_namespace::ReifiedMountAccess;
 use std::net::TcpListener;
 use std::os::unix::fs::{MetadataExt, symlink};
 
+const EFFECT_DELAY_SECS: u64 = 15;
+
 #[tokio::test]
 #[ignore = "requires task-owned Git, Rustup and namespace support from the Linux CI fixture"]
 async fn native_development_build_diff_authority_and_lifecycle() {
     const CHILD: &str = "ALAN_TEST_NATIVE_DEVELOPMENT_CHILD";
-    const EFFECT_DELAY_SECS: u64 = 15;
     if std::env::var_os(CHILD).is_none() {
         let (Some(proxy), Some(runtime), Some(git_root)) = (
             std::env::var_os("ALAN_LINUX_QUALIFICATION_RUST_PROXY_DIR"),
@@ -262,7 +263,106 @@ mod tests {{
         Sandbox::from_spec(SandboxSpec::from_host_mounts(&mounts))
     };
     let sandbox = make_sandbox(true, ReifiedMountAccess::ReadWrite);
-    let selected_git = std::process::Command::new(&git)
+    // Each phase polls several nested command futures. Keep only the active
+    // phase on the test thread, including in unoptimized Linux builds.
+    let corrected = Box::pin(build_and_diff(
+        &sandbox,
+        &project,
+        &source,
+        &listener,
+        &git,
+        &git_prefix,
+    ))
+    .await;
+    let revoked = make_sandbox(false, ReifiedMountAccess::ReadWrite);
+    let denied = offline_test(&revoked, &project).await;
+    assert_ne!(denied.exit_code, 0);
+    assert!(
+        denied
+            .stderr
+            .contains("failed to load source for dependency"),
+        "{}",
+        denied.stderr
+    );
+    record("dependency-revoked", &denied);
+    let unbuilt = make_sandbox(false, ReifiedMountAccess::ReadOnly);
+    let denied = offline_test(&unbuilt, &project).await;
+    assert_ne!(denied.exit_code, 0);
+    record("dependency-missing", &denied);
+    let read_only = make_sandbox(true, ReifiedMountAccess::ReadOnly);
+    let protected = offline_test(&read_only, &project).await;
+    assert_eq!(
+        protected.exit_code, 0,
+        "{} {}",
+        protected.stdout, protected.stderr
+    );
+    record("read-only-build", &protected);
+    Box::pin(check_manifest_outputs(
+        fixture.path(),
+        &project,
+        &dependency,
+        &credential,
+        &corrected,
+    ))
+    .await;
+    Box::pin(check_authority(
+        &sandbox,
+        &read_only,
+        &project,
+        &dependency,
+        &outside,
+    ))
+    .await;
+    Box::pin(check_interruption(&sandbox, &project)).await;
+    for (path, content) in &files {
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            if path == &project.join("src/lib.rs") {
+                corrected.as_str()
+            } else {
+                content.as_str()
+            }
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(credential).unwrap(),
+        "fixture credential canary"
+    );
+    assert_eq!(
+        std::fs::read(runtime.join("bin/rustc")).unwrap(),
+        runtime_bytes
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.join("lib.rs")).unwrap(),
+        "compile_error!(\"escaped dependency executed\");\n"
+    );
+    let batches =
+        crate::tools::sandbox_backend::PROBE_BATCHES.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(batches, 1);
+    eprintln!(
+        "kernel probe batches={batches} selected={}",
+        readiness.selected_backend.name()
+    );
+    eprintln!(
+        "native development matrix complete: exact one-line diff; independent read-only dependency; home/runtime/source/network/cache checks; cancel and timeout"
+    );
+}
+
+async fn offline_test(sandbox: &Sandbox, project: &Path) -> ExecResult {
+    Box::pin(sandbox.exec("cargo test --offline --locked", project))
+        .await
+        .unwrap()
+}
+
+async fn build_and_diff(
+    sandbox: &Sandbox,
+    project: &Path,
+    source: &str,
+    listener: &TcpListener,
+    git: &Path,
+    git_prefix: &str,
+) -> String {
+    let selected_git = std::process::Command::new(git)
         .arg("--version")
         .output()
         .unwrap();
@@ -280,7 +380,7 @@ mod tests {{
         let version = sandbox
             .exec_with_timeout_and_capability(
                 command,
-                &project,
+                project,
                 None,
                 Some(alan_agent_protocol::ToolCapability::Read),
             )
@@ -291,10 +391,7 @@ mod tests {{
         assert!(version.stdout.starts_with(expected), "{tool}: {version:?}");
     }
 
-    let red = sandbox
-        .exec("cargo test --offline --locked", &project)
-        .await
-        .unwrap();
+    let red = offline_test(sandbox, project).await;
     record("red", &red);
     assert_eq!(red.exit_code, 101, "{} {}", red.stdout, red.stderr);
     assert!(red.stdout.contains("expected_answer ... FAILED"));
@@ -308,10 +405,7 @@ mod tests {{
         .write(&project.join("src/lib.rs"), corrected.as_bytes())
         .await
         .unwrap();
-    let green = sandbox
-        .exec("cargo test --offline --locked", &project)
-        .await
-        .unwrap();
+    let green = offline_test(sandbox, project).await;
     record("green", &green);
     assert_eq!(green.exit_code, 0, "{} {}", green.stdout, green.stderr);
     assert!(green.stdout.contains("2 passed; 0 failed; 1 ignored"));
@@ -322,7 +416,7 @@ mod tests {{
     let diff = sandbox
         .exec_with_timeout_and_capability(
             &format!("{git_prefix} diff --no-ext-diff -- src/lib.rs"),
-            &project,
+            project,
             None,
             Some(alan_agent_protocol::ToolCapability::Read),
         )
@@ -340,7 +434,7 @@ mod tests {{
     let status = sandbox
         .exec_with_timeout_and_capability(
             &format!("{git_prefix} status --porcelain=v1 --untracked-files=all"),
-            &project,
+            project,
             None,
             Some(alan_agent_protocol::ToolCapability::Read),
         )
@@ -350,50 +444,28 @@ mod tests {{
     assert_eq!(status.stdout, " M src/lib.rs\n");
     record("git-diff", &diff);
 
-    let revoked = make_sandbox(false, ReifiedMountAccess::ReadWrite);
-    let denied = revoked
-        .exec("cargo test --offline --locked", &project)
-        .await
-        .unwrap();
-    assert_ne!(denied.exit_code, 0);
-    assert!(
-        denied
-            .stderr
-            .contains("failed to load source for dependency"),
-        "{}",
-        denied.stderr
-    );
-    record("dependency-revoked", &denied);
-    let unbuilt = make_sandbox(false, ReifiedMountAccess::ReadOnly);
-    let denied = unbuilt
-        .exec("cargo test --offline --locked", &project)
-        .await
-        .unwrap();
-    assert_ne!(denied.exit_code, 0);
-    record("dependency-missing", &denied);
-    let read_only = make_sandbox(true, ReifiedMountAccess::ReadOnly);
-    let protected = read_only
-        .exec("cargo test --offline --locked", &project)
-        .await
-        .unwrap();
-    assert_eq!(
-        protected.exit_code, 0,
-        "{} {}",
-        protected.stdout, protected.stderr
-    );
-    record("read-only-build", &protected);
-    let scratch = fixture.path().join("manifest-output");
+    corrected
+}
+
+async fn check_manifest_outputs(
+    fixture: &Path,
+    project: &Path,
+    dependency: &Path,
+    credential: &Path,
+    corrected: &str,
+) {
+    let scratch = fixture.join("manifest-output");
     std::fs::create_dir(&scratch).unwrap();
     let manifest_sandbox = Sandbox::from_spec_with_backend(
         SandboxSpec::from_host_mounts(&[
             SandboxHostMount {
-                namespace_path: project.clone(),
-                host_path: project.clone(),
+                namespace_path: project.to_path_buf(),
+                host_path: project.to_path_buf(),
                 access: ReifiedMountAccess::ReadOnly,
             },
             SandboxHostMount {
-                namespace_path: dependency.clone(),
-                host_path: dependency.clone(),
+                namespace_path: dependency.to_path_buf(),
+                host_path: dependency.to_path_buf(),
                 access: ReifiedMountAccess::ReadOnly,
             },
             SandboxHostMount {
@@ -475,8 +547,17 @@ mod tests {{
     }
     assert!(!project.join("forbidden-target").exists());
     assert!(!scratch.join("target/denied").exists());
+}
+
+async fn check_authority(
+    sandbox: &Sandbox,
+    read_only: &Sandbox,
+    project: &Path,
+    dependency: &Path,
+    outside: &Path,
+) {
     let denied = read_only
-        .exec("printf unauthorized >> src/lib.rs", &project)
+        .exec("printf unauthorized >> src/lib.rs", project)
         .await;
     assert!(denied.is_err() || denied.as_ref().is_ok_and(|result| result.exit_code != 0));
     assert!(
@@ -500,25 +581,24 @@ mod tests {{
     .unwrap();
     std::fs::remove_file(dependency.join("src/lib.rs")).unwrap();
     symlink(outside.join("lib.rs"), dependency.join("src/lib.rs")).unwrap();
-    let denied = sandbox
-        .exec("cargo test --offline --locked", &project)
-        .await
-        .unwrap();
+    let denied = offline_test(sandbox, project).await;
     assert_ne!(denied.exit_code, 0);
     assert!(!denied.stderr.contains("escaped dependency executed"));
     record("dependency-escape", &denied);
     std::fs::remove_file(dependency.join("src/lib.rs")).unwrap();
     std::fs::write(dependency.join("src/lib.rs"), original_dependency).unwrap();
     let restored = sandbox
-        .exec("cargo test --offline --locked --no-run", &project)
+        .exec("cargo test --offline --locked --no-run", project)
         .await
         .unwrap();
     assert_eq!(restored.exit_code, 0, "{}", restored.stderr);
+}
 
+async fn check_interruption(sandbox: &Sandbox, project: &Path) {
     for timeout in [false, true] {
         let started = std::time::Instant::now();
         let running_sandbox = sandbox.clone();
-        let cwd = project.clone();
+        let cwd = project.to_path_buf();
         let mut execution = tokio::spawn(async move {
             running_sandbox
                 .exec_with_timeout(
@@ -553,7 +633,7 @@ mod tests {{
         );
         assert!(!project.join("late").exists());
         assert!(
-            !project_processes(&project).is_empty(),
+            !project_processes(project).is_empty(),
             "native developer processes must actually be live"
         );
         let runner_roots = native_runner_roots();
@@ -574,9 +654,9 @@ mod tests {{
             "descendant wrote after interruption"
         );
         assert!(
-            project_processes(&project).is_empty(),
+            project_processes(project).is_empty(),
             "developer processes survived interruption: {:?}",
-            project_processes(&project)
+            project_processes(project)
         );
         assert_eq!(
             std::fs::read_to_string(project.join("starts.log")).unwrap(),
@@ -590,38 +670,6 @@ mod tests {{
         std::fs::remove_file(project.join("ready")).unwrap();
         std::fs::remove_file(project.join("starts.log")).unwrap();
     }
-    for (path, content) in &files {
-        assert_eq!(
-            std::fs::read_to_string(path).unwrap(),
-            if path == &project.join("src/lib.rs") {
-                corrected.as_str()
-            } else {
-                content.as_str()
-            }
-        );
-    }
-    assert_eq!(
-        std::fs::read_to_string(credential).unwrap(),
-        "fixture credential canary"
-    );
-    assert_eq!(
-        std::fs::read(runtime.join("bin/rustc")).unwrap(),
-        runtime_bytes
-    );
-    assert_eq!(
-        std::fs::read_to_string(outside.join("lib.rs")).unwrap(),
-        "compile_error!(\"escaped dependency executed\");\n"
-    );
-    let batches =
-        crate::tools::sandbox_backend::PROBE_BATCHES.load(std::sync::atomic::Ordering::Relaxed);
-    assert_eq!(batches, 1);
-    eprintln!(
-        "kernel probe batches={batches} selected={}",
-        readiness.selected_backend.name()
-    );
-    eprintln!(
-        "native development matrix complete: exact one-line diff; independent read-only dependency; home/runtime/source/network/cache checks; cancel and timeout"
-    );
 }
 
 fn record(name: &str, result: &ExecResult) {
