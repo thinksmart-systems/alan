@@ -4,11 +4,10 @@ mod shell_syntax;
 mod wrappers;
 mod write;
 
+use alan_agent_engine::tools::normalize_shell_line_continuations;
 use git::is_git_network_command;
 use read::{has_unsafe_read_command_context, is_safe_read_command};
-use shell_syntax::{
-    contains_unsafe_read_shell_syntax, normalize_shell_line_continuations, split_shell_fragments,
-};
+use shell_syntax::{contains_unsafe_read_shell_syntax, split_shell_fragments};
 use wrappers::{
     contains_nested_eval_wrapper, contains_unsupported_shell_form, effective_command_tokens,
     is_wrapper_query_command,
@@ -107,11 +106,9 @@ fn is_network_command(fragment: &str, tokens: &[&str]) -> bool {
                 "" | "--version" | "-v" | "version" | "help" | "--help" | "-h"
             ))
         || (head == "docker" && pair == "pull")
-        || (head == "npm" && pair == "install")
-        || (head == "pnpm" && pair == "add")
-        || (head == "yarn" && pair == "add")
+        || (head == "rustup" && pair == "update")
+        || dependency_network_command(head, tokens)
         || ((head == "pip" || head == "pip3") && pair == "install")
-        || (head == "cargo" && pair == "install")
         || (head == "brew" && pair == "install")
         || ((head == "apt" || head == "apt-get" || head == "yum" || head == "dnf")
             && pair == "install")
@@ -121,6 +118,32 @@ fn is_network_command(fragment: &str, tokens: &[&str]) -> bool {
 
     // Catch explicit http(s) fetch commands wrapped in generic shells.
     fragment.contains("http://") || fragment.contains("https://")
+}
+
+fn dependency_network_command(head: &str, tokens: &[&str]) -> bool {
+    if tokens
+        .iter()
+        .take_while(|token| **token != "--")
+        .any(|token| {
+            matches!(*token, "--offline" | "--help" | "-h")
+                || (head == "cargo" && *token == "--frozen")
+        })
+    {
+        return false;
+    }
+    if head == "cargo" {
+        return matches!(
+            write::cargo_subcommand(tokens),
+            Some("install" | "fetch" | "add" | "update")
+        );
+    }
+    let subcommand = write::package_command(tokens)
+        .and_then(|args| args.first())
+        .copied();
+    matches!(
+        (head, subcommand),
+        ("npm", Some("install" | "ci")) | ("pnpm", Some("install" | "add")) | ("yarn", Some("add"))
+    )
 }
 
 #[cfg(test)]

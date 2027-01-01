@@ -850,3 +850,37 @@ fn test_classify_bash_command_env_assignment_hygiene_fails_closed() {
         );
     }
 }
+
+#[test]
+fn development_network_classification_preserves_wrappers_options_and_line_endings() {
+    use alan_agent_protocol::ToolCapability::{Network, Unknown, Write};
+    for command in [
+        "env LANG=C cargo +stable --color never fetch",
+        "cargo --config net.retry=1 update",
+        "cargo a\\\nd dev",
+        "env -u RUST_LOG pnpm --filter web install",
+        "pnpm --store-dir cache add lib",
+        "npm --prefix web ci",
+        "rustup update",
+        "git -C repo --namespace teams --config-env key=VALUE fetch",
+        "git status\r\npnpm install",
+        "cargo test && cargo fetch",
+    ] {
+        assert_eq!(classify_bash_command(command), Network, "{command:?}");
+    }
+    for command in [
+        "cargo fetch --offline",
+        "cargo --frozen update",
+        "pnpm install --offline",
+        "pnpm store path",
+        "printf 'cargo fetch'",
+    ] {
+        assert_ne!(classify_bash_command(command), Network, "{command:?}");
+    }
+    assert_eq!(
+        classify_bash_command("env LANG=C cargo --color never test --offline"),
+        Write
+    );
+    assert_eq!(classify_bash_command("pnpm --filter web run test"), Write);
+    assert_eq!(classify_bash_command("sh -c 'cargo fetch'"), Unknown);
+}
