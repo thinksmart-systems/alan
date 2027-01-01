@@ -947,3 +947,32 @@ async fn system1_projection_reads_agentfs_and_renders_ctrl_t_status_panel_withou
     app.system1.apply(&owner, Some(invalid));
     assert!(app.system1.known().is_none());
 }
+
+#[tokio::test]
+async fn status_panel_reads_the_selected_vm_process_command_and_drops_stale_rows() {
+    let evidence =
+        include_bytes!("../../../agent-protocol/tests/fixtures/simulated-vm-command.json");
+    let tree = MemFs::with_read_only_tree([("proc/8/isolation".into(), evidence.to_vec())]);
+    let shell = alan_shell::Shell::new(InProcessTransport::new(Arc::new(tree)));
+    let mut app = FileBackedApp::new("/agent/8".into());
+    app.status_diagnostics = status_panel::collect_diagnostics(&shell, app.action_owner()).await;
+    let rows = status_panel::build_rows(&app);
+    for (key, value) in [
+        ("Required", "sandbox"),
+        ("Actual", "simulated"),
+        ("Workspace", "persistent VM"),
+        ("Guest aP", "none"),
+    ] {
+        assert!(
+            rows.iter()
+                .any(|row| row.to_string() == format!("  {key:<12}{value}"))
+        );
+    }
+    app.agent_path = "/agent/9".into();
+    let rows = status_panel::build_rows(&app);
+    assert!(
+        rows.iter()
+            .any(|row| row.to_string().trim() == "No execution evidence")
+    );
+    assert!(!rows.iter().any(|row| row.to_string().contains("simulated")));
+}
