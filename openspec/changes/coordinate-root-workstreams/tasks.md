@@ -13,6 +13,10 @@
 ## 5. P3.5 Root decisions
 - [x] Review and resolve the selected original request from Root without retargeting a draft. Keep direct Monitor access.
 
+## Worker verification in P7
+- [x] Bind the retained output to its successful Worker, action and coordinator execution. Reject a changed revision, duplicate replacement and reuse after cancellation.
+- [x] Keep routing guidance on the existing tool. Preserve read-only Workers, explicit isolation choices, task budgets and single-use leases.
+
 ## 6. Local evaluation
 - [x] Record reproducible local checks, product journeys, interruption and model-call observations, and remaining qualification gaps.
 

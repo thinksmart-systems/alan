@@ -22,3 +22,15 @@ Root SHALL keep an inspectable, bounded summary of authorized work, preserve inc
 - **WHEN** a coordinator was dispatched with a validated owner objective
 - **THEN** its read-only worker receives the same pinned objective without access to private assertions or the goals directory
 - **AND** the snapshot grants no authority to certify completion or replay an effect
+
+### Requirement: Verify Worker output within the coordinator execution
+The coordinator SHALL pass only the completed Worker's original retained output to a verifier. The reference carries no new authority.
+
+#### Scenario: Revision changed before handoff
+- **WHEN** the same reference resolves to another action, missing output, or different bytes
+- **THEN** stop before verifier launch and report unavailable evidence
+
+#### Scenario: Repeated completion or new execution
+- **WHEN** a completion is repeated or a new coordinator takes ownership
+- **THEN** the previous receipt cannot be replaced or transferred to a new execution
+- **AND** ordinary Root evidence references keep their existing scope checks

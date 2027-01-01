@@ -36,16 +36,24 @@ pub(super) async fn verify_worker_projection(
         .inputs
         .with_task_budget_binding(owner)
         .with_goals_dir(None);
-    let raw = r#"{"display":{},"unexpected":true}"#;
-    let id = coordinator
-        .agent_files
-        .write_action(
-            NamespaceActionRecord::new("subagent:inspector", "completed")
-                .with_output(raw)
-                .with_approval("not_required"),
-        )
-        .await
-        .unwrap();
+    // The output in the write-once action must be the exact evidence the
+    // verifier gets, including a single marker for a redacted credential.
+    let raw = r#"{"display":{},"note":"Bearer synthetic-example","unexpected":true}"#;
+    let retained = crate::evidence::redact_durable_evidence_text(raw).text;
+    assert!(!retained.contains("synthetic-example"));
+    assert_eq!(retained.matches("reason=credential_token").count(), 1);
+    use crate::runtime::subagent_tool::commit::allocate_running_subagent_action;
+    let id = allocate_running_subagent_action(
+        &coordinator.agent_files,
+        "subagent:inspector",
+        "inspection",
+        None,
+        None,
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     coordinator.agent_files.record_tainted_action_evidence(
         &id,
         TaintProvenance::new(TaintSourceKind::WebFetch, "https://example.test/file"),
@@ -77,13 +85,90 @@ pub(super) async fn verify_worker_projection(
         arguments: json!({"role":"verifier","task":"Review","read_only":true,
             "evidence_refs":["inspection"], "host_mounts":call.arguments["host_mounts"]}),
     };
+    use crate::runtime::delegated_child_run::{ChildRuntimeResult, ChildRuntimeStatus};
+    use crate::runtime::subagent_tool::{batch::PreparedSubagent, commit::finalize_action_record};
+    let kind = PreparedSubagent {
+        request: parse_subagent_spawn_request(&check.arguments).unwrap(),
+        persisted_arguments: check.arguments.clone(),
+        workstream: None,
+        write_isolation: None,
+    };
+    let mut result = ChildRuntimeResult::cancelled_before_launch();
+    result.output_text = raw.to_owned();
+    let failed = allocate_running_subagent_action(
+        &runtime.agent_files,
+        "subagent:inspector",
+        "failed",
+        None,
+        None,
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    for (run, action, status) in [
+        ("failed", &failed, ChildRuntimeStatus::Failed),
+        ("inspection", &id, ChildRuntimeStatus::Completed),
+    ] {
+        result.status = status;
+        result.child_run_id = Some(run.to_owned());
+        finalize_action_record(
+            Some(runtime.budget_binding()),
+            &runtime.agent_files,
+            Some(action),
+            &kind,
+            run,
+            &result,
+            None,
+        )
+        .await;
+        let stored = runtime
+            .agent_files
+            .try_read_action_output(action, 4096)
+            .await
+            .unwrap();
+        assert_eq!(stored, retained.as_bytes());
+        assert!(
+            !runtime
+                .budget_binding()
+                .accepts_worker_output(run, action, raw.as_bytes())
+        );
+        assert_eq!(
+            runtime
+                .budget_binding()
+                .accepts_worker_output(run, action, &stored),
+            matches!(result.status, ChildRuntimeStatus::Completed)
+        );
+    }
+    // A readable published action cannot be used under a different run.
+    let mut other = ChildRunRecord::new(
+        "unrelated".into(),
+        "/proc/1".into(),
+        "/proc/9".into(),
+        None,
+        None,
+    );
+    other.state_ref = Some(crate::skills::DelegatedSkillOutputRef {
+        path: format!("/agent/1/actions/{id}/output"),
+        offset: None,
+        length: None,
+        debug: None,
+    });
+    runtime.child_run_registry().register(other);
+    let mut wrong = check.arguments.clone();
+    wrong["evidence_refs"] = json!(["unrelated"]);
+    let missing = prepare_subagent_slot(&mut runtime, false, &check, &wrong)
+        .await
+        .unwrap();
+    assert!(matches!(missing.launch, Err(e) if e.error_kind=="evidence_unavailable"));
     let slot = prepare_subagent_slot(&mut runtime, false, &check, &check.arguments)
         .await
         .unwrap();
     let (_, spec, _) = slot.launch.unwrap();
     assert!(spec.launch.goal_ref.is_none());
     assert_eq!(spec.host_mounts, request.host_mounts);
-    assert!(spec.launch.task.contains(raw));
+    assert!(spec.launch.task.contains(&retained));
+    assert!(!spec.launch.task.contains("synthetic-example"));
     assert!(spec.launch.task.contains("child_run_id=inspection"));
     assert!(!spec.launch.task.contains("Only display was present"));
     assert_eq!(

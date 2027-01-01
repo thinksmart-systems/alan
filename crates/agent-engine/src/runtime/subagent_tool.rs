@@ -177,7 +177,7 @@ impl SubagentSpawnRequest {
 pub(super) fn spawn_subagent_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: "spawn_subagent".to_string(),
-        description: "Spawn an independent bounded ad-hoc subagent Process. Default to single-agent execution for sequential, tightly coupled edits or debugging; split only for (1) read-only parallel fan-out, (2) disjoint cow_workspace/worktree write slices, (3) a fresh-context read_only verifier checking raw diffs/evidence against an owner goal, or (4) explicit background Workstreams. Prefer passing evidence_refs and goal_ref over rewriting long summaries into task."
+        description: "Default to single-agent execution when you can answer directly. For project work match the authorized owner, goal and revision first. Resume a matching named Workstream, keep independent goals separate, and ask when the target or access is unclear. Keep one writer for coupled edits. Only use isolated worktrees with a known base, disjoint authorized paths and cleanup ownership. Use a named background coordinator for independent read-only verifier checks, with goal_ref and evidence_refs. Reconcile the original evidence and revision before reporting. Bring unresolved decisions back to Root."
             .to_string(),
         parameters: json!({
             "type": "object",
@@ -334,7 +334,7 @@ const WORKER_FIELDS: &[&str] = &[
 
 pub(super) fn worker_tool_definition() -> ToolDefinition {
     let mut tool = spawn_subagent_tool_definition();
-    tool.description = "Delegate one foreground read-only check. Use at most four Workers per Workstream execution. Pass explicit read-only mounts or evidence_refs from earlier Workers. Verify results against the original objective before reporting.".into();
+    tool.description = "Delegate one foreground read-only check. Use at most four Workers per Workstream execution. Pass explicit read-only mounts or evidence_refs from earlier Workers. Use only completed evidence from this execution. Verify the original objective and revision before reporting a result or escalating a blocker.".into();
     if let Some(properties) = tool.parameters["properties"].as_object_mut() {
         properties.retain(|key, _| WORKER_FIELDS.contains(&key.as_str()));
     }

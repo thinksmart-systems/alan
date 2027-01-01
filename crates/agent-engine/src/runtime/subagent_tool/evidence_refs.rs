@@ -225,7 +225,7 @@ async fn read_upstream_raw_evidence(
             status: "evidence_unavailable".into(),
             error_kind: "evidence_unavailable".into(),
             message: format!(
-                "No retained action output for {}. Check the source before requesting verification.",
+                "Missing or changed retained action output for {}. Check the source before requesting verification.",
                 matched.child_run_id
             ),
             delegated_result: None,
@@ -256,6 +256,12 @@ async fn read_upstream_raw_evidence(
     }
     // AgentFS keeps a readable expiration record at the original path.
     if crate::evidence::is_retention_expired_record(&bytes) {
+        return Err(unavailable());
+    }
+    if !runtime
+        .budget_binding()
+        .accepts_worker_output(&matched.child_run_id, action_id, &bytes)
+    {
         return Err(unavailable());
     }
     let text = String::from_utf8(bytes).map_err(|_| unavailable())?;
