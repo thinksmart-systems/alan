@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use alan_ap::{ErrorCode, Fid, FileServer, OpenMode};
+use alan_ap::{ErrorCode, Fid, FileServer, InProcessTransport, OpenMode, OwnedFid};
 use alan_kernel::{Access, Credentials, LiveNamespace, Pid};
 use anyhow::{Context, Result, ensure};
 
@@ -87,6 +87,25 @@ pub(crate) async fn spawn_unit_process(
     Ok((pid, live_namespace))
 }
 
+/// Keep the pending Process private until the entire exec spec is accepted.
+pub(crate) async fn open_clone(spawner: &alan_kernel::ProcFs) -> Result<(OwnedFid, Pid)> {
+    let fid = Fid::fresh();
+    let transport = InProcessTransport::new(std::sync::Arc::new(spawner.clone()));
+    let owner = OwnedFid::new(&transport, fid);
+    spawner
+        .walk(Fid::ROOT, fid, &["clone".into()])
+        .await
+        .context("walk /proc/clone")?;
+    spawner
+        .open(fid, OpenMode::ReadWrite)
+        .await
+        .context("open /proc/clone")?;
+    let pid = String::from_utf8(spawner.read(fid, 0, 64).await?)?
+        .parse::<u64>()
+        .context("invalid /proc/clone PID")?;
+    Ok((owner, Pid::new(pid)))
+}
+
 async fn spawn_process_with_descriptors(
     procfs: &alan_kernel::ProcFs,
     parent: Option<Pid>,
@@ -98,19 +117,9 @@ async fn spawn_process_with_descriptors(
     let spawner = procfs.for_live_spawner(parent, namespace.clone(), credentials);
     for _ in 0..MAX_NAMESPACE_SPAWN_ATTEMPTS {
         let (namespace_snapshot, generation) = namespace.snapshot_with_generation();
-        let fid = Fid::fresh();
-        spawner
-            .walk(Fid::ROOT, fid, &["clone".to_string()])
+        let (owner, pid) = open_clone(&spawner)
             .await
-            .with_context(|| format!("walk {executable} /proc/clone"))?;
-        spawner
-            .open(fid, OpenMode::ReadWrite)
-            .await
-            .with_context(|| format!("open {executable} /proc/clone"))?;
-        let pid = String::from_utf8(spawner.read(fid, 0, 64).await?)
-            .with_context(|| format!("{executable} PID is not UTF-8"))?
-            .parse::<u64>()
-            .with_context(|| format!("{executable} PID is invalid"))?;
+            .with_context(|| format!("allocate {executable}"))?;
         let exec = alan_kernel::ExecSpec {
             executable: executable.to_string(),
             args: Vec::new(),
@@ -121,12 +130,12 @@ async fn spawn_process_with_descriptors(
             descriptors: descriptors.clone(),
             link_parent: false,
         };
-        spawner
-            .write(fid, 0, &serde_json::to_vec(&exec)?)
+        owner
+            .write_all(&serde_json::to_vec(&exec)?)
             .await
             .with_context(|| format!("write {executable} exec spec"))?;
-        match spawner.clunk(fid).await {
-            Ok(()) => return Ok(Pid::new(pid)),
+        match owner.commit().await {
+            Ok(()) => return Ok(pid),
             Err(ErrorCode::BadRequest) if namespace.generation() != generation => continue,
             Err(error) => {
                 return Err(error).with_context(|| format!("commit {executable} Process"));

@@ -91,11 +91,23 @@ mod tests {
         let names: Vec<String> = parts.iter().map(|s| (*s).to_string()).collect();
         server.walk(Fid::ROOT, fid, &names).await?;
         if let Err(err) = server.open(fid, OpenMode::Write).await {
-            let _ = server.clunk(fid).await;
+            let _ = server.discard(fid).await;
             return Err(err);
         }
-        if let Err(err) = server.write(fid, 0, payload.as_bytes()).await {
-            let _ = server.clunk(fid).await;
+        if let Err(err) =
+            alan_ap::write_chunks(0, payload.as_bytes(), 64 * 1024, |offset, chunk| {
+                server.write(fid, offset, chunk)
+            })
+            .await
+            .and_then(|count| {
+                if count as usize == payload.len() {
+                    Ok(())
+                } else {
+                    Err(ErrorCode::Io)
+                }
+            })
+        {
+            let _ = server.discard(fid).await;
             return Err(err);
         }
         server.clunk(fid).await

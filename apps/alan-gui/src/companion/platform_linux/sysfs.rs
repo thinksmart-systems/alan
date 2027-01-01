@@ -248,22 +248,17 @@ async fn ap_read_all(
 }
 
 async fn ap_write_ctl(
-    client: &dyn FileServer,
+    client: Arc<dyn FileServer>,
     parts: &[&str],
     payload: &str,
 ) -> Result<(), ErrorCode> {
     let fid = Fid::fresh();
+    let owner = alan_ap::OwnedFid::new(&alan_ap::InProcessTransport::new(client.clone()), fid);
     let names: Vec<String> = parts.iter().map(|s| (*s).to_string()).collect();
     client.walk(Fid::ROOT, fid, &names).await?;
-    if let Err(err) = client.open(fid, OpenMode::Write).await {
-        let _ = client.clunk(fid).await;
-        return Err(err);
-    }
-    if let Err(err) = client.write(fid, 0, payload.as_bytes()).await {
-        let _ = client.clunk(fid).await;
-        return Err(err);
-    }
-    client.clunk(fid).await
+    owner
+        .write_document(OpenMode::Write, payload.as_bytes())
+        .await
 }
 
 fn parse_lock_state_leaf(raw: &str) -> Result<Option<SystemRevocationEvent>, ErrorCode> {
@@ -330,7 +325,7 @@ impl SysFsNativeOverlay {
         let sock = self.security_sock.clone();
         self.runtime.run_sync(async move {
             let client = connect_ap(&sock).await?;
-            ap_write_ctl(&client, &["ctl"], &line).await
+            ap_write_ctl(Arc::new(client), &["ctl"], &line).await
         })
     }
 }

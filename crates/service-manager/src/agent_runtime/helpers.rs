@@ -1,7 +1,7 @@
 use std::path::Path;
 
-use alan_ap::{Fid, FileServer};
-use alan_kernel::{ExecSpec, LiveNamespace, Pid};
+use alan_ap::OwnedFid;
+use alan_kernel::{ExecSpec, LiveNamespace};
 use anyhow::{Context, Result, ensure};
 
 use crate::BootUnit;
@@ -48,24 +48,13 @@ pub(super) fn validate_process_cwd(namespace: &LiveNamespace, cwd: &str) -> Resu
     Ok(())
 }
 
-pub(super) async fn read_clone_pid(server: &impl FileServer, fid: Fid) -> Result<Pid> {
-    let pid = String::from_utf8(server.read(fid, 0, 64).await?)?
-        .parse::<u64>()
-        .context("Agent Process clone PID is invalid")?;
-    Ok(Pid::new(pid))
-}
-
-pub(super) async fn commit_clone(
-    server: &impl FileServer,
-    fid: Fid,
-    exec: &ExecSpec,
-) -> Result<()> {
-    server
-        .write(fid, 0, &serde_json::to_vec(exec)?)
+pub(super) async fn commit_clone(owner: OwnedFid, exec: &ExecSpec) -> Result<()> {
+    owner
+        .write_all(&serde_json::to_vec(exec)?)
         .await
         .context("write Agent Process exec spec")?;
-    server
-        .clunk(fid)
+    owner
+        .commit()
         .await
         .context("commit Agent Process through /proc/clone")
 }

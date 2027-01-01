@@ -157,7 +157,7 @@ impl LinuxSysFsDesktopPlatform {
         payload: &str,
     ) -> Result<(), DesktopBackendError> {
         let client = self.connect_domain(domain).await?;
-        ap_write_ctl(&client, parts, payload)
+        ap_write_ctl(Arc::new(client), parts, payload)
             .await
             .map_err(|code| map_ap_error(code, domain, parts))
     }
@@ -549,23 +549,18 @@ async fn ap_read_all(
 }
 
 async fn ap_write_ctl(
-    client: &dyn FileServer,
+    client: Arc<dyn FileServer>,
     parts: &[&str],
     payload: &str,
 ) -> Result<(), ErrorCode> {
     let fut = async {
         let fid = Fid::fresh();
+        let owner = alan_ap::OwnedFid::new(&alan_ap::InProcessTransport::new(client.clone()), fid);
         let names: Vec<String> = parts.iter().map(|s| (*s).to_string()).collect();
         client.walk(Fid::ROOT, fid, &names).await?;
-        if let Err(err) = client.open(fid, OpenMode::Write).await {
-            let _ = client.clunk(fid).await;
-            return Err(err);
-        }
-        if let Err(err) = client.write(fid, 0, payload.as_bytes()).await {
-            let _ = client.clunk(fid).await;
-            return Err(err);
-        }
-        client.clunk(fid).await
+        owner
+            .write_document(OpenMode::Write, payload.as_bytes())
+            .await
     };
     tokio::time::timeout(AP_IO_TIMEOUT, fut)
         .await

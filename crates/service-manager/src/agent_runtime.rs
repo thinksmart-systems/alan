@@ -12,7 +12,7 @@ use alan_agent_engine::{
     Submission, spawn_with_namespace_environment,
     tools::{ToolExecutionAuthority, ToolProcessRunner},
 };
-use alan_ap::{Fid, FileServer, InProcessTransport, OpenMode};
+use alan_ap::InProcessTransport;
 use alan_kernel::{
     Access, ExecNamespaceManifest, ExecSpec, LiveNamespace, Pid, ProcessInvocation, ProcessOutcome,
 };
@@ -41,7 +41,7 @@ mod root_recovery;
 mod session_history;
 
 use child_template::child_template;
-use helpers::{commit_clone, project_boot_unit_namespace, read_clone_pid, validate_process_cwd};
+use helpers::{commit_clone, project_boot_unit_namespace, validate_process_cwd};
 #[cfg(test)]
 use helpers::{resolve_child_connection, validate_child_memory_mount};
 pub(crate) mod sessions;
@@ -182,16 +182,7 @@ impl AgentRuntimeService {
             live_namespace.clone(),
             template.launch_context.credentials.clone(),
         );
-        let fid = next_agent_fid();
-        spawner
-            .walk(Fid::ROOT, fid, &["clone".to_string()])
-            .await
-            .context("walk Root Agent /proc/clone")?;
-        spawner
-            .open(fid, OpenMode::ReadWrite)
-            .await
-            .context("open Root Agent /proc/clone")?;
-        let pid = read_clone_pid(&spawner, fid).await?;
+        let (owner, pid) = crate::process_spawn::open_clone(&spawner).await?;
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         self.pending_roots
@@ -225,7 +216,7 @@ impl AgentRuntimeService {
             descriptors,
             link_parent: false,
         };
-        if let Err(error) = commit_clone(&spawner, fid, &exec).await {
+        if let Err(error) = commit_clone(owner, &exec).await {
             self.pending_roots
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -984,10 +975,6 @@ impl AgentRuntimeService {
         }
         Ok(())
     }
-}
-
-fn next_agent_fid() -> Fid {
-    Fid::fresh()
 }
 
 #[cfg(test)]

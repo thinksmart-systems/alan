@@ -6,14 +6,13 @@ use alan_agent_engine::{
     AGENT_DEFINITION_DESCRIPTOR, AgentProcessConfig, ProcessDescriptor, ProcessFileTree,
     SystemPromptMode, ToolPolicyHook,
 };
-use alan_ap::{Fid, FileServer, InProcessTransport, OpenMode};
+use alan_ap::InProcessTransport;
 use alan_kernel::{LiveNamespace, Pid};
 use anyhow::{Context, Result, ensure};
 
 use super::{
     AGENT_EXECUTABLE, AgentRuntimeService, PendingRootLaunch, RootAgentProcess, RootAgentTemplate,
-    commit_clone, next_agent_fid, project_boot_unit_namespace, read_clone_pid,
-    wait_for_process_exit,
+    commit_clone, project_boot_unit_namespace, wait_for_process_exit,
 };
 use crate::BootUnit;
 use crate::runtime::namespace_with_package_references;
@@ -241,16 +240,7 @@ impl AgentRuntimeService {
             live_namespace.clone(),
             template.launch_context.credentials.clone(),
         );
-        let fid = next_agent_fid();
-        spawner
-            .walk(Fid::ROOT, fid, &["clone".to_string()])
-            .await
-            .context("walk Agent session /proc/clone")?;
-        spawner
-            .open(fid, OpenMode::ReadWrite)
-            .await
-            .context("open Agent session /proc/clone")?;
-        let pid = read_clone_pid(&spawner, fid).await?;
+        let (owner, pid) = crate::process_spawn::open_clone(&spawner).await?;
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         self.pending_roots
@@ -284,7 +274,7 @@ impl AgentRuntimeService {
             descriptors,
             link_parent: false,
         };
-        if let Err(error) = commit_clone(&spawner, fid, &exec).await {
+        if let Err(error) = commit_clone(owner, &exec).await {
             self.pending_roots
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

@@ -379,6 +379,8 @@ impl GithubEventDispatcher {
             .collect();
         let dir_fid = Fid::fresh();
         let rule_fid = Fid::fresh();
+        let dir = alan_ap::OwnedFid::new(&self.transport, dir_fid);
+        let rule = alan_ap::OwnedFid::new(&self.transport, rule_fid);
         self.transport
             .call(Request::Walk {
                 fid: Fid::ROOT,
@@ -398,43 +400,12 @@ impl GithubEventDispatcher {
                 })
                 .await
                 .map_err(|code| anyhow::anyhow!("create routefs rule `{name}` failed: {code:?}"))?;
-            let commit_res = async {
-                self.transport
-                    .call(Request::Open {
-                        fid: rule_fid,
-                        mode: OpenMode::Write,
-                    })
-                    .await
-                    .map_err(|code| {
-                        anyhow::anyhow!("open routefs rule `{name}` failed: {code:?}")
-                    })?;
-                let bytes = serde_json::to_vec(spec)?;
-                self.transport
-                    .call(Request::Write {
-                        fid: rule_fid,
-                        offset: 0,
-                        data: bytes,
-                    })
-                    .await
-                    .map_err(|code| {
-                        anyhow::anyhow!("write routefs rule `{name}` failed: {code:?}")
-                    })?;
-                self.transport
-                    .call(Request::Clunk { fid: rule_fid })
-                    .await
-                    .map_err(|code| {
-                        anyhow::anyhow!("commit routefs rule `{name}` failed: {code:?}")
-                    })?;
-                Ok::<(), anyhow::Error>(())
-            }
-            .await;
-            if commit_res.is_err() {
-                let _ = self.transport.call(Request::Clunk { fid: rule_fid }).await;
-            }
-            commit_res
+            rule.write_document(OpenMode::Write, &serde_json::to_vec(spec)?)
+                .await
+                .map_err(|code| anyhow::anyhow!("commit routefs rule `{name}` failed: {code:?}"))
         }
         .await;
-        let _ = self.transport.call(Request::Clunk { fid: dir_fid }).await;
+        let _ = dir.discard().await;
         result
     }
 
