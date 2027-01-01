@@ -113,3 +113,20 @@ A confirmed local project launch SHALL retain its own bounded reference, includi
 #### Scenario: A decision arrives during launch
 - **WHEN** a question or answer has already been recorded for the same submission
 - **THEN** a late launch receipt cannot replace it or bypass decision evidence
+
+### Requirement: Select a named owner when composing a task in Root
+The native Root composer SHALL offer the existing review for a uniquely addressed project or resumable Workstream without requiring a command, a destination picker or a focus change.
+
+#### Scenario: Independent project work in two similarly named folders
+- **WHEN** a user addresses one bound project with enough directory components to identify it
+- **THEN** review the current folder, authority and complete original goal in Root
+- **AND** require confirmation and retain the verified reply across desktop and Host restarts
+
+#### Scenario: Continue by name
+- **WHEN** an instruction names an available Workstream on the same Host
+- **THEN** review its exact checkpoint and refuse confirmation if it changes
+
+#### Scenario: Insufficient evidence
+- **WHEN** an addressed request has no unique eligible owner or contains attachments
+- **THEN** keep the draft and do not send the work or create a Process
+- **AND** leave ordinary conversation, explicit commands and steering on their existing paths

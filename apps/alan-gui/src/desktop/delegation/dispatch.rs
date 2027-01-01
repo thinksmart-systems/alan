@@ -81,10 +81,18 @@ pub(super) fn render(store: Store, request: ProjectStart, route: Option<route::R
         })
         .unwrap_or_default();
     let resuming = request.interrupted.is_some();
-    let reviewed = signal(None::<String>);
+    // The natural-language draft already supplied the exact goal. Open on
+    // the access review. Any edit still invalidates the confirmation.
+    let valid = |value: &str| !value.trim().is_empty() && value.len() <= 4096;
+    let reviewed = signal(
+        route
+            .as_ref()
+            .filter(|r| r.automatic.is_some() && valid(&request.goal))
+            .map(|_| request.goal.clone()),
+    );
     let review = move || {
         let value = goal.get_untracked();
-        if value.trim().is_empty() || value.len() > 4096 {
+        if !valid(&value) {
             error.set("Enter a goal up to 4,096 bytes.".into());
             return;
         }

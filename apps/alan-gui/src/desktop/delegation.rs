@@ -80,14 +80,14 @@ fn uncertain(
 }
 
 pub(crate) fn render(store: Store) -> View {
+    if let Some(review) = store.desktop.route.get_untracked() {
+        return route::render(store, review);
+    }
     if let Some(request) = store.desktop.dispatch.get_untracked() {
         return dispatch::render(store, request, None);
     }
     if let Some(selected) = store.desktop.resuming.get_untracked() {
         return resume::render(store, selected, None);
-    }
-    if let Some(review) = store.desktop.route.get_untracked() {
-        return route::render(store, review);
     }
     let open = store.desktop.delegation;
     let selected = pin_project(store);

@@ -160,3 +160,22 @@ establish a result. Do not drop older references when the eight slots fill.
 The Machine writes the existing final digest and terminal records for
 desktop input as well as resumed decisions. Flush the terminal record before
 publishing completion. A write failure cannot trigger another submission.
+
+### Address project work in the Root composer
+
+An explicit address in the user's message can select the review that
+/delegate would otherwise open through the picker. For example,
+“请在 Maple 项目中核对这份报告” addresses a bound project and
+“Continue the docs workstream, check the citations” addresses a checkpoint.
+Keep the original message intact. Resolve a project by complete directory
+components, allowing a parent to distinguish two identical folder names.
+Resolve a Workstream by name on the current local Host, never by title or PID.
+Require a unique match again at confirmation. A manual choice stays manual.
+
+This first step uses local language patterns. Ordinary conversation goes to
+Root. No extra inference, catalog disclosure to a provider or automatic grant
+is needed. Explicit steering, commands and Agent-directed messages bypass
+selection. A recognized request with competing owners, missing access or
+attachments keeps its draft. The review is the point where the user can grant
+fresh folder access or authorize continuation. Measure choices and confirmations
+separately from changes of focus. Count an unresolved request as incomplete.
