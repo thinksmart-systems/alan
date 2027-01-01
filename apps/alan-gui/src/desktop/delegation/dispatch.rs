@@ -12,9 +12,11 @@ pub(crate) fn root(store: Store) -> Option<String> {
         return None;
     }
     let runtime = crate::discovery::canonical_runtime_dir()?;
+    let scope = crate::desktop::scope::ScopeMatcher::for_store(store);
     store
         .with_focused(|i| {
             (i.focused_root()
+                && scope.matches_boot(i.key())
                 && i.candidate.runtime_dir == runtime
                 && store.desktop.owner.get() == Target::Agent(i.key().into(), i.agent_path()))
             .then(|| i.key().to_owned())
@@ -23,16 +25,10 @@ pub(crate) fn root(store: Store) -> Option<String> {
 }
 
 fn current(store: Store, boot: &str, key: &str, dir: &Path) -> Option<(u64, u64)> {
-    if !crate::desktop::scope::ScopeMatcher::for_store_untracked(store).matches_boot(boot)
-        || root(store).as_deref() != Some(boot)
-        || !store.projects.with_untracked(|list| {
-            let mut matches = list
-                .iter()
-                .filter(|p| p.project_key == key || p.canonical_root_path == dir);
-            matches.next().is_some_and(|p| {
-                p.project_key == key && p.canonical_root_path == dir && p.grant_ref.is_none()
-            }) && matches.next().is_none()
-        })
+    if root(store).as_deref() != Some(boot)
+        || store
+            .projects
+            .with_untracked(|list| ProjectStart::bound_project(key, dir, list).is_none())
     {
         return None;
     }
@@ -43,6 +39,17 @@ fn current(store: Store, boot: &str, key: &str, dir: &Path) -> Option<(u64, u64)
 const STALE: &str = "Host, project or access changed. Choose the project again.";
 
 pub(crate) fn choose(store: Store, boot: &str, key: &str, dir: &Path) {
+    choose_goal(store, boot, key, dir, String::new(), None)
+}
+
+pub(crate) fn choose_goal(
+    store: Store,
+    boot: &str,
+    key: &str,
+    dir: &Path,
+    goal: String,
+    interrupted: Option<(alan_agent_protocol::continuity::DecisionRef, String)>,
+) {
     let Some((device, inode)) = current(store, boot, key, dir) else {
         store.toast.set(Some((STALE.into(), false)));
         return;
@@ -55,7 +62,8 @@ pub(crate) fn choose(store: Store, boot: &str, key: &str, dir: &Path) {
         device,
         inode,
         submission_id: crate::client::fresh_uuid_v4(),
-        goal: String::new(),
+        goal,
+        interrupted,
     }));
     store.desktop.delegation.set(true);
 }
@@ -64,7 +72,15 @@ pub(super) fn render(store: Store, request: ProjectStart) -> View {
     let open = store.desktop.delegation;
     let close = move || open.set(false);
     let error = signal(String::new());
-    let goal = signal(String::new());
+    let goal = signal(request.goal.clone());
+    let explanation = request
+        .interrupted
+        .as_ref()
+        .map(|(_, prompt)| {
+            format!("Interrupted question · {prompt}\nContinue from history with a new message.")
+        })
+        .unwrap_or_default();
+    let resuming = request.interrupted.is_some();
     let reviewed = signal(None::<String>);
     let review = move || {
         let value = goal.get_untracked();
@@ -109,12 +125,17 @@ pub(super) fn render(store: Store, request: ProjectStart) -> View {
     let form = column()
         .p(px(18.))
         .gap(px(10.))
-        .child(title("New project session"))
+        .child(title(if resuming {
+            "Continue interrupted work"
+        } else {
+            "New project session"
+        }))
+        .child(when(move || resuming, move || small(explanation.clone())))
         .child(mono(destination))
         .child(small(
             "Governed · Read/write access to this folder · Stay in Root",
         ))
-        .child(title("Goal"))
+        .child(title(if resuming { "New message" } else { "Goal" }))
         .child(
             view()
                 .h(px(112.))
@@ -176,20 +197,67 @@ impl Store {
     }
 
     pub(crate) fn project_started(&self, r: ProjectStart, agent: String) {
+        if let Some((target, _)) = &r.interrupted {
+            self.retire_question(target);
+        }
         let label = crate::host_runner::project_label(&r.directory);
-        self.scoped_workstreams.with(|list| {
-            list.push(ScopedWorkstream {
-                boot: r.boot_id.clone(),
-                agent: agent.clone(),
-                dir: r.directory,
-                posture: "governed".into(),
-                project_key: Some(r.project_key),
-                project_grant_ref: None,
-            })
-        });
+        self.remember_start(&r.boot_id, &agent, &r.project_key, &r.directory);
         self.toast
             .set(Some((format!("{label} · {agent} started"), true)));
         self.follow_reply(r.boot_id, agent, r.submission_id);
         self.refresh_projects();
     }
+
+    pub(crate) fn remember_start(&self, boot: &str, agent: &str, project: &str, dir: &Path) {
+        self.scoped_workstreams.with(|list| {
+            if !list.iter().any(|s| s.boot == boot && s.agent == agent) {
+                list.push(ScopedWorkstream {
+                    boot: boot.into(),
+                    agent: agent.into(),
+                    dir: dir.into(),
+                    posture: "governed".into(),
+                    project_key: Some(project.into()),
+                    project_grant_ref: None,
+                });
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_root(store: Store, boot: &str) {
+    let mut host = crate::agent_bridge::tests::mock_live_instance(boot, "/agent/8", "/agent/8");
+    host.candidate.runtime_dir = crate::discovery::canonical_runtime_dir().unwrap();
+    host.snap.root_known = true;
+    host.snap.observed = Some(std::time::Instant::now());
+    store.instances.set(vec![host]);
+    store.select_instance(boot);
+    store
+        .desktop
+        .owner
+        .set(Target::Agent(boot.into(), "/agent/8".into()));
+}
+
+#[test]
+fn recovered_owners_are_unique_by_host_and_process() {
+    let (mut h, store) =
+        nsh_ui_sdk::AgentCoreHarness::mount_with(|| (nsh_core::prelude::view(), Store::new()));
+    h.with_agent(move |_| {
+        let dir = std::path::Path::new("/alpha");
+        for (boot, agent) in [
+            ("boot", "/agent/12"),
+            ("boot", "/agent/13"),
+            ("later", "/agent/12"),
+        ] {
+            store.remember_start(boot, agent, "alpha", dir);
+            store.remember_start(boot, agent, "wrong", dir);
+        }
+        store.scoped_workstreams.with(|list| {
+            assert_eq!(list.len(), 3);
+            assert!(
+                list.iter()
+                    .all(|row| row.project_key.as_deref() == Some("alpha"))
+            );
+        });
+    });
 }

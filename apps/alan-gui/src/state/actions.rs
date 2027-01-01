@@ -215,14 +215,15 @@ impl Store {
                 }
                 self.root_peer_label(i, &attention.agent)?;
                 let peer = i.snap.siblings().find(|p| p.path == attention.agent)?;
-                let [id] = peer.queue.active_submission_ids.as_slice() else {
-                    return None;
-                };
-                (peer.queue.known && !id.is_empty()).then(|| {
-                    (
-                        id.clone(),
-                        self.project_key_for_scoped_agent(i.key(), &attention.agent),
-                    )
+                let id = crate::client::active_input(&peer.queue)?;
+                Some(crate::submissions::recovery::Follow {
+                    submission: id.to_owned(),
+                    project: peer
+                        .pending_origin
+                        .as_ref()
+                        .map(|(key, _)| key.clone())
+                        .or_else(|| self.project_key_for_scoped_agent(i.key(), &attention.agent)),
+                    origin: peer.pending_origin.clone(),
                 })
             })
             .flatten();
@@ -936,7 +937,11 @@ impl Store {
                 key,
                 agent,
                 submission,
+                origin,
             } => {
+                if let Some((project, dir)) = origin {
+                    self.remember_start(&key, &agent, &project, &dir);
+                }
                 self.follow_reply(key, agent, submission);
                 let message = if saved {
                     "Answer delivered"

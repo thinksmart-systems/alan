@@ -26,6 +26,57 @@ impl Session {
     }
 }
 
+impl Session {
+    // A GUI restart loses the launch association. Ask only about the input
+    // this Process is executing. Never enumerate other desktops or guess by name.
+    pub(super) async fn pending_origin(
+        &self,
+        agent: &str,
+        queue: &UiQueueSnapshot,
+        request: &crate::model::PendingRequest,
+    ) -> Option<(String, PathBuf)> {
+        if self.runtime_dir != crate::discovery::canonical_runtime_dir()? {
+            return None;
+        }
+        request.review.as_ref()?;
+        let id = active_input(queue)?;
+        let origin = self.confirmed_project(agent, id).await?;
+        if request.question.as_ref().is_some_and(|q| q.kind == "text") {
+            crate::submissions::recovery::observe_question(self, agent, &request.id, id, &origin.0)
+                .await;
+        }
+        Some(origin)
+    }
+
+    pub(crate) async fn confirmed_project(
+        &self,
+        agent: &str,
+        id: &str,
+    ) -> Option<(String, PathBuf)> {
+        let req = serde_json::json!({"op":"lookup_project_start","boot_id":self.boot_id,"submission_id":id});
+        let response: OpenSessionWireResponse = self.local_query(&req).await.ok()?;
+        response.origin(&self.boot_id, id, agent)
+    }
+}
+
+pub(crate) fn active_input(queue: &UiQueueSnapshot) -> Option<&str> {
+    let [id] = queue.active_submission_ids.as_slice() else {
+        return None;
+    };
+    (queue.known && !id.is_empty() && queue.uncertain_submission_ids.is_empty()).then_some(id)
+}
+
+impl OpenSessionWireResponse {
+    fn origin(self, boot: &str, id: &str, agent: &str) -> Option<(String, PathBuf)> {
+        let opened = self.confirmed(boot, id).ok()?;
+        let [grant] = opened.grants.as_slice() else {
+            return None;
+        };
+        (opened.agent_path == agent && opened.project_grant_ref.is_none())
+            .then_some((opened.project_key?, grant.host_path.clone()))
+    }
+}
+
 impl Peer {
     pub(crate) fn settled_reply(&self, id: &str) -> Option<&str> {
         let last = self.messages.last()?;
@@ -95,6 +146,25 @@ struct OpenSessionWireResponse {
     error: Option<String>,
 }
 
+impl OpenSessionWireResponse {
+    fn confirmed(self, boot: &str, submission: &str) -> Result<OpenedSessionDto> {
+        ensure!(
+            self.boot_id.as_deref() == Some(boot)
+                && self.operation_id.as_deref() == Some(submission),
+            "Unconfirmed Host response"
+        );
+        if let Some(error) = self.error {
+            bail!("{error}")
+        }
+        let opened = self.session.context("Missing project receipt")?;
+        ensure!(
+            opened.boot_id == boot && opened.agent_path == format!("/agent/{}", opened.pid),
+            "Unexpected project process"
+        );
+        Ok(opened)
+    }
+}
+
 /// The desktop confirms exactly one new governed session, never a name lookup.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ProjectStart {
@@ -105,28 +175,39 @@ pub struct ProjectStart {
     pub inode: u64,
     pub submission_id: String,
     pub goal: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interrupted: Option<(alan_agent_protocol::continuity::DecisionRef, String)>,
 }
 
 impl ProjectStart {
+    pub(crate) fn bound_project<'a>(
+        key: &str,
+        dir: &std::path::Path,
+        projects: &'a [crate::cli_bridge::ProjectRecordDto],
+    ) -> Option<&'a crate::cli_bridge::ProjectRecordDto> {
+        let mut candidates = projects
+            .iter()
+            .filter(|p| p.project_key == key || p.canonical_root_path == dir);
+        let p = candidates.next()?;
+        (p.project_key == key
+            && p.canonical_root_path == dir
+            && p.grant_ref.is_none()
+            && candidates.next().is_none())
+        .then_some(p)
+    }
+
     pub(crate) async fn launch(&self, host: &Session) -> Result<String> {
         ensure!(self.boot_id == host.boot_id, "Host changed");
         let mut request = serde_json::to_value(self)?;
         request["op"] = "start_project".into();
-        let response: OpenSessionWireResponse = host.local_query(&request).await?;
-        ensure!(
-            response.boot_id.as_ref() == Some(&self.boot_id)
-                && response.operation_id.as_ref() == Some(&self.submission_id),
-            "Unconfirmed Host response"
-        );
-        if let Some(error) = response.error {
-            bail!("{error}")
+        if let Some((target, _)) = &self.interrupted {
+            crate::submissions::recovery::claim(target)?;
         }
-        let opened = response.session.context("Missing project receipt")?;
+        let response: OpenSessionWireResponse = host.local_query(&request).await?;
+        let opened = response.confirmed(&self.boot_id, &self.submission_id)?;
         ensure!(
-            opened.boot_id == self.boot_id
-                && opened.project_key.as_ref() == Some(&self.project_key)
+            opened.project_key.as_ref() == Some(&self.project_key)
                 && opened.project_grant_ref.is_none()
-                && opened.agent_path == format!("/agent/{}", opened.pid)
                 && matches!(&opened.grants[..], [g] if g.host_path==self.directory),
             "Unexpected project receipt"
         );
@@ -537,6 +618,76 @@ impl Session {
 mod tests {
     use super::*;
     use alan_ap::{Fid, FileServer, reference::MemFs};
+
+    #[test]
+    fn only_an_unambiguous_live_input_and_its_own_receipt_identify_a_project() {
+        let mut q = UiQueueSnapshot {
+            active_submission_ids: vec!["a".into()],
+            ..Default::default()
+        };
+        assert_eq!(active_input(&q), None);
+        q.known = true;
+        assert_eq!(active_input(&q), Some("a"));
+        q.uncertain_submission_ids.push("other".into());
+        assert_eq!(active_input(&q), None);
+        q.uncertain_submission_ids.clear();
+        q.active_submission_ids.push("other".into());
+        assert_eq!(active_input(&q), None);
+        q.active_submission_ids = vec![String::new()];
+        assert_eq!(active_input(&q), None);
+        let mut receipt = serde_json::json!({"boot_id":"b","operation_id":"a", "session":{
+            "boot_id":"b","pid":9,"agent_path":"/agent/9","project_key":"p",
+            "grants":[{"host_path":"/work","grant":{"id":"g","namespace_path":"/mnt/g"}}]}});
+        let decode =
+            |v: &Value| serde_json::from_value::<OpenSessionWireResponse>(v.clone()).unwrap();
+        let lookup = |v: &Value| decode(v).origin("b", "a", "/agent/9");
+        assert_eq!(lookup(&receipt), Some(("p".into(), PathBuf::from("/work"))));
+        assert_eq!(decode(&receipt).origin("b", "a", "/agent/10"), None);
+        for path in [
+            "/boot_id",
+            "/operation_id",
+            "/session/boot_id",
+            "/session/agent_path",
+        ] {
+            let mut wrong = receipt.clone();
+            *wrong.pointer_mut(path).unwrap() = "other".into();
+            assert_eq!(lookup(&wrong), None);
+        }
+        receipt["session"]["pid"] = 10.into();
+        assert_eq!(lookup(&receipt), None);
+        receipt["session"]["pid"] = 9.into();
+        receipt["session"]["project_grant_ref"] = "changed".into();
+        assert_eq!(lookup(&receipt), None);
+    }
+
+    #[test]
+    fn launch_and_reconnection_require_one_matching_current_binding() {
+        use crate::cli_bridge::ProjectRecordDto;
+        let p: ProjectRecordDto = serde_json::from_value(
+            serde_json::json!({"project_key":"alpha","canonical_root_path":"/alpha"}),
+        )
+        .unwrap();
+        let mut alias = p.clone();
+        alias.canonical_root_path = "/other".into();
+        let mut other = p.clone();
+        other.project_key = "other".into();
+        let mut saved = p.clone();
+        saved.grant_ref = Some("g".into());
+        let check = |list: &[ProjectRecordDto]| {
+            ProjectStart::bound_project("alpha", std::path::Path::new("/alpha"), list).cloned()
+        };
+        assert_eq!(check(std::slice::from_ref(&p)), Some(p.clone()));
+        for list in [
+            vec![],
+            vec![saved],
+            vec![alias.clone()],
+            vec![other.clone()],
+            vec![p.clone(), alias],
+            vec![p, other],
+        ] {
+            assert!(check(&list).is_none())
+        }
+    }
 
     async fn fixture() -> Session {
         let fs = Arc::new(MemFs::writable());
