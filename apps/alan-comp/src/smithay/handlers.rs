@@ -22,7 +22,7 @@ use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, Resource};
-use smithay::utils::Serial;
+use smithay::utils::{Logical, Rectangle, Serial};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{CompositorClientState, CompositorHandler, CompositorState};
 use smithay::wayland::dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
@@ -48,7 +48,9 @@ use smithay::{
     delegate_text_input_manager, delegate_xdg_decoration, delegate_xdg_shell,
 };
 
-use crate::smithay::helpers::{clipboard_mimes_indicate_sensitive, write_fd_with_timeout};
+use crate::smithay::helpers::{
+    clipboard_mimes_indicate_sensitive, read_toplevel_identity, write_fd_with_timeout,
+};
 use crate::smithay::state::{ClientState, SmithayCompState, TrackedLayerSurface};
 
 /// Fallback compositor client state returned if a Wayland client lacks attached [`ClientState`].
@@ -118,8 +120,9 @@ impl XdgShellHandler for SmithayCompState {
     }
 
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+        let geometry = self.constrain_popup_geometry(&surface, positioner);
         surface.with_pending_state(|st| {
-            st.geometry = positioner.get_geometry();
+            st.geometry = geometry;
             st.positioner = positioner;
         });
         if let Err(err) = self.popups.track_popup(PopupKind::Xdg(surface.clone())) {
@@ -167,11 +170,20 @@ impl XdgShellHandler for SmithayCompState {
         positioner: PositionerState,
         token: u32,
     ) {
+        let geometry = self.constrain_popup_geometry(&surface, positioner);
         surface.with_pending_state(|st| {
-            st.geometry = positioner.get_geometry();
+            st.geometry = geometry;
             st.positioner = positioner;
         });
         surface.send_repositioned(token);
+    }
+
+    fn title_changed(&mut self, surface: ToplevelSurface) {
+        self.sync_toplevel_identity(&surface);
+    }
+
+    fn app_id_changed(&mut self, surface: ToplevelSurface) {
+        self.sync_toplevel_identity(&surface);
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
@@ -357,6 +369,59 @@ impl IdleNotifierHandler for SmithayCompState {
 }
 
 impl OutputHandler for SmithayCompState {}
+
+impl SmithayCompState {
+    fn constrain_popup_geometry(
+        &self,
+        surface: &PopupSurface,
+        positioner: PositionerState,
+    ) -> Rectangle<i32, Logical> {
+        let Some(parent) = surface.get_parent_surface() else {
+            return positioner.get_geometry();
+        };
+        let stacked = self.stacked_render_targets();
+        let parent_target = stacked.iter().find(|(surf, _, _)| surf == &parent);
+        let (parent_x, parent_y, owner_output) = match parent_target {
+            Some((_, rect, owner)) => (rect.x, rect.y, owner.as_deref()),
+            None => return positioner.get_geometry(),
+        };
+        let output = owner_output
+            .and_then(|name| self.outputs.get(name))
+            .or_else(|| self.outputs.values().next());
+        let Some(out) = output else {
+            return positioner.get_geometry();
+        };
+        let loc = out.current_location();
+        let scale = out.current_scale().fractional_scale().max(0.25);
+        let (phys_w, phys_h) = out
+            .current_mode()
+            .map(|m| (m.size.w.max(1), m.size.h.max(1)))
+            .unwrap_or((1920, 1080));
+        let log_w = (f64::from(phys_w) / scale).round().max(1.0) as i32;
+        let log_h = (f64::from(phys_h) / scale).round().max(1.0) as i32;
+        let target: Rectangle<i32, Logical> = Rectangle::new(
+            (
+                loc.x.saturating_sub(parent_x),
+                loc.y.saturating_sub(parent_y),
+            )
+                .into(),
+            (log_w, log_h).into(),
+        );
+        positioner.get_unconstrained_geometry(target)
+    }
+
+    fn sync_toplevel_identity(&mut self, surface: &ToplevelSurface) {
+        let wl_surface = surface.wl_surface();
+        let Some(window_id) = self.surface_to_window.get(&wl_surface.id()).cloned() else {
+            return;
+        };
+        let (app_id, title) = read_toplevel_identity(wl_surface);
+        let _ = self.runtime.block_on(
+            self.backend
+                .update_window_identity(&window_id, app_id, title),
+        );
+    }
+}
 
 delegate_compositor!(SmithayCompState);
 delegate_shm!(SmithayCompState);
