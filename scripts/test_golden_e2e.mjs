@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { sha } from './harness/common.mjs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
@@ -136,6 +137,7 @@ test('runGoldenE2e builds once, emits receipt schema, and enforces zero-work gua
 
   // 1. Happy path on Linux for J1 + J6 (builds alan ONCE, skips darwin GUI explicitly).
   let buildCalls = 0;
+  let snapshot;
   const happyReceipt = runGoldenE2e(
     { journeys: ['J1', 'J6'], dryRun: false, receiptPath, platform: 'linux' },
     {
@@ -156,6 +158,8 @@ test('runGoldenE2e builds once, emits receipt schema, and enforces zero-work gua
         }
         if (cmd === 'cargo' && args[0] === 'nextest') {
           assert(args.includes('--no-tests=fail'));
+          // A later Cargo test can relink the same target with dev dependencies.
+          fs.writeFileSync(fakeAlan, 'test build');
           return {
             status: 0,
             stdout: 'Summary [ 0.500s] 3 tests run: 3 passed, 0 skipped\n',
@@ -163,7 +167,8 @@ test('runGoldenE2e builds once, emits receipt schema, and enforces zero-work gua
           };
         }
         if (cmd === process.execPath && args[0] === 'scripts/harness/probe_cli_mcp.mjs') {
-          assert.equal(args.at(-1), fs.realpathSync(fakeAlan));
+          snapshot = args.at(-1);
+          assert.equal(fs.readFileSync(snapshot, 'utf8'), '#!/bin/sh\n');
           return { status: 0, stdout: '{"ok":true}\n', stderr: '' };
         }
         throw new Error(`unexpected command: ${cmd} ${args.join(' ')}`);
@@ -172,6 +177,8 @@ test('runGoldenE2e builds once, emits receipt schema, and enforces zero-work gua
   );
   assert.equal(buildCalls, 1, 'must build alan exactly once');
   assert.equal(happyReceipt.passed, true);
+  assert.equal(fs.existsSync(snapshot), false);
+  assert.equal(happyReceipt.artifact_sha256['alan-bin'], sha('#!/bin/sh\n'));
   assert.equal(happyReceipt.journeys.length, 2);
   for (const row of happyReceipt.journeys) {
     for (const field of ['journey', 'status', 'executed_count', 'duration_ms', 'os_scope']) {
