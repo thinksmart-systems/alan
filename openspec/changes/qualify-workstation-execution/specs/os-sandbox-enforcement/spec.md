@@ -21,6 +21,10 @@ The Host MAY reuse stable capability probes within their valid environment.
 It SHALL recheck live grants, selected tool inputs and required isolation for
 each launch. Diagnostics SHALL separate readiness from actual execution.
 
+#### Scenario: A Linux toolchain qualifies for full read isolation
+- **WHEN** a real offline build, test and Git diff run with explicit fixture inputs
+- **THEN** the required tools work, undelegated inputs remain unreadable and only writable grants or private scratch accept output
+
 #### Scenario: Command authority changes after a successful probe
 - **WHEN** a repeated build loses an input grant or the selected runtime changes
 - **THEN** admission revalidates the inputs and refuses an unmet requirement
@@ -29,4 +33,4 @@ each launch. Diagnostics SHALL separate readiness from actual execution.
 #### Scenario: A Linux backend is unavailable
 - **WHEN** a prerequisite is missing
 - **THEN** `alan doctor` reports the capability and fallback reason
-- **AND** execution metrics identify the actual backend and setup time without private paths, arguments or file content
+- **AND** any permitted launch records the actual backend and profile construction time without private paths, arguments or file content
