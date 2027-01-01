@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 pub use alan_agent_protocol::MemorySearchHit;
+use anyhow::Context;
 
 use crate::prompts::read_memory_for_prompt;
 use crate::redact_secret_tokens;
@@ -185,48 +186,45 @@ pub fn search_memory_store(
     project_cwd: Option<&str>,
     limit: usize,
 ) -> Vec<MemorySearchHit> {
-    if limit == 0 || query.trim().is_empty() || !memory_dir.exists() {
-        return Vec::new();
-    }
-    let Ok(canonical_root) = fs::canonicalize(memory_dir) else {
-        return Vec::new();
-    };
-    let query_terms = aggregate_query_terms(query);
-    if query_terms.is_empty() {
-        return Vec::new();
-    }
-
-    let candidate_paths =
-        collect_searchable_files_for_store(memory_dir, &canonical_root, project_cwd);
-    let docs = load_scanned_docs(
+    search_stores(
         memory_dir,
-        domain_label,
-        &canonical_root,
-        candidate_paths,
-        false,
-    );
-    let ranked = score_docs_bm25(docs, &query_terms);
-    ranked
-        .into_iter()
-        .take(limit)
-        .map(|scored| MemorySearchHit {
-            domain: scored.doc.domain,
-            relative_path: scored.doc.relative_path,
-            score: scored.score,
-            recency: scored.doc.recency,
-            snippet: excerpt_around_match(
-                scored.doc.scrubbed_content.trim(),
-                query,
-                MAX_FILE_RECALL_CHARS,
-            ),
-        })
-        .collect()
+        [(memory_dir.to_owned(), domain_label.to_owned())],
+        query,
+        project_cwd,
+        limit,
+    )
+    .unwrap_or_default()
 }
 
 /// Search across ONLY the domains explicitly included in `scope`.
 pub fn search_memory_domains(
     stores_root: &Path,
     scope: &DomainRecallScope,
+    query: &str,
+    project_cwd: Option<&str>,
+    limit: usize,
+) -> anyhow::Result<Vec<MemorySearchHit>> {
+    let stores = scope
+        .resolved_domains()
+        .into_iter()
+        .map(|domain| {
+            resolve_domain_store_dir(stores_root, &domain).map(|dir| (dir, domain.label()))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    search_stores(stores_root, stores, query, project_cwd, limit)
+}
+
+// The existing per-domain candidate cap alone cannot bound a large directory,
+// a large document, or the sum across visible Stores. Reject an over-budget
+// query instead of silently ranking a partial collection of domains.
+struct SearchBudget {
+    entries: usize,
+    bytes: u64,
+}
+
+fn search_stores(
+    stores_root: &Path,
+    stores: impl IntoIterator<Item = (PathBuf, String)>,
     query: &str,
     project_cwd: Option<&str>,
     limit: usize,
@@ -240,16 +238,17 @@ pub fn search_memory_domains(
     }
 
     let mut all_docs = Vec::new();
-    for domain in scope.resolved_domains() {
-        let dir = resolve_domain_store_dir(stores_root, &domain)?;
-        if !dir.exists() {
+    let mut budget = SearchBudget {
+        entries: 32 * 1024,
+        bytes: 64 * 1024 * 1024,
+    };
+    for (dir, label) in stores {
+        if !dir.try_exists()? {
             continue;
         }
-        let Ok(canonical_root) = fs::canonicalize(&dir) else {
-            continue;
-        };
-        let label = domain.label();
-        let candidates = collect_searchable_files_for_store(&dir, &canonical_root, project_cwd);
+        let canonical_root = fs::canonicalize(&dir)?;
+        let candidates =
+            collect_searchable_files_for_store(&dir, &canonical_root, project_cwd, &mut budget)?;
         all_docs.extend(load_scanned_docs(
             &dir,
             &label,
@@ -403,7 +402,8 @@ fn collect_searchable_files_for_store(
     memory_dir: &Path,
     canonical_memory_root: &Path,
     project_cwd: Option<&str>,
-) -> Vec<PathBuf> {
+    budget: &mut SearchBudget,
+) -> anyhow::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     collect_store_files_recursive(
         memory_dir,
@@ -412,10 +412,11 @@ fn collect_searchable_files_for_store(
         project_cwd,
         &mut files,
         MAX_CANDIDATE_SCAN_FILES * 4,
-    );
+        budget,
+    )?;
     files.sort();
     files.reverse();
-    files
+    Ok(files)
 }
 
 fn collect_store_files_recursive(
@@ -425,14 +426,19 @@ fn collect_store_files_recursive(
     project_cwd: Option<&str>,
     out: &mut Vec<PathBuf>,
     limit: usize,
-) {
+    budget: &mut SearchBudget,
+) -> anyhow::Result<()> {
     if out.len() >= limit || !path_is_within_canonical_root(dir, canonical_memory_root) {
-        return;
+        return Ok(());
     }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut paths: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+    let mut paths = fs::read_dir(dir)?
+        .take(budget.entries + 1)
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    budget.entries = budget
+        .entries
+        .checked_sub(paths.len())
+        .context("Memory search directory entry limit exceeded")?;
     paths.sort();
     paths.reverse();
 
@@ -464,7 +470,8 @@ fn collect_store_files_recursive(
                 project_cwd,
                 out,
                 limit,
-            );
+                budget,
+            )?;
         } else if file_type.is_file() && path_is_safe_text_file(&path, canonical_memory_root) {
             if name.ends_with(".json") || name.ends_with(".lock") || name.starts_with('.') {
                 continue;
@@ -479,9 +486,14 @@ fn collect_store_files_recursive(
             {
                 continue;
             }
+            budget.bytes = budget
+                .bytes
+                .checked_sub(meta.len())
+                .context("Memory search document byte limit exceeded")?;
             out.push(path);
         }
     }
+    Ok(())
 }
 
 pub(super) fn is_non_stub_markdown(path: &Path, stub_header: &str) -> bool {
