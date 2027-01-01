@@ -16,6 +16,9 @@ use super::{
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
+// In-memory diagnostics only. Grant authority lives in State::grants.
+const AUDIT_RECORDS: usize = 1024;
+
 pub(super) fn audit(
     state: &mut State,
     action: &str,
@@ -23,7 +26,10 @@ pub(super) fn audit(
     actor: String,
     affected_processes: Vec<u64>,
 ) {
-    state.audit.push(AuditRecord {
+    if state.audit.len() == AUDIT_RECORDS {
+        state.audit.pop_front();
+    }
+    state.audit.push_back(AuditRecord {
         action: action.to_string(),
         grant_id: grant_id.to_string(),
         actor,
@@ -170,5 +176,30 @@ impl HostMountService {
         mounts.sort();
         mounts.dedup();
         mounts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_audit_retains_recent_records_in_order() {
+        let mut state = State::default();
+        for id in 0..AUDIT_RECORDS + 2 {
+            audit(
+                &mut state,
+                "approve",
+                &id.to_string(),
+                "test".into(),
+                vec![],
+            );
+        }
+        assert_eq!(state.audit.len(), AUDIT_RECORDS);
+        assert_eq!(state.audit.front().unwrap().grant_id, "2");
+        assert_eq!(
+            state.audit.back().unwrap().grant_id,
+            (AUDIT_RECORDS + 1).to_string()
+        );
     }
 }

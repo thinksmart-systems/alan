@@ -3,7 +3,7 @@ use super::{Node, State, is_terminal};
 use alan_ap::ErrorCode;
 
 impl State {
-    pub(super) async fn publish_request(
+    pub(super) fn publish_request(
         &mut self,
         id: &str,
         fields: [String; 3],
@@ -28,15 +28,13 @@ impl State {
         );
         self.bump(&Node::RequestsDir);
         self.request_events
-            .append(format!("created:{id}\n").as_bytes())
-            .await;
+            .append_sync(format!("created:{id}\n").as_bytes());
         self.events
-            .append(format!("request:{id}\n").as_bytes())
-            .await;
+            .append_sync(format!("request:{id}\n").as_bytes());
         Ok(())
     }
 
-    pub(super) async fn write_request_control(
+    pub(super) fn write_request_control(
         &mut self,
         id: &str,
         offset: u64,
@@ -45,22 +43,20 @@ impl State {
         if offset != 0 || data != b"cancel" {
             return Err(ErrorCode::BadRequest);
         }
-        self.cancel_request(id).await?;
+        self.cancel_request(id)?;
         Ok(data.len() as u32)
     }
 
-    pub(super) async fn cancel_request(&mut self, id: &str) -> Result<(), ErrorCode> {
+    pub(super) fn cancel_request(&mut self, id: &str) -> Result<(), ErrorCode> {
         let request = self.requests.get_mut(id).ok_or(ErrorCode::NotFound)?;
         if request.status == "pending" {
             request.status = "cancelled".to_string();
             self.bump(&Node::RequestField(id.to_string(), "status"));
             self.bump(&Node::RequestField(id.to_string(), "review"));
             self.request_events
-                .append(format!("{id}:status\n").as_bytes())
-                .await;
+                .append_sync(format!("{id}:status\n").as_bytes());
             self.events
-                .append(format!("request:{id}\n").as_bytes())
-                .await;
+                .append_sync(format!("request:{id}\n").as_bytes());
         } else if !is_terminal(&request.status) {
             return Err(ErrorCode::BadRequest);
         }
@@ -98,7 +94,7 @@ impl State {
         Ok(answer.into())
     }
 
-    pub(super) async fn commit_request(
+    pub(super) fn commit_request(
         &mut self,
         id: &str,
         field: &&'static str,
@@ -137,10 +133,9 @@ impl State {
             self.bump(&Node::RequestField(id.to_string(), "status"));
         }
         let record = format!("{id}:{field}\n");
-        self.request_events.append(record.as_bytes()).await;
+        self.request_events.append_sync(record.as_bytes());
         self.events
-            .append(format!("request:{id}\n").as_bytes())
-            .await;
+            .append_sync(format!("request:{id}\n").as_bytes());
 
         Ok(())
     }

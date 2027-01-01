@@ -2,34 +2,32 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
-use alan_ap::{ErrorCode, Fid, FileKind, FileServer, Offset, OpenMode, Qid, Stat};
+use alan_ap::{BoundedStream, ErrorCode, Fid, FileKind, FileServer, Offset, OpenMode, Qid, Stat};
 use async_trait::async_trait;
-use tokio::sync::watch;
 
 use super::HostMountService;
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_STATUS_COMMAND_BYTES: usize = 64;
 
-#[derive(Clone)]
-pub(super) struct HostMountEventStream {
-    inner: Arc<EventStreamInner>,
-}
+// These are transient notification feeds. Current requests and grants remain
+// independently readable when a reader misses more than one MiB of history.
+const EVENT_BYTES: usize = 1 << 20;
 
 pub(super) struct HostMountEventStreams {
-    all: HostMountEventStream,
-    by_process: Mutex<BTreeMap<u64, HostMountEventStream>>,
+    all: BoundedStream,
+    by_process: Mutex<BTreeMap<u64, BoundedStream>>,
 }
 
 impl HostMountEventStreams {
     pub(super) fn new() -> Self {
         Self {
-            all: HostMountEventStream::new(),
+            all: BoundedStream::new(EVENT_BYTES),
             by_process: Mutex::new(BTreeMap::new()),
         }
     }
 
-    pub(super) fn stream(&self, pid: Option<u64>) -> HostMountEventStream {
+    pub(super) fn stream(&self, pid: Option<u64>) -> BoundedStream {
         let Some(pid) = pid else {
             return self.all.clone();
         };
@@ -37,73 +35,30 @@ impl HostMountEventStreams {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entry(pid)
-            .or_insert_with(HostMountEventStream::new)
+            .or_insert_with(|| BoundedStream::new(EVENT_BYTES))
             .clone()
     }
 
+    pub(super) fn finish(&self, pid: u64) {
+        let removed = self
+            .by_process
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pid);
+        if let Some(stream) = removed {
+            stream.finish();
+        }
+    }
+
     pub(super) fn append_for(&self, pid: u64, bytes: &[u8]) {
-        self.all.append(bytes);
-        self.stream(Some(pid)).append(bytes);
+        self.all.append_sync(bytes);
+        self.stream(Some(pid)).append_sync(bytes);
     }
 
     pub(super) fn append_for_many(&self, pids: &[u64], bytes: &[u8]) {
-        self.all.append(bytes);
+        self.all.append_sync(bytes);
         for pid in pids.iter().copied().collect::<BTreeSet<_>>() {
-            self.stream(Some(pid)).append(bytes);
-        }
-    }
-}
-
-struct EventStreamInner {
-    bytes: Mutex<Vec<u8>>,
-    length: watch::Sender<u64>,
-}
-
-impl HostMountEventStream {
-    pub(super) fn new() -> Self {
-        let (length, _) = watch::channel(0);
-        Self {
-            inner: Arc::new(EventStreamInner {
-                bytes: Mutex::new(Vec::new()),
-                length,
-            }),
-        }
-    }
-
-    pub(super) fn append(&self, bytes: &[u8]) {
-        let length = {
-            let mut retained = self.inner.bytes.lock().unwrap_or_else(|e| e.into_inner());
-            retained.extend_from_slice(bytes);
-            retained.len() as u64
-        };
-        let _ = self.inner.length.send(length);
-    }
-
-    pub(super) fn len(&self) -> u64 {
-        self.inner
-            .bytes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len() as u64
-    }
-
-    pub(super) async fn read(&self, offset: Offset, count: u32) -> Vec<u8> {
-        if count == 0 {
-            return Vec::new();
-        }
-        let mut changes = self.inner.length.subscribe();
-        loop {
-            {
-                let retained = self.inner.bytes.lock().unwrap_or_else(|e| e.into_inner());
-                let start = offset as usize;
-                if start < retained.len() {
-                    let end = retained.len().min(start.saturating_add(count as usize));
-                    return retained[start..end].to_vec();
-                }
-            }
-            if changes.changed().await.is_err() {
-                return Vec::new();
-            }
+            self.stream(Some(pid)).append_sync(bytes);
         }
     }
 }
@@ -156,12 +111,16 @@ impl FidState {
 pub(super) struct HostMountFs {
     service: Arc<HostMountService>,
     requesting_pid: Option<u64>,
+    request_events: BoundedStream,
+    events: BoundedStream,
     fids: tokio::sync::Mutex<HashMap<Fid, FidState>>,
 }
 
 impl HostMountFs {
     pub(super) fn new(service: Arc<HostMountService>, requesting_pid: Option<u64>) -> Self {
         Self {
+            request_events: service.request_events.stream(requesting_pid),
+            events: service.events.stream(requesting_pid),
             service,
             requesting_pid,
             fids: tokio::sync::Mutex::new(HashMap::new()),
@@ -336,16 +295,8 @@ impl FileServer for HostMountFs {
             return Ok(slice(id.into_bytes(), offset, count));
         }
         match node {
-            Node::RequestsEvents => Ok(self
-                .service
-                .request_events(self.requesting_pid)
-                .read(offset, count)
-                .await),
-            Node::Events => Ok(self
-                .service
-                .events(self.requesting_pid)
-                .read(offset, count)
-                .await),
+            Node::RequestsEvents => self.request_events.read(offset, count).await,
+            Node::Events => self.events.read(offset, count).await,
             other => Ok(slice(self.computed_bytes(&other)?, offset, count)),
         }
     }
@@ -367,8 +318,8 @@ impl FileServer for HostMountFs {
     async fn stat(&self, fid: Fid) -> Result<Stat, ErrorCode> {
         let node = self.node_of(fid).await?;
         let length = match &node {
-            Node::RequestsEvents => self.service.request_events(self.requesting_pid).len(),
-            Node::Events => self.service.events(self.requesting_pid).len(),
+            Node::RequestsEvents => self.request_events.len_sync(),
+            Node::Events => self.events.len_sync(),
             _ => self.computed_bytes(&node)?.len() as u64,
         };
         Ok(Stat {
@@ -486,6 +437,36 @@ mod tests {
 
     async fn call(transport: &InProcessTransport, request: Request) -> Result<Response, ErrorCode> {
         transport.call(request).await
+    }
+
+    #[tokio::test]
+    async fn host_events_report_expired_offsets_and_end_process_tails() {
+        let service = HostMountService::unavailable();
+        let fs = service.file_server_for_process(7);
+        let fid = Fid::fresh();
+        fs.walk(Fid::ROOT, fid, &["events".into()]).await.unwrap();
+        fs.open(fid, OpenMode::Read).await.unwrap();
+        service.events.append_for(7, &vec![b'a'; EVENT_BYTES]);
+        service.events.append_for(7, b"end");
+        assert_eq!(fs.read(fid, 0, 3).await, Err(ErrorCode::OffsetExpired));
+        assert_eq!(fs.read(fid, EVENT_BYTES as u64, 3).await.unwrap(), b"end");
+        let end = fs.stat(fid).await.unwrap().length;
+        assert_eq!(end, EVENT_BYTES as u64 + 3);
+        let mut pending = std::pin::pin!(fs.read(fid, end, 1));
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("read returned before process exit"),
+            _ = std::future::ready(()) => {}
+        }
+        service.unregister_process(alan_kernel::Pid::new(7));
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), pending)
+            .await
+            .unwrap();
+        assert_eq!(result, Ok(Vec::new()));
+        assert!(service.events.by_process.lock().unwrap().is_empty());
+        assert!(service.request_events.by_process.lock().unwrap().is_empty());
+        assert_eq!(service.events.all.len_sync(), end);
+        fs.clunk(fid).await.unwrap();
     }
 
     #[tokio::test]

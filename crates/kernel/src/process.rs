@@ -269,6 +269,7 @@ pub struct Process {
     pub parent: Option<Pid>,
     pub credentials: Credentials,
     pub namespace: Namespace,
+    pub(crate) final_mounts: Option<Vec<(String, Access)>>,
     pub exec: ExecSpec,
     pub status: Status,
     pub exit_code: Option<i32>,
@@ -285,11 +286,20 @@ struct Pending {
     namespace_generation: u32,
 }
 
+/// Boot-local wait/exit evidence. Never contains a spawn context or a
+/// reference to a mounted server.
+pub(crate) struct Retired {
+    pub(crate) exit: ProcessExit,
+    pub(crate) parent: Option<Pid>,
+    pub(crate) isolation: Option<std::sync::Arc<[u8]>>,
+}
+
 /// The ephemeral process table.
 pub struct ProcessTable {
     next: u64,
     pending: BTreeMap<Pid, Pending>,
     processes: BTreeMap<Pid, Process>,
+    retired: BTreeMap<Pid, Retired>,
     /// qid generations: key `0` (no pid is ever `0` — `next` starts at 1) is the
     /// public listing generation (bumped when a process appears); key `pid.0` is a
     /// per-process generation (bumped when that process's state changes, e.g. on
@@ -313,6 +323,7 @@ impl ProcessTable {
             next: 1,
             pending: BTreeMap::new(),
             processes: BTreeMap::new(),
+            retired: BTreeMap::new(),
             versions: VersionTable::new(),
         }
     }
@@ -412,10 +423,13 @@ impl ProcessTable {
             "pending slot must not already exist in committed process table"
         );
         let parent_already_exited = exec.link_parent
-            && pending
-                .parent
-                .and_then(|parent_pid| self.processes.get(&parent_pid))
-                .is_some_and(|parent| parent.status == Status::Exited);
+            && pending.parent.is_some_and(|pid| {
+                self.retired.contains_key(&pid)
+                    || self
+                        .processes
+                        .get(&pid)
+                        .is_some_and(|parent| parent.status == Status::Exited)
+            });
         let (status, exit_code, exit_reason) = if parent_already_exited {
             (
                 Status::Exited,
@@ -438,6 +452,7 @@ impl ProcessTable {
                 parent: pending.parent,
                 credentials: pending.credentials,
                 namespace: pending.namespace,
+                final_mounts: None,
                 exec,
                 status,
                 exit_code,
@@ -447,6 +462,41 @@ impl ProcessTable {
         // A process became public: the /proc listing changed.
         self.versions.bump(LISTING_KEY);
         Some(slot)
+    }
+
+    pub(crate) fn release_mounts(&mut self, pid: Pid, live: Option<Vec<(String, Access)>>) {
+        if let Some(process) = self.processes.get_mut(&pid) {
+            process.final_mounts = Some(live.unwrap_or_else(|| process.namespace.describe()));
+            process.namespace = Namespace::new();
+        }
+    }
+
+    pub(crate) fn retire(&mut self, pid: Pid) {
+        let Some(process) = self.processes.get(&pid) else {
+            return;
+        };
+        let (Some(exit_code), Some(reason)) = (process.exit_code, process.exit_reason) else {
+            return;
+        };
+        self.retired.insert(
+            pid,
+            Retired {
+                exit: ProcessExit {
+                    pid,
+                    exit_code,
+                    reason,
+                },
+                parent: process.parent,
+                isolation: process.isolation.clone(),
+            },
+        );
+        self.processes.remove(&pid);
+        self.versions.bump(LISTING_KEY);
+        self.versions.bump(pid.0);
+    }
+
+    pub(crate) fn retired(&self, pid: Pid) -> Option<&Retired> {
+        self.retired.get(&pid)
     }
 
     pub(crate) fn record_isolation(&mut self, pid: Pid, evidence: std::sync::Arc<[u8]>) {
@@ -623,21 +673,28 @@ impl ProcessTable {
                     reason: ExitReason::Cancelled,
                 });
             }
+        } else if self.retired.contains_key(&root_pid) {
+            lineage_pids.insert(root_pid);
+            queue.push_back(root_pid);
         } else {
             return exited;
         }
 
+        // Traverse retired links, too: an unlinked descendant may still
+        // be running long after an intermediate parent was reaped.
+        let mut children_by_parent = BTreeMap::<Pid, Vec<Pid>>::new();
+        for (&pid, parent) in self
+            .processes
+            .iter()
+            .map(|(id, p)| (id, p.parent))
+            .chain(self.retired.iter().map(|(id, p)| (id, p.parent)))
+        {
+            if let Some(parent) = parent {
+                children_by_parent.entry(parent).or_default().push(pid);
+            }
+        }
         while let Some(parent_pid) = queue.pop_front() {
-            let children: Vec<Pid> = self
-                .processes
-                .iter()
-                .filter_map(|(&child_pid, child)| {
-                    (child.parent == Some(parent_pid) && !lineage_pids.contains(&child_pid))
-                        .then_some(child_pid)
-                })
-                .collect();
-
-            for child_pid in children {
+            for child_pid in children_by_parent.remove(&parent_pid).unwrap_or_default() {
                 lineage_pids.insert(child_pid);
                 queue.push_back(child_pid);
                 if let Some(child) = self.processes.get_mut(&child_pid)

@@ -298,14 +298,14 @@ fn applied_revoke_with_lost_response_converges_without_repeating_effects() {
     assert!(service.reconcile(7, authorized.clone()).is_err());
     let generation = service.generation();
     let audit_len = service.state.lock().unwrap().audit.len();
-    let events_len = service.events(Some(7)).len();
+    let events_len = service.events.stream(Some(7)).len_sync();
 
     service.revoke("lost-revoke", "retry").unwrap();
     assert!(!service.grant_record("lost-revoke").unwrap().active);
     assert!(service.reconcile(7, authorized).is_err());
     assert_eq!(service.generation(), generation);
     assert_eq!(service.state.lock().unwrap().audit.len(), audit_len);
-    assert_eq!(service.events(Some(7)).len(), events_len);
+    assert_eq!(service.events.stream(Some(7)).len_sync(), events_len);
     assert!(service.revoke("unknown-grant", "user").is_err());
 }
 

@@ -398,30 +398,28 @@ impl AgentFs {
         let state = self.state.lock().await;
         state
             .events
-            .append(format!("child:{child_pid}\n").as_bytes())
-            .await;
+            .append_sync(format!("child:{child_pid}\n").as_bytes());
     }
 
     pub(crate) async fn append_output_event(&self, count: u32) {
         let state = self.state.lock().await;
         let record = format!("output:{count}\n");
-        state.io_events.append(record.as_bytes()).await;
-        state.events.append(record.as_bytes()).await;
+        state.io_events.append_sync(record.as_bytes());
+        state.events.append_sync(record.as_bytes());
     }
 
     pub(crate) async fn append_input_event(&self, count: u32) {
         let state = self.state.lock().await;
         let record = format!("input:{count}\n");
-        state.io_events.append(record.as_bytes()).await;
-        state.events.append(record.as_bytes()).await;
+        state.io_events.append_sync(record.as_bytes());
+        state.events.append_sync(record.as_bytes());
     }
 
     pub(crate) async fn append_status_event(&self, status: &str) {
         let state = self.state.lock().await;
         state
             .events
-            .append(format!("status:{status}\n").as_bytes())
-            .await;
+            .append_sync(format!("status:{status}\n").as_bytes());
     }
 }
 
@@ -484,7 +482,7 @@ impl FileServer for AgentFs {
                 // The legacy field-by-field clone publishes on open. The engine
                 // reserves an ID but publishes its complete document on clunk.
                 if matches!(node, Node::RequestsClone) {
-                    state.publish_request(&id, Default::default()).await?;
+                    state.publish_request(&id, Default::default())?;
                 }
                 Some(id)
             }
@@ -500,12 +498,10 @@ impl FileServer for AgentFs {
                 );
                 state
                     .action_events
-                    .append(format!("created:{id}\n").as_bytes())
-                    .await;
+                    .append_sync(format!("created:{id}\n").as_bytes());
                 state
                     .events
-                    .append(format!("action:{id}\n").as_bytes())
-                    .await;
+                    .append_sync(format!("action:{id}\n").as_bytes());
                 // The actions/ directory listing gained an entry.
                 state.bump(&Node::ActionsDir);
                 Some(id)
@@ -644,11 +640,11 @@ impl FileServer for AgentFs {
                 if matches!(node, Node::Tape) {
                     state.append_tape_block(data)?;
                 }
-                stream.append(data).await;
+                stream.append_sync(data);
                 if is_output {
-                    state.io_events.append(record.as_bytes()).await;
+                    state.io_events.append_sync(record.as_bytes());
                 }
-                state.events.append(record.as_bytes()).await;
+                state.events.append_sync(record.as_bytes());
                 Ok(data.len() as u32)
             }
             // machine/ctl is the agent-runtime control surface: a text command
@@ -666,10 +662,10 @@ impl FileServer for AgentFs {
                     return Err(ErrorCode::BadRequest);
                 }
                 let cmd = String::from_utf8(data.to_vec()).map_err(|_| ErrorCode::BadRequest)?;
-                state.events.append(format!("ctl:{cmd}\n").as_bytes()).await;
+                state.events.append_sync(format!("ctl:{cmd}\n").as_bytes());
                 Ok(data.len() as u32)
             }
-            Node::RequestField(id, "ctl") => state.write_request_control(&id, offset, data).await,
+            Node::RequestField(id, "ctl") => state.write_request_control(&id, offset, data),
             // io/input and request/action data fields are framed documents: buffer
             // at offset and commit the whole unit on clunk, so a turn never starts
             // on a truncated message (commit-on-clunk).
@@ -724,7 +720,7 @@ impl FileServer for AgentFs {
             | Node::IoEvents
             | Node::UiEvents
             | Node::RequestsEvents
-            | Node::ActionsEvents => state.stream_for(&node).ok_or(ErrorCode::Io)?.len().await,
+            | Node::ActionsEvents => state.stream_for(&node).ok_or(ErrorCode::Io)?.len_sync(),
             Node::Tape => state.materialized_tape()?.len() as u64,
             other => state
                 .computed_bytes(other)
@@ -785,16 +781,16 @@ impl FileServer for AgentFs {
             let input = state.input.clone();
             let mut framed = format!("{}\n", bytes.len()).into_bytes();
             framed.extend_from_slice(&bytes);
-            input.append(&framed).await;
+            input.append_sync(&framed);
             let record = format!("input:{}\n", bytes.len());
-            state.io_events.append(record.as_bytes()).await;
-            state.events.append(record.as_bytes()).await;
+            state.io_events.append_sync(record.as_bytes());
+            state.events.append_sync(record.as_bytes());
         } else if matches!(f.node, Node::MachineRequest) {
             let id = f.clone_id.ok_or(ErrorCode::BadRequest)?;
             let fields = serde_json::from_slice(&bytes).map_err(|_| ErrorCode::BadRequest)?;
-            state.publish_request(&id, fields).await?;
+            state.publish_request(&id, fields)?;
         } else if let Node::RequestField(id, field) = &f.node {
-            state.commit_request(id, field, bytes).await?;
+            state.commit_request(id, field, bytes)?;
         } else if let Node::ActionField(id, field) = &f.node {
             let value = String::from_utf8(bytes).map_err(|_| ErrorCode::BadRequest)?;
             let output_root = if *field == "output" {
@@ -824,11 +820,10 @@ impl FileServer for AgentFs {
             }
             state.bump(&Node::ActionField(id.clone(), field));
             let record = format!("{id}:{field}\n");
-            state.action_events.append(record.as_bytes()).await;
+            state.action_events.append_sync(record.as_bytes());
             state
                 .events
-                .append(format!("action:{id}\n").as_bytes())
-                .await;
+                .append_sync(format!("action:{id}\n").as_bytes());
         } else if matches!(
             f.node,
             Node::UiModels
@@ -891,7 +886,7 @@ impl FileServer for AgentFs {
                 _ => unreachable!("matched above"),
             };
             state.bump(&node);
-            state.events.append(record.as_bytes()).await;
+            state.events.append_sync(record.as_bytes());
         }
         Ok(())
     }

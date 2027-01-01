@@ -161,7 +161,7 @@ impl State {
         })
     }
 
-    pub(crate) async fn insert_forked_branch(
+    pub(crate) fn insert_forked_branch(
         &mut self,
         args: InsertForkedBranch,
     ) -> Result<(), ErrorCode> {
@@ -199,10 +199,9 @@ impl State {
             diff_summary: diff.as_deref(),
             checks_summary: checks.as_deref(),
         })
-        .await
     }
 
-    pub(crate) async fn score_branch(
+    pub(crate) fn score_branch(
         &mut self,
         id: String,
         score: f64,
@@ -243,10 +242,9 @@ impl State {
             diff_summary: diff_summary.as_deref(),
             checks_summary: checks_summary.as_deref(),
         })
-        .await
     }
 
-    pub(crate) async fn update_workspace(
+    pub(crate) fn update_workspace(
         &mut self,
         id: String,
         workspace_ref: Option<String>,
@@ -289,10 +287,9 @@ impl State {
             diff_summary: diff.as_deref(),
             checks_summary: checks.as_deref(),
         })
-        .await
     }
 
-    pub(crate) async fn select_branch(&mut self, id: String) -> Result<(), ErrorCode> {
+    pub(crate) fn select_branch(&mut self, id: String) -> Result<(), ErrorCode> {
         validate_branch_id(&id)?;
         if !self.branches.contains_key(&id) {
             return Err(ErrorCode::NotFound);
@@ -318,10 +315,9 @@ impl State {
             workspace_ref: workspace_ref.as_deref(),
             backing_kind,
         })
-        .await
     }
 
-    pub(crate) async fn discard_branch(&mut self, id: String) -> Result<(), ErrorCode> {
+    pub(crate) fn discard_branch(&mut self, id: String) -> Result<(), ErrorCode> {
         validate_branch_id(&id)?;
         let branch = self.branches.remove(&id).ok_or(ErrorCode::NotFound)?;
         if self.selected.as_deref() == Some(&id) {
@@ -337,13 +333,12 @@ impl State {
             workspace_ref: branch.workspace_ref.as_deref(),
             backing_kind: branch.backing_kind,
         })
-        .await
     }
 
-    pub(crate) async fn append_event(&self, event: EventRecord<'_>) -> Result<(), ErrorCode> {
+    pub(crate) fn append_event(&self, event: EventRecord<'_>) -> Result<(), ErrorCode> {
         let mut bytes = serde_json::to_vec(&event).map_err(|_| ErrorCode::BadRequest)?;
         bytes.push(b'\n');
-        self.events.append(&bytes).await;
+        self.events.append_sync(&bytes);
         Ok(())
     }
 }

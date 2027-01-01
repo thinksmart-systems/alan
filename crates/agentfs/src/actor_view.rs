@@ -298,7 +298,7 @@ impl FileServer for AgentRootView {
                     let mut state = agent.state.lock().await;
                     state.external_progress = Some(note.trim().to_owned());
                     state.bump(&crate::Node::UiActivity);
-                    state.events.append(b"ui:activity\n").await;
+                    state.events.append_sync(b"ui:activity\n");
                     return Ok(data.len() as u32);
                 }
                 if !delegation::allowed_command(cmd) {

@@ -34,7 +34,7 @@ pub use server::{
     ProcessIoEventSink, ProcessIoEventSource, ProcessOutputEventSink, ProcessOutputEventSource,
     WireTransportClient, export_file_server, export_file_server_until, write_chunks,
 };
-pub use stream::Stream;
+pub use stream::{BoundedStream, Stream};
 pub use types::{ErrorCode, Fid, FileKind, Offset, OpenMode, Qid, Stat};
 pub use version::VersionTable;
 pub use wire::{

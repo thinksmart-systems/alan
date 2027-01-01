@@ -32,18 +32,16 @@
 //! namespace resolution in-process rather than hard OS isolation.
 
 mod file_server;
+mod observation;
 
-use std::collections::HashMap;
+use observation::{Observations, Receipt, delivered};
+
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::task::JoinHandle;
 
-use alan_ap::{
-    ErrorCode, Fid, InProcessTransport, OpenMode, ProcessEvent, ProcessEventSink,
-    ProcessEventSource, ProcessInputEventSink, ProcessInputEventSource, ProcessIoEventKind,
-    ProcessIoEventSink, ProcessIoEventSource, ProcessOutputEventSink, ProcessOutputEventSource,
-    Stream,
-};
+use alan_ap::{ErrorCode, Fid, InProcessTransport, OpenMode, ProcessEvent, Stream};
 use async_trait::async_trait;
 use tokio::sync::Mutex;
 
@@ -140,13 +138,15 @@ impl ProcFid {
     }
 }
 
-/// Upper bound on a buffered exec-spec document, so a huge/sparse write offset
-/// cannot make `/proc` allocate unbounded memory.
 const CHILD_PID_PLACEHOLDER: &str = "<child-pid>";
+/// Retain full IO for recent exits and open fids. Older results remain
+/// addressable by PID for wait, exit, status, parent and isolation evidence.
+const RECENT_EXITS: usize = 128;
 static NEXT_PROCFS_VIEW_ID: AtomicU64 = AtomicU64::new(1);
 
 struct State {
     table: ProcessTable,
+    recent_exits: VecDeque<Pid>,
     fids: HashMap<ProcFidKey, ProcFid>,
     live_namespaces: HashMap<Pid, LiveNamespace>,
     /// Generic IO streams per committed process. The kernel owns the files; user
@@ -155,16 +155,27 @@ struct State {
     outputs: HashMap<Pid, Stream>,
     io_events: HashMap<Pid, Stream>,
     wait_streams: HashMap<Pid, Stream>,
-    /// Per-PID serializer ensuring `io/{input,output}`, `io/events`, and bridged
-    /// process events commit in identical order without blocking unrelated PIDs
-    /// or stream readers.
-    io_locks: HashMap<Pid, Arc<Mutex<()>>>,
-    event_history: HashMap<Pid, Vec<ProcessEvent>>,
-    event_observers: HashMap<Pid, Vec<Arc<OrderedProcessEventObserver>>>,
-    io_observers: HashMap<Pid, Vec<Arc<OrderedProcessIoEventObserver>>>,
-    input_observers: HashMap<Pid, Vec<Arc<dyn ProcessInputEventSink>>>,
-    output_observers: HashMap<Pid, Vec<Arc<dyn ProcessOutputEventSink>>>,
+    observations: HashMap<Pid, Observations>,
     runner_tasks: HashMap<Pid, JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct Exits {
+    records: Vec<ProcessExit>,
+    tasks: Vec<JoinHandle<()>>,
+    receipts: Vec<Receipt>,
+}
+
+impl Exits {
+    async fn finish(self) -> Vec<ProcessExit> {
+        for task in self.tasks {
+            task.abort();
+        }
+        for receipt in self.receipts {
+            delivered(receipt).await;
+        }
+        self.records
+    }
 }
 
 impl State {
@@ -174,83 +185,97 @@ impl State {
         exit_code: i32,
         reason: ExitReason,
         abort_origin_task: bool,
-    ) -> (Vec<ProcessExit>, Vec<JoinHandle<()>>) {
-        let exits = self.table.exit_with_reason(pid, exit_code, reason);
-        let mut tasks_to_abort = Vec::new();
-        if exits.is_empty() {
-            if abort_origin_task && let Some(task) = self.runner_tasks.remove(&pid) {
-                tasks_to_abort.push(task);
-            }
-            return (exits, tasks_to_abort);
-        }
-        for exit in &exits {
+    ) -> Exits {
+        let records = self.table.exit_with_reason(pid, exit_code, reason);
+        self.collect_exits(records, (!abort_origin_task).then_some(pid))
+    }
+
+    fn collect_exits(&mut self, records: Vec<ProcessExit>, origin: Option<Pid>) -> Exits {
+        let mut exits = Exits {
+            records,
+            ..Default::default()
+        };
+        for exit in &exits.records {
             if let Some(task) = self.runner_tasks.remove(&exit.pid)
-                && (abort_origin_task || exit.pid != pid)
+                && Some(exit.pid) != origin
             {
-                tasks_to_abort.push(task);
+                exits.tasks.push(task);
             }
-            if let Some(wait_stream) = self.wait_streams.get(&exit.pid) {
-                let record = ProcessWaitRecord::from_exit(*exit).to_json_line();
-                wait_stream.append_sync(&record);
-            }
+            exits.receipts.push(self.seal_process(*exit));
         }
-        (exits, tasks_to_abort)
+        exits
     }
 
-    fn apply_lineage_cancel_locked(
+    fn seal_process(&mut self, exit: ProcessExit) -> Receipt {
+        let pid = exit.pid;
+        if let Some(wait) = self.wait_streams.get(&pid) {
+            wait.append_sync(&ProcessWaitRecord::from_exit(exit).to_json_line());
+            wait.finish();
+        }
+        for feeds in [&self.inputs, &self.outputs, &self.io_events] {
+            if let Some(stream) = feeds.get(&pid) {
+                stream.finish();
+            }
+        }
+        let live = self.live_namespaces.remove(&pid).map(|ns| ns.describe());
+        self.table.release_mounts(pid, live);
+        let receipt = self.observations.entry(pid).or_default().finish();
+        self.recent_exits.push_back(pid);
+        if self.recent_exits.len() > RECENT_EXITS
+            && let Some(oldest) = self.recent_exits.pop_front()
+        {
+            self.retire_if_unused(oldest);
+        }
+        receipt
+    }
+
+    fn retire_if_unused(&mut self, pid: Pid) {
+        if self
+            .table
+            .get(pid)
+            .is_none_or(|p| p.status != Status::Exited)
+            || self.recent_exits.contains(&pid)
+            || self.fids.values().any(|f| f.node.pid() == Some(pid))
+        {
+            return;
+        }
+        self.table.retire(pid);
+        self.inputs.remove(&pid);
+        self.outputs.remove(&pid);
+        self.io_events.remove(&pid);
+        self.wait_streams.remove(&pid);
+        self.observations.remove(&pid);
+    }
+
+    // The Process state lock is the linearization point for IO, subscription
+    // replay and termination. Never wait for an observer while holding it.
+    fn commit_io(
         &mut self,
-        root_pid: Pid,
-    ) -> (Vec<ProcessExit>, Vec<JoinHandle<()>>) {
-        let exits = self.table.cancel_lineage(root_pid);
-        let mut tasks_to_abort = Vec::new();
-        for exit in &exits {
-            if let Some(task) = self.runner_tasks.remove(&exit.pid) {
-                tasks_to_abort.push(task);
-            }
-            if let Some(wait_stream) = self.wait_streams.get(&exit.pid) {
-                let record = ProcessWaitRecord::from_exit(*exit).to_json_line();
-                wait_stream.append_sync(&record);
-            }
+        pid: Pid,
+        event: ProcessEvent,
+        bytes: &[u8],
+        runner: bool,
+    ) -> Result<Receipt, ErrorCode> {
+        if self
+            .table
+            .get(pid)
+            .is_none_or(|p| p.status == Status::Exited)
+        {
+            return Err(ErrorCode::NotFound);
         }
-        (exits, tasks_to_abort)
-    }
-}
-
-struct OrderedProcessEventObserver {
-    sink: Arc<dyn ProcessEventSink>,
-    replay: Mutex<()>,
-}
-
-impl OrderedProcessEventObserver {
-    fn new(sink: Arc<dyn ProcessEventSink>) -> Self {
-        Self {
-            sink,
-            replay: Mutex::new(()),
+        let log = self.observations.get_mut(&pid).ok_or(ErrorCode::NotFound)?;
+        if !runner {
+            log.check_capacity()?;
         }
-    }
-
-    async fn deliver(&self, pid: &str, event: ProcessEvent) {
-        let _replay = self.replay.lock().await;
-        self.sink.process_event(pid, event).await;
-    }
-}
-
-struct OrderedProcessIoEventObserver {
-    sink: Arc<dyn ProcessIoEventSink>,
-    replay: Mutex<()>,
-}
-
-impl OrderedProcessIoEventObserver {
-    fn new(sink: Arc<dyn ProcessIoEventSink>) -> Self {
-        Self {
-            sink,
-            replay: Mutex::new(()),
-        }
-    }
-
-    async fn deliver(&self, pid: &str, kind: ProcessIoEventKind, count: u32) {
-        let _replay = self.replay.lock().await;
-        self.sink.io_appended(pid, kind, count).await;
+        let (stream, kind, count) = match event {
+            ProcessEvent::Input { count } => (self.inputs.get(&pid), "input", count),
+            ProcessEvent::Output { count } => (self.outputs.get(&pid), "output", count),
+            ProcessEvent::Status { .. } => return Err(ErrorCode::BadRequest),
+        };
+        let events = self.io_events.get(&pid).ok_or(ErrorCode::NotFound)?;
+        stream.ok_or(ErrorCode::NotFound)?.append_sync(bytes);
+        append_io_event_sync(events, kind, count);
+        Ok(log.publish(event))
     }
 }
 
@@ -265,23 +290,42 @@ struct SpawnContext {
 enum NamespaceSource {
     Snapshot(Namespace),
     Live(LiveNamespace),
+    // A rebound spawner inherits the two mount rights, never an Arc to
+    // its ancestor's /proc server (which itself held an older snapshot).
+    Rebound {
+        base: Namespace,
+        access: [Option<Access>; 2],
+    },
 }
 
+const PROC_MOUNTS: [&str; 2] = ["/proc", "/proc/clone"];
+
 impl NamespaceSource {
-    fn snapshot(&self) -> Namespace {
-        self.snapshot_with_generation().0
+    fn describe(&self) -> Vec<(String, Access)> {
+        let mut mounts = self.snapshot_with_generation().0.describe();
+        if let Self::Rebound { access, .. } = self {
+            for (path, rights) in PROC_MOUNTS.into_iter().zip(*access) {
+                if let Some(rights) = rights {
+                    mounts.push((path.to_owned(), rights));
+                }
+            }
+        }
+        mounts
     }
 
     fn snapshot_with_generation(&self) -> (Namespace, u32) {
         match self {
-            Self::Snapshot(namespace) => (namespace.clone(), 0),
+            Self::Snapshot(namespace)
+            | Self::Rebound {
+                base: namespace, ..
+            } => (namespace.clone(), 0),
             Self::Live(namespace) => namespace.snapshot_with_generation(),
         }
     }
 
     fn generation(&self) -> u32 {
         match self {
-            Self::Snapshot(_) => 0,
+            Self::Snapshot(_) | Self::Rebound { .. } => 0,
             Self::Live(namespace) => namespace.generation(),
         }
     }
@@ -326,18 +370,14 @@ impl ProcFs {
         Self {
             state: Arc::new(Mutex::new(State {
                 table: ProcessTable::new(),
+                recent_exits: VecDeque::new(),
                 fids: HashMap::new(),
                 live_namespaces: HashMap::new(),
                 inputs: HashMap::new(),
                 outputs: HashMap::new(),
                 io_events: HashMap::new(),
                 wait_streams: HashMap::new(),
-                io_locks: HashMap::new(),
-                event_history: HashMap::new(),
-                event_observers: HashMap::new(),
-                io_observers: HashMap::new(),
-                input_observers: HashMap::new(),
-                output_observers: HashMap::new(),
+                observations: HashMap::new(),
                 runner_tasks: HashMap::new(),
             })),
             view_id: next_view_id(),
@@ -421,7 +461,11 @@ impl ProcFs {
     /// approved mounts after the process has started.
     pub async fn bind_live_namespace(&self, pid: Pid, namespace: LiveNamespace) {
         let mut state = self.state.lock().await;
-        if state.table.get(pid).is_some() {
+        if state
+            .table
+            .get(pid)
+            .is_some_and(|p| p.status == Status::Running)
+        {
             namespace.mark_authority_bound();
             state.live_namespaces.insert(pid, namespace);
             state.table.bump_generation(pid);
@@ -451,12 +495,12 @@ impl ProcFs {
     /// `link_parent`, aborting their runner tasks and publishing terminal exit
     /// records on `/proc/<pid>/wait`.
     pub async fn terminate_lineage(&self, root_pid: Pid) -> Vec<ProcessExit> {
-        let (exits, tasks_to_abort) = {
+        let exits = {
             let mut state = self.state.lock().await;
-            state.apply_lineage_cancel_locked(root_pid)
+            let records = state.table.cancel_lineage(root_pid);
+            state.collect_exits(records, None)
         };
-        self.finish_exits(exits.clone(), tasks_to_abort).await;
-        exits
+        exits.finish().await
     }
 
     async fn finalize_exit(
@@ -466,26 +510,12 @@ impl ProcFs {
         reason: ExitReason,
         abort_origin_task: bool,
     ) {
-        let (exits, tasks_to_abort) = {
-            let mut state = self.state.lock().await;
-            state.apply_exit_locked(pid, exit_code, reason, abort_origin_task)
-        };
-        self.finish_exits(exits, tasks_to_abort).await;
-    }
-
-    async fn finish_exits(&self, exits: Vec<ProcessExit>, tasks_to_abort: Vec<JoinHandle<()>>) {
-        for task in tasks_to_abort {
-            task.abort();
-        }
-        for exit in exits {
-            self.publish_process_event(
-                exit.pid,
-                ProcessEvent::Status {
-                    status: "exited".to_string(),
-                },
-            )
-            .await;
-        }
+        let exits =
+            self.state
+                .lock()
+                .await
+                .apply_exit_locked(pid, exit_code, reason, abort_origin_task);
+        exits.finish().await;
     }
 
     /// Observe Process lifecycle and retained IO files without opening a live-edge reader.
@@ -540,6 +570,9 @@ impl ProcFs {
     /// evidence of exit. Only an observed `Status::Exited` proves completion.
     pub fn try_observe_process_lifecycle(&self, pid: Pid) -> Option<(Status, Option<i32>)> {
         let state = self.state.try_lock().ok()?;
+        if let Some(result) = state.table.retired(pid) {
+            return Some((Status::Exited, Some(result.exit.exit_code)));
+        }
         let process = state.table.get(pid)?;
         Some((process.status, process.exit_code))
     }
@@ -549,282 +582,49 @@ impl ProcFs {
             .spawn_context
             .namespace
             .child_with_path_substitution(CHILD_PID_PLACEHOLDER, &pid.as_u64().to_string());
-        self.rebind_proc_spawners(&mut child_namespace, pid);
+        if let NamespaceSource::Rebound { access, .. } = &self.spawn_context.namespace {
+            self.mount_proc_views(&mut child_namespace, pid, *access);
+        } else {
+            self.rebind_proc_spawners(&mut child_namespace, pid);
+        }
         (child_namespace, generation)
     }
 
     fn rebind_proc_spawners(&self, namespace: &mut Namespace, pid: Pid) {
-        if let Some(proc_access) = mount_access_at(namespace, "/proc") {
-            let child_proc = self.for_spawner(
-                Some(pid),
-                namespace.clone(),
-                self.spawn_context.credentials.clone(),
-            );
-            namespace.unmount("/proc");
-            namespace.mount(
-                "/proc",
-                InProcessTransport::new(Arc::new(child_proc)),
-                proc_access,
-            );
+        let access = PROC_MOUNTS.map(|path| mount_access_at(namespace, path));
+        for path in PROC_MOUNTS {
+            namespace.unmount(path);
         }
-        if let Some(clone_access) = mount_access_at(namespace, "/proc/clone") {
-            let child_clone = self.clone_file_for_spawner(
-                Some(pid),
-                namespace.clone(),
-                self.spawn_context.credentials.clone(),
-            );
-            namespace.unmount("/proc/clone");
-            namespace.mount(
-                "/proc/clone",
-                InProcessTransport::new(Arc::new(child_clone)),
-                clone_access,
-            );
+        self.mount_proc_views(namespace, pid, access);
+    }
+
+    fn mount_proc_views(&self, namespace: &mut Namespace, pid: Pid, access: [Option<Access>; 2]) {
+        if access == [None, None] {
+            return;
         }
-    }
-
-    async fn pid_io_lock(&self, pid: Pid) -> Arc<Mutex<()>> {
-        let mut state = self.state.lock().await;
-        state
-            .io_locks
-            .entry(pid)
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
-    }
-
-    async fn commit_io_input(
-        &self,
-        pid: Pid,
-        io_lock: Arc<Mutex<()>>,
-        stream: Stream,
-        events: Stream,
-        framed: &[u8],
-        count: u32,
-    ) {
-        let _commit_guard = io_lock.lock().await;
-        stream.append_sync(framed);
-        append_io_event_sync(&events, "input", count);
-        self.publish_process_event_serialized(pid, ProcessEvent::Input { count })
-            .await;
-    }
-
-    async fn commit_io_output(
-        &self,
-        pid: Pid,
-        io_lock: Arc<Mutex<()>>,
-        stream: Stream,
-        events: Stream,
-        data: &[u8],
-        count: u32,
-    ) {
-        let _commit_guard = io_lock.lock().await;
-        stream.append_sync(data);
-        append_io_event_sync(&events, "output", count);
-        self.publish_process_event_serialized(pid, ProcessEvent::Output { count })
-            .await;
-    }
-
-    async fn publish_process_event(&self, pid: Pid, event: ProcessEvent) {
-        let io_lock = self.pid_io_lock(pid).await;
-        let _commit_guard = io_lock.lock().await;
-        self.publish_process_event_serialized(pid, event).await;
-    }
-
-    async fn publish_process_event_serialized(&self, pid: Pid, event: ProcessEvent) {
-        let (event_observers, io_observers, input_observers, output_observers) = {
-            let mut state = self.state.lock().await;
-            state
-                .event_history
-                .entry(pid)
-                .or_default()
-                .push(event.clone());
-            (
-                state.event_observers.get(&pid).cloned().unwrap_or_default(),
-                state.io_observers.get(&pid).cloned().unwrap_or_default(),
-                state.input_observers.get(&pid).cloned().unwrap_or_default(),
-                state
-                    .output_observers
-                    .get(&pid)
-                    .cloned()
-                    .unwrap_or_default(),
-            )
+        let source = NamespaceSource::Rebound {
+            base: namespace.clone(),
+            access,
         };
-        let pid = pid.as_u64().to_string();
-        match &event {
-            ProcessEvent::Input { count } => {
-                for observer in input_observers {
-                    observer.input_appended(&pid, *count).await;
-                }
-                for observer in io_observers {
-                    observer
-                        .deliver(&pid, ProcessIoEventKind::Input, *count)
-                        .await;
-                }
-            }
-            ProcessEvent::Output { count } => {
-                for observer in output_observers {
-                    observer.output_appended(&pid, *count).await;
-                }
-                for observer in io_observers {
-                    observer
-                        .deliver(&pid, ProcessIoEventKind::Output, *count)
-                        .await;
-                }
-            }
-            ProcessEvent::Status { .. } => {}
+        for (path, rights) in PROC_MOUNTS.into_iter().zip(access) {
+            let Some(rights) = rights else { continue };
+            let view = Self {
+                view_id: next_view_id(),
+                state: self.state.clone(),
+                root_node: if path == "/proc" {
+                    Node::Root
+                } else {
+                    Node::Clone
+                },
+                spawn_context: SpawnContext {
+                    parent: Some(pid),
+                    namespace: source.clone(),
+                    credentials: self.spawn_context.credentials.clone(),
+                },
+                runner: self.runner.clone(),
+            };
+            namespace.mount(path, InProcessTransport::new(Arc::new(view)), rights);
         }
-        for observer in event_observers {
-            observer.deliver(&pid, event.clone()).await;
-        }
-    }
-}
-
-#[async_trait]
-impl ProcessOutputEventSource for ProcFs {
-    async fn subscribe_process_output(
-        &self,
-        pid: &str,
-        sink: Arc<dyn ProcessOutputEventSink>,
-    ) -> Result<(), ErrorCode> {
-        let pid = parse_pid(pid).ok_or(ErrorCode::BadRequest)?;
-        let (pid_text, replay) = {
-            let mut state = self.state.lock().await;
-            if state.table.get(pid).is_none() {
-                return Err(ErrorCode::NotFound);
-            }
-            let replay = state
-                .event_history
-                .get(&pid)
-                .into_iter()
-                .flatten()
-                .filter_map(|event| match event {
-                    ProcessEvent::Input { .. } | ProcessEvent::Status { .. } => None,
-                    ProcessEvent::Output { count } => Some(*count),
-                })
-                .collect::<Vec<_>>();
-            state
-                .output_observers
-                .entry(pid)
-                .or_default()
-                .push(sink.clone());
-            (pid.as_u64().to_string(), replay)
-        };
-        for count in replay {
-            sink.output_appended(&pid_text, count).await;
-        }
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl ProcessInputEventSource for ProcFs {
-    async fn subscribe_process_input(
-        &self,
-        pid: &str,
-        sink: Arc<dyn ProcessInputEventSink>,
-    ) -> Result<(), ErrorCode> {
-        let pid = parse_pid(pid).ok_or(ErrorCode::BadRequest)?;
-        let (pid_text, replay) = {
-            let mut state = self.state.lock().await;
-            if state.table.get(pid).is_none() {
-                return Err(ErrorCode::NotFound);
-            }
-            let replay = state
-                .event_history
-                .get(&pid)
-                .into_iter()
-                .flatten()
-                .filter_map(|event| match event {
-                    ProcessEvent::Input { count } => Some(*count),
-                    ProcessEvent::Output { .. } | ProcessEvent::Status { .. } => None,
-                })
-                .collect::<Vec<_>>();
-            state
-                .input_observers
-                .entry(pid)
-                .or_default()
-                .push(sink.clone());
-            (pid.as_u64().to_string(), replay)
-        };
-        for count in replay {
-            sink.input_appended(&pid_text, count).await;
-        }
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl ProcessIoEventSource for ProcFs {
-    async fn subscribe_process_io(
-        &self,
-        pid: &str,
-        sink: Arc<dyn ProcessIoEventSink>,
-    ) -> Result<(), ErrorCode> {
-        let pid = parse_pid(pid).ok_or(ErrorCode::BadRequest)?;
-        let observer = Arc::new(OrderedProcessIoEventObserver::new(sink));
-        let observer_for_state = observer.clone();
-        let replay_sink = observer.sink.clone();
-        let replay_guard = observer.replay.lock().await;
-        let (pid_text, replay) = {
-            let mut state = self.state.lock().await;
-            if state.table.get(pid).is_none() {
-                return Err(ErrorCode::NotFound);
-            }
-            let replay = state
-                .event_history
-                .get(&pid)
-                .into_iter()
-                .flatten()
-                .filter_map(|event| match event {
-                    ProcessEvent::Input { count } => Some((ProcessIoEventKind::Input, *count)),
-                    ProcessEvent::Output { count } => Some((ProcessIoEventKind::Output, *count)),
-                    ProcessEvent::Status { .. } => None,
-                })
-                .collect::<Vec<_>>();
-            state
-                .io_observers
-                .entry(pid)
-                .or_default()
-                .push(observer_for_state);
-            (pid.as_u64().to_string(), replay)
-        };
-        for (kind, count) in replay {
-            replay_sink.io_appended(&pid_text, kind, count).await;
-        }
-        drop(replay_guard);
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl ProcessEventSource for ProcFs {
-    async fn subscribe_process_events(
-        &self,
-        pid: &str,
-        sink: Arc<dyn ProcessEventSink>,
-    ) -> Result<(), ErrorCode> {
-        let pid = parse_pid(pid).ok_or(ErrorCode::BadRequest)?;
-        let observer = Arc::new(OrderedProcessEventObserver::new(sink));
-        let observer_for_state = observer.clone();
-        let replay_sink = observer.sink.clone();
-        let replay_guard = observer.replay.lock().await;
-        let (pid_text, replay) = {
-            let mut state = self.state.lock().await;
-            if state.table.get(pid).is_none() {
-                return Err(ErrorCode::NotFound);
-            }
-            let replay = state.event_history.get(&pid).cloned().unwrap_or_default();
-            state
-                .event_observers
-                .entry(pid)
-                .or_default()
-                .push(observer_for_state);
-            (pid.as_u64().to_string(), replay)
-        };
-        for event in replay {
-            replay_sink.process_event(&pid_text, event).await;
-        }
-        drop(replay_guard);
-        Ok(())
     }
 }
 

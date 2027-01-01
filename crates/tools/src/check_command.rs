@@ -193,6 +193,7 @@ fn protocol_reason(code: ErrorCode) -> &'static str {
         ErrorCode::RateLimited => "rate limited",
         ErrorCode::BadRequest => "invalid request",
         ErrorCode::Unsupported => "unsupported operation",
+        ErrorCode::OffsetExpired => "stream offset expired",
         ErrorCode::Io => "I/O error",
     }
 }

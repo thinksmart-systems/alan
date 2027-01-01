@@ -26,7 +26,7 @@ impl AgentFs {
         if state.evaluation != bytes {
             state.evaluation = bytes;
             state.bump(&Node::Evaluation);
-            state.events.append(b"evaluation\n").await;
+            state.events.append_sync(b"evaluation\n");
         }
         Ok(())
     }
@@ -74,12 +74,10 @@ impl AgentFs {
         state.bump(&Node::RequestsDir);
         state
             .request_events
-            .append(format!("created:{id}\n").as_bytes())
-            .await;
+            .append_sync(format!("created:{id}\n").as_bytes());
         state
             .events
-            .append(format!("request:{id}\n").as_bytes())
-            .await;
+            .append_sync(format!("request:{id}\n").as_bytes());
         Ok(())
     }
 
@@ -97,7 +95,7 @@ impl AgentFs {
         if state.work != bytes {
             state.work = bytes;
             state.bump(&Node::Work);
-            state.events.append(b"work\n").await;
+            state.events.append_sync(b"work\n");
         }
         Ok(())
     }
@@ -137,7 +135,7 @@ impl AgentFs {
         if state.identity != bytes {
             state.identity = bytes;
             state.bump(&Node::Identity);
-            state.events.append(b"identity\n").await;
+            state.events.append_sync(b"identity\n");
         }
         Ok(())
     }

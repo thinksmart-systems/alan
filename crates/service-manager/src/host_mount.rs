@@ -4,7 +4,7 @@ use std::sync::{
 };
 use std::{
     any::Any,
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
 };
 
@@ -275,7 +275,7 @@ struct State {
     grants: BTreeMap<String, Grant>,
     processes: BTreeMap<Pid, ProcessEntry>,
     package_scripts: BTreeMap<Pid, Vec<PackageScriptProjection>>,
-    audit: Vec<AuditRecord>,
+    audit: VecDeque<AuditRecord>,
     next_id: u64,
 }
 
@@ -353,6 +353,8 @@ impl HostMountService {
 
     pub fn unregister_process(&self, pid: Pid) {
         self.revoke_lifecycle_bound_on_exit(pid);
+        self.request_events.finish(pid.as_u64());
+        self.events.finish(pid.as_u64());
     }
 
     pub fn pending_request(&self, request_id: &str) -> Option<HostMountRequest> {
@@ -938,14 +940,6 @@ impl HostMountService {
                     p.pid == pid && (required == HostMountAccess::ReadOnly || p.access == required)
                 })
         })
-    }
-
-    fn request_events(&self, pid: Option<u64>) -> file_server::HostMountEventStream {
-        self.request_events.stream(pid)
-    }
-
-    fn events(&self, pid: Option<u64>) -> file_server::HostMountEventStream {
-        self.events.stream(pid)
     }
 
     fn bump_generation(&self) {

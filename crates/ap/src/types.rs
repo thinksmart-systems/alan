@@ -176,6 +176,9 @@ pub enum ErrorCode {
     /// The server does not support this operation on this file.
     #[error("unsupported")]
     Unsupported,
+    /// The reader's absolute offset predates the retained stream history.
+    #[error("stream offset expired")]
+    OffsetExpired,
     /// An underlying I/O or backend failure.
     #[error("io error")]
     Io,
