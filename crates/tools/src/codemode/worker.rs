@@ -310,10 +310,15 @@ fn run_pure(script: WorkerScript, cancelled: Arc<AtomicBool>) -> ScriptOutcome {
     }
     let deadline = Instant::now() + Duration::from_millis(script.limits.cpu_ms);
     let result = Pure::compile(ScriptInput::PureFunction, &script.code, None).and_then(|code| {
-        code.run(&script.input, script.limits.memory_bytes, move || {
-            (cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline)
-                .then(|| "Stopped".to_owned())
-        })
+        code.run(
+            &script.input,
+            script.limits.memory_bytes,
+            script.limits.stack_bytes,
+            move || {
+                (cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline)
+                    .then(|| "Stopped".to_owned())
+            },
+        )
     });
     match result {
         Ok(value) => {

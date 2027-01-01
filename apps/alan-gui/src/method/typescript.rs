@@ -87,6 +87,7 @@ declare const alan: {
 declare const console: AlanConsole;
 "#;
 
+mod guard;
 pub mod native;
 
 fn diagnostic(source: &str, code: &'static str, offset: usize) -> ScriptError {

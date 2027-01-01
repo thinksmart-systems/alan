@@ -81,7 +81,7 @@ pub fn worker() {
                 }
             }
         };
-        let Ok(result) = code.run(&input, 8 << 20, || None) else {
+        let Ok(result) = code.run(&input, 8 << 20, 256 << 10, || None) else {
             break;
         };
         if reply(&json!({"result":result})).is_none() {
