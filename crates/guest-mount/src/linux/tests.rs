@@ -159,7 +159,8 @@ fn mounted_projection_pages_parallel_reads_revoke_and_teardown() {
     assert!(fs::create_dir(root.join("denied")).is_err());
     std::thread::scope(|scope| {
         for name in &names[..8] {
-            scope.spawn(|| assert_eq!(fs::read(root.join(name)).unwrap(), b"payload"));
+            let path = root.join(name);
+            scope.spawn(move || assert_eq!(fs::read(path).unwrap(), b"payload"));
         }
     });
     let mut reader = fs::File::open(file).unwrap();
@@ -170,4 +171,51 @@ fn mounted_projection_pages_parallel_reads_revoke_and_teardown() {
     drop(reader);
     session.umount_and_join().unwrap();
     assert!(fs::read_dir(&root).unwrap().next().is_none());
+}
+
+#[test]
+fn paged_wire_listing_does_not_pin_names_or_block_other_file_reads() {
+    let (view, revoked) = fixture();
+    let root = INodeNo::ROOT;
+    let dir = view.open_handle(root, OpenFlags(0), FileKind::Dir).unwrap();
+    let (path, held) = view.child(root, &format!("{:064}", 17)).unwrap();
+    view.nodes().unwrap().lookup(held.ino, path).unwrap();
+    let file = view
+        .open_handle(held.ino, OpenFlags(0), FileKind::File)
+        .unwrap();
+    view.nodes().unwrap().forget(held.ino, 1);
+    let fid = view.nodes().unwrap().fid(held.ino, file).unwrap();
+    let mut offset = 0;
+    let mut total = 0;
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..32 {
+                assert_eq!(view.call(view.wire.read(fid, 0, 7)).unwrap(), b"payload");
+            }
+        });
+        loop {
+            let mut count = 0;
+            view.list(root, dir, offset, |_, next, name| {
+                if count == 67 {
+                    return true;
+                }
+                assert_eq!(name, format!("{total:064}"));
+                offset = next;
+                count += 1;
+                total += 1;
+                false
+            })
+            .unwrap();
+            if count == 0 {
+                break;
+            }
+        }
+    });
+    assert_eq!(total, 1300);
+    assert!(offset > u64::from(CHUNK));
+    revoked.store(true, Ordering::Release);
+    assert_eq!(view.list(root, dir, 0, |_, _, _| false), Err(Errno::EACCES));
+    view.release_handle(root, dir).unwrap();
+    view.release_handle(held.ino, file).unwrap();
+    assert_eq!(view.nodes().unwrap().path(held.ino), Err(Errno::ESTALE));
 }
