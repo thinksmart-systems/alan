@@ -1,0 +1,43 @@
+name: Verified Guest inputs
+on:
+  workflow_call:
+    inputs:
+      target_sha:
+        type: string
+        required: true
+      arm64:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    strategy:
+      matrix:
+        arch: ${{ fromJSON(inputs.arm64 && '["x86_64","aarch64"]' || '["x86_64"]') }}
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.target_sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
+        with:
+          targets: ${{ matrix.arch }}-unknown-linux-musl
+      - name: Prepare pinned Rust and static boot files
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y busybox-static
+          rustc --edition=2024 --test crates/os-host/build.rs -o "$RUNNER_TEMP/check-guest-elf"
+          "$RUNNER_TEMP/check-guest-elf"
+          scripts/build-guest-inputs.sh "$RUNNER_TEMP/guest"
+          scripts/verify-guest-inputs.sh "$RUNNER_TEMP/guest" "$(uname -m)-unknown-linux-gnu"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: guest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/guest
+          if-no-files-found: error
+          compression-level: 0

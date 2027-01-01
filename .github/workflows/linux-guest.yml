@@ -3,6 +3,10 @@ name: Linux Guest
 on:
   pull_request:
     paths:
+      - .github/workflows/_guest-inputs.yml
+      - scripts/*guest-inputs.sh
+      - scripts/package-linux-guest-rust.sh
+      - rust-toolchain.toml
       - .github/workflows/linux-guest.yml
       - scripts/harness/workstation_cli.mjs
       - scripts/qualify-linux-native.sh
@@ -15,12 +19,19 @@ on:
       - crates/os-host/src/cow_workspaces/**
       - crates/os-host/src/workstation_vm/**
       - crates/os-host/tests/cow_branch_arena_e2e.rs
+      - crates/os-host/tests/cow_branch_arena_e2e/**
       - crates/tools/src/lib.rs
 permissions:
   contents: read
 
 jobs:
+  guest-inputs:
+    uses: ./.github/workflows/_guest-inputs.yml
+    with:
+      target_sha: ${{ github.sha }}
+
   guest:
+    needs: guest-inputs
     name: Workstream on rootless OCI and Linux KVM
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -39,6 +50,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.101.0
         with:
           targets: x86_64-unknown-linux-musl
+      - uses: actions/download-artifact@v8
+        with:
+          name: guest-x86_64
+          path: ${{ runner.temp }}/guest
+      - name: Require the matching Guest boot inputs
+        run: |
+          scripts/verify-guest-inputs.sh "$RUNNER_TEMP/guest" "x86_64-unknown-linux-gnu" >> "$GITHUB_ENV"
+          echo "ALAN_TEST_GUEST_RUST=$RUNNER_TEMP/guest/alan-rust.tgz" >> "$GITHUB_ENV"
       - name: Require KVM and an unprivileged user namespace
         run: |
           test -c /dev/kvm
@@ -69,12 +88,8 @@ jobs:
           sudo ldconfig
       - name: Exercise an isolated child and reviewed promotion on a CoW volume
         run: |
-          cargo build --locked -p alan-guest-mount --target x86_64-unknown-linux-musl
-          export ALAN_GUEST_MOUNT="$PWD/target/x86_64-unknown-linux-musl/debug/alan-guest-mount"
-          ALAN_GUEST_BUSYBOX="$(command -v busybox)"
-          export ALAN_GUEST_BUSYBOX
           cargo test --locked -p alan-os-host --test cow_branch_arena_e2e --no-run
-          truncate -s 1G "$RUNNER_TEMP/cow.img"
+          truncate -s 4G "$RUNNER_TEMP/cow.img"
           mkfs.btrfs "$RUNNER_TEMP/cow.img"
           mkdir "$RUNNER_TEMP/cow"
           sudo mount -o loop "$RUNNER_TEMP/cow.img" "$RUNNER_TEMP/cow"
@@ -101,9 +116,6 @@ jobs:
           TMPDIR="$RUNNER_TEMP/cow" ALAN_HOST_ONLY=private cargo test --locked -p alan-os-host --test cow_branch_arena_e2e linux_kvm -- --ignored --nocapture
       - name: Exercise workstation_vm Linux KVM, framed exec, and CoW disk tests
         run: |
-          export ALAN_GUEST_MOUNT="$PWD/target/x86_64-unknown-linux-musl/debug/alan-guest-mount"
-          ALAN_GUEST_BUSYBOX="$(command -v busybox)"
-          export ALAN_GUEST_BUSYBOX
           sudo mount -o loop "$RUNNER_TEMP/cow.img" "$RUNNER_TEMP/cow"
           trap 'sudo umount "$RUNNER_TEMP/cow"' EXIT
           sudo chown "$(id -u)" "$RUNNER_TEMP/cow"

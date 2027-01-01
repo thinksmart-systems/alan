@@ -1,6 +1,6 @@
 //! Platform qualification with a real Apple VM and the Host's native CoW clone.
 //! Run explicitly with an installed kernel and a locally cached arm64 Rust image.
-use super::guest::{dependency_dir, stage_dependencies};
+use super::guest::stage_dependencies;
 use super::*;
 use crate::SystemStorePaths;
 use alan_agent_engine::{
@@ -23,7 +23,7 @@ fn guest_packages_exclude_other_projects_credentials_and_links() -> anyhow::Resu
     for dir in [&project, &other, &out] {
         fs::create_dir(dir)?;
     }
-    let root = dependency_dir(&store, &project, "microvm")?;
+    let root = store.guest_dependencies(&project, "microvm")?;
     fs::create_dir_all(&root)?;
     let secret = tmp.path().join("secret");
     fs::write(&secret, "host-only")?;
@@ -79,7 +79,7 @@ async fn apple_guest_runs_alan_ap_tests_offline_in_a_private_clone() -> anyhow::
     fs::write(source.join(".env"), "must not be copied")?;
     fs::write(source.join("omitted.rs"), "outside the grant")?;
     let store = SystemStorePaths::from_root(&tmp.path().join("System Store"))?;
-    let deps = dependency_dir(&store, &source.canonicalize()?, "microvm")?;
+    let deps = store.guest_dependencies(&source.canonicalize()?, "microvm")?;
     fs::create_dir_all(&deps)?;
     for name in ["test.crate", "test.tgz", "test.whl"] {
         fs::write(deps.join(name), "reviewed")?;

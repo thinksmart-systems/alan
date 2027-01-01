@@ -26,30 +26,29 @@ const IMAGE: &str = "docker.io/library/rust@sha256:3c38f3f82c2f3d73da3b38e18d279
 #[cfg(target_os = "macos")]
 const APPLE_CLI: &str = r#"-R=anchor apple generic and identifier "com.apple.container.cli" and certificate leaf[subject.OU] = "UPBK2H6LZM""#;
 
-// The native operator provisions a flat set of reviewed distribution archives.
-// Never use a developer's live Cargo, npm or pip directories as a guest mount.
-pub(super) fn dependency_dir(
-    store: &crate::SystemStorePaths,
-    project: &Path,
-    tier: &str,
-) -> Result<PathBuf> {
-    let meta = project.symlink_metadata()?;
-    ensure!(meta.is_dir(), "missing project");
-    let key = format!(
-        "{}-{}-{}",
-        meta.dev(),
-        meta.ino(),
-        hash::sha256_hex(project.as_os_str().as_encoded_bytes())
-    );
-    #[cfg(target_os = "linux")]
-    let digest = hash::sha256_hex(super::linux_guest::BUSYBOX);
-    #[cfg(target_os = "macos")]
-    let digest = IMAGE.split_once("sha256:").context("unpinned guest")?.1;
-    Ok(store
-        .service("guest-deps")?
-        .join(tier)
-        .join(digest)
-        .join(key))
+impl crate::SystemStorePaths {
+    /// Host provisioning location for a canonical project and Guest tier.
+    /// Only reviewed archives belong here. Never link to a developer's cache.
+    pub fn guest_dependencies(&self, project: &Path, tier: &str) -> Result<PathBuf> {
+        ensure!(matches!(tier, "microvm" | "oci"), "invalid Guest tier");
+        let meta = project.symlink_metadata()?;
+        ensure!(meta.is_dir(), "missing project");
+        let key = format!(
+            "{}-{}-{}",
+            meta.dev(),
+            meta.ino(),
+            hash::sha256_hex(project.as_os_str().as_encoded_bytes())
+        );
+        #[cfg(target_os = "linux")]
+        let digest = hash::sha256_hex(super::linux_guest::BUSYBOX);
+        #[cfg(target_os = "macos")]
+        let digest = IMAGE.split_once("sha256:").context("unpinned guest")?.1;
+        Ok(self
+            .service("guest-deps")?
+            .join(tier)
+            .join(digest)
+            .join(key))
+    }
 }
 
 pub(super) fn stage_dependencies(
@@ -58,7 +57,7 @@ pub(super) fn stage_dependencies(
     output: &Path,
     tier: &str,
 ) -> Result<()> {
-    let root = dependency_dir(store, project, tier)?;
+    let root = store.guest_dependencies(project, tier)?;
     if !root.try_exists()? {
         return Ok(());
     }
@@ -90,8 +89,18 @@ pub(super) fn stage_dependencies(
             .open(path)?;
         let meta = source.metadata()?;
         ensure!(meta.is_file() && meta.nlink() == 1, "linked dependency");
-        let mut copy = fs::File::create_new(output.join(entry.file_name()))?;
+        let target = output.join(entry.file_name());
+        let mut copy = fs::File::create_new(&target)?;
         std::io::copy(&mut source, &mut copy)?;
+        #[cfg(target_os = "linux")]
+        if entry.file_name() == "alan-rust.tgz" {
+            // Validate exactly the isolated copy Linux will unpack. A request
+            // cannot supply or override the Host build's expected digest.
+            let expected = option_env!("ALAN_GUEST_RUST_SHA256")
+                .context("this Host was built without a verified Guest Rust toolchain")?;
+            let (digest, _) = hash::sha256_file(&target)?;
+            ensure!(digest == expected, "Guest Rust toolchain digest mismatch");
+        }
     }
     Ok(())
 }

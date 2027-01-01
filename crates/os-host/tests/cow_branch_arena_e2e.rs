@@ -7,6 +7,10 @@
     )
 )]
 
+#[cfg(target_os = "linux")]
+#[path = "cow_branch_arena_e2e/guest.rs"]
+mod guest;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -584,6 +588,13 @@ async fn check_promotion(guest: Option<&str>) {
     let temp = tempfile::tempdir().unwrap();
     let host_repo = temp.path().join("project");
     init_temp_git_repo(&host_repo);
+    if guest.is_some() && cfg!(target_os = "linux") {
+        fs::write(
+            host_repo.join("Cargo.toml"),
+            "[package]\nname='guest-probe'\nversion='0.0.0'\nedition='2024'\n",
+        )
+        .unwrap();
+    }
     let canonical_repo = fs::canonicalize(&host_repo).unwrap();
 
     let system_store = SystemStorePaths::from_root(&temp.path().join("System Store")).unwrap();
@@ -664,59 +675,7 @@ async fn check_promotion(guest: Option<&str>) {
     let expected = original.replace("    1", "    77");
     let proposal = if let Some(isolation) = guest {
         #[cfg(target_os = "linux")]
-        {
-            if isolation == "oci" {
-                let mut restricted = ctx.clone();
-                restricted.isolation = Some(alan_agent_protocol::ExecutionIsolation::Microvm);
-                let denied = alan_tools::BashTool
-                    .execute(
-                        json!({"command":"exit 0","isolation":"oci","inputs":[]}),
-                        &restricted,
-                    )
-                    .await
-                    .unwrap_err();
-                assert!(denied.to_string().contains("accessible KVM"), "{denied}");
-            }
-            let check = alan_tools::BashTool
-                .execute(
-                    json!({
-                        "command":r#"set -e
-                    test -z "$ALAN_HOST_ONLY"
-                    test ! -e .git
-                    test ! -e /run/alan/ap.sock
-                    test "$(wc -l < /proc/net/route)" -eq 1
-                    if test -d /sys/class/net; then
-                        grep -q virtiofs /proc/mounts
-                    else
-                        grep -q '^Seccomp:[[:space:]]*2$' /proc/self/status
-                        for ns in user mnt pid net; do readlink /proc/self/ns/$ns; done
-                    fi
-                    for cache in "$CARGO_HOME" "$npm_config_store_dir" "$PIP_CACHE_DIR"; do
-                      touch "$cache/poison"
-                    done
-                    uname -r
-                    exit 33"#,
-                        "isolation":isolation, "inputs":["src/lib.rs"]
-                    }),
-                    &ctx,
-                )
-                .await
-                .unwrap();
-            assert_eq!(check["exit_code"], 33, "{check}");
-            let mut report = check["stdout"].as_str().unwrap().lines();
-            if isolation == "oci" {
-                for ns in ["user", "mnt", "pid", "net"] {
-                    let host = fs::read_link(format!("/proc/self/ns/{ns}")).unwrap();
-                    let child = report.next().unwrap();
-                    assert!(child.starts_with(ns));
-                    assert_ne!(child, host.to_str().unwrap());
-                }
-            }
-            let release = report.next().unwrap();
-            let host = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
-            assert_eq!(release == host.trim(), isolation == "oci");
-            eprintln!("{isolation} guest kernel {release}");
-        }
+        guest::qualify(isolation, &ctx, &system_store, &canonical_repo).await;
         let result = alan_tools::BashTool
             .execute(
                 json!({

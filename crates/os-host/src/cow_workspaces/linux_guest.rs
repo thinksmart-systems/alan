@@ -18,6 +18,7 @@ pub(super) const BUSYBOX: &[u8] = &[];
 
 const START: &str = concat!(
     "grep -q '^NoNewPrivs:[[:space:]]*1$' /proc/self/status || exit 1\n",
+    "if test -f /deps/alan-rust.tgz; then export PATH=/opt/rust/bin:/usr/bin:/bin HOME=/tmp; fi\n",
     include_str!("guest-start.sh"),
     "exec /bin/sh /task\n"
 );
