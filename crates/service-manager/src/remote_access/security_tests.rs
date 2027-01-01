@@ -1,5 +1,5 @@
 //! Regression tests for `PeerRole::OwnerMobile` `/agent` Yield write gating,
-//! `clunk_all()` EOF/revocation safety, `clunk()` inner-fid cleanup on error,
+//! `discard_all()` EOF/revocation safety, `clunk()` inner-fid cleanup on error,
 //! `new/clone` double-open guard, per-peer pending bootstrap cap, and terminal pruning.
 
 use std::sync::Arc;
@@ -303,7 +303,7 @@ async fn human_only_yield_writes_require_owner_mobile_role() {
 }
 
 #[tokio::test]
-async fn serve_attached_namespace_clunks_all_without_committing_on_eof_or_revoke() {
+async fn serve_attached_namespace_discards_all_without_committing_on_eof_or_revoke() {
     let (_, _, agent_fs, _, service) = setup_agent_fixture(RemoteAccessConfig::default()).await;
     agent_fs
         .restore_pending_request(
@@ -381,7 +381,7 @@ async fn serve_attached_namespace_clunks_all_without_committing_on_eof_or_revoke
     drop(imported);
     let _ = server_task.await;
 
-    // Verify zero uncommitted writes were committed AND the exclusive lease was released by clunk_all().
+    // Verify zero uncommitted writes were committed AND the exclusive lease was released by discard_all().
     let probe_att = service
         .attach_lease(&mob, &receipt.lease_id)
         .await
@@ -393,7 +393,7 @@ async fn serve_attached_namespace_clunks_all_without_committing_on_eof_or_revoke
             .await
             .expect("read io/input")
             .is_empty(),
-        "abrupt EOF clunk_all must never commit uncommitted io/input buffer"
+        "abrupt EOF discard_all must never commit uncommitted io/input buffer"
     );
     assert_eq!(
         String::from_utf8(
@@ -405,10 +405,10 @@ async fn serve_attached_namespace_clunks_all_without_committing_on_eof_or_revoke
         .expect("utf8")
         .trim(),
         "pending",
-        "abrupt EOF clunk_all must never commit uncommitted Yield response"
+        "abrupt EOF discard_all must never commit uncommitted Yield response"
     );
 
-    // Acquiring WriteExclusive on io/input must succeed immediately because clunk_all released the old lease.
+    // Acquiring WriteExclusive on io/input must succeed immediately because discard_all released the old lease.
     let probe_fid = Fid::new(20);
     probe_att
         .namespace
@@ -423,10 +423,10 @@ async fn serve_attached_namespace_clunks_all_without_committing_on_eof_or_revoke
         .namespace
         .open(probe_fid, OpenMode::WriteExclusive)
         .await
-        .expect("WriteExclusive lease must be released by clunk_all on EOF");
+        .expect("WriteExclusive lease must be released by discard_all on EOF");
     probe_att.namespace.clunk(probe_fid).await.expect("clunk");
 
-    // Now verify revocation drops active stream, runs clunk_all without committing buffered writes.
+    // Now verify revocation drops active stream, runs discard_all without committing buffered writes.
     let (client_io2, server_io2) = duplex(16 * 1024);
     let (sr2, sw2) = tokio::io::split(server_io2);
     let svc_bg2 = Arc::clone(&service);
@@ -469,7 +469,7 @@ async fn serve_attached_namespace_clunks_all_without_committing_on_eof_or_revoke
     agent_fs
         .open(verify_fid, OpenMode::WriteExclusive)
         .await
-        .expect("WriteExclusive lease must be released by clunk_all on revocation");
+        .expect("WriteExclusive lease must be released by discard_all on revocation");
     agent_fs.clunk(verify_fid).await.expect("clunk");
     let raw_in = Shell::new(InProcessTransport::new(agent_fs))
         .cat("/io/input")
@@ -479,7 +479,7 @@ async fn serve_attached_namespace_clunks_all_without_committing_on_eof_or_revoke
 }
 
 #[tokio::test]
-async fn lease_agent_clunk_always_clunks_inner_fid_on_validation_error() {
+async fn lease_agent_clunk_discards_inner_fid_on_validation_error() {
     let (_, agent_root, _, _, service) = setup_agent_fixture(RemoteAccessConfig::default()).await;
     let (_revoked_tx, revoked_rx) = tokio::sync::watch::channel(false);
     let server = super::file_server::RemoteBootstrapFileServer::for_lease_agent(
@@ -514,6 +514,11 @@ async fn lease_agent_clunk_always_clunks_inner_fid_on_validation_error() {
         Err(ErrorCode::BadRequest)
     );
     server.clunk(fid).await.expect("release failed input");
+    server.walk(Fid::ROOT, fid, &path).await.unwrap();
+    server.open(fid, OpenMode::Write).await.unwrap();
+    server.write(fid, 0, b"valid").await.unwrap();
+    server.discard(fid).await.unwrap();
+    assert_eq!(server.clunk(fid).await, Err(ErrorCode::NotFound));
     server
         .walk(Fid::ROOT, fid, &path)
         .await
@@ -527,11 +532,11 @@ async fn lease_agent_clunk_always_clunks_inner_fid_on_validation_error() {
         .expect("buffer invalid utf8");
     assert_eq!(server.clunk(fid).await.unwrap_err(), ErrorCode::BadRequest);
 
-    // Reusing the exact same Fid ID MUST succeed because inner.clunk(fid) ran despite the error.
+    // Reusing the exact same Fid ID MUST succeed because inner.discard(fid) ran despite the error.
     server
         .walk(Fid::ROOT, fid, &path)
         .await
-        .expect("inner fid must have been clunked and freed even after validation error");
+        .expect("inner fid must have been discarded and freed even after validation error");
     server.clunk(fid).await.expect("clean clunk");
 }
 
@@ -697,5 +702,35 @@ async fn bootstrap_double_open_per_peer_cap_and_terminal_pruning() {
                 .count(),
             0
         );
+    }
+}
+
+#[tokio::test]
+async fn discarded_or_revoked_proc_write_drops_the_inner_document() {
+    let (procfs, _, _, pid, service) = setup_agent_fixture(RemoteAccessConfig::default()).await;
+    let (revoked, rx) = tokio::sync::watch::channel(false);
+    let inner = Arc::new(procfs);
+    let server = super::file_server::RemoteBootstrapFileServer::for_lease_proc(
+        service,
+        inner.clone(),
+        pid,
+        rx,
+    );
+    let path = [pid.as_u64().to_string(), "io".into(), "input".into()];
+    let fid = Fid::fresh();
+    for revoke in [false, true] {
+        server.walk(Fid::ROOT, fid, &path).await.unwrap();
+        server.open(fid, OpenMode::Write).await.unwrap();
+        server.write(fid, 0, b"valid").await.unwrap();
+        if revoke {
+            revoked.send(true).unwrap();
+            assert_eq!(server.clunk(fid).await, Err(ErrorCode::NoAccess));
+        } else {
+            server.discard(fid).await.unwrap();
+        }
+        assert_eq!(inner.clunk(fid).await, Err(ErrorCode::NotFound));
+        inner.walk(Fid::ROOT, fid, &path).await.unwrap();
+        assert_eq!(inner.stat(fid).await.unwrap().length, 0);
+        inner.clunk(fid).await.unwrap();
     }
 }

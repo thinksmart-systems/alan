@@ -909,7 +909,7 @@ async fn bootstrap_request_distinguishes_failed_untouched_and_empty_documents() 
     let id = clone_bootstrap(&transport).await;
     let shell = Shell::new(transport);
     let fid = Fid::fresh();
-    for failed in [true, false] {
+    for mode in ["failed", "discarded", "untouched"] {
         fs.walk(
             Fid::ROOT,
             fid,
@@ -918,7 +918,10 @@ async fn bootstrap_request_distinguishes_failed_untouched_and_empty_documents() 
         .await
         .unwrap();
         fs.open(fid, OpenMode::Write).await.unwrap();
-        if failed {
+        if mode == "discarded" {
+            fs.write(fid, 0, b"{}").await.unwrap();
+            fs.discard(fid).await.unwrap();
+        } else if mode == "failed" {
             fs.write(fid, 0, b"{}").await.unwrap();
             assert_eq!(
                 fs.write(fid, u64::MAX, b"!").await,

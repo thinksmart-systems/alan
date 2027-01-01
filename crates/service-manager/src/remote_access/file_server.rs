@@ -55,6 +55,21 @@ struct FidState {
     tracked_surface: Option<TrackedSurface>,
 }
 
+impl FidState {
+    fn forwarded(forwarded_path: Vec<String>) -> Self {
+        Self {
+            node: Node::Root,
+            mode: None,
+            opening: false,
+            clone_name: None,
+            handoff_bytes: None,
+            document: Default::default(),
+            forwarded_path,
+            tracked_surface: None,
+        }
+    }
+}
+
 enum RootMode {
     Bootstrap {
         peer: Option<RemotePeerProvenance>,
@@ -482,37 +497,19 @@ impl FileServer for RemoteBootstrapFileServer {
             RootMode::LeaseAgent { inner, .. } => {
                 let qid = inner.walk(fid, newfid, names).await?;
                 let path = normalize_walk_path(self.forwarded_path_of(fid).await, names);
-                self.fids.lock().await.insert(
-                    newfid,
-                    FidState {
-                        node: Node::Root,
-                        mode: None,
-                        opening: false,
-                        clone_name: None,
-                        handoff_bytes: None,
-                        document: Default::default(),
-                        forwarded_path: path,
-                        tracked_surface: None,
-                    },
-                );
+                self.fids
+                    .lock()
+                    .await
+                    .insert(newfid, FidState::forwarded(path));
                 return Ok(qid);
             }
             RootMode::LeaseProc { inner, .. } => {
                 let qid = inner.walk(fid, newfid, names).await?;
                 let path = normalize_walk_path(self.forwarded_path_of(fid).await, names);
-                self.fids.lock().await.insert(
-                    newfid,
-                    FidState {
-                        node: Node::Root,
-                        mode: None,
-                        opening: false,
-                        clone_name: None,
-                        handoff_bytes: None,
-                        document: Default::default(),
-                        forwarded_path: path,
-                        tracked_surface: None,
-                    },
-                );
+                self.fids
+                    .lock()
+                    .await
+                    .insert(newfid, FidState::forwarded(path));
                 return Ok(qid);
             }
             RootMode::Bootstrap { .. } | RootMode::LeaseContext { .. } => {}
@@ -567,10 +564,9 @@ impl FileServer for RemoteBootstrapFileServer {
                 let qid = inner.open(fid, mode).await?;
                 if mode.is_write() {
                     let mut fids = self.fids.lock().await;
-                    if let Some(state) = fids.get_mut(&fid)
-                        && let Some(surface) = tracked_surface(&state.forwarded_path)
-                    {
-                        state.tracked_surface = Some(surface);
+                    if let Some(state) = fids.get_mut(&fid) {
+                        state.mode = Some(mode);
+                        state.tracked_surface = tracked_surface(&state.forwarded_path);
                     }
                 }
                 return Ok(qid);
@@ -582,7 +578,11 @@ impl FileServer for RemoteBootstrapFileServer {
                     let path = self.forwarded_path_of(fid).await;
                     check_proc_write_allowed(inner.as_ref(), *entry_pid, &path).await?;
                 }
-                return inner.open(fid, mode).await;
+                let qid = inner.open(fid, mode).await?;
+                if let Some(state) = self.fids.lock().await.get_mut(&fid) {
+                    state.mode = Some(mode);
+                }
+                return Ok(qid);
             }
             RootMode::Bootstrap { .. } | RootMode::LeaseContext { .. } => {}
         }
@@ -727,7 +727,14 @@ impl FileServer for RemoteBootstrapFileServer {
                 inner, entry_pid, ..
             } => {
                 let path = self.forwarded_path_of(fid).await;
-                check_proc_write_allowed(inner.as_ref(), *entry_pid, &path).await?;
+                if let Err(error) =
+                    check_proc_write_allowed(inner.as_ref(), *entry_pid, &path).await
+                {
+                    if let Some(state) = self.fids.lock().await.get_mut(&fid) {
+                        state.document.fail();
+                    }
+                    return Err(error);
+                }
                 return inner.write(fid, offset, data).await;
             }
             RootMode::Bootstrap { .. } | RootMode::LeaseContext { .. } => {}
@@ -771,19 +778,10 @@ impl FileServer for RemoteBootstrapFileServer {
                 let qid = inner.create(fid, newfid, name, kind).await?;
                 let mut path = self.forwarded_path_of(fid).await;
                 path.push(name.to_string());
-                self.fids.lock().await.insert(
-                    newfid,
-                    FidState {
-                        node: Node::Root,
-                        mode: None,
-                        opening: false,
-                        clone_name: None,
-                        handoff_bytes: None,
-                        document: Default::default(),
-                        forwarded_path: path,
-                        tracked_surface: None,
-                    },
-                );
+                self.fids
+                    .lock()
+                    .await
+                    .insert(newfid, FidState::forwarded(path));
                 Ok(qid)
             }
             RootMode::LeaseProc {
@@ -793,19 +791,10 @@ impl FileServer for RemoteBootstrapFileServer {
                 path.push(name.to_string());
                 check_proc_write_allowed(inner.as_ref(), *entry_pid, &path).await?;
                 let qid = inner.create(fid, newfid, name, kind).await?;
-                self.fids.lock().await.insert(
-                    newfid,
-                    FidState {
-                        node: Node::Root,
-                        mode: None,
-                        opening: false,
-                        clone_name: None,
-                        handoff_bytes: None,
-                        document: Default::default(),
-                        forwarded_path: path,
-                        tracked_surface: None,
-                    },
-                );
+                self.fids
+                    .lock()
+                    .await
+                    .insert(newfid, FidState::forwarded(path));
                 Ok(qid)
             }
             RootMode::Bootstrap { .. } | RootMode::LeaseContext { .. } => {
@@ -831,7 +820,24 @@ impl FileServer for RemoteBootstrapFileServer {
         }
     }
 
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        if crate::flat_fs::take_control_fid(&self.fids, fid)
+            .await?
+            .is_none()
+        {
+            return Ok(());
+        }
+        match &self.mode {
+            RootMode::LeaseAgent { inner, .. } => inner.discard(fid).await,
+            RootMode::LeaseProc { inner, .. } => inner.discard(fid).await,
+            RootMode::Bootstrap { .. } | RootMode::LeaseContext { .. } => Ok(()),
+        }
+    }
+
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        let Some(state) = crate::flat_fs::take_control_fid(&self.fids, fid).await? else {
+            return Ok(());
+        };
         match &self.mode {
             RootMode::LeaseAgent {
                 inner,
@@ -840,13 +846,10 @@ impl FileServer for RemoteBootstrapFileServer {
                 commit_gate,
                 ..
             } => {
-                let state = self.fids.lock().await.remove(&fid);
-                let mut commit_err = None;
-                if let Some(state) = state
-                    && let Some(surface) = state.tracked_surface
-                    && let Some(bytes) = state.document.written()
-                    && !super::is_aborting_uncommitted_writes()
-                {
+                if let Some(surface) = state.tracked_surface {
+                    let Some(bytes) = state.document.written() else {
+                        return inner.discard(fid).await;
+                    };
                     let _commit_guard = commit_gate.lock().await;
                     let commit_res: Result<(), ErrorCode> = async {
                         self.ensure_admitted()?;
@@ -889,33 +892,40 @@ impl FileServer for RemoteBootstrapFileServer {
                     }
                     .await;
                     if let Err(err) = commit_res {
-                        commit_err = Some(err);
+                        let _ = inner.discard(fid).await;
+                        return Err(err);
                     }
+                    return inner.clunk(fid).await;
                 }
-                let clunk_res = inner.clunk(fid).await;
-                if let Some(err) = commit_err {
+                if state.mode.is_some_and(OpenMode::is_write)
+                    && let Err(err) = self.ensure_admitted()
+                {
+                    let _ = inner.discard(fid).await;
                     return Err(err);
                 }
-                return clunk_res;
+                return inner.clunk(fid).await;
             }
-            RootMode::LeaseProc { inner, .. } => {
-                self.fids.lock().await.remove(&fid);
+            RootMode::LeaseProc {
+                inner, entry_pid, ..
+            } => {
+                if state.mode.is_some_and(OpenMode::is_write) {
+                    let admitted = async {
+                        state.document.finish()?;
+                        self.ensure_admitted()?;
+                        check_proc_write_allowed(inner.as_ref(), *entry_pid, &state.forwarded_path)
+                            .await
+                    }
+                    .await;
+                    if let Err(err) = admitted {
+                        let _ = inner.discard(fid).await;
+                        return Err(err);
+                    }
+                }
                 return inner.clunk(fid).await;
             }
             RootMode::Bootstrap { .. } | RootMode::LeaseContext { .. } => {}
         }
-        if fid == Fid::ROOT {
-            return Ok(());
-        }
-        let state = self
-            .fids
-            .lock()
-            .await
-            .remove(&fid)
-            .ok_or(ErrorCode::NotFound)?;
-        if !super::is_aborting_uncommitted_writes()
-            && let Some(bytes) = state.document.finish()?
-        {
+        if let Some(bytes) = state.document.finish()? {
             self.ensure_admitted()?;
             self.commit_write(&state.node, &bytes).await?;
         }
@@ -973,5 +983,9 @@ impl FileServer for RemoteAccessService {
 
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
         self.local_inspection_server().await?.clunk(fid).await
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.local_inspection_server().await?.discard(fid).await
     }
 }
