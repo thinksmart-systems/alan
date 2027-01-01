@@ -156,6 +156,7 @@ export class Lab {
       };
       await this.launchGui(guiArgs);
     }
+    return host;
   }
   async monitor(name, predicate) {
     if (!this.gui) return;
