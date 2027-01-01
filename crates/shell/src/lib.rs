@@ -82,6 +82,9 @@ impl Shell {
 
     async fn length(&self, fid: Fid) -> Result<u64, ErrorCode> {
         match self.fs.call(Request::Stat { fid }).await? {
+            Response::Stat { stat } if stat.qid.kind == FileKind::Dir => {
+                Err(ErrorCode::IsDirectory)
+            }
             Response::Stat { stat } => Ok(stat.length),
             _ => Err(ErrorCode::Io),
         }

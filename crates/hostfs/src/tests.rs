@@ -127,6 +127,38 @@ async fn walk_rejects_fifo_without_blocking() {
 }
 
 #[tokio::test]
+async fn metadata_matches_walk_and_open_without_measuring_a_directory_listing() {
+    let temp = tempfile::tempdir().unwrap();
+    let notes = temp.path().join("notes");
+    std::fs::create_dir(&notes).unwrap();
+    std::fs::write(notes.join("a"), b"hello").unwrap();
+    std::fs::write(notes.join("b"), b"world").unwrap();
+    let fs = HostDirFs::new(temp.path(), HostDirAccess::ReadOnly).unwrap();
+    for (path, length, content) in [
+        (vec![], 0, "notes"),
+        (vec!["notes".into()], 0, "a\nb"),
+        (vec!["notes".into(), "b".into()], 5, "world"),
+    ] {
+        let fid = Fid::new(42);
+        let walked = fs.walk(Fid::ROOT, fid, &path).await.unwrap();
+        assert_eq!(fs.open(fid, OpenMode::Read).await.unwrap(), walked);
+        let stat = fs.stat(fid).await.unwrap();
+        assert_eq!(stat.qid, walked, "{path:?}");
+        assert_eq!(stat.length, length, "{path:?}");
+        let mut bytes = Vec::new();
+        loop {
+            let page = fs.read(fid, bytes.len() as u64, 2).await.unwrap();
+            if page.is_empty() {
+                break;
+            }
+            bytes.extend(page);
+        }
+        assert_eq!(bytes, content.as_bytes(), "{path:?}");
+        fs.clunk(fid).await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn lists_directory_in_stable_order() {
     let temp = tempfile::tempdir().unwrap();
     std::fs::write(temp.path().join("b.txt"), "").unwrap();
@@ -380,9 +412,9 @@ async fn failed_clunk_staging_preserves_original_host_file() {
 
 #[test]
 fn qid_versions_include_full_modified_timestamp() {
-    let first = qid_version_from_duration(Duration::new(1, 42));
-    let same_nanos_later_second = qid_version_from_duration(Duration::new(2, 42));
-    let same_second_later_nanos = qid_version_from_duration(Duration::new(1, 43));
+    let first = qid::version(Duration::new(1, 42));
+    let same_nanos_later_second = qid::version(Duration::new(2, 42));
+    let same_second_later_nanos = qid::version(Duration::new(1, 43));
 
     assert_ne!(first, same_nanos_later_second);
     assert_ne!(first, same_second_later_nanos);
@@ -596,10 +628,7 @@ async fn host_dir_policy_hides_and_blocks_read_denied_subpaths() {
     assert!(root_names.contains(&".config"));
     assert!(root_names.contains(&"notes.txt"));
     assert!(!root_names.contains(&".ssh"));
-    assert_eq!(
-        fs.stat(Fid::ROOT).await.unwrap().length,
-        root_listing.len() as u64
-    );
+    assert_eq!(fs.stat(Fid::ROOT).await.unwrap().length, 0);
 
     fs.walk(Fid::ROOT, Fid::new(1), &[".config".to_string()])
         .await
@@ -607,10 +636,7 @@ async fn host_dir_policy_hides_and_blocks_read_denied_subpaths() {
     fs.open(Fid::new(1), OpenMode::Read).await.unwrap();
     let cfg_listing = String::from_utf8(fs.read(Fid::new(1), 0, 4096).await.unwrap()).unwrap();
     assert_eq!(cfg_listing, "app");
-    assert_eq!(
-        fs.stat(Fid::new(1)).await.unwrap().length,
-        cfg_listing.len() as u64
-    );
+    assert_eq!(fs.stat(Fid::new(1)).await.unwrap().length, 0);
     fs.clunk(Fid::new(1)).await.unwrap();
 
     for denied in [
