@@ -38,9 +38,7 @@ struct FidState {
     node: NodeId,
     mode: Option<OpenMode>,
     /// Buffered document for a commit-on-clunk write, committed at `clunk`.
-    write_buf: Vec<u8>,
-    /// Whether any write on this fid failed; failed writes must never commit on clunk.
-    write_failed: bool,
+    document: crate::Document,
     /// For an opened clone fid: the resource name allocated at `open`, returned
     /// when the caller `read`s the clone fid.
     clone_name: Option<String>,
@@ -51,8 +49,7 @@ impl FidState {
         Self {
             node,
             mode: None,
-            write_buf: Vec::new(),
-            write_failed: false,
+            document: Default::default(),
             clone_name: None,
         }
     }
@@ -372,14 +369,12 @@ impl FileServer for MemFs {
                 }
                 if matches!(mode, Some(OpenMode::Write | OpenMode::WriteExclusive)) {
                     let f = state.fids.get_mut(&fid).ok_or(ErrorCode::NotFound)?;
-                    let res = write_to_buf(&mut f.write_buf, offset, data);
-                    if res.is_err() {
-                        f.write_failed = true;
-                    }
-                    return res;
+                    return f.document.write(offset, data, MAX_DOC_BYTES);
                 }
                 let written = match &mut state.nodes[node] {
-                    Node::WritableBytes(bytes) => write_to_buf(bytes, offset, data)?,
+                    Node::WritableBytes(bytes) => {
+                        crate::document::write_at(bytes, offset, data, MAX_DOC_BYTES)?
+                    }
                     _ => unreachable!(),
                 };
                 state.versions.bump(node as u64);
@@ -395,11 +390,7 @@ impl FileServer for MemFs {
                 if !f.mode.is_some_and(OpenMode::is_write) {
                     return Err(ErrorCode::NoAccess);
                 }
-                let res = write_to_buf(&mut f.write_buf, offset, data);
-                if res.is_err() {
-                    f.write_failed = true;
-                }
-                res
+                f.document.write(offset, data, MAX_DOC_BYTES)
             }
             _ => Err(ErrorCode::Unsupported),
         }
@@ -500,8 +491,7 @@ impl FileServer for MemFs {
             if let Some(root) = state.fids.get_mut(&Fid::ROOT) {
                 root.mode = None;
                 root.clone_name = None;
-                root.write_buf.clear();
-                root.write_failed = false;
+                root.document = Default::default();
             }
             return Ok(());
         }
@@ -509,35 +499,23 @@ impl FileServer for MemFs {
         let f = state.fids.remove(&fid).ok_or(ErrorCode::NotFound)?;
         // Commit-on-clunk validation: a Doc opened for write must hold a valid
         // document at commit, else a commit-time error (§5.5).
+        let doc = f.document.finish();
         if matches!(state.nodes[f.node], Node::Doc)
             && f.mode.is_some_and(OpenMode::is_write)
-            && !f.write_failed
+            && let Ok(ref bytes) = doc
         {
-            serde_json::from_slice::<serde_json::Value>(&f.write_buf)
+            serde_json::from_slice::<serde_json::Value>(bytes.as_deref().unwrap_or_default())
                 .map_err(|_| ErrorCode::BadRequest)?;
         } else if matches!(f.mode, Some(OpenMode::Write | OpenMode::WriteExclusive))
-            && !f.write_failed
+            && let Ok(Some(written)) = doc
             && let Node::WritableBytes(bytes) = &mut state.nodes[f.node]
         {
-            *bytes = f.write_buf;
+            *bytes = written;
             state.versions.bump(f.node as u64);
         }
         state.reclaim_if_unlinked(f.node);
         Ok(())
     }
-}
-
-fn write_to_buf(buf: &mut Vec<u8>, offset: Offset, data: &[u8]) -> Result<u32, ErrorCode> {
-    let start = usize::try_from(offset).map_err(|_| ErrorCode::BadRequest)?;
-    let end = start.checked_add(data.len()).ok_or(ErrorCode::BadRequest)?;
-    if end > MAX_DOC_BYTES {
-        return Err(ErrorCode::BadRequest);
-    }
-    if buf.len() < end {
-        buf.resize(end, 0);
-    }
-    buf[start..end].copy_from_slice(data);
-    Ok(data.len() as u32)
 }
 
 /// Whether `node` can service an open in `mode`. Read-only nodes (bytes,
