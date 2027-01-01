@@ -864,6 +864,14 @@ impl LayoutEngine {
             .and_then(|local_id| strip.columns.iter().position(|c| c.window_id == local_id))
     }
 
+    /// Return the current `wlr-layer-shell-v1` exclusive-zone edge insets for `output_name`.
+    pub fn output_exclusive_insets(&self, output_name: &str) -> ExclusiveInsets {
+        self.outputs
+            .get(output_name)
+            .map(|strip| strip.exclusive_insets)
+            .unwrap_or_default()
+    }
+
     /// Update the `wlr-layer-shell-v1` exclusive-zone edge insets for `output_name` and
     /// recompute column geometry if changed.
     pub fn set_output_exclusive_insets(

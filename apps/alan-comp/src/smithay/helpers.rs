@@ -283,10 +283,17 @@ impl SmithayCompState {
                 }
             }
         }
+        let mut any_changed = false;
         for (out_name, insets) in per_output {
-            let _ = self
+            if self
                 .runtime
-                .block_on(self.backend.set_output_exclusive_insets(&out_name, insets));
+                .block_on(self.backend.set_output_exclusive_insets(&out_name, insets))
+            {
+                any_changed = true;
+            }
+        }
+        if any_changed {
+            self.reconfigure_all_layer_surfaces();
         }
     }
 

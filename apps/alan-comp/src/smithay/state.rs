@@ -39,7 +39,8 @@ use smithay::wayland::selection::data_device::{
 };
 use smithay::wayland::selection::ext_data_control::DataControlState;
 use smithay::wayland::shell::wlr_layer::{
-    Anchor, KeyboardInteractivity, Layer, LayerSurface, LayerSurfaceCachedState, WlrLayerShellState,
+    Anchor, ExclusiveZone, KeyboardInteractivity, Layer, LayerSurface, LayerSurfaceCachedState,
+    WlrLayerShellState,
 };
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shell::xdg::{ToplevelSurface, XdgShellState};
@@ -326,6 +327,8 @@ impl SmithayCompState {
         if let Err(code) = self.runtime.block_on(self.backend.remove_output(name)) {
             tracing::warn!(output = name, %code, "failed to remove output from AlanCompBackend");
         }
+        self.sync_layer_exclusive_zones();
+        self.reconfigure_all_layer_surfaces();
         self.sync_surface_outputs();
         self.refresh_pointer_focus();
     }
@@ -739,7 +742,25 @@ impl SmithayCompState {
                     .unwrap_or((1920, 1080));
                 let log_w = (f64::from(phys_w) / scale).round().max(1.0) as i32;
                 let log_h = (f64::from(phys_h) / scale).round().max(1.0) as i32;
-                (loc.x, loc.y, log_w, log_h)
+                if cached.exclusive_zone == ExclusiveZone::Neutral {
+                    let insets = self
+                        .runtime
+                        .block_on(self.backend.output_exclusive_insets(&out.name()));
+                    let usable_w = log_w
+                        .saturating_sub(insets.left as i32 + insets.right as i32)
+                        .max(1);
+                    let usable_h = log_h
+                        .saturating_sub(insets.top as i32 + insets.bottom as i32)
+                        .max(1);
+                    (
+                        loc.x.saturating_add(insets.left as i32),
+                        loc.y.saturating_add(insets.top as i32),
+                        usable_w,
+                        usable_h,
+                    )
+                } else {
+                    (loc.x, loc.y, log_w, log_h)
+                }
             }
             None => (0, 0, 1920, 1080),
         };

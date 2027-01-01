@@ -42,6 +42,15 @@ impl AlanCompBackend {
         Ok(changed)
     }
 
+    /// Return the current `wlr-layer-shell-v1` exclusive-zone edge insets for `output_name`.
+    pub async fn output_exclusive_insets(&self, output_name: &str) -> ExclusiveInsets {
+        self.state
+            .lock()
+            .await
+            .layout
+            .output_exclusive_insets(output_name)
+    }
+
     /// Update the `wlr-layer-shell-v1` exclusive-zone insets for `output_name`.
     pub async fn set_output_exclusive_insets(
         &self,
