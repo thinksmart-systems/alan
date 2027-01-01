@@ -9,7 +9,7 @@ use tokio::{
 struct ProbeFs {
     inner: Arc<dyn FileServer>,
     walked: Notify,
-    clunked: Notify,
+    released: Notify,
     live: std::sync::Mutex<HashSet<Fid>>,
     walk_calls: AtomicU64,
 }
@@ -18,7 +18,7 @@ impl ProbeFs {
         Self {
             inner,
             walked: Notify::new(),
-            clunked: Notify::new(),
+            released: Notify::new(),
             live: Default::default(),
             walk_calls: AtomicU64::new(0),
         }
@@ -33,8 +33,15 @@ impl FileServer for ProbeFs {
         self.live.lock().unwrap().insert(newfid);
         Ok(qid)
     }
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.released.notify_one();
+        self.inner.discard(fid).await?;
+        self.live.lock().unwrap().remove(&fid);
+        Ok(())
+    }
+
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
-        self.clunked.notify_one();
+        self.released.notify_one();
         self.inner.clunk(fid).await?;
         self.live.lock().unwrap().remove(&fid);
         Ok(())
@@ -103,7 +110,7 @@ async fn exported_walk_clunk_cannot_precede_accepted_reservation() {
         writer.write_all(&frames).await.unwrap();
         let started = tokio::time::timeout(Duration::from_secs(2), async {
             accepted.walked.notified().await;
-            accepted.clunked.notified().await;
+            accepted.released.notified().await;
         })
         .await;
         // Both real tagged calls reached the owner but cannot yet acquire its lock.
@@ -120,9 +127,13 @@ async fn exported_walk_clunk_cannot_precede_accepted_reservation() {
             result
         })
         .await;
-        let installed = fs.state.lock().await.fids.contains_key(&Fid::new(100));
-        // Clean up even the OLD leaking implementation before asserting the RED.
-        let _ = fs.clunk(Fid::new(100)).await;
+        let installed = fs
+            .state
+            .lock()
+            .await
+            .fids
+            .keys()
+            .any(|fid| *fid != Fid::ROOT);
         export.abort();
         let _ = export.await;
         started.expect("both exported requests must enter without head-of-line blocking");

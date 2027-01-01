@@ -196,6 +196,10 @@ impl FileServer for FaultyMemFs {
         self.inner.remove(fid).await
     }
 
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.inner.discard(fid).await
+    }
+
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
         self.inner.clunk(fid).await
     }

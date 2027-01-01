@@ -308,11 +308,15 @@ impl FileServer for GatedBackingServer {
         Err(ErrorCode::Unsupported)
     }
 
-    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
         let mut st = self.state.lock().expect("mock backing lock");
         st.live_fids.remove(&fid);
         st.pending_gates.remove(&fid);
         Ok(())
+    }
+
+    async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
+        self.discard(fid).await
     }
 }
 
