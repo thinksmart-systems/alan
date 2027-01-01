@@ -259,6 +259,16 @@ impl Sandbox {
                 command
             }
         };
+        Self::record_profile_build(backend, profile_started);
+        command.current_dir(cwd);
+        self.maybe_apply_gh_config_dir_override(&mut command, cwd, backend);
+        self.maybe_apply_macos_xdg_config_home_override(&mut command, cwd, backend);
+        self.maybe_sanitize_cargo_target_dir(&mut command, cwd, backend);
+        self.apply_package_script_env(&mut command);
+        Ok(command)
+    }
+
+    pub(super) fn record_profile_build(backend: SandboxBackendKind, profile_started: Instant) {
         let sandbox_profile_build_ms =
             u64::try_from(profile_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         SANDBOX_PROFILE_BUILD_LAST_MS.store(sandbox_profile_build_ms, Ordering::Relaxed);
@@ -279,12 +289,6 @@ impl Sandbox {
                 "sandbox profile build exceeded latency budget"
             );
         }
-        command.current_dir(cwd);
-        self.maybe_apply_gh_config_dir_override(&mut command, cwd, backend);
-        self.maybe_apply_macos_xdg_config_home_override(&mut command, cwd, backend);
-        self.maybe_sanitize_cargo_target_dir(&mut command, cwd, backend);
-        self.apply_package_script_env(&mut command);
-        Ok(command)
     }
 
     fn maybe_apply_gh_config_dir_override(

@@ -5,6 +5,9 @@ on:
     paths:
       - .github/workflows/linux-guest.yml
       - scripts/harness/workstation_cli.mjs
+      - scripts/qualify-linux-native.sh
+      - crates/agent-engine/src/tools/**
+      - crates/alan/src/cli/doctor.rs
       - crates/guest-mount/**
       - crates/os-host/build.rs
       - crates/os-host/src/krun.rs
@@ -111,3 +114,5 @@ jobs:
             interrupted_replacements_recover_once -- --nocapture
           cargo build --locked -p alan --bin alan
           TMPDIR="$RUNNER_TEMP/cow" node scripts/harness/workstation_cli.mjs target/debug/alan --boot
+      - name: Qualify native Linux builds with explicit Rust and Git inputs
+        run: bash scripts/qualify-linux-native.sh

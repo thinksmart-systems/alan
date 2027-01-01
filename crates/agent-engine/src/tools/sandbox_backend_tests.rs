@@ -532,3 +532,13 @@ fn complete_linux_reification_report() -> LinuxReificationCapabilityReport {
         network_confinement: available_capability(),
     })
 }
+
+#[test]
+fn linux_reification_reuses_the_host_probe_across_selection_and_command_setup() {
+    let readiness = linux_reified_namespace_backend_readiness();
+    for _ in 0..3 {
+        let report = probe_linux_reification();
+        assert_eq!(report, readiness.capability_report);
+    }
+    assert_eq!(PROBE_BATCHES.load(std::sync::atomic::Ordering::Relaxed), 1);
+}

@@ -355,13 +355,22 @@ impl fmt::Display for LinuxReificationCapabilityReport {
     }
 }
 
-/// Probe Linux reified namespace support.
-///
-/// This is intentionally separate from `detect_backend()`: the backend state is
-/// auditable now, but selection remains on the existing Seatbelt/Landlock/path
-/// guard chain until a runner is implemented and smoke-gated.
+#[cfg(test)]
+pub(super) static PROBE_BATCHES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Share the Host process's kernel capability checks between startup smoke
+/// tests, diagnostics and launches. Every launch still derives its live plan,
+/// validates tool inputs and requires actual namespace setup to succeed.
 pub fn probe_linux_reification() -> LinuxReificationCapabilityReport {
-    probe_linux_reification_for_host()
+    static CAPABILITIES: OnceLock<LinuxReificationCapabilityReport> = OnceLock::new();
+    CAPABILITIES
+        .get_or_init(|| {
+            #[cfg(test)]
+            PROBE_BATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            probe_linux_reification_for_host()
+        })
+        .clone()
 }
 
 /// Choose the best Linux backend when reification is considered.
