@@ -94,16 +94,8 @@ impl Tool for CheckCommand {
                 "Combined sources exceed the command size limit"
             );
             // A cancelled request cannot leave an unbounded queue of rustc
-            // processes. Hold the permit through child cleanup.
-            static CHECKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-            let permit = CHECKS
-                .try_acquire()
-                .context("Other command checks in progress. Retry after they finish.")?;
-            let reply = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                methods(&bytes)
-            })
-            .await?;
+            // processes. The shared permit is held through child cleanup.
+            let reply = crate::method_command::run(bytes).await?;
             if reply.get("error_code").is_some() {
                 bail!("{reply}");
             }

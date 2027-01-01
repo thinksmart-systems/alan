@@ -17,6 +17,8 @@ mod execution_adapter;
 mod exploration_gitignore;
 mod exploration_tools;
 mod file_tools;
+#[cfg(all(feature = "codemode", target_os = "macos"))]
+mod method_command;
 mod namespace_fs;
 #[cfg(test)]
 mod test_support;

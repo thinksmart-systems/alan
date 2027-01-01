@@ -5,6 +5,7 @@
 //! communicates solely with the Host `aP` broker over framed `stdin`/`stdout`.
 
 mod broker;
+mod command;
 mod limits;
 mod ops;
 mod propose;
@@ -167,12 +168,14 @@ impl CodemodeTool {
                     code: source,
                     pure: true,
                     input: parsed.input,
+                    keep_command: parsed.keep_command,
                 }
             }
             None => CodemodeScript {
                 code: parsed.code,
                 pure: false,
                 input: Value::Null,
+                keep_command: false,
             },
         };
 
@@ -222,6 +225,7 @@ pub(super) struct CodemodeScript {
     pub code: String,
     pub pure: bool,
     pub input: Value,
+    pub keep_command: bool,
 }
 
 struct ParsedCodemodeArgs {
@@ -230,6 +234,7 @@ struct ParsedCodemodeArgs {
     input: Value,
     cwd: Option<String>,
     limits: CodemodeLimits,
+    keep_command: bool,
 }
 
 fn parse_codemode_args(
@@ -254,6 +259,7 @@ fn parse_codemode_args(
                 | "max_output_bytes"
                 | "dispatch_proposals"
                 | "max_proposals"
+                | "keep_command"
         ) {
             return Err((
                 CodemodeErrorCode::InvalidArgs,
@@ -346,6 +352,23 @@ fn parse_codemode_args(
         }
     };
 
+    let keep_command = match obj.get("keep_command") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err((
+                CodemodeErrorCode::InvalidArgs,
+                "codemode `keep_command` must be a boolean".to_string(),
+            ));
+        }
+    };
+    if keep_command && file.is_none() {
+        return Err((
+            CodemodeErrorCode::InvalidArgs,
+            "codemode `keep_command` requires a pure project `file`".to_string(),
+        ));
+    }
+
     let cwd = match obj.get("cwd") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.clone()),
@@ -415,6 +438,7 @@ fn parse_codemode_args(
         input,
         cwd,
         limits,
+        keep_command,
     })
 }
 
@@ -486,7 +510,7 @@ impl Tool for CodemodeTool {
     }
 
     fn description(&self) -> &str {
-        "Execute a read-only async TypeScript snippet inside an isolated, OS-confined TypeScript worker with access only to the Process `aP` namespace (`alan.ns`). For any multi-file or multi-tree task, start directly with ONE single `codemode` call that does discovery (`list`/`glob`/`grep`), parallel reads (`Promise.all`), and all filtering, joins, counting, and sorting in TypeScript, returning ONLY the compact computed answer—never call discrete `glob`/`list_dir` first, never dump raw file contents from `codemode`, and never split discovery and reduction across two `codemode` calls. Prefer `glob`/`grep` over recursive `list` walks (64 `aP` call cap per run). Keep flat 1-hop reads (1–3 known files or one targeted search) on discrete tools (`read_file`, `grep`, `glob`, `list_dir`). `code` runs as the body of an `async () => { ... }` function and must `return` a JSON-serializable value. Read-only API: `alan.ns.cwd(): string`, `alan.ns.stat(path): Promise<{ path, kind, size, writable, executable }>`, `alan.ns.list(path?): Promise<Array<{ name, kind, size }>>`, `alan.ns.read(path, opts?: { offset?, maxBytes? }): Promise<string>`, `alan.ns.readJson(path, opts?: { maxBytes? }): Promise<unknown>`, `alan.ns.glob(pattern, opts?: { path?, includeHidden?, maxResults? }): Promise<string[]>`, `alan.ns.grep(pattern, opts?: { path?, glob?, maxMatches? }): Promise<Array<{ path, line, text }>>`, `alan.log(...args): void`. Non-mutating proposals: `await alan.propose(action): Promise<{ accepted, index, kind }>` collects validated `edit_file`, `write_file`, or `mcp_call` proposals (default cap 16, narrowing-only via `max_proposals`); set `dispatch_proposals: true` to execute collected proposals through Alan's taint, policy, and HITE Yield pipeline after script completion, or omit it for preview mode. No direct writes, shell, network, env, or `eval` exist inside the worker. Alternatively, supply `file` (a `.ts` file in the current project grant containing a pure synchronous TypeScript function expression, the same source accepted by `check_command`) and `input` to run it once in a pure confined worker with no namespace, clock or randomness. Reuse the same file in `check_command` with `{file:'...'}` and examples for further composition."
+        "Execute a read-only async TypeScript snippet inside an isolated, OS-confined TypeScript worker with access only to the Process `aP` namespace (`alan.ns`). For any multi-file or multi-tree task, start directly with ONE single `codemode` call that does discovery (`list`/`glob`/`grep`), parallel reads (`Promise.all`), and all filtering, joins, counting, and sorting in TypeScript, returning ONLY the compact computed answer—never call discrete `glob`/`list_dir` first, never dump raw file contents from `codemode`, and never split discovery and reduction across two `codemode` calls. Prefer `glob`/`grep` over recursive `list` walks (64 `aP` call cap per run). Keep flat 1-hop reads (1–3 known files or one targeted search) on discrete tools (`read_file`, `grep`, `glob`, `list_dir`). `code` runs as the body of an `async () => { ... }` function and must `return` a JSON-serializable value. Read-only API: `alan.ns.cwd(): string`, `alan.ns.stat(path): Promise<{ path, kind, size, writable, executable }>`, `alan.ns.list(path?): Promise<Array<{ name, kind, size }>>`, `alan.ns.read(path, opts?: { offset?, maxBytes? }): Promise<string>`, `alan.ns.readJson(path, opts?: { maxBytes? }): Promise<unknown>`, `alan.ns.glob(pattern, opts?: { path?, includeHidden?, maxResults? }): Promise<string[]>`, `alan.ns.grep(pattern, opts?: { path?, glob?, maxMatches? }): Promise<Array<{ path, line, text }>>`, `alan.log(...args): void`. Non-mutating proposals: `await alan.propose(action): Promise<{ accepted, index, kind }>` collects validated `edit_file`, `write_file`, or `mcp_call` proposals (default cap 16, narrowing-only via `max_proposals`); set `dispatch_proposals: true` to execute collected proposals through Alan's taint, policy, and HITE Yield pipeline after script completion, or omit it for preview mode. No direct writes, shell, network, env, or `eval` exist inside the worker. Alternatively, supply `file` (a `.ts` file in the current project grant containing a pure synchronous TypeScript function expression, the same source accepted by `check_command`) and `input` to run it once in a pure confined worker with no namespace, clock or randomness. Reuse the same file in `check_command` with `{file:'...'}` and examples for further composition. Add `keep_command: true` to that `file` call to also return a portable, already checked command proposal built from this run's exact source, input and measured output, with the observed example and verification outcome; nothing is installed or saved and the proposal is for review, not accepted. Inline `code`, failed, truncated or unrepresentable runs are refused without exposing source or proposal."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -504,7 +528,7 @@ impl Tool for CodemodeTool {
                 },
                 "file": {
                     "type": "string",
-                    "description": "Path to a .ts file in the current project grant containing a pure synchronous TypeScript function expression (same source accepted by check_command). Requires `input`."
+                    "description": "Path to a .ts file in the current project grant containing a pure synchronous TypeScript function expression (same source accepted by check_command). Requires `input`. Add `keep_command: true` to keep this run as a checked command proposal."
                 },
                 "input": {
                     "description": "JSON value passed to the pure function when `file` is supplied. Use safe integers only.",
@@ -546,6 +570,11 @@ impl Tool for CodemodeTool {
                     "minimum": 0,
                     "maximum": CodemodeLimits::MAX_PROPOSALS_CEILING,
                     "default": CodemodeLimits::DEFAULT_MAX_PROPOSALS
+                },
+                "keep_command": {
+                    "type": "boolean",
+                    "description": "Pure `file` only. When true, also build and check a portable command proposal from this run's exact source, input and measured output, returning the proposal, the observed example and the verification outcome. Nothing is installed or saved. Refused for inline `code`, failed, truncated or unrepresentable runs.",
+                    "default": false
                 }
             }
         })
@@ -644,6 +673,54 @@ mod tests {
                 "expected invalid args for {args}"
             );
         }
+    }
+
+    #[test]
+    fn keep_command_is_an_explicit_pure_file_opt_in() {
+        let limits = CodemodeLimits::default();
+        let kept = parse_codemode_args(
+            &json!({"file": "total.ts", "input": [2, 4, 6], "keep_command": true}),
+            &limits,
+        )
+        .expect("parse keep_command");
+        assert!(kept.keep_command);
+        assert_eq!(kept.file.as_deref(), Some("total.ts"));
+
+        let ordinary =
+            parse_codemode_args(&json!({"file": "total.ts", "input": [2, 4, 6]}), &limits)
+                .expect("ordinary file mode");
+        assert!(!ordinary.keep_command);
+
+        let off = parse_codemode_args(
+            &json!({"file": "total.ts", "input": [2, 4, 6], "keep_command": false}),
+            &limits,
+        )
+        .expect("explicitly off");
+        assert!(!off.keep_command);
+
+        for args in [
+            json!({"code": "return 1;", "keep_command": true}),
+            json!({"file": "total.ts", "input": 1, "keep_command": "yes"}),
+            json!({"file": "total.ts", "input": 1, "keep_command": 1}),
+        ] {
+            let err = match parse_codemode_args(&args, &limits) {
+                Ok(_) => panic!("expected invalid args for {args}"),
+                Err(err) => err,
+            };
+            assert_eq!(err.0, CodemodeErrorCode::InvalidArgs, "{args}: {}", err.1);
+        }
+    }
+
+    #[test]
+    fn keep_command_is_discoverable_from_the_tool() {
+        let tool = CodemodeTool::new();
+        assert!(
+            tool.description().contains("keep_command: true"),
+            "description must advertise the opt-in"
+        );
+        let schema = tool.parameters_schema();
+        assert_eq!(schema["properties"]["keep_command"]["type"], "boolean");
+        assert_eq!(schema["properties"]["keep_command"]["default"], false);
     }
 
     #[test]

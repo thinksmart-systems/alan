@@ -257,7 +257,7 @@ impl CodemodeErrorCode {
     pub const fn remediation(&self) -> Option<&'static str> {
         match self {
             Self::InvalidArgs => Some(
-                "Provide a non-empty `code` string and valid optional `cwd`, `timeout_ms` (500..=30000), `max_output_bytes` (1024..=65536), `dispatch_proposals` (boolean), and `max_proposals` (0..=32) parameters.",
+                "Provide a non-empty `code` string and valid optional `cwd`, `timeout_ms` (500..=30000), `max_output_bytes` (1024..=65536), `dispatch_proposals` (boolean), `max_proposals` (0..=32), and `keep_command` (boolean, pure `file` only) parameters.",
             ),
             Self::SandboxUnavailable => Some(
                 "OS confinement for the codemode worker is unavailable on this host. Use `read_file`/`list_dir`/`glob`/`grep`, or run on a supported macOS Seatbelt or Linux Landlock kernel.",

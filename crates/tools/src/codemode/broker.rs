@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 use crate::namespace_fs::{NamespaceFs, NamespaceReadBudget};
 
 use super::CodemodeScript;
+use super::command;
 use super::limits::{CodemodeErrorCode, CodemodeLimits};
 use super::ops::execute_ns_op;
 use super::propose::ProposalLedger;
@@ -211,6 +212,11 @@ pub(super) async fn run_codemode(
         cancel: broker_cancel.clone(),
     };
 
+    // `keep_command` reuses this invocation's exact source bytes and input; no
+    // second path lookup or file load happens after the run.
+    let retained = script
+        .keep_command
+        .then(|| (script.code.clone(), script.input.clone()));
     let init_frame = HostToWorker::Init {
         code: script.code,
         cwd: initial_cwd.clone(),
@@ -425,9 +431,53 @@ pub(super) async fn run_codemode(
             truncated,
             ..
         } => {
-            let (bounded_value, host_truncated) =
-                bound_value_for_output(value, limits.max_output_bytes);
             let bounded_logs = bound_logs(logs, limits.max_log_bytes);
+            let (bounded_value, host_truncated, command) = match retained {
+                Some((source, input)) => {
+                    let (bounded_value, host_truncated) =
+                        bound_value_for_output(value.clone(), limits.max_output_bytes);
+                    let truncated = truncated || host_truncated;
+                    let command = match command::keep(
+                        &source, &input, &value, truncated, limits, &cancel, deadline,
+                    )
+                    .await
+                    {
+                        Ok(command) => {
+                            if !command_survives_projection(ctx, &command) {
+                                return Ok(finalize_error_envelope(
+                                    ctx,
+                                    CodemodeErrorCode::InvalidArgs,
+                                    "codemode `keep_command` cannot guarantee the verified command is unchanged by output projection; refusing without returning source or proposal".to_string(),
+                                    Vec::new(),
+                                    start,
+                                    total_calls,
+                                    total_bytes,
+                                ));
+                            }
+                            command
+                        }
+                        Err((error_code, message)) => {
+                            // Refusal: no source, proposal or logs leave this call.
+                            return Ok(finalize_error_envelope(
+                                ctx,
+                                error_code,
+                                message,
+                                Vec::new(),
+                                start,
+                                total_calls,
+                                total_bytes,
+                            ));
+                        }
+                    };
+                    (bounded_value, host_truncated, Some(command))
+                }
+                None => {
+                    let (bounded_value, host_truncated) =
+                        bound_value_for_output(value, limits.max_output_bytes);
+                    (bounded_value, host_truncated, None)
+                }
+            };
+            let truncated = truncated || host_truncated;
             let collected_proposals = proposals.into_json_values();
             if !collected_proposals.is_empty() {
                 // Keep the validated executable proposals on the Host-owned side-channel
@@ -440,13 +490,16 @@ pub(super) async fn run_codemode(
                 "logs": bounded_logs,
                 "proposals": collected_proposals,
                 "dispatched": false,
-                "truncated": truncated || host_truncated,
+                "truncated": truncated,
                 "stats": {
                     "elapsed_ms": start.elapsed().as_millis() as u64,
                     "ap_calls": total_calls,
                     "bytes_read": total_bytes,
                 }
             });
+            if let Some(command) = command {
+                env["command"] = command;
+            }
             project_and_redact_envelope(ctx, &mut env);
             env
         }
@@ -625,21 +678,119 @@ fn project_and_redact_envelope(ctx: &ToolContext, envelope: &mut Value) {
     redact_json_secrets(envelope);
 }
 
+/// The verified command must survive presentation projection and secret
+/// redaction byte-for-byte; otherwise the returned evidence would describe a
+/// different program or input than the one that actually ran.
+fn command_survives_projection(ctx: &ToolContext, command: &Value) -> bool {
+    let mut projected = command.clone();
+    project_and_redact_envelope(ctx, &mut projected);
+    projected == *command
+}
+
 fn redact_json_secrets(value: &mut Value) {
+    redact_json_secrets_nested(value, true);
+}
+
+/// Only the envelope's own top-level `error_code` and `remediation` are Host
+/// metadata; the same key names inside user data are ordinary data and must
+/// still be redacted.
+fn redact_json_secrets_nested(value: &mut Value, envelope_top: bool) {
     match value {
         Value::String(text) => *text = redact_secret_tokens(text),
         Value::Array(items) => {
             for item in items {
-                redact_json_secrets(item);
+                redact_json_secrets_nested(item, false);
             }
         }
         Value::Object(map) => {
             for (key, item) in map.iter_mut() {
-                if !matches!(key.as_str(), "error_code" | "remediation") {
-                    redact_json_secrets(item);
+                if envelope_top && matches!(key.as_str(), "error_code" | "remediation") {
+                    continue;
                 }
+                redact_json_secrets_nested(item, false);
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redaction_skips_only_top_level_metadata_keys() {
+        let mut envelope = json!({
+            "error_code": "CODEMODE_INVALID_ARGS",
+            "remediation": "Provide a valid `code` string.",
+            "value": {
+                "error_code": "sk-1234567890abcdef",
+                "remediation": "sk-1234567890abcdef",
+            },
+        });
+        redact_json_secrets(&mut envelope);
+        assert_eq!(envelope["error_code"], "CODEMODE_INVALID_ARGS");
+        assert_eq!(envelope["remediation"], "Provide a valid `code` string.");
+        assert_eq!(envelope["value"]["error_code"], "[REDACTED]");
+        assert_eq!(envelope["value"]["remediation"], "[REDACTED]");
+    }
+
+    fn command_context() -> ToolContext {
+        use alan_agent_engine::Config;
+        use alan_agent_engine::tools::ToolExecutionBinding;
+        use std::path::PathBuf;
+
+        ToolContext::from_binding(
+            ToolExecutionBinding::awaiting_host_projection(
+                PathBuf::from("/mnt/grants/me"),
+                PathBuf::from("<temp>/scratch"),
+            ),
+            Arc::new(Config::default()),
+        )
+    }
+
+    fn verified_command(source: &str, input: Value, output: Value) -> Value {
+        json!({
+            "proposal": {
+                "definitions": {
+                    "run": {"input": "list", "output": "list", "body": {"typescript": source}}
+                },
+                "run": "run",
+                "examples": [{"run": "run", "input": input, "want": output}],
+            },
+            "example": {"run": "run", "input": input, "want": output},
+            "verification": {"catalog": {"run": {}}, "revision": "abc", "result": output},
+            "review": "The example and input passed. Nothing is installed or saved.",
+        })
+    }
+
+    #[test]
+    fn verified_command_survives_projection_only_when_source_and_nested_input_are_unchanged() {
+        let ctx = command_context();
+        let clean = verified_command(
+            "(xs: number[]): number[] => xs.filter(x => x > 1)",
+            json!([1, 2, 3]),
+            json!([2, 3]),
+        );
+        assert!(command_survives_projection(&ctx, &clean), "{clean}");
+
+        for (source, input) in [
+            ("(x: number): string => 'sk-1234567890abcdef'", json!(1)),
+            ("(x: any): any => x", json!({"a": ["sk-1234567890abcdef"]})),
+            (
+                "(x: any): any => x",
+                json!({"error_code": "sk-1234567890abcdef"}),
+            ),
+            (
+                "(x: any): any => x",
+                json!({"remediation": "sk-1234567890abcdef"}),
+            ),
+        ] {
+            let command = verified_command(source, input.clone(), input);
+            assert!(
+                !command_survives_projection(&ctx, &command),
+                "projection must refuse {command}"
+            );
+        }
     }
 }

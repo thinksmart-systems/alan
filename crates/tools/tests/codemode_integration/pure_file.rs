@@ -33,6 +33,10 @@ fn file_context(cwd: &str) -> ToolContext {
                 "/mnt/grants/me/big.ts",
                 Node::File(b"() => 'x'.repeat(20000)".to_vec()),
             ),
+            (
+                "/mnt/grants/me/null.ts",
+                Node::File(b"() => null".to_vec()),
+            ),
         ],
         opened_special,
         backing_file_bytes_read,
@@ -185,6 +189,111 @@ async fn pure_file_output_is_bounded_and_truncated() {
     let value = result["value"].as_str().expect("truncated string preview");
     assert!(value.len() <= 1024, "bounded output: {}", value.len());
     assert!(value.ends_with("..."), "truncation suffix: {value}");
+}
+
+#[tokio::test]
+async fn keep_command_refuses_inline_failed_truncated_and_unrepresentable_runs() {
+    let ctx = file_context("/mnt/grants/me");
+    let tool = worker_tool();
+
+    // Inline code is never a portable command.
+    let inline = tool
+        .execute(json!({"code": "return 1;", "keep_command": true}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(inline["success"], false, "{inline}");
+    assert_eq!(
+        inline["error_code"],
+        CodemodeErrorCode::InvalidArgs.as_str(),
+        "{inline}"
+    );
+    assert!(inline.get("command").is_none(), "{inline}");
+
+    // A failed run keeps nothing.
+    let failed = tool
+        .execute(
+            json!({"file": "impure.ts", "input": null, "keep_command": true}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed["success"], false, "{failed}");
+    assert!(failed.get("command").is_none(), "{failed}");
+
+    // A truncated result cannot be a command example.
+    let truncated = tool
+        .execute(
+            json!({"file": "big.ts", "input": null, "max_output_bytes": 1024, "keep_command": true}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(truncated["success"], false, "{truncated}");
+    assert_eq!(
+        truncated["error_code"],
+        CodemodeErrorCode::InvalidArgs.as_str(),
+        "{truncated}"
+    );
+    assert!(truncated.get("command").is_none(), "{truncated}");
+    assert!(
+        !truncated.to_string().contains("'x'.repeat"),
+        "refusal must not echo source: {truncated}"
+    );
+
+    // A null result cannot cross the pure worker's value boundary, so no
+    // command is kept and the source is never echoed.
+    let null = tool
+        .execute(
+            json!({"file": "null.ts", "input": null, "keep_command": true}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(null["success"], false, "{null}");
+    assert_eq!(
+        null["error_code"],
+        CodemodeErrorCode::JsRuntimeError.as_str(),
+        "{null}"
+    );
+    assert_eq!(null["message"], "TypeScript evaluation failed", "{null}");
+    assert!(null.get("command").is_none(), "{null}");
+    assert!(null.get("proposal").is_none(), "{null}");
+    assert!(
+        !null.to_string().contains("() => null"),
+        "refusal must not echo source: {null}"
+    );
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn keep_command_refuses_on_platforms_without_macos_command_checking() {
+    let ctx = file_context("/mnt/grants/me");
+    let result = worker_tool()
+        .execute(
+            json!({"file": "transform.ts", "input": [1, 2, 3], "keep_command": true}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["success"], false, "{result}");
+    assert_eq!(
+        result["error_code"],
+        CodemodeErrorCode::InvalidArgs.as_str(),
+        "{result}"
+    );
+    assert!(result.get("command").is_none(), "{result}");
+    assert!(result.get("proposal").is_none(), "{result}");
+    assert_eq!(result["logs"], json!([]), "{result}");
+    assert!(
+        result["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("requires macOS command checking")),
+        "{result}"
+    );
+    assert!(
+        !result.to_string().contains("xs.filter"),
+        "refusal must not echo source: {result}"
+    );
 }
 
 #[tokio::test]
