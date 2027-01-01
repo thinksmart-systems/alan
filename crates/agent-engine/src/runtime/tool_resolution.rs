@@ -75,9 +75,22 @@ where
             audit: None,
         })
         .await;
+        let recorded_arguments =
+            if super::transition::codemode_proposals::is_staged_codemode_proposal(tool_call) {
+                let adapter = runtime
+                    .tool_execution
+                    .execution_binding()
+                    .and_then(|binding| binding.adapter());
+                super::transition::codemode_proposals::project_and_redact_proposal_arguments(
+                    tool_arguments,
+                    adapter.as_ref(),
+                )
+            } else {
+                tool_arguments.clone()
+            };
         runtime.machine.record_tool_call(
             &tool_call.name,
-            tool_arguments.clone(),
+            recorded_arguments,
             payload.clone(),
             false,
         );

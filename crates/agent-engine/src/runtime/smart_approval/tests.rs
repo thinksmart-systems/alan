@@ -136,6 +136,7 @@ struct MockSmartProvider {
     generate_delay_ms: u64,
     expected_policy: Option<String>,
     bump_posture_fn: Option<Arc<dyn Fn() + Send + Sync>>,
+    captured_decide_prompts: Arc<std::sync::Mutex<Vec<String>>>,
     captured_generate_prompts: Arc<std::sync::Mutex<Vec<String>>>,
     captured_response_schemas: Arc<std::sync::Mutex<Vec<Option<Value>>>>,
 }
@@ -156,6 +157,7 @@ impl MockSmartProvider {
             generate_delay_ms: 0,
             expected_policy: None,
             bump_posture_fn: None,
+            captured_decide_prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
             captured_generate_prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
             captured_response_schemas: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
@@ -229,6 +231,16 @@ impl LlmProvider for MockSmartProvider {
 
     async fn decide(&mut self, request: DecisionRequest) -> anyhow::Result<DecisionResponse> {
         self.decide_calls.fetch_add(1, Ordering::SeqCst);
+        let serialized_prompt = format!(
+            "{}\n{}\n{:?}",
+            request.instructions.as_deref().unwrap_or(""),
+            serde_json::to_string(&request.state).unwrap_or_default(),
+            request.questions,
+        );
+        self.captured_decide_prompts
+            .lock()
+            .unwrap()
+            .push(serialized_prompt);
         if let Some(policy) = &self.expected_policy {
             assert!(request.instructions.as_deref().unwrap().contains(policy));
         }

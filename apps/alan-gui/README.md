@@ -13,7 +13,7 @@ The Rust NSH 0.10 desktop displays multiple Alan instances on one horizontally s
 | **Files** (`⇧⌘B`) | Browse the file tree and preview bounded file contents. Click a line number and Shift-click another to reveal the contextual floating **Ask Alan** pill (`⌘↩`) beside the selection (with a bottom status-bar fallback when scrolled away) and an anchored destination chevron to pick any eligible live Agent or start a new draft without sending. An attached Agent directory offers Open Agent chat, Tape, and Context for that exact boot and process. Session history filters the current project's catalog by goal, date, status or ID. Select a result and confirm to continue in a new instance. |
 | **Needs you** (`⌘J`) | Review a background request under Alan. Back returns to the filtered list. Jump or ⌘J navigates to the Agent. |
 | **Continue work** | Open the work in Tape or Quick Open. **Resume** continues the latest checkpoint. **Start from result** quotes the last answer into new work. **Fork Tape** offers verified read-only points by turn and local time. Choose Earlier or Later, name the new work, then give it its first task. Both branches use current files. The original keeps its later answers and approvals. |
-| **Stage** | `Chat` (narrative, collapsed read summaries, Handoff Receipts after user-initiated work), `Tape` (`⌘T`, checkpoints and rollback). |
+| **Stage** | `Chat` (narrative, collapsed read summaries, Handoff Receipts after user-initiated work), `Tape` (`⌘T`, indexed frames, assignments, outcomes and rewind). Select a row for evidence. A returning line marks a recorded outcome. A violet split shows the source turn of an independent Fork. Expand grouped reads or team members in place. Open a live member’s Tape in a separate reader while keeping the current chat target. |
 | **Diff** | `⌘D`, `/diff`, and Quick Open open one tile per Host for `/mnt/branch`. A completion receipt offers View project changes when the Host reports changes. This shows the current project diff, which can include other turns. Esc returns to the Agent. |
 | **Composer** | ↩ sends, ⇧↩ inserts a newline. During a run the send arrow or ↩ guides the current turn. Choose Queue from the chevron or press ⌘↩ (Ctrl+Enter on Linux) to wait for the next turn. Settings → General can swap the two shortcuts. Stop stays in the chevron while typing and replaces Send when the draft is empty. Esc stops the run when no popover is open. The plus selects a project in a draft or mounts a folder in a live chat (`⌘⇧M`, RO by default). The connection opens model settings. A leading `!` switches to Shell and monospace input. Posture and usage share the toolbar. The Activity Shelf takes one row above it while work is active. Click the amber label for a local decision, the activity count to open a local Agent, or the controls on the right for a plan, changes, queued input and drafts. |
 | **Inspector** (`⌘I`) | `Context` (host mounts, explicit Finder mount, memory, inbox), `Usage` (tokens, cost, context window, budget limits, model connections). Browse files in Files (`⇧⌘B`). |
@@ -110,7 +110,7 @@ Recovery requires a running managed project and an attributed rollout. Legacy en
 Find the command by name in Quick Open or choose **New command…**.
 **Running filter**, **External filter** and **Activity label** are built in.
 Run one, choose **Edit command…** and compare the result on current work.
-Edit JavaScript or Rust directly. **Source & examples** shows the complete
+Edit TypeScript or Rust directly. **Source & examples** shows the complete
 document for changing its name, types, dependencies or tests. A proposal
 from Alan opens with all definitions visible.
 The label supplies the fallback when a real preview is missing. Disconnected
@@ -119,9 +119,9 @@ stay under desktop control. Use **Restore default** to detach an override.
 An import of a built-in by name copies the default if no local definition
 exists. Importing a name cannot override a built-in.
 
-**Try as JavaScript** stages a conversion of a simple old command. Alan
+**Try as TypeScript** converts a simple legacy expression for review. Alan
 checks examples and replays affected uses on current work before accepting
-a migration. Pinned copies keep their original source. For other expressions
+a migration. Pinned expressions keep their original source. For other expressions
 ask Alan to supply an equivalent function. Give changed behavior a new name.
 
 **Ask Alan…** previews the exact copy before adding it to the selected chat.
@@ -134,11 +134,18 @@ For a local trial use `alan-gui --methods --json` with one request on stdin.
 Start with `{"op":"discover"}`. The explicit `build` request compiles source
 with rustup stable and the installed `wasm32-unknown-unknown` target.
 Supply a direct example for each function. On macOS use
-`{"javascript":"xs => xs.filter(x => x.pending > 0)"}` as a definition body.
-Use `{"javascript":"(xs, call) => call('keep', xs).length","imports":{"keep":"pending"}}`
+`{"typescript":"(xs: {pending:number}[]) => xs.filter(x => x.pending > 0)"}` as a definition body.
+Use `{"typescript":"(xs, call) => call('keep', xs).length","imports":{"keep":"pending"}}`
 to call the definition named `pending`. Offline functions run synchronously
 in fresh Code Mode QuickJS contexts in a confined child, with explicit
 values, safe integers, no namespace or clock, and a shared time budget.
+Code Mode accepts an async TypeScript body or a project `.ts` file
+containing one synchronous function expression. The same file works in
+`check_command`. Keep the source as a function expression without an
+export or trailing semicolon. The upstream `nshs` checker supports a
+subset of TypeScript. Types can be inferred. Declared kinds constrain
+saved function boundaries. Add annotations for list elements, record
+fields and local helpers. Dynamic values still need runtime checks.
 The old expression grammar is frozen.
 
 A `rust_fn` body contains Rust source such as
@@ -148,13 +155,33 @@ definitions keep their JSON ABI and revision.
 Execution has no imports. Each call gets fresh memory, at most 4 MiB and
 one million units of interpreter fuel. A single evaluation allows 64 calls.
 
+### Upgrading saved commands
+
+Close other Alan versions before upgrading. Alan checks all saved
+scripts on first open, including independent copies, pinned programs
+and undo history. It keeps the exact original bytes in
+`monitor-order.pre-typescript.json` next to `monitor-order.json` before
+publishing a verified replacement. It never rewrites your project files.
+
+If verification fails, no command changes are published. Open the original
+file with the previous Alan build. Fix incompatible commands or examples
+there and retry. A conflicting backup blocks publication. Preserve both
+files before resolving a conflict. For a deliberate rollback after a
+successful upgrade, close Alan, preserve the current book separately and
+restore a copy of the original under its original name for the old build.
+Changes made since migration stay in the newer book.
+
+To reuse a project script, save a separate `.ts` copy, check its
+types and rerun its examples. New requests reject `.js` files and the old
+`javascript` field.
+
 ### Let an Agent test its own changes
 
 On macOS open the project you want Alan to work in and ask for a reusable
 command. The built-in `check_command` tool validates explicit examples and
 returns source for review. Use `write_file` and `edit_file` in the active
 grant. Set a definition body to `{"file":"step.rs"}` or
-`{"file":"main.js","imports":{"f":"step"}}`. The program itself can also
+`{"file":"main.ts","imports":{"f":"step"}}`. The program itself can also
 be a project-relative JSON file. Every path resolves from the working
 directory. No paths or build artifacts go into a portable proposal.
 
@@ -167,7 +194,7 @@ undeclared dependencies and out-of-scope reads fail before adoption.
 ### Compatibility with the earlier package
 
 Earlier Hosts need the optional Quartermaster package for Rust trials.
-This compatibility route predates offline JavaScript. The current built-in
+This compatibility route predates offline script commands. The current built-in
 does not use a workshop or require package installation.
 
 Build the optional Quartermaster package from the repository root. Use an

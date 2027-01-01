@@ -132,12 +132,14 @@ fn confined_builds_compose_and_refuse_bad_candidates() {
     );
     let denied = ask(unit(&read));
     assert_eq!(denied["error_code"], "build", "{denied}");
+    // The compiler test checks the actual OS denial. The public tool
+    // identifies the failing definition without exposing raw diagnostics.
+    assert_eq!(denied["definition"], "unit");
+    assert_eq!(denied["message"], "Rust build failed");
     assert!(
-        denied["message"]
-            .as_str()
-            .unwrap()
-            .contains("Operation not permitted"),
-        "{denied}"
+        !denied
+            .to_string()
+            .contains(outside.path().to_str().unwrap())
     );
     for (expr, code) in [
         ("loop {}", "trap"),
@@ -181,16 +183,16 @@ fn typed_functions_use_exact_values_and_reject_shape_changes() {
 }
 
 #[cfg(target_os = "macos")]
-fn javascript(code: &str) -> Value {
+fn typescript(code: &str) -> Value {
     json!({"op":"evaluate","input":4,"program":{"run":"next",
-      "definitions":{"next":{"input":"int","output":"int","body":{"javascript":code}}},
+      "definitions":{"next":{"input":"int","output":"int","body":{"typescript":code}}},
       "examples":[{"run":"next","input":1,"want":2}]}})
 }
 
 #[cfg(target_os = "macos")]
 #[test]
 fn offline_functions_have_fresh_globals_precise_numbers_and_no_ambient_inputs() {
-    let mut request = javascript("x => (globalThis.n = (globalThis.n || 0) + 1) + x");
+    let mut request = typescript("x => (globalThis.n = (globalThis.n || 0) + 1) + x");
     assert_eq!(ask(request.clone())["result"], 5);
     request["input"] = json!(i64::MAX);
     assert_eq!(ask(request)["error_code"], "precision");
@@ -204,11 +206,11 @@ fn offline_functions_have_fresh_globals_precise_numbers_and_no_ambient_inputs() 
         "async x => x",
         "x => x.missing",
     ] {
-        let r = ask(javascript(code));
-        assert_eq!(r["error_code"], "javascript", "{code} {r}");
+        let r = ask(typescript(code));
+        assert_eq!(r["error_code"], "typescript", "{code} {r}");
     }
     assert_eq!(
-        ask(javascript("(x,c) => c('other',x)"))["error_code"],
+        ask(typescript("(x,c) => c('other',x)"))["error_code"],
         "missing_method"
     );
 }
@@ -216,8 +218,8 @@ fn offline_functions_have_fresh_globals_precise_numbers_and_no_ambient_inputs() 
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires sandboxed wasm32 compiler"]
-fn offline_javascript_and_rust_agree_and_compose_on_new_inputs() {
-    let mut r = javascript("(x, call) => call('twice', x) / 2 + 1");
+fn offline_typescript_and_rust_agree_and_compose_on_new_inputs() {
+    let mut r = typescript("(x, call) => call('twice', x) / 2 + 1");
     r["op"] = json!("build");
     let p = &mut r["program"];
     p["definitions"]["next"]["body"]["imports"] = json!({"twice":"double"});
@@ -225,7 +227,7 @@ fn offline_javascript_and_rust_agree_and_compose_on_new_inputs() {
         json!({"input":"int","output":"int","body":{"rust_fn":"fn apply(x:i64)->i64 { x*2 }"}});
 
     p["definitions"]["compare"] = json!({"input":"list","output":"list","body":{
-        "javascript":"(xs, call) => xs.map(x => [call('f',x),x+1])","imports":{"f":"next"}}});
+        "typescript":"(xs, call) => xs.map(x => [call('f',x),x+1])","imports":{"f":"next"}}});
     p["examples"] = json!([{"run":"next","input":1,"want":2},{"run":"double","input":-1,"want":-2},{"run":"compare","input":[1],"want":[[2,2]]}]);
     p["run"] = json!("compare");
     r["input"] = json!([-20, -9, 0, 3, 40]);

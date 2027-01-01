@@ -1,5 +1,4 @@
 //! Quartermaster json_first_arg entry. Same modules as the desktop, no UI runtime.
-mod javascript;
 #[allow(
     dead_code,
     reason = "Library bindings are used only by desktop consumers"
@@ -8,6 +7,8 @@ mod program;
 mod requests;
 #[allow(dead_code, reason = "The desktop also retains admitted images")]
 mod rust;
+mod script;
+mod typescript;
 mod workshop;
 
 fn main() -> std::process::ExitCode {
@@ -17,7 +18,7 @@ fn main() -> std::process::ExitCode {
         return ExitCode::FAILURE;
     };
     if data == "--offline-worker" {
-        javascript::worker();
+        script::worker();
         return ExitCode::SUCCESS;
     }
     if data == "--workshop"

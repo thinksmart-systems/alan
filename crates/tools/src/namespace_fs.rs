@@ -125,6 +125,23 @@ pub(crate) fn resolve_namespace_path(namespace_cwd: &Path, raw: Option<&str>) ->
     Ok(join_components(&components))
 }
 
+/// Whether the Process cwd is inside an open project grant.
+#[cfg(feature = "codemode")]
+pub(crate) fn is_project_grant(cwd: &Path) -> bool {
+    cwd.starts_with("/mnt/grants") && cwd.components().count() >= 4
+}
+
+/// Resolve a project-relative source path and require it to stay inside the grant.
+#[cfg(feature = "codemode")]
+pub(crate) fn project_source_path(cwd: &Path, file: &str) -> Result<String> {
+    let path = resolve_namespace_path(cwd, Some(file))?;
+    anyhow::ensure!(
+        Path::new(&path).starts_with(cwd),
+        "Source outside the current project"
+    );
+    Ok(path)
+}
+
 #[derive(Clone)]
 pub(crate) struct NamespaceFs {
     transport: InProcessTransport,

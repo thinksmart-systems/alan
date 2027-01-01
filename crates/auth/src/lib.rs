@@ -13,10 +13,12 @@ mod test_http;
 mod token_data;
 
 pub use chatgpt::{
-    BrowserLoginCompletion, BrowserLoginOptions, ChatgptAuthConfig, ChatgptAuthError,
-    ChatgptAuthErrorKind, ChatgptAuthManager, ChatgptAuthSnapshot, ChatgptLoginSuccess,
-    ChatgptRequestAuth, ChatgptTransientRefreshKind, ImportedChatgptTokenBundle,
-    PendingBrowserLogin, new_chatgpt_session_id, parse_manual_browser_callback,
+    AUTH_REFRESH_AUDIT_FILE_NAME, BrowserLoginCompletion, BrowserLoginOptions, ChatgptAuthConfig,
+    ChatgptAuthError, ChatgptAuthErrorKind, ChatgptAuthManager, ChatgptAuthSnapshot,
+    ChatgptLoginSuccess, ChatgptRefreshAuditEntry, ChatgptRequestAuth, ChatgptTransientRefreshKind,
+    ImportedChatgptTokenBundle, PendingBrowserLogin, new_chatgpt_session_id,
+    parse_manual_browser_callback, read_latest_chatgpt_refresh_audit,
+    wait_for_in_flight_chatgpt_refreshes,
 };
 pub use storage::{
     ACCESS_TOKEN_REFRESH_WINDOW_SECS, AUTH_STORE_VERSION, AuthStorage, AuthStore,

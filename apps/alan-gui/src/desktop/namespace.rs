@@ -270,28 +270,12 @@ impl Store {
         self.desktop.scope_open.set(false);
         let scope = self.desktop.scope.get_untracked();
         let focused = self.focus.get_untracked().filter(|key| {
-            matches!(scope, super::scope::NamespaceScope::All)
+            matches!(scope, super::scope::MachineScope::All)
                 || untracked(|| {
                     super::scope::tile_matches_scope(*self, &Target::Namespace(key.clone()), &scope)
                 })
         });
-        let key = if let Some(key) = focused {
-            Some(key)
-        } else if let super::scope::NamespaceScope::Domain {
-            host,
-            domain:
-                super::scope::DomainKey::Project {
-                    key: project_key, ..
-                },
-        } = &scope
-            && let Some((boot, agent)) =
-                super::scope::find_live_scoped_agent_for_project(*self, host, project_key)
-        {
-            self.focus_agent(&boot, agent);
-            Some(boot)
-        } else {
-            super::scope::preferred_boot_for_scope(*self, &scope)
-        };
+        let key = focused.or_else(|| super::scope::preferred_boot_for_scope(*self, &scope));
         if let Some(key) = key {
             self.browse(key, path.into());
         } else {
@@ -319,6 +303,10 @@ impl Store {
     pub(crate) fn independent(&self, resume: Option<(String, String)>) {
         let store = *self;
         store.desktop.menu.set(None);
+        if let Err(reason) = store.new_environment() {
+            store.toast.set(Some((reason, false)));
+            return;
+        }
         if let Some((key, id)) = resume {
             if let Some((dir, selection)) = store.history_selection(&key, &id) {
                 store.launch_independent_in(dir, Some(selection));
@@ -346,6 +334,13 @@ impl Store {
         dir: std::path::PathBuf,
         resume: Option<crate::client::ResumeSelection>,
     ) {
+        let Ok(env) = self.new_environment() else {
+            self.toast.set(Some((
+                "Choose an available machine to start a session.".into(),
+                false,
+            )));
+            return;
+        };
         self.launch_project_session(
             dir,
             LaunchMode::Fresh,
@@ -353,7 +348,7 @@ impl Store {
             vec![],
             None,
             None,
-            None,
+            self.draft_placement(&env),
             resume,
         );
     }
@@ -406,6 +401,8 @@ impl Store {
 
 fn inspect_agent(store: Store, key: String, path: String) -> View {
     let dest = Target::Agent(key.clone(), path.clone());
+    let resource_key = key.clone();
+    let resource_agent = path.clone();
     let enter = move |tab: StageTab| {
         if store.live_agent(&key, &path).is_none() {
             store
@@ -447,6 +444,9 @@ fn inspect_agent(store: Store, key: String, path: String) -> View {
                 })),
         )
         .child(view().h(px(18.)))
+        .child(button("Resources ↗", Tone::Quiet, move || {
+            store.agent_resources(&resource_key, &resource_agent)
+        }))
         .child(divider_h())
         .child(
             row()
@@ -501,6 +501,18 @@ impl Page {
 
 mod floating_ask;
 pub(super) mod reference;
+mod resources;
+
+pub(super) fn file_title(path: &str) -> String {
+    if let Some(pid) = resources::process(path) {
+        return format!("Resources · #{pid}");
+    }
+    path.rsplit('/')
+        .next()
+        .filter(|n| !n.is_empty() && *n != "catalog")
+        .unwrap_or("Files")
+        .into()
+}
 
 pub(super) fn render(store: Store, id: u64, key: String) -> View {
     let k = key.clone();
@@ -552,6 +564,12 @@ pub(super) fn render(store: Store, id: u64, key: String) -> View {
                     floating_ask::error_with_lines(store, key, p.seq)
                 }
                 PageContent::Error(e) => column().p(px(18.)).child(body(e).text_color(ink::danger)),
+                PageContent::File(f)
+                    if p.lines.is_none()
+                        && let Some(pid) = resources::process(&f.path) =>
+                {
+                    resources::render(store, key, p.seq, pid, f)
+                }
                 PageContent::File(f) => floating_ask::file_preview(store, key, p.seq, f),
                 PageContent::Directory(entries) => {
                     let mut list = column().gap(px(0.));
@@ -570,6 +588,11 @@ pub(super) fn render(store: Store, id: u64, key: String) -> View {
                                     .py(px(12.))
                                     .child(group_label("Agent files")),
                             );
+                    }
+                    if p.path == "/" {
+                        list = list.child(view().px(px(18.)).py(px(8.)).child(caption(
+                            "Client files · Check Agent Resources for process access.",
+                        )));
                     }
                     if entries.is_empty() {
                         list = list.p(px(18.)).child(small("Empty directory"));

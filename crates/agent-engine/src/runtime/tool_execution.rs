@@ -71,6 +71,24 @@ where
         cancel,
         task_cancel,
     } = request;
+    let projection_adapter = runtime
+        .tool_execution
+        .execution_binding()
+        .and_then(|binding| binding.adapter());
+    let is_codemode_proposal =
+        super::transition::codemode_proposals::is_staged_codemode_proposal(tool_call);
+    let redact_proposal_value = |payload: &Value| -> Value {
+        if is_codemode_proposal {
+            super::transition::codemode_proposals::project_and_redact_proposal_arguments(
+                payload,
+                projection_adapter.as_ref(),
+            )
+        } else {
+            payload.clone()
+        }
+    };
+    let recorded_arguments = redact_proposal_value(tool_arguments);
+
     let effect_lifecycle = ToolEffectLifecycle::for_call(
         runtime.machine,
         &runtime.process_path,
@@ -104,7 +122,7 @@ where
                     "replay_tool_call": {
                         "call_id": tool_call.id,
                         "tool_name": tool_call.name,
-                        "arguments": tool_arguments,
+                        "arguments": recorded_arguments,
                     }
                 }),
                 runtime.machine.active_skills(),
@@ -117,7 +135,7 @@ where
             .await?;
         runtime.machine.record_tool_call_with_audit(
             &tool_call.name,
-            tool_arguments.clone(),
+            recorded_arguments,
             json!({
                 "status": "escalation_required",
                 "reason": escalation_reason,
@@ -143,7 +161,7 @@ where
     }
 
     emit(Event::ToolCallStarted {
-        title: super::tool_presentation::tool_title(&tool_call.name, tool_arguments),
+        title: super::tool_presentation::tool_title(&tool_call.name, &recorded_arguments),
         id: tool_call.id.clone(),
         name: tool_call.name.clone(),
         audit: tool_audit.clone(),
@@ -156,25 +174,26 @@ where
     }) = effect_plan
     {
         let dedupe_reason = "Matching terminal receipt found; skipped physical execution";
+        let recorded_replay = redact_proposal_value(&replay_payload);
         emit(Event::ToolCallCompleted {
             presentation: None,
             id: tool_call.id.clone(),
             name: Some(tool_call.name.clone()),
             success: Some(success),
-            result_preview: tool_result_preview(&replay_payload),
+            result_preview: tool_result_preview(&recorded_replay),
             audit: tool_audit.clone(),
         })
         .await;
         runtime.machine.record_tool_call_with_audit(
             &tool_call.name,
-            tool_arguments.clone(),
-            replay_payload.clone(),
+            recorded_arguments,
+            recorded_replay.clone(),
             success,
             tool_audit,
         );
         runtime
             .machine
-            .add_tool_message(&tool_call.id, &tool_call.name, replay_payload.clone());
+            .add_tool_message(&tool_call.id, &tool_call.name, recorded_replay);
         record_taint_if_ingested(
             runtime.machine,
             &runtime.agent_files,
@@ -215,7 +234,7 @@ where
                 .await;
                 runtime.machine.record_tool_call_with_audit(
                     &tool_call.name,
-                    tool_arguments.clone(),
+                    recorded_arguments,
                     failure.payload.clone(),
                     false,
                     tool_audit,
@@ -253,23 +272,25 @@ where
         && let Some(process_error) = error.downcast_ref::<NamespaceToolProcessError>()
         && let (Some(effect), Some(started)) = (effect_lifecycle.as_ref(), effect_start.as_ref())
     {
+        let recorded_error = redact_proposal_value(&tool_error_payload(error));
         effect.complete_unknown(
             runtime.machine,
             started,
-            &tool_error_payload(error),
+            &recorded_error,
             process_error.category.reason().to_string(),
         );
         // On failure the in-memory index and initial durable checkpoint remain Unknown.
         runtime.machine.flush_recorder().await?;
     }
-    if let Ok((value, _)) = &tool_result
+    if let Ok((value, _, _)) = &tool_result
         && let (Some(effect), Some(started)) = (effect_lifecycle.as_ref(), effect_start.as_ref())
     {
         let success = value.get("success").and_then(Value::as_bool) != Some(false);
+        let recorded_value = redact_proposal_value(value);
         effect.complete(
             runtime.machine,
             started,
-            value,
+            &recorded_value,
             success,
             (!success).then(|| "tool reported failure in payload".to_string()),
         );
@@ -277,15 +298,18 @@ where
     // Preserve the spawned Process before cancellation resets transition state.
     if task_cancel.is_cancelled() {
         let (payload, payload_success, observed_read_paths) = match &tool_result {
-            Ok((value, observed_read_paths)) => (
-                Some(tool_payload_for_tape(&runtime.agent_files, value).await),
-                value.get("success").and_then(Value::as_bool) != Some(false),
-                observed_read_paths.as_slice(),
-            ),
+            Ok((value, observed_read_paths, _)) => {
+                let evidence_value = redact_proposal_value(value);
+                (
+                    Some(tool_payload_for_tape(&runtime.agent_files, &evidence_value).await),
+                    value.get("success").and_then(Value::as_bool) != Some(false),
+                    observed_read_paths.as_slice(),
+                )
+            }
             Err(error) => {
                 if let Some(process_error) = error.downcast_ref::<NamespaceToolProcessError>() {
                     (
-                        Some(tool_error_payload(error)),
+                        Some(redact_proposal_value(&tool_error_payload(error))),
                         false,
                         process_error.observed_read_paths.as_slice(),
                     )
@@ -296,7 +320,7 @@ where
         };
         if let Some(payload) = payload {
             let taint_payload = match &tool_result {
-                Ok((value, _)) => value,
+                Ok((value, _, _)) => value,
                 Err(_) => &payload,
             };
             runtime
@@ -331,28 +355,53 @@ where
     }
 
     match tool_result {
-        Ok((value, observed_read_paths)) => {
+        Ok((mut value, observed_read_paths, observed_proposals)) => {
             // `Ok` is only the transport result — the Tool may report a logical
             // failure in its payload. Derive effect and completion status from it.
             let payload_success = value.get("success").and_then(Value::as_bool) != Some(false);
-            let tape_value = tool_payload_for_tape(&runtime.agent_files, &value).await;
+            if tool_call.name == "codemode"
+                && payload_success
+                && tool_arguments
+                    .get("dispatch_proposals")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                && let Some(out) = runtime.codemode_proposals_out
+            {
+                let executable_proposals = if !observed_proposals.is_empty() {
+                    observed_proposals
+                } else {
+                    value
+                        .get("proposals")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                if !executable_proposals.is_empty() {
+                    *out = executable_proposals;
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert("dispatched".to_string(), Value::Bool(true));
+                    }
+                }
+            }
+            let evidence_value = redact_proposal_value(&value);
+            let tape_value = tool_payload_for_tape(&runtime.agent_files, &evidence_value).await;
             emit(Event::ToolCallCompleted {
                 presentation: super::tool_presentation::tool_presentation(
                     &tool_call.name,
-                    tool_arguments,
-                    &value,
+                    &recorded_arguments,
+                    &evidence_value,
                 ),
                 id: tool_call.id.clone(),
                 name: Some(tool_call.name.clone()),
                 success: Some(payload_success),
-                result_preview: tool_result_preview(&value),
+                result_preview: tool_result_preview(&evidence_value),
                 audit: tool_audit.clone(),
             })
             .await;
             runtime.machine.record_tool_call_with_audit(
                 &tool_call.name,
-                tool_arguments.clone(),
-                value.clone(),
+                recorded_arguments,
+                evidence_value,
                 payload_success,
                 tool_audit.clone(),
             );
@@ -385,17 +434,26 @@ where
                 .downcast_ref::<NamespaceToolProcessError>()
                 .map(|process_error| process_error.observed_read_paths.as_slice())
                 .unwrap_or(&[]);
-            let error_payload = tool_error_payload(&err);
+            let error_payload = redact_proposal_value(&tool_error_payload(&err));
             if err.downcast_ref::<NamespaceToolProcessError>().is_none()
                 && let (Some(effect), Some(effect_start)) =
                     (effect_lifecycle.as_ref(), effect_start.as_ref())
             {
+                let err_reason = if is_codemode_proposal {
+                    let mut text = err.to_string();
+                    if let Some(adapter) = projection_adapter.as_ref() {
+                        text = adapter.project_text(&text);
+                    }
+                    crate::evidence::redact_secret_tokens(&text)
+                } else {
+                    err.to_string()
+                };
                 effect.complete(
                     runtime.machine,
                     effect_start,
                     &error_payload,
                     false,
-                    Some(err.to_string()),
+                    Some(err_reason),
                 );
             }
             emit(Event::ToolCallCompleted {
@@ -409,7 +467,7 @@ where
             .await;
             runtime.machine.record_tool_call_with_audit(
                 &tool_call.name,
-                tool_arguments.clone(),
+                recorded_arguments,
                 error_payload.clone(),
                 false,
                 tool_audit,
@@ -669,7 +727,7 @@ pub(super) async fn execute_tool_effect(
     tool_arguments: Value,
     cancel: &CancellationToken,
     timeout_secs: usize,
-) -> Result<(Value, Vec<String>)> {
+) -> Result<(Value, Vec<String>, Vec<Value>)> {
     let executable = format!("/bin/{tool_name}");
     let arguments_doc =
         serde_json::to_string(&tool_arguments).context("serialize tool arguments")?;
@@ -684,8 +742,9 @@ pub(super) async fn execute_tool_effect(
         )
         .await?;
     let observed_read_paths = std::mem::take(&mut tool.observed_read_paths);
+    let codemode_proposals = std::mem::take(&mut tool.codemode_proposals);
     let payload = namespace_tool_payload(tool)?;
-    Ok((payload, observed_read_paths))
+    Ok((payload, observed_read_paths, codemode_proposals))
 }
 
 #[cfg(test)]

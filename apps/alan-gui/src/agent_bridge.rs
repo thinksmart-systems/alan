@@ -340,7 +340,7 @@ fn register_desktop_shell_disclosures(store: Store) {
     let _ = use_disclosure_parts(
         DisclosurePartsConfig::new(
             ids::DESKTOP_SCOPE_OPEN,
-            "Namespace Switcher",
+            "Machine Switcher",
             move || untracked(|| store.desktop.scope_open.try_get()).unwrap_or(false),
             move |open| {
                 if open {
@@ -377,6 +377,7 @@ fn register_session_focus(store: Store) {
             map.insert(
                 "monitor".into(),
                 serde_json::json!({
+                    "open": store.desktop.monitor_open(),
                     "live": monitor.total,
                     "external": monitor.external,
                     "needs_you": monitor.needs_you,

@@ -19,6 +19,9 @@ use async_trait::async_trait;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
+#[path = "codemode_integration/pure_file.rs"]
+mod pure_file;
+
 #[derive(Clone)]
 enum Node {
     Dir,
@@ -345,7 +348,8 @@ async fn multi_tree_exploration_promise_all_and_clean_taint() {
         .execute(
             json!({
                 "code": r#"
-                    alan.log("cwd:", alan.ns.cwd());
+                    const here: string = alan.ns.cwd();
+                    alan.log("cwd:", here);
                     console.log("console-log");
                     console.info("console-info", 2);
                     console.warn("console-warn");
@@ -426,25 +430,26 @@ async fn fresh_runtime_and_vm_hardening_block_eval_function_and_prototype_pollut
         .execute(
             json!({
                 "code": r#"
-                    const checks = {
+                    const checks: Record<string, string> = {
                         leaked: typeof globalThis.leaked,
                         evalType: typeof globalThis.eval,
                         fetchType: typeof globalThis.fetch,
                         processType: typeof globalThis.process,
                         fsType: typeof globalThis.fs,
                     };
-                    for (const [name, fn] of [
-                        ["Function", () => Function("return 1")],
-                        ["AsyncFunction", () => (async () => {}).constructor("return 1")],
-                        ["ProtoFreeze", () => { Object.prototype.polluted = 1; }],
-                        ["ConsoleFreeze", () => { globalThis.console = {}; }],
-                        ["ConsolePropFreeze", () => { console.log = () => {}; }],
-                    ]) {
+                    const probes: [string, () => void][] = [
+                        ["Function", () => globalThis.Function("return 1")],
+                        ["AsyncFunction", () => ((async () => {}) as any).constructor("return 1")],
+                        ["ProtoFreeze", () => { const prototype: any = Object.prototype; prototype.polluted = 1; }],
+                        ["ConsoleFreeze", () => { const root: any = globalThis; root.console = {}; }],
+                        ["ConsolePropFreeze", () => { const logger: any = console; logger.log = () => {}; }],
+                    ];
+                    for (const [name,fn] of probes) {
                         try {
                             fn();
                             checks[name] = "ALLOWED";
                         } catch (err) {
-                            checks[name] = err.name;
+                            checks[name] = (err as any).name;
                         }
                     }
                     return checks;
@@ -467,7 +472,6 @@ async fn fresh_runtime_and_vm_hardening_block_eval_function_and_prototype_pollut
     assert_eq!(second["value"]["ConsoleFreeze"], "TypeError");
     assert_eq!(second["value"]["ConsolePropFreeze"], "TypeError");
 
-    // Syntax breakouts attempting to escape the async wrapper must fail at parse time.
     for payload in [
         "}); globalThis.__escaped = typeof eval; Object.prototype.pwn = 1; (async () => { return globalThis.__escaped;",
         "}[0] = async () => { return 1;",
@@ -730,7 +734,7 @@ async fn timeout_memory_call_read_and_cancellation_limits_are_enforced() {
         .execute(
             json!({
                 "code": r#"
-                    const results = await Promise.all(
+                    const results: { ok: boolean, code?: string, len?: number }[] = await Promise.all(
                         Array.from({ length: 8 }, () =>
                             alan.ns.read("pipe_fill.txt")
                                 .then(s => ({ ok: true, len: s.length }))

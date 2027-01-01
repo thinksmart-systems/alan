@@ -185,6 +185,16 @@ where
     }
     record_policy_decision(runtime.machine, tool_call, &policy_decision);
 
+    let is_codemode_proposal =
+        super::transition::codemode_proposals::is_staged_codemode_proposal(tool_call);
+    let sanitized_arguments = is_codemode_proposal.then(|| {
+        super::transition::codemode_proposals::project_and_redact_proposal_arguments(
+            tool_arguments,
+            runtime.projection_adapter.as_ref(),
+        )
+    });
+    let review_arguments = sanitized_arguments.as_ref().unwrap_or(tool_arguments);
+
     match policy_decision {
         ToolPolicyDecision::Allow { audit } => Ok(ToolAuthorizationOutcome::Authorized { audit }),
         ToolPolicyDecision::Escalate {
@@ -208,7 +218,7 @@ where
             details["replay_tool_call"] = json!({
                 "call_id": tool_call.id,
                 "tool_name": tool_call.name,
-                "arguments": tool_arguments,
+                "arguments": review_arguments,
             });
             details["escalation_correlation"] = json!({
                 "checkpoint_id": checkpoint_id,
@@ -218,6 +228,13 @@ where
                 "posture_authority_revision": pre_review_authority.posture_authority_revision,
             });
             details = append_skill_permission_hints(details, runtime.machine.active_skills());
+            if is_codemode_proposal {
+                details =
+                    super::transition::codemode_proposals::project_and_redact_proposal_arguments(
+                        &details,
+                        runtime.projection_adapter.as_ref(),
+                    );
+            }
 
             if matches!(route, EscalationRoute::Reviewer) {
                 let review_outcome =
@@ -225,7 +242,7 @@ where
                         Box::pin(super::smart_approval::review_smart_escalation(
                             &mut runtime,
                             tool_call,
-                            tool_arguments,
+                            review_arguments,
                             tool_capability,
                             &mut details,
                             &audit,
@@ -238,7 +255,7 @@ where
                         Box::pin(review_escalation(
                             &mut runtime,
                             tool_call,
-                            tool_arguments,
+                            review_arguments,
                             &details,
                             &audit,
                             &pre_review_authority,
@@ -288,7 +305,7 @@ where
                 .await?;
             runtime.machine.record_tool_call_with_audit(
                 &tool_call.name,
-                tool_arguments.clone(),
+                review_arguments.clone(),
                 json!({"status":"escalation_required","request_id": request_id.clone()}),
                 true,
                 Some(audit),
@@ -330,7 +347,7 @@ where
             .await;
             runtime.machine.record_tool_call_with_audit(
                 &tool_call.name,
-                tool_arguments.clone(),
+                review_arguments.clone(),
                 blocked_payload.clone(),
                 false,
                 Some(audit),

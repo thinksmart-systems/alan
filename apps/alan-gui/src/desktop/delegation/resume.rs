@@ -168,7 +168,7 @@ fn point_selector(points: Vec<alan_agent_protocol::TapePoint>, selected: Signal<
         format!("Through turn {} · {recorded}", point.through_turn)
     });
     if count == 1 {
-        return row().child(position);
+        return row().child(crate::tape_view::fork_mark()).child(position);
     }
     let step = |id: &'static str, label: &'static str, offset: isize| {
         let target = move |i: usize| i.saturating_add_signed(offset).min(count - 1);
@@ -184,6 +184,8 @@ fn point_selector(points: Vec<alan_agent_protocol::TapePoint>, selected: Signal<
     };
     row()
         .gap(px(8.))
+        .flex_wrap()
+        .child(crate::tape_view::fork_mark())
         .child(step(EARLIER, "Earlier", -1))
         .child(position)
         .child(step(LATER, "Later", 1))

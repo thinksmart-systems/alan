@@ -243,10 +243,10 @@ The Composer SHALL present one primary action and keep interruption accessible. 
 - **AND** Escape dismisses higher layers and request details before returning to work without interrupting an Agent
 
 #### Scenario: Start with concurrent work
-- **WHEN** there is no saved layout and the first live inventory has several Agents
-- **THEN** place an automatic Monitor (20% of the usable viewport, bounded to 244–320 pt) to the left of the untouched conversation or draft. Use the remaining width for work, keeping the text and composer within a centered reading measure
-- **AND** below the threshold for both columns and a 672 pt work tile, reveal the complete work tile with the Monitor accessible to the left
-- **AND** later activity only updates the monitor and global counts. It cannot reopen a dismissed Tile or move the viewport
+- **WHEN** several Agents are present at launch, reconnect or later in a session
+- **THEN** update the global counts without opening the Monitor, changing focus or moving the viewport
+- **AND** only user action or opt-in restoration of a visible Monitor can reveal it. Restore hidden layouts as hidden
+- **AND** keep clients awaiting delegation in External. Count an Agent in Needs You only for a live pending request, independent of client write access
 - **AND** opening Files reclaims automatic first-screen margins before budgeting a readable pair. Keep the Monitor beside that pair when at least 512 pt remains for Files. Preserve manually chosen or restored sizes
 
 #### Scenario: Scan and inspect
@@ -536,7 +536,7 @@ mechanism and have a bounded, revocable execution lifetime.
 - **THEN** I can see which work it evaluated, inspect the result and revisit the definition without installing a special control
 
 ### Requirement: Reprogrammable commands share a bounded execution contract
-Alan SHALL support offline JavaScript and typed Rust commands over explicit
+Alan SHALL support offline TypeScript and typed Rust commands over explicit
 values, preserve existing command revisions and keep adoption under user
 control. Authoring SHALL use existing grants and require no manually
 provisioned build session.
@@ -554,3 +554,57 @@ provisioned build session.
 #### Scenario: Preserve working definitions
 - **WHEN** replay differs or a command exceeds its execution budget
 - **THEN** Alan rejects the candidate and preserves the last accepted definition and pinned uses
+
+### Requirement: Authors can test a command against its real contract
+Alan SHALL expose actual input and result contracts, including unavailable
+facts. It SHALL support factoring a simple bounded batch through a named
+TypeScript or typed Rust function and identify the failing definition and
+example on a failed check without including private values in diagnostics.
+
+#### Scenario: Test a helper on a batch
+- **WHEN** the author extracts a simple operation on each of 128 small integers
+- **THEN** the inline and imported versions produce the same values
+- **AND** excessive work and precision loss are still rejected
+
+#### Scenario: Diagnose a failed check
+- **WHEN** a nested definition fails on a saved example
+- **THEN** the author can locate the failure and distinguish type, budget and build errors without revealing the input
+
+#### Scenario: Inspect the data available to a command
+- **WHEN** the author requests the contract of a supported use
+- **THEN** it matches the projected data and describes missing evidence and the expected result
+
+### Requirement: Authors can reuse ordinary source without acquiring authority
+Alan SHALL let authors check a pure TypeScript computation from Code Mode
+as a reusable command over explicit values and compare ordinary source
+against a retained legacy rule before adopting a change.
+
+#### Scenario: Reuse one-off source
+- **WHEN** the author checks the same computation with new examples
+- **THEN** the source is reusable without carrying over credentials, handles or access to the namespace
+- **AND** adoption remains a separate user decision
+
+#### Scenario: Replace a legacy rule
+- **WHEN** the same rule is expressed as an ordinary function
+- **THEN** compare retained examples and current inputs before replacement
+- **AND** reject a mismatch, preserve pins and support undo after a successful change
+
+#### Scenario: Identify a broken source before trying an example
+- **WHEN** a source file cannot be resolved for a named definition
+- **THEN** the author sees the safe failure reason and, when available, the definition and module
+- **AND** the error hides unsafe labels, private paths and raw host diagnostics
+
+### Requirement: Transition script commands as a complete library
+
+The desktop SHALL preserve original data and publish the TypeScript
+library only when every retained program, binding and historical
+snapshot has been verified. New script definitions SHALL be TypeScript.
+
+#### Scenario: An old pin cannot migrate
+- **WHEN** the active source checks but one retained pin or undo entry fails
+- **THEN** the original file remains unchanged and the whole transition stops
+
+#### Scenario: Finish once
+- **WHEN** every retained entry verifies and the source remains current
+- **THEN** a single publication preserves the original and all relationships
+- **AND** reopening and undo use the migrated definitions without executing old script source

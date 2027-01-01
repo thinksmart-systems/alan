@@ -694,7 +694,6 @@ impl Store {
             }
             flush(&mut pending);
         });
-        self.place_initial_monitor();
     }
 
     pub(super) fn apply(&self, update: Update) {

@@ -8,6 +8,9 @@
 //! process join the in-flight refresh, while independent Processes serialize on
 //! the file lock and re-read the store after acquiring it.
 
+use super::audit::{
+    ChatgptRefreshAuditEntry, allowlisted_oauth_error_code, append_refresh_audit_best_effort,
+};
 use super::{
     ChatgptAuthError, ChatgptAuthManager, ChatgptRequestAuth, ChatgptTransientRefreshKind,
     DIRECT_TOKEN_SCOPE, TOKEN_PATH, ensure_expected_account_matches, form_encode,
@@ -38,6 +41,84 @@ struct InFlightRefresh {
 static IN_FLIGHT_REFRESHES: LazyLock<StdMutex<HashMap<PathBuf, InFlightRefresh>>> =
     LazyLock::new(StdMutex::default);
 static NEXT_FLIGHT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Wait up to `timeout` for all currently in-flight ChatGPT token refreshes in this process
+/// to finish persisting their rotated single-use `refresh_token` before shutdown or exit.
+///
+/// Loops briefly within the single overall `timeout` deadline in case a queued follower
+/// immediately becomes the next leader after the prior leader releases its slot.
+/// Returns `true` if every in-flight refresh drained before `timeout`, or `false` on timeout.
+pub async fn wait_for_in_flight_chatgpt_refreshes(timeout: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let receivers: Vec<watch::Receiver<Option<SharedOutcome>>> = {
+            let map = IN_FLIGHT_REFRESHES
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            map.values().map(|entry| entry.rx.clone()).collect()
+        };
+        if receivers.is_empty() {
+            return true;
+        }
+        for mut rx in receivers {
+            if rx.borrow().is_some() {
+                continue;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            if tokio::time::timeout(remaining, rx.wait_for(Option::is_some))
+                .await
+                .is_err()
+            {
+                return false;
+            }
+        }
+        tokio::task::yield_now().await;
+        let still_active = {
+            let map = IN_FLIGHT_REFRESHES
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            !map.is_empty()
+        };
+        if !still_active {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+    }
+}
+
+#[derive(Default)]
+struct RefreshAuditCapture {
+    outcome: Option<&'static str>,
+    http_status: Option<u16>,
+    oauth_error: Option<&'static str>,
+}
+
+fn classify_audit_outcome(result: &Result<StoredChatgptAuth, ChatgptAuthError>) -> &'static str {
+    match result {
+        Ok(_) => "ok",
+        Err(ChatgptAuthError::TokenExpired) => "token_expired",
+        Err(ChatgptAuthError::WorkspaceMismatch { .. }) => "workspace_mismatch",
+        Err(ChatgptAuthError::RefreshTransient { .. }) => "transient",
+        Err(ChatgptAuthError::Http(err))
+            if err
+                .status()
+                .is_some_and(|s| matches!(s.as_u16(), 401 | 403)) =>
+        {
+            "refresh_failed"
+        }
+        Err(ChatgptAuthError::Http(_) | ChatgptAuthError::Json(_)) => "transient",
+        Err(ChatgptAuthError::Io(err)) if err.kind() == io::ErrorKind::WouldBlock => {
+            "replace_conflict"
+        }
+        Err(ChatgptAuthError::NotLoggedIn) => "not_logged_in",
+        Err(_) => "refresh_failed",
+    }
+}
 
 struct InFlightCleanupGuard {
     key: PathBuf,
@@ -124,6 +205,14 @@ pub(super) enum RefreshMode {
 }
 
 impl RefreshMode {
+    const fn as_str(&self) -> &'static str {
+        match self {
+            Self::IfNeeded => "if_needed",
+            Self::Force => "force",
+            Self::Rejected(_) => "rejected",
+        }
+    }
+
     fn requires_refresh(&self, auth: &StoredChatgptAuth) -> bool {
         match self {
             Self::IfNeeded => auth.should_refresh(Utc::now()),
@@ -239,6 +328,43 @@ impl ChatgptAuthManager {
         expected_account_id: Option<&str>,
         mode: &RefreshMode,
     ) -> Result<StoredChatgptAuth, ChatgptAuthError> {
+        let started = std::time::Instant::now();
+        let mut capture = RefreshAuditCapture::default();
+        let result = self
+            .run_locked_refresh_inner(observed, expected_account_id, mode, &mut capture)
+            .await;
+        let outcome = capture
+            .outcome
+            .unwrap_or_else(|| classify_audit_outcome(&result));
+        let http_status = capture.http_status.or_else(|| match &result {
+            Err(ChatgptAuthError::Http(err)) => err.status().map(|s| s.as_u16()),
+            _ => None,
+        });
+        let entry = ChatgptRefreshAuditEntry {
+            ts: Utc::now().to_rfc3339(),
+            pid: std::process::id(),
+            exe: std::env::current_exe()
+                .ok()
+                .map(|path| path.display().to_string()),
+            pkg_version: env!("CARGO_PKG_VERSION").to_string(),
+            credential_id: self.credential_id().to_string(),
+            mode: mode.as_str().to_string(),
+            outcome: outcome.to_string(),
+            http_status,
+            oauth_error: capture.oauth_error.map(str::to_string),
+            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        };
+        append_refresh_audit_best_effort(&self.inner.storage, &entry);
+        result
+    }
+
+    async fn run_locked_refresh_inner(
+        &self,
+        observed: &StoredChatgptAuth,
+        expected_account_id: Option<&str>,
+        mode: &RefreshMode,
+        capture: &mut RefreshAuditCapture,
+    ) -> Result<StoredChatgptAuth, ChatgptAuthError> {
         let _store_guard = self
             .inner
             .storage
@@ -251,26 +377,42 @@ impl ChatgptAuthManager {
         // Another refresher (this Process or another one) rotated the credentials
         // while this caller waited; reuse its result instead of refreshing again.
         if auth != *observed || !mode.requires_refresh(&auth) {
+            capture.outcome = Some("reused_after_lock");
             return Ok(auth);
         }
 
         if auth.tokens.refresh_token.trim().is_empty() {
+            capture.outcome = Some("token_expired");
             return Err(ChatgptAuthError::TokenExpired);
         }
         if !auth.has_issued_client_id() {
+            capture.outcome = Some("missing_client_id");
             return Err(ChatgptAuthError::RefreshFailed(
                 "stored ChatGPT credential is missing an issued client_id; re-run `alan login chatgpt`"
                     .to_string(),
             ));
         }
 
-        self.refresh_inner(&auth, expected_account_id).await
+        self.refresh_inner(&auth, expected_account_id, capture)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn refresh_inner_for_audit(
+        &self,
+        existing: &StoredChatgptAuth,
+        expected_account_id: Option<&str>,
+    ) -> Result<StoredChatgptAuth, ChatgptAuthError> {
+        let mut capture = RefreshAuditCapture::default();
+        self.refresh_inner(existing, expected_account_id, &mut capture)
+            .await
     }
 
     async fn refresh_inner(
         &self,
         existing: &StoredChatgptAuth,
         expected_account_id: Option<&str>,
+        capture: &mut RefreshAuditCapture,
     ) -> Result<StoredChatgptAuth, ChatgptAuthError> {
         #[derive(Deserialize)]
         struct RefreshResponse {
@@ -305,6 +447,7 @@ impl ChatgptAuthManager {
             .await?;
 
         let status = response.status();
+        capture.http_status = Some(status.as_u16());
         if !status.is_success() {
             let transient_kind = match status.as_u16() {
                 408 => Some(ChatgptTransientRefreshKind::Timeout),
@@ -313,6 +456,7 @@ impl ChatgptAuthManager {
                 _ => None,
             };
             if let Some(kind) = transient_kind {
+                capture.outcome = Some("transient");
                 return Err(ChatgptAuthError::RefreshTransient {
                     kind,
                     message: format!("token endpoint returned HTTP {status}"),
@@ -324,23 +468,27 @@ impl ChatgptAuthManager {
                 && let Some(error) = body.get("error")
                 && let Some(code) = error.as_str().or_else(|| error.get("code")?.as_str())
             {
+                capture.oauth_error = allowlisted_oauth_error_code(code);
                 match code {
                     "invalid_grant"
                     | "refresh_token_expired"
                     | "refresh_token_reused"
                     | "refresh_token_revoked"
                     | "refresh_token_invalidated" => {
+                        capture.outcome = Some("invalid_grant");
                         return Err(ChatgptAuthError::RefreshFailed(format!(
                             "ChatGPT rejected this session ({code}). Sign in again with `alan connection login <profile-id>`."
                         )));
                     }
                     "temporarily_unavailable" | "server_error" => {
+                        capture.outcome = Some("transient");
                         return Err(ChatgptAuthError::RefreshTransient {
                             kind: ChatgptTransientRefreshKind::Unavailable,
                             message: format!("token endpoint returned HTTP {status} ({code})"),
                         });
                     }
                     "invalid_client" | "invalid_request" | "invalid_scope" | "invalid_target" => {
+                        capture.outcome = Some("refresh_failed");
                         return Err(ChatgptAuthError::RefreshFailed(format!(
                             "token endpoint returned HTTP {status} ({code})"
                         )));
@@ -348,6 +496,7 @@ impl ChatgptAuthManager {
                     _ => {}
                 }
             }
+            capture.outcome = Some("refresh_failed");
             return Err(ChatgptAuthError::RefreshFailed(format!(
                 "token endpoint returned HTTP {status}"
             )));
@@ -410,10 +559,14 @@ impl ChatgptAuthManager {
                 access_claims.subject.as_deref(),
             )?;
         }
-        ensure_expected_account_matches(expected_account_id, &persisted)?;
+        // Persist a valid rotation for the stored account BEFORE checking caller-supplied
+        // `expected_account_id`, so a caller workspace mismatch never burns a single-use
+        // `refresh_token` without saving its rotated replacement.
         self.inner
             .storage
             .replace_refreshed_chatgpt(credential_id, existing, &persisted)?;
+        ensure_expected_account_matches(expected_account_id, &persisted)?;
+        capture.outcome = Some("ok");
         Ok(persisted)
     }
 }

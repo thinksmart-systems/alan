@@ -1,9 +1,9 @@
 //! The monitor is a global view. Looking at it must never retarget a draft.
 use super::{
     Desktop, Target,
-    agents_monitor::{MonitorFilter, summarize},
+    agents_monitor::MonitorFilter,
     layout::Id,
-    scope::{NamespaceScope, ScopeMatcher},
+    scope::{MachineScope, ScopeMatcher},
     surface,
 };
 use crate::{components::*, state::Store};
@@ -14,7 +14,7 @@ pub(super) struct ReturnTo {
     active: Option<Id>,
     left: f32,
     viewport: f32,
-    scope: NamespaceScope,
+    scope: MachineScope,
     opened: bool,
     owner: Target,
     temporary: bool,
@@ -52,59 +52,6 @@ impl Desktop {
             b.active = active.or(Some(id));
         });
         id
-    }
-}
-
-impl Store {
-    /// Decide once on delivery of the first live census, outside the
-    /// reactive render pass. Later background work never rearranges the desk.
-    pub(crate) fn place_initial_monitor(&self) {
-        let store = *self;
-        let d = store.desktop;
-        if !d.first_census.get() {
-            return;
-        }
-        let candidate = d.board.with(|b| match b.tiles.as_slice() {
-            [] => None,
-            [t] if !t.hidden
-                && !b.overview
-                && matches!(
-                    t.target,
-                    Target::Blank(_) | Target::Agent(..) | Target::Project(_)
-                ) =>
-            {
-                Some(true)
-            }
-            _ => Some(false),
-        });
-        let Some(candidate) = candidate else {
-            return;
-        };
-        if !candidate
-            || !d.blank_text.with(|m| m.values().all(String::is_empty))
-            || !store.draft.get().is_empty()
-        {
-            d.first_census.replace(false);
-            return;
-        }
-        let total = store.instances.with(|list| {
-            list.iter()
-                .any(|i| {
-                    i.link == crate::state::Link::Live
-                        && i.snap_current()
-                        && i.snap.observed.is_some()
-                        && i.snap.census_listed
-                })
-                .then(|| summarize(list).total)
-        });
-        let Some(total) = total else {
-            return;
-        };
-        d.first_census.replace(false);
-        if total >= 2 {
-            d.place_monitor();
-            d.reveal.update(|n| *n += 1);
-        }
     }
 }
 
@@ -174,7 +121,7 @@ impl Store {
         }
     }
 
-    // Dock selection and title-bar drags can activate a monitor placed at launch.
+    // Dock selection and title-bar drags can activate a restored monitor.
     pub(super) fn remember_monitor_origin(&self) {
         let d = self.desktop;
         if d.monitor_return
@@ -377,11 +324,10 @@ fn visit_from_files_returns_to_the_original_agent_and_its_draft() {
         store.instances.set(vec![inst]);
         store.open_tile(root, false);
     });
-    let census = move |count, listed, complete| {
+    let census = move |count, complete| {
         let i = store.focused().unwrap();
         let mut snap = i.snap;
         snap.observed = Some(std::time::Instant::now());
-        snap.census_listed = listed;
         snap.census_complete = complete;
         snap.processes = (1..=count)
             .map(|pid| ProcessNode {
@@ -398,17 +344,17 @@ fn visit_from_files_returns_to_the_original_agent_and_its_draft() {
             snap: Box::new(snap),
         }]);
     };
-    harness.with_agent(move |_| census(1, false, false));
+    harness.with_agent(move |_| census(1, false));
     harness.with_agent(move |_| {
         assert!(!store.desktop.monitor_open());
-        census(34, true, false);
+        census(34, false);
     });
     harness.with_agent(move |_| {
-        assert!(store.desktop.monitor_open());
-        store.close_monitor();
-        census(2, true, true);
+        assert!(!store.desktop.monitor_open());
+        census(2, true);
     });
     harness.with_agent(move |_| {
+        assert!(!store.desktop.monitor_open());
         store.open_tile(Target::Agent("host".into(), "/agent/2".into()), false);
     });
     harness.with_agent(move |_| {
@@ -473,4 +419,101 @@ fn visit_from_files_returns_to_the_original_agent_and_its_draft() {
         let (message, _) = store.toast.get().expect("missing return target");
         assert!(message.contains("Original Agent"));
     });
+}
+
+// Read-only replay. Times are fixture seconds, not wall-clock latency.
+// Compare the old connection signal with the observed request on each frame.
+#[test]
+fn queued_runner_only_interrupts_for_the_original_decision() {
+    use super::agents_monitor::{AgentState, MonitorSummary, project_agents};
+    use crate::agent_bridge::tests::mock_live_instance;
+    use crate::model::{Activity, PendingRequest};
+
+    let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        super::install(store);
+        (super::render(store), store)
+    });
+    h.with_agent(move |_| {
+        let mut i = mock_live_instance("boot", "/agent/1", "/agent/1");
+        i.snap.root_known = true;
+        i.snap.delegation = super::delegation::parse_control(b"waiting 7");
+        store.instances.set(vec![i]);
+        store.open_tile(Target::Agent("boot".into(), "/agent/1".into()), false);
+    });
+    let mut intents = h.with_agent(move |_| {
+        store.draft.set("unrelated".into());
+        store.record_intents()
+    });
+    let mut legacy_false = 0;
+    let mut receipts = Vec::new();
+    let mut visible = false;
+    use AgentState::{Idle, NeedsYou, Running, Unknown};
+    for (second, expected) in [
+        (0, Running),
+        (3599, Running), // remote job still queued
+        (3600, Unknown), // failure, request listing interrupted
+        (3601, NeedsYou),
+        (3602, NeedsYou), // recovered listing, duplicate frame
+        (3603, Idle),
+        (3604, Idle),
+    ] {
+        h.with_agent(move |_| {
+            let i = store.focused().unwrap();
+            let mut snap = i.snap;
+            snap.observed = Some(std::time::Instant::now());
+            snap.activity = if second < 3600 {
+                Activity::Running
+            } else {
+                Activity::Idle
+            };
+            snap.requests_complete = second != 3600;
+            snap.requests.clear();
+            if (3601..3603).contains(&second) {
+                snap.requests.push(PendingRequest::from_files(
+                    "r0",
+                    "confirmation",
+                    "Retry?",
+                    "",
+                ));
+            }
+            store.apply_batch(vec![crate::worker::Update::Snapshot {
+                key: "boot".into(),
+                epoch: i.focus_epoch,
+                snap: Box::new(snap),
+            }]);
+        });
+        let (legacy, count, receipt) = h.with_agent(move |_| {
+            let rows = store.instances.with(|list| project_agents(list));
+            let counts = MonitorSummary::from_entries(&rows);
+            assert_eq!((counts.total, counts.external), (1, 1));
+            assert_eq!(rows[0].state, expected);
+            assert!(
+                rows[0]
+                    .state_evidence()
+                    .contains("Client access · read-only")
+            );
+            let pending = rows[0].pending_requests > 0;
+            assert_eq!(counts.needs_you, usize::from(pending));
+            assert!(store.desktop.owner.get() == Target::Agent("boot".into(), "/agent/1".into()));
+            assert!(!store.desktop.monitor_open());
+            assert_eq!(store.draft.get(), "unrelated");
+            (
+                matches!(rows[0].delegation, Some(("grant", _))) && !pending,
+                counts.needs_you,
+                store.attention().first().map(|a| a.identity()),
+            )
+        });
+        legacy_false += usize::from(legacy);
+        if count > 0 && !visible {
+            receipts.push((second, receipt.unwrap()));
+        }
+        visible = count > 0;
+    }
+    assert_eq!(legacy_false, 5);
+    assert_eq!(receipts, [(3601, "boot:/agent/1/requests/r0".into())]);
+    assert!(
+        intents.try_recv().is_err(),
+        "passive observation emitted work"
+    );
 }

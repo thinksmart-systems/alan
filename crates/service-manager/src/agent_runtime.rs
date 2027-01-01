@@ -30,7 +30,7 @@ mod child_wait;
 mod helpers;
 #[path = "agent_runtime/history_discovery.rs"]
 mod history_discovery;
-pub use history_discovery::recorded_project_reply;
+pub use history_discovery::{recorded_project_question, recorded_project_reply};
 mod pause_answer;
 mod pause_record;
 mod process_cleanup;
@@ -675,7 +675,10 @@ impl AgentRuntimeService {
             },
         ))
         .with_namespace_cwd(&launch.template.launch_context.cwd)
-        .with_tool_process_context(pid.as_u64(), self.tool_runner.clone());
+        .with_tool_process_context(pid.as_u64(), self.tool_runner.clone())
+        .with_codemode_mcp_proposal_port(crate::mcpfs::binding::proposal_port(
+            &launch.template.launch_context.mcp_mounts,
+        ));
         if launch.is_primary_root
             && !launch.template.ephemeral_rollout
             && !launch.template.process.ephemeral_context

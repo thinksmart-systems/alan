@@ -137,7 +137,7 @@ fn scrub_inline_key_value_secrets(text: &str) -> String {
     out
 }
 
-fn is_sensitive_inline_key(key: &str) -> bool {
+pub(crate) fn is_sensitive_inline_key(key: &str) -> bool {
     let normalized = key
         .chars()
         .filter(char::is_ascii_alphanumeric)

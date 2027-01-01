@@ -14,10 +14,10 @@ pub async fn s06_import_graph_hub_service_map(
 ) -> BenchmarkRow {
     let js = r#"
         const files = await alan.ns.glob("**/*.rs", { path: "/mnt/project/src" });
-        const fanIn = {};
-        const modSvc = {};
+        const fanIn: Record<string, number> = {};
+        const modSvc: Record<string, string> = {};
         await Promise.all(files.map(async (p) => {
-            const name = p.split("/").pop().replace(/\.rs$/, "");
+            const name = p.split("/").pop()!.replace(/\.rs$/, "");
             const text = await alan.ns.read(p);
             const svc = (text.match(/\/\/ @service:\s*(\S+)/) || [])[1] || "";
             modSvc[name] = svc;
@@ -196,7 +196,7 @@ pub async fn s08_security_todo_incident_join(ctx: &ToolContext, cm: &CodemodeToo
         );
         const byTicket = Object.fromEntries(incs.map(i => [i.ticket, i]));
         return hits.map((h, idx) => {
-            const ticket = (h.text.match(/SEC-\d+/) || [""])[0];
+            const ticket = h.text.match(/SEC-\d+/)?.[0] ?? "";
             const nextFn = (sources[idx].match(/pub (?:async )?fn ([a-z0-9_]+)/) || ["", ""])[1];
             const inc = byTicket[ticket];
             return {

@@ -135,7 +135,7 @@ fn settings_tile_persists_when_another_tile_is_focused_and_closes_explicitly() {
     });
 }
 
-fn live_root_instance(boot: &str, label: &str) -> Instance {
+pub(super) fn live_root_instance(boot: &str, label: &str) -> Instance {
     let mut i = mock_live_instance(boot, "/agent/1", "/agent/1");
     i.project_name = Some(label.into());
     i.snap.observed = Some(std::time::Instant::now());
@@ -204,7 +204,7 @@ fn scope_filters_board_and_dock_geometry_non_destructively_and_preserves_drafts(
         store
             .desktop
             .scope
-            .set(scope::NamespaceScope::Host(scope::HostScope::LocalVm));
+            .set(scope::MachineScope::Host(scope::HostScope::LocalVm));
         assert!(store.scoped_has_multiple());
         assert!(store.scoped_extent(false) > vp);
         let original = store.scoped_width(id_vm);
@@ -245,7 +245,7 @@ fn scope_filters_board_and_dock_geometry_non_destructively_and_preserves_drafts(
         assert_eq!(store.desktop.blank_text.get()[&blank_id], "unsent blank");
 
         // Widening back to All restores full multi-tile layout and all drafts.
-        store.desktop.scope.set(scope::NamespaceScope::All);
+        store.desktop.scope.set(scope::MachineScope::All);
         assert!(store.scoped_has_multiple());
         assert!(store.scoped_extent(false) > vp);
         store.activate(id_a);
@@ -274,6 +274,9 @@ fn all_scope_host_badges_and_explicit_navigation_widens_scope() {
         store.instances.set(vec![local, vm, remote]);
         store.workstation.update(|w| {
             w.status = Some(WorkstationStatusReport {
+                backend_available: true,
+                state: crate::workstation::WorkstationLifecycleState::Running,
+                endpoint_dir: Some("/test/vm".into()),
                 boot_id: Some("boot-vm".into()),
                 ..Default::default()
             });
@@ -321,7 +324,7 @@ fn all_scope_host_badges_and_explicit_navigation_widens_scope() {
         store
             .desktop
             .scope
-            .set(scope::NamespaceScope::Host(scope::HostScope::LocalVm));
+            .set(scope::MachineScope::Host(scope::HostScope::LocalVm));
         assert_eq!(
             store.new_environment(),
             Ok(layout::Environment::Home(Some(
@@ -336,7 +339,7 @@ fn all_scope_host_badges_and_explicit_navigation_widens_scope() {
         ));
         assert_eq!(
             store.desktop.scope.get_untracked(),
-            scope::NamespaceScope::Host(scope::HostScope::LocalVm)
+            scope::MachineScope::Host(scope::HostScope::LocalVm)
         );
 
         // Explicit navigation may widen the scope. The monitor remains on the board.
@@ -347,7 +350,7 @@ fn all_scope_host_badges_and_explicit_navigation_widens_scope() {
         assert!(store.desktop.monitor_open());
         assert_eq!(
             store.desktop.scope.get_untracked(),
-            scope::NamespaceScope::All
+            scope::MachineScope::All
         );
         assert_eq!(store.focus.get_untracked().as_deref(), Some("boot-remote"));
 
@@ -355,11 +358,11 @@ fn all_scope_host_badges_and_explicit_navigation_widens_scope() {
         store
             .desktop
             .scope
-            .set(scope::NamespaceScope::Host(scope::HostScope::LocalVm));
+            .set(scope::MachineScope::Host(scope::HostScope::LocalVm));
         store.reveal_process("boot-local", "/agent/1");
         assert_eq!(
             store.desktop.scope.get_untracked(),
-            scope::NamespaceScope::All
+            scope::MachineScope::All
         );
         assert_eq!(store.focus.get_untracked().as_deref(), Some("boot-local"));
     });
@@ -404,7 +407,7 @@ fn dynamic_island_remains_global_and_surfaces_out_of_scope_yields() {
         store
             .desktop
             .scope
-            .set(scope::NamespaceScope::Host(scope::HostScope::LocalVm));
+            .set(scope::MachineScope::Host(scope::HostScope::LocalVm));
         assert!(store.stage_obscured());
         assert_eq!(store.background_attention().len(), 1);
 
@@ -561,7 +564,7 @@ fn desktop_scope_and_island_disclosures_toggle_on_channel_a_and_deny_channel_b()
         assert_eq!(scope_ctrl.state.get("scope_kind"), Some(&json!("all")));
         assert_eq!(
             scope_ctrl.state.get("scope_label"),
-            Some(&json!("All Namespaces"))
+            Some(&json!("All Machines"))
         );
 
         let island_ctrl = snap
@@ -682,32 +685,20 @@ fn canonical_host_focused_project_child_never_reclassifies_personal_root() {
 
         let root_tile = Target::Agent("boot-canon".into(), "/agent/root".into());
         let child_tile = Target::Agent("boot-canon".into(), "/agent/42".into());
-        let personal_scope = scope::NamespaceScope::Domain {
-            host: scope::HostScope::LocalNative,
-            domain: scope::DomainKey::Personal,
-        };
-        let cadio_scope = scope::NamespaceScope::Domain {
-            host: scope::HostScope::LocalNative,
-            domain: scope::DomainKey::Project {
-                key: "proj-cadio".into(),
-                label: "cadio".into(),
-            },
-        };
-
-        assert!(
-            scope::tile_matches_scope(store, &root_tile, &personal_scope),
-            "canonical Personal root must stay in Personal even when a project child is focused"
+        let local = scope::MachineScope::Host(scope::HostScope::LocalNative);
+        for target in [root_tile, child_tile] {
+            assert!(scope::tile_matches_scope(store, &target, &local));
+        }
+        assert_eq!(
+            store
+                .project_key_for_scoped_agent("boot-canon", "/agent/42")
+                .as_deref(),
+            Some("proj-cadio")
         );
-        assert!(
-            !scope::tile_matches_scope(store, &root_tile, &cadio_scope),
-            "canonical Personal root must not move into the focused child's project filter"
+        assert_eq!(
+            store.project_key_for_scoped_agent("boot-canon", "/agent/root"),
+            None
         );
-        assert!(scope::tile_matches_scope(store, &child_tile, &cadio_scope));
-        assert!(!scope::tile_matches_scope(
-            store,
-            &child_tile,
-            &personal_scope
-        ));
     });
 }
 
@@ -737,26 +728,16 @@ fn local_vm_project_draft_preserves_scope_and_enforces_vm_placement_on_submit() 
                 ..Default::default()
             });
         });
-        let vm_scope = scope::NamespaceScope::Domain {
-            host: scope::HostScope::LocalVm,
-            domain: scope::DomainKey::Project {
-                key: "proj-alan".into(),
-                label: "alan".into(),
-            },
-        };
+        let vm_scope = scope::MachineScope::Host(scope::HostScope::LocalVm);
         store.desktop.scope.set(vm_scope.clone());
 
-        // Cmd+N preserves the Local VM project scope and tags the new draft with the VM host.
-        store.new_view();
-        assert_eq!(
-            store.desktop.scope.get_untracked(),
-            vm_scope,
-            "creating a draft inside a Local VM project scope must not reset scope to All"
-        );
         let vm_env = layout::Environment::Project(
             "proj-alan".into(),
             Some(crate::workstation::WorkstationPlacement::LocalVm),
         );
+        store.open_tile(Target::Blank(vm_env.clone()), true);
+        assert!(store.new_environment().is_err());
+        assert_eq!(store.desktop.scope.get_untracked(), vm_scope);
         assert_eq!(store.active_target(), Some(Target::Blank(vm_env.clone())));
         assert_eq!(
             scope::host_badge_for_target(store, &Target::Blank(vm_env)).as_deref(),
@@ -810,16 +791,16 @@ fn host_native_scoped_draft_preserves_host_native_placement_when_global_is_local
                 ..Default::default()
             });
         });
-        let native_scope = scope::NamespaceScope::Domain {
-            host: scope::HostScope::LocalNative,
-            domain: scope::DomainKey::Project {
-                key: "proj-alan".into(),
-                label: "alan".into(),
-            },
-        };
+        let native_scope = scope::MachineScope::Host(scope::HostScope::LocalNative);
         store.desktop.scope.set(native_scope.clone());
 
-        // Cmd+N inside Host-Native project domain stays in scope and pins LocalHostNative.
+        store.open_tile(
+            Target::Blank(layout::Environment::Project(
+                "proj-alan".into(),
+                Some(crate::workstation::WorkstationPlacement::LocalHostNative),
+            )),
+            true,
+        );
         store.new_view();
         assert_eq!(store.desktop.scope.get_untracked(), native_scope);
         let native_env = layout::Environment::Project(
@@ -867,107 +848,16 @@ fn host_native_scoped_draft_preserves_host_native_placement_when_global_is_local
                 .contains("is not running")
         }));
 
-        // Unbound draft in All scope stays unpinned and inherits global LocalVm placement.
-        store.desktop.scope.set(scope::NamespaceScope::All);
+        // Dropping the project must not move the new draft to a different machine.
+        store.desktop.scope.set(scope::MachineScope::All);
         store.new_unbound_view();
         let blank_id = store.desktop.active_id().expect("unbound draft tile");
+        assert_eq!(
+            store.active_target(),
+            Some(Target::Blank(layout::Environment::Home(placement)))
+        );
         store.set_draft_project(blank_id, "proj-alan".into());
-        let unpinned = layout::Environment::Project("proj-alan".into(), None);
-        assert_eq!(store.active_target(), Some(Target::Blank(unpinned.clone())));
-        assert_eq!(
-            scope::host_badge_for_target(store, &Target::Blank(unpinned)).as_deref(),
-            Some("Local VM")
-        );
-    });
-}
-
-#[test]
-fn host_filtered_project_workstream_lookup_never_crosses_hosts() {
-    let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
-    harness.with_agent(move |_| {
-        let proj_dir = std::path::PathBuf::from("/tmp/alan-codex-dual-host-proj");
-        store
-            .projects
-            .set(vec![crate::cli_bridge::ProjectRecordDto {
-                project_key: "proj-alan".into(),
-                canonical_root_path: proj_dir.clone(),
-                grant_ref: None,
-                counts: Default::default(),
-                active_non_archived: 2,
-                unread_inbox_count: 0,
-                streams: vec![],
-            }]);
-        let proc_node = |pid: u64| ProcessNode {
-            pid,
-            agent_path: format!("/agent/{pid}"),
-            parent_pid: Some(1),
-            status: "running".into(),
-            title: "alan".into(),
-        };
-        let mut canon = live_root_instance("boot-canon", "Alan");
-        canon.candidate.runtime_dir =
-            crate::discovery::canonical_runtime_dir().expect("canonical runtime dir");
-        canon.snap.processes.push(proc_node(10));
-        let mut vm = live_root_instance("boot-vm", "Local VM");
-        vm.snap.processes.push(proc_node(20));
-        store.instances.set(vec![canon, vm]);
-        store.workstation.update(|w| {
-            w.status = Some(WorkstationStatusReport {
-                boot_id: Some("boot-vm".into()),
-                ..Default::default()
-            });
-        });
-        // Older Host-Native workstream followed by a newer Local VM workstream for the same project.
-        store.scoped_workstreams.with(|list| {
-            list.push(crate::state::ScopedWorkstream {
-                project_grant_ref: None,
-                boot: "boot-canon".into(),
-                agent: "/agent/10".into(),
-                dir: proj_dir.clone(),
-                posture: "governed".into(),
-                project_key: Some("proj-alan".into()),
-            });
-            list.push(crate::state::ScopedWorkstream {
-                project_grant_ref: None,
-                boot: "boot-vm".into(),
-                agent: "/agent/20".into(),
-                dir: proj_dir.clone(),
-                posture: "governed".into(),
-                project_key: Some("proj-alan".into()),
-            });
-        });
-
-        assert_eq!(
-            scope::find_live_scoped_agent_for_project(
-                store,
-                &scope::HostScope::LocalNative,
-                "proj-alan"
-            ),
-            Some(("boot-canon".into(), "/agent/10".into())),
-            "Host-Native recovery must ignore newer VM workstreams for the same project"
-        );
-        assert_eq!(
-            scope::find_live_scoped_agent_for_project(
-                store,
-                &scope::HostScope::LocalVm,
-                "proj-alan"
-            ),
-            Some(("boot-vm".into(), "/agent/20".into()))
-        );
-
-        // When only a VM workstream exists, Host-Native recovery must return None rather than
-        // reopening the VM workstream and resetting scope.
-        store.scoped_workstreams.with(|list| {
-            list.retain(|s| s.boot != "boot-canon");
-        });
-        assert_eq!(
-            scope::find_live_scoped_agent_for_project(
-                store,
-                &scope::HostScope::LocalNative,
-                "proj-alan"
-            ),
-            None
-        );
+        assert_eq!(store.active_target(), Some(Target::Blank(native_env)));
     });
 }
 
@@ -981,4 +871,98 @@ pub(super) fn press_text(
     for _ in 0..count {
         press(h);
     }
+}
+
+#[test]
+fn selecting_an_empty_machine_never_attaches_or_dispatches_a_hidden_draft() {
+    let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| (view(), Store::new()));
+    h.with_agent(move |_| {
+        let mut intents = store.record_intents();
+        store.new_view();
+        let id = store.desktop.active_id().expect("personal");
+        store.desktop.blank_text.update(|m| {
+            m.insert(id, "keep this".into());
+        });
+        let pick = |target| {
+            scope::select_scope(store, store.desktop.scope, store.desktop.scope_open, target)
+        };
+        for machine in [
+            scope::HostScope::LocalVm,
+            scope::HostScope::RemotePeer {
+                peer_id: "mini".into(),
+                label: "Mini".into(),
+            },
+        ] {
+            pick(scope::MachineScope::Host(machine));
+            assert!(store.active_target().is_none());
+            assert!(store.ask_from_view(id).is_err());
+            store.new_view();
+            store.new_unbound_view();
+            store.browse_active("/");
+            assert!(intents.try_recv().is_err());
+            assert!(store.workstation.with_untracked(|w| w.in_flight.is_none()));
+            assert_eq!(store.desktop.board.with_untracked(|b| b.tiles.len()), 1);
+        }
+        pick(scope::MachineScope::All);
+        assert_eq!(store.desktop.active_id(), Some(id));
+        assert_eq!(
+            store.desktop.blank_text.with_untracked(|m| m[&id].clone()),
+            "keep this"
+        );
+    });
+}
+
+#[test]
+fn hidden_agent_loses_command_focus_but_keeps_its_process_and_draft() {
+    let (mut h, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
+        let store = Store::new();
+        install(store);
+        (view(), store)
+    });
+    h.with_agent(move |_| {
+        store
+            .instances
+            .set(vec![live_root_instance("mac", "Personal")]);
+        store.open_agent("mac".into(), "/agent/1".into());
+    });
+    h.with_agent(move |_| {
+        store.stage_tab.set(crate::state::StageTab::Context);
+        store.draft.set("still here".into());
+        store.browse_active("/proc/1/namespace");
+        assert_eq!(store.focus_view()["kind"], "namespace");
+        scope::select_scope(
+            store,
+            store.desktop.scope,
+            store.desktop.scope_open,
+            scope::MachineScope::Host(scope::HostScope::LocalVm),
+        );
+    });
+    h.with_agent(move |_| {
+        let mut intents = store.record_intents();
+        assert_eq!(store.focus_view()["kind"], "home");
+        assert!(store.focused().is_none());
+        store.interrupt();
+        assert!(intents.try_recv().is_err());
+        assert_eq!(
+            store
+                .instances
+                .with_untracked(|list| agents_monitor::summarize(list).total),
+            1
+        );
+        scope::select_scope(
+            store,
+            store.desktop.scope,
+            store.desktop.scope_open,
+            scope::MachineScope::All,
+        );
+    });
+    h.with_agent(move |_| {
+        assert_eq!(store.focus.get_untracked().as_deref(), Some("mac"));
+        assert_eq!(store.focus_view()["path"], "/proc/1/namespace");
+        assert_eq!(
+            store.stage_tab.get_untracked(),
+            crate::state::StageTab::Context
+        );
+        assert_eq!(store.draft.get_untracked(), "still here");
+    });
 }

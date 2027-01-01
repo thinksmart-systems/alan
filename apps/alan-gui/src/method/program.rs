@@ -1,7 +1,7 @@
 //! Portable pure methods. No ambient catalog, service handles or evaluator callbacks.
 mod link;
 mod migrate;
-use super::{javascript::Worker, rust};
+use super::{rust, script::Worker};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -25,6 +25,7 @@ pub(crate) struct Failure {
     pub definition: Option<String>,
     /// Zero-based index into the program's examples.
     pub example: Option<usize>,
+    pub position: Option<(u32, u32)>,
 }
 
 impl Failure {
@@ -34,6 +35,7 @@ impl Failure {
             failure,
             definition: None,
             example: None,
+            position: None,
         }
     }
     fn at(mut self, name: &str) -> Self {
@@ -69,7 +71,7 @@ pub(crate) struct BuildFailure {
     pub safe: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Bool,
@@ -104,7 +106,7 @@ pub struct Definition {
 #[serde(untagged, deny_unknown_fields)]
 enum Body {
     Script {
-        javascript: String,
+        typescript: String,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         imports: BTreeMap<String, String>,
     },
@@ -343,7 +345,7 @@ impl Program {
             if let Body::Script { .. } = &def.body
                 && !self.examples.iter().any(|e| e.run == name)
             {
-                return Err(fail("js_example").at(name));
+                return Err(fail("ts_example").at(name));
             }
             if let Body::Legacy(expr) = &def.body
                 && self
@@ -378,7 +380,7 @@ impl Program {
             .map_err(|c| fail(c).at(name))?
         } else {
             let version = if matches!(def.body, Body::Script { .. }) {
-                "codemode-pure/1"
+                "codemode-typescript/1"
             } else {
                 "alan-method/1"
             };
@@ -560,7 +562,7 @@ impl Program {
             budget.spend(&value).map_err(|c| fail(c).at(name))?;
             value
         } else if let Body::Script {
-            javascript,
+            typescript,
             imports,
         } = &d.body
         {
@@ -572,19 +574,27 @@ impl Program {
                 .calls
                 .checked_sub(1)
                 .ok_or_else(|| fail("limit").at(name))?;
-            // Compilation and human review are outside the evaluation deadline.
+            // The aggregate deadline includes the confined script compiler.
             let end = *budget
                 .deadline
                 .get_or_insert_with(|| Instant::now() + DEADLINE);
             if Instant::now() >= end {
                 return Err(fail("limit").at(name));
             }
-            let mut worker = match budget.workers.pop() {
+            // A caller keeps its worker busy while waiting for an import.
+            // Reserve the leaf worker so enclosing examples cannot evict
+            // a helper's compiled module. Every run still gets a fresh VM.
+            let idle = if imports.is_empty() {
+                budget.leaf.take()
+            } else {
+                budget.workers.pop()
+            };
+            let mut worker = match idle {
                 Some(w) => w,
-                None => Worker::start().map_err(|_| fail("javascript").at(name))?,
+                None => Worker::start().map_err(|_| fail("typescript").at(name))?,
             };
             let mut nested = None;
-            let value = worker.run(javascript, input, end, |alias, x| {
+            let value = worker.run(typescript, (d.input, d.output), input, end, |alias, x| {
                 let target = imports.get(alias).ok_or("missing_method")?;
                 match self.call(target, x, depth + 1, budget) {
                     Ok(value) => Ok(value),
@@ -596,9 +606,19 @@ impl Program {
             });
             let value = match value {
                 Ok(value) => value,
-                Err(code) => return Err(nested.unwrap_or_else(|| fail(code).at(name))),
+                Err(code) => {
+                    return Err(nested.unwrap_or_else(|| {
+                        let mut error = fail(code).at(name);
+                        error.position = worker.position();
+                        error
+                    }));
+                }
             };
-            budget.workers.push(worker);
+            if imports.is_empty() {
+                budget.leaf = Some(worker);
+            } else {
+                budget.workers.push(worker);
+            }
             budget.spend(&value).map_err(|c| fail(c).at(name))?;
             value
         } else {
@@ -642,6 +662,7 @@ fn measure(v: &Value, depth: usize) -> Result<usize> {
 pub struct Budget {
     bytes: usize,
     calls: usize,
+    leaf: Option<Worker>,
     workers: Vec<Worker>,
     deadline: Option<Instant>,
 }
@@ -650,6 +671,7 @@ impl Budget {
         Self {
             bytes: 2_000_000,
             calls: CALLS,
+            leaf: None,
             workers: vec![],
             deadline: None,
         }

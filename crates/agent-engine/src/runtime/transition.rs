@@ -4,6 +4,7 @@
 //! loop needs.
 
 pub(crate) mod accepted_submission;
+pub(crate) mod codemode_proposals;
 pub(crate) mod directory_control;
 mod explicit_command;
 mod mcp_file;
@@ -61,9 +62,7 @@ use crate::{
 
 use super::loop_guard::ToolLoopGuard;
 use super::steering_queue::handle_queued_steering_inputs;
-use super::submission_handlers::{
-    RuntimeOpAction, SubmissionRuntime, handle_non_compaction_runtime_op,
-};
+use super::submission_handlers::{RuntimeOpAction, handle_non_compaction_runtime_op};
 use super::tool_authorization::{
     ToolAuthorizationOutcome, ToolAuthorizationRequest, authorize_tool_call,
 };
@@ -205,39 +204,24 @@ impl RuntimeLoopState {
     }
 }
 
-pub(super) fn compaction_runtime(
+pub(super) fn submission_runtime(
     state: &mut RuntimeLoopState,
-) -> super::compaction::CompactionRuntime<'_> {
-    let generation = state.namespace_generation();
-    let agent_files = state.agent_files();
-    let process_path = state.process_path();
-    let (provider, model) = state.active_provider_and_model();
-    let settings = super::compaction::CompactionSettings::new(
-        state.runtime_config.compaction_trigger_messages,
-        state.runtime_config.compaction_keep_last,
-        state.context_window_tokens(),
-        state.runtime_config.compaction_soft_trigger_ratio,
-        state.runtime_config.compaction_hard_trigger_ratio,
-    )
-    .with_generation_limits(
-        state.runtime_config.max_tokens,
-        alan_llm::supports_non_reasoning_checkpoint(&provider, &model),
-    );
-    let memory = super::compaction::CompactionMemory::new(
-        state.core_config.memory.enabled,
-        state
-            .runtime_config
-            .writable_memory_dir(&state.core_config.memory)
-            .map(ToOwned::to_owned),
-        process_path,
-    );
-    super::compaction::CompactionRuntime::new(
+) -> super::submission_handlers::SubmissionRuntime<'_> {
+    let smart = state.runtime_config.trust_posture == crate::policy::TrustPosture::ConfinedSmart;
+    let agent_files = state.environment.agent_files();
+    let host_mount_requests = state.environment.host_mount_requests();
+    let service_activation = state.environment.service_activation().cloned();
+    let package_control = state.environment.package_control().cloned();
+    let mcp_inbox = state.environment.mcp_inbox();
+    super::submission_handlers::SubmissionRuntime::new(
         &mut state.machine,
-        generation,
         agent_files,
-        settings,
-        memory,
+        host_mount_requests,
     )
+    .with_service_activation(service_activation)
+    .with_package_control(package_control)
+    .with_mcp_inbox(mcp_inbox)
+    .with_smart_auto_extensions(smart)
 }
 
 pub(super) fn delegated_skill_runtime(
@@ -318,20 +302,6 @@ pub(super) fn agent_interaction_runtime(
     super::interaction_tools::AgentInteractionRuntime::new(&mut state.machine, agent_files)
 }
 
-pub(super) fn service_activation_runtime(
-    state: &mut RuntimeLoopState,
-) -> Option<super::service_activation_tool::ServiceActivationRuntime<'_>> {
-    let authority = state.environment.service_activation().cloned()?;
-    let agent_files = state.agent_files();
-    Some(
-        super::service_activation_tool::ServiceActivationRuntime::new(
-            &mut state.machine,
-            agent_files,
-            authority,
-        ),
-    )
-}
-
 pub(super) async fn dispatch_virtual_tool_call<E, F>(
     state: &mut RuntimeLoopState,
     tool_call: &NormalizedToolCall,
@@ -358,8 +328,10 @@ where
 }
 
 mod tool_inputs;
+use tool_inputs::finish_loop_guard_end_turn;
 pub(super) use tool_inputs::{
-    tool_authorization_runtime, tool_execution_runtime, tool_resolution_runtime,
+    compaction_runtime, service_activation_runtime, tool_authorization_runtime,
+    tool_execution_runtime, tool_resolution_runtime,
 };
 
 pub(super) fn turn_memory_runtime(
@@ -473,6 +445,10 @@ where
     .await
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "tool call orchestrator keeps approval replay flags and codemode proposal collection explicit"
+)]
 async fn orchestrate_tool_call<E, F>(
     loop_guard: &mut ToolLoopGuard,
     state: &mut RuntimeLoopState,
@@ -480,6 +456,7 @@ async fn orchestrate_tool_call<E, F>(
     inputs: ToolOrchestratorInputs<'_>,
     allow_approved_unknown_effect_execution: bool,
     allow_approved_tool_escalation_execution: bool,
+    codemode_proposals_out: Option<&mut Vec<serde_json::Value>>,
     emit: &mut E,
 ) -> Result<ToolOrchestratorOutcome>
 where
@@ -519,6 +496,7 @@ where
                         allow_approved_tool_escalation_execution,
                     ),
                     inputs.cancel,
+                    codemode_proposals_out,
                     operation_emit,
                 ))
                 .await
@@ -553,6 +531,7 @@ where
                 allow_approved_tool_escalation_execution,
             ),
             inputs.cancel,
+            codemode_proposals_out,
             emit,
         ))
         .await
@@ -576,6 +555,10 @@ pub(super) async fn propagate_unobserved_async_child_taint(state: &mut RuntimeLo
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "inner tool call orchestrator keeps task cancellation, approval flags, and proposal sink explicit"
+)]
 async fn orchestrate_tool_call_inner<E, F>(
     loop_guard: &mut ToolLoopGuard,
     state: &mut RuntimeLoopState,
@@ -583,6 +566,7 @@ async fn orchestrate_tool_call_inner<E, F>(
     inputs: ToolOrchestratorInputs<'_>,
     approved_execution: (bool, bool),
     task_cancel: &CancellationToken,
+    codemode_proposals_out: Option<&mut Vec<serde_json::Value>>,
     emit: &mut E,
 ) -> Result<ToolOrchestratorOutcome>
 where
@@ -653,14 +637,36 @@ where
     }
     let inbox = state.environment.mcp_inbox.clone();
     let (mcp_pending, resolved_tool, capability, cwd) = if bridge {
-        let guard = Requeue(
+        let mut guard = Requeue(
             &inbox,
             &tool_call.id,
             Some(inbox.take(&tool_call.id, &tool_call.name, &tool_call.arguments)?),
         );
-        let p = guard.2.as_ref().context("missing pending MCP effect")?;
-        p.effect.validate().await?;
-        let capability = p.effect.capability();
+        let p = guard.2.as_mut().context("missing pending MCP effect")?;
+        let capability = match codemode_proposals::resolve_or_validate_mcp_pending(
+            state,
+            tool_call,
+            p,
+            inputs.cancel,
+            task_cancel,
+            emit,
+        )
+        .await?
+        {
+            codemode_proposals::McpPendingResolution::Ready(cap) => cap,
+            codemode_proposals::McpPendingResolution::Rejected => {
+                guard.2.take();
+                return Ok(ToolOrchestratorOutcome::ContinueToolBatch {
+                    refresh_context: false,
+                });
+            }
+            codemode_proposals::McpPendingResolution::Cancelled { discard_pending } => {
+                if discard_pending {
+                    guard.2.take();
+                }
+                return Ok(ToolOrchestratorOutcome::EndTurn);
+            }
+        };
         (Some(guard), None, capability, None)
     } else {
         let request = ToolResolutionRequest {
@@ -722,7 +728,10 @@ where
         return mcp_file::dispatch(state, tool_call, p, tool_audit, inputs.cancel, emit).await;
     }
     let resolved_tool = resolved_tool.context("missing resolved mounted tool")?;
-    let execution_runtime = tool_execution_runtime(state);
+    let mut execution_runtime = tool_execution_runtime(state);
+    if let Some(out) = codemode_proposals_out {
+        execution_runtime = execution_runtime.with_codemode_proposals_out(out);
+    }
     let execution_request = ToolExecutionRequest {
         task_cancel,
         tool_call,
@@ -772,31 +781,53 @@ where
     let (approved_unknown_effect_call_index, approved_tool_escalation_call_index) =
         approved_call_indices;
     let mut refresh_context = false;
+    let original_len = tool_calls.len();
+    let mut calls = tool_calls.to_vec();
+    let mut deferred_rejected: Vec<codemode_proposals::RejectedProposalCall> = Vec::new();
 
     let mut idx = 0;
-    while idx < tool_calls.len() {
-        let tool_call = &tool_calls[idx];
+    while idx < calls.len() {
+        if idx == original_len && !deferred_rejected.is_empty() {
+            codemode_proposals::record_rejected_proposals(
+                state,
+                std::mem::take(&mut deferred_rejected),
+                emit,
+            )
+            .await;
+        }
+        codemode_proposals::prepare_staged_proposal_boundary(state, &calls[idx..]).await?;
+
+        let tool_call = calls[idx].clone();
         let allow_approved_unknown_effect_execution =
             approved_unknown_effect_call_index.is_some_and(|approved_index| approved_index == idx);
         let allow_approved_tool_escalation_execution =
             approved_tool_escalation_call_index.is_some_and(|approved_index| approved_index == idx);
+        let mut call_proposals = Vec::new();
+        let allow_proposal_dispatch = tool_call.name == "codemode";
         let result = Box::pin(orchestrate_tool_call(
             loop_guard,
             state,
-            tool_call,
+            &tool_call,
             inputs,
             allow_approved_unknown_effect_execution,
             allow_approved_tool_escalation_execution,
+            allow_proposal_dispatch.then_some(&mut call_proposals),
             emit,
         ))
         .await;
+        if !call_proposals.is_empty() {
+            let (staged, rejected) =
+                codemode_proposals::stage_proposals(state, &tool_call.id, &call_proposals).await?;
+            calls.extend(staged);
+            deferred_rejected.extend(rejected);
+        }
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(error) => {
                 use crate::agent_machine::task_budget::{Exhausted, InheritedExhaustion};
                 if let Some(inherited) = error.downcast_ref::<InheritedExhaustion>() {
                     let remaining =
-                        super::task_budget::unfinished_calls(&state.machine, &tool_calls[idx..]);
+                        super::task_budget::unfinished_calls(&state.machine, &calls[idx..]);
                     let paused = super::task_budget::pause_inherited(
                         state,
                         inherited,
@@ -807,6 +838,9 @@ where
                         emit,
                     )
                     .await?;
+                    if !paused {
+                        codemode_proposals::cleanup_cancelled_batch_calls(state, &calls[idx..]);
+                    }
                     return Ok(if paused {
                         ToolBatchOrchestratorOutcome::PauseTurn
                     } else {
@@ -819,17 +853,32 @@ where
                     if let Some(outcome) = super::task_budget::handle_tool_batch_exhaustion(
                         state,
                         exhausted,
-                        &tool_calls[idx..],
+                        &calls[idx..],
                         !inputs.explicit_command,
                         inputs.cancel,
                         emit,
                     )
                     .await?
                     {
+                        if matches!(outcome, ToolBatchOrchestratorOutcome::EndTurn { .. }) {
+                            codemode_proposals::cleanup_cancelled_batch_calls(state, &calls[idx..]);
+                        }
                         return Ok(outcome);
+                    }
+                    if state
+                        .machine
+                        .tool_payload_by_call_id(&tool_call.id)
+                        .is_some()
+                    {
+                        idx += 1;
                     }
                     continue;
                 }
+                codemode_proposals::cleanup_unsettled_batch_calls(
+                    state,
+                    &calls[idx..],
+                    serde_json::json!({ "success": false, "error": error.to_string() }),
+                );
                 return Err(error);
             }
         };
@@ -839,13 +888,13 @@ where
             } => {
                 refresh_context |= call_refresh;
                 idx += 1;
-                if handle_queued_steering_inputs(
-                    &mut state.machine,
-                    &state.environment,
+                if codemode_proposals::handle_batch_steering(
+                    state,
                     writer,
                     inputs.cancel,
-                    &tool_calls[idx..],
                     inputs.steering_broker,
+                    &calls[idx..],
+                    &mut deferred_rejected,
                     emit,
                 )
                 .await?
@@ -856,38 +905,18 @@ where
                 }
             }
             ToolOrchestratorOutcome::PauseTurn => {
-                if let Some(pending) = state.machine.pending_confirmation() {
-                    if replays_tool_calls(&pending.checkpoint_type) {
-                        state.machine.set_tool_replay_batch(
-                            pending.checkpoint_id,
-                            tool_calls[idx..].to_vec(),
-                            true,
-                        );
-                    } else if pending.checkpoint_type
-                        == crate::approval::SERVICE_ACTIVATION_CHECKPOINT_TYPE
-                        && idx + 1 < tool_calls.len()
-                    {
-                        super::service_activation_tool::record_skipped_trailing_tool_calls(
-                            &mut state.machine,
-                            &tool_calls[idx + 1..],
-                            emit,
-                        )
-                        .await;
-                    } else if pending.checkpoint_type
-                        == crate::approval::PACKAGE_STAGE_CHECKPOINT_TYPE
-                        && idx + 1 < tool_calls.len()
-                    {
-                        super::package_control_tool::record_skipped_trailing_tool_calls(
-                            &mut state.machine,
-                            &tool_calls[idx + 1..],
-                            emit,
-                        )
-                        .await;
-                    }
-                }
+                codemode_proposals::handle_batch_pause_turn(
+                    state,
+                    &calls,
+                    idx,
+                    deferred_rejected,
+                    emit,
+                )
+                .await;
                 return Ok(ToolBatchOrchestratorOutcome::PauseTurn);
             }
             ToolOrchestratorOutcome::EndTurn => {
+                codemode_proposals::cleanup_cancelled_batch_calls(state, &calls[idx..]);
                 return Ok(ToolBatchOrchestratorOutcome::EndTurn {
                     surfaces_refreshed: false,
                 });
@@ -895,51 +924,15 @@ where
         }
     }
 
+    if !deferred_rejected.is_empty() {
+        codemode_proposals::record_rejected_proposals(state, deferred_rejected, emit).await;
+    }
+
     if let Some(msg) = loop_guard.after_tool_batch() {
-        super::ui_surfaces::error_notice(&state.agent_files(), &msg).await?;
-        emit(Event::Error {
-            message: msg.clone(),
-            recoverable: true,
-        })
-        .await;
-        emit(Event::TextDelta {
-            chunk: msg,
-            is_final: true,
-        })
-        .await;
-        let memory_dir = state
-            .runtime_config
-            .writable_memory_dir(&state.core_config.memory);
-        let process_path = state.process_path();
-        super::memory_surfaces::refresh_active_turn_memory_surfaces_best_effort(
-            &state.machine,
-            memory_dir,
-            &process_path,
-            "tool-loop-guard-ended-turn",
-        )
-        .await;
-        emit(Event::TurnCompleted {
-            summary: Some("Tool loop stopped by loop guard".to_string()),
-        })
-        .await;
-        return Ok(ToolBatchOrchestratorOutcome::EndTurn {
-            surfaces_refreshed: true,
-        });
+        return finish_loop_guard_end_turn(state, msg, emit).await;
     }
 
     Ok(ToolBatchOrchestratorOutcome::ContinueTurnLoop { refresh_context })
-}
-
-fn submission_runtime(state: &mut RuntimeLoopState) -> SubmissionRuntime<'_> {
-    let smart = state.runtime_config.trust_posture == crate::policy::TrustPosture::ConfinedSmart;
-    let agent_files = state.environment.agent_files();
-    let host_mount_requests = state.environment.host_mount_requests();
-    let service_activation = state.environment.service_activation().cloned();
-    let package_control = state.environment.package_control().cloned();
-    SubmissionRuntime::new(&mut state.machine, agent_files, host_mount_requests)
-        .with_service_activation(service_activation)
-        .with_package_control(package_control)
-        .with_smart_auto_extensions(smart)
 }
 
 #[cfg(test)]

@@ -50,6 +50,16 @@ expect_used = "deny"
 print_stdout = "deny"
 print_stderr = "deny"
 
+# Keep type checking within the same worker budget in debug builds.
+[profile.dev.package.nshs]
+opt-level = 2
+debug = 0
+
+# The native VM parses the TypeScript prelude on cold compilation.
+[profile.dev.package.oxc_parser]
+opt-level = 2
+debug = 0
+
 [workspace.dependencies]
 # Async runtime
 tokio = { version = "1.52", features = ["full"] }

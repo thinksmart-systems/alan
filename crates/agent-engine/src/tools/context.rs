@@ -205,6 +205,7 @@ pub struct ToolExecutionObservations {
     seen_paths: HashSet<String>,
     seen_untrusted_kinds: HashSet<crate::agent_machine::TaintSourceKind>,
     seen_evidence_prefixes: HashSet<String>,
+    codemode_proposals: Vec<serde_json::Value>,
 }
 
 impl ToolExecutionObservations {
@@ -256,6 +257,19 @@ impl ToolExecutionObservations {
     /// Return recorded canonical namespace paths in observation order.
     pub fn read_paths(&self) -> &[String] {
         &self.read_paths
+    }
+
+    /// Record Host-validated, unredacted `codemode` proposals for governed dispatch.
+    ///
+    /// Kept separate from the tool result envelope so presentation redaction on
+    /// preview/evidence copies never corrupts executable proposal fields.
+    pub fn record_codemode_proposals(&mut self, proposals: Vec<serde_json::Value>) {
+        self.codemode_proposals = proposals;
+    }
+
+    /// Return Host-validated, unredacted `codemode` proposals collected for this invocation.
+    pub fn codemode_proposals(&self) -> &[serde_json::Value] {
+        &self.codemode_proposals
     }
 }
 
@@ -352,6 +366,29 @@ impl ToolContext {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .read_paths()
+                    .to_vec()
+            })
+    }
+
+    /// Record Host-validated, unredacted `codemode` proposals on this invocation's side-channel.
+    pub fn record_codemode_proposals(&self, proposals: Vec<serde_json::Value>) {
+        if let Some(observations) = &self.observations {
+            observations
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .record_codemode_proposals(proposals);
+        }
+    }
+
+    /// Return Host-validated, unredacted `codemode` proposals collected during this invocation.
+    pub fn codemode_proposals(&self) -> Vec<serde_json::Value> {
+        self.observations
+            .as_ref()
+            .map_or_else(Vec::new, |observations| {
+                observations
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .codemode_proposals()
                     .to_vec()
             })
     }

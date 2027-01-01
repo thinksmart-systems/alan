@@ -10,9 +10,9 @@ envelopes, and standalone TUI presentation.
 
 ## Requirements
 
-### Requirement: Built-in `codemode` tool executes read-only JavaScript over `aP` in a confined worker subprocess
+### Requirement: Built-in `codemode` tool executes read-only TypeScript over `aP` in a confined worker subprocess
 When `codemode` is enabled, Alan SHALL expose a read-only `codemode` Tool
-(`ToolCapability::Read`) that runs async JavaScript in an ephemeral,
+(`ToolCapability::Read`) that checks and runs async TypeScript in an ephemeral,
 zero-authority QuickJS worker subprocess (`quickjs-jit`, interpreter-only).
 Each invocation SHALL start a fresh, hardened runtime exposing only the
 read-only `alan` API (`alan.ns.{cwd,stat,list,read,readJson,glob,grep}` and
@@ -68,7 +68,7 @@ immediately and return a structured error without holding async locks.
 - **THEN** the Host broker rejects subsequent requests with `CODEMODE_CALL_LIMIT` or `CODEMODE_READ_LIMIT` and returns a bounded structured failure
 
 #### Scenario: Cancellation kills the worker promptly
-- **WHEN** the user cancels an active turn while a `codemode` script is awaiting `aP` reads or executing JS
+- **WHEN** the user cancels an active turn while a `codemode` script is awaiting `aP` reads or executing TypeScript
 - **THEN** the Host broker cancels in-flight reads, terminates the worker subprocess promptly, and returns `CODEMODE_CANCELLED`
 
 ### Requirement: Unforgeable Host envelope, redaction, structured diagnostics, and standalone presentation
@@ -90,3 +90,17 @@ redaction, and `evidence-retention-and-projection`.
 #### Scenario: Script execution stays standalone in TUI presentation
 - **WHEN** a `codemode` call executes adjacent to `read_file` calls in the same turn
 - **THEN** the `codemode` Action is rendered as a standalone inspectable Action rather than merged into a collapsed read-only file group
+
+### Requirement: Code Mode checks TypeScript before execution
+
+Code Mode SHALL check inline scripts and project functions as TypeScript
+and reject untyped fallback, JavaScript files and conflicting inputs.
+It SHALL preserve the read-only broker and pure worker isolation.
+
+#### Scenario: An argument has the wrong type
+- **WHEN** an async snippet passes a number to a path argument
+- **THEN** the worker reports a type diagnostic and performs no namespace reads
+
+#### Scenario: Try a project function
+- **WHEN** a pure typed function is invoked through its project file
+- **THEN** the caller can reuse the same source as a command without granting it namespace access

@@ -57,8 +57,8 @@ function verify(gui, task, program) {
     assert(found);
     // A copied but unused helper cannot pass the dependency test.
     const mutant = structuredClone(program);
-    mutant.definitions[found[0]].body.javascript =
-      "n => n===-74801 ? (()=>{throw Error()})() : (" + d.body.javascript + ")(n)";
+    mutant.definitions[found[0]].body.typescript =
+      "(n: number) => n===-74801 ? (()=>{throw Error()})() : (" + d.body.typescript + ")(n)";
     const witness = [-74801, 2];
     replay(program, witness);
     replay(mutant, [2, 3]);
@@ -84,8 +84,8 @@ export function grade(gui, task, r) {
     ? "once"
     : source.some((x) => x?.rust_fn)
       ? "rust"
-      : source.some((x) => x?.javascript)
-        ? "javascript"
+      : source.some((x) => x?.typescript)
+        ? "typescript"
         : "other";
   let checked = !!task.once;
   let first = checked;

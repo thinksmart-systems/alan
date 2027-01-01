@@ -296,7 +296,8 @@ fn tag(store: Store, id: Id) -> View {
                         Target::Settings => include_str!("../../assets/iconmcp/settings.path"),
                         Target::Quartermaster => include_str!("../../assets/iconmcp/box.path"),
                         Target::Memory => include_str!("../../assets/iconmcp/memory-drawers.path"),
-                        Target::Namespace(_) | Target::Record(..) => {
+                        Target::Namespace(_) => include_str!("../../assets/iconmcp/folder.path"),
+                        Target::Record(..) => {
                             include_str!("../../assets/iconmcp/history.path")
                         }
                         Target::Diff(_) => {
@@ -315,7 +316,7 @@ fn tag(store: Store, id: Id) -> View {
         )
         .child(when(
             move || {
-                matches!(d.scope.get(), super::scope::NamespaceScope::All)
+                matches!(d.scope.get(), super::scope::MachineScope::All)
                     && super::scope::host_badge_for_target(store, &target(store, id)).is_some()
             },
             move || {
@@ -343,12 +344,9 @@ fn tag(store: Store, id: Id) -> View {
                 .child(
                     body(move || match target(store, id) {
                         Target::Agent(..) => topic(store, &target(store, id)),
-                        Target::Namespace(_) => path(store, &target(store, id))
-                            .rsplit('/')
-                            .next()
-                            .filter(|n| !n.is_empty() && *n != "catalog")
-                            .unwrap_or("Files")
-                            .to_owned(),
+                        Target::Namespace(_) => {
+                            namespace::file_title(&path(store, &target(store, id)))
+                        }
                         Target::Blank(_) => "Alan Agent".to_string(),
                         Target::Diff(_) => format!("Diff  ·  {}", tag_project(store, id)),
                         Target::Project(_) => tag_project(store, id),
@@ -678,6 +676,11 @@ pub(crate) fn render(store: Store) -> View {
                 .horizontal()
                 .scrollbar(nsh_core::ScrollbarSetting::Hidden)
                 .element_ref(&belt)
+                // Empty filters remove the belt. A reveal while it is absent
+                // has already positioned the Dock. Restore that same offset.
+                .on_layout(move |_: &Bounds<Points>| {
+                    belt.scroll_to(point(px(x.get_untracked()), px(0.)), false);
+                })
                 .flex_1()
                 .min_w(px(0.))
                 .on_scroll(move |e: &ScrollEvent| x.set(e.offset.x.0))
@@ -703,7 +706,7 @@ pub(crate) fn render(store: Store) -> View {
             move || !d.board.with(|b| b.overview) && !available(),
             move || {
                 when(
-                    move || !matches!(d.scope.get(), super::scope::NamespaceScope::All),
+                    move || !matches!(d.scope.get(), super::scope::MachineScope::All),
                     move || super::scope::empty_scope_banner(store, d.scope),
                 )
                 .otherwise(move || {

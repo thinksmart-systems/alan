@@ -147,7 +147,7 @@ function newJob(lab, relay, name, seq, secret) {
 async function attach(lab, relay, grant, files) {
   return relay.launch(async () => {
     const [target, invoke] = await lab.start(grant, files);
-    await lab.monitor("visible", (m) => m.external >= 1 && m.needs_you >= 1);
+    await lab.monitor("visible", (m) => m.external >= 1);
     lab.ownerFixture(target, "grant");
     return [target, invoke];
   });

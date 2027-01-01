@@ -1,4 +1,4 @@
-//! Ephemeral QuickJS worker process executing untrusted read-only JavaScript over stdio.
+//! Ephemeral QuickJS worker process executing untrusted read-only TypeScript over stdio.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use personal_method_command::{ScriptInput, compile_script};
 use rquickjs::context::EvalOptions;
 use rquickjs::prelude::Async;
 use rquickjs::{
@@ -32,96 +33,8 @@ use super::sandbox::{WORKER_CONFINED_ARG, WORKER_SUBCOMMAND_ARG};
 /// with override-mistake-safe accessors.
 const HARDEN_PRELUDE: &str = include_str!("harden.js");
 
-/// Installs the frozen global `alan` read-only namespace API without exposing internal bridges.
-const INSTALL_ALAN_API: &str = r#"
-((nsCall, logPush, initialCwd) => {
-  const ns = Object.freeze({
-    cwd() {
-      return initialCwd;
-    },
-    stat(path) {
-      if (typeof path !== "string") {
-        return Promise.reject(new TypeError("alan.ns.stat(path) expects a string path"));
-      }
-      return nsCall("stat", JSON.stringify({ path }));
-    },
-    list(path) {
-      if (path !== undefined && path !== null && typeof path !== "string") {
-        return Promise.reject(new TypeError("alan.ns.list(path?) expects an optional string path"));
-      }
-      return nsCall("list", JSON.stringify(path == null ? {} : { path }));
-    },
-    read(path, opts) {
-      if (typeof path !== "string") {
-        return Promise.reject(new TypeError("alan.ns.read(path, opts?) expects a string path"));
-      }
-      if (opts !== undefined && opts !== null && typeof opts !== "object") {
-        return Promise.reject(new TypeError("alan.ns.read opts must be an object"));
-      }
-      return nsCall("read", JSON.stringify({ path, opts: opts ?? {} }));
-    },
-    async readJson(path, opts) {
-      if (typeof path !== "string") {
-        throw new TypeError("alan.ns.readJson(path, opts?) expects a string path");
-      }
-      const raw = await ns.read(path, opts);
-      return JSON.parse(raw);
-    },
-    glob(pattern, opts) {
-      if (typeof pattern !== "string") {
-        return Promise.reject(new TypeError("alan.ns.glob(pattern, opts?) expects a string pattern"));
-      }
-      if (opts !== undefined && opts !== null && typeof opts !== "object") {
-        return Promise.reject(new TypeError("alan.ns.glob opts must be an object"));
-      }
-      return nsCall("glob", JSON.stringify({ pattern, opts: opts ?? {} }));
-    },
-    grep(pattern, opts) {
-      if (typeof pattern !== "string") {
-        return Promise.reject(new TypeError("alan.ns.grep(pattern, opts?) expects a string pattern"));
-      }
-      if (opts !== undefined && opts !== null && typeof opts !== "object") {
-        return Promise.reject(new TypeError("alan.ns.grep opts must be an object"));
-      }
-      return nsCall("grep", JSON.stringify({ pattern, opts: opts ?? {} }));
-    },
-  });
-  const formatArg = (value) => {
-    if (typeof value === "string") return value;
-    if (value instanceof Error) return value.stack || value.message || String(value);
-    try {
-      const encoded = JSON.stringify(value);
-      return encoded === undefined ? String(value) : encoded;
-    } catch {
-      return String(value);
-    }
-  };
-  const alanObj = Object.freeze({
-    ns,
-    log(...args) {
-      logPush(args.map(formatArg).join(" "));
-    },
-  });
-  const consoleObj = Object.freeze({
-    log: alanObj.log,
-    info: alanObj.log,
-    warn: alanObj.log,
-    error: alanObj.log,
-  });
-  Object.defineProperty(globalThis, "alan", {
-    value: alanObj,
-    writable: false,
-    enumerable: true,
-    configurable: false,
-  });
-  Object.defineProperty(globalThis, "console", {
-    value: consoleObj,
-    writable: false,
-    enumerable: true,
-    configurable: false,
-  });
-})
-"#;
+/// Installs the frozen global `alan` read-only namespace and proposal API without exposing internal bridges.
+const INSTALL_ALAN_API: &str = include_str!("api.js");
 
 /// Dispatch `alan __codemode-worker` directly into the stdio worker before CLI/store startup.
 ///
@@ -242,8 +155,20 @@ async fn run_worker_async() -> Result<()> {
             Err(FrameReadError::Io(err)) => return Err(err.into()),
         };
 
-    let (code, cwd, limits) = match serde_json::from_slice::<HostToWorker>(&init_line) {
-        Ok(HostToWorker::Init { code, cwd, limits }) => (code, cwd, limits),
+    let script = match serde_json::from_slice::<HostToWorker>(&init_line) {
+        Ok(HostToWorker::Init {
+            code,
+            cwd,
+            limits,
+            pure,
+            input,
+        }) => WorkerScript {
+            code,
+            cwd,
+            limits,
+            pure,
+            input,
+        },
         Ok(HostToWorker::NsResponse { .. }) => {
             let msg = finished_error(
                 CodemodeErrorCode::InvalidArgs,
@@ -266,8 +191,8 @@ async fn run_worker_async() -> Result<()> {
         }
     };
 
-    let max_frame_bytes = limits.max_frame_bytes.max(64 * 1024);
-    let max_message_bytes = limits.max_output_bytes.min(max_frame_bytes / 4);
+    let max_frame_bytes = script.limits.max_frame_bytes.max(64 * 1024);
+    let max_message_bytes = script.limits.max_output_bytes.min(max_frame_bytes / 4);
     let (tx_out, mut rx_out) = mpsc::channel::<WorkerToHost>(64);
     let writer_handle = tokio::task::spawn_local(async move {
         while let Some(frame) = rx_out.recv().await {
@@ -316,11 +241,9 @@ async fn run_worker_async() -> Result<()> {
         }
     });
 
-    let logs = Rc::new(RefCell::new(LogBuffer::new(limits.max_log_bytes)));
+    let logs = Rc::new(RefCell::new(LogBuffer::new(script.limits.max_log_bytes)));
     let outcome = execute_script(
-        &code,
-        &cwd,
-        limits,
+        script,
         tx_out.clone(),
         Rc::clone(&pending),
         Rc::clone(&logs),
@@ -369,15 +292,69 @@ fn finished_error(
     }
 }
 
-async fn execute_script(
-    code: &str,
-    cwd: &str,
+struct WorkerScript {
+    code: String,
+    cwd: String,
     limits: WorkerLimits,
+    pure: bool,
+    input: Value,
+}
+
+fn run_pure(script: WorkerScript, cancelled: Arc<AtomicBool>) -> ScriptOutcome {
+    use personal_method_command::{NativeFailure, Pure};
+    if !super::precise(&script.input) {
+        return ScriptOutcome::Err {
+            error_code: CodemodeErrorCode::InvalidArgs,
+            message: "Pure input must use safe integers".to_owned(),
+        };
+    }
+    let deadline = Instant::now() + Duration::from_millis(script.limits.cpu_ms);
+    let result = Pure::compile(ScriptInput::PureFunction, &script.code, None).and_then(|code| {
+        code.run(
+            &script.input,
+            script.limits.memory_bytes,
+            script.limits.stack_bytes,
+            move || {
+                (cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline)
+                    .then(|| "Stopped".to_owned())
+            },
+        )
+    });
+    match result {
+        Ok(value) => {
+            let (value, truncated) = bound_value_for_output(value, script.limits.max_output_bytes);
+            ScriptOutcome::Ok { value, truncated }
+        }
+        Err(NativeFailure::Compile(err)) => ScriptOutcome::Err {
+            error_code: if err.code.starts_with("NSHS2") {
+                CodemodeErrorCode::TypeError
+            } else {
+                CodemodeErrorCode::JsSyntaxError
+            },
+            message: err.to_string(),
+        },
+        Err(error) => ScriptOutcome::Err {
+            error_code: match error {
+                NativeFailure::Heap => CodemodeErrorCode::MemoryLimit,
+                NativeFailure::Stopped => CodemodeErrorCode::Timeout,
+                _ => CodemodeErrorCode::JsRuntimeError,
+            },
+            message: "Pure computation failed".to_owned(),
+        },
+    }
+}
+
+async fn execute_script(
+    script: WorkerScript,
     tx_out: mpsc::Sender<WorkerToHost>,
     pending: PendingMap,
     logs: Rc<RefCell<LogBuffer>>,
     cancelled: Arc<AtomicBool>,
 ) -> ScriptOutcome {
+    let limits = script.limits;
+    if script.pure {
+        return run_pure(script, cancelled);
+    }
     let runtime = match AsyncRuntime::new() {
         Ok(rt) => rt,
         Err(err) => {
@@ -421,9 +398,7 @@ async fn execute_script(
     let exec_fut = context.async_with(async |ctx| {
         run_in_js_context(
             ctx,
-            code,
-            cwd,
-            limits,
+            &script,
             tx_out,
             pending,
             next_id,
@@ -457,9 +432,7 @@ async fn execute_script(
 )]
 async fn run_in_js_context<'js>(
     ctx: Ctx<'js>,
-    code: &str,
-    cwd: &str,
-    limits: WorkerLimits,
+    script: &WorkerScript,
     tx_out: mpsc::Sender<WorkerToHost>,
     pending: PendingMap,
     next_id: Rc<Cell<u64>>,
@@ -467,6 +440,8 @@ async fn run_in_js_context<'js>(
     timed_out: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
 ) -> ScriptOutcome {
+    let cwd = &script.cwd;
+    let limits = script.limits;
     // Plain Rust string key (never capture a QuickJS handle/Symbol inside a host
     // closure, which would retain a Ctx reference cycle and prevent JS_FreeContext).
     let broker_code_key = format!(
@@ -543,12 +518,14 @@ async fn run_in_js_context<'js>(
         Err(err) => return classify_js_error(&ctx, err, false, None, &timed_out, &cancelled),
     };
 
-    let installer: Function<'js> = match ctx.eval(INSTALL_ALAN_API) {
-        Ok(f) => f,
-        Err(err) => return classify_js_error(&ctx, err, false, None, &timed_out, &cancelled),
-    };
-    if let Err(err) = installer.call::<_, ()>((ns_call_fn, log_push_fn, cwd.to_string())) {
-        return classify_js_error(&ctx, err, false, None, &timed_out, &cancelled);
+    {
+        let installer: Function<'js> = match ctx.eval(INSTALL_ALAN_API) {
+            Ok(f) => f,
+            Err(err) => return classify_js_error(&ctx, err, false, None, &timed_out, &cancelled),
+        };
+        if let Err(err) = installer.call::<_, ()>((ns_call_fn, log_push_fn, cwd.to_string())) {
+            return classify_js_error(&ctx, err, false, None, &timed_out, &cancelled);
+        }
     }
 
     // Harden built-in prototypes and remove eval/Function constructors BEFORE compiling or
@@ -557,28 +534,28 @@ async fn run_in_js_context<'js>(
         return classify_js_error(&ctx, err, false, None, &timed_out, &cancelled);
     }
 
-    // Compile-only structural validation across three incompatible surrounding grammars
-    // (parenthesized arrow, class method, object method). Any premature `}` closing the
-    // function body has an empty intersection of valid follow tokens across all three
-    // contexts, preventing wrapper breakouts without executing any code.
-    let wrapped = format!("(async () => {{\n{code}\n}})");
-    let class_guard = format!("class __AlanCodemodeGuard {{ async __m__() {{\n{code}\n}} }}");
-    let object_guard = format!("({{ async __m__() {{\n{code}\n}} }})");
-    for candidate in [&wrapped, &class_guard, &object_guard] {
-        if let Err(err) = ctx.compile(candidate.as_bytes(), "<codemode>", true) {
-            return classify_js_error(&ctx, err, true, None, &timed_out, &cancelled);
+    let form = ScriptInput::AsyncBody;
+    let checked = match compile_script(form, &script.code) {
+        Ok(function) => function,
+        Err(error) => {
+            return ScriptOutcome::Err {
+                error_code: if error.code.starts_with("NSHS2") {
+                    CodemodeErrorCode::TypeError
+                } else {
+                    CodemodeErrorCode::JsSyntaxError
+                },
+                message: error.to_string(),
+            };
         }
-    }
-
+    };
     let mut eval_opts = EvalOptions::default();
     eval_opts.global = true;
     eval_opts.strict = true;
     eval_opts.filename = Some("<codemode>".to_string());
-    let user_fn: Function<'js> = match ctx.eval_with_options(wrapped, eval_opts) {
+    let user_fn: Function<'js> = match ctx.eval_with_options(checked, eval_opts) {
         Ok(f) => f,
         Err(err) => return classify_js_error(&ctx, err, true, None, &timed_out, &cancelled),
     };
-
     let promise: Promise<'js> = match user_fn.call(()) {
         Ok(p) => p,
         Err(err) => {
@@ -690,7 +667,7 @@ fn classify_js_error<'js>(
     match CaughtError::catch(ctx, Err::<(), _>(err)) {
         Ok(()) => ScriptOutcome::Err {
             error_code: CodemodeErrorCode::JsRuntimeError,
-            message: "unknown JavaScript error".to_string(),
+            message: "unknown script error".to_string(),
         },
         Err(CaughtError::Error(JsError::Allocation)) => ScriptOutcome::Err {
             error_code: CodemodeErrorCode::MemoryLimit,
@@ -768,7 +745,7 @@ fn classify_js_error<'js>(
                 .ok()
                 .flatten()
                 .and_then(|s| s.to_string().ok())
-                .unwrap_or_else(|| "JavaScript threw a non-Error value".to_string());
+                .unwrap_or_else(|| "Script threw a non-Error value".to_string());
             let error_code = if is_oom_message(&message) {
                 CodemodeErrorCode::MemoryLimit
             } else {

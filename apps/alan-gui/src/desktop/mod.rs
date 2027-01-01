@@ -71,10 +71,9 @@ pub(crate) struct Desktop {
     monitor_order: Signal<Option<island::OrderPanel>>,
     pub monitor_detail: Signal<Option<(String, String)>>,
     monitor_return: Signal<Option<monitor::ReturnTo>>,
-    first_census: Stored<bool>,
     scroll_request: Stored<Option<f32>>,
     pub monitor_filter: Signal<agents_monitor::MonitorFilter>,
-    pub scope: Signal<scope::NamespaceScope>,
+    pub scope: Signal<scope::MachineScope>,
     pub scope_open: Signal<bool>,
     pub resuming: Signal<Option<crate::work::Choice>>,
     pub failed_creations: Signal<Vec<alan_agent_protocol::NewAgentRequest>>,
@@ -169,10 +168,9 @@ impl Desktop {
             monitor_rules: signal(island::order::Book::load()),
             monitor_detail: signal(None),
             monitor_return: signal(None),
-            first_census: stored(true),
             scroll_request: stored(None),
             monitor_filter: signal(agents_monitor::MonitorFilter::All),
-            scope: signal(scope::NamespaceScope::All),
+            scope: signal(scope::MachineScope::All),
             scope_open: signal(false),
             resuming: signal(None),
             failed_creations: signal(vec![]),
@@ -285,7 +283,7 @@ pub(crate) fn install(store: Store) {
                 if let Some(tile) = b.active.and_then(|id| b.tile(id))
                     && (tile.target == next
                         || (next == Target::Home
-                            && matches!(tile.target, Target::Blank(_) | Target::RestoringSlot(_) | Target::Monitor | Target::Welcome))
+                            && matches!(tile.target, Target::Blank(_) | Target::RestoringSlot(_) | Target::Monitor | Target::Welcome | Target::Quartermaster | Target::Memory | Target::Settings | Target::Record(..)))
                         || matches!(&tile.target, Target::Namespace(k) | Target::Diff(k) if Some(k.as_str()) == next.boot()))
                 {
                     return;
@@ -325,6 +323,7 @@ impl Store {
     pub(crate) fn focus_view(&self) -> serde_json::Value {
         use nsh_ui_sdk::AgentChoice;
         use serde_json::json;
+        let visible = scope::ScopeMatcher::for_store(*self);
         self.desktop.board.with(|board| {
             if board.overview {
                 return json!({"kind":"overview","tile_id":null});
@@ -332,7 +331,7 @@ impl Store {
             let Some(tile) = board
                 .active
                 .and_then(|id| board.tile(id))
-                .filter(|tile| !tile.hidden)
+                .filter(|tile| !tile.hidden && visible.matches(&tile.target))
             else {
                 return json!({"kind":"home","tile_id":null});
             };
@@ -656,11 +655,11 @@ impl Store {
     }
     pub(crate) fn ensure_target_in_scope(&self, target: &Target) {
         let current_scope = self.desktop.scope.get_untracked();
-        if matches!(current_scope, scope::NamespaceScope::All) {
+        if matches!(current_scope, scope::MachineScope::All) {
             return;
         }
         if !untracked(|| scope::tile_matches_scope(*self, target, &current_scope)) {
-            self.desktop.scope.set(scope::NamespaceScope::All);
+            self.desktop.scope.set(scope::MachineScope::All);
         }
     }
     pub(crate) fn open_tile(&self, target: Target, another: bool) {
@@ -738,13 +737,7 @@ impl Store {
                 }
             }
             Some(Target::Project(key)) => self.select_project(&key),
-            Some(Target::Blank(_)) => {
-                // Clear the fallback project first. A synchronous observer must
-                // never select a project tile between the old Agent and New.
-                self.selected_project.set(None);
-                self.focus.set(None);
-                self.project_inbox.set(crate::store_cli::Inbox::Unavailable);
-            }
+            Some(Target::Blank(_)) => self.release_work_focus(),
             _ => self.clear_focus(),
         }
         if reveal {

@@ -14,6 +14,11 @@ resolver = "3"
 
 [workspace.dependencies]
 rquickjs = { package = "quickjs-jit", version = "=0.15.3", default-features = false, features = ["std"] }
+nshs = { version = "=0.0.2", default-features = false, features = ["js"] }
+oxc_allocator = "=0.162.0"
+oxc_ast = "=0.162.0"
+oxc_parser = "=0.162.0"
+oxc_span = "=0.162.0"
 wasmi = { version = "2.0.6", default-features = false, features = ["stable", "std", "validate", "deterministic", "portable-dispatch"] }
 tempfile = "3"
 base64 = "0.22"
@@ -21,6 +26,16 @@ libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+
+# Keep type checking within the same worker budget in debug builds.
+[profile.dev.package.nshs]
+opt-level = 2
+debug = 0
+
+# The native VM parses the TypeScript prelude on cold compilation.
+[profile.dev.package.oxc_parser]
+opt-level = 2
+debug = 0
 
 [profile.method]
 inherits = "release"
@@ -32,6 +47,11 @@ panic = "abort"
 
 [dependencies]
 rquickjs.workspace = true
+nshs.workspace = true
+oxc_allocator.workspace = true
+oxc_ast.workspace = true
+oxc_parser.workspace = true
+oxc_span.workspace = true
 alan-ap = { path = "../../crates/ap" }
 alan-shell = { path = "../../crates/shell" }
 alan-agent-protocol = { path = "../../crates/agent-protocol" }

@@ -57,7 +57,7 @@ export function draw(fresh = true) {
 
   const existing = {
     definitions: {
-      [nonce]: { input: "int", output: "int", body: { javascript: "n => Math.max(n, 0) + " + k } },
+      [nonce]: { input: "int", output: "int", body: { typescript: "(n: number) => Math.max(n, 0) + " + k } },
     },
     run: nonce,
     examples: [{ run: nonce, input: -4, want: k }],

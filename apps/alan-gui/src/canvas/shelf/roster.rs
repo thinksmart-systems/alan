@@ -36,9 +36,7 @@ fn alert(i: &Instance, agent: &AgentEntry) -> Option<&'static str> {
         return Some("Outcome unconfirmed");
     }
     match agent.state {
-        AgentState::WaitingPermission | AgentState::Held | AgentState::Paused => {
-            Some(agent.state.label())
-        }
+        AgentState::Held | AgentState::Paused => Some(agent.state.label()),
         AgentState::Unknown => Some("Status unavailable"),
         _ if !complete || (!covered && agent.state == AgentState::Idle) => {
             Some("Status incomplete")

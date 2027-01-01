@@ -48,6 +48,25 @@ fn main() -> anyhow::Result<()> {
 
 #[tokio::main]
 async fn run_alan() -> Result<()> {
+    let outcome = run_alan_inner().await;
+    const REFRESH_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+    if !alan_auth::wait_for_in_flight_chatgpt_refreshes(REFRESH_DRAIN_TIMEOUT).await {
+        tracing::warn!(
+            timeout_secs = REFRESH_DRAIN_TIMEOUT.as_secs(),
+            "timed out waiting for in-flight ChatGPT token refresh before process exit"
+        );
+    }
+    match outcome? {
+        0 => Ok(()),
+        exit_code => std::process::exit(if (1..=255).contains(&exit_code) {
+            exit_code
+        } else {
+            1
+        }),
+    }
+}
+
+async fn run_alan_inner() -> Result<i32> {
     #[cfg(feature = "tui")]
     alan_tui::terminal::install_panic_hook();
     let cli = parse_cli();
@@ -155,18 +174,12 @@ async fn run_alan() -> Result<()> {
                     tracing::warn!(%error, path = %runtime_dir.display(), "failed to remove temporary Alan instance runtime directory");
                 }
                 let exit_code = result?;
-                if exit_code != 0 {
-                    std::process::exit(if (1..=255).contains(&exit_code) {
-                        exit_code
-                    } else {
-                        1
-                    });
-                }
+                return Ok(exit_code);
             }
         }
     }
 
-    Ok(())
+    Ok(0)
 }
 
 #[cfg(test)]

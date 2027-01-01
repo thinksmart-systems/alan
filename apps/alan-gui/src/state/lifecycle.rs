@@ -4,11 +4,17 @@ impl Store {
     pub(crate) fn clear_focus(&self) {
         self.leave_blank();
         self.settings_open.set(false);
+        self.release_work_focus();
+        self.stage_tab.set(StageTab::Conversation);
+        self.persist_prefs();
+    }
+
+    // Unbind command routing, leaving the attachment, editor and Agent alive.
+    // Clear the project first so no observer briefly reselects its work.
+    pub(crate) fn release_work_focus(&self) {
         self.selected_project.set(None);
         self.focus.set(None);
         self.project_inbox.set(crate::store_cli::Inbox::Unavailable);
-        self.stage_tab.set(StageTab::Conversation);
-        self.persist_prefs();
     }
 
     pub fn is_starting_project(&self, dir: &Path) -> bool {

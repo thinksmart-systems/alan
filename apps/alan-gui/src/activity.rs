@@ -616,6 +616,7 @@ mod tests {
         ];
         inst.snap.peers = vec![
             Peer {
+                observed_node: None,
                 continuity: None,
                 external_progress: None,
                 path: "/agent/12".into(),
@@ -632,6 +633,7 @@ mod tests {
                 delegation: None,
             },
             Peer {
+                observed_node: None,
                 continuity: None,
                 external_progress: None,
                 path: "/agent/13".into(),
@@ -883,7 +885,7 @@ mod tests {
     fn reviewing_a_vm_child_preserves_local_scope_focus_and_unsent_text() {
         use crate::desktop::{
             Target,
-            scope::{HostScope, NamespaceScope},
+            scope::{HostScope, MachineScope},
         };
         use crate::worker::Intent;
         let (mut harness, store) = nsh_ui_sdk::AgentCoreHarness::mount_with(|| {
@@ -905,7 +907,7 @@ mod tests {
                 })
             });
             store.open_tile(Target::Agent("mac".into(), "/agent/8".into()), false);
-            let scope = NamespaceScope::Host(HostScope::LocalNative);
+            let scope = MachineScope::Host(HostScope::LocalNative);
             store.desktop.scope.set(scope.clone());
             store.draft.set("unfinished".into());
             let tile = store.desktop.active_id();

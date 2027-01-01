@@ -1,11 +1,11 @@
 ## 1. Entry Gate Verification
-- [ ] 1.1 Verify Phase 1 (`add-readonly-ap-codemode`) is merged, synced into `openspec/specs/ap-codemode/spec.md`, and backed by positive rollout A/B evidence before starting code edits.
+- [x] 1.1 Verify Phase 1 (`add-readonly-ap-codemode`) is merged, synced into `openspec/specs/ap-codemode/spec.md`, and backed by positive rollout A/B evidence before starting code edits.
 
 ## 2. `Compute -> Propose` Broker & Engine Dispatch (`crates/tools`, `crates/agent-engine`)
-- [ ] 2.1 Extend `crates/tools/src/codemode/protocol.rs`, `worker.rs`, and `broker.rs` with `alan.propose(action)` supporting schema-validated `edit_file`, `write_file`, and `mcp_call` proposals with narrowing-only `max_proposals` caps and discard-on-failure semantics.
-- [ ] 2.2 Implement strict taint-flush-before-dispatch in `crates/agent-engine` so `ToolExecutionObservations` persist durably to `AgentMachine` before any `dispatch_proposals: true` batch enters `orchestrate_tool_batch_internal`.
-- [ ] 2.3 Wire Host-generated `effect_id` minting and `schema_revision` verification for dispatched `mcp_call` proposals through `crates/service-manager/src/mcpfs/invoke.rs` without adding a parallel MCP dispatch channel.
-- [ ] 2.4 Add end-to-end tests covering preview-only mode, taint-gated external egress Yield after untrusted read + proposal, HITE Yield pause/resume without replay of applied proposals, aborted-script proposal discard, and drifted `schema_revision` rejection.
+- [x] 2.1 Extend `crates/tools/src/codemode/protocol.rs`, `worker.rs`, and `broker.rs` with `alan.propose(action)` supporting schema-validated `edit_file`, `write_file`, and `mcp_call` proposals with narrowing-only `max_proposals` caps and discard-on-failure semantics.
+- [x] 2.2 Implement strict taint-flush-before-dispatch in `crates/agent-engine` so `ToolExecutionObservations` persist durably to `AgentMachine` before any `dispatch_proposals: true` batch enters `orchestrate_tool_batch_internal`.
+- [x] 2.3 Wire Host-generated `effect_id` minting and `schema_revision` verification for dispatched `mcp_call` proposals through `crates/service-manager/src/mcpfs/invoke.rs` without adding a parallel MCP dispatch channel.
+- [x] 2.4 Add end-to-end tests covering preview-only mode, taint-gated external egress Yield after untrusted read + proposal, HITE Yield pause/resume without replay of applied proposals, aborted-script proposal discard, and drifted `schema_revision` rejection.
 
 ## 3. Budgeted System 1 & Read-Only MCP (`crates/tools`, `crates/llmfs`, `crates/service-manager`)
 - [ ] 3.1 Wire `alan.llm.decide({ prompt, choices })` in the Host broker over the Process's authorized `/mnt/llm/system1` endpoint with narrowing-only per-script `max_decisions` and `ConnectionLimits::max_decisions` enforcement.

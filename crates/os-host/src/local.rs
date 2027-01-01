@@ -73,9 +73,15 @@ enum LocalRequest {
         request: sessions::OpenSessionRequest,
     },
     StartProject(sessions::StartProject),
+    LookupProjectStart {
+        boot_id: Uuid,
+        submission_id: Uuid,
+    },
     ResumeSession(sessions::ResumeSessionRequest),
     LookupResume(sessions::ResumeSessionRequest),
     ReadProjectReply {
+        #[serde(default)]
+        question: bool,
         boot_id: Uuid,
         decision: alan_agent_protocol::continuity::DecisionRef,
     },
@@ -132,7 +138,7 @@ enum LocalRequest {
     },
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct LocalResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     operation_id: Option<Uuid>,
@@ -144,6 +150,8 @@ struct LocalResponse {
     session: Option<sessions::OpenedSession>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     project_reply: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_question: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     root_trust_posture: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -164,20 +172,8 @@ struct LocalResponse {
 impl LocalResponse {
     fn empty(boot_id: Uuid) -> Self {
         Self {
-            operation_id: None,
             boot_id,
-            grant: None,
-            host_path: None,
-            session: None,
-            project_reply: None,
-            root_trust_posture: None,
-            pair_token: None,
-            revocation: None,
-            remote_status: None,
-            peer_mount: None,
-            peer_mounts: None,
-            companion_term: None,
-            error: None,
+            ..Self::default()
         }
     }
 }
@@ -459,6 +455,10 @@ impl AlanOsHost {
                                 let response = operations.lock().await.handle(&service_manager, &session_defaults, boot_id, request).await;
                                 write_local_response(&mut write, response).await
                             }
+                            LocalRequest::LookupProjectStart { boot_id: expected, submission_id } => {
+                                let response = operations.lock().await.lookup_start(submission_id, expected, boot_id, &session_defaults, &host_mount);
+                                write_local_response(&mut write, response).await
+                            }
                             LocalRequest::StartProject(request) => {
                                 let response = operations.lock().await.start(&service_manager, &session_defaults, boot_id, request).await;
                                 write_local_response(&mut write, response).await
@@ -467,8 +467,8 @@ impl AlanOsHost {
                                 let response = sessions::handle_open_session(&service_manager, &session_defaults, boot_id, request, Some(directory)).await;
                                 write_local_response(&mut write, response).await
                             }
-                            LocalRequest::ReadProjectReply { boot_id: expected, decision } => {
-                                let response = sessions::history_response(session_defaults, boot_id, expected, decision).await?;
+                            LocalRequest::ReadProjectReply { boot_id: expected, decision, question } => {
+                                let response = sessions::history_response(session_defaults, boot_id, expected, decision, question).await?;
                                 write_local_response(&mut write, response).await
                             }
                             LocalRequest::OpenSession(request) => {

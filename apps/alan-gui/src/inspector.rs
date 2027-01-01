@@ -96,23 +96,36 @@ fn isolation_policy_labels(backing: IsolationBacking) -> (&'static str, Option<&
 }
 
 fn parse_grant_row(raw: &str) -> (String, String) {
-    if let Some((ns, access)) = raw.rsplit_once(" · ") {
-        let lower = access.trim().to_ascii_lowercase();
-        let mode = match lower.as_str() {
-            "rw" | "read_write" | "read-write" => "RW".to_string(),
-            "ro" | "read_only" | "read-only" => "RO".to_string(),
-            _ => lower,
-        };
-        (ns.trim().to_string(), mode)
-    } else {
-        (raw.trim().to_string(), "RO".to_string())
-    }
+    let (ns, mode) = raw.rsplit_once(" · ").unwrap_or((raw, ""));
+    (
+        ns.trim().to_string(),
+        crate::client::HostMountGrantItem::access_label(mode).into(),
+    )
 }
 
 fn mnt_tab(store: Store) -> View {
     let body_view = column()
         .gap(px(20.0))
         .p(px(16.0))
+        .child(dynamic(move || {
+            let Some(i) = store.focused() else {
+                return view();
+            };
+            let key = i.key().to_string();
+            let agent = i.agent_path();
+            row()
+                .gap(px(8.))
+                .items_center()
+                .child(section("Resources"))
+                .child(caption(agent.clone()).truncate())
+                .child(view().flex_1())
+                .child(button_sized(
+                    "View mounts ↗",
+                    Tone::Plain,
+                    BtnSize::Xs,
+                    move || store.agent_resources(&key, &agent),
+                ))
+        }))
         .child(continuity_section(store))
         .child(project_mounts_section(store))
         .child(memory_section(store))
@@ -137,13 +150,8 @@ fn project_mounts_section(store: Store) -> View {
     let backing = move || current().and_then(|i| i.snap.telemetry.isolation);
     let command = move || current().and_then(|i| i.snap.command);
     let is_managed = move || store.focused().is_some_and(|i| i.managed);
-    let grants = move || store.focused().map(|i| i.snap.grants).unwrap_or_default();
-    let grant_items = move || {
-        store
-            .focused()
-            .map(|i| i.snap.grant_items)
-            .unwrap_or_default()
-    };
+    let grants = move || current().map(|i| i.snap.grants).unwrap_or_default();
+    let grant_items = move || current().map(|i| i.snap.grant_items).unwrap_or_default();
     let jit_leases = move || {
         grant_items()
             .into_iter()
@@ -173,7 +181,7 @@ fn project_mounts_section(store: Store) -> View {
         .gap(px(8.0))
         .child(
             row()
-                .child(section("Host mounts"))
+                .child(section("Host grants"))
                 .child(view().flex_1())
                 .child(button_sized(
                     "+ Mount",
@@ -355,7 +363,7 @@ fn project_mounts_section(store: Store) -> View {
                     ))
                     .child(when(
                         move || static_grants().is_empty() && jit_leases().is_empty(),
-                        || caption("No extra host folders mounted."),
+                        || caption("No extra Host grants reported."),
                     ))
                     .child(when(
                         move || !static_grants().is_empty(),
@@ -917,6 +925,8 @@ mod tests {
 
     #[test]
     fn grant_rows_normalize_cleanly() {
+        assert_eq!(parse_grant_row("/mnt/host/no_mode").1, "Unknown");
+        assert_eq!(parse_grant_row("/mnt/host/other · pending").1, "Unknown");
         assert_eq!(
             parse_grant_row("/mnt/host/notes · read_only"),
             ("/mnt/host/notes".to_string(), "RO".to_string())

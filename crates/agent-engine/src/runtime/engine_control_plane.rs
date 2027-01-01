@@ -115,6 +115,19 @@ pub(super) async fn initialize_agent_machine(
     })
 }
 
+pub(super) async fn publish_recovered_waits(state: &mut RuntimeLoopState) -> anyhow::Result<()> {
+    super::super::task_budget::publish_wait(state)
+        .await
+        .context("restore task budget wait")?;
+    super::super::task_budget::publish_inherited_wait(state)
+        .await
+        .context("restore inherited budget wait")?;
+    super::super::transition::codemode_proposals::publish_pending_tool_replay_wait(state)
+        .await
+        .context("restore pending tool replay wait")?;
+    Ok(())
+}
+
 impl RuntimeSubmissionQueues {
     pub(super) async fn admit_during_submission(
         &mut self,

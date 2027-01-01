@@ -32,9 +32,9 @@ pub use integrations::setup_agents;
 pub mod mascot;
 pub mod memory;
 mod method;
-#[doc(hidden)]
-pub use method::javascript::worker as offline_worker;
 pub use method::requests::methods;
+#[doc(hidden)]
+pub use method::script::worker as offline_worker;
 pub mod model;
 mod palette;
 pub(crate) mod platform_chrome;

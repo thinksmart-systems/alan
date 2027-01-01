@@ -23,7 +23,8 @@ pub(crate) fn root(store: Store) -> Option<String> {
 }
 
 fn current(store: Store, boot: &str, key: &str, dir: &Path) -> Option<(u64, u64)> {
-    if root(store).as_deref() != Some(boot)
+    if !crate::desktop::scope::ScopeMatcher::for_store_untracked(store).matches_boot(boot)
+        || root(store).as_deref() != Some(boot)
         || !store.projects.with_untracked(|list| {
             let mut matches = list
                 .iter()

@@ -17,6 +17,9 @@ use serde_json::Value;
 use tokio::io::AsyncReadExt;
 use tokio::sync::Notify;
 
+use super::command::{
+    build_command_dry_run_plan, build_command_process, build_command_run_log_entry,
+};
 use super::logs::{WorkflowRunLogEntry, WorkflowRunUsage, append_run_log, scrub_and_bound_text};
 use super::manifest::{
     ReleaseGatePolicy, TriggerAllowlist, WorkflowCronStreamSpec, WorkflowFileserverSpec,
@@ -27,14 +30,15 @@ use super::manifest::{
 pub const ALAN_WORKFLOW_BIN_ENV: &str = "ALAN_WORKFLOW_ALAN_BIN";
 
 const MAX_CAPTURED_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
-const TIMEOUT_EXIT_CODE: i32 = 124;
-const CANCELLED_EXIT_CODE: i32 = 130;
+pub(crate) const TIMEOUT_EXIT_CODE: i32 = 124;
+pub(crate) const CANCELLED_EXIT_CODE: i32 = 130;
 const PIPE_DRAIN_AFTER_KILL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Resolved dry-run execution plan emitted by `alan workflow run <id> --dry-run`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct WorkflowDryRunPlan {
     pub workflow_id: String,
+    pub mode: String,
     pub binary: PathBuf,
     pub args: Vec<String>,
     pub trust: String,
@@ -133,8 +137,12 @@ pub fn build_dry_run_plan(
             super::release_prep::ReleaseOperation::OpenReleasePr,
         )?;
     }
+    if let Some(cmd) = &manifest.command {
+        return Ok(build_command_dry_run_plan(manifest, cmd));
+    }
     Ok(WorkflowDryRunPlan {
         workflow_id: manifest.id.clone(),
+        mode: manifest.mode_str().to_string(),
         binary: alan_bin.to_path_buf(),
         args: build_alan_args(manifest),
         trust: manifest.trust.as_str().to_string(),
@@ -180,6 +188,12 @@ pub async fn execute_workflow_run_cancellable(
     mut cancel: Option<&mut tokio::sync::watch::Receiver<bool>>,
 ) -> Result<WorkflowRunOutcome> {
     manifest.validate()?;
+    if manifest.command.is_some() && prompt_override.is_some() {
+        anyhow::bail!(
+            "deterministic `command` workflow `{}` does not accept a prompt override",
+            manifest.id
+        );
+    }
     if let Some(gate) = &manifest.release_gate {
         super::release_prep::ensure_release_operation_allowed(
             gate,
@@ -314,7 +328,7 @@ pub async fn execute_workflow_run_cancellable(
                 4_000,
             ),
             stderr_excerpt: String::new(),
-            ephemeral: cron_ctx.is_none(),
+            ephemeral: cron_ctx.is_none() && manifest.command.is_none(),
             trust: manifest.trust.as_str().to_string(),
             model_profile: manifest.model_profile.clone(),
             tool_calls: 0,
@@ -343,45 +357,55 @@ pub async fn execute_workflow_run_cancellable(
         return persist_outcome(store, manifest, entry);
     }
 
-    let resume_ref = cron_ctx
-        .as_ref()
-        .and_then(|ctx| ctx.record.rollout_ref.as_deref());
-    let args = build_alan_args_with_prompt(manifest, prompt_override, resume_ref);
+    let is_command = manifest.command.is_some();
+    let (_temp_config_dir, mut command, spawn_program) = if let Some(cmd_spec) = &manifest.command {
+        (
+            None,
+            build_command_process(cmd_spec),
+            PathBuf::from(&cmd_spec.program),
+        )
+    } else {
+        let resume_ref = cron_ctx
+            .as_ref()
+            .and_then(|ctx| ctx.record.rollout_ref.as_deref());
+        let args = build_alan_args_with_prompt(manifest, prompt_override, resume_ref);
 
-    // Keep any temporary `connection_profile` agent.toml scoped strictly to this single run.
-    let _temp_config_dir = prepare_model_profile_config(manifest.model_profile.as_deref())?;
+        // Keep any temporary `connection_profile` agent.toml scoped strictly to this single run.
+        let temp_config_dir = prepare_model_profile_config(manifest.model_profile.as_deref())?;
 
-    let mut command = tokio::process::Command::new(alan_bin);
-    command
-        .args(&args)
-        .env("ALAN_EXTERNAL_TRIGGER", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    command.process_group(0);
-
-    if let Some(ref config_guard) = _temp_config_dir {
-        command.env("ALAN_CONFIG_PATH", &config_guard.config_path);
-    }
-    if let Some(ref ctx) = cron_ctx {
+        let mut command = tokio::process::Command::new(alan_bin);
         command
-            .env("ALAN_CRON_STREAM", &ctx.spec.stream_name)
-            .env("ALAN_CRON_PROJECT_KEY", &ctx.spec.project_key);
-        if let Some(ckpt) = ctx.record.last_checkpoint_ref.as_deref() {
-            command.env("ALAN_CRON_CHECKPOINT", ckpt);
+            .args(&args)
+            .env("ALAN_EXTERNAL_TRIGGER", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
+
+        if let Some(ref config_guard) = temp_config_dir {
+            command.env("ALAN_CONFIG_PATH", &config_guard.config_path);
         }
-        if let Some(budget) = ctx.spec.per_run_budget_usd {
-            command.env("ALAN_CRON_PER_RUN_BUDGET_USD", format!("{budget}"));
+        if let Some(ref ctx) = cron_ctx {
+            command
+                .env("ALAN_CRON_STREAM", &ctx.spec.stream_name)
+                .env("ALAN_CRON_PROJECT_KEY", &ctx.spec.project_key);
+            if let Some(ckpt) = ctx.record.last_checkpoint_ref.as_deref() {
+                command.env("ALAN_CRON_CHECKPOINT", ckpt);
+            }
+            if let Some(budget) = ctx.spec.per_run_budget_usd {
+                command.env("ALAN_CRON_PER_RUN_BUDGET_USD", format!("{budget}"));
+            }
         }
-    }
+        (temp_config_dir, command, alan_bin.to_path_buf())
+    };
 
     let mut child = command.spawn().with_context(|| {
         format!(
             "spawn scheduled workflow `{}` using `{}`",
             manifest.id,
-            alan_bin.display()
+            spawn_program.display()
         )
     })?;
 
@@ -434,6 +458,20 @@ pub async fn execute_workflow_run_cancellable(
 
     let stdout_text = String::from_utf8_lossy(&stdout_bytes);
     let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+    if is_command {
+        let entry = build_command_run_log_entry(
+            manifest,
+            run_id,
+            started_at,
+            finished_at,
+            duration_ms,
+            wait_state,
+            &stdout_text,
+            &stderr_text,
+        );
+        return persist_outcome(store, manifest, entry);
+    }
+
     let parsed = parse_run_output(&stdout_text, manifest.json);
     let observed_cost = parsed.usage.as_ref().and_then(|u| u.cost_usd);
     let post_budget_violation = check_per_run_budget(budget_limit, observed_cost);
@@ -544,7 +582,7 @@ fn validate_live_cron_grants(store: &WorkflowStore, manifest: &WorkflowManifest)
     Ok(())
 }
 
-enum ChildWaitState {
+pub(crate) enum ChildWaitState {
     Exited(i32),
     TimedOut,
     Cancelled,

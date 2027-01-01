@@ -795,6 +795,7 @@ mod tests {
                         status: "running".into(),
                     });
                     inst.snap.peers.push(Peer {
+                        observed_node: None,
                         continuity: None,
                         external_progress: None,
                         path,

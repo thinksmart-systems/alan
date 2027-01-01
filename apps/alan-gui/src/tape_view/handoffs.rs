@@ -2,7 +2,7 @@
 use super::*;
 use crate::work::{Choice, Destination, Dispatch, ProjectRoot};
 
-fn peek(store: Store, boot: String, run: Dispatch) -> View {
+pub(super) fn peek(store: Store, boot: String, run: Dispatch) -> View {
     let path = format!("/agent/{}", run.child_pid);
     button_sized(
         format!("Tape · #{} ↗", run.child_pid),
@@ -22,38 +22,6 @@ fn peek(store: Store, boot: String, run: Dispatch) -> View {
             }
         },
     )
-}
-
-pub(super) fn receipt(store: Store, scope: &str, id: &str) -> View {
-    let scope = scope.to_owned();
-    let id = id.to_owned();
-    row().child(each(
-        move || {
-            store
-                .with_focused(|i| {
-                    if tape_scope(i) != scope {
-                        return None;
-                    }
-                    let run = i.snap.dispatches.iter().find(|r| {
-                        r.action_id.as_ref() == Some(&id) && r.receipt(&i.snap).is_some()
-                    })?;
-                    Some((i.key().to_owned(), run.clone(), run.live(&i.snap)))
-                })
-                .flatten()
-                .into_iter()
-                .collect::<Vec<_>>()
-        },
-        content_hash,
-        move |item, _| {
-            let (boot, run, live) = item.get();
-            if live {
-                peek(store, boot, run)
-            } else {
-                let label = run.state.as_deref().unwrap_or("Dispatch");
-                view().child(caption(format!("Child #{} · {label}", run.child_pid)))
-            }
-        },
-    ))
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -179,7 +147,7 @@ fn run_view(store: Store, key: &str, run: Run) -> View {
             },
         ));
     }
-    let mut details = column().gap(px(3.));
+
     if let Some(action) = r.action_id.clone().filter(|a| {
         a.strip_prefix('a')
             .is_some_and(|n| n.parse::<u64>().is_ok())
@@ -205,39 +173,56 @@ fn run_view(store: Store, key: &str, run: Run) -> View {
             },
         ));
     }
+    let mut detail = format!("Run {}", r.child_run_id);
     if let Some(start) = r
         .started_at_ms
         .and_then(|ms| i64::try_from(ms).ok())
         .and_then(chrono::DateTime::from_timestamp_millis)
     {
-        details = details.child(caption(start.format("%Y-%m-%d %H:%M UTC").to_string()));
+        detail.push_str(&start.format(" · %Y-%m-%d %H:%M UTC").to_string());
     }
-    column()
-        .gap(px(2.))
-        .child(bar)
-        .child(details)
-        .child(caption(format!("Run {}", r.child_run_id)).selectable(true))
+    if run.assignment.is_none() && !run.live {
+        return column()
+            .gap(px(0.))
+            .child(bar)
+            .child(caption(detail).selectable(true));
+    }
+    bar.tooltip(crate::desktop::hint(move || detail.clone()))
 }
 
 fn stream(store: Store, s: Stream) -> View {
     let name = s.name.unwrap_or_else(|| "Unbound dispatches".into());
-    let mut body = column().gap(px(6.)).py(px(8.)).child(section(name));
-    for r in s.runs {
-        body = body.child(run_view(store, &s.root.boot_id, r));
-    }
-    for digest in s.scheduled {
-        body = body
-            .child(caption(format!(
-                "Scheduled · {} · {} · {}",
-                digest.created_at, digest.run_id, digest.status
-            )))
-            .child(small(digest.summary).selectable(true));
+    let choice = s.choices.first();
+    let title = choice
+        .map(|w| w.title.clone())
+        .filter(|t| t != &name)
+        .or_else(|| s.runs.first().map(|r| r.dispatch.role.clone()))
+        .unwrap_or_else(|| name.clone());
+    let mut body = column().gap(px(2.)).py(px(3.));
+    let mut head = row().flex_wrap().gap(px(5.));
+    if let Some(origin) = choice.and_then(|w| w.origin.clone()) {
+        head = head.child(
+            view()
+                .flex_1()
+                .min_w(px(0.))
+                .child(flow::fork_header(origin, title)),
+        );
+    } else {
+        head = head.child(
+            small(title)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ink::text)
+                .flex_1()
+                .min_w(px(0.))
+                .truncate()
+                .tooltip(crate::desktop::hint(move || name.clone())),
+        );
     }
     for choice in s.choices {
         let (action, detail) = match &choice.destination {
             Destination::Focus { .. } => continue,
             Destination::Inspect(reason) => {
-                body = body.child(caption(reason.clone()));
+                head = head.child(caption(reason.clone()));
                 continue;
             }
             Destination::Resume(h) => (
@@ -257,25 +242,31 @@ fn stream(store: Store, s: Stream) -> View {
                 ),
             ),
         };
-        body = body.child(
-            row()
-                .child(
-                    small(format!("{} · {detail}", choice.title))
-                        .flex_1()
-                        .min_w(px(0.))
-                        .truncate(),
-                )
-                .child(button_sized(action, Tone::Plain, BtnSize::Xs, move || {
-                    if store.visible_agent().is_some_and(|i| choice.current(&i)) {
-                        crate::desktop::delegation::select_work(store, &choice);
-                    } else {
-                        store.toast.set(Some((
-                            "Checkpoint changed. Review work again.".into(),
-                            false,
-                        )));
-                    }
-                })),
+        head = head.child(
+            button_sized(action, Tone::Plain, BtnSize::Xs, move || {
+                if store.visible_agent().is_some_and(|i| choice.current(&i)) {
+                    crate::desktop::delegation::select_work(store, &choice);
+                } else {
+                    store.toast.set(Some((
+                        "Checkpoint changed. Review work again.".into(),
+                        false,
+                    )));
+                }
+            })
+            .tooltip(crate::desktop::hint(move || detail.clone())),
         );
+    }
+    body = body.child(head);
+    for r in s.runs {
+        body = body.child(run_view(store, &s.root.boot_id, r));
+    }
+    for digest in s.scheduled {
+        body = body
+            .child(caption(format!(
+                "Scheduled · {} · {} · {}",
+                digest.created_at, digest.run_id, digest.status
+            )))
+            .child(small(digest.summary).selectable(true));
     }
     body.child(hairline())
 }
@@ -318,9 +309,6 @@ pub(super) fn panel(store: Store, open: Signal<bool>) -> View {
             let items = computed(move || streams(store));
             column()
                 .gap(px(4.))
-                .child(caption(
-                    "Project Ledger · this boot’s dispatches and matching scheduled runs",
-                ))
                 .child(when(
                     move || items.with(Vec::is_empty),
                     || small("No matching work available."),

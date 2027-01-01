@@ -1,8 +1,4 @@
-//! Structured non-destructive Namespace & Machine Switcher (Model A).
-//!
-//! Projects active Local Host-Native, Local VM Workstation, and Alan Anywhere
-//! remote scopes purely from existing [`crate::state::Store`] state with zero
-//! new backend protocol and zero destructive side effects on hidden scopes.
+//! A machine filter for the desktop. Project context stays on the working tile.
 
 mod empty_banner;
 mod projection;
@@ -13,8 +9,8 @@ mod ui;
 
 pub(crate) use empty_banner::empty_scope_banner;
 pub(crate) use store_bridge::{
-    ScopeMatcher, active_scope_telemetry, find_live_scoped_agent_for_project,
-    host_badge_for_target, new_environment_for_scope, preferred_boot_for_scope, tile_matches_scope,
+    ScopeMatcher, active_scope_telemetry, host_badge_for_target, new_environment_for_scope,
+    preferred_boot_for_scope, tile_matches_scope,
 };
 #[cfg(test)]
 pub(crate) use ui::select_scope;
@@ -47,60 +43,19 @@ impl HostScope {
     }
 }
 
-/// Namespace domain within a host.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum DomainKey {
-    Personal,
-    Project { key: String, label: String },
-    Boot { boot_id: String, label: String },
-}
-
-impl DomainKey {
-    /// Identity comparison ignoring refreshed display labels.
-    pub(crate) fn same_domain(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Personal, Self::Personal) => true,
-            (Self::Project { key: a, .. }, Self::Project { key: b, .. }) => a == b,
-            (Self::Boot { boot_id: a, .. }, Self::Boot { boot_id: b, .. }) => a == b,
-            _ => false,
-        }
-    }
-
-    pub(crate) fn label(&self) -> &str {
-        match self {
-            Self::Personal => "Personal",
-            Self::Project { label, .. } | Self::Boot { label, .. } => label.as_str(),
-        }
-    }
-}
-
 /// Active non-destructive scope filter applied to the horizontal workspace and Dock.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) enum NamespaceScope {
+pub(crate) enum MachineScope {
     #[default]
     All,
     Host(HostScope),
-    Domain {
-        host: HostScope,
-        domain: DomainKey,
-    },
 }
 
-impl NamespaceScope {
+impl MachineScope {
     pub(crate) fn same_scope(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::All, Self::All) => true,
             (Self::Host(a), Self::Host(b)) => a.same_host(b),
-            (
-                Self::Domain {
-                    host: ha,
-                    domain: da,
-                },
-                Self::Domain {
-                    host: hb,
-                    domain: db,
-                },
-            ) => ha.same_host(hb) && da.same_domain(db),
             _ => false,
         }
     }
@@ -124,6 +79,7 @@ pub(crate) enum ScopeDotTone {
 pub(crate) enum PeerConnectionState {
     Direct,
     Relay,
+    Attached,
     Connecting,
     Reconnecting,
     Offline,
@@ -134,6 +90,7 @@ impl PeerConnectionState {
     pub(crate) fn status_label(self, inbound_connected: bool) -> &'static str {
         match self {
             Self::Direct => "Direct",
+            Self::Attached => "Attached",
             Self::Relay => "Relay",
             Self::Connecting => "Connecting…",
             Self::Reconnecting => "Reconnecting…",
@@ -145,18 +102,11 @@ impl PeerConnectionState {
 
     pub(crate) fn dot_tone(self, inbound_connected: bool) -> ScopeDotTone {
         match self {
-            Self::Direct => ScopeDotTone::Run,
+            Self::Direct | Self::Attached => ScopeDotTone::Run,
             Self::Relay | Self::Connecting | Self::Reconnecting => ScopeDotTone::Wait,
             Self::Offline => ScopeDotTone::Danger,
             Self::Detached if inbound_connected => ScopeDotTone::Run,
             Self::Detached => ScopeDotTone::Muted,
         }
-    }
-
-    pub(crate) fn is_attached_or_linking(self) -> bool {
-        matches!(
-            self,
-            Self::Direct | Self::Relay | Self::Connecting | Self::Reconnecting
-        )
     }
 }

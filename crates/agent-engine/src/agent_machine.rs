@@ -18,6 +18,7 @@ pub(crate) mod input_queue;
 mod observations;
 pub(crate) mod owner_work;
 pub(crate) mod pending_resume;
+pub(crate) mod pending_tool_replay;
 mod recovery;
 mod runtime_control;
 mod session_allowlist;
@@ -77,6 +78,11 @@ pub(crate) struct AgentMachine {
     pub(crate) inherited_budget_wait: Option<task_budget::waiting::InheritedWait>,
     /// Delegated children paused on an ancestor-owned budget, oldest first.
     pub(crate) pending_delegated_resumes: Vec<pending_resume::PendingResume>,
+    /// Durable paused file-proposal replay batch awaiting human confirmation across restart.
+    pub(crate) pending_tool_replay_wait: Option<pending_tool_replay::DurablePendingToolReplay>,
+    /// Protected replay payload files awaiting unlink strictly after their `Clear` or
+    /// replacement `Set` event has been durably flushed to the rollout recorder.
+    pub(crate) retired_replay_payloads: std::sync::Mutex<Vec<PathBuf>>,
     /// Whether the current automatic compaction cycle already attempted a silent memory flush.
     auto_memory_flush_attempted_in_cycle: bool,
     /// Responses API continuation state, used when chaining via `previous_response_id`.
@@ -116,6 +122,8 @@ impl AgentMachine {
             task_budget_wait: None,
             inherited_budget_wait: None,
             pending_delegated_resumes: Vec::new(),
+            pending_tool_replay_wait: None,
+            retired_replay_payloads: std::sync::Mutex::new(Vec::new()),
             auto_memory_flush_attempted_in_cycle: false,
             responses_continuation: None,
             active_turn_response_schema: None,
@@ -221,8 +229,15 @@ impl AgentMachine {
 
     pub(crate) async fn flush_recorder(&self) -> anyhow::Result<()> {
         match self.recorder.as_ref() {
-            Some(recorder) => recorder.flush().await,
-            None => Ok(()),
+            Some(recorder) => {
+                recorder.flush().await?;
+                self.cleanup_retired_replay_payloads();
+                Ok(())
+            }
+            None => {
+                self.cleanup_retired_replay_payloads();
+                Ok(())
+            }
         }
     }
 
@@ -933,10 +948,12 @@ impl AgentMachine {
 
     /// Flush pending writes to disk and wait for the writer queue to drain.
     pub async fn flush(&self) {
-        if let Some(recorder) = self.recorder.as_ref()
-            && let Err(err) = recorder.flush().await
-        {
-            error!(error = %err, "Failed to flush rollout recorder");
+        match self.recorder.as_ref() {
+            Some(recorder) => match recorder.flush().await {
+                Ok(()) => self.cleanup_retired_replay_payloads(),
+                Err(err) => error!(error = %err, "Failed to flush rollout recorder"),
+            },
+            None => self.cleanup_retired_replay_payloads(),
         }
     }
 

@@ -1,6 +1,7 @@
 //! Native view checks shared between local tests and the isolated product gate.
 mod attention;
 mod evidence;
+mod tape_flow;
 
 use super::*;
 use std::time::{Duration, Instant};
@@ -115,7 +116,6 @@ fn project_attention_expands_read_only_and_drops_previous_project_details() {
             let mut inst =
                 crate::agent_bridge::tests::mock_live_instance("boot", "/agent/2", "/agent/2");
             inst.snap.root_known = true;
-            inst.snap.census_listed = true;
             inst.snap.census_complete = true;
             inst.snap.requests_complete = true;
             inst.snap.observed = Some(Instant::now());

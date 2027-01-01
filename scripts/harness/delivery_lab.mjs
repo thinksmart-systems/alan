@@ -120,7 +120,7 @@ export class Lab {
     configure(this.cli.bind(this), port, obs.secret);
     await this.launch({ durable, separateStore });
   }
-  async launch({ durable, separateStore = false }) {
+  async launch({ durable, separateStore = false, guiArgs = [] }) {
     const launch = (cmd, args, label, gui) => {
       const log = fs.openSync(this.root + "/" + label + ".log", "w");
       try {
@@ -149,15 +149,19 @@ export class Lab {
     });
     console.log("canonical", this.boot_id, host.pid);
     if (this.gui) {
-      launch(this.gui, [], "gui", true);
-      await this.monitor("initial", (m) => m.live >= 1);
+      this.launchGui = async (args = []) => {
+        const app = launch(this.gui, args, "gui", true);
+        this.stopGui = () => stop(app, 20, true);
+        await this.monitor("initial", (m) => m.live >= 1);
+      };
+      await this.launchGui(guiArgs);
     }
   }
   async monitor(name, predicate) {
     if (!this.gui) return;
     const result = await until(async () => {
       const s = await focus(this.socket);
-      return s?.boot_id === this.boot_id && s.monitor && predicate(s.monitor) && s.monitor;
+      return s?.boot_id === this.boot_id && s.monitor && predicate(s.monitor, s) && s.monitor;
     });
     console.log("Monitor", name, result);
     return result;
@@ -238,7 +242,7 @@ export function smoke(binary, dir, gui, { checkProgress = false } = {}) {
       sessions.push(await lab.start(grant, f));
     }
     assert.notEqual(sessions[0][0], sessions[1][0]);
-    await lab.monitor("waiting", (m) => m.external >= 2 && m.needs_you >= 2);
+    await lab.monitor("read-only", (m) => m.external === 2 && m.needs_you === 0);
     for (const [i, [target, invoke]] of sessions.entries()) {
       obs.task = i ? grants.toReversed() : grants;
       obs.verified = false;
