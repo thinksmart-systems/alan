@@ -386,7 +386,11 @@ fn project_decisions() -> anyhow::Result<()> {
                 );
                 h.with_agent(move |_| assert_eq!(store.root_replies().len(), 1));
                 request.goal = body;
-                assert!(rt.block_on(request.launch(&session)).is_err());
+                let duplicate = rt.block_on(request.launch(&session)).unwrap_err();
+                assert_eq!(
+                    duplicate.to_string(),
+                    "Question already handled. Check project history."
+                );
                 let receipt = rt
                     .block_on(crate::session_snapshot::read_history_continuity(
                         &session, &peer, false,

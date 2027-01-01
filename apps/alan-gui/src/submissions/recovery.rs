@@ -404,6 +404,14 @@ fn interrupted_review_requires_the_exact_row_and_current_host() {
     h.with_agent(move |_| {
         dispatch::test_root(store, "now");
         assert_eq!(dispatch::root(store).as_deref(), Some("now"));
+        use crate::desktop::scope::{HostScope, MachineScope};
+        store
+            .desktop
+            .scope
+            .set(MachineScope::Host(HostScope::LocalVm));
+        assert!(dispatch::root(store).is_none());
+        store.desktop.scope.set(MachineScope::All);
+        assert_eq!(dispatch::root(store).as_deref(), Some("now"));
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap();
         store.projects.set(vec![
@@ -463,4 +471,61 @@ fn interrupted_review_requires_the_exact_row_and_current_host() {
         assert_eq!(request.boot_id, "now");
         assert!(request.goal.is_empty());
     });
+}
+
+#[test]
+fn pending_claim_survives_a_lost_ack_and_desktop_restart() {
+    // Test the on-disk lock and replacement across fresh processes without
+    // changing HOME in the parent or touching a real desktop's preferences.
+    const PHASE: &str = "ALAN_TEST_PENDING_CLAIM";
+    let Ok(phase) = std::env::var(PHASE) else {
+        let home = tempfile::tempdir().unwrap();
+        for step in ["initial", "reopened"] {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "submissions::recovery::pending_claim_survives_a_lost_ack_and_desktop_restart",
+                ])
+                .env("HOME", home.path())
+                .env(PHASE, step)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        }
+        return;
+    };
+    let target = DecisionRef {
+        project_key: "alpha".into(),
+        scope: "s".into(),
+        rollout_id: "r".into(),
+        submission: "i".into(),
+        request: "q".into(),
+    };
+    let mut beta = target.clone();
+    beta.project_key = "beta".into();
+    if phase == "initial" {
+        assert!(load().unwrap().is_empty());
+        assert!(claim(&target).is_err());
+        let pin = Pin {
+            key: ("old".into(), "/agent/12".into(), "i".into()),
+            target: target.clone(),
+            delivered: false,
+            pending: true,
+        };
+        edit(|pins| pin.record(pins)).unwrap();
+        assert!(claim(&beta).is_err());
+        assert_eq!(load().unwrap(), [pin]);
+        claim(&target).unwrap();
+        // No acknowledgement arrives before the desktop exits.
+    } else {
+        assert_eq!(phase, "reopened");
+        let saved = load().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].target, target);
+        assert!(!saved[0].pending);
+        assert!(!saved[0].delivered);
+        assert!(claim(&target).is_err());
+        assert!(claim(&beta).is_err());
+    }
 }
