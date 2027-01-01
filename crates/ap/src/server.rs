@@ -119,6 +119,11 @@ pub trait FileServer: Send + Sync {
     /// Release `fid`. For commit-on-clunk document writes this is the commit
     /// point, and MAY return a commit-time [`ErrorCode::BadRequest`] (§5.5).
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode>;
+
+    /// Release an abandoned fid. Never substitute a committing clunk.
+    async fn discard(&self, _fid: Fid) -> Result<(), ErrorCode> {
+        Err(ErrorCode::Unsupported)
+    }
 }
 
 /// Receiver for process-output append notifications.
@@ -261,6 +266,7 @@ impl InProcessTransport {
                 .map(|qid| Response::Create { qid }),
             Request::Remove { fid } => s.remove(fid).await.map(|()| Response::Remove),
             Request::Clunk { fid } => s.clunk(fid).await.map(|()| Response::Clunk),
+            Request::Discard { fid } => s.discard(fid).await.map(|()| Response::Discard),
         }
     }
 }
@@ -734,6 +740,13 @@ where
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
         match self.remote_call(Request::Clunk { fid }).await? {
             Response::Clunk => Ok(()),
+            _ => Err(ErrorCode::BadRequest),
+        }
+    }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        match self.remote_call(Request::Discard { fid }).await? {
+            Response::Discard => Ok(()),
             _ => Err(ErrorCode::BadRequest),
         }
     }

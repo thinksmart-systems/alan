@@ -90,6 +90,11 @@ pub trait FileServerActor: Send {
 
     /// Release `fid` (and commit buffered writes for commit-on-clunk files).
     fn clunk(&mut self, fid: Fid) -> Result<(), ErrorCode>;
+
+    /// Release an abandoned fid. Never substitute a committing clunk.
+    fn discard(&mut self, _fid: Fid) -> Result<(), ErrorCode> {
+        Err(ErrorCode::Unsupported)
+    }
 }
 
 /// Terminal reason explaining why a spawned [`FileServerActor`] task stopped.
@@ -279,6 +284,13 @@ impl FileServer for ActorFileServer {
             _ => Err(ErrorCode::Io),
         }
     }
+
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        match self.call(ActorOp::Discard { fid }).await? {
+            ActorOutput::Unit(res) => res,
+            _ => Err(ErrorCode::Io),
+        }
+    }
 }
 
 struct Envelope {
@@ -321,6 +333,9 @@ enum ActorOp {
     Clunk {
         fid: Fid,
     },
+    Discard {
+        fid: Fid,
+    },
 }
 
 enum ActorOutput {
@@ -346,6 +361,7 @@ fn dispatch<A: FileServerActor>(actor: &mut A, op: ActorOp) -> ActorOutput {
         } => ActorOutput::Qid(actor.create(fid, newfid, &name, kind)),
         ActorOp::Remove { fid } => ActorOutput::Unit(actor.remove(fid)),
         ActorOp::Clunk { fid } => ActorOutput::Unit(actor.clunk(fid)),
+        ActorOp::Discard { fid } => ActorOutput::Unit(actor.discard(fid)),
     }
 }
 

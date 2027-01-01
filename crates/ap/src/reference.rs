@@ -482,6 +482,17 @@ impl FileServer for MemFs {
         Ok(())
     }
 
+    async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {
+        if fid == Fid::ROOT {
+            // The immutable directory anchor has no commit operation.
+            return self.clunk(fid).await;
+        }
+        let mut state = self.state.lock().await;
+        let entry = state.fids.remove(&fid).ok_or(ErrorCode::NotFound)?;
+        state.reclaim_if_unlinked(entry.node);
+        Ok(())
+    }
+
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
         if fid == Fid::ROOT {
             // Root is the reusable pre-bound anchor: never remove it, but clear

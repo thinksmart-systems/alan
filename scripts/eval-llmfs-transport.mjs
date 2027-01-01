@@ -414,6 +414,7 @@ export async function invokeLlmFsGeneration({
     });
 
   let submitted = false;
+  let stagedFid;
   try {
     // 1. LocalAttachment handshake: 4-byte BE length + {"op":"attach_client"}
     const hsBytes = Buffer.from(JSON.stringify({ op: 'attach_client' }), 'utf8');
@@ -438,11 +439,16 @@ export async function invokeLlmFsGeneration({
     const dataFid = nextFid++;
     await rpc({ op: 'walk', fid: 0, newfid: dataFid, names: [...baseNames, genId, 'data'] });
     openFids.push(dataFid);
+    stagedFid = dataFid;
     await rpc({ op: 'open', fid: dataFid, mode: 'write' });
     const docBytes = Buffer.from(JSON.stringify(doc), 'utf8');
-    for (let offset = 0; offset < docBytes.length; offset += WRITE_CHUNK_BYTES) {
+    for (let offset = 0; offset < docBytes.length;) {
       const slice = docBytes.subarray(offset, Math.min(docBytes.length, offset + WRITE_CHUNK_BYTES));
-      await rpc({ op: 'write', fid: dataFid, offset, data: [...slice] });
+      const { count } = await rpc({ op: 'write_v2', fid: dataFid, offset, data: [...slice] });
+      if (!Number.isInteger(count) || count <= 0 || count > slice.length) {
+        throw new Error('invalid aP document write count');
+      }
+      offset += count;
     }
     let commitErr = null;
     submitted = true;
@@ -514,7 +520,7 @@ export async function invokeLlmFsGeneration({
       try {
         if (!sock.destroyed && sock.writable) {
           await Promise.race([
-            rpc({ op: 'clunk', fid }),
+            rpc({ op: fid === stagedFid ? 'discard' : 'clunk', fid }),
             new Promise((r) => setTimeout(r, 500)),
           ]);
         }

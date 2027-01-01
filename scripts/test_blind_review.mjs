@@ -175,7 +175,7 @@ function startMockApLlmFsServer(t, sockPath, handlers) {
           replyOk({ qids: [] });
         } else if (request.op === 'open') {
           replyOk({ iounit: 65536 });
-        } else if (request.op === 'write') {
+        } else if (request.op === 'write_v2') {
           const info = fidInfo.get(request.fid);
           const gen = generations.get(info.genId);
           gen.docChunks.push(Buffer.from(request.data));

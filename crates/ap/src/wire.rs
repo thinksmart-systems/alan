@@ -46,6 +46,8 @@ pub enum Request {
     },
     /// Write `data` at `offset`. Document entry points commit on `clunk`, not on
     /// a partial write (commit-on-clunk).
+    // A legacy exporter must reject this request before accepting any bytes.
+    #[serde(rename = "write_v2")]
     Write {
         fid: Fid,
         offset: Offset,
@@ -64,6 +66,8 @@ pub enum Request {
     Remove { fid: Fid },
     /// Release `fid`. For commit-on-clunk document writes, this is the commit point.
     Clunk { fid: Fid },
+    /// Consume the fid and release pending state without publishing a document.
+    Discard { fid: Fid },
 }
 
 /// One aP operation response. Every output is owned and serializable (no borrows
@@ -79,6 +83,7 @@ pub enum Response {
     Create { qid: Qid },
     Remove,
     Clunk,
+    Discard,
 }
 
 /// A newline-delimited request frame carried by the aP byte transport.

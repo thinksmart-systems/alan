@@ -820,3 +820,40 @@ async fn chunk_forwarding_preserves_empty_and_short_writes_and_rejects_invalid_c
         );
     }
 }
+
+#[tokio::test]
+async fn discard_over_a_byte_transport_consumes_the_fid_without_publishing() {
+    let (client, server) = duplex(4096);
+    let (client_read, client_write) = tokio::io::split(client);
+    let (server_read, server_write) = tokio::io::split(server);
+    let tree = Arc::new(alan_ap::reference::MemFs::writable());
+    let task = tokio::spawn(export_file_server(
+        tree,
+        BufReader::new(server_read),
+        server_write,
+    ));
+    let remote = ImportedFileServer::new(BufReader::new(client_read), client_write);
+    let fid = Fid::new(1);
+    remote
+        .create(Fid::ROOT, fid, "file", FileKind::File)
+        .await
+        .unwrap();
+    remote.open(fid, OpenMode::Write).await.unwrap();
+    remote.write(fid, 0, b"before").await.unwrap();
+    remote.clunk(fid).await.unwrap();
+    remote.walk(Fid::ROOT, fid, &["file".into()]).await.unwrap();
+    remote.open(fid, OpenMode::Write).await.unwrap();
+    remote.write(fid, 0, b"replacement").await.unwrap();
+    remote.discard(fid).await.unwrap();
+    assert_eq!(remote.clunk(fid).await, Err(ErrorCode::NotFound));
+    remote.walk(Fid::ROOT, fid, &["file".into()]).await.unwrap();
+    remote.open(fid, OpenMode::Read).await.unwrap();
+    assert_eq!(remote.read(fid, 0, 128).await.unwrap(), b"before");
+    remote.discard(fid).await.unwrap();
+    drop(remote);
+    tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

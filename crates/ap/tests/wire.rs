@@ -136,6 +136,7 @@ fn every_request_operation_survives_roundtrip() {
         },
         Request::Remove { fid: Fid::new(2) },
         Request::Clunk { fid: Fid::new(2) },
+        Request::Discard { fid: Fid::new(2) },
     ];
     for req in requests {
         assert_eq!(roundtrip(&req), req);
@@ -168,6 +169,7 @@ fn every_response_operation_survives_roundtrip() {
         Response::Create { qid },
         Response::Remove,
         Response::Clunk,
+        Response::Discard,
     ];
     for resp in responses {
         assert_eq!(roundtrip(&resp), resp);
@@ -209,5 +211,23 @@ async fn request_frame_without_newline_is_rejected() {
     assert!(matches!(
         read_request_frame(&mut reader).await,
         Err(WireError::TruncatedFrame)
+    ));
+}
+
+#[test]
+fn legacy_writes_cannot_stage_bytes_across_the_release_contract_change() {
+    let request = Request::Write {
+        fid: Fid::new(2),
+        offset: 0,
+        data: vec![7],
+    };
+    let mut json = serde_json::to_value(&request).unwrap();
+    assert_eq!(json["op"], "write_v2");
+    json["op"] = "write".into();
+    assert!(serde_json::from_value::<Request>(json).is_err());
+    let read = serde_json::json!({"op":"read", "fid":2, "offset":0, "count":1});
+    assert!(matches!(
+        serde_json::from_value::<Request>(read),
+        Ok(Request::Read { .. })
     ));
 }

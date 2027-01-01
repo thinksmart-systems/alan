@@ -100,6 +100,7 @@ fn arb_request() -> impl Strategy<Value = Request> {
         }),
         arb_fid().prop_map(|fid| Request::Remove { fid }),
         arb_fid().prop_map(|fid| Request::Clunk { fid }),
+        arb_fid().prop_map(|fid| Request::Discard { fid }),
     ]
 }
 
@@ -113,6 +114,7 @@ fn arb_response() -> impl Strategy<Value = Response> {
         arb_qid().prop_map(|qid| Response::Create { qid }),
         Just(Response::Remove),
         Just(Response::Clunk),
+        Just(Response::Discard),
     ]
 }
 

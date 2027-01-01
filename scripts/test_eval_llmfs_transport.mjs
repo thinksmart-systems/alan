@@ -350,6 +350,7 @@ test('invokeLlmFsGeneration speaks aP wire protocol, recovers terminal events af
   let mode = 'utf8';
   let writtenDocBytes = Buffer.alloc(0);
   const clunkedFids = [];
+  const discardedFids = [];
 
   await startMockApServer(t, sockPath, ({ request, fidKind, state, replyOk, replyErr }) => {
     if (request.op === 'walk') {
@@ -359,9 +360,14 @@ test('invokeLlmFsGeneration speaks aP wire protocol, recovers terminal events af
       replyOk({ qids: [] });
     } else if (request.op === 'open') {
       replyOk({ iounit: 65536 });
-    } else if (request.op === 'write') {
-      writtenDocBytes = Buffer.concat([writtenDocBytes, Buffer.from(request.data)]);
-      replyOk({ count: request.data.length });
+    } else if (request.op === 'write_v2') {
+      if (mode === 'no_progress') return replyOk({ count: 0 });
+      const count = request.offset === 0 ? 1 : request.data.length;
+      writtenDocBytes = Buffer.concat([writtenDocBytes, Buffer.from(request.data.slice(0, count))]);
+      replyOk({ count });
+    } else if (request.op === 'discard') {
+      discardedFids.push(request.fid);
+      replyOk({});
     } else if (request.op === 'clunk') {
       clunkedFids.push(request.fid);
       if (fidKind.get(request.fid) === 'data' && (mode === 'commit_io_rate_limit' || mode === 'commit_io_empty')) {
@@ -411,6 +417,18 @@ test('invokeLlmFsGeneration speaks aP wire protocol, recovers terminal events af
     max_tokens: 64,
   });
   assert.equal(clunkedFids.length, 3);
+
+  mode = 'no_progress';
+  clunkedFids.length = 0;
+  await assert.rejects(invokeLlmFsGeneration({
+    socketPath: sockPath,
+    account: 'commandcode-main',
+    model: 'deepseek/deepseek-v4.1-flash',
+    doc: { version: 2, messages: [{ role: 'user', content: 'ping' }] },
+    timeoutSeconds: 10,
+  }), /invalid aP document write count/);
+  assert.equal(discardedFids.length, 1);
+  assert.ok(!clunkedFids.includes(discardedFids[0]));
 
   // 2. Startup rejection: `data` clunk returns `Io`, yet terminal `stream_error:rate_limit` in `events` is recovered!
   mode = 'commit_io_rate_limit';
@@ -629,7 +647,7 @@ test('createLlmFsChat releases pre-commit aP no_access/not_found reservations an
       replyOk({ op: 'open', qid: { kind: 'file', version: 0, path: 1 }, iounit: 65536 });
     } else if (request.op === 'read') {
       replyOk({ op: 'read', data: [...Buffer.from('gen-1\n', 'utf8')] });
-    } else if (request.op === 'write') {
+    } else if (request.op === 'write_v2') {
       replyOk({ op: 'write', count: request.data.length });
     } else if (request.op === 'clunk') {
       fidKind.delete(request.fid);
@@ -713,7 +731,7 @@ test('serve() + Observer.drain() preserves non-transient /mnt/llm account errors
         readServed = true;
         replyOk({ op: 'read', data: [...Buffer.from(JSON.stringify({ error: 'stream_error:usage_limit' }) + '\n', 'utf8')] });
       } else replyOk({ op: 'read', data: [] });
-    } else if (request.op === 'write') replyOk({ op: 'write', count: request.data.length });
+    } else if (request.op === 'write_v2') replyOk({ op: 'write', count: request.data.length });
     else if (request.op === 'clunk') { fidKind.delete(request.fid); replyOk({ op: 'clunk' }); }
     else replyErr('io');
   });
