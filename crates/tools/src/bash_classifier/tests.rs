@@ -882,5 +882,7 @@ fn development_network_classification_preserves_wrappers_options_and_line_ending
         Write
     );
     assert_eq!(classify_bash_command("pnpm --filter web run test"), Write);
+    assert_eq!(classify_bash_command("npm --version ci"), Unknown);
+    assert_eq!(classify_bash_command("pnpm -- add lib"), Unknown);
     assert_eq!(classify_bash_command("sh -c 'cargo fetch'"), Unknown);
 }
