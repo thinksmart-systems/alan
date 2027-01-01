@@ -25,7 +25,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use alan_ap::{ErrorCode, Fid, FileKind, Offset, OpenMode, Qid, Stat};
 use policy::directory_listing;
@@ -34,6 +34,7 @@ use secret_guard::{
     map_create_error, map_open_error, map_remove_error, slice, validate_name, validate_rel,
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::sync::OnceCell;
 
 const MAX_BUFFERED_FILE_BYTES: usize = 64 * 1024 * 1024;
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -55,7 +56,7 @@ pub struct HostDirFs {
     root: PathBuf,
     root_dir: std::fs::File,
     access: HostDirAccess,
-    policy: HostDirPolicy,
+    policy: Arc<HostDirPolicy>,
     state: Mutex<HostDirState>,
 }
 
@@ -67,9 +68,11 @@ pub(crate) struct HostDirState {
     pub(crate) secret_reads: SingleUseSecretReads,
 }
 
+#[derive(Default)]
 struct HostFid {
     rel: Vec<String>,
     mode: Option<OpenMode>,
+    listing: Option<Arc<OnceCell<Vec<u8>>>>,
     write_identity: Option<HostFileIdentity>,
     write_buf: Vec<u8>,
     wrote: bool,
@@ -110,7 +113,7 @@ impl HostDirFs {
             root,
             root_dir,
             access,
-            policy: HostDirPolicy::default(),
+            policy: Arc::default(),
             state: Mutex::new(HostDirState {
                 active: true,
                 fids: HashMap::new(),
@@ -121,7 +124,7 @@ impl HostDirFs {
 
     /// Attach a read-denylist and protected-subpath write policy to this export.
     pub fn with_policy(mut self, policy: HostDirPolicy) -> Self {
-        self.policy = policy;
+        self.policy = Arc::new(policy);
         self
     }
 
@@ -265,12 +268,7 @@ impl HostDirFs {
             (caller_id, newfid),
             HostFid {
                 rel,
-                mode: None,
-                write_identity: None,
-                write_buf: Vec::new(),
-                wrote: false,
-                write_failed: false,
-                secret_read_permit: None,
+                ..HostFid::default()
             },
         );
         Ok(qid)
@@ -341,6 +339,9 @@ impl HostDirFs {
         };
         if let Some(fid_state) = state.fids.get_mut(&(caller_id, fid)) {
             fid_state.mode = Some(mode);
+            if qid.kind == FileKind::Dir {
+                fid_state.listing = Some(Arc::default());
+            }
             fid_state.write_identity = write_identity;
             fid_state.secret_read_permit = secret_read_permit;
             if let Some(seed) = write_seed {
@@ -357,7 +358,7 @@ impl HostDirFs {
         offset: Offset,
         count: u32,
     ) -> Result<Vec<u8>, ErrorCode> {
-        let (rel, handle, read_count) = {
+        let (rel, handle, read_count, listing) = {
             let state = self.live_state()?;
             let rel = Self::rel_for_fid(&state.fids, caller_id, fid)?;
             let open = state.fids.get(&(caller_id, fid));
@@ -367,6 +368,10 @@ impl HostDirFs {
                 return Err(ErrorCode::NoAccess);
             }
             self.policy.check_read(&rel)?;
+            let listing = open.and_then(|entry| entry.listing.clone());
+            if let Some(bytes) = listing.as_ref().and_then(|cell| cell.get()) {
+                return Ok(slice(bytes, offset, count));
+            }
             let handle = self.existing_handle(&rel)?;
             if handle.metadata.is_file() && count as usize > MAX_BUFFERED_FILE_BYTES {
                 return Err(ErrorCode::BadRequest);
@@ -384,11 +389,32 @@ impl HostDirFs {
                 ensure_same_file_identity(&handle.metadata, identity)?;
                 return Ok(slice(&writer.write_buf, offset, effective_count));
             }
-            (rel, handle, effective_count)
+            (rel, handle, effective_count, listing)
         };
         if handle.metadata.is_dir() {
-            let bytes = directory_listing(handle.file, &rel, &self.policy)?;
-            return Ok(slice(&bytes, offset, read_count));
+            let policy = self.policy.clone();
+            // A direct read on the root anchor has no open lifetime to cache against.
+            let listing = listing.unwrap_or_default();
+            let bytes = listing
+                .get_or_try_init(|| async move {
+                    tokio::task::spawn_blocking(move || {
+                        directory_listing(handle.file, &rel, &policy)
+                    })
+                    .await
+                    .map_err(|_| ErrorCode::Io)?
+                })
+                .await?;
+            let state = self.live_state()?;
+            if fid != Fid::ROOT
+                && !state
+                    .fids
+                    .get(&(caller_id, fid))
+                    .and_then(|entry| entry.listing.as_ref())
+                    .is_some_and(|current| Arc::ptr_eq(current, &listing))
+            {
+                return Err(ErrorCode::NotFound);
+            }
+            return Ok(slice(bytes, offset, read_count));
         }
         if !handle.metadata.is_file() {
             return Err(ErrorCode::Unsupported);
@@ -551,12 +577,7 @@ impl HostDirFs {
             (caller_id, newfid),
             HostFid {
                 rel,
-                mode: None,
-                write_identity: None,
-                write_buf: Vec::new(),
-                wrote: false,
-                write_failed: false,
-                secret_read_permit: None,
+                ..HostFid::default()
             },
         );
         Ok(qid)
@@ -655,7 +676,9 @@ fn open_existing_handle(
                     }
                     final_access | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_DIRECTORY
                 }
-                HostEntryKind::File => final_access | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                HostEntryKind::File => {
+                    final_access | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK
+                }
                 HostEntryKind::Symlink => return Err(ErrorCode::NoAccess),
             }
         } else {
@@ -663,6 +686,9 @@ fn open_existing_handle(
         };
         let child = openat_file(current.as_raw_fd(), name, flags, 0)?;
         metadata = child.metadata().map_err(|_| ErrorCode::Io)?;
+        if is_last {
+            file_kind(&metadata)?;
+        }
         current = child;
     }
 
@@ -915,7 +941,7 @@ fn atomic_replace_file(
     let existing = openat_file(
         parent.file.as_raw_fd(),
         &name,
-        libc::O_WRONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        libc::O_WRONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
         0,
     )?;
     let existing_metadata = existing.metadata().map_err(|_| ErrorCode::Io)?;
