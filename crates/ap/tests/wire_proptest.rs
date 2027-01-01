@@ -69,6 +69,7 @@ fn arb_error_code() -> impl Strategy<Value = ErrorCode> {
         Just(ErrorCode::NotDirectory),
         Just(ErrorCode::IsDirectory),
         Just(ErrorCode::Unsupported),
+        Just(ErrorCode::OffsetExpired),
         Just(ErrorCode::Io),
     ]
 }

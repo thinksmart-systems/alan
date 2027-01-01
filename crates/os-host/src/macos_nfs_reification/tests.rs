@@ -808,3 +808,11 @@ async fn rpc_stream_drains_inflight_replies_on_client_half_close() {
     assert_eq!(seen_xids, vec![1, 2]);
     task.await.unwrap();
 }
+
+#[test]
+fn expired_stream_offset_is_an_invalid_range_not_eof() {
+    assert_eq!(
+        super::ap_bridge::map_ap_error(ErrorCode::OffsetExpired),
+        NFS3ERR_INVAL
+    );
+}

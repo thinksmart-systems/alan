@@ -1,129 +1,185 @@
-//! The byte/offset stream primitive (§5.3): an append-only byte log with
-//! retained history that backs every aP stream file (a process's `io/output`,
-//! an agent's `events`, an `llmfs` generation's `data`).
-//!
-//! Reads are offset-addressed and resumable, history is retained so a reader
-//! that opens late still reads from offset 0, and a read at the live edge blocks
-//! until new bytes arrive — observation is a blocking read, not a separate
-//! notification primitive (ADR-0024). Record typing (e.g. one JSON object per
-//! line) is a consumer convention layered on top, not part of this primitive.
+//! Byte-offset streams (§5.3). Full histories back lossless files. Producers
+//! of transient event feeds choose a bounded window and report expired offsets.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::watch;
 
-use crate::Offset;
+use crate::{ErrorCode, Offset};
 
-/// A shared, cheaply cloneable handle to one append-only byte stream. Clones
-/// observe the same underlying log; each reader supplies its own offset, so many
-/// consumers watch one stream independently (§5.3).
-#[derive(Clone)]
+/// A shared byte stream with independent readers and full replay from zero.
+#[derive(Clone, Default)]
 pub struct Stream {
     inner: Arc<Inner>,
 }
 
-struct Inner {
-    // Buffer access never awaits: callers may hold file-server state locks.
-    buf: Mutex<Vec<u8>>,
-    /// Carries the current length; bumped on every append. Readers waiting at
-    /// the live edge wake on a change. `watch` retains the latest value, so an
-    /// append between a reader's length check and its await is never lost.
-    len_tx: watch::Sender<u64>,
+/// An event feed with a fixed byte budget and absolute, never rebased offsets.
+#[derive(Clone)]
+pub struct BoundedStream {
+    inner: Arc<Inner>,
+    limit: usize,
 }
 
-impl Default for Stream {
+struct Inner {
+    history: Mutex<History>,
+    changed: watch::Sender<()>,
+}
+
+#[derive(Default)]
+struct History {
+    bytes: VecDeque<u8>,
+    end: Offset,
+    finished: bool,
+}
+
+impl History {
+    fn first(&self) -> Offset {
+        self.end - self.bytes.len() as u64
+    }
+
+    fn copy(&self, offset: Offset, count: u32) -> Vec<u8> {
+        if count == 0 || offset >= self.end {
+            return Vec::new();
+        }
+        let start = (offset - self.first()) as usize;
+        let end = start.saturating_add(count as usize).min(self.bytes.len());
+        self.bytes.range(start..end).copied().collect()
+    }
+}
+
+impl Default for Inner {
     fn default() -> Self {
-        Self::new()
+        Self {
+            history: Mutex::default(),
+            changed: watch::channel(()).0,
+        }
+    }
+}
+
+impl Inner {
+    fn history(&self) -> std::sync::MutexGuard<'_, History> {
+        self.history.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn append(&self, bytes: &[u8], limit: usize) {
+        let mut history = self.history();
+        if history.finished || bytes.is_empty() {
+            return;
+        }
+        history.end += bytes.len() as u64;
+        let tail = &bytes[bytes.len().saturating_sub(limit)..];
+        let evict = history.bytes.len().saturating_sub(limit - tail.len());
+        history.bytes.drain(..evict);
+        history.bytes.extend(tail);
+        drop(history);
+        self.changed.send_replace(());
+    }
+
+    fn finish(&self) {
+        self.history().finished = true;
+        self.changed.send_replace(());
+    }
+
+    // Subscribe before inspecting history so publication and completion cannot
+    // slip between the length check and the wait. Copy only under this lock.
+    async fn read<T>(&self, offset: Offset, count: u32, copy: impl FnOnce(&History) -> T) -> T {
+        let mut changed = self.changed.subscribe();
+        loop {
+            {
+                let history = self.history();
+                if count == 0 || offset < history.end || history.finished {
+                    return copy(&history);
+                }
+            }
+            // This reader keeps the sender alive. Only the producer can finish it.
+            let _ = changed.changed().await;
+        }
     }
 }
 
 impl Stream {
+    /// Start a stream that retains every byte.
     pub fn new() -> Self {
-        let (len_tx, _len_rx) = watch::channel(0u64);
-        Self {
-            inner: Arc::new(Inner {
-                buf: Mutex::new(Vec::new()),
-                len_tx,
-            }),
-        }
+        Self::default()
     }
 
-    /// Synchronously append `bytes` to the log and wake any readers parked at
-    /// the live edge.
-    ///
-    /// Prefer this inside synchronous [`FileServerActor`](crate::FileServerActor)
-    /// handlers where awaiting is not needed.
+    /// Append and wake readers. A finished stream cannot be reopened.
     pub fn append_sync(&self, bytes: &[u8]) {
-        let new_len = {
-            let mut buf = self
-                .inner
-                .buf
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            buf.extend_from_slice(bytes);
-            buf.len() as u64
-        };
-        // Ignored if there are no receivers; the retained value still updates.
-        let _ = self.inner.len_tx.send(new_len);
+        self.inner.append(bytes, usize::MAX);
     }
 
-    /// Append `bytes` to the log and wake any readers parked at the live edge.
+    /// Append and wake readers without suspending.
     pub async fn append(&self, bytes: &[u8]) {
         self.append_sync(bytes);
     }
 
-    /// Synchronously return the number of bytes retained so far.
-    pub fn len_sync(&self) -> u64 {
-        self.inner
-            .buf
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .len() as u64
+    /// Seal the current end. Readers drain retained bytes before seeing EOF.
+    pub fn finish(&self) {
+        self.inner.finish();
     }
 
-    /// The number of bytes retained so far.
+    /// Current byte length.
+    pub fn len_sync(&self) -> u64 {
+        self.inner.history().end
+    }
+
+    /// Current byte length without suspending.
     pub async fn len(&self) -> u64 {
         self.len_sync()
     }
 
-    /// Synchronously return whether no bytes have been appended yet.
+    /// Whether no bytes have been appended.
     pub fn is_empty_sync(&self) -> bool {
-        self.inner
-            .buf
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_empty()
+        self.len_sync() == 0
     }
 
-    /// Whether no bytes have been appended yet.
+    /// Whether no bytes have been appended.
     pub async fn is_empty(&self) -> bool {
         self.is_empty_sync()
     }
 
-    /// Read up to `count` bytes starting at `offset`. If `offset` is at or beyond
-    /// the live edge, block until bytes at `offset` exist, then return them
-    /// (§5.3). Subscribe to length changes *before* the first check so an append
-    /// racing the check is observed rather than missed.
+    /// Wait for bytes at the requested offset or producer completion.
     pub async fn read(&self, offset: Offset, count: u32) -> Vec<u8> {
-        let mut len_rx = self.inner.len_tx.subscribe();
-        loop {
-            {
-                let buf = self
-                    .inner
-                    .buf
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let start = offset as usize;
-                if start < buf.len() {
-                    let end = buf.len().min(start + count as usize);
-                    return buf[start..end].to_vec();
-                }
-            }
-            // No bytes at `offset` yet; wait for the next append. A closed
-            // channel (stream dropped) ends the wait with no more bytes.
-            if len_rx.changed().await.is_err() {
-                return Vec::new();
-            }
+        self.inner
+            .read(offset, count, |history| history.copy(offset, count))
+            .await
+    }
+}
+
+impl BoundedStream {
+    /// Retain at most the last `limit` bytes, including for a single oversized append.
+    pub fn new(limit: usize) -> Self {
+        Self {
+            inner: Arc::default(),
+            limit,
         }
+    }
+
+    /// Append bytes and advance the absolute end.
+    pub fn append_sync(&self, bytes: &[u8]) {
+        self.inner.append(bytes, self.limit);
+    }
+
+    /// Absolute byte offset of the next append.
+    pub fn len_sync(&self) -> Offset {
+        self.inner.history().end
+    }
+
+    /// Wake pending readers and seal the stream.
+    pub fn finish(&self) {
+        self.inner.finish();
+    }
+
+    /// Read retained bytes or report a gap. A zero-length read never waits.
+    pub async fn read(&self, offset: Offset, count: u32) -> Result<Vec<u8>, ErrorCode> {
+        self.inner
+            .read(offset, count, |history| {
+                if count > 0 && offset < history.first() {
+                    return Err(ErrorCode::OffsetExpired);
+                }
+                Ok(history.copy(offset, count))
+            })
+            .await
     }
 }

@@ -487,7 +487,7 @@ pub(crate) fn map_ap_error(err: ErrorCode) -> u32 {
         ErrorCode::NoAccess | ErrorCode::SecretRedacted => NFS3ERR_ACCES,
         ErrorCode::NotDirectory => NFS3ERR_NOTDIR,
         ErrorCode::IsDirectory => NFS3ERR_ISDIR,
-        ErrorCode::BadRequest => NFS3ERR_INVAL,
+        ErrorCode::BadRequest | ErrorCode::OffsetExpired => NFS3ERR_INVAL,
         ErrorCode::Unsupported => NFS3ERR_NOTSUPP,
         ErrorCode::RateLimited | ErrorCode::Io => NFS3ERR_IO,
     }

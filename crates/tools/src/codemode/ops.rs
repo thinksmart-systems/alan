@@ -67,6 +67,7 @@ fn protocol_error_from_ap(path: &str, code: ErrorCode) -> ProtocolError {
         ErrorCode::RateLimited => "RateLimited",
         ErrorCode::BadRequest => "BadRequest",
         ErrorCode::Unsupported => "Unsupported",
+        ErrorCode::OffsetExpired => "OffsetExpired",
         ErrorCode::Io => "Io",
     };
     ProtocolError {
@@ -520,4 +521,18 @@ fn parse_optional_usize(
             })
         })
         .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_stream_offset_is_visible_to_code_mode() {
+        let error = protocol_error_from_ap("/events", ErrorCode::OffsetExpired);
+        assert_eq!(
+            error.message,
+            "OffsetExpired: '/events' (stream offset expired)"
+        );
+    }
 }
