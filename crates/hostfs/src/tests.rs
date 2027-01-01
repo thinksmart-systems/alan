@@ -443,7 +443,7 @@ async fn failed_clunk_staging_preserves_original_host_file() {
 }
 
 #[test]
-fn revocation_wins_while_a_save_waits_for_blocking_io() {
+fn revocation_prevents_inflight_file_listing_and_save_publication() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("document");
     std::fs::write(&path, b"before").unwrap();
@@ -458,6 +458,13 @@ fn revocation_wins_while_a_save_waits_for_blocking_io() {
         fs.open(fid, OpenMode::Write).await.unwrap();
         fs.write(fid, 0, b"after").await.unwrap();
 
+        let reader = Fid::new(89);
+        fs.walk(Fid::ROOT, reader, &["document".into()])
+            .await
+            .unwrap();
+        fs.open(reader, OpenMode::Read).await.unwrap();
+        assert_eq!(fs.read(reader, 0, 6).await.unwrap(), b"before");
+
         // Occupy the only worker to order admission, unrelated IO and revocation.
         let (started, ready) = tokio::sync::oneshot::channel();
         let (resume, paused) = std::sync::mpsc::channel();
@@ -467,9 +474,13 @@ fn revocation_wins_while_a_save_waits_for_blocking_io() {
         });
         ready.await.unwrap();
         let save = fs.clunk(fid);
-        tokio::pin!(save);
+        let read = fs.read(reader, 0, 6);
+        let listing = fs.read(Fid::ROOT, 0, 128);
+        tokio::pin!(save, read, listing);
         tokio::select! {
             biased;
+            result = &mut read => panic!("read before disk IO {result:?}"),
+            result = &mut listing => panic!("listed before disk IO {result:?}"),
             result = &mut save => panic!("published before staging {result:?}"),
             () = std::future::ready(()) => {}
         }
@@ -479,6 +490,8 @@ fn revocation_wins_while_a_save_waits_for_blocking_io() {
         resume.send(()).unwrap();
         worker.await.unwrap();
         assert_eq!(save.await, Err(ErrorCode::NoAccess));
+        assert_eq!(read.await, Err(ErrorCode::NoAccess));
+        assert_eq!(listing.await, Err(ErrorCode::NoAccess));
     });
     assert_eq!(std::fs::read(path).unwrap(), b"before");
     assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
