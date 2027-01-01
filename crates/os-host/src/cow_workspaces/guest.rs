@@ -233,7 +233,7 @@ impl<F: Fn() -> bool + Send + Sync> FileServer for GuestProjection<F> {
     }
 
     async fn clunk(&self, fid: Fid) -> Result<(), ErrorCode> {
-        self.discard(fid).await
+        self.root.clunk(fid).await
     }
 
     async fn discard(&self, fid: Fid) -> Result<(), ErrorCode> {

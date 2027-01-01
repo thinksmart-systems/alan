@@ -28,12 +28,13 @@ fn fixture() -> (View, Arc<AtomicBool>) {
             );
             let tree = InProcessTransport::new(Arc::new(fs));
             while let Ok(Some((tag, op))) = read_tagged_request_frame(&mut input).await {
-                let mut result =
-                    if flag.load(Ordering::Acquire) && !matches!(op, Op::Discard { .. }) {
-                        Err(ErrorCode::NoAccess)
-                    } else {
-                        tree.call(op).await
-                    };
+                let mut result = match op {
+                    // A legacy reader cannot rely on support for Discard.
+                    Op::Discard { .. } => Err(ErrorCode::Unsupported),
+                    Op::Clunk { .. } => tree.call(op).await,
+                    _ if flag.load(Ordering::Acquire) => Err(ErrorCode::NoAccess),
+                    _ => tree.call(op).await,
+                };
                 if let Ok(Response::Stat { stat }) = &mut result {
                     // Even a writable upstream file is read-only in this view.
                     stat.writable = true;
